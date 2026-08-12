@@ -34,7 +34,58 @@ impl VitConfig {
         let per_side = self.image_size / self.patch_size;
         per_side * per_side
     }
+
+    pub fn from_hf(value: &serde_json::Value) -> Self {
+        let vision_cfg = value.get("vision_config").unwrap_or(value);
+        let u = |k: &str| vision_cfg.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let f = |k: &str| vision_cfg.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+
+        let img_sz = if u("image_size") > 0 { u("image_size") } else { 224 };
+        let patch_sz = if u("patch_size") > 0 { u("patch_size") } else { 14 };
+        let in_ch = if u("num_channels") > 0 {
+            u("num_channels")
+        } else if u("in_channels") > 0 {
+            u("in_channels")
+        } else {
+            3
+        };
+        let hidden = if u("hidden_size") > 0 { u("hidden_size") } else { 768 };
+        let heads = if u("num_attention_heads") > 0 {
+            u("num_attention_heads")
+        } else if u("num_heads") > 0 {
+            u("num_heads")
+        } else {
+            12
+        };
+        let layers = if u("num_hidden_layers") > 0 {
+            u("num_hidden_layers")
+        } else if u("num_layers") > 0 {
+            u("num_layers")
+        } else {
+            12
+        };
+        let inter = if u("intermediate_size") > 0 { u("intermediate_size") } else { 3072 };
+        let eps = if f("layer_norm_eps") > 0.0 {
+            f("layer_norm_eps")
+        } else if f("rms_norm_eps") > 0.0 {
+            f("rms_norm_eps")
+        } else {
+            1e-5
+        };
+
+        VitConfig {
+            image_size: img_sz,
+            patch_size: patch_sz,
+            in_channels: in_ch,
+            hidden_size: hidden,
+            num_heads: heads,
+            num_layers: layers,
+            intermediate_size: inter,
+            rms_norm_eps: eps,
+        }
+    }
 }
+
 
 impl ModelConfig for VitConfig {
     fn name(&self) -> &str {
@@ -582,4 +633,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn vit_config_from_hf_parsing() {
+        let json_str = r#"{
+            "vision_config": {
+                "image_size": 336,
+                "patch_size": 14,
+                "num_channels": 3,
+                "hidden_size": 1024,
+                "num_attention_heads": 16,
+                "num_hidden_layers": 24,
+                "intermediate_size": 4096,
+                "layer_norm_eps": 1e-5
+            }
+        }"#;
+        let v: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        let cfg = VitConfig::from_hf(&v);
+        assert_eq!(cfg.image_size, 336);
+        assert_eq!(cfg.patch_size, 14);
+        assert_eq!(cfg.hidden_size, 1024);
+        assert_eq!(cfg.num_layers, 24);
+        assert_eq!(cfg.name(), "vit");
+    }
 }
+
