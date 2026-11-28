@@ -301,6 +301,12 @@ pub struct DecodeGraphBuffers {
     pub wc_split_po: Vec<RocmStorage>,
     /// Tokens per chunk the partials were sized for (`None` = no split).
     pub wc_split_chunk_len: Option<u32>,
+    /// Inkling2Loop decode-graph: carve arena backing every step allocation
+    /// (owned here so baked kernel pointers stay valid for the graph lifetime).
+    pub inkling_step_scratch: Option<RocmStorage>,
+    /// Inkling2Loop decode-graph: `[2]` i32 device scalars (kv_len, cache_offset)
+    /// written per replay; read by the devlen attention kernels.
+    pub inkling_attn_scalars: Option<RocmStorage>,
     pub num_layers: usize,
     pub max_ctx: usize,
     pub batch: usize,
@@ -1568,6 +1574,8 @@ impl DecodeGraphBuffers {
             wc_split_pl: Vec::new(),
             wc_split_po: Vec::new(),
             wc_split_chunk_len: None,
+            inkling_step_scratch: None,
+            inkling_attn_scalars: None,
             moe_gate_logits,
             moe_out,
             moe_route_tokens,

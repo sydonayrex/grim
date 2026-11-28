@@ -187,6 +187,27 @@ impl RocmStorage {
         allocator: &Arc<RocmCachingAllocator>,
         ordinal: usize,
     ) -> Result<Self> {
+        // Decode-graph capture scratch: when armed, carve from the pre-allocated
+        // arena instead of the caching allocator. Inside a capture bracket a
+        // cache-miss would fire hipMalloc and poison the graph, and post-capture
+        // pool reuse could hand a baked kernel pointer to someone else — the
+        // carved arena is owned by the graph for its whole lifetime and every
+        // carve is `alias: true` so drops never free back into the pool.
+        if let Some(carved) = capture_scratch_carve(bytes, ordinal) {
+            return Ok(RocmStorage {
+                uid: next_storage_uid(),
+                device_ptr: Some(carved),
+                bytes,
+                shape: shape.clone(),
+                dtype,
+                provenance: QuantProvenance::GrimNative,
+                ordinal,
+                allocator: Arc::clone(allocator),
+                managed: false,
+                alias: true,
+                released: std::sync::atomic::AtomicBool::new(false),
+            });
+        }
         // GRIM_ALLOC_TRACE: name every large allocation so per-token churn is
         // attributable (the 27B 16 MiB-per-decode-step hunt).
         if bytes >= 8 * 1024 * 1024 && std::env::var_os("GRIM_ALLOC_TRACE").is_some() {
@@ -1154,4 +1175,44 @@ pub(crate) fn dequant_cpu(raw: &[u8], elem_count: usize, dtype: &DType) -> Resul
         );
     }
     result
+}
+
+
+/// Decode-graph capture scratch (single capture at a time, one device).
+/// Armed by the inkling2 graph capture before the bracket; every
+/// `alloc_gpu_with_bytes` while armed carves deterministically from the arena
+/// (bump order = recorded kernel arg order), so replay reads/writes the exact
+/// same stable addresses for the graph's lifetime.
+pub struct CaptureScratch {
+    pub ptr: u64,
+    pub total: usize,
+    pub offset: usize,
+    pub ordinal: usize,
+}
+
+static CAPTURE_SCRATCH: std::sync::Mutex<Option<CaptureScratch>> = std::sync::Mutex::new(None);
+
+/// Arm the capture scratch over `ptr` (device memory owned by the caller for
+/// the graph lifetime) and reset the bump offset. Returns total capacity.
+pub fn capture_scratch_arm(ptr: u64, total: usize, ordinal: usize) -> usize {
+    let mut g = CAPTURE_SCRATCH.lock().unwrap();
+    *g = Some(CaptureScratch { ptr, total, offset: 0, ordinal });
+    total
+}
+
+/// Disarm (idempotent).
+pub fn capture_scratch_disarm() {
+    *CAPTURE_SCRATCH.lock().unwrap() = None;
+}
+
+fn capture_scratch_carve(bytes: usize, ordinal: usize) -> Option<u64> {
+    let mut g = CAPTURE_SCRATCH.lock().unwrap();
+    let s = g.as_mut()?;
+    if s.ordinal != ordinal || s.offset + bytes > s.total {
+        return None;
+    }
+    let aligned = (bytes + 255) & !255;
+    let carve = s.ptr + s.offset as u64;
+    s.offset += aligned;
+    Some(carve)
 }

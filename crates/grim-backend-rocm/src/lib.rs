@@ -36,6 +36,7 @@ pub mod gptq_kernel;
 pub mod graph_capture;
 pub mod kernels;
 pub mod memory;
+pub use memory::storage::{capture_scratch_arm, capture_scratch_disarm};
 #[cfg(feature = "multi-gpu-kernel")]
 pub mod multi_gpu_launch;
 pub mod p2p_route;
