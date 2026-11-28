@@ -3372,20 +3372,18 @@ impl Inkling2Loop {
         rocm0.inkling2_l2_clip_inplace(q_dev.storage().as_ref(), layer.q_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.qk_l2_clip_threshold, seq, nq, hd)?;
         rocm0.inkling2_l2_clip_inplace(wr_dev.storage().as_ref(), layer.rel_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.rel_l2_clip_threshold, seq, nq, layer.d_rel)?;
         #[cfg_attr(not(test), allow(unused))]
-        if layer.is_full {
-            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
-                let _ = std::fs::create_dir_all(&dir);
-                use std::sync::atomic::{AtomicUsize, Ordering};
-                static SUB_CALL: AtomicUsize = AtomicUsize::new(0);
-                let call = SUB_CALL.fetch_add(1, Ordering::Relaxed);
-                for (nm, t) in [("qclip", &q_dev), ("relclip", &wr_dev), ("sinks", &sinks_dev)] {
-                    match t.to_vec_f32() {
-                        Ok(v) => {
-                            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                            let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
-                        }
-                        Err(e) => eprintln!("[subdump-fail] l{layer_idx} {nm}: {e}"),
+        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+            let _ = std::fs::create_dir_all(&dir);
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SUB_CALL: AtomicUsize = AtomicUsize::new(0);
+            let call = SUB_CALL.fetch_add(1, Ordering::Relaxed);
+            for (nm, t) in [("qclip", &q_dev), ("relclip", &wr_dev), ("sinks", &sinks_dev)] {
+                match t.to_vec_f32() {
+                    Ok(v) => {
+                        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
                     }
+                    Err(e) => eprintln!("[subdump-fail] l{layer_idx} {nm}: {e}"),
                 }
             }
         }
