@@ -1105,6 +1105,9 @@ pub struct Inkling2Loop {
     /// Decode-graph state: moved-out session slots + host mirror while a
     /// captured graph is live (attach -> capture -> replay -> return).
     graph_state: std::sync::Mutex<Option<Inkling2GraphState>>,
+    /// Device pointer to graph attention scalars (set at attach; read by
+    /// attention_gpu without locking graph_state, which the capture step holds).
+    graph_scalars_ptr: std::sync::atomic::AtomicU64,
     /// Default gate/up layout for `w13`: `true` (interleaved) for safetensors packed U8 experts,
     /// `false` (concatenated `[gate, up]`) for GGUF `ffn_gate_up_exps`.
     w13_interleaved_default: bool,
@@ -1908,6 +1911,16 @@ impl Inkling2Loop {
             .collect();
         let mut placement_cfg =
             TieredExpertConfig::from_env(cfg.num_hidden_layers, cfg.n_routed_experts, layer_weights);
+        // Decode-graph capture (single contiguous segment) needs every expert
+        // resident on GPU0: opt in locally (small models / gates). The 26B
+        // checkpoint cannot fit this way and keeps the tiered placement, with
+        // capture honestly refusing via capture_preconditions().
+        if std::env::var("GRIM_INKLING2_CAPTURE_ALL_GPU0").as_deref() == Ok("1") {
+            let total = cfg.num_hidden_layers * cfg.n_routed_experts;
+            placement_cfg.primary_gpu_slots = total * 4;
+            placement_cfg.secondary_gpu = None;
+            placement_cfg.pinned_ram_slots = 0;
+        }
         let is_rocm = matches!(device, Device::Rocm(_));
         let inter = cfg.moe_intermediate_size;
         // Auto-enroll GPU 1 as Tier 1 (SecondaryGpu) when running on ROCm GPU 0 and GPU 1 is available.
@@ -2479,6 +2492,7 @@ impl Inkling2Loop {
             expert_placement,
             expert_gpu_banks,
             graph_state: std::sync::Mutex::new(None),
+            graph_scalars_ptr: std::sync::atomic::AtomicU64::new(0),
             w13_interleaved_default,
             router_bias,
             router_bias_dev,
@@ -3897,7 +3911,12 @@ impl Inkling2Loop {
         // layer runs), log-scale tau is exactly 1.0 for pos < log_scaling_n_floor
         // (the whole graph ctx), so ps_dev is dropped and attention reads
         // kv_len/cache_offset from the device scalars mirror.
-        let capturing = rocm0.is_capturing();
+        // Graph mode (attached state) uses the devlen path in warmups too,
+        // so every kernel is JIT-resolved BEFORE the capture bracket.
+        // The capture step holds the graph-state mutex for its whole duration;
+        // try_lock avoids a self-deadlock (and a held lock means graph mode).
+        let capturing = rocm0.is_capturing()
+            || self.graph_state.try_lock().map(|g| g.is_some()).unwrap_or(true);
         // k8v4 (int8/4 KV) is opt-in: f16/f32 precision paths are the default
         // for inkling2 (near-tie pooling amplifies KV rounding)
         let use_k8v4 = layer.is_full
@@ -3935,7 +3954,6 @@ impl Inkling2Loop {
         if !arena.append_dev(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, window) {
             return Err(grim_tensor::error::Error::Backend("gpu_kv append_dev failed".into()));
         }
-
         let q_dev = layer.wq.forward(q_in_dev)?;
         let wr_dev = layer.wr.forward(q_in_dev)?;
         let sinks_dev = layer.sink.forward(q_in_dev)?;
@@ -3995,17 +4013,18 @@ impl Inkling2Loop {
             let out_st = if capturing {
                 // Devlen variant: kv_len/cache_offset from the graph scalars
                 // mirror (written per replay); output into a carved buffer.
-                let gs = self.graph_state.lock().unwrap();
-                let scalars = gs
-                    .as_ref()
-                    .map(|g| g.scalars_dev.as_ref())
-                    .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 capture: scalars".into()))?;
-                let out_cap = seq * nq * hd;
-                let mut out_buf = rocm0.zeros(&Shape::new(vec![out_cap]), grim_tensor::DType::F32)?;
+                let scalars_ptr = self.graph_scalars_ptr.load(std::sync::atomic::Ordering::Acquire);
+                if scalars_ptr == 0 {
+                    return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached".into()));
+                }
+                let mut out_buf = rocm0.zeros(
+                    &Shape::new(vec![seq, nq * hd]),
+                    grim_tensor::DType::F32,
+                )?;
                 rocm0.qkv_attention_inkling2_f32_devlen(
                     q_dev.storage().as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
                     Some(wr_dev.storage().as_ref()), Some(rel_proj_t_ref), Some(sinks_dev.storage().as_ref()),
-                    scalars, out_buf.as_mut(),
+                    scalars_ptr, out_buf.as_mut(),
                     nkv, arena.cap.max(kv_len), window, layer.d_rel, layer.rel_extent, &out_shape,
                 )?;
                 out_buf
@@ -4526,7 +4545,6 @@ impl Inkling2Loop {
                 (pooled, None, None)
             }
         };
-
         // call-indexed dump: the layer input hidden (partial key) + block states row 0
         #[cfg_attr(not(test), allow(unused))]
         if layer_idx > 0 {
@@ -4581,7 +4599,6 @@ impl Inkling2Loop {
             k_normed = Some(k_in);
             v_normed = Some(v_in);
         }
-
         let wrap_t = |st: Box<dyn grim_tensor::BackendStorage>| {
             Tensor::new(
                 std::sync::Arc::from(st),
@@ -5003,6 +5020,11 @@ impl Inkling2Loop {
         let scalars = rocm
             .zeros(&Shape::new(vec![total * 2]), grim_tensor::DType::F32)
             .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        self.graph_scalars_ptr
+            .store(
+                grim_tensor::BackendStorage::device_ptr(scalars.as_ref()).unwrap_or(0),
+                std::sync::atomic::Ordering::Release,
+            );
         self.graph_state.lock().unwrap().replace(Inkling2GraphState {
             slots,
             scalars_dev: scalars,
@@ -5013,6 +5035,7 @@ impl Inkling2Loop {
 
     /// Move slots back into the session (capture abandoned or finished).
     pub fn inkling2_return_graph(&self, session: &mut dyn SessionT) {
+        self.graph_scalars_ptr.store(0, std::sync::atomic::Ordering::Release);
         let gs = self.graph_state.lock().unwrap().take();
         let Some(gs) = gs else { return };
         if session
@@ -5110,13 +5133,18 @@ impl Inkling2Loop {
         );
 
         // Stage the token + gather the embedding row (device-index gather).
-        if let Err(e) = grim_backend_rocm::decode_graph_buffers::write_embedding_to_buffer(
-            &rocm0,
-            &graph.buffers.token_ids_dev,
-            token_id,
-        ) {
-            grim_backend_rocm::capture_scratch_disarm();
-            return Err(grim_core::error::Error::Backend(e.to_string()));
+        // Inside the capture bracket an async H2D from host memory is illegal
+        // (HIP 906); the recorded gather reads token_ids_dev, which replay
+        // stages before graph launch. Warmups (executed) stage normally.
+        if !graph.capturing {
+            if let Err(e) = grim_backend_rocm::decode_graph_buffers::write_embedding_to_buffer(
+                &rocm0,
+                &graph.buffers.token_ids_dev,
+                token_id,
+            ) {
+                grim_backend_rocm::capture_scratch_disarm();
+                return Err(grim_core::error::Error::Backend(e.to_string()));
+            }
         }
         let emb_w = inkling2_rocm_storage(self.embed.weight.storage().as_ref())
             .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 capture: embed not ROCm".into()))?;
@@ -5162,7 +5190,10 @@ impl Inkling2Loop {
                 grim_core::error::Error::Backend(e.to_string())
             })?;
         let row_bytes = hidden * 4;
-        let empty_positions: Vec<u32> = Vec::new();
+        // Warmups run with graph.capturing=false but must still supply a valid
+        // position (tau = 1.0 for pos < log_scaling_n_floor; the captured
+        // bracket itself drops ps_dev entirely).
+        let step_positions: Vec<u32> = vec![graph.buffers.current_pos];
         let step_inner = (|| -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
             let loop_start = self.cfg.loop_layer_index_start;
             let loop_end = self.cfg.loop_layer_index_end;
@@ -5171,7 +5202,7 @@ impl Inkling2Loop {
             for i in 0..loop_start {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
-                    1, &empty_positions, None, &mut gs.slots[slot_idx],
+                    1, &step_positions, None, &mut gs.slots[slot_idx],
                 )?;
                 slot_idx += 1;
                 x_dev = nx;
@@ -5191,7 +5222,7 @@ impl Inkling2Loop {
             for i in loop_start..loop_end {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
-                    1, &empty_positions, None, &mut gs.slots[slot_idx],
+                    1, &step_positions, None, &mut gs.slots[slot_idx],
                 )?;
                 slot_idx += 1;
                 x_dev = nx;
@@ -5234,7 +5265,7 @@ impl Inkling2Loop {
                     let msgs = [m0, m1, m2, m3];
                     let (nx, nb) = self.run_layer_gpu(
                         &rocm0, ord, li, cur.as_ref(), block_states.as_ref(), cur_nb,
-                        1, &empty_positions, Some(&msgs), &mut gs.slots[slot_idx],
+                        1, &step_positions, Some(&msgs), &mut gs.slots[slot_idx],
                     )?;
                     slot_idx += 1;
                     cur = nx;
@@ -5248,7 +5279,7 @@ impl Inkling2Loop {
             for i in loop_end..self.cfg.num_hidden_layers {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
-                    1, &empty_positions, None, &mut gs.slots[slot_idx],
+                    1, &step_positions, None, &mut gs.slots[slot_idx],
                 )?;
                 slot_idx += 1;
                 x_dev = nx;
@@ -5308,7 +5339,6 @@ impl Inkling2Loop {
             )
             .map_err(|e| grim_core::error::Error::Backend(e.to_string()))
         })();
-
         grim_backend_rocm::capture_scratch_disarm();
 
         // Warmup restore: exact lens + ring taps (warmups executed for real).
@@ -5343,7 +5373,6 @@ impl Inkling2Loop {
             }
             let _ = gs; // state restored in place
         }
-
         logits_res?;
         Ok(())
     }
@@ -6402,6 +6431,96 @@ mod tests {
         );
     }
 
+    /// Synthetic single-GPU decode-graph capture parity: eager prefill ->
+    /// capture -> N replays vs an independent eager session. Verifies the
+    /// capture machinery (devlen attention, carve scratch, message gates,
+    /// warmup restore, replay scalars) without the 26B model's multi-GPU
+    /// expert placement (which requires segmented capture, deferred).
+    #[test]
+    #[ignore]
+    fn gpu_decode_graph_matches_eager() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+        // Capture requires all experts on GPU0 (single-segment graph); disable
+        // the auto GPU1 enrollment before model load.
+        unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "off") };
+        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_ALL_GPU0", "1") };
+        let cfg = small_cfg();
+        let provider = build_provider(&cfg);
+        let gpu_ws = WeightSource::root(&provider, Device::Rocm(0));
+        let model = Inkling2Loop::load(Device::Rocm(0), &gpu_ws, cfg).expect("load");
+
+        let prompt: Vec<u32> = vec![3, 4, 5, 6, 7, 8];
+        let n_replay = 4usize;
+        let kv_cap = 512usize;
+        let ids_t = |ids: &[u32]| grim_backend_cpu::cpu_tensor(ids.iter().map(|&i| i as f32).collect(), Shape::new(vec![ids.len()]));
+        let pos_t = |n: usize| grim_backend_cpu::cpu_tensor((0..n).map(|p| p as f32).collect(), Shape::new(vec![n]));
+        let argmax = |v: &[f32]| -> u32 {
+            let mut best = 0usize;
+            for (i, &x) in v.iter().enumerate() { if x > v[best] { best = i; } }
+            best as u32
+        };
+        let rel = |a: &[f32], b: &[f32]| -> f64 {
+            let na: f64 = a.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+            let d: f64 = a.iter().zip(b).map(|(x, y)| ((*x as f64) - (*y as f64)).powi(2)).sum::<f64>().sqrt();
+            d / (na.max(nb) + 1e-9)
+        };
+
+        use grim_core::model::CausalLm;
+        use crate::decode_graph::DecodeGraphModel;
+
+        // Independent eager reference (session B), completed and dropped first.
+        let mut b = model.new_session();
+        let l0 = CausalLm::forward(&model, b.as_mut(), &ids_t(&prompt), &pos_t(prompt.len()), &[]).unwrap().to_vec_f32().unwrap();
+        let mut ref_logits = vec![l0.clone()];
+        let mut ref_argmax = vec![argmax(&l0)];
+        let mut next = ref_argmax[0];
+        for step in 0..n_replay {
+            let l = CausalLm::forward(&model, b.as_mut(), &ids_t(&[next]), &pos_t(vec![prompt.len() as u32 + step as u32].len()), &[]).unwrap().to_vec_f32().unwrap();
+            next = argmax(&l);
+            ref_logits.push(l);
+            ref_argmax.push(next);
+        }
+        drop(b);
+
+        // Session A: eager prefill + attach + capture + replay.
+        let mut a = model.new_session();
+        let a0 = CausalLm::forward(&model, a.as_mut(), &ids_t(&prompt), &pos_t(prompt.len()), &[]).unwrap().to_vec_f32().unwrap();
+        let d0 = rel(&a0, &ref_logits[0]);
+        eprintln!("[graph-gate] prefill A-vs-B rel={d0:.3e}");
+        assert!(d0 < 5e-2, "prefill sessions diverge: {d0}");
+        model.inkling2_attach_graph(a.as_mut(), kv_cap).expect("attach");
+        let mut g = model.get_or_create_decode_graph(kv_cap, 1).expect("graph");
+        let warm_tok = ref_argmax[0];
+        model.inkling2_forward_capture_step(&mut g, warm_tok, true).expect("warmup 1");
+        model.inkling2_forward_capture_step(&mut g, warm_tok, true).expect("warmup 2");
+        g.begin_capture().expect("begin");
+        model.inkling2_forward_capture_step(&mut g, warm_tok, false).expect("capture");
+        g.end_capture().expect("end");
+        assert!(g.is_captured, "capture failed");
+        g.buffers.current_pos = prompt.len() as u32;
+        let mut graph_toks = Vec::new();
+        for step in 0..n_replay {
+            let tok = if step == 0 { ref_argmax[0] } else { graph_toks[step - 1] };
+            model.inkling2_write_replay_scalars(&mut g).expect("scalars");
+            model.forward_replay(&mut g, tok).expect("replay");
+            g.buffers.current_pos += 1;
+            let flat = g.read_logits_f32().expect("graph logits");
+            graph_toks.push(argmax(&flat));
+            let d = rel(&flat, &ref_logits[step + 1]);
+            eprintln!("[graph-gate] step {step} rel={d:.3e} graph={} eager={}", graph_toks[step], ref_argmax[step + 1]);
+            assert!(d < 5e-2, "graph vs eager rel diff {d:.3e} at step {step}");
+        }
+        for (i, (&gt, &rt)) in graph_toks.iter().zip(ref_argmax[1..].iter()).enumerate() {
+            assert_eq!(gt, rt, "argmax mismatch at step {i}: graph {gt} vs eager {rt}");
+        }
+        eprintln!("[graph-gate] PASS: {n_replay} replayed tokens match eager");
+    }
+
     /// End-to-end GPU-vs-CPU parity gate for the 100% GPU-resident ROCm path.
     /// Covers inkling2_rmsnorm, inkling2_sconv_static/dynamic, inkling2_block_attn,
     /// message-gate apply_gpu, GPU MoE gather/scatter, inkling2 attention and the
@@ -6416,6 +6535,10 @@ mod tests {
         // (nblk = hd/32 = 0); pin an f32 arena for this gate
         // safety: test-only, single-threaded before GPU threads spawn
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+        // Capture requires all experts on GPU0 (single-segment graph); disable
+        // the auto GPU1 enrollment before model load.
+        unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "off") };
+        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_ALL_GPU0", "1") };
         let cfg = small_cfg();
         let provider = build_provider(&cfg);
         let ws = WeightSource::root(&provider, Device::Cpu);
