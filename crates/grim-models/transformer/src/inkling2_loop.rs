@@ -1027,6 +1027,15 @@ struct ContiguousIq4nlBank {
     w2_bank: Box<dyn grim_tensor::BackendStorage>,
     /// `[n_exp]` i32 stored as F32 bits: local bank slot index or `-1` if on peer GPU.
     expert_map: Box<dyn grim_tensor::BackendStorage>,
+    /// Weight block layout inside the banks: IQ4_NL (18B blocks) or Q8_0
+    /// (34B blocks, MXFP8-repacked). Selects the grouped kernel at dispatch.
+    layout: BankLayout,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BankLayout {
+    Iq4Nl,
+    Q80,
 }
 
 /// Contiguous per-GPU NVFP4 expert bank (`grim_nvfp4_moe_grouped`): packed
@@ -2052,7 +2061,7 @@ impl Inkling2Loop {
                         }
                     }
                 }
-                let upload_bank = |ord: usize, w13_b: Vec<u8>, w2_b: Vec<u8>, map: &[i32]| -> Option<ContiguousIq4nlBank> {
+                let upload_bank = |ord: usize, w13_b: Vec<u8>, w2_b: Vec<u8>, map: &[i32], layout: BankLayout| -> Option<ContiguousIq4nlBank> {
                     use grim_tensor::{CoreTensorOps, MemoryOps};
                     let rocm = grim_backend_rocm::RocmDevice::shared(ord);
                     let w13_st = rocm.from_cpu_bytes(&w13_b, &Shape::new(vec![w13_b.len()]), grim_tensor::DType::U8).ok()?;
@@ -2063,16 +2072,17 @@ impl Inkling2Loop {
                         w13_bank: w13_st,
                         w2_bank: w2_st,
                         expert_map: map_st,
+                        layout,
                     })
                 };
                 if g0_cnt > 0 {
                     let ord0 = match device { Device::Rocm(o) => o as usize, _ => 0 };
-                    iq4nl_gpu0 = upload_bank(ord0, g0_w13, g0_w2, &g0_map);
+                    iq4nl_gpu0 = upload_bank(ord0, g0_w13, g0_w2, &g0_map, BankLayout::Iq4Nl);
                     if iq4nl_gpu0.is_none() { all_on_gpu = false; }
                 }
                 if let Some(ord1) = g1_ord {
                     if g1_cnt > 0 {
-                        iq4nl_gpu1 = upload_bank(ord1, g1_w13, g1_w2, &g1_map).map(|b| (ord1, b));
+                        iq4nl_gpu1 = upload_bank(ord1, g1_w13, g1_w2, &g1_map, BankLayout::Iq4Nl).map(|b| (ord1, b));
                         if iq4nl_gpu1.is_none() { all_on_gpu = false; }
                     }
                 }
@@ -2159,6 +2169,75 @@ impl Inkling2Loop {
                     if g1_cnt > 0 {
                         nvfp4_gpu1 = upload_nvfp4_bank(ord1, g1_w13, g1_w2, &g1_map, g1_s13, g1_s2).map(|b| (ord1, b));
                         if nvfp4_gpu1.is_none() { all_on_gpu = false; }
+                    }
+                }
+            } else if fmt == ExpertFormat::MxFp8
+                && is_rocm
+                && !w13s.bytes.is_empty()
+                && !w2s.bytes.is_empty()
+                // Grouped Q8_0 bank (grim_dot4_q80_q81_moe_grouped) for the
+                // MXFP8 layers: same zero-host-sync contract as the NVFP4 bank.
+                && std::env::var("GRIM_INKLING2_GROUPED_MXFP8").as_deref() != Ok("0")
+            {
+                let bpe13g = 2 * inter * (hidden / 32) * 34;
+                let bpe2g = hidden * (inter / 32) * 34;
+                let mut g0_w13 = Vec::new();
+                let mut g0_w2 = Vec::new();
+                let mut g0_map = vec![-1i32; cfg.n_routed_experts];
+                let mut g0_cnt = 0i32;
+                let mut g1_ord: Option<usize> = None;
+                let mut g1_w13 = Vec::new();
+                let mut g1_w2 = Vec::new();
+                let mut g1_map = vec![-1i32; cfg.n_routed_experts];
+                let mut g1_cnt = 0i32;
+                all_on_gpu = true;
+                for e in 0..cfg.n_routed_experts {
+                    let p13 = pack_mxfp8_as_q8_0_expert(&w13.bytes, &w13s.bytes, e, 2 * inter, hidden);
+                    let p2 = pack_mxfp8_as_q8_0_expert(&w2.bytes, &w2s.bytes, e, hidden, inter);
+                    assert_eq!(p13.len(), bpe13g, "mxfp8 bank13 bpe");
+                    assert_eq!(p2.len(), bpe2g, "mxfp8 bank2 bpe");
+                    match expert_placement.tier(i, e) {
+                        ExpertPlacementTier::PrimaryGpu => {
+                            g0_map[e] = g0_cnt;
+                            g0_cnt += 1;
+                            g0_w13.extend_from_slice(&p13);
+                            g0_w2.extend_from_slice(&p2);
+                        }
+                        ExpertPlacementTier::SecondaryGpu(ord) => {
+                            g1_ord = Some(ord);
+                            g1_map[e] = g1_cnt;
+                            g1_cnt += 1;
+                            g1_w13.extend_from_slice(&p13);
+                            g1_w2.extend_from_slice(&p2);
+                        }
+                        _ => {
+                            all_on_gpu = false;
+                        }
+                    }
+                }
+                let upload_q80_bank = |ord: usize, w13_b: Vec<u8>, w2_b: Vec<u8>, map: &[i32]| -> Option<ContiguousIq4nlBank> {
+                    use grim_tensor::{CoreTensorOps, MemoryOps};
+                    let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+                    let w13_st = rocm.from_cpu_bytes(&w13_b, &Shape::new(vec![w13_b.len()]), grim_tensor::DType::U8).ok()?;
+                    let w2_st = rocm.from_cpu_bytes(&w2_b, &Shape::new(vec![w2_b.len()]), grim_tensor::DType::U8).ok()?;
+                    let map_f32: Vec<f32> = map.iter().map(|&v| f32::from_bits(v as u32)).collect();
+                    let map_st = rocm.from_cpu(&map_f32, &Shape::new(vec![map.len()]), grim_tensor::DType::F32).ok()?;
+                    Some(ContiguousIq4nlBank {
+                        w13_bank: w13_st,
+                        w2_bank: w2_st,
+                        expert_map: map_st,
+                        layout: BankLayout::Q80,
+                    })
+                };
+                if g0_cnt > 0 {
+                    let ord0 = match device { Device::Rocm(o) => o as usize, _ => 0 };
+                    iq4nl_gpu0 = upload_q80_bank(ord0, g0_w13, g0_w2, &g0_map);
+                    if iq4nl_gpu0.is_none() { all_on_gpu = false; }
+                }
+                if let Some(ord1) = g1_ord {
+                    if g1_cnt > 0 {
+                        iq4nl_gpu1 = upload_q80_bank(ord1, g1_w13, g1_w2, &g1_map).map(|b| (ord1, b));
+                        if iq4nl_gpu1.is_none() { all_on_gpu = false; }
                     }
                 }
             } else if can_gpu_slice
@@ -2276,6 +2355,13 @@ impl Inkling2Loop {
                 expert_w2.push(empty_raw());
                 expert_w2_scale.push(empty_raw());
             } else {
+                // LOUD spill: this layer's experts stay host-resident and every
+                // token bounces through DRAM (the "experts in host ram" cliff —
+                // usually VRAM exhaustion from a zombie process holding the cards).
+                eprintln!(
+                    "[inkling2] WARNING layer {i}: expert bank upload FAILED — {} experts host-resident (MoE will spill to system memory; check free VRAM / zombie processes)",
+                    cfg.n_routed_experts
+                );
                 expert_w13.push(w13);
                 expert_w13_scale.push(w13s);
                 expert_w2.push(w2);
@@ -4107,23 +4193,40 @@ impl Inkling2Loop {
                                            wts_tok: &dyn grim_tensor::BackendStorage,
                                            out_tok: &dyn grim_tensor::BackendStorage|
                  -> grim_tensor::error::Result<()> {
+                    let grouped = |a_q81: Box<dyn grim_tensor::BackendStorage>,
+                                   bank: &dyn grim_tensor::BackendStorage,
+                                   out: &dyn grim_tensor::BackendStorage,
+                                   n: usize,
+                                   k: usize,
+                                   ipe: bool,
+                                   sa: bool|
+                     -> grim_tensor::error::Result<()> {
+                        match cb.layout {
+                            BankLayout::Iq4Nl => {
+                                rocm.inkling2_dot4_iq4nl_q81_moe_grouped(
+                                    a_q81.as_ref(), bank, ids_tok, wts_tok,
+                                    cb.expert_map.as_ref(), out, k_top, n, k, ipe, sa, 1.0,
+                                )?;
+                                Ok(())
+                            }
+                            BankLayout::Q80 => {
+                                rocm.inkling2_dot4_q80_q81_moe_grouped(
+                                    a_q81.as_ref(), bank, ids_tok, wts_tok,
+                                    cb.expert_map.as_ref(), out, k_top, n, k, ipe, sa, 1.0,
+                                )?;
+                                Ok(())
+                            }
+                        }
+                    };
                     let x_q81 = rocm.inkling2_quantize_q8_1(x_tok, 1, hidden)?;
                     let gu_dev = rocm.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
-                    rocm.inkling2_dot4_iq4nl_q81_moe_grouped(
-                        x_q81.as_ref(), cb.w13_bank.as_ref(), ids_tok, wts_tok,
-                        cb.expert_map.as_ref(), gu_dev.as_ref(),
-                        k_top, 2 * inter, hidden, false, false, 1.0,
-                    )?;
+                    grouped(x_q81, cb.w13_bank.as_ref(), gu_dev.as_ref(), 2 * inter, hidden, false, false)?;
                     let (h_dev, _) = rocm.inkling2_moe_swiglu_softcap(
                         gu_dev.as_ref(), k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
                     let h_q81 = rocm.inkling2_quantize_q8_1(h_dev.as_ref(), k_top, inter)?;
-                    rocm.inkling2_dot4_iq4nl_q81_moe_grouped(
-                        h_q81.as_ref(), cb.w2_bank.as_ref(), ids_tok, wts_tok,
-                        cb.expert_map.as_ref(), out_tok,
-                        k_top, hidden, inter, true, true, 1.0,
-                    )?;
+                    grouped(h_q81, cb.w2_bank.as_ref(), out_tok, hidden, inter, true, true)?;
                     Ok(())
                 };
                 for s in 0..seq {
