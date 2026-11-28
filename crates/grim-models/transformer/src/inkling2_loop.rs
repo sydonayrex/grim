@@ -3643,6 +3643,21 @@ impl Inkling2Loop {
             }
         };
 
+        // call-indexed dump: the layer input hidden (partial key) + block states row 0
+        #[cfg_attr(not(test), allow(unused))]
+        if layer_idx > 0 {
+            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static HID_CALL: AtomicUsize = AtomicUsize::new(0);
+                let call = HID_CALL.fetch_add(1, Ordering::Relaxed);
+                let _ = std::fs::create_dir_all(&dir);
+                if let Ok(v) = hidden_dev.to_cpu_vec_f32() {
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_hid.f32")), bytes);
+                }
+            }
+        }
+
         // call-indexed dump: pooled attention_input (q_raw/k_raw/v_raw, pre-norm)
         #[cfg_attr(not(test), allow(unused))]
         if layer_idx > 0 {
