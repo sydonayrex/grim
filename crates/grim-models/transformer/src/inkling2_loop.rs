@@ -3297,6 +3297,18 @@ impl Inkling2Loop {
         };
         rocm0.inkling2_l2_clip_inplace(q_dev.storage().as_ref(), layer.q_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.qk_l2_clip_threshold, seq, nq, hd)?;
         rocm0.inkling2_l2_clip_inplace(wr_dev.storage().as_ref(), layer.rel_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.rel_l2_clip_threshold, seq, nq, layer.d_rel)?;
+        #[cfg_attr(not(test), allow(unused))]
+        if layer.is_full {
+            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+                let _ = std::fs::create_dir_all(&dir);
+                for (nm, t) in [("qclip", &q_dev), ("relclip", &wr_dev), ("sinks", &sinks_dev)] {
+                    if let Ok(v) = t.to_vec_f32() {
+                        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let _ = std::fs::write(dir.join(format!("l{layer_idx}_{nm}.f32")), bytes);
+                    }
+                }
+            }
+        }
 
         let rel_proj_t_ref = layer.rel_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("rel_proj_dev".into()))?;
         let kv_len = arena.len;
@@ -3349,6 +3361,16 @@ impl Inkling2Loop {
             rocm0.from_cpu(&out_host, &Shape::new(vec![seq, nq * hd]), grim_tensor::DType::F32)?
         };
 
+        #[cfg_attr(not(test), allow(unused))]
+        if layer.is_full {
+            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+                let _ = std::fs::create_dir_all(&dir);
+                if let Ok(v) = attn_st.to_cpu_vec_f32() {
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(dir.join(format!("l{layer_idx}_attnvals.f32")), bytes);
+                }
+            }
+        }
         rocm0.inkling2_gated_sigmoid_mul_inplace(attn_st.as_ref(), gate_dev.storage().as_ref(), seq * nq * hd)?;
         let attn_tensor = Tensor::new(
             std::sync::Arc::from(attn_st),
@@ -5212,5 +5234,129 @@ mod tests {
         let max0: f32 = expect0.iter().zip(&got0).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         eprintln!("block_attn cur-only maxdiff = {max0}");
         assert!(max < 1e-3 && max0 < 1e-3, "kernel diverges: full={max} cur-only={max0}");
+    }
+
+    /// Isolated L5 full-attention kernel check vs HF dumps, with ablations
+    /// (rel off / sinks off) to isolate the divergent stage.
+    #[test]
+    fn l5_attn_kernel_isolated() {
+        if std::env::var("GRIM_GPU_TEST").is_err() {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1");
+            return;
+        }
+        let dir = "/drive/bigfast/grim/old/inkling2-ref";
+        let f32s = |name: &str| -> Vec<f32> {
+            let b = std::fs::read(format!("{dir}/{name}")).unwrap();
+            b[128..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        // dumps are [heads, seq, hd]; the kernel wants [seq, heads, hd]
+        let q = {
+            let raw = f32s("hf5_q_postclip.npy");
+            let mut t = vec![0.0f32; raw.len()];
+            for h in 0..24 { for s in 0..20 { for d in 0..128 {
+                t[(s * 24 + h) * 128 + d] = raw[(h * 20 + s) * 128 + d];
+            }}}
+            t
+        };
+        let k = {
+            let raw = f32s("hf5_k_post.npy");
+            let mut t = vec![0.0f32; raw.len()];
+            for h in 0..8 { for s in 0..20 { for d in 0..128 {
+                t[(s * 8 + h) * 128 + d] = raw[(h * 20 + s) * 128 + d];
+            }}}
+            t
+        };
+        let v = {
+            let raw = f32s("hf5_v_post.npy");
+            let mut t = vec![0.0f32; raw.len()];
+            for h in 0..8 { for s in 0..20 { for d in 0..128 {
+                t[(s * 8 + h) * 128 + d] = raw[(h * 20 + s) * 128 + d];
+            }}}
+            t
+        };
+        let rel_q = f32s("hf5_rel_states.npy");  // [20, 24, 16]
+        let sinks = f32s("hf5_sinks.npy");       // [20, 24]
+        let relbias = f32s("hf5_relbias.npy");   // [24, 20, 20] (final bias, for reference)
+        let expect = f32s("hf5_attnvals.npy");   // [20, 3072] pre-o_proj
+        let seq = 20usize; let nh = 24usize; let nkv = 8usize; let hd = 128usize; let d_rel = 16usize;
+        let extent = 1024usize;
+        // rel_proj_t: [extent, d_rel] transposed from checkpoint [d_rel, extent]
+        let rp: Vec<f32> = {
+            let b = std::fs::read("/drive/bigfast/grim/models/Inkling2mini/model-00001-of-00001.safetensors").unwrap();
+            // use the hfz dump instead (already extracted)
+            let w = f32s("hfz_rel_proj.npy");
+            let mut t = vec![0.0f32; extent * d_rel];
+            for d in 0..d_rel { for e in 0..extent { t[e * d_rel + d] = w[d * extent + e]; } }
+            let _ = b;
+            t
+        };
+        let dev = Device::Rocm(0);
+        let rocm = grim_backend_rocm::RocmDevice::shared(0);
+        use grim_tensor::CoreTensorOps;
+        let mk = |v: &[f32], shape: &[usize], dt: grim_tensor::DType| -> grim_tensor::Tensor {
+            let shape = Shape::new(shape.to_vec());
+            let storage = grim_backend_cpu::CpuDevice::new().from_cpu(v, &shape, dt.clone()).unwrap();
+            Tensor::new(
+                std::sync::Arc::from(storage),
+                shape,
+                dt,
+                grim_tensor::QuantProvenance::default(),
+                Device::Cpu,
+            )
+        };
+        let run = |rel: bool, snk: bool| -> Vec<f32> {
+            let q_t = mk(&q, &[seq, nh, hd], grim_tensor::DType::F32);
+            let k_t = mk(&k, &[seq, nkv * hd], grim_tensor::DType::F16);
+            let v_t = mk(&v, &[seq, nkv * hd], grim_tensor::DType::F16);
+            let rq_t = mk(&rel_q, &[seq, nh, d_rel], grim_tensor::DType::F32);
+            let rp_t = mk(&rp, &[extent, d_rel], grim_tensor::DType::F32);
+            let sk_t = mk(&sinks, &[seq, nh], grim_tensor::DType::F32);
+            let qd = grim_nn::modules::move_to_device(&q_t, &dev).unwrap();
+            let kd = grim_nn::modules::move_to_device(&k_t, &dev).unwrap();
+            let vd = grim_nn::modules::move_to_device(&v_t, &dev).unwrap();
+            let rqd = grim_nn::modules::move_to_device(&rq_t, &dev).unwrap();
+            let rpd = grim_nn::modules::move_to_device(&rp_t, &dev).unwrap();
+            let skd = grim_nn::modules::move_to_device(&sk_t, &dev).unwrap();
+            let (out, _) = rocm
+                .qkv_attention_inkling2_f16(
+                    qd.storage().as_ref(), kd.storage().as_ref(), vd.storage().as_ref(),
+                    if rel { Some(rqd.storage().as_ref()) } else { None },
+                    if rel { Some(rpd.storage().as_ref()) } else { None },
+                    if snk { Some(skd.storage().as_ref()) } else { None },
+                    nkv, seq, 0, None, d_rel, extent,
+                    &Shape::new(vec![seq, nh, hd]),
+                )
+                .unwrap();
+            rocm.synchronize();
+            out.to_cpu_vec_f32().unwrap()
+        };
+        // trivial sanity: seq=1, kv=1, q=k=v=arange -> out must equal v
+        {
+            let q1: Vec<f32> = (0..128).map(|i| i as f32 * 0.01).collect();
+            let k1 = q1.clone(); let v1 = q1.clone();
+            let t1 = |v: &[f32], shape: &[usize], dt: grim_tensor::DType| -> grim_tensor::Tensor {
+                let shape = Shape::new(shape.to_vec());
+                let storage = grim_backend_cpu::CpuDevice::new().from_cpu(v, &shape, dt.clone()).unwrap();
+                Tensor::new(std::sync::Arc::from(storage), shape, dt, grim_tensor::QuantProvenance::default(), Device::Cpu)
+            };
+            let qd = grim_nn::modules::move_to_device(&t1(&q1, &[1, 1, 128], grim_tensor::DType::F32), &dev).unwrap();
+            let kd = grim_nn::modules::move_to_device(&t1(&k1, &[1, 128], grim_tensor::DType::F16), &dev).unwrap();
+            let vd = grim_nn::modules::move_to_device(&t1(&v1, &[1, 128], grim_tensor::DType::F16), &dev).unwrap();
+            let (o1, _) = rocm.qkv_attention_inkling2_f16(
+                qd.storage().as_ref(), kd.storage().as_ref(), vd.storage().as_ref(),
+                None, None, None, 1, 1, 0, None, d_rel, extent,
+                &Shape::new(vec![1, 1, 128]),
+            ).unwrap();
+            rocm.synchronize();
+            let g1 = o1.to_cpu_vec_f32().unwrap();
+            let d1: f32 = v1.iter().zip(&g1).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            eprintln!("trivial seq1 maxdiff={d1:.3e} got[:4]={:?} want[:4]={:?}", &g1[..4], &v1[..4]);
+        }
+        for (rel, snk) in [(true, true), (false, true), (true, false), (false, false)] {
+            let got = run(rel, snk);
+            let max: f32 = expect.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            eprintln!("l5_attn rel={rel} sinks={snk} maxdiff={max:.3e}");
+        }
+        let _ = relbias;
     }
 }
