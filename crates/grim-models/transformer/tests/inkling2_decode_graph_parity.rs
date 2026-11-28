@@ -47,6 +47,7 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
     }
     unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "off") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
 

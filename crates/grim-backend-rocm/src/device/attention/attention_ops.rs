@@ -2781,7 +2781,7 @@ impl RocmDevice {
         rel_q: Option<&dyn BackendStorage>,
         rel_proj_t: Option<&dyn BackendStorage>,
         sinks: Option<&dyn BackendStorage>,
-        scalars_dev: &dyn BackendStorage,
+        scalars_ptr: u64,
         out_buf: &mut dyn BackendStorage,
         num_kv_heads: usize,
         max_kv_len: usize,
@@ -2805,7 +2805,7 @@ impl RocmDevice {
             Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: sink ptr".into()))?,
             None => 0,
         };
-        let mut scptr = as_rocm(scalars_dev)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: scalars ptr".into()))?;
+        let mut scptr = scalars_ptr;
         let mut optr = as_rocm(out_buf)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: out ptr".into()))?;
         let dims = out_shape.dims();
         let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
