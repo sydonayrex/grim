@@ -2476,7 +2476,12 @@ impl RocmDevice {
         let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("k8v4: v ptr".into()))?;
         let dims = out_shape.dims();
         let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
-        let storage = RocmStorage::alloc_gpu(out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let storage = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
         let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("k8v4: out ptr".into()))?;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let mut nh = num_heads as i32;
@@ -2563,6 +2568,840 @@ impl RocmDevice {
             &mut [
                 arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut optr),
                 arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co), arg(&mut isd),
+            ],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Copy `n_rows` f32 `[n_rows, kv_stride]` into an f16 (`U8` byte-backed or `F16`) device KV arena at `dst_row_off`.
+    pub fn kv_copy_f32_to_f16_rows(
+        &self,
+        src: &dyn BackendStorage,
+        dst: &dyn BackendStorage,
+        dst_row_off: usize,
+        n_rows: usize,
+        kv_stride: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let src_s = as_rocm(src)?;
+        let dst_s = as_rocm(dst)?;
+        let mut sptr = src_s.device_ptr.ok_or_else(|| Error::Backend("kv_f16_copy: src ptr".into()))?;
+        let mut dptr = dst_s.device_ptr.ok_or_else(|| Error::Backend("kv_f16_copy: dst ptr".into()))?;
+        let mut doff = dst_row_off as i64;
+        let mut nr = n_rows as i32;
+        let mut st = kv_stride as i32;
+        let total = n_rows * kv_stride;
+        let (grid, block) = linear_launch(total);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_kv_copy_f32_to_f16_rows",
+            grid,
+            block,
+            &mut [arg(&mut sptr), arg(&mut dptr), arg(&mut doff), arg(&mut nr), arg(&mut st)],
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
+    /// Inkling-2-Mini fused ROCm attention over F16 KV arena (sliding or full)
+    /// with optional per-token/head `rel_logits` `[seq, nq, rel_extent]` and `sinks` `[seq, nq]`.
+    /// Uses WMMA (`v_wmma_f32_16x16x16_f16_w32_gfx12`) for `seq >= 16` on RDNA4 and
+    /// Wave32-shuffled decode for `seq < 16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_attention_inkling2_f16(
+        &self,
+        q: &dyn BackendStorage,
+        k_f16: &dyn BackendStorage,
+        v_f16: &dyn BackendStorage,
+        rel_q: Option<&dyn BackendStorage>,
+        rel_proj_t: Option<&dyn BackendStorage>,
+        sinks: Option<&dyn BackendStorage>,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        d_rel: usize,
+        rel_extent: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let q_s = as_rocm(q)?;
+        let k_s = as_rocm(k_f16)?;
+        let v_s = as_rocm(v_f16)?;
+        let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: q ptr".into()))?;
+        let mut kptr = k_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: k ptr".into()))?;
+        let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: v ptr".into()))?;
+        let mut rqptr: u64 = match rel_q {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: rel_q ptr".into()))?,
+            None => 0,
+        };
+        let mut rpptr: u64 = match rel_proj_t {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: rel_proj_t ptr".into()))?,
+            None => 0,
+        };
+        let mut sptr: u64 = match sinks {
+            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: sink ptr".into()))?,
+            None => 0,
+        };
+        let dims = out_shape.dims();
+        let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
+        let storage = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: out ptr".into()))?;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut win = window.unwrap_or(0) as i32;
+        let mut drel_i = d_rel as i32;
+        let mut rext = rel_extent as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+
+        let q_per_kv = num_heads / num_kv_heads;
+        if seq_len >= 16
+            && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
+            && head_dim % 16 == 0
+            && (2..=8).contains(&q_per_kv)
+        {
+            let stream = self.launch_compute_kernel(
+                "grim_qkv_attention_wmma_inkling2_f16",
+                crate::HipDim3::new(seq_len.div_ceil(16) as u32, num_kv_heads as u32, 1),
+                crate::HipDim3::new((q_per_kv * 32) as u32, 1, 1),
+                &mut [
+                    arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr), arg(&mut optr),
+                    arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co),
+                    arg(&mut win), arg(&mut drel_i), arg(&mut rext), arg(&mut isd),
+                ],
+            )?;
+            return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
+        }
+
+        let stream = self.launch_compute_kernel(
+            "grim_qkv_attention_inkling2_decode_f16",
+            crate::HipDim3::new(num_heads as u32, seq_len as u32, 1),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr), arg(&mut optr),
+                arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co),
+                arg(&mut win), arg(&mut drel_i), arg(&mut rext), arg(&mut isd),
+            ],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+
+    /// Inkling-2-Mini f32 SIMT attention (full-precision KV + f32 math) over a
+    /// dense f32 KV arena. Precision path for near-tie pooling models.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_attention_inkling2_f32(
+        &self,
+        q: &dyn BackendStorage,
+        k: &dyn BackendStorage,
+        v: &dyn BackendStorage,
+        rel_q: Option<&dyn BackendStorage>,
+        rel_proj_t: Option<&dyn BackendStorage>,
+        sinks: Option<&dyn BackendStorage>,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        d_rel: usize,
+        rel_extent: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let q_s = as_rocm(q)?;
+        let k_s = as_rocm(k)?;
+        let v_s = as_rocm(v)?;
+        let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: q ptr".into()))?;
+        let mut kptr = k_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: k ptr".into()))?;
+        let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: v ptr".into()))?;
+        let mut rqptr: u64 = match rel_q {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: rel_q ptr".into()))?,
+            None => 0,
+        };
+        let mut rpptr: u64 = match rel_proj_t {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: rel_proj ptr".into()))?,
+            None => 0,
+        };
+        let mut sptr: u64 = match sinks {
+            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: sink ptr".into()))?,
+            None => 0,
+        };
+        let dims = out_shape.dims();
+        let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
+        let storage = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: out ptr".into()))?;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut win = window.unwrap_or(0) as i32;
+        let mut drel_i = d_rel as i32;
+        let mut rext = rel_extent as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_attn_f32",
+            crate::HipDim3::new(seq_len as u32, num_heads as u32, 1),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr), arg(&mut optr),
+                arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co),
+                arg(&mut win), arg(&mut drel_i), arg(&mut rext), arg(&mut isd),
+            ],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Inkling-2-Mini fused ROCm attention over K8V4 (`Q8_1` K + `Q4_1` V) full-attention KV arena
+    /// with optional `rel_logits` `[seq, nq, rel_extent]` and `sinks` `[seq, nq]`.
+    /// Uses WMMA (`v_wmma_f32_16x16x16_f16_w32_gfx12`, plus optional Quest MinMax sparse prefill)
+    /// for `seq >= 16` and Split-KV FlashDecode for `seq < 16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_attention_inkling2_k8v4(
+        &self,
+        q: &dyn BackendStorage,
+        k_q81: &dyn BackendStorage,
+        v_q41: &dyn BackendStorage,
+        rel_q: Option<&dyn BackendStorage>,
+        rel_proj_t: Option<&dyn BackendStorage>,
+        sinks: Option<&dyn BackendStorage>,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        d_rel: usize,
+        rel_extent: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let q_s = as_rocm(q)?;
+        let k_s = as_rocm(k_q81)?;
+        let v_s = as_rocm(v_q41)?;
+        let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: q ptr".into()))?;
+        let mut kptr = k_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: k ptr".into()))?;
+        let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: v ptr".into()))?;
+        let mut rqptr: u64 = match rel_q {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: rel_q ptr".into()))?,
+            None => 0,
+        };
+        let mut rpptr: u64 = match rel_proj_t {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: rel_proj_t ptr".into()))?,
+            None => 0,
+        };
+        let mut sptr: u64 = match sinks {
+            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: sink ptr".into()))?,
+            None => 0,
+        };
+        let dims = out_shape.dims();
+        let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
+        let storage = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: out ptr".into()))?;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut drel_i = d_rel as i32;
+        let mut rext = rel_extent as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+
+        let q_per_kv = num_heads / num_kv_heads;
+        if seq_len >= 16
+            && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
+            && head_dim % 32 == 0
+            && (2..=8).contains(&q_per_kv)
+        {
+            let n_q_tiles = seq_len.div_ceil(16);
+            let sparse_pct: Option<usize> = std::env::var("GRIM_SPARSE_PREFILL_PCT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&p| p > 0 && p < 100);
+            let (_keep_alive, mut bp_arg, mut kk_i) = if let (true, Some(pct)) = (kv_seq_len >= 1024, sparse_pct) {
+                let n_blocks = kv_seq_len.div_ceil(32);
+                let k_keep = ((((n_blocks * pct) / 100).max(20).min(n_blocks)) + 64).min(n_blocks);
+                let k_min = RocmStorage::alloc_gpu(&Shape::new(vec![n_blocks, num_kv_heads, head_dim]), grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+                let k_max = RocmStorage::alloc_gpu(&Shape::new(vec![n_blocks, num_kv_heads, head_dim]), grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+                let mut kmin_p = k_min.device_ptr.unwrap();
+                let mut kmax_p = k_max.device_ptr.unwrap();
+                self.launch_compute_kernel(
+                    "grim_q81_k_block_minmax_bc32",
+                    crate::HipDim3::new(n_blocks as u32, num_kv_heads as u32, 1),
+                    crate::HipDim3::new(head_dim as u32, 1, 1),
+                    &mut [arg(&mut kptr), arg(&mut kmin_p), arg(&mut kmax_p), arg(&mut ksl), arg(&mut nkv), arg(&mut hd)],
+                )?;
+                let scores_dev = RocmStorage::alloc_gpu(&Shape::new(vec![n_q_tiles, num_kv_heads, n_blocks]), grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+                let mut sc_p = scores_dev.device_ptr.unwrap();
+                let mut nb_i = n_blocks as i32;
+                self.launch_compute_kernel(
+                    "grim_q81_score_qtile_minmax_bc32",
+                    crate::HipDim3::new(n_blocks as u32, n_q_tiles as u32, num_kv_heads as u32),
+                    crate::HipDim3::new(head_dim as u32, 1, 1),
+                    &mut [arg(&mut qptr), arg(&mut kmin_p), arg(&mut kmax_p), arg(&mut sc_p), arg(&mut sl), arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut nb_i)],
+                )?;
+                let blk_dev = RocmStorage::alloc_gpu(&Shape::new(vec![n_q_tiles * num_kv_heads * k_keep * 4]), grim_tensor::DType::U8, &self.allocator, self.ordinal)?;
+                let mut bp = blk_dev.device_ptr.unwrap();
+                let mut kk = k_keep as i32;
+                self.launch_compute_kernel(
+                    "grim_q81_topk_blocks_bc32",
+                    crate::HipDim3::new(n_q_tiles as u32, num_kv_heads as u32, 1),
+                    crate::HipDim3::new(256, 1, 1),
+                    &mut [arg(&mut sc_p), arg(&mut bp), arg(&mut nkv), arg(&mut nb_i), arg(&mut ksl), arg(&mut co), arg(&mut kk)],
+                )?;
+                // Sync and drop k_min/k_max/scores_dev before launching WMMA attention so
+                // transient sparse-scoring VRAM is freed immediately at 512k/1M.
+                self.synchronize();
+                drop(scores_dev);
+                drop(k_max);
+                drop(k_min);
+                (Some(blk_dev), bp, kk)
+            } else {
+                (None, 0u64, 0i32)
+            };
+            let stream = self.launch_compute_kernel(
+                "grim_qkv_attention_wmma_inkling2_k8v4",
+                crate::HipDim3::new(n_q_tiles as u32, num_kv_heads as u32, 1),
+                crate::HipDim3::new((q_per_kv * 32) as u32, 1, 1),
+                &mut [
+                    arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut bp_arg), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr), arg(&mut optr),
+                    arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co), arg(&mut drel_i), arg(&mut rext), arg(&mut isd), arg(&mut kk_i),
+                ],
+            )?;
+            if _keep_alive.is_some() {
+                self.synchronize();
+            }
+            return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
+        }
+
+        // Split-KV FlashDecode for seq_len < 16
+        let num_splits: usize = if kv_seq_len >= 4096 {
+            16
+        } else if kv_seq_len >= 1024 {
+            8
+        } else if kv_seq_len >= 256 {
+            4
+        } else {
+            1
+        };
+        let mut ns_i = num_splits as i32;
+        if num_splits == 1 {
+            let mut partial_ptr: u64 = 0;
+            let stream = self.launch_compute_kernel(
+                "grim_qkv_attention_inkling2_splitk_k8v4",
+                crate::HipDim3::new(num_heads as u32, 1, seq_len as u32),
+                crate::HipDim3::new(head_dim as u32, 1, 1),
+                &mut [
+                    arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr),
+                    arg(&mut optr), arg(&mut partial_ptr),
+                    arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl),
+                    arg(&mut co), arg(&mut drel_i), arg(&mut rext), arg(&mut isd), arg(&mut ns_i),
+                ],
+            )?;
+            return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
+        }
+
+        let partial = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads, num_splits, head_dim + 2]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut partial_ptr = partial.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: partial ptr".into()))?;
+        self.launch_compute_kernel(
+            "grim_qkv_attention_inkling2_splitk_k8v4",
+            crate::HipDim3::new(num_heads as u32, num_splits as u32, seq_len as u32),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr),
+                arg(&mut optr), arg(&mut partial_ptr),
+                arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl),
+                arg(&mut co), arg(&mut drel_i), arg(&mut rext), arg(&mut isd), arg(&mut ns_i),
+            ],
+        )?;
+        let stream = self.launch_compute_kernel(
+            "grim_qkv_attention_inkling2_splitk_reduce",
+            crate::HipDim3::new(num_heads as u32, seq_len as u32, 1),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut partial_ptr), arg(&mut sptr), arg(&mut optr),
+                arg(&mut nh), arg(&mut hd), arg(&mut sl), arg(&mut ns_i),
+            ],
+        )?;
+        self.synchronize();
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// In-place per-(token, head) scaled + optional log-pos-scaled L2 clip on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_l2_clip_inplace(
+        &self,
+        data: &dyn BackendStorage,
+        scale: Option<&dyn BackendStorage>,
+        pos_scale: Option<&dyn BackendStorage>,
+        threshold: f32,
+        seq_len: usize,
+        num_heads: usize,
+        dim: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let d_s = as_rocm(data)?;
+        let mut dptr = d_s.device_ptr.ok_or_else(|| Error::Backend("l2_clip: data ptr".into()))?;
+        let mut scptr: u64 = match scale {
+            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip: scale ptr".into()))?,
+            None => 0,
+        };
+        let mut psptr: u64 = match pos_scale {
+            Some(p) => as_rocm(p)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip: pos_scale ptr".into()))?,
+            None => 0,
+        };
+        let mut thr = threshold;
+        let mut sl = seq_len as i32;
+        let mut nh = num_heads as i32;
+        let mut dm = dim as i32;
+        let block_x = dim.next_power_of_two().min(128).max(32) as u32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_l2_clip",
+            crate::HipDim3::new((seq_len * num_heads) as u32, 1, 1),
+            crate::HipDim3::new(block_x, 1, 1),
+            &mut [
+                arg(&mut dptr), arg(&mut scptr), arg(&mut psptr),
+                arg(&mut thr), arg(&mut sl), arg(&mut nh), arg(&mut dm),
+            ],
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
+    /// In-place `attn[i] *= sigmoid(gate[i])` on GPU.
+    pub fn inkling2_gated_sigmoid_mul_inplace(
+        &self,
+        attn: &dyn BackendStorage,
+        gate: &dyn BackendStorage,
+        n_elems: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let a_s = as_rocm(attn)?;
+        let g_s = as_rocm(gate)?;
+        let mut aptr = a_s.device_ptr.ok_or_else(|| Error::Backend("gated_mul: attn ptr".into()))?;
+        let mut gptr = g_s.device_ptr.ok_or_else(|| Error::Backend("gated_mul: gate ptr".into()))?;
+        let mut ne = n_elems as i64;
+        let (grid, block) = linear_launch(n_elems);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_gated_sigmoid_mul",
+            grid,
+            block,
+            &mut [arg(&mut aptr), arg(&mut gptr), arg(&mut ne)],
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
+    /// Softcapped SwiGLU on GPU: `gu [m, 2*inter]` -> `out_h [m, inter]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_moe_swiglu_softcap(
+        &self,
+        gu: &dyn BackendStorage,
+        m: usize,
+        inter: usize,
+        s13: f32,
+        gate_cap: f32,
+        up_cap: f32,
+        interleaved: bool,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let gu_s = as_rocm(gu)?;
+        let mut guptr = gu_s.device_ptr.ok_or_else(|| Error::Backend("moe_swiglu: gu ptr".into()))?;
+        let out_shape = Shape::new(vec![m, inter]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("moe_swiglu: out ptr".into()))?;
+        let mut mm = m as i32;
+        let mut ii = inter as i32;
+        let mut s13_f = s13;
+        let mut gc = gate_cap;
+        let mut uc = up_cap;
+        let mut il = if interleaved { 1i32 } else { 0i32 };
+        let (grid, block) = linear_launch(m * inter);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_moe_swiglu_softcap",
+            grid,
+            block,
+            &mut [
+                arg(&mut guptr), arg(&mut optr), arg(&mut mm), arg(&mut ii),
+                arg(&mut s13_f), arg(&mut gc), arg(&mut uc), arg(&mut il),
+            ],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Slice `[seq, full_vocab]` -> `[seq, unpadded_vocab]` and apply logit softcap on GPU.
+    pub fn inkling2_logit_softcap(
+        &self,
+        logits: &dyn BackendStorage,
+        seq: usize,
+        full_vocab: usize,
+        unpadded_vocab: usize,
+        cap: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let l_s = as_rocm(logits)?;
+        let mut lptr = l_s.device_ptr.ok_or_else(|| Error::Backend("logit_softcap: logits ptr".into()))?;
+        let out_shape = Shape::new(vec![seq, unpadded_vocab]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("logit_softcap: out ptr".into()))?;
+        let mut sl = seq as i32;
+        let mut fv = full_vocab as i32;
+        let mut uv = unpadded_vocab as i32;
+        let mut c = cap;
+        let (grid, block) = linear_launch(seq * unpadded_vocab);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_logit_softcap",
+            grid,
+            block,
+            &mut [arg(&mut lptr), arg(&mut optr), arg(&mut sl), arg(&mut fv), arg(&mut uv), arg(&mut c)],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Project `rel [rows, d_rel]` × `proj [d_rel, rel_extent]` -> `[rows, rel_extent]` on GPU.
+    pub fn inkling2_rel_proj(
+        &self,
+        rel: &dyn BackendStorage,
+        proj: &dyn BackendStorage,
+        rows: usize,
+        d_rel: usize,
+        rel_extent: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let r_s = as_rocm(rel)?;
+        let p_s = as_rocm(proj)?;
+        let mut rptr = r_s.device_ptr.ok_or_else(|| Error::Backend("rel_proj: rel ptr".into()))?;
+        let mut pptr = p_s.device_ptr.ok_or_else(|| Error::Backend("rel_proj: proj ptr".into()))?;
+        let out_shape = Shape::new(vec![rows, rel_extent]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("rel_proj: out ptr".into()))?;
+        let mut rr = rows as i32;
+        let mut dr = d_rel as i32;
+        let mut re = rel_extent as i32;
+        let (grid, block) = linear_launch(rows * rel_extent);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_rel_proj",
+            grid,
+            block,
+            &mut [arg(&mut rptr), arg(&mut pptr), arg(&mut optr), arg(&mut rr), arg(&mut dr), arg(&mut re)],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Gather `x_all [seq, hidden]` -> `x_out [m, hidden]` on GPU using `tok_ids[offset..offset+m]`.
+    pub fn inkling2_moe_gather(
+        &self,
+        x_all: &dyn BackendStorage,
+        tok_ids: &dyn BackendStorage,
+        offset: usize,
+        m: usize,
+        hidden: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_s = as_rocm(x_all)?;
+        let t_s = as_rocm(tok_ids)?;
+        let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("moe_gather: x_all ptr".into()))?;
+        let mut tptr = t_s.device_ptr.ok_or_else(|| Error::Backend("moe_gather: tok_ids ptr".into()))?;
+        let out_shape = Shape::new(vec![m, hidden]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("moe_gather: out ptr".into()))?;
+        let mut off_i = offset as i32;
+        let mut m_i = m as i32;
+        let mut h_i = hidden as i32;
+        let (grid, block) = linear_launch(m * hidden);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_moe_gather",
+            grid,
+            block,
+            &mut [arg(&mut xptr), arg(&mut tptr), arg(&mut optr), arg(&mut off_i), arg(&mut m_i), arg(&mut h_i)],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Weighted scatter-add `y_in [m, hidden]` -> `out_acc [seq, hidden]` on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_moe_scatter_add_inplace(
+        &self,
+        y_in: &dyn BackendStorage,
+        tok_ids: &dyn BackendStorage,
+        weights: &dyn BackendStorage,
+        out_acc: &dyn BackendStorage,
+        offset: usize,
+        m: usize,
+        hidden: usize,
+        s2: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let y_s = as_rocm(y_in)?;
+        let t_s = as_rocm(tok_ids)?;
+        let w_s = as_rocm(weights)?;
+        let o_s = as_rocm(out_acc)?;
+        let mut yptr = y_s.device_ptr.ok_or_else(|| Error::Backend("moe_scatter: y ptr".into()))?;
+        let mut tptr = t_s.device_ptr.ok_or_else(|| Error::Backend("moe_scatter: tok_ids ptr".into()))?;
+        let mut wptr = w_s.device_ptr.ok_or_else(|| Error::Backend("moe_scatter: weights ptr".into()))?;
+        let mut optr = o_s.device_ptr.ok_or_else(|| Error::Backend("moe_scatter: out ptr".into()))?;
+        let mut off_i = offset as i32;
+        let mut m_i = m as i32;
+        let mut h_i = hidden as i32;
+        let mut s2_f = s2;
+        let (grid, block) = linear_launch(m * hidden);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_moe_scatter_add",
+            grid,
+            block,
+            &mut [
+                arg(&mut yptr), arg(&mut tptr), arg(&mut wptr), arg(&mut optr),
+                arg(&mut off_i), arg(&mut m_i), arg(&mut h_i), arg(&mut s2_f),
+            ],
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
+    /// Per-row RMSNorm on GPU (`w` nullable for unweighted RMSNorm).
+    pub fn inkling2_rmsnorm(
+        &self,
+        x: &dyn BackendStorage,
+        w: Option<&dyn BackendStorage>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_s = as_rocm(x)?;
+        let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("rmsnorm: x ptr".into()))?;
+        let mut wptr: u64 = match w {
+            Some(ws) => as_rocm(ws)?.device_ptr.ok_or_else(|| Error::Backend("rmsnorm: w ptr".into()))?,
+            None => 0,
+        };
+        let out_shape = Shape::new(vec![rows, dim]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("rmsnorm: out ptr".into()))?;
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut eps_f = eps;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_rmsnorm",
+            crate::HipDim3::new(rows as u32, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [arg(&mut xptr), arg(&mut wptr), arg(&mut optr), arg(&mut r_i), arg(&mut d_i), arg(&mut eps_f)],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Static short-conv on GPU, updating `state [k-1, dim]` in-place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_static(
+        &self,
+        x: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        dim: usize,
+        k: usize,
+        prev_len: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_s = as_rocm(x)?;
+        let w_s = as_rocm(w_static)?;
+        let st_s = as_rocm(state)?;
+        let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("sconv_static: x ptr".into()))?;
+        let mut wptr = w_s.device_ptr.ok_or_else(|| Error::Backend("sconv_static: w ptr".into()))?;
+        let mut sptr = st_s.device_ptr.ok_or_else(|| Error::Backend("sconv_static: state ptr".into()))?;
+        let out_shape = Shape::new(vec![seq, dim]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("sconv_static: out ptr".into()))?;
+        let mut sl = seq as i32;
+        let mut dm = dim as i32;
+        let mut kk = k as i32;
+        let mut pl = prev_len as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_sconv_static",
+            crate::HipDim3::new(dim.div_ceil(256) as u32, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [arg(&mut xptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut dm), arg(&mut kk), arg(&mut pl)],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Dynamic short-conv on GPU with precomputed `taps [seq, heads * k]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_dynamic(
+        &self,
+        x: &dyn BackendStorage,
+        taps: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        heads: usize,
+        head_dim: usize,
+        k: usize,
+        prev_len: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_s = as_rocm(x)?;
+        let t_s = as_rocm(taps)?;
+        let w_s = as_rocm(w_static)?;
+        let st_s = as_rocm(state)?;
+        let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("sconv_dyn: x ptr".into()))?;
+        let mut tptr = t_s.device_ptr.ok_or_else(|| Error::Backend("sconv_dyn: taps ptr".into()))?;
+        let mut wptr = w_s.device_ptr.ok_or_else(|| Error::Backend("sconv_dyn: w ptr".into()))?;
+        let mut sptr = st_s.device_ptr.ok_or_else(|| Error::Backend("sconv_dyn: state ptr".into()))?;
+        let dim = heads * head_dim;
+        let out_shape = Shape::new(vec![seq, dim]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("sconv_dyn: out ptr".into()))?;
+        let mut sl = seq as i32;
+        let mut nh = heads as i32;
+        let mut hd = head_dim as i32;
+        let mut kk = k as i32;
+        let mut pl = prev_len as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_sconv_dynamic",
+            crate::HipDim3::new(dim.div_ceil(256) as u32, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [arg(&mut xptr), arg(&mut tptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut nh), arg(&mut hd), arg(&mut kk), arg(&mut pl)],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Elementwise in-place residual add `dst += src` on GPU.
+    pub fn inkling2_add_inplace(
+        &self,
+        dst: &dyn BackendStorage,
+        src: &dyn BackendStorage,
+        n_elems: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let d_s = as_rocm(dst)?;
+        let s_s = as_rocm(src)?;
+        let mut dptr = d_s.device_ptr.ok_or_else(|| Error::Backend("add_inplace: dst ptr".into()))?;
+        let mut sptr = s_s.device_ptr.ok_or_else(|| Error::Backend("add_inplace: src ptr".into()))?;
+        let mut ne = n_elems as i64;
+        let (grid, block) = linear_launch(n_elems);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_add_inplace",
+            grid,
+            block,
+            &mut [arg(&mut dptr), arg(&mut sptr), arg(&mut ne)],
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
+    /// Concatenate `a [seq, dim]` and `b [seq, dim]` -> `out [seq, 2*dim]` on GPU.
+    pub fn inkling2_concat_2d(
+        &self,
+        a: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        seq: usize,
+        dim: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let a_s = as_rocm(a)?;
+        let b_s = as_rocm(b)?;
+        let mut aptr = a_s.device_ptr.ok_or_else(|| Error::Backend("concat_2d: a ptr".into()))?;
+        let mut bptr = b_s.device_ptr.ok_or_else(|| Error::Backend("concat_2d: b ptr".into()))?;
+        let out_shape = Shape::new(vec![seq, 2 * dim]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("concat_2d: out ptr".into()))?;
+        let mut sl = seq as i32;
+        let mut dm = dim as i32;
+        let (grid, block) = linear_launch(seq * 2 * dim);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_concat_2d",
+            grid,
+            block,
+            &mut [arg(&mut aptr), arg(&mut bptr), arg(&mut optr), arg(&mut sl), arg(&mut dm)],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Message-gate combine `(1 - tanh(f)) * h + tanh(a) * m` on GPU.
+    pub fn inkling2_msg_gate_combine(
+        &self,
+        h: &dyn BackendStorage,
+        m: &dyn BackendStorage,
+        f: &dyn BackendStorage,
+        a: &dyn BackendStorage,
+        n_elems: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let h_s = as_rocm(h)?;
+        let m_s = as_rocm(m)?;
+        let f_s = as_rocm(f)?;
+        let a_s = as_rocm(a)?;
+        let mut hptr = h_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate: h ptr".into()))?;
+        let mut mptr = m_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate: m ptr".into()))?;
+        let mut fptr = f_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate: f ptr".into()))?;
+        let mut aptr = a_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate: a ptr".into()))?;
+        let storage = RocmStorage::alloc_gpu(h.shape(), grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("msg_gate: out ptr".into()))?;
+        let mut ne = n_elems as i64;
+        let (grid, block) = linear_launch(n_elems);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_msg_gate_combine",
+            grid,
+            block,
+            &mut [arg(&mut hptr), arg(&mut mptr), arg(&mut fptr), arg(&mut aptr), arg(&mut optr), arg(&mut ne)],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Block-attention residual pooling on GPU: `states [n_blocks, seq, dim]` + `cur [seq, dim]`
+    /// with `queries [nq, dim]` -> `out [nq, seq, dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_block_attn(
+        &self,
+        states: Option<&dyn BackendStorage>,
+        cur: &dyn BackendStorage,
+        queries: &dyn BackendStorage,
+        n_blocks: usize,
+        nq: usize,
+        seq: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let cur_s = as_rocm(cur)?;
+        let q_s = as_rocm(queries)?;
+        let mut stptr: u64 = match states {
+            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("block_attn: states ptr".into()))?,
+            None => 0,
+        };
+        let mut cptr = cur_s.device_ptr.ok_or_else(|| Error::Backend("block_attn: cur ptr".into()))?;
+        let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("block_attn: queries ptr".into()))?;
+        let out_shape = Shape::new(vec![nq, seq, dim]);
+        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("block_attn: out ptr".into()))?;
+        let mut nb = n_blocks as i32;
+        let mut nq_i = nq as i32;
+        let mut sl = seq as i32;
+        let mut dm = dim as i32;
+        let mut eps_f = eps;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_block_attn",
+            crate::HipDim3::new(seq as u32, nq as u32, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut stptr), arg(&mut cptr), arg(&mut qptr), arg(&mut optr),
+                arg(&mut nb), arg(&mut nq_i), arg(&mut sl), arg(&mut dm), arg(&mut eps_f),
             ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
