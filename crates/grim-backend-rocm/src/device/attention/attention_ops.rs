@@ -3040,12 +3040,14 @@ impl RocmDevice {
             Some(p) => as_rocm(p)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip: pos_scale ptr".into()))?,
             None => 0,
         };
+        crate::device::compute::kernel_infra::trace_capture_state("l2_clip: after arg resolution", self.active_stream());
         let mut thr = threshold;
         let mut sl = seq_len as i32;
         let mut nh = num_heads as i32;
         let mut dm = dim as i32;
         let block_x = dim.next_power_of_two().min(128).max(32) as u32;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        crate::device::compute::kernel_infra::trace_capture_state("l2_clip: before launch", self.active_stream());
         let stream = self.launch_compute_kernel(
             "grim_inkling2_l2_clip",
             crate::HipDim3::new((seq_len * num_heads) as u32, 1, 1),

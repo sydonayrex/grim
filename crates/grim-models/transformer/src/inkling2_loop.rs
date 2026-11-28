@@ -1480,6 +1480,7 @@ impl Inkling2GpuKvArena {
             return false;
         }
         let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
+        grim_backend_rocm::trace_capture_state("append_dev: entry", rocm.active_stream());
         let kv_stride = self.nkv * self.hd;
         if self.is_k8v4 {
             let nblk = self.hd / 32;
@@ -1533,6 +1534,7 @@ impl Inkling2GpuKvArena {
         {
             return false;
         }
+        grim_backend_rocm::trace_capture_state("append_dev: after copy", rocm.active_stream());
         self.len += seq;
         true
     }
@@ -3872,12 +3874,15 @@ impl Inkling2Loop {
         let v_lin = layer.wv.forward(v_in_dev)?;
         #[cfg_attr(not(test), allow(unused))]
         if layer.is_full {
-            if let (Some(dir), Ok(v)) = (std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from), k_lin.to_vec_f32()) {
-                let _ = std::fs::create_dir_all(&dir);
-                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join(format!("l{layer_idx}_klin.f32")), bytes);
+            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+            if let Ok(v) = k_lin.to_vec_f32() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(dir.join(format!("l{layer_idx}_klin.f32")), bytes);
+                }
             }
         }
+
         let ks_w = layer.k_conv_static_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_static_dev".into()))?;
         let vs_w = layer.v_conv_static_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_static_dev".into()))?;
         let k_st = slot.k_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_sconv_dev".into()))?;
@@ -3898,11 +3903,14 @@ impl Inkling2Loop {
         slot.k_sconv_len = (slot.k_sconv_len + seq).min(hist);
         slot.v_sconv_len = (slot.v_sconv_len + seq).min(hist);
         #[cfg_attr(not(test), allow(unused))]
-        if let (Some(dir), Ok(v)) = (std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from), k_conv.to_cpu_vec_f32()) {
-            let _ = std::fs::create_dir_all(&dir);
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let _ = std::fs::write(dir.join(format!("l{layer_idx}_ksconv.f32")), bytes);
+        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+            if let Ok(v) = k_conv.to_cpu_vec_f32() {
+                let _ = std::fs::create_dir_all(&dir);
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join(format!("l{layer_idx}_ksconv.f32")), bytes);
+            }
         }
+
         rocm0.inkling2_l2_clip_inplace(k_conv.as_ref(), None, None, self.cfg.qk_l2_clip_threshold, seq, nkv, hd)?;
         let (v_normed, _) = rocm0.inkling2_rmsnorm(v_conv.as_ref(), None, seq * nkv, hd, self.cfg.rms_norm_eps)?;
 
@@ -3954,9 +3962,13 @@ impl Inkling2Loop {
         if !arena.append_dev(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, window) {
             return Err(grim_tensor::error::Error::Backend("gpu_kv append_dev failed".into()));
         }
+        grim_backend_rocm::trace_capture_state("attn: before wq", rocm0.active_stream());
         let q_dev = layer.wq.forward(q_in_dev)?;
+        grim_backend_rocm::trace_capture_state("attn: before wr", rocm0.active_stream());
         let wr_dev = layer.wr.forward(q_in_dev)?;
+        grim_backend_rocm::trace_capture_state("attn: before sink", rocm0.active_stream());
         let sinks_dev = layer.sink.forward(q_in_dev)?;
+        grim_backend_rocm::trace_capture_state("attn: before gate", rocm0.active_stream());
         let gate_dev = layer.o_gate.forward(q_in_dev)?;
         let ps_dev = if layer.is_full && !capturing {
             let ps: Vec<f32> = positions
@@ -4358,6 +4370,14 @@ impl Inkling2Loop {
             return Ok(dst);
         }
 
+        // Fail closed under capture: this fallback decodes router ids on the
+        // HOST (blocking D2H + stream sync), which silently invalidates a HIP
+        // capture bracket. Capture requires the grouped on-device path.
+        if rocm0.is_capturing() {
+            return Err(grim_tensor::error::Error::Backend(
+                "moe_gpu: per-expert D2H router dispatch is not capture-safe; grouped banks required".into(),
+            ));
+        }
         rocm0.synchronize();
         let ids_h = ids_dev.to_cpu_vec_f32()?;
         let wts_h = wts_dev.to_cpu_vec_f32()?;
@@ -4621,11 +4641,14 @@ impl Inkling2Loop {
         // 3. Attention + attn_sconv on GPU 0
         let h_attn = self.attention_gpu(rocm0, base_ord, layer, layer_idx, &q_t, &k_t, &v_t, seq, positions, slot)?;
         #[cfg_attr(not(test), allow(unused))]
-        if let (Some(dir), Ok(v)) = (std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from), h_attn.to_cpu_vec_f32()) {
-            let _ = std::fs::create_dir_all(&dir);
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let _ = std::fs::write(dir.join(format!("l{layer_idx}_attn.f32")), bytes);
+        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+            if let Ok(v) = h_attn.to_cpu_vec_f32() {
+                let _ = std::fs::create_dir_all(&dir);
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join(format!("l{layer_idx}_attn.f32")), bytes);
+            }
         }
+
         let hist = layer.k.saturating_sub(1).max(1);
         if slot.attn_sconv_dev.is_none() {
             slot.attn_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, hdim]), grim_tensor::DType::F32)?);
@@ -4639,11 +4662,14 @@ impl Inkling2Loop {
         )?;
         slot.attn_sconv_len = (slot.attn_sconv_len + seq).min(hist);
         #[cfg_attr(not(test), allow(unused))]
-        if let (Some(dir), Ok(v)) = (std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from), h_conv.to_cpu_vec_f32()) {
-            let _ = std::fs::create_dir_all(&dir);
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let _ = std::fs::write(dir.join(format!("l{layer_idx}_attnconv.f32")), bytes);
+        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+            if let Ok(v) = h_conv.to_cpu_vec_f32() {
+                let _ = std::fs::create_dir_all(&dir);
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join(format!("l{layer_idx}_attnconv.f32")), bytes);
+            }
         }
+
 
         // 4. Block-boundary bookkeeping on GPU 0 (zero host copy!)
         let is_boundary = layer_idx % cfg.n_layers_per_attn_res_block == 0;
@@ -4666,21 +4692,27 @@ impl Inkling2Loop {
             mlp_in = gates[3].apply_gpu(rocm0, mlp_in.as_ref(), msgs[3].as_ref(), eps, seq, hdim)?;
         }
         #[cfg_attr(not(test), allow(unused))]
-        if let (Some(dir), Ok(v)) = (std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from), mlp_in.to_cpu_vec_f32()) {
-            let _ = std::fs::create_dir_all(&dir);
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let _ = std::fs::write(dir.join(format!("l{layer_idx}_mlpin.f32")), bytes);
+        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+            if let Ok(v) = mlp_in.to_cpu_vec_f32() {
+                let _ = std::fs::create_dir_all(&dir);
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join(format!("l{layer_idx}_mlpin.f32")), bytes);
+            }
         }
+
         let (mlp_normed, _) = rocm0.inkling2_rmsnorm(mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps)?;
 
         // 6. MoE + mlp_sconv + residual add on GPU 0
         let mlp_raw = self.moe_gpu(rocm0, layer_idx, mlp_normed.as_ref(), seq)?;
         #[cfg_attr(not(test), allow(unused))]
-        if let (Some(dir), Ok(v)) = (std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from), mlp_raw.to_cpu_vec_f32()) {
-            let _ = std::fs::create_dir_all(&dir);
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let _ = std::fs::write(dir.join(format!("l{layer_idx}_mlpout.f32")), bytes);
+        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+            if let Ok(v) = mlp_raw.to_cpu_vec_f32() {
+                let _ = std::fs::create_dir_all(&dir);
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join(format!("l{layer_idx}_mlpout.f32")), bytes);
+            }
         }
+
         if slot.mlp_sconv_dev.is_none() {
             slot.mlp_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, hdim]), grim_tensor::DType::F32)?);
             slot.mlp_sconv_len = 0;
