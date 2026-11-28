@@ -1052,6 +1052,7 @@ pub struct Inkling2Loop {
     /// the TML checkpoint ships it; calibration knob until HF parity on the real
     /// checkpoint settles the question.
     router_bias: Vec<Vec<f32>>,
+    router_bias_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
     /// packed expert bytes + scales per layer (dequanted on demand);
     /// layers 0..19 are NVFP4, layers 20..23 are MXFP8 (mixed per model README)
     expert_w13: Vec<RawTensor>,
@@ -1872,7 +1873,7 @@ impl Inkling2Loop {
         let mut w13_interleaved_default = false;
 
         // router bias, per layer (empty when absent)
-        let router_bias = (0..cfg.num_hidden_layers)
+        let router_bias: Vec<Vec<f32>> = (0..cfg.num_hidden_layers)
             .map(|i| {
                 let lws = root.scoped("layers").scoped(&i.to_string()).scoped("mlp").scoped("gate");
                 if lws.has_tensor("bias") {
@@ -2116,6 +2117,23 @@ impl Inkling2Loop {
             )
         };
 
+        let router_bias_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>> =
+            if let Device::Rocm(ord) = device {
+                use grim_tensor::CoreTensorOps;
+                let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
+                router_bias
+                    .iter()
+                    .map(|b| {
+                        if b.is_empty() {
+                            None
+                        } else {
+                            rocm.from_cpu(b, &Shape::new(vec![b.len()]), grim_tensor::DType::F32).ok()
+                        }
+                    })
+                    .collect()
+            } else {
+                (0..cfg.num_hidden_layers).map(|_| None).collect()
+            };
         Ok(Self {
             cfg,
             device,
@@ -2145,6 +2163,7 @@ impl Inkling2Loop {
             expert_gpu_banks,
             w13_interleaved_default,
             router_bias,
+            router_bias_dev,
         })
     }
 
@@ -3762,24 +3781,28 @@ impl Inkling2Loop {
         // opts out for non-interleaved containers (e.g. converted GGUFs).
         let interleaved_w13 = self.w13_interleaved();
 
-        // Router logits [seq, E] on GPU 0 -> tiny [seq * 128] D2H for top-k bucketing
+        // Router logits [seq, E] -> GPU sigmoid top-k router (zero CPU sort)
         let rw_t = self.layers[layer_idx].router_w_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("router_w_t_dev".into()))?;
         let (r_logits_dev, _) = rocm0.inkling2_rel_proj(x_dev, rw_t, seq, hidden, n_exp)?;
-        rocm0.synchronize();
-        let r_logits = r_logits_dev.to_cpu_vec_f32()?;
 
         // TML's original model uses mlp.gate.bias as the router score-correction
-        // bias (llama1's converter maps it to e_score_correction_bias; HF's
-        // zero-buffer ignoring it is the outlier). Default ON for selection;
-        // GRIM_INKLING2_ROUTER_BIAS=0 opts out.
+        // bias. Default ON for selection; GRIM_INKLING2_ROUTER_BIAS=0 opts out.
         let has_bias = self.router_bias.get(layer_idx).map(|b| !b.is_empty()).unwrap_or(false);
         let use_bias = has_bias
             && std::env::var("GRIM_INKLING2_ROUTER_BIAS").as_deref() != Ok("0");
-        // Correctness fallback: GPU expert banks only cover non-U8 planes
-        // (can_gpu_slice excludes packed NVFP4 U8). When ANY expert of this layer
-        // has no bank (safetensors NVFP4 container), compute the MoE on the host —
-        // dropping unbanked experts silently zeroed the MoE.
-        // ponytail: device NVFP4 GEMV banks are the perf phase.
+        let bias_dev = if use_bias {
+            self.router_bias_dev.get(layer_idx).and_then(|b| b.as_deref())
+        } else {
+            None
+        };
+        let (ids_dev, wts_dev, _) = rocm0.inkling2_sigmoid_topk_router(
+            r_logits_dev.as_ref(),
+            bias_dev,
+            seq,
+            n_exp,
+            k_top,
+            self.cfg.route_scale,
+        )?;
         let any_unbanked = self
             .expert_gpu_banks
             .get(layer_idx)
@@ -3803,21 +3826,17 @@ impl Inkling2Loop {
             return Ok(dst);
         }
 
+        rocm0.synchronize();
+        let ids_h = ids_dev.to_cpu_vec_f32()?;
+        let wts_h = wts_dev.to_cpu_vec_f32()?;
         let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
         for s in 0..seq {
-            let row = &r_logits[s * n_exp..(s + 1) * n_exp];
-            let raw_scores: Vec<f32> = row.iter().map(|&v| sigmoid(v)).collect();
-            let mut idx: Vec<usize> = (0..n_exp).collect();
-            if use_bias {
-                let b = &self.router_bias[layer_idx];
-                idx.sort_by(|&a, &c| (raw_scores[c] + b[c]).total_cmp(&(raw_scores[a] + b[a])));
-            } else {
-                idx.sort_by(|&a, &c| raw_scores[c].total_cmp(&raw_scores[a]));
-            }
-            idx.truncate(k_top);
-            let sum: f32 = idx.iter().map(|&i| raw_scores[i]).sum::<f32>() + 1e-20;
-            for &e in &idx {
-                by_expert[e].push((s, (raw_scores[e] / sum) * self.cfg.route_scale));
+            for j in 0..k_top {
+                let e = ids_h[s * k_top + j].to_bits() as usize;
+                let w = wts_h[s * k_top + j];
+                if e < n_exp {
+                    by_expert[e].push((s, w));
+                }
             }
         }
 

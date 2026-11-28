@@ -3178,6 +3178,54 @@ impl RocmDevice {
         Ok(Box::new(RocmHandle::new(Some(stream))))
     }
 
+    /// Sigmoid top-k router on GPU: `logits [seq, n_exp]` (+ optional `bias [n_exp]`) ->
+    /// `(out_ids [seq, k_top] U32, out_weights [seq, k_top] F32)`.
+    pub fn inkling2_sigmoid_topk_router(
+        &self,
+        logits: &dyn BackendStorage,
+        bias: Option<&dyn BackendStorage>,
+        seq: usize,
+        n_exp: usize,
+        k_top: usize,
+        route_scale: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let l_s = as_rocm(logits)?;
+        let mut lptr = l_s.device_ptr.ok_or_else(|| Error::Backend("router: logits ptr".into()))?;
+        let mut bptr: u64 = match bias {
+            Some(b) => as_rocm(b)?.device_ptr.ok_or_else(|| Error::Backend("router: bias ptr".into()))?,
+            None => 0,
+        };
+        let ids_st = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq, k_top]),
+            grim_tensor::DType::U32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let wts_st = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq, k_top]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut iptr = ids_st.device_ptr.ok_or_else(|| Error::Backend("router: ids ptr".into()))?;
+        let mut wptr = wts_st.device_ptr.ok_or_else(|| Error::Backend("router: wts ptr".into()))?;
+        let mut seq_i = seq as i32;
+        let mut ne_i = n_exp as i32;
+        let mut kt_i = k_top as i32;
+        let mut rs_f = route_scale;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_sigmoid_topk_router",
+            crate::HipDim3::new(seq as u32, 1, 1),
+            crate::HipDim3::new(1, 1, 1),
+            &mut [
+                arg(&mut lptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
+                arg(&mut seq_i), arg(&mut ne_i), arg(&mut kt_i), arg(&mut rs_f),
+            ],
+        )?;
+        Ok((Box::new(ids_st), Box::new(wts_st), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
     /// Per-row RMSNorm on GPU (`w` nullable for unweighted RMSNorm).
     pub fn inkling2_rmsnorm(
         &self,
