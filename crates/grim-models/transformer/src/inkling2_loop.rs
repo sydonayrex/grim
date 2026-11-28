@@ -3301,10 +3301,13 @@ impl Inkling2Loop {
         if layer.is_full {
             if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
                 let _ = std::fs::create_dir_all(&dir);
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static SUB_CALL: AtomicUsize = AtomicUsize::new(0);
+                let call = SUB_CALL.fetch_add(1, Ordering::Relaxed);
                 for (nm, t) in [("qclip", &q_dev), ("relclip", &wr_dev), ("sinks", &sinks_dev)] {
                     if let Ok(v) = t.to_vec_f32() {
                         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                        let _ = std::fs::write(dir.join(format!("l{layer_idx}_{nm}.f32")), bytes);
+                        let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
                     }
                 }
             }
@@ -3314,6 +3317,10 @@ impl Inkling2Loop {
         let kv_len = arena.len;
         let cache_offset = (kv_len - seq) as u32;
         let out_shape = Shape::new(vec![seq, nq, hd]);
+        #[cfg_attr(not(test), allow(unused))]
+        if std::env::var("GRIM_INKLING2_SUB_DUMP").is_ok() {
+            eprintln!("[kprobe] l{layer_idx} full={} seq={seq} nq={nq} nkv={nkv} hd={hd} window={window:?} extent={} k8v4={} kvlen={kv_len}", layer.is_full, layer.rel_extent, arena.is_k8v4);
+        }
 
         let attn_st: Box<dyn grim_tensor::BackendStorage> = if arena.ordinal == base_ord {
             let (out_st, _) = if arena.is_k8v4 {
