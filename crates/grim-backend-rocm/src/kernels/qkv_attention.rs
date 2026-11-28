@@ -10096,6 +10096,50 @@ extern "C" __global__ void grim_inkling2_moe_scatter_add(
     out_acc[(long long)s * hidden + c] += w * y_in[tid];
 }
 
+// Sigmoid top-k router on GPU: logits [seq, n_exp], optional bias [n_exp] ->
+// out_ids [seq, k_top] (u32), out_weights [seq, k_top] (f32).
+// Selection uses sigmoid(logit) + bias; weights use unbiased sigmoid(logit) normalized by sum + 1e-20 * route_scale.
+extern "C" __global__ void grim_inkling2_sigmoid_topk_router(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    unsigned int* __restrict__ out_ids,
+    float* __restrict__ out_weights,
+    int seq, int n_exp, int k_top, float route_scale
+) {
+    const int s = blockIdx.x;
+    if (s >= seq || threadIdx.x != 0) return;
+    const float* row = logits + (long long)s * n_exp;
+    unsigned int* ids = out_ids + (long long)s * k_top;
+    float* wts = out_weights + (long long)s * k_top;
+    float sel[16];
+    float raw[16];
+    for (int j = 0; j < k_top; ++j) {
+        ids[j] = 0u;
+        sel[j] = -1e30f;
+        raw[j] = 0.0f;
+    }
+    for (int e = 0; e < n_exp; ++e) {
+        float sig = 1.0f / (1.0f + expf(-row[e]));
+        float sc = (bias != nullptr) ? (sig + bias[e]) : sig;
+        if (sc > sel[k_top - 1]) {
+            int pos = k_top - 1;
+            while (pos > 0 && sc > sel[pos - 1]) {
+                sel[pos] = sel[pos - 1];
+                raw[pos] = raw[pos - 1];
+                ids[pos] = ids[pos - 1];
+                --pos;
+            }
+            sel[pos] = sc;
+            raw[pos] = sig;
+            ids[pos] = (unsigned int)e;
+        }
+    }
+    float sum = 1e-20f;
+    for (int j = 0; j < k_top; ++j) sum += raw[j];
+    const float inv = route_scale / sum;
+    for (int j = 0; j < k_top; ++j) wts[j] = raw[j] * inv;
+}
+
 // Per-row RMSNorm on GPU: x [rows, dim] -> out [rows, dim] (w nullable)
 extern "C" __global__ void grim_inkling2_rmsnorm(
     const float* __restrict__ x,
