@@ -2751,7 +2751,8 @@ impl RocmDevice {
         let mut drel_i = d_rel as i32;
         let mut rext = rel_extent as i32;
         let mut isd = 1.0f32 / (head_dim as f32).sqrt();
-        let stream = self.launch_compute_kernel(
+        let shared_mem_bytes = kv_seq_len * std::mem::size_of::<f32>();
+        let stream = self.launch_compute_kernel_with_solution(
             "grim_inkling2_attn_f32",
             crate::HipDim3::new(seq_len as u32, num_heads as u32, 1),
             crate::HipDim3::new(head_dim as u32, 1, 1),
@@ -2760,6 +2761,8 @@ impl RocmDevice {
                 arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co),
                 arg(&mut win), arg(&mut drel_i), arg(&mut rext), arg(&mut isd),
             ],
+            None,
+            shared_mem_bytes,
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }

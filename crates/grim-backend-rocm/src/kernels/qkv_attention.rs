@@ -10407,7 +10407,7 @@ extern "C" __global__ void grim_inkling2_attn_f32(
             for (int dd = 0; dd < d_rel; ++dd) rb += rq[dd] * rp[dd];
             z += rb;
         }
-        if (window > 0 && dist >= window) z = -1e30f;
+        if (dist < 0 || (window > 0 && dist >= window)) z = -1e30f;
         scores[t] = z;
     }
     __syncthreads();
@@ -10419,13 +10419,15 @@ extern "C" __global__ void grim_inkling2_attn_f32(
         float sk = (sinks != nullptr) ? sinks[(long long)qi * nq + h] : -1e30f;
         mx = (sk > m) ? sk : m;
         float sum = (sinks != nullptr) ? expf(sk - mx) : 0.0f;
-        for (int t = 0; t < kv_len; ++t) sum += expf(scores[t] - mx);
+        for (int t = 0; t < kv_len; ++t) {
+            if (scores[t] > -1e29f) sum += expf(scores[t] - mx);
+        }
         sm = sum;
     }
     __syncthreads();
     const float inv = 1.0f / sm;
     float acc = 0.0f;
-    for (int t = tid; t < kv_len; t += blockDim.x) {
+    for (int t = 0; t < kv_len; ++t) {
         float w = (scores[t] <= -1e29f) ? 0.0f : expf(scores[t] - mx) * inv;
         acc += w * v[((long long)t * nkv + kvh) * hd + tid];
     }
