@@ -9248,6 +9248,1129 @@ extern "C" __global__ void grim_q81_minmax_update_f16_bc32(
     k_max_i8[out_off] = (signed char)qmx;
 }
 
+// ---------------------------------------------------------------------------
+// Inkling-2-Mini: F32 -> F16 row copy, WMMA FlashAttention (F16 + K8V4),
+// and Split-KV FlashDecode (F16 + K8V4) with in-tile RelPos + attention sinks.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float grim_inkling2_rel_dot(
+    const float* __restrict__ rel_q_row,
+    const float* __restrict__ rel_proj_t,
+    int dist,
+    int d_rel
+) {
+    const float* p = rel_proj_t + (long long)dist * d_rel;
+    float acc = 0.0f;
+    #pragma unroll 16
+    for (int d = 0; d < d_rel; ++d) {
+        acc += rel_q_row[d] * p[d];
+    }
+    return acc;
+}
+
+extern "C" __global__ void grim_kv_copy_f32_to_f16_rows(
+    const float* __restrict__ src,
+    unsigned short* __restrict__ dst,
+    long long dst_row_off,
+    int n_rows,
+    int kv_stride
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)n_rows * kv_stride;
+    if (tid >= total) return;
+    dst[dst_row_off * kv_stride + tid] = f32_to_fp16_bits_device(src[tid]);
+}
+
+extern "C" __global__ void grim_qkv_attention_wmma_inkling2_f16(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    const float* __restrict__ rel_q,      // nullable: [seq_len, num_heads, d_rel]
+    const float* __restrict__ rel_proj_t, // nullable: [rel_extent, d_rel]
+    const float* __restrict__ sinks,      // nullable: [seq_len, num_heads]
+    float* __restrict__ out,
+    int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
+    int cache_offset, int window, int d_rel, int rel_extent, float inv_sqrt_d
+) {
+    constexpr int BR = 16;
+    constexpr int BC = 64;
+    const int kv_head = blockIdx.y;
+    const int i0 = blockIdx.x * BR;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int lane_r = lane & 15;
+    const int lane_h = lane >> 4;
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int h = kv_head * q_per_kv + wave;
+    const int n_threads = q_per_kv * 32;
+    const int d_tiles = head_dim >> 4;
+    const int vec8_per_row = head_dim >> 3;
+    const int total_vec8 = BC * vec8_per_row;
+
+    __shared__ union {
+        _Float16 k[BC][264];
+        _Float16 vt[256][68];
+    } sKV;
+    __shared__ _Float16 sP[8 * BR][68];
+
+    grim_attn_half8 q_reg[16];
+    const int q_row_global = i0 + lane_r;
+    const float* q_ptr = (q_row_global < seq_len)
+        ? (q + ((long long)q_row_global * num_heads + h) * head_dim)
+        : nullptr;
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        if (dt < d_tiles && q_ptr != nullptr) {
+            const int doff = dt * 16 + lane_h * 8;
+            float4 v0 = *reinterpret_cast<const float4*>(q_ptr + doff);
+            float4 v1 = *reinterpret_cast<const float4*>(q_ptr + doff + 4);
+            q_reg[dt] = {
+                (_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
+                (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w
+            };
+        } else {
+            q_reg[dt] = {
+                (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f,
+                (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f
+            };
+        }
+    }
+
+    grim_attn_float8 o_acc[16];
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        o_acc[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    float rmax[8];
+    float rsum[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        rmax[r] = -1e30f;
+        rsum[r] = 0.0f;
+    }
+
+    const int last_q = (i0 + BR - 1 < seq_len) ? (i0 + BR - 1) : (seq_len - 1);
+    const int hi = (cache_offset + last_q + 1 < kv_seq_len) ? (cache_offset + last_q + 1) : kv_seq_len;
+    const int wave_max_abs_i = cache_offset + i0 + 15;
+    const int j_min_raw = (window > 0 && cache_offset + i0 + 1 > window) ? (cache_offset + i0 + 1 - window) : 0;
+    const int j_start = (j_min_raw / BC) * BC;
+    const long long kv_row_stride = (long long)num_kv_heads * head_dim;
+
+    for (int j0 = j_start; j0 < hi; j0 += BC) {
+        for (int idx = tid; idx < total_vec8; idx += n_threads) {
+            const int c = idx / vec8_per_row;
+            const int d8 = (idx % vec8_per_row) * 8;
+            const int kj = j0 + c;
+            uint4 v = {0u, 0u, 0u, 0u};
+            if (kj < hi) {
+                const __half* kp = k_cache + (long long)kj * kv_row_stride + (long long)kv_head * head_dim + d8;
+                v = *reinterpret_cast<const uint4*>(kp);
+            }
+            *reinterpret_cast<uint4*>(&sKV.k[c][d8]) = v;
+        }
+        __syncthreads();
+
+        if (i0 < seq_len && j0 <= wave_max_abs_i) {
+            grim_attn_float8 s0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            grim_attn_float8 s1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            grim_attn_float8 s2 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            grim_attn_float8 s3 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                if (dt >= d_tiles) break;
+                const int doff = dt * 16 + lane_h * 8;
+                grim_attn_half8 vb0 = *reinterpret_cast<const grim_attn_half8*>(&sKV.k[lane_r][doff]);
+                grim_attn_half8 vb1 = *reinterpret_cast<const grim_attn_half8*>(&sKV.k[16 + lane_r][doff]);
+                grim_attn_half8 vb2 = *reinterpret_cast<const grim_attn_half8*>(&sKV.k[32 + lane_r][doff]);
+                grim_attn_half8 vb3 = *reinterpret_cast<const grim_attn_half8*>(&sKV.k[48 + lane_r][doff]);
+                s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[dt], vb0, s0);
+                s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[dt], vb1, s1);
+                s2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[dt], vb2, s2);
+                s3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[dt], vb3, s3);
+            }
+
+            const int col0 = j0 + lane_r;
+            const int col1 = j0 + 16 + lane_r;
+            const int col2 = j0 + 32 + lane_r;
+            const int col3 = j0 + 48 + lane_r;
+            const bool tile_has_rel = (rel_q != nullptr) && (rel_proj_t != nullptr) && (d_rel > 0) && (rel_extent > 0)
+                && ((cache_offset + i0) - (j0 + BC - 1) < rel_extent);
+
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int local_row = lane_h * 8 + r;
+                const int qi = i0 + local_row;
+                const int abs_i = cache_offset + qi;
+                const int d0 = abs_i - col0;
+                const int d1 = abs_i - col1;
+                const int d2 = abs_i - col2;
+                const int d3 = abs_i - col3;
+                const bool v0 = (qi < seq_len) && (col0 < hi) && (d0 >= 0) && (window <= 0 || d0 < window);
+                const bool v1 = (qi < seq_len) && (col1 < hi) && (d1 >= 0) && (window <= 0 || d1 < window);
+                const bool v2 = (qi < seq_len) && (col2 < hi) && (d2 >= 0) && (window <= 0 || d2 < window);
+                const bool v3 = (qi < seq_len) && (col3 < hi) && (d3 >= 0) && (window <= 0 || d3 < window);
+                const float* rel_row = tile_has_rel ? (rel_q + ((long long)qi * num_heads + h) * d_rel) : nullptr;
+                const float r0 = (tile_has_rel && v0 && d0 < rel_extent) ? grim_inkling2_rel_dot(rel_row, rel_proj_t, d0, d_rel) : 0.0f;
+                const float r1 = (tile_has_rel && v1 && d1 < rel_extent) ? grim_inkling2_rel_dot(rel_row, rel_proj_t, d1, d_rel) : 0.0f;
+                const float r2 = (tile_has_rel && v2 && d2 < rel_extent) ? grim_inkling2_rel_dot(rel_row, rel_proj_t, d2, d_rel) : 0.0f;
+                const float r3 = (tile_has_rel && v3 && d3 < rel_extent) ? grim_inkling2_rel_dot(rel_row, rel_proj_t, d3, d_rel) : 0.0f;
+                const float sc0 = v0 ? (s0[r] * inv_sqrt_d + r0) : -1e30f;
+                const float sc1 = v1 ? (s1[r] * inv_sqrt_d + r1) : -1e30f;
+                const float sc2 = v2 ? (s2[r] * inv_sqrt_d + r2) : -1e30f;
+                const float sc3 = v3 ? (s3[r] * inv_sqrt_d + r3) : -1e30f;
+
+                float tmax = fmaxf(fmaxf(sc0, sc1), fmaxf(sc2, sc3));
+                tmax = fmaxf(tmax, __shfl_xor(tmax, 8));
+                tmax = fmaxf(tmax, __shfl_xor(tmax, 4));
+                tmax = fmaxf(tmax, __shfl_xor(tmax, 2));
+                tmax = fmaxf(tmax, __shfl_xor(tmax, 1));
+
+                const float m_old = rmax[r];
+                const float m_new = fmaxf(m_old, tmax);
+                const float alpha = (m_old > -1e20f) ? expf(m_old - m_new) : 0.0f;
+                const float p0 = v0 ? expf(sc0 - m_new) : 0.0f;
+                const float p1 = v1 ? expf(sc1 - m_new) : 0.0f;
+                const float p2 = v2 ? expf(sc2 - m_new) : 0.0f;
+                const float p3 = v3 ? expf(sc3 - m_new) : 0.0f;
+
+                float tsum = (p0 + p1) + (p2 + p3);
+                tsum += __shfl_xor(tsum, 8);
+                tsum += __shfl_xor(tsum, 4);
+                tsum += __shfl_xor(tsum, 2);
+                tsum += __shfl_xor(tsum, 1);
+
+                rmax[r] = m_new;
+                rsum[r] = rsum[r] * alpha + tsum;
+
+                sP[wave * BR + local_row][lane_r]      = (_Float16)p0;
+                sP[wave * BR + local_row][16 + lane_r] = (_Float16)p1;
+                sP[wave * BR + local_row][32 + lane_r] = (_Float16)p2;
+                sP[wave * BR + local_row][48 + lane_r] = (_Float16)p3;
+
+                if (alpha != 1.0f) {
+                    #pragma unroll
+                    for (int dt = 0; dt < 16; ++dt) {
+                        if (dt < d_tiles) o_acc[dt][r] *= alpha;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < total_vec8; idx += n_threads) {
+            const int c = idx / vec8_per_row;
+            const int d8 = (idx % vec8_per_row) * 8;
+            const int vj = j0 + c;
+            grim_attn_half8 vv = {
+                (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f,
+                (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f
+            };
+            if (vj < hi) {
+                const __half* vp = v_cache + (long long)vj * kv_row_stride + (long long)kv_head * head_dim + d8;
+                vv = *reinterpret_cast<const grim_attn_half8*>(vp);
+            }
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                sKV.vt[d8 + k][c] = vv[k];
+            }
+        }
+        __syncthreads();
+
+        if (i0 < seq_len && j0 <= wave_max_abs_i) {
+            const int p_row = wave * BR + lane_r;
+            grim_attn_half8 vp0 = *reinterpret_cast<const grim_attn_half8*>(&sP[p_row][lane_h * 8]);
+            grim_attn_half8 vp1 = *reinterpret_cast<const grim_attn_half8*>(&sP[p_row][16 + lane_h * 8]);
+            grim_attn_half8 vp2 = *reinterpret_cast<const grim_attn_half8*>(&sP[p_row][32 + lane_h * 8]);
+            grim_attn_half8 vp3 = *reinterpret_cast<const grim_attn_half8*>(&sP[p_row][48 + lane_h * 8]);
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                if (dt >= d_tiles) break;
+                const int d_row = dt * 16 + lane_r;
+                grim_attn_half8 vv0 = *reinterpret_cast<const grim_attn_half8*>(&sKV.vt[d_row][lane_h * 8]);
+                grim_attn_half8 vv1 = *reinterpret_cast<const grim_attn_half8*>(&sKV.vt[d_row][16 + lane_h * 8]);
+                grim_attn_half8 vv2 = *reinterpret_cast<const grim_attn_half8*>(&sKV.vt[d_row][32 + lane_h * 8]);
+                grim_attn_half8 vv3 = *reinterpret_cast<const grim_attn_half8*>(&sKV.vt[d_row][48 + lane_h * 8]);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vp0, vv0, o_acc[dt]);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vp1, vv1, o_acc[dt]);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vp2, vv2, o_acc[dt]);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vp3, vv3, o_acc[dt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (i0 < seq_len) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int qi = i0 + lane_h * 8 + r;
+            if (qi < seq_len) {
+                float scale_o = 0.0f;
+                if (sinks != nullptr) {
+                    const float sink_l = sinks[(long long)qi * num_heads + h];
+                    const float m_fin = fmaxf(rmax[r], sink_l);
+                    const float alpha_s = (rmax[r] > -1e20f) ? expf(rmax[r] - m_fin) : 0.0f;
+                    const float denom = rsum[r] * alpha_s + expf(sink_l - m_fin);
+                    scale_o = (denom > 0.0f) ? (alpha_s / denom) : 0.0f;
+                } else {
+                    scale_o = (rsum[r] > 0.0f) ? (1.0f / rsum[r]) : 0.0f;
+                }
+                float* orow = out + ((long long)qi * num_heads + h) * head_dim;
+                #pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    if (dt < d_tiles) orow[dt * 16 + lane_r] = o_acc[dt][r] * scale_o;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void grim_qkv_attention_wmma_inkling2_k8v4(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_arena,
+    const unsigned char* __restrict__ v_arena,
+    const int* __restrict__ block_ids,
+    const float* __restrict__ rel_q,      // nullable: [seq_len, num_heads, d_rel]
+    const float* __restrict__ rel_proj_t, // nullable: [rel_extent, d_rel]
+    const float* __restrict__ sinks,      // nullable: [seq_len, num_heads]
+    float* __restrict__ out,
+    int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
+    int cache_offset, int d_rel, int rel_extent, float inv_sqrt_d, int k_keep
+) {
+    constexpr int BR = 16;
+    constexpr int BC = 32;
+    const int kv_head = blockIdx.y;
+    const int qt = blockIdx.x;
+    const int i0 = qt * BR;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int lane_r = lane & 15;
+    const int lane_h = lane >> 4;
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int h = kv_head * q_per_kv + wave;
+    const int n_q8_blocks = head_dim >> 5;
+    const int k_head_bytes = n_q8_blocks * 36;
+    const int v_head_bytes = n_q8_blocks * 20;
+    const long long k_row_bytes = (long long)num_kv_heads * k_head_bytes;
+    const long long v_row_bytes = (long long)num_kv_heads * v_head_bytes;
+    const int d_tiles = head_dim >> 4;
+
+    __shared__ union {
+        _Float16 k[BC][264];
+        _Float16 vt[256][36];
+    } sKV;
+    __shared__ _Float16 sP[8 * BR][36];
+
+    grim_attn_half8 q_reg[16];
+    const int q_row_global = i0 + lane_r;
+    const float* q_ptr = (q_row_global < seq_len)
+        ? (q + ((long long)q_row_global * num_heads + h) * head_dim)
+        : nullptr;
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        if (dt < d_tiles && q_ptr != nullptr) {
+            const int doff = dt * 16 + lane_h * 8;
+            float4 v0 = *reinterpret_cast<const float4*>(q_ptr + doff);
+            float4 v1 = *reinterpret_cast<const float4*>(q_ptr + doff + 4);
+            q_reg[dt] = {
+                (_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
+                (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w
+            };
+        } else {
+            q_reg[dt] = {
+                (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f,
+                (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f
+            };
+        }
+    }
+
+    grim_attn_float8 o_acc[16];
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) o_acc[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float rmax[8], rsum[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) { rmax[r] = -1e30f; rsum[r] = 0.0f; }
+
+    const int last_q = (i0 + BR - 1 < seq_len) ? (i0 + BR - 1) : (seq_len - 1);
+    const int hi = (cache_offset + last_q + 1 < kv_seq_len) ? (cache_offset + last_q + 1) : kv_seq_len;
+    const int total_blocks = BC * n_q8_blocks;
+    const int wave_max_abs_i = cache_offset + i0 + 15;
+    const int n_iters = (block_ids != nullptr) ? k_keep : ((hi + BC - 1) / BC);
+    const int* my_blks = (block_ids != nullptr) ? (block_ids + ((long long)qt * num_kv_heads + kv_head) * k_keep) : nullptr;
+
+    for (int bi = 0; bi < n_iters; ++bi) {
+        const int blk_id = (my_blks != nullptr) ? my_blks[bi] : bi;
+        if (blk_id < 0) continue;
+        const int j0 = blk_id * BC;
+        if (j0 >= hi) continue;
+
+        for (int bidx = wave; bidx < total_blocks; bidx += q_per_kv) {
+            const int c = bidx / n_q8_blocks;
+            const int blk = bidx % n_q8_blocks;
+            const int kj = j0 + c;
+            _Float16 val = (_Float16)0.0f;
+            if (kj < hi) {
+                const unsigned char* bp = k_arena + (long long)kj * k_row_bytes + (long long)kv_head * k_head_bytes + blk * 36;
+                const float d_scale = __half2float(*reinterpret_cast<const __half*>(bp));
+                const signed char qv = reinterpret_cast<const signed char*>(bp + 4)[lane];
+                val = (_Float16)(d_scale * (float)qv);
+            }
+            sKV.k[c][blk * 32 + lane] = val;
+        }
+        __syncthreads();
+
+        if (i0 < seq_len && j0 <= wave_max_abs_i) {
+            grim_attn_float8 s0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            grim_attn_float8 s1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                if (dt >= d_tiles) break;
+                const int doff = dt * 16 + lane_h * 8;
+                grim_attn_half8 vb0 = *reinterpret_cast<const grim_attn_half8*>(&sKV.k[lane_r][doff]);
+                grim_attn_half8 vb1 = *reinterpret_cast<const grim_attn_half8*>(&sKV.k[16 + lane_r][doff]);
+                s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[dt], vb0, s0);
+                s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[dt], vb1, s1);
+            }
+            const int col0 = j0 + lane_r;
+            const int col1 = j0 + 16 + lane_r;
+            const bool tile_has_rel = (rel_q != nullptr) && (rel_proj_t != nullptr) && (d_rel > 0) && (rel_extent > 0)
+                && ((cache_offset + i0) - (j0 + BC - 1) < rel_extent);
+
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int local_row = lane_h * 8 + r;
+                const int qi = i0 + local_row;
+                const int abs_i = cache_offset + qi;
+                const int d0 = abs_i - col0;
+                const int d1 = abs_i - col1;
+                const bool v0 = (qi < seq_len) && (col0 < hi) && (d0 >= 0);
+                const bool v1 = (qi < seq_len) && (col1 < hi) && (d1 >= 0);
+                const float* rel_row = tile_has_rel ? (rel_q + ((long long)qi * num_heads + h) * d_rel) : nullptr;
+                const float r0 = (tile_has_rel && v0 && d0 < rel_extent) ? grim_inkling2_rel_dot(rel_row, rel_proj_t, d0, d_rel) : 0.0f;
+                const float r1 = (tile_has_rel && v1 && d1 < rel_extent) ? grim_inkling2_rel_dot(rel_row, rel_proj_t, d1, d_rel) : 0.0f;
+                const float sc0 = v0 ? (s0[r] * inv_sqrt_d + r0) : -1e30f;
+                const float sc1 = v1 ? (s1[r] * inv_sqrt_d + r1) : -1e30f;
+                float tmax = fmaxf(sc0, sc1);
+                tmax = fmaxf(tmax, __shfl_xor(tmax, 8));
+                tmax = fmaxf(tmax, __shfl_xor(tmax, 4));
+                tmax = fmaxf(tmax, __shfl_xor(tmax, 2));
+                tmax = fmaxf(tmax, __shfl_xor(tmax, 1));
+                const float m_old = rmax[r];
+                const float m_new = fmaxf(m_old, tmax);
+                const float alpha = (m_old > -1e20f) ? expf(m_old - m_new) : 0.0f;
+                const float p0 = v0 ? expf(sc0 - m_new) : 0.0f;
+                const float p1 = v1 ? expf(sc1 - m_new) : 0.0f;
+                float tsum = p0 + p1;
+                tsum += __shfl_xor(tsum, 8);
+                tsum += __shfl_xor(tsum, 4);
+                tsum += __shfl_xor(tsum, 2);
+                tsum += __shfl_xor(tsum, 1);
+                rmax[r] = m_new;
+                rsum[r] = rsum[r] * alpha + tsum;
+                sP[wave * BR + local_row][lane_r] = (_Float16)p0;
+                sP[wave * BR + local_row][16 + lane_r] = (_Float16)p1;
+                if (alpha != 1.0f) {
+                    #pragma unroll
+                    for (int dt = 0; dt < 16; ++dt) {
+                        if (dt < d_tiles) o_acc[dt][r] *= alpha;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int bidx = wave; bidx < total_blocks; bidx += q_per_kv) {
+            const int c = bidx / n_q8_blocks;
+            const int blk = bidx % n_q8_blocks;
+            const int vj = j0 + c;
+            _Float16 val = (_Float16)0.0f;
+            if (vj < hi) {
+                const unsigned char* bp = v_arena + (long long)vj * v_row_bytes + (long long)kv_head * v_head_bytes + blk * 20;
+                const float d_scale = __half2float(*reinterpret_cast<const __half*>(bp));
+                const float m_off = __half2float(*reinterpret_cast<const __half*>(bp + 2));
+                const unsigned char packed = bp[4 + (lane & 15)];
+                const int nib = (lane < 16) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
+                val = (_Float16)(d_scale * (float)nib + m_off);
+            }
+            sKV.vt[blk * 32 + lane][c] = val;
+        }
+        __syncthreads();
+
+        if (i0 < seq_len && j0 <= wave_max_abs_i) {
+            const int p_row = wave * BR + lane_r;
+            grim_attn_half8 vp0 = *reinterpret_cast<const grim_attn_half8*>(&sP[p_row][lane_h * 8]);
+            grim_attn_half8 vp1 = *reinterpret_cast<const grim_attn_half8*>(&sP[p_row][16 + lane_h * 8]);
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                if (dt >= d_tiles) break;
+                const int d_row = dt * 16 + lane_r;
+                grim_attn_half8 vv0 = *reinterpret_cast<const grim_attn_half8*>(&sKV.vt[d_row][lane_h * 8]);
+                grim_attn_half8 vv1 = *reinterpret_cast<const grim_attn_half8*>(&sKV.vt[d_row][16 + lane_h * 8]);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vp0, vv0, o_acc[dt]);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vp1, vv1, o_acc[dt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (i0 < seq_len) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int qi = i0 + lane_h * 8 + r;
+            if (qi < seq_len) {
+                float scale_o = 0.0f;
+                if (sinks != nullptr) {
+                    const float sink_l = sinks[(long long)qi * num_heads + h];
+                    const float m_fin = fmaxf(rmax[r], sink_l);
+                    const float alpha_s = (rmax[r] > -1e20f) ? expf(rmax[r] - m_fin) : 0.0f;
+                    const float denom = rsum[r] * alpha_s + expf(sink_l - m_fin);
+                    scale_o = (denom > 0.0f) ? (alpha_s / denom) : 0.0f;
+                } else {
+                    scale_o = (rsum[r] > 0.0f) ? (1.0f / rsum[r]) : 0.0f;
+                }
+                float* orow = out + ((long long)qi * num_heads + h) * head_dim;
+                #pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    if (dt < d_tiles) orow[dt * 16 + lane_r] = o_acc[dt][r] * scale_o;
+                }
+            }
+        }
+    }
+}
+
+// Fast Wave32-shuffled Inkling-2-Mini decode (seq_len < 16) for F16 KV
+extern "C" __global__ void grim_qkv_attention_inkling2_decode_f16(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    const float* __restrict__ rel_q,
+    const float* __restrict__ rel_proj_t,
+    const float* __restrict__ sinks,
+    float* __restrict__ out,
+    int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
+    int cache_offset, int window, int d_rel, int rel_extent, float inv_sqrt_d
+) {
+    const int qi = blockIdx.y;
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x; // 0..head_dim-1 (128)
+    if (qi >= seq_len || h >= num_heads || tid >= head_dim) return;
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int kvh = h / q_per_kv;
+    const long long kv_stride = (long long)num_kv_heads * head_dim;
+    const int abs_i = cache_offset + qi;
+    const int hi = (abs_i + 1 < kv_seq_len) ? (abs_i + 1) : kv_seq_len;
+    const int lo = (window > 0 && abs_i + 1 > window) ? (abs_i + 1 - window) : 0;
+    const float qv = q[((long long)qi * num_heads + h) * head_dim + tid];
+    const float* rel_row = (rel_q != nullptr && rel_proj_t != nullptr && d_rel > 0 && rel_extent > 0)
+        ? (rel_q + ((long long)qi * num_heads + h) * d_rel)
+        : nullptr;
+
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int num_waves = head_dim >> 5;
+    __shared__ float s_wave[8];
+
+    float rmax = -1e30f;
+    float rsum = 0.0f;
+    float acc = 0.0f;
+
+    for (int t = lo; t < hi; ++t) {
+        const long long off = (long long)t * kv_stride + (long long)kvh * head_dim + tid;
+        float dot = qv * __half2float(k_cache[off]);
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) dot += __shfl_xor(dot, s);
+        if (lane == 0) s_wave[wave] = dot;
+        __syncthreads();
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < num_waves) total += s_wave[w];
+        }
+        __syncthreads();
+        const int dist = abs_i - t;
+        float sc = total * inv_sqrt_d;
+        if (rel_row != nullptr && dist >= 0 && dist < rel_extent) {
+            sc += grim_inkling2_rel_dot(rel_row, rel_proj_t, dist, d_rel);
+        }
+        const float m_new = fmaxf(rmax, sc);
+        const float alpha = (rmax > -1e20f) ? expf(rmax - m_new) : 0.0f;
+        const float p = expf(sc - m_new);
+        rmax = m_new;
+        rsum = rsum * alpha + p;
+        acc = acc * alpha + p * __half2float(v_cache[off]);
+    }
+
+    float scale_o = 0.0f;
+    if (sinks != nullptr) {
+        const float sink_l = sinks[(long long)qi * num_heads + h];
+        const float m_fin = fmaxf(rmax, sink_l);
+        const float alpha_s = (rmax > -1e20f) ? expf(rmax - m_fin) : 0.0f;
+        const float denom = rsum * alpha_s + expf(sink_l - m_fin);
+        scale_o = (denom > 0.0f) ? (alpha_s / denom) : 0.0f;
+    } else {
+        scale_o = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+    }
+    out[((long long)qi * num_heads + h) * head_dim + tid] = acc * scale_o;
+}
+
+// Fast Split-KV FlashDecode for K8V4 full-attention (seq_len < 16)
+extern "C" __global__ void grim_qkv_attention_inkling2_splitk_k8v4(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_arena,
+    const unsigned char* __restrict__ v_arena,
+    const float* __restrict__ rel_q,
+    const float* __restrict__ rel_proj_t,
+    const float* __restrict__ sinks,
+    float* __restrict__ out,         // used directly when num_splits == 1
+    float* __restrict__ partial_buf, // [seq_len, num_heads, num_splits, head_dim + 2] when num_splits > 1
+    int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
+    int cache_offset, int d_rel, int rel_extent, float inv_sqrt_d, int num_splits
+) {
+    const int h = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int qi = blockIdx.z;
+    const int tid = threadIdx.x;
+    if (qi >= seq_len || h >= num_heads || split_id >= num_splits || tid >= head_dim) return;
+
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int kvh = h / q_per_kv;
+    const int n_q8 = head_dim >> 5;
+    const int k_hb = n_q8 * 36;
+    const int v_hb = n_q8 * 20;
+    const long long k_rb = (long long)num_kv_heads * k_hb;
+    const long long v_rb = (long long)num_kv_heads * v_hb;
+    const int blk = tid >> 5;
+    const int lane = tid & 31;
+    const int abs_i = cache_offset + qi;
+    const int hi = (abs_i + 1 < kv_seq_len) ? (abs_i + 1) : kv_seq_len;
+    const int base = hi / num_splits;
+    const int rem = hi % num_splits;
+    const int t_start = split_id * base + (split_id < rem ? split_id : rem);
+    const int t_end = t_start + base + (split_id < rem ? 1 : 0);
+
+    const float qv = q[((long long)qi * num_heads + h) * head_dim + tid];
+    const float* rel_row = (rel_q != nullptr && rel_proj_t != nullptr && d_rel > 0 && rel_extent > 0)
+        ? (rel_q + ((long long)qi * num_heads + h) * d_rel)
+        : nullptr;
+
+    __shared__ float s_wave[8];
+    float rmax = -1e30f;
+    float rsum = 0.0f;
+    float acc = 0.0f;
+
+    for (int t = t_start; t < t_end; ++t) {
+        const unsigned char* kbp = k_arena + (long long)t * k_rb + (long long)kvh * k_hb + blk * 36;
+        const float kd = __half2float(*reinterpret_cast<const __half*>(kbp));
+        float dot = qv * (kd * (float)reinterpret_cast<const signed char*>(kbp + 4)[lane]);
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) dot += __shfl_xor(dot, s);
+        if (lane == 0) s_wave[blk] = dot;
+        __syncthreads();
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < n_q8) total += s_wave[w];
+        }
+        __syncthreads();
+        const int dist = abs_i - t;
+        float sc = total * inv_sqrt_d;
+        if (rel_row != nullptr && dist >= 0 && dist < rel_extent) {
+            sc += grim_inkling2_rel_dot(rel_row, rel_proj_t, dist, d_rel);
+        }
+        const float m_new = fmaxf(rmax, sc);
+        const float alpha = (rmax > -1e20f) ? expf(rmax - m_new) : 0.0f;
+        const float p = expf(sc - m_new);
+        rmax = m_new;
+        rsum = rsum * alpha + p;
+
+        const unsigned char* vbp = v_arena + (long long)t * v_rb + (long long)kvh * v_hb + blk * 20;
+        const float vd = __half2float(*reinterpret_cast<const __half*>(vbp));
+        const float vm = __half2float(*reinterpret_cast<const __half*>(vbp + 2));
+        const unsigned char vp = vbp[4 + (lane & 15)];
+        const int nib = (lane < 16) ? (vp & 0x0F) : ((vp >> 4) & 0x0F);
+        const float vv = vd * (float)nib + vm;
+        acc = acc * alpha + p * vv;
+    }
+
+    if (num_splits == 1) {
+        float scale_o = 0.0f;
+        if (sinks != nullptr) {
+            const float sink_l = sinks[(long long)qi * num_heads + h];
+            const float m_fin = fmaxf(rmax, sink_l);
+            const float alpha_s = (rmax > -1e20f) ? expf(rmax - m_fin) : 0.0f;
+            const float denom = rsum * alpha_s + expf(sink_l - m_fin);
+            scale_o = (denom > 0.0f) ? (alpha_s / denom) : 0.0f;
+        } else {
+            scale_o = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+        }
+        out[((long long)qi * num_heads + h) * head_dim + tid] = acc * scale_o;
+    } else {
+        const long long stride = head_dim + 2;
+        const long long off = (((long long)qi * num_heads + h) * num_splits + split_id) * stride;
+        partial_buf[off + tid] = acc;
+        if (tid == 0) {
+            partial_buf[off + head_dim] = rmax;
+            partial_buf[off + head_dim + 1] = rsum;
+        }
+    }
+}
+
+extern "C" __global__ void grim_qkv_attention_inkling2_splitk_reduce(
+    const float* __restrict__ partial_buf,
+    const float* __restrict__ sinks,
+    float* __restrict__ out,
+    int num_heads, int head_dim, int seq_len, int num_splits
+) {
+    const int h = blockIdx.x;
+    const int qi = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (qi >= seq_len || h >= num_heads || tid >= head_dim) return;
+    const long long stride = head_dim + 2;
+    const long long base = ((long long)qi * num_heads + h) * num_splits * stride;
+
+    float m_fin = (sinks != nullptr) ? sinks[(long long)qi * num_heads + h] : -1e30f;
+    for (int s = 0; s < num_splits; ++s) {
+        const float ms = partial_buf[base + s * stride + head_dim];
+        m_fin = fmaxf(m_fin, ms);
+    }
+    float denom = (sinks != nullptr) ? expf(sinks[(long long)qi * num_heads + h] - m_fin) : 0.0f;
+    float acc = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        const long long off = base + s * stride;
+        const float ms = partial_buf[off + head_dim];
+        const float ls = partial_buf[off + head_dim + 1];
+        if (ls > 0.0f) {
+            const float w = expf(ms - m_fin);
+            denom += ls * w;
+            acc += partial_buf[off + tid] * w;
+        }
+    }
+    const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    out[((long long)qi * num_heads + h) * head_dim + tid] = acc * inv;
+}
+
+// Per-(token, head) scaled + optional log-position-scaled L2 clip in-place on GPU.
+// Grid: (seq_len * num_heads, 1, 1), Block: (min(dim, 128), 1, 1).
+extern "C" __global__ void grim_inkling2_l2_clip(
+    float* __restrict__ data,            // [seq_len, num_heads, dim]
+    const float* __restrict__ scale,     // nullable: [num_heads, dim]
+    const float* __restrict__ pos_scale, // nullable: [seq_len]
+    float threshold,
+    int seq_len, int num_heads, int dim
+) {
+    const int row = blockIdx.x;
+    if (row >= seq_len * num_heads) return;
+    const int s = row / num_heads;
+    const int h = row % num_heads;
+    const int tid = threadIdx.x;
+    const float ps = (pos_scale != nullptr) ? pos_scale[s] : 1.0f;
+    float* row_ptr = data + (long long)row * dim;
+
+    __shared__ float s_sum[128];
+    float local_sq = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) {
+        float v = row_ptr[d];
+        if (scale != nullptr) {
+            v *= scale[(long long)h * dim + d];
+        }
+        v *= ps;
+        row_ptr[d] = v;
+        local_sq += v * v;
+    }
+    s_sum[tid] = local_sq;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (tid < off) s_sum[tid] += s_sum[tid + off];
+        __syncthreads();
+    }
+    const float norm = sqrtf(s_sum[0]);
+    const float fac = fminf(threshold / (norm + 1e-6f), 1.0f);
+    if (fac < 1.0f) {
+        for (int d = tid; d < dim; d += blockDim.x) {
+            row_ptr[d] *= fac;
+        }
+    }
+}
+
+// In-place attn[i] *= sigmoid(gate[i])
+extern "C" __global__ void grim_inkling2_gated_sigmoid_mul(
+    float* __restrict__ attn,
+    const float* __restrict__ gate,
+    long long n_elems
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= n_elems) return;
+    const float g = gate[tid];
+    attn[tid] *= 1.0f / (1.0f + expf(-g));
+}
+
+// Softcapped SwiGLU for MoE expert: gu [m, 2*inter] -> out_h [m, inter]
+extern "C" __global__ void grim_inkling2_moe_swiglu_softcap(
+    const float* __restrict__ gu,
+    float* __restrict__ out_h,
+    int m, int inter, float s13, float gate_cap, float up_cap, int interleaved
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)m * inter;
+    if (tid >= total) return;
+    const int r = (int)(tid / inter);
+    const int i = (int)(tid % inter);
+    const long long base = (long long)r * (2 * inter);
+    const float g_raw = interleaved ? gu[base + 2 * i] : gu[base + i];
+    const float u_raw = interleaved ? gu[base + 2 * i + 1] : gu[base + inter + i];
+    const float g = g_raw * s13;
+    const float u = u_raw * s13;
+    const float gc = tanhf(g / gate_cap) * gate_cap;
+    const float uc = tanhf(u / up_cap) * up_cap;
+    const float sig = 1.0f / (1.0f + expf(-g));
+    out_h[tid] = gc * sig * uc;
+}
+
+// Slice [seq, full_vocab] -> [seq, unpadded_vocab] + softcap(l, cap)
+extern "C" __global__ void grim_inkling2_logit_softcap(
+    const float* __restrict__ logits,
+    float* __restrict__ out,
+    int seq, int full_vocab, int unpadded_vocab, float cap
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)seq * unpadded_vocab;
+    if (tid >= total) return;
+    const int s = (int)(tid / unpadded_vocab);
+    const int v = (int)(tid % unpadded_vocab);
+    const float l = logits[(long long)s * full_vocab + v];
+    out[tid] = tanhf(l / cap) * cap;
+}
+
+// Project clipped rel [seq * nq, d_rel] x rel_proj [d_rel, rel_extent] -> [seq * nq, rel_extent]
+extern "C" __global__ void grim_inkling2_rel_proj(
+    const float* __restrict__ rel,
+    const float* __restrict__ proj,
+    float* __restrict__ out,
+    int rows, int d_rel, int rel_extent
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)rows * rel_extent;
+    if (tid >= total) return;
+    const int r = (int)(tid / rel_extent);
+    const int e = (int)(tid % rel_extent);
+    const float* r_ptr = rel + (long long)r * d_rel;
+    float acc = 0.0f;
+    for (int d = 0; d < d_rel; ++d) {
+        acc += r_ptr[d] * proj[(long long)d * rel_extent + e];
+    }
+    out[tid] = acc;
+}
+
+// Gather x_all [seq, hidden] -> x_out [m, hidden] using tok_ids[offset..offset+m]
+extern "C" __global__ void grim_inkling2_moe_gather(
+    const float* __restrict__ x_all,
+    const float* __restrict__ tok_ids,
+    float* __restrict__ x_out,
+    int offset, int m, int hidden
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)m * hidden;
+    if (tid >= total) return;
+    const int r = (int)(tid / hidden);
+    const int c = (int)(tid % hidden);
+    const int s = (int)tok_ids[offset + r];
+    x_out[tid] = x_all[(long long)s * hidden + c];
+}
+
+// Weighted scatter-add y_in [m, hidden] -> out_acc [seq, hidden] using tok_ids/weights[offset..offset+m]
+extern "C" __global__ void grim_inkling2_moe_scatter_add(
+    const float* __restrict__ y_in,
+    const float* __restrict__ tok_ids,
+    const float* __restrict__ weights,
+    float* __restrict__ out_acc,
+    int offset, int m, int hidden, float s2
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)m * hidden;
+    if (tid >= total) return;
+    const int r = (int)(tid / hidden);
+    const int c = (int)(tid % hidden);
+    const int s = (int)tok_ids[offset + r];
+    const float w = weights[offset + r] * s2;
+    out_acc[(long long)s * hidden + c] += w * y_in[tid];
+}
+
+// Per-row RMSNorm on GPU: x [rows, dim] -> out [rows, dim] (w nullable)
+extern "C" __global__ void grim_inkling2_rmsnorm(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int rows, int dim, float eps
+) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const float* xr = x + (long long)row * dim;
+    float* orow = out + (long long)row * dim;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+    __shared__ float s_wave[8];
+    if (lane == 0) s_wave[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        const int nw = blockDim.x >> 5;
+        for (int j = 0; j < nw; ++j) tot += s_wave[j];
+        s_wave[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = s_wave[0];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = xr[i] * inv;
+        if (w != nullptr) v *= w[i];
+        orow[i] = v;
+    }
+}
+
+// Static short-conv on GPU: 1 thread per channel, updates state [k-1, dim] in-place
+extern "C" __global__ void grim_inkling2_sconv_static(
+    const float* __restrict__ x,
+    const float* __restrict__ w_static,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int seq, int dim, int k, int prev_len
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= dim) return;
+    const float norm = rsqrtf((float)k + 1.0f);
+    const int hist = k - 1;
+    float ring[8];
+    for (int i = 0; i < hist && i < 8; ++i) {
+        ring[i] = (i < prev_len) ? state[(long long)i * dim + c] : 0.0f;
+    }
+    for (int s = 0; s < seq; ++s) {
+        const float cur = x[(long long)s * dim + c];
+        float acc = cur;
+        for (int tap = 0; tap < k; ++tap) {
+            float src = 0.0f;
+            if (tap == 0) {
+                src = cur;
+            } else if (tap <= s) {
+                src = x[(long long)(s - tap) * dim + c];
+            } else {
+                const int back = tap - s;
+                if (back <= prev_len && back <= hist) {
+                    src = ring[prev_len - back];
+                }
+            }
+            acc += src * w_static[(long long)tap * dim + c];
+        }
+        out[(long long)s * dim + c] = acc * norm;
+    }
+    // Update ring state to last min(prev_len + seq, hist) rows
+    const int new_len = (prev_len + seq < hist) ? (prev_len + seq) : hist;
+    for (int i = 0; i < new_len; ++i) {
+        const int age = new_len - 1 - i; // 0 = most recent (s = seq-1)
+        float val = 0.0f;
+        if (age < seq) {
+            val = x[(long long)(seq - 1 - age) * dim + c];
+        } else {
+            const int back = age - seq + 1;
+            if (back <= prev_len) val = ring[prev_len - back];
+        }
+        state[(long long)i * dim + c] = val;
+    }
+}
+
+// Dynamic short-conv on GPU with precomputed taps [seq, heads * k]
+extern "C" __global__ void grim_inkling2_sconv_dynamic(
+    const float* __restrict__ x,
+    const float* __restrict__ taps,
+    const float* __restrict__ w_static,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int seq, int heads, int head_dim, int k, int prev_len
+) {
+    const int dim = heads * head_dim;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= dim) return;
+    const int h = c / head_dim;
+    const float norm = rsqrtf(2.0f * (float)k + 1.0f);
+    const int hist = k - 1;
+    float ring[8];
+    for (int i = 0; i < hist && i < 8; ++i) {
+        ring[i] = (i < prev_len) ? state[(long long)i * dim + c] : 0.0f;
+    }
+    for (int s = 0; s < seq; ++s) {
+        const float cur = x[(long long)s * dim + c];
+        float acc = cur;
+        const float* t_row = taps + ((long long)s * heads + h) * k;
+        for (int tap = 0; tap < k; ++tap) {
+            float src = 0.0f;
+            if (tap == 0) {
+                src = cur;
+            } else if (tap <= s) {
+                src = x[(long long)(s - tap) * dim + c];
+            } else {
+                const int back = tap - s;
+                if (back <= prev_len && back <= hist) {
+                    src = ring[prev_len - back];
+                }
+            }
+            acc += src * (w_static[(long long)tap * dim + c] + t_row[tap]);
+        }
+        out[(long long)s * dim + c] = acc * norm;
+    }
+    const int new_len = (prev_len + seq < hist) ? (prev_len + seq) : hist;
+    for (int i = 0; i < new_len; ++i) {
+        const int age = new_len - 1 - i;
+        float val = 0.0f;
+        if (age < seq) {
+            val = x[(long long)(seq - 1 - age) * dim + c];
+        } else {
+            const int back = age - seq + 1;
+            if (back <= prev_len) val = ring[prev_len - back];
+        }
+        state[(long long)i * dim + c] = val;
+    }
+}
+
+// Elementwise in-place add: dst[i] += src[i]
+extern "C" __global__ void grim_inkling2_add_inplace(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    long long n
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= n) return;
+    dst[tid] += src[tid];
+}
+
+// Concatenate a [seq, dim] and b [seq, dim] -> out [seq, 2*dim]
+extern "C" __global__ void grim_inkling2_concat_2d(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int seq, int dim
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)seq * 2 * dim;
+    if (tid >= total) return;
+    const int s = (int)(tid / (2 * dim));
+    const int c = (int)(tid % (2 * dim));
+    out[tid] = (c < dim) ? a[(long long)s * dim + c] : b[(long long)s * dim + (c - dim)];
+}
+
+// Message gate combine: out[i] = (1 - tanh(f[i])) * h[i] + tanh(a[i]) * m[i]
+extern "C" __global__ void grim_inkling2_msg_gate_combine(
+    const float* __restrict__ h,
+    const float* __restrict__ m,
+    const float* __restrict__ f,
+    const float* __restrict__ a,
+    float* __restrict__ out,
+    long long n
+) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= n) return;
+    out[tid] = (1.0f - tanhf(f[tid])) * h[tid] + tanhf(a[tid]) * m[tid];
+}
+
+// Block-attention residual pooling on GPU:
+// states: [n_blocks, seq, dim] (nullable when n_blocks == 0)
+// cur:    [seq, dim]
+// queries:[nq, dim]
+// out:    [nq, seq, dim]
+extern "C" __global__ void grim_inkling2_block_attn(
+    const float* __restrict__ states,
+    const float* __restrict__ cur,
+    const float* __restrict__ queries,
+    float* __restrict__ out,
+    int n_blocks, int nq, int seq, int dim, float eps
+) {
+    const int s = blockIdx.x;
+    const int q = blockIdx.y;
+    if (s >= seq || q >= nq) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int nw = blockDim.x >> 5;
+    const int total_states = n_blocks + 1;
+    const float* qv = queries + (long long)q * dim;
+    const float inv_sqrt_d = rsqrtf((float)dim);
+
+    __shared__ float s_wave[8];
+    __shared__ float s_scores[32];
+    __shared__ float s_inv_rms[32];
+
+    for (int st = 0; st < total_states && st < 32; ++st) {
+        const float* sv = (st < n_blocks)
+            ? (states + ((long long)st * seq + s) * dim)
+            : (cur + (long long)s * dim);
+        float ss = 0.0f;
+        float dot = 0.0f;
+        for (int i = tid; i < dim; i += blockDim.x) {
+            const float v = sv[i];
+            ss += v * v;
+            dot += v * qv[i];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            ss += __shfl_xor(ss, off);
+            dot += __shfl_xor(dot, off);
+        }
+        if (lane == 0) s_wave[wave] = ss;
+        __syncthreads();
+        float tot_ss = 0.0f;
+        if (tid == 0) {
+            for (int w = 0; w < nw; ++w) tot_ss += s_wave[w];
+            s_inv_rms[st] = rsqrtf(tot_ss / (float)dim + eps);
+        }
+        __syncthreads();
+        if (lane == 0) s_wave[wave] = dot;
+        __syncthreads();
+        if (tid == 0) {
+            float tot_dot = 0.0f;
+            for (int w = 0; w < nw; ++w) tot_dot += s_wave[w];
+            s_scores[st] = (tot_dot * s_inv_rms[st]) * inv_sqrt_d;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float mx = -1e30f;
+        for (int st = 0; st < total_states && st < 32; ++st) {
+            if (s_scores[st] > mx) mx = s_scores[st];
+        }
+        float sum = 0.0f;
+        for (int st = 0; st < total_states && st < 32; ++st) {
+            s_scores[st] = expf(s_scores[st] - mx);
+            sum += s_scores[st];
+        }
+        const float inv_sum = 1.0f / sum;
+        for (int st = 0; st < total_states && st < 32; ++st) {
+            s_scores[st] *= inv_sum;
+        }
+    }
+    __syncthreads();
+
+    float* dst = out + ((long long)q * seq + s) * dim;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int st = 0; st < total_states && st < 32; ++st) {
+            const float* sv = (st < n_blocks)
+                ? (states + ((long long)st * seq + s) * dim)
+                : (cur + (long long)s * dim);
+            // values are the NORMED states (unweighted RMS): normalization
+            // scales the values, not only the scores
+            acc += s_scores[st] * sv[i] * s_inv_rms[st];
+        }
+        dst[i] = acc;
+    }
+}
+
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10197,6 +11320,7 @@ pub fn launch_kv_quantize_rows_i8(
     let mut hd_i = head_dim as i32;
     let grid = crate::HipDim3::new((n_rows * nkv_heads) as u32, 1, 1);
     let block = crate::HipDim3::new(256, 1, 1);
+    let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
     dev.launch_compute_kernel(
         "grim_kv_quantize_rows_i8",
         grid,
@@ -10315,6 +11439,7 @@ pub fn launch_kv_quantize_rows_q81(
     let mut hd_i = head_dim as i32;
     let grid = crate::HipDim3::new((n_rows * nkv_heads) as u32, 1, 1);
     let block = crate::HipDim3::new(256, 1, 1);
+    let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
     dev.launch_compute_kernel(
         "grim_kv_quantize_rows_q81",
         grid,
@@ -10403,6 +11528,7 @@ pub fn launch_kv_quantize_rows_i4(
     let mut hd_i = head_dim as i32;
     let grid = crate::HipDim3::new((n_rows * nkv_heads) as u32, 1, 1);
     let block = crate::HipDim3::new(256, 1, 1);
+    let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
     dev.launch_compute_kernel(
         "grim_kv_quantize_rows_i4",
         grid,
@@ -10493,6 +11619,7 @@ pub fn launch_kv_quantize_rows_i2(
     let mut hd_i = head_dim as i32;
     let grid = crate::HipDim3::new((n_rows * nkv_heads) as u32, 1, 1);
     let block = crate::HipDim3::new(256, 1, 1);
+    let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
     dev.launch_compute_kernel(
         "grim_kv_quantize_rows_i2",
         grid,
