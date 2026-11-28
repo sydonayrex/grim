@@ -473,6 +473,7 @@ pub struct Inkling2LoopLayer {
     q_scale_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     rel_scale_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     rel_proj_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    rel_proj_dev_gpu1: Option<Box<dyn grim_tensor::BackendStorage>>,
     k_conv_static_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     v_conv_static_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     k_conv_proj_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
@@ -942,6 +943,23 @@ impl Inkling2LoopLayer {
             (None, None, None, None, None, None, None, None, None, None, None, None, None)
         };
 
+        let rel_proj_dev_gpu1 = if is_full
+            && matches!(ws.device(), Device::Rocm(0))
+            && grim_backend_rocm::vram_info_detailed(1).2 > 0
+        {
+            use grim_tensor::CoreTensorOps;
+            let rocm1 = grim_backend_rocm::RocmDevice::shared(1);
+            rocm1
+                .from_cpu(
+                    &rel_proj_t,
+                    &Shape::new(vec![rel_ext, cfg.d_rel]),
+                    grim_tensor::DType::F32,
+                )
+                .ok()
+        } else {
+            None
+        };
+
         Ok(Self {
             wq,
             wk,
@@ -955,6 +973,7 @@ impl Inkling2LoopLayer {
             q_scale_dev,
             rel_scale_dev,
             rel_proj_dev,
+            rel_proj_dev_gpu1,
             k_conv_static_dev,
             v_conv_static_dev,
             k_conv_proj_dev,
@@ -1049,6 +1068,9 @@ pub struct Inkling2Loop {
     /// Contiguous per-layer, per-GPU packed expert VRAM banks (GPU 0 = hot / looped core,
     /// GPU 1 = inactive / cold).
     expert_gpu_banks: Vec<LayerGpuExpertBank>,
+    /// Default gate/up layout for `w13`: `true` (interleaved) for safetensors packed U8 experts,
+    /// `false` (concatenated `[gate, up]`) for GGUF `ffn_gate_up_exps`.
+    w13_interleaved_default: bool,
 }
 
 /// Quantized K8V4 KV entry for a single token's KV heads (used on the 8 full-attention
@@ -1161,6 +1183,46 @@ struct Inkling2GpuKvArena {
     ///           `v_buf` is `[cap * nkv * (hd/32) * 20]` U8 (`Q4_1`).
     k_buf: Box<dyn grim_tensor::BackendStorage>,
     v_buf: Box<dyn grim_tensor::BackendStorage>,
+}
+
+/// Copy an F32 `BackendStorage` directly between two ROCm devices via P2P DMA
+/// (`copy_via_direct_if_possible`), falling back to host staging only if device pointers
+/// are unavailable.
+fn p2p_copy_f32_storage(
+    src_ord: usize,
+    dst_rocm: &grim_backend_rocm::RocmDevice,
+    dst_ord: usize,
+    src_st: &dyn grim_tensor::BackendStorage,
+    shape: &Shape,
+) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+    use grim_tensor::CoreTensorOps;
+    let elems: usize = shape.dims().iter().product();
+    let len_bytes = elems * 4;
+    if let Some(src_rocm_st) = src_st
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+    {
+        if let Some(src_ptr) = src_rocm_st.device_ptr_u64() {
+            let dst = dst_rocm.zeros(shape, grim_tensor::DType::F32)?;
+            if let Some(dst_rocm_st) = dst
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            {
+                if let Some(dst_ptr) = dst_rocm_st.device_ptr_u64() {
+                    dst_rocm.copy_via_direct_if_possible(
+                        src_ord as i32,
+                        dst_ord as i32,
+                        src_ptr as *const std::ffi::c_void,
+                        dst_ptr as *mut std::ffi::c_void,
+                        len_bytes,
+                    )?;
+                    return Ok(dst);
+                }
+            }
+        }
+    }
+    let host = src_st.to_cpu_vec_f32()?;
+    dst_rocm.from_cpu(&host, shape, grim_tensor::DType::F32)
 }
 
 impl Inkling2GpuKvArena {
@@ -1314,6 +1376,18 @@ impl Inkling2GpuKvArena {
             {
                 return false;
             }
+        } else if self.is_f32 {
+            use grim_tensor::MemoryOps;
+            let row_b = kv_stride * 4;
+            if rocm
+                .copy_bytes_into(self.k_buf.as_ref(), self.len * row_b, k_dev.as_ref(), 0, seq * row_b)
+                .is_err()
+                || rocm
+                    .copy_bytes_into(self.v_buf.as_ref(), self.len * row_b, v_dev.as_ref(), 0, seq * row_b)
+                    .is_err()
+            {
+                return false;
+            }
         } else if rocm
             .kv_copy_f32_to_f16_rows(k_dev.as_ref(), self.k_buf.as_ref(), self.len, seq, kv_stride)
             .is_err()
@@ -1329,7 +1403,8 @@ impl Inkling2GpuKvArena {
     }
 
     /// Append GPU-resident `k_dev` / `v_dev` (`[seq, nkv*hd]` F32 on `base_ord`) directly into
-    /// this KV arena with zero host bounce when `self.ordinal == base_ord`.
+    /// this KV arena with zero host bounce when `self.ordinal == base_ord` or via P2P DMA
+    /// when `self.ordinal != base_ord`.
     fn append_dev(
         &mut self,
         k_dev: &dyn grim_tensor::BackendStorage,
@@ -1339,9 +1414,17 @@ impl Inkling2GpuKvArena {
         window: Option<usize>,
     ) -> bool {
         if self.ordinal != src_ordinal {
-            let Ok(k_h) = k_dev.to_cpu_vec_f32() else { return false };
-            let Ok(v_h) = v_dev.to_cpu_vec_f32() else { return false };
-            return self.append_f32(&k_h, &v_h, seq, window);
+            let src_rocm = grim_backend_rocm::RocmDevice::shared(src_ordinal);
+            src_rocm.synchronize();
+            let dst_rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
+            let kv_shape = Shape::new(vec![seq, self.nkv * self.hd]);
+            let Ok(k1) = p2p_copy_f32_storage(src_ordinal, &dst_rocm, self.ordinal, k_dev, &kv_shape) else {
+                return false;
+            };
+            let Ok(v1) = p2p_copy_f32_storage(src_ordinal, &dst_rocm, self.ordinal, v_dev, &kv_shape) else {
+                return false;
+            };
+            return self.append_dev(k1.as_ref(), v1.as_ref(), self.ordinal, seq, window);
         }
         if let Some(w) = window {
             if self.len + seq > self.cap {
@@ -1560,6 +1643,106 @@ fn dequant_expert_plane(
     }
 }
 
+/// Convert safetensors split-plane NVFP4 (`packed: [E, out, in/2]`, `scales: [E, out, in/16]`)
+/// for expert `e` into `KQuantScheme::Q40` (`[f16 scale (2B), 16 packed nibble bytes]` per 32 values,
+/// low nibble = j in 0..16, high nibble = j + 16, biased by +8).
+fn pack_nvfp4_as_q4_0_expert(
+    packed: &[u8],
+    scales: &[u8],
+    e: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> Vec<u8> {
+    let blocks_per_row = in_dim / 32;
+    let packed_per_row = in_dim / 2;
+    let scales_per_row = in_dim / 16;
+    let p_base = e * out_dim * packed_per_row;
+    let s_base = e * out_dim * scales_per_row;
+    let mut out = Vec::with_capacity(out_dim * blocks_per_row * 18);
+    let mut vals = [0.0f32; 32];
+    for o in 0..out_dim {
+        let prow = &packed[p_base + o * packed_per_row..p_base + (o + 1) * packed_per_row];
+        let srow = &scales[s_base + o * scales_per_row..s_base + (o + 1) * scales_per_row];
+        for b in 0..blocks_per_row {
+            let s0 = nvfp4_e4m3_scale(srow[b * 2]);
+            let s1 = nvfp4_e4m3_scale(srow[b * 2 + 1]);
+            let mut amax = 0.0f32;
+            for j in 0..32 {
+                let byte = prow[b * 16 + j / 2];
+                let code = if j % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                let sc = if j < 16 { s0 } else { s1 };
+                let v = mxfp4_e2m1_to_f32(code, 127) * sc;
+                vals[j] = v;
+                amax = amax.max(v.abs());
+            }
+            let d = amax / 7.0;
+            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let bits = d.to_bits();
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            let f16_bits: u16 = if d == 0.0 || exp <= 0 {
+                0
+            } else if exp >= 31 {
+                0x7BFF
+            } else {
+                ((exp as u16) << 10) | (((bits >> 13) & 0x3FF) as u16)
+            };
+            out.extend_from_slice(&f16_bits.to_le_bytes());
+            for j in 0..16 {
+                let q0 = ((vals[j] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                let q1 = ((vals[j + 16] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                out.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+            }
+        }
+    }
+    out
+}
+
+/// Convert safetensors split-plane MXFP8 (`packed: [E, out, in]`, `scales: [E, out, in/32]`)
+/// for expert `e` into `DType::Q8_0` (`[f16 scale (2B), 32 i8 quants (32B)]` per 32 values).
+fn pack_mxfp8_as_q8_0_expert(
+    packed: &[u8],
+    scales: &[u8],
+    e: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> Vec<u8> {
+    let blocks_per_row = in_dim / 32;
+    let p_base = e * out_dim * in_dim;
+    let s_base = e * out_dim * blocks_per_row;
+    let mut out = Vec::with_capacity(out_dim * blocks_per_row * 34);
+    let mut vals = [0.0f32; 32];
+    for o in 0..out_dim {
+        let prow = &packed[p_base + o * in_dim..p_base + (o + 1) * in_dim];
+        let srow = &scales[s_base + o * blocks_per_row..s_base + (o + 1) * blocks_per_row];
+        for b in 0..blocks_per_row {
+            let shared = 2.0f32.powi(srow[b] as i32 - 127);
+            let mut amax = 0.0f32;
+            for j in 0..32 {
+                let v = nvfp4_e4m3_scale(prow[b * 32 + j]) * shared;
+                vals[j] = v;
+                amax = amax.max(v.abs());
+            }
+            let d = amax / 127.0;
+            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let bits = d.to_bits();
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            let f16_bits: u16 = if d == 0.0 || exp <= 0 {
+                0
+            } else if exp >= 31 {
+                0x7BFF
+            } else {
+                ((exp as u16) << 10) | (((bits >> 13) & 0x3FF) as u16)
+            };
+            out.extend_from_slice(&f16_bits.to_le_bytes());
+            for j in 0..32 {
+                let q = (vals[j] * inv_d).round().clamp(-127.0, 127.0) as i8;
+                out.push(q as u8);
+            }
+        }
+    }
+    out
+}
+
 impl Inkling2Loop {
     pub fn load(device: Device, ws: &WeightSource<'_>, cfg: Inkling2LoopConfig) -> Result<Self> {
         Self::load_tp(device, ws, cfg)
@@ -1686,6 +1869,7 @@ impl Inkling2Loop {
         let mut expert_fmt = Vec::with_capacity(cfg.num_hidden_layers);
         let mut expert_gpu_banks: Vec<LayerGpuExpertBank> =
             Vec::with_capacity(cfg.num_hidden_layers);
+        let mut w13_interleaved_default = false;
 
         // router bias, per layer (empty when absent)
         let router_bias = (0..cfg.num_hidden_layers)
@@ -1761,7 +1945,16 @@ impl Inkling2Loop {
                 && w13.dtype != grim_tensor::DType::U8
                 && w13.bytes.len() % cfg.n_routed_experts == 0
                 && w2.bytes.len() % cfg.n_routed_experts == 0;
-            if can_gpu_slice {
+            if w13.dtype == grim_tensor::DType::U8 {
+                w13_interleaved_default = true;
+            }
+            let can_gpu_pack_safetensors = is_rocm
+                && w13.dtype == grim_tensor::DType::U8
+                && w2.dtype == grim_tensor::DType::U8
+                && !w13s.bytes.is_empty()
+                && !w2s.bytes.is_empty()
+                && std::env::var("GRIM_INKLING2_GPU_NVFP4").as_deref() == Ok("1");
+            if can_gpu_slice || can_gpu_pack_safetensors {
                 let bpe13 = w13.bytes.len() / cfg.n_routed_experts;
                 let bpe2 = w2.bytes.len() / cfg.n_routed_experts;
                 all_on_gpu = true;
@@ -1772,17 +1965,58 @@ impl Inkling2Loop {
                         _ => None,
                     };
                     if let Some(tdev) = target_dev {
-                        let r13 = RawTensor {
-                            bytes: w13.bytes[e * bpe13..(e + 1) * bpe13].to_vec(),
-                            shape: vec![2 * inter, hidden],
-                            dtype: w13.dtype.clone(),
-                            provenance: w13.provenance.clone(),
-                        };
-                        let r2 = RawTensor {
-                            bytes: w2.bytes[e * bpe2..(e + 1) * bpe2].to_vec(),
-                            shape: vec![hidden, inter],
-                            dtype: w2.dtype.clone(),
-                            provenance: w2.provenance.clone(),
+                        let (r13, r2) = if can_gpu_slice {
+                            (
+                                RawTensor {
+                                    bytes: w13.bytes[e * bpe13..(e + 1) * bpe13].to_vec(),
+                                    shape: vec![2 * inter, hidden],
+                                    dtype: w13.dtype.clone(),
+                                    provenance: w13.provenance.clone(),
+                                },
+                                RawTensor {
+                                    bytes: w2.bytes[e * bpe2..(e + 1) * bpe2].to_vec(),
+                                    shape: vec![hidden, inter],
+                                    dtype: w2.dtype.clone(),
+                                    provenance: w2.provenance.clone(),
+                                },
+                            )
+                        } else {
+                            let (b13, b2, dt) = match fmt {
+                                ExpertFormat::NvFp4 => (
+                                    pack_nvfp4_as_q4_0_expert(&w13.bytes, &w13s.bytes, e, 2 * inter, hidden),
+                                    pack_nvfp4_as_q4_0_expert(&w2.bytes, &w2s.bytes, e, hidden, inter),
+                                    grim_tensor::DType {
+                                        arith: grim_tensor::ArithType::F32,
+                                        storage: grim_tensor::Storage::Block(
+                                            grim_tensor::BlockDtype::Q4_0,
+                                        ),
+                                    },
+                                ),
+                                ExpertFormat::MxFp8 => (
+                                    pack_mxfp8_as_q8_0_expert(&w13.bytes, &w13s.bytes, e, 2 * inter, hidden),
+                                    pack_mxfp8_as_q8_0_expert(&w2.bytes, &w2s.bytes, e, hidden, inter),
+                                    grim_tensor::DType {
+                                        arith: grim_tensor::ArithType::F32,
+                                        storage: grim_tensor::Storage::KQuant(
+                                            grim_tensor::KQuantScheme::Q80,
+                                        ),
+                                    },
+                                ),
+                            };
+                            (
+                                RawTensor {
+                                    bytes: b13,
+                                    shape: vec![2 * inter, hidden],
+                                    dtype: dt.clone(),
+                                    provenance: w13.provenance.clone(),
+                                },
+                                RawTensor {
+                                    bytes: b2,
+                                    shape: vec![hidden, inter],
+                                    dtype: dt,
+                                    provenance: w2.provenance.clone(),
+                                },
+                            )
                         };
                         let t13 = ws.materialize_raw_on_device(
                             r13,
@@ -1909,8 +2143,18 @@ impl Inkling2Loop {
             expert_fmt,
             expert_placement,
             expert_gpu_banks,
+            w13_interleaved_default,
             router_bias,
         })
+    }
+
+    #[inline]
+    fn w13_interleaved(&self) -> bool {
+        match std::env::var("GRIM_INKLING2_W13_INTERLEAVED").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => self.w13_interleaved_default,
+        }
     }
 
     /// Sigmoid top-k router (fp32, reference `Inkling2LoopTopKRouter`).
@@ -1987,7 +2231,7 @@ impl Inkling2Loop {
         // ...): verified against the HF reference dequant (old/inkling2-ref/hf_l0_e0_w13.npy,
         // hf row r == packed row 2r). Default interleaved; GRIM_INKLING2_W13_INTERLEAVED=0
         // opts out for non-interleaved containers (e.g. converted GGUFs).
-        let interleaved_w13 = std::env::var("GRIM_INKLING2_W13_INTERLEAVED").as_deref() != Ok("0");
+        let interleaved_w13 = self.w13_interleaved();
 
         // Partition active GPU experts by device so GPU 0 and GPU 1 execute concurrently
         // with a single activation upload per GPU per layer.
@@ -2145,8 +2389,7 @@ impl Inkling2Loop {
             );
             // w13 rows: interleaved (gate_i,up_i) per the HF checkpoint layout
             // (see moe_gpu note); GRIM_INKLING2_W13_INTERLEAVED=0 = concatenated
-            let interleaved =
-                std::env::var("GRIM_INKLING2_W13_INTERLEAVED").as_deref() != Ok("0");
+            let interleaved = self.w13_interleaved();
             let mut h = vec![0.0f32; inter];
             for i in 0..inter {
                 let row: &[f32] = &w13[i * hidden..(i + 1) * hidden];
@@ -2203,7 +2446,7 @@ impl Inkling2Loop {
         // ...): verified against the HF reference dequant (old/inkling2-ref/hf_l0_e0_w13.npy,
         // hf row r == packed row 2r). Default interleaved; GRIM_INKLING2_W13_INTERLEAVED=0
         // opts out for non-interleaved containers (e.g. converted GGUFs).
-        let interleaved_w13 = std::env::var("GRIM_INKLING2_W13_INTERLEAVED").as_deref() != Ok("0");
+        let interleaved_w13 = self.w13_interleaved();
         // Correctness fallback: the GPU expert banks only cover non-U8 planes
         // (can_gpu_slice excludes packed NVFP4 U8). When ANY expert of this layer
         // has no bank (e.g. the safetensors NVFP4 container), compute the whole
@@ -3372,12 +3615,12 @@ impl Inkling2Loop {
         rocm0.inkling2_l2_clip_inplace(q_dev.storage().as_ref(), layer.q_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.qk_l2_clip_threshold, seq, nq, hd)?;
         rocm0.inkling2_l2_clip_inplace(wr_dev.storage().as_ref(), layer.rel_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.rel_l2_clip_threshold, seq, nq, layer.d_rel)?;
         #[cfg_attr(not(test), allow(unused))]
-        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+        let sub_dump_call = if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
             let _ = std::fs::create_dir_all(&dir);
             use std::sync::atomic::{AtomicUsize, Ordering};
             static SUB_CALL: AtomicUsize = AtomicUsize::new(0);
             let call = SUB_CALL.fetch_add(1, Ordering::Relaxed);
-            for (nm, t) in [("qclip", &q_dev), ("relclip", &wr_dev), ("sinks", &sinks_dev)] {
+            for (nm, t) in [("qclip", &q_dev), ("relclip", &wr_dev), ("sinks", &sinks_dev), ("gate", &gate_dev)] {
                 match t.to_vec_f32() {
                     Ok(v) => {
                         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -3386,7 +3629,16 @@ impl Inkling2Loop {
                     Err(e) => eprintln!("[subdump-fail] l{layer_idx} {nm}: {e}"),
                 }
             }
-        }
+            for (nm, st) in [("kclip", k_conv.as_ref()), ("vnorm", v_normed.as_ref())] {
+                if let Ok(v) = st.to_cpu_vec_f32() {
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
+                }
+            }
+            Some((dir, call))
+        } else {
+            None
+        };
 
         let rel_proj_t_ref = layer.rel_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("rel_proj_dev".into()))?;
         let kv_len = arena.len;
@@ -3421,40 +3673,47 @@ impl Inkling2Loop {
         } else {
             rocm0.synchronize();
             let rocm1 = grim_backend_rocm::RocmDevice::shared(arena.ordinal);
-            let q1 = rocm1.from_cpu(&q_dev.to_vec_f32()?, &Shape::new(vec![seq, nq, hd]), grim_tensor::DType::F32)?;
-            let rq1 = rocm1.from_cpu(&wr_dev.to_vec_f32()?, &Shape::new(vec![seq, nq, layer.d_rel]), grim_tensor::DType::F32)?;
-            let mut rpt = vec![0.0f32; layer.rel_extent * layer.d_rel];
-            for d in 0..layer.d_rel {
-                for e in 0..layer.rel_extent {
-                    rpt[e * layer.d_rel + d] = layer.rel_proj[d * layer.rel_extent + e];
-                }
-            }
-            let rp1 = rocm1.from_cpu(&rpt, &Shape::new(vec![layer.rel_extent, layer.d_rel]), grim_tensor::DType::F32)?;
-            let s1 = rocm1.from_cpu(&sinks_dev.to_vec_f32()?, &Shape::new(vec![seq, nq]), grim_tensor::DType::F32)?;
+            let q1 = p2p_copy_f32_storage(base_ord, &rocm1, arena.ordinal, q_dev.storage().as_ref(), &Shape::new(vec![seq, nq, hd]))?;
+            let rq1 = p2p_copy_f32_storage(base_ord, &rocm1, arena.ordinal, wr_dev.storage().as_ref(), &Shape::new(vec![seq, nq, layer.d_rel]))?;
+            let rp1_fallback;
+            let rp1_ref: &dyn grim_tensor::BackendStorage = if let Some(ref cached) = layer.rel_proj_dev_gpu1 {
+                cached.as_ref()
+            } else {
+                rp1_fallback = p2p_copy_f32_storage(base_ord, &rocm1, arena.ordinal, rel_proj_t_ref, &Shape::new(vec![layer.rel_extent, layer.d_rel]))?;
+                rp1_fallback.as_ref()
+            };
+            let s1 = p2p_copy_f32_storage(base_ord, &rocm1, arena.ordinal, sinks_dev.storage().as_ref(), &Shape::new(vec![seq, nq]))?;
             let (out1, _) = if arena.is_k8v4 {
                 rocm1.qkv_attention_inkling2_k8v4(
                     q1.as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
-                    Some(rq1.as_ref()), Some(rp1.as_ref()), Some(s1.as_ref()),
+                    Some(rq1.as_ref()), Some(rp1_ref), Some(s1.as_ref()),
                     nkv, kv_len, cache_offset, layer.d_rel, layer.rel_extent, &out_shape,
                 )?
             } else if arena.is_f32 {
                 rocm1.qkv_attention_inkling2_f32(
                     q1.as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
-                    Some(rq1.as_ref()), Some(rp1.as_ref()), Some(s1.as_ref()),
+                    Some(rq1.as_ref()), Some(rp1_ref), Some(s1.as_ref()),
                     nkv, kv_len, cache_offset, window, layer.d_rel, layer.rel_extent, &out_shape,
                 )?
             } else {
                 rocm1.qkv_attention_inkling2_f16(
                     q1.as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
-                    Some(rq1.as_ref()), Some(rp1.as_ref()), Some(s1.as_ref()),
+                    Some(rq1.as_ref()), Some(rp1_ref), Some(s1.as_ref()),
                     nkv, kv_len, cache_offset, window, layer.d_rel, layer.rel_extent, &out_shape,
                 )?
             };
             rocm1.synchronize();
-            let out_host = out1.to_cpu_vec_f32()?;
-            rocm0.from_cpu(&out_host, &Shape::new(vec![seq, nq * hd]), grim_tensor::DType::F32)?
+            p2p_copy_f32_storage(arena.ordinal, rocm0, base_ord, out1.as_ref(), &Shape::new(vec![seq, nq * hd]))?
         };
 
+        #[cfg_attr(not(test), allow(unused))]
+        if let Some((ref dir, call)) = sub_dump_call {
+            rocm0.synchronize();
+            if let Ok(v) = attn_st.to_cpu_vec_f32() {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_attnraw.f32")), bytes);
+            }
+        }
         #[cfg_attr(not(test), allow(unused))]
         if layer.is_full {
             if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
@@ -3501,7 +3760,7 @@ impl Inkling2Loop {
         // ...): verified against the HF reference dequant (old/inkling2-ref/hf_l0_e0_w13.npy,
         // hf row r == packed row 2r). Default interleaved; GRIM_INKLING2_W13_INTERLEAVED=0
         // opts out for non-interleaved containers (e.g. converted GGUFs).
-        let interleaved_w13 = std::env::var("GRIM_INKLING2_W13_INTERLEAVED").as_deref() != Ok("0");
+        let interleaved_w13 = self.w13_interleaved();
 
         // Router logits [seq, E] on GPU 0 -> tiny [seq * 128] D2H for top-k bucketing
         let rw_t = self.layers[layer_idx].router_w_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("router_w_t_dev".into()))?;
@@ -3587,10 +3846,16 @@ impl Inkling2Loop {
         }
 
         let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+        let base_ord = match self.device {
+            Device::Rocm(o) => o as usize,
+            _ => 0,
+        };
 
-        // Prepare GPU 1 input host copy ONLY if GPU 1 has active experts
-        let x_for_gpu1 = if !gpu1_jobs.is_empty() {
-            Some(x_dev.to_cpu_vec_f32()?)
+        // P2P-copy x_dev from GPU 0 -> GPU 1 ONLY if GPU 1 has active experts (zero host bounce)
+        let x1_dev_opt = if let Some(Device::Rocm(ord1)) = gpu1_dev_opt {
+            rocm0.synchronize();
+            let rocm1 = grim_backend_rocm::RocmDevice::shared(ord1 as usize);
+            Some(p2p_copy_f32_storage(base_ord, &rocm1, ord1 as usize, x_dev, &Shape::new(vec![seq, hidden]))?)
         } else {
             None
         };
@@ -3650,17 +3915,16 @@ impl Inkling2Loop {
             Ok(())
         };
 
-        let out1_host: Option<Vec<f32>> = std::thread::scope(|s| {
-            let h1 = if let (Some(d1), Some(x1_h)) = (&gpu1_dev_opt, &x_for_gpu1) {
+        let out1_on_gpu0: Option<Box<dyn grim_tensor::BackendStorage>> = std::thread::scope(|s| {
+            let h1 = if let (Some(d1), Some(x1_dev)) = (&gpu1_dev_opt, &x1_dev_opt) {
                 let Device::Rocm(ord1) = *d1 else { return None };
                 let jobs1 = &gpu1_jobs;
-                Some(s.spawn(move || -> Option<Vec<f32>> {
+                Some(s.spawn(move || -> Option<Box<dyn grim_tensor::BackendStorage>> {
                     let rocm1 = grim_backend_rocm::RocmDevice::shared(ord1 as usize);
-                    let x1_dev = rocm1.from_cpu(x1_h, &Shape::new(vec![seq, hidden]), grim_tensor::DType::F32).ok()?;
                     let o1_dev = rocm1.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32).ok()?;
                     run_bank_on_dev(&rocm1, d1, x1_dev.as_ref(), o1_dev.as_ref(), jobs1).ok()?;
                     rocm1.synchronize();
-                    o1_dev.to_cpu_vec_f32().ok()
+                    p2p_copy_f32_storage(ord1 as usize, rocm0, base_ord, o1_dev.as_ref(), &Shape::new(vec![seq, hidden])).ok()
                 }))
             } else {
                 None
@@ -3669,8 +3933,7 @@ impl Inkling2Loop {
             h1.and_then(|h| h.join().ok().flatten())
         });
 
-        if let Some(v1) = out1_host {
-            let v1_dev = rocm0.from_cpu(&v1, &Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+        if let Some(v1_dev) = out1_on_gpu0 {
             rocm0.inkling2_add_inplace(out0_dev.as_ref(), v1_dev.as_ref(), seq * hidden)?;
         }
         Ok(out0_dev)
