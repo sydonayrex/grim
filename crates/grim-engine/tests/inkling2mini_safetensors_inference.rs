@@ -40,16 +40,17 @@ fn inkling2mini_safetensors_load_and_generate() {
     eprintln!("[test-step] prompt tokens: {ids:?}");
     assert!(!ids.is_empty(), "empty tokenization");
 
-    let mut tokens = ids.clone();
     let mut out_tokens = Vec::new();
     let max_steps: usize = std::env::var("GRIM_INKLING2_STEPS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8);
+    let mut session = model.new_session();
+    let mut next_input = ids.clone();
+    let mut next_pos_start = 0u32;
     for step in 0..max_steps {
-        let n = tokens.len();
-        let (input, pos) = seq_tensors(&tokens);
-        let mut session = model.new_session();
+        let n = next_input.len();
+        let (input, pos) = seq_tensors_at(&next_input, next_pos_start);
         let logits = model
             .forward(session.as_mut(), &input, &pos, &[])
             .expect("forward");
@@ -57,9 +58,19 @@ fn inkling2mini_safetensors_load_and_generate() {
         let vocab = row.len() / n;
         assert!(row.iter().all(|v| v.is_finite()), "non-finite logits at step {step}");
         let last = &row[(n - 1) * vocab..];
+        // top-5 decoded for calibration diagnosis
+        let mut top: Vec<usize> = (0..vocab).collect();
+        top.sort_by(|a, b| last[*b].partial_cmp(&last[*a]).unwrap());
+        top.truncate(5);
+        let pretty: Vec<String> = top
+            .iter()
+            .map(|&t| format!("{}:{:?}", t, tokenizer.decode(&[t as u32])))
+            .collect();
+        eprintln!("[top5 step {step}] {}", pretty.join("  "));
         let next = argmax(last);
         out_tokens.push(next);
-        tokens.push(next);
+        next_pos_start += n as u32;
+        next_input = vec![next];
         eprintln!("[decode {step}] next={next}");
         if Some(next) == eos {
             break;
@@ -70,10 +81,10 @@ fn inkling2mini_safetensors_load_and_generate() {
     assert!(!out_tokens.is_empty());
 }
 
-fn seq_tensors(tokens: &[u32]) -> (Tensor, Tensor) {
+fn seq_tensors_at(tokens: &[u32], start_pos: u32) -> (Tensor, Tensor) {
     let n = tokens.len();
     let ids_f32: Vec<f32> = tokens.iter().map(|&t| t as f32).collect();
-    let pos_f32: Vec<f32> = (0..n as u32).map(|p| p as f32).collect();
+    let pos_f32: Vec<f32> = (start_pos..start_pos + n as u32).map(|p| p as f32).collect();
     let input = grim_backend_cpu::cpu_tensor(ids_f32, Shape::new(vec![n]));
     let pos = grim_backend_cpu::cpu_tensor(pos_f32, Shape::new(vec![n]));
     (input, pos)

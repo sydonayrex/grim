@@ -415,10 +415,16 @@ pub(crate) fn compute_auto_chunk_size_for_vram_after_kv(
 /// Env vars the >=128k long-context auto-profile would set. Any of these being
 /// already present in the environment disables the profile (least-surprise:
 /// explicit user configuration always wins — see the GRIM_KV_ARENA rule).
-/// NOTE: `GRIM_MTP_DRAFT_CHAIN` is deliberately NOT in the profile — with it
-/// set, a 134k-token prefill dies silently at prefill start (rc=1, zero
-/// prefill chunks; isolated by A/B against the identical 6-var config, which
-/// completes). Manual-only until that defect is root-caused.
+/// NOTE: `GRIM_MTP_DRAFT_CHAIN` is deliberately NOT in the profile. The
+/// originally-reported defect was misread as "prefill-start death": the log
+/// evidence (/tmp/auto.log, 2026-11-27 13:34) shows the FULL prefill (134,278
+/// tokens) and decode completed, then the process exited rc=1 silently after
+/// the final summary — a TEARDOWN-time failure. On the chunk-512 binary
+/// (86f9eb99+) two fresh DC=1 runs at 130,886 and 134,278 tokens completed
+/// rc=0; `NextnDecodeGraph` now has an ordered Drop (event sync -> device
+/// sync -> graph evict -> event destroy -> pinned free, loud breadcrumbs).
+/// Manual-only until one clean post-fix reproduction of the rc=1 is either
+/// observed (breadcrumbs will name the failing HIP call) or ruled out.
 pub(crate) const LONGCTX_PROFILE_VARS: [&str; 7] = [
     "GRIM_KV_ARENA",
     "GRIM_SPLIT_LAYERS",
@@ -2217,10 +2223,18 @@ pub async fn cmd_run(
         } else if mtp_mode == "on"
             && std::env::var("GRIM_SCORE_MTP_EVAL").as_deref() != Ok("1")
         {
-            return Err(grim_core::error::Error::Config(
-                "GRIM_MTP=on but native MTP is unavailable for this model/run (no loaded nextn block)"
-                    .into(),
-            ));
+            if model.config().name() == "inkling2_loop" {
+                eprintln!(
+                    "[grim] Native MTP: GRIM_MTP=on requested (e.g. via longctx-profile), \
+                     but Inkling2Loop GGUF has no inline nextn block; continuing with native decode."
+                );
+                model
+            } else {
+                return Err(grim_core::error::Error::Config(
+                    "GRIM_MTP=on but native MTP is unavailable for this model/run (no loaded nextn block)"
+                        .into(),
+                ));
+            }
         } else {
             model
         }
@@ -3499,6 +3513,10 @@ pub async fn cmd_run(
                     tok.token_to_id.get("<|im_end|>").copied(),
                     tok.token_to_id.get("<|endoftext|>").copied(),
                     tok.token_to_id.get("</s>").copied(),
+                    // the tokenizer's authoritative EOS may differ from the
+                    // hardcoded ChatML trio above (e.g. Inkling's
+                    // `<|content_model_end_sampling|>`)
+                    tok.eos_token_id,
                 ]
                 .into_iter()
                 .flatten()

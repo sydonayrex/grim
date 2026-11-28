@@ -235,6 +235,49 @@ impl GgufTokenizer {
             .or_else(|| token_to_id.get("<bos>"))
             .copied();
 
+        // Sibling HF files refine the defaults above: `tokenizer_config.json`
+        // carries the AUTHORITATIVE eos/bos tokens (the fallback chain can land on
+        // a model's pad token — e.g. Inkling's `<|endoftext|>` is its pad while its
+        // real EOS is `<|content_model_end_sampling|>`), and the chat template
+        // lives in `chat_template.jinja` or `tokenizer_config.json.chat_template`.
+        // Without it the caller skips templating entirely and feeds an
+        // off-distribution raw prompt.
+        let sibling = |name: &str| {
+            let p = std::path::Path::new(path)
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join(name);
+            std::fs::read_to_string(&p).ok()
+        };
+        let config: Option<serde_json::Value> =
+            sibling("tokenizer_config.json").and_then(|c| serde_json::from_str(&c).ok());
+        // HF serializes special tokens either as strings or as
+        // `{"content": "..."}` objects.
+        let special_str = |v: Option<&serde_json::Value>| -> Option<String> {
+            match v? {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Object(o) => o.get("content").and_then(|c| c.as_str()).map(String::from),
+                _ => None,
+            }
+        };
+        let eos_from_config = config
+            .as_ref()
+            .and_then(|c| special_str(c.get("eos_token")))
+            .and_then(|t| token_to_id.get(&t).copied());
+        let eos_token_id = eos_from_config.or(eos_token_id);
+        let bos_from_config = config
+            .as_ref()
+            .and_then(|c| special_str(c.get("bos_token")))
+            .and_then(|t| token_to_id.get(&t).copied());
+        let bos_token_id = bos_from_config.or(bos_token_id);
+        let chat_template = sibling("chat_template.jinja").or_else(|| {
+            config
+                .as_ref()
+                .and_then(|c| c.get("chat_template"))
+                .and_then(|t| t.as_str())
+                .map(String::from)
+        });
+
         Ok(Self {
             tokens: id_to_token,
             token_to_id,
@@ -250,7 +293,7 @@ impl GgufTokenizer {
             bos_token_id,
             add_bos_token: false,
             unk_token_id,
-            chat_template: None,
+            chat_template,
             architecture: None,
             added_tokens: hf_added,
         })
@@ -1327,10 +1370,35 @@ pub fn sanitize_jinja_template(template: &str) -> String {
     // Transform `is string` → a permissive test for string values.
     result = result.replace("is string", "is matching(\".*\")");
 
-    // Strip filter keyword arguments like `tojson(ensure_ascii=False)`.
+    // Strip filter keyword arguments like `tojson(ensure_ascii=False)` or
+    // `tojson(sort_keys=true, separators=(",", ":"))` using balanced-paren matching.
     while let Some(pos) = result.find("tojson(") {
-        if let Some(end) = result[pos..].find(')') {
-            result.replace_range(pos..pos + end + 1, "tojson");
+        let bytes = result.as_bytes();
+        let mut depth = 0usize;
+        let mut in_quote: Option<u8> = None;
+        let mut end_idx = None;
+        for (offset, &b) in bytes[pos + "tojson".len()..].iter().enumerate() {
+            if let Some(q) = in_quote {
+                if b == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end_idx = Some(pos + "tojson".len() + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end_idx {
+            result.replace_range(pos..=end, "tojson");
         } else {
             break;
         }
@@ -2745,5 +2813,58 @@ mod gemma4_tokenizer_tests {
             split_on_qwen2_pretokenize("a  \nb"),
             vec!["a", "  \n", "b"]
         );
+    }
+}
+
+#[cfg(test)]
+mod hf_siblings_tests {
+    use super::*;
+
+    /// from_hf_json must refine eos/bos from sibling tokenizer_config.json and
+    /// pick up the chat template from chat_template.jinja — the bare
+    /// tokenizer.json fallback chain can land on a model's PAD token (Inkling:
+    /// `<|endoftext|>` is pad, real EOS is `<|content_model_end_sampling|>`).
+    #[test]
+    fn from_hf_json_reads_sibling_config_and_template() {
+        let dir = std::env::temp_dir().join(format!("grim_tok_sib_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tj = dir.join("tokenizer.json");
+        std::fs::write(
+            &tj,
+            r#"{
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"<|endoftext|>": 0, "<|content_model_end_sampling|>": 1, "hello": 2, " world": 3},
+                    "merges": []
+                },
+                "added_tokens": []
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"eos_token": "<|content_model_end_sampling|>", "pad_token": "<|endoftext|>"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("chat_template.jinja"),
+            "{% for m in messages %}<|message_{{m.role}}|>{{m['content']}}<|end_message|>{% endfor %}",
+        )
+        .unwrap();
+
+        let tok = GgufTokenizer::from_hf_json(tj.to_str().unwrap()).unwrap();
+        assert_eq!(tok.eos_token_id, Some(1), "EOS must come from tokenizer_config.json, not the <|endoftext|>-first fallback");
+        assert_eq!(tok.chat_template.as_deref(), Some("{% for m in messages %}<|message_{{m.role}}|>{{m['content']}}<|end_message|>{% endfor %}"));
+
+        // and the template renders through the standard path
+        let out = render_chat_template(
+            tok.chat_template.as_deref().unwrap(),
+            &[ChatMessage { role: "user".into(), content: "hi".into(), name: None, tool_calls: None, tool_call_id: None }],
+            false, "", "", None, None,
+        )
+        .unwrap();
+        assert_eq!(out, "<|message_user|>hi<|end_message|>");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
