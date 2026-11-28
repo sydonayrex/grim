@@ -10371,6 +10371,67 @@ extern "C" __global__ void grim_inkling2_block_attn(
     }
 }
 
+// ─── Inkling-2-Mini f32 SIMT attention (full precision KV) ─────────────
+// One block per (query position, head); blockDim = head_dim threads, one
+// channel each. Scores in dynamic shared memory. f32 K/V + f32 math — the
+// precision path for models whose block-state pooling is near-tie sensitive.
+extern "C" __global__ void grim_inkling2_attn_f32(
+    const float* __restrict__ q,          // [seq, nq, hd]
+    const float* __restrict__ k,          // [kv_len, nkv, hd]
+    const float* __restrict__ v,
+    const float* __restrict__ rel_q,      // nullable [seq, nq, d_rel]
+    const float* __restrict__ rel_proj_t, // nullable [extent, d_rel]
+    const float* __restrict__ sinks,      // nullable [seq, nq]
+    float* __restrict__ out,              // [seq, nq, hd]
+    int nq, int nkv, int hd, int seq, int kv_len, int cache_offset,
+    int window, int d_rel, int extent, float inv_sqrt_d
+) {
+    const int qi = blockIdx.x;
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (qi >= seq || h >= nq) return;
+    const int kvh = h / (nq / nkv);
+    extern __shared__ float smem[];
+    float* scores = smem;
+    const float qv = q[((long long)qi * nq + h) * hd + tid];
+    for (int t = tid; t < kv_len; t += blockDim.x) {
+        const float* kr = k + ((long long)t * nkv + kvh) * hd;
+        float dot = 0.0f;
+        for (int dd = 0; dd < hd; ++dd) dot += q[((long long)qi * nq + h) * hd + dd] * kr[dd];
+        float z = dot * inv_sqrt_d;
+        const int dist = (cache_offset + qi) - t;
+        if (rel_q != nullptr && rel_proj_t != nullptr && dist >= 0 && dist < extent) {
+            const float* rq = rel_q + ((long long)qi * nq + h) * d_rel;
+            const float* rp = rel_proj_t + (long long)dist * d_rel;
+            float rb = 0.0f;
+            for (int dd = 0; dd < d_rel; ++dd) rb += rq[dd] * rp[dd];
+            z += rb;
+        }
+        if (window > 0 && dist >= window) z = -1e30f;
+        scores[t] = z;
+    }
+    __syncthreads();
+    __shared__ float mx;
+    __shared__ float sm;
+    if (tid == 0) {
+        float m = -1e30f;
+        for (int t = 0; t < kv_len; ++t) m = (scores[t] > m) ? scores[t] : m;
+        float sk = (sinks != nullptr) ? sinks[(long long)qi * nq + h] : -1e30f;
+        mx = (sk > m) ? sk : m;
+        float sum = (sinks != nullptr) ? expf(sk - mx) : 0.0f;
+        for (int t = 0; t < kv_len; ++t) sum += expf(scores[t] - mx);
+        sm = sum;
+    }
+    __syncthreads();
+    const float inv = 1.0f / sm;
+    float acc = 0.0f;
+    for (int t = tid; t < kv_len; t += blockDim.x) {
+        float w = (scores[t] <= -1e29f) ? 0.0f : expf(scores[t] - mx) * inv;
+        acc += w * v[((long long)t * nkv + kvh) * hd + tid];
+    }
+    out[((long long)qi * nq + h) * hd + tid] = acc;
+}
+
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
