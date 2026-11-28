@@ -388,10 +388,23 @@ unsafe extern "C" {
         stream: *mut c_void,
         flags: u32,
     ) -> HipErrorT;
+    #[link_name = "hipStreamGetCaptureInfo"]
+    pub fn hip_stream_get_capture_info_ffi(
+        stream: *mut c_void,
+        status: *mut i32,
+        p_id: *mut u64,
+    ) -> HipErrorT;
 }
 pub unsafe fn hipGraphUpload(exec: *mut c_void, stream: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipGraphUpload(exec as _, stream as _) as HipErrorT }
 }
+/// Query HIP capture state (0=none, 1=active, 2=invalidated).
+pub unsafe fn hipStreamGetCaptureInfo(stream: *mut c_void) -> (HipErrorT, i32) {
+    let mut status: i32 = 0;
+    let err = unsafe { hip_stream_get_capture_info_ffi(stream, &mut status, std::ptr::null_mut()) };
+    (err, status)
+}
+
 pub unsafe fn hipStreamBeginCapture(stream: *mut c_void, mode: u32) -> HipErrorT {
     unsafe { ffi::hipStreamBeginCapture(stream as _, mode as _) as HipErrorT }
 }

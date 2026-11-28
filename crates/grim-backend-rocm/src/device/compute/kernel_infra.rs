@@ -9,6 +9,22 @@ use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{BackendStorage, Shape};
 
+/// Env-gated capture-state probe: log the HIP capture status of `stream`
+/// tagged with the raw seam that just ran. `GRIM_CAPTURE_STATE_TRACE=1`.
+/// `status == 2` (Invalidated) means an EARLIER op poisoned the capture; the
+/// launch reporting 901 is only the messenger.
+#[inline]
+pub fn trace_capture_state(tag: &str, stream: *mut std::ffi::c_void) {
+    if std::env::var_os("GRIM_CAPTURE_STATE_TRACE").is_none() {
+        return;
+    }
+    let (err, status) = unsafe { crate::device::handles::hipStreamGetCaptureInfo(stream) };
+    if err as i32 != 0 || status != 0 {
+        eprintln!("[cap-state] {tag}: status={status} hip_err={err}");
+        let _ = tag;
+    }
+}
+
 use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{
@@ -779,7 +795,10 @@ impl RocmDevice {
         block: HipDim3,
         args: &mut [*mut c_void],
     ) -> Result<*mut c_void> {
-        self.launch_compute_kernel_with_solution(entry, grid, block, args, None, 0)
+        trace_capture_state("launch enter", self.active_stream());
+        let r = self.launch_compute_kernel_with_solution(entry, grid, block, args, None, 0);
+        trace_capture_state("launch exit", self.active_stream());
+        r
     }
 
     /// JIT compile source or fetch cached binary.
@@ -1307,6 +1326,7 @@ impl RocmDevice {
                     (std::ptr::null_mut(), std::ptr::null_mut())
                 };
                 let args_ptr = args.as_mut_ptr();
+                trace_capture_state("pre-launch (cached)", stream);
                 check_hip("hipModuleLaunchKernel (cached)", unsafe {
                     hipModuleLaunchKernel(
                         func,
@@ -1322,6 +1342,7 @@ impl RocmDevice {
                         std::ptr::null_mut(),
                     )
                 })?;
+                trace_capture_state("post-launch (cached)", stream);
                 self.launch_counter.fetch_add(1, Ordering::Relaxed);
                 record_kernel_route(entry);
                 if timed {

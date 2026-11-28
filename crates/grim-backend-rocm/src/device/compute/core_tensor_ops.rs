@@ -51,12 +51,16 @@ impl CoreTensorOps for RocmDevice {
 
         // If a graph-capture session is active, record an async memset on the capture stream; otherwise enqueue async on the
         // active stream so zeroing stays stream-ordered instead of blocking the host (the old default-stream hipMemset was a device-wide serialization point).
-        let res = match self.active_capture_stream() {
+        let (res, seam_stream) = match self.active_capture_stream() {
             Some(capture_stream) => unsafe {
-                hipMemsetAsync(dev_ptr_void, 0, storage.bytes, capture_stream)
+                (hipMemsetAsync(dev_ptr_void, 0, storage.bytes, capture_stream), capture_stream)
             },
-            None => unsafe { hipMemsetAsync(dev_ptr_void, 0, storage.bytes, self.active_stream()) },
+            None => {
+                let stream = self.active_stream();
+                (unsafe { hipMemsetAsync(dev_ptr_void, 0, storage.bytes, stream) }, stream)
+            }
         };
+        crate::device::compute::kernel_infra::trace_capture_state("zeros(memsetAsync)", seam_stream);
 
         if res != hipSuccess {
             // Free on failure

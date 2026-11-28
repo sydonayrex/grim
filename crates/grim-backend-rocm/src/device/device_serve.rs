@@ -674,15 +674,17 @@ impl MemoryOps for RocmDevice {
         }
         let dst_ptr = unsafe { dst_ptr.add(dst_byte_offset) };
         let src_ptr = unsafe { src_ptr.add(src_byte_offset) };
+        let seam_stream = self.active_stream();
         let st = unsafe {
             hipMemcpyAsync(
                 dst_ptr,
                 src_ptr,
                 count,
                 HipMemcpyKind::DeviceToDevice,
-                self.active_stream(),
+                seam_stream,
             )
         };
+        crate::device::compute::kernel_infra::trace_capture_state("copy_bytes_into(D2D)", seam_stream);
         if st != hipSuccess {
             let st_sync =
                 unsafe { hipMemcpy(dst_ptr, src_ptr, count, HipMemcpyKind::DeviceToDevice) };
