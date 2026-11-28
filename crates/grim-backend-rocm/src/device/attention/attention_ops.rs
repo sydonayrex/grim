@@ -3320,6 +3320,55 @@ impl RocmDevice {
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
+    /// Grouped NVFP4 MoE GEMV (`grim_nvfp4_moe_grouped`): per-k_top-slot expert
+    /// GEMV over a contiguous per-GPU bank with on-device expert dispatch.
+    /// `a_f32` is F32 activations [k_top or 1, k]; `slot_scale[s]` folds the
+    /// per-expert second-level NVFP4 scale (amax/2688).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_nvfp4_moe_grouped(
+        &self,
+        a_f32: &dyn BackendStorage,
+        b_bank: &dyn BackendStorage,
+        expert_ids: &dyn BackendStorage,
+        expert_weights: &dyn BackendStorage,
+        expert_map: &dyn BackendStorage,
+        slot_scale: &dyn BackendStorage,
+        out_buf: &dyn BackendStorage,
+        k_top: usize,
+        n: usize,
+        k: usize,
+        input_per_expert: bool,
+        scatter_add: bool,
+        s2: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let mut aptr = as_rocm(a_f32)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: a ptr".into()))?;
+        let mut bptr = as_rocm(b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: b ptr".into()))?;
+        let mut iptr = as_rocm(expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: ids ptr".into()))?;
+        let mut wptr = as_rocm(expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: wts ptr".into()))?;
+        let mut mptr = as_rocm(expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: map ptr".into()))?;
+        let mut sptr = as_rocm(slot_scale)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: scale ptr".into()))?;
+        let mut optr = as_rocm(out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: out ptr".into()))?;
+        let mut kt_i = k_top as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut ipe_i = if input_per_expert { 1i32 } else { 0i32 };
+        let mut sa_i = if scatter_add { 1i32 } else { 0i32 };
+        let mut s2_f = s2;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_nvfp4_moe_grouped",
+            crate::HipDim3::new(n as u32, k_top as u32, 1),
+            crate::HipDim3::new(128, 1, 1),
+            &mut [
+                arg(&mut aptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
+                arg(&mut mptr), arg(&mut sptr), arg(&mut optr),
+                arg(&mut kt_i), arg(&mut n_i), arg(&mut k_i),
+                arg(&mut ipe_i), arg(&mut sa_i), arg(&mut s2_f),
+            ],
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
     /// Static short-conv on GPU, updating `state [k-1, dim]` in-place.
     #[allow(clippy::too_many_arguments)]
     pub fn inkling2_sconv_static(
