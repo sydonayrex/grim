@@ -10433,6 +10433,149 @@ fn dev_for_glm4_moe_lite(m: &Glm4MoeLite) -> Result<Arc<Dev>> {
     }
 }
 
+
+/// Carve-arena size for one captured decode step (per-op launcher outputs,
+/// pooled block states/messages, hidden states). 256 MiB is ~10x the measured
+/// step churn; carve offsets reset per step so this is a high-water bound.
+const INKLING2_STEP_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+
+impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
+    fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph> {
+        if !decode_graph_enabled() {
+            return Err(grim_core::error::Error::Backend("decode graph disabled by env".into()));
+        }
+        let ord = self
+            .capture_preconditions()
+            .map_err(|e| e)?;
+        let dev = grim_backend_rocm::RocmDevice::shared(ord);
+        let stream = dev
+            .get_stream_from_pool(0)
+            .ok_or_else(|| grim_core::error::Error::Backend("no stream in pool".into()))?;
+
+        let hidden = self.cfg.hidden_size;
+        let n_q = self.cfg.num_attention_heads * self.cfg.head_dim;
+        let n_k = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let inter = self.cfg.moe_intermediate_size;
+        let vocab = self.cfg.unpadded_vocab_size.max(1);
+        let ctx = max_ctx.max(1);
+        let nh = self.cfg.num_attention_heads;
+        // One buffer set per (layer, pass) application slot; KV arenas are NOT
+        // used (the model keeps its own Inkling2GpuKvArena buffers).
+        let apps = self.total_slots();
+
+        let mut buffers = DecodeGraphBuffers::allocate(
+            &dev,
+            apps,
+            hidden,
+            n_q,
+            n_q,
+            n_k,
+            n_k,
+            inter,
+            ctx,
+            vocab,
+            nh,
+            batch,
+            self.cfg.n_routed_experts,
+            self.cfg.num_experts_per_tok,
+            0,
+            0,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(format!("graph pool alloc: {e}")))?;
+
+        // Step carve arena: every allocation made inside the capture bracket
+        // (launcher outputs, pooled messages, hidden states) carves from here
+        // (see grim_backend_rocm::memory::storage capture-scratch hook).
+        let scratch = grim_backend_rocm::RocmStorage::alloc_gpu(
+            &grim_tensor::Shape::new(vec![INKLING2_STEP_SCRATCH_BYTES]),
+            grim_tensor::DType::U8,
+            &dev.allocator_handle(),
+            ord,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 step scratch: {e}")))?;
+        buffers.inkling_step_scratch = Some(scratch);
+
+        // Attention scalars: [2] i32 (kv_len, cache_offset) — but routed as the
+        // model's own graph-state scalars via attach; this buffers mirror is a
+        // fallback for the launcher signature (same device memory).
+        let scalars = grim_backend_rocm::RocmStorage::alloc_gpu(
+            &grim_tensor::Shape::new(vec![8]),
+            grim_tensor::DType::U8,
+            &dev.allocator_handle(),
+            ord,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 scalars: {e}")))?;
+        buffers.inkling_attn_scalars = Some(scalars);
+
+        Ok(DecodeGraph::new(&dev, buffers, stream))
+    }
+
+    fn forward_capture(&self, graph: &mut DecodeGraph, token_id: u32) -> Result<()> {
+        // warmup = !capturing (driver warmups execute; state restored after)
+        self.inkling2_forward_capture_step(graph, token_id, !graph.capturing)
+            .map_err(|e| e)
+    }
+
+    fn forward_replay(&self, graph: &mut DecodeGraph, token_id: u32) -> Result<()> {
+        if !graph.is_captured {
+            return Err(grim_core::error::Error::Backend("inkling2 replay: not captured".into()));
+        }
+        // Stage the token + per-slot attention scalars (H2D outside the bracket).
+        let ord = graph
+            .buffers
+            .inkling_step_scratch
+            .as_ref()
+            .map(|st| st.device_ordinal())
+            .unwrap_or(0);
+        grim_backend_rocm::decode_graph_buffers::write_embedding_to_buffer(
+            &grim_backend_rocm::RocmDevice::shared(ord),
+            &graph.buffers.token_ids_dev,
+            token_id,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        self.inkling2_write_replay_scalars(graph)?;
+        graph.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))
+    }
+
+    /// Session KV/sconv state moves into the model's graph state; capture reads
+    /// it without a session handle.
+    fn attach_decode_graph_arenas(
+        &self,
+        session: &mut dyn grim_core::session::SessionT,
+        buffers: &grim_backend_rocm::DecodeGraphBuffers,
+    ) -> Result<()> {
+        self.inkling2_attach_graph(session, buffers.max_ctx)
+    }
+
+    /// Restore on capture failure: slots move back into the session.
+    fn return_pending_adopted_kv_to_session(
+        &self,
+        session: &mut dyn grim_core::session::SessionT,
+    ) {
+        self.inkling2_return_graph(session);
+    }
+
+    fn return_adopted_kv_to_session(
+        &self,
+        _g: DecodeGraph,
+        session: &mut dyn grim_core::session::SessionT,
+        _adopted_mask: &[bool],
+        _saved_row0: &[(usize, Vec<u8>, Vec<u8>)],
+    ) {
+        self.inkling2_return_graph(session);
+    }
+
+    /// Capture uses the session's own KV arenas directly (moved into the model
+    /// graph state at attach), so copy-seeding is a no-op.
+    fn eager_kv_seed_sources<'a>(
+        &self,
+        _session: &'a dyn grim_core::session::SessionT,
+        _valid_rows: u32,
+    ) -> Result<Vec<Option<EagerKvSource<'a>>>> {
+        Ok(Vec::new())
+    }
+}
+
 impl DecodeGraphModel for Glm4MoeLite {
     fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph> {
         if !decode_graph_enabled() {

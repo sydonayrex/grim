@@ -2767,6 +2767,74 @@ impl RocmDevice {
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
+    /// Device-length variant of [`Self::qkv_attention_inkling2_f32`] for
+    /// decode-graph replay: `kv_seq_len`/`cache_offset` are read from a device
+    /// int buffer (`scalars_dev`: [0]=kv_len, [1]=cache_offset) written by an
+    /// async H2D outside the capture bracket, so the captured graph needs no
+    /// per-step node-param patching. `out_buf` is caller-provided (pool buffer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_attention_inkling2_f32_devlen(
+        &self,
+        q: &dyn BackendStorage,
+        k: &dyn BackendStorage,
+        v: &dyn BackendStorage,
+        rel_q: Option<&dyn BackendStorage>,
+        rel_proj_t: Option<&dyn BackendStorage>,
+        sinks: Option<&dyn BackendStorage>,
+        scalars_dev: &dyn BackendStorage,
+        out_buf: &mut dyn BackendStorage,
+        num_kv_heads: usize,
+        max_kv_len: usize,
+        window: Option<usize>,
+        d_rel: usize,
+        rel_extent: usize,
+        out_shape: &Shape,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let mut qptr = as_rocm(q)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: q ptr".into()))?;
+        let mut kptr = as_rocm(k)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: k ptr".into()))?;
+        let mut vptr = as_rocm(v)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: v ptr".into()))?;
+        let mut rqptr: u64 = match rel_q {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: rel_q ptr".into()))?,
+            None => 0,
+        };
+        let mut rpptr: u64 = match rel_proj_t {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: rel_proj ptr".into()))?,
+            None => 0,
+        };
+        let mut sptr: u64 = match sinks {
+            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: sink ptr".into()))?,
+            None => 0,
+        };
+        let mut scptr = as_rocm(scalars_dev)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: scalars ptr".into()))?;
+        let mut optr = as_rocm(out_buf)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: out ptr".into()))?;
+        let dims = out_shape.dims();
+        let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut win = window.unwrap_or(0) as i32;
+        let mut drel_i = d_rel as i32;
+        let mut rext = rel_extent as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let shared_mem_bytes = max_kv_len * std::mem::size_of::<f32>();
+        let stream = self.launch_compute_kernel_with_solution(
+            "grim_inkling2_attn_f32_devlen",
+            crate::HipDim3::new(seq_len as u32, num_heads as u32, 1),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr),
+                arg(&mut scptr), arg(&mut optr),
+                arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl),
+                arg(&mut win), arg(&mut drel_i), arg(&mut rext), arg(&mut isd),
+            ],
+            None,
+            shared_mem_bytes,
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
     /// Inkling-2-Mini fused ROCm attention over K8V4 (`Q8_1` K + `Q4_1` V) full-attention KV arena
     /// with optional `rel_logits` `[seq, nq, rel_extent]` and `sinks` `[seq, nq]`.
     /// Uses WMMA (`v_wmma_f32_16x16x16_f16_w32_gfx12`, plus optional Quest MinMax sparse prefill)

@@ -621,6 +621,11 @@ fn resolve_graph_model_inner<'a>(model: &'a dyn CausalLm, allow_speculative: boo
         .downcast_ref::<grim_models_transformer::HyV3>()
     {
         Some(m)
+    } else if let Some(m) = target
+        .as_any()
+        .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
+    {
+        Some(m)
     } else {
         grim_models_transformer::llama_wrapper_graph_model(target.as_any())
     }
