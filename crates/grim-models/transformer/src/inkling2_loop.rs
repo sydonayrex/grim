@@ -3203,6 +3203,14 @@ impl Inkling2Loop {
         }
         let k_lin = layer.wk.forward(k_in_dev)?;
         let v_lin = layer.wv.forward(v_in_dev)?;
+        #[cfg_attr(not(test), allow(unused))]
+        if layer.is_full {
+            if let (Some(dir), Ok(v)) = (std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from), k_lin.to_vec_f32()) {
+                let _ = std::fs::create_dir_all(&dir);
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join(format!("l{layer_idx}_klin.f32")), bytes);
+            }
+        }
         let ks_w = layer.k_conv_static_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_static_dev".into()))?;
         let vs_w = layer.v_conv_static_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_static_dev".into()))?;
         let k_st = slot.k_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_sconv_dev".into()))?;
@@ -3222,6 +3230,14 @@ impl Inkling2Loop {
         };
         slot.k_sconv_len = (slot.k_sconv_len + seq).min(hist);
         slot.v_sconv_len = (slot.v_sconv_len + seq).min(hist);
+        #[cfg_attr(not(test), allow(unused))]
+        if layer.is_full {
+            if let (Some(dir), Ok(v)) = (std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from), k_conv.to_cpu_vec_f32()) {
+                let _ = std::fs::create_dir_all(&dir);
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join(format!("l{layer_idx}_ksconv.f32")), bytes);
+            }
+        }
         rocm0.inkling2_l2_clip_inplace(k_conv.as_ref(), None, None, self.cfg.qk_l2_clip_threshold, seq, nkv, hd)?;
         let (v_normed, _) = rocm0.inkling2_rmsnorm(v_conv.as_ref(), None, seq * nkv, hd, self.cfg.rms_norm_eps)?;
 
@@ -5111,5 +5127,90 @@ mod tests {
         top.truncate(5);
         eprintln!("[cpu-probe] prefill top5: {:?}", top);
         assert!(top[0] == 200001, "cpu top-1 {} != HF 200001", top[0]);
+    }
+
+    /// Isolated kernel check: inkling2_block_attn on the REAL layer-0 inputs
+    /// (normed embed rows + HF attnconv dump + checkpoint mlp query) vs the
+    /// verified CPU formula. Env-gated; writes nothing.
+    #[test]
+    fn block_attn_real_inputs() {
+        if std::env::var("GRIM_GPU_TEST").is_err() {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1");
+            return;
+        }
+        let dir = "/drive/bigfast/grim/old/inkling2-ref";
+        let emb = std::fs::read(format!("{dir}/hf_embed_ids.npy")).unwrap();
+        let conv = std::fs::read(format!("{dir}/hfsub_attnconv.npy")).unwrap();
+        let q = std::fs::read(format!("{dir}/hf_l0_mlpq.npy")).unwrap();
+        // npy -> f32 (simple parser for our own dumps: skip 128-byte header)
+        let f32s = |b: &[u8]| -> Vec<f32> {
+            b[128..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect()
+        };
+        let xn = f32s(&emb);
+        let h2 = f32s(&conv);
+        let qv = f32s(&q);
+        // CPU formula (verified vs HF)
+        let h = 2304usize;
+        let rms = |v: &[f32]| -> Vec<f32> {
+            let ms = v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32;
+            v.iter().map(|x| x / (ms + 1e-6f32).sqrt()).collect()
+        };
+        let mut expect = vec![0.0f32; 20 * h];
+        for s in 0..20 {
+            let k0 = rms(&xn[s * h..(s + 1) * h]);
+            let k1 = rms(&h2[s * h..(s + 1) * h]);
+            let ks = [k0, k1];
+            let sc = (h as f32).sqrt().recip();
+            let mut z: Vec<f32> = ks.iter().map(|k| sc * k.iter().zip(&qv).map(|(a, b)| a * b).sum::<f32>()).collect();
+            let mx = z.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let ex: Vec<f32> = z.iter().map(|v| (v - mx).exp()).collect();
+            let sum: f32 = ex.iter().sum();
+            for (ki, k) in ks.iter().enumerate() {
+                for d in 0..h {
+                    expect[s * h + d] += ex[ki] / sum * k[d];
+                }
+            }
+            z.clear();
+        }
+        let dev = Device::Rocm(0);
+        let rocm = grim_backend_rocm::RocmDevice::shared(0);
+        let mk = |v: &[f32], shape: &[usize]| -> grim_tensor::Tensor {
+            grim_backend_cpu::cpu_tensor(v.to_vec(), Shape::new(shape.to_vec()))
+        };
+        let states = mk(&xn, &[1, 20, h]);
+        let cur = mk(&h2, &[20, h]);
+        let queries = mk(&qv, &[1, h]);
+        let st_dev = grim_nn::modules::move_to_device(&states, &dev).unwrap();
+        let cur_dev = grim_nn::modules::move_to_device(&cur, &dev).unwrap();
+        let q_dev = grim_nn::modules::move_to_device(&queries, &dev).unwrap();
+        let (out, _) = rocm
+            .inkling2_block_attn(
+                Some(st_dev.storage().as_ref()),
+                cur_dev.storage().as_ref(),
+                q_dev.storage().as_ref(),
+                1, 1, 20, h, 1e-6,
+            )
+            .unwrap();
+        let got = out.to_cpu_vec_f32().unwrap();
+        let max: f32 = expect.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        eprintln!("block_attn real-input maxdiff = {max}");
+        // control: n_blocks=0 (cur only) — isolates states-path vs cur-path
+        let (out0, _) = rocm
+            .inkling2_block_attn(None, cur_dev.storage().as_ref(), q_dev.storage().as_ref(), 0, 1, 20, h, 1e-6)
+            .unwrap();
+        let got0 = out0.to_cpu_vec_f32().unwrap();
+        // expected for cur-only: softmax over 1 state = identity on normed cur
+        let mut expect0 = vec![0.0f32; 20 * h];
+        for s in 0..20 {
+            let k1 = {
+                let v = &h2[s * h..(s + 1) * h];
+                let ms = v.iter().map(|x| x * x).sum::<f32>() / h as f32;
+                v.iter().map(|x| x / (ms + 1e-6f32).sqrt()).collect::<Vec<f32>>()
+            };
+            expect0[s * h..(s + 1) * h].copy_from_slice(&k1);
+        }
+        let max0: f32 = expect0.iter().zip(&got0).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        eprintln!("block_attn cur-only maxdiff = {max0}");
+        assert!(max < 1e-3 && max0 < 1e-3, "kernel diverges: full={max} cur-only={max0}");
     }
 }
