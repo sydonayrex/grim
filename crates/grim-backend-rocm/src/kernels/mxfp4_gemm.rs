@@ -1292,6 +1292,84 @@ grim_nvfp4_gemm_tiled(
     C[(size_t)row * N + col] = acc;
 }
 
+// 9. Grouped NVFP4 MoE GEMV (zero-host-sync expert dispatch): one CTA per
+// (k_top slot, output col), mirroring grim_dot4_iq4nl_q81_moe_grouped's
+// contract but decoding grim's 9-byte-per-16 NVFP4 plane layout.
+// A is F32 activations [k_top, K] (input_per_expert) or [1, K].
+// slot_scale[s] folds the per-expert second-level scale (amax/2688).
+// stage 1 (scatter_add=0): C[k_idx*N + col] = dot * slot_scale[slot]
+// stage 2 (scatter_add=1): atomicAdd(C[col], dot * slot_scale[slot] * expert_weights[k_idx] * s2)
+extern "C" __global__ void __launch_bounds__(128)
+grim_nvfp4_moe_grouped(
+    const float* __restrict__ A,                // [k_top or 1, K]
+    const unsigned char* __restrict__ B_bank,   // [slots, N, (K/16)*9]
+    const unsigned int* __restrict__ expert_ids,// [k_top]
+    const float* __restrict__ expert_weights,   // [k_top]
+    const int* __restrict__ expert_map,         // [n_expert] -> slot or -1
+    const float* __restrict__ slot_scale,       // [slots] second-level scale
+    float* __restrict__ C,
+    int k_top, int N, int K,
+    int input_per_expert, int scatter_add, float s2)
+{
+    const int col = blockIdx.x;
+    const int k_idx = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (k_idx >= k_top || col >= N) return;
+
+    const unsigned int e = expert_ids[k_idx];
+    const int slot = expert_map[e];
+    if (slot < 0) return;
+
+    const int blocks_per_col = K / 16;
+    const size_t col_bytes_stride = (size_t)blocks_per_col * 9;
+    const size_t expert_stride = (size_t)N * col_bytes_stride;
+    const unsigned char* b_col = B_bank + (size_t)slot * expert_stride + (size_t)col * col_bytes_stride;
+    const float* a_row = A + (input_per_expert ? (size_t)k_idx * K : 0);
+
+    float acc = 0.0f;
+    for (int b = tid; b < blocks_per_col; b += blockDim.x) {
+        const unsigned char* blk = b_col + (size_t)b * 9;
+        float scale = nvfp4_block_scale(blk[0]);
+        const unsigned char* codes = blk + 1;
+        const float* a_ptr = a_row + b * 16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned char c_byte = codes[i];
+            float w0 = nvfp4_decode_code(c_byte & 0x0F, scale);
+            float w1 = nvfp4_decode_code((c_byte >> 4) & 0x0F, scale);
+            acc += a_ptr[i * 2 + 0] * w0 + a_ptr[i * 2 + 1] * w1;
+        }
+    }
+
+    #pragma unroll
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+        acc += __shfl_down(acc, offset, warpSize);
+    }
+    const int lane = tid % warpSize;
+    const int wid = tid / warpSize;
+    __shared__ float s_red[8];
+    if (lane == 0) {
+        s_red[wid] = acc;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        int num_warps = blockDim.x / warpSize;
+        float wave_sum = (lane < num_warps) ? s_red[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+            wave_sum += __shfl_down(wave_sum, offset, warpSize);
+        }
+        if (lane == 0) {
+            float val = wave_sum * slot_scale[slot];
+            if (scatter_add) {
+                atomicAdd(&C[col], val * expert_weights[k_idx] * s2);
+            } else {
+                C[(size_t)k_idx * N + col] = val;
+            }
+        }
+    }
+}
+
 } // extern "C"
 "#;
 

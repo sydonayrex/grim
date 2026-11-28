@@ -1029,12 +1029,27 @@ struct ContiguousIq4nlBank {
     expert_map: Box<dyn grim_tensor::BackendStorage>,
 }
 
+/// Contiguous per-GPU NVFP4 expert bank (`grim_nvfp4_moe_grouped`): packed
+/// 9-byte-per-16 planes for the tier's experts concatenated in slot order.
+struct ContiguousNvFp4Bank {
+    w13_bank: Box<dyn grim_tensor::BackendStorage>,
+    w2_bank: Box<dyn grim_tensor::BackendStorage>,
+    /// `[n_exp]` i32 stored as F32 bits: local bank slot index or `-1` if on peer GPU.
+    expert_map: Box<dyn grim_tensor::BackendStorage>,
+    /// `[slots]` per-slot second-level scale (amax/2688) for the w13 plane.
+    slot_scale13: Box<dyn grim_tensor::BackendStorage>,
+    /// `[slots]` per-slot second-level scale for the w2 plane.
+    slot_scale2: Box<dyn grim_tensor::BackendStorage>,
+}
+
 /// Per-layer, per-expert packed GPU VRAM handles (GPU 0 = hot / looped core,
 /// GPU 1 = inactive / cold, routed via `[1, H]` activation transfer).
 struct LayerGpuExpertBank {
     experts: Vec<Option<(Device, Linear, Linear)>>,
     iq4nl_gpu0: Option<ContiguousIq4nlBank>,
     iq4nl_gpu1: Option<(usize, ContiguousIq4nlBank)>,
+    nvfp4_gpu0: Option<ContiguousNvFp4Bank>,
+    nvfp4_gpu1: Option<(usize, ContiguousNvFp4Bank)>,
 }
 
 pub struct Inkling2Loop {
@@ -1973,6 +1988,8 @@ impl Inkling2Loop {
             let mut layer_experts = Vec::with_capacity(cfg.n_routed_experts);
             let mut iq4nl_gpu0: Option<ContiguousIq4nlBank> = None;
             let mut iq4nl_gpu1: Option<(usize, ContiguousIq4nlBank)> = None;
+            let mut nvfp4_gpu0: Option<ContiguousNvFp4Bank> = None;
+            let mut nvfp4_gpu1: Option<(usize, ContiguousNvFp4Bank)> = None;
             let mut all_on_gpu = false;
             let can_gpu_slice = is_rocm
                 && w13.dtype != grim_tensor::DType::U8
@@ -2057,6 +2074,91 @@ impl Inkling2Loop {
                     if g1_cnt > 0 {
                         iq4nl_gpu1 = upload_bank(ord1, g1_w13, g1_w2, &g1_map).map(|b| (ord1, b));
                         if iq4nl_gpu1.is_none() { all_on_gpu = false; }
+                    }
+                }
+            } else if fmt == ExpertFormat::NvFp4
+                && can_gpu_pack_safetensors
+                // Grouped NVFP4 bank (grim_nvfp4_moe_grouped): zero host router
+                // sync + 2 grouped GEMVs per layer application instead of
+                // 16 per-expert launches + a D2H ids read. GRIM_INKLING2_GROUPED_NVFP4=0
+                // falls back to the per-expert Linear path below.
+                && std::env::var("GRIM_INKLING2_GROUPED_NVFP4").as_deref() != Ok("0")
+            {
+                let blocks13 = hidden / 16;
+                let bpe13g = 2 * inter * blocks13 * 9;
+                let mut g0_w13 = Vec::new();
+                let mut g0_w2 = Vec::new();
+                let mut g0_map = vec![-1i32; cfg.n_routed_experts];
+                let mut g0_s13 = Vec::new();
+                let mut g0_s2 = Vec::new();
+                let mut g0_cnt = 0i32;
+                let mut g1_ord: Option<usize> = None;
+                let mut g1_w13 = Vec::new();
+                let mut g1_w2 = Vec::new();
+                let mut g1_map = vec![-1i32; cfg.n_routed_experts];
+                let mut g1_s13 = Vec::new();
+                let mut g1_s2 = Vec::new();
+                let mut g1_cnt = 0i32;
+                all_on_gpu = true;
+                for e in 0..cfg.n_routed_experts {
+                    let p13 = pack_nvfp4_expert(&w13.bytes, &w13s.bytes, e, 2 * inter, hidden);
+                    let p2 = pack_nvfp4_expert(&w2.bytes, &w2s.bytes, e, hidden, inter);
+                    match expert_placement.tier(i, e) {
+                        ExpertPlacementTier::PrimaryGpu => {
+                            g0_map[e] = g0_cnt;
+                            g0_cnt += 1;
+                            g0_w13.extend_from_slice(&p13);
+                            g0_w2.extend_from_slice(&p2);
+                            g0_s13.push(w13_second[e]);
+                            g0_s2.push(w2_second[e]);
+                        }
+                        ExpertPlacementTier::SecondaryGpu(ord) => {
+                            g1_ord = Some(ord);
+                            g1_map[e] = g1_cnt;
+                            g1_cnt += 1;
+                            g1_w13.extend_from_slice(&p13);
+                            g1_w2.extend_from_slice(&p2);
+                            g1_s13.push(w13_second[e]);
+                            g1_s2.push(w2_second[e]);
+                        }
+                        _ => {
+                            all_on_gpu = false;
+                        }
+                    }
+                }
+                assert_eq!(g0_w13.len() + g1_w13.len(), cfg.n_routed_experts * bpe13g, "nvfp4 bank13 size");
+                let upload_nvfp4_bank = |ord: usize,
+                                         w13_b: Vec<u8>,
+                                         w2_b: Vec<u8>,
+                                         map: &[i32],
+                                         s13: Vec<f32>,
+                                         s2: Vec<f32>|
+                 -> Option<ContiguousNvFp4Bank> {
+                    use grim_tensor::{CoreTensorOps, MemoryOps};
+                    let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+                    let w13_st = rocm.from_cpu_bytes(&w13_b, &Shape::new(vec![w13_b.len()]), grim_tensor::DType::U8).ok()?;
+                    let w2_st = rocm.from_cpu_bytes(&w2_b, &Shape::new(vec![w2_b.len()]), grim_tensor::DType::U8).ok()?;
+                    let map_f32: Vec<f32> = map.iter().map(|&v| f32::from_bits(v as u32)).collect();
+                    let map_st = rocm.from_cpu(&map_f32, &Shape::new(vec![map.len()]), grim_tensor::DType::F32).ok()?;
+                    let s13_st = rocm.from_cpu(&s13, &Shape::new(vec![s13.len().max(1)]), grim_tensor::DType::F32).ok()?;
+                    let s2_st = rocm.from_cpu(&s2, &Shape::new(vec![s2.len().max(1)]), grim_tensor::DType::F32).ok()?;
+                    Some(ContiguousNvFp4Bank {
+                        w13_bank: w13_st,
+                        w2_bank: w2_st,
+                        expert_map: map_st,
+                        slot_scale13: s13_st,
+                        slot_scale2: s2_st,
+                    })
+                };
+                if g0_cnt > 0 {
+                    let ord0 = match device { Device::Rocm(o) => o as usize, _ => 0 };
+                    nvfp4_gpu0 = upload_nvfp4_bank(ord0, g0_w13, g0_w2, &g0_map, g0_s13, g0_s2);
+                    if nvfp4_gpu0.is_none() { all_on_gpu = false; }
+                }
+                if let Some(ord1) = g1_ord {
+                    if g1_cnt > 0 {
+                        nvfp4_gpu1 = upload_nvfp4_bank(ord1, g1_w13, g1_w2, &g1_map, g1_s13, g1_s2).map(|b| (ord1, b));
+                        if nvfp4_gpu1.is_none() { all_on_gpu = false; }
                     }
                 }
             } else if can_gpu_slice
@@ -2163,6 +2265,8 @@ impl Inkling2Loop {
                 experts: layer_experts,
                 iq4nl_gpu0,
                 iq4nl_gpu1,
+                nvfp4_gpu0,
+                nvfp4_gpu1,
             });
 
             // Drop host RawTensor bytes immediately when every expert in this layer is in GPU VRAM.
@@ -3914,6 +4018,82 @@ impl Inkling2Loop {
             k_top,
             self.cfg.route_scale,
         )?;
+        // Fast zero-host-sync grouped NVFP4 MoE GEMV path (safetensors layers 0-19:
+        // 2 grouped GEMVs per token per GPU tier, no D2H router sync, no per-expert launches)
+        if let Some(bank) = self.expert_gpu_banks.get(layer_idx) {
+            if bank.nvfp4_gpu0.is_some() || bank.nvfp4_gpu1.is_some() {
+                use grim_tensor::MemoryOps;
+                let base_ord = match self.device { Device::Rocm(o) => o as usize, _ => 0 };
+                let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+                let run_grouped_nvfp4_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
+                                                 cb: &ContiguousNvFp4Bank,
+                                                 x_tok: &dyn grim_tensor::BackendStorage,
+                                                 ids_tok: &dyn grim_tensor::BackendStorage,
+                                                 wts_tok: &dyn grim_tensor::BackendStorage,
+                                                 out_tok: &dyn grim_tensor::BackendStorage|
+                 -> grim_tensor::error::Result<()> {
+                    let gu_dev = rocm.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
+                    rocm.inkling2_nvfp4_moe_grouped(
+                        x_tok, cb.w13_bank.as_ref(), ids_tok, wts_tok,
+                        cb.expert_map.as_ref(), cb.slot_scale13.as_ref(), gu_dev.as_ref(),
+                        k_top, 2 * inter, hidden, false, false, 1.0,
+                    )?;
+                    let (h_dev, _) = rocm.inkling2_moe_swiglu_softcap(
+                        gu_dev.as_ref(), k_top, inter, 1.0,
+                        self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
+                    )?;
+                    rocm.inkling2_nvfp4_moe_grouped(
+                        h_dev.as_ref(), cb.w2_bank.as_ref(), ids_tok, wts_tok,
+                        cb.expert_map.as_ref(), cb.slot_scale2.as_ref(), out_tok,
+                        k_top, hidden, inter, true, true, 1.0,
+                    )?;
+                    Ok(())
+                };
+                for s in 0..seq {
+                    let (x_tok, ids_tok, wts_tok, out_tok): (
+                        Box<dyn grim_tensor::BackendStorage>,
+                        Box<dyn grim_tensor::BackendStorage>,
+                        Box<dyn grim_tensor::BackendStorage>,
+                        Box<dyn grim_tensor::BackendStorage>,
+                    ) = if seq == 1 {
+                        let o = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                        let x_c = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                        rocm0.copy_bytes_into(x_c.as_ref(), 0, x_dev, 0, hidden * 4)?;
+                        let i_c = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
+                        rocm0.copy_bytes_into(i_c.as_ref(), 0, ids_dev.as_ref(), 0, k_top * 4)?;
+                        let w_c = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
+                        rocm0.copy_bytes_into(w_c.as_ref(), 0, wts_dev.as_ref(), 0, k_top * 4)?;
+                        (x_c, i_c, w_c, o)
+                    } else {
+                        let x_c = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                        rocm0.copy_bytes_into(x_c.as_ref(), 0, x_dev, s * hidden * 4, hidden * 4)?;
+                        let i_c = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
+                        rocm0.copy_bytes_into(i_c.as_ref(), 0, ids_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                        let w_c = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
+                        rocm0.copy_bytes_into(w_c.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                        let o = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                        (x_c, i_c, w_c, o)
+                    };
+                    if let Some(ref cb0) = bank.nvfp4_gpu0 {
+                        run_grouped_nvfp4_one_tok(rocm0, cb0, x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref())?;
+                    }
+                    if let Some((ord1, ref cb1)) = bank.nvfp4_gpu1 {
+                        rocm0.synchronize();
+                        let rocm1 = grim_backend_rocm::RocmDevice::shared(ord1);
+                        let x1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, x_tok.as_ref(), &Shape::new(vec![1, hidden]))?;
+                        let i1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, ids_tok.as_ref(), &Shape::new(vec![k_top]))?;
+                        let w1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, wts_tok.as_ref(), &Shape::new(vec![k_top]))?;
+                        let o1 = rocm1.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                        run_grouped_nvfp4_one_tok(&rocm1, cb1, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref())?;
+                        rocm1.synchronize();
+                        let o1_g0 = p2p_copy_f32_storage(ord1, rocm0, base_ord, o1.as_ref(), &Shape::new(vec![1, hidden]))?;
+                        rocm0.inkling2_add_inplace(out_tok.as_ref(), o1_g0.as_ref(), hidden)?;
+                    }
+                    rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
+                }
+                return Ok(out0_dev);
+            }
+        }
         // Fast zero-host-sync grouped IQ4_NL MoE GEMV path (decode + prefill, zero D2H router sync!)
         if let Some(bank) = self.expert_gpu_banks.get(layer_idx) {
             if bank.iq4nl_gpu0.is_some() || bank.iq4nl_gpu1.is_some() {
