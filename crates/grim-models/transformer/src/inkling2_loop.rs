@@ -3305,9 +3305,12 @@ impl Inkling2Loop {
                 static SUB_CALL: AtomicUsize = AtomicUsize::new(0);
                 let call = SUB_CALL.fetch_add(1, Ordering::Relaxed);
                 for (nm, t) in [("qclip", &q_dev), ("relclip", &wr_dev), ("sinks", &sinks_dev)] {
-                    if let Ok(v) = t.to_vec_f32() {
-                        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                        let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
+                    match t.to_vec_f32() {
+                        Ok(v) => {
+                            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                            let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
+                        }
+                        Err(e) => eprintln!("[subdump-fail] l{layer_idx} {nm}: {e}"),
                     }
                 }
             }
