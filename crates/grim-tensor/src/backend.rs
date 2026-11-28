@@ -1951,7 +1951,11 @@ pub trait RecurrentOps {
         _d_state: i32,
         _d_x_shape: &Shape,
         _d_h_prev_shape: &Shape,
-    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+    ) -> Result<(
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn ComputeHandle>,
+    )> {
         Err(crate::error::Error::Unimplemented(
             "selective_scan_backward not implemented for this backend".into(),
         ))
@@ -2295,6 +2299,194 @@ pub fn block_table_block_id(
     }
 }
 
+/// A family of operations a backend may or may not implement.
+///
+/// The ops traits have default bodies for the methods a backend can legitimately
+/// skip, and those defaults are either a real implementation or an
+/// `Err("... not implemented for this backend")`. A caller cannot tell which
+/// without running the op and inspecting the error, so a capability is declared
+/// up front instead.
+///
+/// The granularity is per family, not per method: a family is the smallest unit
+/// a backend either serves or refuses as a whole. `QuantGemm` and the
+/// `Attention`/`Recurrent` kinds go finer because those are where backends
+/// genuinely diverge (a CPU backend can serve dense attention and refuse tree
+/// attention in the same build).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpCapability {
+    /// `CoreTensorOps`: matmul, norms, softmax, embedding, copies.
+    CoreTensor,
+    /// `ElementwiseOps`: row/col slicing, scalar arithmetic, reductions.
+    Elementwise,
+    /// `SamplingOps`: on-device sampling and speculative verification.
+    Sampling,
+    /// One attention variant. See [`AttentionKind`].
+    Attention(AttentionKind),
+    /// `FusionOps`: fused activation/norm/bias epilogues.
+    Fusion,
+    /// `AutogradOps`: backward kernels and LoRA accumulation.
+    Autograd,
+    /// `OptimizerOps`: fused optimizer steps.
+    Optimizer,
+    /// One quantized GEMM format. See [`QuantFormat`](crate::dtype::QuantFormat).
+    QuantGemm(crate::dtype::QuantFormat),
+    /// One recurrent/SSM variant. See [`RecurrentKind`].
+    Recurrent(RecurrentKind),
+    /// `CollectiveOps`: all-reduce and fused comm.
+    Collective,
+    /// `MemoryOps`: allocation, copies, row gathers.
+    Memory,
+    /// `GraphCaptureOps`: capture/replay of an execution graph.
+    GraphCapture,
+}
+
+/// Attention variants a backend may serve independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttentionKind {
+    /// Dense `qkv_attention` over f32 K/V.
+    Dense,
+    /// `flash_attention`.
+    Flash,
+    /// `tree_attention` for speculative tree verification.
+    Tree,
+    /// `cross_attention` for encoder-decoder / multimodal.
+    Cross,
+    /// `mla_absorbed_decode` / `_decode_scaled` / `_prefill`.
+    MlaAbsorbed,
+    /// `sage_attention`.
+    Sage,
+    /// `qkv_attention_paged` and `qkv_attention_paged_quant`.
+    Paged,
+    /// `qkv_attention_i8` / `_i4` / `_i2v4` / `_whitecrow` quantized-KV forms.
+    QuantizedKv,
+}
+
+/// Recurrent / state-space variants a backend may serve independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecurrentKind {
+    /// `short_conv1d_causal_step`.
+    ShortConv,
+    /// `kda_gated_delta_rule_step` / `_batched` / `_scan`.
+    Kda,
+    /// `selective_scan`.
+    SelectiveScan,
+    /// `selective_scan_headed`.
+    SelectiveScanHeaded,
+    /// `rwkv_time_mix`.
+    RwkvTimeMix,
+    /// `rwkv_channel_mix` / `_full`.
+    RwkvChannelMix,
+    /// `delta_rule_decode`.
+    DeltaRule,
+}
+
+/// The set of capabilities a backend declares.
+///
+/// A backend that does not override [`BackendDevice::capabilities`] reports
+/// [`CapabilitySet::unknown`], which is deliberately *not* "supports nothing":
+/// it means the backend has not been audited, and the capability-matrix test
+/// fails on it rather than guessing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CapabilitySet {
+    unknown: bool,
+    supported: Vec<OpCapability>,
+}
+
+impl Default for CapabilitySet {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+impl CapabilitySet {
+    /// The backend has not declared its capabilities.
+    pub fn unknown() -> Self {
+        Self {
+            unknown: true,
+            supported: Vec::new(),
+        }
+    }
+
+    /// An empty, *audited* set: the backend supports none of the optional
+    /// families. Distinct from [`CapabilitySet::unknown`].
+    pub fn none() -> Self {
+        Self {
+            unknown: false,
+            supported: Vec::new(),
+        }
+    }
+
+    /// Declare exactly these capabilities.
+    pub fn only(supported: Vec<OpCapability>) -> Self {
+        Self {
+            unknown: false,
+            supported,
+        }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.unknown
+    }
+
+    pub fn insert(&mut self, cap: OpCapability) {
+        if !self.supported.contains(&cap) {
+            self.supported.push(cap);
+        }
+    }
+
+    /// Whether the backend serves `cap`. An unknown set answers `false` rather
+    /// than guessing `true` — callers must handle the refusal either way, and a
+    /// false answer is the safe direction.
+    pub fn supports(&self, cap: OpCapability) -> bool {
+        !self.unknown && self.supported.contains(&cap)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &OpCapability> {
+        self.supported.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.supported.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.supported.is_empty()
+    }
+}
+
+/// Apply a repetition penalty to a logit vector.
+///
+/// For every token id present in `history`, a negative logit is multiplied by
+/// `repeat_penalty` and a non-negative one divided by it. Ids are deduplicated
+/// so a token repeated in `history` is penalised once, and ids `>= logits.len()`
+/// are ignored.
+///
+/// This lives in `grim-tensor` rather than in the sampler or a backend because
+/// three places must agree on it: `grim_core::sampler`, the ROCm device sampler
+/// kernel, and the CPU backend's `sample_on_device_with_penalty`. A second copy
+/// of the rule is how a silent sampling divergence starts.
+pub fn apply_repeat_penalty(logits: &[f32], repeat_penalty: f32, history: &[u32]) -> Vec<f32> {
+    if repeat_penalty <= 1.0 || history.is_empty() {
+        return logits.to_vec();
+    }
+    let mut out = logits.to_vec();
+    let mut seen = std::collections::HashSet::with_capacity(history.len().min(1024));
+    for &tok in history {
+        if !seen.insert(tok) {
+            continue;
+        }
+        let i = tok as usize;
+        if i < out.len() {
+            if out[i] < 0.0 {
+                out[i] *= repeat_penalty;
+            } else {
+                out[i] /= repeat_penalty;
+            }
+        }
+    }
+    out
+}
+
 /// Operations implemented by backends conform to the following three-tier model: - **Tier 1 - Safe-by-construction**: Safe Rust code utilizing type-safety rules.
 /// - **Tier 2 - Explicit `unsafe` with contract**: Backend operations that execute cross-FFI boundaries (e.g.
 pub trait BackendDevice:
@@ -2317,6 +2509,16 @@ pub trait BackendDevice:
     /// Empty when the backend has no GPU target (CPU).
     fn gpu_target_str(&self) -> String {
         String::new()
+    }
+
+    /// The optional capability families this backend serves.
+    ///
+    /// The default reports [`CapabilitySet::unknown`] so that a backend which
+    /// has not been audited is distinguishable from one that genuinely supports
+    /// nothing. Backends should override this; the capability-matrix test in
+    /// `grim-backend-tests` asserts the declaration matches observed behaviour.
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet::unknown()
     }
 }
 
@@ -3192,7 +3394,14 @@ impl<T: AutogradOps + ?Sized> AutogradOps for std::sync::Arc<T> {
         vocab_size: usize,
         seq_len: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        (**self).log_softmax_vjp(logits, targets, d_loss_d_logp, ignore_index, vocab_size, seq_len)
+        (**self).log_softmax_vjp(
+            logits,
+            targets,
+            d_loss_d_logp,
+            ignore_index,
+            vocab_size,
+            seq_len,
+        )
     }
 }
 
@@ -3478,7 +3687,11 @@ impl<T: RecurrentOps + ?Sized> RecurrentOps for std::sync::Arc<T> {
         d_state: i32,
         d_x_shape: &Shape,
         d_h_prev_shape: &Shape,
-    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+    ) -> Result<(
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn ComputeHandle>,
+    )> {
         (**self).selective_scan_backward(
             a_log,
             b,
@@ -3740,6 +3953,13 @@ pub trait BackendStorage: Send + Sync {
     /// Backend-private downcast hook. Only backends that own the storage
     /// type call this — see `CpuDevice::a_storage`.
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Mutable form of [`Self::as_any`], for ops that mutate a destination in
+    /// place (`write_rows`, `copy_*_into`). Backends whose storage is immutable
+    /// keep the default, which reports "not this backend's storage".
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 
     /// Owned downcast hook for zero-copy storage adoption (e.g. eager KV -> DecodeGraph).
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {

@@ -161,12 +161,24 @@ pub enum Device {
 
 ### Backend Implementations
 
-- **`grim-backend-cpu`**: Vectorized execution using AVX2/AVX-512/NEON SIMD intrinsics with scalar fallback.
+- **`grim-backend-cpu`**: Host reference backend and the always-compiled portability floor (the other backends are feature-gated). Op coverage is declared through `BackendDevice::capabilities()`, not implied by compilation; the SIMD split is documented in its README (op kernels here, packed quantized GEMM kernels in `grim-quant`).
 - **`grim-backend-rocm`**: Primary GPU backend with rocBLAS bindings, HIP runtime FFI, Wave32/Wave64 kernel specialization, and JIT kernel compilation.
 - **`grim-hip-sys`**: The single HIP FFI boundary — vendored per-patch bindgen bindings (from tracel-ai/cubecl-hip, MIT OR Apache-2.0; see its PROVENANCE.md). Static-link by default (lib discovery via `build_rocm_detect.rs`, include!-ed without duplication); the `dynamic` feature swaps in runtime `libloading` resolution. `grim-backend-rocm/src/device/handles.rs` is the adapter layer keeping grim's loose `c_void`/`i32` convention over the typed bindgen signatures; no HIP symbol is declared anywhere else (except `hipGraphExtendFromGlobalStream`, absent from the 7.16 headers).
 - **`grim-backend-cuda`**: NVIDIA GPU backend with cuBLAS GEMM dispatch and runtime PTX compilation.
 - **`grim-backend-vulkan`**: Platform-portable compute shader backend dispatching SPIR-V pipelines.
 - **`grim-backend-metal`**: Apple Silicon GPU backend using Metal Performance Shaders and MSL shaders.
+
+## Backend Parity Contract
+
+The ops traits (`CoreTensorOps` … `GraphCaptureOps`, bundled into `BackendDevice`) have default bodies for the methods a backend may legitimately skip. Those defaults are either a real implementation or `Err("... not implemented for this backend")`, so **compilation proves nothing about coverage** — a backend can satisfy the whole trait and still refuse half of it at runtime. That is exactly how the CPU backend sat at 58 of 96 usable ops with nothing recording the number, and how a Q4_K misroute survived two sessions behind a green suite whose only test compared a value against itself.
+
+The contract is therefore:
+
+1. **Declare.** Every backend overrides `BackendDevice::capabilities()` and returns the `CapabilitySet` it serves. The default reports `unknown`, which is deliberately distinct from "serves nothing" — an un-audited backend must not be mistaken for an empty one.
+2. **Verify.** `grim-backend-tests::backend_capability_matrix` probes every `AttentionKind`, every `RecurrentKind`, the nine non-quant families and all 30 `QuantFormat` values, and asserts declared == observed. A probe calls the op with minimal dummy storage: an implemented op fails *shape validation*, an unimplemented one fails with `Error::Unimplemented` before it looks at the shapes. That difference is the discriminator.
+3. **Refuse by name.** A backend that cannot serve an op returns an error naming the format, storage or width. Silent reinterpretation — decoding bytes under a scheme they were not packed with, or treating an unrecognised quant width as 4-bit — is a defect, not a fallback.
+4. **Port the reference.** Every new ROCm kernel that is reachable through `BackendDevice` ships with a CPU reference and a case in `grim-backend-tests::cpu_rocm_op_parity`, which instantiates both backends and compares outputs on byte-identical inputs. This is what makes the CPU backend the correctness oracle rather than a second opinion. The obligation is scoped to the trait surface, not to the ~600 `__global__` kernels: most of those are arch-bound (WMMA/MFMA, VOP3 `dot4`, LDS tiling, hipBLASLt solution tables) or internal fusions with no trait entry point.
+5. **Justify the tolerance.** One ladder, documented in `cpu_rocm_op_parity`: 1e-5 elementwise, 1e-4 attention, 1e-3 quantized. A case needing a looser number is a finding.
 
 ## Error Handling Conventions
 

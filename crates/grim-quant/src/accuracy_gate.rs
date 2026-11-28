@@ -18,6 +18,13 @@ impl AccuracyTolerance {
     /// Retrieve canonical tolerance thresholds for a target quantization format.
     pub fn for_format(format: QuantFormat) -> Self {
         match format {
+            // NVFP4 4-bit E2M1 + per-16 E4M3 scale: same 4-bit tolerance class
+            // as the k-quant arms.
+            QuantFormat::NvFp4 => Self {
+                min_cosine_similarity: 0.999,
+                max_relative_l2_error: 0.05,
+                max_delta_ppl: 0.015,
+            },
             QuantFormat::Fp8 => Self {
                 min_cosine_similarity: 0.9995,
                 max_relative_l2_error: 0.03,

@@ -15,10 +15,11 @@ pub mod tensor;
 pub mod wavefront;
 
 pub use backend::{
-    AttentionOps, AutogradOps, BackendDevice, BackendStorage, CollectiveOps, CoreTensorOps,
-    ElementwiseOps, FusionOps, GpuCapability, GraphCaptureOps, MemAdvice, MemoryOps, OptimizerOps,
-    PagedKvQuantFormat, QuantOps, QuantizedMatmulBackwardResiduals, ReadyHandle, RecurrentOps,
-    RopeConfig, SamplingOps, ScytheLink, ScythePlacement, YaRNParams,
+    AttentionKind, AttentionOps, AutogradOps, BackendDevice, BackendStorage, CapabilitySet,
+    CollectiveOps, CoreTensorOps, ElementwiseOps, FusionOps, GpuCapability, GraphCaptureOps,
+    MemAdvice, MemoryOps, OpCapability, OptimizerOps, PagedKvQuantFormat, QuantOps,
+    QuantizedMatmulBackwardResiduals, ReadyHandle, RecurrentKind, RecurrentOps, RopeConfig,
+    SamplingOps, ScytheLink, ScythePlacement, YaRNParams, apply_repeat_penalty,
 };
 
 pub use dtype::{

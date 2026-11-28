@@ -1227,6 +1227,11 @@ fn gguf_dtype_for_quant_format(format: QuantFormat) -> Result<GgufDType, String>
         QuantFormat::Fp8Sparse24 => {
             Err("GreyRaven 2:4 has no GGUF type tag and cannot be written by the oxidizer".into())
         }
+        // NVFP4 is grim's FloatPack residency format; there is no GGUF write
+        // path for the interleaved scale+code layout.
+        QuantFormat::NvFp4 => {
+            Err("NVFP4 has no GGUF type tag and cannot be written by the oxidizer".into())
+        }
         // W4A16 is a GPU-residency format tied to a [rows, k] shape (the
         // marlin GEMM derives its per-(row, group) scale indexing from the
         // geometry); a GGUF type tag cannot express that binding.

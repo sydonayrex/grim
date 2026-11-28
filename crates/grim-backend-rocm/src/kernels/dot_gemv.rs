@@ -11520,6 +11520,99 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq4nl_q81_gemv_fast(
     }
 }
 
+// Grouped MoE IQ4_NL x Q8_1 GEMV for single-token decode (`seq == 1`, zero host sync):
+// - grid = (ceil(N / 4), k_top, 1), block = (32, 1, 1)
+// - `expert_ids[k_idx]` selects global expert `e`; `expert_map[e]` maps to local bank slot (or -1 if on peer GPU).
+// - When `input_per_expert == 0` (w13): all `k_top` experts read `A_q81[0]`, writing `C[k_idx * N + col]`.
+// - When `input_per_expert != 0` (w2): expert `k_idx` reads `A_q81[k_idx]`, and if `scatter_add != 0`
+//   atomically accumulates `facc * expert_weights[k_idx] * s2` into `C[col]`.
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq4nl_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_bank,
+    const unsigned int* __restrict__ expert_ids,
+    const float* __restrict__ expert_weights,
+    const int* __restrict__ expert_map,
+    float* __restrict__ C,
+    int k_top, int N, int K,
+    int input_per_expert, int scatter_add, float s2)
+{
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int k_idx = blockIdx.y;
+    if (k_idx >= k_top || col_base >= N) return;
+
+    const unsigned int e = expert_ids[k_idx];
+    const int slot = expert_map[e];
+    if (slot < 0) return;
+
+    const int n_blocks = K / 32;
+    const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_blocks * 18;
+    const long long expert_stride = (long long)N * col_stride;
+    const unsigned char* b0 = B_bank + (long long)slot * expert_stride + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk_base = 0; blk_base < n_blocks; blk_base += 32) {
+        const int blk = blk_base + lane;
+        const bool blk_valid = (blk < n_blocks);
+
+        float d_a = 0.0f;
+        int a4[8];
+        if (blk_valid) {
+            const unsigned char* a_blk = a_row + (long long)blk * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float d_w[4];
+        grim_u128_a2 qv[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (blk_valid && j < active_cols) {
+                const unsigned char* b_blk = b0 + j * col_stride + (long long)blk * 18;
+                d_w[j] = fp16_to_float_device(((const unsigned short*)b_blk)[0]);
+                qv[j] = *(const grim_u128_a2*)(b_blk + 2);
+            } else {
+                d_w[j] = 0.0f;
+                qv[j] = (grim_u128_a2){0, 0, 0, 0};
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const unsigned qw[4] = {qv[j].x, qv[j].y, qv[j].z, qv[j].w};
+            int pos = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; w++) {
+                pos = grim_sdot4(a4[w],     grim_kv4_iq4xs_valu_fast(qw[w]),      pos);
+                pos = grim_sdot4(a4[w + 4], grim_kv4_iq4xs_valu_fast(qw[w] >> 4), pos);
+            }
+            facc[j] += d_w[j] * d_a * (float)pos;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        if (scatter_add) {
+            const float w = expert_weights[k_idx] * s2;
+            for (int j = 0; j < active_cols; j++)
+                atomicAdd(&C[col_base + j], facc[j] * w);
+        } else {
+            for (int j = 0; j < active_cols; j++)
+                C[(long long)k_idx * N + col_base + j] = facc[j];
+        }
+    }
+}
+
 // IQ4_NL Variation 2: Software Prefetching + Fast Dequant (`grim_dot4_iq4nl_q81_gemv_prefetch`)
 extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq4nl_q81_gemv_prefetch(
     const unsigned char* __restrict__ A_q81,

@@ -473,29 +473,12 @@ fn argmax_first(v: &[f32]) -> u32 {
         .unwrap_or(0)
 }
 
-/// Apply repetition penalty to logits. For every token
-/// id present in `history`, divide its logit by `repeat_penalty`.
-fn apply_repeat_penalty(logits: &[f32], repeat_penalty: f32, history: &[u32]) -> Vec<f32> {
-    if repeat_penalty <= 1.0 || history.is_empty() {
-        return logits.to_vec();
-    }
-    let mut out = logits.to_vec();
-    let mut seen = std::collections::HashSet::with_capacity(history.len().min(1024));
-    for &tok in history {
-        if !seen.insert(tok) {
-            continue;
-        }
-        let i = tok as usize;
-        if i < out.len() {
-            if out[i] < 0.0 {
-                out[i] *= repeat_penalty;
-            } else {
-                out[i] /= repeat_penalty;
-            }
-        }
-    }
-    out
-}
+/// Apply repetition penalty to logits.
+///
+/// The rule itself lives in `grim_tensor::apply_repeat_penalty` so the sampler,
+/// the ROCm device sampler and the CPU backend cannot drift apart; this is a
+/// re-export under the name the module has always used.
+use grim_tensor::apply_repeat_penalty;
 
 /// Pure, dependency-free token sampler. Pipeline: temperature-scale the logits → optional top-k truncation
 /// → softmax → top-p (nucleus) cumulative-mass cutoff → weighted choice driven by `rng`.

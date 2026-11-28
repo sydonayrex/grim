@@ -2474,6 +2474,8 @@ dependencies = [
  "grim-tensor",
  "matrixmultiply",
  "rayon",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
 ]

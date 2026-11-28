@@ -9,6 +9,10 @@ rust-version.workspace = true
 default = ["rocm-mem"]
 rocm-mem = []
 rocm = ["rocm-mem"]
+# Vectorised NEON Q6_K dequant. Off by default: the aarch64 target is not
+# installed on the development host, so the SIMD body is not compile-verified.
+# The default NEON path delegates to the scalar tier, which is bit-identical.
+q6k_neon_simd = []
 
 [dependencies]
 grim-tensor = { workspace = true }

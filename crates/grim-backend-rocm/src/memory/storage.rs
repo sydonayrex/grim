@@ -486,14 +486,27 @@ impl RocmStorage {
                 }
             }
             // F32 and integer types: direct memcpy (source is already f32 bytes).
-            _ => unsafe {
-                hipMemcpy(
-                    dev_ptr_void,
-                    host_data.as_ptr() as *const c_void,
-                    storage.bytes,
-                    HipMemcpyKind::HostToDevice,
-                )
-            },
+            _ => {
+                let host_bytes = host_data.len() * std::mem::size_of::<f32>();
+                if host_bytes < storage.bytes {
+                    storage.allocator.free(dev_ptr_void, storage.bytes);
+                    storage.device_ptr = None;
+                    return Err(Error::Backend(format!(
+                        "copy_from_host: host slice {} bytes < {} required for shape {:?}",
+                        host_bytes,
+                        storage.bytes,
+                        shape.dims()
+                    )));
+                }
+                unsafe {
+                    hipMemcpy(
+                        dev_ptr_void,
+                        host_data.as_ptr() as *const c_void,
+                        storage.bytes,
+                        HipMemcpyKind::HostToDevice,
+                    )
+                }
+            }
         };
 
         if upload_result != hipSuccess {
@@ -930,17 +943,39 @@ impl BackendStorage for RocmStorage {
             return Ok(values);
         }
 
+        // Pre-fault writable 4 KiB pages on freshly calloc/mmap'd host Vecs before
+        // `hipMemcpy(..., DeviceToHost)` so `xnack=false` RDNA4 SDMA never hits
+        // untouched read-only zero-pages (`Page not present or supervisor privilege`).
+        #[inline]
+        fn prefault_writable_pages(ptr: *mut u8, len: usize) {
+            if len == 0 {
+                return;
+            }
+            let mut off = 0usize;
+            while off < len {
+                unsafe {
+                    std::ptr::write_volatile(ptr.add(off), 0u8);
+                }
+                off += 4096;
+            }
+            unsafe {
+                std::ptr::write_volatile(ptr.add(len - 1), 0u8);
+            }
+        }
+
         // F16/BF16 storage: the device buffer holds 2-byte elements, but the
+        let copy_bytes = need as usize;
         match self.dtype.arith {
             grim_tensor::ArithType::F16 => {
                 let mut raw = vec![0u8; elem_count * 2];
+                prefault_writable_pages(raw.as_mut_ptr(), raw.len());
                 // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
                 count_blocking_d2h();
                 check_hip("hipMemcpyDtoH (f16)", unsafe {
                     hipMemcpy(
                         raw.as_mut_ptr() as *mut c_void,
                         dev_ptr_void,
-                        self.bytes,
+                        copy_bytes,
                         HipMemcpyKind::DeviceToHost,
                     )
                 })?;
@@ -952,13 +987,14 @@ impl BackendStorage for RocmStorage {
             }
             grim_tensor::ArithType::BF16 => {
                 let mut raw = vec![0u8; elem_count * 2];
+                prefault_writable_pages(raw.as_mut_ptr(), raw.len());
                 // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
                 count_blocking_d2h();
                 check_hip("hipMemcpyDtoH (bf16)", unsafe {
                     hipMemcpy(
                         raw.as_mut_ptr() as *mut c_void,
                         dev_ptr_void,
-                        self.bytes,
+                        copy_bytes,
                         HipMemcpyKind::DeviceToHost,
                     )
                 })?;
@@ -969,13 +1005,14 @@ impl BackendStorage for RocmStorage {
             }
             grim_tensor::ArithType::U8 => {
                 let mut raw = vec![0u8; elem_count];
+                prefault_writable_pages(raw.as_mut_ptr(), raw.len());
                 // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
                 count_blocking_d2h();
                 check_hip("hipMemcpyDtoH (u8)", unsafe {
                     hipMemcpy(
                         raw.as_mut_ptr() as *mut c_void,
                         dev_ptr_void,
-                        self.bytes,
+                        copy_bytes,
                         HipMemcpyKind::DeviceToHost,
                     )
                 })?;
@@ -984,13 +1021,17 @@ impl BackendStorage for RocmStorage {
             // F32 and integer types: direct memcpy into f32 buffer.
             _ => {
                 let mut host_data = vec![0.0f32; elem_count];
+                prefault_writable_pages(
+                    host_data.as_mut_ptr() as *mut u8,
+                    elem_count * std::mem::size_of::<f32>(),
+                );
                 // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
                 count_blocking_d2h();
                 check_hip("hipMemcpyDtoH", unsafe {
                     hipMemcpy(
                         host_data.as_mut_ptr() as *mut c_void,
                         dev_ptr_void,
-                        self.bytes,
+                        copy_bytes,
                         HipMemcpyKind::DeviceToHost,
                     )
                 })?;

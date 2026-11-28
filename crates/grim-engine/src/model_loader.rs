@@ -2856,17 +2856,25 @@ fn load_model_from_config(
             Ok(Box::new(m))
         }
         ModelArchitecture::Inkling2Loop => {
-            // Full HF config.json is required: the architecture has ~30 inkling-specific
-            // fields (loop bounds, rel bias geometry, local layer ids) that have no
-            // generic hparams counterpart.
-            let raw_json = raw_config_str
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                .ok_or_else(|| {
-                    grim_core::error::Error::Backend(
-                        "inkling2_loop: config.json (with text_config) is required".into(),
-                    )
-                })?;
-            let cfg = grim_models_transformer::Inkling2LoopConfig::from_hf(&raw_json);
+            let cfg = if let Some(raw_json) =
+                raw_config_str.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            {
+                grim_models_transformer::Inkling2LoopConfig::from_hf(&raw_json)
+            } else {
+                grim_models_transformer::Inkling2LoopConfig::from_gguf_hparams(
+                    vocab_size,
+                    hidden_size,
+                    num_layers,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    intermediate_size,
+                    rms_norm_eps,
+                    0,
+                    0,
+                    0,
+                )
+            };
             let m = grim_models_transformer::Inkling2Loop::load(device.clone(), &ws, cfg)?;
             Ok(Box::new(m))
         }
@@ -5616,6 +5624,103 @@ fn load_model_with_providers(
                     *layer = std::mem::replace(layer, layer.clone()).with_alibi();
                 }
             }
+            Ok(Box::new(m))
+        }
+        ModelArchitecture::Inkling2Loop => {
+            let config_raw = read_sibling_config_json(path);
+            let cfg = config_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .map(|v| grim_models_transformer::Inkling2LoopConfig::from_hf(&v))
+                .unwrap_or_else(|| {
+                    grim_models_transformer::Inkling2LoopConfig::from_gguf_hparams(
+                        hparams.vocab_size,
+                        hparams.hidden_size,
+                        hparams.num_layers,
+                        hparams.num_heads,
+                        hparams.num_kv_heads,
+                        hparams.head_dim,
+                        hparams.expert_feed_forward_length.unwrap_or(hparams.intermediate_size),
+                        hparams.rms_norm_eps,
+                        hparams.expert_count.unwrap_or(128),
+                        hparams.expert_used_count.unwrap_or(8),
+                        1024,
+                    )
+                });
+            let remapped_provider =
+                RemappingTensorProvider::new(weight_provider, |name: &str| -> String {
+                    match name {
+                        "model.llm.embed.weight" => return "token_embd.weight".into(),
+                        "model.llm.embed_norm.weight" => return "token_embd_norm.weight".into(),
+                        "model.llm.norm.weight" => return "output_norm.weight".into(),
+                        "model.llm.unembed.weight" => return "output.weight".into(),
+                        "model.llm.attn_res.output_query" => {
+                            return "output_res_query.weight".into();
+                        }
+                        _ => {}
+                    }
+                    if let Some(rest) = name.strip_prefix("model.llm.attn_res.attn_queries.") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            return format!("blk.{}.attn_res_query.weight", idx + 1);
+                        }
+                    }
+                    if let Some(rest) = name.strip_prefix("model.llm.attn_res.mlp_queries.") {
+                        return format!("blk.{rest}.ffn_res_query.weight");
+                    }
+                    if let Some(rest) = name.strip_prefix("model.llm.layers.") {
+                        if let Some((idx, leaf)) = rest.split_once('.') {
+                            let mapped = match leaf {
+                                "attn.wq_du.weight" => "attn_q.weight",
+                                "attn.wk_dv.weight" => "attn_k.weight",
+                                "attn.wv_dv.weight" => "attn_v.weight",
+                                "attn.gate_attn.weight" => "attn_gate.weight",
+                                "attn.wo_ud.weight" => "attn_output.weight",
+                                "attn.attn_sink_proj.weight" => "attn_sink_proj.weight",
+                                "attn.q_l2_clip.scale" => "attn_q_clip.weight",
+                                "attn.rel_l2_clip.scale" => "attn_rel_clip.weight",
+                                "attn.rel_logits_proj.proj" => "attn_rel_bias.weight",
+                                "attn.wr_du.weight" => "attn_rel.weight",
+                                "attn.k_sconv.weight" | "attn.k_sconv.static_w" => {
+                                    "attn_k_conv.weight"
+                                }
+                                "attn.v_sconv.weight" | "attn.v_sconv.static_w" => {
+                                    "attn_v_conv.weight"
+                                }
+                                "attn.k_sconv.weight_proj" => "attn_k_conv_proj.weight",
+                                "attn.v_sconv.weight_proj" => "attn_v_conv_proj.weight",
+                                "attn_sconv.weight" => "attn_post_conv.weight",
+                                "mlp_sconv.weight" => "ffn_post_conv.weight",
+                                "attn_norm.weight" => "attn_norm.weight",
+                                "q_input_norm.weight" => "attn_q_inp_norm.weight",
+                                "k_input_norm.weight" => "attn_k_inp_norm.weight",
+                                "mlp_norm.weight" => "ffn_norm.weight",
+                                "mlp.gate.weight" => "ffn_gate_inp.weight",
+                                "mlp.gate.bias" => "exp_probs_b.bias",
+                                "mlp.experts.w13_weight" => "ffn_gate_up_exps.weight",
+                                "mlp.experts.w13_weight_scale" => "ffn_gate_up_exps.scale",
+                                "mlp.experts.w2_weight" => "ffn_down_exps.weight",
+                                "mlp.experts.w2_weight_scale" => "ffn_down_exps.scale",
+                                "controllers.attn.down_weight" => "loop_q_ctrl_down.weight",
+                                "controllers.attn.forget_weight" => "loop_q_ctrl_forget.weight",
+                                "controllers.attn.gain_weight" => "loop_q_ctrl_gain.weight",
+                                "controllers.k.down_weight" => "loop_k_ctrl_down.weight",
+                                "controllers.k.forget_weight" => "loop_k_ctrl_forget.weight",
+                                "controllers.k.gain_weight" => "loop_k_ctrl_gain.weight",
+                                "controllers.v.down_weight" => "loop_v_ctrl_down.weight",
+                                "controllers.v.forget_weight" => "loop_v_ctrl_forget.weight",
+                                "controllers.v.gain_weight" => "loop_v_ctrl_gain.weight",
+                                "controllers.mlp.down_weight" => "loop_ffn_ctrl_down.weight",
+                                "controllers.mlp.forget_weight" => "loop_ffn_ctrl_forget.weight",
+                                "controllers.mlp.gain_weight" => "loop_ffn_ctrl_gain.weight",
+                                _ => leaf,
+                            };
+                            return format!("blk.{idx}.{mapped}");
+                        }
+                    }
+                    name.to_string()
+                });
+            let ws = WeightSource::root(&remapped_provider, device.clone()).with_tp_config(tp);
+            let m = grim_models_transformer::Inkling2Loop::load(device.clone(), &ws, cfg)?;
             Ok(Box::new(m))
         }
         _ => {

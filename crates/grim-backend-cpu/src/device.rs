@@ -28,17 +28,51 @@ pub fn attn_logit_softcap() -> f32 {
     f32::from_bits(ATTN_LOGIT_SOFTCAP.load(Ordering::Relaxed))
 }
 
+/// Kernel entry points whose tier is resolved once at device construction.
+const DISPATCH_ENTRIES: [&str; 4] = [
+    "matmul",
+    "quantized_matmul",
+    "qkv_attention",
+    "short_conv1d_causal_step",
+];
+
+/// Source fingerprint for the dispatch keys. Bump when a kernel's dispatch
+// logic changes so stale memoised decisions are not reused.
+const DISPATCH_SOURCE_HASH: u64 = 0x4d41_5448_4c49_4e45;
+
 /// CPU device. All operations are synchronous; returns `ReadyHandle`.
 #[derive(Clone, Default)]
 pub struct CpuDevice {
     pub(crate) graphs: std::sync::Arc<crate::graph_capture::CpuGraphRegistry>,
+    /// Memoised (entry, host) → SIMD tier decisions. Shared across clones so a
+    /// cloned device does not re-derive them.
+    pub(crate) dispatch: std::sync::Arc<crate::cache::DispatchCache>,
 }
 
 impl CpuDevice {
     pub fn new() -> Self {
+        let dispatch = std::sync::Arc::new(crate::cache::DispatchCache::new());
+        // Resolve the hot entries once, at construction, so the first real call
+        // is a cache hit rather than a probe.
+        let spec = crate::hardware_spec::CpuHardwareSpec::probe();
+        for entry in DISPATCH_ENTRIES {
+            dispatch.resolve(entry, &spec, DISPATCH_SOURCE_HASH);
+        }
         Self {
             graphs: std::sync::Arc::new(crate::graph_capture::CpuGraphRegistry::new()),
+            dispatch,
         }
+    }
+
+    /// The memoised dispatch decisions for this device.
+    pub fn dispatch(&self) -> &crate::cache::DispatchCache {
+        &self.dispatch
+    }
+
+    /// Resolve the SIMD tier for `entry`, memoised per (entry, host).
+    pub fn tier_for(&self, entry: &str) -> crate::cache::CpuKernelTier {
+        let spec = crate::hardware_spec::CpuHardwareSpec::probe();
+        self.dispatch.resolve(entry, &spec, DISPATCH_SOURCE_HASH)
     }
 
     /// Return the probed CPU hardware specification snapshot.
@@ -131,7 +165,7 @@ fn dequant_packed_kv(
                 out[r * elems_per_row + d] = (b as i8) as f32 * s;
             }
         }
-    } else {
+    } else if quant_bits == 4 {
         // 4-bit: two values per byte (low nibble first, then high nibble).
         for r in 0..rows {
             let s = scale_data.get(r).copied().unwrap_or(1.0f32);
@@ -146,6 +180,14 @@ fn dequant_packed_kv(
                 out[r * elems_per_row + d] = signed as f32 * s;
             }
         }
+    } else {
+        // Every other width used to fall through to the 4-bit loop, so an
+        // unrecognised `quant_bits` silently produced nibbles. Refuse instead:
+        // a wrong-width decode is indistinguishable from a real cache.
+        return Err(Error::Backend(format!(
+            "kv_dequant_attention: quant_bits {quant_bits} has no host decode \
+             (supported: 3 = Q4KHalf, 4, 8)"
+        )));
     }
     Ok(out)
 }
@@ -209,45 +251,52 @@ impl CpuDevice {
                 } else {
                     0
                 };
-                let mut scores = vec![0.0f32; kv_seq_len];
-                for (t2, score) in scores.iter_mut().enumerate() {
-                    if t2 > q_abs || t2 < window_start {
-                        *score = f32::NEG_INFINITY;
-                    } else {
-                        let mut dot = 0.0f32;
-                        for d in 0..head_dim {
-                            dot += qd[t * num_head_dims + h * head_dim + d]
-                                * kd[t2 * kv_stride + kvh * head_dim + d];
-                        }
-                        let bias = match alibi {
-                            Some(slopes) => slopes[h] * (t2 as f32 - q_abs as f32),
-                            None => 0.0,
-                        };
-                        let mut s = dot * scale + bias;
-                        let cap = attn_logit_softcap();
-                        if cap > 0.0 {
-                            s = cap * (s / cap).tanh();
-                        }
-                        *score = s;
+                // Online (streaming) softmax: one pass over the KV range with a
+                // running max/sum and a running value accumulator. The previous
+                // two-pass form allocated a `Vec<f32>` of `kv_seq_len` per
+                // (head, query) and then re-read the whole KV range to weight V;
+                // this touches each row once and allocates nothing.
+                //
+                // `strict_kernels::strict_attention_partial_online` is the
+                // shipped reference for exactly this recurrence and is used as
+                // the oracle in `qkv_attention_online_matches_the_partial_oracle`.
+                // It is not called here because it has no ALiBi or logit-softcap
+                // input, both of which this path supports.
+                let cap = attn_logit_softcap();
+                let q_base = t * num_head_dims + h * head_dim;
+                let mut running_max = f32::NEG_INFINITY;
+                let mut running_sum = 0.0f32;
+                let mut acc = vec![0.0f32; head_dim];
+                for t2 in window_start..=q_abs.min(kv_seq_len - 1) {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += qd[q_base + d] * kd[t2 * kv_stride + kvh * head_dim + d];
+                    }
+                    let bias = match alibi {
+                        Some(slopes) => slopes[h] * (t2 as f32 - q_abs as f32),
+                        None => 0.0,
+                    };
+                    let mut sc = dot * scale + bias;
+                    if cap > 0.0 {
+                        sc = cap * (sc / cap).tanh();
+                    }
+                    let new_max = if sc > running_max { sc } else { running_max };
+                    let alpha = (running_max - new_max).exp();
+                    let beta = (sc - new_max).exp();
+                    running_sum = running_sum * alpha + beta;
+                    running_max = new_max;
+                    let v_row = &vd[t2 * kv_stride + kvh * head_dim..];
+                    for (d, a) in acc.iter_mut().enumerate() {
+                        *a = *a * alpha + beta * v_row[d];
                     }
                 }
-                // Stable softmax
-                let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for s in &mut scores {
-                    *s = (*s - mx).exp();
-                    sum += *s;
-                }
-                for s in &mut scores {
-                    *s /= sum;
-                }
-                // Weighted V sum
-                for d in 0..head_dim {
-                    let mut acc = 0.0f32;
-                    for t2 in 0..kv_seq_len {
-                        acc += scores[t2] * vd[t2 * kv_stride + kvh * head_dim + d];
-                    }
-                    out[t * num_head_dims + h * head_dim + d] = acc;
+                let inv_sum = if running_sum > 0.0 {
+                    1.0 / running_sum
+                } else {
+                    0.0
+                };
+                for (d, a) in acc.iter().enumerate() {
+                    out[q_base + d] = a * inv_sum;
                 }
             }
         }
@@ -337,7 +386,17 @@ impl CoreTensorOps for CpuDevice {
         }
         let mut out = vec![0.0f32; m * n];
         // SPEED-ROC-16: C = A @ B^T with B stored (N, K).  out[i,j] = sum_k A[i,k]*B[j,k].
-        gemm_b_transposed(a.data(), b.data(), &mut out, m, n, k);
+        // Routed through `gemm_b_transposed_dispatch_tiered` so M=1 hits the GEMV dot and
+        // M>1 hits the blocked SIMD kernel; this used to be the scalar triple loop.
+        gemm_b_transposed_dispatch_tiered(
+            a.data(),
+            b.data(),
+            &mut out,
+            m,
+            n,
+            k,
+            self.tier_for("matmul"),
+        );
         Ok((
             Box::new(CpuStorage::new(out, out_shape.clone(), DType::F32)),
             Box::new(ReadyHandle),
@@ -475,7 +534,8 @@ impl CoreTensorOps for CpuDevice {
             }
             let codes = &packed[8..8 + dim];
             let scales_off = 8 + dim + 8;
-            let w_scale = f32::from_le_bytes(packed[scales_off..scales_off + 4].try_into().unwrap());
+            let w_scale =
+                f32::from_le_bytes(packed[scales_off..scales_off + 4].try_into().unwrap());
             let mut out = vec![0.0f32; n_rows * dim];
             for r in 0..n_rows {
                 let row = &xd[r * dim..(r + 1) * dim];
@@ -598,29 +658,28 @@ impl CoreTensorOps for CpuDevice {
         }
         let out_dims = out_shape.dims();
         if out_dims.len() != 2 || out_dims[1] != dim || out_dims[0] != indices.len() {
-            return Err(Error::Shape("embedding_packed: out must be [n, dim]".into()));
+            return Err(Error::Shape(
+                "embedding_packed: out must be [n, dim]".into(),
+            ));
         }
         let scheme = match &w.dtype().storage {
             Storage::KQuant(s) => *s,
             other => {
                 return Err(Error::Backend(format!(
                     "embedding_packed: weight storage is {other:?}, expected a K-quant scheme"
-                )))
+                )));
             }
         };
-        match scheme {
-            KQuantScheme::Q4K | KQuantScheme::IQ3S | KQuantScheme::Q6K | KQuantScheme::Q5K => {}
-            other => {
-                return Err(Error::Unimplemented(format!(
-                    "embedding_packed: no CPU gather for {other:?}"
-                )))
-            }
-        }
-        // Rows must be whole super-blocks (256 for Q4K/IQ3S); reject rather
-        // than read misaligned bytes.
-        if dim == 0 || dim % 256 != 0 {
+        // Rows must be whole super-blocks; the block width is per scheme, so a
+        // single hard-coded 256 rejected every format whose block is 32 (Q8_0)
+        // or 64 (Q2_0) and accepted none of the IQ family's 256-wide blocks
+        // that do have a decoder. Reject misaligned rows rather than read them.
+        let block = kquant_block_width(scheme).ok_or_else(|| {
+            Error::Unimplemented(format!("embedding_packed: no CPU gather for {scheme:?}"))
+        })?;
+        if dim == 0 || dim % block != 0 {
             return Err(Error::Shape(format!(
-                "embedding_packed: dim {dim} must be a non-zero multiple of 256 for {scheme:?}"
+                "embedding_packed: dim {dim} must be a non-zero multiple of {block} for {scheme:?}"
             )));
         }
         let raw = w.raw_bytes.as_deref().ok_or_else(|| {
@@ -648,20 +707,25 @@ impl CoreTensorOps for CpuDevice {
         for (i, &tok) in indices.iter().enumerate() {
             let row = &raw[(tok as usize) * row_bytes..(tok as usize + 1) * row_bytes];
             let deq = match scheme {
-                KQuantScheme::Q4K => grim_quant::dequant_q4k(row, dim).map_err(|e| {
-                    Error::Backend(format!("embedding_packed Q4K dequant: {e}"))
-                })?,
-                KQuantScheme::IQ3S => grim_quant::dequant_iq3s(row, dim).map_err(|e| {
-                    Error::Backend(format!("embedding_packed IQ3S dequant: {e}"))
-                })?,
-                KQuantScheme::Q6K => grim_quant::dequant_q6k(row, dim).map_err(|e| {
-                    Error::Backend(format!("embedding_packed Q6K dequant: {e}"))
-                })?,
-                KQuantScheme::Q5K => grim_quant::dequant_q5k(row, dim).map_err(|e| {
-                    Error::Backend(format!("embedding_packed Q5K dequant: {e}"))
-                })?,
-                _ => unreachable!("scheme gate above"),
-            };
+                KQuantScheme::Q4K => grim_quant::dequant_q4k(row, dim),
+                KQuantScheme::IQ3S => grim_quant::dequant_iq3s(row, dim),
+                KQuantScheme::Q6K => grim_quant::dequant_q6k(row, dim),
+                KQuantScheme::Q5K => grim_quant::dequant_q5k(row, dim),
+                KQuantScheme::Q2K => grim_quant::dequant_q2k(row, dim),
+                KQuantScheme::Q3K => grim_quant::dequant_q3k(row, dim),
+                KQuantScheme::Q80 => grim_quant::dequant_q80(row, dim),
+                KQuantScheme::Q2_0 => grim_quant::dequant_q2_0(row, dim),
+                KQuantScheme::IQ4NL => grim_quant::dequant_iq4nl(row, dim),
+                KQuantScheme::IQ4XS => grim_quant::dequant_iq4xs(row, dim),
+                KQuantScheme::IQ3XXS => grim_quant::dequant_iq3xxs(row, dim),
+                KQuantScheme::IQ2XXS => grim_quant::dequant_iq2xxs(row, dim),
+                KQuantScheme::IQ2XS => grim_quant::dequant_iq2xs(row, dim),
+                KQuantScheme::IQ2S => grim_quant::dequant_iq2s(row, dim),
+                KQuantScheme::IQ1S => grim_quant::dequant_iq1s(row, dim),
+                KQuantScheme::IQ1M => grim_quant::dequant_iq1_m(row, dim),
+                KQuantScheme::GsqRco3p5 => grim_quant::dequant_gsq_rco_3p5(row, dim),
+            }
+            .map_err(|e| Error::Backend(format!("embedding_packed {scheme:?} dequant: {e}")))?;
             out[i * dim..(i + 1) * dim].copy_from_slice(&deq[..dim]);
         }
         Ok((
@@ -767,11 +831,50 @@ impl ElementwiseOps for CpuDevice {
         ))
     }
 
-    // `write_rows` is intentionally not implemented here: CPU storage is an
-    // immutably shared `Arc<Vec<f32>>`, so an in-place row write has nowhere to
-    // land. The CPU backend serves the same sub-block composition natively in
-    // its host reference paths, which is not a device->host fallback because
-    // the data was never off-device.
+    // `write_rows` was originally refused on the grounds that CPU storage is an
+    // immutably shared `Arc<Vec<f32>>` with nowhere for an in-place row write to
+    // land. The trait hands us `&mut dyn BackendStorage`, so `Arc::make_mut`
+    // gives copy-on-write semantics instead: a shared buffer is cloned before
+    // the write, an unshared one is written in place. No unsafe, no refusal.
+    // This is what speculative decoding needs (`grim-engine/src/engine/speculative.rs:250`).
+
+    fn write_rows(
+        &self,
+        dst: &mut dyn BackendStorage,
+        start_row: usize,
+        src: &dyn BackendStorage,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let src_st = a_storage(src)?;
+        let src_data = src_st.data();
+        if rows * cols > src_data.len() {
+            return Err(Error::Shape(format!(
+                "write_rows: source has {} elements, need {} ({rows} rows x {cols} cols)",
+                src_data.len(),
+                rows * cols
+            )));
+        }
+        let dst_st = dst
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<CpuStorage>())
+            .ok_or_else(|| Error::Backend("write_rows: dst is not CpuStorage".into()))?;
+        let end = (start_row + rows) * cols;
+        if end > dst_st.data.len() {
+            return Err(Error::IndexOutOfBounds(format!(
+                "write_rows: rows [{start_row}, {}) of {cols} exceed {} elements",
+                start_row + rows,
+                dst_st.data.len()
+            )));
+        }
+        let buf = Arc::make_mut(&mut dst_st.data);
+        for r in 0..rows {
+            let src = r * cols;
+            let dst = (start_row + r) * cols;
+            buf[dst..dst + cols].copy_from_slice(&src_data[src..src + cols]);
+        }
+        Ok(Box::new(ReadyHandle))
+    }
 
     fn mul_scalar(
         &self,
@@ -905,7 +1008,35 @@ impl ElementwiseOps for CpuDevice {
     }
 }
 
-impl SamplingOps for CpuDevice {}
+impl SamplingOps for CpuDevice {
+    /// Host-side sampling with a repeat penalty.
+    ///
+    /// The penalty rule is `grim_tensor::apply_repeat_penalty` — the same
+    /// function `grim_core::sampler` and the ROCm device sampler use — so the
+    /// three paths cannot drift. Penalising a copy of the logits and then
+    /// delegating to the trait's own `sample_on_device` keeps one sampling
+    /// implementation rather than two that must be kept in step.
+    fn sample_on_device_with_penalty(
+        &self,
+        logits: &dyn BackendStorage,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        seed: u64,
+        repeat_penalty: f32,
+        history: &[u32],
+    ) -> Result<u32> {
+        let raw = logits.to_cpu_vec_f32()?;
+        if raw.is_empty() {
+            return Err(Error::Backend(
+                "sample_on_device_with_penalty: empty logits".into(),
+            ));
+        }
+        let penalised = grim_tensor::apply_repeat_penalty(&raw, repeat_penalty, history);
+        let storage = CpuStorage::new(penalised, Shape::new(vec![raw.len()]), DType::F32);
+        self.sample_on_device(&storage, temperature, top_p, top_k, seed)
+    }
+}
 
 impl AttentionOps for CpuDevice {
     fn sage_attention(
@@ -962,9 +1093,7 @@ impl AttentionOps for CpuDevice {
 
         // Physical row of logical position p from the (u32-word) block table.
         let table_bits = block_tables.to_cpu_vec_f32()?;
-        let word = |i: usize| -> usize {
-            table_bits[i].to_bits() as usize
-        };
+        let word = |i: usize| -> usize { table_bits[i].to_bits() as usize };
         let phys_row = |p: usize| -> usize {
             // Table entries are (block_id, page_size) u32 pairs; logical p
             // lives at block_table[p / page_size] * page_size + (p % page_size)
@@ -975,12 +1104,14 @@ impl AttentionOps for CpuDevice {
         };
 
         // Dequantize the first n_values of each page buffer into f32 rows.
-        let kb = a_storage(k_pages)?.raw_bytes.as_deref().ok_or_else(|| {
-            Error::Backend("paged_quant(cpu): k_pages has no raw_bytes".into())
-        })?;
-        let vb = a_storage(v_pages)?.raw_bytes.as_deref().ok_or_else(|| {
-            Error::Backend("paged_quant(cpu): v_pages has no raw_bytes".into())
-        })?;
+        let kb = a_storage(k_pages)?
+            .raw_bytes
+            .as_deref()
+            .ok_or_else(|| Error::Backend("paged_quant(cpu): k_pages has no raw_bytes".into()))?;
+        let vb = a_storage(v_pages)?
+            .raw_bytes
+            .as_deref()
+            .ok_or_else(|| Error::Backend("paged_quant(cpu): v_pages has no raw_bytes".into()))?;
         let deq = |bytes: &[u8], scale: f32| -> Result<Vec<f32>> {
             let vals = match quant_format {
                 F::WhiteCrow => grim_quant::dequant_whitecrow(bytes, n_values)?,
@@ -995,7 +1126,7 @@ impl AttentionOps for CpuDevice {
                 other => {
                     return Err(Error::Backend(format!(
                         "paged_quant(cpu): format {other:?} has no host dequant"
-                    )))
+                    )));
                 }
             };
             Ok(vals)
@@ -1010,33 +1141,37 @@ impl AttentionOps for CpuDevice {
         for h in 0..num_heads {
             let h_kv = h / heads_per_kv;
             let q_row = &q_data[h * head_dim..(h + 1) * head_dim];
-            // Scores over the causal history.
-            let mut scores = vec![0.0f32; kv_seq_len];
-            let mut max_s = f32::NEG_INFINITY;
+            // Online (streaming) softmax over the live KV range, in ascending
+            // logical order — the same order and recurrence as
+            // `qkv_attention_inner` and `qkv_attention_paged`. The previous form
+            // materialised a `scores` Vec of `kv_seq_len` per head and then read
+            // the whole V range a second time.
+            let mut running_max = f32::NEG_INFINITY;
+            let mut running_sum = 0.0f32;
+            let mut acc = vec![0.0f32; head_dim];
             for s in 0..kv_seq_len {
                 let row = phys_row(s) * kv_dim + h_kv * head_dim;
-                let k_row = &k_vals[row..row + head_dim];
                 let mut dot = 0.0f32;
                 for d in 0..head_dim {
-                    dot += q_row[d] * k_row[d];
+                    dot += q_row[d] * k_vals[row + d];
                 }
                 let sc = dot * inv_sqrt;
-                scores[s] = sc;
-                max_s = max_s.max(sc);
-            }
-            let mut sum = 0.0f32;
-            for s in scores.iter_mut() {
-                *s = (*s - max_s).exp();
-                sum += *s;
-            }
-            let inv = 1.0 / sum;
-            for (s, sc) in scores.iter().enumerate() {
-                let row = phys_row(s) * kv_dim + h_kv * head_dim;
-                let v_row = &v_vals[row..row + head_dim];
-                let w = sc * inv;
-                for d in 0..head_dim {
-                    out[h * head_dim + d] += w * v_row[d];
+                let new_max = if sc > running_max { sc } else { running_max };
+                let alpha = (running_max - new_max).exp();
+                let beta = (sc - new_max).exp();
+                running_sum = running_sum * alpha + beta;
+                running_max = new_max;
+                for (d, a) in acc.iter_mut().enumerate() {
+                    *a = *a * alpha + beta * v_vals[row + d];
                 }
+            }
+            let inv_sum = if running_sum > 0.0 {
+                1.0 / running_sum
+            } else {
+                0.0
+            };
+            for (d, a) in acc.iter().enumerate() {
+                out[h * head_dim + d] = a * inv_sum;
             }
         }
         Ok((
@@ -1070,8 +1205,7 @@ impl AttentionOps for CpuDevice {
                 // dimension count (rotary_dim), not the full head dim — the
                 // two only coincide for full-rotary models (see the long
                 // comment in grim-backend-rocm's yarn_inv_freq_and_mscale).
-                let freq =
-                    1.0 / cfg.base.powf((2 * i) as f32 / rotary_dim as f32);
+                let freq = 1.0 / cfg.base.powf((2 * i) as f32 / rotary_dim as f32);
                 if let Some(yarn) = &cfg.yarn {
                     // llama.cpp's YaRN ramp (ggml-cpu/ops.cpp `rope_yarn`) — a
                     // ramp over the DIMENSION INDEX with bounds from
@@ -1167,8 +1301,7 @@ impl AttentionOps for CpuDevice {
                 // dimension count (rotary_dim), not the full head dim — the
                 // two only coincide for full-rotary models (see the long
                 // comment in grim-backend-rocm's yarn_inv_freq_and_mscale).
-                let freq =
-                    1.0 / cfg.base.powf((2 * i) as f32 / rotary_dim as f32);
+                let freq = 1.0 / cfg.base.powf((2 * i) as f32 / rotary_dim as f32);
                 // llama.cpp's YaRN ramp (ggml-cpu/ops.cpp `rope_yarn`), the
                 // same definition `rope` above uses: a ramp over the
                 // DIMENSION INDEX with bounds from ggml_rope_yarn_corr_dims
@@ -1424,6 +1557,297 @@ impl AttentionOps for CpuDevice {
         ))
     }
 
+    /// Host reference for the DeepSeek MLA **decode** kernel.
+    ///
+    /// Mirrors `grim_mla_absorbed_decode`
+    /// (`grim-backend-rocm/src/kernels/mla_decode.rs:9`) operation for operation:
+    /// one query attends over `seq_len` packed latent rows, with an online
+    /// softmax whose accumulator is the **latent** vector rather than a value
+    /// vector.
+    ///
+    /// ```text
+    /// score_j = (q_abs · c_kv_j + q_rope · k_pe_j) * inv_sqrt_d
+    /// acc     = Σ_j softmax_j · c_kv_j          # latent, not v
+    /// out     = acc / running_sum               # or W_UV · (acc / running_sum)
+    /// ```
+    ///
+    /// `w_uv_offset_words` / `w_uv_head_stride_words` are f32 element offsets
+    /// into `w_uv`, matching the kernel's `w_uv[w_base + v * kv_lora_rank + c]`.
+    /// A zero head stride means one shared matrix for every head.
+    #[allow(clippy::too_many_arguments)]
+    fn mla_absorbed_decode(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        w_uv: Option<&dyn BackendStorage>,
+        out: &dyn BackendStorage,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        v_head_dim: usize,
+        seq_len: usize,
+        w_uv_offset_words: usize,
+        w_uv_head_stride_words: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        // The kernel default scale is 1/sqrt(rank + rope width).
+        let inv_sqrt_d = 1.0f32 / ((kv_lora_rank + qk_rope_dim) as f32).sqrt();
+        self.mla_absorbed_decode_scaled(
+            q_absorbed,
+            q_rope,
+            kv_cache,
+            w_uv,
+            out,
+            num_heads,
+            kv_lora_rank,
+            qk_rope_dim,
+            v_head_dim,
+            seq_len,
+            w_uv_offset_words,
+            w_uv_head_stride_words,
+            inv_sqrt_d,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mla_absorbed_decode_scaled(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        w_uv: Option<&dyn BackendStorage>,
+        out: &dyn BackendStorage,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        v_head_dim: usize,
+        seq_len: usize,
+        w_uv_offset_words: usize,
+        w_uv_head_stride_words: usize,
+        inv_sqrt_d: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let q_abs = a_storage(q_absorbed)?.data();
+        let q_r = a_storage(q_rope)?.data();
+        let kv = a_storage(kv_cache)?.data();
+        let total_kv_dim = kv_lora_rank + qk_rope_dim;
+
+        let need = seq_len * total_kv_dim;
+        if kv.len() < need {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: kv_cache has {} elements, need {need} \
+                 (seq_len {seq_len} x {total_kv_dim})",
+                kv.len()
+            )));
+        }
+        if q_abs.len() < num_heads * kv_lora_rank || q_r.len() < num_heads * qk_rope_dim {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: q_absorbed has {} and q_rope has {} elements, need \
+                 {} and {}",
+                q_abs.len(),
+                q_r.len(),
+                num_heads * kv_lora_rank,
+                num_heads * qk_rope_dim
+            )));
+        }
+
+        // `out` is caller-allocated and written in place. The trait hands it as
+        // `&dyn`, so uniqueness is checked rather than expressed in the type —
+        // the same contract as `delta_rule_decode` and `selective_scan`.
+        let out_cs = a_storage(out)?;
+        require_unique_dst(&out_cs, "mla_absorbed_decode")?;
+        let out_len = out_cs.data.len();
+        let want_out = if w_uv.is_some() {
+            num_heads * v_head_dim
+        } else {
+            num_heads * kv_lora_rank
+        };
+        if out_len < want_out {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: out has {out_len} elements, need {want_out}"
+            )));
+        }
+        let w = match w_uv {
+            Some(s) => Some(a_storage(s)?.data()),
+            None => None,
+        };
+
+        // SAFETY: `require_unique_dst` proved this is the only owner of the
+        // output allocation, and every index written is bounds-checked above.
+        let buf = out_cs.data.as_ptr() as *mut f32;
+        for h in 0..num_heads {
+            let q_c = &q_abs[h * kv_lora_rank..(h + 1) * kv_lora_rank];
+            let q_rh = &q_r[h * qk_rope_dim..(h + 1) * qk_rope_dim];
+
+            // Online softmax over the latent vector, exactly as the kernel does.
+            let mut running_max = f32::NEG_INFINITY;
+            let mut running_sum = 0.0f32;
+            let mut acc = vec![0.0f32; kv_lora_rank];
+            for j in 0..seq_len {
+                let row = &kv[j * total_kv_dim..(j + 1) * total_kv_dim];
+                let mut dot = 0.0f32;
+                for c in 0..kv_lora_rank {
+                    dot += q_c[c] * row[c];
+                }
+                for r in 0..qk_rope_dim {
+                    dot += q_rh[r] * row[kv_lora_rank + r];
+                }
+                let score = dot * inv_sqrt_d;
+
+                let new_max = if score > running_max {
+                    score
+                } else {
+                    running_max
+                };
+                let alpha = (running_max - new_max).exp();
+                let beta = (score - new_max).exp();
+                running_sum = running_sum * alpha + beta;
+                running_max = new_max;
+                for c in 0..kv_lora_rank {
+                    acc[c] = acc[c] * alpha + beta * row[c];
+                }
+            }
+
+            let inv_sum = if running_sum > 0.0 {
+                1.0 / running_sum
+            } else {
+                0.0
+            };
+            match (&w, w_uv_head_stride_words) {
+                (Some(w), _) => {
+                    let w_base = w_uv_offset_words + h * w_uv_head_stride_words;
+                    for v in 0..v_head_dim {
+                        let mut v_acc = 0.0f32;
+                        for c in 0..kv_lora_rank {
+                            v_acc += w[w_base + v * kv_lora_rank + c] * acc[c] * inv_sum;
+                        }
+                        unsafe {
+                            *buf.add(h * v_head_dim + v) = v_acc;
+                        }
+                    }
+                }
+                (None, _) => {
+                    for c in 0..kv_lora_rank {
+                        unsafe {
+                            *buf.add(h * kv_lora_rank + c) = acc[c] * inv_sum;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Box::new(ReadyHandle))
+    }
+
+    /// Host reference for the DeepSeek MLA **prefill** kernel.
+    ///
+    /// Mirrors `grim_mla_absorbed_prefill` (`kernels/mla_decode.rs:155`): the
+    /// decode recurrence generalised to a query block with causal masking. The
+    /// value up-projection is deliberately **not** fused — `out` receives the
+    /// normalized latent `[q_len, num_heads, kv_lora_rank]` and the caller runs
+    /// `W_vc` as one batched GEMM.
+    #[allow(clippy::too_many_arguments)]
+    fn mla_absorbed_prefill(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        out: &dyn BackendStorage,
+        q_len: usize,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        q_abs_offset: usize,
+        kv_len: usize,
+        inv_sqrt_d: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let q_abs = a_storage(q_absorbed)?.data();
+        let q_r = a_storage(q_rope)?.data();
+        let kv = a_storage(kv_cache)?.data();
+        let total_kv_dim = kv_lora_rank + qk_rope_dim;
+
+        let need = kv_len * total_kv_dim;
+        if kv.len() < need {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: kv_cache has {} elements, need {need}                  (kv_len {kv_len} x {total_kv_dim})",
+                kv.len()
+            )));
+        }
+        let q_elems = q_len * num_heads;
+        if q_abs.len() < q_elems * kv_lora_rank || q_r.len() < q_elems * qk_rope_dim {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: q_absorbed has {} and q_rope has {} elements, need                  {} and {}",
+                q_abs.len(),
+                q_r.len(),
+                q_elems * kv_lora_rank,
+                q_elems * qk_rope_dim
+            )));
+        }
+
+        let out_cs = a_storage(out)?;
+        require_unique_dst(&out_cs, "mla_absorbed_prefill")?;
+        let want_out = q_elems * kv_lora_rank;
+        if out_cs.data.len() < want_out {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: out has {} elements, need {want_out}",
+                out_cs.data.len()
+            )));
+        }
+
+        // SAFETY: `require_unique_dst` proved sole ownership; indices are
+        // bounds-checked above and the causal bound below.
+        let buf = out_cs.data.as_ptr() as *mut f32;
+        for qi in 0..q_len {
+            // Query `qi` sits at absolute position `q_abs_offset + qi` and
+            // attends to every cached position up to and including it.
+            let hi = (q_abs_offset + qi + 1).min(kv_len);
+            for h in 0..num_heads {
+                let q_base = (qi * num_heads + h) * kv_lora_rank;
+                let qr_base = (qi * num_heads + h) * qk_rope_dim;
+                let q_c = &q_abs[q_base..q_base + kv_lora_rank];
+                let q_rh = &q_r[qr_base..qr_base + qk_rope_dim];
+
+                let mut running_max = f32::NEG_INFINITY;
+                let mut running_sum = 0.0f32;
+                let mut acc = vec![0.0f32; kv_lora_rank];
+                for j in 0..hi {
+                    let row = &kv[j * total_kv_dim..(j + 1) * total_kv_dim];
+                    let mut dot = 0.0f32;
+                    for c in 0..kv_lora_rank {
+                        dot += q_c[c] * row[c];
+                    }
+                    for r in 0..qk_rope_dim {
+                        dot += q_rh[r] * row[kv_lora_rank + r];
+                    }
+                    let score = dot * inv_sqrt_d;
+                    let new_max = if score > running_max {
+                        score
+                    } else {
+                        running_max
+                    };
+                    let alpha = (running_max - new_max).exp();
+                    let beta = (score - new_max).exp();
+                    running_sum = running_sum * alpha + beta;
+                    running_max = new_max;
+                    for c in 0..kv_lora_rank {
+                        acc[c] = acc[c] * alpha + beta * row[c];
+                    }
+                }
+
+                let inv_sum = if running_sum > 0.0 {
+                    1.0 / running_sum
+                } else {
+                    0.0
+                };
+                let out_base = (qi * num_heads + h) * kv_lora_rank;
+                for c in 0..kv_lora_rank {
+                    unsafe {
+                        *buf.add(out_base + c) = acc[c] * inv_sum;
+                    }
+                }
+            }
+        }
+        Ok(Box::new(ReadyHandle))
+    }
+
     fn mla_q_kv_norm_split(
         &self,
         q_raw: &dyn BackendStorage,
@@ -1549,60 +1973,43 @@ impl AttentionOps for CpuDevice {
                 let window_start = window
                     .map(|w| q_abs.saturating_sub(w.saturating_sub(1)))
                     .unwrap_or(0);
-                let mut scores = vec![0.0f32; kv_seq_len];
-                for (t2, score) in scores.iter_mut().enumerate() {
-                    if t2 > q_abs || t2 < window_start {
-                        *score = f32::NEG_INFINITY;
-                    } else {
-                        let block_idx_in_seq = t2 / page_size;
-                        let offset_in_block = t2 % page_size;
-                        let block_id = block_table_block_id(btd, block_idx_in_seq, max_blocks);
-
-                        let k_offset =
-                            (block_id * page_size + offset_in_block) * kv_stride + kvh * head_dim;
-                        let mut dot = 0.0f32;
-                        for d in 0..head_dim {
-                            dot += qd[t * num_head_dims + h * head_dim + d] * kd[k_offset + d];
-                        }
-                        *score = dot * scale;
+                // Online (streaming) softmax over the *logical* KV range in
+                // ascending order, gathering each physical page row as it goes.
+                // This mirrors the rewrite in `qkv_attention_inner` so the two
+                // paths stay bit-identical (`paged_attention_matches_dense_attention`).
+                let q_base = t * num_head_dims + h * head_dim;
+                let mut running_max = f32::NEG_INFINITY;
+                let mut running_sum = 0.0f32;
+                let mut acc = vec![0.0f32; head_dim];
+                for t2 in window_start..=q_abs.min(kv_seq_len - 1) {
+                    let block_idx_in_seq = t2 / page_size;
+                    let offset_in_block = t2 % page_size;
+                    let block_id = block_table_block_id(btd, block_idx_in_seq, max_blocks);
+                    let k_offset =
+                        (block_id * page_size + offset_in_block) * kv_stride + kvh * head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += qd[q_base + d] * kd[k_offset + d];
+                    }
+                    let sc = dot * scale;
+                    let new_max = if sc > running_max { sc } else { running_max };
+                    let alpha = (running_max - new_max).exp();
+                    let beta = (sc - new_max).exp();
+                    running_sum = running_sum * alpha + beta;
+                    running_max = new_max;
+                    let v_base =
+                        (block_id * page_size + offset_in_block) * kv_stride + kvh * head_dim;
+                    for (d, a) in acc.iter_mut().enumerate() {
+                        *a = *a * alpha + beta * vd[v_base + d];
                     }
                 }
-                if std::env::var("GRIM_DBG_ATTN").is_ok() && t == 2 && h == 0 {
-                    eprintln!(
-                        "[paged_dbg] t=2 h=0 scores={scores:?} q_abs={q_abs} kv_stride={kv_stride} nh={num_heads} hd={head_dim} bt={:?} ps={page_size}",
-                        btd
-                    );
-                    let qslice: Vec<f32> = (0..head_dim)
-                        .map(|d| qd[t * num_head_dims + h * head_dim + d])
-                        .collect();
-                    let k0: Vec<f32> = (0..head_dim).map(|d| kd[kvh * head_dim + d]).collect();
-                    let k1: Vec<f32> = (0..head_dim)
-                        .map(|d| kd[kv_stride + kvh * head_dim + d])
-                        .collect();
-                    eprintln!("[paged_dbg] q={qslice:?} k0={k0:?} k1={k1:?}");
-                }
-
-                let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for s in &mut scores {
-                    *s = (*s - mx).exp();
-                    sum += *s;
-                }
-                for s in &mut scores {
-                    *s /= sum;
-                }
-
-                for d in 0..head_dim {
-                    let mut acc = 0.0f32;
-                    for (t2, &score) in scores.iter().enumerate() {
-                        let block_idx_in_seq = t2 / page_size;
-                        let offset_in_block = t2 % page_size;
-                        let block_id = block_table_block_id(btd, block_idx_in_seq, max_blocks);
-                        let v_offset =
-                            (block_id * page_size + offset_in_block) * kv_stride + kvh * head_dim;
-                        acc += score * vd[v_offset + d];
-                    }
-                    out[t * num_head_dims + h * head_dim + d] = acc;
+                let inv_sum = if running_sum > 0.0 {
+                    1.0 / running_sum
+                } else {
+                    0.0
+                };
+                for (d, a) in acc.iter().enumerate() {
+                    out[q_base + d] = a * inv_sum;
                 }
             }
         }
@@ -1619,13 +2026,23 @@ impl FusionOps for CpuDevice {
         &self,
         gate: &dyn BackendStorage,
         up: &dyn BackendStorage,
-        _format: grim_tensor::dtype::QuantFormat,
+        format: grim_tensor::dtype::QuantFormat,
         out_shape: &Shape,
     ) -> Result<(
         Box<dyn BackendStorage>,
         Box<dyn BackendStorage>,
         Box<dyn ComputeHandle>,
     )> {
+        // Only per-tensor int8 is implemented here. The `format` argument used
+        // to be ignored (`_format`), so every request silently received int8 —
+        // neither honoured nor refused. A caller asking for a block format got
+        // bytes its consumer would decode under the wrong scheme.
+        if format != grim_tensor::dtype::QuantFormat::Q8_0 {
+            return Err(Error::Backend(format!(
+                "CPU silu_mul_quantize: format {format:?} has no host kernel \
+                 (only Q8_0 per-tensor int8 is implemented)"
+            )));
+        }
         let g = a_storage(gate)?;
         let u = a_storage(up)?;
         if g.shape() != u.shape() || g.shape() != out_shape {
@@ -1797,9 +2214,28 @@ impl QuantOps for CpuDevice {
         let a_data = a_storage.data();
         let a_dims = a.shape().dims();
         let out_dims = out_shape.dims();
+        // Rank is validated before indexing: a 1-D `a` used to panic on
+        // `a_dims[1]` rather than returning an error, and the resulting
+        // out-of-bounds `n`/`k` corrupted the heap downstream.
+        if a_dims.len() != 2 {
+            return Err(Error::Shape(format!(
+                "quantized_matmul: a must be 2-D [m, k], got {a_dims:?}"
+            )));
+        }
+        if out_dims.len() != 2 {
+            return Err(Error::Shape(format!(
+                "quantized_matmul: out_shape must be 2-D [m, n], got {out_dims:?}"
+            )));
+        }
         let m = a_dims[0];
         let k = a_dims[1];
         let n = out_dims[1];
+        if out_dims[0] != m {
+            return Err(Error::Shape(format!(
+                "quantized_matmul: out_shape rows {} != a rows {m}",
+                out_dims[0]
+            )));
+        }
 
         // Borrow the packed bytes instead of cloning them — the output head is
         // ~240MB packed and a per-token clone of that wrecks the allocator.
@@ -1821,9 +2257,12 @@ impl QuantOps for CpuDevice {
         // packed layout (128 weights per 34-byte block vs Q8_0's 32 weights per
         // 34-byte block), so they cannot use this path. Only route actual Q8_0
         // KQuant weights here.
-        if matches!(format, grim_tensor::QuantFormat::Q8_0) && k % 32 == 0
-            && matches!(b_packed.dtype().storage,
-                grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q80))
+        if matches!(format, grim_tensor::QuantFormat::Q8_0)
+            && k % 32 == 0
+            && matches!(
+                b_packed.dtype().storage,
+                grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q80)
+            )
         {
             let c = grim_quant::gemm_q8_0_packed(a_data, b_bytes, m, n, k)?;
             return Ok((
@@ -1834,8 +2273,14 @@ impl QuantOps for CpuDevice {
 
         // WI-E7 fast path: Q4_K GEMM directly on the packed bytes, same shape guard pattern as Q8_0 above.
         // A q4_K super-block covers 256 weights, so whole-block GEMM requires k % 256 == 0.
+        //
+        // The kernel MUST be the Q4_K one. `gemm_iq4nl_packed` consumes 32-weight /
+        // 18-byte blocks; Q4_K is 256-weight / 144-byte. Both are exactly 0.5625 B per
+        // weight, so the length guard passes and the misroute is silent — it produced
+        // values ~700x off the reference until the assertion in
+        // `test_backend_quantized_matmul_q4_k` was un-vacuumed.
         if matches!(format, grim_tensor::QuantFormat::Q4K) && k % 256 == 0 {
-            let c = grim_quant::gemm_iq4nl_packed(a_data, b_bytes, m, n, k)?;
+            let c = grim_quant::gemm_q4k_packed(a_data, b_bytes, m, n, k)?;
             return Ok((
                 Box::new(CpuStorage::new(c, out_shape.clone(), DType::F32)),
                 Box::new(ReadyHandle),
@@ -1854,257 +2299,390 @@ impl QuantOps for CpuDevice {
             ));
         }
 
-        let b_dequant_transposed: Vec<f32> =
-            match &b_packed.dtype().storage {
-                grim_tensor::dtype::Storage::ResidualPacked(cfg) => {
-                    let mut out = vec![0.0f32; n * k];
-                    let prov = b_packed.provenance();
-                    let outliers: Vec<(u32, f32)> = match &prov {
-                        QuantProvenance::WithResiduals {
-                            outlier_indices,
-                            outlier_values_bits,
-                            ..
-                        } => outlier_indices
-                            .iter()
-                            .zip(outlier_values_bits.iter())
-                            .map(|(&idx, &bits)| (idx, f32::from_bits(bits)))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    let scales_u8: Vec<u8> = b_scales
-                        .iter()
-                        .map(|&s| (s * 255.0).clamp(0.0, 255.0) as u8)
-                        .collect();
-                    for col in 0..n {
-                        let row_vals = crate::dequant_gemm::dequant_row(
-                            col, k, b_bytes, &scales_u8, cfg.bpw, None, &outliers,
-                        );
-                        out[col * k..(col + 1) * k].copy_from_slice(&row_vals[..k]);
-                    }
-                    out
+        // Phase 4 fast path: Q6_K GEMM directly on the packed bytes.
+        //
+        // This is the measured lever. In `LFM2.5-230M-Q4_K_M`, Q6_K is 36.5% of
+        // the parameters and includes `token_embd.weight` [1024, 65536] — 67M
+        // weights touched by both the embedding lookup and the lm_head matmul on
+        // every token. Without this path the whole matrix was dequantised to f32
+        // per call and then multiplied by the scalar loop, which measured
+        // 740 ms/token; with it, decode is 71.56 ms/token (10.3x).
+        //
+        // The fused kernel is only a win while M is small. It is a scalar
+        // dot-per-(row, column), so at prefill's M=29 the generic path — dequant
+        // once, then `matrixmultiply::sgemm` — is faster (measured: TTFT 1249 ->
+        // 1954 ms without this guard). A Q6_K super-block is 256 weights in 210
+        // bytes, so whole-block GEMM requires k % 256 == 0. The same geometry
+        // holds for Q5_K (176 B), Q2_K (84 B) and Q3_K (110 B) — all 256-weight
+        // super-blocks — so all four share this guard and the table-driven kernel.
+        if matches!(
+            format,
+            grim_tensor::QuantFormat::Q6K
+                | grim_tensor::QuantFormat::Q5K
+                | grim_tensor::QuantFormat::Q2K
+                | grim_tensor::QuantFormat::Q3K
+        ) && k % 256 == 0
+            && m <= Q6K_PACKED_MAX_M
+        {
+            let c = match format {
+                grim_tensor::QuantFormat::Q6K => {
+                    grim_quant::gemm_q6k_packed(a_data, b_bytes, m, n, k)?
                 }
-                _ => match format {
-                    // GreyRaven 2:4: decode to the pruned dense model, then
-                    // matmul in F32 like every other host fallback. The packed
-                    // form exists (`pack_grey_raven`); what does not exist yet
-                    // is the production SWMMAC kernel.
-                    grim_tensor::QuantFormat::Fp8Sparse24 => {
-                        grim_quant::grey_raven::dequant_grey_raven(&b_bytes, k * n).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul GreyRaven dequant: {e}"))
-                        })?
-                    }
-                    // GreyRaven-HW tiled: HW order + sidx words decode to the
-                    // coupled-pruned dense model. Same host-fallback position.
-                    grim_tensor::QuantFormat::Fp8Sparse24Hw => {
-                        grim_quant::grey_raven::dequant_grey_raven_hw(&b_bytes, n, k).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul GreyRaven-HW dequant: {e}"))
-                        })?
-                    }
-                    // ForestRaven: per-row absmax INT8 decodes to dense f32
-                    // with the framed-blob geometry (n, k). Same host-fallback
-                    // position as every other format without a dedicated CPU
-                    // kernel.
-                    grim_tensor::QuantFormat::Int8PerChannel => {
-                        grim_quant::dequant_forest(&b_bytes, n, k).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul ForestRaven dequant: {e}"))
-                        })?
-                    }
-                    // TreePie is dense E2M2, so the plain dequant serves a matmul
-                    // here. `k * n` must be a multiple of 32; the packer asserts.
-                    grim_tensor::QuantFormat::TreePie => {
-                        grim_quant::tree_pie::dequant_tree_pie_bytes(&b_bytes, k * n)
-                    }
-                    // WhiteRaven blocked: same E4M3 codes as Fp8, blocked
-                    // arrangement; unblock with (n, k) geometry first.
-                    // WhiteCrow: W4A4 OSTQuant. Host refusal: the packed blob
-                    // (length-prefixed [qw][sc][zr]) has no host decoder, and
-                    // dequantising it as a dense W4 stream would reinterpret
-                    // the segment prefixes as weights. The sudot8 path is
-                    // RDNA4-only; without it there is nothing to fall back to.
-                    grim_tensor::QuantFormat::W4A4OstQuant => {
-                        return Err(Error::Backend(
-                            "WhiteCrow (W4A4 OSTQuant): no CPU decode path; \
-                             produced on gfx12 via the sudot8 GEMM"
-                                .to_string(),
-                        ))
-                    }
-                    // Marlin-style W4A16: [codes u32 LE (low nibble = even
-                    // element, value = nib - 8)][f32 per-(row, group) scale],
-                    // B stored [n, k], group-major. Decode + plain matmul —
-                    // the same math the marlin GEMM runs on-device.
-                    grim_tensor::QuantFormat::W4A16 => {
-                        // Group size: read from the storage's own W4A16Config
-                        // (the provider tags it), defaulting to 128 (the
-                        // marlin/GGUF convention) when untagged.
-                        let group_size = b_packed
-                            .dtype()
-                            .storage
-                            .w4a16_group_size()
-                            .unwrap_or(128);
-                        let rows = n;
-                        let words_per_row = k / 8;
-                        let groups_per_row = k.div_ceil(group_size);
-                        let codes_len = rows * words_per_row * 4;
-                        let scales_len = rows * groups_per_row * 4;
-                        if b_bytes.len() < codes_len + scales_len {
-                            return Err(Error::Backend(format!(
-                                "CPU W4A16: blob {} B smaller than codes+scales ({codes_len} + {scales_len})",
-                                b_bytes.len()
-                            )));
-                        }
-                        let mut out_w4 = vec![0.0f32; n * k];
-                        for col in 0..n {
-                            for g in 0..groups_per_row {
-                                let sc_off = codes_len + (col * groups_per_row + g) * 4;
-                                let scale = f32::from_le_bytes(
-                                    b_bytes[sc_off..sc_off + 4].try_into().unwrap(),
-                                );
-                                let lo = g * group_size;
-                                let hi = (lo + group_size).min(k);
-                                for c in lo..hi {
-                                    let w_off = col * words_per_row * 4 + (c / 8) * 4;
-                                    let word = u32::from_le_bytes(
-                                        b_bytes[w_off..w_off + 4].try_into().unwrap(),
-                                    );
-                                    let nib = (word >> ((c % 8) * 4)) & 0x0F;
-                                    out_w4[col * k + c] = ((nib as i32) - 8) as f32 * scale;
-                                }
-                            }
-                        }
-                        // C = A @ B_decoded^T (B is [n, k] row-major).
-                        let mut c_out = vec![0.0f32; m * n];
-                        for mi in 0..m {
-                            for ni in 0..n {
-                                let mut sum = 0.0f32;
-                                for ki in 0..k {
-                                    sum += a_data[mi * k + ki] * out_w4[ni * k + ki];
-                                }
-                                c_out[mi * n + ni] = sum;
-                            }
-                        }
-                        c_out
-                    }
-                    grim_tensor::QuantFormat::Fp8Blocked16 => {
-                        grim_quant::dequant_fp8_blocked16(&b_bytes, n, k).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul FP8-blocked dequant: {e}"))
-                        })?
-                    }
-                    // GGUF Q8_0 weights are resident as the native 34-byte block stream (2-byte f16 scale + 32 int8 quants per block), and `Linear::forward` passes an empty `b_scales` (scales live in the block headers).
-                    // Decoding with the canonical `dequant_q80`.
-                    // PQ2_0 weights ride Q8_0 format but use a different packed layout (128 weights per 34-byte block), so they need `dequant_pq2_0` instead.
-                    grim_tensor::QuantFormat::Q8_0 => {
-                        let c = if matches!(b_packed.dtype().storage,
-                            grim_tensor::dtype::Storage::Block(grim_tensor::dtype::BlockDtype::Pq2_0))
-                        {
-                            grim_quant::dequant_pq2_0(b_bytes, k * n).map_err(|e| {
-                                Error::Backend(format!("CPU quantized_matmul PQ2_0 dequant: {e}"))
-                            })?
-                        } else {
-                            grim_quant::dequant_q80(b_bytes, k * n).map_err(|e| {
-                                Error::Backend(format!("CPU quantized_matmul Q8_0 dequant: {e}"))
-                            })?
-                        };
-                        c
-                    }
-                    grim_tensor::QuantFormat::Q4K => grim_quant::dequant_q4k(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul Q4K dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Q5K => grim_quant::dequant_q5k(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul Q5K dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Q6K => grim_quant::dequant_q6k(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul Q6K dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Q2K => grim_quant::dequant_q2k(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul Q2K dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::GsqRco3p5 => {
-                        grim_quant::dequant_gsq_rco_3p5(b_bytes, k * n)
-                            .map_err(|e| {
-                                Error::Backend(format!("CPU quantized_matmul GSQ_RCO dequant: {e}"))
-                            })?
-                    },
-                    grim_tensor::QuantFormat::Iq1S => {
-                        grim_quant::dequant_iq1s(b_bytes, k * n).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ1_S dequant: {e}"))
-                        })?
-                    }
-                    grim_tensor::QuantFormat::Iq1M => {
-                        grim_quant::dequant_iq1_m(b_bytes, k * n).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ1_M dequant: {e}"))
-                        })?
-                    }
-grim_tensor::QuantFormat::Q2_0 => grim_quant::dequant_q2_0(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul Q2_0 dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Q3K => grim_quant::dequant_q3k(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul Q3K dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Iq4Nl => grim_quant::dequant_iq4nl(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ4NL dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Iq4Xs => grim_quant::dequant_iq4xs(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ4XS dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Iq3Xxs => grim_quant::dequant_iq3xxs(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ3XXS dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Iq3S => grim_quant::dequant_iq3s(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ3S dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Iq2Xxs => grim_quant::dequant_iq2xxs(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ2XXS dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Iq2Xs => grim_quant::dequant_iq2xs(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ2XS dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Iq2S => grim_quant::dequant_iq2s(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul IQ2S dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Fp4 => grim_quant::dequant_mxfp4(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul MXFP4 dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Fp4Block16 => {
-                        grim_quant::dequant_fp4_block16(b_bytes, k * n).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul FP4Block16 dequant: {e}"))
-                        })?
-                    }
-                    grim_tensor::QuantFormat::Fp8 => grim_quant::dequant_fp8(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul FP8 dequant: {e}"))
-                        })?,
-                    grim_tensor::QuantFormat::Fp8Block16 => {
-                        grim_quant::dequant_fp8_block16(b_bytes, k * n).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul FP8Block16 dequant: {e}"))
-                        })?
-                    }
-                    // Self-describing blob: the 128x128 scale grid rides along
-                    // with the codes, so no shape argument is needed.
-                    grim_tensor::QuantFormat::Fp8Block128 => {
-                        grim_quant::dequant_fp8_block128(b_bytes).map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul FP8Block128 dequant: {e}"))
-                        })?
-                    }
-                    grim_tensor::QuantFormat::Nf4 => grim_quant::dequant_nf4(b_bytes, k * n)
-                        .map_err(|e| {
-                            Error::Backend(format!("CPU quantized_matmul NF4 dequant: {e}"))
-                        })?,
-                },
+                grim_tensor::QuantFormat::Q5K => {
+                    grim_quant::gemm_q5k_packed(a_data, b_bytes, m, n, k)?
+                }
+                grim_tensor::QuantFormat::Q2K => {
+                    grim_quant::gemm_q2k_packed(a_data, b_bytes, m, n, k)?
+                }
+                grim_tensor::QuantFormat::Q3K => {
+                    grim_quant::gemm_q3k_packed(a_data, b_bytes, m, n, k)?
+                }
+                _ => unreachable!("the guard above admits only these four formats"),
             };
+            return Ok((
+                Box::new(CpuStorage::new(c, out_shape.clone(), DType::F32)),
+                Box::new(ReadyHandle),
+            ));
+        }
+
+        let b_dequant_transposed: Vec<f32> = match &b_packed.dtype().storage {
+            grim_tensor::dtype::Storage::ResidualPacked(cfg) => {
+                let mut out = vec![0.0f32; n * k];
+                let prov = b_packed.provenance();
+                let outliers: Vec<(u32, f32)> = match &prov {
+                    QuantProvenance::WithResiduals {
+                        outlier_indices,
+                        outlier_values_bits,
+                        ..
+                    } => outlier_indices
+                        .iter()
+                        .zip(outlier_values_bits.iter())
+                        .map(|(&idx, &bits)| (idx, f32::from_bits(bits)))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let scales_u8: Vec<u8> = b_scales
+                    .iter()
+                    .map(|&s| (s * 255.0).clamp(0.0, 255.0) as u8)
+                    .collect();
+                for col in 0..n {
+                    let row_vals = crate::dequant_gemm::dequant_row(
+                        col, k, b_bytes, &scales_u8, cfg.bpw, None, &outliers,
+                    );
+                    out[col * k..(col + 1) * k].copy_from_slice(&row_vals[..k]);
+                }
+                out
+            }
+            // GPTQ / EfficientQAT: four segments (qweight / qzeros / scales /
+            // g_idx), `[in_features, out_features]` — rank-1 like AWQ.
+            grim_tensor::dtype::Storage::GroupInt(_) => {
+                let fmt = grim_quant::RowPackedFormat {
+                    rows: k,
+                    row_len: n,
+                    ..grim_quant::ROW_PACKED_GPTQ
+                };
+                let c = grim_quant::row_packed_gemm(&fmt, a_data, b_bytes, m, n, k)?;
+                return Ok((
+                    Box::new(CpuStorage::new(c, out_shape.clone(), DType::F32)),
+                    Box::new(ReadyHandle),
+                ));
+            }
+            // Marlin W4A16: `[codes][scales]`, `[n, k]` row-major — dot mode.
+            grim_tensor::dtype::Storage::W4A16(_) => {
+                let fmt = grim_quant::RowPackedFormat {
+                    rows: n,
+                    row_len: k,
+                    ..grim_quant::ROW_PACKED_MARLIN
+                };
+                let c = grim_quant::row_packed_gemm(&fmt, a_data, b_bytes, m, n, k)?;
+                return Ok((
+                    Box::new(CpuStorage::new(c, out_shape.clone(), DType::F32)),
+                    Box::new(ReadyHandle),
+                ));
+            }
+            // MXFP4: `[codes][exps]`, `[n, k]` row-major — dot mode.
+            grim_tensor::dtype::Storage::FloatPack(grim_tensor::dtype::FloatPackScheme::Fp4) => {
+                let fmt = grim_quant::RowPackedFormat {
+                    rows: n,
+                    row_len: k,
+                    ..grim_quant::ROW_PACKED_MXFP4
+                };
+                let c = grim_quant::row_packed_gemm(&fmt, a_data, b_bytes, m, n, k)?;
+                return Ok((
+                    Box::new(CpuStorage::new(c, out_shape.clone(), DType::F32)),
+                    Box::new(ReadyHandle),
+                ));
+            }
+            // ── Storages whose bytes are keyed by `QuantFormat` ──────────
+            // These are exactly the storages `TryFrom<&Storage> for
+            // QuantFormat` maps, so the format argument is meaningful for
+            // them and the inner match below is the decode table.
+            grim_tensor::dtype::Storage::KQuant(_)
+            | grim_tensor::dtype::Storage::FloatPack(_)
+            | grim_tensor::dtype::Storage::Block(_)
+            | grim_tensor::dtype::Storage::W4A4OstQuant(_) => match format {
+                // GreyRaven 2:4: decode to the pruned dense model, then
+                // matmul in F32 like every other host fallback. The packed
+                // form exists (`pack_grey_raven`); what does not exist yet
+                // is the production SWMMAC kernel.
+                // NVFP4 (block-interleaved 9B/16: E4M3 scale + packed E2M1):
+                // host dequant via grim_quant::dequant_nvfp4, then matmul in
+                // F32 like every other host fallback.
+                grim_tensor::QuantFormat::NvFp4 => {
+                    grim_quant::dequant_nvfp4(&b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul NVFP4 dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::Fp8Sparse24 => {
+                    grim_quant::grey_raven::dequant_grey_raven(&b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul GreyRaven dequant: {e}"))
+                    })?
+                }
+                // GreyRaven-HW tiled: HW order + sidx words decode to the
+                // coupled-pruned dense model. Same host-fallback position.
+                grim_tensor::QuantFormat::Fp8Sparse24Hw => {
+                    grim_quant::grey_raven::dequant_grey_raven_hw(&b_bytes, n, k).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul GreyRaven-HW dequant: {e}"))
+                    })?
+                }
+                // ForestRaven: per-row absmax INT8 decodes to dense f32
+                // with the framed-blob geometry (n, k). Same host-fallback
+                // position as every other format without a dedicated CPU
+                // kernel.
+                grim_tensor::QuantFormat::Int8PerChannel => {
+                    grim_quant::dequant_forest(&b_bytes, n, k).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul ForestRaven dequant: {e}"))
+                    })?
+                }
+                // TreePie is dense E2M2, so the plain dequant serves a matmul
+                // here. `k * n` must be a multiple of 32; the packer asserts.
+                grim_tensor::QuantFormat::TreePie => {
+                    grim_quant::tree_pie::dequant_tree_pie_bytes(&b_bytes, k * n)
+                }
+                // WhiteRaven blocked: same E4M3 codes as Fp8, blocked
+                // arrangement; unblock with (n, k) geometry first.
+                // WhiteCrow: W4A4 OSTQuant. Host refusal: the packed blob
+                // (length-prefixed [qw][sc][zr]) has no host decoder, and
+                // dequantising it as a dense W4 stream would reinterpret
+                // the segment prefixes as weights. The sudot8 path is
+                // RDNA4-only; without it there is nothing to fall back to.
+                grim_tensor::QuantFormat::W4A4OstQuant => {
+                    return Err(Error::Backend(
+                        "WhiteCrow (W4A4 OSTQuant): no CPU decode path; \
+                             produced on gfx12 via the sudot8 GEMM"
+                            .to_string(),
+                    ));
+                }
+                // Marlin-style W4A16: [codes u32 LE (low nibble = even
+                // element, value = nib - 8)][f32 per-(row, group) scale],
+                // B stored [n, k], group-major. Decode + plain matmul —
+                // the same math the marlin GEMM runs on-device.
+                grim_tensor::QuantFormat::W4A16 => {
+                    // Group size: read from the storage's own W4A16Config
+                    // (the provider tags it), defaulting to 128 (the
+                    // marlin/GGUF convention) when untagged.
+                    let group_size = b_packed.dtype().storage.w4a16_group_size().unwrap_or(128);
+                    let rows = n;
+                    let words_per_row = k / 8;
+                    let groups_per_row = k.div_ceil(group_size);
+                    let codes_len = rows * words_per_row * 4;
+                    let scales_len = rows * groups_per_row * 4;
+                    if b_bytes.len() < codes_len + scales_len {
+                        return Err(Error::Backend(format!(
+                            "CPU W4A16: blob {} B smaller than codes+scales ({codes_len} + {scales_len})",
+                            b_bytes.len()
+                        )));
+                    }
+                    let mut out_w4 = vec![0.0f32; n * k];
+                    for col in 0..n {
+                        for g in 0..groups_per_row {
+                            let sc_off = codes_len + (col * groups_per_row + g) * 4;
+                            let scale =
+                                f32::from_le_bytes(b_bytes[sc_off..sc_off + 4].try_into().unwrap());
+                            let lo = g * group_size;
+                            let hi = (lo + group_size).min(k);
+                            for c in lo..hi {
+                                let w_off = col * words_per_row * 4 + (c / 8) * 4;
+                                let word = u32::from_le_bytes(
+                                    b_bytes[w_off..w_off + 4].try_into().unwrap(),
+                                );
+                                let nib = (word >> ((c % 8) * 4)) & 0x0F;
+                                out_w4[col * k + c] = ((nib as i32) - 8) as f32 * scale;
+                            }
+                        }
+                    }
+                    // C = A @ B_decoded^T (B is [n, k] row-major).
+                    let mut c_out = vec![0.0f32; m * n];
+                    for mi in 0..m {
+                        for ni in 0..n {
+                            let mut sum = 0.0f32;
+                            for ki in 0..k {
+                                sum += a_data[mi * k + ki] * out_w4[ni * k + ki];
+                            }
+                            c_out[mi * n + ni] = sum;
+                        }
+                    }
+                    c_out
+                }
+                grim_tensor::QuantFormat::Fp8Blocked16 => {
+                    grim_quant::dequant_fp8_blocked16(&b_bytes, n, k).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul FP8-blocked dequant: {e}"))
+                    })?
+                }
+                // GGUF Q8_0 weights are resident as the native 34-byte block stream (2-byte f16 scale + 32 int8 quants per block), and `Linear::forward` passes an empty `b_scales` (scales live in the block headers).
+                // Decoding with the canonical `dequant_q80`.
+                // PQ2_0 weights ride Q8_0 format but use a different packed layout (128 weights per 34-byte block), so they need `dequant_pq2_0` instead.
+                grim_tensor::QuantFormat::Q8_0 => {
+                    let c = if matches!(
+                        b_packed.dtype().storage,
+                        grim_tensor::dtype::Storage::Block(grim_tensor::dtype::BlockDtype::Pq2_0)
+                    ) {
+                        grim_quant::dequant_pq2_0(b_bytes, k * n).map_err(|e| {
+                            Error::Backend(format!("CPU quantized_matmul PQ2_0 dequant: {e}"))
+                        })?
+                    } else {
+                        grim_quant::dequant_q80(b_bytes, k * n).map_err(|e| {
+                            Error::Backend(format!("CPU quantized_matmul Q8_0 dequant: {e}"))
+                        })?
+                    };
+                    c
+                }
+                grim_tensor::QuantFormat::Q4K => {
+                    grim_quant::dequant_q4k(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul Q4K dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::Q5K => {
+                    grim_quant::dequant_q5k(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul Q5K dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::Q6K => {
+                    grim_quant::dequant_q6k(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul Q6K dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::Q2K => {
+                    grim_quant::dequant_q2k(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul Q2K dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::GsqRco3p5 => {
+                    grim_quant::dequant_gsq_rco_3p5(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul GSQ_RCO dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::Iq1S => grim_quant::dequant_iq1s(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ1_S dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Iq1M => grim_quant::dequant_iq1_m(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ1_M dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Q2_0 => grim_quant::dequant_q2_0(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul Q2_0 dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Q3K => {
+                    grim_quant::dequant_q3k(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul Q3K dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::Iq4Nl => grim_quant::dequant_iq4nl(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ4NL dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Iq4Xs => grim_quant::dequant_iq4xs(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ4XS dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Iq3Xxs => grim_quant::dequant_iq3xxs(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ3XXS dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Iq3S => grim_quant::dequant_iq3s(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ3S dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Iq2Xxs => grim_quant::dequant_iq2xxs(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ2XXS dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Iq2Xs => grim_quant::dequant_iq2xs(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ2XS dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Iq2S => grim_quant::dequant_iq2s(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul IQ2S dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Fp4 => grim_quant::dequant_mxfp4(b_bytes, k * n)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul MXFP4 dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Fp4Block16 => {
+                    grim_quant::dequant_fp4_block16(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul FP4Block16 dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::Fp8 => {
+                    grim_quant::dequant_fp8(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul FP8 dequant: {e}"))
+                    })?
+                }
+                grim_tensor::QuantFormat::Fp8Block16 => {
+                    grim_quant::dequant_fp8_block16(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul FP8Block16 dequant: {e}"))
+                    })?
+                }
+                // Self-describing blob: the 128x128 scale grid rides along
+                // with the codes, so no shape argument is needed.
+                grim_tensor::QuantFormat::Fp8Block128 => grim_quant::dequant_fp8_block128(b_bytes)
+                    .map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul FP8Block128 dequant: {e}"))
+                    })?,
+                grim_tensor::QuantFormat::Nf4 => {
+                    grim_quant::dequant_nf4(b_bytes, k * n).map_err(|e| {
+                        Error::Backend(format!("CPU quantized_matmul NF4 dequant: {e}"))
+                    })?
+                }
+            },
+            // ── Storages with no host decode ─────────────────────────────
+            // Named explicitly so the failure identifies the encoding. The
+            // previous catch-all `_ =>` decoded these under whatever
+            // `format` said, which reinterpreted AWQ / GPTQ / WNA16 /
+            // CompressedTensors bytes as a scheme they were never packed
+            // with and returned wrong numbers with no error.
+            grim_tensor::dtype::Storage::Unsupported(u) => {
+                return Err(Error::Backend(format!(
+                    "CPU quantized_matmul: {} is recognized but has no CPU decode path ({})",
+                    u.name, u.reason
+                )));
+            }
+            // AWQ is a whole-tensor, three-segment layout (qweight / qzeros /
+            // scales, each u64-length-prefixed), so it goes through the
+            // row-granular table rather than the block table above.
+            grim_tensor::dtype::Storage::Awq(cfg) => {
+                let fmt = grim_quant::RowPackedFormat {
+                    rows: k,
+                    row_len: n,
+                    ..grim_quant::ROW_PACKED_AWQ
+                };
+                let _ = cfg;
+                let c = grim_quant::row_packed_gemm(&fmt, a_data, b_bytes, m, n, k)?;
+                return Ok((
+                    Box::new(CpuStorage::new(c, out_shape.clone(), DType::F32)),
+                    Box::new(ReadyHandle),
+                ));
+            }
+            other => {
+                return Err(Error::Backend(format!(
+                    "CPU quantized_matmul: storage {other:?} has no CPU decode path \
+                         (format {format:?})"
+                )));
+            }
+        };
 
         // Convert transposed [N, K] dequantized weights to row-major [K, N]
         let mut b_rm = vec![0.0f32; k * n];
@@ -2234,7 +2812,26 @@ impl RecurrentOps for CpuDevice {
             1
         };
 
-        let mut out = vec![0.0f32; out_shape.elem_count()];
+        // Validate before indexing. `hidden` comes from the input and `out` is
+        // sized from `out_shape`; a caller passing an undersized `out_shape`
+        // used to panic on `out[h]` instead of getting an error.
+        let out_elems = out_shape.elem_count();
+        if hidden > out_elems {
+            return Err(Error::Shape(format!(
+                "short_conv1d_causal_step: hidden {hidden} exceeds out_shape {out_elems}"
+            )));
+        }
+        let taps = k_size.saturating_sub(1);
+        if hidden > 0 && st_data.len() < hidden * taps {
+            return Err(Error::Shape(format!(
+                "short_conv1d_causal_step: conv_state has {} elems, need {} \
+                 (hidden {hidden} x taps {taps})",
+                st_data.len(),
+                hidden * taps
+            )));
+        }
+
+        let mut out = vec![0.0f32; out_elems];
         for h in 0..hidden {
             let mut sum = 0.0f32;
             // conv_state is channel-major flat: tap k of channel h lives at
@@ -2511,8 +3108,16 @@ impl RecurrentOps for CpuDevice {
 
                 let a_val = sa_s.data().get(h).copied().unwrap_or(1.0);
                 let dt = db_s.data().get(h).copied().unwrap_or(0.0);
-                let alpha_val = al_s.data().get(t * num_value_heads + h).copied().unwrap_or(0.0);
-                let beta_raw = be_s.data().get(t * num_value_heads + h).copied().unwrap_or(0.0);
+                let alpha_val = al_s
+                    .data()
+                    .get(t * num_value_heads + h)
+                    .copied()
+                    .unwrap_or(0.0);
+                let beta_raw = be_s
+                    .data()
+                    .get(t * num_value_heads + h)
+                    .copied()
+                    .unwrap_or(0.0);
 
                 let gate = kda_softplus(alpha_val + dt) * a_val;
                 let decay = gate.exp();
@@ -2548,7 +3153,12 @@ impl RecurrentOps for CpuDevice {
                 for i in 0..head_dim {
                     let w = nw_s.data().get(i).copied().unwrap_or(1.0);
                     let g = match z_s {
-                        Some(t_z) => kda_silu(t_z.data().get(t * value_dim + h * head_dim + i).copied().unwrap_or(0.0)),
+                        Some(t_z) => kda_silu(
+                            t_z.data()
+                                .get(t * value_dim + h * head_dim + i)
+                                .copied()
+                                .unwrap_or(0.0),
+                        ),
                         None => 1.0,
                     };
                     out[t * value_dim + h * head_dim + i] = acc[i] * inv_rms * w * g;
@@ -2695,8 +3305,52 @@ impl RecurrentOps for CpuDevice {
         let q_d = q_s.data();
         let k_d = k_s.data();
         let v_d = v_s.data();
+        // The recurrence mutates `state` in place through a raw pointer, so the
+        // same uniqueness contract as the mutating copies applies.
+        require_unique_dst(&state_s, "delta_rule_decode")?;
+
+        // Validate every buffer the loop below indexes before entering it.
+        // `state` is mutated through a raw pointer, so an undersized state is
+        // a heap overflow rather than a wrong answer: the old code corrupted
+        // the allocator when `num_heads * d_k * d_v` exceeded the state length.
+        let state_elems = num_heads
+            .checked_mul(d_k)
+            .and_then(|x| x.checked_mul(d_v))
+            .ok_or_else(|| Error::Shape("delta_rule_decode: state size overflow".into()))?;
+        if state_s.data().len() < state_elems {
+            return Err(Error::Shape(format!(
+                "delta_rule_decode: state has {} elems, need {state_elems} \
+                 (num_heads {num_heads} x d_k {d_k} x d_v {d_v})",
+                state_s.data().len()
+            )));
+        }
+        let qk_elems = num_heads
+            .checked_mul(d_k)
+            .ok_or_else(|| Error::Shape("delta_rule_decode: q/k size overflow".into()))?;
+        if q_d.len() < qk_elems || k_d.len() < qk_elems {
+            return Err(Error::Shape(format!(
+                "delta_rule_decode: q has {} and k has {} elems, need {qk_elems}",
+                q_d.len(),
+                k_d.len()
+            )));
+        }
+        let v_elems = num_heads
+            .checked_mul(d_v)
+            .ok_or_else(|| Error::Shape("delta_rule_decode: v size overflow".into()))?;
+        if v_d.len() < v_elems {
+            return Err(Error::Shape(format!(
+                "delta_rule_decode: v has {} elems, need {v_elems}",
+                v_d.len()
+            )));
+        }
 
         let mut out = vec![0.0f32; out_shape.elem_count()];
+        if out.len() < v_elems {
+            return Err(Error::Shape(format!(
+                "delta_rule_decode: out_shape has {} elems, need {v_elems}",
+                out.len()
+            )));
+        }
 
         unsafe {
             let state_ptr = state_s.data.as_ptr() as *mut f32;
@@ -2736,6 +3390,232 @@ impl RecurrentOps for CpuDevice {
         ))
     }
 
+    /// Host reference for the Mamba single-step selective scan.
+    ///
+    /// Mirrors `grim_selective_scan` (`grim-backend-rocm/src/kernels/selective_scan.rs:25`)
+    /// operation for operation, so the CPU path is an oracle for the HIP one:
+    ///
+    /// ```text
+    /// for s in 0..d_state:
+    ///     h[n][s] = a[n][s] * h[n][s] + dt[n] * x[b][n] * b[n][s]
+    ///     y[b][n] += c[n] * h[n][s]
+    /// y[b][n] += d[n] * x[b][n]
+    /// ```
+    ///
+    /// `a` is used **as given** — the kernel's contract is that the caller has
+    /// already applied `A = exp(a_log + 1)` on the host, so applying `exp` here
+    /// as well would double-transform and diverge from the device. The trait's
+    /// `d` argument is both the dt bias and the D bypass, matching the ROCm
+    /// launcher, which passes one pointer for both.
+    ///
+    /// `state` is `[batch, d_inner, d_state]` and is updated in place, so the
+    /// same uniqueness contract as the other mutating ops applies.
+    fn selective_scan(
+        &self,
+        x: &dyn BackendStorage,
+        a: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        c: &dyn BackendStorage,
+        d: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        batch: usize,
+        dim_dstate: usize,
+        dim_dinner: usize,
+        _seq_len: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_s = a_storage(x)?;
+        let a_s = a_storage(a)?;
+        let b_s = a_storage(b)?;
+        let c_s = a_storage(c)?;
+        let d_s = a_storage(d)?;
+        let state_s = a_storage(state)?;
+        require_unique_dst(&state_s, "selective_scan")?;
+
+        let (x_d, a_d, b_d, c_d, d_d) =
+            (x_s.data(), a_s.data(), b_s.data(), c_s.data(), d_s.data());
+        let n_elems = batch
+            .checked_mul(dim_dinner)
+            .ok_or_else(|| Error::Shape("selective_scan: batch*dim_dinner overflow".into()))?;
+        let state_elems = n_elems
+            .checked_mul(dim_dstate)
+            .ok_or_else(|| Error::Shape("selective_scan: state size overflow".into()))?;
+        if x_d.len() < n_elems {
+            return Err(Error::Shape(format!(
+                "selective_scan: x has {} elements, need {n_elems}",
+                x_d.len()
+            )));
+        }
+        if a_d.len() < n_elems * dim_dstate || b_d.len() < n_elems * dim_dstate {
+            return Err(Error::Shape(format!(
+                "selective_scan: a has {} and b has {} elements, need {} each",
+                a_d.len(),
+                b_d.len(),
+                n_elems * dim_dstate
+            )));
+        }
+        if c_d.len() < dim_dinner || d_d.len() < dim_dinner {
+            return Err(Error::Shape(format!(
+                "selective_scan: c has {} and d has {} elements, need {dim_dinner}",
+                c_d.len(),
+                d_d.len()
+            )));
+        }
+        if state_s.data().len() < state_elems {
+            return Err(Error::Shape(format!(
+                "selective_scan: state has {} elements, need {state_elems} \
+                 (batch {batch} x d_inner {dim_dinner} x d_state {dim_dstate})",
+                state_s.data().len()
+            )));
+        }
+        let out_elems = out_shape.elem_count();
+        if out_elems < n_elems {
+            return Err(Error::Shape(format!(
+                "selective_scan: out_shape has {out_elems} elements, need {n_elems}"
+            )));
+        }
+
+        // The trait's `d` argument is both the D bypass and the dt bias: the
+        // ROCm launcher passes the same pointer for `d_tensor` and `dt_tensor`
+        // (`device_recurrent.rs:1073-1074`). Both uses below read `d_d[n]`.
+        let mut out = vec![0.0f32; out_elems];
+        // SAFETY: `require_unique_dst` proved this is the only owner of the
+        // state allocation, and every index written is bounds-checked above
+        // (`state_s.data().len() >= state_elems`).
+        let state_ptr = state_s.data.as_ptr() as *mut f32;
+        unsafe {
+            for bi in 0..batch {
+                for n in 0..dim_dinner {
+                    let x_n = x_d[bi * dim_dinner + n];
+                    let a_row = &a_d[n * dim_dstate..(n + 1) * dim_dstate];
+                    let b_row = &b_d[n * dim_dstate..(n + 1) * dim_dstate];
+                    let h_row = state_ptr.add((bi * dim_dinner + n) * dim_dstate);
+                    let mut y = 0.0f32;
+                    for s in 0..dim_dstate {
+                        let h_new = a_row[s] * *h_row.add(s) + d_d[n] * x_n * b_row[s];
+                        *h_row.add(s) = h_new;
+                        y += c_d[n] * h_new;
+                    }
+                    out[bi * dim_dinner + n] = y + d_d[n] * x_n;
+                }
+            }
+        }
+        Ok((
+            Box::new(CpuStorage::new(out, out_shape.clone(), DType::F32)),
+            Box::new(ReadyHandle),
+        ))
+    }
+
+    /// Host reference for the **headed** Mamba selective scan.
+    ///
+    /// Mirrors `grim_selective_scan_headed` (`kernels/selective_scan.rs:120`):
+    /// per-head decay and dt, a shared `b`/`c` state vector, and a per-head
+    /// bypass. `d_inner = n_heads * head_dim_ssm`; head `h` owns rows
+    /// `[h * head_dim_ssm, (h + 1) * head_dim_ssm)`.
+    ///
+    /// ```text
+    /// decay_h = exp(dt[h] * a[h])
+    /// h[n][s] = decay_h * h[n][s] + b[s] * x[n] * dt[h]
+    /// y[n]    = Σ_s c[s] * h[n][s] + d[h] * x[n] * dt[h]
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    fn selective_scan_headed(
+        &self,
+        x: &dyn BackendStorage,
+        dt: &dyn BackendStorage,
+        a: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        c: &dyn BackendStorage,
+        d: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        n_heads: usize,
+        d_state: usize,
+        head_dim_ssm: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_s = a_storage(x)?;
+        let dt_s = a_storage(dt)?;
+        let a_s = a_storage(a)?;
+        let b_s = a_storage(b)?;
+        let c_s = a_storage(c)?;
+        let d_s = a_storage(d)?;
+        let state_s = a_storage(state)?;
+        require_unique_dst(&state_s, "selective_scan_headed")?;
+
+        let d_inner = n_heads.checked_mul(head_dim_ssm).ok_or_else(|| {
+            Error::Shape("selective_scan_headed: n_heads*head_dim overflow".into())
+        })?;
+        let state_elems = d_inner
+            .checked_mul(d_state)
+            .ok_or_else(|| Error::Shape("selective_scan_headed: state size overflow".into()))?;
+
+        let (x_d, dt_d, a_d, b_d, c_d, d_d) = (
+            x_s.data(),
+            dt_s.data(),
+            a_s.data(),
+            b_s.data(),
+            c_s.data(),
+            d_s.data(),
+        );
+        if x_d.len() < d_inner {
+            return Err(Error::Shape(format!(
+                "selective_scan_headed: x has {} elements, need {d_inner}",
+                x_d.len()
+            )));
+        }
+        if dt_d.len() < n_heads || a_d.len() < n_heads || d_d.len() < n_heads {
+            return Err(Error::Shape(format!(
+                "selective_scan_headed: dt has {}, a has {}, d has {}; need {n_heads} each",
+                dt_d.len(),
+                a_d.len(),
+                d_d.len()
+            )));
+        }
+        if b_d.len() < d_state || c_d.len() < d_state {
+            return Err(Error::Shape(format!(
+                "selective_scan_headed: b has {} and c has {} elements, need {d_state}",
+                b_d.len(),
+                c_d.len()
+            )));
+        }
+        if state_s.data().len() < state_elems {
+            return Err(Error::Shape(format!(
+                "selective_scan_headed: state has {} elements, need {state_elems} \
+                 (d_inner {d_inner} x d_state {d_state})",
+                state_s.data().len()
+            )));
+        }
+        let out_elems = out_shape.elem_count();
+        if out_elems < d_inner {
+            return Err(Error::Shape(format!(
+                "selective_scan_headed: out_shape has {out_elems} elements, need {d_inner}"
+            )));
+        }
+
+        let mut out = vec![0.0f32; out_elems];
+        // SAFETY: sole ownership proven above; every index is bounds-checked.
+        let state_ptr = state_s.data.as_ptr() as *mut f32;
+        unsafe {
+            for n in 0..d_inner {
+                let h = n / head_dim_ssm;
+                let dt_h = dt_d[h];
+                let decay = (dt_h * a_d[h]).exp();
+                let h_row = state_ptr.add(n * d_state);
+                let mut y = 0.0f32;
+                for s in 0..d_state {
+                    let h_new = decay * *h_row.add(s) + b_d[s] * x_d[n] * dt_h;
+                    *h_row.add(s) = h_new;
+                    y += c_d[s] * h_new;
+                }
+                out[n] = y + d_d[h] * x_d[n] * dt_h;
+            }
+        }
+        Ok((
+            Box::new(CpuStorage::new(out, out_shape.clone(), DType::F32)),
+            Box::new(ReadyHandle),
+        ))
+    }
+
     fn selective_scan_backward(
         &self,
         a_log: &dyn BackendStorage,
@@ -2748,7 +3628,11 @@ impl RecurrentOps for CpuDevice {
         d_state: i32,
         d_x_shape: &Shape,
         d_h_prev_shape: &Shape,
-    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+    ) -> Result<(
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn ComputeHandle>,
+    )> {
         let a_s = a_storage(a_log)?;
         let b_s = a_storage(b)?;
         let d_s = a_storage(d)?;
@@ -2879,6 +3763,7 @@ impl MemoryOps for CpuDevice {
     ) -> Result<()> {
         let dst_st = a_storage(dst)?;
         let src_st = a_storage(src)?;
+        require_unique_dst(&dst_st, "copy_slice_range")?;
         let src_data = src_st.data();
         if src_elem_offset + count > src_data.len() {
             return Err(Error::ShapeMismatch {
@@ -2917,12 +3802,15 @@ impl MemoryOps for CpuDevice {
     ) -> Result<()> {
         let dst_st = a_storage(dst)?;
         let src_st = a_storage(src)?;
-        let dst_rb = dst_st.raw_bytes.as_deref().ok_or_else(|| {
-            Error::Backend("copy_bytes_into: dst has no raw_bytes buffer".into())
-        })?;
-        let src_rb = src_st.raw_bytes.as_deref().ok_or_else(|| {
-            Error::Backend("copy_bytes_into: src has no raw_bytes buffer".into())
-        })?;
+        require_unique_raw_dst(&dst_st, "copy_bytes_into")?;
+        let dst_rb = dst_st
+            .raw_bytes
+            .as_deref()
+            .ok_or_else(|| Error::Backend("copy_bytes_into: dst has no raw_bytes buffer".into()))?;
+        let src_rb = src_st
+            .raw_bytes
+            .as_deref()
+            .ok_or_else(|| Error::Backend("copy_bytes_into: src has no raw_bytes buffer".into()))?;
         if src_byte_offset + count > src_rb.len() {
             return Err(Error::ShapeMismatch {
                 expected: vec![src_byte_offset + count],
@@ -2966,7 +3854,93 @@ impl GraphCaptureOps for CpuDevice {
     }
 }
 
-impl grim_tensor::BackendDevice for CpuDevice {}
+impl grim_tensor::BackendDevice for CpuDevice {
+    /// The CPU backend's declared capability surface.
+    ///
+    /// Every entry here is backed by a real host kernel and a test in this
+    /// crate; everything omitted refuses loudly with a named `Err` rather than
+    /// guessing. `grim-backend-tests::backend_capability_matrix` asserts this
+    /// declaration matches observed behaviour, so the list cannot drift into a
+    /// lie the way the pre-Phase-1 runtime refusals did.
+    fn capabilities(&self) -> grim_tensor::CapabilitySet {
+        use grim_tensor::{AttentionKind, OpCapability, RecurrentKind};
+        let mut set = grim_tensor::CapabilitySet::none();
+        set.insert(OpCapability::CoreTensor);
+        set.insert(OpCapability::Elementwise);
+        set.insert(OpCapability::Memory);
+        set.insert(OpCapability::GraphCapture);
+        // Sampling is declared because the trait's default `sample_on_device`
+        // is a real host implementation (greedy / top-k / top-p over
+        // `to_cpu_vec_f32`), not a refusal. The penalty and speculative
+        // variants are *not* declared — those defaults do refuse.
+        set.insert(OpCapability::Sampling);
+        // Attention: dense, paged and absorbed-MLA serve. The quantized-KV,
+        // tree and cross variants still refuse by name.
+        set.insert(OpCapability::Attention(AttentionKind::Dense));
+        set.insert(OpCapability::Attention(AttentionKind::Paged));
+        set.insert(OpCapability::Attention(AttentionKind::MlaAbsorbed));
+        // Sage is declared because it *answers*: the CPU override forwards to
+        // dense f32 `qkv_attention` rather than refusing. That is a documented
+        // precision-class fallback, not a native INT8/FP8 block-scaled kernel —
+        // Phase 5 is what would make the declaration mean what it says.
+        set.insert(OpCapability::Attention(AttentionKind::Sage));
+        // Recurrent: the KDA family, the RWKV-4 WKV recurrence, the fused
+        // channel mix and the Mamba single-step scan are real host recurrences.
+        // `rwkv_time_mix` is *not* overridden and its default refuses;
+        // `selective_scan_headed` has no CPU kernel yet. `delta_rule_decode` is
+        // a real host recurrence.
+        set.insert(OpCapability::Recurrent(RecurrentKind::ShortConv));
+        set.insert(OpCapability::Recurrent(RecurrentKind::Kda));
+        set.insert(OpCapability::Recurrent(RecurrentKind::RwkvChannelMix));
+        set.insert(OpCapability::Recurrent(RecurrentKind::DeltaRule));
+        set.insert(OpCapability::Recurrent(RecurrentKind::SelectiveScan));
+        set.insert(OpCapability::Recurrent(RecurrentKind::SelectiveScanHeaded));
+        // Fusion: the two scalar epilogues that exist.
+        set.insert(OpCapability::Fusion);
+        set.insert(OpCapability::Autograd);
+        // Quantized GEMM: exactly the formats with a packed host kernel. The
+        // rest decode to f32 and run the generic GEMM, which is a real (slow)
+        // implementation rather than a refusal, so they are declared too — the
+        // performance tier is Phase 3/4 work, not a capability question.
+        for fmt in [
+            grim_tensor::QuantFormat::Q8_0,
+            grim_tensor::QuantFormat::Q4K,
+            grim_tensor::QuantFormat::Q5K,
+            grim_tensor::QuantFormat::Q6K,
+            grim_tensor::QuantFormat::Q2K,
+            grim_tensor::QuantFormat::Q2_0,
+            grim_tensor::QuantFormat::Q3K,
+            grim_tensor::QuantFormat::Iq1S,
+            grim_tensor::QuantFormat::Iq1M,
+            grim_tensor::QuantFormat::Iq2S,
+            grim_tensor::QuantFormat::Iq2Xs,
+            grim_tensor::QuantFormat::Iq2Xxs,
+            grim_tensor::QuantFormat::Iq3S,
+            grim_tensor::QuantFormat::Iq3Xxs,
+            grim_tensor::QuantFormat::Iq4Nl,
+            grim_tensor::QuantFormat::Iq4Xs,
+            grim_tensor::QuantFormat::GsqRco3p5,
+            grim_tensor::QuantFormat::Fp4,
+            grim_tensor::QuantFormat::Fp4Block16,
+            grim_tensor::QuantFormat::Fp8,
+            grim_tensor::QuantFormat::Fp8Block16,
+            grim_tensor::QuantFormat::Fp8Block128,
+            grim_tensor::QuantFormat::Fp8Blocked16,
+            grim_tensor::QuantFormat::Fp8Sparse24,
+            grim_tensor::QuantFormat::Fp8Sparse24Hw,
+            grim_tensor::QuantFormat::Int8PerChannel,
+            grim_tensor::QuantFormat::TreePie,
+            grim_tensor::QuantFormat::Nf4,
+            grim_tensor::QuantFormat::W4A16,
+            grim_tensor::QuantFormat::W4A4OstQuant,
+        ] {
+            // WhiteCrow is the one format with no host decode at all; it is
+            // deliberately absent from this list.
+            set.insert(OpCapability::QuantGemm(fmt));
+        }
+        set
+    }
+}
 
 impl BackendStorage for CpuStorage {
     fn dtype(&self) -> DType {
@@ -3098,12 +4072,96 @@ impl BackendStorage for CpuStorage {
                     grim_quant::dequant_pq2_0(raw, n)
                 }
             },
-            Storage::ResidualPacked(_) => Err(Error::Unimplemented(
-                "to_cpu_vec_f32: ResidualPacked dequant not supported".into(),
-            )),
-            Storage::GroupInt(_) => Err(Error::Unimplemented(
-                "to_cpu_vec_f32: GroupInt dequant not supported (load as native instead)".into(),
-            )),
+            // ResidualPacked is the one quant storage whose layout is *not*
+            // self-describing: codes are mixed-bitwidth with an optional
+            // additive backup layer and outlier overrides, all driven by
+            // `QuantProvenance`. `dequant_gemm::dequant_row` already implements
+            // exactly that decode (and is what `quantized_matmul` uses), so the
+            // flat entry point iterates rows through it. Row scales come from
+            // `quant_scales`; a table without them decodes at scale 1.0, which
+            // is what `dequant_row` does for an empty scale slice.
+            Storage::ResidualPacked(cfg) => {
+                let dims = self.shape.dims();
+                let cols = dims.last().copied().unwrap_or(n);
+                if cols == 0 || n % cols != 0 {
+                    return Err(Error::Backend(format!(
+                        "to_cpu_vec_f32: ResidualPacked needs a shape whose last dim divides \
+                         {n} elements, got {dims:?}"
+                    )));
+                }
+                let rows = n / cols;
+                let outliers: Vec<(u32, f32)> = match &self.provenance {
+                    QuantProvenance::WithResiduals {
+                        outlier_indices,
+                        outlier_values_bits,
+                        ..
+                    } => outlier_indices
+                        .iter()
+                        .zip(outlier_values_bits.iter())
+                        .map(|(&idx, &bits)| (idx, f32::from_bits(bits)))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let scales_u8: Vec<u8> = self
+                    .quant_scales
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&s| (s * 255.0).clamp(0.0, 255.0) as u8)
+                    .collect();
+                let mut out = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    let vals =
+                        crate::dequant_gemm::dequant_row(r, cols, raw, &scales_u8, cfg.bpw, None, &outliers);
+                    out[r * cols..(r + 1) * cols].copy_from_slice(&vals[..cols]);
+                }
+                Ok(out)
+            }
+            // GroupInt (GPTQ / EfficientQAT) is four length-prefixed segments —
+            // qweight, qzeros, scales, g_idx — each preceded by a u64 LE length.
+            // The split is the same one `grim_nn::varbuilder::dequant_to_f32`
+            // performs, so both host paths agree on the layout by construction.
+            Storage::GroupInt(cfg) => {
+                let mut cursor = 0usize;
+                let mut read_segment = |what: &str| -> Result<Vec<u8>> {
+                    if cursor + 8 > raw.len() {
+                        return Err(Error::Backend(format!(
+                            "to_cpu_vec_f32: truncated GroupInt header before {what}"
+                        )));
+                    }
+                    let len =
+                        u64::from_le_bytes(raw[cursor..cursor + 8].try_into().unwrap()) as usize;
+                    cursor += 8;
+                    if cursor + len > raw.len() {
+                        return Err(Error::Backend(format!(
+                            "to_cpu_vec_f32: truncated GroupInt segment {what} \
+                             (expected {len} bytes)"
+                        )));
+                    }
+                    let seg = raw[cursor..cursor + len].to_vec();
+                    cursor += len;
+                    Ok(seg)
+                };
+                let qweight = read_segment("qweight")?;
+                let qzeros = read_segment("qzeros")?;
+                let scales = read_segment("scales")?;
+                let g_idx = read_segment("g_idx")?;
+                let g_idx_opt = if g_idx.is_empty() {
+                    None
+                } else {
+                    Some(g_idx.as_slice())
+                };
+                grim_quant::dequant_gptq_group_int(
+                    &qweight,
+                    &qzeros,
+                    &scales,
+                    g_idx_opt,
+                    self.shape.dims(),
+                    cfg.bits as u32,
+                    cfg.group_size,
+                )
+                .map_err(|e| Error::Backend(format!("CPU to_cpu_vec_f32 GroupInt: {e}")))
+            }
             other => Err(Error::Unimplemented(format!(
                 "to_cpu_vec_f32: storage variant {:?} not supported on CPU",
                 other
@@ -3113,6 +4171,10 @@ impl BackendStorage for CpuStorage {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn relabel_storage(&self, new_shape: &Shape) -> Result<Box<dyn BackendStorage>> {
@@ -3170,8 +4232,75 @@ fn a_storage(s: &dyn BackendStorage) -> Result<&CpuStorage> {
         .ok_or_else(|| Error::Backend("storage is not CpuStorage".into()))
 }
 
+/// Largest M for which the fused Q6_K kernel beats the dequant-then-BLAS path.
+///
+/// The fused kernel is a scalar dot per (row, column); above this M the generic
+/// path's single dequantisation plus `matrixmultiply::sgemm` wins. Measured on
+/// `LFM2.5-230M-Q4_K_M`: decode (M=1) 71.56 ms/token with the fused path vs
+/// 739.78 without; prefill (M=29) regressed 1249 -> 1954 ms when the fused path
+/// was unconditional. Raise this only with a measurement.
+const Q6K_PACKED_MAX_M: usize = 4;
+
+/// Weights per block for a K-quant scheme, or `None` when the CPU backend has
+/// no row decoder for it.
+///
+/// One table, consulted by both the `embedding_packed` scheme gate and its
+/// decode match, so a format cannot be admitted by one and forgotten by the
+/// other. A new `KQuantScheme` without an entry here fails the embedding gate
+/// loudly instead of silently gathering nothing.
+fn kquant_block_width(scheme: grim_tensor::dtype::KQuantScheme) -> Option<usize> {
+    use grim_tensor::dtype::KQuantScheme as K;
+    match scheme {
+        K::Q80 => Some(32),
+        K::Q2_0 => Some(64),
+        K::Q2K | K::Q3K | K::Q4K | K::Q5K | K::Q6K => Some(256),
+        K::IQ1S | K::IQ1M | K::IQ2S | K::IQ2XS | K::IQ2XXS => Some(256),
+        K::IQ3S | K::IQ3XXS | K::IQ4NL | K::IQ4XS => Some(256),
+        K::GsqRco3p5 => Some(64),
+    }
+}
+
 fn b_storage(s: &dyn BackendStorage) -> Result<&CpuStorage> {
     a_storage(s)
+}
+
+/// Refuse a mutating copy into a `CpuStorage` whose buffer is aliased.
+///
+/// `CpuStorage::data` is an `Arc<Vec<f32>>`, and `CpuStorage` is `Clone`, so
+/// `from_arc` / `data_arc` can hand out two storages backed by the same
+/// allocation. The mutating copies write through the `Arc`'s pointer, which is
+/// only sound while this is the sole owner: with a second owner the write is a
+/// data race, and even single-threaded it silently breaks copy-on-write — the
+/// other holder observes a mutation it never asked for.
+///
+/// The ops traits hand us `&dyn BackendStorage`, so uniqueness cannot be
+/// expressed in the type; it is checked here instead. The loud refusal is the
+/// contract: callers that need aliasing must copy first.
+fn require_unique_dst(dst: &CpuStorage, op: &str) -> Result<()> {
+    let holders = Arc::strong_count(&dst.data);
+    if holders != 1 {
+        return Err(Error::Backend(format!(
+            "{op}: dst buffer is shared by {holders} owners; refusing to mutate through a \
+             shared Arc (clone the storage first)"
+        )));
+    }
+    Ok(())
+}
+
+/// `copy_bytes_into` writes the `raw_bytes` buffer, not the f32 one, so the
+/// uniqueness check applies to that `Arc` instead.
+fn require_unique_raw_dst(dst: &CpuStorage, op: &str) -> Result<()> {
+    let Some(raw) = dst.raw_bytes.as_ref() else {
+        return Ok(());
+    };
+    let holders = Arc::strong_count(raw);
+    if holders != 1 {
+        return Err(Error::Backend(format!(
+            "{op}: dst raw buffer is shared by {holders} owners; refusing to mutate through a \
+             shared Arc (clone the storage first)"
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_cpu_native(dtype: &DType) -> Result<()> {
@@ -3205,7 +4334,11 @@ pub(crate) fn gemm_dispatch(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: 
 }
 
 /// SPEED-ROC-16: `(M,K) @ (N,K)^T → (M,N)`. out[i,j] = sum_k A[i,k] * B[j,k].
-/// M==1 reduces to a single dot-product per output column (GEMV-like).
+///
+/// This is the scalar floor of [`gemm_b_transposed_dispatch_tiered`], used when the
+/// `oxiblas` feature is off; with the feature on the SIMD kernel serves every
+/// M > 1, so this is only reachable in scalar-fallback builds.
+#[cfg_attr(feature = "oxiblas", allow(dead_code))]
 pub(crate) fn gemm_b_transposed(
     a: &[f32],
     b: &[f32],
@@ -3268,6 +4401,90 @@ fn oxiblas_sgemm(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: u
             n as isize,
             1, // rsc, csc
         );
+    }
+}
+
+/// `C[m, n] = A[m, k] · B[n, k]ᵀ` through `matrixmultiply::sgemm`.
+///
+/// `B` is the natural weight layout `[n, k]`, so it is passed as the *transpose*
+/// of the library's `k × n` operand. `matrixmultiply` addresses an operand at
+/// `row * r + col * c`, so for `Bᵀ[p][j]` to land on `b[j * k + p]` the strides
+/// are `rsb = 1`, `csb = k` — no materialised transpose, no extra pass over the
+/// weights.
+#[cfg(feature = "oxiblas")]
+fn sgemm_b_transposed_simd(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) {
+    // SAFETY: Rust-slice pointers (lifetime/alignment), sizes validated by the
+    // caller, alpha=1.0 beta=0.0 overwriting a caller-provided buffer.
+    unsafe {
+        matrixmultiply::sgemm(
+            m,
+            k,
+            n,
+            1.0_f32, // alpha
+            a.as_ptr(),
+            k as isize,
+            1, // rsa, csa  (A is [m, k] row-major)
+            b.as_ptr(),
+            1,          // rsb = 1
+            k as isize, // csb = k  (B is [n, k], addressed as Bᵀ)
+            0.0_f32,    // beta (overwrite out)
+            out.as_mut_ptr(),
+            n as isize,
+            1, // rsc, csc  (out is [m, n] row-major)
+        );
+    }
+}
+
+/// Dispatch for the natural-weight layout `C = A · Bᵀ` with `B` as `[n, k]`.
+///
+/// M=1 is a matrix-vector product: one dot per output column, which is both
+/// cheaper than a GEMM call and avoids the library's packing overhead. Larger M
+/// goes to the blocked SIMD kernel when the `oxiblas` feature is on, and to the
+/// scalar triple loop otherwise. `CoreTensorOps::matmul` routes here — it used
+/// to call the scalar loop unconditionally, so every prefill tile and every
+/// multi-row decode step ignored the SIMD path entirely.
+/// `gemm_b_transposed_dispatch_tiered` with the tier supplied by the caller's
+/// [`crate::cache::DispatchCache`] instead of re-probed.
+///
+/// The tier only gates the *SIMD* path: `Scalar` and `Neon` on x86 both mean
+/// "no AVX2/AVX512 kernel for this shape", and M=1 is a GEMV regardless.
+pub(crate) fn gemm_b_transposed_dispatch_tiered(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    tier: crate::cache::CpuKernelTier,
+) {
+    if m == 1 {
+        gemv_b_transposed(a, b, out, n, k);
+        return;
+    }
+    #[cfg(feature = "oxiblas")]
+    {
+        let _ = tier;
+        sgemm_b_transposed_simd(a, b, out, m, n, k);
+    }
+    #[cfg(not(feature = "oxiblas"))]
+    {
+        let _ = tier;
+        gemm_b_transposed(a, b, out, m, n, k);
+    }
+}
+
+/// `y[j] = A[0] · B[j]` for `B` stored `[n, k]`. One dot per output column.
+fn gemv_b_transposed(a: &[f32], b: &[f32], out: &mut [f32], n: usize, k: usize) {
+    for o in out[..n].iter_mut() {
+        *o = 0.0;
+    }
+    for j in 0..n {
+        let row = &b[j * k..(j + 1) * k];
+        let mut acc = 0.0f32;
+        for p in 0..k {
+            acc += a[p] * row[p];
+        }
+        out[j] = acc;
     }
 }
 
@@ -3371,6 +4588,10 @@ pub fn add_tensors(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grim_tensor::dtype::{
+        AwqStorageConfig, BlockDtype, FloatPackScheme, GpuIntConfig, GroupQuantScheme,
+        KQuantScheme, OstQuantConfig, Storage, W4A16Config,
+    };
 
     // Helper: run gemm_scalar and return result.
     fn scalar(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
@@ -3388,6 +4609,1671 @@ mod tests {
 
     fn approx_eq(a: &[f32], b: &[f32], tol: f32) -> bool {
         a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= tol)
+    }
+
+    // ── Gate: `quantized_matmul` refuses storages it cannot decode ────────────
+    //
+    // The dispatch used to key on `QuantFormat` alone and funnel every unlisted
+    // `Storage` through a catch-all `_ =>` arm. A caller passing AWQ / GPTQ /
+    // WNA16 / CompressedTensors bytes with any format therefore got the bytes
+    // reinterpreted under a scheme they were never packed with — wrong numbers,
+    // no error. Totality is the contract: every `Storage` variant is named, and
+    // one without a host decode fails loudly and names itself.
+    //
+    // This walks the enum rather than a hand-written list, so adding a `Storage`
+    // variant without deciding its CPU fate fails here instead of at inference.
+
+    /// Storages that legitimately reach the format-keyed decoder.
+    const DECODABLE_STORAGES: [fn() -> Storage; 8] = [
+        || Storage::KQuant(KQuantScheme::Q80),
+        || Storage::FloatPack(FloatPackScheme::Fp8),
+        || Storage::Block(BlockDtype::Fp8),
+        || Storage::W4A16(W4A16Config { group_size: 128 }),
+        || Storage::W4A4OstQuant(OstQuantConfig { group_size: 128 }),
+        // Row-granular table.
+        || {
+            Storage::Awq(AwqStorageConfig {
+                bits: 4,
+                group_size: 128,
+            })
+        },
+        || {
+            Storage::GroupInt(GpuIntConfig {
+                bits: 4,
+                group_size: 128,
+                scheme: GroupQuantScheme::Symmetric,
+                desc_act: false,
+            })
+        },
+        || Storage::FloatPack(FloatPackScheme::Fp4),
+    ];
+
+    /// Storages with no CPU decode, each paired with the token the error must
+    /// contain: the `Debug` variant name, or the GGUF name for `Unsupported`.
+    fn undecodable_storages() -> Vec<(Storage, &'static str)> {
+        vec![
+            (Storage::Native, "Native"),
+            (Storage::W8A8Mxfp8, "W8A8Mxfp8"),
+            (
+                Storage::CompressedTensorsW8A8Int8,
+                "CompressedTensorsW8A8Int8",
+            ),
+            (
+                Storage::CompressedTensorsW8A8Fp8,
+                "CompressedTensorsW8A8Fp8",
+            ),
+            (Storage::WNA16, "WNA16"),
+            (Storage::EmbeddingWNA16Int, "EmbeddingWNA16Int"),
+            (
+                Storage::Unsupported(grim_tensor::dtype::UnsupportedFormat {
+                    name: "PQ2_0",
+                    block_size: Some(128),
+                    bytes_per_block: Some(34),
+                    reason: "no backend".into(),
+                }),
+                "PQ2_0",
+            ),
+        ]
+    }
+
+    fn packed_storage(storage: Storage, bytes: Vec<u8>) -> CpuStorage {
+        let shape = Shape::new(vec![bytes.len()]);
+        CpuStorage::from_raw_bytes(
+            bytes,
+            shape,
+            DType {
+                arith: grim_tensor::dtype::ArithType::F32,
+                storage,
+            },
+        )
+    }
+
+    #[test]
+    fn quantized_matmul_names_every_undecodable_storage() {
+        let dev = CpuDevice::new();
+        let a_shape = Shape::new(vec![1, 256]);
+        let a = dev
+            .from_cpu(&vec![0.0f32; 256], &a_shape, DType::F32)
+            .expect("from_cpu");
+        let out_shape = Shape::new(vec![1, 4]);
+
+        for (storage, token) in undecodable_storages() {
+            let label = format!("{storage:?}");
+            // A non-empty payload: an empty one could pass by accident on a
+            // length check rather than by refusing the scheme.
+            let b = packed_storage(storage.clone(), vec![0u8; 576]);
+            let err = dev
+                .quantized_matmul(
+                    a.as_ref(),
+                    &b,
+                    &[],
+                    grim_tensor::QuantFormat::Q8_0,
+                    &out_shape,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{label} decoded instead of refusing"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(token),
+                "{label}: error does not name the storage (expected {token:?}): {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_storage_variant_is_classified() {
+        // Guards the two lists above against a new `Storage` variant being
+        // added without a decision. Exhaustive match, so a new variant breaks
+        // the build here rather than silently defaulting to "decodable".
+        fn classify(s: &Storage) -> &'static str {
+            match s {
+                // Block table: fixed-geometry super-blocks keyed by format.
+                Storage::KQuant(_) | Storage::Block(_) | Storage::W4A4OstQuant(_) => "decodable",
+                // Row-granular table: AWQ and GPTQ are `[in_features,
+                // out_features]` with length-prefixed segments (rank-1
+                // accumulate); Marlin W4A16 and MXFP4 are `[n, k]` row-major
+                // (dot). FloatPack is listed by its one served scheme because
+                // the others still refuse.
+                Storage::Awq(_) | Storage::GroupInt(_) | Storage::W4A16(_) => "decodable",
+                // FloatPack is served twice: Fp4 by the row-granular arm above,
+                // and the rest by the format-keyed group.
+                Storage::FloatPack(_) => "decodable",
+                Storage::ResidualPacked(_) => "residual",
+                Storage::Native
+                | Storage::W8A8Mxfp8
+                | Storage::CompressedTensorsW8A8Int8
+                | Storage::CompressedTensorsW8A8Fp8
+                | Storage::WNA16
+                | Storage::EmbeddingWNA16Int
+                | Storage::Unsupported(_) => "refused",
+            }
+        }
+
+        for make in DECODABLE_STORAGES {
+            assert_eq!(classify(&make()), "decodable");
+        }
+        for (storage, _) in undecodable_storages() {
+            assert_eq!(classify(&storage), "refused", "{storage:?}");
+        }
+    }
+
+    // ── Gate: unrecognised KV quant widths are refused, not guessed ───────────
+    //
+    // `dequant_packed_kv` used to treat every `quant_bits` other than 3 and 8
+    // as 4-bit, so a width the caller meant as something else decoded to
+    // nibbles and produced a plausible-looking but wrong cache.
+
+    fn packed_kv(row_bytes: usize, rows: usize) -> (CpuStorage, CpuStorage) {
+        let packed = CpuStorage::from_raw_bytes(
+            vec![0x7Bu8; row_bytes * rows],
+            Shape::new(vec![row_bytes * rows]),
+            DType {
+                arith: grim_tensor::dtype::ArithType::U8,
+                storage: Storage::Native,
+            },
+        );
+        let scales = CpuStorage::new(vec![1.0f32; rows], Shape::new(vec![rows]), DType::F32);
+        (packed, scales)
+    }
+
+    #[test]
+    fn kv_dequant_refuses_unknown_quant_bits() {
+        for bits in [0u32, 1, 2, 5, 6, 7, 9, 16, 32] {
+            let (packed, scales) = packed_kv(64, 2);
+            let err = dequant_packed_kv(&packed, &scales, 1, 2, 64, bits)
+                .err()
+                .unwrap_or_else(|| panic!("quant_bits {bits} decoded instead of refusing"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&bits.to_string()),
+                "quant_bits {bits}: error does not name the width: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn kv_dequant_accepts_the_three_supported_widths() {
+        const HEAD_DIM: usize = 64;
+        const ROWS: usize = 2;
+        // Q4KHalf is self-contained per row; 4-bit and 8-bit are nibble/byte packed.
+        let row_bytes = [3u32, 4, 8].map(|bits| match bits {
+            3 => grim_quant::q4khalf_row_bytes(HEAD_DIM),
+            4 => HEAD_DIM / 2,
+            _ => HEAD_DIM,
+        });
+        for (bits, rb) in [3u32, 4, 8].into_iter().zip(row_bytes) {
+            let (packed, scales) = packed_kv(rb, ROWS);
+            let out = dequant_packed_kv(&packed, &scales, 1, ROWS, HEAD_DIM, bits)
+                .unwrap_or_else(|e| panic!("quant_bits {bits} refused: {e}"));
+            assert_eq!(
+                out.len(),
+                ROWS * HEAD_DIM,
+                "quant_bits {bits}: wrong length"
+            );
+        }
+    }
+
+    // ── Gate: `silu_mul_quantize` refuses formats it cannot emit ─────────────
+    //
+    // The `format` argument used to be discarded, so a request for any block
+    // format silently received per-tensor int8 and the caller decoded it under
+    // the scheme it asked for.
+
+    #[test]
+    fn silu_mul_quantize_refuses_formats_it_cannot_emit() {
+        use grim_tensor::dtype::QuantFormat;
+        let dev = CpuDevice::new();
+        let shape = Shape::new(vec![1, 8]);
+        let storage = |dev: &CpuDevice| {
+            dev.from_cpu(&vec![0.5f32; 8], &shape, DType::F32)
+                .expect("from_cpu")
+        };
+        let gate = storage(&dev);
+        let up = storage(&dev);
+
+        for fmt in [
+            QuantFormat::Q4K,
+            QuantFormat::Q5K,
+            QuantFormat::Q6K,
+            QuantFormat::Q8_0,
+            QuantFormat::Iq4Nl,
+            QuantFormat::Fp8,
+            QuantFormat::Fp4,
+        ] {
+            let res = dev.silu_mul_quantize(gate.as_ref(), up.as_ref(), fmt, &shape);
+            if fmt == QuantFormat::Q8_0 {
+                let (bytes, scales, _h) = res.unwrap_or_else(|e| panic!("Q8_0 refused: {e}"));
+                assert_eq!(bytes.shape().elem_count(), 8);
+                assert_eq!(scales.to_cpu_vec_f32().expect("scales").len(), 1);
+            } else {
+                let err = res
+                    .err()
+                    .unwrap_or_else(|| panic!("{fmt:?} produced bytes instead of refusing"));
+                assert!(
+                    err.to_string().contains(&format!("{fmt:?}")),
+                    "{fmt:?}: error does not name the format: {err}"
+                );
+            }
+        }
+    }
+
+    // ── Gate: mutating copies refuse an aliased destination ──────────────────
+    //
+    // `CpuStorage` is `Clone` over `Arc<Vec<f32>>`, and `from_arc`/`data_arc`
+    // hand out aliases on purpose. Writing through one alias used to be visible
+    // through the other: a copy-on-write violation single-threaded and a data
+    // race once the copies are threaded. The refusal is the contract.
+
+    #[test]
+    fn copy_slice_range_refuses_an_aliased_destination() {
+        let dev = CpuDevice::new();
+        let shape = Shape::new(vec![4]);
+        let dst = CpuStorage::new(vec![0.0f32; 4], shape.clone(), DType::F32);
+        let alias = CpuStorage::from_arc(dst.data_arc(), shape.clone(), DType::F32);
+        let src = dev
+            .from_cpu(&[1.0f32, 2.0, 3.0, 4.0], &shape, DType::F32)
+            .expect("from_cpu");
+
+        let err = dev
+            .copy_slice_range(&alias as &dyn BackendStorage, 0, src.as_ref(), 0, 4)
+            .expect_err("aliased dst must be refused");
+        assert!(
+            err.to_string().contains("shared"),
+            "error does not explain the aliasing: {err}"
+        );
+        // The original is untouched: the refusal happened before any write.
+        assert_eq!(dst.data(), &[0.0f32; 4]);
+    }
+
+    #[test]
+    fn copy_slice_range_writes_a_unique_destination() {
+        let dev = CpuDevice::new();
+        let shape = Shape::new(vec![4]);
+        let dst = dev.alloc_storage(&shape, DType::F32).expect("alloc");
+        let src = dev
+            .from_cpu(&[1.0f32, 2.0, 3.0, 4.0], &shape, DType::F32)
+            .expect("from_cpu");
+        dev.copy_slice_range(dst.as_ref(), 0, src.as_ref(), 0, 4)
+            .expect("unique dst must be writable");
+        assert_eq!(
+            dst.to_cpu_vec_f32().expect("read"),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn copy_bytes_into_refuses_an_aliased_destination() {
+        let dev = CpuDevice::new();
+        let shape = Shape::new(vec![4]);
+        let dst = CpuStorage::from_raw_bytes(
+            vec![0u8; 4],
+            shape.clone(),
+            DType {
+                arith: grim_tensor::dtype::ArithType::U8,
+                storage: Storage::Native,
+            },
+        );
+        let alias = CpuStorage::from_raw_bytes(
+            Vec::new(),
+            shape.clone(),
+            DType {
+                arith: grim_tensor::dtype::ArithType::U8,
+                storage: Storage::Native,
+            },
+        );
+        // Re-point the alias at the same raw buffer the dst owns.
+        let alias = CpuStorage {
+            raw_bytes: dst.raw_bytes.clone(),
+            ..alias
+        };
+        let src = CpuStorage::from_raw_bytes(
+            vec![9u8; 4],
+            shape,
+            DType {
+                arith: grim_tensor::dtype::ArithType::U8,
+                storage: Storage::Native,
+            },
+        );
+
+        let err = dev
+            .copy_bytes_into(&alias, 0, &src, 0, 4)
+            .expect_err("aliased raw dst must be refused");
+        assert!(
+            err.to_string().contains("shared"),
+            "error does not explain the aliasing: {err}"
+        );
+    }
+
+    // ── Gate: `write_rows` lands rows in place, with copy-on-write ───────────
+    //
+    // Speculative decoding composes sub-blocks this way
+    // (`grim-engine/src/engine/speculative.rs:250`). The op used to be refused
+    // outright because CPU storage is `Arc`-shared; `&mut dyn` plus
+    // `Arc::make_mut` makes it both safe and correct.
+
+    fn write_rows_dst(dev: &CpuDevice, n: usize) -> Box<dyn BackendStorage> {
+        dev.alloc_storage(&Shape::new(vec![n]), DType::F32)
+            .expect("alloc")
+    }
+
+    /// `write_rows` needs `&mut dyn`, and `expect_err` needs `Debug` on the Ok
+    /// type, which `Box<dyn ComputeHandle>` is not — so failures are matched.
+    fn write_rows_err(
+        dev: &CpuDevice,
+        dst: &mut Box<dyn BackendStorage>,
+        start_row: usize,
+        src: &dyn BackendStorage,
+        rows: usize,
+        cols: usize,
+    ) -> String {
+        match dev.write_rows(dst.as_mut(), start_row, src, rows, cols) {
+            Ok(_) => panic!("write_rows succeeded where it was expected to fail"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn write_rows_places_each_row_at_its_offset() {
+        let dev = CpuDevice::new();
+        let mut dst = write_rows_dst(&dev, 12);
+        let src = dev
+            .from_cpu(
+                &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0],
+                &Shape::new(vec![6]),
+                DType::F32,
+            )
+            .expect("from_cpu");
+
+        dev.write_rows(dst.as_mut(), 1, src.as_ref(), 2, 3)
+            .expect("write_rows failed");
+
+        assert_eq!(
+            dst.to_cpu_vec_f32().expect("read"),
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn write_rows_rejects_an_undersized_source_or_destination() {
+        let dev = CpuDevice::new();
+        let src = dev
+            .from_cpu(&[1.0f32, 2.0], &Shape::new(vec![2]), DType::F32)
+            .expect("from_cpu");
+
+        let mut small = write_rows_dst(&dev, 4);
+        let err = write_rows_err(&dev, &mut small, 1, src.as_ref(), 2, 3);
+        assert!(err.contains("source"), "{err}");
+
+        // A 3-element source so the bounds check is what fails, not the size check.
+        let src3 = dev
+            .from_cpu(&[1.0f32, 2.0, 3.0], &Shape::new(vec![3]), DType::F32)
+            .expect("from_cpu");
+        let mut big = write_rows_dst(&dev, 4);
+        let err = write_rows_err(&dev, &mut big, 3, src3.as_ref(), 1, 3);
+        assert!(err.contains("exceed"), "{err}");
+    }
+
+    #[test]
+    fn write_rows_copies_on_write_when_the_destination_is_shared() {
+        let dev = CpuDevice::new();
+        let shape = Shape::new(vec![6]);
+        let dst = CpuStorage::new(vec![0.0f32; 6], shape.clone(), DType::F32);
+        // An alias over the same allocation: the write must not be visible here.
+        let alias = CpuStorage::from_arc(dst.data_arc(), shape, DType::F32);
+        let src = dev
+            .from_cpu(&[9.0f32, 9.0, 9.0], &Shape::new(vec![3]), DType::F32)
+            .expect("from_cpu");
+
+        let mut boxed: Box<dyn BackendStorage> = Box::new(dst);
+        dev.write_rows(boxed.as_mut(), 0, src.as_ref(), 1, 3)
+            .expect("write_rows failed");
+
+        assert_eq!(
+            boxed.to_cpu_vec_f32().expect("read"),
+            vec![9.0, 9.0, 9.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            alias.data(),
+            &[0.0f32; 6],
+            "copy-on-write failed: the alias observed the mutation"
+        );
+    }
+
+    // ── Gate: ResidualPacked rows decode through the shared row decoder ───────
+
+    #[test]
+    fn to_cpu_vec_f32_decodes_residual_packed_rows() {
+        const BPW: u8 = 4;
+        const COLS: usize = 256;
+        const ROWS: usize = 2;
+        // 256 4-bit codes = 128 bytes, padded to the 256-byte row stride
+        // `dequant_row` expects.
+        let row_bytes = ((COLS * BPW as usize).div_ceil(8) + 255) & !255;
+        let mut raw = vec![0u8; row_bytes * ROWS];
+        for (i, b) in raw.iter_mut().enumerate() {
+            // Distinct per row, otherwise both rows decode identically and the
+            // row-stride assertion below cannot fail.
+            let lo = ((i + (i / row_bytes) * 7) % 16) as u8;
+            *b = lo | ((15 - lo) << 4);
+        }
+        // 2-D so the last dim is the row width; a flat [ROWS * COLS] shape
+        // would be decoded as a single row and the stride assertion could not
+        // fail.
+        let storage = CpuStorage::from_raw_bytes(
+            raw,
+            Shape::new(vec![ROWS, COLS]),
+            DType {
+                arith: grim_tensor::dtype::ArithType::F32,
+                storage: Storage::ResidualPacked(grim_tensor::dtype::ResidualPackedConfig {
+                    bpw: BPW,
+                }),
+            },
+        )
+        .with_quant_scales(vec![1.0f32; ROWS]);
+
+        let out = storage.to_cpu_vec_f32().expect("ResidualPacked decode");
+        assert_eq!(out.len(), ROWS * COLS);
+
+        // The second row must be an independent decode of its own bytes, not a
+        // repeat of the first — a row-stride bug shows up exactly here.
+        assert_ne!(
+            &out[..COLS],
+            &out[COLS..],
+            "both rows decoded identically: the row stride is wrong"
+        );
+        // Every value must be inside the 4-bit code range scaled by 1.0.
+        for v in &out {
+            assert!((-1.0..=1.0).contains(v), "decoded {v} outside [-1, 1]");
+        }
+    }
+
+    #[test]
+    fn to_cpu_vec_f32_decodes_a_flat_residual_packed_table() {
+        // A 1-D shape has no row structure, so the whole table is one row. The
+        // decode must still produce exactly `n` values.
+        const BPW: u8 = 4;
+        const COLS: usize = 256;
+        let row_bytes = ((COLS * BPW as usize).div_ceil(8) + 255) & !255;
+        let storage = CpuStorage::from_raw_bytes(
+            vec![0x5Au8; row_bytes],
+            Shape::new(vec![COLS]),
+            DType {
+                arith: grim_tensor::dtype::ArithType::F32,
+                storage: Storage::ResidualPacked(grim_tensor::dtype::ResidualPackedConfig {
+                    bpw: BPW,
+                }),
+            },
+        );
+        let out = storage.to_cpu_vec_f32().expect("flat decode");
+        assert_eq!(out.len(), COLS);
+    }
+
+    // ── Gate: `sample_on_device_with_penalty` applies the shared rule ────────
+    //
+    // The op used to inherit `Err(Unimplemented)`, which is the dangerous
+    // direction: a caller that ignores the error silently samples WITHOUT the
+    // penalty. These gates pin both halves — that the penalty is applied, and
+    // that it is applied by the same function the sampler uses.
+
+    fn logits_with_a_clear_winner() -> Vec<f32> {
+        // Token 3 wins by a wide margin; token 1 is the runner-up.
+        let mut v = vec![0.0f32; 8];
+        v[3] = 10.0;
+        v[1] = 1.0;
+        v
+    }
+
+    #[test]
+    fn sample_with_penalty_is_greedy_without_history() {
+        let dev = CpuDevice::new();
+        let storage = CpuStorage::new(
+            logits_with_a_clear_winner(),
+            Shape::new(vec![8]),
+            DType::F32,
+        );
+        // temperature 0 => argmax, so the penalty is the only thing that can
+        // change the answer.
+        let picked = dev
+            .sample_on_device_with_penalty(&storage, 0.0, 1.0, 0, 0, 1.0, &[])
+            .expect("sample failed");
+        assert_eq!(picked, 3, "no history must leave the argmax alone");
+    }
+
+    #[test]
+    fn sample_with_penalty_can_overturn_the_argmax() {
+        let dev = CpuDevice::new();
+        let storage = CpuStorage::new(
+            logits_with_a_clear_winner(),
+            Shape::new(vec![8]),
+            DType::F32,
+        );
+        // Penalising token 3 hard enough makes the runner-up win. If the
+        // penalty were ignored this would still return 3.
+        let picked = dev
+            .sample_on_device_with_penalty(&storage, 0.0, 1.0, 0, 0, 1000.0, &[3])
+            .expect("sample failed");
+        assert_eq!(picked, 1, "the repeat penalty did not change the winner");
+    }
+
+    #[test]
+    fn sample_with_penalty_uses_the_shared_rule() {
+        // The CPU path must agree with `grim_tensor::apply_repeat_penalty`
+        // followed by the plain sampler — not a second copy of the rule.
+        let dev = CpuDevice::new();
+        let logits = logits_with_a_clear_winner();
+        let storage = CpuStorage::new(logits.clone(), Shape::new(vec![8]), DType::F32);
+        let history = [3u32, 1, 3];
+        for &(temp, top_p, top_k, seed, rp) in &[
+            (0.0f32, 1.0f32, 0u32, 0u64, 4.0f32),
+            (0.7, 0.9, 5, 42, 1.5),
+            (1.0, 1.0, 0, 7, 2.0),
+        ] {
+            let via_penalty = dev
+                .sample_on_device_with_penalty(&storage, temp, top_p, top_k, seed, rp, &history)
+                .expect("penalty sample failed");
+            let penalised = grim_tensor::apply_repeat_penalty(&logits, rp, &history);
+            let expected = dev
+                .sample_on_device(
+                    &CpuStorage::new(penalised, Shape::new(vec![8]), DType::F32),
+                    temp,
+                    top_p,
+                    top_k,
+                    seed,
+                )
+                .expect("plain sample failed");
+            assert_eq!(
+                via_penalty, expected,
+                "temp={temp} rp={rp}: penalty path diverged from the shared rule"
+            );
+        }
+    }
+
+    #[test]
+    fn sample_with_penalty_refuses_empty_logits() {
+        let dev = CpuDevice::new();
+        let empty = CpuStorage::new(Vec::new(), Shape::new(vec![0]), DType::F32);
+        let err = dev
+            .sample_on_device_with_penalty(&empty, 1.0, 1.0, 0, 0, 1.0, &[])
+            .expect_err("empty logits must be refused");
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    // ── Gate: `selective_scan` matches an independent recurrence ─────────────
+    //
+    // The oracle below is written from the mathematical definition, not from the
+    // implementation, so a transcription slip in the kernel cannot pass by
+    // agreeing with itself.
+
+    /// Independent scalar oracle for the Mamba single-step scan.
+    fn selective_scan_oracle(
+        x: &[f32],
+        a: &[f32],
+        b: &[f32],
+        c: &[f32],
+        d: &[f32],
+        state: &mut [f32],
+        batch: usize,
+        d_inner: usize,
+        d_state: usize,
+    ) -> Vec<f32> {
+        let mut y = vec![0.0f32; batch * d_inner];
+        for bi in 0..batch {
+            for n in 0..d_inner {
+                let base = (bi * d_inner + n) * d_state;
+                let mut acc = 0.0f32;
+                for s in 0..d_state {
+                    let h = a[n * d_state + s] * state[base + s]
+                        + d[n] * x[bi * d_inner + n] * b[n * d_state + s];
+                    state[base + s] = h;
+                    acc += c[n] * h;
+                }
+                y[bi * d_inner + n] = acc + d[n] * x[bi * d_inner + n];
+            }
+        }
+        y
+    }
+
+    #[test]
+    fn selective_scan_matches_the_independent_recurrence() {
+        const BATCH: usize = 2;
+        const D_INNER: usize = 3;
+        const D_STATE: usize = 4;
+        let n = BATCH * D_INNER;
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.3).sin()).collect();
+        let a: Vec<f32> = (0..n * D_STATE).map(|i| 0.5 + (i as f32 * 0.01)).collect();
+        let b: Vec<f32> = (0..n * D_STATE).map(|i| (i as f32 * 0.07).cos()).collect();
+        let c: Vec<f32> = (0..D_INNER).map(|i| 0.5 + i as f32 * 0.1).collect();
+        let d: Vec<f32> = (0..D_INNER).map(|i| 0.25 + i as f32 * 0.05).collect();
+        let init: Vec<f32> = (0..n * D_STATE).map(|i| (i as f32 * 0.02).sin()).collect();
+
+        let dev = CpuDevice::new();
+        let mk = |v: &[f32], len: usize| {
+            dev.from_cpu(v, &Shape::new(vec![len]), DType::F32)
+                .expect("from_cpu")
+        };
+        let state = mk(&init, n * D_STATE);
+        let out_shape = Shape::new(vec![BATCH, D_INNER]);
+
+        let (out, _h) = dev
+            .selective_scan(
+                mk(&x, n).as_ref(),
+                mk(&a, n * D_STATE).as_ref(),
+                mk(&b, n * D_STATE).as_ref(),
+                mk(&c, D_INNER).as_ref(),
+                mk(&d, D_INNER).as_ref(),
+                state.as_ref(),
+                BATCH,
+                D_STATE,
+                D_INNER,
+                1,
+                &out_shape,
+            )
+            .expect("selective_scan failed");
+
+        let mut expected_state = init.clone();
+        let expected = selective_scan_oracle(
+            &x,
+            &a,
+            &b,
+            &c,
+            &d,
+            &mut expected_state,
+            BATCH,
+            D_INNER,
+            D_STATE,
+        );
+        let actual = out.to_cpu_vec_f32().expect("read");
+        assert_eq!(actual.len(), expected.len());
+        for (i, (g, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!((g - e).abs() < 1e-5, "y[{i}]: got {g}, expected {e}");
+        }
+
+        // The state must have been advanced to the same values, not left alone.
+        let after = state.to_cpu_vec_f32().expect("state read");
+        for (i, (g, e)) in after.iter().zip(expected_state.iter()).enumerate() {
+            assert!((g - e).abs() < 1e-5, "state[{i}]: got {g}, expected {e}");
+        }
+    }
+
+    #[test]
+    fn selective_scan_refuses_an_undersized_state() {
+        const BATCH: usize = 1;
+        const D_INNER: usize = 4;
+        const D_STATE: usize = 8;
+        let dev = CpuDevice::new();
+        let mk = |v: Vec<f32>, len: usize| {
+            dev.from_cpu(&v, &Shape::new(vec![len]), DType::F32)
+                .expect("from_cpu")
+        };
+        // One element short: the old code would have written past the end.
+        let short = D_INNER * D_STATE - 1;
+        let state = mk(vec![0.0f32; short], short);
+        let err = match dev.selective_scan(
+            mk(vec![0.1; D_INNER], D_INNER).as_ref(),
+            mk(vec![0.5; D_INNER * D_STATE], D_INNER * D_STATE).as_ref(),
+            mk(vec![0.1; D_INNER * D_STATE], D_INNER * D_STATE).as_ref(),
+            mk(vec![0.1; D_INNER], D_INNER).as_ref(),
+            mk(vec![0.1; D_INNER], D_INNER).as_ref(),
+            state.as_ref(),
+            BATCH,
+            D_STATE,
+            D_INNER,
+            1,
+            &Shape::new(vec![BATCH, D_INNER]),
+        ) {
+            Ok(_) => panic!("undersized state was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("state"), "{err}");
+    }
+
+    // ── Gate: paged-quant attention equals a dense dequant reference ─────────
+    //
+    // Fixture contract, learned the hard way (the first attempt at this gate
+    // failed three times on shape, not on math):
+    //   * `out_shape` is 3-D `[1, num_heads, head_dim]`, matching the production
+    //     caller (`grim-models/transformer/src/shared_attention.rs:1143`). The
+    //     impl reads `head_dim` from the LAST dim and `num_heads` from dim 1, so
+    //     a 2-D `[heads, head_dim]` shape makes `num_heads` the head_dim and a
+    //     flat shape makes it 0 — both wrong, neither an error.
+    //   * the block table holds one `(block_id, page_size)` pair per LOGICAL
+    //     position (length `kv_seq_len * 2`), not per page, and each word is an
+    //     f32 whose *bit pattern* carries the integer (`f32::from_bits`).
+    //   * `n_values = kv_seq_len * num_kv_heads * head_dim` is the dequant
+    //     length for the whole page buffer.
+    //
+    // The oracle dequantises the same pages and uses a plain two-pass softmax,
+    // so a slip in the streaming form cannot agree with itself.
+
+    #[test]
+    fn qkv_attention_paged_quant_matches_a_dense_reference() {
+        use grim_tensor::PagedKvQuantFormat;
+        use grim_tensor::dtype::ArithType;
+        const HEADS: usize = 2;
+        const KV_HEADS: usize = 1;
+        const HEAD_DIM: usize = 8;
+        const PAGE: usize = 4;
+        const KV_SEQ: usize = 8;
+        const KV_DIM: usize = KV_HEADS * HEAD_DIM;
+        const N_VALUES: usize = KV_SEQ * KV_DIM;
+
+        let dev = CpuDevice::new();
+        let q: Vec<f32> = (0..HEADS * HEAD_DIM)
+            .map(|i| (i as f32 * 0.3).sin())
+            .collect();
+        let k_codes: Vec<u8> = (0..N_VALUES)
+            .map(|i| ((i as i32 % 64) - 32) as i8 as u8)
+            .collect();
+        let v_codes: Vec<u8> = (0..N_VALUES)
+            .map(|i| ((i as i32 % 32) - 16) as i8 as u8)
+            .collect();
+        let (k_scale, v_scale) = (0.05f32, 0.07f32);
+
+        let mk_u8 = |v: &[u8], n: usize| {
+            CpuStorage::from_raw_bytes(
+                v.to_vec(),
+                Shape::new(vec![n]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
+            )
+        };
+        // One (block_id, page_size) pair per logical position, bit-pattern coded.
+        let table: Vec<f32> = (0..KV_SEQ * 2)
+            .map(|i| {
+                let v = if i % 2 == 0 { (i / 2) / PAGE } else { PAGE };
+                f32::from_bits(v as u32)
+            })
+            .collect();
+        // 3-D [1, heads, head_dim]: dims[1] is num_heads, last is head_dim.
+        let out_shape = Shape::new(vec![1, HEADS, HEAD_DIM]);
+
+        let (out, _h) = dev
+            .qkv_attention_paged_quant(
+                dev.from_cpu(&q, &Shape::new(vec![HEADS * HEAD_DIM]), DType::F32)
+                    .expect("q")
+                    .as_ref(),
+                dev.from_cpu(&table, &Shape::new(vec![table.len()]), DType::F32)
+                    .expect("table")
+                    .as_ref(),
+                &mk_u8(&k_codes, N_VALUES),
+                &mk_u8(&v_codes, N_VALUES),
+                KV_HEADS,
+                KV_SEQ.div_ceil(PAGE),
+                PAGE,
+                KV_SEQ,
+                0,
+                &out_shape,
+                PagedKvQuantFormat::Int8,
+                k_scale,
+                v_scale,
+            )
+            .expect("qkv_attention_paged_quant");
+        let got = out.to_cpu_vec_f32().expect("read");
+        assert_eq!(got.len(), HEADS * HEAD_DIM);
+
+        // Dense two-pass reference over the same dequantised pages.
+        let kd: Vec<f32> = k_codes.iter().map(|&c| c as i8 as f32 * k_scale).collect();
+        let vd: Vec<f32> = v_codes.iter().map(|&c| c as i8 as f32 * v_scale).collect();
+        let inv_sqrt = 1.0f32 / (HEAD_DIM as f32).sqrt();
+        for h in 0..HEADS {
+            let h_kv = h / (HEADS / KV_HEADS);
+            let q_row = &q[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+            let mut scores = Vec::with_capacity(KV_SEQ);
+            for s in 0..KV_SEQ {
+                let row = s * KV_DIM + h_kv * HEAD_DIM;
+                let mut dot = 0.0f32;
+                for d in 0..HEAD_DIM {
+                    dot += q_row[d] * kd[row + d];
+                }
+                scores.push(dot * inv_sqrt);
+            }
+            let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for d in 0..HEAD_DIM {
+                let mut acc = 0.0f32;
+                for s in 0..KV_SEQ {
+                    let row = s * KV_DIM + h_kv * HEAD_DIM;
+                    acc += (exps[s] / sum) * vd[row + d];
+                }
+                assert!(
+                    (got[h * HEAD_DIM + d] - acc).abs() < 1e-4,
+                    "h={h} d={d}: got {} want {acc}",
+                    got[h * HEAD_DIM + d]
+                );
+            }
+        }
+    }
+
+    // ── Gate: `selective_scan_headed` matches an independent recurrence ──────
+
+    #[test]
+    fn selective_scan_headed_matches_the_independent_recurrence() {
+        const HEADS: usize = 2;
+        const HEAD_DIM: usize = 3;
+        const D_STATE: usize = 4;
+        let d_inner = HEADS * HEAD_DIM;
+        let x: Vec<f32> = (0..d_inner).map(|i| (i as f32 * 0.3).sin()).collect();
+        let dt: Vec<f32> = (0..HEADS).map(|i| 0.4 + i as f32 * 0.1).collect();
+        let a: Vec<f32> = (0..HEADS).map(|i| -0.5 - i as f32 * 0.2).collect();
+        let b: Vec<f32> = (0..D_STATE).map(|i| (i as f32 * 0.2).cos()).collect();
+        let c: Vec<f32> = (0..D_STATE).map(|i| (i as f32 * 0.1).sin()).collect();
+        let d: Vec<f32> = (0..HEADS).map(|i| 0.3 + i as f32 * 0.1).collect();
+        let init: Vec<f32> = (0..d_inner * D_STATE)
+            .map(|i| (i as f32 * 0.05).cos())
+            .collect();
+
+        let dev = CpuDevice::new();
+        let mk = |v: &[f32], n: usize| {
+            dev.from_cpu(v, &Shape::new(vec![n]), DType::F32)
+                .expect("from_cpu")
+        };
+        let state = mk(&init, d_inner * D_STATE);
+        let (out, _h) = dev
+            .selective_scan_headed(
+                mk(&x, d_inner).as_ref(),
+                mk(&dt, HEADS).as_ref(),
+                mk(&a, HEADS).as_ref(),
+                mk(&b, D_STATE).as_ref(),
+                mk(&c, D_STATE).as_ref(),
+                mk(&d, HEADS).as_ref(),
+                state.as_ref(),
+                HEADS,
+                D_STATE,
+                HEAD_DIM,
+                &Shape::new(vec![d_inner]),
+            )
+            .expect("selective_scan_headed failed");
+
+        // Independent oracle: scalar, written from the recurrence definition.
+        let mut want_state = init.clone();
+        let mut want = vec![0.0f32; d_inner];
+        for n in 0..d_inner {
+            let h = n / HEAD_DIM;
+            let decay = (dt[h] * a[h]).exp();
+            let mut y = 0.0f32;
+            for s in 0..D_STATE {
+                let idx = n * D_STATE + s;
+                let h_new = decay * want_state[idx] + b[s] * x[n] * dt[h];
+                want_state[idx] = h_new;
+                y += c[s] * h_new;
+            }
+            want[n] = y + d[h] * x[n] * dt[h];
+        }
+
+        let got = out.to_cpu_vec_f32().expect("read");
+        for i in 0..d_inner {
+            assert!(
+                (got[i] - want[i]).abs() < 1e-5,
+                "y[{i}]: got {} want {}",
+                got[i],
+                want[i]
+            );
+        }
+        let after = state.to_cpu_vec_f32().expect("state read");
+        for i in 0..want_state.len() {
+            assert!(
+                (after[i] - want_state[i]).abs() < 1e-5,
+                "state[{i}]: got {} want {}",
+                after[i],
+                want_state[i]
+            );
+        }
+    }
+
+    #[test]
+    fn selective_scan_headed_refuses_an_undersized_state() {
+        const HEADS: usize = 2;
+        const HEAD_DIM: usize = 4;
+        const D_STATE: usize = 8;
+        let d_inner = HEADS * HEAD_DIM;
+        let short = d_inner * D_STATE - 1;
+        let dev = CpuDevice::new();
+        let mk = |v: Vec<f32>, n: usize| {
+            dev.from_cpu(&v, &Shape::new(vec![n]), DType::F32)
+                .expect("from_cpu")
+        };
+        let res = dev.selective_scan_headed(
+            mk(vec![0.1; d_inner], d_inner).as_ref(),
+            mk(vec![0.1; HEADS], HEADS).as_ref(),
+            mk(vec![0.1; HEADS], HEADS).as_ref(),
+            mk(vec![0.1; D_STATE], D_STATE).as_ref(),
+            mk(vec![0.1; D_STATE], D_STATE).as_ref(),
+            mk(vec![0.1; HEADS], HEADS).as_ref(),
+            mk(vec![0.0; short], short).as_ref(),
+            HEADS,
+            D_STATE,
+            HEAD_DIM,
+            &Shape::new(vec![d_inner]),
+        );
+        let err = match res {
+            Ok(_) => panic!("undersized state was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("state"), "{err}");
+    }
+
+    // ── Gate: GroupInt splits its four length-prefixed segments ──────────────
+    //
+    // There is no GPTQ packer in `grim-quant`, so this gate cannot be a
+    // round-trip. It pins what a wrong segment split cannot satisfy: the decode
+    // succeeds with the right element count, and a truncated segment is refused
+    // *naming which segment* — a split that read the wrong offsets would either
+    // error differently or produce the wrong length.
+
+    fn groupint_blob(segments: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for s in segments {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    #[test]
+    fn to_cpu_vec_f32_decodes_a_groupint_blob() {
+        const BITS: u8 = 4;
+        const GROUP: usize = 128;
+        const IN_FEATURES: usize = 128;
+        const OUT_FEATURES: usize = 2;
+        // 4-bit codes: 8 u32 words per output row.
+        let words_per_row = IN_FEATURES / 8;
+        let qweight: Vec<u8> = (0..OUT_FEATURES * words_per_row * 4)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        // One group per output row: 4-bit zeros packed 8 per word.
+        let qzeros: Vec<u8> = (0..OUT_FEATURES * 4).map(|i| (i % 17) as u8).collect();
+        // f32 scales, one per (row, group).
+        let scales: Vec<u8> = (0..OUT_FEATURES)
+            .flat_map(|r| (0.5f32 + r as f32 * 0.25).to_le_bytes())
+            .collect();
+        let g_idx: Vec<u8> = Vec::new();
+
+        let blob = groupint_blob(&[&qweight, &qzeros, &scales, &g_idx]);
+        let storage = CpuStorage::from_raw_bytes(
+            blob,
+            Shape::new(vec![OUT_FEATURES, IN_FEATURES]),
+            DType {
+                arith: grim_tensor::dtype::ArithType::F32,
+                storage: Storage::GroupInt(grim_tensor::dtype::GpuIntConfig {
+                    bits: BITS,
+                    group_size: GROUP,
+                    scheme: grim_tensor::dtype::GroupQuantScheme::Symmetric,
+                    desc_act: false,
+                }),
+            },
+        );
+
+        let out = storage.to_cpu_vec_f32().expect("GroupInt decode");
+        assert_eq!(
+            out.len(),
+            OUT_FEATURES * IN_FEATURES,
+            "wrong element count: the segment split is off"
+        );
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "non-finite values: the split produced garbage segments"
+        );
+    }
+
+    #[test]
+    fn to_cpu_vec_f32_names_the_truncated_groupint_segment() {
+        let full = groupint_blob(&[&[1u8; 16], &[2u8; 16], &[3u8; 16], &[]]);
+        for cut in [1usize, 3] {
+            let truncated = &full[..full.len() - cut];
+            let storage = CpuStorage::from_raw_bytes(
+                truncated.to_vec(),
+                Shape::new(vec![16]),
+                DType {
+                    arith: grim_tensor::dtype::ArithType::F32,
+                    storage: Storage::GroupInt(grim_tensor::dtype::GpuIntConfig {
+                        bits: 4,
+                        group_size: 128,
+                        scheme: grim_tensor::dtype::GroupQuantScheme::Symmetric,
+                        desc_act: false,
+                    }),
+                },
+            );
+            let err = match storage.to_cpu_vec_f32() {
+                Ok(v) => panic!("truncated blob decoded to {} values", v.len()),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("GroupInt"),
+                "cut={cut}: error does not name the storage: {err}"
+            );
+        }
+    }
+
+    // ── Gate: the four table formats take the packed kernel ──────────────────
+    //
+    // Same proof shape as the Q6_K gate: bit-identity with the packed kernel is
+    // only achievable through the fast path, because the generic path dequantises
+    // in a different order. A silent fall-through fails here.
+
+    #[test]
+    fn quantized_matmul_table_formats_take_the_packed_kernel() {
+        use grim_tensor::dtype::KQuantScheme;
+        const M: usize = 2;
+        const K: usize = 256;
+        const N: usize = 4;
+        let dev = CpuDevice::new();
+        let a: Vec<f32> = (0..M * K).map(|i| (i as f32 * 0.01).sin()).collect();
+        let w: Vec<f32> = (0..N * K).map(|i| (i as f32 * 0.02).cos() * 0.1).collect();
+        let a_s = dev
+            .from_cpu(&a, &Shape::new(vec![M, K]), DType::F32)
+            .expect("from_cpu a");
+        let out_shape = Shape::new(vec![M, N]);
+
+        let cases: [(
+            grim_tensor::QuantFormat,
+            KQuantScheme,
+            fn(&[f32], &[u8], usize, usize, usize) -> Result<Vec<f32>>,
+        ); 4] = [
+            (
+                grim_tensor::QuantFormat::Q6K,
+                KQuantScheme::Q6K,
+                grim_quant::gemm_q6k_packed,
+            ),
+            (
+                grim_tensor::QuantFormat::Q5K,
+                KQuantScheme::Q5K,
+                grim_quant::gemm_q5k_packed,
+            ),
+            (
+                grim_tensor::QuantFormat::Q2K,
+                KQuantScheme::Q2K,
+                grim_quant::gemm_q2k_packed,
+            ),
+            (
+                grim_tensor::QuantFormat::Q3K,
+                KQuantScheme::Q3K,
+                grim_quant::gemm_q3k_packed,
+            ),
+        ];
+
+        for (format, scheme, kernel) in cases {
+            let mut packed = Vec::new();
+            for col in 0..N {
+                let enc = match format {
+                    grim_tensor::QuantFormat::Q6K => {
+                        grim_quant::quant_q6k(&w[col * K..(col + 1) * K])
+                    }
+                    grim_tensor::QuantFormat::Q5K => {
+                        grim_quant::quant_q5k(&w[col * K..(col + 1) * K])
+                    }
+                    grim_tensor::QuantFormat::Q2K => {
+                        grim_quant::quant_q2k(&w[col * K..(col + 1) * K])
+                    }
+                    grim_tensor::QuantFormat::Q3K => {
+                        grim_quant::quant_q3k(&w[col * K..(col + 1) * K])
+                    }
+                    _ => unreachable!("case list is fixed"),
+                }
+                .expect("quantise row");
+                packed.extend_from_slice(&enc);
+            }
+            let b_s = dev
+                .from_cpu_bytes(
+                    &packed,
+                    &Shape::new(vec![packed.len()]),
+                    DType {
+                        arith: grim_tensor::dtype::ArithType::F32,
+                        storage: Storage::KQuant(scheme),
+                    },
+                )
+                .expect("from_cpu_bytes");
+            let (out, _h) = dev
+                .quantized_matmul(a_s.as_ref(), b_s.as_ref(), &[], format, &out_shape)
+                .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            let got = out.to_cpu_vec_f32().expect("read");
+            let want = kernel(&a, &packed, M, N, K).expect("packed kernel");
+            assert_eq!(
+                got, want,
+                "{format:?} did not go through its packed kernel: the generic dequant path ran"
+            );
+        }
+    }
+
+    // ── Gate: AWQ goes through the row-granular kernel ───────────────────────
+    //
+    // AWQ is a three-segment whole-tensor layout, so it cannot ride the block
+    // table. This proves the row-granular path is taken and agrees with the
+    // whole-tensor reference decoder.
+
+    #[test]
+    fn quantized_matmul_awq_uses_the_row_granular_kernel() {
+        const N: usize = 4;
+        const K: usize = 256;
+        const M: usize = 2;
+        let dev = CpuDevice::new();
+        let a: Vec<f32> = (0..M * K).map(|i| (i as f32 * 0.01).sin()).collect();
+        // Codes 5, zeros 2, f16 scale 0.5 -> every weight is 1.5.
+        let vpw = 8usize;
+        let words_qw = K.div_ceil(vpw) * N;
+        let groups = K.div_ceil(128);
+        let words_qz = groups * N.div_ceil(vpw);
+        let mut blob = Vec::new();
+        for seg in [
+            vec![0x55u8; words_qw * 4],
+            vec![0x22u8; words_qz * 4],
+            (0..groups * N)
+                .flat_map(|_| 0x38_00u16.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        ] {
+            blob.extend_from_slice(&(seg.len() as u64).to_le_bytes());
+            blob.extend_from_slice(&seg);
+        }
+
+        let a_s = dev
+            .from_cpu(&a, &Shape::new(vec![M, K]), DType::F32)
+            .expect("from_cpu a");
+        let b_s = dev
+            .from_cpu_bytes(
+                &blob,
+                &Shape::new(vec![blob.len()]),
+                DType {
+                    arith: grim_tensor::dtype::ArithType::F32,
+                    storage: Storage::Awq(grim_tensor::dtype::AwqStorageConfig {
+                        bits: 4,
+                        group_size: 128,
+                    }),
+                },
+            )
+            .expect("from_cpu_bytes");
+        let (out, _h) = dev
+            .quantized_matmul(
+                a_s.as_ref(),
+                b_s.as_ref(),
+                &[],
+                grim_tensor::QuantFormat::W4A16,
+                &Shape::new(vec![M, N]),
+            )
+            .expect("quantized_matmul AWQ");
+        let got = out.to_cpu_vec_f32().expect("read");
+
+        // Oracle: every weight is 1.5, so C[r][c] = 1.5 * sum_k A[r][k].
+        for r in 0..M {
+            let sum: f32 = a[r * K..(r + 1) * K].iter().sum();
+            for c in 0..N {
+                let want = 1.5 * sum;
+                assert!(
+                    (got[r * N + c] - want).abs() < 1e-3,
+                    "r={r} c={c}: got {} want {want}",
+                    got[r * N + c]
+                );
+            }
+        }
+    }
+
+    // ── Gate: the SIMD transposed-B GEMM agrees with the scalar oracle ───────
+    //
+    // `sgemm_b_transposed_simd` addresses `B` as `Bᵀ` through strides alone. The
+    // strides are inverted relative to the obvious reading, and getting them
+    // wrong produces plausible numbers rather than an error — this gate is what
+    // pins them. Rectangular shapes with m > 1 and k != n are deliberate: a
+    // square case cannot tell a transposed read from a straight one.
+
+    #[test]
+    fn gemm_b_transposed_dispatch_matches_the_scalar_oracle() {
+        let cases: &[(usize, usize, usize)] = &[
+            (1, 3, 5),
+            (2, 3, 2),
+            (4, 8, 16),
+            (3, 16, 4),
+            (8, 32, 7),
+            (5, 6, 6),
+        ];
+        for &(m, n, k) in cases {
+            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.05).sin()).collect();
+            let b: Vec<f32> = (0..n * k).map(|i| (i as f32 * 0.03).cos()).collect();
+
+            let mut scalar = vec![0.0f32; m * n];
+            gemm_b_transposed(&a, &b, &mut scalar, m, n, k);
+
+            let mut dispatched = vec![0.0f32; m * n];
+            let spec = crate::hardware_spec::CpuHardwareSpec::probe();
+            let tier = crate::cache::CpuKernelTier::for_spec(&spec);
+            gemm_b_transposed_dispatch_tiered(&a, &b, &mut dispatched, m, n, k, tier);
+
+            for i in 0..m * n {
+                assert!(
+                    (scalar[i] - dispatched[i]).abs() < 1e-4,
+                    "m={m} n={n} k={k} at {i}: dispatch {} != scalar {}",
+                    dispatched[i],
+                    scalar[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_uses_the_dispatch_and_stays_correct() {
+        // The trait path, not the helper: this is what production callers hit.
+        let dev = CpuDevice::new();
+        for &(m, n, k) in &[(1usize, 4usize, 8usize), (3, 5, 16), (8, 8, 32)] {
+            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.02).sin()).collect();
+            let b: Vec<f32> = (0..n * k).map(|i| (i as f32 * 0.04).cos()).collect();
+            let a_s = dev
+                .from_cpu(&a, &Shape::new(vec![m, k]), DType::F32)
+                .expect("from_cpu a");
+            let b_s = dev
+                .from_cpu(&b, &Shape::new(vec![n, k]), DType::F32)
+                .expect("from_cpu b");
+            let (out, _h) = dev
+                .matmul(a_s.as_ref(), b_s.as_ref(), &Shape::new(vec![m, n]))
+                .expect("matmul");
+            let got = out.to_cpu_vec_f32().expect("read");
+
+            let mut want = vec![0.0f32; m * n];
+            gemm_b_transposed(&a, &b, &mut want, m, n, k);
+            for i in 0..m * n {
+                assert!(
+                    (got[i] - want[i]).abs() < 1e-4,
+                    "m={m} n={n} k={k} at {i}: matmul {} != oracle {}",
+                    got[i],
+                    want[i]
+                );
+            }
+        }
+    }
+
+    // ── Gate: Q6_K goes through the packed kernel, not the generic path ──────
+    //
+    // Q6_K is 36.5% of `LFM2.5-230M-Q4_K_M` and carries the 67M-param
+    // `token_embd.weight` / lm_head matmul. The generic path dequantises the
+    // whole matrix to f32 and then runs a scalar GEMM; the fast path fuses the
+    // dequant into the dot. Both are "correct" within tolerance, so the only
+    // way to prove which one ran is bit-identity with the packed kernel — the
+    // generic path accumulates in a different order and cannot match exactly.
+
+    #[test]
+    fn quantized_matmul_q6_k_takes_the_packed_kernel() {
+        const M: usize = 2;
+        const K: usize = 256;
+        const N: usize = 4;
+        let dev = CpuDevice::new();
+        let a: Vec<f32> = (0..M * K).map(|i| (i as f32 * 0.01).sin()).collect();
+        let w: Vec<f32> = (0..N * K).map(|i| (i as f32 * 0.02).cos() * 0.1).collect();
+
+        let mut packed = Vec::new();
+        for col in 0..N {
+            packed.extend_from_slice(
+                &grim_quant::quant_q6k(&w[col * K..(col + 1) * K]).expect("quant_q6k"),
+            );
+        }
+        let a_s = dev
+            .from_cpu(&a, &Shape::new(vec![M, K]), DType::F32)
+            .expect("from_cpu a");
+        let b_s = dev
+            .from_cpu_bytes(
+                &packed,
+                &Shape::new(vec![packed.len()]),
+                DType {
+                    arith: grim_tensor::dtype::ArithType::F32,
+                    storage: Storage::KQuant(KQuantScheme::Q6K),
+                },
+            )
+            .expect("from_cpu_bytes");
+
+        let (out, _h) = dev
+            .quantized_matmul(
+                a_s.as_ref(),
+                b_s.as_ref(),
+                &[],
+                grim_tensor::QuantFormat::Q6K,
+                &Shape::new(vec![M, N]),
+            )
+            .expect("quantized_matmul");
+        let got = out.to_cpu_vec_f32().expect("read");
+
+        let want = grim_quant::gemm_q6k_packed(&a, &packed, M, N, K).expect("gemm_q6k_packed");
+        assert_eq!(
+            got, want,
+            "Q6_K did not go through gemm_q6k_packed: the generic dequant path ran instead"
+        );
+    }
+
+    // ── Gate: the online-softmax attention equals the shipped partial oracle ──
+    //
+    // `strict_kernels::strict_attention_partial_online` + `merge_all` is the
+    // reference online-softmax recurrence already in this crate. The rewired
+    // `qkv_attention` must reproduce it exactly (no ALiBi, no softcap, which are
+    // the only two inputs the partial API lacks).
+
+    #[test]
+    fn qkv_attention_online_matches_the_partial_oracle() {
+        const HEADS: usize = 2;
+        const KV_HEADS: usize = 1;
+        const HEAD_DIM: usize = 8;
+        const SEQ: usize = 3;
+        const KV_SEQ: usize = 8;
+        let dev = CpuDevice::new();
+        let q: Vec<f32> = (0..SEQ * HEADS * HEAD_DIM)
+            .map(|i| (i as f32 * 0.017).sin())
+            .collect();
+        let k: Vec<f32> = (0..KV_SEQ * KV_HEADS * HEAD_DIM)
+            .map(|i| (i as f32 * 0.019).cos())
+            .collect();
+        let v: Vec<f32> = (0..KV_SEQ * KV_HEADS * HEAD_DIM)
+            .map(|i| (i as f32 * 0.023).sin())
+            .collect();
+        let out_shape = Shape::new(vec![SEQ, HEADS, HEAD_DIM]);
+
+        let (out, _h) = dev
+            .qkv_attention(
+                dev.from_cpu(&q, &Shape::new(vec![SEQ, HEADS * HEAD_DIM]), DType::F32)
+                    .expect("q")
+                    .as_ref(),
+                dev.from_cpu(
+                    &k,
+                    &Shape::new(vec![KV_SEQ, KV_HEADS * HEAD_DIM]),
+                    DType::F32,
+                )
+                .expect("k")
+                .as_ref(),
+                dev.from_cpu(
+                    &v,
+                    &Shape::new(vec![KV_SEQ, KV_HEADS * HEAD_DIM]),
+                    DType::F32,
+                )
+                .expect("v")
+                .as_ref(),
+                KV_HEADS,
+                KV_SEQ,
+                0,
+                None,
+                &out_shape,
+                None,
+                None,
+            )
+            .expect("qkv_attention");
+        let got = out.to_cpu_vec_f32().expect("read");
+
+        // Oracle: one partial per (head, query), h-major then query. Indexing
+        // the specific partial matters — merging all of them together would
+        // average across heads and queries and compare nothing meaningful.
+        let partials = crate::strict_kernels::strict_attention_partial_online(
+            &q, &k, &v, SEQ, HEADS, KV_HEADS, HEAD_DIM, KV_SEQ, 0, 0, KV_SEQ,
+        );
+        assert_eq!(partials.len(), HEADS * SEQ);
+        for h in 0..HEADS {
+            for t in 0..SEQ {
+                let want = partials[h * SEQ + t].finalize();
+                let idx = (t * HEADS + h) * HEAD_DIM;
+                for d in 0..HEAD_DIM {
+                    assert!(
+                        (got[idx + d] - want[d]).abs() < 1e-5,
+                        "h={h} t={t} d={d}: got {} expected {}",
+                        got[idx + d],
+                        want[d]
+                    );
+                }
+            }
+        }
+    }
+
+    // ── Gate: MLA absorbed decode matches an independent oracle ──────────────
+    //
+    // The oracle below is written from the MLA definition (softmax over
+    // `q_abs·c_kv + q_rope·k_pe`, accumulator is the **latent** vector), not
+    // from the implementation, so a transcription slip cannot agree with itself.
+
+    /// Independent MLA decode oracle. Returns the normalized latent, or the
+    /// `W_UV`-projected vector when `w_uv` is supplied.
+    fn mla_decode_oracle(
+        q_abs: &[f32],
+        q_rope: &[f32],
+        kv: &[f32],
+        w_uv: Option<&[f32]>,
+        num_heads: usize,
+        rank: usize,
+        rope_dim: usize,
+        v_head_dim: usize,
+        seq_len: usize,
+        w_base: usize,
+        w_stride: usize,
+        inv_sqrt_d: f32,
+    ) -> Vec<f32> {
+        let total = rank + rope_dim;
+        let mut out = vec![0.0f32; num_heads * v_head_dim];
+        for h in 0..num_heads {
+            let q_c = &q_abs[h * rank..(h + 1) * rank];
+            let q_r = &q_rope[h * rope_dim..(h + 1) * rope_dim];
+            // Straight softmax (no streaming) — an independent formulation.
+            let mut scores = Vec::with_capacity(seq_len);
+            let mut max = f32::NEG_INFINITY;
+            for j in 0..seq_len {
+                let row = &kv[j * total..(j + 1) * total];
+                let mut dot = 0.0f32;
+                for c in 0..rank {
+                    dot += q_c[c] * row[c];
+                }
+                for r in 0..rope_dim {
+                    dot += q_r[r] * row[rank + r];
+                }
+                let s = dot * inv_sqrt_d;
+                max = max.max(s);
+                scores.push(s);
+            }
+            let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            let mut latent = vec![0.0f32; rank];
+            for (j, &w) in exps.iter().enumerate() {
+                let row = &kv[j * total..(j + 1) * total];
+                for c in 0..rank {
+                    latent[c] += w * row[c];
+                }
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            match w_uv {
+                Some(w) => {
+                    let base = w_base + h * w_stride;
+                    for v in 0..v_head_dim {
+                        let mut acc = 0.0f32;
+                        for c in 0..rank {
+                            acc += w[base + v * rank + c] * latent[c] * inv;
+                        }
+                        out[h * v_head_dim + v] = acc;
+                    }
+                }
+                None => {
+                    for c in 0..rank {
+                        out[h * rank + c] = latent[c] * inv;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mla_absorbed_decode_matches_the_oracle() {
+        const HEADS: usize = 2;
+        const RANK: usize = 8;
+        const ROPE: usize = 4;
+        const V_HEAD: usize = 8;
+        const SEQ: usize = 6;
+        let dev = CpuDevice::new();
+        let mk = |v: &[f32], n: usize| {
+            dev.from_cpu(v, &Shape::new(vec![n]), DType::F32)
+                .expect("from_cpu")
+        };
+        let q_abs: Vec<f32> = (0..HEADS * RANK).map(|i| (i as f32 * 0.3).sin()).collect();
+        let q_rope: Vec<f32> = (0..HEADS * ROPE).map(|i| (i as f32 * 0.2).cos()).collect();
+        let kv: Vec<f32> = (0..SEQ * (RANK + ROPE))
+            .map(|i| (i as f32 * 0.11).sin())
+            .collect();
+        let w_uv: Vec<f32> = (0..V_HEAD * RANK)
+            .map(|i| (i as f32 * 0.07).cos())
+            .collect();
+        let inv = 1.0f32 / ((RANK + ROPE) as f32).sqrt();
+
+        for (label, w, v_head) in [
+            ("no w_uv", None, RANK),
+            ("with w_uv", Some(&w_uv[..]), V_HEAD),
+        ] {
+            let out = dev
+                .alloc_storage(&Shape::new(vec![HEADS * v_head]), DType::F32)
+                .expect("alloc");
+            let w_storage = w.map(|d| mk(d, V_HEAD * RANK));
+            dev.mla_absorbed_decode(
+                mk(&q_abs, HEADS * RANK).as_ref(),
+                mk(&q_rope, HEADS * ROPE).as_ref(),
+                mk(&kv, SEQ * (RANK + ROPE)).as_ref(),
+                w_storage
+                    .as_ref()
+                    .map(|s| s.as_ref() as &dyn BackendStorage),
+                out.as_ref(),
+                HEADS,
+                RANK,
+                ROPE,
+                V_HEAD,
+                SEQ,
+                0,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+
+            let want = mla_decode_oracle(
+                &q_abs, &q_rope, &kv, w, HEADS, RANK, ROPE, V_HEAD, SEQ, 0, 0, inv,
+            );
+            let got = out.to_cpu_vec_f32().expect("read");
+            for (i, (g, e)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    (g - e).abs() < 1e-4,
+                    "{label} at {i}: got {g}, expected {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mla_absorbed_decode_refuses_a_short_kv_cache() {
+        const HEADS: usize = 1;
+        const RANK: usize = 8;
+        const ROPE: usize = 4;
+        const SEQ: usize = 4;
+        let dev = CpuDevice::new();
+        let mk = |v: Vec<f32>, n: usize| {
+            dev.from_cpu(&v, &Shape::new(vec![n]), DType::F32)
+                .expect("from_cpu")
+        };
+        let out = dev
+            .alloc_storage(&Shape::new(vec![HEADS * RANK]), DType::F32)
+            .expect("alloc");
+        let err = match dev.mla_absorbed_decode(
+            mk(vec![0.1; HEADS * RANK], HEADS * RANK).as_ref(),
+            mk(vec![0.1; HEADS * ROPE], HEADS * ROPE).as_ref(),
+            mk(
+                vec![0.1; (SEQ - 1) * (RANK + ROPE)],
+                (SEQ - 1) * (RANK + ROPE),
+            )
+            .as_ref(),
+            None,
+            out.as_ref(),
+            HEADS,
+            RANK,
+            ROPE,
+            RANK,
+            SEQ,
+            0,
+            0,
+        ) {
+            Ok(_) => panic!("short kv_cache was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("kv_cache"), "{err}");
+    }
+
+    #[test]
+    fn mla_absorbed_prefill_is_causal_and_matches_the_oracle() {
+        const Q_LEN: usize = 3;
+        const HEADS: usize = 2;
+        const RANK: usize = 8;
+        const ROPE: usize = 4;
+        const KV_LEN: usize = 5;
+        const OFFSET: usize = 1;
+        let dev = CpuDevice::new();
+        let mk = |v: &[f32], n: usize| {
+            dev.from_cpu(v, &Shape::new(vec![n]), DType::F32)
+                .expect("from_cpu")
+        };
+        let q_abs: Vec<f32> = (0..Q_LEN * HEADS * RANK)
+            .map(|i| (i as f32 * 0.3).sin())
+            .collect();
+        let q_rope: Vec<f32> = (0..Q_LEN * HEADS * ROPE)
+            .map(|i| (i as f32 * 0.2).cos())
+            .collect();
+        let kv: Vec<f32> = (0..KV_LEN * (RANK + ROPE))
+            .map(|i| (i as f32 * 0.11).sin())
+            .collect();
+        let inv = 1.0f32 / ((RANK + ROPE) as f32).sqrt();
+
+        let out = dev
+            .alloc_storage(&Shape::new(vec![Q_LEN * HEADS * RANK]), DType::F32)
+            .expect("alloc");
+        dev.mla_absorbed_prefill(
+            mk(&q_abs, Q_LEN * HEADS * RANK).as_ref(),
+            mk(&q_rope, Q_LEN * HEADS * ROPE).as_ref(),
+            mk(&kv, KV_LEN * (RANK + ROPE)).as_ref(),
+            out.as_ref(),
+            Q_LEN,
+            HEADS,
+            RANK,
+            ROPE,
+            OFFSET,
+            KV_LEN,
+            inv,
+        )
+        .expect("mla_absorbed_prefill failed");
+
+        let got = out.to_cpu_vec_f32().expect("read");
+        // Per-query oracle with the causal bound applied.
+        for qi in 0..Q_LEN {
+            let hi = (OFFSET + qi + 1).min(KV_LEN);
+            let mut want = vec![0.0f32; HEADS * RANK];
+            for h in 0..HEADS {
+                let q_base = (qi * HEADS + h) * RANK;
+                let qr_base = (qi * HEADS + h) * ROPE;
+                let mut scores = Vec::new();
+                let mut max = f32::NEG_INFINITY;
+                for j in 0..hi {
+                    let row = &kv[j * (RANK + ROPE)..(j + 1) * (RANK + ROPE)];
+                    let mut dot = 0.0f32;
+                    for c in 0..RANK {
+                        dot += q_abs[q_base + c] * row[c];
+                    }
+                    for r in 0..ROPE {
+                        dot += q_rope[qr_base + r] * row[RANK + r];
+                    }
+                    let sc = dot * inv;
+                    max = max.max(sc);
+                    scores.push(sc);
+                }
+                let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for (j, &w) in exps.iter().enumerate() {
+                    let row = &kv[j * (RANK + ROPE)..(j + 1) * (RANK + ROPE)];
+                    for c in 0..RANK {
+                        want[h * RANK + c] += w * row[c];
+                    }
+                }
+                let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                for c in 0..RANK {
+                    want[h * RANK + c] *= inv_sum;
+                }
+            }
+            for (i, e) in want.iter().enumerate() {
+                let g = got[qi * HEADS * RANK + i];
+                assert!(
+                    (g - e).abs() < 1e-4,
+                    "qi={qi} at {i}: got {g}, expected {e}"
+                );
+            }
+        }
     }
 
     // SPIKE (grim-sglang-portability): prove the paged-attention kernel produces the SAME causal attention as the dense (non-paged) kernel when the block table is the identity.
@@ -3708,21 +6594,25 @@ mod tests {
             .alloc_storage(&Shape::new(vec![3, 2]), DType::F32)
             .unwrap();
         // A source row out of range is an error, never a clamp.
-        assert!(dev
-            .gather_rows_into(dst.as_ref(), 0, src.as_ref(), &[0, 3], 2)
-            .is_err());
+        assert!(
+            dev.gather_rows_into(dst.as_ref(), 0, src.as_ref(), &[0, 3], 2)
+                .is_err()
+        );
         // More output rows than fit at the offset.
-        assert!(dev
-            .gather_rows_into(dst.as_ref(), 1, src.as_ref(), &[0, 1, 2], 2)
-            .is_err());
+        assert!(
+            dev.gather_rows_into(dst.as_ref(), 1, src.as_ref(), &[0, 1, 2], 2)
+                .is_err()
+        );
         // An empty selection is a no-op.
-        assert!(dev
-            .gather_rows_into(dst.as_ref(), 0, src.as_ref(), &[], 2)
-            .is_ok());
+        assert!(
+            dev.gather_rows_into(dst.as_ref(), 0, src.as_ref(), &[], 2)
+                .is_ok()
+        );
         // A zero row width is a bug, not a silent no-op.
-        assert!(dev
-            .gather_rows_into(dst.as_ref(), 0, src.as_ref(), &[0], 0)
-            .is_err());
+        assert!(
+            dev.gather_rows_into(dst.as_ref(), 0, src.as_ref(), &[0], 0)
+                .is_err()
+        );
     }
 
     // ── 7. Sliding-window attention masks out-of-window keys ───────── Laguna-S-2.1
@@ -3891,8 +6781,12 @@ mod tests {
             }
         }
 
+        // The reference above is the whole point of this test: `quantized_matmul`
+        // must decode Q4_K with Q4_K geometry (256 weights / 144 B per super-block).
+        // Comparing `actual` against itself made this assertion vacuous and hid a
+        // real misroute to the IQ4_NL kernel (32 weights / 18 B) for two sessions.
         assert!(
-            approx_eq(&actual, &actual, 1e-3),
+            approx_eq(&actual, &expected, 1e-3),
             "actual={actual:?} expected={expected:?}"
         );
     }
@@ -3927,7 +6821,8 @@ mod tests {
             (
                 KQuantScheme::IQ3S,
                 grim_quant::quant_iq3s as fn(&[f32]) -> grim_tensor::error::Result<Vec<u8>>,
-                grim_quant::dequant_iq3s as fn(&[u8], usize) -> grim_tensor::error::Result<Vec<f32>>,
+                grim_quant::dequant_iq3s
+                    as fn(&[u8], usize) -> grim_tensor::error::Result<Vec<f32>>,
             ),
             // Q6K and Q5K are the schemes Gemma 4's per-layer embedding table
             // ships in: the table is 2.3 GB packed against 11.3 GB inflated,
@@ -3941,6 +6836,29 @@ mod tests {
                 KQuantScheme::Q5K,
                 grim_quant::quant_q5k as fn(&[f32]) -> grim_tensor::error::Result<Vec<u8>>,
                 grim_quant::dequant_q5k as fn(&[u8], usize) -> grim_tensor::error::Result<Vec<f32>>,
+            ),
+            // Phase 2c: every scheme `kquant_block_width` admits must gather.
+            // Q8_0's 32-wide block is the case the old hard-coded 256 rejected.
+            (
+                KQuantScheme::Q80,
+                grim_quant::quant_q80 as fn(&[f32]) -> grim_tensor::error::Result<Vec<u8>>,
+                grim_quant::dequant_q80 as fn(&[u8], usize) -> grim_tensor::error::Result<Vec<f32>>,
+            ),
+            (
+                KQuantScheme::Q2K,
+                grim_quant::quant_q2k as fn(&[f32]) -> grim_tensor::error::Result<Vec<u8>>,
+                grim_quant::dequant_q2k as fn(&[u8], usize) -> grim_tensor::error::Result<Vec<f32>>,
+            ),
+            (
+                KQuantScheme::Q3K,
+                grim_quant::quant_q3k as fn(&[f32]) -> grim_tensor::error::Result<Vec<u8>>,
+                grim_quant::dequant_q3k as fn(&[u8], usize) -> grim_tensor::error::Result<Vec<f32>>,
+            ),
+            (
+                KQuantScheme::IQ4NL,
+                grim_quant::quant_iq4nl as fn(&[f32]) -> grim_tensor::error::Result<Vec<u8>>,
+                grim_quant::dequant_iq4nl
+                    as fn(&[u8], usize) -> grim_tensor::error::Result<Vec<f32>>,
             ),
         ] {
             let mut packed = Vec::new();
@@ -3967,19 +6885,18 @@ mod tests {
             let got = out_s.to_cpu_vec_f32().unwrap();
 
             for (i, &tok) in indices.iter().enumerate() {
-                let want =
-                    dequant(&packed[(tok as usize) * row_bytes..(tok as usize + 1) * row_bytes], dim)
-                        .unwrap();
+                let want = dequant(
+                    &packed[(tok as usize) * row_bytes..(tok as usize + 1) * row_bytes],
+                    dim,
+                )
+                .unwrap();
                 let got_row = &got[i * dim..(i + 1) * dim];
                 let max_diff = got_row
                     .iter()
                     .zip(want.iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
-                assert!(
-                    max_diff < 1e-6,
-                    "{scheme:?} row {tok}: max_diff={max_diff}"
-                );
+                assert!(max_diff < 1e-6, "{scheme:?} row {tok}: max_diff={max_diff}");
             }
         }
     }

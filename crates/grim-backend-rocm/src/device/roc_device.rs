@@ -2734,6 +2734,91 @@ impl grim_tensor::BackendDevice for RocmDevice {
     fn gpu_target_str(&self) -> String {
         self.gpu_target.clone()
     }
+
+    /// The ROCm backend's declared capability surface.
+    ///
+    /// Everything the device layer implements as an inherent method (rather
+    /// than a trait override) is declared here too, because callers reach those
+    /// through the inherent path and the capability must describe what the
+    /// backend can do, not which syntax it used. `grim-backend-tests::
+    /// backend_capability_matrix` asserts this against observed behaviour.
+    fn capabilities(&self) -> grim_tensor::CapabilitySet {
+        use grim_tensor::{AttentionKind, OpCapability, RecurrentKind};
+        let mut set = grim_tensor::CapabilitySet::none();
+        set.insert(OpCapability::CoreTensor);
+        set.insert(OpCapability::Elementwise);
+        set.insert(OpCapability::Sampling);
+        set.insert(OpCapability::Memory);
+        set.insert(OpCapability::GraphCapture);
+        set.insert(OpCapability::Collective);
+        set.insert(OpCapability::Optimizer);
+        set.insert(OpCapability::Autograd);
+        // `silu_mul_quantize` and `fused_add_rms_norm` are inherent methods on
+        // the device (kernels/silu_mul_quant.rs, compute/fused_ops.rs), so the
+        // fusion family is served even though the trait impl overrides only three.
+        set.insert(OpCapability::Fusion);
+        for kind in [
+            AttentionKind::Dense,
+            AttentionKind::Flash,
+            AttentionKind::Tree,
+            AttentionKind::Cross,
+            AttentionKind::MlaAbsorbed,
+            AttentionKind::Sage,
+            AttentionKind::Paged,
+            AttentionKind::QuantizedKv,
+        ] {
+            set.insert(OpCapability::Attention(kind));
+        }
+        for kind in [
+            RecurrentKind::ShortConv,
+            RecurrentKind::Kda,
+            RecurrentKind::SelectiveScan,
+            RecurrentKind::SelectiveScanHeaded,
+            RecurrentKind::RwkvTimeMix,
+            RecurrentKind::RwkvChannelMix,
+        ] {
+            // `delta_rule_decode` has no ROCm kernel; it is the one omission.
+            set.insert(OpCapability::Recurrent(kind));
+        }
+        // Every quant format the device quant layer decodes or GEMMs. The list
+        // mirrors `device/quant/` + `kernels/`; a format added there without a
+        // declaration here fails the capability matrix.
+        for fmt in [
+            grim_tensor::QuantFormat::Q8_0,
+            grim_tensor::QuantFormat::Q4K,
+            grim_tensor::QuantFormat::Q5K,
+            grim_tensor::QuantFormat::Q6K,
+            grim_tensor::QuantFormat::Q2K,
+            grim_tensor::QuantFormat::Q2_0,
+            grim_tensor::QuantFormat::Q3K,
+            grim_tensor::QuantFormat::Iq1S,
+            grim_tensor::QuantFormat::Iq1M,
+            grim_tensor::QuantFormat::Iq2S,
+            grim_tensor::QuantFormat::Iq2Xs,
+            grim_tensor::QuantFormat::Iq2Xxs,
+            grim_tensor::QuantFormat::Iq3S,
+            grim_tensor::QuantFormat::Iq3Xxs,
+            grim_tensor::QuantFormat::Iq4Nl,
+            grim_tensor::QuantFormat::Iq4Xs,
+            grim_tensor::QuantFormat::GsqRco3p5,
+            grim_tensor::QuantFormat::Fp4,
+            grim_tensor::QuantFormat::Fp4Block16,
+            grim_tensor::QuantFormat::Fp8,
+            grim_tensor::QuantFormat::Fp8Block16,
+            grim_tensor::QuantFormat::Fp8Block128,
+            grim_tensor::QuantFormat::Fp8Blocked16,
+            grim_tensor::QuantFormat::Fp8Sparse24,
+            grim_tensor::QuantFormat::Fp8Sparse24Hw,
+            grim_tensor::QuantFormat::Int8PerChannel,
+            grim_tensor::QuantFormat::TreePie,
+            grim_tensor::QuantFormat::Nf4,
+            grim_tensor::QuantFormat::W4A16,
+            grim_tensor::QuantFormat::W4A4OstQuant,
+        ] {
+            set.insert(OpCapability::QuantGemm(fmt));
+        }
+        set
+    }
 }
 
 // to `device::gemm_tuning` — see that module.

@@ -100,6 +100,7 @@ fn build_block_scaled(device: &Device, dev: Option<&RocmDevice>, scale: f32) -> 
         match dev {
             Some(d) => to_dev(d, &data, shape, device),
             None => grim_backend_cpu::cpu_tensor(data, shape),
+        ffn_peer: None,
         }
     };
     let lin =
@@ -294,6 +295,7 @@ fn qwen35_attention_device_kernel_writes_every_element() {
             );
             assert_eq!(
                 bad, 0,
+        ffn_peer: None,
                 "device attention is wrong at heads={heads} kv={kvheads} hd={hd} with a \
                  {label} arena: {bad}/{qd} elements differ from V-broadcast"
             );

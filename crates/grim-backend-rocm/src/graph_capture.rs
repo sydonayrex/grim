@@ -303,12 +303,24 @@ impl GraphCaptureManager {
 
         let end_status: HipErrorT = unsafe { hipStreamEndCapture(stream, &mut graph) };
         if end_status != hipSuccess {
+            // EndCapture failed: the graph from hipGraphCreate is still ours.
+            unsafe {
+                let _ = hipGraphDestroy(graph);
+            }
             return Err(Error::Backend(format!(
                 "hipStreamEndCapture failed: {}",
                 end_status
             )));
         }
-        capture_result?;
+        if let Err(e) = capture_result {
+            // The closure failed, so this graph is never inserted into the
+            // cache and Drop would never see it. Release it here instead of
+            // leaking a HIP graph handle on every transient capture failure.
+            unsafe {
+                let _ = hipGraphDestroy(graph);
+            }
+            return Err(e);
+        }
 
         let mut exec: *mut c_void = std::ptr::null_mut();
         let inst_res: HipErrorT = unsafe {
@@ -394,20 +406,30 @@ impl GraphCaptureManager {
             .unwrap_or(false)
     }
 
-    /// Replay the cached graph for `key`. Returns `Err` if no capture
-    /// has yet been recorded for that key.
-    pub fn replay(&self, key: DecodeGraphKey) -> Result<()> {
-        let exec = self
-            .state
+    /// Look up a cached graph, returning a cloned `Arc` so the captured
+    /// executable stays alive for the caller's whole launch. Copying `g.exec`
+    /// out of a temporary lock guard left a raw handle that a concurrent LRU
+    /// eviction could free mid-`hipGraphLaunch`.
+    fn cached_graph(&self, key: DecodeGraphKey) -> Result<Arc<DecodeGraph>> {
+        self.state
             .lock()
             .map_err(|_| Error::Backend("graph cache mutex poisoned".into()))?
             .cache
             .get(&key)
-            .map(|g| g.exec)
-            .ok_or_else(|| Error::Backend("no captured graph for key (replay)".into()))?;
+            .cloned()
+            .ok_or_else(|| Error::Backend("no captured graph for key (replay)".into()))
+    }
+
+    /// Replay the cached graph for `key`. Returns `Err` if no capture
+    /// has yet been recorded for that key.
+    pub fn replay(&self, key: DecodeGraphKey) -> Result<()> {
+        // Keep the Arc alive across hipGraphLaunch: the raw exec handle is
+        // owned by DecodeGraph, and a concurrent LRU eviction may drop the
+        // last other reference while the launch is in flight.
+        let graph = self.cached_graph(key)?;
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal);
         let stream = self.ensure_capture_stream()?;
-        let launch_res: HipErrorT = unsafe { hipGraphLaunch(exec, stream) };
+        let launch_res: HipErrorT = unsafe { hipGraphLaunch(graph.exec, stream) };
         if launch_res != hipSuccess {
             return Err(Error::Backend(format!(
                 "hipGraphLaunch failed: {}",
@@ -950,5 +972,44 @@ mod tests {
         let pool = DecodeBucketGraphPool::new();
         assert!(!pool.contains_bucket(DecodeBatchBucket::B1));
         assert!(!pool.contains_bucket(DecodeBatchBucket::B8));
+    }
+
+    #[test]
+    fn test_replay_lookup_keeps_graph_alive_across_eviction() {
+        // RED: replay must own an Arc<DecodeGraph> for the duration of the
+        // launch. Copying g.exec out of a temporary lock guard leaves a raw
+        // handle that a concurrent LRU eviction can free mid-launch.
+        let mgr = GraphCaptureManager::with_capacity(1);
+        let key = DecodeGraphKey {
+            batch: 1,
+            seq_len: 1,
+            kv_seq_len: 1,
+            head_dim: 64,
+            num_heads: 1,
+            num_kv_heads: 1,
+            fused_dequant: false,
+            a_ptr: 0,
+            b_ptr: 0,
+            out_ptr: 0,
+        };
+        let graph = Arc::new(DecodeGraph {
+            graph: std::ptr::null_mut(),
+            exec: std::ptr::null_mut(),
+        });
+        {
+            let mut state = mgr.state.lock().unwrap();
+            state.cache.insert(key, graph.clone());
+        }
+        let held = mgr.cached_graph(key).expect("cached graph must be found");
+        assert_eq!(Arc::strong_count(&graph), 3); // local + cache + held
+        // Simulate the LRU eviction that replay's old code could race with.
+        mgr.state.lock().unwrap().cache.remove(&key);
+        assert_eq!(
+            Arc::strong_count(&graph),
+            2,
+            "the replay lookup must own an Arc so eviction cannot destroy the exec handle"
+        );
+        drop(held);
+        assert_eq!(Arc::strong_count(&graph), 1);
     }
 }

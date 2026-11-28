@@ -299,6 +299,182 @@ pub(crate) mod x86 {
             c
         }
     }
+
+    // ── Q6_K ────────────────────────────────────────────────────────────────
+    //
+    // Q6_K is 36.5% of `LFM2.5-230M-Q4_K_M` by parameters and carries the
+    // 67M-weight `token_embd` / lm_head matmul, so it is the single largest
+    // per-token matmul on the CPU backend.
+    //
+    // Only the *dequantisation* is vectorised. The dot product stays a strict
+    // left-to-right f32 chain (shared with the scalar tier as `q6k_dot`), so
+    // this kernel is bit-identical to the scalar one. Accumulating in a vector
+    // register and reducing horizontally — the pattern the IQ3_S kernel above
+    // uses — is faster still but changes the summation order, and a bit-identity
+    // contract with the reference decoder is worth more here than the last few
+    // percent.
+
+    /// Dequantise one 256-weight Q6_K block into `out`, 8 weights at a time.
+    ///
+    /// # Safety
+    /// `block` must hold at least `Q6K_BLOCK_BYTES` bytes and `out` at least
+    /// `Q6K_QK` f32; the caller has validated both.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn dequant_q6k_block_avx2(block: &[u8], out: &mut [f32]) {
+        use std::arch::x86_64::{
+            __m128i, _mm_loadl_epi64, _mm256_and_si256, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32,
+            _mm256_mul_ps, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_ps, _mm256_slli_epi32,
+            _mm256_srli_epi32, _mm256_storeu_ps, _mm256_sub_epi32,
+        };
+        unsafe {
+            let ql = block.as_ptr();
+            let qh = block.as_ptr().add(128);
+            let scales = block.as_ptr().add(192);
+            let d = crate::f16_to_f32(block[208], block[209]);
+            let minus_32 = _mm256_set1_epi32(32);
+            // The four 6-bit planes differ only in where the low nibble comes
+            // from and how the high two bits are spliced in. They are unrolled
+            // with literal constants: the broadcast intrinsics are `const fn` in
+            // this toolchain, and a macro keeps each plane's constants literal.
+            for half_pass in 0..2usize {
+                let (ql_idx, qh_idx, sc_idx) = (half_pass * 64, half_pass * 32, half_pass * 8);
+                let half = half_pass * 128;
+
+                macro_rules! plane {
+                    ($p:expr, $ql_off:expr, $ql_shift:expr, $mask:expr, $shift:expr, $right:expr) => {{
+                        for base in (0..32usize).step_by(8) {
+                            let is = base / 16;
+                            let sc = *scales.add(sc_idx + is + 2 * $p) as i8 as f32;
+                            let scale = _mm256_set1_ps(d * sc);
+                            let out_off = half + base + 32 * $p;
+
+                            let raw = _mm_loadl_epi64(ql.add($ql_off + base) as *const __m128i);
+                            let mut code = _mm256_cvtepu8_epi32(raw);
+                            if $ql_shift == 4 {
+                                code = _mm256_srli_epi32(code, 4);
+                            } else {
+                                code = _mm256_and_si256(code, _mm256_set1_epi32(0x0F));
+                            }
+                            let qh_raw = _mm_loadl_epi64(qh.add(qh_idx + base) as *const __m128i);
+                            let qh_bits = _mm256_cvtepu8_epi32(qh_raw);
+                            let hi_bits = _mm256_and_si256(qh_bits, _mm256_set1_epi32($mask));
+                            // Planes 0/1 splice the high bits in with a LEFT shift;
+                            // plane 3 takes the top two bits with a RIGHT shift.
+                            let hi = if $right {
+                                _mm256_srli_epi32(hi_bits, $shift)
+                            } else {
+                                _mm256_slli_epi32(hi_bits, $shift)
+                            };
+                            let code = _mm256_sub_epi32(_mm256_or_si256(code, hi), minus_32);
+                            let val = _mm256_mul_ps(_mm256_cvtepi32_ps(code), scale);
+                            _mm256_storeu_ps(out.as_mut_ptr().add(out_off), val);
+                        }
+                    }};
+                }
+
+                // (plane, ql offset within the half, ql shift, qh mask, qh shift)
+                plane!(0, ql_idx, 0, 0x03, 4, false);
+                plane!(1, ql_idx + 32, 0, 0x0C, 2, false);
+                plane!(2, ql_idx, 4, 0x30, 0, false);
+                plane!(3, ql_idx + 32, 4, 0xC0, 2, true);
+            }
+        }
+    }
+
+    /// AVX2 kernel for [`crate::gemm_q6k_packed`].
+    ///
+    /// # Safety
+    /// The caller must have verified AVX2 support at runtime; inputs must satisfy
+    /// the validation contract of the public function (`k % 256 == 0`, buffers
+    /// long enough).
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn gemm_q6k_packed_avx2(
+        a: &[f32],
+        b_q6k_bytes: &[u8],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Vec<f32> {
+        unsafe {
+            const QK: usize = crate::Q6K_QK;
+            const BLOCK_BYTES: usize = crate::Q6K_BLOCK_BYTES;
+            let blocks_per_row = k / QK;
+            let stride_b = blocks_per_row * BLOCK_BYTES;
+            let mut c = vec![0.0f32; m * n];
+            let mut w = [0.0f32; QK];
+            for col in 0..n {
+                let row = &b_q6k_bytes[col * stride_b..(col + 1) * stride_b];
+                for blk in 0..blocks_per_row {
+                    dequant_q6k_block_avx2(&row[blk * BLOCK_BYTES..], &mut w);
+                    for r in 0..m {
+                        let a_blk = &a[r * k + blk * QK..r * k + (blk + 1) * QK];
+                        c[r * n + col] += crate::q6k_dot(a_blk, &w);
+                    }
+                }
+            }
+            c
+        }
+    }
+
+    /// AVX2 Q6_K GEMM with a **vector accumulator**.
+    ///
+    /// `gemm_q6k_packed_avx2` keeps a strict left-to-right f32 chain so it is
+    /// bit-identical to the scalar tier. This variant accumulates eight partial
+    /// sums in a `__m256` and reduces once at the end, which is faster (fewer
+    /// dependency stalls in the dot) but **changes the summation order** and so
+    /// is NOT bit-identical — it agrees only within `Q6K_VECACC_TOL`.
+    ///
+    /// It is opt-in (`GRIM_Q6K_VECACC=1`) precisely because the bit-identity
+    /// gate is a guarantee the rest of the parity harness relies on; flipping
+    // the default is a decision that needs the tolerance re-justified.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn gemm_q6k_packed_avx2_vecacc(
+        a: &[f32],
+        b_q6k_bytes: &[u8],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Vec<f32> {
+        unsafe {
+            const QK: usize = crate::Q6K_QK;
+            const BLOCK_BYTES: usize = crate::Q6K_BLOCK_BYTES;
+            let blocks_per_row = k / QK;
+            let stride_b = blocks_per_row * BLOCK_BYTES;
+            let mut c = vec![0.0f32; m * n];
+            let mut w = [0.0f32; QK];
+            for col in 0..n {
+                let row = &b_q6k_bytes[col * stride_b..(col + 1) * stride_b];
+                for blk in 0..blocks_per_row {
+                    dequant_q6k_block_avx2(&row[blk * BLOCK_BYTES..], &mut w);
+                    for r in 0..m {
+                        let a_blk = &a[r * k + blk * QK..r * k + (blk + 1) * QK];
+                        c[r * n + col] += vecacc_dot_avx2(a_blk, &w);
+                    }
+                }
+            }
+            c
+        }
+    }
+
+    /// Eight-lane f32 dot with a single horizontal reduce at the end.
+    ///
+    /// # Safety
+    /// `a` and `w` must each hold at least 32 f32; AVX2 must be available.
+    #[target_feature(enable = "avx2")]
+    unsafe fn vecacc_dot_avx2(a: &[f32], w: &[f32; crate::Q6K_QK]) -> f32 {
+        use std::arch::x86_64::{_mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps};
+        unsafe {
+            let mut acc = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i + 8 <= crate::Q6K_QK {
+                let av = _mm256_loadu_ps(a.as_ptr().add(i));
+                let wv = _mm256_loadu_ps(w.as_ptr().add(i));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(av, wv));
+                i += 8;
+            }
+            hsum256!(acc)
+        }
+    }
 }
 
 // aarch64 / NEON (NEON is baseline
@@ -307,6 +483,104 @@ pub(crate) mod x86 {
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon {
     use std::arch::aarch64::*;
+
+    // ── Q6_K ────────────────────────────────────────────────────────────────
+    //
+    // The NEON tier mirrors the AVX2 one: the dequantisation is vectorised, the
+    // dot product stays the shared strict-order `crate::q6k_dot`, so the two
+    // tiers are bit-identical. NEON processes 4 codes per instruction (128-bit
+    // `int32x4_t`) where AVX2 does 8.
+    //
+    // SAFETY contract for both functions below is the public function's.
+
+    /// Dequantise one 256-weight Q6_K block, 4 weights at a time.
+    ///
+    /// Gated behind the `q6k_neon_simd` feature because the aarch64 target is
+    /// not installed on the development host, so this body has **not** been
+    /// compile-verified. The default NEON path below is the scalar tier, which
+    /// is bit-identical to it by construction.
+    #[cfg(feature = "q6k_neon_simd")]
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn dequant_q6k_block_neon(block: &[u8], out: &mut [f32]) {
+        unsafe {
+            let ql = block.as_ptr();
+            let qh = block.as_ptr().add(128);
+            let scales = block.as_ptr().add(192);
+            let d = crate::f16_to_f32(block[208], block[209]);
+
+            macro_rules! plane {
+                ($p:expr, $ql_off:expr, $ql_shift:expr, $mask:expr, $shift:expr, $right:expr) => {{
+                    for base in (0..32usize).step_by(4) {
+                        let is = base / 16;
+                        let sc = *scales.add(sc_idx + is + 2 * $p) as i8 as f32;
+                        let scale = vdupq_n_f32(d * sc);
+                        let out_off = half + base + 32 * $p;
+
+                        // 4 bytes -> 4 u32 lanes (little-endian: lane j = byte j).
+                        let raw = vdupq_n_u32(*(ql.add($ql_off + base) as *const u32));
+                        let mut code = if $ql_shift == 4 {
+                            vshrq_n_u32::<4>(raw)
+                        } else {
+                            vandq_u32(raw, vdupq_n_u32(0x0F))
+                        };
+                        let qh_bits = vdupq_n_u32(*(qh.add(qh_idx + base) as *const u32));
+                        let hi_bits = vandq_u32(qh_bits, vdupq_n_u32($mask));
+                        // Planes 0/1 splice with a LEFT shift; plane 3 takes the
+                        // top two bits with a RIGHT shift.
+                        let hi = if $right {
+                            vshrq_n_u32::<2>(hi_bits)
+                        } else {
+                            vshlq_n_u32::<2>(hi_bits)
+                        };
+                        code = vorrq_u32(code, hi);
+                        let q =
+                            vcvtq_s32_f32(vsubq_s32(vreinterpretq_u32_s32(code), vdupq_n_s32(32)));
+                        vst1q_f32(out.as_mut_ptr().add(out_off), vmulq_f32(q, scale));
+                    }
+                }};
+            }
+
+            for half_pass in 0..2usize {
+                let (ql_idx, qh_idx, sc_idx) = (half_pass * 64, half_pass * 32, half_pass * 8);
+                let half = half_pass * 128;
+                plane!(0, ql_idx, 0, 0x03, 4, false);
+                plane!(1, ql_idx + 32, 0, 0x0C, 2, false);
+                plane!(2, ql_idx, 4, 0x30, 0, false);
+                plane!(3, ql_idx + 32, 4, 0xC0, 2, true);
+            }
+        }
+    }
+
+    /// NEON kernel for [`crate::gemm_q6k_packed`].
+    #[cfg(feature = "q6k_neon_simd")]
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn gemm_q6k_packed_neon_simd(
+        a: &[f32],
+        b_q6k_bytes: &[u8],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Vec<f32> {
+        unsafe {
+            const QK: usize = crate::Q6K_QK;
+            const BLOCK_BYTES: usize = crate::Q6K_BLOCK_BYTES;
+            let blocks_per_row = k / QK;
+            let stride_b = blocks_per_row * BLOCK_BYTES;
+            let mut c = vec![0.0f32; m * n];
+            let mut w = [0.0f32; QK];
+            for col in 0..n {
+                let row = &b_q6k_bytes[col * stride_b..(col + 1) * stride_b];
+                for blk in 0..blocks_per_row {
+                    dequant_q6k_block_neon(&row[blk * BLOCK_BYTES..], &mut w);
+                    for r in 0..m {
+                        let a_blk = &a[r * k + blk * QK..r * k + (blk + 1) * QK];
+                        c[r * n + col] += crate::q6k_dot(a_blk, &w);
+                    }
+                }
+            }
+            c
+        }
+    }
 
     /// NEON kernel for [`crate::gemm_q8_0_packed`] (exact i8 -> f32 widening, widening accumulate in f32; mirrors the AVX2 kernel above).
     /// # Safety Inputs must satisfy the validation contract of the public function (`k % 32.

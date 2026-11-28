@@ -222,6 +222,7 @@ impl RocmDevice {
         let mut packed = packed_ptr;
         let mut out = out_ptr;
         let mut n_blk = n_blocks as i32;
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         self.launch_compute_kernel(
             name,
             grid_dim,
@@ -258,6 +259,7 @@ impl RocmDevice {
         let mut packed = packed_ptr;
         let mut out = out_ptr;
         let mut n_blk = n_blocks as i32;
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         self.launch_compute_kernel(
             name,
             grid_dim,

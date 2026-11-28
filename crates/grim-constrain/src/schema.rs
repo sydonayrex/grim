@@ -43,7 +43,11 @@ const SUPPORTED_KEYWORDS: &[&str] = &[
     "properties",
     "required",
     "enum",
+    "const",
+    "default",
     "items",
+    "minItems",
+    "maxItems",
     "pattern",
     "additionalProperties",
     "$ref",
@@ -66,9 +70,18 @@ fn validate_schema_keywords(schema: &Value) -> Result<(), JsonSchemaCompilerErro
                     return Err(JsonSchemaCompilerError {
                         message: format!(
                             "unsupported json_schema keyword '{key}'; supported subset: \
-                             type, properties, required, enum, items, pattern, additionalProperties, $ref, $defs, definitions, oneOf, anyOf, allOf"
+                             type, properties, required, enum, const, default, items, minItems, maxItems, pattern, additionalProperties, $ref, $defs, definitions, oneOf, anyOf, allOf"
                         ),
                     });
+                }
+            }
+            for bound in &["minItems", "maxItems"] {
+                if let Some(v) = map.get(*bound) {
+                    if v.as_u64().is_none() {
+                        return Err(JsonSchemaCompilerError {
+                            message: format!("json_schema.{bound} must be a non-negative integer"),
+                        });
+                    }
                 }
             }
             if let Some(props) = map.get("properties").and_then(|v| v.as_object()) {
@@ -607,6 +620,10 @@ impl JsonSchemaConstraint {
             }
         }
 
+        if let Some(const_val) = self.schema.get("const") {
+            return Some(const_val.to_string());
+        }
+
         None
     }
 }
@@ -636,6 +653,12 @@ fn validate(value: &Value, schema: &Value) -> bool {
         value.as_str(),
     ) {
         if !pat.is_empty() && !validate_pattern(pat, s) {
+            return false;
+        }
+    }
+    // const
+    if let Some(expected) = schema.get("const") {
+        if value != expected {
             return false;
         }
     }
@@ -704,8 +727,18 @@ fn validate(value: &Value, schema: &Value) -> bool {
             }
         }
     }
-    // array: items
+    // array: items, minItems, maxItems
     if let Some(arr) = value.as_array() {
+        if let Some(min) = schema.get("minItems").and_then(|v| v.as_u64()) {
+            if (arr.len() as u64) < min {
+                return false;
+            }
+        }
+        if let Some(max) = schema.get("maxItems").and_then(|v| v.as_u64()) {
+            if (arr.len() as u64) > max {
+                return false;
+            }
+        }
         if let Some(items) = schema.get("items") {
             for item in arr {
                 if !validate(item, items) {
@@ -733,14 +766,15 @@ pub fn inside_unterminated_string(partial: &str) -> bool {
 }
 
 /// Recursive scan: does this schema subtree constrain string CONTENT via
-/// `pattern` or a string-typed `enum`?
+/// `pattern`, a string-typed `enum`, or a string `const`?
 fn scan_string_constraints(schema: &Value) -> bool {
     match schema {
         Value::Object(map) => {
             let is_string = map.get("type").and_then(|t| t.as_str()) == Some("string");
             let has_pattern = map.contains_key("pattern");
             let string_enum = is_string && map.contains_key("enum");
-            if has_pattern || string_enum {
+            let string_const = map.get("const").is_some_and(|v| v.is_string());
+            if has_pattern || string_enum || string_const {
                 return true;
             }
             map.values().any(scan_string_constraints)
@@ -921,6 +955,49 @@ mod f9_fast_path_tests {
         }))
         .unwrap();
         assert!(enummed.has_string_constraint);
+
+        let consted = compile_json_schema(serde_json::json!({
+            "type": "object",
+            "properties": { "version": { "const": "1.0" } }
+        }))
+        .unwrap();
+        assert!(consted.has_string_constraint);
+    }
+
+    #[test]
+    fn test_const_default_and_array_bounds() {
+        let schema = compile_json_schema(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "version": { "const": "1.0" },
+                "live": { "type": "string", "enum": ["off", "polite"], "default": "off" },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "items": { "type": "string" }
+                }
+            },
+            "required": ["version", "items"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+
+        assert!(schema.is_consistent(r#"{"version":"1.0","items":["a"]}"#));
+        assert!(schema.is_consistent(r#"{"version":"1.0","live":"polite","items":["a","b"]}"#));
+        // Wrong const
+        assert!(!schema.is_consistent(r#"{"version":"2.0","items":["a"]}"#));
+        // Violates minItems
+        assert!(!schema.is_consistent(r#"{"version":"1.0","items":[]}"#));
+        // Violates maxItems
+        assert!(!schema.is_consistent(r#"{"version":"1.0","items":["a","b","c"]}"#));
+
+        // Invalid minItems type rejected at compile time
+        let bad = compile_json_schema(serde_json::json!({
+            "type": "array",
+            "minItems": -1
+        }));
+        assert!(bad.is_err());
     }
 
     #[test]

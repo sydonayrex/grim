@@ -1549,7 +1549,7 @@ impl Inkling2LoopState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExpertFormat {
     /// U8 packed E2M1 [E,out,in/2] + F8_E4M3 scales [E,out,in/16] + f32 denominator
     NvFp4,
@@ -1574,7 +1574,12 @@ fn dequant_expert_plane(
 ) -> Vec<f32> {
     let num_vals = out_dim * in_dim;
     // GGUF inline-block quantized experts (scales embedded in packed blocks, or non-U8 dtype).
-    if packed.dtype != grim_tensor::DType::U8 || scales.bytes.is_empty() {
+    // MXFP8 raw planes are F8_E4M3 (non-U8) but DO carry separate E8M0 scale planes —
+    // they must take the raw-byte arm, not the GGUF inline branch (whose fallback
+    // dequant_nvfp4 on E4M3 bytes produced the layer-20+ explosion).
+    if scales.bytes.is_empty()
+        || (packed.dtype != grim_tensor::DType::U8 && fmt != ExpertFormat::MxFp8)
+    {
         let bpe = packed.bytes.len() / n_experts.max(1);
         let slice = &packed.bytes[e * bpe..(e + 1) * bpe];
         let dtype_str = format!("{:?}", packed.dtype).to_ascii_lowercase();
@@ -1678,6 +1683,58 @@ fn pack_nvfp4_expert(
     out
 }
 
+/// GGML-style round-to-nearest-even f32 → f16 with subnormal support.
+/// The previous hand-rolled encoder truncated the mantissa and flushed
+/// subnormal scales to zero (corrupting small-amax Q8_0 blocks, since the
+/// quants were computed against the f32 scale but dequant_q80 multiplies by
+/// the stored f16). Overflow saturates to inf like `grim_quant`'s RNE helper.
+fn f32_to_f16_bits_rne(v: f32) -> u16 {
+    let x = v.to_bits();
+    let sign = ((x >> 16) & 0x8000) as u16;
+    let e = ((x >> 23) & 0xFF) as i32;
+    let mant = x & 0x007F_FFFF;
+    if v == 0.0 || (v.is_nan()) {
+        return if v.is_nan() { 0x7E00 } else { sign };
+    }
+    let half_exp = e - 127 + 15;
+    if half_exp >= 0x1F {
+        return sign | 0x7C00; // overflow -> inf
+    }
+    if half_exp <= 0 {
+        // subnormal: mant16 = RNE((2^23|m) / 2^(126-e)), min normal carry handled
+        if e < 101 {
+            return sign; // below 2^-25/2 rounds to zero
+        }
+        let sh = (126 - e) as u32;
+        let num = 0x0080_0000 | mant;
+        let q = num >> sh;
+        let rem = num & ((1u32 << sh) - 1);
+        let half = 1u32 << (sh - 1);
+        let mut m16 = q;
+        if rem > half || (rem == half && (q & 1) == 1) {
+            m16 += 1;
+        }
+        if m16 >= 0x400 {
+            return sign | (1 << 10); // rounds up to min normal 2^-14
+        }
+        return sign | m16 as u16;
+    }
+    let mut m16 = (mant >> 13) as u16;
+    let rem = mant & 0x0000_1FFF;
+    let mut he = half_exp as u16;
+    if rem > 0x1000 || (rem == 0x1000 && (m16 & 1) == 1) {
+        m16 += 1;
+        if m16 == 0x0400 {
+            m16 = 0;
+            he += 1;
+            if he >= 0x1F {
+                return sign | 0x7C00;
+            }
+        }
+    }
+    sign | (he << 10) | m16
+}
+
 /// Convert safetensors split-plane MXFP8 (`packed: [E, out, in]`, `scales: [E, out, in/32]`)
 /// for expert `e` into `DType::Q8_0` (`[f16 scale (2B), 32 i8 quants (32B)]` per 32 values).
 fn pack_mxfp8_as_q8_0_expert(
@@ -1706,15 +1763,7 @@ fn pack_mxfp8_as_q8_0_expert(
             }
             let d = amax / 127.0;
             let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
-            let bits = d.to_bits();
-            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-            let f16_bits: u16 = if d == 0.0 || exp <= 0 {
-                0
-            } else if exp >= 31 {
-                0x7BFF
-            } else {
-                ((exp as u16) << 10) | (((bits >> 13) & 0x3FF) as u16)
-            };
+            let f16_bits: u16 = f32_to_f16_bits_rne(d);
             out.extend_from_slice(&f16_bits.to_le_bytes());
             for j in 0..32 {
                 let q = (vals[j] * inv_d).round().clamp(-127.0, 127.0) as i8;
@@ -1927,6 +1976,11 @@ impl Inkling2Loop {
             let mut all_on_gpu = false;
             let can_gpu_slice = is_rocm
                 && w13.dtype != grim_tensor::DType::U8
+                // MXFP8 planes (F8_E4M3 + E8M0 scales) need the two-level repack
+                // (pack_mxfp8_as_q8_0_expert); raw slicing would upload undecoded
+                // E4M3 bytes that Linear's quant reader then decodes as garbage
+                // (the layer-20+ NaN explosion).
+                && fmt != ExpertFormat::MxFp8
                 && w13.bytes.len() % cfg.n_routed_experts == 0
                 && w2.bytes.len() % cfg.n_routed_experts == 0;
             let is_iq4nl_bankable = can_gpu_slice
@@ -2005,7 +2059,14 @@ impl Inkling2Loop {
                         if iq4nl_gpu1.is_none() { all_on_gpu = false; }
                     }
                 }
-            } else if can_gpu_slice || can_gpu_pack_safetensors {
+            } else if can_gpu_slice
+                || can_gpu_pack_safetensors
+                // MXFP8 layers: repack E4M3+E8M0 planes to Q8_0 per expert (GPU-resident)
+                || (is_rocm
+                    && fmt == ExpertFormat::MxFp8
+                    && !w13s.bytes.is_empty()
+                    && !w2s.bytes.is_empty())
+            {
                 let bpe13 = w13.bytes.len() / cfg.n_routed_experts;
                 let bpe2 = w2.bytes.len() / cfg.n_routed_experts;
                 all_on_gpu = true;
@@ -5662,6 +5723,70 @@ mod tests {
         std::fs::write(out_dir.join("grim_l0_e0_w2.f32"),
             unsafe { std::slice::from_raw_parts(w2.as_ptr() as *const u8, w2.len()*4) }).unwrap();
         eprintln!("wrote grim dumps: w13={} w2={}", w13.len(), w2.len());
+    }
+
+    /// Minimal discriminating gate for the L20-23 MXFP8 expert path: repack real
+    /// layer-20 expert-0 bytes via `pack_mxfp8_as_q8_0_expert`, run the REAL GPU
+    /// Q8_0 Linear (dot4 contract) on one real activation row (dumped l20_mlpin
+    /// row 0), and compare against the CPU dequant oracle. isolates the L20
+    /// mlpout 4e6/NaN explosion to repack vs GEMV in one shot.
+    #[test]
+    #[ignore]
+    fn mxfp8_l20_expert_gpu_gemv_matches_cpu_oracle() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("[skipped: GRIM_GPU_TEST not set]");
+            return;
+        }
+        let ws_root = std::path::Path::new("/drive/bigfast/grim/models/Inkling2mini/model-00001-of-00001.safetensors").to_path_buf();
+        let provider = grim_format::tprov::SafetensorsProvider::open(ws_root.to_str().unwrap()).unwrap();
+        let ws = WeightSource::root(&provider, Device::Cpu);
+        let ews = ws.scoped("model").scoped("llm").scoped("layers").scoped("20")
+            .scoped("mlp").scoped("experts");
+        let w13 = ews.get_raw_packed("w13_weight").map_err(|e| e.to_string()).unwrap();
+        let w13s = ews.get_raw_packed("w13_weight_scale").map_err(|e| e.to_string()).unwrap();
+        let hidden = 2304usize;
+        let out_dim = 2304usize; // 2 * inter
+        let packed = pack_mxfp8_as_q8_0_expert(&w13.bytes, &w13s.bytes, 0, out_dim, hidden);
+        assert_eq!(packed.len(), out_dim * (hidden / 32) * 34, "repack size");
+
+        // CPU oracle: dequant the repacked Q8_0 exactly as grim_quant::dequant_q80 does
+        let dvals = grim_quant::dequant_q80(&packed, out_dim * hidden).unwrap();
+        // and the true MXFP8 values for the error budget
+        let true_f32 = dequant_expert_plane(
+            &w13, &w13s, 1.0, ExpertFormat::MxFp8, 128, 0, out_dim, hidden);
+
+        // real activation row (grim's own l20_mlpin row 0)
+        let pin = std::path::Path::new("/drive/bigfast/grim/old/inkling2-ref/grim_true/l20_mlpin.f32");
+        let pin_raw = std::fs::read(pin).unwrap();
+        let x: Vec<f32> = pin_raw[0..hidden * 4].chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 as f32)
+            .collect();
+
+        // GPU path: real Linear with Q8_0 storage on ROCm
+        let dev = Device::Rocm(0);
+        let shape = grim_tensor::Shape::new(vec![out_dim, hidden]);
+        let raw = RawTensor { bytes: packed.clone(), shape: shape.dims().to_vec(),
+            dtype: grim_tensor::DType { arith: grim_tensor::ArithType::F32,
+                storage: grim_tensor::Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q80) },
+            provenance: w13.provenance.clone() };
+        let t = ws.materialize_raw_on_device(raw, shape, &dev).map_err(|e| e.to_string()).unwrap();
+        let lin = grim_nn::Linear::from_tensor(t, None);
+        let xt = grim_backend_cpu::cpu_tensor(x.clone(), grim_tensor::Shape::new(vec![1, hidden]));
+        let xd = grim_nn::modules::move_to_device(&xt, &dev).unwrap();
+        let got = lin.forward(&xd).unwrap().to_vec_f32().unwrap();
+
+        // CPU oracle matmul
+        let mut want = vec![0f32; out_dim];
+        for o in 0..out_dim {
+            let row = &true_f32[o * hidden..(o + 1) * hidden];
+            want[o] = row.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>() as f32;
+        }
+        let qerr: f32 = dvals.iter().zip(&true_f32).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let gerr: f32 = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let wrms: f32 = want.iter().map(|v| v * v).sum::<f32>().sqrt();
+        eprintln!("repack-vs-true max={qerr:.3e} | gemv-vs-oracle max={gerr:.3e} (rms {wrms:.3e}) finite={}", got.iter().all(|v| v.is_finite()), );
+        assert!(got.iter().all(|v| v.is_finite()), "GPU Q8_0 gemv produced non-finite output");
+        assert!(gerr < 5e-2 * wrms.max(1.0), "GPU Q8_0 gemv diverged from CPU oracle: {gerr}");
     }
 
     /// Real-checkpoint CPU forward top-5 on the HF-templated prompt. HF reference

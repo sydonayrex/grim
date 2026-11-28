@@ -179,7 +179,12 @@ impl TreeMaskBuilder {
             let mut cur = self.parents[i];
             let mut safety: usize = 0;
             while cur >= 0 && safety < self.rows.max(1) {
-                bm |= 1u32 << cur;
+                // TreeMask stores one u32 per row: only positions 0..32 are
+                // representable. Guard the shift so a larger tree cannot
+                // panic in debug (shift >= width) or wrap mod 32 in release.
+                if cur < 32 {
+                    bm |= 1u32 << cur;
+                }
                 let next = self.parents[cur as usize];
                 if next == cur {
                     break;
@@ -187,8 +192,11 @@ impl TreeMaskBuilder {
                 cur = next;
                 safety += 1;
             }
-            // Self-bit (some kernels want it; we include it).
-            bm |= 1u32 << i;
+            // Self-bit (some kernels want it; we include it). Positions >= 32
+            // are not representable in the u32 layout, so skip them.
+            if i < 32 {
+                bm |= 1u32 << i;
+            }
             bits.push(bm);
         }
         Some(TreeMask {
