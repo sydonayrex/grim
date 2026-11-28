@@ -3643,6 +3643,25 @@ impl Inkling2Loop {
             }
         };
 
+        // call-indexed dump: pooled attention_input (q_raw/k_raw/v_raw, pre-norm)
+        #[cfg_attr(not(test), allow(unused))]
+        if layer_idx > 0 {
+            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static ATTN_CALL: AtomicUsize = AtomicUsize::new(0);
+                let call = ATTN_CALL.fetch_add(1, Ordering::Relaxed);
+                let _ = std::fs::create_dir_all(&dir);
+                let mut dump_one = |nm: &str, t: &dyn grim_tensor::BackendStorage| {
+                    let v = t.to_cpu_vec_f32().unwrap_or_default();
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
+                };
+                dump_one("poolq", q_raw.as_ref());
+                if let Some(k) = k_raw.as_ref() { dump_one("poolk", k.as_ref()); }
+                if let Some(vv) = v_raw.as_ref() { dump_one("poolv", vv.as_ref()); }
+            }
+        }
+
         // 2. Normed q/k/v inputs (+ message gates on loop pass 2..3) on GPU 0
         let (mut q_normed, _) = rocm0.inkling2_rmsnorm(q_raw.as_ref(), layer.q_norm_dev.as_deref(), seq, hdim, eps)?;
         let (mut k_normed, mut v_normed) = if layer.is_full {
