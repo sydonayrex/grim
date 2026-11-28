@@ -668,7 +668,15 @@ fn try_graph_decode_step(
         return None;
     }
 
-    let graph_model: &dyn DecodeGraphModel = resolve_graph_model(model)?;
+    let graph_model: &dyn DecodeGraphModel = match resolve_graph_model(model) {
+        Some(m) => m,
+        None => {
+            if step == 0 {
+                eprintln!("[grim] decode-graph: model has no DecodeGraphModel impl (using eager decode)");
+            }
+            return None;
+        }
+    };
     // Lazily allocate once; stable addresses across steps.
     let graph_ctx = resolve_kv_cache_len();
     if graph.is_none() {
