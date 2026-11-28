@@ -824,16 +824,6 @@ extern "C" __global__ void grim_fused_dequant_backward_gemm_mxfp8(
 // MFMA FP8 fused dequant GEMM - forward pass using cross-lane tile ops.
 // On gfx1200+ the hardware has native 32x32 FP8 MFMA tiles (32 FP8 inputs → 32.
 
-// Helper: pack a slice of 32 FP8 values into a 32-bit integer where each byte
-// is one element. The mfma instruction consumes 32 bytes from each operand.
-__device__ inline uint32_t pack_fp8_mfma(const unsigned char* vals) {
-    uint32_t packed = 0;
-    // Each float element occupies one byte in the MFMA operand word.
-    // The hardware interprets the 32 bytes as 32 independent FP8 values.
-    __asm__ volatile("" : : "r"(packed)); // placeholder — actual MFMA uses vcvt_f32_f8
-    return packed;
-}
-
 extern "C" __global__ void grim_fused_dequant_gemm_fp8_mfma(
     const float* __restrict__ A,
     const unsigned char* __restrict__ B_fp8,

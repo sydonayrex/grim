@@ -5671,6 +5671,52 @@ struct NextnDecodeGraph {
     ev_tok: SendPtr,
 }
 
+impl Drop for NextnDecodeGraph {
+    fn drop(&mut self) {
+        // Teardown safety for GRIM_MTP_DRAFT_CHAIN (2026-11-27 defect): the
+        // last enqueue leaves an async chain in flight (replay -> D2D clone ->
+        // argmax -> pinned D2H -> event). The 6193448e lesson: freeing pinned
+        // memory or destroying event/graph state under an in-flight copy is
+        // the fault class that masquerades as a silent teardown failure.
+        // Order: event sync -> device sync -> graph evict -> event destroy ->
+        // pinned free, with LOUD breadcrumbs on any nonzero HIP rc so a
+        // teardown failure can never again exit silently.
+        let _dev_guard = grim_backend_rocm::DeviceGuard::set(self.dev_ord as i32);
+        unsafe {
+            if !self.ev_tok.0.is_null() {
+                let r = grim_backend_rocm::hipEventSynchronize(self.ev_tok.0);
+                if r != 0 {
+                    eprintln!("[chain-teardown] hipEventSynchronize rc={r}");
+                }
+            }
+            let r = grim_backend_rocm::hipDeviceSynchronize();
+            if r != 0 {
+                eprintln!("[chain-teardown] hipDeviceSynchronize rc={r}");
+            }
+        }
+        let dev = grim_backend_rocm::RocmDevice::shared(self.dev_ord);
+        if dev.has_captured_graph(&self.graph_key) {
+            if let Err(e) = dev.drop_captured_graph(&self.graph_key) {
+                eprintln!("[chain-teardown] drop_captured_graph({}): {e}", self.graph_key);
+            }
+        }
+        unsafe {
+            if !self.ev_tok.0.is_null() {
+                let r = grim_backend_rocm::hipEventDestroy(self.ev_tok.0);
+                if r != 0 {
+                    eprintln!("[chain-teardown] hipEventDestroy rc={r}");
+                }
+            }
+            if !self.pinned_tok.0.is_null() {
+                let r = grim_backend_rocm::hipHostFree(self.pinned_tok.0);
+                if r != 0 {
+                    eprintln!("[chain-teardown] hipHostFree rc={r}");
+                }
+            }
+        }
+    }
+}
+
 /// Raw-pointer newtype so nextn chain state can live in `Box<dyn Any + Send>`.
 struct SendPtr(*mut std::ffi::c_void);
 unsafe impl Send for SendPtr {}
@@ -13417,6 +13463,7 @@ mod tests {
                 intermediate_size,
                 wqkv_q80_fused: None,
                 w_gate_up_q4k_fused: None,
+                ffn_peer: None,
             };
             blocks.push(block);
         }

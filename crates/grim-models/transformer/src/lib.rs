@@ -255,7 +255,10 @@ pub use diffusion_gemma::{DiffusionGemma, DiffusionGemmaConfig};
 pub use falcon::{Falcon, FalconConfig};
 pub use glm5_2::{Glm52, Glm52Config};
 pub use inkling_small::{InklingSmall, InklingSmallConfig};
-pub use inkling2_loop::{Inkling2Loop, Inkling2LoopConfig};
+pub use inkling2_loop::{
+    Inkling2Loop, Inkling2LoopConfig, Inkling2MtpConfig, Inkling2MtpHead, Inkling2VisionConfig,
+    Inkling2VisionEncoder,
+};
 pub use interns2_mobius::{InternS2Mobius, InternS2MobiusConfig};
 pub use kimi_k3::{KimiK3, KimiK3Config};
 pub use maple::{Maple, MapleConfig};

@@ -367,6 +367,12 @@ pub enum QuantFormat {
     Iq1S,
     /// IQ1_M (llama.cpp tag 29, 56 B/256) — see KQuantScheme::IQ1M.
     Iq1M,
+    /// NVFP4 (ModelOpt / grim-tensor FloatPackScheme::NvFp4): block-interleaved
+    /// 9 bytes per 16 values (1 E4M3 scale + 8 packed E2M1), served by
+    /// `grim_nvfp4_gemv` / `grim_nvfp4_gemm_tiled` on RDNA4. The format
+    /// mapping and the ROCm dispatch arm moved together (see the GsqRco3p5
+    /// comment for the policy).
+    NvFp4,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -582,6 +588,7 @@ impl From<QuantFormat> for Storage {
             QuantFormat::GsqRco3p5 => Storage::KQuant(KQuantScheme::GsqRco3p5),
             QuantFormat::Iq1S => Storage::KQuant(KQuantScheme::IQ1S),
             QuantFormat::Iq1M => Storage::KQuant(KQuantScheme::IQ1M),
+            QuantFormat::NvFp4 => Storage::FloatPack(FloatPackScheme::NvFp4),
         }
     }
 }
@@ -641,6 +648,10 @@ impl TryFrom<&Storage> for QuantFormat {
                 FloatPackScheme::Fp8 => Ok(QuantFormat::Fp8),
                 FloatPackScheme::TreePie => Ok(QuantFormat::TreePie),
                 FloatPackScheme::Fp8Blocked16 => Ok(QuantFormat::Fp8Blocked16),
+                // NVFP4: the ROCm dispatch arm (FloatPack(NvFp4) in
+                // quant/mod.rs) and the RDNA4 parity test moved together with
+                // this mapping — see the GsqRco3p5 comment for the policy.
+                FloatPackScheme::NvFp4 => Ok(QuantFormat::NvFp4),
                 _ => Err(()),
             },
             Storage::Block(b) => match b {

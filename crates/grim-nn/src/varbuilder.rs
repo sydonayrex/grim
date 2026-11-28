@@ -506,9 +506,20 @@ impl<'a> WeightSource<'a> {
         raw: grim_tensor::provider::RawTensor,
         shape: Shape,
     ) -> Result<Tensor> {
+        self.materialize_raw_on_device(raw, shape, &self.device)
+    }
+
+    /// Materialize an already-fetched `RawTensor` onto an explicit target `device`
+    /// (e.g. `Device::Rocm(0)` for hot experts, `Device::Rocm(1)` for inactive experts).
+    pub fn materialize_raw_on_device(
+        &self,
+        raw: grim_tensor::provider::RawTensor,
+        shape: Shape,
+        device: &Device,
+    ) -> Result<Tensor> {
         let dtype = raw.dtype.clone();
         let provenance = raw.provenance.clone();
-        materialize(raw, shape, dtype, provenance, &self.device)
+        materialize(raw, shape, dtype, provenance, device)
     }
 
     /// Materialize a `RawTensor` addressed by a name that is already fully
@@ -889,8 +900,14 @@ fn has_packed_matmul(storage: &Storage) -> bool {
     // `grim_dot4_pq2_0_q80_gemv` and must stay packed on-device; it has no
     // QuantFormat variant (it rides the GGUF dtype mapping directly), so
     // special-case it here to keep it out of the host-dequant fallthrough.
-    matches!(storage, Storage::W4A16(_) | Storage::Block(grim_tensor::dtype::BlockDtype::Pq2_0))
-        || grim_tensor::QuantFormat::try_from(storage).is_ok()
+    matches!(
+        storage,
+        Storage::W4A16(_)
+            | Storage::Block(grim_tensor::dtype::BlockDtype::Pq2_0)
+            | Storage::KQuant(KQuantScheme::Q2_0)
+            | Storage::FloatPack(FloatPackScheme::NvFp4)
+            | Storage::FloatPack(FloatPackScheme::NutFp4)
+    ) || grim_tensor::QuantFormat::try_from(storage).is_ok()
 }
 
 fn materialize(

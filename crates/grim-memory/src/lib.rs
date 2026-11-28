@@ -14,8 +14,9 @@ use grim_tensor::{DType, Device, Shape, Tensor};
 pub mod moe_budget;
 
 pub use moe_budget::{
-    ElasticMoEAllocation, ForesightSwapWindow, LruResidencyTracker, MoeResidentBudget,
-    ResidentTier, LayerQuotaExpertCache, UseCappedResidentPolicy, moe_layer_quota_enabled,
+    ElasticMoEAllocation, ExpertDispatchPlan, ExpertPlacementTier, ForesightSwapWindow,
+    LayerQuotaExpertCache, LruResidencyTracker, MoeResidentBudget, ResidentTier,
+    TieredExpertConfig, TieredExpertPlacement, UseCappedResidentPolicy, moe_layer_quota_enabled,
     moe_use_victim_enabled,
 };
 pub use grim_core::memory_certificate::{

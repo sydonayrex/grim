@@ -175,6 +175,24 @@ fn tree_mask_linear_chain_marks_ancestors_linearly() -> TestResult {
 }
 
 #[test]
+fn tree_mask_more_than_32_rows_does_not_panic_or_wrap_shift() -> TestResult {
+    // Regression: `1u32 << i` panics in debug (or wraps mod 32 in release)
+    // once a tree has more than 32 rows. TreeMask stores u32 masks, so
+    // positions >= 32 must be skipped, not shifted.
+    let mask = TreeMaskBuilder::new(40)
+        .with_default_chain()
+        .build()
+        .ok_or("mask build failed")?;
+    assert_eq!(mask.rows, 40);
+    assert_eq!(mask.bits.len(), 40);
+    // Every representable row keeps its self-bit; no shift panicked.
+    for i in 0..32 {
+        assert_ne!(mask.row_bits(i) & (1u32 << i), 0, "row {i} lost its self bit");
+    }
+    Ok(())
+}
+
+#[test]
 fn tree_mask_branching_creates_two_leaves_one_root() -> TestResult {
     // 3 rows: root at row 0, two leaves at rows 1+2 both pointing at
     // row 0. Row masks must each contain row 0's position bit.

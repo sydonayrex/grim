@@ -255,6 +255,7 @@ impl RocmDevice {
         k: usize,
         format_tag: &str,
     ) -> Result<()> {
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let n_elements = n * k;
         let weight_bytes = n_elements * 2; // F16 = 2 bytes per weight
 
@@ -395,6 +396,7 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let mut aptr = a_storage.device_ptr_checked()?;
         let mut bptr = b_storage.device_ptr_checked()?;
         let mut optr = out_storage.device_ptr_checked()?;

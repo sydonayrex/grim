@@ -378,6 +378,7 @@ impl RocmDevice {
         let mut nn = n as i32;
         let mut kk = k as i32;
 
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         self.launch_compute_kernel(
             "grim_nvfp4_gemv",
             grid_dim,
@@ -426,6 +427,7 @@ impl RocmDevice {
         let mut nn = n as i32;
         let mut kk = k as i32;
 
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         self.launch_compute_kernel(
             "grim_nvfp4_gemm_tiled",
             grid_dim,
@@ -796,5 +798,80 @@ impl RocmDevice {
                 arg(&mut kk),
             ],
         )
+    }
+}
+
+#[cfg(test)]
+mod nvfp4_rdna4_tests {
+    use super::*;
+    use grim_tensor::{CoreTensorOps, MemoryOps, Shape};
+
+    #[test]
+    fn test_nvfp4_gemv_and_tiled_rdna4_parity() {
+        let dev = RocmDevice::shared(0);
+        let (m_vals, n, k) = ([1usize, 4, 8], 64usize, 128usize);
+        let blocks_per_row = k / 16;
+        let mut b_packed = Vec::with_capacity(n * blocks_per_row * 9);
+        for row in 0..n {
+            for blk in 0..blocks_per_row {
+                // Valid E4M3 scale byte (0x38 = 1.0, 0x3C = 1.5, 0x40 = 2.0)
+                let scale_byte: u8 = match (row + blk) % 3 {
+                    0 => 0x38,
+                    1 => 0x3C,
+                    _ => 0x40,
+                };
+                b_packed.push(scale_byte);
+                for i in 0..8 {
+                    let lo = ((row + blk + i) % 16) as u8;
+                    let hi = ((row + blk + i + 5) % 16) as u8;
+                    b_packed.push((lo & 0x0F) | ((hi & 0x0F) << 4));
+                }
+            }
+        }
+        let b_f32 = grim_quant::dequant_nvfp4(&b_packed, n * k).expect("dequant_nvfp4");
+        let b_st = dev
+            .from_cpu_bytes(&b_packed, &Shape::new(vec![b_packed.len()]), grim_tensor::DType::U8)
+            .expect("upload b");
+        let b_rocm = b_st.as_any().downcast_ref::<RocmStorage>().unwrap();
+
+        for m in m_vals {
+            let a_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.1)
+                .collect();
+            let a_st = dev
+                .from_cpu(&a_f32, &Shape::new(vec![m, k]), grim_tensor::DType::F32)
+                .expect("upload a");
+            let a_rocm = a_st.as_any().downcast_ref::<RocmStorage>().unwrap();
+            let out_st = dev
+                .zeros(&Shape::new(vec![m, n]), grim_tensor::DType::F32)
+                .expect("alloc out");
+            let out_rocm = out_st.as_any().downcast_ref::<RocmStorage>().unwrap();
+
+            if m <= 4 {
+                dev.launch_nvfp4_gemv(a_rocm, b_rocm, out_rocm, m, n, k)
+                    .expect("launch_nvfp4_gemv");
+            } else {
+                dev.launch_nvfp4_gemm_tiled(a_rocm, b_rocm, out_rocm, m, n, k)
+                    .expect("launch_nvfp4_gemm_tiled");
+            }
+            dev.synchronize();
+            let got = out_st.to_cpu_vec_f32().expect("d2h");
+
+            let mut max_diff = 0.0f32;
+            for r in 0..m {
+                for c in 0..n {
+                    let mut ref_v = 0.0f32;
+                    for kk in 0..k {
+                        ref_v += a_f32[r * k + kk] * b_f32[c * k + kk];
+                    }
+                    max_diff = max_diff.max((got[r * n + c] - ref_v).abs());
+                }
+            }
+            eprintln!("[nvfp4-parity] m={m} n={n} k={k} max_diff={max_diff:.6}");
+            assert!(
+                max_diff < 1e-3,
+                "NVFP4 parity failed for m={m}: max_diff={max_diff}"
+            );
+        }
     }
 }

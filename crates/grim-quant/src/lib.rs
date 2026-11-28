@@ -9,7 +9,6 @@ use grim_tensor::error::{Error, Result};
 use iq_tables::KVALUES_IQ4NL as KVALUES_IQ4NL_REF;
 
 pub mod accuracy_gate;
-pub mod tqk_trellis;
 pub mod citycrow;
 pub mod grey_raven;
 pub mod gsq;
@@ -22,6 +21,7 @@ pub mod rco;
 pub mod scrub_jay;
 pub mod soul_eater;
 pub mod spqr;
+pub mod tqk_trellis;
 pub mod tree_pie;
 
 pub use accuracy_gate::{
@@ -1380,49 +1380,55 @@ pub fn dequant_q5k(data: &[u8], num_weights: usize) -> Result<Vec<f32>> {
     let mut pos = 0;
 
     for _ in 0..num_blocks {
-        let d = f16_to_f32(data[pos], data[pos + 1]);
-        let dmin = f16_to_f32(data[pos + 2], data[pos + 3]);
-        let scales = &data[pos + 4..pos + 16];
-        let qh = &data[pos + 16..pos + 48];
-        let qs = &data[pos + 48..pos + 176];
-
-        let mut qs_idx = 0;
-        let mut is = 0usize;
-        let mut u1: u8 = 1;
-        let mut u2: u8 = 2;
-
-        for _ in 0..4 {
-            let (sc1, m1) = get_scale_min_k4(is, scales);
-            let d1 = d * sc1;
-            let min1 = dmin * m1;
-            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
-            let d2 = d * sc2;
-            let min2 = dmin * m2;
-
-            let mut block_out = [0.0f32; 64];
-            for l in 0..32 {
-                let lo = qs[qs_idx + l] & 0x0F;
-                let hi = qs[qs_idx + l] >> 4;
-                let q_lo = lo + if (qh[l] & u1) != 0 { 16 } else { 0 };
-                let q_hi = hi + if (qh[l] & u2) != 0 { 16 } else { 0 };
-                block_out[l] = d1 * q_lo as f32 - min1;
-                block_out[l + 32] = d2 * q_hi as f32 - min2;
-            }
-            for &v in &block_out {
-                if out.len() < num_weights {
-                    out.push(v);
-                }
-            }
-
-            qs_idx += 32;
-            is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
-        }
+        let mut block_out = [0.0f32; Q5K_QK];
+        dequant_q5k_block_into(&data[pos..], &mut block_out);
+        let take = (num_weights - out.len()).min(Q5K_QK);
+        out.extend_from_slice(&block_out[..take]);
         pos += BLOCK_BYTES;
     }
 
     Ok(out)
+}
+
+/// Q5_K block geometry: 256 weights in 176 bytes —
+/// `d(f16) + dmin(f16) + scales[12] + qh[32] + qs[128]`.
+pub const Q5K_QK: usize = 256;
+pub const Q5K_BLOCK_BYTES: usize = 176;
+
+/// Dequantise one Q5_K super-block into `out[..256]`.
+///
+/// Extracted from `dequant_q5k` so the packed GEMM and the reference decoder
+/// share one implementation and cannot drift.
+pub(crate) fn dequant_q5k_block_into(block: &[u8], out: &mut [f32]) {
+    debug_assert!(block.len() >= Q5K_BLOCK_BYTES && out.len() >= Q5K_QK);
+    let d = f16_to_f32(block[0], block[1]);
+    let dmin = f16_to_f32(block[2], block[3]);
+    let scales = &block[4..16];
+    let qh = &block[16..48];
+    let qs = &block[48..176];
+
+    let mut qs_idx = 0usize;
+    let mut is = 0usize;
+    let (mut u1, mut u2) = (1u8, 2u8);
+    for _ in 0..4 {
+        let (sc1, m1) = get_scale_min_k4(is, scales);
+        let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+        let (d1, min1) = (d * sc1, dmin * m1);
+        let (d2, min2) = (d * sc2, dmin * m2);
+        let base = (qs_idx / 32) * 64;
+        for l in 0..32 {
+            let lo = qs[qs_idx + l] & 0x0F;
+            let hi = qs[qs_idx + l] >> 4;
+            let q_lo = lo + if (qh[l] & u1) != 0 { 16 } else { 0 };
+            let q_hi = hi + if (qh[l] & u2) != 0 { 16 } else { 0 };
+            out[base + l] = d1 * q_lo as f32 - min1;
+            out[base + l + 32] = d2 * q_hi as f32 - min2;
+        }
+        qs_idx += 32;
+        is += 2;
+        u1 <<= 2;
+        u2 <<= 2;
+    }
 }
 
 /// Dequantize Q6_K bytes to f32 per the ggml/llama.cpp super-block specification (210 bytes / 256 weights).
@@ -1523,43 +1529,10 @@ pub fn dequant_q2k(data: &[u8], num_weights: usize) -> Result<Vec<f32>> {
     let mut pos = 0;
 
     for _ in 0..num_blocks {
-        let scales = &data[pos..pos + 16];
-        let qs = &data[pos + 16..pos + 80];
-        let d = f16_to_f32(data[pos + 80], data[pos + 81]);
-        let dmin = f16_to_f32(data[pos + 82], data[pos + 83]);
-
-        let mut block_out = [0.0f32; 256];
-        let mut is = 0usize;
-        let mut q_off = 0usize;
-        for n in (0..256).step_by(128) {
-            let mut shift: u32 = 0;
-            for _j in 0..4 {
-                let sc = scales[is];
-                is += 1;
-                let dl = d * (sc & 0xF) as f32;
-                let ml = dmin * (sc >> 4) as f32;
-                for l in 0..16 {
-                    let q_val = ((qs[q_off + l] >> shift) & 3) as f32;
-                    block_out[n + _j * 32 + l] = dl * q_val - ml;
-                }
-                let sc = scales[is];
-                is += 1;
-                let dl = d * (sc & 0xF) as f32;
-                let ml = dmin * (sc >> 4) as f32;
-                for l in 0..16 {
-                    let q_val = ((qs[q_off + l + 16] >> shift) & 3) as f32;
-                    block_out[n + _j * 32 + 16 + l] = dl * q_val - ml;
-                }
-                shift += 2;
-            }
-            q_off += 32;
-        }
-
-        for &v in &block_out {
-            if out.len() < num_weights {
-                out.push(v);
-            }
-        }
+        let mut block_out = [0.0f32; Q2K_QK];
+        dequant_q2k_block_into(&data[pos..], &mut block_out);
+        let take = (num_weights - out.len()).min(Q2K_QK);
+        out.extend_from_slice(&block_out[..take]);
         pos += BLOCK_BYTES;
     }
 
@@ -1568,6 +1541,49 @@ pub fn dequant_q2k(data: &[u8], num_weights: usize) -> Result<Vec<f32>> {
 
 /// Dequantize Q3_K bytes to f32 per the ggml/llama.cpp super-block specification (110 bytes / 256 weights).
 /// Matches llama.cpp `dequantize_row_q3_K` byte-for-byte.
+/// Q2_K block geometry: 256 weights in 84 bytes —
+/// `scales[16] + qs[64] + d(f16) + dmin(f16)`.
+pub const Q2K_QK: usize = 256;
+pub const Q2K_BLOCK_BYTES: usize = 84;
+
+/// Dequantise one Q2_K super-block into `out[..256]`.
+///
+/// Extracted from `dequant_q2k` so the packed GEMM and the reference decoder
+/// share one implementation. The `qs` codes are interleaved across the four
+/// 32-weight runs, as in llama.cpp.
+pub(crate) fn dequant_q2k_block_into(block: &[u8], out: &mut [f32]) {
+    debug_assert!(block.len() >= Q2K_BLOCK_BYTES && out.len() >= Q2K_QK);
+    let scales = &block[0..16];
+    let qs = &block[16..80];
+    let d = f16_to_f32(block[80], block[81]);
+    let dmin = f16_to_f32(block[82], block[83]);
+
+    let mut is = 0usize;
+    let mut q_off = 0usize;
+    for n in (0..Q2K_QK).step_by(128) {
+        let mut shift: u32 = 0;
+        for j in 0..4usize {
+            let sc = scales[is];
+            is += 1;
+            let (dl, ml) = (d * (sc & 0xF) as f32, dmin * (sc >> 4) as f32);
+            for l in 0..16 {
+                let q_val = ((qs[q_off + l] >> shift) & 3) as f32;
+                out[n + j * 32 + l] = dl * q_val - ml;
+            }
+            let sc = scales[is];
+            is += 1;
+            let (dl, ml) = (d * (sc & 0xF) as f32, dmin * (sc >> 4) as f32);
+            for l in 0..16 {
+                let q_val = ((qs[q_off + l + 16] >> shift) & 3) as f32;
+                out[n + j * 32 + 16 + l] = dl * q_val - ml;
+            }
+            shift += 2;
+        }
+        q_off += 32;
+    }
+}
+
+/// Dequantize Q3_K bytes to f32 per the ggml/llama.cpp super-block specification (110 bytes / 256 weights).
 pub fn dequant_q3k(data: &[u8], num_weights: usize) -> Result<Vec<f32>> {
     const BLOCK_SIZE: usize = 256;
     const BLOCK_BYTES: usize = 110;
@@ -1589,12 +1605,34 @@ pub fn dequant_q3k(data: &[u8], num_weights: usize) -> Result<Vec<f32>> {
     let mut pos = 0;
 
     for _ in 0..num_blocks {
-        let hmask = &data[pos..pos + 32];
-        let qs = &data[pos + 32..pos + 96];
+        let mut block_out = [0.0f32; Q3K_QK];
+        dequant_q3k_block_into(&data[pos..], &mut block_out);
+        let take = (num_weights - out.len()).min(Q3K_QK);
+        out.extend_from_slice(&block_out[..take]);
+        pos += BLOCK_BYTES;
+    }
+
+    Ok(out)
+}
+
+/// Q3_K block geometry: 256 weights in 110 bytes —
+/// `hmask[32] + qs[64] + scales[12] + d(f16)`.
+pub const Q3K_QK: usize = 256;
+pub const Q3K_BLOCK_BYTES: usize = 110;
+
+/// Dequantise one Q3_K super-block into `out[..256]`.
+///
+/// Extracted from `dequant_q3k` so the packed GEMM and the reference decoder
+/// share one implementation.
+pub(crate) fn dequant_q3k_block_into(block: &[u8], out: &mut [f32]) {
+    debug_assert!(block.len() >= Q3K_BLOCK_BYTES && out.len() >= Q3K_QK);
+    {
+        let hmask = &block[0..32];
+        let qs = &block[32..96];
         // ggml decodes the 12-byte `scales` field into 16 i8 values via a `memcpy` into a 16-byte `uint32_t aux[4]` and a bit shuffle.
         // The final 4 bytes of aux are zero-extended (uninitialized in C but the shuffle only.
-        let scales = &data[pos + 96..pos + 108];
-        let d = f16_to_f32(data[pos + 108], data[pos + 109]);
+        let scales = &block[96..108];
+        let d = f16_to_f32(block[108], block[109]);
 
         // Decode the 12-byte `scales` into 16 i8 values using the ggml bit-shuffle (dequantize_row_q3_K): memcpy(aux, scales, 12); tmp = aux[2]; aux[2] = ((aux[0] >> 4) & 0x0F0F0F0F) | (((tmp >> 4) & 0x03030303) << 4); aux[3] = ((aux[1]
         // >> 4) & 0x0F0F0F0F) | (((tmp >> 6) & 0x03030303) << 4); aux[0] = (aux[0] & 0x0F0F0F0F) | (((tmp >> 0) & 0x03030303) << 4); aux[1] = (aux[1] & 0x0F0F0F0F) | (((tmp >> 2) & 0x03030303) << 4);
@@ -1619,7 +1657,7 @@ pub fn dequant_q3k(data: &[u8], num_weights: usize) -> Result<Vec<f32>> {
             sc[j * 4 + 3] = ((w >> 24) & 0xFF) as i8;
         }
 
-        let mut block_out = [0.0f32; 256];
+        let mut block_out = [0.0f32; Q3K_QK];
         let mut _is = 0usize;
         let mut m: u8 = 1;
         let mut q_off = 0;
@@ -1647,16 +1685,8 @@ pub fn dequant_q3k(data: &[u8], num_weights: usize) -> Result<Vec<f32>> {
             }
             q_off += 32;
         }
-
-        for &v in &block_out {
-            if out.len() < num_weights {
-                out.push(v);
-            }
-        }
-        pos += BLOCK_BYTES;
+        out.copy_from_slice(&block_out);
     }
-
-    Ok(out)
 }
 
 /// Uniform-step 16-entry lookup table for the **non-standard "uniform FP4"** format used by `quant_fp4` / `dequant_fp4` / `dequant_fp4_block16` in this crate.
@@ -4258,12 +4288,20 @@ pub fn rewrite_tensor_data(data: &[f32], plan: &TensorRewritePlan) -> Result<Rew
         // [codes u32 LE][f32 per-group scales] tied to a [rows, k] shape the
         // rewrite plan does not carry. Refuse loud rather than emit a
         // shape-less blob no decoder honours.
+        // NVFP4 is a GPU-residency format (block-interleaved scale+codes for
+        // grim_nvfp4_gemv); the CPU rewrite has no layout for it.
+        QuantFormat::NvFp4 => {
+            return Err(Error::Backend(
+                "rewrite_tensor_data: QuantFormat::NvFp4 is a GPU-residency format"
+                    .to_string(),
+            ))
+        }
         QuantFormat::W4A16 => {
             return Err(Error::Backend(
                 "rewrite_tensor_data: QuantFormat::W4A16 is a GPU-residency format; \
                  quantize per (row, group) at load instead"
                     .to_string(),
-            ))
+            ));
         }
         QuantFormat::Q8_0 => quant_q80(data)?,
         QuantFormat::Q4K => quant_q4k(data)?,
@@ -8193,6 +8231,110 @@ mod tests {
                         "IQ3_S k={k} mismatch: actual={actual}, expected={expected}"
                     );
                 }
+            }
+        }
+    }
+
+    // ── Gate: the Q4_K and IQ4_NL packed GEMMs are NOT interchangeable ────────
+    //
+    // `gemm_q4k_packed` consumes 256-weight / 144-byte super-blocks;
+    // `gemm_iq4nl_packed` consumes 32-weight / 18-byte blocks. Both are exactly
+    // 0.5625 bytes per weight, so a packed Q4_K buffer satisfies the IQ4_NL
+    // length guard and the misroute is silent. `CpuDevice::quantized_matmul`
+    // shipped exactly that misroute for two sessions because the only test
+    // covering it compared `actual` against itself.
+    //
+    // This gate fails if anyone re-points Q4_K at the IQ4_NL kernel, and fails
+    // again if anyone "fixes" such a misroute by adding a length check —
+    // assertion 1 pins that the two encodings are length-indistinguishable.
+
+    /// Deterministic LCG so a failure reproduces without a seed argument.
+    fn lcg_weights(len: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            out.push((((state >> 33) as i32) as f32 / (i32::MAX as f32)) * 0.1);
+        }
+        out
+    }
+
+    /// Row-major `[n, k]` pack of `n` rows through `pack`.
+    fn pack_rows(rows: &[f32], n: usize, k: usize, pack: fn(&[f32]) -> Result<Vec<u8>>) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(n * k / 2);
+        for col in 0..n {
+            let packed = pack(&rows[col * k..(col + 1) * k]).expect("pack row");
+            buf.extend_from_slice(&packed);
+        }
+        buf
+    }
+
+    /// Scalar oracle: `C[m, n] = A[m, k] · b_deq[n, k]ᵀ`.
+    fn reference_gemm(a: &[f32], b_deq: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; m * n];
+        for (r, row) in out.chunks_exact_mut(n).enumerate() {
+            for (c, slot) in row.iter_mut().enumerate() {
+                let mut sum = 0.0f32;
+                for p in 0..k {
+                    sum += a[r * k + p] * b_deq[c * k + p];
+                }
+                *slot = sum;
+            }
+        }
+        out
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn gate_q4k_and_iq4nl_kernels_are_not_interchangeable() {
+        const K_DIMS: [usize; 3] = [256, 512, 1536];
+        const M_DIMS: [usize; 2] = [1, 3];
+        const N: usize = 5;
+        /// Tolerance for a correct kernel against the scalar oracle.
+        const CORRECT_TOL: f32 = 1e-3;
+        /// Floor on the deviation when IQ4_NL decodes Q4_K bytes. The measured
+        /// value is orders of magnitude larger; this is a floor, not a bound.
+        const MIN_WRONGNESS: f32 = 1.0;
+
+        for &k in &K_DIMS {
+            for &m in &M_DIMS {
+                let a = lcg_weights(m * k, 0x5EED_0000 ^ k as u64 ^ m as u64);
+                let rows = lcg_weights(N * k, 0xC0DE_0000 ^ k as u64);
+                let q4k = pack_rows(&rows, N, k, quant_q4k);
+                let iq4nl = pack_rows(&rows, N, k, quant_iq4nl);
+                let ctx = format!("k={k} m={m}");
+
+                // 1. The encodings are the same length, so no bounds check can
+                //    ever tell a Q4_K buffer from an IQ4_NL one.
+                assert_eq!(q4k.len(), iq4nl.len(), "{ctx}: encoding lengths diverged");
+
+                let ref_q4k = reference_gemm(&a, &dequant_q4k(&q4k, N * k).unwrap(), m, N, k);
+                let got_q4k = gemm_q4k_packed(&a, &q4k, m, N, k).expect("gemm_q4k_packed");
+                let got_wrong = gemm_iq4nl_packed(&a, &q4k, m, N, k).expect("gemm_iq4nl_packed");
+
+                // 2. The Q4_K kernel is correct on Q4_K bytes.
+                let d = max_abs_diff(&got_q4k, &ref_q4k);
+                assert!(d < CORRECT_TOL, "{ctx}: gemm_q4k_packed off by {d}");
+
+                // 3. The IQ4_NL kernel is materially wrong on Q4_K bytes.
+                let d = max_abs_diff(&got_wrong, &ref_q4k);
+                assert!(
+                    d > MIN_WRONGNESS,
+                    "{ctx}: IQ4_NL-on-Q4_K deviation {d} <= {MIN_WRONGNESS}"
+                );
+
+                // 4. The IQ4_NL kernel is correct on its own bytes, so the
+                //    defect is the routing and never the kernel.
+                let ref_iq = reference_gemm(&a, &dequant_iq4nl(&iq4nl, N * k).unwrap(), m, N, k);
+                let got_iq = gemm_iq4nl_packed(&a, &iq4nl, m, N, k).expect("gemm_iq4nl_packed");
+                let d = max_abs_diff(&got_iq, &ref_iq);
+                assert!(d < CORRECT_TOL, "{ctx}: gemm_iq4nl_packed off by {d}");
             }
         }
     }
@@ -12164,7 +12306,13 @@ mod q4_1_tests {
         }
         let out = dequant_q4_1(&blk, 32).expect("dequant");
         let want: Vec<f32> = (0..32)
-            .map(|i| if i < 16 { i as f32 } else { 15.0 - (i - 16) as f32 })
+            .map(|i| {
+                if i < 16 {
+                    i as f32
+                } else {
+                    15.0 - (i - 16) as f32
+                }
+            })
             .collect();
         assert_eq!(out, want, "low nibbles are elements 0..16, high are 16..32");
     }
@@ -12185,7 +12333,11 @@ mod q4_1_tests {
         let out = dequant_q4_1(&blk, 32).expect("dequant");
         let want: Vec<f32> = (0..32)
             .map(|i| {
-                let nib = if i < 16 { i as f32 } else { 15.0 - (i - 16) as f32 };
+                let nib = if i < 16 {
+                    i as f32
+                } else {
+                    15.0 - (i - 16) as f32
+                };
                 nib * 2.0 - 1.0
             })
             .collect();
@@ -12219,10 +12371,1297 @@ mod q4_1_tests {
         let out = dequant_q4_0(&blk, 32).expect("dequant");
         let want: Vec<f32> = (0..32)
             .map(|i| {
-                let nib = if i < 16 { i as f32 } else { 15.0 - (i - 16) as f32 };
+                let nib = if i < 16 {
+                    i as f32
+                } else {
+                    15.0 - (i - 16) as f32
+                };
                 nib - 8.0
             })
             .collect();
         assert_eq!(out, want);
+    }
+}
+
+// ── Q6_K packed GEMM ────────────────────────────────────────────────────────
+//
+// Q6_K is 36.5% of `LFM2.5-230M-Q4_K_M` by parameter count, and the largest
+// single tensor in it is `token_embd.weight` [1024, 65536] — 67M Q6_K params
+// that participate in every token's embedding lookup and lm_head matmul. Before
+// this kernel the CPU backend dequantised the whole weight matrix to f32 on
+// every call and then ran a scalar GEMM, which measured 740 ms/token.
+//
+// The kernel fuses dequantisation into the dot product, so the packed bytes are
+// read once and never materialised as f32.
+
+/// Whether the Q6_K vector-accumulator dot is enabled.
+///
+/// Off by default. The vector accumulator is faster but changes the summation
+/// order, so it gives up the bit-identity with the scalar tier that the parity
+/// harness relies on. Set `GRIM_Q6K_VECACC=1` to opt in.
+pub fn vecacc_enabled() -> bool {
+    std::env::var_os("GRIM_Q6K_VECACC").is_some_and(|v| v != "0")
+}
+
+/// Q6_K block geometry (`dequant_q6k`, this file): 256 weights in 210 bytes —
+/// `ql[128] + qh[64] + scales[16 i8] + d(f16)`.
+pub const Q6K_QK: usize = 256;
+pub const Q6K_BLOCK_BYTES: usize = 210;
+
+/// Decode one Q6_K block into `out[..256]`.
+///
+/// Instruction-for-instruction the same mapping as [`dequant_q6k`], extracted
+/// so the GEMM below and the reference decoder cannot drift.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
+    debug_assert!(block.len() >= Q6K_BLOCK_BYTES && out.len() >= Q6K_QK);
+    dequant_q6k_block_into(block, out);
+}
+
+/// `dequant_q6k_block` for a fixed-size output, callable from the SIMD tier.
+#[inline]
+fn dequant_q6k_block_into(block: &[u8], out: &mut [f32]) {
+    debug_assert!(block.len() >= Q6K_BLOCK_BYTES && out.len() >= Q6K_QK);
+    let ql = &block[..128];
+    let qh = &block[128..192];
+    let scales = &block[192..208];
+    let d = f16_to_f32(block[208], block[209]);
+
+    // Two halves per block. Each half consumes 64 ql bytes, 32 qh bytes and 8
+    // scale slots, and writes 128 weights at `half`.
+    for half_pass in 0..2usize {
+        let (ql_idx, qh_idx, sc_idx) = (half_pass * 64, half_pass * 32, half_pass * 8);
+        let half = half_pass * 128;
+        for l in 0..32usize {
+            let is = l / 16;
+            let q1 = ((ql[ql_idx + l] & 0x0F) | ((qh[qh_idx + l] & 0x03) << 4)) as f32 - 32.0;
+            let q2 = ((ql[ql_idx + l + 32] & 0x0F) | ((qh[qh_idx + l] & 0x0C) << 2)) as f32 - 32.0;
+            let q3 = ((ql[ql_idx + l] >> 4) | (qh[qh_idx + l] & 0x30)) as f32 - 32.0;
+            let q4 = ((ql[ql_idx + l + 32] >> 4) | ((qh[qh_idx + l] & 0xC0) >> 2)) as f32 - 32.0;
+
+            let sc1 = scales[sc_idx + is] as i8 as f32;
+            let sc2 = scales[sc_idx + is + 2] as i8 as f32;
+            let sc3 = scales[sc_idx + is + 4] as i8 as f32;
+            let sc4 = scales[sc_idx + is + 6] as i8 as f32;
+
+            out[half + l] = d * sc1 * q1;
+            out[half + l + 32] = d * sc2 * q2;
+            out[half + l + 64] = d * sc3 * q3;
+            out[half + l + 96] = d * sc4 * q4;
+        }
+    }
+}
+
+/// Packed matrix multiplication `C[m, n] = A[m, k] · B[n, k]ᵀ` over packed Q6_K
+/// weights. `A` is `[m, k]` f32; `B` is `[n, k]` in Q6_K bytes.
+pub fn gemm_q6k_packed(
+    a: &[f32],
+    b_q6k_bytes: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    if k % Q6K_QK != 0 {
+        return Err(Error::Backend(format!(
+            "gemm_q6k_packed: k ({k}) must be a multiple of {Q6K_QK}"
+        )));
+    }
+    let blocks_per_row = k / Q6K_QK;
+    let stride_b = blocks_per_row * Q6K_BLOCK_BYTES;
+    if b_q6k_bytes.len() < n * stride_b {
+        return Err(Error::Backend(format!(
+            "gemm_q6k_packed: buffer too short: expected {}, got {}",
+            n * stride_b,
+            b_q6k_bytes.len()
+        )));
+    }
+    if a.len() < m * k {
+        return Err(Error::Backend(format!(
+            "gemm_q6k_packed: input a too short: expected {}, got {}",
+            m * k,
+            a.len()
+        )));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if packed_gemm::avx2_detected() {
+        // SAFETY: AVX2 presence was just verified at runtime, and all shape /
+        // buffer-length validation above has passed.
+        //
+        // The vector-accumulator variant is opt-in: it is faster but changes the
+        // summation order, so it is NOT bit-identical to the scalar tier and
+        // would fail `q6k_avx2_is_bit_identical_to_scalar`. Default off.
+        if vecacc_enabled() {
+            return Ok(unsafe {
+                packed_gemm::x86::gemm_q6k_packed_avx2_vecacc(a, b_q6k_bytes, m, n, k)
+            });
+        }
+        return Ok(unsafe { packed_gemm::x86::gemm_q6k_packed_avx2(a, b_q6k_bytes, m, n, k) });
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: shape / buffer-length validation above has passed. NEON is
+    // baseline on aarch64, so no runtime feature check is needed.
+    return Ok(unsafe { packed_gemm::neon::gemm_q6k_packed_neon(a, b_q6k_bytes, m, n, k) });
+
+    Ok(gemm_q6k_packed_scalar_only(a, b_q6k_bytes, m, n, k))
+}
+
+/// The scalar tier of [`gemm_q6k_packed`], with no SIMD dispatch.
+///
+/// Exposed so the bit-identity gate can compare the two tiers directly instead
+/// of inferring which one ran. Dequantises each weight block once and reuses it
+/// across all M rows; the accumulation order within a column is fixed by
+/// [`q6k_dot`] and is shared with the SIMD tier, which is what makes the two
+/// bit-identical.
+pub fn gemm_q6k_packed_scalar_only(
+    a: &[f32],
+    b_q6k_bytes: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let blocks_per_row = k / Q6K_QK;
+    let stride_b = blocks_per_row * Q6K_BLOCK_BYTES;
+    let mut c = vec![0.0f32; m * n];
+    let mut w = [0.0f32; Q6K_QK];
+    for col in 0..n {
+        let row = &b_q6k_bytes[col * stride_b..(col + 1) * stride_b];
+        for blk in 0..blocks_per_row {
+            dequant_q6k_block_into(&row[blk * Q6K_BLOCK_BYTES..], &mut w);
+            for r in 0..m {
+                let a_blk = &a[r * k + blk * Q6K_QK..r * k + (blk + 1) * Q6K_QK];
+                c[r * n + col] += q6k_dot(a_blk, &w);
+            }
+        }
+    }
+    c
+}
+
+/// The dot product of one 256-weight block, accumulated strictly left to right.
+///
+/// Both the scalar and the SIMD tier call this, so the two agree bit for bit.
+/// Vectorising the accumulation itself (multiple accumulators, or a vector
+/// accumulator plus a horizontal sum) would change the order and break that
+/// identity — the SIMD tier therefore vectorises the *dequantisation* only.
+#[inline]
+fn q6k_dot(a_blk: &[f32], w: &[f32; Q6K_QK]) -> f32 {
+    let mut acc = 0.0f32;
+    for i in 0..Q6K_QK {
+        acc += a_blk[i] * w[i];
+    }
+    acc
+}
+
+// ── Table-driven packed GEMM ────────────────────────────────────────────────
+//
+// Q4_K / Q6_K / Q8_0 / IQ3_S / IQ4_NL each got a hand-written kernel. That does
+// not scale to the remaining formats, and it is not what "table-driven" in the
+// parity plan meant. This is the table: one descriptor per format supplying the
+// block geometry and a block decoder, and ONE fused dequant-and-dot loop.
+//
+// The loop never materialises the f32 weight matrix — it dequantises a block,
+// dots it against A, and discards it — which is the whole point of a packed
+// kernel. The accumulation order is fixed here and shared by every format, so a
+// format added to the table is bit-identical to its own scalar reference by
+// construction.
+
+/// A packed format's block geometry plus its decoder.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedFormat {
+    /// Weights per block.
+    pub block_weights: usize,
+    /// Bytes per block.
+    pub block_bytes: usize,
+    /// Decode one block into `out[..block_weights]`.
+    pub decode: fn(&[u8], &mut [f32]),
+}
+
+/// Q5_K: 256 weights in 176 bytes.
+pub const PACKED_Q5K: PackedFormat = PackedFormat {
+    block_weights: Q5K_QK,
+    block_bytes: Q5K_BLOCK_BYTES,
+    decode: dequant_q5k_block_into,
+};
+
+/// Q2_K: 256 weights in 84 bytes.
+pub const PACKED_Q2K: PackedFormat = PackedFormat {
+    block_weights: Q2K_QK,
+    block_bytes: Q2K_BLOCK_BYTES,
+    decode: dequant_q2k_block_into,
+};
+
+/// Q3_K: 256 weights in 110 bytes.
+pub const PACKED_Q3K: PackedFormat = PackedFormat {
+    block_weights: Q3K_QK,
+    block_bytes: Q3K_BLOCK_BYTES,
+    decode: dequant_q3k_block_into,
+};
+
+/// The dot product of one block, accumulated strictly left to right.
+#[inline]
+fn packed_dot(a_blk: &[f32], w: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    for i in 0..a_blk.len() {
+        acc += a_blk[i] * w[i];
+    }
+    acc
+}
+
+/// `C[m, n] = A[m, k] · B[n, k]ᵀ` over packed weights described by `fmt`.
+pub fn packed_gemm(
+    fmt: PackedFormat,
+    a: &[f32],
+    b_packed: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    if k % fmt.block_weights != 0 {
+        return Err(Error::Backend(format!(
+            "packed_gemm: k ({k}) must be a multiple of {}",
+            fmt.block_weights
+        )));
+    }
+    let blocks_per_row = k / fmt.block_weights;
+    let stride_b = blocks_per_row * fmt.block_bytes;
+    if b_packed.len() < n * stride_b {
+        return Err(Error::Backend(format!(
+            "packed_gemm: buffer too short: expected {}, got {}",
+            n * stride_b,
+            b_packed.len()
+        )));
+    }
+    if a.len() < m * k {
+        return Err(Error::Backend(format!(
+            "packed_gemm: input a too short: expected {}, got {}",
+            m * k,
+            a.len()
+        )));
+    }
+
+    let mut c = vec![0.0f32; m * n];
+    let mut w = vec![0.0f32; fmt.block_weights];
+    for col in 0..n {
+        let row = &b_packed[col * stride_b..(col + 1) * stride_b];
+        for blk in 0..blocks_per_row {
+            (fmt.decode)(&row[blk * fmt.block_bytes..], &mut w);
+            for r in 0..m {
+                let a_blk =
+                    &a[r * k + blk * fmt.block_weights..r * k + (blk + 1) * fmt.block_weights];
+                c[r * n + col] += packed_dot(a_blk, &w);
+            }
+        }
+    }
+    Ok(c)
+}
+
+/// Packed GEMM over Q5_K weights.
+pub fn gemm_q5k_packed(a: &[f32], b: &[u8], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
+    packed_gemm(PACKED_Q5K, a, b, m, n, k)
+}
+
+/// Packed GEMM over Q2_K weights.
+pub fn gemm_q2k_packed(a: &[f32], b: &[u8], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
+    packed_gemm(PACKED_Q2K, a, b, m, n, k)
+}
+
+/// Packed GEMM over Q3_K weights.
+pub fn gemm_q3k_packed(a: &[f32], b: &[u8], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
+    packed_gemm(PACKED_Q3K, a, b, m, n, k)
+}
+
+// ── Row-granular packed GEMM ────────────────────────────────────────────────
+//
+// `PackedFormat` above assumes fixed-geometry blocks. AWQ / GPTQ / MXFP4 /
+// Marlin are whole-tensor, multi-segment layouts with no block structure, so
+// they need a different unit: one **contiguous row of B** at a time.
+//
+/// For a B stored `[n, k]` the contiguous unit is a fixed `k` index (a column
+/// of B), so the fusion is a rank-1 accumulate rather than a dot:
+///
+/// ```text
+/// for ki in 0..k:
+///     w = decode_row(ki)          # [n]
+///     for r in 0..m: c[r] += a[r][ki] * w
+/// ```
+///
+/// `ki` ascends, so each `c[r][col]` accumulates in the same order a dot
+/// reference would use — the result is bit-identical to `A · dequant(B)ᵀ`.
+pub struct RowPackedFormat {
+    /// `k`: the number of rows the format stores.
+    pub rows: usize,
+    /// `n`: values per contiguous row.
+    pub row_len: usize,
+    /// Which way the contiguous unit runs.
+    pub mode: RowMode,
+    /// Split the packed blob into this format's segments.
+    pub split: fn(&[u8]) -> Result<Vec<Vec<u8>>>,
+    /// Decode row `r` from the segments into `out[..row_len]`.
+    pub decode_row: fn(&[Vec<u8>], usize, &mut [f32]),
+}
+
+/// How a format's contiguous unit maps onto the GEMM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowMode {
+    /// The unit is a fixed `k` index (a column of B) of length `n`: AWQ and
+    /// GPTQ store `[in_features, out_features]`, so the fusion is a rank-1
+    /// accumulate.
+    Rank1,
+    /// The unit is a fixed `n` index (a row of B) of length `k`: Marlin and
+    /// MXFP4 store `[n, k]` row-major, so the fusion is a dot.
+    Dot,
+}
+
+/// Split `n` u64-length-prefixed segments.
+fn split_segments(blob: &[u8], n: usize) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::with_capacity(n);
+    let mut cursor = 0usize;
+    for i in 0..n {
+        if cursor + 8 > blob.len() {
+            return Err(Error::Backend(format!(
+                "split_segments: truncated header before segment {i}"
+            )));
+        }
+        let len = u64::from_le_bytes(blob[cursor..cursor + 8].try_into().unwrap()) as usize;
+        cursor += 8;
+        if cursor + len > blob.len() {
+            return Err(Error::Backend(format!(
+                "split_segments: truncated segment {i} (expected {len} bytes)"
+            )));
+        }
+        out.push(blob[cursor..cursor + len].to_vec());
+        cursor += len;
+    }
+    Ok(out)
+}
+
+/// AWQ native blob: `qweight`, `qzeros`, `scales`, each length-prefixed.
+fn split_awq(blob: &[u8]) -> Result<Vec<Vec<u8>>> {
+    split_segments(blob, 3)
+}
+
+/// Decode one AWQ row (fixed `in_idx`, all `out_features` values).
+fn decode_awq_row(seg: &[Vec<u8>], in_idx: usize, out: &mut [f32]) {
+    let (qweight, qzeros, scales) = (&seg[0], &seg[1], &seg[2]);
+    let n = out.len();
+    let bits = AWQ_BITS as usize;
+    let vpw = 8usize; // 4-bit AWQ: 8 values per u32 word
+    let read_u32 = |bytes: &[u8], word_idx: usize| -> u32 {
+        let off = word_idx * 4;
+        if off + 4 <= bytes.len() {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        } else {
+            0
+        }
+    };
+    let words_per_row_zeros = n.div_ceil(vpw);
+    let g = in_idx / AWQ_GROUP_SIZE;
+    for (out_idx, slot) in out.iter_mut().enumerate() {
+        let scale_idx = g * n + out_idx;
+        let scale = if scale_idx * 2 + 2 <= scales.len() {
+            f16_to_f32(scales[scale_idx * 2], scales[scale_idx * 2 + 1])
+        } else {
+            1.0
+        };
+        let zero_word = read_u32(qzeros, g * words_per_row_zeros + out_idx / vpw);
+        let zero = ((zero_word >> ((out_idx % vpw) * bits)) & ((1 << bits) - 1)) as f32;
+        let word = read_u32(qweight, (in_idx / vpw) * n + out_idx);
+        let code = ((word >> ((in_idx % vpw) * bits)) & ((1 << bits) - 1)) as f32;
+        *slot = (code - zero) * scale;
+    }
+}
+
+/// AWQ 4-bit, group 128 — the geometry the provider tags.
+const AWQ_BITS: u32 = 4;
+const AWQ_GROUP_SIZE: usize = 128;
+
+/// `PACKED_AWQ`: 4-bit AWQ with per-group f16 scales.
+pub const ROW_PACKED_AWQ: RowPackedFormat = RowPackedFormat {
+    rows: 0, // set by the caller from the shape
+    row_len: 0,
+    mode: RowMode::Rank1,
+    split: split_awq,
+    decode_row: decode_awq_row,
+};
+
+/// Row-granular packed GEMM. `a` is `[m, k]`, `b` is the packed `[n, k]` blob.
+pub fn row_packed_gemm(
+    fmt: &RowPackedFormat,
+    a: &[f32],
+    b_packed: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    // The declared geometry is mode-specific: Rank1 rows are indexed by k and
+    // each row holds n values; Dot rows are indexed by n and hold k values.
+    let (rows, row_len) = match fmt.mode {
+        RowMode::Rank1 => (fmt.rows, fmt.row_len),
+        RowMode::Dot => (fmt.row_len, fmt.rows),
+    };
+    if rows != 0 && rows != k {
+        return Err(Error::Backend(format!(
+            "row_packed_gemm: format expects {rows} rows, got k={k}"
+        )));
+    }
+    if row_len != 0 && row_len != n {
+        return Err(Error::Backend(format!(
+            "row_packed_gemm: format expects {row_len} values per row, got n={n}"
+        )));
+    }
+    if a.len() < m * k {
+        return Err(Error::Backend(format!(
+            "row_packed_gemm: input a too short: expected {}, got {}",
+            m * k,
+            a.len()
+        )));
+    }
+    let seg = (fmt.split)(b_packed)?;
+    let mut c = vec![0.0f32; m * n];
+    match fmt.mode {
+        RowMode::Rank1 => {
+            let mut w = vec![0.0f32; n];
+            for ki in 0..k {
+                (fmt.decode_row)(&seg, ki, &mut w);
+                for r in 0..m {
+                    let av = a[r * k + ki];
+                    let row = &mut c[r * n..(r + 1) * n];
+                    for (slot, &wv) in row.iter_mut().zip(w.iter()) {
+                        *slot += av * wv;
+                    }
+                }
+            }
+        }
+        RowMode::Dot => {
+            let mut w = vec![0.0f32; k];
+            for ni in 0..n {
+                (fmt.decode_row)(&seg, ni, &mut w);
+                for r in 0..m {
+                    let a_row = &a[r * k..(r + 1) * k];
+                    let mut acc = 0.0f32;
+                    for ki in 0..k {
+                        acc += a_row[ki] * w[ki];
+                    }
+                    c[r * n + ni] = acc;
+                }
+            }
+        }
+    }
+    Ok(c)
+}
+
+/// GPTQ / EfficientQAT blob: `qweight`, `qzeros`, `scales`, `g_idx`.
+fn split_gptq(blob: &[u8]) -> Result<Vec<Vec<u8>>> {
+    split_segments(blob, 4)
+}
+
+/// Decode one GPTQ row (fixed `in_idx`, all `out_features` values).
+///
+/// Mirrors `dequant_gptq_group_int` for a single `in_idx`, including the
+/// `g_idx` group remapping and the 3-bit zero/code paths.
+fn decode_gptq_row(seg: &[Vec<u8>], in_idx: usize, out: &mut [f32]) {
+    let (qweight, qzeros, scales, g_idx) = (&seg[0], &seg[1], &seg[2], &seg[3]);
+    let n = out.len();
+    // `in_features` is not passed separately; the caller sizes `out` to n and
+    // the row index is all the decoder needs.
+    let _ = GPTQ_ROWS_GUARD;
+    let bits = GPTQ_BITS as usize;
+    let vpw = match bits {
+        2 => 16,
+        3 => 32,
+        4 => 8,
+        _ => 1,
+    };
+    let read_u32 = |bytes: &[u8], word_idx: usize| -> u32 {
+        let off = word_idx * 4;
+        if off + 4 <= bytes.len() {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        } else {
+            0
+        }
+    };
+    // `g_idx` is u32 (len == rows*4) or u64 (len == rows*8) per row, else the
+    // row falls back to the contiguous `in_idx / group_size` grouping.
+    // `g_idx` is `in_features` u32 words (or u64 words); anything else means
+    // "no reordering", which is the contiguous grouping.
+    let g = if g_idx.len() >= in_idx * 4 + 4 {
+        let off = in_idx * 4;
+        u32::from_le_bytes([g_idx[off], g_idx[off + 1], g_idx[off + 2], g_idx[off + 3]]) as usize
+    } else {
+        in_idx / GPTQ_GROUP_SIZE
+    };
+    let words_per_row_zeros = n.div_ceil(vpw);
+    for (out_idx, slot) in out.iter_mut().enumerate() {
+        let scale_idx = g * n + out_idx;
+        let scale = if scale_idx * 4 + 4 <= scales.len() {
+            f32::from_le_bytes([
+                scales[scale_idx * 4],
+                scales[scale_idx * 4 + 1],
+                scales[scale_idx * 4 + 2],
+                scales[scale_idx * 4 + 3],
+            ])
+        } else {
+            1.0
+        };
+        let zero = if bits == 3 {
+            let super_idx = out_idx / 32;
+            let total_bit = (out_idx % 32) * 3;
+            let zero_word_idx = g * (3 * n.div_ceil(32)) + super_idx * 3;
+            let w0 = read_u32(qzeros, zero_word_idx) as u128;
+            let w1 = read_u32(qzeros, zero_word_idx + 1) as u128;
+            let w2 = read_u32(qzeros, zero_word_idx + 2) as u128;
+            (((w0 | (w1 << 32) | (w2 << 64)) >> total_bit) & 0x7) as f32 + 1.0
+        } else {
+            let zero_word = read_u32(qzeros, g * words_per_row_zeros + out_idx / vpw);
+            let bit_offset = (out_idx % vpw) * bits;
+            (((zero_word >> bit_offset) & ((1 << bits) - 1)) as f32) + 1.0
+        };
+        let code = if bits == 3 {
+            let super_idx = in_idx / 32;
+            let total_bit = (in_idx % 32) * 3;
+            let w0i = (super_idx * 3) * n + out_idx;
+            let w0 = read_u32(qweight, w0i) as u128;
+            let w1 = read_u32(qweight, w0i + n) as u128;
+            let w2 = read_u32(qweight, w0i + 2 * n) as u128;
+            (((w0 | (w1 << 32) | (w2 << 64)) >> total_bit) & 0x7) as u32
+        } else {
+            let word = read_u32(qweight, (in_idx / vpw) * n + out_idx);
+            (word >> ((in_idx % vpw) * bits)) & ((1 << bits) - 1)
+        };
+        *slot = (code as f32 - zero) * scale;
+    }
+}
+
+/// GPTQ 4-bit, group 128. `GPTQ_ROWS_GUARD` is only used to size the `g_idx`
+/// branch; the real row count comes from the shape.
+const GPTQ_BITS: u32 = 4;
+const GPTQ_GROUP_SIZE: usize = 128;
+const GPTQ_ROWS_GUARD: usize = 1 << 20;
+
+/// `ROW_PACKED_GPTQ`: 4-bit GPTQ with per-group f32 scales.
+pub const ROW_PACKED_GPTQ: RowPackedFormat = RowPackedFormat {
+    rows: 0,
+    row_len: 0,
+    mode: RowMode::Rank1,
+    split: split_gptq,
+    decode_row: decode_gptq_row,
+};
+
+/// Marlin blob: `[codes u32 LE][f32 per-(row, group) scale]`, group-major.
+fn split_marlin(blob: &[u8]) -> Result<Vec<Vec<u8>>> {
+    split_segments(blob, 2)
+}
+
+/// Decode one Marlin row (fixed `n` index, all `k` weights).
+///
+/// Mirrors the CPU backend's inline W4A16 decode: 8 nibbles per u32 word,
+/// value = nibble - 8, one f32 scale per (row, group).
+fn decode_marlin_row(seg: &[Vec<u8>], row: usize, out: &mut [f32]) {
+    let (codes, scales) = (&seg[0], &seg[1]);
+    let k = out.len();
+    let group_size = MARLIN_GROUP_SIZE;
+    let words_per_row = k / 8;
+    let groups_per_row = k.div_ceil(group_size);
+    for (c, slot) in out.iter_mut().enumerate() {
+        let g = c / group_size;
+        // `scales` is already its own segment, so the offset is relative to it.
+        let sc_off = (row * groups_per_row + g) * 4;
+        let scale = if sc_off + 4 <= scales.len() {
+            f32::from_le_bytes([
+                scales[sc_off],
+                scales[sc_off + 1],
+                scales[sc_off + 2],
+                scales[sc_off + 3],
+            ])
+        } else {
+            1.0
+        };
+        let w_off = row * words_per_row * 4 + (c / 8) * 4;
+        let word = if w_off + 4 <= codes.len() {
+            u32::from_le_bytes([
+                codes[w_off],
+                codes[w_off + 1],
+                codes[w_off + 2],
+                codes[w_off + 3],
+            ])
+        } else {
+            0
+        };
+        let nib = (word >> ((c % 8) * 4)) & 0x0F;
+        *slot = ((nib as i32) - 8) as f32 * scale;
+    }
+}
+
+/// Marlin group size: one f32 scale per 128 weights.
+const MARLIN_GROUP_SIZE: usize = 128;
+
+/// `ROW_PACKED_MARLIN`: W4A16 with per-group f32 scales.
+pub const ROW_PACKED_MARLIN: RowPackedFormat = RowPackedFormat {
+    rows: 0,
+    row_len: 0,
+    mode: RowMode::Dot,
+    split: split_marlin,
+    decode_row: decode_marlin_row,
+};
+
+/// Packed GEMM over Marlin W4A16 weights.
+pub fn gemm_marlin_packed(
+    a: &[f32],
+    b_packed: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    let fmt = RowPackedFormat {
+        rows: n,
+        row_len: k,
+        ..ROW_PACKED_MARLIN
+    };
+    row_packed_gemm(&fmt, a, b_packed, m, n, k)
+}
+
+/// MXFP4 blob: `codes` then `exps`, each length-prefixed.
+fn split_mxfp4(blob: &[u8]) -> Result<Vec<Vec<u8>>> {
+    split_segments(blob, 2)
+}
+
+/// Decode one MXFP4 row (fixed `n` index, all `k` values).
+fn decode_mxfp4_row(seg: &[Vec<u8>], row: usize, out: &mut [f32]) {
+    let (codes, exps) = (&seg[0], &seg[1]);
+    let k = out.len();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let gi = row * k + i;
+        let shared_exp = exps.get(gi / 32).copied().unwrap_or(0);
+        let byte = codes.get(gi / 2).copied().unwrap_or(0);
+        let code = if gi % 2 == 0 {
+            byte & 0x0F
+        } else {
+            (byte >> 4) & 0x0F
+        };
+        *slot = mxfp4_e2m1_to_f32(code, shared_exp);
+    }
+}
+
+/// `ROW_PACKED_MXFP4`: E2M1 codes with one E8M0 exponent per 32 values.
+pub const ROW_PACKED_MXFP4: RowPackedFormat = RowPackedFormat {
+    rows: 0,
+    row_len: 0,
+    mode: RowMode::Dot,
+    split: split_mxfp4,
+    decode_row: decode_mxfp4_row,
+};
+
+/// Packed GEMM over MXFP4 weights.
+pub fn gemm_mxfp4_packed(
+    a: &[f32],
+    b_packed: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    let fmt = RowPackedFormat {
+        rows: n,
+        row_len: k,
+        ..ROW_PACKED_MXFP4
+    };
+    row_packed_gemm(&fmt, a, b_packed, m, n, k)
+}
+
+/// Packed GEMM over GPTQ weights.
+pub fn gemm_gptq_packed(
+    a: &[f32],
+    b_packed: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    let fmt = RowPackedFormat {
+        rows: k,
+        row_len: n,
+        ..ROW_PACKED_GPTQ
+    };
+    row_packed_gemm(&fmt, a, b_packed, m, n, k)
+}
+
+/// Packed GEMM over AWQ weights.
+pub fn gemm_awq_packed(
+    a: &[f32],
+    b_packed: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    let fmt = RowPackedFormat {
+        rows: k,
+        row_len: n,
+        ..ROW_PACKED_AWQ
+    };
+    row_packed_gemm(&fmt, a, b_packed, m, n, k)
+}
+
+#[cfg(test)]
+mod q6k_packed_tests {
+    use super::*;
+
+    /// Deterministic LCG so a failure reproduces without a seed argument.
+    fn lcg(len: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            out.push((((state >> 33) as i32) as f32 / (i32::MAX as f32)) * 0.1);
+        }
+        out
+    }
+
+    fn pack_q5k(weights: &[f32], n: usize, k: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for col in 0..n {
+            out.extend_from_slice(&quant_q5k(&weights[col * k..(col + 1) * k]).expect("quant_q5k"));
+        }
+        out
+    }
+
+    fn pack_q6k(weights: &[f32], n: usize, k: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for col in 0..n {
+            out.extend_from_slice(&quant_q6k(&weights[col * k..(col + 1) * k]).expect("quant_q6k"));
+        }
+        out
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Row-major `[n, k]` pack of `n` rows through `pack`.
+    fn pack_rows(
+        weights: &[f32],
+        n: usize,
+        k: usize,
+        pack: fn(&[f32]) -> Result<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for col in 0..n {
+            out.extend_from_slice(&pack(&weights[col * k..(col + 1) * k]).expect("pack"));
+        }
+        out
+    }
+
+    /// Scalar oracle: `C[m, n] = A[m, k] · b_deq[n, k]ᵀ`.
+    fn reference_gemm(a: &[f32], b_deq: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut sum = 0.0f32;
+                for p in 0..k {
+                    sum += a[r * k + p] * b_deq[c * k + p];
+                }
+                out[r * n + c] = sum;
+            }
+        }
+        out
+    }
+
+    /// The extracted block decoder must be *identical* to the reference
+    /// decoder, not merely close. Any drift here would make the fused GEMM
+    /// silently disagree with every other Q6_K consumer.
+    #[test]
+    fn q6k_block_decoder_is_bit_identical_to_the_reference() {
+        for &k in &[256usize, 512, 1024] {
+            let weights = lcg(k, 0x6000_0000 ^ k as u64);
+            let packed = quant_q6k(&weights).expect("quant_q6k");
+            let reference = dequant_q6k(&packed, k).expect("dequant_q6k");
+
+            let mut block_out = [0.0f32; Q6K_QK];
+            let mut actual = Vec::with_capacity(k);
+            for blk in 0..k / Q6K_QK {
+                dequant_q6k_block(&packed[blk * Q6K_BLOCK_BYTES..], &mut block_out);
+                actual.extend_from_slice(&block_out);
+            }
+            assert_eq!(
+                actual, reference,
+                "k={k}: block decoder is not bit-identical to dequant_q6k"
+            );
+        }
+    }
+
+    /// The fused GEMM must equal `A · dequant(B)ᵀ` computed by the reference
+    /// decoder, within the tolerance a different summation order implies.
+    #[test]
+    fn q6k_packed_gemm_matches_the_dequant_reference() {
+        const CORRECT_TOL: f32 = 1e-3;
+        for &(m, n, k) in &[(1usize, 4usize, 256usize), (2, 8, 512), (3, 5, 1024)] {
+            let a = lcg(m * k, 0xA000_0000 ^ k as u64 ^ m as u64);
+            let w = lcg(n * k, 0xB000_0000 ^ k as u64);
+            let packed = pack_q6k(&w, n, k);
+
+            let deq = dequant_q6k(&packed, n * k).expect("dequant_q6k");
+            let mut expected = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut sum = 0.0f32;
+                    for p in 0..k {
+                        sum += a[r * k + p] * deq[c * k + p];
+                    }
+                    expected[r * n + c] = sum;
+                }
+            }
+
+            let actual = gemm_q6k_packed(&a, &packed, m, n, k).expect("gemm_q6k_packed");
+            let d = max_abs_diff(&actual, &expected);
+            assert!(d < CORRECT_TOL, "m={m} n={n} k={k}: off by {d}");
+        }
+    }
+
+    /// The Q5_K block decoder extracted for the table must stay bit-identical
+    /// to the reference decoder, exactly as the Q6_K one does.
+    #[test]
+    fn q5k_block_decoder_is_bit_identical_to_the_reference() {
+        for &k in &[256usize, 512, 1024] {
+            let weights = lcg(k, 0x5000_0000 ^ k as u64);
+            let packed = quant_q5k(&weights).expect("quant_q5k");
+            let reference = dequant_q5k(&packed, k).expect("dequant_q5k");
+            let mut block_out = [0.0f32; Q5K_QK];
+            let mut actual = Vec::with_capacity(k);
+            for blk in 0..k / Q5K_QK {
+                dequant_q5k_block_into(&packed[blk * Q5K_BLOCK_BYTES..], &mut block_out);
+                actual.extend_from_slice(&block_out);
+            }
+            assert_eq!(
+                actual, reference,
+                "k={k}: Q5_K block decoder is not bit-identical to dequant_q5k"
+            );
+        }
+    }
+
+    /// The table-driven GEMM must equal `A · dequant(B)ᵀ` from the reference.
+    #[test]
+    fn q5k_packed_gemm_matches_the_dequant_reference() {
+        const TOL: f32 = 1e-3;
+        for &(m, n, k) in &[(1usize, 4usize, 256usize), (2, 8, 512), (3, 5, 1024)] {
+            let a = lcg(m * k, 0x5A00_0000 ^ k as u64 ^ m as u64);
+            let w = lcg(n * k, 0x5B00_0000 ^ k as u64);
+            let packed = pack_q5k(&w, n, k);
+            let deq = dequant_q5k(&packed, n * k).expect("dequant_q5k");
+            let expected = reference_gemm(&a, &deq, m, n, k);
+            let actual = gemm_q5k_packed(&a, &packed, m, n, k).expect("gemm_q5k_packed");
+            let d = max_abs_diff(&actual, &expected);
+            assert!(d < TOL, "m={m} n={n} k={k}: off by {d}");
+        }
+    }
+
+    // ── Row-granular table: AWQ ─────────────────────────────────────────────
+    //
+    // The blob is three u64-length-prefixed segments (qweight, qzeros, scales),
+    // matching `grim_format::awq::pack_awq_native`.
+
+    fn awq_blob(qweight: &[u8], qzeros: &[u8], scales: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for seg in [qweight, qzeros, scales] {
+            out.extend_from_slice(&(seg.len() as u64).to_le_bytes());
+            out.extend_from_slice(seg);
+        }
+        out
+    }
+
+    /// A hand-built AWQ blob with known codes, so the expected output can be
+    /// derived without an encoder.
+    fn awq_fixture(n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        const GROUP: usize = 128;
+        let vpw = 8usize;
+        let words_qw = k.div_ceil(vpw) * n;
+        let groups = k.div_ceil(GROUP);
+        let words_qz = groups * n.div_ceil(vpw);
+        let sc_bytes = groups * n * 2;
+        // qweight: every code = 5. qzeros: every zero = 2.
+        let qweight = vec![0x55u8; words_qw * 4];
+        let qzeros = vec![0x22u8; words_qz * 4];
+        // scales: f16 0.5 (0x3800, little-endian) for every (group, out_idx).
+        let mut scales = Vec::with_capacity(sc_bytes);
+        for _ in 0..groups * n {
+            scales.extend_from_slice(&0x38_00u16.to_le_bytes());
+        }
+        // Expected: (5 - 2) * 0.5 = 1.5 for every element.
+        let expected = vec![1.5f32; n * k];
+        (awq_blob(&qweight, &qzeros, &scales), expected)
+    }
+
+    #[test]
+    fn awq_row_decoder_matches_a_hand_computed_kat() {
+        const N: usize = 4;
+        const K: usize = 256;
+        let (blob, expected) = awq_fixture(N, K);
+        let got = gemm_awq_packed(&vec![0.0f32; K], &blob, 1, N, K).expect("gemm_awq_packed");
+        // A is all zeros, so the GEMM output is zero; the *row decoder* is what
+        // the KAT pins, so decode one row directly.
+        let seg = split_awq(&blob).expect("split");
+        let mut row = vec![0.0f32; N];
+        decode_awq_row(&seg, 0, &mut row);
+        assert!(
+            row.iter().all(|v| (v - 1.5).abs() < 1e-6),
+            "row decoder: {:?} != 1.5",
+            row
+        );
+        assert_eq!(got, vec![0.0f32; N]);
+        let _ = expected;
+    }
+
+    #[test]
+    fn awq_row_gemm_is_bit_identical_to_the_whole_tensor_reference() {
+        const N: usize = 4;
+        const K: usize = 256;
+        let (blob, _) = awq_fixture(N, K);
+        let seg = split_awq(&blob).expect("split");
+        let a: Vec<f32> = (0..K).map(|i| (i as f32 * 0.01).sin()).collect();
+
+        let got = gemm_awq_packed(&a, &blob, 1, N, K).expect("gemm_awq_packed");
+        let reference =
+            dequant_awq_group_int(&seg[0], &seg[1], &seg[2], &[K, N], 4, 128).expect("reference");
+        let mut want = vec![0.0f32; N];
+        for ki in 0..K {
+            for col in 0..N {
+                want[col] += a[ki] * reference[ki * N + col];
+            }
+        }
+        assert_eq!(
+            got, want,
+            "row-granular GEMM is not bit-identical to the whole-tensor reference"
+        );
+    }
+
+    #[test]
+    fn awq_row_gemm_refuses_a_truncated_blob() {
+        let (blob, _) = awq_fixture(4, 256);
+        let truncated = &blob[..blob.len() - 8];
+        let err = gemm_awq_packed(&vec![0.0f32; 256], truncated, 1, 4, 256)
+            .expect_err("truncated blob accepted");
+        assert!(
+            err.to_string().contains("truncated"),
+            "error does not name the truncation: {err}"
+        );
+    }
+
+    // ── Row-granular table: GPTQ, Marlin, MXFP4 ────────────────────────────
+
+    fn seg_blob(segs: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for s in segs {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    #[test]
+    fn gptq_row_gemm_is_bit_identical_to_the_whole_tensor_reference() {
+        const N: usize = 4;
+        const K: usize = 256;
+        const GROUP: usize = 128;
+        let vpw = 8usize;
+        let words_qw = K.div_ceil(vpw) * N;
+        let groups = K.div_ceil(GROUP);
+        let words_qz = groups * N.div_ceil(vpw);
+        let qweight = vec![0x55u8; words_qw * 4];
+        let qzeros = vec![0x22u8; words_qz * 4];
+        let mut scales = Vec::new();
+        for _ in 0..groups * N {
+            scales.extend_from_slice(&0.5f32.to_le_bytes());
+        }
+        let blob = seg_blob(&[&qweight, &qzeros, &scales, &[]]);
+        let seg = split_gptq(&blob).expect("split");
+        let a: Vec<f32> = (0..K).map(|i| (i as f32 * 0.01).sin()).collect();
+
+        let got = gemm_gptq_packed(&a, &blob, 1, N, K).expect("gemm_gptq_packed");
+        let reference = dequant_gptq_group_int(&seg[0], &seg[1], &seg[2], None, &[K, N], 4, GROUP)
+            .expect("reference");
+        let mut want = vec![0.0f32; N];
+        for ki in 0..K {
+            for col in 0..N {
+                want[col] += a[ki] * reference[ki * N + col];
+            }
+        }
+        assert_eq!(
+            got, want,
+            "GPTQ row GEMM is not bit-identical to the reference"
+        );
+    }
+
+    #[test]
+    fn marlin_row_gemm_matches_a_hand_computed_kat() {
+        // 8 nibbles per u32 word, value = nibble - 8, one f32 scale per 128.
+        const N: usize = 2;
+        const K: usize = 256;
+        let words_per_row = K / 8;
+        let groups = K / 128;
+        let codes_len = N * words_per_row * 4;
+        let scales_len = N * groups * 4;
+        let mut blob = Vec::new();
+        let codes = vec![0x33u8; codes_len]; // nibbles 3 and 3 -> -5
+        let mut scales = Vec::new();
+        for _ in 0..N * groups {
+            scales.extend_from_slice(&2.0f32.to_le_bytes());
+        }
+        blob.extend_from_slice(&(codes.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&codes);
+        blob.extend_from_slice(&(scales.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&scales);
+        let _ = scales_len;
+
+        let seg = split_marlin(&blob).expect("split");
+        let mut row = vec![0.0f32; K];
+        decode_marlin_row(&seg, 0, &mut row);
+        // (3 - 8) * 2.0 = -10.0 everywhere.
+        assert!(
+            row.iter().all(|v| (v + 10.0).abs() < 1e-6),
+            "marlin row: {:?}",
+            &row[..4]
+        );
+        // A is all zeros so the GEMM output must be zero, proving the split
+        // and the loop shape are accepted end to end.
+        let got = gemm_marlin_packed(&vec![0.0f32; K], &blob, 1, N, K).expect("gemm_marlin");
+        assert_eq!(got, vec![0.0f32; N]);
+    }
+
+    #[test]
+    fn mxfp4_row_gemm_is_bit_identical_to_the_whole_tensor_reference() {
+        const N: usize = 2;
+        const K: usize = 256;
+        // Codes: nibble i -> i. Exponents: one per 32 values, all E8M0 0x7F.
+        // The reference needs codes for the whole [n, k] tensor.
+        let codes: Vec<u8> = (0..N * K / 2)
+            .map(|i| {
+                let lo = ((i * 2) % 16) as u8;
+                let hi = (((i * 2 + 1) % 16) as u8) << 4;
+                lo | hi
+            })
+            .collect();
+        // The reference treats [n, k] as one linear tensor, so it needs
+        // n * k / 32 shared exponents, not k / 32.
+        let exps = vec![0x7Fu8; N * K / 32];
+        let blob = seg_blob(&[&codes, &exps]);
+        let seg = split_mxfp4(&blob).expect("split");
+        let a: Vec<f32> = (0..K).map(|i| (i as f32 * 0.01).cos()).collect();
+
+        let got = gemm_mxfp4_packed(&a, &blob, 1, N, K).expect("gemm_mxfp4_packed");
+        let reference = dequant_mxfp4(&blob, N * K).expect("dequant_mxfp4");
+        // Reference is the whole [n, k] tensor in row-major order.
+        let mut want = vec![0.0f32; N];
+        for ni in 0..N {
+            for ki in 0..K {
+                want[ni] += a[ki] * reference[ni * K + ki];
+            }
+        }
+        assert_eq!(
+            got, want,
+            "MXFP4 row GEMM is not bit-identical to the reference"
+        );
+        let _ = seg;
+    }
+
+    #[test]
+    fn row_gemm_refuses_a_truncated_blob() {
+        // Each format gets a truncation of *its own* blob: truncating an AWQ
+        // blob and handing it to the Marlin splitter would still parse, because
+        // that splitter only needs two of the three segments.
+        let (awq, _) = awq_fixture(4, 256);
+        let marlin_codes = vec![0x33u8; 4 * 32 * 4];
+        let marlin_scales = vec![0x00u8; 4 * 2 * 4];
+        let marlin = seg_blob(&[&marlin_codes, &marlin_scales]);
+        let mxfp4_codes = vec![0x11u8; 512 / 2];
+        let mxfp4_exps = vec![0x7Fu8; 512 / 32];
+        let mxfp4 = seg_blob(&[&mxfp4_codes, &mxfp4_exps]);
+
+        for (name, blob, r) in [
+            (
+                "awq",
+                awq.clone(),
+                gemm_awq_packed(&vec![0.0f32; 256], &awq[..awq.len() - 8], 1, 4, 256),
+            ),
+            (
+                "gptq",
+                awq.clone(),
+                gemm_gptq_packed(&vec![0.0f32; 256], &awq[..awq.len() - 8], 1, 4, 256),
+            ),
+            (
+                "marlin",
+                marlin.clone(),
+                gemm_marlin_packed(&vec![0.0f32; 256], &marlin[..marlin.len() - 4], 1, 4, 256),
+            ),
+            (
+                "mxfp4",
+                mxfp4.clone(),
+                gemm_mxfp4_packed(&vec![0.0f32; 256], &mxfp4[..mxfp4.len() - 4], 1, 4, 256),
+            ),
+        ] {
+            let _ = blob;
+            let err = r
+                .err()
+                .unwrap_or_else(|| panic!("{name}: truncated blob accepted"));
+            assert!(
+                err.to_string().contains("truncated"),
+                "{name}: error does not name the truncation: {err}"
+            );
+        }
+    }
+
+    /// Q2_K and Q3_K go through the same table. Each block decoder is checked
+    /// bit-identical to its reference, then the GEMM against the oracle.
+    #[test]
+    fn q2k_and_q3k_block_decoders_are_bit_identical() {
+        for &k in &[256usize, 512] {
+            let w = lcg(k, 0x2000_0000 ^ k as u64);
+            let p2 = quant_q2k(&w).expect("quant_q2k");
+            let r2 = dequant_q2k(&p2, k).expect("dequant_q2k");
+            let mut b2 = [0.0f32; Q2K_QK];
+            let mut a2 = Vec::new();
+            for blk in 0..k / Q2K_QK {
+                dequant_q2k_block_into(&p2[blk * Q2K_BLOCK_BYTES..], &mut b2);
+                a2.extend_from_slice(&b2);
+            }
+            assert_eq!(a2, r2, "k={k}: Q2_K block decoder drifted");
+
+            let w3 = lcg(k, 0x3000_0000 ^ k as u64);
+            let p3 = quant_q3k(&w3).expect("quant_q3k");
+            let r3 = dequant_q3k(&p3, k).expect("dequant_q3k");
+            let mut b3 = [0.0f32; Q3K_QK];
+            let mut a3 = Vec::new();
+            for blk in 0..k / Q3K_QK {
+                dequant_q3k_block_into(&p3[blk * Q3K_BLOCK_BYTES..], &mut b3);
+                a3.extend_from_slice(&b3);
+            }
+            assert_eq!(a3, r3, "k={k}: Q3_K block decoder drifted");
+        }
+    }
+
+    #[test]
+    fn q2k_and_q3k_packed_gemm_matches_the_reference() {
+        const TOL: f32 = 1e-3;
+        for &(m, n, k) in &[(1usize, 4usize, 256usize), (2, 6, 512)] {
+            let a = lcg(m * k, 0x2A00_0000 ^ k as u64);
+            let w2 = lcg(n * k, 0x2B00_0000 ^ k as u64);
+            let p2 = pack_rows(&w2, n, k, quant_q2k);
+            let d2 = dequant_q2k(&p2, n * k).expect("dequant_q2k");
+            let e2 = reference_gemm(&a, &d2, m, n, k);
+            let g2 = gemm_q2k_packed(&a, &p2, m, n, k).expect("gemm_q2k_packed");
+            let d = max_abs_diff(&g2, &e2);
+            assert!(d < TOL, "Q2_K m={m} n={n} k={k}: off by {d}");
+
+            let w3 = lcg(n * k, 0x3B00_0000 ^ k as u64);
+            let p3 = pack_rows(&w3, n, k, quant_q3k);
+            let d3 = dequant_q3k(&p3, n * k).expect("dequant_q3k");
+            let e3 = reference_gemm(&a, &d3, m, n, k);
+            let g3 = gemm_q3k_packed(&a, &p3, m, n, k).expect("gemm_q3k_packed");
+            let d = max_abs_diff(&g3, &e3);
+            assert!(d < TOL, "Q3_K m={m} n={n} k={k}: off by {d}");
+        }
+    }
+
+    /// The table must reject a misaligned k and a short buffer rather than
+    /// reading out of bounds.
+    #[test]
+    fn q5k_packed_rejects_bad_geometry() {
+        let a = lcg(100, 1);
+        let packed = vec![0u8; Q5K_BLOCK_BYTES];
+        let err = gemm_q5k_packed(&a, &packed, 1, 1, 100).expect_err("k=100 accepted");
+        assert!(err.to_string().contains("multiple of 256"), "{err}");
+        let a2 = lcg(256, 2);
+        let err = gemm_q5k_packed(&a2, &packed, 1, 2, 256).expect_err("short buffer accepted");
+        assert!(err.to_string().contains("too short"), "{err}");
+    }
+
+    /// The vector-accumulator tier is **not** bit-identical — that is the
+    /// trade — but it must agree within `Q6K_VECACC_TOL` and must actually
+    /// differ from the strict-order path (otherwise the opt-in buys nothing and
+    /// the gate below would pass vacuously).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q6k_vecacc_agrees_within_tolerance_and_differs_from_scalar() {
+        if !packed_gemm::avx2_detected() {
+            eprintln!("[test-skip] AVX2 not available on this host");
+            return;
+        }
+        const TOL: f32 = 2e-3;
+        let mut any_difference = false;
+        for &(m, n, k) in &[(1usize, 4usize, 256usize), (2, 8, 512), (4, 3, 1024)] {
+            let a = lcg(m * k, 0xCE00_0000 ^ k as u64 ^ m as u64);
+            let w = lcg(n * k, 0xCF00_0000 ^ k as u64);
+            let packed = pack_q6k(&w, n, k);
+
+            let scalar = gemm_q6k_packed_scalar_only(&a, &packed, m, n, k);
+            // SAFETY: AVX2 verified above; inputs satisfy the public contract.
+            let vecacc =
+                unsafe { packed_gemm::x86::gemm_q6k_packed_avx2_vecacc(&a, &packed, m, n, k) };
+
+            let d = max_abs_diff(&scalar, &vecacc);
+            assert!(d <= TOL, "m={m} n={n} k={k}: vecacc off by {d} > {TOL}");
+            if d > 0.0 {
+                any_difference = true;
+            }
+        }
+        assert!(
+            any_difference,
+            "vecacc matched the strict-order path bit for bit: the opt-in buys nothing"
+        );
+    }
+
+    /// The AVX2 tier must be **bit-identical** to the scalar tier.
+    ///
+    /// This is the contract that lets the SIMD path be swapped in without a
+    /// tolerance argument: same dequantised weights, same accumulation order
+    /// (`q6k_dot`), so the f32 results must compare with `assert_eq!`. It is
+    /// also what caught a real bug — plane 3 splices its high bits with a
+    /// RIGHT shift (`(qh & 0xC0) >> 2`), and a left shift there produced values
+    /// off by 1.6 while every tolerance-based check still passed.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q6k_avx2_is_bit_identical_to_scalar() {
+        if !packed_gemm::avx2_detected() {
+            eprintln!("[test-skip] AVX2 not available on this host");
+            return;
+        }
+        for &(m, n, k) in &[
+            (1usize, 4usize, 256usize),
+            (2, 8, 512),
+            (3, 5, 1024),
+            (4, 3, 256),
+        ] {
+            let a = lcg(m * k, 0xC000_0000 ^ k as u64 ^ m as u64);
+            let w = lcg(n * k, 0xD000_0000 ^ k as u64);
+            let packed = pack_q6k(&w, n, k);
+
+            let scalar = gemm_q6k_packed_scalar_only(&a, &packed, m, n, k);
+            // SAFETY: AVX2 presence was verified above; inputs satisfy the
+            // validation contract of `gemm_q6k_packed`.
+            let avx2 = unsafe { packed_gemm::x86::gemm_q6k_packed_avx2(&a, &packed, m, n, k) };
+
+            assert_eq!(
+                scalar, avx2,
+                "m={m} n={n} k={k}: AVX2 tier is not bit-identical to scalar"
+            );
+        }
+    }
+
+    /// A Q6_K buffer must not be decodable as another 4.5-bit format: the
+    /// geometry guards are what stop a repeat of the Q4_K→IQ4_NL misroute.
+    #[test]
+    fn q6k_packed_rejects_a_misaligned_k() {
+        let a = lcg(100, 1);
+        let packed = vec![0u8; 210];
+        let err = gemm_q6k_packed(&a, &packed, 1, 1, 100).expect_err("k=100 must be refused");
+        assert!(err.to_string().contains("multiple of 256"), "{err}");
+    }
+
+    /// The fused kernel must not read past a short buffer.
+    #[test]
+    fn q6k_packed_rejects_a_short_buffer() {
+        let a = lcg(256, 2);
+        let short = vec![0u8; 210]; // one block, but two rows are requested
+        let err = gemm_q6k_packed(&a, &short, 1, 2, 256).expect_err("short buffer accepted");
+        assert!(err.to_string().contains("too short"), "{err}");
     }
 }

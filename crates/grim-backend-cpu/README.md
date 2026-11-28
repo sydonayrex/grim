@@ -2,7 +2,14 @@
 
 ## Purpose
 
-`grim-backend-cpu` provides the host CPU compute backend and mathematical reference implementation for Grim. It executes tensor operations, fused activation kernels, AVX/NEON SIMD vector routines, and host GEMV matrix-vector products for concurrent MoE expert offloading.
+`grim-backend-cpu` provides the host CPU compute backend and mathematical reference implementation for Grim. It executes tensor operations, fused activation kernels, host GEMV matrix-vector products for concurrent MoE expert offloading, and the packed quantized GEMMs that live in `grim-quant`.
+
+The SIMD story is split across two crates, and the split matters when reasoning about performance:
+
+- **This crate** carries the op implementations. Its only hand-written intrinsics are the AVX2 `gemm_f32_simd` / `gemm_f32_lora_fused` entry points in `simd_gemm.rs`, which are currently **not wired into any op**: `CoreTensorOps::matmul` goes through the scalar `gemm_b_transposed`, and `gemm_dispatch` (M=1 GEMV, then `matrixmultiply::sgemm`) is reached from `quantized_matmul` and the MoE dispatcher.
+- **`grim-quant`** carries the real SIMD: `packed_gemm.rs` has AVX2 and NEON kernels for `gemm_q8_0_packed`, `gemm_q4k_packed`, `gemm_iq4nl_packed` and `gemm_iq3s_packed`.
+
+There is no AVX-512 kernel in either crate yet. `CpuIsa` probes `avx512vl` / `avx512dq` / `avx512vnni` / `avx512bf16` (and `sve` on aarch64) so the Phase 3 dispatch table has the inputs it needs.
 
 ## Boundaries
 
@@ -108,6 +115,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 1. **Matrix Size Contract**: `cpu_gemv` strictly validates `a.len() == m * n` and `x.len() == n`, returning an explicit error upon shape mismatches.
 2. **SIMD Availability**: High-throughput matrix multiplication relies on the `oxiblas` feature (`matrixmultiply` crate). In pure scalar fallback mode, throughput is bandwidth- and ALU-bound.
+3. **Capability surface is declared, not implied**: `CpuDevice::capabilities()` returns the `CapabilitySet` this backend actually serves. `grim-backend-tests::backend_capability_matrix` asserts the declaration matches observed behaviour, so the list cannot drift. Anything not declared refuses with an error naming the format or storage.
+4. **Mutating copies require a unique destination**: `copy_slice_range` / `copy_bytes_into` / `delta_rule_decode` refuse a destination whose `Arc` buffer is shared, because they write through the allocation. Clone the storage first.
+5. **`quantized_matmul` dispatches on `Storage` first**: a storage with no host decode (`Awq`, `GroupInt`, `WNA16`, `CompressedTensors*`, `W8A8Mxfp8`, `Unsupported`) fails by name rather than being reinterpreted under whatever `QuantFormat` was passed.
 
 ## Build Flags, Feature Flags, and Environment Variables
 

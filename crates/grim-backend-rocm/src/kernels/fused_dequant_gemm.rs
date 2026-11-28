@@ -223,30 +223,33 @@ extern "C" {
         float* m_ptr = &m_buffer[w_row * N];     // per-column momentum row
         float* v_ptr = &v_buffer[w_row * N];     // per-column velocity row
         float scale_val = scale != nullptr ? (float)scale[w_row] / 255.0f : 1.0f;
-        float bias_corr_m = 1.0f - powf(beta2, (float)step);
-        float bias_corr_v = 1.0f - powf(beta1, (float)step);
+        float bias_corr_m = 1.0f - powf(beta1, (float)step);
+        float bias_corr_v = 1.0f - powf(beta2, (float)step);
 
         for (int n = 0; n < N; ++n) {
             // dw is shared across columns — hoisted above (§4.1).
-            float* m_ptr = m_ptr + n;
-            float* v_ptr = v_ptr + n;
             float w_val = (float)weight[w_row * stride_w + n];
 
-            // M+Adam additive-multiplicative update.
-            *m_ptr = beta2 * (*m_ptr) + (1.0f - beta2) * dw;
-            *v_ptr = beta1 * (*v_ptr) + (1.0f - beta1) * dw * dw;
+            // M+Adam additive-multiplicative update. Index the outer
+            // pointers directly; redeclaring `m_ptr` here would shadow it
+            // and read the uninitialized inner pointer in its own initializer.
+            m_ptr[n] = beta1 * m_ptr[n] + (1.0f - beta1) * dw;
+            v_ptr[n] = beta2 * v_ptr[n] + (1.0f - beta2) * dw * dw;
 
-            float m_hat = *m_ptr / bias_corr_m;
-            float v_hat = *v_ptr / bias_corr_v;
+            float m_hat = m_ptr[n] / bias_corr_m;
+            float v_hat = v_ptr[n] / bias_corr_v;
             float update = m_hat / (sqrtf(v_hat) + eps);
 
-            // In-place weight update (scale-aware). The dtype written here is selected by `master_weight_dtype_tag` (§4.1): the production master is fp32 until the downstream
-            // consumers are re-verified against that layout; the old fp16 truncation is available only through the tagged legacy path for backwards-compat tests.
+            // In-place weight update (scale-aware). NOTE: `weight` is a
+            // `_Float16*`, so BOTH branches below truncate to fp16 — the
+            // `(float)new_w` write does NOT preserve a fp32 master. The tag is
+            // a compile-time constant fixed at 32, so the legacy branch is
+            // currently unreachable. See the P1 gate comment in self_tests.
             float new_w = w_val - lr * update * scale_val;
             if (master_weight_dtype_tag == 16) {
                 weight[w_row * stride_w + n] = (_Float16)new_w;
             } else {
-                // fp32 master: keep the full precision in-place.
+                // Still stored through the fp16 pointer — not real fp32 master.
                 weight[w_row * stride_w + n] = (float)new_w;
             }
 
@@ -268,8 +271,9 @@ extern "C" {
 mod self_tests {
     use super::*;
 
-    // ████ RED-TO-GREEN GATE: P1 golden test currently ASSERTS the tagged-path semantics and FAILS because the kernel body still stores `(float)new_w` under the fp32 master branch while also still emitting the redundant N-loop re-read of `dw`.
-    // Update this assertion list after the kernel body is brought to green against it.
+    // P1 golden gate: both dtype-tag write paths and the hoisted dw/scale-bump
+    // fixes must stay present in the source. Keep this in sync if the kernel
+    // body changes.
     #[test]
     fn p1_golden_madam_fp16_legacy_and_fp32_master_semantics() {
         // Both tagged constants must exist so a test can drive each path.
@@ -310,6 +314,31 @@ mod self_tests {
         assert!(
             KERNEL_SOURCE.contains("scale[w_row] = (unsigned char)(new_scale"),
             "P1: scale bump must write only the owning column"
+        );
+    }
+
+    #[test]
+    fn p2_madam_indexing_and_adam_betas_are_correct() {
+        let s = KERNEL_SOURCE;
+        // A redeclaration `float* m_ptr = m_ptr + n;` shadows the outer
+        // pointer: the point of declaration precedes the initializer, so the
+        // RHS is the uninitialized inner variable (UB).
+        assert!(
+            !s.contains("float* m_ptr = m_ptr + n;")
+                && !s.contains("float* v_ptr = v_ptr + n;"),
+            "MADam must not self-shadow its momentum/velocity pointers"
+        );
+        // Adam: first moment tracks beta1, second moment tracks beta2, and
+        // each bias correction must use the matching beta.
+        assert!(
+            s.contains("bias_corr_m = 1.0f - powf(beta1, (float)step);")
+                && s.contains("bias_corr_v = 1.0f - powf(beta2, (float)step);"),
+            "MADam bias corrections must pair m<->beta1 and v<->beta2"
+        );
+        assert!(
+            s.contains("m_ptr[n] = beta1 * m_ptr[n] + (1.0f - beta1) * dw;")
+                && s.contains("v_ptr[n] = beta2 * v_ptr[n] + (1.0f - beta2) * dw * dw;"),
+            "MADam moment updates must use beta1 for m and beta2 for v"
         );
     }
 

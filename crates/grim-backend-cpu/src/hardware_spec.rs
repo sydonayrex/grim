@@ -21,8 +21,21 @@ pub enum CpuIsa {
     Avx512f,
     /// AVX-512 byte+word (used by the BF16/Fp8 SIMD paths).
     Avx512bw,
+    /// AVX-512 vector length extensions: 256-bit forms of the AVX-512 ops,
+    /// which is what the 128/256-bit tails of a 512-bit kernel use.
+    Avx512vl,
+    /// AVX-512 doubleword+quadword: integer widening/narrowing the dequant
+    /// paths need.
+    Avx512dq,
+    /// AVX-512 VNNI: `_mm512_dpbusd_epi32`, the int8 dot-product that makes a
+    /// quantized GEMV competitive with AVX2 on Xeon/EPYC.
+    Avx512vnni,
+    /// AVX-512 BF16: `_mm512_dpbf16_ps`, the bf16 matrix path.
+    Avx512bf16,
     /// ARM NEON (aarch64).
     Neon,
+    /// ARM SVE: scalable vector length, the aarch64 analogue of AVX-512.
+    Sve,
 }
 
 impl CpuIsa {
@@ -35,7 +48,12 @@ impl CpuIsa {
             CpuIsa::Fma => "fma",
             CpuIsa::Avx512f => "avx512f",
             CpuIsa::Avx512bw => "avx512bw",
+            CpuIsa::Avx512vl => "avx512vl",
+            CpuIsa::Avx512dq => "avx512dq",
+            CpuIsa::Avx512vnni => "avx512vnni",
+            CpuIsa::Avx512bf16 => "avx512bf16",
             CpuIsa::Neon => "neon",
+            CpuIsa::Sve => "sve",
         }
     }
 }
@@ -105,12 +123,30 @@ impl CpuHardwareSpec {
             if is_x86_feature_detected!("avx512bw") {
                 features.push("avx512bw".to_string());
             }
+            if is_x86_feature_detected!("avx512vl") {
+                features.push("avx512vl".to_string());
+            }
+            if is_x86_feature_detected!("avx512dq") {
+                features.push("avx512dq".to_string());
+            }
+            if is_x86_feature_detected!("avx512vnni") {
+                features.push("avx512vnni".to_string());
+            }
+            if is_x86_feature_detected!("avx512bf16") {
+                features.push("avx512bf16".to_string());
+            }
         }
 
         #[cfg(target_arch = "aarch64")]
         {
             if cfg!(target_feature = "neon") {
                 features.push("neon".to_string());
+            }
+            // SVE is compile-time gated: `is_aarch64_feature_detected!` is not
+            // stable, so the probe reports what the binary was built for. A
+            // runtime SVE probe belongs with the Phase 3 dispatch table.
+            if cfg!(target_feature = "sve") {
+                features.push("sve".to_string());
             }
         }
 
@@ -234,7 +270,12 @@ mod tests {
                 "fma" => CpuIsa::Fma,
                 "avx512f" => CpuIsa::Avx512f,
                 "avx512bw" => CpuIsa::Avx512bw,
+                "avx512vl" => CpuIsa::Avx512vl,
+                "avx512dq" => CpuIsa::Avx512dq,
+                "avx512vnni" => CpuIsa::Avx512vnni,
+                "avx512bf16" => CpuIsa::Avx512bf16,
                 "neon" => CpuIsa::Neon,
+                "sve" => CpuIsa::Sve,
                 _ => continue,
             };
             assert!(

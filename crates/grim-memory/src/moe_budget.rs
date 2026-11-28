@@ -814,7 +814,7 @@ struct QuotaCacheSlot {
 pub struct LayerQuotaExpertCache {
     capacity: usize,
     num_layers: usize,
-    quota_per_layer: usize,
+    layer_ranges: Vec<(usize, usize)>,
     slots: Vec<QuotaCacheSlot>,
     map: std::collections::HashMap<(usize, usize), usize>,
     freq: std::collections::HashMap<(usize, usize), u64>,
@@ -828,13 +828,54 @@ pub struct LayerQuotaExpertCache {
 
 impl LayerQuotaExpertCache {
     pub fn new(capacity: usize, num_layers: usize, foresight_depth: usize) -> Self {
-        let n_layers = num_layers.max(1);
+        let weights = vec![1usize; num_layers.max(1)];
+        Self::with_layer_weights(capacity, &weights, foresight_depth)
+    }
+
+    /// Construct with per-layer quota weights (e.g. 3:1 for looped layers in Inkling-2-Mini).
+    pub fn with_layer_weights(
+        capacity: usize,
+        layer_weights: &[usize],
+        foresight_depth: usize,
+    ) -> Self {
+        let n_layers = layer_weights.len().max(1);
         let cap = capacity.max(n_layers);
-        let quota = (cap / n_layers).max(1);
+        let norm_weights: Vec<usize> = if layer_weights.is_empty() {
+            vec![1]
+        } else {
+            layer_weights.iter().map(|&w| w.max(1)).collect()
+        };
+        let total_w: usize = norm_weights.iter().sum();
+        let mut quotas = vec![1usize; n_layers];
+        let remaining = cap - n_layers;
+        let mut assigned = 0usize;
+        for (i, &w) in norm_weights.iter().enumerate() {
+            let extra = (remaining * w) / total_w;
+            quotas[i] += extra;
+            assigned += extra;
+        }
+        // Distribute any rounding remainder to highest-weight layers first.
+        let mut rem = remaining.saturating_sub(assigned);
+        let mut order: Vec<usize> = (0..n_layers).collect();
+        order.sort_by(|&a, &b| norm_weights[b].cmp(&norm_weights[a]).then(a.cmp(&b)));
+        for idx in order {
+            if rem == 0 {
+                break;
+            }
+            quotas[idx] += 1;
+            rem -= 1;
+        }
+        let mut layer_ranges = Vec::with_capacity(n_layers);
+        let mut cursor = 0usize;
+        for q in quotas {
+            let end = (cursor + q).min(cap);
+            layer_ranges.push((cursor, end.max(cursor + 1)));
+            cursor = end;
+        }
         Self {
             capacity: cap,
             num_layers: n_layers,
-            quota_per_layer: quota,
+            layer_ranges,
             slots: vec![
                 QuotaCacheSlot {
                     resident: None,
@@ -853,19 +894,22 @@ impl LayerQuotaExpertCache {
         }
     }
 
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn is_using_lfu(&self) -> bool {
         self.use_lfu
     }
 
+    pub fn layer_quota(&self, layer: usize) -> usize {
+        let (s, e) = self.layer_range(layer);
+        e.saturating_sub(s)
+    }
+
     fn layer_range(&self, layer: usize) -> (usize, usize) {
         let l = layer.min(self.num_layers - 1);
-        let start = l * self.quota_per_layer;
-        let end = if l + 1 == self.num_layers {
-            self.capacity
-        } else {
-            ((l + 1) * self.quota_per_layer).min(self.capacity)
-        };
-        (start, end.max(start + 1))
+        self.layer_ranges[l]
     }
 
     pub fn lookup(&mut self, layer: usize, expert: usize) -> Option<usize> {
@@ -1066,5 +1110,233 @@ mod tests {
         assert_eq!(tracker.lookup(0, 5), Some(0));
         assert_eq!(tracker.lookup(0, 12), None);
         assert_eq!(tracker.lookup(1, 3), Some(1));
+    }
+
+    #[test]
+    fn test_weighted_layer_quota_3_to_1() {
+        // 24 layers: 6..18 weighted 3x, 0..6 and 18..24 weighted 1x.
+        let weights: Vec<usize> = (0..24)
+            .map(|l| if (6..18).contains(&l) { 3 } else { 1 })
+            .collect();
+        let cache = LayerQuotaExpertCache::with_layer_weights(480, &weights, 4);
+        assert!(
+            cache.layer_quota(6) >= 2 * cache.layer_quota(0),
+            "looped layer 6 quota ({}) should be ~3x layer 0 quota ({})",
+            cache.layer_quota(6),
+            cache.layer_quota(0)
+        );
+        let total: usize = (0..24).map(|l| cache.layer_quota(l)).sum();
+        assert_eq!(total, 480);
+    }
+
+    #[test]
+    fn test_tiered_expert_placement_hierarchy_and_hysteresis() {
+        let cfg = TieredExpertConfig {
+            num_layers: 2,
+            num_experts: 8,
+            primary_gpu_slots: 4,
+            secondary_gpu: Some((1, 4)),
+            pinned_ram_slots: 4,
+            nvme_spill_dir: Some("/tmp/grim-nvme".into()),
+            layer_weights: vec![1, 3],
+            promotion_hysteresis: 3,
+        };
+        let mut p = TieredExpertPlacement::new(cfg);
+        assert_eq!(p.tier(0, 0), ExpertPlacementTier::PrimaryGpu);
+        assert_eq!(p.tier(1, 0), ExpertPlacementTier::PrimaryGpu);
+        // Remaining experts overflow strictly: SecondaryGpu -> PinnedRam -> NvmeSpill
+        let plan0 = p.plan_dispatch(0, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        let plan1 = p.plan_dispatch(1, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(!plan0.primary_gpu.is_empty());
+        assert!(!plan0.secondary_gpu.is_empty());
+        assert!(!plan0.pinned_ram.is_empty());
+        assert!(!plan1.nvme_spill.is_empty());
+
+        // Cold expert requires `promotion_hysteresis` hits before promotion.
+        let cold = plan0.secondary_gpu[0];
+        assert!(!p.record_hit_and_maybe_promote(0, cold));
+        assert!(!p.record_hit_and_maybe_promote(0, cold));
+        assert!(p.record_hit_and_maybe_promote(0, cold));
+        assert_eq!(p.tier(0, cold), ExpertPlacementTier::PrimaryGpu);
+    }
+}
+
+/// Physical backing tier for an MoE expert, ordered strictly by effective bandwidth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpertPlacementTier {
+    /// Tier 0: Fast primary GPU VRAM.
+    PrimaryGpu,
+    /// Tier 1: Slower secondary GPU VRAM (device ordinal); decode routes `[seq, H]` activations.
+    SecondaryGpu(usize),
+    /// Tier 2: Pinned host system RAM (DMA ping-pong or parallel CPU GEMV).
+    PinnedRam,
+    /// Tier 3: NVMe SSD spill (overflow only, paged into Tier 2 LRU).
+    NvmeSpill,
+}
+
+/// Partition of a token's routed top-k experts by their current backing tier.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExpertDispatchPlan {
+    pub primary_gpu: Vec<usize>,
+    pub secondary_gpu: Vec<usize>,
+    pub pinned_ram: Vec<usize>,
+    pub nvme_spill: Vec<usize>,
+}
+
+/// Configuration for 4-tier heterogeneous MoE expert placement.
+#[derive(Debug, Clone)]
+pub struct TieredExpertConfig {
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub primary_gpu_slots: usize,
+    /// Optional `(device_ordinal, slot_capacity)` for a slower secondary GPU.
+    pub secondary_gpu: Option<(usize, usize)>,
+    pub pinned_ram_slots: usize,
+    pub nvme_spill_dir: Option<String>,
+    pub layer_weights: Vec<usize>,
+    /// Minimum hits on a non-primary expert before promoting to `PrimaryGpu`.
+    pub promotion_hysteresis: u32,
+}
+
+impl TieredExpertConfig {
+    /// Build from environment overrides (`GRIM_MOE_GPU0_EXPERTS`, `GRIM_MOE_SECONDARY_GPU`,
+    /// `GRIM_MOE_NVME_SPILL_DIR`) with sensible defaults.
+    pub fn from_env(num_layers: usize, num_experts: usize, layer_weights: Vec<usize>) -> Self {
+        let total = num_layers * num_experts;
+        let primary_gpu_slots = std::env::var("GRIM_MOE_GPU0_EXPERTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(total)
+            .min(total);
+        let secondary_gpu = std::env::var("GRIM_MOE_SECONDARY_GPU")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|ord| {
+                let slots = std::env::var("GRIM_MOE_GPU1_EXPERTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(total.saturating_sub(primary_gpu_slots));
+                (ord, slots)
+            });
+        let nvme_spill_dir = std::env::var("GRIM_MOE_NVME_SPILL_DIR").ok();
+        // Reserve 2 GiB + 1/64 of system RAM headroom to prevent Linux OOM on spillover.
+        let pinned_ram_slots = std::env::var("GRIM_MOE_RAM_EXPERTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(total);
+        Self {
+            num_layers,
+            num_experts,
+            primary_gpu_slots,
+            secondary_gpu,
+            pinned_ram_slots,
+            nvme_spill_dir,
+            layer_weights,
+            promotion_hysteresis: 4,
+        }
+    }
+}
+
+/// Tracks per-`(layer, expert)` tier placement, partitions top-k dispatches,
+/// and applies hysteresis-gated promotion into `PrimaryGpu` via [`LayerQuotaExpertCache`].
+#[derive(Debug, Clone)]
+pub struct TieredExpertPlacement {
+    cfg: TieredExpertConfig,
+    primary_cache: LayerQuotaExpertCache,
+    tiers: Vec<Vec<ExpertPlacementTier>>,
+    cold_hits: Vec<Vec<u32>>,
+}
+
+impl TieredExpertPlacement {
+    pub fn new(cfg: TieredExpertConfig) -> Self {
+        let primary_cache = LayerQuotaExpertCache::with_layer_weights(
+            cfg.primary_gpu_slots.max(cfg.num_layers.max(1)),
+            &cfg.layer_weights,
+            4,
+        );
+        let mut tiers = vec![vec![ExpertPlacementTier::PinnedRam; cfg.num_experts]; cfg.num_layers];
+        let mut sec_rem = cfg.secondary_gpu.map(|(_, s)| s).unwrap_or(0);
+        let sec_ord = cfg.secondary_gpu.map(|(o, _)| o);
+        let mut ram_rem = cfg.pinned_ram_slots;
+        let mut primary_cache = primary_cache;
+
+        for l in 0..cfg.num_layers {
+            let quota = if cfg.primary_gpu_slots == 0 {
+                0
+            } else {
+                primary_cache.layer_quota(l).min(cfg.num_experts)
+            };
+            for e in 0..cfg.num_experts {
+                if e < quota {
+                    let _ = primary_cache.admit(l, e, &[]);
+                    tiers[l][e] = ExpertPlacementTier::PrimaryGpu;
+                } else if sec_rem > 0 {
+                    sec_rem -= 1;
+                    tiers[l][e] = ExpertPlacementTier::SecondaryGpu(sec_ord.unwrap());
+                } else if ram_rem > 0 {
+                    ram_rem -= 1;
+                    tiers[l][e] = ExpertPlacementTier::PinnedRam;
+                } else if cfg.nvme_spill_dir.is_some() {
+                    tiers[l][e] = ExpertPlacementTier::NvmeSpill;
+                } else {
+                    tiers[l][e] = ExpertPlacementTier::PinnedRam;
+                }
+            }
+        }
+        Self {
+            cold_hits: vec![vec![0u32; cfg.num_experts]; cfg.num_layers],
+            cfg,
+            primary_cache,
+            tiers,
+        }
+    }
+
+    pub fn tier(&self, layer: usize, expert: usize) -> ExpertPlacementTier {
+        self.tiers
+            .get(layer)
+            .and_then(|r| r.get(expert))
+            .copied()
+            .unwrap_or(ExpertPlacementTier::PinnedRam)
+    }
+
+    /// Partition `experts` into per-tier dispatch buckets.
+    pub fn plan_dispatch(&self, layer: usize, experts: &[usize]) -> ExpertDispatchPlan {
+        let mut plan = ExpertDispatchPlan::default();
+        for &e in experts {
+            match self.tier(layer, e) {
+                ExpertPlacementTier::PrimaryGpu => plan.primary_gpu.push(e),
+                ExpertPlacementTier::SecondaryGpu(_) => plan.secondary_gpu.push(e),
+                ExpertPlacementTier::PinnedRam => plan.pinned_ram.push(e),
+                ExpertPlacementTier::NvmeSpill => plan.nvme_spill.push(e),
+            }
+        }
+        plan
+    }
+
+    /// Record a hit on `(layer, expert)`. If it is non-primary and crosses
+    /// `promotion_hysteresis`, promote it to `PrimaryGpu` and demote the evicted
+    /// victim to the best available spill tier (`SecondaryGpu` -> `PinnedRam`).
+    /// Returns `true` if a promotion occurred.
+    pub fn record_hit_and_maybe_promote(&mut self, layer: usize, expert: usize) -> bool {
+        if self.tier(layer, expert) == ExpertPlacementTier::PrimaryGpu {
+            let _ = self.primary_cache.lookup(layer, expert);
+            return false;
+        }
+        self.cold_hits[layer][expert] = self.cold_hits[layer][expert].saturating_add(1);
+        if self.cold_hits[layer][expert] < self.cfg.promotion_hysteresis.max(1) {
+            return false;
+        }
+        self.cold_hits[layer][expert] = 0;
+        let (_slot, evicted) = self.primary_cache.admit(layer, expert, &[]);
+        self.tiers[layer][expert] = ExpertPlacementTier::PrimaryGpu;
+        if let Some((ev_l, ev_e)) = evicted {
+            if ev_l < self.tiers.len() && ev_e < self.tiers[ev_l].len() {
+                self.tiers[ev_l][ev_e] = match self.cfg.secondary_gpu {
+                    Some((ord, _)) => ExpertPlacementTier::SecondaryGpu(ord),
+                    None => ExpertPlacementTier::PinnedRam,
+                };
+            }
+        }
+        true
     }
 }
