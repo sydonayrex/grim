@@ -14590,4 +14590,93 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2s_q81_gemv_v2_lds(
             C[(long long)row * N + col_base + j] = facc[j];
     }
 }
+
+// Grouped Q8_0-weight MoE GEMV (MXFP8-repacked banks): same contract as
+// grim_dot4_iq4nl_q81_moe_grouped but B blocks are GGML Q8_0
+// ([f16 d][32 x i8], 34 bytes) and A is the shared q8_1 activation layout.
+// All second-level scaling is already folded into the Q8_0 repack.
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_q80_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_bank,
+    const unsigned int* __restrict__ expert_ids,
+    const float* __restrict__ expert_weights,
+    const int* __restrict__ expert_map,
+    float* __restrict__ C,
+    int k_top, int N, int K,
+    int input_per_expert, int scatter_add, float s2)
+{
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int k_idx = blockIdx.y;
+    if (k_idx >= k_top || col_base >= N) return;
+
+    const unsigned int e = expert_ids[k_idx];
+    const int slot = expert_map[e];
+    if (slot < 0) return;
+
+    const int n_blocks = K / GRIM_Q8_0_BLOCK_SIZE;
+    const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_blocks * GRIM_Q8_0_BYTES;
+    const long long expert_stride = (long long)N * col_stride;
+    const unsigned char* b0 = B_bank + (long long)slot * expert_stride + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk_base = 0; blk_base < n_blocks; blk_base += 32) {
+        const int blk = blk_base + lane;
+        const bool blk_valid = (blk < n_blocks);
+
+        float d_a = 0.0f;
+        int a4[8];
+        if (blk_valid) {
+            const unsigned char* a_blk = a_row + (long long)blk * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float d_w[4];
+        int b4[4][8];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (blk_valid && j < active_cols) {
+                const unsigned char* b_blk = b0 + j * col_stride + (long long)blk * GRIM_Q8_0_BYTES;
+                d_w[j] = fp16_to_float_device(((const unsigned short*)b_blk)[0]);
+                #pragma unroll
+                for (int p = 0; p < 8; p++) __builtin_memcpy(&b4[j][p], b_blk + 2 + p * 4, 4);
+            } else {
+                d_w[j] = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < 8; p++) b4[j][p] = 0;
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            int pos = 0;
+            #pragma unroll
+            for (int p = 0; p < 8; p++) pos = grim_sdot4(a4[p], b4[j][p], pos);
+            facc[j] += d_w[j] * d_a * (float)pos;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        if (scatter_add) {
+            const float w = expert_weights[k_idx] * s2;
+            for (int j = 0; j < active_cols; j++)
+                atomicAdd(&C[col_base + j], facc[j] * w);
+        } else {
+            for (int j = 0; j < active_cols; j++)
+                C[(long long)k_idx * N + col_base + j] = facc[j];
+        }
+    }
+}
 "#;
