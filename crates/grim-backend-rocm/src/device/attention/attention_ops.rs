@@ -2128,6 +2128,20 @@ impl AttentionOps for RocmDevice {
     }
 }
 
+/// `as_rocm` + residency check against the dispatching device ordinal.
+/// Site-tagged so a wrong-device tensor is named, not a page fault.
+macro_rules! asr {
+    ($self:ident, $s:expr) => {{
+        let st: &crate::RocmStorage = as_rocm($s)?;
+        crate::device::util::residency_check(
+            concat!(file!(), ":", line!()),
+            st,
+            $self.ordinal,
+        )?;
+        Ok::<&crate::RocmStorage, crate::Error>(st)
+    }};
+}
+
 impl RocmDevice {
     /// SPEED-DOT4: Q8_1 KV Dot4 Attention launcher.
     /// Runs Variant 1 (Lane 0 sequential dot4) or Variant 2 (Cooperative warp-distributed dot4).
@@ -2622,22 +2636,22 @@ impl RocmDevice {
         rel_extent: usize,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let q_s = as_rocm(q)?;
-        let k_s = as_rocm(k_f16)?;
-        let v_s = as_rocm(v_f16)?;
+        let q_s = asr!(self, q)?;
+        let k_s = asr!(self, k_f16)?;
+        let v_s = asr!(self, v_f16)?;
         let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: q ptr".into()))?;
         let mut kptr = k_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: k ptr".into()))?;
         let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: v ptr".into()))?;
         let mut rqptr: u64 = match rel_q {
-            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: rel_q ptr".into()))?,
+            Some(r) => asr!(self, r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: rel_q ptr".into()))?,
             None => 0,
         };
         let mut rpptr: u64 = match rel_proj_t {
-            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: rel_proj_t ptr".into()))?,
+            Some(r) => asr!(self, r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: rel_proj_t ptr".into()))?,
             None => 0,
         };
         let mut sptr: u64 = match sinks {
-            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: sink ptr".into()))?,
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f16: sink ptr".into()))?,
             None => 0,
         };
         let dims = out_shape.dims();
@@ -2713,22 +2727,22 @@ impl RocmDevice {
         rel_extent: usize,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let q_s = as_rocm(q)?;
-        let k_s = as_rocm(k)?;
-        let v_s = as_rocm(v)?;
+        let q_s = asr!(self, q)?;
+        let k_s = asr!(self, k)?;
+        let v_s = asr!(self, v)?;
         let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: q ptr".into()))?;
         let mut kptr = k_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: k ptr".into()))?;
         let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: v ptr".into()))?;
         let mut rqptr: u64 = match rel_q {
-            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: rel_q ptr".into()))?,
+            Some(r) => asr!(self, r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: rel_q ptr".into()))?,
             None => 0,
         };
         let mut rpptr: u64 = match rel_proj_t {
-            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: rel_proj ptr".into()))?,
+            Some(r) => asr!(self, r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: rel_proj ptr".into()))?,
             None => 0,
         };
         let mut sptr: u64 = match sinks {
-            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: sink ptr".into()))?,
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32: sink ptr".into()))?,
             None => 0,
         };
         let dims = out_shape.dims();
@@ -2790,23 +2804,23 @@ impl RocmDevice {
         rel_extent: usize,
         out_shape: &Shape,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let mut qptr = as_rocm(q)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: q ptr".into()))?;
-        let mut kptr = as_rocm(k)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: k ptr".into()))?;
-        let mut vptr = as_rocm(v)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: v ptr".into()))?;
+        let mut qptr = asr!(self, q)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: q ptr".into()))?;
+        let mut kptr = asr!(self, k)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: k ptr".into()))?;
+        let mut vptr = asr!(self, v)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: v ptr".into()))?;
         let mut rqptr: u64 = match rel_q {
-            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: rel_q ptr".into()))?,
+            Some(r) => asr!(self, r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: rel_q ptr".into()))?,
             None => 0,
         };
         let mut rpptr: u64 = match rel_proj_t {
-            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: rel_proj ptr".into()))?,
+            Some(r) => asr!(self, r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: rel_proj ptr".into()))?,
             None => 0,
         };
         let mut sptr: u64 = match sinks {
-            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: sink ptr".into()))?,
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: sink ptr".into()))?,
             None => 0,
         };
         let mut scptr = scalars_ptr;
-        let mut optr = as_rocm(out_buf)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: out ptr".into()))?;
+        let mut optr = asr!(self, out_buf)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_f32dl: out ptr".into()))?;
         let dims = out_shape.dims();
         let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
@@ -2855,22 +2869,22 @@ impl RocmDevice {
         rel_extent: usize,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let q_s = as_rocm(q)?;
-        let k_s = as_rocm(k_q81)?;
-        let v_s = as_rocm(v_q41)?;
+        let q_s = asr!(self, q)?;
+        let k_s = asr!(self, k_q81)?;
+        let v_s = asr!(self, v_q41)?;
         let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: q ptr".into()))?;
         let mut kptr = k_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: k ptr".into()))?;
         let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: v ptr".into()))?;
         let mut rqptr: u64 = match rel_q {
-            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: rel_q ptr".into()))?,
+            Some(r) => asr!(self, r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: rel_q ptr".into()))?,
             None => 0,
         };
         let mut rpptr: u64 = match rel_proj_t {
-            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: rel_proj_t ptr".into()))?,
+            Some(r) => asr!(self, r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: rel_proj_t ptr".into()))?,
             None => 0,
         };
         let mut sptr: u64 = match sinks {
-            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: sink ptr".into()))?,
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: sink ptr".into()))?,
             None => 0,
         };
         let dims = out_shape.dims();
@@ -3030,14 +3044,14 @@ impl RocmDevice {
         num_heads: usize,
         dim: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let d_s = as_rocm(data)?;
+        let d_s = asr!(self, data)?;
         let mut dptr = d_s.device_ptr.ok_or_else(|| Error::Backend("l2_clip: data ptr".into()))?;
         let mut scptr: u64 = match scale {
-            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip: scale ptr".into()))?,
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip: scale ptr".into()))?,
             None => 0,
         };
         let mut psptr: u64 = match pos_scale {
-            Some(p) => as_rocm(p)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip: pos_scale ptr".into()))?,
+            Some(p) => asr!(self, p)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip: pos_scale ptr".into()))?,
             None => 0,
         };
         crate::device::compute::kernel_infra::trace_capture_state("l2_clip: after arg resolution", self.active_stream());
@@ -3067,8 +3081,8 @@ impl RocmDevice {
         gate: &dyn BackendStorage,
         n_elems: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let a_s = as_rocm(attn)?;
-        let g_s = as_rocm(gate)?;
+        let a_s = asr!(self, attn)?;
+        let g_s = asr!(self, gate)?;
         let mut aptr = a_s.device_ptr.ok_or_else(|| Error::Backend("gated_mul: attn ptr".into()))?;
         let mut gptr = g_s.device_ptr.ok_or_else(|| Error::Backend("gated_mul: gate ptr".into()))?;
         let mut ne = n_elems as i64;
@@ -3095,7 +3109,7 @@ impl RocmDevice {
         up_cap: f32,
         interleaved: bool,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let gu_s = as_rocm(gu)?;
+        let gu_s = asr!(self, gu)?;
         let mut guptr = gu_s.device_ptr.ok_or_else(|| Error::Backend("moe_swiglu: gu ptr".into()))?;
         let out_shape = Shape::new(vec![m, inter]);
         let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
@@ -3129,7 +3143,7 @@ impl RocmDevice {
         unpadded_vocab: usize,
         cap: f32,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let l_s = as_rocm(logits)?;
+        let l_s = asr!(self, logits)?;
         let mut lptr = l_s.device_ptr.ok_or_else(|| Error::Backend("logit_softcap: logits ptr".into()))?;
         let out_shape = Shape::new(vec![seq, unpadded_vocab]);
         let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
@@ -3158,8 +3172,8 @@ impl RocmDevice {
         d_rel: usize,
         rel_extent: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let r_s = as_rocm(rel)?;
-        let p_s = as_rocm(proj)?;
+        let r_s = asr!(self, rel)?;
+        let p_s = asr!(self, proj)?;
         let mut rptr = r_s.device_ptr.ok_or_else(|| Error::Backend("rel_proj: rel ptr".into()))?;
         let mut pptr = p_s.device_ptr.ok_or_else(|| Error::Backend("rel_proj: proj ptr".into()))?;
         let out_shape = Shape::new(vec![rows, rel_extent]);
@@ -3188,8 +3202,8 @@ impl RocmDevice {
         m: usize,
         hidden: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let x_s = as_rocm(x_all)?;
-        let t_s = as_rocm(tok_ids)?;
+        let x_s = asr!(self, x_all)?;
+        let t_s = asr!(self, tok_ids)?;
         let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("moe_gather: x_all ptr".into()))?;
         let mut tptr = t_s.device_ptr.ok_or_else(|| Error::Backend("moe_gather: tok_ids ptr".into()))?;
         let out_shape = Shape::new(vec![m, hidden]);
@@ -3222,10 +3236,10 @@ impl RocmDevice {
         hidden: usize,
         s2: f32,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let y_s = as_rocm(y_in)?;
-        let t_s = as_rocm(tok_ids)?;
-        let w_s = as_rocm(weights)?;
-        let o_s = as_rocm(out_acc)?;
+        let y_s = asr!(self, y_in)?;
+        let t_s = asr!(self, tok_ids)?;
+        let w_s = asr!(self, weights)?;
+        let o_s = asr!(self, out_acc)?;
         let mut yptr = y_s.device_ptr.ok_or_else(|| Error::Backend("moe_scatter: y ptr".into()))?;
         let mut tptr = t_s.device_ptr.ok_or_else(|| Error::Backend("moe_scatter: tok_ids ptr".into()))?;
         let mut wptr = w_s.device_ptr.ok_or_else(|| Error::Backend("moe_scatter: weights ptr".into()))?;
@@ -3259,10 +3273,10 @@ impl RocmDevice {
         k_top: usize,
         route_scale: f32,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let l_s = as_rocm(logits)?;
+        let l_s = asr!(self, logits)?;
         let mut lptr = l_s.device_ptr.ok_or_else(|| Error::Backend("router: logits ptr".into()))?;
         let mut bptr: u64 = match bias {
-            Some(b) => as_rocm(b)?.device_ptr.ok_or_else(|| Error::Backend("router: bias ptr".into()))?,
+            Some(b) => asr!(self, b)?.device_ptr.ok_or_else(|| Error::Backend("router: bias ptr".into()))?,
             None => 0,
         };
         let ids_st = RocmStorage::alloc_gpu(
@@ -3313,12 +3327,12 @@ impl RocmDevice {
         scatter_add: bool,
         s2: f32,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let mut aptr = as_rocm(a_q81)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: a ptr".into()))?;
-        let mut bptr = as_rocm(b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: b ptr".into()))?;
-        let mut iptr = as_rocm(expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: ids ptr".into()))?;
-        let mut wptr = as_rocm(expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: wts ptr".into()))?;
-        let mut mptr = as_rocm(expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: map ptr".into()))?;
-        let mut optr = as_rocm(out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: out ptr".into()))?;
+        let mut aptr = asr!(self, a_q81)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: a ptr".into()))?;
+        let mut bptr = asr!(self, b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: b ptr".into()))?;
+        let mut iptr = asr!(self, expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: ids ptr".into()))?;
+        let mut wptr = asr!(self, expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: wts ptr".into()))?;
+        let mut mptr = asr!(self, expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: map ptr".into()))?;
+        let mut optr = asr!(self, out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_iq4nl: out ptr".into()))?;
         let mut kt_i = k_top as i32;
         let mut n_i = n as i32;
         let mut k_i = k as i32;
@@ -3358,12 +3372,12 @@ impl RocmDevice {
         scatter_add: bool,
         s2: f32,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let mut aptr = as_rocm(a_q81)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: a ptr".into()))?;
-        let mut bptr = as_rocm(b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: b ptr".into()))?;
-        let mut iptr = as_rocm(expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: ids ptr".into()))?;
-        let mut wptr = as_rocm(expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: wts ptr".into()))?;
-        let mut mptr = as_rocm(expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: map ptr".into()))?;
-        let mut optr = as_rocm(out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: out ptr".into()))?;
+        let mut aptr = asr!(self, a_q81)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: a ptr".into()))?;
+        let mut bptr = asr!(self, b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: b ptr".into()))?;
+        let mut iptr = asr!(self, expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: ids ptr".into()))?;
+        let mut wptr = asr!(self, expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: wts ptr".into()))?;
+        let mut mptr = asr!(self, expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: map ptr".into()))?;
+        let mut optr = asr!(self, out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_q80: out ptr".into()))?;
         let mut kt_i = k_top as i32;
         let mut n_i = n as i32;
         let mut k_i = k as i32;
@@ -3392,7 +3406,7 @@ impl RocmDevice {
         m: usize,
         k: usize,
     ) -> Result<Box<dyn BackendStorage>> {
-        let src_s = as_rocm(src)?;
+        let src_s = asr!(self, src)?;
         let nbytes = m * (k / 32) * 36;
         let dst_s = RocmStorage::alloc_gpu(
             &Shape::new(vec![nbytes]),
@@ -3413,10 +3427,10 @@ impl RocmDevice {
         dim: usize,
         eps: f32,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let x_s = as_rocm(x)?;
+        let x_s = asr!(self, x)?;
         let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("rmsnorm: x ptr".into()))?;
         let mut wptr: u64 = match w {
-            Some(ws) => as_rocm(ws)?.device_ptr.ok_or_else(|| Error::Backend("rmsnorm: w ptr".into()))?,
+            Some(ws) => asr!(self, ws)?.device_ptr.ok_or_else(|| Error::Backend("rmsnorm: w ptr".into()))?,
             None => 0,
         };
         let out_shape = Shape::new(vec![rows, dim]);
@@ -3456,13 +3470,13 @@ impl RocmDevice {
         scatter_add: bool,
         s2: f32,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let mut aptr = as_rocm(a_f32)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: a ptr".into()))?;
-        let mut bptr = as_rocm(b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: b ptr".into()))?;
-        let mut iptr = as_rocm(expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: ids ptr".into()))?;
-        let mut wptr = as_rocm(expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: wts ptr".into()))?;
-        let mut mptr = as_rocm(expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: map ptr".into()))?;
-        let mut sptr = as_rocm(slot_scale)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: scale ptr".into()))?;
-        let mut optr = as_rocm(out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: out ptr".into()))?;
+        let mut aptr = asr!(self, a_f32)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: a ptr".into()))?;
+        let mut bptr = asr!(self, b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: b ptr".into()))?;
+        let mut iptr = asr!(self, expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: ids ptr".into()))?;
+        let mut wptr = asr!(self, expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: wts ptr".into()))?;
+        let mut mptr = asr!(self, expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: map ptr".into()))?;
+        let mut sptr = asr!(self, slot_scale)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: scale ptr".into()))?;
+        let mut optr = asr!(self, out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_nvfp4: out ptr".into()))?;
         let mut kt_i = k_top as i32;
         let mut n_i = n as i32;
         let mut k_i = k as i32;
@@ -3496,9 +3510,9 @@ impl RocmDevice {
         k: usize,
         prev_len: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let x_s = as_rocm(x)?;
-        let w_s = as_rocm(w_static)?;
-        let st_s = as_rocm(state)?;
+        let x_s = asr!(self, x)?;
+        let w_s = asr!(self, w_static)?;
+        let st_s = asr!(self, state)?;
         let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("sconv_static: x ptr".into()))?;
         let mut wptr = w_s.device_ptr.ok_or_else(|| Error::Backend("sconv_static: w ptr".into()))?;
         let mut sptr = st_s.device_ptr.ok_or_else(|| Error::Backend("sconv_static: state ptr".into()))?;
@@ -3533,10 +3547,10 @@ impl RocmDevice {
         k: usize,
         prev_len: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let x_s = as_rocm(x)?;
-        let t_s = as_rocm(taps)?;
-        let w_s = as_rocm(w_static)?;
-        let st_s = as_rocm(state)?;
+        let x_s = asr!(self, x)?;
+        let t_s = asr!(self, taps)?;
+        let w_s = asr!(self, w_static)?;
+        let st_s = asr!(self, state)?;
         let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("sconv_dyn: x ptr".into()))?;
         let mut tptr = t_s.device_ptr.ok_or_else(|| Error::Backend("sconv_dyn: taps ptr".into()))?;
         let mut wptr = w_s.device_ptr.ok_or_else(|| Error::Backend("sconv_dyn: w ptr".into()))?;
@@ -3567,8 +3581,8 @@ impl RocmDevice {
         src: &dyn BackendStorage,
         n_elems: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let d_s = as_rocm(dst)?;
-        let s_s = as_rocm(src)?;
+        let d_s = asr!(self, dst)?;
+        let s_s = asr!(self, src)?;
         let mut dptr = d_s.device_ptr.ok_or_else(|| Error::Backend("add_inplace: dst ptr".into()))?;
         let mut sptr = s_s.device_ptr.ok_or_else(|| Error::Backend("add_inplace: src ptr".into()))?;
         let mut ne = n_elems as i64;
@@ -3591,8 +3605,8 @@ impl RocmDevice {
         seq: usize,
         dim: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let a_s = as_rocm(a)?;
-        let b_s = as_rocm(b)?;
+        let a_s = asr!(self, a)?;
+        let b_s = asr!(self, b)?;
         let mut aptr = a_s.device_ptr.ok_or_else(|| Error::Backend("concat_2d: a ptr".into()))?;
         let mut bptr = b_s.device_ptr.ok_or_else(|| Error::Backend("concat_2d: b ptr".into()))?;
         let out_shape = Shape::new(vec![seq, 2 * dim]);
@@ -3620,10 +3634,10 @@ impl RocmDevice {
         a: &dyn BackendStorage,
         n_elems: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let h_s = as_rocm(h)?;
-        let m_s = as_rocm(m)?;
-        let f_s = as_rocm(f)?;
-        let a_s = as_rocm(a)?;
+        let h_s = asr!(self, h)?;
+        let m_s = asr!(self, m)?;
+        let f_s = asr!(self, f)?;
+        let a_s = asr!(self, a)?;
         let mut hptr = h_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate: h ptr".into()))?;
         let mut mptr = m_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate: m ptr".into()))?;
         let mut fptr = f_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate: f ptr".into()))?;
@@ -3656,10 +3670,10 @@ impl RocmDevice {
         dim: usize,
         eps: f32,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let cur_s = as_rocm(cur)?;
-        let q_s = as_rocm(queries)?;
+        let cur_s = asr!(self, cur)?;
+        let q_s = asr!(self, queries)?;
         let mut stptr: u64 = match states {
-            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("block_attn: states ptr".into()))?,
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("block_attn: states ptr".into()))?,
             None => 0,
         };
         let mut cptr = cur_s.device_ptr.ok_or_else(|| Error::Backend("block_attn: cur ptr".into()))?;

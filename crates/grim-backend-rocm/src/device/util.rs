@@ -148,6 +148,40 @@ pub fn warp_rows_launch(rows: usize) -> (crate::HipDim3, crate::HipDim3) {
     )
 }
 
+/// Residency check (`GRIM_RESIDENCY_CHECK=1`, default on in debug builds):
+/// every device pointer a kernel reads must live on the dispatching device.
+/// A wrong-device read is an async GPU page fault with no named cause; this
+/// turns it into a named error before launch. One cached env read + compare.
+pub fn residency_check_enabled() -> bool {
+    match std::env::var("GRIM_RESIDENCY_CHECK").as_deref() {
+        Ok("0" | "false" | "off") => false,
+        Ok("1" | "true" | "on") => true,
+        _ => cfg!(debug_assertions),
+    }
+}
+
+/// Named error when `storage` lives on another device than `dispatch_ord`.
+pub fn residency_check(op: &str, storage: &dyn BackendStorage, dispatch_ord: usize) -> Result<()> {
+    if !residency_check_enabled() {
+        return Ok(());
+    }
+    let ord = storage.device_ordinal() as usize;
+    residency_check_ord(op, ord, dispatch_ord)
+}
+
+/// Pure ordinal comparison (unit-testable without a GPU storage).
+pub fn residency_check_ord(op: &str, ord: usize, dispatch_ord: usize) -> Result<()> {
+    if !residency_check_enabled() {
+        return Ok(());
+    }
+    if ord != dispatch_ord {
+        return Err(Error::Backend(format!(
+            "residency: {op}: storage ord {ord} != dispatch ord {dispatch_ord}"
+        )));
+    }
+    Ok(())
+}
+
 /// Helper: downcast a `BackendStorage` to `RocmStorage`, returning a
 pub fn as_rocm(s: &dyn BackendStorage) -> Result<&RocmStorage> {
     s.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
@@ -736,5 +770,27 @@ mod ctx_trace_tests {
         assert!(ctx_trace_line("DeviceGuard", 1, 0, false, true).is_none());
         // Flag off silences everything, including ordinal 2.
         assert!(ctx_trace_line("DeviceGuard", 2, 0, true, false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+
+    /// Sequential: these tests share the GRIM_RESIDENCY_CHECK env var.
+    #[test]
+    fn residency_env_and_ord_semantics() {
+        unsafe { std::env::set_var("GRIM_RESIDENCY_CHECK", "1") };
+        assert!(residency_check_enabled());
+        assert!(residency_check_ord("op", 1, 1).is_ok());
+        assert!(residency_check_ord("op", 0, 0).is_ok());
+        let err = residency_check_ord("attn: q", 0, 1).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("residency:"), "msg: {msg}");
+        assert!(msg.contains("ord 0 != dispatch ord 1"), "msg: {msg}");
+        assert!(msg.contains("attn: q"), "msg: {msg}");
+        unsafe { std::env::set_var("GRIM_RESIDENCY_CHECK", "0") };
+        assert!(!residency_check_enabled());
+        assert!(residency_check_ord("op", 5, 1).is_ok());
     }
 }
