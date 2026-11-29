@@ -509,6 +509,11 @@ impl DecodeGraphBuffers {
         ckpt: &RecurrentCheckpoint,
         stream: *mut std::ffi::c_void,
     ) -> Result<()> {
+        // WI-2 probe: does this copy ADVANCE the live state to the speculative
+        // one, or restore a stale snapshot? Sampled before the copy, at the
+        // source, and after — a cheap f32 sum is enough to tell the three apart
+        // at the scale of a whole state tensor.
+        let probe = std::env::var_os("GRIM_MTP_DEBUG").is_some();
         for &(live_ptr, ref backup, bytes, ord) in &ckpt.slots {
             let is_sc = self
                 .sc_state
@@ -532,6 +537,37 @@ impl DecodeGraphBuffers {
                         st,
                     )
                 })?;
+                if probe {
+                    let sum_at = |ptr: u64| -> (f64, usize) {
+                        let n = bytes / 4;
+                        let mut host = vec![0f32; n];
+                        let _g = crate::device::util::DeviceGuard::set(ord as i32);
+                        let st = unsafe {
+                            crate::hipMemcpy(
+                                host.as_mut_ptr() as *mut std::ffi::c_void,
+                                ptr as *const std::ffi::c_void,
+                                bytes,
+                                crate::HipMemcpyKind::DeviceToHost,
+                            )
+                        };
+                        if st != 0 {
+                            return (f64::NAN, 0);
+                        }
+                        let bad = host.iter().filter(|v| !v.is_finite()).count();
+                        (host.iter().map(|&v| v as f64).sum::<f64>(), bad)
+                    };
+                    let (b_sum, b_bad) = sum_at(live_ptr);
+                    let (s_sum, s_bad) = sum_at(snap_ptr);
+                    // The copy above is ASYNC: reading `live` without draining
+                    // the stream reports the pre-copy value and makes the probe
+                    // useless (it "shows" restore and advance identically).
+                    let _ = RocmDevice::shared(ord).synchronize();
+                    let (a_sum, a_bad) = sum_at(live_ptr);
+                    eprintln!(
+                        "[spec-state] ord={ord} bytes={bytes} before={b_sum:.6e}({b_bad} bad) \
+                         src={s_sum:.6e}({s_bad} bad) after={a_sum:.6e}({a_bad} bad)"
+                    );
+                }
             }
         }
         Ok(())
