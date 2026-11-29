@@ -236,6 +236,14 @@ Build:
   (a) **KV-cache bookkeeping is not in the loop at all** — Qwen35 has no `session.kv()`, so every `kv.tentative_append/commit/rollback_to` in the spec wrapper is a `if let Some(kv)` no-op and the trace shows `kv=0` at every step in both arms. The tentative/commit accounting cannot be the cause.
   (b) **The recurrent spec-state commit is not silently skipped** — `[spec-commit] batch=2 fuse_norm_gate=true ckpt_present=true committed=true` on every step. Its two guards do not fire.
   What the streams show instead: MTP-on emits the MTP-off stream **with extra tokens spliced in and rejoining** (off 760,1156,682,**3766**,220,18,23 vs on 760,1156,682,**3106,728**,220,18). So the state is not corrupted — accepted drafts are simply tokens the plain path never emits, which puts the question back on how window 2's row-0 is derived when the context (760,1156,682) is identical to the M=1 arm that argmaxes 3766.
+  **Row-level trace (2026-11-29, `[verify-row]`).** Every window prints its full row-argmax vector next to the drafts:
+  ```
+  window 1: argmax_by_row=[1156, 682]  drafts=[1156]   base=760   <- exact vs M=1
+  window 2: argmax_by_row=[3106, 728]  drafts=[3106]   base=682   <- M=1 says 3766
+  window 3: argmax_by_row=[220, 18]    drafts=[220]    base=728
+  ```
+  Row indexing is consistent (window n's row 1 = window n+1's base), and window 1 is exact — so the batches are not misaligned. Window 2's row 0, over the *same* context (760,1156,682), argmaxes 3106 where a plain M=1 forward says 3766. The defect is therefore the state handed from window 1 to window 2, not the row layout.
+  Concrete suspect: the full-accept branch calls `commit_graph_spec_state` -> `commit_kda_spec_state`, whose body copies the checkpoint's `backup` INTO the live pointer (`hipMemcpyDtoDAsync(backup -> live_ptr)`), i.e. it restores a snapshot rather than advancing the state past the accepted rows. A restore on the *full-accept* path is exactly a one-window-stale recurrent state, which is what a wrong-but-plausible row-0 argmax looks like. NOT yet proven: the next check is a state checksum before/after the commit against the M=1 arm's state at the same position.
   That pins the bug to the step *after* a **fully accepted** window (step 0 accepted 1/1 = verify_len), which is precisely the branch `accepted_count == verify_len` → `publish_m2_graph_hidden_row` + `commit_m2_graph_spec_state`. Step 0 itself is proven exact (KL 0.0 vs M=1), so the state committed by that branch — or the KV rows it leaves behind — is the suspect, not any kernel.
 
 - **2a (needs WI-0b item 3)**: record verify path. If verify runs through M2 graph, 2b/2c target only the eager fallback; say so in Results. If eager, proceed.
