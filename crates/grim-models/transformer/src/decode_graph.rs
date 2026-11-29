@@ -5765,6 +5765,19 @@ impl Qwen35 {
                 g.buffers.commit_kda_spec_state(ckpt, std::ptr::null_mut())?;
             }
         }
+        // WI-2 probe: this is the only place a fully-accepted verify window
+        // hands its recurrent (KDA) state forward. Both guards can make it a
+        // silent no-op, and a no-op here means the next window starts from the
+        // PRE-verify state — which surfaces one step later as a wrong argmax.
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[spec-commit] batch={} fuse_norm_gate={} ckpt_present={} committed={}",
+                g.buffers.batch,
+                fuse_norm_gate,
+                g.buffers.recurrent_ckpt.is_some(),
+                g.buffers.batch == 2 && fuse_norm_gate && g.buffers.recurrent_ckpt.is_some(),
+            );
+        }
         Ok(())
     }
 
