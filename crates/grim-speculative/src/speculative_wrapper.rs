@@ -615,6 +615,27 @@ impl SpeculativeCausalLm {
         if greedy && matches!(target_logits.device(), Device::Rocm(_)) {
             let mut accepted_count = 0usize;
             let base_row = target_row_offset;
+            // WI-2 probe: the batch is [base, draft...], so row r predicts the
+            // token at draft index r, and row `verify_len` is the bonus. Print
+            // every row's argmax next to the drafts so "which row did the
+            // accept compare" is answerable from a run instead of inferred.
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                let mut rows = Vec::with_capacity(verify_len + 1);
+                for r in 0..=verify_len {
+                    match grim_models_transformer::Qwen35::argmax_logits_row(
+                        target_logits,
+                        base_row + r,
+                        vocab_size,
+                    ) {
+                        Ok(a) => rows.push(a),
+                        Err(_) => rows.push(u32::MAX),
+                    }
+                }
+                eprintln!(
+                    "[verify-row] base_row={base_row} argmax_by_row={rows:?} drafts={:?}",
+                    &draft_tokens[..verify_len],
+                );
+            }
             // Reuse ONE device scratch row across the verify loop: the per-row
             // path in `argmax_logits_row` allocates a fresh [1, vocab] storage
             // per row (pool churn per iteration).
