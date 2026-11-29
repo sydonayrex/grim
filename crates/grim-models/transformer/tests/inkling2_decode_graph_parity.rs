@@ -53,6 +53,15 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
+    let dev_map = {
+        let ws_root = std::path::Path::new(
+            "/drive/bigfast/grim/models/Inkling2mini/config.json",
+        );
+        let raw = std::fs::read_to_string(ws_root)?;
+        let v: serde_json::Value = serde_json::from_str(&raw)?;
+        let cfg = Inkling2LoopConfig::from_hf(&v);
+        grim_models_transformer::inkling2_loop::capture_layer_devices(&cfg, 0)
+    };
 
     let prompt: Vec<u32> = vec![
         371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
@@ -123,6 +132,23 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
     model
         .inkling2_forward_capture_step(&mut g, warm_tok, true)
         .expect("warmup 1");
+    // Warmup executes the same math eagerly; if it already diverges, the graph
+    // launch path is not the suspect.
+    if let Ok(w1) = g.read_logits_f32() {
+        eprintln!(
+            "[gate] warmup-vs-eager rel = {:.3e} argmax {} vs {}",
+            rel_diff(&w1, &ref_logits[1]),
+            argmax(&w1),
+            ref_argmax[1]
+        );
+    }
+    // Baseline taps: warmup 1 ran at the same position and token as replay
+    // step 0, so its per-application residuals are the apples-to-apples
+    // reference (warmup 2 and the capture walk run one position later).
+    let eager_dbg = [
+        model.inkling2_read_dbg(0),
+        model.inkling2_read_dbg(1),
+    ];
     model
         .inkling2_forward_capture_step(&mut g, warm_tok, true)
         .expect("warmup 2");
@@ -135,6 +161,10 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
 
     // Replay: position bookkeeping mirrors the driver (current_pos = valid rows).
     g.buffers.current_pos = prompt.len() as u32;
+    // Graph-debug tap: compare the replayed graph's per-application residuals
+    // against the same walk executed eagerly (warmup 1) application by
+    // application, so a divergence names the exact layer.
+    let dbg_hidden = std::env::var_os("GRIM_INKLING2_GRAPH_DBG").is_some();
     let mut graph_argmax: Vec<u32> = Vec::new();
     for step in 0..n_replay {
         let tok = if step == 0 { ref_argmax[0] } else { graph_argmax[step - 1] };
@@ -145,6 +175,73 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
         model.forward_replay(&mut g, tok).expect("replay");
         g.buffers.current_pos += 1;
         let flat = g.read_logits_f32().expect("graph logits");
+        if dbg_hidden && step == 0 {
+            let hidden = 2304usize;
+            let devices = &dev_map;
+            let replay_dbg = [model.inkling2_read_dbg(0), model.inkling2_read_dbg(1)];
+            // Crossing slots live on the CONSUMER device (post-copy value).
+            let consumer = [devices[devices.len() / 2 - 1], devices[devices.len() - 1]];
+            let _ = consumer;
+            // Producer/consumer view of each boundary buffer vs the known-good
+            // eager residual of the application that produced it.
+            let probe = |label: &str, buf: &grim_backend_rocm::RocmStorage, app: usize| {
+                let dev = devices[app];
+                let Some(eh) = eager_dbg[dev].as_ref() else { return };
+                let Ok(v) = grim_tensor::BackendStorage::to_cpu_vec_f32(buf) else { return };
+                if v.len() < hidden || eh.len() < (app + 1) * hidden {
+                    return;
+                }
+                eprintln!(
+                    "[graph-dbg] {label} vs eager app{app} rel={:.3e}",
+                    rel_diff(&v[..hidden], &eh[app * hidden..(app + 1) * hidden])
+                );
+            };
+            probe("boundary_out[0]", &g.buffers.boundary_out[0], 5);
+            probe("layer_input[6]", &g.buffers.layer_input[6], 5);
+            probe("boundary_out[1]", &g.buffers.boundary_out[1], 41);
+            probe("layer_input[42]", &g.buffers.layer_input[42], 41);
+            // Crossing handoff slots: activation (T+0/T+1) and the first
+            // block-state row (T+2/T+3), per device.
+            for (label, slot, dev) in [
+                ("c1.activation", 48usize, devices[48.min(devices.len() - 1)]),
+                ("c1.blocks", 50usize, devices[48.min(devices.len() - 1)]),
+                ("c2.activation", 49usize, devices[devices.len() - 1]),
+                ("c2.blocks", 51usize, devices[devices.len() - 1]),
+            ] {
+                let dev = dev as usize;
+                let (Some(eh), Some(rh)) = (eager_dbg[dev].as_ref(), replay_dbg[dev].as_ref())
+                else { continue };
+                if eh.len() < (slot + 1) * hidden || rh.len() < (slot + 1) * hidden {
+                    continue;
+                }
+                eprintln!(
+                    "[graph-dbg] {label} rel={:.3e}",
+                    rel_diff(
+                        &eh[slot * hidden..(slot + 1) * hidden],
+                        &rh[slot * hidden..(slot + 1) * hidden]
+                    )
+                );
+            }
+            for app in 0..48usize {
+                let dev = devices[app];
+                let (Some(eh), Some(rh)) = (eager_dbg[dev].as_ref(), replay_dbg[dev].as_ref()) else {
+                    continue;
+                };
+                if eh.len() < (app + 1) * hidden || rh.len() < (app + 1) * hidden {
+                    continue;
+                }
+                let r = rel_diff(
+                    &eh[app * hidden..(app + 1) * hidden],
+                    &rh[app * hidden..(app + 1) * hidden],
+                );
+                if r > 1e-3 {
+                    eprintln!(
+                        "[graph-dbg] FIRST divergent application {app} (gpu{dev}): rel={r:.3e}"
+                    );
+                    break;
+                }
+            }
+        }
         graph_argmax.push(argmax(&flat));
         let r = ref_logits.get(step + 1).cloned().unwrap_or_default();
         if !r.is_empty() {

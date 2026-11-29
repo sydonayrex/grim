@@ -112,6 +112,64 @@ fn devlen_kernel_matches_cpu_oracle() {
     assert!(max < 5e-3, "devlen kernel diverged: {max}");
 }
 
+/// Real-model geometry gate: 24 heads / 8 KV heads / 128 head_dim, kv_len 21
+/// at cache_offset 20, d_rel 16, rel extent 1024 and a sliding window of 1024.
+/// Tiny-shape parity (above) does not prove the wave/wavefront behaviour at
+/// blockDim 128 with a non-trivial KV prefix.
+#[test]
+fn devlen_kernel_real_geometry_matches_cpu_oracle() {
+    let dev = match RocmDevice::try_new(0) {
+        Ok(d) => d,
+        Err(e) => { eprintln!("[skipped: no ROCm device: {e:?}]"); return; }
+    };
+    if !grim_backend_rocm::gpu_test_enabled() { eprintln!("[skipped: GRIM_GPU_TEST not set]"); return; }
+
+    let (seq, nh, nkv, hd, d_rel, extent, kv_len, cache_offset, window) =
+        (1usize, 24usize, 8usize, 128usize, 16usize, 1024usize, 21usize, 20usize, Some(1024usize));
+    let mk = |n: usize, seed: u32| -> Vec<f32> {
+        let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(11);
+        (0..n).map(|_| {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            ((s >> 8) as f32 / 8_388_608.0 - 1.0) * 0.05
+        }).collect()
+    };
+    let q = mk(seq * nh * hd, 1);
+    let k = mk(kv_len * nkv * hd, 2);
+    let v = mk(kv_len * nkv * hd, 3);
+    let rq = mk(seq * nh * d_rel, 4);
+    let rp = mk(extent * d_rel, 5);
+    let sinks = mk(seq * nh, 6);
+    let mut scalars = vec![0u8; 8];
+    scalars[0..4].copy_from_slice(&(kv_len as i32).to_le_bytes());
+    scalars[4..8].copy_from_slice(&(cache_offset as i32).to_le_bytes());
+
+    let qd = to_dev(&f32s(&q, &[seq, nh, hd]), &dev);
+    let kd = to_dev(&f32s(&k, &[kv_len, nkv * hd]), &dev);
+    let vd = to_dev(&f32s(&v, &[kv_len, nkv * hd]), &dev);
+    let rqd = to_dev(&f32s(&rq, &[seq, nh, d_rel]), &dev);
+    let rpd = to_dev(&f32s(&rp, &[extent, d_rel]), &dev);
+    let skd = to_dev(&f32s(&sinks, &[seq, nh]), &dev);
+    use grim_tensor::MemoryOps;
+    let sd_bytes = dev.from_cpu_bytes(&scalars, &Shape::new(vec![8]), DType::U8).unwrap();
+    let sd = Tensor::new(std::sync::Arc::from(sd_bytes), Shape::new(vec![8]), DType::U8,
+        grim_tensor::QuantProvenance::default(), grim_tensor::Device::Rocm(dev.ordinal()));
+    let mut out = dev.zeros(&Shape::new(vec![seq, nh * hd]), DType::F32).unwrap();
+    dev.qkv_attention_inkling2_f32_devlen(
+        qd.storage().as_ref(), kd.storage().as_ref(), vd.storage().as_ref(),
+        Some(rqd.storage().as_ref()), Some(rpd.storage().as_ref()), Some(skd.storage().as_ref()),
+        grim_tensor::BackendStorage::device_ptr(sd.storage().as_ref()).unwrap(),
+        out.as_mut(),
+        nkv, 512, window, d_rel, extent, &Shape::new(vec![seq, nh, hd]),
+    ).unwrap();
+    dev.synchronize();
+    let got = grim_tensor::BackendStorage::to_cpu_vec_f32(out.as_ref()).unwrap();
+    let want = oracle(&q, &k, &v, Some(&rq), Some(&rp), Some(&sinks), nh, nkv, hd, seq,
+        kv_len, cache_offset, window, d_rel, extent);
+    let max = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("[devlen-real] maxdiff={max:.3e}");
+    assert!(max < 5e-3, "devlen kernel diverged at real geometry: {max}");
+}
+
 /// Bounds gate for the device-indexed KV append: the decode graph bakes kernel
 /// ARGUMENTS at capture time, so an append whose destination row is a host
 /// constant always writes the capture-time row. The graph path therefore

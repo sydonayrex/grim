@@ -3957,6 +3957,15 @@ impl DecodeGraph {
                             )?;
                         }
                     }
+                    if std::env::var_os("GRIM_BOUNDARY_SYNC").is_some() {
+                        // Diagnostic: drain both streams around the handoff so a
+                        // stale boundary can be attributed to missing ordering
+                        // rather than to the graph contents.
+                        let producer = crate::RocmDevice::shared(s.device);
+                        let consumer_dbg = crate::RocmDevice::shared(n.device);
+                        producer.synchronize();
+                        consumer_dbg.synchronize();
+                    }
                 }
             }
         }
