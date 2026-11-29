@@ -689,8 +689,25 @@ impl RecurrentOps for RocmDevice {
         // knowing which variant produced it. Logged ONCE per process (first
         // scan call) rather than per call: prefill makes one call per layer,
         // and per-call logging would bury the one line that matters.
-        static VARIANT_LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        VARIANT_LOGGED.get_or_init(|| {
+        // One OnceLock PER VARIANT, not one overall. A single lock reports the
+        // first scan call, which in practice is a small warmup (T=16) that
+        // correctly takes v3 — so a run whose prefill used v4 logged
+        // `variant=v3_reg128` and looked like the flag had done nothing. With
+        // one slot per variant the prefill's variant always appears alongside,
+        // and a run that mixes them says so.
+        static SEEN: [std::sync::OnceLock<()>; 4] = [
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        ];
+        let slot = match choice.variant {
+            "v4_wy32" => &SEEN[0],
+            "v3_reg128" => &SEEN[1],
+            "v2" => &SEEN[2],
+            _ => &SEEN[3],
+        };
+        slot.get_or_init(|| {
             eprintln!(
                 "[kda-scan] variant={} kernel={} T={seq_len} gpu={}",
                 choice.variant, choice.kernel, self.gpu_target

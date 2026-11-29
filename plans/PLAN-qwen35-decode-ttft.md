@@ -182,7 +182,28 @@ Two by-products:
 - **The pre-existing v3 gate could not have caught this class either.** Its generator uses a POSITIVE `ssm_a` (`linspace(nv, 0.5, 1.5)`) with `alpha` drifting +0.1/token — an *expansive* recurrence (decay ~13x/step) that only survives because that test runs T=5; at T=128 the same inputs overflow f32 to inf and then NaN. The new file uses the checkpoint's sign (negative `ssm_a`, contractive), which is also what makes a 2048-token comparison meaningful.
 - `long_ctx_bench`'s v3-vs-v4 `rel_L2` never had an oracle to be wrong against.
 
-**Still open for WI-1 (so the flag stays off):** item 4 e2e on the real 27B (hidden cos >= 0.9999 at layers {0,1,2,3,47,63}, KL(v3||v4) <= 1e-3 nats, top-1 >= 99.5%), and the perf gate (v4/v3 median at T=2048). Both need model-level GPU runs.
+**Item 4 — e2e on the real 27B (2026-11-29, gfx1201+gfx1200, 3267-token prompt, greedy, seed 1, `--logprobs 64`).** Two runs differing only in `GRIM_KDA_SCAN_CHUNKED`; the v4 arm logged `variant=v4_wy32 … T=817`, so the chunked scan really served its prefill.
+
+| metric | value | bar | verdict |
+|---|---|---|---|
+| top-1 after prefill | id 760 in both arms (lp -0.001208 / -0.001201) | agree >= 99.5% | **pass** |
+| KL(v3‖v4) / KL(v4‖v3) over top-64 renormalised (mass 0.999995, so the approximation is tight) | **2.80e-6 / 2.73e-6** | <= 1e-3 nats | **pass, 360x under** |
+| 296-token greedy continuation | **diverges at char 35** ("Segment 0 through Segment 37…" vs "0 through 37…") | plausible | **not identical** |
+| TTFT, same prompt | v3 9486 ms | v4 9779 ms | v4 slightly worse (single runs) |
+| per-chunk GDN bucket at seq_len 817 | v3 1626-1635 ms | v4 1663-1676 ms | **no gain, slightly worse** |
+
+The hidden-state bar (cos >= 0.9999 at layers {0,1,2,3,47,63}) is **not** measured: the repo's hidden dumps are decode-step probes keyed to graph replay / `GRIM_EAGER_PROBE`, not a prefill layer dump, so there is no clean way to read those six layers here. Kernel-level cos is 1.00000000, and the logit-level KL above is the strongest e2e evidence available without building that plumbing. Recorded as a gap, not as a pass.
+
+**Perf gate (release, `long_ctx_bench::test_gdn_v4_wy32_vs_v3_and_speed`, 27B geometry, median of 3):**
+
+| T | v3 | v4 | speedup | rel_L2 |
+|---|---|---|---|---|
+| 2048 | 18.67 ms (48L 896.1 ms) | 16.22 ms (48L 778.6 ms) | **1.15x** | 4.58e-4 |
+| 4096 | 40.61 ms (48L 1949.3 ms) | 27.16 ms (48L 1303.9 ms) | **1.49x** | 4.59e-4 |
+
+**This invalidates G1's `>=5x`, and it re-ranks WI-1 down from #1.** Two independent measurements agree: the kernel is 1.15x at 2048 and 1.49x at 4096 — not 5x — and in the live prefill at chunk 817 the GDN bucket is *unchanged to slightly worse* with v4 on. The reason is arithmetic: `[ttft-profile] gdn=` is the whole GDN block (conv, qkv/alpha/beta/gate projections, scan), while the scan alone at T=512 is ~224 ms of a 1630 ms bucket (~14%). A 1.15-1.49x scan therefore buys ~2-5% of that bucket, i.e. ~1-2% of TTFT — below the plan's own 3% drop rule. Corrected ordering at the end of this document.
+
+**Still open for WI-1 (so the flag stays off):** the hidden-state bar (no prefill layer dump exists), a clean multi-prompt e2e (this is one prompt), and a decision on whether a 1-2% TTFT lever is worth the F16 state-dependence at all.
 
 Dispatch is one pure value, `device::device_recurrent::kda_scan_choice(...) -> KdaScanChoice{variant, kernel, grid, block}`, covered by 4 GPU-less unit tests (all five v4 conditions veto individually; v3 needs T>=16; launch geometry per variant). `RocmDevice::gpu_arch()` added so arch-gated rules can be asserted from integration tests. Observability: `[kda-scan] variant=<id> kernel=<symbol> T=<n> gpu=<gfx>`, once per process.
 
@@ -303,6 +324,8 @@ Targets: success = G1-G5 thresholds above; stretch = G2 >= 1.3x, KV bytes -35% w
 | 0a | fused gate-up guard + KV-default docstring | silent wrong-shape path | `fused_gate_up_applies` gate + fail-loud wrapper; unit test green | n/a (no GPU) | 2026-11-29 |
 | 0b | decode ms/tok, TTFT@2k/8k | 4k prompt: TTFT 9714.77 ms, 69.15 ms/tok (eager; graph refused) | 150k profile config: TTFT 718455 ms, 59.21 ms/tok, 1.84 tok/step, 16.9 tok/s | 4k: Q8_1/47-17/1024-chunk/no-MTP/eager · 150k: k8v4/33-31/sparse25/MTP-on/chunk512/replay | 2026-11-29 |
 | 1 | v4 vs f64 oracle @27B geom, T=128..161 + T=2048 | v3 control 6.5e-5 elem / 3.0e-7 state | **v4 out rel_L2 4.1e-5, state 2.15e-4, flat to T=2048 — GREEN** (the 5.0e-1 was a near-zero-element artifact, not a kernel defect) | variant=v4_wy32 kernel=grim_kda_gated_delta_rule_scan_v4_wy32 gpu=gfx1201 | 2026-11-29 |
+| 1e2e | v4 vs v3 on one 27B prefill (3267 tok, greedy) | top-1 id 760 | top-1 still 760, KL 2.80e-6 (bar 1e-3); **continuation diverges at char 35**; TTFT 9486 -> 9779 ms | v3/v4 scan, 47-17 placement, eager decode, chunk 1024 | 2026-11-29 |
+| 1perf | v4 vs v3 scan, release, 27B geom | T=2048 18.67 ms, T=4096 40.61 ms | **1.15x @2048, 1.49x @4096** (rel_L2 4.6e-4) — **not the >=5x G1 assumed**; live GDN bucket at chunk 817 unchanged/slightly worse | variant=v4_wy32 gfx1201 | 2026-11-29 |
 | 2 | accept a, e, d, S | | | | |
 | 2b | verify-window device syncs per step | 44 (1 per GDN layer, seq_len=2) | 0; 20/20 stress runs green with GRIM_RESIDENCY_CHECK=1 | eager + MTP-on path; gfx1201+gfx1200 | 2026-11-29 |
 | 3 | tok/s @4k/32k/200k per KV fmt | | | | |
@@ -341,3 +364,27 @@ Method: for each planned edit, walk callers -> callee -> allocator/stream/VRAM e
 | T9 | R | `run.rs` `planned_kv_arena_per_card_mb` | Maps only f16/f32/k8v4; int4/whitecrow/int8 -> Q8_1 size. Over-reserves, caps ctx lower than needed. | If WI-3 picks INT4/WhiteCrow, extend mapping. |
 
 Traced clean (no break): WI-0a (single caller L2032, `seq_len` in scope); WI-1 kernel tail (`c_len` handled in v4 loop); WI-2 VRAM (`nextn_reserve_bytes` already in planner); WI-5 bridge memory at chunk 512 (131 KB x 512 = 67 MB).
+
+---
+
+## 12. Corrected ordering (2026-11-29, after measurement)
+
+Written after WI-0b item 5 and WI-1's gates reported. It replaces the order in §5, which was
+derived from math bounds rather than numbers.
+
+1. **WI-1 is no longer #1.** Measured 1.15x (T=2048) / 1.49x (T=4096) on the scan, and no change
+   in the live GDN bucket at chunk 817. The scan is ~14% of that bucket, so the ceiling is ~1-2%
+   of TTFT. Keep the gate and the kernel; do not spend another pass on it before the item below.
+2. **Fix the 27B decode graph capture.** On this box every 27B decode is eager ("card 0
+   over-committed … before decode-graph capture", 0.00-0.27 GB free) because the KV arena sizes
+   itself to fill the budget and ignores `GRIM_KV_CACHE_LEN`. That is a decode-wide loss — 69 ms/tok
+   eager vs whatever replay gives — larger than every prefill lever in this plan, and it is the
+   precondition for trusting any decode number in the ledger.
+3. **Profile the GDN *block*, not the scan.** §4's WI-1 item 7 (split S rows, token-parallel
+   epilogue) targets the scan; the bucket says the other ~86% is conv + four projections. Profile
+   those before writing more scan work.
+4. **WI-2a (clean MTP A/B)** — the only lever with a measured signal so far: 1.84 tok/step, S ≈ 1.17x.
+   Also the only one that needs no new kernel.
+5. **WI-4, re-scoped by the inventory:** `gdn.alpha`+`gdn.beta` (uniform Q8_0) is the one fusion with
+   no quant-type gate; FFN gate/up is mixed in 6-7 types per projection and mostly cannot fuse.
+6. WI-5 prefix reuse, WI-3 KV sweep, WI-6 S1/S2/S3, WI-7 — unchanged, still behind the above.
