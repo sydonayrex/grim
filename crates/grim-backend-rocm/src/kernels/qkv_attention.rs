@@ -10544,6 +10544,28 @@ extern "C" __global__ void grim_inkling2_attn_f32_devlen(
     }
     out[((long long)qi * nq + h) * hd + tid] = acc;
 }
+
+extern "C" __global__ void grim_kv_append_f32_devidx(
+    const float* __restrict__ k_src,   // [seq, stride]
+    const float* __restrict__ v_src,   // [seq, stride]
+    float* __restrict__ k_dst,         // [cap, stride]
+    float* __restrict__ v_dst,         // [cap, stride]
+    const int* __restrict__ scalars,   // [1] = destination row (= cache_offset)
+    int stride, int seq
+) {
+    // Decode-graph KV append: the destination row must come from DEVICE memory
+    // because a captured kernel's arguments are frozen at capture time, so a
+    // host-side row constant would rewrite the same arena row on every replay.
+    const int row = scalars[1];
+    for (int i = blockIdx.x; i < seq; i += gridDim.x) {
+        const long long src_off = (long long)i * stride;
+        const long long dst_off = (long long)(row + i) * stride;
+        for (int j = threadIdx.x; j < stride; j += blockDim.x) {
+            k_dst[dst_off + j] = k_src[src_off + j];
+            v_dst[dst_off + j] = v_src[src_off + j];
+        }
+    }
+}
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16493,4 +16515,64 @@ mod kv_arena_dtype_tests {
             "int8 attention must publish out_sum for LSE merge"
         );
     }
+}
+
+/// Device-row KV append for decode-graph replay: copies `seq` f32 rows of K and
+/// V into the arena at the row held in `scalars[1]` (the stepped cache_offset),
+/// so a captured graph appends at the live position instead of the capture-time
+/// one. `dst_cap_rows` is only used to validate the target range.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_kv_append_f32_devidx(
+    dev: &crate::RocmDevice,
+    k_src: &dyn BackendStorage,
+    v_src: &dyn BackendStorage,
+    k_dst: &dyn BackendStorage,
+    v_dst: &dyn BackendStorage,
+    scalars_ptr: u64,
+    dst_cap_rows: usize,
+    stride: usize,
+    seq: usize,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    use crate::memory::storage::RocmStorage;
+    let grab = |s: &dyn BackendStorage, name: &str| -> Result<u64, crate::Error> {
+        s.as_any()
+            .downcast_ref::<RocmStorage>()
+            .and_then(|r| r.device_ptr)
+            .ok_or_else(|| crate::Error::Backend(format!("kv_append_devidx: {name} not a GPU buffer")))
+    };
+    if scalars_ptr == 0 {
+        return Err(crate::Error::Backend("kv_append_devidx: null scalars".into()));
+    }
+    let mut ksp = grab(k_src, "k_src")?;
+    let mut vsp = grab(v_src, "v_src")?;
+    let mut kdp = grab(k_dst, "k_dst")?;
+    let mut vdp = grab(v_dst, "v_dst")?;
+    let mut scp = scalars_ptr;
+    let mut stride_i = stride as i32;
+    let mut seq_i = seq as i32;
+    if seq > dst_cap_rows {
+        return Err(crate::Error::Backend(format!(
+            "kv_append_devidx: seq {seq} exceeds arena cap {dst_cap_rows}"
+        )));
+    }
+    let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
+    for (name, p) in [("k_src", ksp), ("v_src", vsp), ("k_dst", kdp), ("v_dst", vdp), ("scalars", scp)] {
+        crate::device::util::residency_check_raw_ptr(name, p, dev.ordinal as usize)?;
+    }
+    let grid = crate::HipDim3::new(seq.max(1) as u32, 1, 1);
+    let block = crate::HipDim3::new(256, 1, 1);
+    dev.launch_compute_kernel(
+        "grim_kv_append_f32_devidx",
+        grid,
+        block,
+        &mut [
+            arg(&mut ksp),
+            arg(&mut vsp),
+            arg(&mut kdp),
+            arg(&mut vdp),
+            arg(&mut scp),
+            arg(&mut stride_i),
+            arg(&mut seq_i),
+        ],
+    )
 }
