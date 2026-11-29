@@ -152,6 +152,16 @@ pub fn copy_route(
     route: RouteLink,
     stream: *mut c_void,
 ) -> Result<()> {
+    // Same-device: a plain stream-ordered DtoD async copy. `hipMemcpyPeerAsync`
+    // is NOT captured into a HIP graph (it executes once and vanishes), so the
+    // peer path silently no-ops on every replay; `hipMemcpyAsync(DeviceToDevice)`
+    // becomes a memcpy node.
+    if src_device == dst_device {
+        let _guard = crate::device::util::DeviceGuard::set(src_device);
+        return crate::device::helpers::check_hip("copy_route: same-device D2D", unsafe {
+            hipMemcpyAsync(dst_ptr, src_ptr, len, HipMemcpyKind::DeviceToDevice, stream)
+        });
+    }
     match route {
         RouteLink::PeerDirect => {
             if crate::rccl::p2p_memcpy_async(dst_ptr, dst_device, src_ptr, src_device, len, stream)

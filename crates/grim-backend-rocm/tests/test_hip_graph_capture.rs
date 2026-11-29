@@ -552,3 +552,52 @@ fn graph_replay_attention_matches_eager_after_inplace_mutation() -> TestResult {
     Ok(())
 }
 
+
+/// `copy_via_route` must be recorded INTO the graph.
+///
+/// It issues its copy on a stream chosen internally; a pooled (non-capture)
+/// stream runs the copy once at capture time and leaves nothing in the graph,
+/// so every replay silently skips it. Measured impact: inkling2's loop-segment
+/// MoE does four of these copies per token and the replayed graph then adds an
+/// unfilled buffer (replay rel error 3.0e-1 vs eager, warmup exact).
+///
+/// RED before the fix (replay leaves the destination at its post-capture
+/// value), GREEN once the copy lands on the active capture stream.
+#[test]
+#[ignore]
+fn test_hip_graph_copy_via_route_is_recorded_under_capture() -> TestResult {
+    use grim_tensor::backend::BackendStorage;
+    let _lock = GRAPH_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(dev) = gpu_device() else {
+        eprintln!("[test] ROCm GPU test skipped (no GPU or not enabled)");
+        return Ok(());
+    };
+    let graph_key = "copy-via-route-capture";
+    let shape = Shape::from_slice(&[8]);
+    let a = dev.zeros(&shape, DType::F32)?;
+    let b = dev.zeros(&shape, DType::F32)?;
+    dev.write_f32_into(a.as_ref(), &[1.0f32; 8])?;
+    dev.synchronize();
+    let a_ptr = BackendStorage::device_ptr(a.as_ref()).expect("a ptr") as *const std::ffi::c_void;
+    let b_ptr = BackendStorage::device_ptr(b.as_ref()).expect("b ptr") as *mut std::ffi::c_void;
+
+    dev.begin_graph_capture(graph_key)?;
+    dev.copy_via_route(dev.ordinal() as i32, dev.ordinal() as i32, a_ptr, b_ptr, 8 * 4)?;
+    dev.end_graph_capture(graph_key)?;
+
+    // Mutate both operands AFTER capture: only a recorded copy can reproduce a.
+    dev.write_f32_into(a.as_ref(), &[2.0f32; 8])?;
+    dev.write_f32_into(b.as_ref(), &[99.0f32; 8])?;
+    dev.synchronize();
+    assert!(dev.replay_graph(graph_key)?, "graph must be captured");
+    dev.synchronize();
+
+    let got = b.to_cpu_vec_f32()?;
+    assert!(
+        got.iter().all(|v| (v - 2.0).abs() < 1e-6),
+        "copy_via_route was not recorded into the graph (b={got:?})"
+    );
+    dev.drop_captured_graph(graph_key)?;
+    eprintln!("[graph-copy-route] replay refreshed the destination from the source");
+    Ok(())
+}
