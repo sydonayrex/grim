@@ -175,6 +175,12 @@ pub fn residency_check_ord(op: &str, ord: usize, dispatch_ord: usize) -> Result<
         return Ok(());
     }
     if ord != dispatch_ord {
+        if std::env::var_os("GRIM_RESIDENCY_TRACE").is_some() {
+            eprintln!(
+                "[residency] {op}: ord {ord} != dispatch {dispatch_ord} bt={:?}",
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
         return Err(Error::Backend(format!(
             "residency: {op}: storage ord {ord} != dispatch ord {dispatch_ord}"
         )));
