@@ -584,3 +584,80 @@ fn v4_error_localization() {
         );
     }
 }
+
+/// The MTP verify window runs T=2 through the SCAN kernel, while a sequential
+/// decode step runs the BATCHED step kernel. This compares them head to head at
+/// the 27B's geometry, on the same token, from the same state — the comparison
+/// nothing had made, and the one the MTP losslessness failure turns on.
+///
+/// At T=2 the scan dispatch takes `v2` (below both the 16-row v3 gate and the
+/// 128-row chunked gate), so "same math, different kernel" is the whole claim.
+#[test]
+fn scan_two_tokens_agrees_with_one_batched_step() {
+    let _env = chunked_scan_guard();
+    let Some(dev) = gpu_device() else { return };
+    let t = 2usize;
+    let inp = make_inputs(t);
+
+    // Arm A: the verify shape — one scan call over two tokens.
+    let mut state_scan = inp.seed.clone();
+    let scan_out = run_chunk(&dev, &inp, 0, t, &mut state_scan, true);
+    let scan_row0 = &scan_out[0..NV * D];
+
+    // Arm B: the decode shape — one batched step, same token, same seed state.
+    let state_buf = upload(&dev, &inp.seed, Shape::new(vec![NV, D, D]));
+    let z_row = upload(&dev, &inp.z[0..NV * D], Shape::new(vec![1, NV * D]));
+    let (step_out, h) = dev
+        .kda_gated_delta_rule_batched(
+            upload(&dev, &inp.conv[0..CONV_DIM], Shape::new(vec![1, CONV_DIM])).as_ref(),
+            upload(&dev, &inp.alpha[0..NV], Shape::new(vec![1, NV])).as_ref(),
+            upload(&dev, &inp.beta[0..NV], Shape::new(vec![1, NV])).as_ref(),
+            upload(&dev, &inp.dt_bias, Shape::new(vec![NV])).as_ref(),
+            upload(&dev, &inp.ssm_a, Shape::new(vec![NV])).as_ref(),
+            upload(&dev, &inp.norm_w, Shape::new(vec![D])).as_ref(),
+            Some(z_row.as_ref()),
+            state_buf.as_ref(),
+            NV,
+            NK,
+            D,
+            EPS,
+            &Shape::new(vec![1, NV * D]),
+        )
+        .expect("batched step");
+    h.synchronize().expect("sync");
+    let step_row0 = step_out.to_cpu_vec_f32().expect("read");
+
+    // Both against the f64 oracle, and against each other.
+    let (want, _) = oracle(&inp, t, true);
+    let want0 = &want[0..NV * D];
+    let scan_l2 = rel_l2(scan_row0, want0);
+    let step_l2 = rel_l2(&step_row0, want0);
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for (a, b) in scan_row0.iter().zip(step_row0.iter()) {
+        let d = *a as f64 - *b as f64;
+        num += d * d;
+        den += (*b as f64) * (*b as f64);
+    }
+    let cross = (num / den.max(1e-30)).sqrt();
+    let flip = {
+        let am = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &x)| {
+                    if x > bv { (i, x) } else { (bi, bv) }
+                })
+                .0
+        };
+        am(scan_row0) != am(&step_row0)
+    };
+    eprintln!(
+        "[scan-vs-step] T=2 first row: scan rel_L2 {scan_l2:.3e} | batched step rel_L2 {step_l2:.3e} \
+         | scan-vs-step {cross:.3e} | argmax flips: {flip}"
+    );
+    assert!(
+        cross < 1e-3,
+        "the verify shape (scan, T=2) and the decode shape (batched, T=1) disagree by {cross:.3e} \
+         on the same token; scan={scan_l2:.3e} step={step_l2:.3e} vs the f64 oracle"
+    );
+}
