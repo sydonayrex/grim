@@ -193,6 +193,16 @@ impl RocmStorage {
         // pool reuse could hand a baked kernel pointer to someone else — the
         // carved arena is owned by the graph for its whole lifetime and every
         // carve is `alias: true` so drops never free back into the pool.
+        // Strict capture mode: while a scratch arena is armed for this
+        // ordinal, every allocation must carve (never hit the caching
+        // allocator — an in-bracket hipMalloc poisons the graph).
+        let carve_strict = capture_scratch_armed_for(ordinal)
+            && std::env::var("GRIM_CAPTURE_SCRATCH_STRICT").as_deref() != Ok("0");
+        if carve_strict && capture_scratch_carve_peek(bytes, ordinal).is_none() {
+            return Err(Error::Backend(format!(
+                "residency: capture scratch carve mismatch: alloc ord {ordinal} has no armed arena room (bytes {bytes})"
+            )));
+        }
         if let Some(carved) = capture_scratch_carve(bytes, ordinal) {
             return Ok(RocmStorage {
                 uid: next_storage_uid(),
@@ -1215,4 +1225,67 @@ fn capture_scratch_carve(bytes: usize, ordinal: usize) -> Option<u64> {
     let carve = s.ptr + s.offset as u64;
     s.offset += aligned;
     Some(carve)
+}
+
+fn capture_scratch_armed_for(ordinal: usize) -> bool {
+    CAPTURE_SCRATCH
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.ordinal == ordinal)
+        .unwrap_or(false)
+}
+
+/// Peek: would the carve succeed? Returns the pointer without consuming.
+fn capture_scratch_carve_peek(bytes: usize, ordinal: usize) -> Option<u64> {
+    let g = CAPTURE_SCRATCH.lock().unwrap();
+    let s = g.as_ref()?;
+    if s.ordinal != ordinal || s.offset + bytes > s.total {
+        return None;
+    }
+    Some(s.ptr + s.offset as u64)
+}
+
+#[cfg(test)]
+mod capture_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn capture_scratch_arm_carve_consume_cycle() {
+        // simulate: arm 1 KiB arena on ordinal 2
+        capture_scratch_arm(0x_1000_0000, 1024, 2);
+        // carve 256 -> offset advances
+        let a = capture_scratch_carve(256, 2).expect("first carve");
+        assert_eq!(a, 0x_1000_0000);
+        // peek next carve lands after 256-byte alignment
+        let peeked = capture_scratch_carve_peek(256, 2).expect("peek");
+        assert_eq!(peeked, 0x_1000_0000 + 256);
+        // consume it
+        let b = capture_scratch_carve(256, 2).expect("second carve");
+        assert_eq!(b, 0x_1000_0000 + 256);
+        // armed_for matches only this ordinal
+        assert!(capture_scratch_armed_for(2));
+        assert!(!capture_scratch_armed_for(0));
+        capture_scratch_disarm();
+        assert!(!capture_scratch_armed_for(2));
+        // disarmed -> carve None
+        assert!(capture_scratch_carve(256, 2).is_none());
+    }
+
+    #[test]
+    fn capture_scratch_exhaustion_returns_none() {
+        capture_scratch_arm(0x_2000_0000, 512, 3);
+        assert!(capture_scratch_carve_peek(600, 3).is_none());
+        assert!(capture_scratch_carve(600, 3).is_none());
+        capture_scratch_disarm();
+    }
+
+    #[test]
+    fn capture_scratch_ordinal_mismatch_returns_none() {
+        capture_scratch_arm(0x_3000_0000, 1024, 4);
+        assert!(capture_scratch_carve_peek(64, 5).is_none());
+        assert!(capture_scratch_carve(64, 5).is_none());
+        assert!(capture_scratch_carve_peek(64, 0).is_none());
+        capture_scratch_disarm();
+    }
 }

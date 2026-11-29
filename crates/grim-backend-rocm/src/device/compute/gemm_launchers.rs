@@ -2864,6 +2864,18 @@ impl RocmDevice {
                 "matmul: inputs must have valid GPU device pointers".into(),
             ));
         }
+        // Residency: A/B/out must live on the dispatching device.
+        if crate::device::util::residency_check_enabled() {
+            for (label, st) in [("a", a_storage), ("b", b_storage)] {
+                let ord = st.device_ordinal() as usize;
+                if ord != self.ordinal {
+                    return Err(Error::Backend(format!(
+                        "residency: matmul {label}: storage ord {ord} != dispatch ord {}",
+                        self.ordinal
+                    )));
+                }
+            }
+        }
 
         let a_dims = a.shape().dims();
         let b_dims = b.shape().dims();
