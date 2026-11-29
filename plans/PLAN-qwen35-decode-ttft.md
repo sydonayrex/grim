@@ -380,6 +380,35 @@ derived from math bounds rather than numbers.
    itself to fill the budget and ignores `GRIM_KV_CACHE_LEN`. That is a decode-wide loss — 69 ms/tok
    eager vs whatever replay gives — larger than every prefill lever in this plan, and it is the
    precondition for trusting any decode number in the ledger.
+
+   **RESOLVED 2026-11-29 (recipe, not a one-line fix).** Two separate causes, both now measured:
+
+   (a) *An explicit capacity never reached the arena.* The arena is sized from `GRIM_CONTEXT`
+   (grim-core `env_config`); `GRIM_KV_CACHE_LEN` is only the decode graph's row capacity. So
+   `GRIM_KV_CACHE_LEN=32768` reserved a 212992-row arena (7.9 GB), ate every free byte and the graph
+   refused to capture. `run::arena_ctx_from_explicit_capacity` now propagates an *explicit* capacity
+   into `GRIM_CONTEXT` (auto-resolution deliberately does not, so server contexts are not capped),
+   with a unit test.
+
+   (b) *The capacity-aware 47/17 placement starves card 0.* Bounding the arena to 32k was not
+   enough on its own: with the graph's own row buffers at 32768 the run still reported 0.00 GB free
+   on card 0. The profile's own 33,31 split captures.
+
+   Measured matrix (27B Q4_K_M, 3267-token prompt, greedy, one run each):
+
+   | arena rows (`GRIM_CONTEXT`) | split | capture | TTFT | decode |
+   |---|---|---|---|---|
+   | 208896 (advertised default) | 47/17 | no — eager | 9714.77 ms | 69.15 ms/tok |
+   | 212992 (`GRIM_KV_CACHE_LEN=32768`, before the fix = ignored) | 47/17 | no — eager | 12557.10 ms | 70.62 ms/tok |
+   | 32768 | 47/17 | **yes** (`zero-copy adopted 200.9 MiB`) | 9742.07 ms | 59.60 ms/tok |
+   | 32768 via `GRIM_KV_CACHE_LEN` (fix on) | 47/17 | no — 0.00 GB free | — | 70.20 ms/tok |
+   | 32768 via `GRIM_KV_CACHE_LEN` (fix on) | **33/31** | **yes** (`adopted 1152.0 MiB`) | **8341.41 ms** | 61.04 ms/tok |
+
+   So: bound the arena *and* balance the split. Two further consequences worth carrying:
+   - **decode 69.15 -> 59.6-61.0 ms/tok (~13%) is available today** just by capturing the graph, on a
+     short prompt, before any of this plan's kernels change.
+   - **TTFT 9714.77 -> 8341.41 ms (-14%) comes from the split alone**, because 47/17 puts 47 layers
+     on the tighter card. The capacity-aware placement is not load-balancing; it is filling.
 3. **Profile the GDN *block*, not the scan.** §4's WI-1 item 7 (split S rows, token-parallel
    epilogue) targets the scan; the bucket says the other ~86% is conv + four projections. Profile
    those before writing more scan work.
