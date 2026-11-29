@@ -1539,6 +1539,14 @@ impl SpeculativeCausalLm {
                 let batched_res = if verify_len >= 1 {
                     let base_tok = input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32;
                     let base_pos = session.current_pos() as u32;
+                    // WI-2 probe: the position the verify window is told it is
+                    // at. If window 2 enters at the wrong pos, row 0 answers a
+                    // different question than the M=1 arm did.
+                    if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                        eprintln!(
+                            "[window] base_tok={base_tok} base_pos={base_pos} verify_len={verify_len}"
+                        );
+                    }
                     let mut batch_toks = Vec::with_capacity(1 + verify_len);
                     batch_toks.push(base_tok);
                     batch_toks.extend_from_slice(&draft_block.tokens[..verify_len]);
@@ -1649,6 +1657,14 @@ impl SpeculativeCausalLm {
                             }
                         }
                         session.advance_pos(1 + accepted_count);
+                        // WI-2 probe: where the next window resumes.
+                        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                            eprintln!(
+                                "[advance] by={} to={} accepted={accepted_count}",
+                                1 + accepted_count,
+                                session.current_pos(),
+                            );
+                        }
                     }
                     if let Some(kv) = session.kv_mut() {
                         kv.commit(accepted_count)?;
