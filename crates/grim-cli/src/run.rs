@@ -2030,6 +2030,10 @@ pub async fn cmd_run(
     }
 
     if matches!(device, Device::Rocm(_)) {
+        // Captured BEFORE the auto-resolution below writes GRIM_KV_CACHE_LEN:
+        // only a capacity the user actually asked for may bound the KV arena
+        // (see `arena_ctx_from_explicit_capacity` for the measurement).
+        let explicit_capacity = std::env::var("GRIM_KV_CACHE_LEN").ok();
         let (d0_free_raw, _, _) = grim_backend_rocm::vram_info_detailed(0);
         let (d1_free_raw, _, _) = grim_backend_rocm::vram_info_detailed(1);
         let safety_floor_bytes = 512 * 1024 * 1024u64; // 512 MB floor
@@ -2108,6 +2112,20 @@ pub async fn cmd_run(
                 "[dynamic-kv] Dynamic capacity resolved: GRIM_KV_CACHE_LEN={} (max fit {} tokens)",
                 resolved_cap, max_fit_capacity
             );
+        }
+
+        if let Some(ctx) = arena_ctx_from_explicit_capacity(
+            explicit_capacity.as_deref(),
+            std::env::var("GRIM_CONTEXT").ok().as_deref(),
+        ) {
+            eprintln!(
+                "[dynamic-kv] GRIM_KV_CACHE_LEN={ctx} is explicit -> bounding the KV arena with \
+                 GRIM_CONTEXT={ctx} (the arena is sized from GRIM_CONTEXT, not from the graph's \
+                 row capacity; leaving it at the advertised context reserves every free byte and \
+                 blocks decode-graph capture)"
+            );
+            // SAFETY: single-threaded startup path, before any model is loaded.
+            unsafe { std::env::set_var("GRIM_CONTEXT", ctx.to_string()) };
         }
     }
 
@@ -4437,9 +4455,73 @@ pub async fn cmd_run_interactive(
     }
 }
 
+/// Should the Qwen35 KV arena inherit the user's explicit decode-graph
+/// capacity?
+///
+/// The arena is sized from `GRIM_CONTEXT` (grim-core `env_config`), while
+/// `GRIM_KV_CACHE_LEN` is the decode graph's row capacity. They are different
+/// quantities, so asking for a smaller capacity used to leave the arena at the
+/// model's FULL advertised context: it reserves every free byte, leaves less
+/// than the 0.52 GB the graph needs to capture, and the whole run silently
+/// falls back to eager decode. Measured on 27B Q4_K_M dual-RDNA4 — arena at the
+/// advertised 208896 rows: eager, 69.15 ms/tok; arena bounded to 32768: replay
+/// active, 59.60 ms/tok.
+///
+/// Only an EXPLICIT `GRIM_KV_CACHE_LEN` is inherited. The CLI also writes that
+/// variable when it auto-resolves a capacity, and inheriting the auto value
+/// would cap contexts the user never asked to cap (server sessions grow past a
+/// single request's budget). An explicit `GRIM_CONTEXT` always wins.
+pub(crate) fn arena_ctx_from_explicit_capacity(
+    user_capacity: Option<&str>,
+    context: Option<&str>,
+) -> Option<usize> {
+    if context.is_some() {
+        return None;
+    }
+    user_capacity
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|c| *c > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WI-0b follow-up (PLAN-qwen35-decode-ttft §12 item 2): an explicit
+    /// capacity must reach the KV ARENA, not just the decode graph.
+    ///
+    /// The arena is sized from `GRIM_CONTEXT`; `GRIM_KV_CACHE_LEN` is the
+    /// graph's row capacity. With the two unrelated, asking for a smaller
+    /// capacity left the arena reserving the model's FULL advertised context,
+    /// which eats every free byte and leaves less than the 0.52 GB the decode
+    /// graph needs to capture — so the run silently fell back to eager decode.
+    /// Measured on 27B Q4_K_M dual-RDNA4: arena at the advertised 208896 rows
+    /// -> eager, 69.15 ms/tok; arena bounded to 32768 -> replay active,
+    /// 59.60 ms/tok.
+    ///
+    /// Only an EXPLICIT `GRIM_KV_CACHE_LEN` is inherited: the CLI writes that
+    /// variable itself when it auto-resolves a capacity, and inheriting the
+    /// auto value would cap contexts the user never asked to cap (server
+    /// sessions). An explicit `GRIM_CONTEXT` always wins.
+    #[test]
+    fn explicit_capacity_bounds_the_arena_but_auto_resolution_does_not() {
+        // Explicit capacity, no explicit context -> the arena follows it.
+        assert_eq!(
+            arena_ctx_from_explicit_capacity(Some("32768"), None),
+            Some(32768)
+        );
+        // Auto-resolved (the CLI wrote it) -> leave the arena alone.
+        assert_eq!(arena_ctx_from_explicit_capacity(None, None), None);
+        // Explicit context beats the capacity, both ways.
+        assert_eq!(
+            arena_ctx_from_explicit_capacity(Some("32768"), Some("131072")),
+            None
+        );
+        // Junk and zero must not become a zero-row arena.
+        assert_eq!(arena_ctx_from_explicit_capacity(Some("banana"), None), None);
+        assert_eq!(arena_ctx_from_explicit_capacity(Some("0"), None), None);
+        assert_eq!(arena_ctx_from_explicit_capacity(Some(" 4096 "), None), Some(4096));
+    }
 
     /// >=128k auto-profile: fires on 2x RDNA4 with clean env, correct contents.
     #[test]
