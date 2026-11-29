@@ -9368,8 +9368,10 @@ extern "C" __global__ void grim_dot4_q6k_q81_gemv_ref(
 }
 
 
-// ─── Phase 4.5b: W4A4 sudot8 GEMV (dot8-insts, RDNA4 gfx1200/gfx1201) ────────
-#if defined(__gfx1200__) || defined(__gfx1201__)
+// ─── Phase 4.5b: W4A4 dot8 GEMV (gfx12 sudot8, RDNA2 udot8 decomposition) ────
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || \
+    defined(__gfx1036__) || defined(__gfx1200__) || defined(__gfx1201__)
 
 __device__ __forceinline__ float grim_bf16_to_float(unsigned short h) {
     unsigned int bits = ((unsigned int)h) << 16;
@@ -9378,12 +9380,29 @@ __device__ __forceinline__ float grim_bf16_to_float(unsigned short h) {
     return f;
 }
 
+// Mixed-sign 4-bit dot: A nibbles are signed [-8,7], B nibbles unsigned [0,15].
+// gfx12 has V_DOT8_I32_IU4 (sudot8). RDNA2 has V_DOT8_I32_I4 / V_DOT8_U32_U4
+// but NOT the mixed-sign form: read A as unsigned and subtract 16 times the
+// dot of A's nibble-sign bits with B, i.e. signed_a = unsigned_a - 16*bit3(a).
+// Integer math only, so this is exact for every nibble pair.
+__device__ __forceinline__ int grim_w4a4_dot8(unsigned int a_word, unsigned int b_word, int acc) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot8(true, a_word, false, b_word, acc, false);
+#else
+    const unsigned int a_unsigned = a_word;
+    const unsigned int a_high = (a_word >> 3) & 0x11111111u;
+    return acc
+        + (int)__builtin_amdgcn_udot8(a_unsigned, b_word, 0u, false)
+        - 16 * (int)__builtin_amdgcn_udot8(a_high, b_word, 0u, false);
+#endif
+}
+
 #define GRIM_U4_GROUP_SIZE 128
 
 // Quantize A [M, K] -> packed SIGNED-symmetric 4-bit nibbles + scale + sum of
 // codes per 128-element group.
 // 128 floats -> 16 uint32 words (each word packs 8 signed 4-bit nibbles
-// little-endian, two's complement; the sudot8 consumer reads A signed).
+// little-endian, two's complement; the dot8 consumer reads A signed).
 extern "C" __global__ void grim_quantize_u4_group128(
     const float* __restrict__ src,
     unsigned int* __restrict__ dst_codes,
@@ -9421,7 +9440,7 @@ extern "C" __global__ void grim_quantize_u4_group128(
     // packing below is bit-identical either way -- (unsigned char) of a
     // negative signed char is modulo 256 -- so only the range and the scale
     // change, not the layout. -8 is never emitted (symmetric range); the
-    // sudot8 consumer reads A signed (see grim_dot8_w4a4_gemv).
+    // dot8 consumer reads A signed (see grim_dot8_w4a4_gemv).
     signed char q0 = (signed char)fminf(fmaxf(__builtin_roundf(v0 * inv_d), -8.0f), 7.0f);
     signed char q1 = (signed char)fminf(fmaxf(__builtin_roundf(v1 * inv_d), -8.0f), 7.0f);
     signed char q2 = (signed char)fminf(fmaxf(__builtin_roundf(v2 * inv_d), -8.0f), 7.0f);
@@ -9517,7 +9536,7 @@ extern "C" __global__ void grim_dot8_w4a4_gemv(
                 unsigned int b_word = b_grp[w];
                 // A signed (symmetric [-8, 7] nibbles), B unsigned (0-15 with
                 // zero point): the mixed-sign dot the W4A4 format requires.
-                iacc = __builtin_amdgcn_sudot8(true, a_word, false, b_word, iacc, false);
+                iacc = grim_w4a4_dot8(a_word, b_word, iacc);
             }
 
             // Two-dot zero-point algebraic formulation:
@@ -9628,8 +9647,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot8_w4a4_gemv_v5(
                 int iacc = 0;
                 #pragma unroll
                 for (int v = 0; v < 8; v++) {
-                    iacc = __builtin_amdgcn_sudot8(true, aw[v * 2 + 0], false, bv[j][v].x, iacc, false);
-                    iacc = __builtin_amdgcn_sudot8(true, aw[v * 2 + 1], false, bv[j][v].y, iacc, false);
+                    iacc = grim_w4a4_dot8(aw[v * 2 + 0], bv[j][v].x, iacc);
+                    iacc = grim_w4a4_dot8(aw[v * 2 + 1], bv[j][v].y, iacc);
                 }
                 facc[j] += d_a * d_b * (float)(iacc - z_b * sum_qa);
             }
@@ -9656,9 +9675,9 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot8_w4a4_gemv_v5(
 }
 
 
-// WhiteCrow v6: Multi-Row (R=2) sudot8 GEMV:
+// WhiteCrow v6: Multi-Row (R=2) dot8 GEMV:
 // Processes 2 activation rows per blockIdx.y, loading 4 columns of B weights ONCE
-// and computing dual sudot8 accumulations into facc0[4] and facc1[4].
+// and computing dual dot8 accumulations into facc0[4] and facc1[4].
 extern "C" __global__ void __launch_bounds__(128) grim_dot8_w4a4_gemv_rows_r2(
     const unsigned int* __restrict__ A_codes,
     const float* __restrict__ A_scales,
@@ -9757,11 +9776,11 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot8_w4a4_gemv_rows_r2(
                 int iacc1 = 0;
                 #pragma unroll
                 for (int v = 0; v < 8; v++) {
-                    iacc0 = __builtin_amdgcn_sudot8(true, aw0[v * 2 + 0], false, bv[j][v].x, iacc0, false);
-                    iacc0 = __builtin_amdgcn_sudot8(true, aw0[v * 2 + 1], false, bv[j][v].y, iacc0, false);
+                    iacc0 = grim_w4a4_dot8(aw0[v * 2 + 0], bv[j][v].x, iacc0);
+                    iacc0 = grim_w4a4_dot8(aw0[v * 2 + 1], bv[j][v].y, iacc0);
                     if (r1_valid) {
-                        iacc1 = __builtin_amdgcn_sudot8(true, aw1[v * 2 + 0], false, bv[j][v].x, iacc1, false);
-                        iacc1 = __builtin_amdgcn_sudot8(true, aw1[v * 2 + 1], false, bv[j][v].y, iacc1, false);
+                        iacc1 = grim_w4a4_dot8(aw1[v * 2 + 0], bv[j][v].x, iacc1);
+                        iacc1 = grim_w4a4_dot8(aw1[v * 2 + 1], bv[j][v].y, iacc1);
                     }
                 }
                 facc0[j] += d_a0 * d_b * (float)(iacc0 - z_b * sum_qa0);
@@ -9792,7 +9811,7 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot8_w4a4_gemv_rows_r2(
     }
 }
 
-#endif // __gfx1200__ || __gfx1201__
+#endif // RDNA2 (udot8 decomposition) or gfx12 (native sudot8)
 
 // Harness probes for the true-cold W4A4 A/B (corvid_w4a4_true_cold_ab):
 // an EMPTY kernel gives the launch+sync floor of the per-iteration timing
