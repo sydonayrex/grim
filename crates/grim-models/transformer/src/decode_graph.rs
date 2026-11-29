@@ -268,6 +268,14 @@ pub trait DecodeGraphModel: Send + Sync {
         valid_rows: u32,
     ) -> Result<Vec<Option<EagerKvSource<'a>>>>;
 
+    /// True when the model seeds its own KV / recurrent state while adopting
+    /// the session (`attach_decode_graph_arenas`) — slot-based models move
+    /// their arenas across devices themselves, so the driver must not demand
+    /// `eager_kv_seed_sources`.
+    fn kv_seeding_is_model_internal(&self) -> bool {
+        false
+    }
+
     /// Export eager device KDA states for recurrent state seeding.
     fn eager_kda_seed_sources<'a>(
         &self,
@@ -10535,17 +10543,24 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
 
         // Block-state stack must cross segment boundaries alongside the
         // activation residual; Qwen35's boundary_out only carries one tensor.
+        //
+        // Keying: consumers (`inkling2_cross_segment`, `replay_chain`) index
+        // these by SEGMENT index, so the key must be the running transition
+        // number — not the layer-application index where the device switches
+        // (real model: 6 and 41, which would leave crossings 0..5 empty and
+        // hand crossing 1 the wrong producer). Sizing: one hidden row per
+        // block-state slot, matching the `max_blocks * row_bytes` handoff.
+        let max_blocks = (self.cfg.num_hidden_layers / self.cfg.n_layers_per_attn_res_block) + 4;
         let mut extras: Vec<(usize, BoundaryExtra)> = Vec::new();
-        // Derive producer/consumer ordinals from actual device transitions —
-        // slot indices depend on the config (real model crosses at 6/42).
-        for (boundary, (prod, cons)) in layer_devices
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, pair)| (pair[0] != pair[1]).then_some((i, (pair[0], pair[1]))))
-        {
+        let mut crossing = 0usize;
+        for pair in layer_devices.windows(2) {
+            let (prod, cons) = (pair[0], pair[1]);
+            if prod == cons {
+                continue;
+            }
             let src = std::sync::Arc::new(
                 grim_backend_rocm::RocmStorage::alloc_gpu(
-                    &grim_tensor::Shape::new(vec![batch.max(1), hidden]),
+                    &grim_tensor::Shape::new(vec![max_blocks, batch.max(1), hidden]),
                     grim_tensor::DType::F32,
                     &grim_backend_rocm::RocmDevice::shared(prod).allocator_handle(),
                     prod,
@@ -10554,14 +10569,15 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
             );
             let dst = std::sync::Arc::new(
                 grim_backend_rocm::RocmStorage::alloc_gpu(
-                    &grim_tensor::Shape::new(vec![batch.max(1), hidden]),
+                    &grim_tensor::Shape::new(vec![max_blocks, batch.max(1), hidden]),
                     grim_tensor::DType::F32,
                     &grim_backend_rocm::RocmDevice::shared(cons).allocator_handle(),
                     cons,
                 )
                 .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 boundary extra: {e}")))?,
             );
-            extras.push((boundary, BoundaryExtra { src, dst }));
+            extras.push((crossing, BoundaryExtra { src, dst }));
+            crossing += 1;
         }
         let mut graph = DecodeGraph::new(&dev, buffers, stream);
         graph.register_boundary_extras(extras);
@@ -10632,6 +10648,13 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         _valid_rows: u32,
     ) -> Result<Vec<Option<EagerKvSource<'a>>>> {
         Ok(Vec::new())
+    }
+
+    /// Inkling2 keeps its KV in per-application-slot arenas that
+    /// `inkling2_attach_graph` re-seeds onto each segment device (P2P), so
+    /// there is nothing for the driver to export.
+    fn kv_seeding_is_model_internal(&self) -> bool {
+        true
     }
 }
 
