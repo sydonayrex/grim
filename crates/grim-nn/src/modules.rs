@@ -895,6 +895,26 @@ impl Linear {
         })
     }
 
+    /// Drop the private transposed copy and alias `w_t` to the weight storage.
+    ///
+    /// Inference-only callers whose forward path never touches
+    /// `forward_fused_linear` (which is the only reader of `w_t`) can reclaim a
+    /// full duplicate of every dense matrix. On a 24-layer model this is
+    /// multiple GiB of VRAM — the difference between the expert banks fitting
+    /// on the capture device and the load OOMing.
+    ///
+    /// Do NOT call this on a Linear that will be replaced or fused-transposed
+    /// later: `w_t` no longer has the transposed shape.
+    pub fn alias_transpose_to_weight(&mut self) {
+        self.w_t = Tensor::new(
+            std::sync::Arc::clone(self.weight.storage()),
+            self.weight.shape().clone(),
+            self.weight.dtype().clone(),
+            self.weight.provenance().clone(),
+            self.weight.device().clone(),
+        );
+    }
+
     /// F2 (full-parameter write-back): swap in freshly trained weights,
     /// recomputing the pre-transposed `w_t` that forward actually consumes.
     pub fn replace_weight(&mut self, weight: Tensor) -> Result<()> {
@@ -2257,6 +2277,30 @@ pub fn broadcast_and_mul_streams(
 
 #[cfg(test)]
 mod tests {
+
+    /// Inference-only Linears (inkling2 under capture placement) do not need a
+    /// private transposed copy of the weight: `forward` consumes the natural
+    /// (N, K) weight and only `forward_fused_linear` reads `w_t`. Aliasing frees
+    /// a whole duplicate weight per matrix, which is what lets the dense stack
+    /// coexist with GPU-resident expert banks.
+    #[test]
+    fn alias_transpose_shares_weight_storage() {
+        let w = cpu_tensor(vec![1.0, 2.0, 3.0, 4.0], Shape::new(vec![2, 2]));
+        let mut lin = Linear::from_tensor(w, None);
+        assert!(
+            !std::sync::Arc::ptr_eq(lin.w_t.storage(), lin.weight.storage()),
+            "precondition: load builds a separate transpose"
+        );
+        lin.alias_transpose_to_weight();
+        assert!(
+            std::sync::Arc::ptr_eq(lin.w_t.storage(), lin.weight.storage()),
+            "aliased transpose must share the weight storage"
+        );
+        // forward still computes against the natural weight
+        let x = cpu_tensor(vec![1.0, 2.0], Shape::new(vec![1, 2]));
+        let y = lin.forward(&x).unwrap().to_vec_f32().unwrap();
+        assert_eq!(y, vec![5.0, 11.0]);
+    }
 
     /// F2: replace_weight must rebuild `w_t` (forward's actual operand), not
     /// just swap the stored GGUF-order weight.
