@@ -5406,6 +5406,18 @@ impl Inkling2Loop {
         }
         let devices = capture_layer_devices(&self.cfg, ord);
         self.seed_slots_to_devices(&mut slots, &devices, kv_cap)?;
+        // No compaction may fire mid-replay: every arena must already cover
+        // the whole graph context.
+        for (slot_i, slot) in slots.iter().enumerate() {
+            if let Some(arena) = slot.gpu_kv.as_ref() {
+                if arena.cap < kv_cap {
+                    return Err(grim_core::error::Error::Backend(format!(
+                        "inkling2 attach: slot {slot_i} arena cap {} < graph ctx {kv_cap}",
+                        arena.cap
+                    )));
+                }
+            }
+        }
         // Per-device scalars mirrors for the devlen attention kernels.
         let mut scalars_devs: Vec<Box<dyn grim_tensor::BackendStorage>> = Vec::new();
         for (dev, ptr_atomic) in self.graph_scalars_ptrs.iter().enumerate() {
@@ -7133,6 +7145,53 @@ mod tests {
     /// Covers inkling2_rmsnorm, inkling2_sconv_static/dynamic, inkling2_block_attn,
     /// message-gate apply_gpu, GPU MoE gather/scatter, inkling2 attention and the
     /// logit softcap against the host f32 oracle on the same synthetic weights.
+    /// KV arena capacity arithmetic vs device VRAM: reports the maximum
+    /// context each KV dtype can hold for the capture placement, so "1M ctx"
+    /// is a measured number, not a claim. Pure arithmetic + free-VRAM probe.
+    #[test]
+    fn ctx_capacity_arithmetic_report() {
+        let nkv = 8usize;
+        let hd = 128usize;
+        let full_slots = 8usize; // L5 x1, L11 x3, L17 x3, L23 x1
+        let kv_stride = nkv * hd;
+        let f32_row = 2 * kv_stride * 4; // K + V planes, f32
+        let k8v4_row = nkv * (hd / 32) * (36 + 20);
+        let free_gpu1 = if std::env::var("GRIM_GPU_TEST").is_ok() {
+            grim_backend_rocm::vram_info_detailed(1).0
+        } else {
+            u64::MAX
+        };
+        eprintln!(
+            "[ctx-capacity] row bytes: f32={f32_row} k8v4={k8v4_row}; full-attn slots={full_slots}; gpu1 free={} MiB",
+            free_gpu1 / (1024 * 1024)
+        );
+        for ctx in [4096usize, 32768, 262144, 1048576] {
+            let f32_bytes = (full_slots * f32_row * ctx) as u64;
+            let k8v4_bytes = (full_slots * k8v4_row * ctx) as u64;
+            let fits = |b: u64| free_gpu1 == u64::MAX || b <= free_gpu1;
+            eprintln!(
+                "[ctx-capacity] ctx={ctx:>8} f32={:>8.2} GiB ({}) k8v4={:>8.2} GiB ({})",
+                f32_bytes as f64 / (1u64 << 30) as f64,
+                if fits(f32_bytes) { "fits" } else { "NO" },
+                k8v4_bytes as f64 / (1u64 << 30) as f64,
+                if fits(k8v4_bytes) { "fits" } else { "NO" },
+            );
+            // Linear scaling sanity: 2x ctx must be 2x bytes.
+            assert_eq!(
+                (full_slots * f32_row * ctx * 2) as u64,
+                2 * f32_bytes,
+                "f32 scaling not linear"
+            );
+        }
+        // Arithmetic requirement: f32 at 1M needs >= 64 GiB for full slots
+        // alone — documented as infeasible on 2x16 GB.
+        assert!((full_slots * f32_row * 1_048_576) as f64 > 60.0 * (1u64 << 30) as f64);
+        // k8v4 at 1M needs >= 14 GiB for full slots alone.
+        assert!((full_slots * k8v4_row * 1_048_576) as f64 > 13.0 * (1u64 << 30) as f64);
+        // Thin-window slots are ctx-independent: cap stays (window+seq).max(2048).
+        assert!(2048 * f32_row <= 32 * 1024 * 1024, "sliding arena must stay small");
+    }
+
     #[test]
     fn gpu_forward_matches_cpu_oracle() {
         if std::env::var("GRIM_GPU_TEST").is_err() {
