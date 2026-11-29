@@ -176,6 +176,27 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
         g.buffers.current_pos += 1;
         let flat = g.read_logits_f32().expect("graph logits");
         if dbg_hidden && step == 0 {
+            // Determinism probe: replay the IDENTICAL step again (same token,
+            // same position) and compare the taps. Differ => the graph reads
+            // state that is not replay-idempotent (uninitialised/stomped
+            // buffer); equal => the graph is deterministic but its baked args
+            // or inputs differ from eager.
+            if let Some(d1) = model.inkling2_read_dbg(devices_probe(&dev_map, 6)) {
+                let flat2 = {
+                    model.forward_replay(&mut g, tok).expect("replay again");
+                    g.read_logits_f32().expect("graph logits 2")
+                };
+                if let Some(d2) = model.inkling2_read_dbg(devices_probe(&dev_map, 6)) {
+                    let same = d1 == d2;
+                    eprintln!(
+                        "[graph-dbg] replay-twice: taps identical={} logits rel={:.3e}",
+                        same,
+                        rel_diff(&flat, &flat2)
+                    );
+                }
+            }
+        }
+        if dbg_hidden && step == 0 {
             let hidden = 2304usize;
             let devices = &dev_map;
             let replay_dbg = [model.inkling2_read_dbg(0), model.inkling2_read_dbg(1)];
@@ -255,6 +276,10 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
     }
     eprintln!("[gate] PASS: {n_replay} replayed tokens match eager argmax + logits");
     Ok(())
+}
+
+fn devices_probe(dev_map: &[usize], app: usize) -> usize {
+    dev_map[app]
 }
 
 fn argmax(v: &[f32]) -> u32 {

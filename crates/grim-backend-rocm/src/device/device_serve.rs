@@ -693,6 +693,17 @@ impl MemoryOps for RocmDevice {
             )
         };
         crate::device::compute::kernel_infra::trace_capture_state("copy_bytes_into(D2D)", seam_stream);
+        if st != hipSuccess && self.is_capturing() {
+            // During a capture bracket a failed async D2D used to fall through
+            // to a SYNCHRONOUS hipMemcpy on the null stream: the copy EXECUTES
+            // immediately (so the capture walk sees correct data and every
+            // eager-vs-warmup comparison passes) but is never recorded, so the
+            // replayed graph runs without it. Fail loudly instead.
+            return Err(Error::Backend(format!(
+                "copy_bytes_into: async D2D failed while capturing (hip status {st}, count={count}); \
+                 a sync fallback here would execute outside the graph"
+            )));
+        }
         if st != hipSuccess {
             let st_sync =
                 unsafe { hipMemcpy(dst_ptr, src_ptr, count, HipMemcpyKind::DeviceToDevice) };
