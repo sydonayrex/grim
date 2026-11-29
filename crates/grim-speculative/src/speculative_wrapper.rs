@@ -66,6 +66,55 @@ use crate::confidence_scheduler::{ConfidenceScheduler, SpeculationConfig, Throug
 use crate::depth_tuner::SpeculativeDepthPidController;
 use crate::draft_backbone::{DraftBackbone, DraftBlock};
 use crate::markov_head::MarkovHead;
+
+/// Which MTP verify path actually ran (PLAN-qwen35-decode-ttft WI-0b item 3).
+///
+/// The verify window is served by one of three code paths, and the choice is
+/// made at runtime: `NativeMtp::forward_m2_graph*` returns `Ok(None)` when the
+/// graph cannot take the shape, and the caller then silently falls back to an
+/// eager multi-row `forward`. Nothing recorded which one produced a number,
+/// which is why the plan's ledger cannot yet compare MTP runs and Open Q3 is
+/// still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtpVerifyPath {
+    /// `NativeMtp::forward_m2_graph` served the window (decode graph, M=2).
+    GraphM2,
+    /// `NativeMtp::forward_m2_graph_chained` served the window.
+    GraphM2Chained,
+    /// `CausalLm::forward` with the drafted rows as a multi-token batch —
+    /// the eager fallback (seq_len=2 at depth 1).
+    EagerDraftRows,
+}
+
+impl MtpVerifyPath {
+    /// Ledger id. Stable: rows are compared across runs by this string.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::GraphM2 => "graph_m2",
+            Self::GraphM2Chained => "graph_m2_chained",
+            Self::EagerDraftRows => "eager_draft_rows",
+        }
+    }
+}
+
+/// Log each verify path ONCE per process.
+///
+/// One `OnceLock` per path, not one overall: if the graph serves some steps
+/// and declines others, both lines appear, and the ledger cannot pretend a
+/// single math was used for the whole run.
+pub fn log_verify_path_once(path: MtpVerifyPath) {
+    static SEEN: [std::sync::OnceLock<()>; 3] = [
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+    ];
+    let slot = match path {
+        MtpVerifyPath::GraphM2 => &SEEN[0],
+        MtpVerifyPath::GraphM2Chained => &SEEN[1],
+        MtpVerifyPath::EagerDraftRows => &SEEN[2],
+    };
+    slot.get_or_init(|| eprintln!("[mtp-verify] path={}", path.id()));
+}
 use crate::native_mtp::NativeMtp;
 
 /// Strategy choice at construction time.
@@ -1290,8 +1339,12 @@ impl SpeculativeCausalLm {
             let base_pos = session.current_pos() as u32;
             let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
             let batched_logits = match mtp.forward_m2_graph_chained(&mut g_guard, session, base_tok, base_pos) {
-                Ok(Some(t)) => t,
+                Ok(Some(t)) => {
+                    log_verify_path_once(MtpVerifyPath::GraphM2Chained);
+                    t
+                }
                 Ok(None) => {
+                    log_verify_path_once(MtpVerifyPath::EagerDraftRows);
                     drop(g_guard);
                     if let Some(kv) = session.kv_mut() {
                         let _ = kv.rollback_to(kv.len().saturating_sub(verify_len));
@@ -1470,11 +1523,18 @@ impl SpeculativeCausalLm {
                     batch_toks.extend_from_slice(&draft_block.tokens[..verify_len]);
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                     match mtp.forward_m2_graph(&mut g_guard, session, &batch_toks, base_pos) {
-                        Ok(Some(t)) => Ok(t),
-                        Ok(None) => self.target.forward(session, &batched_input, &batched_positions, adapters),
+                        Ok(Some(t)) => {
+                            log_verify_path_once(MtpVerifyPath::GraphM2);
+                            Ok(t)
+                        }
+                        Ok(None) => {
+                            log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+                            self.target.forward(session, &batched_input, &batched_positions, adapters)
+                        }
                         Err(e) => Err(e),
                     }
                 } else {
+                    log_verify_path_once(MtpVerifyPath::EagerDraftRows);
                     self.target.forward(session, &batched_input, &batched_positions, adapters)
                 };
                 session.set_full_output_logits(prev_full);
@@ -1788,6 +1848,7 @@ impl SpeculativeCausalLm {
         let prev_full2 = session.full_output_logits();
         session.set_full_output_logits(true);
         tr_stage("verify: forward start");
+        log_verify_path_once(MtpVerifyPath::EagerDraftRows);
         let verify_forward = self.target.forward(session, &draft_input, &draft_positions, adapters);
         tr_stage("verify: forward done");
         session.set_full_output_logits(prev_full2);
@@ -2126,6 +2187,34 @@ mod tests {
     use crate::DraftBlock;
     use grim_core::session::Inner;
     use grim_tensor::Shape;
+
+    /// WI-0b item 3 (PLAN-qwen35-decode-ttft) / Open Q3: the verify window has
+    /// two implementations — the M=2 decode graph and an eager multi-row
+    /// `forward` — and the graph DECLINES with `Ok(None)` whenever it cannot
+    /// serve the shape, at which point the caller falls back to eager without
+    /// a word. A ledger row that does not name the path therefore mixes two
+    /// different summation orders (the plan's T7/anti-pattern list).
+    ///
+    /// These ids are the ledger vocabulary. Pinning them means a rename is a
+    /// deliberate act, not a silent break of every recorded row.
+    #[test]
+    fn mtp_verify_path_ids_are_stable_ledger_labels() {
+        assert_eq!(MtpVerifyPath::GraphM2.id(), "graph_m2");
+        assert_eq!(MtpVerifyPath::GraphM2Chained.id(), "graph_m2_chained");
+        assert_eq!(MtpVerifyPath::EagerDraftRows.id(), "eager_draft_rows");
+        // The three must stay distinguishable: an id collision would merge a
+        // graph-verified number with an eager-verified one in the ledger.
+        let ids = [
+            MtpVerifyPath::GraphM2.id(),
+            MtpVerifyPath::GraphM2Chained.id(),
+            MtpVerifyPath::EagerDraftRows.id(),
+        ];
+        for (i, a) in ids.iter().enumerate() {
+            for b in ids.iter().skip(i + 1) {
+                assert_ne!(a, b);
+            }
+        }
+    }
 
     struct MockCausalLm {
         cfg: grim_models_transformer::LlamaConfig,

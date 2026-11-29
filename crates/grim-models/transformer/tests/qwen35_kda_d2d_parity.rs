@@ -76,7 +76,6 @@ fn build_block(device: &Device, dev: Option<&RocmDevice>) -> Qwen35Block {
         match dev {
             Some(d) => to_dev(d, &data, shape, device),
             None => grim_backend_cpu::cpu_tensor(data, shape),
-        ffn_peer: None,
         }
     };
     let lin =

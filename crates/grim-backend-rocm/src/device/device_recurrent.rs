@@ -10,6 +10,89 @@ use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{HipDim3, RocmHandle, arg, as_rocm, dev_ptr, dtype_f32, linear_launch};
 
+/// The kernel `kda_gated_delta_rule_scan` will launch, and the shape to launch
+/// it with.
+///
+/// WI-1 (PLAN-qwen35-decode-ttft): the choice used to be an inline if-chain
+/// over five conditions — head_dim, `seq_len`, the arch string, and two env
+/// knobs — with no way to observe or test it. Two consequences: a benchmark
+/// row could not say which math produced it, and a change that silently
+/// rerouted a prefill through an untested kernel would look like a normal run.
+///
+/// One pure value now decides it. The observability line and the launch read
+/// the same struct, so they cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdaScanChoice {
+    /// Short id for the ledger: `v4_wy32`, `v3_reg128`, `v2`, `v1`.
+    pub variant: &'static str,
+    /// The HIP `__global__` symbol, which is what actually runs. Keep both:
+    /// the id is for humans, the symbol is for grep and for the profile.
+    pub kernel: &'static str,
+    /// Blocks to launch.
+    pub grid: u32,
+    /// Threads per block.
+    pub block: u32,
+}
+
+/// Which GDN scan kernel to launch, from the conditions that actually decide
+/// it. Pure: no env reads, no device, so the selection is unit-testable on a
+/// GPU-less box.
+///
+/// Conditions, in dispatch order:
+/// * `v4_wy32` — chunked WY-32 + WMMA. Needs `head_dim == 128` (its LDS tiles
+///   are sized for it), `seq_len >= 128` (below one chunk there is nothing to
+///   chunk), a gfx1200/1201 target, `chunked_requested`, and REG not disabled.
+/// * `v3_reg128` — the landed default. Needs `head_dim == 128`,
+///   `seq_len >= 16`, and REG not disabled.
+/// * `v2` — one block per value head, `head_dim` threads. Covers
+///   `head_dim <= 1024` (its shared arrays are 1024).
+/// * `v1` — the legacy flat layout, a linear launch.
+pub fn kda_scan_choice(
+    head_dim: usize,
+    seq_len: usize,
+    num_value_heads: usize,
+    gpu_target: &str,
+    chunked_requested: bool,
+    reg_disabled: bool,
+) -> KdaScanChoice {
+    let chunked = head_dim == 128
+        && seq_len >= 128
+        && matches!(gpu_target, "gfx1200" | "gfx1201")
+        && chunked_requested
+        && !reg_disabled;
+    if chunked {
+        return KdaScanChoice {
+            variant: "v4_wy32",
+            kernel: "grim_kda_gated_delta_rule_scan_v4_wy32",
+            grid: num_value_heads as u32,
+            block: 128,
+        };
+    }
+    if head_dim == 128 && seq_len >= 16 && !reg_disabled {
+        return KdaScanChoice {
+            variant: "v3_reg128",
+            kernel: "grim_kda_gated_delta_rule_scan_v3_reg128",
+            grid: num_value_heads as u32,
+            block: 128,
+        };
+    }
+    if head_dim <= 1024 {
+        return KdaScanChoice {
+            variant: "v2",
+            kernel: "grim_kda_gated_delta_rule_scan_v2",
+            grid: num_value_heads as u32,
+            block: head_dim as u32,
+        };
+    }
+    let total = num_value_heads.saturating_mul(head_dim);
+    KdaScanChoice {
+        variant: "v1",
+        kernel: "grim_kda_gated_delta_rule_scan",
+        grid: (total as u32).div_ceil(crate::device::util::ROCM_COMPUTE_BLOCK),
+        block: crate::device::util::ROCM_COMPUTE_BLOCK,
+    }
+}
+
 impl RecurrentOps for RocmDevice {
     fn short_conv1d_causal_step(
         &self,
@@ -584,46 +667,41 @@ impl RecurrentOps for RocmDevice {
         // serial 32-thread tail pass. Measured 681.8 -> see
         // tests/kda_scan_bench.rs. head_dim > 1024 cannot use v2 (shared
         // arrays are 1024) and falls back to v1.
-        let use_chunked_wy32 = head_dim == 128
-            && seq_len >= 128
-            && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
-            && matches!(
+        //
+        // The selection itself lives in `kda_scan_choice` (WI-1) so the
+        // observability line below cannot contradict the launched kernel.
+        let choice = kda_scan_choice(
+            head_dim,
+            seq_len,
+            num_value_heads,
+            self.gpu_target.as_str(),
+            matches!(
                 std::env::var("GRIM_KDA_SCAN_CHUNKED").as_deref(),
                 Ok("1" | "true" | "on")
-            )
-            && !matches!(
+            ),
+            matches!(
                 std::env::var("GRIM_KDA_SCAN_REG").as_deref(),
                 Ok("0" | "false" | "off")
+            ),
+        );
+
+        // WI-1 observability: a benchmark row is not comparable without
+        // knowing which variant produced it. Logged ONCE per process (first
+        // scan call) rather than per call: prefill makes one call per layer,
+        // and per-call logging would bury the one line that matters.
+        static VARIANT_LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        VARIANT_LOGGED.get_or_init(|| {
+            eprintln!(
+                "[kda-scan] variant={} kernel={} T={seq_len} gpu={}",
+                choice.variant, choice.kernel, self.gpu_target
             );
-        let use_reg128 = head_dim == 128
-            && seq_len >= 16
-            && !matches!(
-                std::env::var("GRIM_KDA_SCAN_REG").as_deref(),
-                Ok("0" | "false" | "off")
-            );
-        let (grid, block, kernel) = if use_chunked_wy32 {
-            (
-                num_value_heads as u32,
-                128u32,
-                "grim_kda_gated_delta_rule_scan_v4_wy32",
-            )
-        } else if use_reg128 {
-            (
-                num_value_heads as u32,
-                128u32,
-                "grim_kda_gated_delta_rule_scan_v3_reg128",
-            )
-        } else if head_dim <= 1024 {
-            (
-                num_value_heads as u32,
-                head_dim as u32,
-                "grim_kda_gated_delta_rule_scan_v2",
-            )
-        } else {
-            let (g, b) = linear_launch(num_value_heads * head_dim);
-            (g.x, b.x, "grim_kda_gated_delta_rule_scan")
-        };
-        let (grid, block) = (HipDim3::new(grid, 1, 1), HipDim3::new(block, 1, 1));
+        });
+
+        let kernel = choice.kernel;
+        let (grid, block) = (
+            HipDim3::new(choice.grid, 1, 1),
+            HipDim3::new(choice.block, 1, 1),
+        );
         self.launch_compute_kernel(
             kernel,
             grid,
@@ -1837,5 +1915,100 @@ impl RocmDevice {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scan_variant_tests {
+    use super::*;
+
+    /// WI-1: the chunked (v4_wy32) scan is selected by three env knobs plus
+    /// the arch, and the launch used to compute that in an inline if-chain
+    /// that nothing could test without a GPU. The selection is now one pure
+    /// value the observability line and the launch both read, so a ledger row
+    /// that says v4 ran cannot be contradicted by the kernel that ran.
+    ///
+    /// The conditions are the landed contract: v4 needs head_dim == 128 (its
+    /// LDS tiles are sized for it), T >= 128 (below one chunk there is nothing
+    /// to chunk), a gfx1200/1201 target, `GRIM_KDA_SCAN_CHUNKED` on, and
+    /// `GRIM_KDA_SCAN_REG` not explicitly off.
+    #[test]
+    fn chunked_scan_needs_all_five_conditions() {
+        let v4 = |hd, t, gpu, chunked, reg_off| {
+            kda_scan_choice(hd, t, 48, gpu, chunked, reg_off).kernel
+        };
+        let want = "grim_kda_gated_delta_rule_scan_v4_wy32";
+
+        // All five satisfied.
+        assert_eq!(v4(128, 128, "gfx1201", true, false), want);
+        assert_eq!(v4(128, 512, "gfx1200", true, false), want);
+        assert_eq!(v4(128, 32768, "gfx1201", true, false), want);
+
+        // Each condition alone must veto it.
+        assert_ne!(v4(64, 512, "gfx1201", true, false), want, "head_dim");
+        assert_ne!(v4(128, 127, "gfx1201", true, false), want, "T below one chunk");
+        assert_ne!(v4(128, 512, "gfx1100", true, false), want, "other arch");
+        assert_ne!(v4(128, 512, "gfx1201", false, false), want, "env off");
+        assert_ne!(v4(128, 512, "gfx1201", true, true), want, "REG forced off");
+    }
+
+    /// The fallbacks are part of the contract too: with the chunked scan off
+    /// (the landing default) a 27B prefill must still take `v3_reg128`, and a
+    /// head_dim the v3 kernel cannot cover must fall further back rather than
+    /// launching a kernel sized for 128.
+    #[test]
+    fn non_chunked_fallbacks_are_explicit() {
+        let pick = |hd, t, reg_off| kda_scan_choice(hd, t, 48, "gfx1201", false, reg_off).kernel;
+
+        // Default path at the 27B geometry.
+        assert_eq!(pick(128, 512, false), "grim_kda_gated_delta_rule_scan_v3_reg128");
+        // REG off drops to the legacy per-element kernel.
+        assert_eq!(pick(128, 512, true), "grim_kda_gated_delta_rule_scan_v2");
+        // head_dim beyond v3's tile support.
+        assert_eq!(pick(256, 512, false), "grim_kda_gated_delta_rule_scan_v2");
+        // head_dim beyond v2's shared-array limit -> the v1 layout.
+        assert_eq!(pick(2048, 512, false), "grim_kda_gated_delta_rule_scan");
+    }
+
+    /// The launch geometry travels with the kernel: v4 and v3 are one block
+    /// per value head with a 128-thread block, v2 uses head_dim threads, and
+    /// v1 is a flat `num_v * head_dim` linear launch. A launch with the wrong
+    /// block size is a silent miscompute, not a crash.
+    #[test]
+    fn launch_geometry_matches_the_kernel_layout() {
+        let v4 = kda_scan_choice(128, 512, 48, "gfx1201", true, false);
+        assert_eq!((v4.grid, v4.block), (48, 128));
+        assert_eq!(v4.variant, "v4_wy32");
+
+        let v3 = kda_scan_choice(128, 512, 48, "gfx1201", false, false);
+        assert_eq!((v3.grid, v3.block), (48, 128));
+        assert_eq!(v3.variant, "v3_reg128");
+
+        let v2 = kda_scan_choice(64, 512, 48, "gfx1201", false, false);
+        assert_eq!((v2.grid, v2.block), (48, 64));
+        assert_eq!(v2.variant, "v2");
+
+        let v1 = kda_scan_choice(2048, 512, 48, "gfx1201", false, false);
+        assert_eq!(v1.variant, "v1");
+        assert_eq!(v1.block, 256, "v1 is a linear launch of 256-thread blocks");
+        assert_eq!(v1.grid, (48u32 * 2048).div_ceil(256));
+    }
+
+    /// v3 needs at least 16 rows (its reg-tile loop has nothing to cover
+    /// below that); under 16 a 128-wide head falls to v2. Only v4 is
+    /// seq_len-sensitive above 16.
+    #[test]
+    fn v3_needs_at_least_sixteen_rows() {
+        assert_eq!(
+            kda_scan_choice(128, 15, 48, "gfx1201", false, false).variant,
+            "v2",
+        );
+        for t in [16usize, 127, 128, 2048] {
+            assert_eq!(
+                kda_scan_choice(128, t, 48, "gfx1201", false, false).variant,
+                "v3_reg128",
+                "T={t}",
+            );
+        }
     }
 }
