@@ -3492,6 +3492,41 @@ impl DecodeGraph {
                     "hipStreamEndCapture(seg {seg}) failed: {res}"
                 )));
             }
+            // Node audit: kernel-node names per segment. Segments with N
+            // applications should scale ~linearly, so a missing-op defect (an
+            // op launched outside the capture stream) shows as a short count
+            // or an absent kernel name.
+            if std::env::var_os("GRIM_GRAPH_NODE_DUMP").is_some() {
+                // Total nodes + type histogram: memcpy/memset nodes are invisible
+                // to the kernel-node dump, and a copy that fell back to a sync
+                // path during capture is MISSING from this graph entirely.
+                let mut n: usize = 0;
+                assert_eq!(
+                    unsafe { crate::hipGraphGetNodes(graph, std::ptr::null_mut(), &mut n) },
+                    crate::hipSuccess
+                );
+                let mut nodes = vec![std::ptr::null_mut(); n];
+                assert_eq!(
+                    unsafe { crate::hipGraphGetNodes(graph, nodes.as_mut_ptr(), &mut n) },
+                    crate::hipSuccess
+                );
+                let mut types: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+                for node in &nodes {
+                    *types.entry(crate::device::handles::hip_graph_node_type(*node)).or_insert(0) += 1;
+                }
+                eprintln!("[graph-nodes] seg {seg}: {} total nodes, types {:?}", n, types);
+                let knodes = unsafe { crate::hipGraphGetKernelNodes(graph) };
+                let mut by_name: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                for (_, func) in &knodes {
+                    let name = crate::device::handles::hip_kernel_name(*func)
+                        .unwrap_or_else(|| format!("func:{:p}", *func));
+                    *by_name.entry(name).or_insert(0) += 1;
+                }
+                eprintln!("[graph-nodes] seg {seg}: {} kernel nodes", knodes.len());
+                for (name, count) in &by_name {
+                    eprintln!("[graph-nodes]   {count:4}  {name}");
+                }
+            }
             let mut exec: *mut c_void = std::ptr::null_mut();
             // SAFETY: graph just captured, exec out-ptr valid.
             let inst: crate::HipErrorT = unsafe {

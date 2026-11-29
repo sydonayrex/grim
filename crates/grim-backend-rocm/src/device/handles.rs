@@ -470,6 +470,26 @@ pub unsafe fn hipGraphGetKernelNodes(
     out
 }
 
+/// `hipGraphNodeType` value for a captured graph node (for node histograms).
+pub fn hip_graph_node_type(node: *mut c_void) -> u32 {
+    let mut t: ffi::hipGraphNodeType = unsafe { std::mem::zeroed() };
+    // SAFETY: node comes from hipGraphGetNodes; out-ptr valid.
+    unsafe { ffi::hipGraphNodeGetType(node as _, &mut t) };
+    t as u32
+}
+
+/// Kernel entry name for a captured graph node's `func` handle, or None when
+/// the driver will not resolve it. Read-only, safe to call any time after
+/// capture.
+pub fn hip_kernel_name(func: *mut c_void) -> Option<String> {
+    let p = unsafe { ffi::hipKernelNameRef(func as _) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: driver-owned NUL-terminated static string.
+    Some(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
 /// Number of nodes in a captured graph (precheck: launches per replay).
 pub unsafe fn hipGraphGetNodes(
     graph: *mut c_void,
