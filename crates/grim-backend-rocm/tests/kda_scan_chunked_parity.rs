@@ -661,3 +661,71 @@ fn scan_two_tokens_agrees_with_one_batched_step() {
          on the same token; scan={scan_l2:.3e} step={step_l2:.3e} vs the f64 oracle"
     );
 }
+
+/// WI-2c acceptance gate (PLAN-qwen35-decode-ttft): the verify window must be
+/// **bitwise** identical to sequential decode, not merely close.
+///
+/// This is the executable form of WI-2c's goal ("one launch, decode kernel's
+/// serial-accumulate order, bit-identical to sequential decode"). It is RED by
+/// construction today — the chunked/batched kernels do not share an
+/// accumulation order — and is therefore `#[ignore]`d: it is a specification to
+/// land the new kernel against, not a gate that should block CI while the
+/// kernel does not exist.
+///
+/// Run it to get the current bit-level distance:
+///   GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test kda_scan_chunked_parity \
+///       -- --ignored --nocapture wi2c
+#[test]
+#[ignore = "WI-2c acceptance gate: red until the serial-order verify kernel lands"]
+fn wi2c_verify_window_is_bitwise_identical_to_sequential_decode() {
+    let _env = chunked_scan_guard();
+    let Some(dev) = gpu_device() else { return };
+    for t in [2usize, 3, 4] {
+        let inp = make_inputs(t);
+        // Window arm: one scan call over t tokens.
+        let mut state_win = inp.seed.clone();
+        let win_out = run_chunk(&dev, &inp, 0, t, &mut state_win, true);
+
+        // Sequential arm: one batched step per token, state threaded.
+        let mut state_seq = inp.seed.clone();
+        let mut seq_out: Vec<f32> = Vec::with_capacity(t * NV * D);
+        for tok in 0..t {
+            let state_buf = upload(&dev, &state_seq, Shape::new(vec![NV, D, D]));
+            let z_row = upload(&dev, &inp.z[tok * NV * D..(tok + 1) * NV * D],
+                               Shape::new(vec![1, NV * D]));
+            let (out, h) = dev
+                .kda_gated_delta_rule_batched(
+                    upload(&dev, &inp.conv[tok * CONV_DIM..(tok + 1) * CONV_DIM],
+                           Shape::new(vec![1, CONV_DIM])).as_ref(),
+                    upload(&dev, &inp.alpha[tok * NV..(tok + 1) * NV], Shape::new(vec![1, NV])).as_ref(),
+                    upload(&dev, &inp.beta[tok * NV..(tok + 1) * NV], Shape::new(vec![1, NV])).as_ref(),
+                    upload(&dev, &inp.dt_bias, Shape::new(vec![NV])).as_ref(),
+                    upload(&dev, &inp.ssm_a, Shape::new(vec![NV])).as_ref(),
+                    upload(&dev, &inp.norm_w, Shape::new(vec![D])).as_ref(),
+                    Some(z_row.as_ref()),
+                    state_buf.as_ref(),
+                    NV, NK, D, EPS,
+                    &Shape::new(vec![1, NV * D]),
+                )
+                .expect("batched step");
+            h.synchronize().expect("sync");
+            seq_out.extend(out.to_cpu_vec_f32().expect("read"));
+            state_seq.copy_from_slice(&state_buf.to_cpu_vec_f32().expect("state"));
+        }
+
+        let diff_bits = win_out.iter().zip(seq_out.iter())
+            .filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let max_abs = win_out.iter().zip(seq_out.iter())
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!(
+            "[wi2c] T={t}: differing elements {diff_bits}/{} (max |diff| {max_abs:.3e})",
+            win_out.len()
+        );
+        assert_eq!(
+            diff_bits, 0,
+            "WI-2c: the verify window is not bitwise identical to sequential decode at T={t}: \
+             {diff_bits}/{} elements differ (max |diff| {max_abs:.3e})",
+            win_out.len()
+        );
+    }
+}
