@@ -1655,6 +1655,93 @@ impl RocmDevice {
         Ok(())
     }
 
+    /// WI-2c (PLAN-qwen35-decode-ttft): ONE launch for a whole verify window.
+    ///
+    /// Bit-identical to calling [`Self::kda_gated_delta_rule_batched_into`]
+    /// `batch` times: the kernel runs the same two device cores, in the same
+    /// per-token order, with one value head per block so the shared `acc` slice
+    /// stays inside the block. The scan path it replaces differs by ~5e-7 (last
+    /// bit), which is enough to flip a greedy argmax inside a speculative window.
+    ///
+    /// Shapes: `conv_out` is `[batch, conv_dim]`, `alpha`/`beta` `[batch, num_v]`,
+    /// `z` `[batch, value_dim]`, `out` `[batch, value_dim]`, `state` `[num_v, hd, hd]`,
+    /// `acc_scratch` `[num_v * head_dim]`.
+    pub fn kda_step_window_into(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        acc_scratch: &dyn BackendStorage,
+        out: &dyn BackendStorage,
+        batch: usize,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let cm_s = as_rocm(conv_out)?;
+        let al_s = as_rocm(alpha)?;
+        let be_s = as_rocm(beta)?;
+        let db_s = as_rocm(dt_bias)?;
+        let sa_s = as_rocm(ssm_a)?;
+        let nw_s = as_rocm(norm_weight)?;
+        let z_s = match z {
+            Some(zz) => Some(as_rocm(zz)?),
+            None => None,
+        };
+        let s_s = as_rocm(state)?;
+
+        let mut cm_ptr = dev_ptr(cm_s)?;
+        let mut al_ptr = dev_ptr(al_s)?;
+        let mut be_ptr = dev_ptr(be_s)?;
+        let mut db_ptr = dev_ptr(db_s)?;
+        let mut sa_ptr = dev_ptr(sa_s)?;
+        let mut nw_ptr = dev_ptr(nw_s)?;
+        let mut s_ptr = dev_ptr(s_s)?;
+        let mut acc_ptr = dev_ptr(as_rocm(acc_scratch)?)?;
+        let mut z_ptr = match z_s {
+            Some(zz) => dev_ptr(zz)?,
+            None => 0u64,
+        };
+        let mut out_ptr = dev_ptr(as_rocm(out)?)?;
+        let mut seq_len_i = batch as i32;
+        let mut nv_i = num_value_heads as i32;
+        let mut nk_i = num_key_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut eps_f = eps;
+        let mut has_z_i = i32::from(z_s.is_some());
+
+        self.launch_compute_kernel(
+            "grim_kda_step_window",
+            HipDim3::new(num_value_heads as u32, 1, 1),
+            HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut cm_ptr),
+                arg(&mut al_ptr),
+                arg(&mut be_ptr),
+                arg(&mut db_ptr),
+                arg(&mut sa_ptr),
+                arg(&mut nw_ptr),
+                arg(&mut z_ptr),
+                arg(&mut s_ptr),
+                arg(&mut acc_ptr),
+                arg(&mut out_ptr),
+                arg(&mut seq_len_i),
+                arg(&mut nv_i),
+                arg(&mut nk_i),
+                arg(&mut hd_i),
+                arg(&mut eps_f),
+                arg(&mut has_z_i),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// SPEED-KDA-FUSE: Single-launch fused short-conv + KDA delta rule + head norm gate.
     /// Replaces separate short_conv1d_causal_step, kda_gated_delta_rule_batched,
     /// and kda_head_norm_gate launches with 1 kernel dispatch.

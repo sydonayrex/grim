@@ -665,26 +665,36 @@ fn scan_two_tokens_agrees_with_one_batched_step() {
 /// WI-2c acceptance gate (PLAN-qwen35-decode-ttft): the verify window must be
 /// **bitwise** identical to sequential decode, not merely close.
 ///
-/// This is the executable form of WI-2c's goal ("one launch, decode kernel's
-/// serial-accumulate order, bit-identical to sequential decode"). It is RED by
-/// construction today — the chunked/batched kernels do not share an
-/// accumulation order — and is therefore `#[ignore]`d: it is a specification to
-/// land the new kernel against, not a gate that should block CI while the
-/// kernel does not exist.
-///
-/// Run it to get the current bit-level distance:
-///   GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test kda_scan_chunked_parity \
-///       -- --ignored --nocapture wi2c
+/// Acceptance gate for WI-2c's `grim_kda_step_window`: one launch running the
+/// decode kernel's own cores token-serially must be bit-identical to sequential
+/// decode steps. The old scan-based window differed in ~8573/12288 elements
+/// (max |diff| 4.8e-7), which is enough to flip greedy argmaxes.
 #[test]
-#[ignore = "WI-2c acceptance gate: red until the serial-order verify kernel lands"]
 fn wi2c_verify_window_is_bitwise_identical_to_sequential_decode() {
     let _env = chunked_scan_guard();
     let Some(dev) = gpu_device() else { return };
     for t in [2usize, 3, 4] {
         let inp = make_inputs(t);
-        // Window arm: one scan call over t tokens.
-        let mut state_win = inp.seed.clone();
-        let win_out = run_chunk(&dev, &inp, 0, t, &mut state_win, true);
+        // Window arm: ONE launch over t tokens, using the decode cores.
+        let state_win = inp.seed.clone();
+        let state_win_buf = upload(&dev, &state_win, Shape::new(vec![NV, D, D]));
+        let acc = dev.zeros(&Shape::new(vec![NV * D]), DType::F32).expect("acc scratch");
+        let out_win = dev.zeros(&Shape::new(vec![t, NV * D]), DType::F32).expect("window out");
+        dev.kda_step_window_into(
+            upload(&dev, &inp.conv[..t * CONV_DIM], Shape::new(vec![t, CONV_DIM])).as_ref(),
+            upload(&dev, &inp.alpha[..t * NV], Shape::new(vec![t, NV])).as_ref(),
+            upload(&dev, &inp.beta[..t * NV], Shape::new(vec![t, NV])).as_ref(),
+            upload(&dev, &inp.dt_bias, Shape::new(vec![NV])).as_ref(),
+            upload(&dev, &inp.ssm_a, Shape::new(vec![NV])).as_ref(),
+            upload(&dev, &inp.norm_w, Shape::new(vec![D])).as_ref(),
+            Some(upload(&dev, &inp.z[..t * NV * D], Shape::new(vec![t, NV * D])).as_ref()),
+            state_win_buf.as_ref(),
+            acc.as_ref(),
+            out_win.as_ref(),
+            t, NV, NK, D, EPS,
+        ).expect("kda_step_window_into");
+        dev.synchronize();
+        let win_out = out_win.to_cpu_vec_f32().expect("read window out");
 
         // Sequential arm: one batched step per token, state threaded.
         let mut state_seq = inp.seed.clone();
