@@ -213,6 +213,20 @@ Why: spec decode amortizes weight reads; `S = (1+a)/(1+e+d)`. Native nextn block
 Where: `qwen35.rs` L2435-2441, L3278-3289, L5727-5830; `qwen35_mtp_adapter.rs`; `decode_graph.rs:7090`.
 Build:
 - **2a baseline**: profile already sets `GRIM_MTP=on`, backfill off at >=131072 ctx. Measure tokens/step and e2e vs MTP off in that config; the 1.45 vs 1.89 comment is the prior, not a result.
+
+  **2a RESULT (2026-11-29, 27B Q4_K_M, 3267-token prompt, greedy, arena 32768, balanced 32/32 split, decode graph capturing).** Clean A/B, one run each arm, same seed:
+
+  | arm | ms/token | tok/step | tok/s | TTFT |
+  |---|---|---|---|---|
+  | `GRIM_MTP=off` (rp 1.1) | 62.23 | 1.00 | 16.1 | 8406.02 ms |
+  | `GRIM_MTP=on` (rp 1.1) | **42.27** | **1.86** | **23.7** | 8779.17 ms |
+  | `GRIM_MTP=off` (rp 1.0) | 60.17 | 1.00 | 16.6 | — |
+  | `GRIM_MTP=on` (rp 1.0) | **41.70** | **1.88** | **24.0** | — |
+
+  Speed: **S = 1.45-1.47x**, well above the plan's 1.15 gate (the plan carried a ~= 0.45 from a comment; measured acceptance is a ~= 0.86-0.88). `[mtp-verify] path=graph_m2` confirms the verify window is served by the M2 decode graph, not the eager seq_len=2 fallback — that answers Open Q3 and means WI-2b's removed sync was only ever paid on the eager fallback.
+
+  **Gate (1) lossless greedy FAILS.** The greedy continuation is NOT token-identical: the two arms diverge at **char 13** ("…provided 38 segments (Segment 0 through 37)…" vs "…sent me 38 segments (0 through 37)…"), and it diverges at the same place with `--repeat-penalty 1.0`, so it is not a repetition-penalty interaction between draft and verify. Under the plan's hard stop this blocks any `GRIM_MTP` default change, and it makes the >=131072 auto-profile's `GRIM_MTP=on` a live risk: that profile ships a decoding mode that is not token-identical to non-speculative decoding. Not root-caused here — the acceptance decision and the verify window's logits both need instrumenting to tell "wrong accept" from "verify logits differ from sequential decode".
+
 - **2a (needs WI-0b item 3)**: record verify path. If verify runs through M2 graph, 2b/2c target only the eager fallback; say so in Results. If eager, proceed.
 - **2b Remove L5828 `synchronize()`** (one device sync per GDN layer per verify window). **First find the real fault cause**: non-managed `RocmStorage::drop` returns the block to the caching pool with no HIP work (`storage.rs:804`) and `RocmHandle` has no Drop, so same-stream reuse is already ordered; the documented dev1 fault must come from another stream/device or a managed release. If cause is not reproducible, try removing the sync outright under the 20x loop. Only if a real hazard is found: keep `keep_storage`/`keep_handles` in a per-forward retire list released after the forward's final sync point. Hard stop: page fault history (L5770-5776). Gate: `qwen35_kda_d2d_parity`, `qwen35_m_row_parity` x20 loop, `GRIM_RESIDENCY_CHECK=1`, zero faults.
   **DONE 2026-11-29.** Cause confirmed in code, not reproduced as a fault: `RocmStorage::drop`'s non-managed branch returns the pooled block with no HIP call (`storage.rs`, corroborated by its own comment about avoiding a `hipGetDevice`/`hipSetDevice` pair per drop), and `RocmHandle` has **no `Drop`**
@@ -310,7 +324,7 @@ Targets: success = G1-G5 thresholds above; stretch = G2 >= 1.3x, KV bytes -35% w
 |---|---|---|---|
 | 1 | Accept thresholds for v4 e2e: KL <= 1e-3 nats, top-1 >= 99.5%, cos >= 0.9999 OK? | Syd | WI-1 flip |
 | 2 | `a_min` / min speedup (1.15x) policy for MTP auto | Syd | WI-2d |
-| 3 | Does engine verify via M2 graph or eager seq_len=2? — **instrumented 2026-11-29** (`[mtp-verify] path=…`), answer needs one MTP run | WI-0b | WI-2b/2c |
+| 3 | Does engine verify via M2 graph or eager seq_len=2? — **ANSWERED 2026-11-29: `path=graph_m2`** (M2 decode graph, not the eager fallback) | WI-0b | WI-2b/2c |
 | 4 | Is non-greedy MTP verify true rejection sampling? | eng (audit) | WI-2 sampling |
 | 5 | Any hard deadline / release date? | Syd | scheduling |
 | 6 | Per-tensor quant types in the 27B GGUF | WI-0b | WI-4 |
@@ -326,7 +340,8 @@ Targets: success = G1-G5 thresholds above; stretch = G2 >= 1.3x, KV bytes -35% w
 | 1 | v4 vs f64 oracle @27B geom, T=128..161 + T=2048 | v3 control 6.5e-5 elem / 3.0e-7 state | **v4 out rel_L2 4.1e-5, state 2.15e-4, flat to T=2048 — GREEN** (the 5.0e-1 was a near-zero-element artifact, not a kernel defect) | variant=v4_wy32 kernel=grim_kda_gated_delta_rule_scan_v4_wy32 gpu=gfx1201 | 2026-11-29 |
 | 1e2e | v4 vs v3 on one 27B prefill (3267 tok, greedy) | top-1 id 760 | top-1 still 760, KL 2.80e-6 (bar 1e-3); **continuation diverges at char 35**; TTFT 9486 -> 9779 ms | v3/v4 scan, 47-17 placement, eager decode, chunk 1024 | 2026-11-29 |
 | 1perf | v4 vs v3 scan, release, 27B geom | T=2048 18.67 ms, T=4096 40.61 ms | **1.15x @2048, 1.49x @4096** (rel_L2 4.6e-4) — **not the >=5x G1 assumed**; live GDN bucket at chunk 817 unchanged/slightly worse | variant=v4_wy32 gfx1201 | 2026-11-29 |
-| 2 | accept a, e, d, S | | | | |
+| 2a | MTP tok/step, ms/tok, tok/s | off: 60.17-62.23 ms/tok, 16.1-16.6 tok/s | on: 41.70-42.27 ms/tok, 1.86-1.88 tok/step, 23.7-24.0 tok/s (**S = 1.45-1.47x**) | MTP off/on, graph_m2 verify, 32/32, arena 32768, gfx1201+gfx1200 | 2026-11-29 |
+| 2loss | MTP lossless greedy | — | **FAIL: diverges at char 13**, same at rp 1.1 and rp 1.0 | same | 2026-11-29 |
 | 2b | verify-window device syncs per step | 44 (1 per GDN layer, seq_len=2) | 0; 20/20 stress runs green with GRIM_RESIDENCY_CHECK=1 | eager + MTP-on path; gfx1201+gfx1200 | 2026-11-29 |
 | 3 | tok/s @4k/32k/200k per KV fmt | | | | |
 | 4 | launches/token, tok/s | | | | |
