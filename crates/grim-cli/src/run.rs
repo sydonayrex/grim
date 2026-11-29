@@ -3537,7 +3537,18 @@ pub async fn cmd_run(
         for next_token in emitted_toks {
             generated_tokens.push(next_token);
             if std::env::var_os("GRIM_TOKEN_TRACE").is_some() {
-                eprintln!("[token-trace] gen={generated} tok={next_token} path={graph_path}");
+                // `kv=` joins the trace so an MTP-on vs MTP-off run can be
+                // aligned on BOTH the emitted token and the KV length at that
+                // step: a token that differs while the lengths agree points at
+                // numerics/state, whereas length drift at the divergence step
+                // points at the tentative/commit accounting in the spec loop.
+                let kv_len = session
+                    .kv_mut()
+                    .map(|k| grim_core::kv_cache::KvCache::len(k))
+                    .unwrap_or(0);
+                eprintln!(
+                    "[token-trace] gen={generated} tok={next_token} path={graph_path} kv={kv_len}"
+                );
             }
 
             tokens.push(next_token);
