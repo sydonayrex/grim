@@ -10463,8 +10463,11 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         // used (the model keeps its own Inkling2GpuKvArena buffers).
         let apps = self.total_slots();
 
-        let mut buffers = DecodeGraphBuffers::allocate(
+        // Qwen35-style segment placement: one device per application slot.
+        let layer_devices = crate::inkling2_loop::capture_layer_devices(&self.cfg, ord);
+        let mut buffers = DecodeGraphBuffers::allocate_with_layer_devices(
             &dev,
+            Some(&layer_devices),
             apps,
             hidden,
             n_q,
@@ -10478,6 +10481,7 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
             batch,
             self.cfg.n_routed_experts,
             self.cfg.num_experts_per_tok,
+            0,
             0,
             0,
         )
@@ -10507,7 +10511,9 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 scalars: {e}")))?;
         buffers.inkling_attn_scalars = Some(scalars);
 
-        Ok(DecodeGraph::new(&dev, buffers, stream))
+        let mut graph = DecodeGraph::new(&dev, buffers, stream);
+        graph.set_layer_devices(&layer_devices);
+        Ok(graph)
     }
 
     fn forward_capture(&self, graph: &mut DecodeGraph, token_id: u32) -> Result<()> {

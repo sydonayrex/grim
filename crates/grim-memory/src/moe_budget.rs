@@ -1248,6 +1248,16 @@ pub struct TieredExpertPlacement {
 }
 
 impl TieredExpertPlacement {
+    /// Override one (layer, expert) tier — used by capture-only placement,
+    /// which assigns every expert of a layer to that layer's segment device.
+    pub fn set_tier(&mut self, layer: usize, expert: usize, tier: ExpertPlacementTier) {
+        if let Some(row) = self.tiers.get_mut(layer) {
+            if let Some(slot) = row.get_mut(expert) {
+                *slot = tier;
+            }
+        }
+    }
+
     pub fn new(cfg: TieredExpertConfig) -> Self {
         let primary_cache = LayerQuotaExpertCache::with_layer_weights(
             cfg.primary_gpu_slots.max(cfg.num_layers.max(1)),
