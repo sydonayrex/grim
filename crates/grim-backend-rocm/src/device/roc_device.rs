@@ -786,9 +786,35 @@ impl RocmDevice {
     ) -> Result<()> {
         let status = crate::peer_access::peer_status(src_device, dst_device)?;
         let route = crate::p2p_route::to_route_link(status, len as u64, u64::MAX);
-        let stream = self
-            .get_stream_from_pool(0)
-            .ok_or_else(|| Error::Backend("copy_via_route: no stream available in pool".into()))?;
+        let capturing = self.is_capturing();
+        if capturing && matches!(route, crate::p2p_route::RouteLink::HostBounce) {
+            // The bounce path borrows a PROCESS-GLOBAL pinned staging buffer that
+            // a later copy (any stream/size) may replace, so a captured host
+            // bounce would reference freed host memory on replay. Refuse instead
+            // of silently recording a dangling staging pointer.
+            return Err(Error::Backend(format!(
+                "copy_via_route: host-bounce staging is not capture-safe                  (src={src_device}, dst={dst_device}, len={len}); peer access required for captured copies"
+            )));
+        }
+        // Capture: the copy MUST land on the capturing stream to become a graph
+        // node. The pooled stream used otherwise executes the copy once at
+        // capture time and leaves nothing for replay (silent no-op per token).
+        let stream = if capturing {
+            self.active_stream()
+        } else {
+            self.get_stream_from_pool(0)
+                .ok_or_else(|| Error::Backend("copy_via_route: no stream available in pool".into()))?
+        };
+        if stream.is_null() {
+            return Err(Error::Backend(
+                "copy_via_route: no capture stream for a captured copy".into(),
+            ));
+        }
+        if std::env::var_os("GRIM_P2P_TRACE").is_some() {
+            eprintln!(
+                "[p2p-trace] capturing={capturing} route={route:?} stream={stream:?} src_dev={src_device} dst_dev={dst_device} len={len}"
+            );
+        }
         crate::p2p_route::copy_route(src_device, dst_device, src_ptr, dst_ptr, len, route, stream)
     }
 

@@ -1285,6 +1285,14 @@ fn p2p_copy_f32_storage(
             }
         }
     }
+    // Host bounce = D2H + H2D, both illegal inside a capture bracket and
+    // invisible to the graph. Fail closed instead of silently executing.
+    if dst_rocm.is_capturing() {
+        return Err(grim_tensor::error::Error::Backend(
+            "p2p_copy_f32_storage: host bounce is not capture-safe (source is not a GPU buffer)"
+                .into(),
+        ));
+    }
     let host = src_st.to_cpu_vec_f32()?;
     dst_rocm.from_cpu(&host, shape, grim_tensor::DType::F32)
 }
@@ -4636,7 +4644,9 @@ impl Inkling2Loop {
                         let w1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, wts_tok.as_ref(), &Shape::new(vec![k_top]))?;
                         let o1 = rocm1.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
                         run_grouped_one_tok(&rocm1, cb1, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref())?;
-                        rocm1.synchronize();
+                        if !rocm1.is_capturing() {
+                            rocm1.synchronize();
+                        }
                         let o1_g0 = p2p_copy_f32_storage(ord1, rocm0, base_ord, o1.as_ref(), &Shape::new(vec![1, hidden]))?;
                         rocm0.inkling2_add_inplace(out_tok.as_ref(), o1_g0.as_ref(), hidden)?;
                     }
@@ -5561,15 +5571,17 @@ impl Inkling2Loop {
                 if total_b == 0 {
                     continue;
                 }
-                // 256 MiB step scratch + 1 GiB headroom. A card that cannot
-                // hold even that makes the captured MoE grouped kernel read
-                // past its bank (host-spilled experts index the bank with -1)
-                // and fault the GPU asynchronously — refuse up front instead.
-                let need = (256 * 1024 * 1024) + (256 * 1024 * 1024);
+                // 256 MiB step scratch + 64 MiB slack. That is the REAL
+                // requirement: every other graph buffer (KV arenas, weights,
+                // scalars) is already resident when attach runs. The 1 GiB
+                // reserve this used to carry was sized for a MoE bank fault that
+                // turned out to be the non-captured `copy_via_route` (now fixed),
+                // and it refused attach on cards that capture cleanly.
+                let need = (256 * 1024 * 1024) + (64 * 1024 * 1024);
                 if free_b < need {
                     return Err(grim_core::error::Error::Backend(format!(
                         "inkling2 attach: GPU{d} has {} MiB free, capture needs {} MiB \
-                         (256 MiB step scratch + 256 MiB headroom for ctx {kv_cap})",
+                         (256 MiB step scratch + 64 MiB slack for ctx {kv_cap})",
                         free_b / (1024 * 1024),
                         need / (1024 * 1024)
                     )));
