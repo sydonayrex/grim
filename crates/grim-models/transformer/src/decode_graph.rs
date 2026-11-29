@@ -8,7 +8,7 @@ use std::sync::Arc;
 use grim_backend_rocm::RocmStorage;
 use grim_backend_rocm::as_rocm;
 use grim_backend_rocm::decode_graph_buffers::{
-    ConvDeviceSeed, ConvRingSeed, DecodeGraph, DecodeGraphBuffers, EagerKdaSource, EagerKvSource,
+    BoundaryExtra, ConvDeviceSeed, ConvRingSeed, DecodeGraph, DecodeGraphBuffers, EagerKdaSource, EagerKvSource,
     check_layer_topology, decode_graph_enabled, launch_attention, launch_qkv_gemv,
 };
 use grim_core::error::Result;
@@ -10439,6 +10439,11 @@ fn dev_for_glm4_moe_lite(m: &Glm4MoeLite) -> Result<Arc<Dev>> {
 /// step churn; carve offsets reset per step so this is a high-water bound.
 const INKLING2_STEP_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
+#[inline]
+fn cfg_idx(devices: &[usize], i: usize) -> usize {
+    i.min(devices.len().saturating_sub(1))
+}
+
 impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
     fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph> {
         if !decode_graph_enabled() {
@@ -10511,7 +10516,57 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 scalars: {e}")))?;
         buffers.inkling_attn_scalars = Some(scalars);
 
+        // Per-segment carve arenas (one per unique device) — a device-1 step
+        // must carve GPU1 memory, never GPU0 memory.
+        self.capture_scratch.lock().unwrap().clear();
+        for ord in {
+            let mut v = layer_devices.clone();
+            v.dedup();
+            v
+        } {
+            let dev_i = grim_backend_rocm::RocmDevice::shared(ord);
+            let arena = grim_backend_rocm::RocmStorage::alloc_gpu(
+                &grim_tensor::Shape::new(vec![INKLING2_STEP_SCRATCH_BYTES]),
+                grim_tensor::DType::U8,
+                &dev_i.allocator_handle(),
+                ord,
+            )
+            .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 segment scratch: {e}")))?;
+            self.capture_scratch
+                .lock()
+                .unwrap()
+                .push((ord, Box::new(arena) as Box<dyn grim_tensor::BackendStorage>));
+        }
+
+        // Block-state stack must cross segment boundaries alongside the
+        // activation residual; Qwen35's boundary_out only carries one tensor.
+        let mut extras: Vec<(usize, BoundaryExtra)> = Vec::new();
+        for (boundary, (prod, cons)) in [
+            (0usize, (layer_devices[cfg_idx(&layer_devices, 5)], layer_devices[cfg_idx(&layer_devices, 6)])),
+            (1usize, (layer_devices[cfg_idx(&layer_devices, apps - 7)], layer_devices[cfg_idx(&layer_devices, apps - 6)])),
+        ] {
+            let src = std::sync::Arc::new(
+                grim_backend_rocm::RocmStorage::alloc_gpu(
+                    &grim_tensor::Shape::new(vec![batch.max(1), hidden]),
+                    grim_tensor::DType::F32,
+                    &grim_backend_rocm::RocmDevice::shared(prod).allocator_handle(),
+                    prod,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 boundary extra: {e}")))?,
+            );
+            let dst = std::sync::Arc::new(
+                grim_backend_rocm::RocmStorage::alloc_gpu(
+                    &grim_tensor::Shape::new(vec![batch.max(1), hidden]),
+                    grim_tensor::DType::F32,
+                    &grim_backend_rocm::RocmDevice::shared(cons).allocator_handle(),
+                    cons,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 boundary extra: {e}")))?,
+            );
+            extras.push((boundary, BoundaryExtra { src, dst }));
+        }
         let mut graph = DecodeGraph::new(&dev, buffers, stream);
+        graph.register_boundary_extras(extras);
         graph.set_layer_devices(&layer_devices);
         Ok(graph)
     }

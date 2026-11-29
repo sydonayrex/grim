@@ -1108,6 +1108,8 @@ pub struct Inkling2Loop {
     /// Device pointer to graph attention scalars (set at attach; read by
     /// attention_gpu without locking graph_state, which the capture step holds).
     graph_scalars_ptrs: [std::sync::atomic::AtomicU64; 2],
+    /// Capture carve arenas, one per segment device (allocated outside capture).
+    pub capture_scratch: std::sync::Mutex<Vec<(usize, Box<dyn grim_tensor::BackendStorage>)>>,
     /// Default gate/up layout for `w13`: `true` (interleaved) for safetensors packed U8 experts,
     /// `false` (concatenated `[gate, up]`) for GGUF `ffn_gate_up_exps`.
     w13_interleaved_default: bool,
@@ -2519,6 +2521,7 @@ impl Inkling2Loop {
                 std::sync::atomic::AtomicU64::new(0),
                 std::sync::atomic::AtomicU64::new(0),
             ],
+            capture_scratch: std::sync::Mutex::new(Vec::new()),
             w13_interleaved_default,
             router_bias,
             router_bias_dev,
@@ -4994,6 +4997,22 @@ impl Model for Inkling2Loop {
 
 
 impl Inkling2Loop {
+    /// Arm the capture carve arena for `ord` (deterministic reset per segment).
+    pub fn arm_capture_scratch(&self, ord: usize) -> bool {
+        let guard = self.capture_scratch.lock().unwrap();
+        let found = guard.iter().find(|(o, _)| *o == ord).and_then(|(_, st)| {
+            grim_tensor::BackendStorage::device_ptr(st.as_ref()).map(|ptr| {
+                (ptr, grim_tensor::BackendStorage::shape(st.as_ref()).elem_count())
+            })
+        });
+        if let Some((ptr, bytes)) = found {
+            grim_backend_rocm::capture_scratch_arm(ptr, bytes, ord);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn total_slots(&self) -> usize {
         let (ls, le, np) = (
             self.cfg.loop_layer_index_start,
