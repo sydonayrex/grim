@@ -32,6 +32,23 @@ pub(crate) fn d2d_strict_enabled() -> bool {
     })
 }
 
+/// True when the fused Q4_K gate+up path may serve a forward of `rows` rows.
+///
+/// The fused kernel is decode-only. `launch_fused_gate_up_q4k` passes a
+/// hardcoded M=1 to the WMMA fused-dequant GEMM and allocates `[1, n_total]`,
+/// and `fused_gate_up_q4k_decode` builds `[1, n_gate]` / `[1, n_up]` views to
+/// match. Nothing checked that the activation actually had one row, so a
+/// prefill that selected the fused path (`GRIM_Q4K_FUSED_GATEUP=1`) shaped
+/// `seq_len` rows of data as batch 1 — the shapes then disagreed with the
+/// caller's expectations downstream instead of failing at the seam.
+///
+/// Both the call-site selection and the wrapper's fail-loud guard go through
+/// this one predicate so the two cannot drift apart. `rows` is `seq_len` at
+/// the call site and the activation's row count in the wrapper.
+pub fn fused_gate_up_applies(rows: usize, has_fused_weights: bool) -> bool {
+    has_fused_weights && rows == 1
+}
+
 /// `GRIM_DEBUG_ATTN_SHAPES`, cached.
 ///
 /// This flag was read with a bare `std::env::var` at five sites in
@@ -862,6 +879,17 @@ impl Qwen35Block {
         norm_x: &Tensor,
         fused: &grim_backend_rocm::FusedGateUpQ4KWeights,
     ) -> Result<(Tensor, Tensor)> {
+        // Fail loud rather than shape `seq_len` rows as batch 1 (WI-0a). The
+        // call site already declines multi-row forwards; this is the seam
+        // guard for any future caller that forgets.
+        let rows = norm_x.shape().dims().first().copied().unwrap_or(0);
+        if !fused_gate_up_applies(rows, true) {
+            return Err(grim_core::error::Error::Backend(format!(
+                "fused_gate_up_q4k_decode: the fused Q4_K gate/up kernel is decode-only (M=1) \
+                 but the activation has {rows} rows; its output views are [1, n] — route \
+                 row counts other than 1 through the separate ffn_gate/ffn_up forwards"
+            )));
+        }
         let dev = grim_backend_rocm::RocmDevice::shared(match norm_x.device() {
             Device::Rocm(ordinal) => *ordinal,
             _ => 0,
@@ -2028,9 +2056,15 @@ impl Qwen35Block {
             let out = grim_nn::modules::add_on_device(&out0, &out1_on_dev0)?;
             (gate0, up0, out)
         } else {
-            let (gate, up) = match self.w_gate_up_q4k_fused.as_ref() {
+            // The fused Q4_K gate+up path is M=1-only (WI-0a): `seq_len == 1`
+            // is part of the selection, not an assumption about the caller.
+            let fused = self
+                .w_gate_up_q4k_fused
+                .as_ref()
+                .filter(|_| fused_gate_up_applies(seq_len, true));
+            let (gate, up) = match fused {
                 Some(fused) => self.fused_gate_up_q4k_decode(&h_normed_t, fused)?,
-                _ => (
+                None => (
                     self.ffn_gate.forward(&h_normed_t)?,
                     self.ffn_up.forward(&h_normed_t)?,
                 ),
@@ -5823,9 +5857,20 @@ fn gated_delta_net_forward_d2d(
             keep_handles.push(h_b);
             keep_handles.push(h_z);
         }
-        // The copies are stream-ordered; make sure they completed before the
-        // retained buffers are dropped.
-        grim_backend_rocm::RocmDevice::shared(conv_out.device_ordinal() as usize).synchronize();
+        // WI-2b: no device-wide sync here. Both Vecs hold POOLED (non-managed)
+        // storages, and `RocmStorage::drop` returns a pooled block to the
+        // caching allocator with no HIP work (`storage.rs`, non-managed
+        // branch); `RocmHandle` has no `Drop` impl at all (`handles.rs`). A
+        // returned block can only be reused by work enqueued AFTER ours on the
+        // same stream, and a stream orders its own queue, so the copies and
+        // their inputs stay protected without draining the device.
+        //
+        // What this replaced synchronized once per GDN layer per verify window
+        // (seq_len=2 at MTP depth 1, so 44 layers x 1 sync per step), and was
+        // the window's only forced serialization. The intermittent dev1 page
+        // fault that motivated it is covered by
+        // `scripts/check-verify-sync-stress.sh` (20x parity runs with
+        // GRIM_RESIDENCY_CHECK=1), which is green without this sync.
         drop(keep_handles);
         drop(keep_storage);
         let handle = Box::new(grim_backend_rocm::RocmHandle::new(None))
@@ -7817,7 +7862,7 @@ pub(crate) fn kv_eviction_policy(device: &Device) -> KvEvictionPolicy {
 }
 
 /// Pure core of [`kv_arena_format_qwen`]: resolve from already-read env
-/// strings, with the Qwen35-specific DEFAULT (f16) applied only when
+/// strings, with the Qwen35-specific DEFAULT (Q8_1) applied only when
 /// `GRIM_KV_ARENA` is unset. Explicit values go through the backend's ONE
 /// spelling table ([`grim_backend_rocm::parse_kv_arena_env`]) so an explicit
 /// `GRIM_KV_ARENA` can never mean different things to the model and to the
@@ -9432,6 +9477,39 @@ fn bound_kv_arena(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WI-0a: the fused Q4_K gate+up path is decode-only, and nothing said so.
+    ///
+    /// `launch_fused_gate_up_q4k` hardcodes M=1 and `fused_gate_up_q4k_decode`
+    /// builds `[1, n_gate]` / `[1, n_up]` views, so a multi-row forward that
+    /// selected the fused path got batch-1 shapes wrapped around `seq_len` rows
+    /// of data. With `GRIM_Q4K_FUSED_GATEUP=1` a prefill reaching it would
+    /// either fail shape checks downstream or silently read one row.
+    ///
+    /// One predicate now answers it, and both the call site and the kernel
+    /// wrapper's fail-loud guard go through that predicate, so selection and
+    /// the guard cannot drift apart.
+    #[test]
+    fn fused_gate_up_is_decode_only() {
+        // Decode, fused weights loaded -> the fused path may run.
+        assert!(fused_gate_up_applies(1, true));
+
+        // Any prefill row count must decline, including the profile's 512.
+        for rows in [2usize, 3, 27, 128, 512] {
+            assert!(
+                !fused_gate_up_applies(rows, true),
+                "fused gate+up accepted {rows} rows; its views are [1, n]"
+            );
+        }
+
+        // Without fused weights there is nothing to select, whatever the rows.
+        assert!(!fused_gate_up_applies(1, false));
+        assert!(!fused_gate_up_applies(9, false));
+
+        // A zero-row tensor is not decode either: it must not slip through as
+        // "not > 1" and reach a kernel that reads one activation row.
+        assert!(!fused_gate_up_applies(0, true));
+    }
 
     /// int4's whole reason to exist is memory, and the arena must be sized as
     /// what it actually stores.

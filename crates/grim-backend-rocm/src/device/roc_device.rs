@@ -2556,6 +2556,17 @@ impl RocmDevice {
         self.ordinal
     }
 
+    /// The device's `gfx` target string (`gfx1201`, `gfx1200`, ...).
+    ///
+    /// Public because several dispatch rules are arch-gated (the chunked KDA
+    /// scan is gfx1200/1201 only, WMMA paths key off gfx11/gfx12). A test that
+    /// wants to assert "the rule chose the kernel I think it chose" needs the
+    /// same string the rule reads; inferring it from what ran is how a gate
+    /// ends up green while measuring the fallback.
+    pub fn gpu_arch(&self) -> &str {
+        &self.gpu_target
+    }
+
     pub fn wavefront_size(&self) -> WavefrontSize {
         self.props.wavefront_size
     }

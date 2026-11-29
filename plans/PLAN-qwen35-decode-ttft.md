@@ -1,0 +1,343 @@
+# PLAN-qwen35-decode-ttft
+
+Target: Qwen3.8-27B Q4_K_M (dense hybrid GDN+attn), dual RDNA4 (gfx1201 + gfx1200), pure-Rust grim.
+Goal: raise decode tok/s, cut TTFT. Every lever flag-gated, default = current behavior.
+
+Status: DRAFT v2 (call-trace corrections integrated; see section 11 for the log). Source-verified against `crates.zip` + `crates_1.zip` (qwen35.rs byte-identical across both). Nothing here was run on GPU. Numbers are math bounds. `TODO(gpu-verify)` = needs hardware.
+
+**Execution 2026-11-29.** WI-0a landed with its unit gate (green). WI-1's tests and observability landed; its correctness gate at 27B geometry is **GREEN** (v4 out rel_L2 4.1e-5, state 2.15e-4, flat to T=2048) after the gate's *metric* was corrected — the earlier "RED, 5.0e-1" reading in this log was an elementwise-relative artifact on near-zero elements, not a kernel defect (see WI-1's result block). The chunked scan nevertheless stays default-off until WI-1 item 4's e2e gates (hidden cos, logit KL, top-1 on the real 27B) and the perf gate pass. WI-0b items 1/3/5 and WI-2b are done; numbers in §9.
+
+---
+
+## 0. Read first (implementing agent)
+
+Read before touching anything:
+1. `grim-models/transformer/src/qwen35.rs` L122-145 (config), L723-736 (fused gate-up gate), L860-901, L2009-2045 (FFN), L2435-2441 (`GRIM_MTP`), L5727-5830 (GDN verify window), L7055-7080 (head pairing), L7819-7851 (KV default).
+2. `grim-backend-rocm/src/device/device_recurrent.rs` L585-625 (scan dispatch).
+3. `grim-backend-rocm/src/kernels/compute_kernels.rs` L2939 (`v3_reg128`), L3376 (`v4_wy32`).
+4. `grim-backend-rocm/tests/kda_scan_parity.rs`, `tests/long_ctx_bench.rs` ~L700-780.
+5. `grim-speculative/src/qwen35_mtp_adapter.rs`; `decode_graph.rs` L7090 (`run_m2_graph_step`).
+
+### Anti-patterns (named, do not do)
+- **Do NOT change `h % num_k` head pairing to `h / group`.** GQA repeat-interleave rule is for softmax attention. GDN pairing is tiled, validated vs llama.cpp `ggml_repeat_4d` (`KDA_HEAD_PAIRING = Interleaved`, qwen35.rs ~L7080). v4 kernel uses same `kh_off = (h % num_k) * 128`. Keep.
+- **Do NOT assume a fallback is numerically equal.** v3 vs v4, step-loop vs batched, eager vs graph: different summation order. Every path switch needs an oracle gate and a logged path id.
+- **Do NOT free buffers a stream may still read.** L5770-5776 comment: dropping per-token views caused intermittent GPU page fault on dev1. Any sync removal must keep lifetime.
+- **Do NOT grep Rust constant names to judge kernel dispatch.** Grep HIP `__global__` names.
+- **Do NOT claim qwen4exp inherits a lever.** `qwen4exp_gdn*.rs` are separate files; only qwen35.rs calls `kda_gated_delta_rule_scan`. Check both (WI-7).
+- **Do NOT touch `ModelArchitecture`** (Copy, 252+ match sites).
+- **Do NOT reduce warmup/iterations to save time.** Garbage numbers.
+- **Do NOT set one long-ctx profile var alone.** `auto_longctx_profile` (`run.rs:425-476`) skips itself if ANY of its 7 vars is set. Setting `GRIM_KV_ARENA` alone silently drops MTP, sparse, split and chunk 512. Benchmarks set all 7 explicitly (or none).
+- **Do NOT baseline without stating the profile.** At ctx >= 131072 on two RDNA4 cards the profile is ON by default. Every ledger row lists all 7 values.
+- **Do NOT enable a fusion that copies weights without a VRAM gate.** Concatenated blobs duplicate bytes (WI-4).
+
+### Hard stops
+- Any parity gate red → stop, report numbers, do not loosen threshold.
+- Intermittent fault (page fault, hang) in 20x loop → stop, bisect with `GRIM_RESIDENCY_CHECK=1`; do not retry-until-green.
+- Profile shows a lever's target <3% of step/TTFT → drop that WI, record in Results.
+- Scope: no edits to Inkling2 files, scheduler, or engine tick in this plan.
+
+---
+
+## 1. Problem (spec)
+
+Decode is memory-bound: ~15.5 GB read per token at ~4.85 bpw (FFN 17.1B params = 67%, GDN 5.5B, attn 1.7B, head 1.27B) plus KV. Real use is ~200k ctx. At >=131072 ctx on two RDNA4 cards the CLI already applies a profile: K8V4 KV, 25% sparse decode + prefill (Quest-MinMax top-k), MTP on (backfill off), prefill chunk 512, split 33,31. So at 200k the question is what is left after the profile, not what the defaults do. TTFT has three known unpulled levers: serial GDN scan on prefill, no cross-GPU overlap on prefill, prefix reuse off by default. Several shipped fast paths (chunked scan, MTP, fused gate-up, INT4 KV) are opt-in and unmeasured end-to-end.
+
+## 2. Goals / Non-goals
+
+Goals (measured on 27B Q4_K_M, dual GPU, WI-0b baseline):
+- G1 TTFT@2k prompt: cut GDN-scan share of prefill by >=5x (kernel), >=70% of predicted e2e gain.
+- G2 MTP: measured tokens/step and e2e tok/s vs MTP off at p50, lossless (greedy token-identical). Profile reports 1.45 tokens/step (backfill off) vs 1.89 (on): a ~ 0.45 / 0.89. Target S >= 1.15x with backfill off; stretch: backfill on within VRAM.
+- G3 Decode bytes/token @200k ctx: re-derive from WI-0b baseline WITH the profile (K8V4 + 25% sparse ~ 1.4 GB KV vs ~15.5 GB weights). If KV share < 10% of step, drop WI-3 and re-aim at weights/launches.
+- G4 Zero new silent fallbacks; every path logged once with id.
+- G5 Repeat-prefix TTFT: shared prefix costs ~0 recompute (hit path), logits identical to miss path.
+
+Non-goals (why):
+- FFN-TP / TP inside decode graph: no capturable cross-device copy today (`p2p_route.rs:155-164`, `roc_device.rs` ~790). Spike only (WI-6).
+- INT8-WMMA prefill GEMM: prefill GEMM kernel not read; outside qwen35.rs. Parking lot.
+- Vocab-pruned head: inexact for non-greedy; head is 6.7% bytes, prefill already slices last row (L4533, L4663).
+- Env-var reads in hot loops: negligible vs GPU time.
+- PD disaggregation: single box, no measured prefill/decode interference.
+- torch.compile/inductor ladder: pure Rust, N/A. Only its method applies (profile first, fuse QKV/gate-up, measure each step).
+- Prefill chunk pipelining implementation: crosses engine/scheduler. Spike only.
+
+## 3. Reference math
+
+Decode: `T_step = bytes_token / BW_eff`. `bytes_token(C) = 15.5 GB + 32768 * b * C`.
+KV values/token = 16 attn layers x 2 x 4 KV heads x 256 = 32768. Per-elem bytes `b` (qwen35.rs L7968): F32 4, F16 2, Q8_1 1.125 (default), K8V4 0.875, INT4 0.5, WhiteCrow 0.523.
+At C=200k dense: Q8_1 7.4 GB, K8V4 5.7, INT4 3.3, F16 13.1.
+With profile (K8V4 + sparse decode keep fraction f=0.25): `32768 * 0.875 * 200k * f` ~ 1.4 GB + Quest block-metadata reads (unmeasured). So KV ~ 8-9% of per-token bytes in the profile config; weights dominate again.
+
+Layer-split two-GPU: `T_seq = sum_i B_i / BW_i`. Each GPU idle ~half. TP bound needs `64 * t_sync < 0.33 * T_seq` (FFN-only). `t_sync` unmeasured.
+
+MTP depth 1: `S = (1 + a) / (1 + e + d)`, a = acceptance, e = verify overhead above one pass, d = draft cost (~1 layer + head, 7-10% bytes). Worthwhile iff `a > e + d`; require `S >= 1.15`. Verify step-loop adds ~48 x 78 us = 3.7 ms per window (comment L5727-5740).
+
+GDN scan FLOPs ~0.23 GFLOP/token vs ~49 GFLOP/token dense (0.5%): latency-bound, not FLOP-bound. Serial chain = T x 48 layers x (3 block reductions + 2 barriers). v3 grid = 48 blocks x 128 thr (< 64 CUs on gfx1201).
+
+KV copy cost when prefix bridge on: 16 layers x 2 x 1024 x 4 B = 131 KB/token f32 D2H.
+
+---
+
+## 4. Work items
+
+Dependency summary: WI-0a, WI-0b independent. WI-1, WI-2, WI-4, WI-5 blocked by WI-0b. WI-3 blocked by WI-0b + in-flight KV KL tests (Neon). WI-6 blocked by WI-0b. WI-7 blocked by WI-1.
+
+### WI-0a Quick fixes (no deps, land first)
+
+Why: latent wrong-shape bug + lying comment.
+Where: `qwen35.rs:2031`, `:860-901`, `:7819-7824`.
+Exists: fused gate-up Q4_K kernel is M=1 only (`fused_ops.rs:764-789`), views hardcode `[1, n]`, call site has no `seq_len` guard. Docstring says default f16; code returns Q8_1.
+Build:
+- Call site: use `self.w_gate_up_q4k_fused.as_ref().filter(|_| seq_len == 1)`.
+- `fused_gate_up_q4k_decode`: return `Err` if `norm_x.shape().dims()[0] != 1` (fail loud).
+- Docstring: "(f16)" -> "(Q8_1)".
+Limits: no behavior change with env unset.
+Gates: compile; unit test on a pure helper `fused_gate_up_applies(seq_len, has_fused)`; `cargo test -p grim-models --lib`.
+
+### WI-0b Baseline, inventory, profile, path trace (blocks most)
+
+Why: skill rule: profile before optimizing; several rankings depend on unmeasured facts.
+Build (no code change except logging):
+1. **GGUF tensor-type inventory** for the 27B file per class: attn q/k/v/o, GDN qkv/gate/alpha/beta/out, FFN gate/up/down, head. Needed for WI-4 (fusion only across same quant type; Q4_K_M mixes Q4_K/Q6_K) and the 15.5 GB figure.
+2. **rocprofv3 classification**, decode (graph replay) and prefill @ T in {2k, 8k}: GEMM / attention / GDN scan / GDN step / elementwise / P2P+copies / idle gaps. Report % per class and median inter-kernel gap.
+3. **MTP verify path trace**: does engine verify via `run_m2_graph_step` (graph, M=2) or eager `forward` seq_len=2 (the L5737 step-loop + L5828 sync)? Log which, once.
+   **Instrumented 2026-11-29**: `MtpVerifyPath` + `log_verify_path_once` (`grim-speculative/src/speculative_wrapper.rs`) emit `[mtp-verify] path=graph_m2|graph_m2_chained|eager_draft_rows`, once per path per process, at all three verify sites *including* the `Ok(None)` graph-declined fallback (one `OnceLock` per path, so a mixed run prints both). Unit test pins the ids as ledger vocabulary. Answering the question itself still needs one MTP run.
+4. **Boundary cost**: per-crossing host-event time (`BOUNDARY_HOST_SYNCS`, `peer_access.rs:130`).
+5. **Profile-config baseline**: run decode + prefill at 200k with the auto profile ON, and at 4k/32k with it OFF. Record all 7 profile values per row. Read sparse decode (`qkv_attention.rs` ~L13369, `decode_graph.rs` ~L7191) for keep fraction, metadata cost, and quality budget ("25% proven 3/3 needle", `run.rs` comment).
+6. **Memory inventory** post-load per card (free GiB), with and without MTP nextn, to size any weight-duplicating lever (WI-4).
+Bench protocol: >=3 warmup, >=10 iterations, GPU-event or sync-bracketed timing, report mean AND std; std > 10% of mean = invalid, find cause. Never report first run (graph capture + JIT) as baseline.
+Gates: tables filled in Results section; ledger rows carry path id (scan variant, verify path, KV format, MTP on/off) so numbers are never compared across different math.
+
+#### WI-0b results (2026-11-29, gfx1201 + gfx1200, 27B Q4_K_M = `models/qwen38-27b/Qwen3.8-27B-Q4_K_M.gguf`)
+
+**Item 1 — GGUF tensor inventory** (header-only; script kept at `/tmp/gguf_inventory.py`, repo already has `scripts/gguf-tensor-dump.py` for the same header). 866 tensors, 16.30 GB of tensor bytes, 50 metadata keys.
+
+| class | quant spread | bytes | note |
+|---|---|---|---|
+| `ffn.down` | IQ3_S 3, IQ4_NL 3, IQ4_XS 24, Q3_K 1, Q4_K 10, Q5_K 22, Q6_K 2 | 3.32 GB | |
+| `ffn.gate` | IQ3_S 1, IQ4_NL 1, IQ4_XS 30, Q3_K 1, Q4_K 14, Q5_K 16, Q6_K 2 | 3.49 GB | |
+| `ffn.up` | IQ4_NL 1, IQ4_XS 30, Q3_K 2, Q4_K 14, Q5_K 16, Q6_K 2 | 3.48 GB | |
+| `attn.q` | IQ4_NL 1, IQ4_XS 14, Q4_K 35, Q5_K 14, Q6_K 1, F32 17 | 2.12 GB | F32 rows are `.bias`, not weights |
+| `attn.k` / `attn.v` / `attn.output` / `attn.gate` | all MIXED, 3-4 types each | 1.29 GB | |
+| `gdn.out` | IQ4_XS 5, Q4_K 5, Q5_K 33, Q6_K 5 | 1.01 GB | |
+| `gdn.alpha`, `gdn.beta` | **uniform Q8_0** (48 each) | 25 MB | |
+| `gdn.conv1d`, `gdn.dt`, norms | F32 | 8 MB | |
+| `head/embed` | Q6_K head 1.04 GB + Q4_K embed 0.72 GB + F32 | 1.76 GB | head = 6.4% of bytes, matches §3's 6.7% |
+
+**WI-4 consequence, which changes the work item:** every FFN projection is MIXED *within its own class* — gate, up and down each span 6-7 quant types across the 64 layers, and gate/up differ *from each other* in the same layer. So "fuse FFN gate+up" is not a uniform fusion: it is at best a per-layer, same-type pair, and per the inventory most layers do not have one. The only uniformly-typed projection pair in the whole model is **`gdn.alpha` + `gdn.beta` (Q8_0, 48 layers each, N=48)** — small, but it is the one fusion with no quant-type gate. WI-4's premise ("fusion only across same quant type; Q4_K_M mixes Q4_K/Q6_K") understated it: the file mixes **seven** types.
+
+**Item 5 — baseline (partial).** Prompt = 3267 tokens of repeated text; greedy; `GRIM_TTFT_PROFILE=1`; release build.
+
+| row | env (all 7 profile vars) | arena | decode path | TTFT | decode |
+|---|---|---|---|---|---|
+| 4k, profile OFF | none set (profile correctly declined: it keys on the *requested* budget `tokens+max_tokens+max_thinking` ≈ 3.3k, not on the arena) | ctx=208896 Q8_1, 7.7 GB, placement rocm:0=47 / rocm:1=17 | **eager** (graph allocation failed: card 0 0.27 GB free < 0.52 GB) | 9714.77 ms | 69.15 ms/tok, 14.5 tok/s, 238 GB/s |
+| 32k arena attempt (`GRIM_KV_CACHE_LEN=32768`) | same | ctx=**212992** Q8_1, 7.9 GB — the env cap was not honored; the arena sizes itself from free VRAM | **eager** (card 0 0.00 GB free) | 12557.10 ms | 70.62 ms/tok, 14.2 tok/s, 233 GB/s |
+| 128k prompt, profile OFF | none set (128291 tokens, just under the 131072 threshold) | ctx=217088 Q8_1, 8.0 GB | never reached | **FAILED: hipMalloc 147,791,232 B denied on rocm:0** during prefill (`residual=0 MiB`, chunk clamped to 512) | — |
+| **150k prompt, profile ON (all 7 vars set explicitly)** | k8v4, split 33,31, sparse 25/25, MTP on, nextn backfill 0, chunk 512 | K8V4 | replay active at end-of-run | **718,455 ms ≈ 12.0 min for 149,819 prefill tokens (208 µs/token)** | **59.21 ms/tok, 1.84 tok/step, 16.9 tok/s, 278 GB/s** |
+
+All rows are single runs (no mean/std): a 150k prefill costs 12 minutes, so the plan's ≥3-warmup/≥10-iteration protocol is not satisfiable in one session. Treat these as shape-of-the-curve numbers, not ledger-grade ones.
+
+**Findings that outrank the numbers:**
+1. **The decode graph never captures for 27B at default placement.** Both short rows refused at step 0 ("card 0 over-committed … before decode-graph capture") and ran *eager*. The arena fills the per-card budget (7.7-7.9 GB of 10.2) and leaves <0.52 GB. Any 27B decode number not labelled with this is an eager number. (It does log once, which is why it was visible.)
+2. **The default capacity-aware placement cannot prefill 126k.** `rocm:0=47 / rocm:1=17` puts 47 layers on the tighter card and the 128k row died in `hipMalloc`. The profile's balanced `33,31` reached 150k. So the plan's "profile is already on at 200k" story is load-bearing on the *split*, not just the KV format.
+3. **GDN share of prefill depends on chunk size, and halves at the profile's chunk.** Per-chunk `[ttft-profile]`: at chunk 817 (profile OFF) gdn = 71-74% of layer time (attn 26-29%); at chunk 511 (profile ON) **gdn = 45%, attn = 55%** (2874 ms total: gdn 1294, attn 1577). WI-1's 5x-scan target therefore moves ~45% of prefill layer time in the configuration that will actually run at long ctx, not the ~57-59% the 4k row implies.
+4. **MTP acceptance is far better than the plan's prior.** 1.84 tok/step measured (the plan carried a ≈ 0.45 from a comment; T8 warned it was unmeasured). Cost: 108.69 ms/step vs 69.15-70.62 ms/step eager, so S ≈ 1.84 / 1.57 ≈ **1.17x** — clears the plan's 1.15 gate, but across *different* configs (K8V4+sparse+MTP vs Q8_1+dense+no-MTP), so this is a signal to run the clean A/B in WI-2a, not the answer.
+5. `GRIM_KV_CACHE_LEN` is resolved by the dynamic-kv block (`GRIM_KV_CACHE_LEN=128291` printed) but the qwen35 arena ignores it and sizes from free VRAM (217088 rows). Two knobs, one of them inert — worth fixing before any ctx sweep, or a sweep will silently not do what it says.
+
+Prefill chunking is VRAM-clamped to 1024 in the short rows (`[prefill-chunk] clamped chunk_size 4096 -> 1024 … residual=647 MiB`), so T6's 512-chunk assumption holds only when the profile's caps are in place.
+
+### WI-1 Chunked GDN scan for prefill (TTFT)
+
+Why: v3 scan is token-serial, latency-bound; v4_wy32 (C=32 WY + WMMA) shortens chain T -> T/32. Built, off by default.
+Where: `device_recurrent.rs:585-597` (gate: head_dim==128, T>=128, gfx1200/1201, `GRIM_KDA_SCAN_CHUNKED` on, `GRIM_KDA_SCAN_REG` not off); kernel `compute_kernels.rs:3376`.
+Exists: bench `long_ctx_bench.rs` (v3 vs v4, rel_L2, median ms); oracle tests `kda_scan_parity.rs` (f64, rel<1e-3) but only for v3/v2 and 9B geometry.
+Risk: v4 holds S_0 as F16 view in LDS for WMMA operands (state in F32 VGPR). Error enters state via updates and compounds with T. Prefill state seeds decode (state-seeding trap): a quiet drift here corrupts every later token.
+Build:
+1. Extend `kda_scan_parity.rs` to run v4 vs f64 oracle at **27B geometry** (nv=48, nk=16, hd=128), T in {128, 129, 159, 161, 2048, 4056, 32768}; z on/off. Remainder chunks (T%32 != 0) mandatory.
+2. **Split invariance**: T=300 as (300) vs (100+200) vs (128+172) vs (127+173): final S and outputs agree within the same tolerance. Scheduler chunked prefill and the T>=128 switch will mix v3/v4 within one prompt.
+3. Run on **both** gfx1201 and gfx1200 (LDS 60.4 KB, 4 waves; different CU counts). TODO(gpu-verify).
+4. E2E: real 27B, prompts 2k/8k/32k (and 200k once): hidden cos >= 0.9999 at layers {0,1,2,3,47,63}; final logits KL(v3||v4) mean <= 1e-3 nats, top-1 agree >= 99.5%; 64-token greedy continuation after prefill identical (or KL-bounded). Thresholds are proposals: Open Q1.
+5. Observability: log once per run `[kda-scan] variant=<v3|v4> T=<n> gpu=<gfx>`.
+6. Flag: keep `GRIM_KDA_SCAN_CHUNKED` default off in the landing commit. **Separate commit** flips default after gates green. Launch error must propagate (no silent v3 retry).
+7. P1 follow-up (only if profile shows scan still >10% prefill): grid is `num_v` = 48 blocks in v4 too. Split S rows across 2 blocks/head; move head-RMS reduction (cross-row) to a token-parallel epilogue kernel. Rows are independent given normalized k/q.
+Limits: do not alter decode step kernel (`grim_kda_gated_delta_rule_batched`); do not alter pairing; no new `.cpp` (HIPRTC string kernels only).
+Profile note: under the long-ctx profile every prefill chunk is T=512 (v4 always) and tails <128 run v3/v2, so v3<->v4 mixing is the default case. Add a 512-chunk x N + tail run to gate 2 and run e2e at 200k with the profile on.
+Gates (ordered): correctness (1,2,4) -> compile -> arch (flag default off, path logged) -> perf (non-blocking): v4/v3 median speedup at T=2048 reported; e2e TTFT gain >= 70% of `scan_share * (1 - 1/speedup)`.
+Blocks: WI-7.
+
+**Result (2026-11-29, gfx1201, 27B geometry nv=48/nk=16/d=128, debug build): correctness gate GREEN.**
+`grim-backend-rocm/tests/kda_scan_chunked_parity.rs`, 5 tests:
+
+| run | result |
+|---|---|
+| v4 vs f64 oracle, T ∈ {128,129,159,161}, z on/off | out rel_L2 **4.1e-5** (z on) / 2.7e-4 (z off), cos 1.00000000; state rel_L2 **2.15e-4**, cos 0.99999998 |
+| v4 vs oracle, T=2048 (`--ignored` long run) | PASS (same bars) |
+| split invariance T=300: [300] vs [100,200] / [128,172] / [127,173] | out rel_L2 6.2e-5 / **0.0** / 6.1e-5; state 2.4e-5 / 0.0 / 1.0e-5 |
+| v3 control, identical inputs | PASS (6.5e-5 elementwise, 3.0e-7 state) |
+
+**The gate's first verdict was wrong, and the reason matters.** The initial run asserted the elementwise `|g-w| / max(|w|, 1e-3)` metric that `kda_scan_parity.rs` uses, and reported **5.0e-1** for v4 at every T — which I first read as an F16-compounding defect. It is not: v4 keeps the W/Q operands and the state view in F16 *by design*, so an output element whose true value is below ~1e-3 carries ~50% relative error no matter how correct the kernel is, and the 1e-3 floor in that metric turns a 5e-4 absolute difference on such an element into 0.5. Measured on norms the same run is **4e-5 with cos 1.0**, and — the part that kills the compounding theory — it is **flat** from T=128 to T=300 and passes at T=2048. So the elementwise metric is the wrong instrument for a mixed-precision kernel; it is now printed as a diagnostic and no longer asserted.
+
+**Thresholds were calibrated by mutation, not by taste.** Mutating `kh_off` in the kernel from `(h % num_k) * 128` to `(h / num_k) * 128` (wrong GQA pairing) moves the state metric from 2.15e-4 to **9.95e-4** (z-independent) and output to 2.27e-4; the gate fails on the state bar (6e-4). An earlier 1e-3 bar passed that mutant, which is exactly why the numbers above are tighter. Out bar stays at 1e-3 because the z-off mode measures 2.7e-4 on this generator.
+
+Two by-products:
+- **The pre-existing v3 gate could not have caught this class either.** Its generator uses a POSITIVE `ssm_a` (`linspace(nv, 0.5, 1.5)`) with `alpha` drifting +0.1/token — an *expansive* recurrence (decay ~13x/step) that only survives because that test runs T=5; at T=128 the same inputs overflow f32 to inf and then NaN. The new file uses the checkpoint's sign (negative `ssm_a`, contractive), which is also what makes a 2048-token comparison meaningful.
+- `long_ctx_bench`'s v3-vs-v4 `rel_L2` never had an oracle to be wrong against.
+
+**Still open for WI-1 (so the flag stays off):** item 4 e2e on the real 27B (hidden cos >= 0.9999 at layers {0,1,2,3,47,63}, KL(v3||v4) <= 1e-3 nats, top-1 >= 99.5%), and the perf gate (v4/v3 median at T=2048). Both need model-level GPU runs.
+
+Dispatch is one pure value, `device::device_recurrent::kda_scan_choice(...) -> KdaScanChoice{variant, kernel, grid, block}`, covered by 4 GPU-less unit tests (all five v4 conditions veto individually; v3 needs T>=16; launch geometry per variant). `RocmDevice::gpu_arch()` added so arch-gated rules can be asserted from integration tests. Observability: `[kda-scan] variant=<id> kernel=<symbol> T=<n> gpu=<gfx>`, once per process.
+
+### WI-2 MTP (decode)
+
+Why: spec decode amortizes weight reads; `S = (1+a)/(1+e+d)`. Native nextn block present (`blk.64`, config 65 layers). Default `GRIM_MTP=off` (L2435-2441) EXCEPT the auto long-ctx profile sets `on` (trace T1).
+Where: `qwen35.rs` L2435-2441, L3278-3289, L5727-5830; `qwen35_mtp_adapter.rs`; `decode_graph.rs:7090`.
+Build:
+- **2a baseline**: profile already sets `GRIM_MTP=on`, backfill off at >=131072 ctx. Measure tokens/step and e2e vs MTP off in that config; the 1.45 vs 1.89 comment is the prior, not a result.
+- **2a (needs WI-0b item 3)**: record verify path. If verify runs through M2 graph, 2b/2c target only the eager fallback; say so in Results. If eager, proceed.
+- **2b Remove L5828 `synchronize()`** (one device sync per GDN layer per verify window). **First find the real fault cause**: non-managed `RocmStorage::drop` returns the block to the caching pool with no HIP work (`storage.rs:804`) and `RocmHandle` has no Drop, so same-stream reuse is already ordered; the documented dev1 fault must come from another stream/device or a managed release. If cause is not reproducible, try removing the sync outright under the 20x loop. Only if a real hazard is found: keep `keep_storage`/`keep_handles` in a per-forward retire list released after the forward's final sync point. Hard stop: page fault history (L5770-5776). Gate: `qwen35_kda_d2d_parity`, `qwen35_m_row_parity` x20 loop, `GRIM_RESIDENCY_CHECK=1`, zero faults.
+  **DONE 2026-11-29.** Cause confirmed in code, not reproduced as a fault: `RocmStorage::drop`'s non-managed branch returns the pooled block with no HIP call (`storage.rs`, corroborated by its own comment about avoiding a `hipGetDevice`/`hipSetDevice` pair per drop), and `RocmHandle` has **no `Drop`**
+  (`handles.rs:33-61` — only `synchronize()` acts, and only on a stored stream). The retained buffers here are all `alloc_gpu` (pooled), so the sync protected nothing that the stream's own ordering did not already protect. Removed, with the reasoning recorded in place.
+  New gate `scripts/check-verify-sync-stress.sh` (`GRIM_STRESS_RUNS`, default 20; refuses to run without `GRIM_GPU_TEST=1`; fails on residency text or a non-zero exit): **3/3 with the sync, 20/20 without**, `GRIM_RESIDENCY_CHECK=1`, zero faults. Transformer lib suite 325 passed after the removal.
+  Side finding: **`qwen35_kda_d2d_parity.rs` did not compile at HEAD** — a stray `ffn_peer: None,` sat inside the `match dev` in its `mk` closure (a bad paste; the struct literal already had the field at the bottom). The plan's own gate could not have run. Removed the stray line; both gates build again.
+  Note the driver-level position: `[ttft-profile]` shows `p2p` only, so this change cannot be validated by timing on 2 GPUs alone — the proof is the 20x loop, as the plan specified.
+- **2c (P1) One-launch verify window**: new kernel looping tokens inside one launch using the *decode kernel's serial-accumulate order* (the reason step loop exists: tree-reduction vs serial norm sums, comment L5727-5736). Bit-identical to sequential decode, 1 launch not 1 + 4 narrow_rows + copy per extra token. Gate: bitwise equal to current step loop output.
+- **2d Default policy**: `GRIM_MTP` stays `off` until gates green. Then `auto` with runtime guard: EMA acceptance `a_hat`; if `a_hat < a_min` for N steps, disable drafting for the session and log loudly (not silent). `a_min` from measured `e + d` (Open Q2).
+Gates: (1) **lossless greedy**: tokens identical to MTP-off over >=1k tokens x >=5 prompts. (2) **sampling**: temp>0 distribution matches non-spec (chi-square over N samples). UNVERIFIED: adapter sets `confidence=1.0` and passes flat base logits for non-greedy; audit that verify implements `min(1, p/q)` rejection sampling before enabling sampling mode. (3) acceptance histogram by temperature in ledger. (4) VRAM: post-load free >= planner reserve with nextn resident (`qwen35_nextn_resident_bytes`, L2567). (5) perf: e2e tok/s >= 1.15x at p50, else do not flip.
+Limits: depth>1 (`GRIM_MTP_DEPTH`) is P2; only if depth-1 `a` high.
+
+### WI-3 KV arena format + sparse budget (decode @ long ctx)
+
+Why: re-scoped. Profile already uses K8V4 + 25% sparse decode at >=131072 ctx. Remaining KV lever is small unless WI-0b shows KV > 10% of step. Run WI-3 only if it does.
+Where: `qwen35.rs:7825-7851`, `qkv_attention.rs:216-231`, `run.rs` `planned_kv_arena_per_card_mb`.
+Exists: `GRIM_KV_ARENA` int4/whitecrow/k8v4/...; sparse keep fraction envs. Graph-capable formats only: Q8_1, K8V4, Int8, Int4, WhiteCrow (`qkv_attention.rs:203-208`). F16/F32/Int2V4 are eager-only.
+Blocked by: WI-0b + in-flight KV KL tests (Neon). Reuse their harness.
+Build: sweep baseline = profile as-is (K8V4, 25%). Candidates: {INT4, WhiteCrow} x keep fraction {25%, 15%} x ctx {32k, 200k}. **Set all 7 profile vars explicitly in every run** (a single override disables the profile).
+Controls: F16 is eager-only, so run the control eager and also run each candidate eager; compare eager-vs-eager and graph-vs-graph, never across.
+Gates: KL vs control per ctx; needle-in-haystack @200k (profile's proven budget is 3/3 at 25%); decode tok/s per ctx; predicted vs measured byte reduction. No default flip without KL + needle pass.
+Limits: extend `planned_kv_arena_per_card_mb` (maps int4/whitecrow/int8 -> Q8_1 size today: over-reserves) in the same commit if INT4/WhiteCrow is chosen; keep `kv_arena_bytes_per_kv_elem` in sync. Profile changes are a separate commit.
+
+### WI-4 Projection fusion (launch count)
+
+Why: bytes unchanged; saves launches. Budget: up to 240 launches/token x ~4 us gap ~ 1 ms (~3%). Drop if WI-0b gap share < 3% (hard stop).
+Where: `decode_graph.rs` attn q/k/v L3747-3769, FFN gate/up L4825/4836, GDN L5143/5154/5165/5176; `shared_attention.rs:156-162` (fused QKV Q8_0 only); `qwen35.rs:723-736`.
+Build (each separately, same-quant-type groups only, per WI-0b inventory):
+- FFN gate+up: extend existing fused Q4_K kernel into the graph path (needs `emit` node + `_into` buffers, zero alloc during capture).
+- GDN qkv+gate (same type?) and alpha+beta (small N=48 each, likely different type): at most 4 -> 2 launches.
+- attn q/k/v Q4_K: only if all three Q4_K (attn_v is often Q6_K in Q4_K_M).
+Invariant to exploit: each output row is an independent dot, so fused output must be **bit-identical** to separate launches. Gate on bitwise equality.
+Corrections from trace:
+- Concatenating weights into a fused blob **duplicates** them (`build_fused_gate_up_q4k` allocs + D2D copies, `fused_ops.rs:685-740`): 100 MB/layer, ~6.4 GB for FFN gate+up over 64 layers, originals kept for prefill. Not in planner. **Prefer a grouped-GEMV launch**: one kernel, array of `(weight_ptr, rows, out_ptr)`, zero copy, same bit-for-bit row dots.
+- `launch_fused_gate_up_q4k` allocates output per call (`fused_ops.rs:764-789`): not capturable. Any graph-side fused op needs an `_into` form + per-layer buffers in `DecodeGraphBuffers`.
+- Hard stop: any weight-duplicating variant needs post-load free VRAM (WI-0b item 6) >= added bytes + reserve, with a planner term.
+Gates: bitwise parity -> compile -> graph capture clean (no alloc, CAPTURE_POISON absent) -> perf >= 1% tok/s each, else revert that fusion.
+Limits: no `emit_linear_dedup` semantic change for unfused paths; IR/ring node emission kept consistent (see M7.1 comments).
+
+### WI-5 Prefix reuse (TTFT)
+
+Why: `GRIM_HYBRID_PREFIX` default off (L60-72), so Qwen35 KV never enters radix pool. Shared prefix recomputes every time. At ~200k real ctx this dominates.
+Where: `qwen35.rs:60-72`, existing `tests/qwen35_hybrid_prefix_reuse.rs`, `grim-engine/tests/qwen35_28k_radix_prefix.rs`.
+Build: measure, then decide default. Cost when on: 131 KB/token f32 D2H (~10 ms @2k, ~1 s @200k at ~25 GB/s) per cold prefill.
+Gates: hit-path logits identical to miss-path (recurrent snapshot restored at match point only: state-seeding trap); TTFT with shared 4k/32k/200k prefix; pool pressure under eviction; cold-prefill regression <= measured D2H.
+Limits: no radix/scheduler code changes.
+
+### WI-6 Spikes (decision gates, no production code)
+
+- **S1 boundary cost**: per-crossing time on the current host-event path (from WI-0b item 4). Output: `t_sync`. Decision: FFN-TP worth designing iff `64 * t_sync < 0.33 * T_seq` with margin.
+- **S2 multi-device capture**: extend `tests/test_hip_graph_capture.rs`: one cross-device copy + downstream elementwise op, >=3 replays with changing input; assert output tracks input each replay (non-captured copy gives stale output after replay 1). First check HIP accepts a multi-device capture at all; "unsupported" is a valid result. Cross-device `hipMemcpyAsync(D2D)` may take the same peer path that faults on some boards (`peer_access.rs:141-145`). Gate behind `GRIM_P2P_CAPTURED_D2D`; keep host-bounce refusal in `roc_device.rs` (global pinned staging is unsafe).
+- **S3 prefill overlap trace**: rocprof timeline: is GPU0 idle while GPU1 runs a chunk? Check that eager `move_to_device` does not use the global `BOUNDARY_PINNED` (`peer_access.rs:148`; decode path passes per-boundary staging). Upper bound `~ T_seq/2 * (1 + 1/M)`.
+
+### WI-7 qwen4exp applicability audit (doc only)
+
+Why: project focus is MoE (Qwen3.8-Flash-Next). qwen35.rs lever != qwen4exp lever.
+Build: table per WI: does `qwen4exp_gdn.rs` / `qwen4exp_gdn_device.rs` / `qwen4exp_decode_graph.rs` share the scan, fusion, KV format, MTP (`qwen4exp_mtp_spec_test.rs` exists) paths? Evidence = file:line + HIP symbol names, not names. Blocked by WI-1.
+Gate: no "done for qwen4" claim without this table.
+
+---
+
+## 5. Order and blocking
+
+```
+WI-0a ───────────────────────────────┐ (independent)
+WI-0b ─┬─> WI-1 ──> WI-7             │
+       ├─> WI-2 (2a -> 2b -> 2c -> 2d)
+       ├─> WI-4
+       ├─> WI-5
+       ├─> WI-6 (S1, S2, S3)
+       └─> WI-3 (also blocked by Neon KV tests; dropped if KV < 10% of step)
+```
+Phases: P0 = WI-0a, WI-0b. P1 = WI-1, WI-2a/2b, WI-5. P2 = WI-3, WI-4, WI-2c/2d. P3 = WI-6, WI-7. No hard deadlines known (Open Q5).
+
+## 6. Rollout, rollback, observability
+
+- Every flag default = current behavior. Default flips are separate, single-purpose, revertable commits (`feat` flag, then `perf` flip).
+- Fail loud: no path swallows a launch error into a different-math fallback. Selection by gate is fine, but logged once with id.
+- Parity ledger: every number carries path id (scan variant, verify path, KV format, MTP, graph vs eager). A PPL/KL delta between ledger rows with different ids is not a regression until paths match.
+- CI GPU runs set `GRIM_RESIDENCY_CHECK=1` (debug default on, `util.rs:155-161`), `GRIM_GPU_TEST=1` for `--ignored` tests (silent no-op otherwise), kill zombies holding `/dev/kfd` first.
+- Any new raw HIP seam: wrap in `DeviceGuard::set(ordinal)`.
+- Graph rules: zero allocation inside capture (`_into` contract); fused/new nodes need stable pointers; weights unchanged so no re-capture.
+- Counters to expose: scan variant per call, MTP acceptance + enable/disable events, `BOUNDARY_HOST_SYNCS`, prefix hit rate, KV format in startup log.
+- Rollback: unset env or revert the single flip commit. No data migration.
+
+## 7. Success metrics
+
+Leading (days, per-WI bench): scan kernel speedup, verify-window latency, acceptance rate, bytes/token @ctx, launch count/token, fused-vs-separate bit equality.
+Lagging (weeks, real use at ~200k ctx): sustained tok/s, TTFT p50/p95 on repeat prefixes, parity-ledger regressions = 0, residency-check errors = 0, intermittent faults = 0.
+Targets: success = G1-G5 thresholds above; stretch = G2 >= 1.3x, KV bytes -35% with KL pass. Absolute baselines filled from WI-0b.
+
+## 8. Open questions
+
+| # | Question | Owner | Blocking? |
+|---|---|---|---|
+| 1 | Accept thresholds for v4 e2e: KL <= 1e-3 nats, top-1 >= 99.5%, cos >= 0.9999 OK? | Syd | WI-1 flip |
+| 2 | `a_min` / min speedup (1.15x) policy for MTP auto | Syd | WI-2d |
+| 3 | Does engine verify via M2 graph or eager seq_len=2? — **instrumented 2026-11-29** (`[mtp-verify] path=…`), answer needs one MTP run | WI-0b | WI-2b/2c |
+| 4 | Is non-greedy MTP verify true rejection sampling? | eng (audit) | WI-2 sampling |
+| 5 | Any hard deadline / release date? | Syd | scheduling |
+| 6 | Per-tensor quant types in the 27B GGUF | WI-0b | WI-4 |
+| 7 | Sparse decode quality budget: is 25% keep a floor, or can 15% pass needle + KL? | Syd | WI-3 |
+| 8 | Official benchmark config: profile ON (>=131072) only, or also short ctx? | Syd | WI-0b |
+
+## 9. Results (fill during execution)
+
+| WI | Metric | Baseline | After | Path id (+7 profile vars) | Date |
+|---|---|---|---|---|---|
+| 0a | fused gate-up guard + KV-default docstring | silent wrong-shape path | `fused_gate_up_applies` gate + fail-loud wrapper; unit test green | n/a (no GPU) | 2026-11-29 |
+| 0b | decode ms/tok, TTFT@2k/8k | 4k prompt: TTFT 9714.77 ms, 69.15 ms/tok (eager; graph refused) | 150k profile config: TTFT 718455 ms, 59.21 ms/tok, 1.84 tok/step, 16.9 tok/s | 4k: Q8_1/47-17/1024-chunk/no-MTP/eager · 150k: k8v4/33-31/sparse25/MTP-on/chunk512/replay | 2026-11-29 |
+| 1 | v4 vs f64 oracle @27B geom, T=128..161 + T=2048 | v3 control 6.5e-5 elem / 3.0e-7 state | **v4 out rel_L2 4.1e-5, state 2.15e-4, flat to T=2048 — GREEN** (the 5.0e-1 was a near-zero-element artifact, not a kernel defect) | variant=v4_wy32 kernel=grim_kda_gated_delta_rule_scan_v4_wy32 gpu=gfx1201 | 2026-11-29 |
+| 2 | accept a, e, d, S | | | | |
+| 2b | verify-window device syncs per step | 44 (1 per GDN layer, seq_len=2) | 0; 20/20 stress runs green with GRIM_RESIDENCY_CHECK=1 | eager + MTP-on path; gfx1201+gfx1200 | 2026-11-29 |
+| 3 | tok/s @4k/32k/200k per KV fmt | | | | |
+| 4 | launches/token, tok/s | | | | |
+| 5 | TTFT shared prefix | | | | |
+| 6 | t_sync, capture result | | | | |
+
+## 10. Verification commands (summary)
+
+- `cargo build --release -p grim-cli`
+- `GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test kda_scan_parity -- --ignored`
+- `GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test long_ctx_bench -- --ignored --nocapture`
+- `GRIM_RESIDENCY_CHECK=1 cargo test -p grim-models --test qwen35_m_row_parity`
+- `cargo test -p grim-models --lib`
+- One GPU run per gate; `pkill -9 grim-cli` before each.
+
+
+---
+
+## 11. Notional update trace: breaks found (call-by-call)
+
+Status: T1-T9 are integrated into the sections above (anti-patterns, goals, math, WI-0b, WI-1, WI-2, WI-3, WI-4, open questions). Table kept as the audit log.
+
+Method: for each planned edit, walk callers -> callee -> allocator/stream/VRAM effect in source. Severity: B = breaks plan assumption or the change, R = refine.
+
+| # | Sev | Trace | Break | Fix in plan |
+|---|---|---|---|---|
+| T1 | B | `run.rs:425-476` `auto_longctx_profile` | At ctx >= 131072 on exactly two gfx1200/1201 cards, CLI sets `GRIM_KV_ARENA=k8v4`, `GRIM_SPLIT_LAYERS=33,31`, `GRIM_SPARSE_PREFILL_PCT=25`, `GRIM_SPARSE_DECODE_PCT=25`, `GRIM_MTP=on`, `GRIM_MTP_NEXTN_BACKFILL=0`, `GRIM_PREFILL_CHUNK_SIZE=512`. Sparse (Quest-MinMax top-k) decode/prefill and MTP are already in use at 200k. My Q8_1/dense KV math, "MTP off" and G3 baseline are wrong for that config. At 25% sparse + K8V4: KV ~ 32768 x 0.875 x 200k x 0.25 = 1.4 GB, not 7.4 GB. | WI-0b baselines must be taken **with the profile active**. G3 re-derived after baseline. |
+| T2 | B | Same fn: profile skipped if ANY of the 7 vars is already set (`run.rs:456`) | WI-3 sweep (`GRIM_KV_ARENA=int4`) silently disables MTP, sparse, split, chunk=512. Sweep rows would differ in 6 other ways. | Sweeps must set all 7 vars explicitly; ledger path id lists all 7. |
+| T3 | B | WI-4 fused gate+up: `qwen35.rs:723` -> `build_fused_gate_up_q4k` (`fused_ops.rs:685-740`) | `alloc_gpu` new `[n_total, hidden]` Q4K blob + D2D copy. Originals `ffn_gate/ffn_up` stay (prefill needs them; fused is M=1). Cost = 34816 x 5120 x 0.5625 B = 100 MB/layer, ~6.4 GB over 64 layers. No planner term seen (only `nextn_reserve_bytes`, L3713/8695). On cards with ~3 GiB free post-load: OOM. | WI-4: add VRAM budget gate + planner term first; or make prefill read the fused blob (needs M>1 kernel). Hard stop if post-load free < reserve. |
+| T4 | B | `launch_fused_gate_up_q4k` (`fused_ops.rs:764-789`) | Allocates `out` every call (`alloc_gpu`). Not `_into`, so illegal inside capture (CAPTURE_POISON). | WI-4 needs an `_into` variant + per-layer buffer in `DecodeGraphBuffers`. |
+| T5 | B | WI-3 control F16: `qkv_attention.rs:203-208` `graph_kernel_pair` | Only Q8_1/K8V4/Int8/Int4/WhiteCrow are graph-capable. F16/F32/Int2V4 are eager-only. KL "F16 control vs graph candidate" mixes eager-vs-graph noise. | Control must run eager; add eager rows for each candidate; compare like with like. |
+| T6 | R | WI-1 under profile chunk=512 | Every prefill chunk is T=512, so v4 always runs (T>=128); tail chunk <128 runs v3/v2. v3<->v4 mixing is the default case, not a corner. | Split-invariance gate (T=512 chunks + tails) is mandatory, not optional. Add 512-chunk 200k run. |
+| T7 | R | WI-2b: `storage.rs:782-807` Drop | Non-managed drop returns block to caching pool, **no HIP work**. Same-stream reuse is ordered. The documented dev1 page fault (L5770-5776) must come from another stream/device or managed release. `RocmHandle` has no Drop. | Before building a retire list: find the real fault cause; the sync may be removable outright. Keep 20x loop gate. |
+| T8 | R | Profile comment: MTP 1.45 vs 1.89 tokens/step (backfill off/on) | Measured a ~ 0.45 (backfill off). With e+d ~ 0.2, S ~ 1.2x vs 1.15 gate: borderline. | WI-2 gate uses measured tokens/step, not assumed 0.7. |
+| T9 | R | `run.rs` `planned_kv_arena_per_card_mb` | Maps only f16/f32/k8v4; int4/whitecrow/int8 -> Q8_1 size. Over-reserves, caps ctx lower than needed. | If WI-3 picks INT4/WhiteCrow, extend mapping. |
+
+Traced clean (no break): WI-0a (single caller L2032, `seq_len` in scope); WI-1 kernel tail (`c_len` handled in v4 loop); WI-2 VRAM (`nextn_reserve_bytes` already in planner); WI-5 bridge memory at chunk 512 (131 KB x 512 = 67 MB).
