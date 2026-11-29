@@ -7,7 +7,7 @@ use grim_backend_cpu::cpu_tensor;
 use grim_core::error::Result;
 use grim_core::model::{AdapterHandle, CausalLm, ModalityHint, Model, ModelConfig};
 use grim_core::session::{Inner, SessionT};
-use grim_nn::modules::{Embedding, Linear, RmsNorm, pick_device_for_storage_device};
+use grim_nn::modules::{Embedding, Linear, RmsNorm, pick_device_for_storage_device, pick_device_for_tensor};
 use grim_nn::{TensorParallelConfig, WeightSource};
 use grim_tensor::{
     ArithType, CoreTensorOps, DType, Device, MemoryOps, QuantProvenance, RecurrentOps, Shape,
@@ -1863,7 +1863,17 @@ impl Qwen35Block {
         let proj_out = if let Some(ref wo) = self.wo {
             wo.forward(&branch_tensor)?
         } else if let Some(ref out_proj) = self.ssm_out {
-            out_proj.forward(&branch_tensor)?
+            // WI-2: M=2 projection sums differently from M=1 decode. Keep the
+            // verify window bit-identical by running this projection row-wise.
+            if step_window_requested_for_block(&branch_tensor) {
+                let dev_b = pick_device_for_tensor(&branch_tensor);
+                let rows = branch_tensor.shape().elem_count()
+                    / branch_tensor.shape().dims().last().copied().unwrap_or(1);
+                let out_dim = out_proj.weight.shape().dim(0)?;
+                linear_rowwise_into_2d(&dev_b, out_proj, &branch_tensor, rows, out_dim)?
+            } else {
+                out_proj.forward(&branch_tensor)?
+            }
         } else {
             branch_tensor
         };
@@ -4477,7 +4487,7 @@ impl CausalLm for Qwen35 {
             // EAGER-PROBE: dump the live device recurrent state for layer 0
             // so it can be diffed against the graph's seeded state
             // (graph_sc_state_l0.bin / graph_kda_state_l0.bin, same dir).
-            if seq_len == 1
+            if (seq_len == 1 || seq_len == 2)
                 && i == std::env::var("GRIM_EAGER_KDA_DUMP_LAYER")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -4486,17 +4496,21 @@ impl CausalLm for Qwen35 {
             {
                 let dir = std::env::var("GRIM_LAYERS_DUMP_DIR").unwrap_or_default();
                 if !dir.is_empty() {
+                    static STATE_DUMP_SEQ: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let n = STATE_DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     for (tag, st) in [
-                        (format!("eager_conv_dev_l{i}"), caches[i].conv_state_dev.as_ref()),
-                        (format!("eager_kda_dev_l{i}"), caches[i].ssm_state_dev.as_ref()),
-                        (format!("eager_karena_l{i}"), caches[i].k_device.as_ref()),
-                        (format!("eager_varena_l{i}"), caches[i].v_device.as_ref()),
+                        ("conv", caches[i].conv_state_dev.as_ref()),
+                        ("kda", caches[i].ssm_state_dev.as_ref()),
+                        ("karena", caches[i].k_device.as_ref()),
+                        ("varena", caches[i].v_device.as_ref()),
                     ] {
                         if let Some(st) = st {
                             if let Ok(r) = grim_backend_rocm::device::util::as_rocm(st.as_ref()) {
                                 if let Ok(b) = r.copy_to_host() {
-                                    let _ = std::fs::write(format!("{dir}/{tag}.bin"), &b);
-                                    eprintln!("[eager-kda-dump] {tag} bytes={}", b.len());
+                                    let fname = format!("{dir}/state_{tag}_s{seq_len}_n{n:03}_l{i:02}.bin");
+                                    let _ = std::fs::write(&fname, &b);
+                                    eprintln!("[eager-kda-dump] {fname} bytes={}", b.len());
                                 }
                             }
                         }
@@ -4521,12 +4535,24 @@ impl CausalLm for Qwen35 {
                             } else if seq_len == 1 {
                                 let fname = format!("{dir}/grim_lres_dec_{i:02}.bin");
                                 let _ = std::fs::write(&fname, last_row);
+                                let pos = positions_vec.first().copied().unwrap_or(0);
+                                let pos_fname = format!("{dir}/grim_lres_dec_p{pos:06}_{i:02}.bin");
+                                let _ = std::fs::write(&pos_fname, last_row);
                             } else if seq_len == 2 {
                                 // Verify-window probe: last row of a 2-token
                                 // forward, to diff against two sequential
                                 // seq_len==1 forwards at the same positions.
-                                let fname = format!("{dir}/grim_lres_v2_{i:02}.bin");
+                                // Keyed by absolute position so the files do
+                                // not get overwritten on every step.
+                                let pos1 = positions_vec.first().copied().unwrap_or(0);
+                                let pos2 = positions_vec.last().copied().unwrap_or(pos1);
+                                let fname = format!("{dir}/grim_lres_v2_p{pos2:06}_{i:02}.bin");
                                 let _ = std::fs::write(&fname, last_row);
+                                if b.len() >= 2 * row_bytes {
+                                    let first_row = &b[b.len() - 2 * row_bytes..b.len() - row_bytes];
+                                    let fname0 = format!("{dir}/grim_lres_v2_p{pos1:06}_{i:02}.bin");
+                                    let _ = std::fs::write(&fname0, first_row);
+                                }
                             }
                         }
                     }
@@ -5405,6 +5431,69 @@ fn kda_probe_host_post(ssm_state: &[f32], seq_len: usize) {
 ///
 /// Decode only (`seq_len == 1`). Prefill walks the sequence in order with a
 /// different state update, so it still uses the host reference.
+/// Run a `Linear` one row at a time and assemble `[rows, out_dim]`.
+///
+/// WI-2: at M=2 the fused batched projection sums in a different order than
+/// the M=1 decode GEMV. Measured at layer 1 with identical `x_normed`:
+/// `qkv` and `z` matched row 0 bitwise, but `alpha` differed by 2.4e-6 and
+/// `beta` by 3.0e-6. That last-bit-scale difference compounds through the
+/// hybrid layers and flips a greedy argmax a few tokens later, breaking the
+/// MTP lossless gate. Row-wise forwards use the SAME kernel M=1 decode uses.
+fn step_window_requested_for_block(x: &Tensor) -> bool {
+    x.shape().dims().first().copied().unwrap_or(1) >= 2
+        && matches!(
+            std::env::var("GRIM_KDA_STEP_WINDOW").as_deref(),
+            Ok("1" | "true" | "on")
+        )
+}
+
+fn linear_rowwise_into_2d(
+    dev: &std::sync::Arc<dyn grim_tensor::BackendDevice>,
+    linear: &Linear,
+    x: &Tensor,
+    rows: usize,
+    out_dim: usize,
+) -> Result<Tensor> {
+    let in_dim = x.shape().dims().last().copied().unwrap_or(0);
+    let out = dev.alloc_storage(&Shape::new(vec![rows, out_dim]), DType::F32)?;
+    let mut keep: Vec<Box<dyn grim_tensor::backend::ComputeHandle>> = Vec::new();
+    for t in 0..rows {
+        let (row, h_row) = dev.narrow_rows(
+            x.storage().as_ref(),
+            t,
+            1,
+            in_dim,
+            &Shape::new(vec![1, in_dim]),
+        )?;
+        let row_t = Tensor::new(
+            row.into(),
+            Shape::new(vec![1, in_dim]),
+            DType::F32,
+            x.provenance().clone(),
+            x.device().clone(),
+        );
+        let y = linear.forward(&row_t)?;
+        dev.copy_slice_range(
+            out.as_ref(),
+            t * out_dim,
+            y.storage().as_ref(),
+            0,
+            out_dim,
+        )?;
+        keep.push(h_row);
+    }
+    // Stream-ordered copies: the returned storage is consumed only by kernels
+    // enqueued after these on the same stream, so no device sync is needed.
+    drop(keep);
+    Ok(Tensor::new(
+        out.into(),
+        Shape::new(vec![rows, out_dim]),
+        DType::F32,
+        x.provenance().clone(),
+        x.device().clone(),
+    ))
+}
+
 fn gated_delta_net_forward_d2d(
     blk: &Qwen35Block,
     cache: &mut Qwen35LayerCache,
@@ -5537,8 +5626,25 @@ fn gated_delta_net_forward_d2d(
     if qkv.device() != x_normed.device() {
         d2d_decline!("kda: attn_qkv projection landed on a different device than its input");
     }
-    let alpha = alpha_lin.forward(x_normed)?;
-    let beta = beta_lin.forward(x_normed)?;
+    // WI-2: the M=2 projection sums in a different order than the M=1 decode
+    // GEMV. Measured at layer 1 with bit-identical x_normed: alpha differed by
+    // 2.4e-6 and beta by 3.0e-6. Use the row-wise path for the verify window
+    // so both shapes produce the same bits.
+    let step_window_requested = matches!(
+        std::env::var("GRIM_KDA_STEP_WINDOW").as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    let (alpha, beta) = if step_window_requested && seq_len >= 2 && head_dim <= 1024 {
+        (
+            linear_rowwise_into_2d(&dev, alpha_lin, x_normed, seq_len, n_val_heads)?,
+            linear_rowwise_into_2d(&dev, beta_lin, x_normed, seq_len, n_val_heads)?,
+        )
+    } else {
+        (
+            alpha_lin.forward(x_normed)?,
+            beta_lin.forward(x_normed)?,
+        )
+    };
     // z is the KDA output gate. `attn_gate` is loaded at
     // `q_dim.max(value_dim)` because the same tensor serves both layer types;
     // the op reads the leading `value_dim` elements, which is the same slice
@@ -5556,6 +5662,9 @@ fn gated_delta_net_forward_d2d(
     {
         let dir = std::env::var("GRIM_LAYERS_DUMP_DIR").unwrap_or_default();
         if !dir.is_empty() {
+            static KDA_DUMP_SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let dump_seq = KDA_DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             for (tag, t) in [
                 ("eager_xnormed", x_normed),
                 ("eager_xnormed_t", &x_normed_t),
@@ -5566,7 +5675,8 @@ fn gated_delta_net_forward_d2d(
             ] {
                 if let Ok(r) = grim_backend_rocm::device::util::as_rocm(t.storage().as_ref()) {
                     if let Ok(b) = r.copy_to_host() {
-                        let _ = std::fs::write(format!("{dir}/{tag}.bin"), &b);
+                        let fname = format!("{dir}/{tag}_s{seq_len}_n{dump_seq:03}.bin");
+                        let _ = std::fs::write(&fname, &b);
                     }
                 }
             }
