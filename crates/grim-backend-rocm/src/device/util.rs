@@ -188,6 +188,40 @@ pub fn residency_check_ord(op: &str, ord: usize, dispatch_ord: usize) -> Result<
     Ok(())
 }
 
+/// Pure decision for [`residency_check_raw_ptr`]: `owning` is the device
+/// ordinal reported by HIP for the address, or -1 when HIP does not recognize
+/// it as a device allocation.
+pub fn raw_ptr_mismatch_msg(op: &str, owning: i32, dispatch_ord: usize) -> Option<String> {
+    match owning {
+        -1 => Some(format!(
+            "residency: {op}: raw pointer is not a device allocation (dispatch ord {dispatch_ord})"
+        )),
+        o if o as usize != dispatch_ord => Some(format!(
+            "residency: {op}: raw pointer owning device {o} != dispatch ord {dispatch_ord}"
+        )),
+        _ => None,
+    }
+}
+
+/// Named error when a raw device pointer (not carried by a storage, e.g. a
+/// device-side scalars buffer) does not belong to `dispatch_ord`. Uses HIP's
+/// own page-table answer, so a stale or foreign pointer is reported by name
+/// instead of faulting the GPU asynchronously. `ptr == 0` (an absent optional
+/// kernel argument) is always accepted.
+pub fn residency_check_raw_ptr(op: &str, ptr: u64, dispatch_ord: usize) -> Result<()> {
+    if !residency_check_enabled() || ptr == 0 {
+        return Ok(());
+    }
+    let owning = pointer_owning_device(ptr as *const std::ffi::c_void);
+    if let Some(msg) = raw_ptr_mismatch_msg(op, owning, dispatch_ord) {
+        if std::env::var_os("GRIM_RESIDENCY_TRACE").is_some() {
+            eprintln!("[residency] {msg} ptr={ptr:#x}");
+        }
+        return Err(Error::Backend(msg));
+    }
+    Ok(())
+}
+
 /// Helper: downcast a `BackendStorage` to `RocmStorage`, returning a
 pub fn as_rocm(s: &dyn BackendStorage) -> Result<&RocmStorage> {
     s.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
@@ -798,5 +832,49 @@ mod residency_tests {
         unsafe { std::env::set_var("GRIM_RESIDENCY_CHECK", "0") };
         assert!(!residency_check_enabled());
         assert!(residency_check_ord("op", 5, 1).is_ok());
+    }
+
+    /// Raw-pointer variant: the truth oracle for kernel args that are not
+    /// storages (e.g. the devlen scalars buffer). Pure decision logic.
+    #[test]
+    fn raw_ptr_mismatch_semantics() {
+        assert!(raw_ptr_mismatch_msg("op", 1, 1).is_none());
+        let msg = raw_ptr_mismatch_msg("inkling2 devlen: scalars", 0, 1).unwrap();
+        assert!(msg.contains("residency:"), "msg: {msg}");
+        assert!(msg.contains("owning device 0"), "msg: {msg}");
+        assert!(msg.contains("dispatch ord 1"), "msg: {msg}");
+        // Unregistered address: distinct message, still a hard error.
+        let msg = raw_ptr_mismatch_msg("op", -1, 1).unwrap();
+        assert!(msg.contains("not a device allocation"), "msg: {msg}");
+    }
+
+    /// GPU truth check: `hipPointerGetAttributes` must report the allocation's
+    /// real device, so cross-device pointers are named instead of faulting.
+    #[test]
+    #[ignore]
+    fn raw_ptr_check_reports_owning_device() {
+        if !crate::gpu_test_enabled() {
+            eprintln!("[skipped: GRIM_GPU_TEST not set]");
+            return;
+        }
+        unsafe { std::env::set_var("GRIM_RESIDENCY_CHECK", "1") };
+        if crate::vram_info_detailed(1).2 == 0 {
+            eprintln!("[skipped: needs 2 GPUs]");
+            return;
+        }
+        use grim_tensor::CoreTensorOps;
+        let dev1 = crate::RocmDevice::try_new(1).expect("dev1");
+        let t = dev1
+            .zeros(&grim_tensor::Shape::new(vec![8]), grim_tensor::DType::F32)
+            .expect("alloc on dev1");
+        let ptr = BackendStorage::device_ptr(t.as_ref()).expect("ptr");
+        assert!(
+            residency_check_raw_ptr("t", ptr, 1).is_ok(),
+            "owning device must be accepted"
+        );
+        let err = residency_check_raw_ptr("t", ptr, 0).unwrap_err().to_string();
+        assert!(err.contains("owning device 1"), "msg: {err}");
+        // Null is always fine (optional kernel args).
+        assert!(residency_check_raw_ptr("t", 0, 0).is_ok());
     }
 }

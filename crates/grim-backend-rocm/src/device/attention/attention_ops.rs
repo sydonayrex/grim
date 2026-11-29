@@ -2824,6 +2824,22 @@ impl RocmDevice {
         let dims = out_shape.dims();
         let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        // Truth-oracle residency: storages are checked via their recorded
+        // ordinal (`asr!`), but `scalars_ptr` carries no storage — HIP's page
+        // tables are the only authority. Check every raw arg so a stray
+        // cross-device pointer is a named error instead of an async fault.
+        for (name, p) in [
+            ("q", qptr),
+            ("k", kptr),
+            ("v", vptr),
+            ("rel_q", rqptr),
+            ("rel_proj_t", rpptr),
+            ("sinks", sptr),
+            ("scalars", scptr),
+            ("out", optr),
+        ] {
+            crate::device::util::residency_check_raw_ptr(name, p, self.ordinal as usize)?;
+        }
         let mut nh = num_heads as i32;
         let mut nkv = num_kv_heads as i32;
         let mut hd = head_dim as i32;
