@@ -1956,21 +1956,34 @@ impl Inkling2Loop {
                 placement_cfg.secondary_gpu = Some((1, total_exp - gpu0_slots));
             }
         }
+        // Capture placement needs VRAM headroom on BOTH devices: loop-layer
+        // experts are forced onto the loop device below, so the remaining
+        // (non-loop) experts are split evenly across GPU0/GPU1 instead of the
+        // default 30/70 split (which double-books the loop device).
+        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1")
+            && grim_backend_rocm::vram_info_detailed(1).2 > 0
+            && std::env::var("GRIM_MOE_SECONDARY_GPU").is_err()
+            && std::env::var("GRIM_MOE_GPU0_EXPERTS").is_err()
+        {
+            let total = cfg.num_hidden_layers * cfg.n_routed_experts;
+            let loop_layers = cfg.loop_layer_index_end - cfg.loop_layer_index_start;
+            let non_loop = total - loop_layers * cfg.n_routed_experts;
+            placement_cfg.primary_gpu_slots = (non_loop / 2).max(1);
+            placement_cfg.secondary_gpu = Some((1, non_loop / 2));
+            placement_cfg.pinned_ram_slots = 0;
+        }
         let mut expert_placement = TieredExpertPlacement::new(placement_cfg);
         // Capture-only placement: every expert of a physical layer lives on
         // that layer's segment device (loop layers on GPU1, others on GPU0).
         // Eager placement is untouched unless this env is set before load.
         if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
-            let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
-            if has_gpu1 {
-                for i in 0..cfg.num_hidden_layers {
-                    let ord = if i >= cfg.loop_layer_index_start && i < cfg.loop_layer_index_end {
-                        1
-                    } else {
-                        match device { Device::Rocm(o) => o as usize, _ => 0 }
-                    };
+            // Only LOOP layers need their experts on the loop segment device;
+            // non-loop layers keep the default tiered split (GPU0 capacity).
+            let loop_ord = placement_secondary_ord(0);
+            if loop_ord != 0 {
+                for i in cfg.loop_layer_index_start..cfg.loop_layer_index_end {
                     for e in 0..cfg.n_routed_experts {
-                        expert_placement.set_tier(i, e, ExpertPlacementTier::SecondaryGpu(ord));
+                        expert_placement.set_tier(i, e, ExpertPlacementTier::SecondaryGpu(loop_ord));
                     }
                 }
             }
