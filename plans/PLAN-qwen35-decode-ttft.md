@@ -267,7 +267,12 @@ Build:
   | `v` | 2.47e-2 | 1.77e-2 | 2.52e-2 |
   | `attn_pre_gate` | 1.99e-2 | 1.40e-2 | 6.23e-2 |
 
-  **The conflict:** `x_normed` — the input to attention, before any attention arithmetic — already differs by 1.16e-2 at the FIRST decode position, while the earlier logit comparison of the same two configurations gave KL(v3||v4) = exactly 0.0 and max |dlogprob| = 0.0. Both cannot be true. So one of the two measurements is wrong, and the next step is to reconcile them by capturing logprobs and dumps in the SAME run rather than trusting either number in isolation. No conclusion is drawn from these rows until that is done.
+  **RESOLVED 2026-11-29 — there was no contradiction; my logit metric had no resolution.** Same-run capture (`--logprobs 4` + dumps in one process, OFF twice as a determinism control):
+  - OFF vs OFF: `max|dlogp| = 0.0` AND `x_normed` bit-identical (0.0) — the runs are deterministic.
+  - OFF vs ON (verify forced eager, `path=eager_draft_rows`): `max|dlogp| = 0.0` while `x_normed` differs by `max|diff| 1.16e-2`, which is `rel_L2 1.78e-3` against a tensor with `max|value| 91.25`.
+  The logprobs the CLI prints carry 6 decimals (`"logprob": {:.6}`), so `max|dlogp| = 0.0` only proves `|diff| < 5e-7` — it never proved the two arms were identical, and I read it as if it had.
+  **So the picture is consistent and the eighth suspect is subsumed:** the M>=2 forward is not bit-identical to M=1 — about 1e-3 relative in the activations entering layer 3, upstream of attention — the final logits agree to better than 5e-7, and greedy argmax then flips on a near-tie a couple of tokens later. This is precision (the plan's "different summation order" trap) at whole-forward level, NOT the KDA kernel (measured 2.6e-7) and NOT any bookkeeping path: accept logic, graph node, attention kernel, KV cache, spec commit, position and published row are all cleared.
+  Consequence: the fix is the one the plan already prescribes — **WI-2c**, a verify window that reproduces the decode kernel's serial-accumulate order so the window is bit-identical to sequential decode. Until that exists, `GRIM_MTP` stays off and the >=131072 profile's `GRIM_MTP=on` remains the live risk.
   That pins the bug to the step *after* a **fully accepted** window (step 0 accepted 1/1 = verify_len), which is precisely the branch `accepted_count == verify_len` → `publish_m2_graph_hidden_row` + `commit_m2_graph_spec_state`. Step 0 itself is proven exact (KL 0.0 vs M=1), so the state committed by that branch — or the KV rows it leaves behind — is the suspect, not any kernel.
 
 - **2a (needs WI-0b item 3)**: record verify path. If verify runs through M2 graph, 2b/2c target only the eager fallback; say so in Results. If eager, proceed.
