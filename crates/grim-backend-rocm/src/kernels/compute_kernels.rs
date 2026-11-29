@@ -3689,6 +3689,58 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
         }
     }
 }
+// WI-2c (PLAN-qwen35-decode-ttft): one-launch verify window.
+//
+// Runs the DECODE kernel's own two cores token-serial inside a single dispatch,
+// so an M-token verify window is BIT-IDENTICAL to M sequential decode steps
+// instead of merely close. The scan path differs from the step path by ~5e-7
+// (last bit only), which is enough to flip a greedy argmax a few tokens into a
+// generation -- the red MTP lossless gate.
+//
+// Bit-identity argument: grid = num_v and block = head_dim put exactly one value
+// head in each block, so acc[h*head_dim + j] is written by that block and read by
+// that block's thread 0 -- a block-local barrier is sufficient, and every thread
+// runs byte-for-byte the same arithmetic in the same order as the two separate
+// kernels did.
+extern "C" __global__ void grim_kda_step_window(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ alpha_seq,
+    const float* __restrict__ beta_seq,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ z_seq,
+    float* __restrict__ S,
+    float* __restrict__ acc,
+    float* __restrict__ out_seq,
+    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z
+)
+{
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    const int idx = h * head_dim + j;
+    const int key_dim = num_k * head_dim;
+    const int value_dim = num_v * head_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+
+    for (int t = 0; t < seq_len; ++t) {
+        kda_delta_rule_batched_dev(
+            conv_out_seq + (long long)t * conv_dim,
+            alpha_seq + (long long)t * num_v,
+            beta_seq + (long long)t * num_v,
+            dt_bias, ssm_a, S, acc,
+            idx, num_v, num_k, head_dim, eps);
+        __syncthreads();
+        if (j == 0) {
+            kda_head_norm_gate_dev(
+                acc, norm_weight,
+                has_z ? (z_seq + (long long)t * value_dim) : z_seq,
+                out_seq + (long long)t * value_dim,
+                h, num_v, head_dim, eps, has_z);
+        }
+        __syncthreads();
+    }
+}
 #endif
 "#;
 
