@@ -7011,12 +7011,15 @@ fn attention_layer_d2d(
             // be diffed against the two seq_len==1 step dumps.
             static ATTN_STEP: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
-            let tag = if seq_len == 2 {
-                "win_".to_string()
-            } else {
-                let step = ATTN_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                format!("{step:02}_")
-            };
+            let step = ATTN_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            // Keyed by ABSOLUTE POSITION, not call order. An M=2 verify window
+            // writes rows for pos and pos+1 into ONE file; the M=1 arm writes
+            // the same rows as two files at the same positions. Call-order tags
+            // (`win_`, `01_`, `02_`) could not be aligned across arms, which is
+            // why the KV-row comparison had no usable inputs.
+            let first_pos = positions.first().copied().unwrap_or(0);
+            let _ = step;
+            let tag = format!("p{first_pos:06}_");
             let dump = |name: &str, t: &Tensor| {
                 if let Ok(r) =
                     grim_backend_rocm::device::util::as_rocm(t.storage().as_ref())
