@@ -666,6 +666,14 @@ impl MemoryOps for RocmDevice {
             .ok_or_else(|| Error::Backend("copy_bytes_into: src lacks a device pointer".into()))?
             as *const c_void;
         if dst.device_ordinal() != src.device_ordinal() {
+            if std::env::var_os("GRIM_D2D_TRACE").is_some() {
+                eprintln!(
+                    "[d2d-cross] dst={} src={} bt={:?}",
+                    dst.device_ordinal(),
+                    src.device_ordinal(),
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
             return Err(Error::Backend(format!(
                 "copy_bytes_into: cross-device D2D (dst ordinal {}, src ordinal {})",
                 dst.device_ordinal(),

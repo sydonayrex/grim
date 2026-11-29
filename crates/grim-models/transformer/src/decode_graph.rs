@@ -10439,11 +10439,6 @@ fn dev_for_glm4_moe_lite(m: &Glm4MoeLite) -> Result<Arc<Dev>> {
 /// step churn; carve offsets reset per step so this is a high-water bound.
 const INKLING2_STEP_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
-#[inline]
-fn cfg_idx(devices: &[usize], i: usize) -> usize {
-    i.min(devices.len().saturating_sub(1))
-}
-
 impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
     fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph> {
         if !decode_graph_enabled() {
@@ -10541,10 +10536,13 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         // Block-state stack must cross segment boundaries alongside the
         // activation residual; Qwen35's boundary_out only carries one tensor.
         let mut extras: Vec<(usize, BoundaryExtra)> = Vec::new();
-        for (boundary, (prod, cons)) in [
-            (0usize, (layer_devices[cfg_idx(&layer_devices, 5)], layer_devices[cfg_idx(&layer_devices, 6)])),
-            (1usize, (layer_devices[cfg_idx(&layer_devices, apps - 7)], layer_devices[cfg_idx(&layer_devices, apps - 6)])),
-        ] {
+        // Derive producer/consumer ordinals from actual device transitions —
+        // slot indices depend on the config (real model crosses at 6/42).
+        for (boundary, (prod, cons)) in layer_devices
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, pair)| (pair[0] != pair[1]).then_some((i, (pair[0], pair[1]))))
+        {
             let src = std::sync::Arc::new(
                 grim_backend_rocm::RocmStorage::alloc_gpu(
                     &grim_tensor::Shape::new(vec![batch.max(1), hidden]),

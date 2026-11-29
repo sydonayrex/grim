@@ -4154,7 +4154,7 @@ impl Inkling2Loop {
             Shape::new(vec![seq, nq * hd]),
             grim_tensor::DType::F32,
             grim_tensor::QuantProvenance::default(),
-            self.device.clone(),
+            Device::Rocm(base_ord),
         );
         let wo_dev = layer.wo.forward(&attn_tensor)?;
         // Return GPU-resident storage directly (clone Arc -> copy only if needed; here clone via D2D or take storage)
@@ -4664,7 +4664,7 @@ impl Inkling2Loop {
                 Shape::new(vec![seq, hdim]),
                 grim_tensor::DType::F32,
                 grim_tensor::QuantProvenance::default(),
-                self.device.clone(),
+                Device::Rocm(base_ord),
             )
         };
         let q_t = wrap_t(q_normed);
@@ -5084,31 +5084,83 @@ impl Inkling2Loop {
         for (slot_i, slot) in slots.iter_mut().enumerate() {
             let dev_ord = devices.get(slot_i).copied().unwrap_or(ord);
             slot.capture_ord = Some(dev_ord);
-            if let Some(arena) = slot.gpu_kv.as_mut() {
-                if !arena.is_f32 {
+            let mut arena_opt = slot.gpu_kv.take();
+            let arena_info = arena_opt
+                .as_ref()
+                .map(|a| (a.is_f32, a.ordinal, a.cap, a.nkv, a.hd, a.len));
+            if let Some((is_f32, aord, acap, nkv, hd, alen)) = arena_info {
+                if !is_f32 {
                     return Err(grim_core::error::Error::Backend(
                         "inkling2 attach: capture requires GRIM_KV_ARENA=f32".into(),
                     ));
                 }
-                if arena.ordinal != dev_ord {
+                if aord != dev_ord {
                     // Eager arena lives on another device: recreate on the
-                    // slot's segment device (zero-copy prefill handoff is
-                    // handled by attach_decode_graph_arenas in this mode).
-                    let nkv = arena.nkv;
-                    let hd = arena.hd;
-                    let cap = arena.cap.max(kv_cap);
-                    slot.gpu_kv = Inkling2GpuKvArena::new(dev_ord, false, true, nkv, hd, cap);
-                    continue;
+                    // slot's segment device and P2P-copy the prefill rows.
+                    let old = arena_opt.take().expect("arena");
+                    let cap = acap.max(kv_cap);
+                    let fresh = Inkling2GpuKvArena::new(dev_ord, false, true, nkv, hd, cap)
+                        .ok_or_else(|| grim_core::error::Error::Backend("inkling2 attach: arena alloc failed".into()))?;
+                    let bytes = alen * nkv * hd * 4;
+                    if bytes > 0 {
+                        let _guard = grim_backend_rocm::device::util::DeviceGuard::set(dev_ord as i32);
+                        for (src, dst) in [
+                            (old.k_buf.as_ref(), fresh.k_buf.as_ref()),
+                            (old.v_buf.as_ref(), fresh.v_buf.as_ref()),
+                        ] {
+                            let sp = grim_tensor::BackendStorage::device_ptr(src).unwrap_or(0) as *const std::ffi::c_void;
+                            let dp = grim_tensor::BackendStorage::device_ptr(dst).unwrap_or(0) as *mut std::ffi::c_void;
+                            grim_backend_rocm::RocmDevice::shared(dev_ord)
+                                .copy_via_direct_if_possible(aord as i32, dev_ord as i32, sp, dp, bytes)
+                                .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 attach KV seed: {e}")))?;
+                        }
+                    }
+                    arena_opt = Some(fresh);
                 }
-                if arena.cap < kv_cap && !arena.ensure_capacity(kv_cap) {
+                let arena_mut = arena_opt.as_mut().expect("arena");
+                if arena_mut.cap < kv_cap && !arena_mut.ensure_capacity(kv_cap) {
                     return Err(grim_core::error::Error::Backend(
                         "inkling2 attach: arena capacity growth failed".into(),
                     ));
                 }
-            } else {
-                let (nkv, hd) = (self.cfg.num_key_value_heads, self.cfg.head_dim);
-                slot.gpu_kv = Inkling2GpuKvArena::new(dev_ord, false, true, nkv, hd, kv_cap);
             }
+            if arena_opt.is_none() {
+                let (nkv, hd) = (self.cfg.num_key_value_heads, self.cfg.head_dim);
+                arena_opt = Inkling2GpuKvArena::new(dev_ord, false, true, nkv, hd, kv_cap);
+            }
+            // Re-seed the four sconv rings on the slot's device (outside capture).
+                for buf in [
+                    &mut slot.k_sconv_dev,
+                    &mut slot.v_sconv_dev,
+                    &mut slot.attn_sconv_dev,
+                    &mut slot.mlp_sconv_dev,
+                ] {
+                    let need_move = buf
+                        .as_ref()
+                        .map(|b| grim_tensor::BackendStorage::device_ordinal(b.as_ref()) as usize != dev_ord)
+                        .unwrap_or(false);
+                    if !need_move {
+                        continue;
+                    }
+                    let old_buf = buf.take().expect("ring");
+                    let shape = grim_tensor::BackendStorage::shape(old_buf.as_ref()).clone();
+                    let dtype = grim_tensor::BackendStorage::dtype(old_buf.as_ref());
+                    let provenance = grim_tensor::BackendStorage::provenance(old_buf.as_ref());
+                    let fresh = grim_backend_rocm::RocmDevice::shared(dev_ord)
+                        .zeros(&shape, dtype)
+                        .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+                    let bytes = shape.elem_count() * 4;
+                    let sp = grim_tensor::BackendStorage::device_ptr(old_buf.as_ref()).unwrap_or(0) as *const std::ffi::c_void;
+                    let dp = grim_tensor::BackendStorage::device_ptr(fresh.as_ref()).unwrap_or(0) as *mut std::ffi::c_void;
+                    let old_ord = grim_tensor::BackendStorage::device_ordinal(old_buf.as_ref()) as i32;
+                    let _guard = grim_backend_rocm::device::util::DeviceGuard::set(dev_ord as i32);
+                    grim_backend_rocm::RocmDevice::shared(dev_ord)
+                        .copy_via_direct_if_possible(old_ord, dev_ord as i32, sp, dp, bytes)
+                        .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 attach ring seed: {e}")))?;
+                    let _ = provenance;
+                    *buf = Some(fresh);
+                }
+            slot.gpu_kv = arena_opt;
         }
         // Per-device scalars mirrors for the devlen attention kernels.
         let mut scalars_devs: Vec<Box<dyn grim_tensor::BackendStorage>> = Vec::new();
@@ -5154,6 +5206,112 @@ impl Inkling2Loop {
         }
     }
 
+    /// Cross one segment boundary inside a captured decode step. Writes the
+    /// producer-side activation + block-state handoff buffers, advances the
+    /// capture segment (or does ordered copies during warmups), and returns
+    /// consumer-side views plus the consumer device for the next slot walk.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_cross_segment(
+        &self,
+        graph: &mut grim_backend_rocm::decode_graph_buffers::DecodeGraph,
+        si: usize,
+        x_dev: &dyn grim_tensor::BackendStorage,
+        block_states: &dyn grim_tensor::BackendStorage,
+        row_bytes: usize,
+        max_blocks: usize,
+        hidden: usize,
+    ) -> std::result::Result<
+        (
+            Box<dyn grim_tensor::BackendStorage>,
+            Box<dyn grim_tensor::BackendStorage>,
+            std::sync::Arc<grim_backend_rocm::RocmDevice>,
+            usize,
+        ),
+        grim_core::error::Error,
+    > {
+        use grim_tensor::{CoreTensorOps, MemoryOps};
+        let next_start = graph.segments[si + 1].layers.start;
+        let dst_dev = graph.segments[si + 1].device;
+        let bout = &graph.buffers.boundary_out[si];
+        let producer = grim_backend_rocm::RocmDevice::shared(graph.segments[si].device);
+        producer
+            .copy_bytes_into(bout, 0, x_dev, 0, row_bytes)
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        if let Some(extra) = graph.boundary_extra.get(si).and_then(|v| v.first()) {
+            producer
+                .copy_bytes_into(extra.src.as_ref(), 0, block_states, 0, max_blocks * row_bytes)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        }
+        if graph.capturing {
+            graph.end_capture_segment(si)?;
+            graph.begin_capture_segment(si + 1)?;
+            if !self.arm_capture_scratch(dst_dev) {
+                return Err(grim_core::error::Error::Backend(
+                    "inkling2 capture: missing segment scratch arena".into(),
+                ));
+            }
+        } else {
+            let ev = graph.boundary_evs.get(si).copied().unwrap_or(std::ptr::null_mut());
+            let st = graph
+                .boundary_staging
+                .get(si)
+                .and_then(|s| s.as_ref())
+                .map(|s| s.as_device_ptr());
+            let ss = graph.segments[si].stream;
+            let ns = graph.segments[si + 1].stream;
+            grim_backend_rocm::peer_access::copy_boundary_ordered_with_staging(
+                bout,
+                &graph.buffers.layer_input[next_start],
+                ss,
+                ns,
+                ev,
+                st,
+            )
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            if let (Some(extra), Some(ev_i), Some(stg)) = (
+                graph.boundary_extra.get(si).and_then(|v| v.first()),
+                graph.boundary_extra_evs.get(si).and_then(|v| v.first()).copied(),
+                graph
+                    .boundary_extra_staging
+                    .get(si)
+                    .and_then(|v| v.first())
+                    .and_then(|s| s.as_ref())
+                    .map(|s| s.as_device_ptr()),
+            ) {
+                grim_backend_rocm::peer_access::copy_boundary_ordered_with_staging(
+                    extra.src.as_ref(),
+                    extra.dst.as_ref(),
+                    ss,
+                    ns,
+                    if ev_i.is_null() { ev } else { ev_i },
+                    Some(stg),
+                )
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            }
+        }
+        // Consumer-side buffers are REAL carved RocmStorage (backend launchers
+        // downcast to RocmStorage; views are rejected). Record the D2D copies
+        // from the graph-owned handoff buffers on the consumer device; during
+        // replay replay_chain fills the handoff buffers before this segment's
+        // graph launches, so these copies see the new values.
+        let consumer = grim_backend_rocm::RocmDevice::shared(dst_dev);
+        let x_next = consumer
+            .zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        consumer
+            .copy_bytes_into(x_next.as_ref(), 0, &graph.buffers.layer_input[next_start], 0, row_bytes)
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        let b_next = consumer
+            .zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        if let Some(extra) = graph.boundary_extra.get(si).and_then(|v| v.first()) {
+            consumer
+                .copy_bytes_into(b_next.as_ref(), 0, extra.dst.as_ref(), 0, max_blocks * row_bytes)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        }
+        Ok((x_next, b_next, consumer, dst_dev))
+    }
+
     /// The captured decode step (seq=1). Called by `DecodeGraphModel::
     /// forward_capture` under the driver's capture bracket (kernels are
     /// RECORDED, not executed, when `graph.capturing`; the driver's warmup
@@ -5167,10 +5325,10 @@ impl Inkling2Loop {
         warmup: bool,
     ) -> std::result::Result<(), grim_core::error::Error> {
         use grim_tensor::{CoreTensorOps, MemoryOps};
-        let ord = self
+        let mut ord = self
             .capture_preconditions()
             .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-        let rocm0 = grim_backend_rocm::RocmDevice::shared(ord);
+        let mut rocm0 = grim_backend_rocm::RocmDevice::shared(ord);
         let hidden = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let _capturing = graph.capturing;
@@ -5217,21 +5375,12 @@ impl Inkling2Loop {
             }
         }
 
-        // Arm the carve scratch over the graph-owned arena.
-        let scratch_st = graph
-            .buffers
-            .inkling_step_scratch
-            .as_ref()
-            .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 capture: no scratch".into()))?;
-        let scratch_ptr = scratch_st
-            .device_ptr_u64()
-            .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 capture: scratch ptr".into()))? as *mut std::ffi::c_void;
-        let scratch_total = scratch_st.bytes();
-        grim_backend_rocm::capture_scratch_arm(
-            scratch_ptr as usize as u64,
-            scratch_total,
-            ord,
-        );
+        if !self.arm_capture_scratch(ord) {
+            grim_backend_rocm::capture_scratch_disarm();
+            return Err(grim_core::error::Error::Backend(
+                "inkling2 capture: no scratch arena for base device".into(),
+            ));
+        }
 
         // Stage the token + gather the embedding row (device-index gather).
         // Inside the capture bracket an async H2D from host memory is illegal
@@ -5284,7 +5433,7 @@ impl Inkling2Loop {
         let mut slot_idx = 0usize;
         let mut n_blocks = 0usize;
         let max_blocks = (self.cfg.num_hidden_layers / self.cfg.n_layers_per_attn_res_block) + 4;
-        let block_states = rocm0
+        let mut block_states = rocm0
             .zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)
             .map_err(|e| {
                 grim_backend_rocm::capture_scratch_disarm();
@@ -5295,7 +5444,7 @@ impl Inkling2Loop {
         // position (tau = 1.0 for pos < log_scaling_n_floor; the captured
         // bracket itself drops ps_dev entirely).
         let step_positions: Vec<u32> = vec![graph.buffers.current_pos];
-        let step_inner = (|| -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+        let step_inner = |graph: &mut grim_backend_rocm::decode_graph_buffers::DecodeGraph| -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
             let loop_start = self.cfg.loop_layer_index_start;
             let loop_end = self.cfg.loop_layer_index_end;
 
@@ -5310,14 +5459,36 @@ impl Inkling2Loop {
                 n_blocks = nb;
             }
 
-            // Snapshot pre-loop hidden + block states (D2D), as forward_rocm does.
-            let pre_hidden = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-            rocm0.copy_bytes_into(pre_hidden.as_ref(), 0, x_dev.as_ref(), 0, row_bytes)?;
-            let pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)?;
-            if n_blocks > 0 {
-                rocm0.copy_bytes_into(pre_blocks.as_ref(), 0, block_states.as_ref(), 0, n_blocks * row_bytes)?;
+            // Segment crossing 1: pre-loop -> loop passes. The producer writes
+            // device-local boundary buffers; the consumer reads them through
+            // unowned views (replay_chain performs the ordered P2P copies).
+            let (pre_hidden, pre_blocks, n_pre_blocks);
+            if graph.segments.len() > 1 {
+                let (nx, nb, next_rocm, next_ord) = self.inkling2_cross_segment(
+                    graph, 0, x_dev.as_ref(), block_states.as_ref(), row_bytes, max_blocks, hidden,
+                ).map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                x_dev = nx;
+                block_states = nb;
+                rocm0 = next_rocm;
+                ord = next_ord;
+                // Rebuild the pre-loop snapshots on the consumer device from
+                // the handed-off state (no cross-device traffic in the bracket).
+                pre_hidden = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                rocm0.copy_bytes_into(pre_hidden.as_ref(), 0, x_dev.as_ref(), 0, row_bytes)?;
+                pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)?;
+                n_pre_blocks = n_blocks;
+                if n_pre_blocks > 0 {
+                    rocm0.copy_bytes_into(pre_blocks.as_ref(), 0, block_states.as_ref(), 0, n_pre_blocks * row_bytes)?;
+                }
+            } else {
+                pre_hidden = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                rocm0.copy_bytes_into(pre_hidden.as_ref(), 0, x_dev.as_ref(), 0, row_bytes)?;
+                pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)?;
+                n_pre_blocks = n_blocks;
+                if n_blocks > 0 {
+                    rocm0.copy_bytes_into(pre_blocks.as_ref(), 0, block_states.as_ref(), 0, n_blocks * row_bytes)?;
+                }
             }
-            let n_pre_blocks = n_blocks;
 
             // Loop pass 1 (no message gates)
             for i in loop_start..loop_end {
@@ -5376,6 +5547,17 @@ impl Inkling2Loop {
                 n_blocks = cur_nb;
             }
 
+            // Segment crossing 2: loop passes -> post-loop/head device.
+            if graph.segments.len() > 2 {
+                let (nx, nb, next_rocm, next_ord) = self.inkling2_cross_segment(
+                    graph, 1, x_dev.as_ref(), block_states.as_ref(), row_bytes, max_blocks, hidden,
+                ).map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                x_dev = nx;
+                block_states = nb;
+                rocm0 = next_rocm;
+                ord = next_ord;
+            }
+
             // Post-loop layers
             for i in loop_end..self.cfg.num_hidden_layers {
                 let (nx, nb) = self.run_layer_gpu(
@@ -5387,8 +5569,9 @@ impl Inkling2Loop {
                 n_blocks = nb;
             }
             Ok(x_dev)
-        })();
-        let x_final = match step_inner {
+        };
+        let step_result = step_inner(graph);
+        let x_final = match step_result {
             Ok(x) => x,
             Err(e) => {
                 grim_backend_rocm::capture_scratch_disarm();
@@ -6627,6 +6810,8 @@ mod tests {
         assert!(d0 < 5e-2, "prefill sessions diverge: {d0}");
         model.inkling2_attach_graph(a.as_mut(), kv_cap).expect("attach");
         let mut g = model.get_or_create_decode_graph(kv_cap, 1).expect("graph");
+        eprintln!("[graph-gate] segments={}", g.segments.len());
+        assert_eq!(g.segments.len(), 3, "capture placement must yield 3 device segments");
         let warm_tok = ref_argmax[0];
         model.inkling2_forward_capture_step(&mut g, warm_tok, true).expect("warmup 1");
         model.inkling2_forward_capture_step(&mut g, warm_tok, true).expect("warmup 2");
