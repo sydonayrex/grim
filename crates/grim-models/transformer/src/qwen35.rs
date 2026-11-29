@@ -5789,6 +5789,48 @@ fn gated_delta_net_forward_d2d(
             &Shape::new(vec![1, value_dim]),
         )?
     } else if seq_len <= step_parity_max {
+        'window: {
+        // WI-2c dispatch: one launch of the decode kernel's own cores, looped
+        // token-serially inside the kernel. Bitwise identical to the per-token
+        // loop below (gate: `kda_scan_chunked_parity::wi2c_*`), without the
+        // ~78 us launch per extra verify row. Opt-in for now; default keeps the
+        // existing step loop until the model-level lossless gate is re-run.
+        let use_step_window = matches!(
+            std::env::var("GRIM_KDA_STEP_WINDOW").as_deref(),
+            Ok("1" | "true" | "on")
+        ) && seq_len >= 2 && head_dim <= 1024;
+        if use_step_window {
+            let out_shape = Shape::new(vec![seq_len, value_dim]);
+            let out_storage = dev.alloc_storage(&out_shape, DType::F32)?;
+            let acc = dev.alloc_storage(&Shape::new(vec![n_val_heads * head_dim]), DType::F32)?;
+            let rocm_dev = grim_backend_rocm::RocmDevice::shared(match x_normed.device() {
+                Device::Rocm(ordinal) => *ordinal,
+                _ => 0,
+            });
+            if std::env::var_os("GRIM_TRACE_LAYERS").is_some() {
+                eprintln!("[kda-step-window] layer {} seq_len {} -> one-launch decode-order window", blk.layer_idx, seq_len);
+            }
+            rocm_dev.kda_step_window_into(
+                conv_out.as_ref(),
+                alpha.storage().as_ref(),
+                beta.storage().as_ref(),
+                dt_bias_d.as_ref(),
+                ssm_a_d.as_ref(),
+                ssm_norm_d.as_ref(),
+                Some(z.storage().as_ref()),
+                ssm_state.as_ref(),
+                acc.as_ref(),
+                out_storage.as_ref(),
+                seq_len,
+                n_val_heads,
+                n_key_heads,
+                head_dim,
+                eps,
+            )?;
+            let handle = Box::new(grim_backend_rocm::RocmHandle::new(Some(rocm_dev.active_stream())))
+                as Box<dyn grim_tensor::backend::ComputeHandle>;
+            break 'window (out_storage, handle);
+        }
         if std::env::var_os("GRIM_TRACE_LAYERS").is_some() {
             eprintln!("[kda-step-parity] layer {} seq_len {} -> per-token step loop", blk.layer_idx, seq_len);
         }
@@ -5876,6 +5918,7 @@ fn gated_delta_net_forward_d2d(
         let handle = Box::new(grim_backend_rocm::RocmHandle::new(None))
             as Box<dyn grim_tensor::backend::ComputeHandle>;
         (out_storage, handle)
+        } // 'window
     } else {
         if gdn_detail {
             grim_backend_rocm::RocmDevice::shared(0).synchronize();
