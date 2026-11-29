@@ -67,7 +67,9 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
         371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
         151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
     ];
-    let n_replay = 5usize;
+    // 12 steps: long enough to catch an accumulating per-replay defect (the
+    // CLI smoke diverges around token 10 when one exists).
+    let n_replay = 12usize;
     let kv_cap = 512usize;
 
     // --- Session B: independent eager decode (reference), prefill + N steps ---
@@ -176,51 +178,9 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
         g.buffers.current_pos += 1;
         let flat = g.read_logits_f32().expect("graph logits");
         if dbg_hidden && step == 0 {
-            // Determinism probe: replay the IDENTICAL step again (same token,
-            // same position) and compare the taps. Differ => the graph reads
-            // state that is not replay-idempotent (uninitialised/stomped
-            // buffer); equal => the graph is deterministic but its baked args
-            // or inputs differ from eager.
-            if let Some(d1) = model.inkling2_read_dbg(devices_probe(&dev_map, 6)) {
-                let flat2 = {
-                    model.forward_replay(&mut g, tok).expect("replay again");
-                    g.read_logits_f32().expect("graph logits 2")
-                };
-                if let Some(d2) = model.inkling2_read_dbg(devices_probe(&dev_map, 6)) {
-                    let same = d1 == d2;
-                    eprintln!(
-                        "[graph-dbg] replay-twice: taps identical={} logits rel={:.3e}",
-                        same,
-                        rel_diff(&flat, &flat2)
-                    );
-                }
-            }
-        }
-        if dbg_hidden && step == 0 {
             let hidden = 2304usize;
             let devices = &dev_map;
             let replay_dbg = [model.inkling2_read_dbg(0), model.inkling2_read_dbg(1)];
-            // Crossing slots live on the CONSUMER device (post-copy value).
-            let consumer = [devices[devices.len() / 2 - 1], devices[devices.len() - 1]];
-            let _ = consumer;
-            // Producer/consumer view of each boundary buffer vs the known-good
-            // eager residual of the application that produced it.
-            let probe = |label: &str, buf: &grim_backend_rocm::RocmStorage, app: usize| {
-                let dev = devices[app];
-                let Some(eh) = eager_dbg[dev].as_ref() else { return };
-                let Ok(v) = grim_tensor::BackendStorage::to_cpu_vec_f32(buf) else { return };
-                if v.len() < hidden || eh.len() < (app + 1) * hidden {
-                    return;
-                }
-                eprintln!(
-                    "[graph-dbg] {label} vs eager app{app} rel={:.3e}",
-                    rel_diff(&v[..hidden], &eh[app * hidden..(app + 1) * hidden])
-                );
-            };
-            probe("boundary_out[0]", &g.buffers.boundary_out[0], 5);
-            probe("layer_input[6]", &g.buffers.layer_input[6], 5);
-            probe("boundary_out[1]", &g.buffers.boundary_out[1], 41);
-            probe("layer_input[42]", &g.buffers.layer_input[42], 41);
             // Crossing handoff slots: activation (T+0/T+1) and the first
             // block-state row (T+2/T+3), per device.
             for (label, slot, dev) in [
@@ -276,10 +236,6 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
     }
     eprintln!("[gate] PASS: {n_replay} replayed tokens match eager argmax + logits");
     Ok(())
-}
-
-fn devices_probe(dev_map: &[usize], app: usize) -> usize {
-    dev_map[app]
 }
 
 fn argmax(v: &[f32]) -> u32 {
