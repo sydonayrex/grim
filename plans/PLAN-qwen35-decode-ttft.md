@@ -252,7 +252,22 @@ Build:
   ```
   `publish_m2_graph_hidden_row(accepted_count=1)` publishes `head_input[1]`, which is the hidden state after the last emitted token — the right row — and the graph has no KV row cursor at all (attention extent comes from `pos`, which is correct). So the window-2 inputs are right and the remaining difference is the **content** of the KV rows the M=2 replay wrote for 760 and 1156 inside one window, versus the two separate M=1 replays.
   Caveat on my own evidence: the state probe summed f32s. Equal sums across `before`/`src`/`after` of the SAME buffer is sound, but a sum cannot establish that two tensors are equal element-wise, so it must not be reused to compare the arms. The next measurement is element-wise (or a position-weighted checksum) on the KDA state and on the two KV rows at pos 3269 across arms.
-  **Last suspect still open — the dump plumbing blocks it (2026-11-29).** The KV-row-content comparison needs the M=2 window's two rows and the two M=1 steps dumped at the same positions. The existing dumps cannot do that: net of one run each, the MTP-off arm produced per-step numbered files (`grim_attn_01_k_rope.bin` …) while the MTP-on arm produced a single `grim_attn_win_k_rope.bin`, i.e. DIFFERENT dump sites, overwritten per call, with no absolute position in the name. I tried adding a sequence counter to the `qwen35.rs` site, observed that the files it should have produced (`win000_…`) never appeared, concluded that site is not the active one for this path, and reverted the edit rather than leave inert code. Closing this suspect needs a purpose-built dump keyed by ABSOLUTE POSITION on both arms, not the call-order dumps.
+  **Position-keyed dump built, and it produced a CONFLICT (2026-11-29).** The active attention dump site (`attention_layer_d2d`, the one that actually fires) is now tagged by absolute position instead of call order, so the M=2 window's rows and the M=1 steps land in comparable files:
+  ```
+  off: p003267_ (1 row), p003268_ (1 row), p003269_ (1 row)
+  on : p003267_ (2 rows = 3267,3268), p003269_ (2 rows = 3269,3270)
+  ```
+  Element-wise max |diff|, row-aligned (a swapped-row control is 25x worse, so the alignment is right):
+
+  | tensor | row0 @3267 | row1 @3268 | window2 row0 @3269 |
+  |---|---|---|---|
+  | `x_normed` (attention INPUT) | 1.16e-2 | 1.30e-2 | 3.86e-2 |
+  | `q_rope` | 5.24e-2 | 4.50e-2 | 5.09e-2 |
+  | `k_rope` | 1.43e-1 | 1.51e-1 | 1.98e-1 |
+  | `v` | 2.47e-2 | 1.77e-2 | 2.52e-2 |
+  | `attn_pre_gate` | 1.99e-2 | 1.40e-2 | 6.23e-2 |
+
+  **The conflict:** `x_normed` — the input to attention, before any attention arithmetic — already differs by 1.16e-2 at the FIRST decode position, while the earlier logit comparison of the same two configurations gave KL(v3||v4) = exactly 0.0 and max |dlogprob| = 0.0. Both cannot be true. So one of the two measurements is wrong, and the next step is to reconcile them by capturing logprobs and dumps in the SAME run rather than trusting either number in isolation. No conclusion is drawn from these rows until that is done.
   That pins the bug to the step *after* a **fully accepted** window (step 0 accepted 1/1 = verify_len), which is precisely the branch `accepted_count == verify_len` → `publish_m2_graph_hidden_row` + `commit_m2_graph_spec_state`. Step 0 itself is proven exact (KL 0.0 vs M=1), so the state committed by that branch — or the KV rows it leaves behind — is the suspect, not any kernel.
 
 - **2a (needs WI-0b item 3)**: record verify path. If verify runs through M2 graph, 2b/2c target only the eager fallback; say so in Results. If eager, proceed.
