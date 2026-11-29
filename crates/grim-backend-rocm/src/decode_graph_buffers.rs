@@ -2947,6 +2947,13 @@ impl DecodeGraphBuffers {
     }
 }
 
+/// One extra per-boundary state handoff (model-registered, graph-owned).
+#[derive(Debug)]
+pub struct BoundaryExtra {
+    pub src: std::sync::Arc<RocmStorage>,
+    pub dst: std::sync::Arc<RocmStorage>,
+}
+
 /// Spec §Phase 2: wraps HIP graph state + fixed buffers.
 #[derive(Debug)]
 pub struct DecodeGraph {
@@ -3004,6 +3011,13 @@ pub struct DecodeGraph {
     pub kda_desc_ptrs: Vec<Option<u64>>,
     /// WI-4: per-boundary host staging buffer owned by this decode graph.
     pub boundary_staging: Vec<Option<crate::p2p_route::HostStagingBuffer>>,
+    /// Extra per-boundary state tensors (e.g. Inkling block-state stack):
+    /// indexed `[boundary][tensor]`, each pair src(producer device) -> dst(consumer device).
+    pub boundary_extra: Vec<Vec<BoundaryExtra>>,
+    /// Per-copy events for boundary extras (same indexing as `boundary_extra`).
+    pub boundary_extra_evs: Vec<Vec<*mut std::ffi::c_void>>,
+    /// Per-copy pinned staging (one buffer per extra — sharing causes D2H/H2D races).
+    pub boundary_extra_staging: Vec<Vec<Option<crate::p2p_route::HostStagingBuffer>>>,
     /// WI-0: per-segment timing event pairs (start, stop) under GRIM_SEGMENT_TIMING=1.
     pub segment_timing_evs: Vec<(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
     ordinal: usize,
@@ -3110,9 +3124,30 @@ impl DecodeGraph {
             kda_desc_ptrs: Vec::new(),
             boundary_handoffs: Vec::new(),
             boundary_staging: Vec::new(),
+            boundary_extra: Vec::new(),
+            boundary_extra_evs: Vec::new(),
+            boundary_extra_staging: Vec::new(),
             segment_timing_evs: Vec::new(),
             ordinal: dev.ordinal,
         }
+    }
+
+    /// Register additional state tensors to hand off at each segment
+    /// boundary. Call BEFORE `set_layer_devices` / `begin_capture`; both
+    /// storages must be allocated outside capture on their owning devices
+    /// and stay alive for the graph's lifetime.
+    pub fn register_boundary_extras(&mut self, entries: Vec<(usize, BoundaryExtra)>) {
+        self.boundary_extra.clear();
+        self.boundary_extra_evs.clear();
+        self.boundary_extra_staging.clear();
+        for (boundary, extra) in entries {
+            if self.boundary_extra.len() <= boundary {
+                self.boundary_extra.resize_with(boundary + 1, Vec::new);
+            }
+            self.boundary_extra[boundary].push(extra);
+        }
+        self.boundary_extra_evs.resize_with(self.boundary_extra.len(), Vec::new);
+        self.boundary_extra_staging.resize_with(self.boundary_extra.len(), Vec::new);
     }
 
     /// Recompute the per-device segments from the layer placement. Every
@@ -3196,6 +3231,36 @@ impl DecodeGraph {
             }
         } else {
             self.boundary_staging.resize_with(n_boundaries, || None);
+        }
+
+        // Extra state handoffs: one event + one pinned staging buffer per copy.
+        for inner in self.boundary_extra_evs.iter_mut() {
+            for ev in inner.drain(..) {
+                if !ev.is_null() {
+                    let _ = unsafe { crate::hipEventDestroy(ev) };
+                }
+            }
+        }
+        self.boundary_extra_evs.clear();
+        self.boundary_extra_staging.clear();
+        for (seg, extras) in self.boundary_extra.iter().enumerate() {
+            let producer = self.segments.get(seg).map(|x| x.device).unwrap_or(self.ordinal);
+            let mut evs = Vec::with_capacity(extras.len());
+            let mut stages = Vec::with_capacity(extras.len());
+            for extra in extras {
+                let _guard = crate::device::util::DeviceGuard::set(producer as i32);
+                let mut ev = std::ptr::null_mut();
+                let ok = unsafe {
+                    crate::device::handles::hipEventCreateWithFlags(&mut ev, 0x2)
+                };
+                evs.push(if ok == 0 { ev } else { std::ptr::null_mut() });
+                let bytes = extra.src.bytes().max(65536);
+                stages.push(
+                    crate::p2p_route::HostStagingBuffer::with_flags(bytes, 0x1).ok(),
+                );
+            }
+            self.boundary_extra_evs.push(evs);
+            self.boundary_extra_staging.push(stages);
         }
 
         // Clean up any previous timing events
@@ -3871,6 +3936,27 @@ impl DecodeGraph {
                         ev,
                         staging_ptr,
                     )?;
+                    if let (Some(extras), Some(evs), Some(stages)) = (
+                        self.boundary_extra.get(seg),
+                        self.boundary_extra_evs.get(seg),
+                        self.boundary_extra_staging.get(seg),
+                    ) {
+                        for (idx, extra) in extras.iter().enumerate() {
+                            let ev_i = evs.get(idx).copied().unwrap_or(ev);
+                            let st_i = stages
+                                .get(idx)
+                                .and_then(|s| s.as_ref())
+                                .map(|s| s.as_device_ptr());
+                            crate::peer_access::copy_boundary_ordered_with_staging(
+                                extra.src.as_ref(),
+                                extra.dst.as_ref(),
+                                s.stream,
+                                n.stream,
+                                ev_i,
+                                st_i,
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -4040,6 +4126,15 @@ impl Drop for DecodeGraph {
                     let _ = crate::device::handles::hipStreamSynchronize(s.stream);
                 }
             }
+            for inner in self.boundary_extra_evs.drain(..) {
+                for ev in inner {
+                    if !ev.is_null() {
+                        let _ = crate::hipEventDestroy(ev);
+                    }
+                }
+            }
+            self.boundary_extra_staging.clear();
+            self.boundary_extra.clear();
             self.boundary_staging.clear();
         }
     }
