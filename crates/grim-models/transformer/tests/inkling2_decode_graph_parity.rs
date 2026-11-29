@@ -47,7 +47,10 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
     }
     unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
-    unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "off") };
+    // Two-GPU segmented capture: loop layers on GPU1, balanced expert split.
+    // `GRIM_MOE_SECONDARY_GPU=off` would put every expert on GPU0 and OOM the
+    // 16 GiB card at load (the real CLI-under-placement path splits).
+    unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
 

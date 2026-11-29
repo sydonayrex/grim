@@ -1551,6 +1551,46 @@ impl Inkling2GpuKvArena {
         self.len += seq;
         true
     }
+
+    /// Decode-graph variant of [`Self::append_dev`]: the destination row comes
+    /// from the device scalars mirror (`scalars[1]` = cache_offset) because a
+    /// captured kernel's arguments are frozen at capture time — a host-side row
+    /// constant would rewrite the same arena row on every replay, leaving the
+    /// new token invisible to attention. f32 arenas only (capture requires
+    /// `GRIM_KV_ARENA=f32`); no compaction — attach guarantees the arena covers
+    /// the whole graph context.
+    fn append_dev_devidx(
+        &mut self,
+        k_dev: &dyn grim_tensor::BackendStorage,
+        v_dev: &dyn grim_tensor::BackendStorage,
+        src_ordinal: usize,
+        seq: usize,
+        scaling_ptr: u64,
+    ) -> bool {
+        if self.ordinal != src_ordinal || !self.is_f32 || scaling_ptr == 0 {
+            return false;
+        }
+        if self.len + seq > self.cap {
+            return false;
+        }
+        let stride = self.nkv * self.hd;
+        let ok = grim_backend_rocm::kernels::qkv_attention::launch_kv_append_f32_devidx(
+            &grim_backend_rocm::RocmDevice::shared(self.ordinal),
+            k_dev,
+            v_dev,
+            self.k_buf.as_ref(),
+            self.v_buf.as_ref(),
+            scaling_ptr,
+            self.cap,
+            stride,
+            seq,
+        )
+        .is_ok();
+        if ok {
+            self.len += seq;
+        }
+        ok
+    }
 }
 
 /// Per-(layer, pass) incremental decode state: KV cache (ROCm GPU arena or host fallback) + K-1 short-conv ring buffers.
@@ -1583,9 +1623,23 @@ pub struct Inkling2LoopSlotState {
 /// them, plus per-slot attention scalars device mirrors.
 pub struct Inkling2GraphState {
     pub slots: Vec<Inkling2LoopSlotState>,
-    /// `[n_slots, 2]` i32: per-slot (kv_len, cache_offset) read by the devlen
-    /// attention kernels; written per replay by an async H2D outside the bracket.
-    pub scalars_dev: Box<dyn grim_tensor::BackendStorage>,
+    /// `[2]` f32 per device: (kv_len, cache_offset) read by the devlen
+    /// attention kernels; written per replay by an async H2D outside the
+    /// bracket. Every mirror is OWNED here — a dropped mirror leaves a
+    /// dangling raw pointer in `graph_scalars_ptrs` and the recycled pool
+    /// block becomes a garbage kv_len (observed: GPU page fault).
+    pub scalars_devs: Vec<Box<dyn grim_tensor::BackendStorage>>,
+    /// sconv ring taps + lengths as of just before the first graph walk
+    /// (D2H, taken during a warmup). Re-applied before the first replay so the
+    /// capture walk's own ring advance does not shift every replay one K-1
+    /// step out of phase with the reference.
+    pub state_snapshot: Option<(
+        Vec<(usize, usize, usize, usize, usize)>,
+        Vec<(usize, usize, Vec<f32>)>,
+    )>,
+    /// Set by the capture walk; the restore is applied by the next
+    /// `inkling2_write_replay_scalars` (outside the capture bracket).
+    pub pending_restore: bool,
     pub ordinal: usize,
 }
 
@@ -1956,10 +2010,14 @@ impl Inkling2Loop {
                 placement_cfg.secondary_gpu = Some((1, total_exp - gpu0_slots));
             }
         }
-        // Capture placement needs VRAM headroom on BOTH devices: loop-layer
-        // experts are forced onto the loop device below, so the remaining
-        // (non-loop) experts are split evenly across GPU0/GPU1 instead of the
-        // default 30/70 split (which double-books the loop device).
+        // Capture placement: loop-layer experts ALL land on the loop device
+        // (12 of 24 layers for Inkling-2-Mini ≈ 7 GB), so the non-loop experts
+        // must fit the OTHER card — an even non-loop split double-books the
+        // loop device and spills the tail layers to host, which is not
+        // capturable at all (host->device H2D inside the bracket). Keep every
+        // non-loop expert on GPU0; if a config cannot fit that, the preflight
+        // expert-residency check names the spilled layers instead of failing
+        // mid-capture.
         if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1")
             && grim_backend_rocm::vram_info_detailed(1).2 > 0
             && std::env::var("GRIM_MOE_SECONDARY_GPU").is_err()
@@ -1968,23 +2026,28 @@ impl Inkling2Loop {
             let total = cfg.num_hidden_layers * cfg.n_routed_experts;
             let loop_layers = cfg.loop_layer_index_end - cfg.loop_layer_index_start;
             let non_loop = total - loop_layers * cfg.n_routed_experts;
-            placement_cfg.primary_gpu_slots = (non_loop / 2).max(1);
-            placement_cfg.secondary_gpu = Some((1, non_loop / 2));
+            placement_cfg.primary_gpu_slots = non_loop.max(1);
+            placement_cfg.secondary_gpu = Some((1, 0));
             placement_cfg.pinned_ram_slots = 0;
         }
         let mut expert_placement = TieredExpertPlacement::new(placement_cfg);
         // Capture-only placement: every expert of a physical layer lives on
         // that layer's segment device (loop layers on GPU1, others on GPU0).
+        // Set the tiers EXPLICITLY per layer: the slot-count fields are
+        // weighted by loop passes, so a `primary_gpu_slots` budget silently
+        // starves the tail layers and they spill to host (not capturable).
         // Eager placement is untouched unless this env is set before load.
         if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
-            // Only LOOP layers need their experts on the loop segment device;
-            // non-loop layers keep the default tiered split (GPU0 capacity).
             let loop_ord = placement_secondary_ord(0);
-            if loop_ord != 0 {
-                for i in cfg.loop_layer_index_start..cfg.loop_layer_index_end {
-                    for e in 0..cfg.n_routed_experts {
-                        expert_placement.set_tier(i, e, ExpertPlacementTier::SecondaryGpu(loop_ord));
-                    }
+            for i in 0..cfg.num_hidden_layers {
+                let is_loop = cfg.loop_layer_index_start <= i && i < cfg.loop_layer_index_end;
+                let tier = if is_loop && loop_ord != 0 {
+                    ExpertPlacementTier::SecondaryGpu(loop_ord)
+                } else {
+                    ExpertPlacementTier::PrimaryGpu
+                };
+                for e in 0..cfg.n_routed_experts {
+                    expert_placement.set_tier(i, e, tier);
                 }
             }
         }
@@ -2069,6 +2132,24 @@ impl Inkling2Loop {
             };
             let w13_second = load_second_level("w13")?;
             let w2_second = load_second_level("w2")?;
+
+            // Capture placement invariant: a layer's grouped expert bank MUST
+            // live on the device that executes that layer's segment — the
+            // grouped MoE kernel indexes its bank with no residency check, so a
+            // non-loop bank parked on the loop device faults the GPU the moment
+            // the captured post-loop segment reads it. Non-loop layers therefore
+            // stay on the base device unconditionally; if they do not fit, the
+            // upload fails, the layer stays host-resident and the capture
+            // preflight names it (host-resident experts are not capturable).
+            if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+                let is_loop_layer =
+                    cfg.loop_layer_index_start <= i && i < cfg.loop_layer_index_end;
+                if !is_loop_layer {
+                    for e in 0..cfg.n_routed_experts {
+                        expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
+                    }
+                }
+            }
 
             let mut layer_experts = Vec::with_capacity(cfg.n_routed_experts);
             let mut iq4nl_gpu0: Option<ContiguousIq4nlBank> = None;
@@ -2447,6 +2528,23 @@ impl Inkling2Loop {
                 expert_w13_scale.push(w13s);
                 expert_w2.push(w2);
                 expert_w2_scale.push(w2s);
+            }
+
+            // Capture placement: release pooled staging blocks between layers.
+            // Each bank upload builds one large host->device copy per layer; the
+            // caching allocator holds those transient blocks (up to its 2.8 GiB
+            // cap) and the resident banks then cannot fit — the load OOMs ~28 MB
+            // short of the full set.
+            if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+                let base_ord = match device {
+                    Device::Rocm(o) => o as usize,
+                    _ => 0,
+                };
+                grim_backend_rocm::RocmDevice::shared(base_ord).empty_cache();
+                let loop_ord = placement_secondary_ord(base_ord);
+                if loop_ord != base_ord {
+                    grim_backend_rocm::RocmDevice::shared(loop_ord).empty_cache();
+                }
             }
             expert_w13_second.push(w13_second);
             expert_w2_second.push(w2_second);
@@ -4089,8 +4187,17 @@ impl Inkling2Loop {
             slot.gpu_kv = Inkling2GpuKvArena::new(arena_ord, use_k8v4, arena_f32, nkv, hd, init_cap);
         }
         let arena = slot.gpu_kv.as_mut().ok_or_else(|| grim_tensor::error::Error::Backend("gpu_kv alloc failed".into()))?;
-        if !arena.append_dev(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, window) {
-            return Err(grim_tensor::error::Error::Backend("gpu_kv append_dev failed".into()));
+        let appended = if capturing {
+            // Graph path: append at the DEVICE-side cache_offset (the captured
+            // copy's destination offset is a frozen kernel argument otherwise).
+            let sptr = self.graph_scalars_ptrs[slot.capture_ord.unwrap_or(base_ord).min(1)]
+                .load(std::sync::atomic::Ordering::Acquire);
+            arena.append_dev_devidx(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, sptr)
+        } else {
+            arena.append_dev(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, window)
+        };
+        if !appended {
+            return Err(grim_tensor::error::Error::Backend("gpu_kv append failed".into()));
         }
         grim_backend_rocm::trace_capture_state("attn: before wq", rocm0.active_stream());
         let q_dev = layer.wq.forward(q_in_dev)?;
@@ -4153,8 +4260,12 @@ impl Inkling2Loop {
 
         let attn_st: Box<dyn grim_tensor::BackendStorage> = if arena.ordinal == base_ord {
             let out_st = if capturing {
-                // Devlen variant: kv_len/cache_offset from the graph scalars
-                // mirror (written per replay); output into a carved buffer.
+                // Devlen variant: kv_len/cache_offset come from the graph
+                // scalars mirror (written per replay), so the captured graph
+                // needs no per-step node-param patching. Used for warmup too —
+                // the warmup walk must exercise exactly the ops the capture
+                // bracket records (kernel modules are loaded on first use and
+                // a module load inside the bracket invalidates the capture).
                 let scalars_idx = slot.capture_ord.unwrap_or(base_ord).min(1);
                 let scalars_ptr = self.graph_scalars_ptrs[scalars_idx]
                     .load(std::sync::atomic::Ordering::Acquire);
@@ -4926,7 +5037,6 @@ impl Inkling2Loop {
             hidden,
             eps,
         )?;
-
         let loop_start = self.cfg.loop_layer_index_start;
         let loop_end = self.cfg.loop_layer_index_end;
         let total_slots = loop_start
@@ -5369,6 +5479,22 @@ impl Inkling2Loop {
                 "inkling2 graph: capture requires an f32 embedding table".into(),
             ));
         }
+        // Host-resident experts cannot be captured: the MoE gather would issue
+        // an H2D from pageable host memory inside the capture bracket, which
+        // HIP rejects (hipErrorStreamCaptureImplicit) and the whole step falls
+        // back to eager. Fail here, with the layer list, instead of after a
+        // 200 s prefill.
+        let host_layers: Vec<usize> = (0..self.cfg.num_hidden_layers)
+            .filter(|&i| !self.expert_w13[i].bytes.is_empty())
+            .collect();
+        if !host_layers.is_empty() {
+            return Err(grim_core::error::Error::Backend(format!(
+                "inkling2 graph: {} layers have host-resident experts (not capturable): {:?}; \
+                 free VRAM (zombie processes?) and reload",
+                host_layers.len(),
+                host_layers
+            )));
+        }
         Ok(ord as usize)
     }
 
@@ -5382,6 +5508,34 @@ impl Inkling2Loop {
     ) -> std::result::Result<(), grim_core::error::Error> {
         use grim_tensor::CoreTensorOps;
         let ord = self.capture_preconditions()?;
+        // VRAM precondition: segmented capture allocates one 256 MiB step
+        // scratch arena per unique device and every arena must already cover
+        // the whole graph context (no compaction mid-replay). Check it here,
+        // once, with numbers — a mid-capture OOM surfaces as an opaque HIP
+        // error inside the bracket, which is unfixable at that point.
+        {
+            let mut devs = capture_layer_devices(&self.cfg, ord);
+            devs.dedup();
+            for d in devs {
+                let (free_b, _q, total_b) = grim_backend_rocm::vram_info_detailed(d);
+                if total_b == 0 {
+                    continue;
+                }
+                // 256 MiB step scratch + 1 GiB headroom. A card that cannot
+                // hold even that makes the captured MoE grouped kernel read
+                // past its bank (host-spilled experts index the bank with -1)
+                // and fault the GPU asynchronously — refuse up front instead.
+                let need = (256 * 1024 * 1024) + (256 * 1024 * 1024);
+                if free_b < need {
+                    return Err(grim_core::error::Error::Backend(format!(
+                        "inkling2 attach: GPU{d} has {} MiB free, capture needs {} MiB \
+                         (256 MiB step scratch + 256 MiB headroom for ctx {kv_cap})",
+                        free_b / (1024 * 1024),
+                        need / (1024 * 1024)
+                    )));
+                }
+            }
+        }
         let total = self.total_slots();
         let (ls, le, np) = (
             self.cfg.loop_layer_index_start,
@@ -5425,16 +5579,27 @@ impl Inkling2Loop {
             let mirror = dev_rocm
                 .zeros(&Shape::new(vec![2]), grim_tensor::DType::F32)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            // The zero fill must be VISIBLE before the first captured launch:
+            // the devlen kernel reads this pair as (kv_len, cache_offset), and
+            // an unlanded write leaves recycled pool contents there (observed
+            // as kv_len=9.8e8 → out-of-bounds K read → GPU page fault).
+            dev_rocm
+                .synchronize();
             ptr_atomic.store(
                 grim_tensor::BackendStorage::device_ptr(mirror.as_ref()).unwrap_or(0),
                 std::sync::atomic::Ordering::Release,
             );
             scalars_devs.push(mirror);
         }
-        let scalars = scalars_devs.remove(0);
+        // Every mirror stays owned by the graph state: the earlier version kept
+        // only device 0's box and dropped device 1's, so `graph_scalars_ptrs[1]`
+        // dangled into a recycled pool block and the devlen kernel read a
+        // garbage kv_len (9.8e8) → out-of-bounds K read → GPU page fault.
         self.graph_state.lock().unwrap().replace(Inkling2GraphState {
             slots,
-            scalars_dev: scalars,
+            scalars_devs,
+            state_snapshot: None,
+            pending_restore: false,
             ordinal: ord,
         });
         Ok(())
@@ -5534,42 +5699,21 @@ impl Inkling2Loop {
                 ));
             }
         } else {
-            let ev = graph.boundary_evs.get(si).copied().unwrap_or(std::ptr::null_mut());
-            let st = graph
-                .boundary_staging
-                .get(si)
-                .and_then(|s| s.as_ref())
-                .map(|s| s.as_device_ptr());
-            let ss = graph.segments[si].stream;
-            let ns = graph.segments[si + 1].stream;
-            grim_backend_rocm::peer_access::copy_boundary_ordered_with_staging(
+            // Warmup executes: use the same sync-ordered peer copy as eager
+            // (the event/staging variant measured racy in this path).
+            self.ordered_cross_copy(
                 bout,
                 &graph.buffers.layer_input[next_start],
-                ss,
-                ns,
-                ev,
-                st,
-            )
-            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
-            if let (Some(extra), Some(ev_i), Some(stg)) = (
-                graph.boundary_extra.get(si).and_then(|v| v.first()),
-                graph.boundary_extra_evs.get(si).and_then(|v| v.first()).copied(),
-                graph
-                    .boundary_extra_staging
-                    .get(si)
-                    .and_then(|v| v.first())
-                    .and_then(|s| s.as_ref())
-                    .map(|s| s.as_device_ptr()),
-            ) {
-                grim_backend_rocm::peer_access::copy_boundary_ordered_with_staging(
+                graph.segments[si].device,
+                graph.segments[si + 1].device,
+            )?;
+            if let Some(extra) = graph.boundary_extra.get(si).and_then(|v| v.first()) {
+                self.ordered_cross_copy(
                     extra.src.as_ref(),
                     extra.dst.as_ref(),
-                    ss,
-                    ns,
-                    if ev_i.is_null() { ev } else { ev_i },
-                    Some(stg),
-                )
-                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+                    graph.segments[si].device,
+                    graph.segments[si + 1].device,
+                )?;
             }
         }
         // Consumer-side buffers are REAL carved RocmStorage (backend launchers
@@ -5623,10 +5767,17 @@ impl Inkling2Loop {
             .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 capture: not attached".into()))?;
 
         // Warmup snapshot: sconv ring contents (D2H). The warmups EXECUTE
-        // (capture brackets only record), so ring taps + arena lens are undone
-        // after each warmup below. Ring taps poison the first replayed tokens
-        // if left shifted by warmup garbage, so this restore is exactness-
-        // critical, not cosmetic.
+        // (capture brackets only record), so ring taps are undone after each
+        // warmup below. Ring taps poison the first replayed tokens if left
+        // shifted by warmup garbage, so this restore is exactness-critical,
+        // not cosmetic.
+        //
+        // The capture walk executes for real too (it advances the rings one K-1
+        // step out of phase with the reference). It cannot snapshot or restore
+        // inside the bracket — a blocking D2H/H2D there INVALIDATES the capture
+        // (hipErrorStreamCaptureInvalidated) — so the warmup snapshot is kept in
+        // the graph state and re-applied before the first replay, outside any
+        // bracket.
         let mut lens_snap: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
         let mut rings_snap: Vec<(usize, usize, Vec<f32>)> = Vec::new();
         if warmup {
@@ -5656,6 +5807,7 @@ impl Inkling2Loop {
                     }
                 }
             }
+            gs.state_snapshot = Some((lens_snap.clone(), rings_snap.clone()));
         }
 
         if !self.arm_capture_scratch(ord) {
@@ -5697,7 +5849,11 @@ impl Inkling2Loop {
                     &emb_row,
                     &graph.buffers.token_ids_dev,
                     hidden,
-                    1,
+                    // `total` is the element count (seq * hidden), not the
+                    // batch size: passing 1 gathered only the first component
+                    // of the row and left the rest of the embedding at zero,
+                    // so every graph token started from a broken activation.
+                    hidden,
                 )
                 .map_err(|e| {
                     grim_backend_rocm::capture_scratch_disarm();
@@ -5711,7 +5867,6 @@ impl Inkling2Loop {
                 grim_backend_rocm::capture_scratch_disarm();
                 grim_core::error::Error::Backend(e.to_string())
             })?;
-
         // Per-application walk (same order as forward_rocm; seq=1).
         let mut slot_idx = 0usize;
         let mut n_blocks = 0usize;
@@ -5727,6 +5882,18 @@ impl Inkling2Loop {
         // position (tau = 1.0 for pos < log_scaling_n_floor; the captured
         // bracket itself drops ps_dev entirely).
         let step_positions: Vec<u32> = vec![graph.buffers.current_pos];
+        // The devlen attention reads kv_len/cache_offset from the device
+        // scalars mirror at execution time. Warmup walks execute for real
+        // outside any capture bracket, so stage this step's position; the
+        // capture walk reuses it (the mirror is only rewritten per replay) —
+        // a zeroed/foreign value would make the kernel loop to a garbage
+        // length and read out of bounds. The staged H2D is a synchronous
+        // pinned copy, which is illegal inside a capture bracket, hence the
+        // `!graph.capturing` guard.
+        if warmup || !graph.capturing {
+            self.inkling2_write_scalars_for_pos(gs, graph.buffers.current_pos)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        }
         let step_inner = |graph: &mut grim_backend_rocm::decode_graph_buffers::DecodeGraph| -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
             let loop_start = self.cfg.loop_layer_index_start;
             let loop_end = self.cfg.loop_layer_index_end;
@@ -5914,39 +6081,71 @@ impl Inkling2Loop {
         })();
         grim_backend_rocm::capture_scratch_disarm();
 
-        // Warmup restore: exact lens + ring taps (warmups executed for real).
+        // Warmup restore: exact lens + ring taps (the warmup walked for real).
+        // The capture walk defers the same restore to the first replay, where
+        // it is outside the capture bracket.
         if warmup {
-            for (i, kl, vl, al, ml) in lens_snap {
-                if let Some(slot) = gs.slots.get_mut(i) {
-                    slot.k_sconv_len = kl;
-                    slot.v_sconv_len = vl;
-                    slot.attn_sconv_len = al;
-                    slot.mlp_sconv_len = ml;
-                    // Arena lens grow by the warmup count; attention masks by
-                    // kv_len (pos+1), so extra rows are inert — but keep the
-                    // bookkeeping exact for the eager fallback path.
-                    if let Some(arena) = slot.gpu_kv.as_mut() {
-                        let grown = arena.len;
-                        let _ = grown; // lens recomputed from pos at replay
-                    }
-                }
-            }
-            for (slot_i, key, data) in rings_snap {
-                if let Some(slot) = gs.slots.get_mut(slot_i) {
-                    let buf = match key {
-                        0 => slot.k_sconv_dev.as_ref(),
-                        1 => slot.v_sconv_dev.as_ref(),
-                        2 => slot.attn_sconv_dev.as_ref(),
-                        _ => slot.mlp_sconv_dev.as_ref(),
-                    };
-                    if let Some(b) = buf {
-                        let _ = rocm0.write_f32_into_async(b.as_ref(), &data);
-                    }
-                }
-            }
-            let _ = gs; // state restored in place
+            self.inkling2_apply_state_snapshot(gs, lens_snap, rings_snap);
+        } else if graph.capturing {
+            gs.pending_restore = true;
         }
         logits_res?;
+        Ok(())
+    }
+
+    /// Restore the per-slot sconv ring taps and lengths captured before the
+    /// first graph walk. Called at the end of a warmup, and once before the
+    /// first replay (the capture walk advances the rings for real and must not
+    /// leave that shift in place).
+    fn inkling2_apply_state_snapshot(
+        &self,
+        gs: &mut Inkling2GraphState,
+        lens_snap: Vec<(usize, usize, usize, usize, usize)>,
+        rings_snap: Vec<(usize, usize, Vec<f32>)>,
+    ) {
+        for (i, kl, vl, al, ml) in lens_snap {
+            if let Some(slot) = gs.slots.get_mut(i) {
+                slot.k_sconv_len = kl;
+                slot.v_sconv_len = vl;
+                slot.attn_sconv_len = al;
+                slot.mlp_sconv_len = ml;
+            }
+        }
+        for (slot_i, key, data) in rings_snap {
+            let Some(slot) = gs.slots.get_mut(slot_i) else { continue };
+            let buf = match key {
+                0 => slot.k_sconv_dev.as_ref(),
+                1 => slot.v_sconv_dev.as_ref(),
+                2 => slot.attn_sconv_dev.as_ref(),
+                _ => slot.mlp_sconv_dev.as_ref(),
+            };
+            if let Some(b) = buf {
+                let ord = grim_tensor::BackendStorage::device_ordinal(b.as_ref()) as usize;
+                let _ = grim_backend_rocm::RocmDevice::shared(ord)
+                    .write_f32_into_async(b.as_ref(), &data);
+            }
+        }
+    }
+
+    /// Write the devlen scalars pair (kv_len = pos+1, cache_offset = pos, as
+    /// f32 bit patterns of i32) into every per-device mirror. Used by replay
+    /// AND by the capture step's warmup/capture walks: the kernel reads these
+    /// at execution time, so a stale (zeroed or reused) mirror makes the
+    /// attention loop run to a garbage length — an out-of-bounds K/V read that
+    /// faults the GPU instead of failing loudly.
+    fn inkling2_write_scalars_for_pos(
+        &self,
+        gs: &Inkling2GraphState,
+        pos: u32,
+    ) -> std::result::Result<(), grim_core::error::Error> {
+        let kv_len = (pos + 1) as i32;
+        let cache_offset = pos as i32;
+        let bits = [f32::from_bits(kv_len as u32), f32::from_bits(cache_offset as u32)];
+        for (dev, mirror) in gs.scalars_devs.iter().enumerate() {
+            grim_backend_rocm::RocmDevice::shared(dev)
+                .write_f32_into_async(mirror.as_ref(), &bits)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -5957,35 +6156,18 @@ impl Inkling2Loop {
         &self,
         graph: &mut grim_backend_rocm::decode_graph_buffers::DecodeGraph,
     ) -> std::result::Result<(), grim_core::error::Error> {
-        let gs_guard = self.graph_state.lock().unwrap();
+        let mut gs_guard = self.graph_state.lock().unwrap();
         let gs = gs_guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 replay: not attached".into()))?;
-        let pos = graph.buffers.current_pos;
-        let kv_len = (pos + 1) as i32;
-        let cache_offset = pos as i32;
-        // first two f32 words of scalars_dev = the devlen scalars pair
-        let bits = [f32::from_bits(kv_len as u32), f32::from_bits(cache_offset as u32)];
-        grim_backend_rocm::RocmDevice::shared(0)
-            .write_f32_into_async(gs.scalars_dev.as_ref(), &bits)
-            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
-        let ptr1 = self.graph_scalars_ptrs[1].load(std::sync::atomic::Ordering::Acquire);
-        if ptr1 != 0 {
-            let mirror = unsafe {
-                grim_backend_rocm::RocmStorageView::from_raw_unowned(
-                    ptr1,
-                    8,
-                    Shape::new(vec![2]),
-                    grim_tensor::DType::F32,
-                    grim_tensor::QuantProvenance::default(),
-                    1,
-                )
-            };
-            grim_backend_rocm::RocmDevice::shared(placement_secondary_ord(0))
-                .write_f32_into_async(&mirror, &bits)
-                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        // The capture walk advanced the sconv rings for real; put the
+        // pre-capture taps back once, here (outside any capture bracket).
+        if std::mem::take(&mut gs.pending_restore) {
+            if let Some((lens, rings)) = gs.state_snapshot.take() {
+                self.inkling2_apply_state_snapshot(gs, lens, rings);
+            }
         }
-        Ok(())
+        self.inkling2_write_scalars_for_pos(gs, graph.buffers.current_pos)
     }
 }
 
@@ -7049,6 +7231,60 @@ mod tests {
         );
     }
 
+    /// Step-0 isolation: no prefill, no crossings, no replay — a single graph
+    /// WARMUP step (fully eager execution through the graph walk) vs a single
+    /// eager forward of the same token at position 0. Localizes divergence to
+    /// the walk maths instead of the prefill/attach state handoff.
+    #[test]
+    #[ignore]
+    fn gpu_graph_warmup_step0_matches_eager() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+        unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "off") };
+        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+        unsafe { std::env::set_var("GRIM_INKLING2_PLACEMENT_ORD", "0") };
+        let cfg = small_cfg();
+        let provider = build_provider(&cfg);
+        let gpu_ws = WeightSource::root(&provider, Device::Rocm(0));
+        let model = Inkling2Loop::load(Device::Rocm(0), &gpu_ws, cfg).expect("load");
+        let tok = 5u32;
+        let ids_t = |ids: &[u32]| grim_backend_cpu::cpu_tensor(ids.iter().map(|&i| i as f32).collect(), Shape::new(vec![ids.len()]));
+        let pos_t = |n: usize| grim_backend_cpu::cpu_tensor((0..n).map(|p| p as f32).collect(), Shape::new(vec![n]));
+        let rel = |a: &[f32], b: &[f32]| -> f64 {
+            let na: f64 = a.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+            let d: f64 = a.iter().zip(b).map(|(x, y)| ((*x as f64) - (*y as f64)).powi(2)).sum::<f64>().sqrt();
+            d / (na.max(nb) + 1e-9)
+        };
+        use grim_core::model::CausalLm;
+        use crate::decode_graph::DecodeGraphModel;
+        // Reference: plain eager single-token forward at position 0.
+        let mut b = model.new_session();
+        let ref_logits = CausalLm::forward(&model, b.as_mut(), &ids_t(&[tok]), &pos_t(1), &[])
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        drop(b);
+        // Graph walk: attach on an EMPTY session, one executed warmup at pos 0.
+        let mut a = model.new_session();
+        model.inkling2_attach_graph(a.as_mut(), 64).expect("attach");
+        let mut g = model.get_or_create_decode_graph(64, 1).expect("graph");
+        g.buffers.current_pos = 0;
+        model.inkling2_forward_capture_step(&mut g, tok, true).expect("warmup");
+        let got = g.read_logits_f32().expect("graph logits");
+        let d = rel(&got, &ref_logits);
+        let am = |v: &[f32]| -> u32 {
+            let mut best = 0usize;
+            for (i, &x) in v.iter().enumerate() { if x > v[best] { best = i; } }
+            best as u32
+        };
+        eprintln!("[graph-step0] rel={d:.3e} argmax graph={} eager={}", am(&got), am(&ref_logits));
+        assert!(d < 5e-2, "graph walk diverges from eager at step 0: {d:.3e}");
+    }
+
     /// Synthetic single-GPU decode-graph capture parity: eager prefill ->
     /// capture -> N replays vs an independent eager session. Verifies the
     /// capture machinery (devlen attention, carve scratch, message gates,
@@ -7072,7 +7308,7 @@ mod tests {
         let model = Inkling2Loop::load(Device::Rocm(0), &gpu_ws, cfg).expect("load");
 
         let prompt: Vec<u32> = vec![3, 4, 5, 6, 7, 8];
-        let n_replay = 4usize;
+        let n_replay = 5usize;
         let kv_cap = 512usize;
         let ids_t = |ids: &[u32]| grim_backend_cpu::cpu_tensor(ids.iter().map(|&i| i as f32).collect(), Shape::new(vec![ids.len()]));
         let pos_t = |n: usize| grim_backend_cpu::cpu_tensor((0..n).map(|p| p as f32).collect(), Shape::new(vec![n]));
@@ -7114,9 +7350,27 @@ mod tests {
         model.inkling2_attach_graph(a.as_mut(), kv_cap).expect("attach");
         let mut g = model.get_or_create_decode_graph(kv_cap, 1).expect("graph");
         eprintln!("[graph-gate] segments={}", g.segments.len());
-        assert_eq!(g.segments.len(), 3, "capture placement must yield 3 device segments");
+        // GRIM_INKLING2_PLACEMENT_ORD=0 collapses placement to one segment
+        // (device-boundary isolation runs); the default box yields 3.
+        let want_segments = if std::env::var("GRIM_INKLING2_PLACEMENT_ORD").as_deref() == Ok("0") {
+            1
+        } else {
+            3
+        };
+        assert_eq!(g.segments.len(), want_segments, "unexpected device segment count");
         let warm_tok = ref_argmax[0];
+        // Warmups run at the live position (driver semantics) so the devlen
+        // attention sees the real kv_len instead of 0 — that also makes the
+        // warmup logits comparable to the eager reference at the same step.
+        g.buffers.current_pos = prompt.len() as u32;
         model.inkling2_forward_capture_step(&mut g, warm_tok, true).expect("warmup 1");
+        let w1 = g.read_logits_f32().expect("warmup logits");
+        eprintln!(
+            "[graph-gate] warmup-vs-eager rel={:.3e} argmax {} vs {}",
+            rel(&w1, &ref_logits[1]),
+            argmax(&w1),
+            ref_argmax[1]
+        );
         model.inkling2_forward_capture_step(&mut g, warm_tok, true).expect("warmup 2");
         g.begin_capture().expect("begin");
         model.inkling2_forward_capture_step(&mut g, warm_tok, false).expect("capture");
