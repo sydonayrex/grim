@@ -244,7 +244,14 @@ Build:
   ```
   Row indexing is consistent (window n's row 1 = window n+1's base), and window 1 is exact — so the batches are not misaligned. Window 2's row 0, over the *same* context (760,1156,682), argmaxes 3106 where a plain M=1 forward says 3766. The defect is therefore the state handed from window 1 to window 2, not the row layout.
   ~~Concrete suspect: `commit_kda_spec_state` restores a stale snapshot instead of advancing.~~ **REFUTED 2026-11-29** by an f32-sum probe inside `commit_kda_spec_state` over all 7 KDA slots: `before == src == after` on every slot (e.g. 3.658522e3 / 3.658522e3 / 3.658522e3), i.e. the live state already equals the speculative snapshot and the commit transfers nothing new. The probe also had to be fixed before it could say anything: the copy is `hipMemcpyDtoDAsync`, and reading the live pointer without draining the stream reports the pre-copy value, so restore and advance look identical. The first version lied; the numbers above are the drained ones.
-  Remaining candidates for the window-1/window-2 gap: `publish_m2_graph_hidden_row` (which row of head_input the next window starts from), the `advance_pos(1 + accepted_count)` position, or the graph's KV-arena cursor. All three are per-window bookkeeping in the same branch.
+  **Position and published row cleared 2026-11-29** (`[window]`/`[advance]` probes):
+  ```
+  [window] base_tok=760 base_pos=3267 verify_len=1
+  [advance] by=2 to=3269 accepted=1
+  [window] base_tok=682 base_pos=3269 verify_len=1     <- M=1 emits its 3rd token at 3269 too
+  ```
+  `publish_m2_graph_hidden_row(accepted_count=1)` publishes `head_input[1]`, which is the hidden state after the last emitted token — the right row — and the graph has no KV row cursor at all (attention extent comes from `pos`, which is correct). So the window-2 inputs are right and the remaining difference is the **content** of the KV rows the M=2 replay wrote for 760 and 1156 inside one window, versus the two separate M=1 replays.
+  Caveat on my own evidence: the state probe summed f32s. Equal sums across `before`/`src`/`after` of the SAME buffer is sound, but a sum cannot establish that two tensors are equal element-wise, so it must not be reused to compare the arms. The next measurement is element-wise (or a position-weighted checksum) on the KDA state and on the two KV rows at pos 3269 across arms.
   That pins the bug to the step *after* a **fully accepted** window (step 0 accepted 1/1 = verify_len), which is precisely the branch `accepted_count == verify_len` → `publish_m2_graph_hidden_row` + `commit_m2_graph_spec_state`. Step 0 itself is proven exact (KL 0.0 vs M=1), so the state committed by that branch — or the KV rows it leaves behind — is the suspect, not any kernel.
 
 - **2a (needs WI-0b item 3)**: record verify path. If verify runs through M2 graph, 2b/2c target only the eager fallback; say so in Results. If eager, proceed.
