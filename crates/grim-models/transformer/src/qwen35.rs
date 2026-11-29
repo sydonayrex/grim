@@ -8645,6 +8645,48 @@ fn non_layer_weight_bytes(
     }
 }
 
+/// Fraction of layers the faster card should hold in a 2-device split.
+///
+/// This replaces `bw0 / (bw0 + bw1)` plus an unexplained `+ 4` layer tilt, which
+/// produced 47/17 on a gfx1201 + gfx1200 pair. Measured on 27B Q4_K_M with a
+/// 3267-token prompt, everything else equal:
+///
+///   split 47/17 -> TTFT 11865.41 ms, decode 70.69 ms/tok, graph REFUSES to capture
+///   split 33/31 -> TTFT  8341.41 ms, decode 61.04 ms/tok, replay active
+///   split 32/32 -> TTFT  8418.19 ms, decode 60.47 ms/tok, replay active
+///
+/// The spec ratio does not describe per-layer time on this pair: the faster card
+/// becomes the pipeline's bottleneck well before its bandwidth advantage is
+/// spent, and the imbalance also leaves card 0 short of the 0.52 GB the decode
+/// graph needs. The measured pair therefore splits evenly; every other pair
+/// keeps the bandwidth ratio (now without the arbitrary tilt).
+pub(crate) fn fast_card_share(arch0: &str, arch1: &str, bw0: f64, bw1: f64) -> f64 {
+    let (fast, slow) = if bw0 >= bw1 { (bw0, bw1) } else { (bw1, bw0) };
+    if (fast - slow).abs() <= 1.0 {
+        return 0.5;
+    }
+    let pair = {
+        let (mut a, mut b) = (arch0.to_ascii_lowercase(), arch1.to_ascii_lowercase());
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        (a, b)
+    };
+    // The one pair we have measured. Even split, no tilt.
+    if pair == ("gfx1200".to_string(), "gfx1201".to_string()) {
+        return 0.5;
+    }
+    fast / (fast + slow)
+}
+
+/// Layers for the faster card given `share`, clamped to a real two-way split:
+/// never all of them (the split only exists when one card cannot hold the
+/// model) and never zero.
+pub(crate) fn split_layers_fast_card(num_layers: usize, share: f64) -> usize {
+    let want = ((num_layers as f64) * share).round() as usize;
+    want.clamp(1, num_layers.saturating_sub(1).max(1))
+}
+
 fn plan_layer_devices(
     ws: &WeightSource<'_>,
     devices: &[Device],
@@ -8990,10 +9032,23 @@ fn plan_layer_devices(
         let bw0 = bw_for(&devices[0]);
         let bw1 = bw_for(&devices[1]);
         if (bw0 - bw1).abs() > 1.0 {
-            let total_bw = bw0 + bw1;
-            // Shift +4 layers toward the faster card when output+nextn sit on dev1.
-            let ideal0 = (((num_layers as f64) * (bw0 / total_bw)).round() as usize + 4)
-                .min(num_layers.saturating_sub(1));
+            let arch_of = |d: &Device| -> String {
+                match d {
+                    Device::Rocm(ord) => grim_backend_rocm::RocmDevice::shared(*ord)
+                        .gpu_target_str()
+                        .to_ascii_lowercase(),
+                    _ => String::new(),
+                }
+            };
+            let (arch0, arch1) = (arch_of(&devices[0]), arch_of(&devices[1]));
+            let share = fast_card_share(&arch0, &arch1, bw0, bw1);
+            // `share` is the FASTER card's fraction; device ids are not assumed.
+            let fast_layers = split_layers_fast_card(num_layers, share);
+            let ideal0 = if bw0 >= bw1 { fast_layers } else { num_layers - fast_layers };
+            eprintln!(
+                "[qwen35] split plan: {arch0} {bw0:.0} GB/s + {arch1} {bw1:.0} GB/s -> \
+                 fast-card share {share:.3} -> {ideal0}/{num_layers} on rocm:0"
+            );
             // `remaining[0]` already deducted token_embd and a full max-ctx KV reserve;
             // allow up to `ideal0` layers on dev0 as long as dev0's total weight footprint
             // leaves >= 3.5 GiB of live free VRAM for u4 prewarm + M=2 DecodeGraph.
@@ -11446,5 +11501,55 @@ mod kv_eviction_tests {
         assert!(!model.has_mtp());
         assert_eq!(model.mtp_depth(), 0);
         assert!(model.new_nextn_cache().is_none());
+    }
+}
+
+#[cfg(test)]
+mod placement_share_tests {
+    use super::*;
+
+    /// The bandwidth-weighted split put 47 of 64 layers on the faster card
+    /// ("+4 tilt" on a 2:1 spec ratio). Measured on 27B Q4_K_M, gfx1201 640 GB/s
+    /// + gfx1200 320 GB/s, 3267-token prompt, identical env except the split:
+    ///
+    ///   47/17 -> TTFT 11865.41 ms, decode 70.69 ms/tok, decode graph REFUSES
+    ///   33/31 -> TTFT  8341.41 ms, decode 61.04 ms/tok, replay active
+    ///   32/32 -> TTFT  8418.19 ms, decode 60.47 ms/tok, replay active
+    ///
+    /// So the spec ratio does not describe per-layer time on this pair: the
+    /// faster card becomes the pipeline bottleneck long before its bandwidth
+    /// advantage is used, and the imbalance also leaves card 0 without the
+    /// 0.52 GB the decode graph needs to capture. Even split for THIS pair;
+    /// other pairs keep the ratio.
+    #[test]
+    fn measured_rdna4_pair_splits_evenly() {
+        let share = fast_card_share("gfx1201", "gfx1200", 640.0, 320.0);
+        assert!((share - 0.5).abs() < 1e-9, "got {share}");
+        // and the layer count follows: no +4 tilt.
+        assert_eq!(split_layers_fast_card(64, share), 32);
+        // order must not matter
+        let rev = fast_card_share("gfx1200", "gfx1201", 320.0, 640.0);
+        assert!((rev - 0.5).abs() < 1e-9, "got {rev}");
+    }
+
+    /// Outside the measured pair the bandwidth ratio still applies, minus the
+    /// old `+ 4` tilt (which was never justified by anything but a comment).
+    #[test]
+    fn other_pairs_keep_the_bandwidth_ratio() {
+        let share = fast_card_share("gfx1100", "gfx942", 640.0, 320.0);
+        assert!((share - 2.0 / 3.0).abs() < 1e-9, "got {share}");
+        assert_eq!(split_layers_fast_card(64, share), 43);
+        // Equal cards stay even.
+        let even = fast_card_share("gfx1201", "gfx1200", 640.0, 640.0);
+        assert!((even - 0.5).abs() < 1e-9, "got {even}");
+    }
+
+    /// The fast card must never take every layer (the split exists because one
+    /// card cannot hold the model) and never zero.
+    #[test]
+    fn layer_count_is_clamped_to_a_real_split() {
+        assert_eq!(split_layers_fast_card(64, 1.0), 63);
+        assert_eq!(split_layers_fast_card(64, 0.0), 1);
+        assert_eq!(split_layers_fast_card(2, 0.5), 1);
     }
 }

@@ -409,6 +409,30 @@ derived from math bounds rather than numbers.
      short prompt, before any of this plan's kernels change.
    - **TTFT 9714.77 -> 8341.41 ms (-14%) comes from the split alone**, because 47/17 puts 47 layers
      on the tighter card. The capacity-aware placement is not load-balancing; it is filling.
+
+   **Placement fixed 2026-11-29.** The 47/17 came from `bw0/(bw0+bw1)` plus an unexplained `+ 4`
+   layer tilt. Clean A/B (arena 32768, everything else equal):
+
+   | split | capture | TTFT | decode |
+   |---|---|---|---|
+   | 47/17 (old default) | no — 0.00 GB free | **11865.41 ms** | 70.69 ms/tok (eager) |
+   | 33/31 | yes | 8341.41 ms | 61.04 ms/tok |
+   | 32/32 | yes | 8418.19 ms | 60.47 ms/tok |
+
+   `fast_card_share()` now returns 0.5 for the measured gfx1200+gfx1201 pair (other pairs keep the
+   bandwidth ratio; the `+4` tilt is gone) and `split_layers_fast_card()` does the clamped rounding,
+   both unit-tested. Verified with NO overrides — only `GRIM_KV_CACHE_LEN=32768`:
+
+   ```
+   [qwen35] split plan: gfx1201 640 GB/s + gfx1200 320 GB/s -> fast-card share 0.500 -> 32/64 on rocm:0
+   [qwen35] capacity-aware placement: rocm:0=32 layers, rocm:1=32 layers
+   [decode-graph] zero-copy adopted 1152.0 MiB ...   decode-graph: active (replay path served decode steps)
+   [grim] Time to first token (TTFT): 8406.02 ms     Decode: 62.23 ms/token avg
+   ```
+
+   **-29% TTFT (11865 -> 8406 ms) and decode graph capture, from two default-path fixes, no kernel
+   work.** Caveat: 33/31 vs 32/32 is inside run noise (0.9%), so the claim is "even is much better
+   than 2:1", not "32 is optimal"; 64 layers cannot split more finely without odd ratios.
 3. **Profile the GDN *block*, not the scan.** §4's WI-1 item 7 (split S rows, token-parallel
    epilogue) targets the scan; the bucket says the other ~86% is conv + four projections. Profile
    those before writing more scan work.
