@@ -1107,7 +1107,7 @@ pub struct Inkling2Loop {
     graph_state: std::sync::Mutex<Option<Inkling2GraphState>>,
     /// Device pointer to graph attention scalars (set at attach; read by
     /// attention_gpu without locking graph_state, which the capture step holds).
-    graph_scalars_ptr: std::sync::atomic::AtomicU64,
+    graph_scalars_ptrs: [std::sync::atomic::AtomicU64; 2],
     /// Default gate/up layout for `w13`: `true` (interleaved) for safetensors packed U8 experts,
     /// `false` (concatenated `[gate, up]`) for GGUF `ffn_gate_up_exps`.
     w13_interleaved_default: bool,
@@ -1543,6 +1543,9 @@ impl Inkling2GpuKvArena {
 /// Per-(layer, pass) incremental decode state: KV cache (ROCm GPU arena or host fallback) + K-1 short-conv ring buffers.
 #[derive(Default)]
 pub struct Inkling2LoopSlotState {
+    /// Capture-only: device ordinal this application slot is assigned to
+    /// (Qwen35-style segment placement). None = eager placement.
+    capture_ord: Option<usize>,
     gpu_kv: Option<Inkling2GpuKvArena>,
     k_sconv_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     v_sconv_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
@@ -1917,7 +1920,7 @@ impl Inkling2Loop {
         // resident on GPU0: opt in locally (small models / gates). The 26B
         // checkpoint cannot fit this way and keeps the tiered placement, with
         // capture honestly refusing via capture_preconditions().
-        if std::env::var("GRIM_INKLING2_CAPTURE_ALL_GPU0").as_deref() == Ok("1") {
+        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
             let total = cfg.num_hidden_layers * cfg.n_routed_experts;
             placement_cfg.primary_gpu_slots = total * 4;
             placement_cfg.secondary_gpu = None;
@@ -1940,7 +1943,25 @@ impl Inkling2Loop {
                 placement_cfg.secondary_gpu = Some((1, total_exp - gpu0_slots));
             }
         }
-        let expert_placement = TieredExpertPlacement::new(placement_cfg);
+        let mut expert_placement = TieredExpertPlacement::new(placement_cfg);
+        // Capture-only placement: every expert of a physical layer lives on
+        // that layer's segment device (loop layers on GPU1, others on GPU0).
+        // Eager placement is untouched unless this env is set before load.
+        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+            let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
+            if has_gpu1 {
+                for i in 0..cfg.num_hidden_layers {
+                    let ord = if i >= cfg.loop_layer_index_start && i < cfg.loop_layer_index_end {
+                        1
+                    } else {
+                        match device { Device::Rocm(o) => o as usize, _ => 0 }
+                    };
+                    for e in 0..cfg.n_routed_experts {
+                        expert_placement.set_tier(i, e, ExpertPlacementTier::SecondaryGpu(ord));
+                    }
+                }
+            }
+        }
 
         // Stream experts layer-by-layer directly into GPU 0 / GPU 1 VRAM and immediately
         // drop host `RawTensor` bytes once uploaded so we never hoard 14 GB in host DRAM.
@@ -2494,7 +2515,10 @@ impl Inkling2Loop {
             expert_placement,
             expert_gpu_banks,
             graph_state: std::sync::Mutex::new(None),
-            graph_scalars_ptr: std::sync::atomic::AtomicU64::new(0),
+            graph_scalars_ptrs: [
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+            ],
             w13_interleaved_default,
             router_bias,
             router_bias_dev,
@@ -3929,7 +3953,9 @@ impl Inkling2Loop {
         // for inkling2 (near-tie pooling amplifies KV rounding)
         let use_k8v4 = layer.is_full
             && matches!(std::env::var("GRIM_KV_ARENA").as_deref(), Ok("k8v4" | "K8V4"));
-        let arena_ord = if capturing {
+        let arena_ord = if let Some(ord) = slot.capture_ord {
+            ord
+        } else if capturing {
             base_ord
         } else if layer.is_full {
             let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
@@ -4025,7 +4051,9 @@ impl Inkling2Loop {
             let out_st = if capturing {
                 // Devlen variant: kv_len/cache_offset from the graph scalars
                 // mirror (written per replay); output into a carved buffer.
-                let scalars_ptr = self.graph_scalars_ptr.load(std::sync::atomic::Ordering::Acquire);
+                let scalars_idx = slot.capture_ord.unwrap_or(base_ord).min(1);
+                let scalars_ptr = self.graph_scalars_ptrs[scalars_idx]
+                    .load(std::sync::atomic::Ordering::Acquire);
                 if scalars_ptr == 0 {
                     return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached".into()));
                 }
@@ -4536,6 +4564,14 @@ impl Inkling2Loop {
         let eps = cfg.rms_norm_eps;
         let hdim = layer.hidden;
         let row_bytes = seq * hdim * 4;
+        // Capture-only segment placement: this slot's ops run on its assigned
+        // device (Qwen35-style). Eager keeps the model's base ordinal.
+        let base_ord = slot.capture_ord.unwrap_or(base_ord);
+        let rocm0 = if let Some(ord) = slot.capture_ord {
+            grim_backend_rocm::RocmDevice::shared(ord)
+        } else {
+            grim_backend_rocm::RocmDevice::shared(rocm0.ordinal())
+        };
 
         // 1. Attention input pooling on GPU 0
         let (q_raw, k_raw, v_raw): (
@@ -4610,11 +4646,11 @@ impl Inkling2Loop {
         };
         if let Some(msgs) = messages_dev {
             let gates = layer.gates.as_ref().unwrap();
-            let q_in = gates[0].apply_gpu(rocm0, q_normed.as_ref(), msgs[0].as_ref(), eps, seq, hdim)?;
+            let q_in = gates[0].apply_gpu(&rocm0, q_normed.as_ref(), msgs[0].as_ref(), eps, seq, hdim)?;
             let k_src = k_normed.as_deref().unwrap_or(q_normed.as_ref());
             let v_src = v_normed.as_deref().unwrap_or(q_normed.as_ref());
-            let k_in = gates[1].apply_gpu(rocm0, k_src, msgs[1].as_ref(), eps, seq, hdim)?;
-            let v_in = gates[2].apply_gpu(rocm0, v_src, msgs[2].as_ref(), eps, seq, hdim)?;
+            let k_in = gates[1].apply_gpu(&rocm0, k_src, msgs[1].as_ref(), eps, seq, hdim)?;
+            let v_in = gates[2].apply_gpu(&rocm0, v_src, msgs[2].as_ref(), eps, seq, hdim)?;
             q_normed = q_in;
             k_normed = Some(k_in);
             v_normed = Some(v_in);
@@ -4639,7 +4675,7 @@ impl Inkling2Loop {
         };
 
         // 3. Attention + attn_sconv on GPU 0
-        let h_attn = self.attention_gpu(rocm0, base_ord, layer, layer_idx, &q_t, &k_t, &v_t, seq, positions, slot)?;
+        let h_attn = self.attention_gpu(&rocm0, base_ord, layer, layer_idx, &q_t, &k_t, &v_t, seq, positions, slot)?;
         #[cfg_attr(not(test), allow(unused))]
         if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
             if let Ok(v) = h_attn.to_cpu_vec_f32() {
@@ -4689,7 +4725,7 @@ impl Inkling2Loop {
         )?;
         if let Some(msgs) = messages_dev {
             let gates = layer.gates.as_ref().unwrap();
-            mlp_in = gates[3].apply_gpu(rocm0, mlp_in.as_ref(), msgs[3].as_ref(), eps, seq, hdim)?;
+            mlp_in = gates[3].apply_gpu(&rocm0, mlp_in.as_ref(), msgs[3].as_ref(), eps, seq, hdim)?;
         }
         #[cfg_attr(not(test), allow(unused))]
         if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
@@ -4703,7 +4739,7 @@ impl Inkling2Loop {
         let (mlp_normed, _) = rocm0.inkling2_rmsnorm(mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps)?;
 
         // 6. MoE + mlp_sconv + residual add on GPU 0
-        let mlp_raw = self.moe_gpu(rocm0, layer_idx, mlp_normed.as_ref(), seq)?;
+        let mlp_raw = self.moe_gpu(&rocm0, layer_idx, mlp_normed.as_ref(), seq)?;
         #[cfg_attr(not(test), allow(unused))]
         if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from) {
             if let Ok(v) = mlp_raw.to_cpu_vec_f32() {
@@ -4973,11 +5009,13 @@ impl Inkling2Loop {
         let Device::Rocm(ord) = self.device else {
             return Err(grim_core::error::Error::Backend("inkling2 graph: not ROCm".into()));
         };
-        for bank in &self.expert_gpu_banks {
-            if bank.iq4nl_gpu1.is_some() || bank.nvfp4_gpu1.is_some() {
-                return Err(grim_core::error::Error::Backend(
-                    "inkling2 graph: capture requires single-GPU expert placement".into(),
-                ));
+        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() != Ok("1") {
+            for bank in &self.expert_gpu_banks {
+                if bank.iq4nl_gpu1.is_some() || bank.nvfp4_gpu1.is_some() {
+                    return Err(grim_core::error::Error::Backend(
+                        "inkling2 graph: capture requires segment placement (GRIM_INKLING2_CAPTURE_PLACEMENT=1)".into(),
+                    ));
+                }
             }
         }
         let dt = self.embed.weight.dtype();
@@ -5001,7 +5039,6 @@ impl Inkling2Loop {
     ) -> std::result::Result<(), grim_core::error::Error> {
         use grim_tensor::CoreTensorOps;
         let ord = self.capture_preconditions()?;
-        let rocm = grim_backend_rocm::RocmDevice::shared(ord);
         let total = self.total_slots();
         let (ls, le, np) = (
             self.cfg.loop_layer_index_start,
@@ -5024,39 +5061,50 @@ impl Inkling2Loop {
         if slots.len() != total {
             slots = (0..total).map(|_| Inkling2LoopSlotState::default()).collect();
         }
-        for slot in slots.iter_mut() {
+        let devices = capture_layer_devices(&self.cfg, ord);
+        for (slot_i, slot) in slots.iter_mut().enumerate() {
+            let dev_ord = devices.get(slot_i).copied().unwrap_or(ord);
+            slot.capture_ord = Some(dev_ord);
             if let Some(arena) = slot.gpu_kv.as_mut() {
                 if !arena.is_f32 {
                     return Err(grim_core::error::Error::Backend(
                         "inkling2 attach: capture requires GRIM_KV_ARENA=f32".into(),
                     ));
                 }
-                if arena.cap < kv_cap {
-                    if !arena.ensure_capacity(kv_cap) {
-                        return Err(grim_core::error::Error::Backend(
-                            "inkling2 attach: arena capacity growth failed".into(),
-                        ));
-                    }
+                if arena.ordinal != dev_ord {
+                    // Eager arena lives on another device: recreate on the
+                    // slot's segment device (zero-copy prefill handoff is
+                    // handled by attach_decode_graph_arenas in this mode).
+                    let nkv = arena.nkv;
+                    let hd = arena.hd;
+                    let cap = arena.cap.max(kv_cap);
+                    slot.gpu_kv = Inkling2GpuKvArena::new(dev_ord, false, true, nkv, hd, cap);
+                    continue;
+                }
+                if arena.cap < kv_cap && !arena.ensure_capacity(kv_cap) {
+                    return Err(grim_core::error::Error::Backend(
+                        "inkling2 attach: arena capacity growth failed".into(),
+                    ));
                 }
             } else {
-                // Session never prefilled (e.g. capture before any forward):
-                // create f32 arenas now so capture reads/writes stable buffers.
-                let (nkv, hd) = (
-                    self.cfg.num_key_value_heads,
-                    self.cfg.head_dim,
-                );
-                slot.gpu_kv = Inkling2GpuKvArena::new(ord, false, true, nkv, hd, kv_cap);
+                let (nkv, hd) = (self.cfg.num_key_value_heads, self.cfg.head_dim);
+                slot.gpu_kv = Inkling2GpuKvArena::new(dev_ord, false, true, nkv, hd, kv_cap);
             }
         }
-        // Per-slot attention scalars mirror.
-        let scalars = rocm
-            .zeros(&Shape::new(vec![total * 2]), grim_tensor::DType::F32)
-            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
-        self.graph_scalars_ptr
-            .store(
-                grim_tensor::BackendStorage::device_ptr(scalars.as_ref()).unwrap_or(0),
+        // Per-device scalars mirrors for the devlen attention kernels.
+        let mut scalars_devs: Vec<Box<dyn grim_tensor::BackendStorage>> = Vec::new();
+        for (dev, ptr_atomic) in self.graph_scalars_ptrs.iter().enumerate() {
+            let dev_rocm = grim_backend_rocm::RocmDevice::shared(dev);
+            let mirror = dev_rocm
+                .zeros(&Shape::new(vec![2]), grim_tensor::DType::F32)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            ptr_atomic.store(
+                grim_tensor::BackendStorage::device_ptr(mirror.as_ref()).unwrap_or(0),
                 std::sync::atomic::Ordering::Release,
             );
+            scalars_devs.push(mirror);
+        }
+        let scalars = scalars_devs.remove(0);
         self.graph_state.lock().unwrap().replace(Inkling2GraphState {
             slots,
             scalars_dev: scalars,
@@ -5067,7 +5115,9 @@ impl Inkling2Loop {
 
     /// Move slots back into the session (capture abandoned or finished).
     pub fn inkling2_return_graph(&self, session: &mut dyn SessionT) {
-        self.graph_scalars_ptr.store(0, std::sync::atomic::Ordering::Release);
+        for p in &self.graph_scalars_ptrs {
+            p.store(0, std::sync::atomic::Ordering::Release);
+        }
         let gs = self.graph_state.lock().unwrap().take();
         let Some(gs) = gs else { return };
         if session
@@ -5423,12 +5473,43 @@ impl Inkling2Loop {
         let pos = graph.buffers.current_pos;
         let kv_len = (pos + 1) as i32;
         let cache_offset = pos as i32;
-        let rocm = grim_backend_rocm::RocmDevice::shared(gs.ordinal);
         // first two f32 words of scalars_dev = the devlen scalars pair
         let bits = [f32::from_bits(kv_len as u32), f32::from_bits(cache_offset as u32)];
-        rocm.write_f32_into_async(gs.scalars_dev.as_ref(), &bits)
-            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))
+        grim_backend_rocm::RocmDevice::shared(0)
+            .write_f32_into_async(gs.scalars_dev.as_ref(), &bits)
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        let ptr1 = self.graph_scalars_ptrs[1].load(std::sync::atomic::Ordering::Acquire);
+        if ptr1 != 0 {
+            let mirror = unsafe {
+                grim_backend_rocm::RocmStorageView::from_raw_unowned(
+                    ptr1,
+                    8,
+                    Shape::new(vec![2]),
+                    grim_tensor::DType::F32,
+                    grim_tensor::QuantProvenance::default(),
+                    1,
+                )
+            };
+            grim_backend_rocm::RocmDevice::shared(1)
+                .write_f32_into_async(&mirror, &bits)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        }
+        Ok(())
     }
+}
+
+/// Qwen35-style segment placement: one device per application slot
+/// (pre-loop | loop passes | post-loop are contiguous runs).
+pub fn capture_layer_devices(cfg: &Inkling2LoopConfig, base_ord: usize) -> Vec<usize> {
+    let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
+    let loop_ord = if has_gpu1 { 1 } else { base_ord };
+    let mut v = Vec::with_capacity(cfg.num_hidden_layers + (cfg.loop_layer_index_end - cfg.loop_layer_index_start) * cfg.loop_num_passes);
+    v.extend(std::iter::repeat(base_ord).take(cfg.loop_layer_index_start));
+    for _ in 0..cfg.loop_num_passes {
+        v.extend(std::iter::repeat(loop_ord).take(cfg.loop_layer_index_end - cfg.loop_layer_index_start));
+    }
+    v.extend(std::iter::repeat(base_ord).take(cfg.num_hidden_layers - cfg.loop_layer_index_end));
+    v
 }
 
 /// Downcast a storage to ROCm (capture path helper).
@@ -6479,7 +6560,7 @@ mod tests {
         // Capture requires all experts on GPU0 (single-segment graph); disable
         // the auto GPU1 enrollment before model load.
         unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "off") };
-        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_ALL_GPU0", "1") };
+        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
         let cfg = small_cfg();
         let provider = build_provider(&cfg);
         let gpu_ws = WeightSource::root(&provider, Device::Rocm(0));
@@ -6570,7 +6651,7 @@ mod tests {
         // Capture requires all experts on GPU0 (single-segment graph); disable
         // the auto GPU1 enrollment before model load.
         unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "off") };
-        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_ALL_GPU0", "1") };
+        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
         let cfg = small_cfg();
         let provider = build_provider(&cfg);
         let ws = WeightSource::root(&provider, Device::Cpu);
