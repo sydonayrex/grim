@@ -711,6 +711,26 @@ fn try_graph_decode_step(
                 } else {
                     Vec::new()
                 };
+                // Slot-based models (Inkling2) move their per-slot KV arenas and
+                // ShortConv rings into the graph here, re-seeding them onto each
+                // segment device. Must run before the warmups so those walks see
+                // attached state. Default impl is a no-op.
+                if let Some(sess) = session.as_deref_mut() {
+                    if let Err(e) = graph_model.attach_decode_graph_arenas(sess, &g.buffers) {
+                        graph_retry.note_fail(step);
+                        *graph_fallback_step = Some(step);
+                        eprintln!(
+                            "[grim] decode-graph: attach failed at step {step} ({e}); eager fallback (retry {})",
+                            graph_retry.failures()
+                        );
+                        if any_adopted {
+                            if let Some(sess) = session.as_deref_mut() {
+                                graph_model.return_adopted_kv_to_session(g, sess, &adopted_mask, &saved_row0);
+                            }
+                        }
+                        return None;
+                    }
+                }
                 // Seed = copy prompt state (KV arenas + conv rings) from the
                 // eager session into the graph pool. Runs OUTSIDE any capture
                 // bracket (D2D + H2D + sync are capture-poison) and AFTER the
@@ -731,7 +751,13 @@ fn try_graph_decode_step(
                             };
                             let dev = grim_backend_rocm::RocmDevice::shared(ordinal);
                             let adopted_cnt = adopted_mask.iter().filter(|&&b| b).count();
-                            if adopted_cnt == 0 {
+                            if graph_model.kv_seeding_is_model_internal() {
+                                // Slot-based models (Inkling2) already moved and
+                                // re-seeded their per-slot arenas during attach;
+                                // replay positions must follow the adopted rows.
+                                eprintln!("[seed-summary] model manages its own KV state; skipping export (valid_rows={valid_rows})");
+                                $g.buffers.current_pos = valid_rows;
+                            } else if adopted_cnt == 0 {
                                 let srcs = graph_model
                                     .eager_kv_seed_sources(sess, valid_rows)
                                     .map_err(|e| format!("export: {e}"))?;
@@ -882,7 +908,7 @@ fn try_graph_decode_step(
                 }
                 *graph = Some(g);
                 graph_retry.note_success();
-                if !any_adopted {
+                if !any_adopted && !graph_model.kv_seeding_is_model_internal() {
                     // The capture bracket only RECORDS — it does not execute — so
                     // the capture-step token never entered graph state. The eager
                     // forward for this step runs in the caller after we return;
@@ -920,6 +946,11 @@ fn try_graph_decode_step(
         macro_rules! seed_from_session {
             ($g:expr) => {
                 (|| -> std::result::Result<(), String> {
+                    if graph_model.kv_seeding_is_model_internal() {
+                        eprintln!("[seed-summary-postcapture] model manages its own KV state; skipping export (valid_rows={valid_rows})");
+                        $g.buffers.current_pos = valid_rows;
+                        return Ok(());
+                    }
                     let sess = session.ok_or_else(|| "no session".to_string())?;
                     let srcs = graph_model
                         .eager_kv_seed_sources(sess, valid_rows)
