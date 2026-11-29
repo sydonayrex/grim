@@ -1564,9 +1564,9 @@ fn dot4_q3k_gemv_parity() {
     }
 }
 
-/// Phase 4.5b: W4A4 GEMV via `sudot8` (v_dot8_i32_iu4 on RDNA4 gfx1200/gfx1201).
-/// Verifies the two-dot algebraic zero-point formulation and native dot8 accumulation
-/// against the CPU dequantization oracle.
+/// Phase 4.5b: W4A4 GEMV via dot8 (native `sudot8` on gfx12, two `udot8`s
+/// with a high-nibble correction on RDNA2). Verifies the two-dot algebraic
+/// zero-point formulation and dot8 accumulation against the CPU oracle.
 #[test]
 fn dot8_w4a4_gemv_parity() {
     let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
@@ -1574,8 +1574,8 @@ fn dot8_w4a4_gemv_parity() {
         eprintln!("[SKIP] requires GRIM_RUN_GPU_TEST=1 + GPU");
         return;
     };
-    if !dev.gcn_arch().starts_with("gfx12") {
-        eprintln!("[SKIP] dot8_w4a4_gemv requires RDNA4 (gfx1200/gfx1201)");
+    if !(dev.gcn_arch().starts_with("gfx12") || dev.gcn_arch().starts_with("gfx103")) {
+        eprintln!("[SKIP] dot8_w4a4_gemv requires gfx12 or gfx103 (udot8 decomposition)");
         return;
     }
 
@@ -1766,8 +1766,8 @@ fn dot8_w4a4_gemv_parity_multi_row() {
         eprintln!("[SKIP] requires GRIM_RUN_GPU_TEST=1 + GPU");
         return;
     };
-    if !dev.gcn_arch().starts_with("gfx12") {
-        eprintln!("[SKIP] dot8_w4a4_gemv requires RDNA4 (gfx1200/gfx1201)");
+    if !(dev.gcn_arch().starts_with("gfx12") || dev.gcn_arch().starts_with("gfx103")) {
+        eprintln!("[SKIP] dot8_w4a4_gemv requires gfx12 or gfx103 (udot8 decomposition)");
         return;
     }
 

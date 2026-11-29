@@ -113,3 +113,27 @@ fn jit_aggregate_emits_native_fp8_dot() {
         path.display()
     );
 }
+
+/// CPU-only: the W4A4 dot8 kernels must compile on both dot8 families —
+/// RDNA2 via the udot8 decomposition, gfx12 via native sudot8. The dot8 block
+/// depends on shared_device_fns, charon's IQ grids and iq_gemm's grids, so use
+/// the same ordering as source_asm.rs.
+#[test]
+fn jit_w4a4_dot8_compiles_for_rdna2_and_rdna4() {
+    let mut src = String::new();
+    src.push_str(grim_backend_rocm::kernels::shared_device_fns::KERNEL_SOURCE);
+    src.push_str(grim_backend_rocm::kernels::charon::KERNEL_SOURCE);
+    src.push_str(grim_backend_rocm::kernels::iq_gemm::KERNEL_SOURCE);
+    src.push_str(grim_backend_rocm::kernels::dot_gemv::KERNEL_SOURCE);
+    assert!(
+        src.contains("void grim_dot8_w4a4_gemv("),
+        "dot8 kernel missing from translation unit"
+    );
+
+    for arch in ["gfx1036", "gfx1201"] {
+        let (code, lowered) = jit_compile_hsaco(&src, "grim_dot8_w4a4_gemv", arch)
+            .unwrap_or_else(|e| panic!("hiprtc failed for {arch}: {e}"));
+        assert!(!code.is_empty(), "empty code object for {arch}");
+        eprintln!("[dot8] {arch}: {} bytes, lowered name {lowered}", code.len());
+    }
+}
