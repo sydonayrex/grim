@@ -542,3 +542,5 @@ Default remains off. Transformer lib suite: 328 passed.
 **Bonus-skip fallback failed (2026-11-29).** `GRIM_MTP_SKIP_BONUS=1` (emit accepted_count rows, not +1) left the stream unchanged; first divergence still token 92. Knob removed. The bonus row is not the lever. MTP stays off.
 
 **Row-wise eager verify attempt (2026-11-29).** Tried running each draft row as a separate M=1 forward inside `speculative_wrapper`; the crate lacks the device/concat plumbing and the attempt was reverted. Gate remains red at token 92. MTP off.
+
+**Row-wise attention attempt failed (2026-11-29).** Running attention_layer_d2d twice for seq_len==2 regressed the gate (first divergence token 3, 610 tokens emitted) and was reverted. The recursive path double-updates cache state. Gate remains red at token 92. MTP off.
