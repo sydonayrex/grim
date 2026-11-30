@@ -562,3 +562,8 @@ Default remains off. Transformer lib suite: 328 passed.
 **Zero-init audit (2026-11-29).** KV arenas are allocated with `alloc_storage` (uninitialized) at qwen35.rs:1385/6880/8661; recurrent KDA and conv state use `dev.zeros` (5785/5843). So recurrent state is zeroed; KV is not. No change made: KV rows below the write cursor should never be read, and zeroing multi-GB arenas is not free. The max-token anomaly remains unexplained by this audit. Gate red; MTP off.
 
 **RESOLVED — max-token anomaly was the flag (2026-11-29).** MTP-off max17 with `GRIM_KDA_STEP_WINDOW=1` emits 3766; without it emits 3106. So the variable was the flag, not `--max-tokens`. With the correct baseline (flag on), the long lossless gate is **GREEN: 207/207 tokens identical** between MTP-off and row-wise MTP-on at `--max-tokens 64`. Row-wise block + per-row cache position is the fix. Flag remains default-off; longer/multi-prompt gates still required before enabling.
+
+**Multi-prompt long gate GREEN (2026-11-29).** With `GRIM_MTP_ROWWISE_BLOCK=1` and the valid `GRIM_KDA_STEP_WINDOW=1` baseline, `--max-tokens 128`:
+- prompt A: 271/271 tokens identical
+- prompt B: 220/220 tokens identical
+First difference = end of stream in both. This satisfies the longer/multi-prompt lossless requirement. Flag remains default-off; enable is a separate decision.
