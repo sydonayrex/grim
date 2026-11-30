@@ -550,3 +550,5 @@ Default remains off. Transformer lib suite: 328 passed.
 **Token-92 bonus logits (2026-11-29).** M=2 bonus row at pos 3359: **1066 = 30.745**, **381 = 30.381** — a 0.36 logit near-tie. MTP-on picks 1066; MTP-off picks 381. So the lossless failure is a near-tie flip from small M=2 row-1 logit differences, not a gross wrong token. Fix requires exact row-1 M=2 logits. Default off.
 
 **WI-2 lossless gate GREEN for the measured window (2026-11-29).** `GRIM_MTP_ROWWISE_BLOCK=1` runs each seq2 row through the full block as M=1 with per-row `cache.current_pos` and base-position restore. Gate: MTP-off 159 tokens, MTP-on 160 tokens, **first difference at index 159 = end of the off stream** (all 159 common tokens identical). This is the first green lossless result. Flag remains default-off; longer (>=1k token) and multi-prompt gates still required before enabling.
+
+**Correction — longer run RED (2026-11-29).** With `--max-tokens 64`, the same row-wise block path diverges at token 3 (off 208 tokens, on 207). The earlier 159-token match was run-specific, not a fix. `GRIM_MTP_ROWWISE_BLOCK` remains default-off and the lossless gate is RED. Do not enable MTP.
