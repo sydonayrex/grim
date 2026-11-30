@@ -528,3 +528,5 @@ Layer-1 clean-cache dumps with identical `x_normed` show `x_normed`, `x_normed_t
 Default remains off. Transformer lib suite: 328 passed.
 
 **Attention projection follow-up (2026-11-29).** Row-wise `wq/wk/wv/wo` for seq_len==2 moved the first lossless divergence from token 3 to **token 92**. Still RED, but the early layer-3 attention split is gone. Next residual is later-layer or spec-state related.
+
+**State divergence localized (2026-11-29).** Position-keyed layer-0 KDA state: same after verify window 1 (pos 3268/3269), first differs at **pos 3270** — after window 2. So the first full-accept commit is value-neutral, but the repeated full-accept path (`publish_m2_graph_hidden_row` + `commit_m2_graph_spec_state`) corrupts state on the next window. This is the remaining MTP lossless defect. Default stays off.
