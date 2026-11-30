@@ -5767,13 +5767,48 @@ fn gated_delta_net_forward_d2d(
         grim_backend_rocm::RocmDevice::shared(0).synchronize();
     }
     let t_conv0 = if gdn_detail { Some(std::time::Instant::now()) } else { None };
-    let (conv_out, _) = dev.short_conv1d_causal_step(
-        qkv.storage().as_ref(),
-        conv_w.storage().as_ref(),
-        None,
-        conv_state.as_ref(),
-        &Shape::new(vec![seq_len, conv_dim]),
-    )?;
+    let (conv_out, _) = if step_window_requested_for_block(seq_len) {
+        // WI-2: M=2 short-conv uses a different launch than M=1. Run the
+        // decode conv row-by-row so the verify window matches decode exactly.
+        let out_shape = Shape::new(vec![seq_len, conv_dim]);
+        let out_storage = dev.alloc_storage(&out_shape, DType::F32)?;
+        let mut keep: Vec<Box<dyn grim_tensor::backend::ComputeHandle>> = Vec::new();
+        for t in 0..seq_len {
+            let (row, h_row) = dev.narrow_rows(
+                qkv.storage().as_ref(),
+                t,
+                1,
+                conv_dim,
+                &Shape::new(vec![1, conv_dim]),
+            )?;
+            let (br, h_br) = dev.short_conv1d_causal_step(
+                row.as_ref(),
+                conv_w.storage().as_ref(),
+                None,
+                conv_state.as_ref(),
+                &Shape::new(vec![1, conv_dim]),
+            )?;
+            dev.copy_slice_range(
+                out_storage.as_ref(),
+                t * conv_dim,
+                br.as_ref(),
+                0,
+                conv_dim,
+            )?;
+            keep.push(h_row);
+            keep.push(h_br);
+        }
+        drop(keep);
+        (out_storage, Box::new(grim_backend_rocm::RocmHandle::new(None)) as Box<dyn grim_tensor::backend::ComputeHandle>)
+    } else {
+        dev.short_conv1d_causal_step(
+            qkv.storage().as_ref(),
+            conv_w.storage().as_ref(),
+            None,
+            conv_state.as_ref(),
+            &Shape::new(vec![seq_len, conv_dim]),
+        )?
+    };
 
     // --- batched delta rule, state in place on device ----------------------
     if cache.ssm_state_dev.is_none() {
