@@ -540,3 +540,5 @@ Default remains off. Transformer lib suite: 328 passed.
 **Token-92 root shape (2026-11-29).** `extract_emitted_logits` returns rows 0..emitted. Row 0 is the accepted draft (2493); row 1 is the **bonus** token after it (1066). MTP always emits the bonus. Losslessness therefore requires row 1 of the M=2 verify forward to match M=1 decode at that position. Row 0 matches; row 1 does not. So the remaining defect is M=2 **second-row** numerics (attention/state at row 1), not base-token bookkeeping. Default off.
 
 **Bonus-skip fallback failed (2026-11-29).** `GRIM_MTP_SKIP_BONUS=1` (emit accepted_count rows, not +1) left the stream unchanged; first divergence still token 92. Knob removed. The bonus row is not the lever. MTP stays off.
+
+**Row-wise eager verify attempt (2026-11-29).** Tried running each draft row as a separate M=1 forward inside `speculative_wrapper`; the crate lacks the device/concat plumbing and the attempt was reverted. Gate remains red at token 92. MTP off.
