@@ -4527,6 +4527,7 @@ impl CausalLm for Qwen35 {
                     static STATE_DUMP_SEQ: std::sync::atomic::AtomicUsize =
                         std::sync::atomic::AtomicUsize::new(0);
                     let n = STATE_DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let pos = positions_vec.last().copied().unwrap_or(0);
                     for (tag, st) in [
                         ("conv", caches[i].conv_state_dev.as_ref()),
                         ("kda", caches[i].ssm_state_dev.as_ref()),
@@ -4536,7 +4537,7 @@ impl CausalLm for Qwen35 {
                         if let Some(st) = st {
                             if let Ok(r) = grim_backend_rocm::device::util::as_rocm(st.as_ref()) {
                                 if let Ok(b) = r.copy_to_host() {
-                                    let fname = format!("{dir}/state_{tag}_s{seq_len}_n{n:03}_l{i:02}.bin");
+                                    let fname = format!("{dir}/state_{tag}_s{seq_len}_p{pos:06}_n{n:03}_l{i:02}.bin");
                                     let _ = std::fs::write(&fname, &b);
                                     eprintln!("[eager-kda-dump] {fname} bytes={}", b.len());
                                 }
