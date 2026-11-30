@@ -1588,8 +1588,9 @@ impl SpeculativeCausalLm {
                 let uniforms: Vec<f32> = (0..=verify_len).map(|_| rng.next_f32()).collect();
                 let greedy = session.sampling_greedy();
                 let row0_argmax = if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
-                    grim_models_transformer::Qwen35::argmax_last_logits(
+                    grim_models_transformer::Qwen35::argmax_logits_row(
                         &batched_logits,
+                        0,
                         vocab_size,
                     )
                     .unwrap_or(u32::MAX)
@@ -1647,6 +1648,10 @@ impl SpeculativeCausalLm {
                 let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
                 let t_accept_ms = t_step0.elapsed().as_secs_f64() * 1000.0;
                 if accepted_count == verify_len {
+                    // WI-2: full-accept must publish the last emitted token,
+                    // otherwise the next window's base is the bonus/row-0
+                    // token instead of the accepted draft.
+                    session.set_last_accepted_tokens(emitted);
                     if use_m2_graph {
                         {
                             let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
