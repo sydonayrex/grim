@@ -3480,17 +3480,27 @@ pub async fn cmd_run(
                         if std::env::var_os("GRIM_DEBUG_TOPLOGITS").is_some() {
                             if let Ok(path) = std::env::var("GRIM_DEBUG_LOGITS_PATH") {
                                 use std::io::Write as _;
-                                let mut f = std::fs::File::create(&path).ok();
-                                if let Some(f) = f.as_mut() {
-                                    for v in last_logits {
-                                        let b = v.to_le_bytes();
-                                        let _ = f.write_all(&b);
+                                // Dump EVERY row, keyed by step and row: the
+                                // MTP bonus row is row 1, and the last-row
+                                // dump could not see it.
+                                let rows = if logits.shape().dims().len() == 2 {
+                                    logits.shape().dims()[0]
+                                } else {
+                                    1
+                                };
+                                let all = logits.to_vec_f32()?;
+                                let vw = vocab.max(1);
+                                for r in 0..rows {
+                                    let row = &all[r * vw..(r + 1) * vw];
+                                    let rp = format!("{path}.s{generated}.r{r}.bin");
+                                    if let Ok(mut f) = std::fs::File::create(&rp) {
+                                        for v in row {
+                                            let _ = f.write_all(&v.to_le_bytes());
+                                        }
                                     }
                                 }
                                 eprintln!(
-                                    "[toplogits] dumped {} logits to {}",
-                                    last_logits.len(),
-                                    path
+                                    "[toplogits] dumped {rows} rows x {vw} to {path}.s{generated}.r*.bin"
                                 );
                             }
                             let mut idx: Vec<u32> = (0..vocab as u32).collect();
