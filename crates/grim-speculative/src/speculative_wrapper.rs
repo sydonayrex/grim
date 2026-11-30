@@ -186,6 +186,9 @@ pub struct SpeculativeCausalLm {
     /// GRIM_MTP_DRAFT_CHAIN=1: a chained draft is enqueued device-side; the
     /// next verify consumes its token from pinned staging.
     chained_active: std::sync::atomic::AtomicBool,
+    /// WI-2d: set when measured acceptance stays below the scheduler floor.
+    /// Drafting is then disabled for the rest of the session.
+    drafting_disabled: std::sync::atomic::AtomicBool,
     /// Optional m=2 DecodeGraph for 1-pass batched NativeMtp.
     #[allow(dead_code)]
     graph_m2: Mutex<Option<Box<dyn std::any::Any + Send>>>,
@@ -243,6 +246,7 @@ impl SpeculativeCausalLm {
             gpu_verifier: None,
             pending_mtp_draft: Mutex::new(None),
             chained_active: std::sync::atomic::AtomicBool::new(false),
+            drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -295,6 +299,7 @@ impl SpeculativeCausalLm {
             gpu_verifier: None,
             pending_mtp_draft: Mutex::new(None),
             chained_active: std::sync::atomic::AtomicBool::new(false),
+            drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -324,6 +329,7 @@ impl SpeculativeCausalLm {
             gpu_verifier: None,
             pending_mtp_draft: Mutex::new(None),
             chained_active: std::sync::atomic::AtomicBool::new(false),
+            drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -909,7 +915,9 @@ impl SpeculativeCausalLm {
         let result = match self.strategy {
             Strategy::Plain => self.target.forward(session, input_ids, positions, adapters),
             Strategy::NativeMtp => Ok(
-                if let Some(out) = self.decode_tree(session, input_ids, positions, adapters)? {
+                if self.drafting_disabled.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.target.forward(session, input_ids, positions, adapters)?
+                } else if let Some(out) = self.decode_tree(session, input_ids, positions, adapters)? {
                     out
                 } else {
                     self.decode_native_mtp(session, input_ids, positions, adapters)?
@@ -1626,6 +1634,17 @@ impl SpeculativeCausalLm {
                 {
                     let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                     sched.record_acceptance(accepted_count, verify_len);
+                    if sched.should_adapt_draft()
+                        && !self.drafting_disabled.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        eprintln!(
+                            "[mtp-auto] acceptance EMA {:.3} below floor {:.3} for {} steps; \
+                             disabling drafting for this session",
+                            sched.adaptation_state.accept_rate_ema,
+                            sched.target_accept_rate(),
+                            sched.adaptation_state.steps_observed,
+                        );
+                    }
                 }
                 self.record_native_outcome(
                     session,
