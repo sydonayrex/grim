@@ -538,3 +538,5 @@ Default remains off. Transformer lib suite: 328 passed.
 **Token-92 accept trace (2026-11-29).** Real row-0 argmax probe added. At the divergence the on arm's previous full-accept step emitted base 2302 + draft 2493, but the next window's base is 1066 (the bonus/row-0 token), not 2493. Adding `set_last_accepted_tokens(emitted)` on the full-accept path did not change the stream: first divergence remains token 92. So the extra 1066 is not fixed by that bookkeeping call. Default off.
 
 **Token-92 root shape (2026-11-29).** `extract_emitted_logits` returns rows 0..emitted. Row 0 is the accepted draft (2493); row 1 is the **bonus** token after it (1066). MTP always emits the bonus. Losslessness therefore requires row 1 of the M=2 verify forward to match M=1 decode at that position. Row 0 matches; row 1 does not. So the remaining defect is M=2 **second-row** numerics (attention/state at row 1), not base-token bookkeeping. Default off.
+
+**Bonus-skip fallback failed (2026-11-29).** `GRIM_MTP_SKIP_BONUS=1` (emit accepted_count rows, not +1) left the stream unchanged; first divergence still token 92. Knob removed. The bonus row is not the lever. MTP stays off.
