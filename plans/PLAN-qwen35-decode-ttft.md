@@ -512,3 +512,17 @@ derived from math bounds rather than numbers.
 5. **WI-4, re-scoped by the inventory:** `gdn.alpha`+`gdn.beta` (uniform Q8_0) is the one fusion with
    no quant-type gate; FFN gate/up is mixed in 6-7 types per projection and mostly cannot fuse.
 6. WI-5 prefix reuse, WI-3 KV sweep, WI-6 S1/S2/S3, WI-7 — unchanged, still behind the above.
+
+## 13. WI-2 row-wise verify result (2026-11-29, clean build)
+
+`GRIM_KDA_STEP_WINDOW=1` now makes `alpha`, `beta`, `ssm_out` row-wise **only for seq_len == 2** (the verify window). Earlier attempts also hit prefill chunks and changed the baseline; the predicate is now restricted.
+
+Clean-build gate, correct labels:
+
+- MTP off: first tokens `...682, 3766, 220...`
+- MTP on:  first tokens `...682, 3106, 728...`
+- first difference: token index 3. **RED.**
+
+Layer-1 clean-cache dumps with identical `x_normed` show `x_normed`, `x_normed_t`, `qkv`, `alpha`, `beta`, `z` row-0 bitwise equal, and recurrent state entering the layer equal. So the remaining difference is after those, inside the block tail (post-attention norm / residual / ssm_out path) or in the M=2 state commit. Next: dump `branch`, `proj_out`, and post-norm at layer 1 for both arms.
+
+Default remains off. Transformer lib suite: 328 passed.

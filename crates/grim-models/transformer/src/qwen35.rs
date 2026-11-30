@@ -1865,7 +1865,7 @@ impl Qwen35Block {
         } else if let Some(ref out_proj) = self.ssm_out {
             // WI-2: M=2 projection sums differently from M=1 decode. Keep the
             // verify window bit-identical by running this projection row-wise.
-            if step_window_requested_for_block(&branch_tensor) {
+            if step_window_requested_for_block(seq_len) {
                 let dev_b = pick_device_for_tensor(&branch_tensor);
                 let rows = branch_tensor.shape().elem_count()
                     / branch_tensor.shape().dims().last().copied().unwrap_or(1);
@@ -5439,8 +5439,10 @@ fn kda_probe_host_post(ssm_state: &[f32], seq_len: usize) {
 /// `beta` by 3.0e-6. That last-bit-scale difference compounds through the
 /// hybrid layers and flips a greedy argmax a few tokens later, breaking the
 /// MTP lossless gate. Row-wise forwards use the SAME kernel M=1 decode uses.
-fn step_window_requested_for_block(x: &Tensor) -> bool {
-    x.shape().dims().first().copied().unwrap_or(1) >= 2
+fn step_window_requested_for_block(seq_len: usize) -> bool {
+    // Verify window only: seq_len == 2 at MTP depth 1. Do NOT include prefill
+    // chunks (seq_len 512/817/...), which would change the baseline too.
+    seq_len == 2
         && matches!(
             std::env::var("GRIM_KDA_STEP_WINDOW").as_deref(),
             Ok("1" | "true" | "on")
