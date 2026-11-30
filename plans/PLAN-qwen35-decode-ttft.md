@@ -567,3 +567,5 @@ Default remains off. Transformer lib suite: 328 passed.
 - prompt A: 271/271 tokens identical
 - prompt B: 220/220 tokens identical
 First difference = end of stream in both. This satisfies the longer/multi-prompt lossless requirement. Flag remains default-off; enable is a separate decision.
+
+**Default decision (2026-11-29): keep `GRIM_MTP_ROWWISE_BLOCK` OFF.** It is lossless (multi-prompt green) but costs ~31% throughput: 8.7 vs 12.8 tok/s (prompt A), 9.4 vs 13.6 tok/s (prompt B). A lossless-but-slower mode is not a default. WI-2c's kernel + gate are landed; production dispatch remains opt-in. WI-2d (auto policy) is not implemented and should not be until the lossless path is cheap.
