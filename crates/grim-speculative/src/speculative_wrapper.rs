@@ -1646,6 +1646,24 @@ impl SpeculativeCausalLm {
                 let mut t_rb_ms = 0.0f64;
                 let mut t_draft_ms = 0.0f64;
                 let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
+                        use std::io::Write as _;
+                        if let Ok(v) = emitted_logits.to_vec_f32() {
+                            let rows = emitted_logits.shape().dims().first().copied().unwrap_or(1);
+                            let vw = vocab_size.max(1);
+                            let pos = session.current_pos();
+                            for r in 0..rows {
+                                let p = format!("{prefix}.p{pos:06}.r{r}.bin");
+                                if let Ok(mut f) = std::fs::File::create(&p) {
+                                    for x in &v[r * vw..(r + 1) * vw] {
+                                        let _ = f.write_all(&x.to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let t_accept_ms = t_step0.elapsed().as_secs_f64() * 1000.0;
                 if accepted_count == verify_len {
                     // WI-2: full-accept must publish the last emitted token,

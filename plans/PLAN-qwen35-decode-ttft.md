@@ -546,3 +546,5 @@ Default remains off. Transformer lib suite: 328 passed.
 **Row-wise attention attempt failed (2026-11-29).** Running attention_layer_d2d twice for seq_len==2 regressed the gate (first divergence token 3, 610 tokens emitted) and was reverted. The recursive path double-updates cache state. Gate remains red at token 92. MTP off.
 
 **Bonus-row instrumentation result (2026-11-29, current build).** Position-keyed layer-3 attention dumps and per-layer residual dumps at the token-92 bonus position (on seq2 p3358 row1 vs off seq1 p3359) show **no row-1 hidden divergence** (all 64 layers). The earlier attention mismatch was from stale dumps. So the bonus-row numerics are not reproduced at the hidden-state level; the remaining token-92 divergence is not explained by row-1 model output. Gate still red. MTP off.
+
+**Token-92 bonus logits (2026-11-29).** M=2 bonus row at pos 3359: **1066 = 30.745**, **381 = 30.381** — a 0.36 logit near-tie. MTP-on picks 1066; MTP-off picks 381. So the lossless failure is a near-tie flip from small M=2 row-1 logit differences, not a gross wrong token. Fix requires exact row-1 M=2 logits. Default off.
