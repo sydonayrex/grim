@@ -1861,7 +1861,7 @@ impl Qwen35Block {
                 .unwrap_or_else(|_| branch_tensor.clone())
         };
         let proj_out = if let Some(ref wo) = self.wo {
-            wo.forward(&branch_tensor)?
+            linear_forward_verify(wo, &branch_tensor, seq_len, self.hidden_size)?
         } else if let Some(ref out_proj) = self.ssm_out {
             // WI-2: M=2 projection sums differently from M=1 decode. Keep the
             // verify window bit-identical by running this projection row-wise.
@@ -1978,6 +1978,34 @@ impl Qwen35Block {
         let h_normed = self.post_attention_norm.forward(&h)?;
         let h_normed_t = crate::decode_graph::hadamard_transform_tensor(&h_normed, self.layer_idx, "ffn.gate")
             .unwrap_or_else(|_| h_normed.clone());
+        // WI-2 block-tail dump: layer 1, seq_len 1/2, keyed by position.
+        if (seq_len == 1 || seq_len == 2)
+            && self.layer_idx == 1
+            && std::env::var_os("GRIM_LAYERS_DUMP_DIR").is_some()
+        {
+            static TAIL_SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let n = TAIL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::var("GRIM_LAYERS_DUMP_DIR").unwrap_or_default();
+            let pos = positions.first().copied().unwrap_or(0);
+            let dump = |name: &str, t: &Tensor| {
+                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(t.storage().as_ref()) {
+                    if let Device::Rocm(ord) = t.device() {
+                        grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                    }
+                    if let Ok(b) = r.copy_to_host() {
+                        let _ = std::fs::write(
+                            format!("{dir}/tail_s{seq_len}_p{pos:06}_n{n:03}_{name}.bin"),
+                            &b,
+                        );
+                    }
+                }
+            };
+            dump("h_resid", &h);
+            dump("proj_out", &proj_out);
+            dump("h_normed", &h_normed);
+            dump("h_normed_t", &h_normed_t);
+        }
         // KDA-STEP-PROBE: ONE point, ONE sync — dump the whole residual chain
         // before any buffer can be recycled by later ops.
         if kda_probe_layer0 {
@@ -5449,6 +5477,17 @@ fn step_window_requested_for_block(seq_len: usize) -> bool {
         )
 }
 
+fn linear_forward_verify(linear: &Linear, x: &Tensor, seq_len: usize, out_dim: usize) -> Result<Tensor> {
+    if step_window_requested_for_block(seq_len) {
+        let dev = pick_device_for_tensor(x);
+        let in_dim = x.shape().dims().last().copied().unwrap_or(0);
+        let rows = x.shape().elem_count() / in_dim.max(1);
+        linear_rowwise_into_2d(&dev, linear, x, rows, out_dim)
+    } else {
+        linear.forward(x).map_err(|e| grim_core::error::Error::Backend(e.to_string()))
+    }
+}
+
 fn linear_rowwise_into_2d(
     dev: &std::sync::Arc<dyn grim_tensor::BackendDevice>,
     linear: &Linear,
@@ -6542,9 +6581,9 @@ fn attention_layer_d2d(
     };
 
     // --- projections, on device -------------------------------------------
-    let q_full = exact(wq.forward(&x_normed_t)?, seq_len, 2 * q_dim)?;
-    let k_dev_t = exact(wk.forward(&x_normed_t)?, seq_len, kv_dim)?;
-    let v_dev_t = exact(wv.forward(&x_normed_t)?, seq_len, kv_dim)?;
+    let q_full = exact(linear_forward_verify(wq, &x_normed_t, seq_len, 2 * q_dim)?, seq_len, 2 * q_dim)?;
+    let k_dev_t = exact(linear_forward_verify(wk, &x_normed_t, seq_len, kv_dim)?, seq_len, kv_dim)?;
+    let v_dev_t = exact(linear_forward_verify(wv, &x_normed_t, seq_len, kv_dim)?, seq_len, kv_dim)?;
 
     // --- split the fused [Q | gate] row-wise, on device --------------------
     // A flat byte-range copy of the first q_dim elements is wrong for
