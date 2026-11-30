@@ -544,3 +544,5 @@ Default remains off. Transformer lib suite: 328 passed.
 **Row-wise eager verify attempt (2026-11-29).** Tried running each draft row as a separate M=1 forward inside `speculative_wrapper`; the crate lacks the device/concat plumbing and the attempt was reverted. Gate remains red at token 92. MTP off.
 
 **Row-wise attention attempt failed (2026-11-29).** Running attention_layer_d2d twice for seq_len==2 regressed the gate (first divergence token 3, 610 tokens emitted) and was reverted. The recursive path double-updates cache state. Gate remains red at token 92. MTP off.
+
+**Bonus-row instrumentation result (2026-11-29, current build).** Position-keyed layer-3 attention dumps and per-layer residual dumps at the token-92 bonus position (on seq2 p3358 row1 vs off seq1 p3359) show **no row-1 hidden divergence** (all 64 layers). The earlier attention mismatch was from stale dumps. So the bonus-row numerics are not reproduced at the hidden-state level; the remaining token-92 divergence is not explained by row-1 model output. Gate still red. MTP off.
