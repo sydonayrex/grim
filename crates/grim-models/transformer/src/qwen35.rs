@@ -935,6 +935,34 @@ impl Qwen35Block {
     ) -> Result<Tensor> {
         let seq_len = positions.len();
         let device = x.device().clone();
+        // WI-2 lossless fallback: run the verify window's rows as separate M=1
+        // block passes. Each row updates the cache exactly once.
+        if seq_len == 2
+            && matches!(
+                std::env::var("GRIM_MTP_ROWWISE_BLOCK").as_deref(),
+                Ok("1" | "true" | "on")
+            )
+        {
+            let hidden = x.shape().dims().last().copied().unwrap_or(0);
+            let dev_b = pick_device_for_storage_device(&device);
+            let out = dev_b.alloc_storage(&Shape::new(vec![2, hidden]), DType::F32)?;
+            for t in 0..2 {
+                let (row, _h) = dev_b.narrow_rows(
+                    x.storage().as_ref(), t, 1, hidden,
+                    &Shape::new(vec![1, hidden]),
+                )?;
+                let rt = Tensor::new(row.into(), Shape::new(vec![1, hidden]), DType::F32,
+                    x.provenance().clone(), x.device().clone());
+                cache.current_pos = positions[t] as usize;
+                let y = self.forward(&rt, &positions[t..t + 1], cache)?;
+                dev_b.copy_slice_range(out.as_ref(), t * hidden, y.storage().as_ref(), 0, hidden)?;
+            }
+            // The outer model loop adds seq_len after the block; leave the
+            // base position so that becomes pos1+1 exactly.
+            cache.current_pos = positions[0] as usize;
+            return Ok(Tensor::new(out.into(), Shape::new(vec![2, hidden]), DType::F32,
+                x.provenance().clone(), x.device().clone()));
+        }
         let ttft_detail = seq_len == 27
             && matches!(self.layer_idx, 0 | 1 | 3 | 40 | 43)
             && std::env::var("GRIM_TTFT_DETAIL").as_deref() == Ok("1");
