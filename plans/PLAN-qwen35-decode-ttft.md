@@ -526,3 +526,5 @@ Clean-build gate, correct labels:
 Layer-1 clean-cache dumps with identical `x_normed` show `x_normed`, `x_normed_t`, `qkv`, `alpha`, `beta`, `z` row-0 bitwise equal, and recurrent state entering the layer equal. So the remaining difference is after those, inside the block tail (post-attention norm / residual / ssm_out path) or in the M=2 state commit. Next: dump `branch`, `proj_out`, and post-norm at layer 1 for both arms.
 
 Default remains off. Transformer lib suite: 328 passed.
+
+**Attention projection follow-up (2026-11-29).** Row-wise `wq/wk/wv/wo` for seq_len==2 moved the first lossless divergence from token 3 to **token 92**. Still RED, but the early layer-3 attention split is gone. Next residual is later-layer or spec-state related.
