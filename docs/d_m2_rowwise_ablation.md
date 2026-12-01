@@ -55,6 +55,19 @@ bit-identical either way, which is why they drop out.
 Byte cost per op not yet measured (the handoff's ~12.5% is full-master and unverified).
 S for the minimal set not yet measured.
 
+## ROW0 long-context seed — bisect (first divergent layer = 7, full attention)
+
+Worst held-out position: prompt 1 (long, 3034 tok), pos 3045, ROW0 gap 0.315, |Δlogit| 1.26.
+Per-layer residual dump (`GRIM_D_M2_DUMP_AT=1:3045`, m1 vs v2 row0) shows:
+
+- layers 0–6: bit-exact (|Δ| = 0)
+- **layer 7: first divergence, |Δ| = 1.9e-4** (250 elems > 1e-4), then compounds to ~27 by layer 63.
+
+`full_attention_interval=4`, `is_full_attention=(idx+1)%4==0` → layers 3,7,11,… full-attn.
+Layer 3 (full-attn) is bit-exact; layer 7 (full-attn) is not → the 2-row attention kernel at
+layer 7 (KV-length-dependent tiling / split-K) differs from the M=1 decode kernel. Next: rowwise
+attention (row0 through the M=1 kernel) to confirm, then match reduction order inside the 2-row kernel.
+
 ## Pending
 
 - Held-out confirmation on 5+ new prompts (repetitive, long, 2 code, prose), written

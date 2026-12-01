@@ -146,6 +146,18 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
         ]
     };
 
+    // Targeted per-layer residual dump for the bisect: GRIM_D_M2_DUMP_AT="pi:pos"
+    // sets GRIM_LAYERS_DUMP_DIR only around the M=1 step and M=2 window at that
+    // (prompt, position), so the per-layer residuals can be diffed. Test-only.
+    let dump_target: Option<(usize, usize)> = std::env::var("GRIM_D_M2_DUMP_AT")
+        .ok()
+        .and_then(|s| {
+            let mut it = s.split(':');
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        });
+    let dump_base = std::env::var("GRIM_D_M2_DUMP_BASE")
+        .unwrap_or_else(|_| "/tmp/d_m2_bisect".to_string());
+
     let mut n = 0usize; // row0 positions
     let mut n1 = 0usize; // row1 positions (accepted prev)
     let mut n1_acc = 0usize; // row1 after an accept
@@ -168,7 +180,7 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     let mut row0_all: Vec<f32> = Vec::new();
     let mut row1_all: Vec<f32> = Vec::new();
 
-    for prompt in &prompts {
+    for (pi, prompt) in prompts.iter().enumerate() {
         let mut sess = model.new_session();
         let pos: Vec<f32> = (0..prompt.len()).map(|i| i as f32).collect();
         let input = mk(&prompt.iter().map(|&v| v as f32).collect::<Vec<_>>(), prompt.len());
@@ -188,7 +200,14 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             // M=1 step at t.
             let t_in = mk(&[cur_tok as f32], 1);
             let p_in = mk(&[cur_pos as f32], 1);
+            let hit = dump_target == Some((pi, cur_pos));
+            if hit {
+                unsafe { std::env::set_var("GRIM_LAYERS_DUMP_DIR", format!("{dump_base}/m1")) };
+            }
             let l1 = model.forward(sess.as_mut(), &t_in, &p_in, &[]).map_err(|e| format!("m1: {e}"))?;
+            if hit {
+                unsafe { std::env::remove_var("GRIM_LAYERS_DUMP_DIR") };
+            }
             let v1 = l1.to_vec_f32().map_err(|e| format!("m1 read: {e}"))?;
             let row1 = v1[v1.len() - vocab..].to_vec();
             let (next_tok, _) = argmax(&row1);
@@ -199,7 +218,13 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             let win = mk(&[cur_tok as f32, next_tok as f32], 2);
             let wp = mk(&[cur_pos as f32, (cur_pos + 1) as f32], 2);
             sess.set_full_output_logits(true);
+            if hit {
+                unsafe { std::env::set_var("GRIM_LAYERS_DUMP_DIR", format!("{dump_base}/v2")) };
+            }
             let lw = model.forward(sess.as_mut(), &win, &wp, &[]).map_err(|e| format!("m2: {e}"))?;
+            if hit {
+                unsafe { std::env::remove_var("GRIM_LAYERS_DUMP_DIR") };
+            }
             sess.set_full_output_logits(false);
             let vw = lw.to_vec_f32().map_err(|e| format!("m2 read: {e}"))?;
             let w_row0 = vw[vw.len() - 2 * vocab..vw.len() - vocab].to_vec();
@@ -217,6 +242,12 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             if a0 != e0 {
                 row0_flips += 1;
                 r0_bkt[b0] += 1;
+                let da0 = (w_row0[a0] - m1_logits[t][a0]).abs();
+                let de0 = (w_row0[e0] - m1_logits[t][e0]).abs();
+                eprintln!(
+                    "[d_m2] ROW0 FLIP prompt={pi} pos={} gap={g0:.4} row0_tok={a0} m1_tok={e0} |d_row0|={da0:.4e} |d_m1|={de0:.4e}",
+                    cur_pos
+                );
             }
             let d0: f32 = w_row0.iter().zip(m1_logits[t].iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
             n += 1;
@@ -241,6 +272,12 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
                 if a1 != e1 {
                     row1_flips += 1;
                     r1_bkt[b1] += 1;
+                    let da1 = (prev_row1[a1] - m1_logits[t][a1]).abs();
+                    let de1 = (prev_row1[e1] - m1_logits[t][e1]).abs();
+                    eprintln!(
+                        "[d_m2] ROW1 FLIP prompt={pi} pos={} gap={g1:.4} row1_tok={a1} m1_tok={e1} |d_row1|={da1:.4e} |d_m1|={de1:.4e} after_reject={prev_after_reject}",
+                        cur_pos - 1
+                    );
                     if g1 > 0.5 {
                         eprintln!(
                             "[d_m2] FLIP >0.5: row1 gap={g1:.4} after_reject={prev_after_reject} pos={}",
