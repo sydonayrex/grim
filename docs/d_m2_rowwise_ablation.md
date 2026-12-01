@@ -68,6 +68,28 @@ Layer 3 (full-attn) is bit-exact; layer 7 (full-attn) is not → the 2-row atten
 layer 7 (KV-length-dependent tiling / split-K) differs from the M=1 decode kernel. Next: rowwise
 attention (row0 through the M=1 kernel) to confirm, then match reduction order inside the 2-row kernel.
 
+### Kernel-selection read (no GPU)
+
+`attention_layer_d2d` (qwen35.rs:6876) dispatches on KV arena format to
+`fused_or_scalar_attention_<fmt>_arena_device(q_rope, k_arena, v_arena, total_kv, num_heads,
+num_kv_heads, head_dim, seq_len, …)` (K8V4 / Q8_1 / WhiteCrow / Int2V4 / Int4 / f32).
+The M=1 and M=2 paths call the SAME kernel with different `(total_kv, seq_len)`:
+M=1 → `(pos+1, 1)`; M=2 window → `(pos+2, 2)`. The batched `seq_len=2` tiling/split-K at
+KV≈3047 differs from two `seq_len=1` calls → layer-7 |Δ|1.9e-4. The 2-row path appends BOTH
+rows' K/V (`arena_append_kv_rows` over `seq_len`) then attends batched.
+
+### Fix plan (rowwise attention experiment)
+
+1. Add op `"attn"` to `rowwise_op_enabled`; env-gate `GRIM_KDA_ROWWISE_ATTN`.
+2. When enabled AND `seq_len==2`: append row0 K/V (rows=`current_pos+1`), attend row0
+   (`seq_len=1, total_kv=current_pos+1`); then append row1 K/V (`current_pos+2`), attend row1
+   (`seq_len=1, total_kv=current_pos+2`) with row0 K/V already written; combine into `[2,out]`.
+3. Launch counter (env-gated) per window; fail loudly if 0 (the lost-code no-op guard).
+4. Re-run bisect at pos 3045: layer-7 |Δ| must drop to 0.0; check layers 8+ (11,15,… may seed).
+5. If it collapses → attention confirmed; match reduction order inside the 2-row kernel to remove
+   the per-row K/V re-read cost (rowwise attention is more expensive at long context — do not ship it).
+6. Re-run held-out + diagnostic at long context; redo ablation with `attn` in the op list; check K8V4 on.
+
 ## Pending
 
 - Held-out confirmation on 5+ new prompts (repetitive, long, 2 code, prose), written
