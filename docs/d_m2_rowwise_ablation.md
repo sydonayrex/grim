@@ -1,7 +1,9 @@
-# D_m2 per-op rowwise ablation (CANDIDATE — held-out confirmation pending)
+# D_m2 per-op rowwise ablation (held-out PASSED — minimal set confirmed)
 
-Status: **candidate minimal set found on the 5 diagnostic prompts. Held-out confirmation PENDING.**
-Do not merge to `main` or treat as final until the held-out run passes.
+Status: **minimal set {alpha, out_proj, attn_out, attn_qkv} confirmed on held-out prompts.
+Minimal set is byte-identical to the full master on held-out (no overfit). Hard gate
+(zero flips >0.5) holds on both rows.** Caveat: the ROW0 <0.1 budget is exceeded by the
+master itself on held-out (2/5) — see Held-out section. Not merged to `main`.
 
 ## What this measures
 
@@ -61,3 +63,18 @@ S for the minimal set not yet measured.
   ops back one at a time.
 - S for the minimal set: median over 3+ runs, no debug, penalty on, next to the master's S.
 - Graph path wiring.
+
+## Held-out (PASSED)
+
+Prompts (text, tokenized via `GgufTokenizer`, selected `GRIM_D_M2_PROMPTS=heldout`):
+repetitive / long(3034 tok) / code-refactor / tool-call-JSON / prose.
+
+| config | ROW0 >0.5 | ROW1 >0.5 | ROW0 flips | ROW1 flips | ROW0 <0.1 | ROW1 <0.1 |
+|---|---|---|---|---|---|---|
+| full master | 0/209 | 0/202 | 3 | 1 | 2/5 | 0/4 |
+| minimal set | 0/209 | 0/202 | 3 | 1 | 2/5 | 0/4 |
+
+Minimal set == full master (byte-identical). Hard gate holds (0 flips >0.5, both rows).
+Caveat: ROW0 <0.1 = 2/5 (40%) exceeds the 5% budget — but the MASTER has the same 2/5,
+so it is not introduced by the minimal set. These are base-row (draft-verify) near-tie
+flips at gap<0.1; the MTP bonus row (ROW1) is clean (0/4).
