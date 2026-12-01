@@ -28,3 +28,7 @@ plans/
 
 # ad-hoc verification harnesses (Hermes)
 .hermes-verify-*/
+
+# GPU crash dumps (can be multi-GB; never commit)
+gpucore.*.gpu
+*.gpu

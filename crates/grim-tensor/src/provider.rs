@@ -87,6 +87,15 @@ pub trait TensorProvider: Send + Sync {
     fn source_path(&self) -> Option<&str> {
         None
     }
+
+    /// Zero-copy mmap slice for a tensor's stored payload. File-backed
+    /// providers override this so the loader can upload the bytes straight
+    /// from the mmap instead of copying them into an owned `Vec` first (which,
+    /// at model scale, is a full extra copy of the checkpoint in anonymous
+    /// host DRAM). `None` when the format needs a reframe (e.g. MxFp4).
+    fn mmap_slice(&self, _name: &str) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// Validates that `out_dim` divides evenly by `world_size` without splitting quantization blocks.

@@ -198,6 +198,11 @@ impl<'a> WeightSource<'a> {
     pub fn get_sharded(&self, shape: impl Into<Shape>, leaf: &str, dim: usize) -> Result<Tensor> {
         let shape = shape.into();
         let name = self.full_name(leaf);
+        if self.tp_config.world_size == 1 {
+            if let Some(t) = self.materialize_mmap(leaf, shape.clone())? {
+                return Ok(t);
+            }
+        }
         let raw = self.cached_raw_sharded(&name, dim)?;
         let (dtype, provenance) = match self.tensors.meta(&name) {
             Ok(m) => (m.dtype, m.provenance),
@@ -499,6 +504,43 @@ impl<'a> WeightSource<'a> {
         self.cached_raw(&name)
     }
 
+    /// Zero-copy load: upload a tensor straight from the provider's mmap,
+    //  skipping the `read_region` owned-Vec copy (a full extra copy of the
+    //  checkpoint in anonymous host DRAM at model scale). Returns `Ok(None)`
+    //  when disabled (GRIM_ZERO_COPY_LOAD), unsupported by the provider, the
+    //  format needs a reframe, or the device is not ROCm — the caller then
+    //  falls back to the packed path.
+    pub fn materialize_mmap(&self, leaf: &str, shape: Shape) -> Result<Option<Tensor>> {
+        static ZC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ZC.get_or_init(|| {
+            matches!(
+                std::env::var("GRIM_ZERO_COPY_LOAD").as_deref(),
+                Ok("1" | "true" | "on")
+            )
+        });
+        if !enabled {
+            return Ok(None);
+        }
+        let name = self.full_name(leaf);
+        let Some(bytes) = self.tensors.mmap_slice(&name) else {
+            return Ok(None);
+        };
+        let meta = self.tensors.meta(&name)?;
+        #[cfg(feature = "rocm-mem")]
+        if let Device::Rocm(ord) = self.device {
+            let dev = grim_backend_rocm::RocmDevice::shared(ord);
+            let storage = dev.upload_bytes_from_slice(bytes, &shape, meta.dtype.clone())?;
+            return Ok(Some(Tensor::new(
+                std::sync::Arc::from(storage),
+                shape,
+                meta.dtype,
+                meta.provenance,
+                self.device.clone(),
+            )));
+        }
+        Ok(None)
+    }
+
     /// Materialize an already-fetched `RawTensor` on this WeightSource's device (quantized formats stay packed/resident on GPU; native formats become f32 tensors).
     /// Crate-internal helper shared by module loaders.
     pub(crate) fn materialize_raw(
@@ -563,6 +605,14 @@ impl<'a> WeightSource<'a> {
     pub fn get(&self, shape: impl Into<Shape>, leaf: &str) -> Result<Tensor> {
         let shape = shape.into();
         let name = self.full_name(leaf);
+        // Zero-copy mmap upload (world_size 1 only; sharded paths need the
+        // provider's shard view). Falls through to the packed path when
+        // disabled/unsupported.
+        if self.tp_config.world_size == 1 {
+            if let Some(t) = self.materialize_mmap(leaf, shape.clone())? {
+                return Ok(t);
+            }
+        }
         let raw = self.cached_raw(&name)?;
 
         if raw.shape != shape.dims() {

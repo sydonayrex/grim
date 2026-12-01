@@ -990,7 +990,76 @@ impl Qwen35Block {
         }
 
         // 1. Pre-norm
-        let x_normed = self.attn_norm.forward(x)?;
+        // WI-2 layer-0 chain step 1/2: hash the block-input (embedding) row.
+        if self.layer_idx == 0 {
+            if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
+                if !dir.is_empty() {
+                    if let Ok(r) = grim_backend_rocm::device::util::as_rocm(x.storage().as_ref()) {
+                        if let Ok(b) = r.copy_to_host() {
+                            use std::hash::{Hash, Hasher};
+                            let rb = self.hidden_size * 4;
+                            let pos = cache.current_pos as usize;
+                            for t in 0..seq_len {
+                                if b.len() >= (t + 1) * rb {
+                                    let mut hh = std::collections::hash_map::DefaultHasher::new();
+                                    b[t * rb..(t + 1) * rb].hash(&mut hh);
+                                    let fname = format!("{dir}/l0_embed_s{seq_len}_r{t}_p{:06}.txt", pos + t);
+                                    let _ = std::fs::write(&fname, format!("{:016x}\n", hh.finish()));
+                                    let bname = format!("{dir}/l0_embed_s{seq_len}_r{t}_p{:06}.bin", pos + t);
+                                    let _ = std::fs::write(&bname, &b[t * rb..(t + 1) * rb]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // WI-2: the RMS norm at m=2 reduces in a different order than m=1;
+        // run it per row for the verify window so row1 matches decode exactly.
+        let rowwise_norm = seq_len == 2
+            && matches!(
+                std::env::var("GRIM_KDA_ROWWISE_NORM").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+        let x_normed = if rowwise_norm {
+            let rows = seq_len;
+            let hidden = self.hidden_size;
+            let dev = grim_nn::modules::pick_device_for_storage_device(x.device());
+            let out = dev.alloc_storage(
+                &grim_tensor::Shape::new(vec![rows, hidden]),
+                grim_tensor::DType::F32,
+            )?;
+            let mut keep: Vec<Box<dyn grim_tensor::backend::ComputeHandle>> = Vec::new();
+            for t in 0..rows {
+                let (row, h_row) = dev.narrow_rows(
+                    x.storage().as_ref(),
+                    t,
+                    1,
+                    hidden,
+                    &grim_tensor::Shape::new(vec![1, hidden]),
+                )?;
+                let row_t = grim_tensor::Tensor::new(
+                    std::sync::Arc::from(row),
+                    grim_tensor::Shape::new(vec![1, hidden]),
+                    x.dtype().clone(),
+                    x.provenance().clone(),
+                    x.device().clone(),
+                );
+                let y = self.attn_norm.forward(&row_t)?;
+                dev.copy_slice_range(out.as_ref(), t * hidden, y.storage().as_ref(), 0, hidden)?;
+                keep.push(h_row);
+            }
+            drop(keep);
+            grim_tensor::Tensor::new(
+                std::sync::Arc::from(out),
+                grim_tensor::Shape::new(vec![rows, hidden]),
+                grim_tensor::DType::F32,
+                x.provenance().clone(),
+                x.device().clone(),
+            )
+        } else {
+            self.attn_norm.forward(x)?
+        };
         // Prism rotated-domain transform for the attention projection input.
         // The decode-graph path applies the same transform per-linear.
         let x_normed_t = crate::decode_graph::hadamard_transform_tensor(
@@ -4531,6 +4600,33 @@ impl CausalLm for Qwen35 {
                 None
             };
             h = block.forward(&h, &positions_vec, &mut caches[i])?;
+            // WI-2 noise-sensitivity probe: inject ~rel relative gaussian-ish noise
+            // at layer 1's output (M=1 path) to measure how much the model
+            // amplifies a seed of this size. rel=0.003 => ~3e-3 relative.
+            if i == 1 {
+                if let Some(rel) = std::env::var("GRIM_L1_NOISE")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                {
+                    if rel > 0.0 {
+                        let mut v = h.to_vec_f32()?;
+                        let rms = (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
+                        let mut st = 0x9E37_79B9_7F4A_7C15u64;
+                        for x in v.iter_mut() {
+                            st = st
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            let r = ((st >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
+                            *x += rel * rms * r;
+                        }
+                        let cpu = grim_backend_cpu::cpu_tensor(
+                            v,
+                            grim_tensor::Shape::new(vec![seq_len, self.cfg.hidden_size]),
+                        );
+                        h = grim_nn::modules::move_to_device(&cpu, h.device())?;
+                    }
+                }
+            }
             if let Some(t) = tb0 {
                 let dt = t.elapsed().as_secs_f64() * 1000.0;
                 if block.is_full_attention {
@@ -5506,6 +5602,24 @@ fn step_window_requested_for_block(seq_len: usize) -> bool {
         )
 }
 
+/// Per-op rowwise gate for the WI-2 verify path. Master `GRIM_KDA_STEP_WINDOW`
+/// enables all; `GRIM_KDA_ROWWISE_<OP>` forces one op on/off for the ablation.
+fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
+    if seq_len != 2 {
+        return false;
+    }
+    let master = matches!(
+        std::env::var("GRIM_KDA_STEP_WINDOW").as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    let key = format!("GRIM_KDA_ROWWISE_{}", op.to_uppercase());
+    match std::env::var(&key).as_deref() {
+        Ok("0" | "false" | "off") => false,
+        Ok("1" | "true" | "on") => true,
+        _ => master,
+    }
+}
+
 fn linear_forward_verify(linear: &Linear, x: &Tensor, seq_len: usize, out_dim: usize) -> Result<Tensor> {
     if step_window_requested_for_block(seq_len) {
         let dev = pick_device_for_tensor(x);
@@ -5696,15 +5810,36 @@ fn gated_delta_net_forward_d2d(
     if qkv.device() != x_normed.device() {
         d2d_decline!("kda: attn_qkv projection landed on a different device than its input");
     }
+    // WI-2 layer-0 chain step 2: x_normed (norm output) rows.
+    if blk.layer_idx == 0 {
+        if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
+            if !dir.is_empty() {
+                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(x_normed.storage().as_ref()) {
+                    if let Ok(b) = r.copy_to_host() {
+                        use std::hash::{Hash, Hasher};
+                        let w = x_normed.shape().dims().last().copied().unwrap_or(0);
+                        let rb = w * 4;
+                        let pos = cache.current_pos as usize;
+                        for t in 0..seq_len {
+                            if b.len() >= (t + 1) * rb {
+                                let mut hh = std::collections::hash_map::DefaultHasher::new();
+                                b[t * rb..(t + 1) * rb].hash(&mut hh);
+                                let fname = format!("{dir}/l0_xnormed_s{seq_len}_r{t}_p{:06}.txt", pos + t);
+                                let _ = std::fs::write(&fname, format!("{:016x}\n", hh.finish()));
+                                let bname = format!("{dir}/l0_xnormed_s{seq_len}_r{t}_p{:06}.bin", pos + t);
+                                let _ = std::fs::write(&bname, &b[t * rb..(t + 1) * rb]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // WI-2: the M=2 projection sums in a different order than the M=1 decode
     // GEMV. Measured at layer 1 with bit-identical x_normed: alpha differed by
     // 2.4e-6 and beta by 3.0e-6. Use the row-wise path for the verify window
     // so both shapes produce the same bits.
-    let step_window_requested = matches!(
-        std::env::var("GRIM_KDA_STEP_WINDOW").as_deref(),
-        Ok("1" | "true" | "on")
-    );
-    let (alpha, beta) = if step_window_requested && seq_len >= 2 && head_dim <= 1024 {
+    let (alpha, beta) = if rowwise_op_enabled("alpha", seq_len) && head_dim <= 1024 {
         (
             linear_rowwise_into_2d(&dev, alpha_lin, x_normed, seq_len, n_val_heads)?,
             linear_rowwise_into_2d(&dev, beta_lin, x_normed, seq_len, n_val_heads)?,
@@ -5719,7 +5854,73 @@ fn gated_delta_net_forward_d2d(
     // `q_dim.max(value_dim)` because the same tensor serves both layer types;
     // the op reads the leading `value_dim` elements, which is the same slice
     // the host path reaches through `z_stride`.
-    let z = gate_lin.forward(&x_normed_t)?;
+    // WI-2: the z gate (Q4_K) at m=2 uses the r2 kernel; run it per row so
+    // row1 matches the m=1 decode exactly.
+    let rowwise_zgate = seq_len == 2
+        && matches!(
+            std::env::var("GRIM_KDA_ROWWISE_ZGATE").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+    let z = if rowwise_zgate {
+        let rows = seq_len;
+        let w = value_dim;
+        let hidden = x_normed_t.shape().dims().last().copied().unwrap_or(0);
+        let dev = pick_device_for_storage_device(x_normed_t.device());
+        let out = dev.alloc_storage(&Shape::new(vec![rows, w]), DType::F32)?;
+        let mut keep: Vec<Box<dyn grim_tensor::backend::ComputeHandle>> = Vec::new();
+        for t in 0..rows {
+            let (row, h_row) = dev.narrow_rows(
+                x_normed_t.storage().as_ref(),
+                t,
+                1,
+                hidden,
+                &Shape::new(vec![1, hidden]),
+            )?;
+            let row_t = Tensor::new(
+                std::sync::Arc::from(row),
+                Shape::new(vec![1, hidden]),
+                x_normed_t.dtype().clone(),
+                x_normed_t.provenance().clone(),
+                x_normed_t.device().clone(),
+            );
+            let y = gate_lin.forward(&row_t)?;
+            dev.copy_slice_range(out.as_ref(), t * w, y.storage().as_ref(), 0, w)?;
+            keep.push(h_row);
+        }
+        drop(keep);
+        Tensor::new(
+            std::sync::Arc::from(out),
+            Shape::new(vec![rows, w]),
+            DType::F32,
+            x_normed_t.provenance().clone(),
+            x_normed_t.device().clone(),
+        )
+    } else {
+        gate_lin.forward(&x_normed_t)?
+    };
+
+    // WI-2 layer-0/1 chain probe: z gate rows (the remaining non-rowwise op).
+    if blk.layer_idx <= 1 {
+        if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
+            if !dir.is_empty() {
+                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(z.storage().as_ref()) {
+                    if let Ok(b) = r.copy_to_host() {
+                        use std::hash::{Hash, Hasher};
+                        let rb = value_dim * 4;
+                        let pos = cache.current_pos as usize;
+                        for t in 0..seq_len {
+                            if b.len() >= (t + 1) * rb {
+                                let mut hh = std::collections::hash_map::DefaultHasher::new();
+                                b[t * rb..(t + 1) * rb].hash(&mut hh);
+                                let fname = format!("{dir}/l0_z_s{seq_len}_r{t}_p{:06}.txt", pos + t);
+                                let _ = std::fs::write(&fname, format!("{:016x}\n", hh.finish()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // EAGER-PROBE: layer-0 KDA intermediates for the graph-vs-eager diff
     // (gated like the state dump in the model forward loop).
@@ -5795,7 +5996,7 @@ fn gated_delta_net_forward_d2d(
         grim_backend_rocm::RocmDevice::shared(0).synchronize();
     }
     let t_conv0 = if gdn_detail { Some(std::time::Instant::now()) } else { None };
-    let (conv_out, _) = if step_window_requested_for_block(seq_len) {
+    let (conv_out, _) = if rowwise_op_enabled("conv", seq_len) {
         // WI-2: M=2 short-conv uses a different launch than M=1. Run the
         // decode conv row-by-row so the verify window matches decode exactly.
         let out_shape = Shape::new(vec![seq_len, conv_dim]);
@@ -5837,6 +6038,28 @@ fn gated_delta_net_forward_d2d(
             &Shape::new(vec![seq_len, conv_dim]),
         )?
     };
+
+    // WI-2 layer-0/1 per-op probe: conv_out rows (separates conv from KDA scan).
+    if blk.layer_idx <= 1 && std::env::var_os("GRIM_STATE_HASH_DIR").is_some() {
+        if let Ok(r) = grim_backend_rocm::device::util::as_rocm(conv_out.as_ref()) {
+            if let Ok(b) = r.copy_to_host() {
+                use std::hash::{Hash, Hasher};
+                let rb = conv_dim * 4;
+                for t in 0..seq_len {
+                    if b.len() >= (t + 1) * rb {
+                        let mut hh = std::collections::hash_map::DefaultHasher::new();
+                        b[t * rb..(t + 1) * rb].hash(&mut hh);
+                        let fname = format!(
+                            "{}/l0_convout_s{seq_len}_r{t}_p{:06}.txt",
+                            std::env::var("GRIM_STATE_HASH_DIR").unwrap_or_default(),
+                            cache.current_pos + t
+                        );
+                        let _ = std::fs::write(&fname, format!("{:016x}\n", hh.finish()));
+                    }
+                }
+            }
+        }
+    }
 
     // --- batched delta rule, state in place on device ----------------------
     if cache.ssm_state_dev.is_none() {
@@ -6010,10 +6233,7 @@ fn gated_delta_net_forward_d2d(
         // loop below (gate: `kda_scan_chunked_parity::wi2c_*`), without the
         // ~78 us launch per extra verify row. Opt-in for now; default keeps the
         // existing step loop until the model-level lossless gate is re-run.
-        let use_step_window = matches!(
-            std::env::var("GRIM_KDA_STEP_WINDOW").as_deref(),
-            Ok("1" | "true" | "on")
-        ) && seq_len >= 2 && head_dim <= 1024;
+        let use_step_window = rowwise_op_enabled("scan", seq_len) && head_dim <= 1024;
         if use_step_window {
             let out_shape = Shape::new(vec![seq_len, value_dim]);
             let out_storage = dev.alloc_storage(&out_shape, DType::F32)?;

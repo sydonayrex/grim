@@ -2224,6 +2224,57 @@ impl RocmDevice {
         Ok(Box::new(storage))
     }
 
+    /// Upload raw bytes (e.g. a zero-copy mmap slice) to the device. Pins a
+    /// per-call staging buffer and frees it after the transfer stream drains,
+    /// so a full model load does NOT accumulate a checkpoint-sized set of
+    /// page-locked buffers in host DRAM (the `retained_pins` path retains
+    /// until the next device-wide sync, which at model scale is ~16 GB).
+    pub fn upload_bytes_from_slice(
+        &self,
+        data: &[u8],
+        shape: &Shape,
+        dtype: DType,
+    ) -> Result<Box<dyn BackendStorage>> {
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let pinned = RocmPinnedBuffer::<u8>::from_slice(data)?;
+        let storage = RocmStorage::alloc_gpu(shape, dtype, &self.allocator, self.ordinal)?;
+        if !storage.device_ptr_is_valid() {
+            return Err(Error::Backend("Invalid device pointer after alloc".into()));
+        }
+        let dev_ptr_void = storage.device_ptr_checked()? as *mut c_void;
+        let xfer = self
+            .get_stream_from_pool(1)
+            .or_else(|| self.get_stream_from_pool(0))
+            .unwrap_or(std::ptr::null_mut());
+        let status = unsafe {
+            hipMemcpyAsync(
+                dev_ptr_void,
+                pinned.as_ptr() as *const c_void,
+                storage.bytes,
+                HipMemcpyKind::HostToDevice,
+                xfer,
+            )
+        };
+        if status != hipSuccess {
+            self.allocator.free(dev_ptr_void, storage.bytes);
+            return Err(Error::Backend(format!(
+                "upload_bytes_from_slice: hipMemcpyAsync(H2D) failed with {status}"
+            )));
+        }
+        // Drain the transfer stream so the page-locked source is no longer read
+        // before this returns; the pin is then freed with the function frame.
+        if !xfer.is_null() {
+            unsafe {
+                crate::hipStreamSynchronize(xfer);
+            }
+        } else {
+            unsafe {
+                crate::hipDeviceSynchronize();
+            }
+        }
+        Ok(Box::new(storage))
+    }
+
     /// Like [`RocmDevice::copy_from_host_async`] but uploads from a caller-owned [see: `hipHostMalloc`]
     pub fn upload_from_pinned(
         &self,
