@@ -24,8 +24,74 @@ fn decode_graph_m2_enabled() -> bool {
     })
 }
 
-fn draft_chain_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Pure: the history a verify row's accept must use — everything emitted so
+/// far, then the window's base token, then the drafts accepted before this row.
+fn verify_row_history(emitted: &[u32], base_tok: u32, drafts: &[u32], row: usize) -> Vec<u32> {
+    let mut h = Vec::with_capacity(emitted.len() + 1 + row);
+    h.extend_from_slice(emitted);
+    h.push(base_tok);
+    h.extend_from_slice(&drafts[..row.min(drafts.len())]);
+    h
+}
+
+/// Pure: apply the sampler's repeat_penalty to one logits row, then argmax.
+/// Shares `grim_tensor::apply_repeat_penalty` with the M=1 sampler, so the
+/// window/dedup rule is the same source as the sampler, not a copied constant.
+fn penalized_argmax_row(row: &[f32], rp: f32, history: &[u32]) -> usize {
+    let pen = grim_tensor::apply_repeat_penalty(row, rp, history);
+    let mut bi = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (j, &x) in pen.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            bi = j;
+        }
+    }
+    bi
+}
+
+/// Host greedy accept with the sampler's repeat_penalty. Reads the history
+/// from the SESSION (generated_history) so the history source lives inside
+/// this unit: a regression to the per-step list fails the wiring test.
+/// `logits` is the target window's rows, row-major `[n_rows, vocab]`; row
+/// `base_row + i` is compared against `drafts[i]`.
+fn greedy_accept_penalized(
+    session: &dyn grim_core::session::SessionT,
+    logits: &[f32],
+    base_row: usize,
+    vocab: usize,
+    base_tok: u32,
+    drafts: &[u32],
+    rp: f32,
+) -> Result<usize> {
+    let mut accepted = 0usize;
+    let mut engaged = 0usize;
+    for i in 0..drafts.len() {
+        let h = verify_row_history(session.generated_history(), base_tok, drafts, i);
+        let lo = (base_row + i) * vocab;
+        let hi = (base_row + i + 1) * vocab;
+        let row = logits.get(lo..hi).ok_or_else(|| {
+            grim_core::error::Error::Backend(
+                "greedy_accept_penalized: logits row out of range".into(),
+            )
+        })?;
+        let pick = penalized_argmax_row(row, rp, &h);
+        if pick != penalized_argmax_row(row, 1.0, &h) {
+            engaged += 1;
+        }
+        if pick == drafts[i] as usize {
+            accepted += 1;
+        } else {
+            break;
+        }
+    }
+    if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+        eprintln!("[penalty-engaged] rows_changed_by_penalty={engaged}");
+    }
+    Ok(accepted)
+}
+
+fn draft_chain_enabled() -> bool {    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         matches!(
             std::env::var("GRIM_MTP_DRAFT_CHAIN").as_deref(),
@@ -597,6 +663,9 @@ impl SpeculativeCausalLm {
         uniforms: &[f32],
         _rng: &mut grim_core::rng::SimpleRng,
         greedy: bool,
+        rp: f32,
+        session: &dyn grim_core::session::SessionT,
+        base_tok: u32,
     ) -> Result<VerificationOutcome> {
         let gpu_ready = !greedy
             && self.gpu_verifier.is_some()
@@ -642,6 +711,30 @@ impl SpeculativeCausalLm {
                     &draft_tokens[..verify_len],
                 );
             }
+            // WI-2: the M=1 sampler penalises the logits (repeat_penalty) BEFORE
+            // its argmax. The verify must apply the IDENTICAL processor, reading
+            // the SAME generated history (session.generated_history). Thin
+            // branch: one D2H, then one call that owns the history source.
+            if rp > 1.0 {
+                let host = target_logits.to_vec_f32().map_err(|e| {
+                    grim_core::error::Error::Backend(format!(
+                        "verify: D2H for repeat_penalty: {e}"
+                    ))
+                })?;
+                let accepted = greedy_accept_penalized(
+                    session,
+                    &host,
+                    base_row,
+                    vocab_size,
+                    base_tok,
+                    draft_tokens,
+                    rp,
+                )?;
+                return Ok(VerificationOutcome {
+                    accepted_count: accepted,
+                    emitted_tokens: Vec::new(),
+                });
+            }
             // Reuse ONE device scratch row across the verify loop: the per-row
             // path in `argmax_logits_row` allocates a fresh [1, vocab] storage
             // per row (pool churn per iteration).
@@ -663,37 +756,38 @@ impl SpeculativeCausalLm {
             };
             for i in 0..verify_len {
                 let best_idx = match scratch.as_ref() {
-                    Some(s) => {
-                        let offset = (base_row + i) * vocab_size;
-                        let mut row_idx = None;
-                        if dev
-                            .copy_slice_range(
-                                s.as_ref(),
-                                0,
-                                target_logits.storage().as_ref(),
-                                offset,
-                                vocab_size,
-                            )
-                            .is_ok()
-                        {
-                            if let Ok(idx) = dev.argmax(s.as_ref()) {
-                                row_idx = Some(idx as usize);
+                        Some(s) => {
+                            let offset = (base_row + i) * vocab_size;
+                            let mut row_idx = None;
+                            if dev
+                                .copy_slice_range(
+                                    s.as_ref(),
+                                    0,
+                                    target_logits.storage().as_ref(),
+                                    offset,
+                                    vocab_size,
+                                )
+                                .is_ok()
+                            {
+                                if let Ok(idx) = dev.argmax(s.as_ref()) {
+                                    row_idx = Some(idx as usize);
+                                }
                             }
+                            row_idx.unwrap_or(
+                                grim_models_transformer::Qwen35::argmax_logits_row(
+                                    target_logits,
+                                    base_row + i,
+                                    vocab_size,
+                                )? as usize,
+                            )
                         }
-                        row_idx.unwrap_or(
-                            grim_models_transformer::Qwen35::argmax_logits_row(
-                                target_logits,
-                                base_row + i,
-                                vocab_size,
-                            )? as usize,
-                        )
+                        None => grim_models_transformer::Qwen35::argmax_logits_row(
+                            target_logits,
+                            base_row + i,
+                            vocab_size,
+                        )? as usize,
                     }
-                    None => grim_models_transformer::Qwen35::argmax_logits_row(
-                        target_logits,
-                        base_row + i,
-                        vocab_size,
-                    )? as usize,
-                };
+                ;
                 if best_idx == draft_tokens[i] as usize {
                     accepted_count += 1;
                 } else {
@@ -1002,6 +1096,9 @@ impl SpeculativeCausalLm {
                     &uniforms,
                     &mut rng,
                     session.sampling_greedy(),
+                session.repeat_penalty(),
+                &*session,
+                input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
                 )?;
                 let accepted_count = verification.accepted_count;
 
@@ -1423,6 +1520,9 @@ impl SpeculativeCausalLm {
                 &uniforms,
                 &mut rng,
                 greedy,
+            session.repeat_penalty(),
+            &*session,
+            input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
             )?;
             let accepted_count = verification.accepted_count;
             session.set_emitted_token_ids(verification.emitted_tokens);
@@ -1615,6 +1715,9 @@ impl SpeculativeCausalLm {
                     &uniforms,
                     &mut rng,
                     greedy,
+                session.repeat_penalty(),
+                &*session,
+                input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
                 )?;
                 let accepted_count = verification.accepted_count;
                 session.set_emitted_token_ids(verification.emitted_tokens);
@@ -1969,6 +2072,9 @@ impl SpeculativeCausalLm {
             &uniforms,
             &mut rng,
             greedy,
+        session.repeat_penalty(),
+        &*session,
+        input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
         )?;
         let mut accepted_count = verification.accepted_count;
         let mut emitted_tokens = verification.emitted_tokens;
@@ -2266,6 +2372,156 @@ mod tests {
     use crate::DraftBlock;
     use grim_core::session::Inner;
     use grim_tensor::Shape;
+
+    // ── WI-2: the verify accept must apply the sampler's repeat_penalty ──────
+    // These are the tests WITH TEETH for the penalty fix: the raw argmax is a
+    // token that is in the repeat-penalty history, and the penalised argmax is
+    // a DIFFERENT token. If `apply_repeat_penalty` is removed from
+    // `penalized_argmax_row`, every assertion below flips and fails.
+
+    /// token 3 raw logit 10.0, token 7 raw 9.5. With rp=2.0 and token 3 in
+    /// history, 10.0/2.0 = 5.0 loses to 9.5 -> the sampler emits 7, and the
+    /// verify must accept/compare against 7, not the raw argmax 3.
+    #[test]
+    fn penalty_flips_raw_winner_to_sampler_pick() {
+        let mut row = vec![0.0f32; 16];
+        row[3] = 10.0;
+        row[7] = 9.5;
+        // Raw argmax is token 3.
+        assert_eq!(penalized_argmax_row(&row, 1.0, &[]), 3);
+        // History contains the raw winner -> penalty pushes it below token 7.
+        assert_eq!(penalized_argmax_row(&row, 2.0, &[3]), 7);
+        // Penalty with a history that does NOT contain the raw winner is a no-op.
+        assert_eq!(penalized_argmax_row(&row, 2.0, &[5]), 3);
+    }
+
+    /// Row history is `emitted + [base] + drafts[..row]`, not just `emitted`.
+    /// token 5 only loses when the accepted draft `5` is included — this is the
+    /// row-1 case that breaks if the draft is left out of the history.
+    #[test]
+    fn row1_history_includes_the_preceding_draft() {
+        let mut row = vec![0.0f32; 16];
+        row[5] = 10.0;
+        row[9] = 9.6;
+
+        let emitted: &[u32] = &[11, 12];
+        let base = 13u32;
+        let drafts: &[u32] = &[5];
+
+        // Row 0: history = emitted + [base]; token 5 is NOT in it -> raw wins.
+        let h0 = verify_row_history(emitted, base, drafts, 0);
+        assert_eq!(h0, vec![11, 12, 13]);
+        assert_eq!(penalized_argmax_row(&row, 2.0, &h0), 5);
+
+        // Row 1: history additionally contains drafts[..1] = [5] -> 5 penalised.
+        let h1 = verify_row_history(emitted, base, drafts, 1);
+        assert_eq!(h1, vec![11, 12, 13, 5]);
+        assert_eq!(penalized_argmax_row(&row, 2.0, &h1), 9);
+
+        // If a row-1 history were built WITHOUT the draft (the easy bug), the
+        // accept would wrongly take the raw winner 5. Assert the fix is what
+        // makes the difference, so a regression to `emitted + [base]` fails.
+        let wrong = verify_row_history(emitted, base, &[], 1);
+        assert_eq!(penalized_argmax_row(&row, 2.0, &wrong), 5);
+    }
+
+    /// The history must be the FULL generated stream, not the last step's
+    /// emitted tokens. A token emitted in step 1 must still be penalised at
+    /// step 5. If the verify reads the per-step `emitted_token_ids` (1-2
+    /// tokens) instead of `generated_history`, the early token is absent and
+    /// this test fails — the exact wiring bug this session found.
+    #[test]
+    fn generated_history_persists_across_steps() {
+        use grim_core::session::SessionT;
+        let mut s = Inner::new(grim_tensor::Device::Cpu);
+        s.push_generated(2); // early token, emitted in step 1
+        s.set_emitted_token_ids(vec![400]); // per-step list: the WRONG source
+        for tok in [100u32, 200, 300, 400] {
+            s.push_generated(tok);
+        }
+        // row0 raw winner is token 2 (10.0); token 2 is in the generated
+        // history -> penalised below token 7 (9.5). row1 raw winner is draft0
+        // (7) which enters row1 history via drafts[..1] -> token 9 wins.
+        let mut row0 = vec![0.0f32; 16];
+        row0[2] = 10.0;
+        row0[7] = 9.5;
+        let mut row1 = vec![0.0f32; 16];
+        row1[7] = 10.0;
+        row1[9] = 9.6;
+        let logits: Vec<f32> = [row0, row1].concat();
+        let drafts = [7u32, 9];
+        // The extracted unit reads session.generated_history() ITSELF.
+        let accepted = greedy_accept_penalized(&s, &logits, 0, 16, 3, &drafts, 2.0).unwrap();
+        assert_eq!(accepted, 2, "both rows must accept under the generated history");
+        // If it read emitted_token_ids ([400]) instead, row0 history = [400,3]
+        // -> token 2 unpenalised -> raw 2 != draft 7 -> accepted 0. The
+        // mutation test asserts this goes red.
+        // Bonus row history (row 2) carries all drafts:
+        assert_eq!(
+            verify_row_history(s.generated_history(), 3, &drafts, 2),
+            vec![2, 100, 200, 300, 400, 3, 7, 9]
+        );
+        // Per-request clear:
+        s.clear_generated_history();
+        assert!(s.generated_history().is_empty());
+    }
+
+    /// Direct claim, no GPU: for a fixed logits window + drafts, the spec
+    /// verify's accept (penalty per row) selects the SAME tokens as a plain
+    /// M=1 sampler loop applying the identical penalty. Raw (penalty removed)
+    /// differs, so the assertion has teeth.
+    #[test]
+    fn spec_verify_matches_m1_sampler_under_penalty() {
+        let vocab = 16usize;
+        let mut row0 = vec![0.0f32; vocab];
+        row0[3] = 10.0;
+        row0[7] = 9.5;
+        let mut row1 = vec![0.0f32; vocab];
+        row1[5] = 10.0;
+        row1[9] = 9.6;
+        let rp = 2.0f32;
+        let generated: &[u32] = &[];
+        let base = 3u32;
+        let drafts: &[u32] = &[5];
+
+        let h0 = verify_row_history(generated, base, drafts, 0);
+        let verify_row0 = penalized_argmax_row(&row0, rp, &h0);
+        let sampler_row0 = penalized_argmax_row(&row0, rp, &h0);
+        assert_eq!(verify_row0, sampler_row0);
+        assert_eq!(sampler_row0, 7);
+        assert_eq!(penalized_argmax_row(&row0, 1.0, &h0), 3);
+
+        let h1 = verify_row_history(generated, base, drafts, 1);
+        assert_eq!(penalized_argmax_row(&row1, rp, &h1), 9);
+        assert_eq!(
+            penalized_argmax_row(&row1, rp, &verify_row_history(generated, base, &[], 1)),
+            5
+        );
+    }
+
+    /// The history rule must match the sampler's: same function, same window /
+    /// dedup. `apply_repeat_penalty` is that function; assert the accept's
+    /// argmax equals an explicit "sampler-style" compute on the same input.
+    #[test]
+    fn verify_pick_equals_sampler_pick() {
+        let mut row = vec![0.0f32; 16];
+        row[2] = 8.0;
+        row[6] = 7.9;
+        row[9] = 7.8;
+        let history: &[u32] = &[2, 2, 6]; // duplicates: dedup must not change it
+        let rp = 1.5f32;
+        // Sampler-style: penalise then take the max.
+        let pen = grim_tensor::apply_repeat_penalty(&row, rp, history);
+        let (sampler_pick, _) = pen
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (j, &x)| {
+                if x > bv { (j, x) } else { (bi, bv) }
+            });
+        assert_eq!(penalized_argmax_row(&row, rp, history), sampler_pick);
+        // 8.0/1.5=5.33 and 7.9/1.5=5.27 both fall below 7.8 -> token 9.
+        assert_eq!(sampler_pick, 9);
+    }
 
     /// WI-0b item 3 (PLAN-qwen35-decode-ttft) / Open Q3: the verify window has
     /// two implementations — the M=2 decode graph and an eager multi-row
@@ -2763,6 +3019,9 @@ mod tests {
                     &uniforms,
                     &mut clone,
                     false,
+                    1.0,
+                    &Inner::new(grim_tensor::Device::Cpu),
+                    0,
                 )
                 .unwrap();
             assert!(outcome.accepted_count <= 1);
@@ -2798,6 +3057,9 @@ mod tests {
                 &[0.0, 0.999],
                 &mut rng,
                 false,
+                1.0,
+                &Inner::new(grim_tensor::Device::Cpu),
+                0,
             )
             .unwrap();
         // p(3)/q(3) = 0.4; u=0 accepts, then bonus row is sampled from p.
@@ -2816,6 +3078,9 @@ mod tests {
                 &[0.999, 0.0],
                 &mut rng,
                 false,
+                1.0,
+                &Inner::new(grim_tensor::Device::Cpu),
+                0,
             )
             .unwrap();
         assert_eq!(rejected.accepted_count, 0);

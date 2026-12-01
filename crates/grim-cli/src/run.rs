@@ -2529,6 +2529,7 @@ pub async fn cmd_run(
 
     let mut session = SessionInner::new(model.device().clone());
     session.set_sampling_greedy(temperature <= 0.0);
+    session.set_repeat_penalty(repeat_penalty);
 
     // GRAVE Phase 0.2: teacher-forced perplexity scorer (`GRIM_SCORE_FILE`).
     // Scores a text file chunk-by-chunk with plain forward passes (no chat
@@ -3570,6 +3571,7 @@ pub async fn cmd_run(
 
             tokens.push(next_token);
             history.push(next_token);
+            session.push_generated(next_token);
             session.set_last_sampled_token(Some(next_token));
 
             // Check if thinking concluded or began
@@ -3936,6 +3938,7 @@ pub fn init_generation(
 
     let mut session = SessionInner::new(model.device().clone());
     session.set_sampling_greedy(temperature <= 0.0);
+    session.set_repeat_penalty(repeat_penalty);
 
     Ok(GenerationContext {
         model,
@@ -4233,6 +4236,7 @@ pub async fn cmd_run_interactive(
     // Session and KV cache persist across turns.
     let mut session = SessionInner::new(model.device().clone());
     session.set_sampling_greedy(temperature <= 0.0);
+    session.set_repeat_penalty(repeat_penalty);
     // Repeat-penalty history persists across turns.
     let mut history: Vec<u32> = Vec::new();
     // Multi-turn chat template history.
@@ -4274,6 +4278,7 @@ pub async fn cmd_run_interactive(
         if trimmed == "/reset" {
             session = SessionInner::new(model.device().clone());
             session.set_sampling_greedy(temperature <= 0.0);
+            session.set_repeat_penalty(repeat_penalty);
             messages.clear();
             if let Some(sys) = active_sys_prompt {
                 messages.push(grim_format::ChatMessage {
@@ -4285,6 +4290,7 @@ pub async fn cmd_run_interactive(
                 });
             }
             history.clear();
+            session.clear_generated_history();
             total_tokens = 0;
             println!("(conversation reset)");
             continue;
@@ -4437,6 +4443,7 @@ pub async fn cmd_run_interactive(
             generated_tokens.push(next_token);
             tokens.push(next_token);
             history.push(next_token);
+            session.push_generated(next_token);
             session.set_last_sampled_token(Some(next_token));
             total_tokens += n_tokens;
             generated += 1;

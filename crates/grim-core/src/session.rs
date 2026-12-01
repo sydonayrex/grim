@@ -188,6 +188,22 @@ pub trait SessionT: Send {
     }
     fn set_sampling_greedy(&mut self, _greedy: bool) {}
 
+    /// Repetition penalty the sampler applies (1.0 = off). The speculative
+    /// verify MUST apply the same penalty before its argmax, or MTP-on and
+    /// MTP-off pick different tokens whenever this is != 1.0.
+    fn repeat_penalty(&self) -> f32 {
+        1.0
+    }
+    fn set_repeat_penalty(&mut self, _rp: f32) {}
+
+    /// Full generated-token history (see `Inner::generated_history`). The
+    /// speculative verify reads this to apply the sampler's repeat_penalty.
+    fn generated_history(&self) -> &[u32] {
+        &[]
+    }
+    fn push_generated(&mut self, _tok: u32) {}
+    fn clear_generated_history(&mut self) {}
+
     /// Last token sampled by the decode loop (greedy or non-greedy), used as the bonus token
     /// conditioning native MTP (`nextn`) drafts.
     fn last_sampled_token(&self) -> Option<u32> {
@@ -261,6 +277,14 @@ pub struct Inner {
     pub full_output_logits: bool,
     /// Greedy/argmax-only sampling mode (temperature <= 0).
     pub sampling_greedy: bool,
+    /// Repetition penalty the sampler applies (1.0 = off). Mirrored here so the
+    /// speculative verify can apply the identical processor before argmax.
+    pub repeat_penalty: f32,
+    /// Full generated-token history (generated only, never prompt), in emit
+    /// order. The CLI mirrors its sampler `history` here at its single emit
+    /// site so the speculative verify reads the SAME list the sampler uses.
+    /// Empty at request start; cleared per request.
+    pub generated_history: Vec<u32>,
     /// Last token sampled by the decode loop.
     pub last_sampled_token: Option<u32>,
     /// Precomputed device greedy argmax token (Q6).
@@ -288,6 +312,8 @@ impl Inner {
             skip_output_projection: false,
             full_output_logits: false,
             sampling_greedy: false,
+            repeat_penalty: 1.0,
+            generated_history: Vec::new(),
             last_sampled_token: None,
             device_argmax: None,
             last_wide_hidden_state: None,
@@ -309,6 +335,8 @@ impl Inner {
             skip_output_projection: false,
             full_output_logits: false,
             sampling_greedy: false,
+            repeat_penalty: 1.0,
+            generated_history: Vec::new(),
             last_sampled_token: None,
             device_argmax: None,
             last_wide_hidden_state: None,
@@ -448,6 +476,21 @@ impl SessionT for Inner {
     }
     fn set_sampling_greedy(&mut self, greedy: bool) {
         self.sampling_greedy = greedy;
+    }
+    fn repeat_penalty(&self) -> f32 {
+        self.repeat_penalty
+    }
+    fn set_repeat_penalty(&mut self, rp: f32) {
+        self.repeat_penalty = rp;
+    }
+    fn generated_history(&self) -> &[u32] {
+        &self.generated_history
+    }
+    fn push_generated(&mut self, tok: u32) {
+        self.generated_history.push(tok);
+    }
+    fn clear_generated_history(&mut self) {
+        self.generated_history.clear();
     }
     fn last_sampled_token(&self) -> Option<u32> {
         self.last_sampled_token
