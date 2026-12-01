@@ -60,6 +60,61 @@ fn bkt(g: f32) -> usize {
     }
 }
 
+/// Held-out prompts (TEXT, tokenized via the model tokenizer) — none used for
+/// diagnosis. Written into the repo before running so they can't be picked
+/// after seeing results. Selected with GRIM_D_M2_PROMPTS=heldout.
+///
+/// 1. repetitive (exercises the repeat-penalty path)
+/// 2. long (>= 3000 tokens)
+/// 3. code: multi-file refactor
+/// 4. code: tool-call / JSON-schema output
+/// 5. plain prose
+fn heldout_prompts(tok: &grim_format::tokenizer::GgufTokenizer) -> Vec<Vec<u32>> {
+    // 1. repetitive
+    let repetitive = tok.encode(&"the the ".repeat(48));
+    // 2. long: repeat a paragraph's ids until >= 3000 tokens
+    let para = tok.encode(
+        "The quick brown fox jumps over the lazy dog. \
+         Distributed systems must reason about partial failure, \
+         replication lag, and the difference between at-least-once \
+         and exactly-once delivery. ",
+    );
+    let mut long = Vec::new();
+    while long.len() < 3000 {
+        long.extend_from_slice(&para);
+    }
+    // 3. code: multi-file refactor
+    let code_refactor = tok.encode(
+        "Refactor this Rust workspace: move the tensor trait from \
+         crates/grim-tensor/src/lib.rs into a new module \
+         crates/grim-tensor/src/backend.rs, update every `use` in \
+         crates/grim-backend-rocm and crates/grim-backend-cpu, keep the \
+         public re-export so downstream crates compile unchanged, and \
+         add a unit test that asserts the trait object is still Send + Sync.",
+    );
+    // 4. code: tool-call / JSON-schema output
+    let tool_call = tok.encode(
+        "Call the tool `search_repositories` with arguments matching this \
+         JSON schema: {\"query\": string, \"language\": enum [\"rust\", \
+         \"python\", \"go\"], \"limit\": integer, \"include_forks\": \
+         boolean}. Return only the JSON object, no prose, no markdown \
+         fences. After the tool result, summarize the top three \
+         repositories by star count in one sentence each.",
+    );
+    // 5. plain prose
+    let prose = tok.encode(
+        "Explain why the sky is blue to a curious twelve-year-old, in \
+         three short paragraphs, using an analogy they can picture, and \
+         end with one surprising fact about sunsets.",
+    );
+    let v = vec![repetitive, long, code_refactor, tool_call, prose];
+    eprintln!(
+        "[d_m2] held-out prompt token lens: {:?}",
+        v.iter().map(|p| p.len()).collect::<Vec<_>>()
+    );
+    v
+}
+
 #[ignore = "needs the 27B + ROCm; run with GRIM_GPU_TEST=1"]
 #[test]
 fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -74,13 +129,22 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
         .map_err(|e| format!("load: {e}"))?;
     let vocab = 248320usize;
 
-    let prompts: Vec<Vec<u32>> = vec![
-        vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198],
-        vec![248045, 1156, 198, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 248046, 198], // repetitive
-        vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198], // longer
-        vec![248045, 1156, 198, 4138, 303, 1330, 41228, 25, 248046, 198],
-        vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198, 11, 11, 11, 11, 11, 248046, 198],
-    ];
+    let prompts: Vec<Vec<u32>> = if std::env::var("GRIM_D_M2_PROMPTS").as_deref() == Ok("heldout") {
+        let f = std::fs::File::open(&model_path).map_err(|e| format!("open gguf: {e}"))?;
+        let gg = grim_format::gguf::read_gguf(std::io::BufReader::new(f))
+            .map_err(|e| format!("read gguf: {e}"))?;
+        let tok = grim_format::tokenizer::GgufTokenizer::from_metadata(&gg.metadata)
+            .map_err(|e| format!("tokenizer: {e}"))?;
+        heldout_prompts(&tok)
+    } else {
+        vec![
+            vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198],
+            vec![248045, 1156, 198, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 248046, 198], // repetitive
+            vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198], // longer
+            vec![248045, 1156, 198, 4138, 303, 1330, 41228, 25, 248046, 198],
+            vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198, 11, 11, 11, 11, 11, 248046, 198],
+        ]
+    };
 
     let mut n = 0usize; // row0 positions
     let mut n1 = 0usize; // row1 positions (accepted prev)
