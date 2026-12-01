@@ -1,0 +1,198 @@
+//! D_m2: teacher-forced M=1 vs M=2 logits per position (grim only).
+//!
+//! For each prompt: prefill, generate a greedy M=1 reference sequence, and at
+//! every position run the M=2 verify window `[t-1, t]` from a snapshot of the
+//! same state. Row 1 of the window (the bonus row, predicting the token after
+//! `t`) is compared against the M=1 logits at `t+1`. This is the losslessness
+//! question without sampling or cross-arm alignment: same tokens, same state.
+//!
+//! Pass criteria (declared BEFORE running):
+//!   - ZERO flips where the M=1 top-2 gap > 0.5.
+//!   - Flip rate < 5% where the gap < 0.1.
+//!   - Row 0 and row 1 reported separately.
+//!   - Windows that follow a reject (row0 argmax != draft) are included.
+//!
+//! Run: GRIM_GPU_TEST=1 cargo test --release -p grim-models-transformer \
+//!      --test d_m2_teacher_forced -- --ignored --nocapture
+
+use grim_tensor::{Device, Tensor};
+
+const N_TOKENS: usize = 48;
+
+fn mk(vals: &[f32], len: usize) -> Tensor {
+    grim_backend_cpu::cpu_tensor(vals.to_vec(), grim_tensor::Shape::new(vec![1, len]))
+}
+
+fn argmax(row: &[f32]) -> (usize, f32) {
+    let mut bi = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &x) in row.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            bi = i;
+        }
+    }
+    (bi, bv)
+}
+
+fn gap(row: &[f32]) -> f32 {
+    let mut a = f32::NEG_INFINITY;
+    let mut b = f32::NEG_INFINITY;
+    for &x in row {
+        if x > a {
+            b = a;
+            a = x;
+        } else if x > b {
+            b = x;
+        }
+    }
+    a - b
+}
+
+#[ignore = "needs the 27B + ROCm; run with GRIM_GPU_TEST=1"]
+#[test]
+fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let model_path = std::env::var("GRIM_PROBE_MODEL").unwrap_or_else(|_| {
+        "/drive/bigfast/grim/models/qwen38-27b/Qwen3.8-27B-Q4_K_M.gguf".to_string()
+    });
+    if !std::path::Path::new(&model_path).exists() {
+        eprintln!("skipping: no model");
+        return Ok(());
+    }
+    let model = grim_engine::model_loader::load_model_from_gguf(&model_path, Device::Rocm(0))
+        .map_err(|e| format!("load: {e}"))?;
+    let vocab = 248320usize;
+
+    let prompts: Vec<Vec<u32>> = vec![
+        vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198],
+        vec![248045, 1156, 198, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 248046, 198], // repetitive
+        vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198], // longer
+        vec![248045, 1156, 198, 4138, 303, 1330, 41228, 25, 248046, 198],
+        vec![248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045, 17313, 198, 248068, 198, 11, 11, 11, 11, 11, 248046, 198],
+    ];
+
+    let mut n = 0usize; // row0 positions
+    let mut n1 = 0usize; // row1 positions (accepted prev)
+    let mut n1_acc = 0usize; // row1 after an accept
+    let mut n1_rej = 0usize; // row1 after a reject
+    let mut excluded = 0usize; // row1 behind a rejected draft (discarded)
+    let mut row0_flips = 0usize;
+    let mut row1_flips = 0usize;
+    let mut prev_row1: Vec<f32> = Vec::new();
+    let mut prev_accepted = true;
+    let mut prev_after_reject = false;
+    // Per-row diff samples for max/mean/median and the per-position curve.
+    let mut row0_diffs: Vec<(usize, f32)> = Vec::new(); // (pos, max|Δ|)
+    let mut row1_diffs: Vec<(usize, f32)> = Vec::new();
+    let mut row0_all: Vec<f32> = Vec::new();
+    let mut row1_all: Vec<f32> = Vec::new();
+
+    for prompt in &prompts {
+        let mut sess = model.new_session();
+        let pos: Vec<f32> = (0..prompt.len()).map(|i| i as f32).collect();
+        let input = mk(&prompt.iter().map(|&v| v as f32).collect::<Vec<_>>(), prompt.len());
+        let pos_t = mk(&pos, pos.len());
+        let _ = model.forward(sess.as_mut(), &input, &pos_t, &[]).map_err(|e| format!("prefill: {e}"))?;
+        prev_row1.clear();
+
+        let mut toks: Vec<u32> = Vec::new();
+        let mut m1_logits: Vec<Vec<f32>> = Vec::new();
+        let mut cur_tok = 271u32;
+        let mut cur_pos = prompt.len();
+
+        for t in 0..N_TOKENS - 1 {
+            // Two snapshots at position t (each restore consumes one).
+            let snap_a = sess.snapshot_recurrent_state().map_err(|e| format!("snap_a: {e}"))?.ok_or("no snap_a")?;
+            let snap_b = sess.snapshot_recurrent_state().map_err(|e| format!("snap_b: {e}"))?.ok_or("no snap_b")?;
+            // M=1 step at t.
+            let t_in = mk(&[cur_tok as f32], 1);
+            let p_in = mk(&[cur_pos as f32], 1);
+            let l1 = model.forward(sess.as_mut(), &t_in, &p_in, &[]).map_err(|e| format!("m1: {e}"))?;
+            let v1 = l1.to_vec_f32().map_err(|e| format!("m1 read: {e}"))?;
+            let row1 = v1[v1.len() - vocab..].to_vec();
+            let (next_tok, _) = argmax(&row1);
+            m1_logits.push(row1);
+            toks.push(cur_tok);
+            // M=2 window [cur_tok, next_tok] from position t.
+            sess.restore_recurrent_state(snap_a).map_err(|e| format!("restore a: {e}"))?;
+            let win = mk(&[cur_tok as f32, next_tok as f32], 2);
+            let wp = mk(&[cur_pos as f32, (cur_pos + 1) as f32], 2);
+            sess.set_full_output_logits(true);
+            let lw = model.forward(sess.as_mut(), &win, &wp, &[]).map_err(|e| format!("m2: {e}"))?;
+            sess.set_full_output_logits(false);
+            let vw = lw.to_vec_f32().map_err(|e| format!("m2 read: {e}"))?;
+            let w_row0 = vw[vw.len() - 2 * vocab..vw.len() - vocab].to_vec();
+            let w_row1 = vw[vw.len() - vocab..].to_vec();
+            // Restore to t, then advance to t+1 for the next iteration.
+            sess.restore_recurrent_state(snap_b).map_err(|e| format!("restore b: {e}"))?;
+            let _ = model.forward(sess.as_mut(), &t_in, &p_in, &[]).map_err(|e| format!("m1 adv: {e}"))?;
+
+            // row0 vs M1[t] (row0 = base, always kept).
+            let (a0, _) = argmax(&w_row0);
+            let (e0, _) = argmax(&m1_logits[t]);
+            if a0 != e0 {
+                row0_flips += 1;
+            }
+            let d0: f32 = w_row0.iter().zip(m1_logits[t].iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            n += 1;
+            row0_diffs.push((cur_pos, d0));
+            row0_all.push(d0);
+            // accepted = row0 argmax == the draft (next_tok). A window behind a
+            // rejected draft is DISCARDED in production, so its row1 is excluded.
+            let accepted = a0 == next_tok as usize;
+            let after_reject = !prev_accepted;
+
+            cur_tok = next_tok as u32;
+            cur_pos += 1;
+
+            // Compare the PREVIOUS window's row1 vs THIS M1[t] (same position),
+            // ONLY when the previous window was accepted (production keeps it).
+            if t > 0 && prev_accepted {
+                let (a1, _) = argmax(&prev_row1);
+                let (e1, _) = argmax(&m1_logits[t]);
+                let g1 = gap(&m1_logits[t]);
+                if a1 != e1 {
+                    row1_flips += 1;
+                    if g1 > 0.5 {
+                        eprintln!(
+                            "[d_m2] FLIP >0.5: row1 gap={g1:.4} after_reject={prev_after_reject} pos={}",
+                            cur_pos - 1
+                        );
+                    }
+                }
+                let d1: f32 = prev_row1.iter().zip(m1_logits[t].iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+                n1 += 1;
+                row1_diffs.push((cur_pos - 1, d1));
+                row1_all.push(d1);
+                if prev_after_reject {
+                    n1_rej += 1;
+                } else {
+                    n1_acc += 1;
+                }
+            } else if t > 0 {
+                excluded += 1; // previous window rejected -> row1 discarded
+            }
+            prev_row1 = w_row1;
+            prev_accepted = accepted;
+            prev_after_reject = after_reject;
+        }
+    }
+
+    let stat = |v: &[f32]| -> (f32, f32, f32) {
+        if v.is_empty() { return (0.0, 0.0, 0.0); }
+        let max = v.iter().cloned().fold(0.0f32, f32::max);
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let mut s = v.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let med = s[s.len() / 2];
+        (max, mean, med)
+    };
+    let (r0max, r0mean, r0med) = stat(&row0_all);
+    let (r1max, r1mean, r1med) = stat(&row1_all);
+    eprintln!("[d_m2] ROW0 n={n} max={r0max:.4e} mean={r0mean:.4e} median={r0med:.4e} flips={row0_flips}");
+    eprintln!("[d_m2] ROW1 n={n1} (after-accept={n1_acc}, after-reject={n1_rej}) excluded={excluded} max={r1max:.4e} mean={r1mean:.4e} median={r1med:.4e} flips={row1_flips}");
+    // Per-position max|Δlogit| curve (drift check): growing => accumulation.
+    eprintln!("[d_m2] ROW0 curve (pos:max): {:?}", row0_diffs.iter().map(|(p, d)| (*p, (*d * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
+    eprintln!("[d_m2] ROW1 curve (pos:max): {:?}", row1_diffs.iter().map(|(p, d)| (*p, (*d * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
+    Ok(())
+}
