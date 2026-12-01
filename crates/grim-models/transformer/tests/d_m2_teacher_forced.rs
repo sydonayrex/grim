@@ -49,6 +49,17 @@ fn gap(row: &[f32]) -> f32 {
     a - b
 }
 
+// Gap bucket: 0 = >0.5 (must be 0 flips), 1 = 0.1..=0.5, 2 = <0.1 (budget).
+fn bkt(g: f32) -> usize {
+    if g > 0.5 {
+        0
+    } else if g >= 0.1 {
+        1
+    } else {
+        2
+    }
+}
+
 #[ignore = "needs the 27B + ROCm; run with GRIM_GPU_TEST=1"]
 #[test]
 fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -78,6 +89,12 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     let mut excluded = 0usize; // row1 behind a rejected draft (discarded)
     let mut row0_flips = 0usize;
     let mut row1_flips = 0usize;
+    // Flip tallies split by the M=1 top-2 gap bucket (criteria are gap-scoped).
+    // Buckets: gt_0.5 (must be 0), 0.1..=0.5 (reported), lt_0.1 (budget <5%).
+    let mut r0_bkt = [0usize; 3]; // [>0.5, 0.1..0.5, <0.1] flip counts
+    let mut r1_bkt = [0usize; 3];
+    let mut r0_nbkt = [0usize; 3]; // positions in each bucket
+    let mut r1_nbkt = [0usize; 3];
     let mut prev_row1: Vec<f32> = Vec::new();
     let mut prev_accepted = true;
     let mut prev_after_reject = false;
@@ -130,8 +147,12 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             // row0 vs M1[t] (row0 = base, always kept).
             let (a0, _) = argmax(&w_row0);
             let (e0, _) = argmax(&m1_logits[t]);
+            let g0 = gap(&m1_logits[t]);
+            let b0 = bkt(g0);
+            r0_nbkt[b0] += 1;
             if a0 != e0 {
                 row0_flips += 1;
+                r0_bkt[b0] += 1;
             }
             let d0: f32 = w_row0.iter().zip(m1_logits[t].iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
             n += 1;
@@ -151,8 +172,11 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
                 let (a1, _) = argmax(&prev_row1);
                 let (e1, _) = argmax(&m1_logits[t]);
                 let g1 = gap(&m1_logits[t]);
+                let b1 = bkt(g1);
+                r1_nbkt[b1] += 1;
                 if a1 != e1 {
                     row1_flips += 1;
+                    r1_bkt[b1] += 1;
                     if g1 > 0.5 {
                         eprintln!(
                             "[d_m2] FLIP >0.5: row1 gap={g1:.4} after_reject={prev_after_reject} pos={}",
@@ -191,6 +215,9 @@ fn d_m2_teacher_forced() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     let (r1max, r1mean, r1med) = stat(&row1_all);
     eprintln!("[d_m2] ROW0 n={n} max={r0max:.4e} mean={r0mean:.4e} median={r0med:.4e} flips={row0_flips}");
     eprintln!("[d_m2] ROW1 n={n1} (after-accept={n1_acc}, after-reject={n1_rej}) excluded={excluded} max={r1max:.4e} mean={r1mean:.4e} median={r1med:.4e} flips={row1_flips}");
+    // Gap-bucketed flips: [>0.5, 0.1..0.5, <0.1] as flips/positions.
+    eprintln!("[d_m2] ROW0 buckets >0.5={}/{} 0.1-0.5={}/{} <0.1={}/{}", r0_bkt[0], r0_nbkt[0], r0_bkt[1], r0_nbkt[1], r0_bkt[2], r0_nbkt[2]);
+    eprintln!("[d_m2] ROW1 buckets >0.5={}/{} 0.1-0.5={}/{} <0.1={}/{}", r1_bkt[0], r1_nbkt[0], r1_bkt[1], r1_nbkt[1], r1_bkt[2], r1_nbkt[2]);
     // Per-position max|Δlogit| curve (drift check): growing => accumulation.
     eprintln!("[d_m2] ROW0 curve (pos:max): {:?}", row0_diffs.iter().map(|(p, d)| (*p, (*d * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
     eprintln!("[d_m2] ROW1 curve (pos:max): {:?}", row1_diffs.iter().map(|(p, d)| (*p, (*d * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
