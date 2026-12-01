@@ -1442,7 +1442,7 @@ impl SpeculativeCausalLm {
             if accepted_count == verify_len {
                 {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = mtp.commit_m2_graph_spec_state(&mut g_guard);
+                    mtp.commit_m2_graph_spec_state(&mut g_guard)?;
                     if self.replay_ring.is_some() {
                         let _ = mtp.commit_replay_records(&mut g_guard, accepted_count);
                     }
@@ -1692,8 +1692,8 @@ impl SpeculativeCausalLm {
                     if use_m2_graph {
                         {
                             let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count);
-                            let _ = mtp.commit_m2_graph_spec_state(&mut g_guard);
+                            mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count)?;
+                            mtp.commit_m2_graph_spec_state(&mut g_guard)?;
                             if self.replay_ring.is_some() {
                                 let _ = mtp.commit_replay_records(&mut g_guard, accepted_count);
                             }

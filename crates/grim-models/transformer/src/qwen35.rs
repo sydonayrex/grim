@@ -2730,7 +2730,7 @@ impl RecurrentStateSnapshot {
                                         src_ptr as *const std::ffi::c_void,
                                         rocm_s.bytes(),
                                         grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
-                                        std::ptr::null_mut(),
+                                        dev.active_stream(),
                                     )
                                 };
                                 if rc == 0 {
@@ -2777,7 +2777,7 @@ impl RecurrentStateSnapshot {
                                         src_ptr as *const std::ffi::c_void,
                                         src.bytes(),
                                         grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
-                                        std::ptr::null_mut(),
+                                        dev.active_stream(),
                                     )
                                 };
                                 if rc == 0 {
@@ -2802,7 +2802,7 @@ impl RecurrentStateSnapshot {
                         src_ptr as *const std::ffi::c_void,
                         src.bytes(),
                         grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
-                        std::ptr::null_mut(),
+                        dev.active_stream(),
                     )
                 };
                 if rc != 0 {
@@ -2893,7 +2893,7 @@ impl PackedKvSnapshot {
                         src_ptr as *const std::ffi::c_void,
                         valid_bytes,
                         grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
-                        std::ptr::null_mut(),
+                        dev.active_stream(),
                     )
                 };
                 if rc == 0 {
@@ -2970,7 +2970,7 @@ impl PackedKvSnapshot {
                         src_ptr as *const std::ffi::c_void,
                         *valid_bytes,
                         grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
-                        std::ptr::null_mut(),
+                        dev.active_stream(),
                     )
                 };
                 if rc != 0 {

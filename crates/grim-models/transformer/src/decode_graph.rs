@@ -5753,29 +5753,50 @@ impl Qwen35 {
         &self,
         graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
     ) -> Result<()> {
-        let Some(g) = graph_slot.as_mut().and_then(|a| a.downcast_mut::<DecodeGraph>()) else {
-            return Ok(());
-        };
+        let g = graph_slot.as_mut().and_then(|a| a.downcast_mut::<DecodeGraph>());
+        // Fail loud. A fully-accepted verify window MUST hand its recurrent
+        // (KDA) state forward; a silent no-op here means the next window starts
+        // from the PRE-verify state and surfaces one step later as a wrong
+        // argmax (WI-2). Any unmet precondition is therefore an error, not a
+        // quiet Ok — the caller (speculative verify) propagates it and the run
+        // stops instead of decoding lossily.
+        let g = g.ok_or_else(|| {
+            grim_core::error::Error::Config(
+                "commit_graph_spec_state: graph slot is not a captured DecodeGraph; \
+                 a fully-accepted M=2 verify window cannot commit recurrent state"
+                    .into(),
+            )
+        })?;
         let fuse_norm_gate = !matches!(
             std::env::var("GRIM_KDA_FUSED_NORM_GATE").as_deref(),
             Ok("0" | "false" | "off")
         );
-        if g.buffers.batch == 2 && fuse_norm_gate {
-            if let Some(ref ckpt) = g.buffers.recurrent_ckpt {
-                g.buffers.commit_kda_spec_state(ckpt, std::ptr::null_mut())?;
-            }
+        if g.buffers.batch != 2 {
+            return Err(grim_core::error::Error::Config(format!(
+                "commit_graph_spec_state: expected M=2 verify batch, got batch={}; \
+                 recurrent state would not be committed",
+                g.buffers.batch
+            )));
         }
-        // WI-2 probe: this is the only place a fully-accepted verify window
-        // hands its recurrent (KDA) state forward. Both guards can make it a
-        // silent no-op, and a no-op here means the next window starts from the
-        // PRE-verify state — which surfaces one step later as a wrong argmax.
+        if !fuse_norm_gate {
+            return Err(grim_core::error::Error::Config(
+                "commit_graph_spec_state: GRIM_KDA_FUSED_NORM_GATE is off; the M=2 \
+                 verify graph requires the fused norm gate to commit recurrent state"
+                    .into(),
+            ));
+        }
+        let ckpt = g.buffers.recurrent_ckpt.as_ref().ok_or_else(|| {
+            grim_core::error::Error::Config(
+                "commit_graph_spec_state: recurrent checkpoint missing; cannot commit \
+                 KDA state for a fully-accepted verify window"
+                    .into(),
+            )
+        })?;
+        g.buffers.commit_kda_spec_state(ckpt, std::ptr::null_mut())?;
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             eprintln!(
-                "[spec-commit] batch={} fuse_norm_gate={} ckpt_present={} committed={}",
-                g.buffers.batch,
-                fuse_norm_gate,
-                g.buffers.recurrent_ckpt.is_some(),
-                g.buffers.batch == 2 && fuse_norm_gate && g.buffers.recurrent_ckpt.is_some(),
+                "[spec-commit] batch={} fuse_norm_gate={} ckpt_present=true committed=true",
+                g.buffers.batch, fuse_norm_gate,
             );
         }
         Ok(())

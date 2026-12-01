@@ -469,7 +469,14 @@ pub(crate) fn auto_longctx_profile(
         // the halo fix; the tail-protection kernel landed alongside).
         ("GRIM_SPARSE_PREFILL_PCT", "25"),
         ("GRIM_SPARSE_DECODE_PCT", "25"),
-        ("GRIM_MTP", "on"),
+        // GRIM_MTP stays OFF in the profile until lossless verify lands. The
+        // fast M=2 verify path is NOT token-identical to MTP-off decode (first
+        // divergence at a ~0.36-logit near-tie), so shipping it as the >=128k
+        // default would make long-context decode silently lossy. The slot is
+        // kept (as "off") so LONGCTX_PROFILE_VARS stays 7 and a future opt-in
+        // is a one-line flip here; GRIM_MTP_NEXTN_BACKFILL=0 is inert without
+        // MTP and is retained for that flip.
+        ("GRIM_MTP", "off"),
         // Nextn backfill is disabled at 262k for VRAM; costs ~0.4 tok/step of
         // MTP acceptance (1.45 vs 1.89 with backfill) but fits the cards.
         // GRIM_MTP_DRAFT_CHAIN is excluded: see the LONGCTX_PROFILE_VARS doc.
@@ -4559,7 +4566,10 @@ mod tests {
         assert_eq!(get("GRIM_SPLIT_LAYERS"), "33,31");
         assert_eq!(get("GRIM_SPARSE_PREFILL_PCT"), "25");
         assert_eq!(get("GRIM_SPARSE_DECODE_PCT"), "25");
-        assert_eq!(get("GRIM_MTP"), "on");
+        // MTP must stay OFF in the profile: the M=2 verify path is not yet
+        // token-identical to MTP-off (lossy near-tie), so a lossy default must
+        // not ship at >=128k. Flip to "on" only after the lossless gate is green.
+        assert_eq!(get("GRIM_MTP"), "off");
         assert_eq!(get("GRIM_MTP_NEXTN_BACKFILL"), "0");
         // GRIM_MTP_DRAFT_CHAIN must NOT be set: it crashes >=128k prefill
         // (silent death, isolated by A/B) — manual-only until root-caused.
