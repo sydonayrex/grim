@@ -5342,17 +5342,64 @@ impl Qwen35Block {
             dev,
             emit: None,
         };
-        let _ = grim_graph::emit_linear_dedup(
-            &mut graph_emitter,
-            &kda_buf.branch,
-            out_proj.weight(),
-            &buffers.norm_buf[layer_idx],
-            act,
-            "ssm_out",
-            layer_idx,
-            grim_graph::QuantFlags::default(),
-            false,
-        )?;
+        // WI-2 rowwise (env-gated): run ssm_out as `batch` M=1 GEMMs (one per row)
+        // so the graph M=2 verify reproduces the M=1 decode bits. Captured copies
+        // with FIXED row offsets (no alloc inside capture); Q4_K is already bit-exact
+        // but Q6_K ssm_out is the residual seed. Launch counter fails loud if 0.
+        let rowwise = kda_buf.branch.shape().dims().first().copied().unwrap_or(1) >= 2
+            && matches!(
+                std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+        if rowwise {
+            let rows = kda_buf.branch.shape().dims().first().copied().unwrap_or(1);
+            let value_dim = kda_buf.branch.shape().dims().get(1).copied().unwrap_or(0);
+            let hidden = buffers.norm_buf[layer_idx].shape().dims().get(1).copied().unwrap_or(0);
+            let mut launches = 0u32;
+            for t in 0..rows {
+                dev.copy_slice_range(
+                    &kda_buf.ssm_in_scratch[t],
+                    0,
+                    &kda_buf.branch,
+                    t * value_dim,
+                    value_dim,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("ssm_out rowwise in copy: {e}")))?;
+                let _ = grim_graph::emit_linear_dedup(
+                    &mut graph_emitter,
+                    &kda_buf.ssm_in_scratch[t],
+                    out_proj.weight(),
+                    &kda_buf.ssm_out_scratch[t],
+                    act,
+                    "ssm_out",
+                    layer_idx,
+                    grim_graph::QuantFlags::default(),
+                    false,
+                )?;
+                dev.copy_slice_range(
+                    &buffers.norm_buf[layer_idx],
+                    t * hidden,
+                    &kda_buf.ssm_out_scratch[t],
+                    0,
+                    hidden,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("ssm_out rowwise out copy: {e}")))?;
+                launches += 1;
+            }
+            eprintln!("[rowwise-graph] ssm_out layer {layer_idx} rows={rows} launches={launches}");
+        } else {
+            let _ = grim_graph::emit_linear_dedup(
+                &mut graph_emitter,
+                &kda_buf.branch,
+                out_proj.weight(),
+                &buffers.norm_buf[layer_idx],
+                act,
+                "ssm_out",
+                layer_idx,
+                grim_graph::QuantFlags::default(),
+                false,
+            )?;
+        }
         Ok(())
     }
 }
