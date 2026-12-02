@@ -7387,6 +7387,24 @@ impl Qwen35 {
                 );
             }
         }
+        // WI-2 replay-time recurrent-state dump (capture-time dumps don't fire on
+        // replay). Raw per-layer state keyed by pos, to diff graph M=1 vs eager.
+        if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
+            if !dir.is_empty() {
+                for (i, kb) in graph.buffers.kda.iter().enumerate() {
+                    if let Some(kb) = kb {
+                        if let Ok(r) = as_rocm(&kb.state) {
+                            if let Ok(b) = r.copy_to_host() {
+                                let _ = std::fs::write(
+                                    format!("{dir}/graph_state_raw_p{pos}_l{i:02}.bin"),
+                                    &b,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

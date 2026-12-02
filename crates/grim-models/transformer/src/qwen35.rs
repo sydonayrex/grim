@@ -4791,6 +4791,19 @@ impl CausalLm for Qwen35 {
                     {
                         let _ = writeln!(f, "{line}");
                     }
+                    // WI-2: raw per-layer recurrent state (matches graph_state_raw_*).
+                    for (i, c) in caches.iter().enumerate() {
+                        if let Some(st) = c.ssm_state_dev.as_ref() {
+                            if let Ok(r) = grim_backend_rocm::device::util::as_rocm(st.as_ref()) {
+                                if let Ok(b) = r.copy_to_host() {
+                                    let _ = std::fs::write(
+                                        format!("{dir}/eager_state_raw_p{pos:06}_l{i:02}.bin"),
+                                        &b,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

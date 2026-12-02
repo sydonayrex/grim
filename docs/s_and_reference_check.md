@@ -73,3 +73,17 @@ output slice** in the M=1 graph vs the 2-launch row0, on the same dev kernel. Ne
   **state update after the first decode** (step 1), not the first decode or the linears.
 - Step-1 top-2 gap not available: `--logprobs` only prints step 0. Needs a code change to dump
   step 1 (or a per-step logit dump) to classify the step-1 flip as near-tie vs real.
+## Check 2 resolved + root cause localized to layer-0 KDA state
+
+`--logprobs` (row0 for multi-row) step 1: eager top-2 = 248068 (-0.596)/8160 (-2.44) → gap 1.84;
+graph M=1 step 1 = 550, OUTSIDE eager's top-2 → **real divergence, not near-tie**.
+
+Replay-time recurrent-state dump (`forward_replay_q`, raw per-layer `graph.buffers.kda[i].state`
+vs eager `caches[i].ssm_state_dev`, GRIM_STATE_HASH_DIR), prompt "Explain how a transistor works.",
+max-tokens 2, pos 7 (after first decode):
+- **layer 0: max|Δ| = 9.92** (huge) — the FIRST stateful (KDA) layer's recurrent state diverges.
+- layers 1..62: 0.1..1.3 (consequence of the layer-0 seed propagating).
+- Root cause: the **layer-0 KDA recurrent state update** (conv / gated-delta scan / head-norm) in
+  the M=1 graph differs from eager — NOT attention, NOT the linears, NOT kv_len.
+- Next: inspect the layer-0 KDA step graph kernel(s) vs the eager KDA step; fix the state update
+  so MTP-off graph M=1 == eager, then re-run the reference check + full gate.
