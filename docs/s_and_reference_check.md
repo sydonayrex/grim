@@ -182,3 +182,13 @@ identical conv kernel (f32 batch=1) and exact alpha/beta, the conv_out |Δ|=29.1
 from the conv's INPUT: `q_buf` (the attn_qkv / fused_qkv projection output the conv consumes)
 or x_normed feeding it. Next: dump `q_buf` (conv input) graph-vs-eager at layer 0 pos 7; if
 q_buf diverges, the seed is the fused_qkv projection (batch=1), not the conv.
+
+## q_buf EXACT, conv_out 29.15 -> conv_state (ring) INPUT differs (seed timing)
+
+Layer-0 pos-7 dump: **q_buf |Δ|=0.0** (conv input exact), conv_out |Δ|=29.15, alpha/beta 0.0.
+Same conv input + same conv kernel (f32 batch=1) but different conv_out => the **conv_state
+(conv ring) going IN differs**. The earlier sc_state seed (attach_decode_graph_arenas) runs at
+graph CREATION, BEFORE prefill writes the session conv_state_dev -> it copies zero; prefill then
+updates the session but sc_state stays stale. FIX: seed sc_state from conv_state_dev AFTER prefill,
+before the first decode replay (not at graph creation). Then conv_out -> 0, ssm_state -> 0, the
+step-1 token flip resolves. Rebuild, re-run the reference check + full gate.

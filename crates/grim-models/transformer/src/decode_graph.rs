@@ -7403,6 +7403,7 @@ impl Qwen35 {
                         }
                         if i == 0 {
                             for (tag, st) in [
+                                ("q_buf", &graph.buffers.q_buf[0]),
                                 ("conv_out", &kb.conv_out),
                                 ("alpha", &kb.alpha),
                                 ("beta", &kb.beta),

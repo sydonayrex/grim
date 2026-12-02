@@ -6360,6 +6360,7 @@ fn gated_delta_net_forward_d2d(
                 if !dir.is_empty() {
                     let pos = cache.current_pos;
                     for (tag, st) in [
+                        ("q_buf", qkv.storage().as_ref()),
                         ("conv_out", conv_out.as_ref()),
                         ("alpha", alpha.storage().as_ref()),
                         ("beta", beta.storage().as_ref()),
