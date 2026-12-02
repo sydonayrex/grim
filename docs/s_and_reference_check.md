@@ -542,3 +542,15 @@ Yet q_head_buf[0] differs 1.917 and M=2 row0 logits are wrong (271 vs 198).
    in-graph buffer reuse, not the compute math (all math proven identical).
 NEXT: dump q_head_buf[0] immediately after the split (pre-norm) AND after the attention, to
 see which stage first diverges; check q_head_buf reuse as scratch in the M=2 capture.
+
+## FIX (rowwise default-on) + post-fix gate: long ctx row0 fixed, M=2 multi-step drift remains
+
+Rowwise batch>=2 default-ON (5e06325b). M=2 row0 @long pos3345 = 198 (was 271) -> FIXED.
+Post-fix gate (96 tok, repeat_penalty 1.1):
+  base: off 15.9 tok/s; on 21.3 (1.71/step, accept 71.4%); firstdiff idx5 (off 83742 #1 gap2.04, on 2250 #2)
+  rep : off 15.8; on 24.2 (2.00/step, accept 100%); IDENTICAL
+  long: off 17.8; on 23.7 (1.67/step, accept 67.1%); firstdiff idx1 -> idx7 (row0 fixed)
+M=2 row0 @base: pos7=32 ✓, pos9=369 ✓, pos11=2250 ✗ (gap 1.22 over 83742).
+=> rowwise fixed row0 kv_len (long + early steps), but M=2 state DRIFTS after multiple steps
+   (base pos11). Remaining: M=2 KV arena / recurrent state over successive 2-row appends.
+NEXT: per-step M=2 row0 vs M=1 to find the drift onset; check M=2 KV arena slot0 after N appends.
