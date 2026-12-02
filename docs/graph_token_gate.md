@@ -55,3 +55,18 @@ owns `RocmStorage` by value (`branch`, `norm_buf`). So use pre-allocated per-row
 
 This is the largest remaining item; it must land in small, individually GPU-validated commits
 (buffers → ssm_out emit → attention linears → step-state kv_len) to avoid breaking the shipping path.
+
+## Progress + confirmed attention mechanism
+
+- Step 1 (9868bac9): per-row ssm_out scratch in `KdaLayerBuffers` + `hidden` param.
+- Step 2 (1876c5fe): env-gated per-row `ssm_out` emit (scratch + captured copies, fixed offsets,
+  launch counter). Fires (launches=2) but graph CLI gate first-diff UNCHANGED → ssm_out already
+  bit-exact in graph; NOT the seed.
+- **Seed = attention `kv_len`, frozen-arg class (§10.4).** `launch_attention_ring(k_arena,
+  pos: u32, max_ctx, ring)` (decode_graph_buffers.rs:4308) → `launch_qkv_gemv_ring(..., pos, ...)`
+  takes `pos` **by value** — baked into the captured launch at the capture position. The M=2 verify
+  window's two steps therefore share one frozen `pos`; on replay the kv_len is stale. Fix: a device
+  step-state `pos` buffer in `DecodeGraphBuffers`, written by the host before each replay (OUTSIDE
+  capture), read by the attention kernel via a device pointer instead of the frozen `pos` arg.
+- Next: add the device `pos` step-state buffer + host per-replay write + kernel read; then the
+  attention linears (`attn_out`, `attn_qkv`, `alpha`) rowwise; re-run the graph gate.
