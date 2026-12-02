@@ -31,3 +31,27 @@ fix target.
 - This is the next concrete work item: env-gated per-row `emit_linear_dedup` for `ssm_out` (+ the
   attention linears) with fixed row offsets, attention `kv_len` from a device step-state buffer,
   a launch counter, then re-run this gate (expect token-identical) + the graph-path D_m2.
+
+## Concrete wiring plan (scratch + captured copies; no Arc refactor)
+
+`RocmStorageView::from_offset` needs an `Arc<dyn BackendStorage>` parent, but `DecodeGraphBuffers`
+owns `RocmStorage` by value (`branch`, `norm_buf`). So use pre-allocated per-row scratch + captured
+`copy_slice_range` (fixed offsets, capturable) instead of views:
+
+1. **Buffers** (`decode_graph_buffers.rs`, `KdaLayerBuffers`): add
+   `ssm_in_scratch: Vec<RocmStorage>` (len `batch`, each `[1, value_dim]`) and
+   `ssm_out_scratch: Vec<RocmStorage>` (len `batch`, each `[1, hidden]`); init in the constructor.
+2. **Per-row emit** (`forward_graph_recurrent_out`, decode_graph.rs:5318), env-gated
+   (`GRIM_KDA_ROWWISE_ATTN` reuse): for `t in 0..batch`:
+   `copy_slice_range(ssm_in_scratch[t], 0, branch, t*value_dim*4, value_dim*4)` →
+   `emit_linear_dedup(in_scratch[t], weight, out_scratch[t], …)` (M=1 kernel) →
+   `copy_slice_range(norm_buf, t*hidden*4, out_scratch[t], 0, hidden*4)`.
+   All offsets fixed → capturable. Launch counter increments per emit (fail loud if 0).
+3. **Attention linears** (`attn_out`, `attn_qkv`, `alpha`): same scratch+copy pattern in the
+   attention block capture; attention itself already per-step — source per-step `kv_len` from a
+   device step-state buffer (not a launch arg) per §10.4.
+4. **Validate**: build; graph-path per-linear bitwise test (row t of graph_m2 vs M=1 kernel);
+   re-run the graph CLI token gate (expect token-identical); graph-path D_m2.
+
+This is the largest remaining item; it must land in small, individually GPU-validated commits
+(buffers → ssm_out emit → attention linears → step-state kv_len) to avoid breaking the shipping path.
