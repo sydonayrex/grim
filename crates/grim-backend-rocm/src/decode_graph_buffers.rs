@@ -2924,6 +2924,12 @@ impl DecodeGraphBuffers {
                     crate::hipMemcpyAsync(dst, src_ptr, bytes, HipMemcpyKind::DeviceToDevice, stream)
                 }
             };
+            if layer_idx == 0 && std::env::var("GRIM_KDA_DEBUG").is_ok() {
+                let _ = unsafe { crate::hipStreamSynchronize(stream) };
+                let mut v = [0f32; 4];
+                unsafe { crate::hipMemcpy(v.as_mut_ptr() as *mut c_void, dst, 16, HipMemcpyKind::DeviceToHost) };
+                eprintln!("[kda-seed] l0 ord={ord} dst={dst:p} src={src_ptr:p} n_elem={n_elem} first4={v:?}");
+            }
             if res != crate::hipSuccess {
                 return Err(Error::Backend(format!(
                     "seed_kda_state: hipMemcpyAsync failed: {res}"

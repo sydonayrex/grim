@@ -491,3 +491,16 @@ NOT batch-scaled). So the M=2 KDA state diverges despite an identical copy call 
 graph's kda.state buffer/offset or a post-seed batch=2 mutation. This is the LAST remaining
 long-context divergence (M=2 row0=271 vs M=1 198). NEXT: why M=2 kda.state != eager after an
 identical seed_kda_state_from_eager (batch=2 kda buffer offset / recurrent_ckpt interaction).
+
+## CORRECTION + deeper localization: M=2 row0 q_head_buf (fused_qkv) differs
+
+KDA seed was a FALSE lead: M=1 and M=2 kda-seed first4 IDENTICAL (0.011848399...) at the
+SAME pos3345. The earlier "4.95" compared M=2@pos3345 to a ref@pos891 (different run) —
+cross-position artifact. KDA seed is CORRECT.
+
+token_ids row0 = 248068 (identical M=1/M=2) — correct embedding input.
+q_head_buf[0] (fused_qkv output) M=1 vs M=2 max|d|=1.917 — DIFFERENT despite identical
+token 248068. So the M=2 fused_qkv row0 is wrong (same token, same Wqkv -> must match).
+Ruled out so far: KV arena (0.0), kv_len (same), rowwise (off=same), KDA seed (correct),
+conv seed (0.0), token_ids row0 (same). REMAINING: M=2 fused_qkv row0 (embedding read /
+norm / batch=2 GEMM row0). NEXT: dump the fused_qkv INPUT (embedding row0) M=1 vs M=2.

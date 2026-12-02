@@ -7264,6 +7264,22 @@ impl Qwen35 {
                         format!("/tmp/kvdump_b{}_pos{}.bin", graph.buffers.batch, pos),
                         v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(),
                     );
+                    if let Ok(q) = as_rocm(&graph.buffers.q_head_buf[0]) {
+                        let mut qv = vec![0f32; 8];
+                        let qp = q.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
+                        if qp != std::ptr::null() {
+                            unsafe { grim_backend_rocm::hipMemcpy(qv.as_mut_ptr() as *mut std::ffi::c_void, qp, 32, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                            let _ = std::fs::write(format!("/tmp/qdump_b{}_pos{}.bin", graph.buffers.batch, pos), qv.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+                        }
+                    }
+                    if let Ok(t) = as_rocm(&graph.buffers.token_ids_dev) {
+                        let mut tv = [0u32; 4];
+                        let tp = t.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
+                        if tp != std::ptr::null() {
+                            unsafe { grim_backend_rocm::hipMemcpy(tv.as_mut_ptr() as *mut std::ffi::c_void, tp, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                            eprintln!("[kv-debug] b{} pos{} token_ids={:?}", graph.buffers.batch, pos, tv);
+                        }
+                    }
                 }
             }
         }
