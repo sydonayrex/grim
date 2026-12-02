@@ -157,3 +157,19 @@ ring is unseeded/zero or copied on the racing NULL stream, conv_out diverges (29
 decode step 1 while alpha/beta (from exact x_normed) stay exact. Fix: seed graph sc_state
 from session conv_state_dev on the COMPUTE stream before the first replay (and move the
 writeback off the NULL stream). Then re-run the reference check + full gate.
+
+## COMPLETE ROOT CAUSE: sc_state (conv ring) never seeded session->graph
+
+The Qwen35 DecodeGraphModel has NO `eager_kv_seed_sources` override; the trait default seeds
+only the KV arenas. The ONLY `sc_state` copy (decode_graph.rs:6845) is the graph->session
+WRITEBACK, on the NULL stream. So before the FIRST graph decode the conv ring (`sc_state`) is
+unseeded/zero (prefill wrote the session's `conv_state_dev`, never copied into the graph).
+=> conv_out |Δ| 29.15 at decode step 1 -> ssm_state 9.92 -> step-1 token flip (graph 550 vs
+eager 248068). This is the seed; everything else (scan, projections, attention, kv_len,
+steps=2, layout) is ruled out.
+
+FIX: seed graph `sc_state[i]` from session `conv_state_dev[i]` on the COMPUTE stream before the
+first replay (extend eager_kv_seed_sources / the pre-first-replay setup for Qwen35), and move
+the 6845 writeback off the NULL stream. Rebuild, re-run the reference check (expect graph M=1
+== eager == 248068) + full 96+ token gate -> check 3 (MTP-off tok/s before/after, Ollama
+re-run) -> item 5 (land on main) -> item 7 (K8V4).
