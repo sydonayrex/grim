@@ -99,6 +99,14 @@ rows' K/V (`arena_append_kv_rows` over `seq_len`) then attends batched.
 - S for the minimal set: median over 3+ runs, no debug, penalty on, next to the master's S.
 - Graph path wiring.
 
+## Not started (owner's headline goals — do not lose behind MTP)
+
+- **K8V4 KV cache**: not investigated. The 27B run currently uses Q8_1 KV arena (default);
+  K8V4 is a separate goal (max context in constrained VRAM). The attention fix must be
+  re-checked with K8V4 on, since the kernel choice differs by format.
+- **Ollama / llama.cpp comparison**: not started. TTFT and decode tok/s vs llama.cpp on the
+  same GGUF + prompts is still unverified — the speed target has not been checked at all.
+
 ## Held-out (PASSED)
 
 Prompts (text, tokenized via `GgufTokenizer`, selected `GRIM_D_M2_PROMPTS=heldout`):
