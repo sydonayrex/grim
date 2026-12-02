@@ -48,3 +48,16 @@ But decode token 1 differs (graph M=1=550 vs rowwise=248068). So:
   the M=1 decode graph's `q_head_buf` or a decode-only buffer differs, not the kernel.
 - Next: dump the DECODE step (pos 7) per-layer residuals for graph M=1 vs eager to find the first
   divergent layer/stage in the decode path.
+
+## Check 1 — steps=2 hypothesis REFUTED
+
+Callers pass `batch=1` (`get_or_create_decode_graph(ctx, 1)` in run.rs:714, scheduler.rs:1063,
+etc.) and `set_active_batch(1)` for M=1. So MTP-off decode is **steps=1**, NOT steps=2 — no dummy
+second row, no steps=2 perf bug. The `grim_lres_v2` dumps (pos 0/1) were from the **M=2 graph
+capture** at setup (dummy tokens), not the M=1 replay. The M=1 replay (steps=1) dumps `grim_lres_dec`
+at decode positions, which the max-tokens-2 run didn't capture.
+
+So the divergence is NOT steps=2. rowwise row0 (dev kernel, steps=1) == eager (WMMA, steps=1) ==
+248068, but graph M=1 (dev kernel, steps=1) = 550 → the difference is the **q_head_buf content or
+output slice** in the M=1 graph vs the 2-launch row0, on the same dev kernel. Needs the decode-step
+(pos 7) per-layer dump to localize (not yet captured).
