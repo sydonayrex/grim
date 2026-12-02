@@ -528,3 +528,17 @@ attn_q_norm is present (Qwen3.8 QK-norm, RmsNorm over [batch*nh, hd]).
    axis (global vs per-row), so row0's norm includes row1 -> row0 Q wrong -> M=2 row0
    logits wrong (271 vs 198). FIX: make rms_norm_into reduce per-row for batch>1
    (or skip the in-graph Q-norm for M=2 and apply per-row M=1 norm).
+
+## Q-norm ALSO ruled out (per-row); q_head_buf diff is scratch-overwrite/ordering
+
+rms_norm_into uses warp_rows_launch(total/row_len) = ONE WARP PER ROW -> per-row correct
+for batch=2. So the Q-norm is NOT the bug.
+Ruled out (all identical/correct M=1 vs M=2): KV arena, kv_len, rowwise, KDA seed, conv
+seed, token_ids row0, layer_input[0], q_buf (fused_qkv output), split kernel, Q-norm.
+Yet q_head_buf[0] differs 1.917 and M=2 row0 logits are wrong (271 vs 198).
+=> The q_head_buf difference is likely a SCRATCH OVERWRITE (q_head_buf reused as scratch by
+   a later op in the batch=2 capture) or a replay-ordering effect (M=2 does an extra draft
+   replay that overwrites slot0). The real row0 divergence is genuine but its source is an
+   in-graph buffer reuse, not the compute math (all math proven identical).
+NEXT: dump q_head_buf[0] immediately after the split (pre-norm) AND after the attention, to
+see which stage first diverges; check q_head_buf reuse as scratch in the M=2 capture.
