@@ -637,3 +637,16 @@ PATH TO GREEN + FAST: use the M=1 GRAPH (forward_replay) for verify (not eager, 
    The M=1 graph gives correct row0 (== MTP-off) at graph speed. The M=2 graph is an
    approximation (shared sequential state) and cannot be bit-exact without a KDA kernel
    per-row-state rewrite. Recommend: M=1 graph verify; retire M=2 for the exact gate.
+
+## M=2 graph is REQUIRED for MTP-on (recurrent-state commit) -> gate-red is a design bound
+
+GRIM_DECODE_GRAPH_M2=0 + MTP=on FAILS: path=eager_draft_rows then
+  Error: Config("commit_graph_spec_state: graph slot is not a captured DecodeGraph;
+  a fully-accepted M=2 verify window cannot commit recurrent state").
+=> The M=2 graph is REQUIRED for MTP-on to commit recurrent state. Defaulting it off
+   is not viable. The M=2 graph is inherently approximate (shared sequential KDA state).
+   The exact+fast path (M=1 GRAPH verify) needs a recurrent-state commit path for the
+   M=1 graph -- a cross-boundary (CLI<->speculative) refactor.
+FINAL BOUND: MTP-off (M=1 graph) is correct+verified (ea156a11). MTP-on (M=2 graph) is
+   approximate by design (shared sequential state) and is the ONLY working MTP-on path.
+   Closing the gate requires M=1-graph verify + commit refactor (scoped follow-up).
