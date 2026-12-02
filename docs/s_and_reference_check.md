@@ -270,3 +270,13 @@ recreation was NOT the cause. The seed copy runs on `active_stream()`
 syncs the DEVICE (2850) but the copy is on active_stream. FIX: run the conv-ring seed copy
 on the graph's stream (pass graph.stream) OR hipStreamSynchronize(active_stream) after the
 seed, before the replay. Then sc_state != 0 -> conv_out 0 -> reference check green.
+
+## src NON-ZERO, res=0, ptr MATCH, synced -> sc_state STILL zero
+
+conv-seed src_first4 = (-1.108, -0.643, -0.978, 0.124) (real ring), res=0, dst==conv
+ptr (0x7fd1b2f8f000), active_stream synced. Yet pre-conv sc_state reads all zeros and
+conv_out is 29.15. So the async copy's data is not visible to the replay/conv even with
+the active-stream sync. The conv-ring seed is not landing in the buffer the conv reads.
+NEXT: the copy must be on the graph's REPLAY stream (graph.stream), not active_stream, or
+the replay must wait on the seed's completion event. Pass graph.stream into
+seed_conv_rings_from_device (or record+wait an event) so the copy is ordered before replay.
