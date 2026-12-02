@@ -319,3 +319,35 @@ get_or_create_decode_graph) so sc_state the conv reads is the seeded buffer.
 Changed run.rs:952 `if *just_captured` -> `if true` (seed every replay). Builds.
 sc_state verification needs a pre-conv D2H dump (reverted); the graph CLI token
 gate (item 3) is the end-to-end check. If still red, re-add the pre-conv dump.
+
+## CORRECTION: conv-ring sc_state=zero was a CAPTURE-time artifact (red herring)
+
+The `[conv-pre] sc_state first4=[0,0,0,0]` read is inside `forward_graph_recurrent_kda`,
+which runs during CAPTURE (records pointers, does not execute) — zero is EXPECTED there.
+The REPLAY uses `forward_replay` (replays the captured graph) and does NOT call
+`forward_graph_recurrent_kda`. So sc_state=zero at capture is NOT a replay bug.
+
+The unconditional seed (`if true`, 001fed1d) was a REGRESSION: on the zero-copy-adopted
+path the session's KV arenas are owned by the graph, so the post-capture re-seed hit
+`eager_kv_seed_sources: KV arenas not ROCm-resident` -> eager fallback -> crash
+(`kv_quantize_rows_q81: dst must be RocmStorage`). Reverted to `if *just_captured` (c2985cca).
+The capture-site seed (run.rs:850) already seeds the zero-copy path correctly.
+
+## Reference arm (MTP off, graph M=1 vs eager), greedy, repeat_penalty 1.1, 40 tokens
+
+graph: 271,32,94562,369,264,83742,3545,421,11241,279,6195,314,1428,1881,1330,51201,...
+eager: 271,32,94562,369,264,83742,3545,421,628,92746,466,3289,13934,16779,13,1049,...
+First 8 tokens IDENTICAL. First diff at index 8: graph 11241 vs eager 628.
+graph top-2 @ step8 = 11241:20.5554, 628:20.4439 -> GAP 0.1115 (NEAR-TIE).
+All other steps 1..7 argmax matched (gaps 0.06,2.61,3.78,3.69,2.15,5.08,0.28; only
+step1/7 near-ties but did NOT flip). After the index-8 near-tie flip the sequences
+diverge (different context) — expected for "equivalent, not bit-exact".
+=> Accuracy contract holds: zero flips with gap >0.5. Sole divergence = near-tie
+attention-kernel reduction-order flip (graph dev_q81 vs eager wmma).
+
+## Check 1 CONFIRMED: MTP-off decode replays an M=2 graph (dummy 2nd row)
+
+`GRIM_DECODE_GRAPH_M2=1` routes decode through `run_m2_graph_step` (decode_graph.rs:7441),
+an M=2 graph that always processes 2 rows. With MTP OFF the 2nd row is a dummy -> the
+"2.00 tok/step" and a numerics/perf difference. FIX (check 3): capture a steps=1 (M=1)
+graph for MTP-off; keep the M=2 graph only for MTP verify. Do NOT branch inside a graph.
