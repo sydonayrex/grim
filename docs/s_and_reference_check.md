@@ -394,3 +394,20 @@ below 4k rows; conv-ring / recurrent (KDA/GDL) seed at 4k; positional buffer cap
 at pos0 replayed at pos~4097; attention kv_len / current_pos. Next: bisect the context
 length where graph first diverges from eager (e.g., 64/256/1k/2k/4k) and dump the first
 diverging layer (GRIM_EAGER_PROBE) to localize KV vs conv vs positional.
+
+## Bisection: graph M=1 first diverges from eager at context >= ~1024
+
+graph vs eager, MTP off, greedy, repeat_penalty 1.1, 32 tok, prompts of growing length:
+  ~256-tok prompt : first diff idx 46 (late; both ran to the end) -> effectively equivalent
+  ~1024-tok prompt: first diff idx 2  (graph 104980 vs eager 109780; graph stops early @173)
+  ~2048-tok prompt: first diff idx 11 (both share 561,3841,13477,37550,33075,888 then split)
+  ~4k-tok prompt  : first diff idx 1  (gap 3.21, graph EOS @43 vs eager 405 tok)
+
+=> The graph M=1 decode is correct at short context (<=~256) and progressively corrupts
+   as context grows; by ~1024 it diverges at idx 2, by ~4k at idx 1 with a large gap.
+   This is a CONTEXT-DEPENDENT state bug (KV arena / positional / recurrent seed at long
+   context), NOT the attention-kernel near-tie (that only explains the short-context
+   idx-8 flip, gap 0.11).
+
+NEXT: GRIM_LAYERS_DUMP_DIR per-layer diff at ~1024 (graph g<step> vs eager e<step>) to find
+the first diverging layer -> KV vs conv vs positional. Then fix the long-context seed/positional.
