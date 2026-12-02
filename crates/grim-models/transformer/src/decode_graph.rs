@@ -3835,16 +3835,6 @@ impl Qwen35Block {
                 q_dim,
             )
             .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 split Q|gate: {e}")))?;
-            if layer_idx == 0 && std::env::var("GRIM_KDA_DEBUG").is_ok() {
-                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(&buffers.q_head_buf[layer_idx]) {
-                    let mut v = [0f32; 8];
-                    let p = r.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
-                    if p != std::ptr::null() {
-                        unsafe { grim_backend_rocm::hipMemcpy(v.as_mut_ptr() as *mut std::ffi::c_void, p, 32, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
-                        let _ = std::fs::write(format!("/tmp/qs_b{}_pos{}.bin", buffers.batch, buffers.current_pos), v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
-                    }
-                }
-            }
             // M7.1: the two halves are two FALLBACK nodes per row (no COPY arm).
             if let Some(e) = emit.as_deref_mut() {
                 for _ in 0..(2 * batch) {
@@ -3893,16 +3883,6 @@ impl Qwen35Block {
                         ],
                         &[],
                     );
-                }
-            }
-            if layer_idx == 0 && std::env::var("GRIM_KDA_DEBUG").is_ok() {
-                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(&buffers.q_head_buf[layer_idx]) {
-                    let mut v = [0f32; 8];
-                    let p = r.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
-                    if p != std::ptr::null() {
-                        unsafe { grim_backend_rocm::hipMemcpy(v.as_mut_ptr() as *mut std::ffi::c_void, p, 32, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
-                        let _ = std::fs::write(format!("/tmp/qn_b{}_pos{}.bin", buffers.batch, buffers.current_pos), v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
-                    }
                 }
             }
             if let Some(kn) = &self.attn_k_norm {
