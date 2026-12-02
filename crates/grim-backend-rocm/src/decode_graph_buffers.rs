@@ -292,6 +292,12 @@ pub struct DecodeGraphBuffers {
     pub fused_qkv_normed_scratch: Vec<RocmStorage>,
     pub fused_qkv_act_scratch: Vec<RocmStorage>,
     pub fused_qkv_out_scratch: Vec<RocmStorage>,
+    /// WI-2 rowwise attention: device `kv_len` for step0 (= base+1; step1 uses
+    /// `layer_totals`=base+2), written by the host before each replay (outside
+    /// capture). Per-row `[1, n_q]` q/attn-out scratch (flat `num_layers*2`).
+    pub attn_kvlen_step0: Vec<RocmStorage>,
+    pub attn_q_row_scratch: Vec<RocmStorage>,
+    pub attn_out_row_scratch: Vec<RocmStorage>,
     /// GRAVE Phase 4: per-layer GDN-2 buffers (`None` for softmax layers).
     /// Filled by [`DecodeGraphBuffers::allocate_gdl_layer`] — never inside
     /// capture (the Taylor-default H2D uploads + sync live there).
@@ -966,6 +972,9 @@ impl DecodeGraphBuffers {
         let mut fused_qkv_normed_scratch = Vec::with_capacity(num_layers * batch);
         let mut fused_qkv_act_scratch = Vec::with_capacity(num_layers * batch);
         let mut fused_qkv_out_scratch = Vec::with_capacity(num_layers * batch);
+        let mut attn_kvlen_step0 = Vec::with_capacity(num_layers);
+        let mut attn_q_row_scratch = Vec::with_capacity(num_layers * 2);
+        let mut attn_out_row_scratch = Vec::with_capacity(num_layers * 2);
         let mut k_arena = Vec::with_capacity(num_layers);
         let mut v_arena = Vec::with_capacity(num_layers);
         let tiering = std::env::var("GRIM_KV_TIER").ok().as_deref() == Some("1");
@@ -1226,6 +1235,27 @@ impl DecodeGraphBuffers {
                 )?);
                 fused_qkv_out_scratch.push(RocmStorage::alloc_gpu(
                     &Shape::new(vec![1, nqk + 2 * nkk]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?);
+            }
+            let u32dt = DType { arith: ArithType::U32, storage: grim_tensor::Storage::Native };
+            attn_kvlen_step0.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1]),
+                u32dt.clone(),
+                &l_dev.allocator,
+                l_dev.ordinal,
+            )?);
+            for _ in 0..2 {
+                attn_q_row_scratch.push(RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, nqk]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?);
+                attn_out_row_scratch.push(RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, nqk]),
                     dt.clone(),
                     &l_dev.allocator,
                     l_dev.ordinal,
@@ -1674,6 +1704,9 @@ impl DecodeGraphBuffers {
             fused_qkv_normed_scratch,
             fused_qkv_act_scratch,
             fused_qkv_out_scratch,
+            attn_kvlen_step0,
+            attn_q_row_scratch,
+            attn_out_row_scratch,
             gdl: (0..num_layers).map(|_| None).collect(),
             kda: (0..num_layers).map(|_| None).collect(),
             wc_split_pm: Vec::new(),

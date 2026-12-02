@@ -4497,6 +4497,71 @@ impl Qwen35Block {
                     grim_core::error::Error::Backend(format!("qkv_attention_dev_k8v4: {e}"))
                 })?;
             } else if arena_q81 {
+                // WI-2 rowwise attention (env-gated): TWO steps=1 launches (per-row
+                // kv_len) so the graph M=2 verify reproduces the eager 2x M=1 bits.
+                let rowwise_attn2 = buffers.batch.max(1) >= 2
+                    && matches!(
+                        std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
+                        Ok("1" | "true" | "on")
+                    );
+                if rowwise_attn2 {
+                    let base = layer_idx * 2;
+                    let n_q = nh as usize * hd as usize;
+                    let scale = 1.0 / (hd as f32).sqrt();
+                    let mut launches = 0u32;
+                    for t in 0..2usize {
+                        dev.copy_slice_range(
+                            &buffers.attn_q_row_scratch[base + t],
+                            0,
+                            &buffers.q_head_buf[layer_idx],
+                            t * n_q,
+                            n_q,
+                        )
+                        .map_err(|e| grim_core::error::Error::Backend(format!("attn rowwise q copy: {e}")))?;
+                        let kv_src: &RocmStorage = if t == 0 {
+                            &buffers.attn_kvlen_step0[layer_idx]
+                        } else {
+                            &buffers.layer_totals[layer_idx]
+                        };
+                        grim_backend_rocm::launch_qkv_attention_dev_batch_q81(
+                            dev,
+                            &buffers.attn_q_row_scratch[base + t],
+                            &buffers.k_arena[layer_idx],
+                            &buffers.v_arena[layer_idx],
+                            &buffers.attn_out_row_scratch[base + t],
+                            &buffers.attn_max_buf[layer_idx],
+                            &buffers.attn_sum_buf[layer_idx],
+                            kv_src,
+                            nh as u32,
+                            nkv as u32,
+                            hd as u32,
+                            1,
+                            1,
+                            scale,
+                            0,
+                            0.0,
+                            buffers.attn_dummy_for(dev.ordinal()),
+                            0,
+                            0,
+                            buffers.attn_dummy_for(dev.ordinal()),
+                            0,
+                            eff_batch,
+                            arena_slot_stride,
+                            buffers.kv_ring,
+                        )
+                        .map_err(|e| grim_core::error::Error::Backend(format!("qkv_attention_dev_q81 rowwise: {e}")))?;
+                        dev.copy_slice_range(
+                            &buffers.attn_out_buf[layer_idx],
+                            t * n_q,
+                            &buffers.attn_out_row_scratch[base + t],
+                            0,
+                            n_q,
+                        )
+                        .map_err(|e| grim_core::error::Error::Backend(format!("attn rowwise out copy: {e}")))?;
+                        launches += 1;
+                    }
+                    eprintln!("[rowwise-graph] attn2 layer {layer_idx} rows=2 launches={launches}");
+                } else {
                 grim_backend_rocm::launch_qkv_attention_dev_batch_q81(
                     dev,
                     &buffers.q_head_buf[layer_idx],
@@ -4528,6 +4593,7 @@ impl Qwen35Block {
                         "qkv_attention_dev_q81: {e}"
                     ))
                 })?;
+                }
             } else {
                 grim_backend_rocm::launch_qkv_attention_dev_batch(
                     dev,
@@ -7164,6 +7230,19 @@ impl Qwen35 {
         }
 
         let pos = graph.buffers.current_pos;
+        // WI-2 rowwise attention: step0 kv_len = base+1 (device step-state, written
+        // here OUTSIDE capture so the captured launch reads a live value).
+        if matches!(
+            std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
+            Ok("1" | "true" | "on")
+        ) {
+            let kv0 = (pos + 1) as u32;
+            for buf in graph.buffers.attn_kvlen_step0.iter() {
+                let r = as_rocm(buf).unwrap();
+                dev.write_f32_into_async(r, &[f32::from_bits(kv0)])
+                    .map_err(|e| grim_core::error::Error::Backend(format!("attn kvlen step0 write: {e}")))?;
+            }
+        }
         if !graph.kv_append_node.is_null() {
             let _ = graph.update_kv_pos_params(std::ptr::null());
         }
