@@ -62,11 +62,11 @@ This is the largest remaining item; it must land in small, individually GPU-vali
 - Step 2 (1876c5fe): env-gated per-row `ssm_out` emit (scratch + captured copies, fixed offsets,
   launch counter). Fires (launches=2) but graph CLI gate first-diff UNCHANGED → ssm_out already
   bit-exact in graph; NOT the seed.
-- **Seed = attention `kv_len`, frozen-arg class (§10.4).** `launch_attention_ring(k_arena,
-  pos: u32, max_ctx, ring)` (decode_graph_buffers.rs:4308) → `launch_qkv_gemv_ring(..., pos, ...)`
-  takes `pos` **by value** — baked into the captured launch at the capture position. The M=2 verify
-  window's two steps therefore share one frozen `pos`; on replay the kv_len is stale. Fix: a device
-  step-state `pos` buffer in `DecodeGraphBuffers`, written by the host before each replay (OUTSIDE
-  capture), read by the attention kernel via a device pointer instead of the frozen `pos` arg.
-- Next: add the device `pos` step-state buffer + host per-replay write + kernel read; then the
-  attention linears (`attn_out`, `attn_qkv`, `alpha`) rowwise; re-run the graph gate.
+- **CORRECTION — the prior "frozen pos" seed claim (3a368b9d) is WRONG.** `launch_qkv_gemv_ring`
+  (decode_graph_buffers.rs) is a **validation stub**: it computes `ring.row(pos)`, bounds-checks
+  `row < max_ctx`, returns `Ok` — it launches NO kernel. `launch_attention_ring` just calls it.
+  So the frozen `pos` arg is only a bounds check, not the attention kv_len. The real attention
+  kernel launch in the graph path is elsewhere (captured-graph nodes from `forward_capture`, or
+  the M2 interpreter) and is NOT yet localized. The seed is still unconfirmed in the graph path.
+- Next: find the REAL attention launch in the graph capture/replay (not the ring validator), then
+  determine the per-step kv_len source; only then wire rowwise attention + linears.
