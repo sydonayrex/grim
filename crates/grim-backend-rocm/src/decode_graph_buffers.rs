@@ -2817,7 +2817,6 @@ impl DecodeGraphBuffers {
                 .copied()
                 .unwrap_or(dev.ordinal);
             let _guard = crate::device::util::DeviceGuard::set(ord as i32);
-            let stream = crate::RocmDevice::shared(ord).active_stream();
             if layer_idx >= self.sc_state.len() {
                 return Err(Error::Backend(format!(
                     "seed_conv_rings_from_device: layer {layer_idx} >= {} sc rings",
@@ -2832,13 +2831,14 @@ impl DecodeGraphBuffers {
                 .device_ptr_u64()
                 .ok_or_else(|| Error::Backend("seed_conv_rings_from_device: no dst ptr".into()))?
                 as *mut c_void;
+            let astream = crate::RocmDevice::shared(ord).active_stream();
             let res: crate::HipErrorT = unsafe {
                 crate::hipMemcpyAsync(
                     dst,
                     sd.dev_ring as *const c_void,
                     n_elem * 4,
                     HipMemcpyKind::DeviceToDevice,
-                    stream,
+                    astream,
                 )
             };
             if res != crate::hipSuccess {
@@ -2847,8 +2847,9 @@ impl DecodeGraphBuffers {
                 )));
             }
         }
+        // WI-2: sync the COPY's stream (per-layer active_stream), not the device default.
         for ord in 0..2 {
-            let _ = crate::RocmDevice::shared(ord).synchronize();
+            let _ = unsafe { crate::hipStreamSynchronize(crate::RocmDevice::shared(ord).active_stream()) };
         }
         Ok(())
     }
