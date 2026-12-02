@@ -286,6 +286,12 @@ pub struct DecodeGraphBuffers {
     /// Per-layer fused-QKV output staging ([n_q + 2*n_kv] F32); the three
     /// Q/K/V slices are D2D-copied into `q/k/v_buf`.
     pub fused_qkv_out: Vec<RocmStorage>,
+    /// WI-2 rowwise fused-QKV scratch (flat `num_layers*batch`): per-row f32
+    /// `[1,hidden]` normed input, u8 `[1,(hidden/32)*36]` q8_1 codes, f32
+    /// `[1,nqk+2*nkk]` output — so the graph M=2 verify runs fused QKV as M=1.
+    pub fused_qkv_normed_scratch: Vec<RocmStorage>,
+    pub fused_qkv_act_scratch: Vec<RocmStorage>,
+    pub fused_qkv_out_scratch: Vec<RocmStorage>,
     /// GRAVE Phase 4: per-layer GDN-2 buffers (`None` for softmax layers).
     /// Filled by [`DecodeGraphBuffers::allocate_gdl_layer`] — never inside
     /// capture (the Taylor-default H2D uploads + sync live there).
@@ -957,6 +963,9 @@ impl DecodeGraphBuffers {
         let mut sc_y = Vec::with_capacity(if sc_layers { num_layers } else { 0 });
         let mut sc_state = Vec::with_capacity(if sc_layers { num_layers } else { 0 });
         let mut fused_qkv_out = Vec::with_capacity(num_layers);
+        let mut fused_qkv_normed_scratch = Vec::with_capacity(num_layers * batch);
+        let mut fused_qkv_act_scratch = Vec::with_capacity(num_layers * batch);
+        let mut fused_qkv_out_scratch = Vec::with_capacity(num_layers * batch);
         let mut k_arena = Vec::with_capacity(num_layers);
         let mut v_arena = Vec::with_capacity(num_layers);
         let tiering = std::env::var("GRIM_KV_TIER").ok().as_deref() == Some("1");
@@ -1200,6 +1209,28 @@ impl DecodeGraphBuffers {
                 &l_dev.allocator,
                 l_dev.ordinal,
             )?);
+            let u8dt = DType { arith: ArithType::U8, storage: grim_tensor::Storage::Native };
+            let q81_row_bytes = (hidden_size / 32) * 36;
+            for _ in 0..batch {
+                fused_qkv_normed_scratch.push(RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, hidden_size]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?);
+                fused_qkv_act_scratch.push(RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, q81_row_bytes]),
+                    u8dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?);
+                fused_qkv_out_scratch.push(RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, nqk + 2 * nkk]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?);
+            }
             // GRAVE Phase 1: KV arena element dtype follows GRIM_F16_KV so
             // the kv_append/attention kernels' f16 flag matches the storage.
             //
@@ -1640,6 +1671,9 @@ impl DecodeGraphBuffers {
             act_q81_buf,
             act_fp8_pad_buf,
             fused_qkv_out,
+            fused_qkv_normed_scratch,
+            fused_qkv_act_scratch,
+            fused_qkv_out_scratch,
             gdl: (0..num_layers).map(|_| None).collect(),
             kda: (0..num_layers).map(|_| None).collect(),
             wc_split_pm: Vec::new(),
