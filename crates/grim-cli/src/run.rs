@@ -812,7 +812,12 @@ fn try_graph_decode_step(
                                 .map_err(|e| format!("conv export: {e}"))?;
                             let any_host_conv = conv_seeds.iter().filter(|s| s.is_some()).count();
                             eprintln!("[seed-summary] found {any_host_conv} conv_host_seeds");
-                            if !conv_seeds.is_empty() {
+                            // WI-2 FIX: only host-seed when there were NO device seeds.
+                            // D2D prefill writes conv_state_dev and leaves the host mirror
+                            // STALE (zeros); running seed_conv_rings after the device seed
+                            // clobbers the good device ring with zeros -> graph conv reads
+                            // zeros and diverges from eager at long context.
+                            if any_conv == 0 && !conv_seeds.is_empty() {
                                 $g.buffers
                                     .seed_conv_rings(&conv_seeds)
                                     .map_err(|e| format!("conv seed: {e}"))?;
@@ -826,6 +831,32 @@ fn try_graph_decode_step(
                                 $g.buffers
                                     .seed_kda_state_from_eager(&dev, &kda_seeds)
                                     .map_err(|e| format!("kda seed: {e}"))?;
+                            }
+                            if let Ok(base) = std::env::var("GRIM_LAYERS_DUMP_DIR") {
+                                if !base.is_empty() {
+                                    let rd = format!("{base}/ref");
+                                    let _ = std::fs::create_dir_all(&rd);
+                                    unsafe {
+                                        if let Some(s0) = conv_dev_seeds.get(0).and_then(|s| s.as_ref()) {
+                                            let mut v = vec![0f32; 122880 / 4];
+                                            grim_backend_rocm::hipMemcpy(v.as_mut_ptr() as *mut std::ffi::c_void, s0.dev_ring as *const std::ffi::c_void, 122880, grim_backend_rocm::HipMemcpyKind::DeviceToHost);
+                                            let _ = std::fs::write(format!("{rd}/ref_sc0.bin"), v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+                                        }
+                                        if let Some(k0) = kda_seeds.get(0).and_then(|s| s.as_ref()) {
+                                            let mut v = vec![0f32; 3145728 / 4];
+                                            grim_backend_rocm::hipMemcpy(v.as_mut_ptr() as *mut std::ffi::c_void, k0.kda_state as *const std::ffi::c_void, 3145728, grim_backend_rocm::HipMemcpyKind::DeviceToHost);
+                                            let _ = std::fs::write(format!("{rd}/ref_kda0.bin"), v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+                                        }
+                                        if let Ok(r) = grim_backend_rocm::device::util::as_rocm(&$g.buffers.sc_state[0]) {
+                                            if let Ok(b) = r.copy_to_host() { let _ = std::fs::write(format!("{rd}/graph_sc0_postseed.bin"), &b); }
+                                        }
+                                        if let Some(k0) = $g.buffers.kda[0].as_ref() {
+                                            if let Ok(r) = grim_backend_rocm::device::util::as_rocm(&k0.state) {
+                                                if let Ok(b) = r.copy_to_host() { let _ = std::fs::write(format!("{rd}/graph_kda0_postseed.bin"), &b); }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             Ok(())
                         })()
@@ -1000,7 +1031,8 @@ fn try_graph_decode_step(
                         .map_err(|e| format!("conv export: {e}"))?;
                     let any_host_conv = conv_seeds.iter().filter(|s| s.is_some()).count();
                     eprintln!("[seed-summary-postcapture] found {any_host_conv} conv_host_seeds");
-                    if !conv_seeds.is_empty() {
+                    // WI-2 FIX: only host-seed when there were NO device seeds (stale mirror).
+                    if any_conv == 0 && !conv_seeds.is_empty() {
                         $g.buffers
                             .seed_conv_rings(&conv_seeds)
                             .map_err(|e| format!("conv seed: {e}"))?;
