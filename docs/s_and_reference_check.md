@@ -214,3 +214,18 @@ the conv KERNEL reads `sc_state` with a different layout/stride than eager reads
 Next: dump sc_state (graph) and conv_state_dev (eager) right BEFORE the conv at layer 0 pos 7
 (pre-conv, replay-time), compare bytes + interpretation. If bytes equal but conv_out differs ->
 kernel stride/layout. If bytes differ -> state mutated post-seed.
+
+## COMPLETE ROOT CAUSE: graph sc_state is ZERO (conv ring unseeded)
+
+Pre-conv dump, layer 0 pos 7: graph `sc_state` = ALL ZEROS (0.0 x 30720), eager
+`conv_state` = real ring (1.68, 2.52, ...), max|Δ|=28.89, both 122880 bytes.
+So the graph conv ring is UNSEEDED. `seed_conv_rings_from_device` never ran because
+`eager_conv_device_seed_sources` returned None (the `if any(Some)` gate skipped the
+copy) -- likely as_rocm() fails on conv_state_dev (RocmStorageView, not RocmStorage)
+or device_ptr_u64() is None at seed time. The conv reads zeros -> conv_out 29.15 ->
+ssm_state 9.92 -> step-1 token flip (graph 550 vs eager 248068).
+
+FIX: make eager_conv_device_seed_sources return the conv_state_dev pointer (handle the
+View type / use the raw device_ptr), so seed_conv_rings_from_device populates sc_state.
+Then sc_state == conv_state -> conv_out 0 -> ssm_state 0 -> reference check green.
+This is the complete chain; no other op is the seed.

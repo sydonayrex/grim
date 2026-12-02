@@ -7260,6 +7260,18 @@ impl Qwen35 {
             .buffers
             .write_layer_totals(pos)
             .map_err(|e| grim_core::error::Error::Backend(format!("write layer totals: {e}")))?;
+        // WI-2 pre-conv state dump (graph, before replay): sc_state going IN.
+        if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
+            if !dir.is_empty() {
+                if let Some(sc) = graph.buffers.sc_state.get(0) {
+                    if let Ok(r) = as_rocm(sc) {
+                        if let Ok(b) = r.copy_to_host() {
+                            let _ = std::fs::write(format!("{dir}/pre_graph_sc_p{pos}.bin"), &b);
+                        }
+                    }
+                }
+            }
+        }
         if std::env::var("GRIM_GRAPH_TRACE").is_ok() {
             eprintln!("[graph-trace] executing graph.replay() pos={pos}");
         }

@@ -6172,6 +6172,16 @@ fn gated_delta_net_forward_d2d(
         drop(keep);
         (out_storage, Box::new(grim_backend_rocm::RocmHandle::new(None)) as Box<dyn grim_tensor::backend::ComputeHandle>)
     } else {
+        // WI-2 pre-conv state dump (eager): conv_state going IN.
+        if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
+            if !dir.is_empty() {
+                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(conv_state.as_ref()) {
+                    if let Ok(b) = r.copy_to_host() {
+                        let _ = std::fs::write(format!("{dir}/pre_eager_sc_p{:06}.bin", cache.current_pos), &b);
+                    }
+                }
+            }
+        }
         dev.short_conv1d_causal_step(
             qkv.storage().as_ref(),
             conv_w.storage().as_ref(),
