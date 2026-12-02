@@ -1822,6 +1822,20 @@ impl SpeculativeCausalLm {
                             }
                             // ALWAYS replay the draft so row1 = the draft's own
                             // logits (the penalty-aware verify decides accept/reject).
+                            if std::env::var_os("GRIM_M1_STATE").is_some() {
+                                let sc = &g.buffers.sc_state[0];
+                                let kd = g.buffers.kda[0].as_ref().map(|k| &k.state);
+                                use grim_tensor::BackendStorage as _;
+                                let mut sc4 = [0f32; 4];
+                                if let Some(p) = sc.device_ptr() {
+                                    unsafe { grim_backend_rocm::hipMemcpy(sc4.as_mut_ptr() as *mut std::ffi::c_void, p as *const std::ffi::c_void, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                                }
+                                eprintln!(
+                                    "[m1state] cursor={} base={} sc4={:?} kda_len={}",
+                                    g.buffers.current_pos, base_tok, sc4,
+                                    kd.map(|k| k.shape().elem_count()).unwrap_or(0)
+                                );
+                            }
                             if verify_len >= 1 {
                                 qwen.forward_replay(g, d0)?;
                                 g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
