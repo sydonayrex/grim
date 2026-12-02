@@ -372,3 +372,25 @@ steps=2 tiling to remove for M=1. No code change needed for check 1.
 MTP-off is flat ~13 tok/s, 1.00 tok/step at all lengths (no collapse). Because M=1 is
 already single-launch, there is no "before/after" delta for the MTP-off path; these are
 the figures the Ollama comparison should cite for grim MTP-off.
+
+## Check 4 gate — RED at long context (graph M=1 state corrupts at ~4k)
+
+Base prompt (~7 tok ctx), 96 tok, greedy, repeat_penalty 1.1:
+  MTP-off 16.0 tok/s (1.00/step); MTP-on 23.9 tok/s (1.76/step, accept 75.9%).
+  First diff idx=7: off=421 on=1429 (step-7 gap 0.28 near-tie) -> equivalent.
+Repetitive prompt ("apple x10"), 96 tok: MTP-off == MTP-on IDENTICAL for 96 tokens.
+Long prompt (~4k tok ctx), 96 tok:
+  MTP-off graph hits EOS @43; MTP-on 99 tok (accept 66.1%).
+  REFERENCE ARM FAILS: graph MTP-off != eager MTP-off. First diff idx=1:
+    graph=13477, eager=198. graph top-2 @idx1 = 13477:12.8407, 6713:9.6307 -> GAP 3.21
+    (LARGE, not a near-tie); eager's 198 not in graph top5. eager runs 405 tok, graph 44.
+  => The graph M=1 decode is CORRECT at short context (base: 8 tok identical, near-tie
+     flip @idx8) but BROKEN at ~4k context (state corruption -> large-gap divergence @idx1).
+
+## Root cause to chase (long-context graph breakage)
+Short-context graph==eager; 4k graph diverges with a LARGE gap -> the graph's per-step
+state at long context is wrong. Candidates: KV arena seeding/zero-copy adoption capped
+below 4k rows; conv-ring / recurrent (KDA/GDL) seed at 4k; positional buffer captured
+at pos0 replayed at pos~4097; attention kv_len / current_pos. Next: bisect the context
+length where graph first diverges from eager (e.g., 64/256/1k/2k/4k) and dump the first
+diverging layer (GRIM_EAGER_PROBE) to localize KV vs conv vs positional.

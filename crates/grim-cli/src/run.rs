@@ -3715,6 +3715,21 @@ pub async fn cmd_run(
             tps,
             bw_str
         );
+        if mtp_mode != "off" {
+            let depth: f64 = std::env::var("GRIM_MTP_DEPTH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1.0);
+            let accepted_per_step = (tok_per_step - 1.0).max(0.0);
+            let accept_rate = accepted_per_step / depth;
+            eprintln!(
+                "[grim] MTP accept rate: {:.1}% (accepted/step={:.2}, depth={}, tok/step={:.2})",
+                accept_rate * 100.0,
+                accepted_per_step,
+                depth as usize,
+                tok_per_step
+            );
+        }
     }
     let final_launches = if let Device::Rocm(ord) = device {
         grim_backend_rocm::RocmDevice::new(ord)
