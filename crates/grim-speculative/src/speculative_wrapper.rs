@@ -2054,7 +2054,9 @@ impl SpeculativeCausalLm {
                     }
                     let t_d0 = std::time::Instant::now();
                     let mut chained = false;
-                    if draft_chain_enabled() && session.sampling_greedy() {
+                    if draft_chain_enabled() && session.sampling_greedy()
+                        && !Self::m1_verify_enabled()
+                    {
                         let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                         chained = mtp
                             .enqueue_chained_draft(&mut g_guard, session, &batched_input, &batched_positions, &emitted_logits)
