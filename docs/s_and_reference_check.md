@@ -296,3 +296,12 @@ So seed_conv_rings_from_device DOES populate sc_state. But the pre-conv dump
 buffers are RECREATED between the seed (run.rs:850/1022) and forward_replay_q.
 FIX: seed the FINAL graph (after the last get_or_create_decode_graph), or re-seed
 whenever the buffers change. Then the conv reads the seeded buffer -> conv_out 0.
+
+## graph.stream sync: sc_state STILL zero
+
+Copy lands (dst_first4 non-zero), same ptr, graph.stream synced, yet pre-conv/conv
+read zero. The async copy's data is not visible to the replay even with the copy's
+stream synced. This is a deep visibility issue (the copy's dst mapping vs the
+replay's read). NEXT: D2H read of sc_state immediately before the conv (not at the
+pre-conv dump) to see if the conv sees the data; if not, the replay reads a
+different physical mapping.
