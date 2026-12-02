@@ -515,3 +515,16 @@ genuinely wrong at long context (short-ctx M=2==M=1 passes). Suspects: the M=2 W
 buffer/offset, or a batch-dependent norm in the fused_qkv. All other state ruled out
 (KV 0.0, kv_len same, rowwise off=same, KDA/conv seed correct, token_ids row0 same,
 layer_input row0 same). This is the deepest localization of the M=2 long-context divergence.
+
+## PINPOINTED: q_buf identical, split kernel correct -> Q-norm (rms_norm_into) batch=2
+
+q_buf[0] (fused_qkv output, pre-split) M=1 vs M=2 max|d|=0.000 (IDENTICAL).
+grim_split_2d_halves kernel is CORRECT (r=idx/half_cols, src_base=r*2*half_cols; row0
+= src[0..half_cols] for any rows).
+q_head_buf[0] (post-split + Q-norm) M=1 vs M=2 max|d|=1.917 (DIFFERENT).
+attn_q_norm is present (Qwen3.8 QK-norm, RmsNorm over [batch*nh, hd]).
+=> The ONLY op between identical q_buf and different q_head_buf is rms_norm_into
+   (the split is proven correct). The batch=2 Q-norm likely reduces across the WRONG
+   axis (global vs per-row), so row0's norm includes row1 -> row0 Q wrong -> M=2 row0
+   logits wrong (271 vs 198). FIX: make rms_norm_into reduce per-row for batch>1
+   (or skip the in-graph Q-norm for M=2 and apply per-row M=1 norm).
