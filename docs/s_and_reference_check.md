@@ -87,3 +87,10 @@ max-tokens 2, pos 7 (after first decode):
   the M=1 graph differs from eager — NOT attention, NOT the linears, NOT kv_len.
 - Next: inspect the layer-0 KDA step graph kernel(s) vs the eager KDA step; fix the state update
   so MTP-off graph M=1 == eager, then re-run the reference check + full gate.
+
+## Layout ruled out — layer-0 KDA divergence is real math
+
+graph `kda[0].state` and eager `ssm_state_dev[0]` are both 3145728 bytes (batch=1, no batch-dim
+artifact). First floats differ (graph -4.97e-5 vs eager 1.84e-4). So the layer-0 max|Δ|=9.92 is a
+**real math divergence** in the KDA recurrent state update (conv / gated-delta scan / head-norm),
+not a layout difference. Next: diff `forward_graph_recurrent_kda` (graph) vs the eager KDA step.
