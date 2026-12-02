@@ -258,6 +258,9 @@ pub struct SpeculativeCausalLm {
     /// Optional m=2 DecodeGraph for 1-pass batched NativeMtp.
     #[allow(dead_code)]
     graph_m2: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// WI-2 M=1-verify: the CLI's seeded M=1 DecodeGraph, threaded here so the
+    /// base row can be served by forward_replay (bit-exact) instead of the M=2 graph.
+    graph_m1: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// Optional adaptive `may_verify` gate (`GRIM_SPEC_MAY_VERIFY=1`, default OFF).
     may_verify: Option<Mutex<crate::may_verify::MayVerifyGate>>,
 }
@@ -289,6 +292,17 @@ pub trait SpeculativeVerifier: Send + Sync {
 }
 
 impl SpeculativeCausalLm {
+    /// WI-2 M=1-verify: thread the CLI's seeded M=1 DecodeGraph into the wrapper.
+    pub fn set_graph_m1(&self, g: Box<dyn std::any::Any + Send>) {
+        *self.graph_m1.lock().unwrap_or_else(|e| e.into_inner()) = Some(g);
+    }
+    /// Whether the M=1-graph verify path is enabled (GRIM_MTP_M1_VERIFY).
+    pub fn m1_verify_enabled() -> bool {
+        matches!(
+            std::env::var("GRIM_MTP_M1_VERIFY").as_deref(),
+            Ok("1") | Ok("true") | Ok("on")
+        )
+    }
     /// Construct with a plain autoregressive fallback strategy.
     pub fn plain(target: Box<dyn CausalLm>) -> Self {
         Self {
@@ -314,6 +328,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
+            graph_m1: Mutex::new(None),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
         }
@@ -367,6 +382,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
+            graph_m1: Mutex::new(None),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
         }
@@ -397,6 +413,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
+            graph_m1: Mutex::new(None),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
         }
