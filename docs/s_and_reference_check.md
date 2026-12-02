@@ -280,3 +280,10 @@ the active-stream sync. The conv-ring seed is not landing in the buffer the conv
 NEXT: the copy must be on the graph's REPLAY stream (graph.stream), not active_stream, or
 the replay must wait on the seed's completion event. Pass graph.stream into
 seed_conv_rings_from_device (or record+wait an event) so the copy is ordered before replay.
+
+## graph.stream copy: res=0, src non-zero, same ptr -> sc_state STILL zero
+
+After passing graph.stream, sc_state reads zero (graph0=0.0), conv_out 29.15,
+q_buf 0.0. The copy (graph.stream) res=0 but data not visible. Next: D2H read
+of dst immediately after the copy to see if it lands; if it does, the pre-conv
+dump/conv read a different mapping.
