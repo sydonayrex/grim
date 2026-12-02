@@ -3385,10 +3385,12 @@ pub async fn cmd_run(
                 let rows = if dims.len() == 2 { dims[0] } else { 1 };
                 let use_multi = !is_prefill && emitted > 1 && rows >= emitted && (logits.shape().elem_count() % vocab == 0);
 
-                if logprobs > 0 && !use_multi {
+                if logprobs > 0 {
                     let logits_vec = logits.to_vec_f32()?;
-                    let last_start = logits_vec.len().saturating_sub(vocab);
-                    let last = &logits_vec[last_start..];
+                    // For the multi-row (verify) path, report ROW 0 (the committed
+                    // base) so per-step top-2 gaps are available for every decode.
+                    let last_start = if use_multi { 0 } else { logits_vec.len().saturating_sub(vocab) };
+                    let last = &logits_vec[last_start..last_start + vocab];
                     let mx = last.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let sumexp: f64 = last.iter().map(|&v| ((v - mx) as f64).exp()).sum();
                     let lse = mx as f64 + sumexp.ln();
