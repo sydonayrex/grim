@@ -259,3 +259,14 @@ get_or_create_decode_graph is called AGAIN in the decode loop (new buffers), and
 FIX: seed AFTER the final get_or_create_decode_graph (the graph used for replay), or re-seed
 when the buffers change. Then sc_state != 0 -> conv_out 0 -> reference check green.
 This is the complete, confirmed root cause (pointer-level proof).
+
+## Pointer MATCH, copy res=0 -> stream ordering (active_stream vs graph stream)
+
+Same run: conv-replay sc_state ptr = 0x7fd1b2f8f000, conv-seed dst = 0x7fd1b2f8f000
+(140538627551232). SAME buffer, copy res=0 (success), 122880 bytes. So buffer
+recreation was NOT the cause. The seed copy runs on `active_stream()`
+(decode_graph_buffers.rs:2820) while the replay uses `graph.stream`; the pre-conv dump
+(and the conv) read sc_state before the async copy lands -> zeros. seed_conv_rings_from_device
+syncs the DEVICE (2850) but the copy is on active_stream. FIX: run the conv-ring seed copy
+on the graph's stream (pass graph.stream) OR hipStreamSynchronize(active_stream) after the
+seed, before the replay. Then sc_state != 0 -> conv_out 0 -> reference check green.
