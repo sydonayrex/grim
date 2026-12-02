@@ -70,3 +70,19 @@ This is the largest remaining item; it must land in small, individually GPU-vali
   the M2 interpreter) and is NOT yet localized. The seed is still unconfirmed in the graph path.
 - Next: find the REAL attention launch in the graph capture/replay (not the ring validator), then
   determine the per-step kv_len source; only then wire rowwise attention + linears.
+
+## Correct localization (real attention found)
+
+- **Real attention** = `launch_qkv_attention_dev_batch_q81` (decode_graph.rs ~4451, Q8_1 arena).
+  It reads `kv_len` from `buffers.layer_totals[layer_idx]` (a DEVICE buffer) + `steps`, `eff_batch`
+  — already **per-step**, NOT a frozen arg. So the graph attention is correct; the frozen-pos
+  theory is fully dead.
+- **Residual seed = the linears** on batch=2 kernels:
+  - `attn_out` (`wo`): `emit_linear_dedup(attn_out_buf[layer] → norm_buf[layer], wo.weight())`
+    (decode_graph.rs ~4576).
+  - `attn_qkv`: the wq/wk/wv (or fused_qkv) projection earlier in the block.
+  - `alpha`: GDN `ssm_alpha` in `forward_graph_recurrent_projections`.
+- **Next wiring step**: per-row (M=1) `attn_out` via scratch + captured copies (same pattern as
+  ssm_out), then `attn_qkv`, then `alpha`; re-run the graph CLI token gate. Each needs per-row
+  scratch buffers (attn scratch in `DecodeGraphBuffers`; alpha scratch in `KdaLayerBuffers` already
+  added).
