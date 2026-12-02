@@ -1712,25 +1712,74 @@ impl SpeculativeCausalLm {
                     batch_toks.extend_from_slice(&draft_block.tokens[..verify_len]);
                     if Self::m1_verify_enabled() {
                         let mut g1 = self.graph_m1.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(g) = g1.as_mut() {
-                            use grim_models_transformer::DecodeGraphModel as _;
-                            let qwen = self
-                                .target
-                                .as_any()
-                                .downcast_ref::<grim_models_transformer::Qwen35>()
-                                .ok_or_else(|| {
-                                    grim_core::error::Error::Backend("not Qwen35".into())
-                                })?;
-                            let vocab = qwen.cfg.vocab_size;
-                            qwen.forward_replay(g, base_tok)?;
-                            let t = Self::m1_verify_logits(g, vocab)?;
-                            log_verify_path_once(MtpVerifyPath::GraphM1);
-                            Ok(t)
-                        } else {
-                            log_verify_path_once(MtpVerifyPath::EagerDraftRows);
-                            self.target
-                                .forward(session, &batched_input, &batched_positions, adapters)
+                        use grim_models_transformer::DecodeGraphModel as _;
+                        let inner: &dyn CausalLm = self
+                            .target
+                            .as_any()
+                            .downcast_ref::<crate::qwen35_mtp_adapter::Qwen35MtpAdapter>()
+                            .map(|a| a.inner().as_ref())
+                            .unwrap_or(&*self.target);
+                        let qwen = inner
+                            .as_any()
+                            .downcast_ref::<grim_models_transformer::Qwen35>()
+                            .ok_or_else(|| {
+                                grim_core::error::Error::Backend("not Qwen35".into())
+                            })?;
+                        let vocab = qwen.cfg.vocab_size;
+                        if g1.is_none() {
+                            // Create + seed + capture the M=1 graph from the session.
+                            let kv_cap: usize = std::env::var("GRIM_KV_CACHE_LEN")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .filter(|&n| n >= 64)
+                                .unwrap_or(4096);
+                            let base_pos = session.current_pos() as u32;
+                            let mut g = qwen.get_or_create_decode_graph(kv_cap, 1).map_err(|e| {
+                                grim_core::error::Error::Backend(format!("m1 graph: {e}"))
+                            })?;
+                            // Warmup BEFORE seed (their state writes are discarded by the seed).
+                            let _ = qwen.forward_capture(&mut g, base_tok);
+                            let _ = qwen.forward_capture(&mut g, base_tok);
+                            let dev = grim_backend_rocm::RocmDevice::shared(0);
+                            let srcs = qwen
+                                .eager_kv_seed_sources(session, base_pos)
+                                .map_err(|e| grim_core::error::Error::Backend(format!("m1 kv seed: {e}")))?;
+                            g.buffers
+                                .seed_kv_arena_from_eager(&dev, &srcs)
+                                .map_err(|e| grim_core::error::Error::Backend(format!("m1 kv: {e}")))?;
+                            let conv = qwen
+                                .eager_conv_device_seed_sources(session)
+                                .map_err(|e| grim_core::error::Error::Backend(format!("m1 conv: {e}")))?;
+                            if conv.iter().any(|s| s.is_some()) {
+                                g.buffers
+                                    .seed_conv_rings_from_device(&dev, &conv)
+                                    .map_err(|e| grim_core::error::Error::Backend(format!("m1 conv seed: {e}")))?;
+                            }
+                            let kda = qwen
+                                .eager_kda_seed_sources(session)
+                                .map_err(|e| grim_core::error::Error::Backend(format!("m1 kda: {e}")))?;
+                            if !kda.is_empty() {
+                                g.buffers
+                                    .seed_kda_state_from_eager(&dev, &kda)
+                                    .map_err(|e| grim_core::error::Error::Backend(format!("m1 kda seed: {e}")))?;
+                            }
+                            g.buffers.current_pos = base_pos;
+                            if g.begin_capture().is_ok() {
+                                let ok = qwen.forward_capture(&mut g, base_tok).is_ok();
+                                let _ = g.end_capture();
+                                if !ok {
+                                    return Err(grim_core::error::Error::Backend(
+                                        "m1 capture failed".into(),
+                                    ));
+                                }
+                            }
+                            *g1 = Some(g);
                         }
+                        let g = g1.as_mut().unwrap();
+                        qwen.forward_replay(g, base_tok)?;
+                        let t = Self::m1_verify_logits(g, vocab)?;
+                        log_verify_path_once(MtpVerifyPath::GraphM1);
+                        Ok(t)
                     } else {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                     match mtp.forward_m2_graph(&mut g_guard, session, &batch_toks, base_pos) {
