@@ -680,7 +680,15 @@ fn try_graph_decode_step(
         return None;
     }
 
-    let graph_model: &dyn DecodeGraphModel = match resolve_graph_model(model) {
+    let m1_early_adopt = std::env::var_os("GRIM_MTP_M1_VERIFY").is_some();
+    let graph_model: &dyn DecodeGraphModel = match if m1_early_adopt {
+        // WI-2 M=1 verify: unwrap the speculative wrapper to the inner Qwen35 so
+        // the M=1 graph is adopted at step 1, before the MTP draft machinery
+        // touches the session KV (the wrapper then reuses this adopted graph).
+        resolve_graph_model_inner(model, true)
+    } else {
+        resolve_graph_model(model)
+    } {
         Some(m) => m,
         None => {
             if step == 0 {
@@ -948,6 +956,11 @@ fn try_graph_decode_step(
                 }
                 *graph = Some(g);
                 graph_retry.note_success();
+                if m1_early_adopt {
+                    // The wrapper owns decode from here; it reuses this adopted
+                    // graph via graph_m1 (no copy seed). Never replay here.
+                    return None;
+                }
                 if !any_adopted && !graph_model.kv_seeding_is_model_internal() {
                     // The capture bracket only RECORDS — it does not execute — so
                     // the capture-step token never entered graph state. The eager
