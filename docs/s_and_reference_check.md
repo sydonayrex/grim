@@ -411,3 +411,20 @@ graph vs eager, MTP off, greedy, repeat_penalty 1.1, 32 tok, prompts of growing 
 
 NEXT: GRIM_LAYERS_DUMP_DIR per-layer diff at ~1024 (graph g<step> vs eager e<step>) to find
 the first diverging layer -> KV vs conv vs positional. Then fix the long-context seed/positional.
+
+## Per-layer localization @~893 ctx: layer 0 (recurrent) state diverges
+
+GRIM_LAYERS_DUMP_DIR graph g3 (pos893) vs eager grim_lres_dec_p000893_<l>:
+  layer0 INPUT (graph_lin_00) vs eager emb: max|d|=0.08  (embedding OK)
+  layer0 OUTPUT (graph_lres_00) vs eager:     max|d|=4.175 (DIVERGES)
+  all 64 layers diverge (growing 4->100 by l63).
+=> The embedding/position is correct; the divergence STARTS INSIDE layer 0.
+   full_attention_interval=4, is_full_attention=(l+1)%4==0 -> layer 0 is a
+   RECURRENT (KDA/ShortConv) layer. So the recurrent-state SEED (conv-ring
+   sc_state and/or KDA state) is wrong at long context (works @7, breaks @893).
+   The earlier conv-ring sc_state=zero was a capture artifact; the REAL bug is
+   the recurrent-state seed VALUE at long context (KDA state is history-dependent).
+
+NEXT: dump graph buffers.sc_state[0] + kda[0] (device) vs eager's post-prefill
+conv/kda state at pos893; fix seed_kda_state_from_eager / conv device seed so the
+recurrent summary matches. Then re-run graph==eager @1024/4k and the full gate.
