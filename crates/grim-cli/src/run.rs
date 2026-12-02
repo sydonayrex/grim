@@ -680,7 +680,11 @@ fn try_graph_decode_step(
         return None;
     }
 
-    let m1_early_adopt = std::env::var_os("GRIM_MTP_M1_VERIFY").is_some();
+    let m1_early_adopt = std::env::var_os("GRIM_MTP_M1_VERIFY").is_some()
+        && model
+            .as_any()
+            .downcast_ref::<grim_speculative::SpeculativeCausalLm>()
+            .is_some();
     let graph_model: &dyn DecodeGraphModel = match if m1_early_adopt {
         // WI-2 M=1 verify: unwrap the speculative wrapper to the inner Qwen35 so
         // the M=1 graph is adopted at step 1, before the MTP draft machinery
