@@ -61,3 +61,15 @@ So the divergence is NOT steps=2. rowwise row0 (dev kernel, steps=1) == eager (W
 248068, but graph M=1 (dev kernel, steps=1) = 550 → the difference is the **q_head_buf content or
 output slice** in the M=1 graph vs the 2-launch row0, on the same dev kernel. Needs the decode-step
 (pos 7) per-layer dump to localize (not yet captured).
+
+## Check 2 — top-2 gap; divergence is at step 1, not step 0
+
+`--logprobs 2` step 0 (first decode) for the reference prompt:
+- graph M=1: 271 (-0.033), 198 (-4.39) — gap 4.36
+- eager: **identical** (271 -0.033, 198 -4.39)
+- So the **first** generated token (dump index 0 = 271) is bit-identical; the earlier "token 1"
+  (dump index 1) is the **second** decode (step 1): graph=550 vs eager=248068.
+- Non-attention ops are confirmed correct at step 0 (identical logits). The divergence is a
+  **state update after the first decode** (step 1), not the first decode or the linears.
+- Step-1 top-2 gap not available: `--logprobs` only prints step 0. Needs a code change to dump
+  step 1 (or a per-step logit dump) to classify the step-1 flip as near-tie vs real.
