@@ -681,6 +681,7 @@ fn try_graph_decode_step(
     }
 
     let m1_early_adopt = std::env::var_os("GRIM_MTP_M1_VERIFY").is_some()
+        && valid_rows <= 512
         && model
             .as_any()
             .downcast_ref::<grim_speculative::SpeculativeCausalLm>()
