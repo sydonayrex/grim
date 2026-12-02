@@ -90,14 +90,25 @@ rows' K/V (`arena_append_kv_rows` over `seq_len`) then attends batched.
    the per-row K/V re-read cost (rowwise attention is more expensive at long context — do not ship it).
 6. Re-run held-out + diagnostic at long context; redo ablation with `attn` in the op list; check K8V4 on.
 
-## Pending
+## Next steps (reordered; GRIM_MTP stays OFF until 1, 2, 4 pass)
 
-- Held-out confirmation on 5+ new prompts (repetitive, long, 2 code, prose), written
-  into the repo before running. If the minimal set is worse than the master on any
-  held-out prompt, the ablation overfit the diagnostic set → fall back to master or add
-  ops back one at a time.
-- S for the minimal set: median over 3+ runs, no debug, penalty on, next to the master's S.
-- Graph path wiring.
+1. **CLI token gate, eager, full config** (`GRIM_KDA_STEP_WINDOW=1 GRIM_KDA_ROWWISE_ATTN=1`,
+   MTP on vs off, current binary, one run at a time). Cheap; the real end-to-end check —
+   covers rejects + the penalty path that D_m2 cannot. If green, the strict "MTP on == MTP off"
+   gate passes at 100% (no relaxed bar). If red, diff at the token level, print the top-2 gap,
+   check the long-context part first.
+2. **Measure S** with the 2-launch experiment at 4k / 16k / 32k+ (median 3+ runs, no debug,
+   penalty on). Sets the priority of the kernel fix: high S at 32k → fix is an optimization;
+   S collapses at long context → the fix is what makes MTP worth shipping.
+3. **Ollama baseline** on the same GGUF + prompts (TTFT + decode tok/s, median 3+ runs). No
+   dependency on MTP; the headline speed goal still has no number.
+4. **Graph path** (`graph_m2` is the shipping path; rowwise linears + rowwise attention are
+   eager-only). Needs per-row emit with pointer offsets + the same D_m2 and CLI gate on the
+   graph path. Probably the largest remaining item.
+5. **Kernel fix:** match the 2-row attention tiling + reduction order, with a per-op bitwise
+   gate at real 27B shapes and long `kv_len` on both cards, mutation-tested.
+6. **K8V4.** Experiment is Q8_1 only; the quantized-KV kernel may tile differently — check
+   separately. Owner's target config; don't let it slip.
 
 ## Not started (owner's headline goals — do not lose behind MTP)
 
@@ -133,10 +144,18 @@ append; launches the existing M=1 Q8_1 attend kernel once per row with `kv_len=p
   collapsed, layers 8+ stayed 0.0 (no second seed).
 - Held-out D_m2 (rowwise-attn ON): ROW0/ROW1 **max|Δ|=0.0, 0 flips, all buckets 0/0**
   (the ROW0 <0.1 budget that was 2/5 is now 0/5).
-- No SIGABRT with `RUST_BACKTRACE=1` (loose-end self-abort did not recur; rc=0).
+  **Caveat: D_m2 is teacher-forced — the draft equals the forced token, so every window is
+  accepted and NO rejects are exercised. Bit-exact D_m2 says NOTHING about recovery after a
+  reject. The 27B CLI gate (MTP on vs off) exercises rejects + the penalty path and is the
+  real end-to-end check.**
+- No SIGABRT in one run with `RUST_BACKTRACE=1` (loose-end self-abort **not reproduced in one run**
+  — NOT resolved; an intermittent abort needs many runs. Keep `RUST_BACKTRACE=1` and `ulimit -c 0`
+  on EVERY run).
 - Ablation redo (rowwise-attn ON, LOO each linear): alpha/out_proj/attn_out/attn_qkv
-  each still produce >0.5 flips when off → all needed. Minimal set at long context =
+  each still produce >0.5 flips when off → all needed. Candidate set at long context =
   **{alpha, out_proj, attn_out, attn_qkv} + rowwise attention**; conv/scan bit-identical.
+  **LOO only shows each op is necessary; the set is NOT yet confirmed sufficient (add-one-in /
+  as-a-whole on the long held-out prompts with equal ids is pending).**
 
 Shipping fix (next): match the 2-row kernel's reduction order (split-K / chunking) to the
 M=1 tiling so row0 is bit-exact without two launches per full-attn layer. Do NOT ship the
