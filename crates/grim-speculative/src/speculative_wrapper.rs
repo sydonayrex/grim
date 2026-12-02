@@ -313,7 +313,7 @@ impl SpeculativeCausalLm {
     fn m1_verify_logits(
         g: &mut grim_backend_rocm::FullDecodeGraph,
         vocab: usize,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, std::sync::Arc<dyn grim_tensor::BackendStorage>)> {
         let src = g.logits_device_storage();
         let ord = src.device_ordinal();
         let dev = grim_backend_rocm::RocmDevice::shared(ord);
@@ -325,13 +325,15 @@ impl SpeculativeCausalLm {
         )?;
         dev.copy_slice_range(dst.as_ref(), 0, src, 0, vocab)?;
         dev.copy_slice_range(dst.as_ref(), vocab, src, 0, vocab)?;
-        Ok(Tensor::new(
-            std::sync::Arc::from(dst),
+        let storage: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(dst);
+        let t = Tensor::new(
+            storage.clone(),
             shape2,
             grim_tensor::dtype::DType::F32,
             grim_tensor::dtype::QuantProvenance::default(),
             grim_tensor::Device::Rocm(ord),
-        ))
+        );
+        Ok((t, storage))
     }
     /// Construct with a plain autoregressive fallback strategy.
     pub fn plain(target: Box<dyn CausalLm>) -> Self {
@@ -1796,10 +1798,32 @@ impl SpeculativeCausalLm {
                         {
                             let g = g1.as_mut().unwrap();
                             qwen.forward_replay(g, base_tok)?;
-                            // WI-2: advance the graph cursor after the replay
-                            // (the CLI does this at run.rs:1106 after each replay).
                             g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
-                            let t = Self::m1_verify_logits(g, vocab)?;
+                            // [2, vocab] with row0=row1=base logits initially.
+                            let (t, t_storage) = Self::m1_verify_logits(g, vocab)?;
+                            let a0 = grim_models_transformer::Qwen35::argmax_logits_row(
+                                &t, 0, vocab,
+                            )
+                            .unwrap_or(u32::MAX);
+                            // Greedy M=1 verify: accept draft[0] iff == argmax(row0).
+                            let d0 = draft_block.tokens.first().copied().unwrap_or(u32::MAX);
+                            if verify_len >= 1 && d0 == a0 {
+                                // Accepted: replay the draft; row1 := the draft's
+                                // own logits (argmax(row1) = the next new token).
+                                qwen.forward_replay(g, d0)?;
+                                g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
+                                let dst_rocm = grim_backend_rocm::device::util::as_rocm(
+                                    t_storage.as_ref(),
+                                )
+                                .map_err(|e| {
+                                    grim_core::error::Error::Backend(format!("m1 row1: {e}"))
+                                })?;
+                                let dev = grim_backend_rocm::RocmDevice::shared(
+                                    dst_rocm.device_ordinal() as usize,
+                                );
+                                let src = g.logits_device_storage();
+                                dev.copy_slice_range(dst_rocm, vocab, src, 0, vocab)?;
+                            }
                             log_verify_path_once(MtpVerifyPath::GraphM1);
                             Ok(t)
                         }
