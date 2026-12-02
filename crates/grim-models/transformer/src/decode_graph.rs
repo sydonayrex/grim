@@ -7318,6 +7318,22 @@ impl Qwen35 {
                             let _ = std::fs::write(format!("/tmp/a3dump_b{}_pos{}.bin", graph.buffers.batch, pos), av.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
                         }
                     }
+                    if let Ok(g3) = as_rocm(&graph.buffers.q_gate_buf[3]) {
+                        let mut gv = vec![0f32; 8];
+                        let gp = g3.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
+                        if gp != std::ptr::null() {
+                            unsafe { grim_backend_rocm::hipMemcpy(gv.as_mut_ptr() as *mut std::ffi::c_void, gp, 32, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                            let _ = std::fs::write(format!("/tmp/g3dump_b{}_pos{}.bin", graph.buffers.batch, pos), gv.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+                        }
+                    }
+                    if let Ok(l2) = as_rocm(&graph.buffers.layer_output[2]) {
+                        let mut lv = vec![0f32; 8];
+                        let lp = l2.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
+                        if lp != std::ptr::null() {
+                            unsafe { grim_backend_rocm::hipMemcpy(lv.as_mut_ptr() as *mut std::ffi::c_void, lp, 32, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                            let _ = std::fs::write(format!("/tmp/l2dump_b{}_pos{}.bin", graph.buffers.batch, pos), lv.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+                        }
+                    }
                     if let Ok(q) = as_rocm(&graph.buffers.q_head_buf[0]) {
                         let mut qv = vec![0f32; 8];
                         let qp = q.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;

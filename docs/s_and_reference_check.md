@@ -610,3 +610,17 @@ layer_output[3] max|d|=0.737 (= residual + gated attn; residual=layer2 recurrent
 => The M=2 ATTENTION COMPUTATION is ~correct (attn_out 0.069). The 0.737 layer_output
    difference is in the GATE (q_gate_buf) or residual path, not the attention math.
 NEXT: dump q_gate_buf[3] row0 M=1 vs M=2; if gate differs, the M=2 gate rowwise is the source.
+
+## DEFINITIVE ROOT CAUSE: shared 1x recurrent state (row1 perturbs row0 at layer>=1)
+
+layer_output[0]=0.037 (row0 processed before row1 within layer0 -> identical).
+layer_output[2]=0.692 (recurrent) -> q_gate_buf[3]=2.128 (gate=fused_qkv of layer2 out)
+-> layer_output[3]=0.737 -> head_input=3.3.
+The KDA/conv recurrent state (kda.state 786432 f32, sc_state) is 1x (NOT batch-scaled).
+The M=2 graph processes row0 then row1 through EACH layer; row1's layer-L update mutates
+the SHARED state, so row0's layer-(L+1) reads a state already advanced by row1 -> row0
+diverges from M=1 starting at layer 1. The recurrent_ckpt (7618) is only for batch
+SWITCHING, not per-row isolation within an M=2 step.
+FIX: batch-scale the recurrent state to [batch, ...] (kda.state, sc_state, conv rings) so
+each row has its own state; seed per-row; update kernels to index row-major. Then row0's
+state is isolated from row1 -> M=2 row0 == M=1. (This is the remaining gate-red fix.)
