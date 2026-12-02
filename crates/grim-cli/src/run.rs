@@ -66,6 +66,8 @@ use std::sync::Arc;
 enum GraphDecodeResult {
     Sampled(u32),
     Logits(Box<grim_tensor::Tensor>),
+    /// WI-2 exact MTP: multiple tokens emitted by one verify window.
+    Emitted(Vec<u32>),
 }
 
 /// Shared tokenizer loader for the `grim run` entry points (M12/M15).
@@ -1009,7 +1011,7 @@ fn try_graph_decode_step(
                         $g.buffers.current_pos = valid_rows;
                         return Ok(());
                     }
-                    let sess = session.ok_or_else(|| "no session".to_string())?;
+                    let sess = session.as_deref_mut().ok_or_else(|| "no session".to_string())?;
                     let srcs = graph_model
                         .eager_kv_seed_sources(sess, valid_rows)
                         .map_err(|e| format!("export: {e}"))?;
@@ -1139,6 +1141,82 @@ fn try_graph_decode_step(
             "[offstate] cursor={} token={} sc4={:?}",
             g.buffers.current_pos, token_id, sc4
         );
+    }
+    if m1_early_adopt {
+        // WI-2 verify-in-CLI: greedy MTP verify on the adopted M=1 graph.
+        let sampler = sampling_params.into_sampler(seed);
+        let sample_row = |logits: &[f32]| -> Result<u32> {
+            let sh = grim_tensor::Shape::new(vec![vocab]);
+            let t = grim_tensor::Tensor::new(
+                std::sync::Arc::from(grim_backend_cpu::CpuDevice::new().from_cpu(
+                    &logits[logits.len().saturating_sub(vocab)..],
+                    &sh,
+                    grim_tensor::dtype::DType::F32,
+                )?),
+                sh,
+                grim_tensor::dtype::DType::F32,
+                grim_tensor::dtype::QuantProvenance::default(),
+                grim_tensor::Device::Cpu,
+            );
+            sampler.sample(&t, history).map_err(|e| grim_core::error::Error::Backend(format!("sample: {e}")))
+        };
+        let flat = match g.read_logits_f32() { Ok(v) => v, Err(_) => return None };
+        let first = match sample_row(&flat) { Ok(t) => t, Err(_) => return None };
+        // Publish the adopted graph's hidden row so nextn drafts from the
+        // CURRENT state (the CLI replay does not set session.last_hidden_state).
+        if let (Some(w), Some(sess)) = (
+            model.as_any().downcast_ref::<grim_speculative::SpeculativeCausalLm>(),
+            session.as_deref_mut(),
+        ) {
+            w.m1_publish_hidden(g, sess, 0);
+        }
+        let draft = {
+            let wrapper = model
+                .as_any()
+                .downcast_ref::<grim_speculative::SpeculativeCausalLm>();
+            let pending = wrapper.map(|w| w.m1_take_draft()).unwrap_or_default();
+            if pending.is_empty() {
+                if let (Some(w), Some(sess)) = (wrapper, (&mut session).as_deref_mut()) {
+                    let ish = grim_tensor::Shape::new(vec![1]);
+                    let it = match build_tensor(&[token_id as f32], &ish, &device) { Ok(t) => t, Err(_) => return None };
+                    let pt = match build_tensor(&[(g.buffers.current_pos - 1) as f32], &ish, &device) { Ok(t) => t, Err(_) => return None };
+                    let sh = grim_tensor::Shape::new(vec![vocab]);
+                    let st = match grim_backend_cpu::CpuDevice::new().from_cpu(
+                        &flat[flat.len().saturating_sub(vocab)..], &sh, grim_tensor::dtype::DType::F32) {
+                        Ok(s) => s, Err(_) => return None };
+                    let lt = grim_tensor::Tensor::new(
+                        std::sync::Arc::from(st), sh, grim_tensor::dtype::DType::F32,
+                        grim_tensor::dtype::QuantProvenance::default(), grim_tensor::Device::Cpu);
+                    w.m1_draft(sess, &it, &pt, &lt)
+                } else { Vec::new() }
+            } else { pending }
+        };
+        // MTP verify: nextn's draft predicts tok_{t+2}; compare it to row1's
+        // argmax (after replaying `first` = tok_{t+1}), not row0's.
+        if g.buffers.recurrent_ckpt.is_none() {
+            match g.buffers.alloc_recurrent_checkpoint() { Ok(c) => g.buffers.recurrent_ckpt = Some(c), Err(_) => return None }
+        }
+        if let Some(ckpt) = g.buffers.recurrent_ckpt.as_ref() {
+            let _ = g.buffers.snapshot_recurrent_state(ckpt, std::ptr::null_mut());
+        }
+        if graph_model.forward_replay(g, first).is_err() { return None; }
+        g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
+        let second = match g.read_logits_f32() { Ok(f2) => match sample_row(&f2) { Ok(t) => t, Err(_) => return None }, Err(_) => return None };
+        let mut emitted = vec![first];
+        if draft.first().copied() == Some(second) {
+            // Accepted: graph already advanced through `first`; emit both.
+            emitted.push(second);
+        } else {
+            // Rejected: rewind the graph to its post-base state.
+            if let Some(ckpt) = g.buffers.recurrent_ckpt.as_ref() {
+                let _ = g.buffers.restore_recurrent_state(ckpt, std::ptr::null_mut());
+            }
+            g.buffers.current_pos = g.buffers.current_pos.wrapping_sub(1);
+        }
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!("[m1-cli] draft={:?} emitted={:?}", draft, emitted);
+        }
+        return Some(GraphDecodeResult::Emitted(emitted));
     }
     if fused_head_argmax {
         if let Some(ptr) = g.logits_device_storage().device_ptr_u64() {
@@ -3204,6 +3282,7 @@ pub async fn cmd_run(
         let graph_path = match &graph_hit {
             Some(GraphDecodeResult::Sampled(_)) => "graph-sample",
             Some(GraphDecodeResult::Logits(_)) => "graph-logits",
+            Some(GraphDecodeResult::Emitted(_)) => "graph-emitted",
             None => "eager",
         };
 
@@ -3339,6 +3418,15 @@ pub async fn cmd_run(
                     grim_tensor::Device::Cpu,
                 );
                 vec![sampler.sample(&last_logits_tensor, &history)?]
+            }
+            Some(GraphDecodeResult::Emitted(toks)) => {
+                forward_passes += 1;
+                let step_us = step_start.elapsed().as_micros() as u64;
+                decode_total_us += step_us;
+                decode_count += toks.len() as u64;
+                decode_steps += 1;
+                step_timing!(step_us, "graph-emitted");
+                toks
             }
             None => {
                 let gm_ref = resolve_graph_model(&*model);
