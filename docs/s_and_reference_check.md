@@ -94,3 +94,11 @@ graph `kda[0].state` and eager `ssm_state_dev[0]` are both 3145728 bytes (batch=
 artifact). First floats differ (graph -4.97e-5 vs eager 1.84e-4). So the layer-0 max|Δ|=9.92 is a
 **real math divergence** in the KDA recurrent state update (conv / gated-delta scan / head-norm),
 not a layout difference. Next: diff `forward_graph_recurrent_kda` (graph) vs the eager KDA step.
+
+## Localized to the fused KDA step kernel (batch=1 path)
+
+`forward_graph_recurrent_kda` (decode_graph.rs:5402) runs `kda_fused_step_into_with_ckpt`
+(fused short-conv + gated-delta scan + head-norm). The M=2 graph (rowwise) row0 == eager, but the
+M=1 graph (batch=1) != eager → the divergence is in the fused KDA kernel's **batch=1** state path
+(the state write for a single row). Next: inspect `kda_fused_step_into_with_ckpt` / the underlying
+HIP kernel for the batch=1 state update vs batch=2; fix so MTP-off graph M=1 == eager.
