@@ -21,3 +21,16 @@ penalty=1.0: firstdiff idx23 — NOT the penalty; an accumulating state drift af
   (the MTP window machinery around it: kv.tentative_append, snapshot/restore, advance_pos).
 NEXT: per-step state diff between the M=1-branch graph and the M=1-baseline graph
   (cursor, conv ring, KDA state, segment pos) at windows 20-25 to find the drift source.
+
+## idx33 drift localized to graph logits, not the accept decision
+
+Per-window M1 state dump (GRIM_M1_STATE/GRIM_M1_DEBUG), base prompt:
+  pos=22 base=46633 draft=82 row0argmax=94562; pos=23 base=94562 draft=375 row0argmax=11
+  (correct raw argmax = 11 = MTP-off's idx33), but the next base is 553 (off skips 11,417,78382).
+=> The M1 graph's row0 logits have argmax 11 but the penalty-adjusted sampler picks 553;
+   MTP-off's graph logits at the same point pick 11 after penalty -> the LOGITS differ,
+   i.e. the graph's recurrent/KV state has drifted by window ~23 (idx33). The accept
+   decision itself is correct (draft 375 != 11 -> rejected).
+NEXT: compare sc_state[0]/kda[0]/pos between the M1 graph and the MTP-off graph at the
+   same window (needs a matching dump in try_graph_decode_step) to find the first
+   differing state component.
