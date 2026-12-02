@@ -1253,6 +1253,15 @@ fn try_graph_decode_step(
                         }
                     }
                 }
+                if let Some(k0) = g.buffers.kda[0].as_ref() {
+                    for (tag, buf) in [("graph_sc0", &g.buffers.sc_state[0]), ("graph_kda0", &k0.state)] {
+                        if let Ok(r) = grim_backend_rocm::device::util::as_rocm(buf) {
+                            if let Ok(b) = r.copy_to_host() {
+                                let _ = std::fs::write(format!("{dir}/{tag}.bin"), &b);
+                            }
+                        }
+                    }
+                }
                 if let Ok(r) = grim_backend_rocm::device::util::as_rocm(&g.buffers.head_input) {
                     if let Ok(b) = r.copy_to_host() {
                         let _ = std::fs::write(format!("{dir}/graph_emb.bin"), &b);
