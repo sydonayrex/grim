@@ -86,3 +86,16 @@ This is the largest remaining item; it must land in small, individually GPU-vali
   ssm_out), then `attn_qkv`, then `alpha`; re-run the graph CLI token gate. Each needs per-row
   scratch buffers (attn scratch in `DecodeGraphBuffers`; alpha scratch in `KdaLayerBuffers` already
   added).
+
+## Definitive: linears all bit-exact; seed = attention steps=2 tiling
+
+All 4 linears wired rowwise (steps 1–5: ssm_out, attn_out, alpha, fused_qkv; 224 rowwise-graph
+lines/window) — **graph CLI gate first-diff UNCHANGED** (short=7, code=1, 4k=1, identical tokens).
+So every linear is bit-exact in the graph and NONE is the seed.
+
+**Seed = the attention kernel tiling.** Graph does ONE `launch_qkv_attention_dev_batch_q81` with
+`steps=2` (both query rows in one launch); eager rowwise attention did TWO `steps=1` launches
+(kv_len=pos+1, pos+2). The steps=2 kernel tiles/split-K differently from two steps=1 launches →
+the layer-7 divergence. Fix (objective item 2): attention as TWO M=1 launches with per-row kv_len
+(base+1, base+2) sourced from a device step-state buffer (layer_totals is base+2; step0 needs
+base+1). This is the final, hardest piece (§10.4 per-step kv_len device buffer).
