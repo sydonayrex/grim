@@ -204,3 +204,13 @@ stream). NOT the scan, NOT the conv kernel, NOT the projections, NOT kv_len, NOT
 steps=2. FIX: correct the conv-ring device seed (source pointers + copy) so
 sc_state == conv_state_dev after seed; then conv_out -> 0, ssm_state -> 0, step-1
 flip resolves. Rebuild, re-run reference check + full gate.
+
+## min-copy failed -> conv state LAYOUT/STRIDE in the kernel (or state mutation)
+
+Copying min(src,dst) did NOT fix it => conv_state_dev.n_elem == sc_state.n_elem (same size);
+the copy size was not the bug. 3 fixes failed (scan_into, sc_state seed, min-copy). Remaining:
+the conv KERNEL reads `sc_state` with a different layout/stride than eager reads `conv_state_dev`
+(same bytes, different interpretation), OR sc_state is mutated between the seed and the conv.
+Next: dump sc_state (graph) and conv_state_dev (eager) right BEFORE the conv at layer 0 pos 7
+(pre-conv, replay-time), compare bytes + interpretation. If bytes equal but conv_out differs ->
+kernel stride/layout. If bytes differ -> state mutated post-seed.
