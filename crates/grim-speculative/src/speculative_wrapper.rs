@@ -150,6 +150,8 @@ pub enum MtpVerifyPath {
     /// `CausalLm::forward` with the drafted rows as a multi-token batch —
     /// the eager fallback (seq_len=2 at depth 1).
     EagerDraftRows,
+    /// WI-2 M=1-verify: the base row served by forward_replay on the M=1 graph.
+    GraphM1,
 }
 
 impl MtpVerifyPath {
@@ -159,6 +161,7 @@ impl MtpVerifyPath {
             Self::GraphM2 => "graph_m2",
             Self::GraphM2Chained => "graph_m2_chained",
             Self::EagerDraftRows => "eager_draft_rows",
+            Self::GraphM1 => "graph_m1",
         }
     }
 }
@@ -178,6 +181,7 @@ pub fn log_verify_path_once(path: MtpVerifyPath) {
         MtpVerifyPath::GraphM2 => &SEEN[0],
         MtpVerifyPath::GraphM2Chained => &SEEN[1],
         MtpVerifyPath::EagerDraftRows => &SEEN[2],
+        MtpVerifyPath::GraphM1 => &SEEN[2],
     };
     slot.get_or_init(|| eprintln!("[mtp-verify] path={}", path.id()));
 }
@@ -302,6 +306,32 @@ impl SpeculativeCausalLm {
             std::env::var("GRIM_MTP_M1_VERIFY").as_deref(),
             Ok("1") | Ok("true") | Ok("on")
         )
+    }
+    /// WI-2 M=1-verify: build a [2, vocab] logits tensor from the M=1 graph's
+    /// base-row logits (row0=base, row1=base copy) so the existing verify loop
+    /// (verify_len forced to 1) can run unchanged.
+    fn m1_verify_logits(
+        g: &mut grim_backend_rocm::FullDecodeGraph,
+        vocab: usize,
+    ) -> Result<Tensor> {
+        let src = g.logits_device_storage();
+        let ord = src.device_ordinal();
+        let dev = grim_backend_rocm::RocmDevice::shared(ord);
+        let shape2 = grim_tensor::Shape::new(vec![2, vocab]);
+        let dst = <grim_backend_rocm::RocmDevice as grim_tensor::CoreTensorOps>::zeros(
+            dev.as_ref(),
+            &shape2,
+            grim_tensor::dtype::DType::F32,
+        )?;
+        dev.copy_slice_range(dst.as_ref(), 0, src, 0, vocab)?;
+        dev.copy_slice_range(dst.as_ref(), vocab, src, 0, vocab)?;
+        Ok(Tensor::new(
+            std::sync::Arc::from(dst),
+            shape2,
+            grim_tensor::dtype::DType::F32,
+            grim_tensor::dtype::QuantProvenance::default(),
+            grim_tensor::Device::Rocm(ord),
+        ))
     }
     /// Construct with a plain autoregressive fallback strategy.
     pub fn plain(target: Box<dyn CausalLm>) -> Self {
@@ -1612,11 +1642,15 @@ impl SpeculativeCausalLm {
             .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).should_verify())
             .unwrap_or(true);
         if let Some(draft_block) = pending_draft.filter(|_| allow_verify) {
-            let verify_len = self.choose_verify_width(
-                &draft_block.confidence,
-                draft_block.tokens.len().min(depth),
-                context_len,
-            );
+            let verify_len = if Self::m1_verify_enabled() {
+                1
+            } else {
+                self.choose_verify_width(
+                    &draft_block.confidence,
+                    draft_block.tokens.len().min(depth),
+                    context_len,
+                )
+            };
             if verify_len > 0 && mtp_1pass {
                 let kv_len_before = session.kv_mut().map(|kv| kv.len());
                 // ReplaySSM-style flush decision depends only on the committed
@@ -1633,7 +1667,8 @@ impl SpeculativeCausalLm {
                     .unwrap_or(false);
                 let use_m2_graph = verify_len >= 1
                     && decode_graph_m2_enabled()
-                    && !replay_flush;
+                    && !replay_flush
+                    && !Self::m1_verify_enabled();
                 if let Some(ring) = self.replay_ring.as_ref() {
                     let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
                     if replay_flush {
@@ -1675,6 +1710,28 @@ impl SpeculativeCausalLm {
                     let mut batch_toks = Vec::with_capacity(1 + verify_len);
                     batch_toks.push(base_tok);
                     batch_toks.extend_from_slice(&draft_block.tokens[..verify_len]);
+                    if Self::m1_verify_enabled() {
+                        let mut g1 = self.graph_m1.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(g) = g1.as_mut() {
+                            use grim_models_transformer::DecodeGraphModel as _;
+                            let qwen = self
+                                .target
+                                .as_any()
+                                .downcast_ref::<grim_models_transformer::Qwen35>()
+                                .ok_or_else(|| {
+                                    grim_core::error::Error::Backend("not Qwen35".into())
+                                })?;
+                            let vocab = qwen.cfg.vocab_size;
+                            qwen.forward_replay(g, base_tok)?;
+                            let t = Self::m1_verify_logits(g, vocab)?;
+                            log_verify_path_once(MtpVerifyPath::GraphM1);
+                            Ok(t)
+                        } else {
+                            log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+                            self.target
+                                .forward(session, &batched_input, &batched_positions, adapters)
+                        }
+                    } else {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                     match mtp.forward_m2_graph(&mut g_guard, session, &batch_toks, base_pos) {
                         Ok(Some(t)) => {
@@ -1686,6 +1743,7 @@ impl SpeculativeCausalLm {
                             self.target.forward(session, &batched_input, &batched_positions, adapters)
                         }
                         Err(e) => Err(e),
+                    }
                     }
                 } else {
                     log_verify_path_once(MtpVerifyPath::EagerDraftRows);
