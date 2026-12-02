@@ -480,3 +480,14 @@ zero sink row). So the batch=2 KV arena slot0 seed is correct. Combined with:
    while eager dev_ring/kda_state are batch=1. seed_conv_rings_from_device copies
    n_elem=sc_state.elem_count() (2x) from a 1x dev_ring -> row0 layout may be wrong if the
    batch=2 sc_state interleaves rows. NEXT: dump M=2 sc0/kda0 post-seed vs M=1.
+
+## M=2 remaining bug ISOLATED: KDA recurrent-state seed wrong (conv perfect)
+
+GRIM_KV_DEBUG M=2 fresh-capture post-seed vs eager ref:
+  sc0  (conv ring): max|d|=0.000  (M=2 conv seed PERFECT)
+  kda0 (KDA state): max|d|=4.950  (M=2 KDA seed WRONG; first-half 2.399)
+M=1 KDA seed was 0.000 (perfect). Same seed_kda_state_from_eager, same sizes (786432 f32,
+NOT batch-scaled). So the M=2 KDA state diverges despite an identical copy call -> the M=2
+graph's kda.state buffer/offset or a post-seed batch=2 mutation. This is the LAST remaining
+long-context divergence (M=2 row0=271 vs M=1 198). NEXT: why M=2 kda.state != eager after an
+identical seed_kda_state_from_eager (batch=2 kda buffer offset / recurrent_ckpt interaction).

@@ -7600,6 +7600,16 @@ impl Qwen35 {
                     if !kda_seeds.is_empty() {
                         g.buffers.seed_kda_state_from_eager(&dev, &kda_seeds)?;
                     }
+                    if std::env::var("GRIM_KV_DEBUG").is_ok() {
+                        if let Some(k0) = g.buffers.kda[0].as_ref() {
+                            if let Ok(r) = as_rocm(&g.buffers.sc_state[0]) {
+                                if let Ok(b) = r.copy_to_host() { let _ = std::fs::write("/tmp/m2_sc0.bin", &b); }
+                            }
+                            if let Ok(r) = as_rocm(&k0.state) {
+                                if let Ok(b) = r.copy_to_host() { let _ = std::fs::write("/tmp/m2_kda0.bin", &b); }
+                            }
+                        }
+                    }
                     // Step 0A: release any remaining duplicate eager KV arenas.
                     let freed_bytes = self.release_eager_kv_arenas(_session);
                     if freed_bytes > 0 {
@@ -7684,6 +7694,16 @@ impl Qwen35 {
             let kda_seeds = self.eager_kda_seed_sources(_session)?;
             if !kda_seeds.is_empty() {
                 g.buffers.seed_kda_state_from_eager(&dev_primary, &kda_seeds)?;
+            }
+            if std::env::var("GRIM_KV_DEBUG").is_ok() {
+                if let Some(k0) = g.buffers.kda[0].as_ref() {
+                    if let Ok(r) = as_rocm(&g.buffers.sc_state[0]) {
+                        if let Ok(b) = r.copy_to_host() { let _ = std::fs::write("/tmp/m2_sc0.bin", &b); }
+                    }
+                    if let Ok(r) = as_rocm(&k0.state) {
+                        if let Ok(b) = r.copy_to_host() { let _ = std::fs::write("/tmp/m2_kda0.bin", &b); }
+                    }
+                }
             }
         }
         // For M=2, the graph itself checkpoints post-row-0 state between t=0 and t=1;
