@@ -24,3 +24,11 @@ The deficit is at SHORT context (capture/warmup amortized over few tokens); at 4
 1. grim_cvt_f32_f16 (392) — eliminate f32->f16 conversion (keep f16 or fuse).
 2. grim_quantize_q8_1 (329) — fuse quantize into the producing kernel.
 3. GEMV kernels dominate — the decode is memory-bound (282 GB/s achieved).
+
+## llama.cpp kernel/decoder comparison (built from source, ROCm, same 27B Q4_K_M, 2 GPUs)
+`llama-bench -m models/qwen38-27b/Qwen3.8-27B-Q4_K_M.gguf -p 8 -n 64 -r 2`:
+- prompt eval: 117.87 tok/s
+- decode: 21.36 ± 0.18 tok/s
+Grim MTP-off: 13.4 tok/s base, 17.2 tok/s at 4k -> ~37% (base) / ~19% (4k) slower than
+llama.cpp decode. Ollama (15.44) sits between. llama.cpp uses f16 KV by default; grim Q8_1.
+Per-kernel breakdown not exposed by llama-bench; the aggregate is the comparable number.
