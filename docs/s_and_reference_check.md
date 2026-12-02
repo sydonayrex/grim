@@ -145,3 +145,15 @@ with alpha/beta exact (x_normed exact) → the divergence is in the **conv_state
 handed from prefill to decode step 1. Prefill hidden residuals matched, but the conv ring state was
 never compared. Next: dump the conv_state going IN (before the step) graph-vs-eager at pos 7; if it
 differs, trace to prefill's conv_state write (graph capture vs eager). That is the seed.
+
+## Conv_state seeding: null-stream + direction (first-decode seed)
+
+`sc_state` seeding (decode_graph.rs:6845-6860) copies graph `sc_state` -> session
+`conv_state_dev` on the **NULL stream** (`std::ptr::null_mut()`, line 6855) — the same
+null-stream race class as 1548db42 (which moved D2D copies to `dev.active_stream()`). It is
+also the graph->session direction (writeback), not the session->graph seed the FIRST decode
+needs (prefill eager -> session conv_state_dev -> graph sc_state). If the first-decode conv
+ring is unseeded/zero or copied on the racing NULL stream, conv_out diverges (29.15) at
+decode step 1 while alpha/beta (from exact x_normed) stay exact. Fix: seed graph sc_state
+from session conv_state_dev on the COMPUTE stream before the first replay (and move the
+writeback off the NULL stream). Then re-run the reference check + full gate.
