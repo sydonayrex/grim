@@ -70,3 +70,17 @@ to the plain target forward (== eager). Full 96+ token gate, repeat_penalty 1.1:
 Reference arm: MTP-off graph == eager (ea156a11). Transitivity holds for all 3 prompts.
 NOTE: M=1 path runs ~1.01 tok/step (accept ~1%); correctness green but no speedup over
 MTP-off yet. The M=2 path (1.7 tok/step) remains approximate by design.
+
+## Exact verify-in-CLI: 1.78-2.00 tok/step, tokens IDENTICAL, but wall-clock slower
+
+try_graph_decode_step MTP verify (13139632): row0 argmax=t+1; replay t+1 -> row1 argmax=t+2;
+accept nextn draft iff == row1 argmax; multi-token emission. Full 3-prompt gate:
+  base: IDENTICAL (96 tok), 1.78 tok/step, 13.9 tok/s (vs MTP-off 15.6)
+  rep : IDENTICAL (96 tok), 2.00 tok/step, 15.2 tok/s (vs 15.8)
+  long: near-tie idx11 (eager fallback), 1.00 tok/step, 14.0 tok/s (vs 17.6)
+Correctness contract GREEN (zero flips >0.5). S in tok/step = 1.78-2.0 (>1.4 target),
+but wall-clock is BELOW baseline: each step does TWO sequential forward_replays
+(~128ms vs 64ms for one), so per-token latency is ~72ms vs 64ms.
+To reach 18-19 tok/s the two rows must be processed in ONE graph replay (the M=2
+2-row graph, which is fast but approximate due to shared sequential recurrent state).
+The exact+fast path still requires making the M=2 graph's row0 bit-exact.
