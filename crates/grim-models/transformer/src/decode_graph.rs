@@ -9272,11 +9272,12 @@ impl DecodeGraphModel for Qwen35 {
                 out.push(None);
                 continue;
             }
+            // WI-2: use the TRAIT device_ptr (works for RocmStorage AND View);
+            // as_rocm (downcast) fails on a View -> seed skipped -> sc_state zero.
             let ring_ptr = cache
                 .conv_state_dev
                 .as_ref()
-                .and_then(|s| as_rocm(s.as_ref()).ok())
-                .and_then(|r| r.device_ptr_u64())
+                .and_then(|s| s.device_ptr())
                 .map(|p| p as *const f32);
             match ring_ptr {
                 Some(ptr) => out.push(Some(ConvDeviceSeed {
