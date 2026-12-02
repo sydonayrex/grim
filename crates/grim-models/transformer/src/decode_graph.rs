@@ -7269,13 +7269,15 @@ impl Qwen35 {
         if std::env::var("GRIM_KV_DEBUG").is_ok() {
             if let Ok(r) = as_rocm(&graph.buffers.k_arena[0]) {
                 let stride = self.cfg.num_kv_heads * self.cfg.head_dim;
-                let mut v = vec![0f32; stride * 2];
+                let row0 = pos.saturating_sub(2) as usize;
+                let mut v = vec![0f32; stride * 4];
                 let p = r.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
                 if p != std::ptr::null() {
+                    let off = (row0 * stride * 4) as u64;
                     unsafe {
                         grim_backend_rocm::hipMemcpy(
                             v.as_mut_ptr() as *mut std::ffi::c_void,
-                            p,
+                            (p as u64 + off) as *const std::ffi::c_void,
                             v.len() * 4,
                             grim_backend_rocm::HipMemcpyKind::DeviceToHost,
                         );
@@ -7297,7 +7299,7 @@ impl Qwen35 {
                         let tp = t.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
                         if tp != std::ptr::null() {
                             unsafe { grim_backend_rocm::hipMemcpy(tv.as_mut_ptr() as *mut std::ffi::c_void, tp, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
-                            eprintln!("[kv-debug] b{} pos{} token_ids={:?}", graph.buffers.batch, pos, tv);
+                            eprintln!("[kv-debug] b{} pos{} token_ids={:?} kv_bits={:?}", graph.buffers.batch, pos, tv, graph.buffers.kv_arena_bits);
                         }
                     }
                     if let Ok(l0) = as_rocm(&graph.buffers.layer_input[0]) {

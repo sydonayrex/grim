@@ -554,3 +554,14 @@ M=2 row0 @base: pos7=32 ✓, pos9=369 ✓, pos11=2250 ✗ (gap 1.22 over 83742).
 => rowwise fixed row0 kv_len (long + early steps), but M=2 state DRIFTS after multiple steps
    (base pos11). Remaining: M=2 KV arena / recurrent state over successive 2-row appends.
 NEXT: per-step M=2 row0 vs M=1 to find the drift onset; check M=2 KV arena slot0 after N appends.
+
+## KV arena is K8V4 (36) for BOTH M=1/M=2 -> k_arena f32 dump was invalid
+
+kv_bits=Some(36) = KV_ARENA_BITS_K8V4 (4-bit packed) for both batches. The k_arena f32
+dump read packed int4 as f32 -> the "row5 diff 14.7 / row0 diff 18" were PACKED BYTES,
+not real K differences. KV arena/seed is fine (same format both).
+Remaining M=2 drift (base pos11 row0=2250 gap 1.22 vs M=1 83742; long pos3345 FIXED=198)
+is in the M=2 attention/recurrent state over successive 2-row steps, NOT the KV seed/format.
+Rowwise fix (5e06325b) corrected long-context row0; base multi-step drift persists.
+NEXT: dump M=2 row0 hidden (head_input[0]) per step vs M=1 to find drift onset without
+packed-format ambiguity; or compare the M=2 recurrent_ckpt snapshot/restore across steps.
