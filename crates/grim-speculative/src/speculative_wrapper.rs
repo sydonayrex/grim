@@ -1801,21 +1801,22 @@ impl SpeculativeCausalLm {
                             g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
                             // [2, vocab] with row0=row1=base logits initially.
                             let (t, t_storage) = Self::m1_verify_logits(g, vocab)?;
-                            let a0 = grim_models_transformer::Qwen35::argmax_logits_row(
-                                &t, 0, vocab,
-                            )
-                            .unwrap_or(u32::MAX);
-                            // Greedy M=1 verify: accept draft[0] iff == argmax(row0).
                             let d0 = draft_block.tokens.first().copied().unwrap_or(u32::MAX);
                             if std::env::var_os("GRIM_M1_DEBUG").is_some() {
-                                eprintln!(
-                                    "[m1] pos={base_pos} base={base_tok} a0={a0} d0={d0} match={}",
-                                    d0 == a0
-                                );
+                                eprintln!("[m1] pos={base_pos} base={base_tok} draft={d0}");
                             }
-                            if verify_len >= 1 && d0 == a0 {
-                                // Accepted: replay the draft; row1 := the draft's
-                                // own logits (argmax(row1) = the next new token).
+                            // Snapshot post-base recurrent state: on a rejected draft
+                            // we rewind here (the M=1 analogue of M=2's post_row0_ckpt).
+                            if g.buffers.recurrent_ckpt.is_none() {
+                                g.buffers.recurrent_ckpt =
+                                    Some(g.buffers.alloc_recurrent_checkpoint()?);
+                            }
+                            if let Some(ckpt) = g.buffers.recurrent_ckpt.as_ref() {
+                                g.buffers.snapshot_recurrent_state(ckpt, std::ptr::null_mut())?;
+                            }
+                            // ALWAYS replay the draft so row1 = the draft's own
+                            // logits (the penalty-aware verify decides accept/reject).
+                            if verify_len >= 1 {
                                 qwen.forward_replay(g, d0)?;
                                 g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
                                 let dst_rocm = grim_backend_rocm::device::util::as_rocm(
@@ -1902,6 +1903,20 @@ impl SpeculativeCausalLm {
                         "[m1] accept={accepted_count} emitted={:?}",
                         verification.emitted_tokens
                     );
+                }
+                // WI-2 M=1 recurrent commit: on a rejected draft, rewind the
+                // graph to its post-base snapshot (the draft was replayed to
+                // build row1 but must not advance the state).
+                if Self::m1_verify_enabled() && accepted_count == 0 {
+                    if let Ok(mut g1) = self.graph_m1.lock() {
+                        if let Some(g) = g1.as_mut() {
+                            if let Some(ckpt) = g.buffers.recurrent_ckpt.as_ref() {
+                                let _ = g.buffers
+                                    .restore_recurrent_state(ckpt, std::ptr::null_mut());
+                            }
+                            g.buffers.current_pos = g.buffers.current_pos.wrapping_sub(1);
+                        }
+                    }
                 }
                 session.set_emitted_token_ids(verification.emitted_tokens);
                 if let Some(gate_mtx) = &self.may_verify {
