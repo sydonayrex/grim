@@ -686,6 +686,10 @@ pub struct KdaLayerBuffers {
     pub ssm_in_scratch: Vec<RocmStorage>,
     /// Per-row `[1, hidden]` output slices (len `batch`) for the rowwise `ssm_out`.
     pub ssm_out_scratch: Vec<RocmStorage>,
+    /// WI-2 rowwise alpha scratch: per-row `[1, hidden]` inputs + `[1, num_val_heads]`
+    /// outputs (len `batch`), so the graph M=2 verify can run `alpha` as M=1 GEMMs.
+    pub alpha_in_scratch: Vec<RocmStorage>,
+    pub alpha_out_scratch: Vec<RocmStorage>,
     pub num_val_heads: usize,
     pub num_key_heads: usize,
     pub head_dim: usize,
@@ -1912,6 +1916,8 @@ impl DecodeGraphBuffers {
         let value_dim = num_val_heads * head_dim;
         let mut ssm_in_scratch = Vec::with_capacity(batch);
         let mut ssm_out_scratch = Vec::with_capacity(batch);
+        let mut alpha_in_scratch = Vec::with_capacity(batch);
+        let mut alpha_out_scratch = Vec::with_capacity(batch);
         for _ in 0..batch {
             ssm_in_scratch.push(RocmStorage::alloc_gpu(
                 &Shape::new(vec![1, value_dim]),
@@ -1921,6 +1927,18 @@ impl DecodeGraphBuffers {
             )?);
             ssm_out_scratch.push(RocmStorage::alloc_gpu(
                 &Shape::new(vec![1, hidden]),
+                dt.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )?);
+            alpha_in_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, hidden]),
+                dt.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )?);
+            alpha_out_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, num_val_heads]),
                 dt.clone(),
                 &dev.allocator,
                 dev.ordinal,
@@ -1937,6 +1955,8 @@ impl DecodeGraphBuffers {
             gate,
             ssm_in_scratch,
             ssm_out_scratch,
+            alpha_in_scratch,
+            alpha_out_scratch,
             num_val_heads,
             num_key_heads,
             head_dim,

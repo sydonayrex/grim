@@ -5190,17 +5190,63 @@ impl Qwen35Block {
             flags,
             false,
         )?;
-        let flags = grim_graph::emit_linear_dedup(
-            &mut graph_emitter,
-            normed,
-            alpha_lin.weight(),
-            &kda_buf.alpha,
-            act,
-            "kda.alpha",
-            layer_idx,
-            flags,
-            false,
-        )?;
+        // WI-2 rowwise alpha (env-gated): per-row M=1 GEMMs (scratch + captured
+        // copies, fixed offsets) so the graph M=2 verify reproduces M=1 bits.
+        let rowwise_alpha = buffers.batch.max(1) >= 2
+            && matches!(
+                std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+        let flags = if rowwise_alpha {
+            let batch = buffers.batch.max(1);
+            let hidden = normed.shape().dims().get(1).copied().unwrap_or(0);
+            let n_val = kda_buf.alpha.shape().dims().get(1).copied().unwrap_or(0);
+            let mut launches = 0u32;
+            for t in 0..batch {
+                dev.copy_slice_range(
+                    &kda_buf.alpha_in_scratch[t],
+                    0,
+                    normed,
+                    t * hidden,
+                    hidden,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("alpha rowwise in copy: {e}")))?;
+                let _ = grim_graph::emit_linear_dedup(
+                    &mut graph_emitter,
+                    &kda_buf.alpha_in_scratch[t],
+                    alpha_lin.weight(),
+                    &kda_buf.alpha_out_scratch[t],
+                    act,
+                    "kda.alpha",
+                    layer_idx,
+                    grim_graph::QuantFlags::default(),
+                    false,
+                )?;
+                dev.copy_slice_range(
+                    &kda_buf.alpha,
+                    t * n_val,
+                    &kda_buf.alpha_out_scratch[t],
+                    0,
+                    n_val,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("alpha rowwise out copy: {e}")))?;
+                launches += 1;
+            }
+            eprintln!("[rowwise-graph] alpha layer {layer_idx} rows={batch} launches={launches}");
+            grim_graph::QuantFlags::default()
+        } else {
+            grim_graph::emit_linear_dedup(
+                &mut graph_emitter,
+                normed,
+                alpha_lin.weight(),
+                &kda_buf.alpha,
+                act,
+                "kda.alpha",
+                layer_idx,
+                flags,
+                false,
+            )?
+        };
         let flags = grim_graph::emit_linear_dedup(
             &mut graph_emitter,
             normed,
