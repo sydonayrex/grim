@@ -1,0 +1,37 @@
+# S + reference check (rowwise set on)
+
+Date: 2026-12-02. graph_m2, `GRIM_KDA_ROWWISE_ATTN=1`, MTP on, Q8_1 KV, split 32/32
+(placement identical across all runs), `ulimit -c 0`, `RUST_BACKTRACE=1`, one GPU at a
+time, no debug dumps, penalty 1.1, max-tokens 128.
+
+## S (MTP on, rowwise) — holds at long context (no collapse)
+
+| prompt | decode tok/s (median 3) | TTFT (s) | tok/step |
+|---|---|---|---|
+| 4k | 13.7 | 8.06 | 2.00 |
+| 16k | 18.2 | 33.3 | 2.00 |
+| 32k | 19.2 | 74.8 | 2.00 |
+
+S does **not** collapse at long context (it improves with length). So the item-6
+kernel reduction-order match is **not justified by speed** — only (maybe) by the gate.
+
+## Reference check — the gate's red is a graph-vs-eager M=1 difference, not MTP
+
+MTP **off**, same prompt, token dump:
+- graph M=1 (default, `GRIM_DECODE_GRAPH=1`): token1 = **550**
+- eager (`GRIM_DECODE_GRAPH=0`): token1 = **248068**
+- **first-diff = token 1** (graph=[271,**550**,12654,5534] eager=[271,**248068**,198,760])
+
+And the rowwise MTP-**on** arm produced token1 = **248068** (= eager), while graph MTP-off = 550.
+
+Conclusion (objective item 2): the graph M=1 (shipping) and eager M=1 already diverge at token 1
+with MTP off → a **graph-vs-eager kv_len / output-slice difference in the M=1 path**, unrelated to
+MTP, rowwise, or the dev-vs-WMMA kernel. The rowwise 2-launch row0 (dev kernel, kv_len=base+1)
+matches eager; graph M=1 does not → graph M=1's kv_len/output is off by one. **The attention kernel
+reduction order is NOT the cause; no kernel rewrite is warranted.** The gate must compare MTP-on
+against the shipping graph M=1, and the real fix is the graph M=1 kv_len/output, not the kernel.
+
+## Consequence
+- Kernel rewrite (item 6) NOT needed (S holds; reference check refutes the kernel hypothesis).
+- Next: fix the graph M=1 kv_len/output off-by-one so MTP-off graph == eager; then the gate
+  (MTP on vs off, both graph) should green (rowwise MTP-on already == eager).
