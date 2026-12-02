@@ -1738,9 +1738,8 @@ impl SpeculativeCausalLm {
                                 .filter(|&n| n >= 64)
                                 .unwrap_or(4096);
                             let base_pos = session.current_pos() as u32;
-                            let (adopted_mask, adopted_bytes) =
-                                qwen.prepare_zero_copy_kv_adopt(session, kv_cap);
-                            let any_adopted = adopted_bytes > 0;
+                            let adopted_mask: Vec<bool> = Vec::new();
+                            let any_adopted = false;
                             let mut g = qwen.get_or_create_decode_graph(kv_cap, 1).map_err(|e| {
                                 grim_core::error::Error::Backend(format!("m1 graph: {e}"))
                             })?;
@@ -1749,9 +1748,6 @@ impl SpeculativeCausalLm {
                             } else {
                                 Vec::new()
                             };
-                            qwen
-                                .attach_decode_graph_arenas(session, &g.buffers)
-                                .map_err(|e| grim_core::error::Error::Backend(format!("m1 attach: {e}")))?;
                             // Warmup BEFORE seed (state writes discarded by the seed).
                             let _ = qwen.forward_capture(&mut g, base_tok);
                             let _ = qwen.forward_capture(&mut g, base_tok);
@@ -1800,6 +1796,9 @@ impl SpeculativeCausalLm {
                         {
                             let g = g1.as_mut().unwrap();
                             qwen.forward_replay(g, base_tok)?;
+                            // WI-2: advance the graph cursor after the replay
+                            // (the CLI does this at run.rs:1106 after each replay).
+                            g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
                             let t = Self::m1_verify_logits(g, vocab)?;
                             log_verify_path_once(MtpVerifyPath::GraphM1);
                             Ok(t)
