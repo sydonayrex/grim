@@ -624,3 +624,16 @@ SWITCHING, not per-row isolation within an M=2 step.
 FIX: batch-scale the recurrent state to [batch, ...] (kda.state, sc_state, conv rings) so
 each row has its own state; seed per-row; update kernels to index row-major. Then row0's
 state is isolated from row1 -> M=2 row0 == M=1. (This is the remaining gate-red fix.)
+
+## M=2 graph is the SOLE gate-red source: M2=off -> MTP-on equivalent (near-tie only)
+
+GRIM_DECODE_GRAPH_M2=0, MTP-on vs off, base 96 tok:
+  off 15.7 tok/s (1.00/step); on 10.4 tok/s (1.75/step, accept 74.5%, EAGER verify).
+  firstdiff idx7 = 421 vs 1429 = the KNOWN near-tie (gap 0.28 <0.5) -> EQUIVALENT.
+=> The M=2 graph (shared sequential KDA state, by design) is the SOLE source of the
+   gate-red (base idx5 gap1.22, long idx7). With M=1/ eager verify, MTP-on == MTP-off
+   (near-tie flips only). M2=off is correct but SLOW (eager verify 10.4 tok/s).
+PATH TO GREEN + FAST: use the M=1 GRAPH (forward_replay) for verify (not eager, not M=2).
+   The M=1 graph gives correct row0 (== MTP-off) at graph speed. The M=2 graph is an
+   approximation (shared sequential state) and cannot be bit-exact without a KDA kernel
+   per-row-state rewrite. Recommend: M=1 graph verify; retire M=2 for the exact gate.
