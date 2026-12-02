@@ -35,3 +35,16 @@ against the shipping graph M=1, and the real fix is the graph M=1 kv_len/output,
 - Kernel rewrite (item 6) NOT needed (S holds; reference check refutes the kernel hypothesis).
 - Next: fix the graph M=1 kv_len/output off-by-one so MTP-off graph == eager; then the gate
   (MTP on vs off, both graph) should green (rowwise MTP-on already == eager).
+
+## Per-layer dump (graph M=1 vs rowwise MTP-on, short prompt, max-tokens 2)
+
+GRIM_LAYERS_DUMP_DIR: all 64 layers **bit-identical (|Δ|=0.0)** at prefill positions 0 and 1.
+But decode token 1 differs (graph M=1=550 vs rowwise=248068). So:
+- The **prefill** residuals are identical → the bug is **decode-step-specific** (the M=1 decode
+  graph path), not the prefill or the per-layer math.
+- The dump only fired for prefill (pos 0/1, seq_len 2); the decode positions (pos 7, seq_len 1)
+  were NOT dumped, so the decode divergence isn't localized to a layer yet.
+- rowwise MTP-on row0 (dev kernel) == eager (WMMA) == 248068, but graph M=1 (dev kernel) = 550 →
+  the M=1 decode graph's `q_head_buf` or a decode-only buffer differs, not the kernel.
+- Next: dump the DECODE step (pos 7) per-layer residuals for graph M=1 vs eager to find the first
+  divergent layer/stage in the decode path.
