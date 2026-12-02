@@ -25,3 +25,13 @@ across all grim runs.
 - KV format differs by engine default (Ollama f16 KV, grim Q8_1); both are each engine's
   current default. K8V4 (grim) is not measured here — see the K8V4 item.
 - Ollama run0 (cold model load) was excluded from the median; the warm runs are reported.
+## Refresh with FIXED M=1 path (MTP-off), base prompt, warm, 1 run
+
+| engine | decode tok/s | notes |
+|---|---|---|
+| Ollama qwen38-exact | 15.44 | 614 tok gen, prefill 265 tok/s |
+| grim M=1 (fixed, ea156a11) | 13.4 | 63 tok, 1.00 tok/step, repeat_penalty 1.1 |
+
+Grim M=1 (fixed) is ~1.15× SLOWER than Ollama on decode (base). The M=1 conv-ring
+seed fix (ea156a11) is correctness-only (no speed change; M=1 was already 1.00 tok/step).
+M=2 graph (approximate, 23.9 tok/s) is the only path that beats Ollama, but is gate-red.
