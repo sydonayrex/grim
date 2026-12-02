@@ -90,21 +90,24 @@ rows' K/V (`arena_append_kv_rows` over `seq_len`) then attends batched.
    the per-row K/V re-read cost (rowwise attention is more expensive at long context — do not ship it).
 6. Re-run held-out + diagnostic at long context; redo ablation with `attn` in the op list; check K8V4 on.
 
-## Next steps (reordered; GRIM_MTP stays OFF until 1, 2, 4 pass)
+## Next steps (reordered; GRIM_MTP stays OFF until the gate passes)
 
-1. **CLI token gate, eager, full config** (`GRIM_KDA_STEP_WINDOW=1 GRIM_KDA_ROWWISE_ATTN=1`,
-   MTP on vs off, current binary, one run at a time). Cheap; the real end-to-end check —
-   covers rejects + the penalty path that D_m2 cannot. If green, the strict "MTP on == MTP off"
-   gate passes at 100% (no relaxed bar). If red, diff at the token level, print the top-2 gap,
-   check the long-context part first.
+1. **BLOCKED as written — eager MTP is not a supported config.** `GRIM_MTP=on
+   GRIM_DECODE_GRAPH=0` fails loudly: `commit_graph_spec_state: graph slot is not a captured
+   DecodeGraph; a fully-accepted M=2 verify window cannot commit recurrent state` (the
+   `1548db42` guard). MTP verify's recurrent-state commit REQUIRES the captured graph, so
+   there is no eager MTP CLI path. The D_m2 test bypasses this (it uses snapshot/restore
+   directly, not the graph commit). **Consequence: the CLI token gate cannot run until the
+   rowwise ops (linears + attention) are wired into the graph path (step 4).**
 2. **Measure S** with the 2-launch experiment at 4k / 16k / 32k+ (median 3+ runs, no debug,
    penalty on). Sets the priority of the kernel fix: high S at 32k → fix is an optimization;
    S collapses at long context → the fix is what makes MTP worth shipping.
 3. **Ollama baseline** on the same GGUF + prompts (TTFT + decode tok/s, median 3+ runs). No
    dependency on MTP; the headline speed goal still has no number.
-4. **Graph path** (`graph_m2` is the shipping path; rowwise linears + rowwise attention are
-   eager-only). Needs per-row emit with pointer offsets + the same D_m2 and CLI gate on the
-   graph path. Probably the largest remaining item.
+4. **Graph path (now the prerequisite for any MTP gate).** `graph_m2` is the shipping path;
+   rowwise linears + rowwise attention are eager-only. Needs per-row emit with pointer offsets
+   + the same D_m2 and CLI gate on the graph path. Probably the largest remaining item, and it
+   unblocks step 1.
 5. **Kernel fix:** match the 2-row attention tiling + reduction order, with a per-op bitwise
    gate at real 27B shapes and long `kv_len` on both cards, mutation-tested.
 6. **K8V4.** Experiment is Q8_1 only; the quantized-KV kernel may tile differently — check
