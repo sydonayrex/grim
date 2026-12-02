@@ -1104,6 +1104,24 @@ fn try_graph_decode_step(
         return None;
     }
     g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
+    if std::env::var_os("GRIM_M1_STATE").is_some() {
+        use grim_tensor::BackendStorage as _;
+        let mut sc4 = [0f32; 4];
+        if let Some(p) = g.buffers.sc_state[0].device_ptr() {
+            unsafe {
+                grim_backend_rocm::hipMemcpy(
+                    sc4.as_mut_ptr() as *mut std::ffi::c_void,
+                    p as *const std::ffi::c_void,
+                    16,
+                    grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                );
+            }
+        }
+        eprintln!(
+            "[offstate] cursor={} token={} sc4={:?}",
+            g.buffers.current_pos, token_id, sc4
+        );
+    }
     if fused_head_argmax {
         if let Some(ptr) = g.logits_device_storage().device_ptr_u64() {
             let stream = if !g.stream.is_null() {

@@ -34,3 +34,17 @@ Per-window M1 state dump (GRIM_M1_STATE/GRIM_M1_DEBUG), base prompt:
 NEXT: compare sc_state[0]/kda[0]/pos between the M1 graph and the MTP-off graph at the
    same window (needs a matching dump in try_graph_decode_step) to find the first
    differing state component.
+
+## DEFINITIVE: conv state IDENTICAL at divergence -> KV arena seed is the drift source
+
+Matching per-window dumps (GRIM_M1_STATE in both run.rs and speculative_wrapper.rs):
+  MTP-off: cursor=40 token=94562 sc4=[-0.3248959,-0.5789839,-1.108557,2.710673]
+  M1     : cursor=40 base=94562  sc4=[-0.3248959,-0.5789839,-1.108557,2.710673]  IDENTICAL
+Yet row0 logits differ (M1 raw argmax=11 but penalty-adjusted sampler emits 553; MTP-off
+emits 11). => The recurrent conv ring is NOT the drift; the KV arena (attention context)
+is. MTP-off uses ZERO-COPY ADOPT (session KV arenas moved into the graph at decode step 1);
+the M1 branch uses a COPY seed (seed_kv_arena_from_eager) at the first MTP window — after
+the MTP draft machinery has touched the session KV. The copy vs adopt difference (likely
+Q8_1/K8V4 sidecar bytes) is the drift source.
+FIX: create/adopt the M=1 graph at decode step 1 (the CLI's try_graph_decode_step path),
+before the MTP machinery touches the session KV — i.e. the early-adopt architecture.
