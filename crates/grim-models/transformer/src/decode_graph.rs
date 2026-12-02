@@ -4562,6 +4562,11 @@ impl Qwen35Block {
                     }
                     eprintln!("[rowwise-graph] attn2 layer {layer_idx} rows=2 launches={launches}");
                 } else {
+                let kv_src: &RocmStorage = if steps == 1 {
+                    &buffers.attn_kvlen_step0[layer_idx]
+                } else {
+                    &buffers.layer_totals[layer_idx]
+                };
                 grim_backend_rocm::launch_qkv_attention_dev_batch_q81(
                     dev,
                     &buffers.q_head_buf[layer_idx],
@@ -4570,7 +4575,7 @@ impl Qwen35Block {
                     &buffers.attn_out_buf[layer_idx],
                     &buffers.attn_max_buf[layer_idx],
                     &buffers.attn_sum_buf[layer_idx],
-                    &buffers.layer_totals[layer_idx],
+                    kv_src,
                     nh as u32,
                     nkv as u32,
                     hd as u32,
@@ -7230,12 +7235,10 @@ impl Qwen35 {
         }
 
         let pos = graph.buffers.current_pos;
-        // WI-2 rowwise attention: step0 kv_len = base+1 (device step-state, written
-        // here OUTSIDE capture so the captured launch reads a live value).
-        if matches!(
-            std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-            Ok("1" | "true" | "on")
-        ) {
+        // WI-2: step0 / M=1 kv_len = base+1 (device step-state, written here OUTSIDE
+        // capture so the captured launch reads a live value). Used by the steps==1
+        // attention (M=1 decode and row0 of the 2-launch verify).
+        {
             let kv0 = (pos + 1) as u32;
             for buf in graph.buffers.attn_kvlen_step0.iter() {
                 let r = as_rocm(buf).unwrap();
