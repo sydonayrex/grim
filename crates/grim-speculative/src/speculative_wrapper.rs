@@ -333,34 +333,6 @@ impl SpeculativeCausalLm {
             grim_tensor::Device::Rocm(ord),
         ))
     }
-    /// WI-2 M=1-verify: duplicate a [1, vocab] logits tensor into [2, vocab]
-    /// (row0=row1) for the capture-step eager base logits.
-    fn dup_row_logits(src: Tensor, vocab: usize) -> Result<Tensor> {
-        let v = src.to_vec_f32()?;
-        let mut buf = Vec::with_capacity(2 * vocab);
-        buf.extend_from_slice(&v[..vocab]);
-        buf.extend_from_slice(&v[..vocab]);
-        let dev = src.device().clone();
-        let shape2 = grim_tensor::Shape::new(vec![2, vocab]);
-        let t = match dev {
-            grim_tensor::Device::Rocm(o) => {
-                <grim_backend_rocm::RocmDevice as grim_tensor::CoreTensorOps>::from_cpu(
-                    grim_backend_rocm::RocmDevice::shared(o).as_ref(),
-                    &buf,
-                    &shape2,
-                    grim_tensor::dtype::DType::F32,
-                )?
-            }
-            _ => return Err(grim_core::error::Error::Backend("non-rocm".into())),
-        };
-        Ok(Tensor::new(
-            std::sync::Arc::from(t),
-            shape2,
-            grim_tensor::dtype::DType::F32,
-            grim_tensor::dtype::QuantProvenance::default(),
-            dev,
-        ))
-    }
     /// Construct with a plain autoregressive fallback strategy.
     pub fn plain(target: Box<dyn CausalLm>) -> Self {
         Self {
@@ -1755,30 +1727,48 @@ impl SpeculativeCausalLm {
                             })?;
                         let vocab = qwen.cfg.vocab_size;
                         if g1.is_none() {
-                            // Create + seed + capture the M=1 graph from the session.
+                            // Full CLI seed sequence (run.rs:708-830): zero-copy
+                            // adopt the eager KV into the graph, attach arenas,
+                            // warmup, seed, capture. With adopt there is NO eager
+                            // capture step — straight to replay (no off-by-one:
+                            // base_tok is not yet in the KV).
                             let kv_cap: usize = std::env::var("GRIM_KV_CACHE_LEN")
                                 .ok()
                                 .and_then(|v| v.parse().ok())
                                 .filter(|&n| n >= 64)
                                 .unwrap_or(4096);
                             let base_pos = session.current_pos() as u32;
+                            let (adopted_mask, adopted_bytes) =
+                                qwen.prepare_zero_copy_kv_adopt(session, kv_cap);
+                            let any_adopted = adopted_bytes > 0;
                             let mut g = qwen.get_or_create_decode_graph(kv_cap, 1).map_err(|e| {
                                 grim_core::error::Error::Backend(format!("m1 graph: {e}"))
                             })?;
-                            // Warmup BEFORE seed (their state writes are discarded by the seed).
+                            let saved_row0 = if any_adopted {
+                                qwen.snapshot_adopted_kv_row0(&g, &adopted_mask)
+                            } else {
+                                Vec::new()
+                            };
+                            qwen
+                                .attach_decode_graph_arenas(session, &g.buffers)
+                                .map_err(|e| grim_core::error::Error::Backend(format!("m1 attach: {e}")))?;
+                            // Warmup BEFORE seed (state writes discarded by the seed).
                             let _ = qwen.forward_capture(&mut g, base_tok);
                             let _ = qwen.forward_capture(&mut g, base_tok);
-                            // Capture-step token runs EAGER (the graph only records).
-                            let eager_logits = self
-                                .target
-                                .forward(session, &batched_input, &batched_positions, adapters)?;
                             let dev = grim_backend_rocm::RocmDevice::shared(0);
-                            let srcs = qwen
-                                .eager_kv_seed_sources(session, base_pos)
-                                .map_err(|e| grim_core::error::Error::Backend(format!("m1 kv seed: {e}")))?;
-                            g.buffers
-                                .seed_kv_arena_from_eager(&dev, &srcs)
-                                .map_err(|e| grim_core::error::Error::Backend(format!("m1 kv: {e}")))?;
+                            if any_adopted {
+                                qwen.restore_adopted_kv_row0(&mut g, &saved_row0, base_pos);
+                            } else {
+                                let srcs = qwen
+                                    .eager_kv_seed_sources(session, base_pos)
+                                    .map_err(|e| grim_core::error::Error::Backend(format!("m1 kv seed: {e}")))?;
+                                g.buffers
+                                    .seed_kv_arena_from_eager(&dev, &srcs)
+                                    .map_err(|e| grim_core::error::Error::Backend(format!("m1 kv: {e}")))?;
+                                g.buffers
+                                    .seed_gdl_state_from_eager(&dev, &srcs)
+                                    .map_err(|e| grim_core::error::Error::Backend(format!("m1 gdl: {e}")))?;
+                            }
                             let conv = qwen
                                 .eager_conv_device_seed_sources(session)
                                 .map_err(|e| grim_core::error::Error::Backend(format!("m1 conv: {e}")))?;
@@ -1806,10 +1796,8 @@ impl SpeculativeCausalLm {
                                 }
                             }
                             *g1 = Some(g);
-                            let t = Self::dup_row_logits(eager_logits, vocab)?;
-                            log_verify_path_once(MtpVerifyPath::EagerDraftRows);
-                            Ok(t)
-                        } else {
+                        }
+                        {
                             let g = g1.as_mut().unwrap();
                             qwen.forward_replay(g, base_tok)?;
                             let t = Self::m1_verify_logits(g, vocab)?;
