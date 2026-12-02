@@ -192,3 +192,15 @@ graph CREATION, BEFORE prefill writes the session conv_state_dev -> it copies ze
 updates the session but sc_state stays stale. FIX: seed sc_state from conv_state_dev AFTER prefill,
 before the first decode replay (not at graph creation). Then conv_out -> 0, ssm_state -> 0, the
 step-1 token flip resolves. Rebuild, re-run the reference check + full gate.
+
+## Full chain: conv-ring DEVICE seed copy is the bug
+
+Prefill (eager) writes session `conv_state_dev` -> `eager_conv_device_seed_sources`
+-> `buffers.seed_conv_rings_from_device` (run.rs:800-808) copies to graph `sc_state`
+-> conv reads `sc_state`. conv_out |Δ|=29.15 with q_buf exact => `sc_state` !=
+`conv_state_dev` AFTER the seed. The bug is in `eager_conv_device_seed_sources`
+(Qwen35) or `seed_conv_rings_from_device` (wrong source ptr / layer mapping / size /
+stream). NOT the scan, NOT the conv kernel, NOT the projections, NOT kv_len, NOT
+steps=2. FIX: correct the conv-ring device seed (source pointers + copy) so
+sc_state == conv_state_dev after seed; then conv_out -> 0, ssm_state -> 0, step-1
+flip resolves. Rebuild, re-run reference check + full gate.
