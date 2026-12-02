@@ -7377,7 +7377,66 @@ fn attention_layer_d2d(
     }
 
     let format = kv_arena_format_qwen(&device);
-    let attn = match (
+    // WI-2 ROW0 experiment (env-gated, OFF by default; Q8_1 only): keep the
+    // batched KV append above, then launch the EXISTING M=1 attend kernel once
+    // per row with kv_len=pos+1 (row0, excludes row1's slot) and pos+2 (row1).
+    // No per-row append / arena growth / eviction — the risky parts are untouched.
+    let rowwise_attn = seq_len == 2
+        && format == grim_backend_rocm::KvArenaFormat::Q8_1
+        && matches!(
+            std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+    let attn = if rowwise_attn {
+        let out = dev.alloc_storage(&Shape::new(vec![seq_len, q_dim]), DType::F32)?;
+        let kv0 = evict.live_rows(cache.current_pos + 1);
+        let mut launches = 0u32;
+        for t in 0..seq_len {
+            let (row, _h) = dev.narrow_rows(
+                q_rope.storage().as_ref(),
+                t,
+                1,
+                q_dim,
+                &Shape::new(vec![1, q_dim]),
+            )?;
+            let row_t = Tensor::new(
+                row.into(),
+                Shape::new(vec![1, q_dim]),
+                DType::F32,
+                q_rope.provenance().clone(),
+                q_rope.device().clone(),
+            );
+            // Row0 attends [0, pos]; row1 attends [0, pos+1] (row0 K/V already
+            // written by the batched append). Row0's kv_len excludes row1's slot.
+            let kv_t = if t == 0 { kv0 } else { total_kv };
+            let a = crate::shared_attention::fused_or_scalar_attention_q81_arena_device(
+                row_t.storage().as_ref(),
+                k_arena.as_ref(),
+                v_arena.as_ref(),
+                kv_t,
+                blk.num_heads,
+                blk.num_kv_heads,
+                blk.head_dim,
+                1,
+                None,
+                &device,
+            )?;
+            dev.copy_slice_range(out.as_ref(), t * q_dim, a.storage().as_ref(), 0, q_dim)?;
+            launches += 1;
+        }
+        eprintln!(
+            "[rowwise-attn] layer {} window kv=[{},{}] launches={}",
+            blk.layer_idx, kv0, total_kv, launches
+        );
+        Tensor::new(
+            out.into(),
+            Shape::new(vec![seq_len, q_dim]),
+            DType::F32,
+            q_rope.provenance().clone(),
+            q_rope.device().clone(),
+        )
+    } else {
+    match (
         cache.k_scales_device.as_ref(),
         cache.v_scales_device.as_ref(),
     ) {
@@ -7596,6 +7655,7 @@ fn attention_layer_d2d(
                 &device,
             )?
         }
+    }
     };
 
     // --- output gate: attn_out * sigmoid(gate), on device ------------------

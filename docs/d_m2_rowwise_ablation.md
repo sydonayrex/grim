@@ -78,3 +78,23 @@ Minimal set == full master (byte-identical). Hard gate holds (0 flips >0.5, both
 Caveat: ROW0 <0.1 = 2/5 (40%) exceeds the 5% budget — but the MASTER has the same 2/5,
 so it is not introduced by the minimal set. These are base-row (draft-verify) near-tie
 flips at gap<0.1; the MTP bonus row (ROW1) is clean (0/4).
+
+## Rowwise-attention experiment (CONFIRMED — attention was the long-context seed)
+
+Env-gated `GRIM_KDA_ROWWISE_ATTN=1` (OFF by default; Q8_1 only). Keeps the batched KV
+append; launches the existing M=1 Q8_1 attend kernel once per row with `kv_len=pos+1`
+(row0, excludes row1's slot) and `pos+2` (row1). No per-row append / growth / eviction.
+
+- Launch counter: 3760 windows, **all launches=2**, on full-attn layers 3,7,11,…; 0 when off.
+- Bisect at pos 3045 (rowwise-attn ON): **all 64 layers bit-exact (|Δ|=0.0)** — layer 7
+  collapsed, layers 8+ stayed 0.0 (no second seed).
+- Held-out D_m2 (rowwise-attn ON): ROW0/ROW1 **max|Δ|=0.0, 0 flips, all buckets 0/0**
+  (the ROW0 <0.1 budget that was 2/5 is now 0/5).
+- No SIGABRT with `RUST_BACKTRACE=1` (loose-end self-abort did not recur; rc=0).
+- Ablation redo (rowwise-attn ON, LOO each linear): alpha/out_proj/attn_out/attn_qkv
+  each still produce >0.5 flips when off → all needed. Minimal set at long context =
+  **{alpha, out_proj, attn_out, attn_qkv} + rowwise attention**; conv/scan bit-identical.
+
+Shipping fix (next): match the 2-row kernel's reduction order (split-K / chunking) to the
+M=1 tiling so row0 is bit-exact without two launches per full-attn layer. Do NOT ship the
+rowwise-attention experiment itself (2 launches + per-row K/V re-read is costlier at long context).
