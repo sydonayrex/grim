@@ -305,3 +305,11 @@ stream synced. This is a deep visibility issue (the copy's dst mapping vs the
 replay's read). NEXT: D2H read of sc_state immediately before the conv (not at the
 pre-conv dump) to see if the conv sees the data; if not, the replay reads a
 different physical mapping.
+
+## DEFINITIVE: conv sc_state ZERO pre-conv, seed dst NON-ZERO post-copy
+
+[conv-pre] sc_state first4 = [0,0,0,0] immediately before the conv (layer 0).
+seed dst_first4 = real ring post-copy. So the seed writes a DIFFERENT buffer than
+the conv reads. The graph buffers are recreated between seed (run.rs:850/1022) and
+forward_graph_recurrent_kda (the conv). FIX: seed the FINAL graph (after the last
+get_or_create_decode_graph) so sc_state the conv reads is the seeded buffer.
