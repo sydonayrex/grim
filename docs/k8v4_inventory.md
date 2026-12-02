@@ -42,3 +42,27 @@ on short code (drift after ~40 tok).
 ## llama.cpp kernel-time comparison
 TODO: needs llama.cpp built with the same model; compare per-kernel decode times. The grim
 4k breakdown is in docs/decode_profile_13pct.md (GEMV-dominated + cvt_f32_f16/quantize).
+
+## fp16-KV comparison (eager decode; graph decode fails at seed)
+| format | KV/card | TTFT (base) | eager decode | graph decode (4k) |
+|---|---|---|---|---|
+| F16 | 2048 MB | 302 ms | 12.3 tok/s | FAIL (KV arenas not ROCm-resident) |
+| Q8_1 | 1152 MB | 303 ms | 12.5 tok/s | 17.2 tok/s |
+| K8V4 | 896 MB | 302 ms | 12.8 tok/s | 10.4 tok/s |
+
+Eager decode is format-insensitive (12.3-12.8 tok/s, within noise). At graph decode,
+K8V4 is slower (dequant) and F16 fails the graph seed (pre-existing).
+
+## Real code-task accuracy eval (K8V4 vs Q8_1, greedy, repeat_penalty 1.1, 96+ tok)
+| prompt | q8_1 len | k8v4 len | firstdiff | % of gen |
+|---|---|---|---|---|
+| "Python reverse linked list + types + docstring" | 283 | 344 | 88 | 31.1% |
+| "Rust binary search -> Option<usize>, empty slice" | 567 | 281 | 22 | 7.8% |
+
+K8V4 matches Q8_1 for 22-88 tokens then diverges (quantization drift). Generated lengths
+also differ substantially (283 vs 344, 567 vs 281). Accuracy cost: low-to-moderate on
+short code; meaningful on longer generations.
+
+## llama.cpp kernel-time comparison
+BLOCKED: llama.cpp (llama-cli/llama-bench) is not installed in this environment. Building it
+would be a separate setup task. Grim's 4k kernel breakdown is in docs/decode_profile_13pct.md.
