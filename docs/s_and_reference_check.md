@@ -599,3 +599,14 @@ kv_len (pos+1). Remaining suspect: the rowwise launch params eff_batch (=2) and
 arena_slot_stride (=max_ctx*kv_stride; M=2 max_ctx=32768 vs M=1 65536) and kv_ring.
 NEXT: equalize M=2 max_ctx to M=1 (65536) OR pass M=1-equivalent arena_slot_stride/eff_batch
 to the row0 launch; verify layer_output[3] row0 -> 0.
+
+## Layer3 detail: attention OUTPUT ~identical (0.069); q_head_buf is SCRATCH
+
+q_head_buf[3] M=1 vs M=2 max|d|=2.791 BUT M2 q_head_buf[3]=(-0.133,0.724,-0.092,-1.154)
+= the layer-0 SCRATCH pattern -> q_head_buf is REUSED AS SCRATCH in the M=2 graph (rowwise
+reads real Q from attn_q_row_scratch). So q_head_buf dumps are unreliable for M=2.
+attn_out_buf[3] (real attention output) M=1 vs M=2 max|d|=0.069 (NEARLY IDENTICAL).
+layer_output[3] max|d|=0.737 (= residual + gated attn; residual=layer2 recurrent out).
+=> The M=2 ATTENTION COMPUTATION is ~correct (attn_out 0.069). The 0.737 layer_output
+   difference is in the GATE (q_gate_buf) or residual path, not the attention math.
+NEXT: dump q_gate_buf[3] row0 M=1 vs M=2; if gate differs, the M=2 gate rowwise is the source.
