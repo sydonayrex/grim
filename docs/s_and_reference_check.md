@@ -48,3 +48,13 @@ the MTP draft machinery has touched the session KV. The copy vs adopt difference
 Q8_1/K8V4 sidecar bytes) is the drift source.
 FIX: create/adopt the M=1 graph at decode step 1 (the CLI's try_graph_decode_step path),
 before the MTP machinery touches the session KV — i.e. the early-adopt architecture.
+
+## (b) GATE: base + repetitive GREEN (96 tok, IDENTICAL); long (4k) open
+
+Early-adopt (d3b18778 + wrapper gate) fixes the KV-arena copy-vs-adopt drift:
+  base: MTP-on == MTP-off IDENTICAL (96 tok, 15.7 vs 15.3 tok/s)
+  rep : MTP-on == MTP-off IDENTICAL (96 tok, 15.9 vs 16.1 tok/s)
+  long: MTP-on FAILS at 4k with kv_quantize_rows_q81 'dst must be RocmStorage' in the
+        early-adopt replay (MTP-off long: 18.0 tok/s, fine). Open: the 4k-context graph
+        captured by try_graph_decode_step has an arena incompatible with the wrapper's
+        replay; likely a kv_cap/layout mismatch at long context.
