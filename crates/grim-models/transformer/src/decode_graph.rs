@@ -7573,7 +7573,7 @@ impl Qwen35 {
                     }
                     let conv_dev = self.eager_conv_device_seed_sources(_session)?;
                     if conv_dev.iter().any(|s| s.is_some()) {
-                        g.buffers.seed_conv_rings_from_device(&dev, &conv_dev)?;
+                        g.buffers.seed_conv_rings_from_device(&dev, &conv_dev, g.stream)?;
                     }
                     let kda_seeds = self.eager_kda_seed_sources(_session)?;
                     if !kda_seeds.is_empty() {
@@ -7658,7 +7658,7 @@ impl Qwen35 {
             g.buffers.seed_kv_arena_from_eager(&dev_primary, &srcs)?;
             let conv_dev = self.eager_conv_device_seed_sources(_session)?;
             if conv_dev.iter().any(|s| s.is_some()) {
-                g.buffers.seed_conv_rings_from_device(&dev_primary, &conv_dev)?;
+                g.buffers.seed_conv_rings_from_device(&dev_primary, &conv_dev, g.stream)?;
             }
             let kda_seeds = self.eager_kda_seed_sources(_session)?;
             if !kda_seeds.is_empty() {

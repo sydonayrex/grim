@@ -804,7 +804,7 @@ fn try_graph_decode_step(
                             eprintln!("[seed-summary] found {any_conv} conv_dev_seeds");
                             if conv_dev_seeds.iter().any(|s| s.is_some()) {
                                 $g.buffers
-                                    .seed_conv_rings_from_device(&dev, &conv_dev_seeds)
+                                    .seed_conv_rings_from_device(&dev, &conv_dev_seeds, $g.stream)
                                     .map_err(|e| format!("conv dev seed: {e}"))?;
                             }
                             let conv_seeds = graph_model
@@ -992,7 +992,7 @@ fn try_graph_decode_step(
                     eprintln!("[seed-summary-postcapture] found {any_conv} conv_dev_seeds");
                     if conv_dev_seeds.iter().any(|s| s.is_some()) {
                         $g.buffers
-                            .seed_conv_rings_from_device(&dev, &conv_dev_seeds)
+                            .seed_conv_rings_from_device(&dev, &conv_dev_seeds, $g.stream)
                             .map_err(|e| format!("conv dev seed: {e}"))?;
                     }
                     let conv_seeds = graph_model
@@ -2646,7 +2646,7 @@ pub async fn cmd_run(
                         g.buffers.seed_kv_arena_from_eager(&dev, &srcs)?;
                         let conv_dev = gm.eager_conv_device_seed_sources(&sess)?;
                         if conv_dev.iter().any(|s| s.is_some()) {
-                            g.buffers.seed_conv_rings_from_device(&dev, &conv_dev)?;
+                            g.buffers.seed_conv_rings_from_device(&dev, &conv_dev, g.stream)?;
                         }
                         let kda_seeds = gm.eager_kda_seed_sources(&sess)?;
                         if !kda_seeds.is_empty() {

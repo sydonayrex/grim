@@ -2807,6 +2807,7 @@ impl DecodeGraphBuffers {
         &mut self,
         dev: &RocmDevice,
         per_layer: &[Option<ConvDeviceSeed<'_>>],
+        stream: *mut c_void,
     ) -> Result<()> {
         for (layer_idx, seed) in per_layer.iter().enumerate() {
             let Some(sd) = seed else { continue };
@@ -2817,7 +2818,6 @@ impl DecodeGraphBuffers {
                 .copied()
                 .unwrap_or(dev.ordinal);
             let _guard = crate::device::util::DeviceGuard::set(ord as i32);
-            let stream = crate::RocmDevice::shared(ord).active_stream();
             if layer_idx >= self.sc_state.len() {
                 return Err(Error::Backend(format!(
                     "seed_conv_rings_from_device: layer {layer_idx} >= {} sc rings",
