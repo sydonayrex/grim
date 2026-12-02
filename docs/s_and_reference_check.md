@@ -238,3 +238,14 @@ sc_state is STILL all zeros (graph0=0.0, eager0=1.68, max|Δ|28.89) and conv_out
 the live conv ring the eager path uses). The seed copies from the wrong source. Next: verify
 conv_state_dev's actual device_ptr vs the eager conv ring (dump both pointers + first floats);
 the session's conv_state_dev may be a stale/zero view, not the ring the eager conv reads.
+
+## conv-seed copy SUCCEEDS (res=0) but sc_state reads zero -> buffer mismatch
+
+`seed_conv_rings_from_device` runs for all 48 recurrent layers, copies 122880 bytes
+(src=conv_state_dev, dst=sc_state[layer]) with res=0 (success), and syncs at the end.
+Yet the pre-conv dump reads sc_state all zeros. So the seed writes a DIFFERENT
+sc_state buffer than the one the conv reads (`graph.buffers.sc_state[layer_idx]`,
+decode_graph.rs:8411) -- a buffer/alignment mismatch, not a copy failure. The graph
+run also has no tokenizer (GRIM_DUMP_GEN_TOKENS skipped) so the token gate needs the
+D_m2 harness or a tokenizer. FIX: align the seed's sc_state with the conv's sc_state
+(same Arc/buffer), then conv_out -> 0.
