@@ -200,7 +200,24 @@ impl NativeMtp for Qwen35MtpAdapter {
         tokens: &[u32],
         pos: u32,
     ) -> Result<Option<Tensor>> {
-        self.qwen()?.run_m2_graph_step(graph_slot, session, tokens, pos)
+        let out = self.qwen()?.run_m2_graph_step(graph_slot, session, tokens, pos)?;
+        if std::env::var_os("GRIM_M2_DEBUG").is_some() {
+            if let Some(t) = out.as_ref() {
+                let v = *t.shape().dims().last().unwrap_or(&0);
+                if let Ok(flat) = t.to_vec_f32() {
+                    for r in 0..2usize.min(flat.len() / v.max(1)) {
+                        let row = &flat[r * v..(r + 1) * v];
+                        let mut idx: Vec<usize> = (0..v).collect();
+                        idx.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+                        eprintln!(
+                            "[m2dbg] pos={pos} row={r} top2=[{}:{:.3},{}:{:.3}]",
+                            idx[0], row[idx[0]], idx[1], row[idx[1]]
+                        );
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn restore_m2_graph_recurrent(
