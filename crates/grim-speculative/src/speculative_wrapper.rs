@@ -333,6 +333,34 @@ impl SpeculativeCausalLm {
             grim_tensor::Device::Rocm(ord),
         ))
     }
+    /// WI-2 M=1-verify: duplicate a [1, vocab] logits tensor into [2, vocab]
+    /// (row0=row1) for the capture-step eager base logits.
+    fn dup_row_logits(src: Tensor, vocab: usize) -> Result<Tensor> {
+        let v = src.to_vec_f32()?;
+        let mut buf = Vec::with_capacity(2 * vocab);
+        buf.extend_from_slice(&v[..vocab]);
+        buf.extend_from_slice(&v[..vocab]);
+        let dev = src.device().clone();
+        let shape2 = grim_tensor::Shape::new(vec![2, vocab]);
+        let t = match dev {
+            grim_tensor::Device::Rocm(o) => {
+                <grim_backend_rocm::RocmDevice as grim_tensor::CoreTensorOps>::from_cpu(
+                    grim_backend_rocm::RocmDevice::shared(o).as_ref(),
+                    &buf,
+                    &shape2,
+                    grim_tensor::dtype::DType::F32,
+                )?
+            }
+            _ => return Err(grim_core::error::Error::Backend("non-rocm".into())),
+        };
+        Ok(Tensor::new(
+            std::sync::Arc::from(t),
+            shape2,
+            grim_tensor::dtype::DType::F32,
+            grim_tensor::dtype::QuantProvenance::default(),
+            dev,
+        ))
+    }
     /// Construct with a plain autoregressive fallback strategy.
     pub fn plain(target: Box<dyn CausalLm>) -> Self {
         Self {
@@ -1740,6 +1768,10 @@ impl SpeculativeCausalLm {
                             // Warmup BEFORE seed (their state writes are discarded by the seed).
                             let _ = qwen.forward_capture(&mut g, base_tok);
                             let _ = qwen.forward_capture(&mut g, base_tok);
+                            // Capture-step token runs EAGER (the graph only records).
+                            let eager_logits = self
+                                .target
+                                .forward(session, &batched_input, &batched_positions, adapters)?;
                             let dev = grim_backend_rocm::RocmDevice::shared(0);
                             let srcs = qwen
                                 .eager_kv_seed_sources(session, base_pos)
@@ -1774,12 +1806,16 @@ impl SpeculativeCausalLm {
                                 }
                             }
                             *g1 = Some(g);
+                            let t = Self::dup_row_logits(eager_logits, vocab)?;
+                            log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+                            Ok(t)
+                        } else {
+                            let g = g1.as_mut().unwrap();
+                            qwen.forward_replay(g, base_tok)?;
+                            let t = Self::m1_verify_logits(g, vocab)?;
+                            log_verify_path_once(MtpVerifyPath::GraphM1);
+                            Ok(t)
                         }
-                        let g = g1.as_mut().unwrap();
-                        qwen.forward_replay(g, base_tok)?;
-                        let t = Self::m1_verify_logits(g, vocab)?;
-                        log_verify_path_once(MtpVerifyPath::GraphM1);
-                        Ok(t)
                     } else {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                     match mtp.forward_m2_graph(&mut g_guard, session, &batch_toks, base_pos) {
