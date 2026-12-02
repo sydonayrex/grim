@@ -447,3 +447,15 @@ MTP-off is now correct (==eager). MTP-on (graph_m2 verify) picks 271 vs correct 
 (gap 3.72). The M=2 seed path (decode_graph.rs:7574/7659) uses ONLY seed_conv_rings_from_device
 (no host clobber), so this is a DIFFERENT bug: M=2 graph row1/dummy or M=2 attention/KV at long
 context. NEXT: per-layer diff of the M=2 verify (run_m2_graph_step) vs eager at ~4k to localize.
+
+## M=2 verify divergence localized: row0 (base) itself is wrong @long ctx
+
+GRIM_M2_DEBUG row0/row1 top-2 @pos3345 (4k prompt), MTP-on:
+  row0 top2=[271:27.2150, 198:26.1824]  (gap 1.03)  <- WRONG (M=1 gives 198, gap 3.72)
+  row1 top2=[248069:28.0136, 760:18.0883]
+=> The M=2 graph's ROW0 (the base token row) diverges from M=1 at long context.
+   row0 kv_len = attn_kvlen_step0 (same as M=1 steps==1), and per-row q/kv math is
+   position-independent, so the bug is in the ROwwise batch=2 path (fused_qkv rowwise
+   @3631 / attn rowwise @4502 scratch), NOT kv_len. The rowwise per-row ops were only
+   validated short-context (teacher-forced); at long context row0's rowwise scratch/state
+   diverges. NEXT: per-op rowwise dump (row0 q_head_buf / attn_out) M=2 vs M=1 @pos3345.

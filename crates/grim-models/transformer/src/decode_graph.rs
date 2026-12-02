@@ -7720,6 +7720,30 @@ impl Qwen35 {
                 self.forward_replay(g, tokens[0])?;
             }
         }
+        if std::env::var("GRIM_M2_DEBUG").is_ok() {
+            let ld = g.logits_device_storage();
+            let v = self.cfg.vocab_size;
+            let mut buf = vec![0f32; batch * v];
+            if let Some(p) = ld.device_ptr() {
+                unsafe {
+                    grim_backend_rocm::hipMemcpy(
+                        buf.as_mut_ptr() as *mut std::ffi::c_void,
+                        p as *const std::ffi::c_void,
+                        batch * v * 4,
+                        grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                    );
+                }
+                for r in 0..batch {
+                    let row = &buf[r * v..(r + 1) * v];
+                    let mut idx: Vec<usize> = (0..v).collect();
+                    idx.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+                    eprintln!(
+                        "[m2-debug] pos={pos} row={r} top2=[{}:{:.4},{}:{:.4}]",
+                        idx[0], row[idx[0]], idx[1], row[idx[1]]
+                    );
+                }
+            }
+        }
         let logits_dev = g.logits_device_storage();
         let ord = logits_dev.device_ordinal();
         let vocab = self.cfg.vocab_size;
