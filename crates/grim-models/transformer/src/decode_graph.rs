@@ -4573,17 +4573,62 @@ impl Qwen35Block {
                 dev,
                 emit: emit.as_deref_mut(),
             };
-            let _ = grim_graph::emit_linear_dedup(
-                &mut graph_emitter,
-                &buffers.attn_out_buf[layer_idx],
-                wo.weight(),
-                &buffers.norm_buf[layer_idx],
-                act,
-                "attn_output",
-                layer_idx,
-                grim_graph::QuantFlags::default(),
-                true,
-            )?;
+            // WI-2 rowwise (env-gated): run wo as `batch` M=1 GEMMs so the graph
+            // M=2 verify reproduces M=1 bits. Captured copies, fixed row offsets.
+            let rowwise = batch >= 2
+                && matches!(
+                    std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
+                    Ok("1" | "true" | "on")
+                );
+            if rowwise {
+                let n_q = buffers.attn_out_buf[layer_idx].shape().dims().get(1).copied().unwrap_or(0);
+                let hidden = buffers.norm_buf[layer_idx].shape().dims().get(1).copied().unwrap_or(0);
+                let base = layer_idx * batch;
+                let mut launches = 0u32;
+                for t in 0..batch {
+                    dev.copy_slice_range(
+                        &buffers.attn_in_scratch[base + t],
+                        0,
+                        &buffers.attn_out_buf[layer_idx],
+                        t * n_q,
+                        n_q,
+                    )
+                    .map_err(|e| grim_core::error::Error::Backend(format!("attn_out rowwise in copy: {e}")))?;
+                    let _ = grim_graph::emit_linear_dedup(
+                        &mut graph_emitter,
+                        &buffers.attn_in_scratch[base + t],
+                        wo.weight(),
+                        &buffers.attn_out_scratch[base + t],
+                        act,
+                        "attn_output",
+                        layer_idx,
+                        grim_graph::QuantFlags::default(),
+                        true,
+                    )?;
+                    dev.copy_slice_range(
+                        &buffers.norm_buf[layer_idx],
+                        t * hidden,
+                        &buffers.attn_out_scratch[base + t],
+                        0,
+                        hidden,
+                    )
+                    .map_err(|e| grim_core::error::Error::Backend(format!("attn_out rowwise out copy: {e}")))?;
+                    launches += 1;
+                }
+                eprintln!("[rowwise-graph] attn_out layer {layer_idx} rows={batch} launches={launches}");
+            } else {
+                let _ = grim_graph::emit_linear_dedup(
+                    &mut graph_emitter,
+                    &buffers.attn_out_buf[layer_idx],
+                    wo.weight(),
+                    &buffers.norm_buf[layer_idx],
+                    act,
+                    "attn_output",
+                    layer_idx,
+                    grim_graph::QuantFlags::default(),
+                    true,
+                )?;
+            }
         } else {
             // KDA Recurrent layer forward pass inside captured HIP graph
             // 1. Projections: QKV -> q_buf, alpha -> kda_alpha, beta -> kda_beta, gate (z) -> gate_buf

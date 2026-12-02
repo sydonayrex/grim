@@ -157,6 +157,11 @@ pub struct DecodeGraphBuffers {
     /// `core_attn_out` of shape `[tokens, num_v_heads, head_v_dim]`
     /// (`qwen_gdn_linear_attn.py:1033-1049`).
     pub attn_out_buf: Vec<RocmStorage>, // [batch, n_q]
+    /// WI-2 rowwise scratch (flat, `num_layers*batch`, layer-major): per-row
+    /// `[1, n_attn_out]` inputs + `[1, hidden]` outputs so the graph M=2 verify
+    /// can run `attn_out` (wo) as `batch` M=1 GEMMs.
+    pub attn_in_scratch: Vec<RocmStorage>,
+    pub attn_out_scratch: Vec<RocmStorage>,
     /// FFN-specific
     pub gate_up_buf: Vec<RocmStorage>, // [batch, 2*intermediate_size] (reserved: fused gate+up path)
     pub gate_buf: Vec<RocmStorage>,      // [batch, intermediate_size]
@@ -921,6 +926,8 @@ impl DecodeGraphBuffers {
         let mut k_buf = Vec::with_capacity(num_layers);
         let mut v_buf = Vec::with_capacity(num_layers);
         let mut attn_out_buf = Vec::with_capacity(num_layers);
+        let mut attn_in_scratch = Vec::with_capacity(num_layers * batch);
+        let mut attn_out_scratch = Vec::with_capacity(num_layers * batch);
         let mut q_head_buf = Vec::with_capacity(num_layers);
         let mut q_gate_buf = Vec::with_capacity(num_layers);
         let mut gate_up_buf = Vec::with_capacity(num_layers);
@@ -1065,6 +1072,24 @@ impl DecodeGraphBuffers {
                     l_dev.ordinal,
                 )
             })?;
+            for _ in 0..batch {
+                push_scratch(&mut attn_in_scratch, l_dev.ordinal, shared_scratch, || {
+                    RocmStorage::alloc_gpu(
+                        &Shape::new(vec![1, n_attn_out]),
+                        dt.clone(),
+                        &l_dev.allocator,
+                        l_dev.ordinal,
+                    )
+                })?;
+                push_scratch(&mut attn_out_scratch, l_dev.ordinal, shared_scratch, || {
+                    RocmStorage::alloc_gpu(
+                        &Shape::new(vec![1, hidden_size]),
+                        dt.clone(),
+                        &l_dev.allocator,
+                        l_dev.ordinal,
+                    )
+                })?;
+            }
             push_scratch(&mut gate_up_buf, l_dev.ordinal, shared_scratch, || {
                 RocmStorage::alloc_gpu(
                     &Shape::new(vec![batch, 2 * inter]),
@@ -1574,6 +1599,8 @@ impl DecodeGraphBuffers {
             k_buf,
             v_buf,
             attn_out_buf,
+            attn_in_scratch,
+            attn_out_scratch,
             q_head_buf,
             q_gate_buf,
             gate_up_buf,
