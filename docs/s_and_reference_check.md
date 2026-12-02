@@ -459,3 +459,12 @@ GRIM_M2_DEBUG row0/row1 top-2 @pos3345 (4k prompt), MTP-on:
    @3631 / attn rowwise @4502 scratch), NOT kv_len. The rowwise per-row ops were only
    validated short-context (teacher-forced); at long context row0's rowwise scratch/state
    diverges. NEXT: per-op rowwise dump (row0 q_head_buf / attn_out) M=2 vs M=1 @pos3345.
+
+## Rowwise RULED OUT for M=2 row0 divergence
+
+GRIM_KDA_ROWWISE_ATTN=0 (MTP-on, 4k): row0 STILL [271:27.2150, 198:26.1824] (identical to
+rowwise on). So the M=2 batch=2 graph's row0 is wrong at long context INDEPENDENT of the
+rowwise path. The bug is the batch=2 graph state itself (KV arena seed/layout for batch=2,
+or the batch=2 attention row0 indexing), which only manifests at long context (short-ctx
+M=2 verify == M=1 passes). NEXT: dump M=2 k_arena row0 / seed vs eager at pos3345; check
+seed_kv_arena_from_eager batch=2 row layout (eff_batch / arena_slot_stride).
