@@ -676,6 +676,11 @@ pub struct KdaLayerBuffers {
     /// need q_dim, the recurrent ones need value_dim, and one tensor serves
     /// both.)
     pub gate: RocmStorage,
+    /// WI-2 rowwise scratch: per-row `[1, value_dim]` input slices (len `batch`),
+    /// so the graph M=2 verify can run `ssm_out` as `batch` M=1 GEMMs (rowwise).
+    pub ssm_in_scratch: Vec<RocmStorage>,
+    /// Per-row `[1, hidden]` output slices (len `batch`) for the rowwise `ssm_out`.
+    pub ssm_out_scratch: Vec<RocmStorage>,
     pub num_val_heads: usize,
     pub num_key_heads: usize,
     pub head_dim: usize,
@@ -1815,6 +1820,7 @@ impl DecodeGraphBuffers {
         num_key_heads: usize,
         head_dim: usize,
         conv_dim: usize,
+        hidden: usize,
     ) -> Result<()> {
         let _dev_guard = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
         if layer_idx >= self.kda.len() {
@@ -1866,13 +1872,33 @@ impl DecodeGraphBuffers {
         )?;
         let conv_out = RocmStorage::alloc_gpu(
             &Shape::new(vec![batch, conv_dim]),
-            dt,
+            dt.clone(),
             &dev.allocator,
             dev.ordinal,
         )?;
         // The recurrent state starts a SESSION, so it starts at zero — not at
         // whatever the recycled block happened to hold.
         Self::zero_device_buffer(dev, &state)?;
+
+        // WI-2 rowwise scratch: `batch` per-row [1, value_dim] inputs + [1, hidden]
+        // outputs, so the graph M=2 verify can run ssm_out as M=1 GEMMs per row.
+        let value_dim = num_val_heads * head_dim;
+        let mut ssm_in_scratch = Vec::with_capacity(batch);
+        let mut ssm_out_scratch = Vec::with_capacity(batch);
+        for _ in 0..batch {
+            ssm_in_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, value_dim]),
+                dt.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )?);
+            ssm_out_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, hidden]),
+                dt.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )?);
+        }
 
         self.kda[layer_idx] = Some(KdaLayerBuffers {
             state,
@@ -1882,6 +1908,8 @@ impl DecodeGraphBuffers {
             conv_out,
             branch,
             gate,
+            ssm_in_scratch,
+            ssm_out_scratch,
             num_val_heads,
             num_key_heads,
             head_dim,
