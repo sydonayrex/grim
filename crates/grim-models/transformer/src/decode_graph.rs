@@ -3626,6 +3626,54 @@ impl Qwen35Block {
                 if let Some(e) = emit.as_deref_mut() {
                     e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
                 }
+                // WI-2 rowwise fused QKV (env-gated): per-row M=1 (re-quantize the
+                // normed row, fused GEMV, copy to the output row). Fixed offsets.
+                let rowwise_qkv = buffers.batch.max(1) >= 2
+                    && matches!(
+                        std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
+                        Ok("1" | "true" | "on")
+                    );
+                if rowwise_qkv {
+                    let batch = buffers.batch.max(1);
+                    let base = layer_idx * batch;
+                    let n_out = fused.n_q + fused.n_k + fused.n_v;
+                    let hidden = self.hidden_size;
+                    let norm_src = normed;
+                    let mut launches = 0u32;
+                    for t in 0..batch {
+                        dev.copy_slice_range(
+                            &buffers.fused_qkv_normed_scratch[base + t],
+                            0,
+                            norm_src,
+                            t * hidden,
+                            hidden,
+                        )
+                        .map_err(|e| grim_core::error::Error::Backend(format!("fused qkv rowwise norm copy: {e}")))?;
+                        let nr = as_rocm(&buffers.fused_qkv_normed_scratch[base + t]).unwrap();
+                        let ar = as_rocm(&buffers.fused_qkv_act_scratch[base + t]).unwrap();
+                        dev.launch_quantize_q8_1(nr, ar, 1, hidden)
+                            .map_err(|e| grim_core::error::Error::Backend(format!("fused qkv rowwise quant: {e}")))?;
+                        dev.launch_fused_qkv_dot4_into(
+                            ar,
+                            &fused.storage,
+                            &buffers.fused_qkv_out_scratch[base + t],
+                            fused.n_q,
+                            fused.n_k,
+                            hidden,
+                        )
+                        .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 fused qkv rowwise: {e}")))?;
+                        dev.copy_slice_range(
+                            &buffers.fused_qkv_out[layer_idx],
+                            t * n_out,
+                            &buffers.fused_qkv_out_scratch[base + t],
+                            0,
+                            n_out,
+                        )
+                        .map_err(|e| grim_core::error::Error::Backend(format!("fused qkv rowwise out copy: {e}")))?;
+                        launches += 1;
+                    }
+                    eprintln!("[rowwise-graph] fused_qkv layer {layer_idx} rows={batch} launches={launches}");
+                } else {
                 dev.launch_fused_qkv_dot4_into(
                     act,
                     &fused.storage,
@@ -3635,6 +3683,7 @@ impl Qwen35Block {
                     self.hidden_size,
                 )
                 .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 fused qkv: {e}")))?;
+                }
                 // M7.1: the fused QKV dot4 is a Q8_0_DOT4_F32ACT node — the
                 // ring's arm for the f32-activation Q8_0 GEMV, which is the
                 // variant this launch is (the activation is f32 and the arm
