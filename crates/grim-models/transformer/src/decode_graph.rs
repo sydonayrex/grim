@@ -3629,9 +3629,9 @@ impl Qwen35Block {
                 // WI-2 rowwise fused QKV (env-gated): per-row M=1 (re-quantize the
                 // normed row, fused GEMV, copy to the output row). Fixed offsets.
                 let rowwise_qkv = buffers.batch.max(1) >= 2
-                    && matches!(
+                    && !matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                        Ok("1" | "true" | "on")
+                        Ok("0" | "off" | "false")
                     );
                 if rowwise_qkv {
                     let batch = buffers.batch.max(1);
@@ -3835,6 +3835,16 @@ impl Qwen35Block {
                 q_dim,
             )
             .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 split Q|gate: {e}")))?;
+            if layer_idx == 0 && std::env::var("GRIM_KDA_DEBUG").is_ok() {
+                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(&buffers.q_head_buf[layer_idx]) {
+                    let mut v = [0f32; 8];
+                    let p = r.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
+                    if p != std::ptr::null() {
+                        unsafe { grim_backend_rocm::hipMemcpy(v.as_mut_ptr() as *mut std::ffi::c_void, p, 32, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                        let _ = std::fs::write(format!("/tmp/qs_b{}_pos{}.bin", buffers.batch, buffers.current_pos), v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+                    }
+                }
+            }
             // M7.1: the two halves are two FALLBACK nodes per row (no COPY arm).
             if let Some(e) = emit.as_deref_mut() {
                 for _ in 0..(2 * batch) {
@@ -3883,6 +3893,16 @@ impl Qwen35Block {
                         ],
                         &[],
                     );
+                }
+            }
+            if layer_idx == 0 && std::env::var("GRIM_KDA_DEBUG").is_ok() {
+                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(&buffers.q_head_buf[layer_idx]) {
+                    let mut v = [0f32; 8];
+                    let p = r.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
+                    if p != std::ptr::null() {
+                        unsafe { grim_backend_rocm::hipMemcpy(v.as_mut_ptr() as *mut std::ffi::c_void, p, 32, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                        let _ = std::fs::write(format!("/tmp/qn_b{}_pos{}.bin", buffers.batch, buffers.current_pos), v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+                    }
                 }
             }
             if let Some(kn) = &self.attn_k_norm {
@@ -4500,9 +4520,9 @@ impl Qwen35Block {
                 // WI-2 rowwise attention (env-gated): TWO steps=1 launches (per-row
                 // kv_len) so the graph M=2 verify reproduces the eager 2x M=1 bits.
                 let rowwise_attn2 = buffers.batch.max(1) >= 2
-                    && matches!(
+                    && !matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                        Ok("1" | "true" | "on")
+                        Ok("0" | "off" | "false")
                     );
                 if rowwise_attn2 {
                     let base = layer_idx * 2;
@@ -4696,9 +4716,9 @@ impl Qwen35Block {
             // WI-2 rowwise (env-gated): run wo as `batch` M=1 GEMMs so the graph
             // M=2 verify reproduces M=1 bits. Captured copies, fixed row offsets.
             let rowwise = batch >= 2
-                && matches!(
+                && !matches!(
                     std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                    Ok("1" | "true" | "on")
+                    Ok("0" | "off" | "false")
                 );
             if rowwise {
                 let n_q = buffers.attn_out_buf[layer_idx].shape().dims().get(1).copied().unwrap_or(0);
@@ -5313,9 +5333,9 @@ impl Qwen35Block {
         // WI-2 rowwise alpha (env-gated): per-row M=1 GEMMs (scratch + captured
         // copies, fixed offsets) so the graph M=2 verify reproduces M=1 bits.
         let rowwise_alpha = buffers.batch.max(1) >= 2
-            && matches!(
+            && !matches!(
                 std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                Ok("1" | "true" | "on")
+                Ok("0" | "off" | "false")
             );
         let flags = if rowwise_alpha {
             let batch = buffers.batch.max(1);
@@ -5558,9 +5578,9 @@ impl Qwen35Block {
         // with FIXED row offsets (no alloc inside capture); Q4_K is already bit-exact
         // but Q6_K ssm_out is the residual seed. Launch counter fails loud if 0.
         let rowwise = kda_buf.branch.shape().dims().first().copied().unwrap_or(1) >= 2
-            && matches!(
+            && !matches!(
                 std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                Ok("1" | "true" | "on")
+                Ok("0" | "off" | "false")
             );
         if rowwise {
             let rows = kda_buf.branch.shape().dims().first().copied().unwrap_or(1);
