@@ -565,3 +565,14 @@ is in the M=2 attention/recurrent state over successive 2-row steps, NOT the KV 
 Rowwise fix (5e06325b) corrected long-context row0; base multi-step drift persists.
 NEXT: dump M=2 row0 hidden (head_input[0]) per step vs M=1 to find drift onset without
 packed-format ambiguity; or compare the M=2 recurrent_ckpt snapshot/restore across steps.
+
+## M=2 row0 hidden SYSTEMATICALLY differs ~3-4 (not a drift)
+
+head_input[0] (final hidden row0) M=1 vs M=2: pos7=3.318, pos9=4.153, pos11=1.703.
+A consistent ~3-4 difference at ALL positions (not growing) -> systematic, not drift.
+Argmax matches when top-1 margin large (pos7,9), flips at near-ties (pos11 gap 1.22).
+=> The M=2 rowwise row0 hidden is consistently ~3-4 off M=1. Source is the batch=2 path
+   (rowwise 2-launch + shared 1x KDA/conv recurrent state, not batch-scaled). The M=2
+   graph checkpoints post-row-0 internally, but row0's hidden still differs systematically.
+NEXT: make rowwise row0 bit-exact (same reduction as M=1 single launch) OR batch-scale the
+   recurrent state so row1 cannot perturb row0. This is the remaining gap to a green gate.
