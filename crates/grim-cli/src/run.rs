@@ -646,7 +646,7 @@ fn try_graph_decode_step(
     device: &Device,
     token_id: u32,
     vocab: usize,
-    graph: &mut Option<grim_backend_rocm::FullDecodeGraph>,
+    graph: &std::sync::Arc<std::sync::Mutex<Option<grim_backend_rocm::FullDecodeGraph>>>,
     graph_retry: &mut grim_backend_rocm::graph_capture::GraphRetryPolicy,
     graph_fallback_step: &mut Option<usize>,
     sampling_params: &SamplingParams,
@@ -691,6 +691,8 @@ fn try_graph_decode_step(
     };
     // Lazily allocate once; stable addresses across steps.
     let graph_ctx = resolve_kv_cache_len();
+    let mut graph_guard = graph.lock().unwrap_or_else(|e| e.into_inner());
+    let graph = &mut *graph_guard;
     if graph.is_none() {
         // GRAVE task 0.3 (revised after research review): capacity exhaustion
         // is a clean stop, NOT an eager fallback — the eager session is stale
@@ -2344,7 +2346,12 @@ pub async fn cmd_run(
     // Prewarm u4 lane weights at model load time BEFORE any requests/prefill.
     // Eliminates memory contention and peak VRAM spikes during prefill, and gives
     // short prompts the fast ~141 ms decode rate from token one.
-    let mut decode_graph: Option<grim_backend_rocm::FullDecodeGraph> = None;
+    let decode_graph: std::sync::Arc<std::sync::Mutex<Option<grim_backend_rocm::FullDecodeGraph>>> =
+        model
+            .as_any()
+            .downcast_ref::<grim_speculative::SpeculativeCausalLm>()
+            .map(|w| w.graph_m1_handle())
+            .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
     let mut graph_just_captured = false;
     let prewarm_opt_out = matches!(
         std::env::var("GRIM_PREWARM").as_deref(),
@@ -2493,7 +2500,7 @@ pub async fn cmd_run(
                             if ok {
                                 g.buffers.current_pos = 0;
                                 graph_just_captured = true;
-                                decode_graph = Some(g);
+                                *decode_graph.lock().unwrap() = Some(g);
                             } else {
                                 g.is_captured = false;
                             }
@@ -2672,7 +2679,7 @@ pub async fn cmd_run(
                 let score_use_graph = std::env::var("GRIM_SCORE_USE_GRAPH").as_deref() == Ok("1");
                 let mut tf_graph_seeded = false;
                 if score_use_graph {
-                    if let (Some(gm), Some(ref mut g)) = (resolve_graph_model(&*model), decode_graph.as_mut()) {
+                    if let (Some(gm), Some(ref mut g)) = (resolve_graph_model(&*model), decode_graph.lock().unwrap().as_mut()) {
                         let dev = grim_backend_rocm::RocmDevice::shared(0);
                         let srcs = gm.eager_kv_seed_sources(&sess, prefill_len as u32)?;
                         g.buffers.seed_kv_arena_from_eager(&dev, &srcs)?;
@@ -2793,7 +2800,7 @@ pub async fn cmd_run(
                     // Step 1 token through M=1 decode
                     let next_token_val = full[global_pos];
                     if tf_graph_seeded {
-                        if let (Some(gm), Some(ref mut g)) = (resolve_graph_model(&*model), decode_graph.as_mut()) {
+                        if let (Some(gm), Some(ref mut g)) = (resolve_graph_model(&*model), decode_graph.lock().unwrap().as_mut()) {
                             gm.forward_replay(g, next_token_val)?;
                             g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
                             let logits_vec = grim_tensor::BackendStorage::to_cpu_vec_f32(
@@ -3137,7 +3144,7 @@ pub async fn cmd_run(
                 &device,
                 tid,
                 vocab,
-                &mut decode_graph,
+                &decode_graph,
                 &mut graph_retry,
                 &mut graph_fallback_step,
                 &sampling_params,
@@ -3858,7 +3865,7 @@ pub async fn cmd_run(
             .downcast_ref::<grim_speculative::SpeculativeCausalLm>()
             .map(|s| s.has_active_m2_graph())
             .unwrap_or(false);
-        if decode_graph.is_some() || spec_graph_active {
+        if decode_graph.lock().unwrap().is_some() || spec_graph_active {
             eprintln!("[grim] decode-graph: active (replay path served decode steps)");
         } else if let Some(s) = graph_fallback_step {
             eprintln!(
