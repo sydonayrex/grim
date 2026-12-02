@@ -468,3 +468,15 @@ rowwise path. The bug is the batch=2 graph state itself (KV arena seed/layout fo
 or the batch=2 attention row0 indexing), which only manifests at long context (short-ctx
 M=2 verify == M=1 passes). NEXT: dump M=2 k_arena row0 / seed vs eager at pos3345; check
 seed_kv_arena_from_eager batch=2 row layout (eff_batch / arena_slot_stride).
+
+## M=2 row0: KV arena IDENTICAL M=1 vs M=2 -> recurrent-state seed is the suspect
+
+GRIM_KV_DEBUG k_arena[0] row0 @pos3345: M=1 vs M=2 max|d|=0.000 (identical; row0 K is the
+zero sink row). So the batch=2 KV arena slot0 seed is correct. Combined with:
+  - kv_len identical (attn_kvlen_step0=pos+1, written in forward_replay_q for both)
+  - rowwise ruled out (GRIM_KDA_ROWWISE_ATTN=0 gives same wrong row0)
+=> the M=2 row0 divergence is the batch=2 RECURRENT state (conv sc_state / KDA) seed/layout.
+   The M=2 graph is prewarmed (batch=2 capture); its sc_state/kda are sized for max_batch=2
+   while eager dev_ring/kda_state are batch=1. seed_conv_rings_from_device copies
+   n_elem=sc_state.elem_count() (2x) from a 1x dev_ring -> row0 layout may be wrong if the
+   batch=2 sc_state interleaves rows. NEXT: dump M=2 sc0/kda0 post-seed vs M=1.

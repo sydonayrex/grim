@@ -7246,6 +7246,27 @@ impl Qwen35 {
                     .map_err(|e| grim_core::error::Error::Backend(format!("attn kvlen step0 write: {e}")))?;
             }
         }
+        if std::env::var("GRIM_KV_DEBUG").is_ok() {
+            if let Ok(r) = as_rocm(&graph.buffers.k_arena[0]) {
+                let stride = self.cfg.num_kv_heads * self.cfg.head_dim;
+                let mut v = vec![0f32; stride * 2];
+                let p = r.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
+                if p != std::ptr::null() {
+                    unsafe {
+                        grim_backend_rocm::hipMemcpy(
+                            v.as_mut_ptr() as *mut std::ffi::c_void,
+                            p,
+                            v.len() * 4,
+                            grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                        );
+                    }
+                    let _ = std::fs::write(
+                        format!("/tmp/kvdump_b{}_pos{}.bin", graph.buffers.batch, pos),
+                        v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(),
+                    );
+                }
+            }
+        }
         if !graph.kv_append_node.is_null() {
             let _ = graph.update_kv_pos_params(std::ptr::null());
         }
