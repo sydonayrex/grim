@@ -8055,6 +8055,7 @@ impl DecodeGraphModel for Qwen35 {
                     let blk_dev = grim_backend_rocm::RocmDevice::shared(blk_ord);
                     buffers.allocate_kda_layer(
                         &blk_dev, layer_idx, batch, n_val, n_key, d_state, kda_conv,
+                        self.cfg.hidden_size,
                     )?;
                 }
             }
