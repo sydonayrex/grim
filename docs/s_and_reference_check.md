@@ -109,3 +109,11 @@ HIP kernel for the batch=1 state update vs batch=2; fix so MTP-off graph M=1 == 
 step 1. So the fused KDA kernel is NOT the cause. The divergence is in the **core KDA step**
 (short-conv causal + gated-delta scan + head-norm) shared by both paths — the state update itself
 differs graph-vs-eager at layer 0. Next: diff the non-fused conv/scan/head-norm graph path vs eager.
+
+## Isolated: batched (batch=1) vs row kernel
+
+Eager D2D uses `kda_gated_delta_rule_row` (single-row) + `short_conv1d_causal_step`; graph uses
+`kda_gated_delta_rule_batched_into` + `short_conv1d_causal_step_into`. Batched batch=2 row0 == eager
+(row), so only the batched **batch=1** path diverges (the 9.92 state). Fix direction: for M=1
+(batch==1), use the row kernel (`kda_gated_delta_rule_row` into-variant) so graph M=1 == eager; keep
+the batched kernel for M=2 verify. Then re-run the reference check + full gate.
