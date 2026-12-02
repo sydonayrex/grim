@@ -504,3 +504,14 @@ token 248068. So the M=2 fused_qkv row0 is wrong (same token, same Wqkv -> must 
 Ruled out so far: KV arena (0.0), kv_len (same), rowwise (off=same), KDA seed (correct),
 conv seed (0.0), token_ids row0 (same). REMAINING: M=2 fused_qkv row0 (embedding read /
 norm / batch=2 GEMM row0). NEXT: dump the fused_qkv INPUT (embedding row0) M=1 vs M=2.
+
+## FURTHER: layer0 fused_qkv row0 genuinely wrong (identical input, diff output)
+
+layer_input[0] (fused_qkv INPUT) M=1 vs M=2 max|d|=0.000 (identical embedding row0).
+q_head_buf[0] (fused_qkv OUTPUT) M=1 vs M=2 max|d|=1.917 (DIFFERENT).
+Both dumped at the SAME point (forward_replay_q @pos3345), so NOT a cross-position artifact.
+Same input + same Wqkv must give same Q, but M=2 differs -> the batch=2 fused_qkv row0 is
+genuinely wrong at long context (short-ctx M=2==M=1 passes). Suspects: the M=2 Wqkv weight
+buffer/offset, or a batch-dependent norm in the fused_qkv. All other state ruled out
+(KV 0.0, kv_len same, rowwise off=same, KDA/conv seed correct, token_ids row0 same,
+layer_input row0 same). This is the deepest localization of the M=2 long-context divergence.
