@@ -125,3 +125,14 @@ Eager D2D uses `kda_gated_delta_rule_batched` + `kda_gated_delta_rule_scan`; gra
 select different scan kernels → the 9.92 state divergence. Fix: make the graph M=1 use the SAME
 scan kernel as eager (scan or batched), or align their reduction order. This is the final isolation;
 the fix is kernel-selection/reduction-order level.
+
+## ROOT CAUSE: short-conv causal step (conv_out |Δ| = 29.15)
+
+Layer-0 decode-step-1 dump (graph M=1 vs eager), pos 7:
+- **conv_out: max|Δ| = 29.15** (huge) — `short_conv1d_causal_step_into` (graph) vs
+  `short_conv1d_causal_step` (eager) diverge.
+- alpha: 0.0, beta: 0.0 (the projections are bit-identical).
+- So the seed is the **short-conv causal conv1d** (batch=1), NOT the scan (ruled out by the
+  failed scan_into fix), NOT the projections, NOT attention, NOT kv_len, NOT steps=2.
+- Fix: make the graph M=1 conv match eager (same conv1d kernel/reduction order, or use eager's
+  kernel for M=1). Then re-run the reference check + full gate.

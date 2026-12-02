@@ -7401,6 +7401,23 @@ impl Qwen35 {
                                 );
                             }
                         }
+                        if i == 0 {
+                            for (tag, st) in [
+                                ("conv_out", &kb.conv_out),
+                                ("alpha", &kb.alpha),
+                                ("beta", &kb.beta),
+                                ("branch", &kb.branch),
+                            ] {
+                                if let Ok(r) = as_rocm(st) {
+                                    if let Ok(b) = r.copy_to_host() {
+                                        let _ = std::fs::write(
+                                            format!("{dir}/graph_{tag}_p{pos}_l00.bin"),
+                                            &b,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

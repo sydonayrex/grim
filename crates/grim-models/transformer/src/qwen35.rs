@@ -6355,6 +6355,24 @@ fn gated_delta_net_forward_d2d(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(2);
     let (branch, _) = if seq_len == 1 {
+        if blk.layer_idx == 0 {
+            if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
+                if !dir.is_empty() {
+                    let pos = cache.current_pos;
+                    for (tag, st) in [
+                        ("conv_out", conv_out.as_ref()),
+                        ("alpha", alpha.storage().as_ref()),
+                        ("beta", beta.storage().as_ref()),
+                    ] {
+                        if let Ok(r) = grim_backend_rocm::device::util::as_rocm(st) {
+                            if let Ok(b) = r.copy_to_host() {
+                                let _ = std::fs::write(format!("{dir}/eager_{tag}_p{pos:06}_l00.bin"), &b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         dev.kda_gated_delta_rule_batched(
             conv_out.as_ref(),
             alpha.storage().as_ref(),
