@@ -136,3 +136,12 @@ Layer-0 decode-step-1 dump (graph M=1 vs eager), pos 7:
   failed scan_into fix), NOT the projections, NOT attention, NOT kv_len, NOT steps=2.
 - Fix: make the graph M=1 conv match eager (same conv1d kernel/reduction order, or use eager's
   kernel for M=1). Then re-run the reference check + full gate.
+
+## Conv kernel identical → seed is the conv_state (prefill→decode handoff)
+
+`short_conv1d_causal_step_into` (batch==1, f32) launches the SAME `grim_short_conv1d_causal_step`
+kernel with the same k_size as eager. So the conv1d KERNEL is not the cause. conv_out |Δ|=29.15
+with alpha/beta exact (x_normed exact) → the divergence is in the **conv_state (conv ring) INPUT**
+handed from prefill to decode step 1. Prefill hidden residuals matched, but the conv ring state was
+never compared. Next: dump the conv_state going IN (before the step) graph-vs-eager at pos 7; if it
+differs, trace to prefill's conv_state write (graph capture vs eager). That is the seed.
