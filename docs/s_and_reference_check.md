@@ -102,3 +102,10 @@ not a layout difference. Next: diff `forward_graph_recurrent_kda` (graph) vs the
 M=1 graph (batch=1) != eager → the divergence is in the fused KDA kernel's **batch=1** state path
 (the state write for a single row). Next: inspect `kda_fused_step_into_with_ckpt` / the underlying
 HIP kernel for the batch=1 state update vs batch=2; fix so MTP-off graph M=1 == eager.
+
+## Fused kernel ruled out — bug is in the core KDA step
+
+`GRIM_KDA_FUSED_STEP=0` (non-fused): graph M=1 (550) vs eager (248068) **still diverges** at
+step 1. So the fused KDA kernel is NOT the cause. The divergence is in the **core KDA step**
+(short-conv causal + gated-delta scan + head-norm) shared by both paths — the state update itself
+differs graph-vs-eager at layer 0. Next: diff the non-fused conv/scan/head-norm graph path vs eager.
