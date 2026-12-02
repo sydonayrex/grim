@@ -229,3 +229,12 @@ FIX: make eager_conv_device_seed_sources return the conv_state_dev pointer (hand
 View type / use the raw device_ptr), so seed_conv_rings_from_device populates sc_state.
 Then sc_state == conv_state -> conv_out 0 -> ssm_state 0 -> reference check green.
 This is the complete chain; no other op is the seed.
+
+## trait device_ptr made seed RUN (48 seeds) but sc_state STILL zero -> wrong pointer
+
+After the trait device_ptr fix, seed_summary finds 48 conv_dev_seeds (was 0), but pre-conv
+sc_state is STILL all zeros (graph0=0.0, eager0=1.68, max|Δ|28.89) and conv_out is still
+29.15. So `cache.conv_state_dev.device_ptr()` returns a pointer to a ZERO/wrong buffer (not
+the live conv ring the eager path uses). The seed copies from the wrong source. Next: verify
+conv_state_dev's actual device_ptr vs the eager conv ring (dump both pointers + first floats);
+the session's conv_state_dev may be a stale/zero view, not the ring the eager conv reads.
