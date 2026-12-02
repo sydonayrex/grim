@@ -313,3 +313,9 @@ seed dst_first4 = real ring post-copy. So the seed writes a DIFFERENT buffer tha
 the conv reads. The graph buffers are recreated between seed (run.rs:850/1022) and
 forward_graph_recurrent_kda (the conv). FIX: seed the FINAL graph (after the last
 get_or_create_decode_graph) so sc_state the conv reads is the seeded buffer.
+
+## Fix applied: unconditional seed before replay
+
+Changed run.rs:952 `if *just_captured` -> `if true` (seed every replay). Builds.
+sc_state verification needs a pre-conv D2H dump (reverted); the graph CLI token
+gate (item 3) is the end-to-end check. If still red, re-add the pre-conv dump.
