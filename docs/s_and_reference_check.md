@@ -84,3 +84,12 @@ but wall-clock is BELOW baseline: each step does TWO sequential forward_replays
 To reach 18-19 tok/s the two rows must be processed in ONE graph replay (the M=2
 2-row graph, which is fast but approximate due to shared sequential recurrent state).
 The exact+fast path still requires making the M=2 graph's row0 bit-exact.
+
+## M2 divergence definitively NOT a near-tie (eager gap 2.04 at step 5)
+
+Eager logprobs at the M2 first-diff step (base idx5): 83742 (-0.153) vs 2250 (-2.190),
+gap 2.04. M2 emits 2250 -> a real error, not an equivalent near-tie flip. Confirmed the
+M=2 graph's row0 is genuinely wrong (shared state), and the exact M=1 verify path is the
+only correct MTP path. Its 1.78-2.00 tok/step comes with 2 sequential replays (~128ms
+per step), so wall-clock stays ~14-15 tok/s; the single-replay 2-row M=2 graph (~21 tok/s)
+needs per-layer recurrent/KV state layout changes in the fused kernels to become exact.
