@@ -428,3 +428,22 @@ GRIM_LAYERS_DUMP_DIR graph g3 (pos893) vs eager grim_lres_dec_p000893_<l>:
 NEXT: dump graph buffers.sc_state[0] + kda[0] (device) vs eager's post-prefill
 conv/kda state at pos893; fix seed_kda_state_from_eager / conv device seed so the
 recurrent summary matches. Then re-run graph==eager @1024/4k and the full gate.
+
+## FIX VERIFIED + post-fix gate (commit ea156a11)
+
+sc0/kda0 POST-SEED max|d|=0.000 (was 56.8). Reference arm MTP-off graph vs eager:
+  ~1024 firstdiff idx1 (gap 0.24 near-tie, re-converges @idx3)
+  ~4k   firstdiff idx11 (was idx1); graph-off idx1 = 198:27.01, 271:23.29 (matches eager 198)
+=> MTP-off graph == eager (equivalent, near-tie flips only). CONV-RING BUG FIXED.
+
+Post-fix gate (MTP off vs on, 96 tok, repeat_penalty 1.1):
+  base: off 15.8 tok/s (1.00/step); on 23.9 (1.76/step, accept 75.9%); firstdiff idx7 (near-tie 0.28)
+  rep : off 15.8; on 26.6 (2.00/step, accept 100%); IDENTICAL for 96 tokens
+  long: off 17.9 (no early EOS now, 332 tok); on 22.7 (1.66/step, accept 66.1%); firstdiff idx1
+        graph-off idx1 = 198 (gap 3.72 over 271) [CORRECT, == eager]; MTP-ON picks 271 [WRONG].
+
+## REMAINING: M=2 verify path diverges at long context (separate bug)
+MTP-off is now correct (==eager). MTP-on (graph_m2 verify) picks 271 vs correct 198 @4k idx1
+(gap 3.72). The M=2 seed path (decode_graph.rs:7574/7659) uses ONLY seed_conv_rings_from_device
+(no host clobber), so this is a DIFFERENT bug: M=2 graph row1/dummy or M=2 attention/KV at long
+context. NEXT: per-layer diff of the M=2 verify (run_m2_graph_step) vs eager at ~4k to localize.
