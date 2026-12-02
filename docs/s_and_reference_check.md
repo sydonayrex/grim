@@ -287,3 +287,12 @@ After passing graph.stream, sc_state reads zero (graph0=0.0), conv_out 29.15,
 q_buf 0.0. The copy (graph.stream) res=0 but data not visible. Next: D2H read
 of dst immediately after the copy to see if it lands; if it does, the pre-conv
 dump/conv read a different mapping.
+
+## COPY LANDS (dst non-zero) but pre-conv dump reads a DIFFERENT buffer
+
+dst_first4 immediately post-copy = (-1.108, -0.643, -0.978, 0.124) = real ring.
+So seed_conv_rings_from_device DOES populate sc_state. But the pre-conv dump
+(forward_replay_q) reads sc_state = zeros -> it reads a DIFFERENT buffer. The graph
+buffers are RECREATED between the seed (run.rs:850/1022) and forward_replay_q.
+FIX: seed the FINAL graph (after the last get_or_create_decode_graph), or re-seed
+whenever the buffers change. Then the conv reads the seeded buffer -> conv_out 0.
