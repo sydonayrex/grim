@@ -7294,6 +7294,14 @@ impl Qwen35 {
                             let _ = std::fs::write(format!("/tmp/hdump_b{}_pos{}.bin", graph.buffers.batch, pos), hv.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
                         }
                     }
+                    if let Ok(lo) = as_rocm(&graph.buffers.layer_output[0]) {
+                        let mut ov = vec![0f32; 8];
+                        let op = lo.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
+                        if op != std::ptr::null() {
+                            unsafe { grim_backend_rocm::hipMemcpy(ov.as_mut_ptr() as *mut std::ffi::c_void, op, 32, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                            let _ = std::fs::write(format!("/tmp/odump_b{}_pos{}.bin", graph.buffers.batch, pos), ov.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+                        }
+                    }
                     if let Ok(q) = as_rocm(&graph.buffers.q_head_buf[0]) {
                         let mut qv = vec![0f32; 8];
                         let qp = q.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;

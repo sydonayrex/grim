@@ -576,3 +576,15 @@ Argmax matches when top-1 margin large (pos7,9), flips at near-ties (pos11 gap 1
    graph checkpoints post-row-0 internally, but row0's hidden still differs systematically.
 NEXT: make rowwise row0 bit-exact (same reduction as M=1 single launch) OR batch-scale the
    recurrent state so row1 cannot perturb row0. This is the remaining gap to a green gate.
+
+## CORRECTION: recurrent state NOT the issue -> attention layers are the source
+
+layer_output[0] (layer 0 = recurrent) M=1 vs M=2 max|d|=0.037 (IDENTICAL, just noise).
+head_input (final hidden) M=1 vs M=2 max|d|=3.318 (LARGE).
+=> The shared 1x KDA/conv recurrent state is NOT the cause (batch-scaling unnecessary).
+   Layers 0,1,2 (recurrent) are identical; the divergence is introduced by the FIRST
+   ATTENTION layer (layer 3, full_attention_interval=4). The M=2 attention row0 differs
+   from M=1 despite same q/kv/kv_len -> suspect eff_batch / arena_slot_stride (max_ctx
+   differs: M=1 65536 vs M=2 32768) / kv_ring params in the rowwise launch.
+NEXT: dump layer_output[3] row0 M=1 vs M=2 to confirm attention onset; inspect the
+   rowwise launch's eff_batch/arena_slot_stride for the M=2 graph.
