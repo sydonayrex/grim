@@ -117,3 +117,11 @@ Eager D2D uses `kda_gated_delta_rule_row` (single-row) + `short_conv1d_causal_st
 (row), so only the batched **batch=1** path diverges (the 9.92 state). Fix direction: for M=1
 (batch==1), use the row kernel (`kda_gated_delta_rule_row` into-variant) so graph M=1 == eager; keep
 the batched kernel for M=2 verify. Then re-run the reference check + full gate.
+
+## Isolated to scan-kernel selection (batched_into vs batched/scan)
+
+Eager D2D uses `kda_gated_delta_rule_batched` + `kda_gated_delta_rule_scan`; graph always uses
+`kda_gated_delta_rule_batched_into`. So the graph M=1 (batched_into) and eager (batched/scan)
+select different scan kernels → the 9.92 state divergence. Fix: make the graph M=1 use the SAME
+scan kernel as eager (scan or batched), or align their reduction order. This is the final isolation;
+the fix is kernel-selection/reduction-order level.
