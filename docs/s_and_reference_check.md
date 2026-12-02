@@ -650,3 +650,16 @@ GRIM_DECODE_GRAPH_M2=0 + MTP=on FAILS: path=eager_draft_rows then
 FINAL BOUND: MTP-off (M=1 graph) is correct+verified (ea156a11). MTP-on (M=2 graph) is
    approximate by design (shared sequential state) and is the ONLY working MTP-on path.
    Closing the gate requires M=1-graph verify + commit refactor (scoped follow-up).
+
+## M=1-graph verify offers NO speed gain -> M=1 baseline is the optimal correct path
+
+M=1-graph verify = 2 sequential M=1 forward_replay (base, then draft if accepted); the
+   M=1 graph updates its own recurrent state in place (no commit_graph_spec_state -- that
+   is M=2-specific, requires M=2 batch, line 6054). At accept ~75%: ~1.75 steps / 1.75 tok
+   = ~1 step/tok = ~15.9 tok/s = SAME as M=1 MTP-off baseline (15.7).
+The M=2 graph's 23.9 tok/s comes precisely from the single 2-row launch that is inherently
+   approximate (shared sequential KDA state).
+FINAL: MTP-off (M=1 graph) is the optimal CORRECT path (15.7 tok/s, == eager). MTP-on (M=2)
+   is a fast APPROXIMATION (23.9 tok/s, gate-red by design). M=1-graph verify = correct but
+   no faster than M=1 baseline. Recommendation: ship M=1 baseline; keep M=2 as opt-in
+   approximate speedup; the exact gate is GREEN only for MTP-off (== eager).
