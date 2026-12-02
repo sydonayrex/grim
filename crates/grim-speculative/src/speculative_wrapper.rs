@@ -1803,7 +1803,13 @@ impl SpeculativeCausalLm {
                             let (t, t_storage) = Self::m1_verify_logits(g, vocab)?;
                             let d0 = draft_block.tokens.first().copied().unwrap_or(u32::MAX);
                             if std::env::var_os("GRIM_M1_DEBUG").is_some() {
-                                eprintln!("[m1] pos={base_pos} base={base_tok} draft={d0}");
+                                let a0 = grim_models_transformer::Qwen35::argmax_logits_row(
+                                    &t, 0, vocab,
+                                )
+                                .unwrap_or(u32::MAX);
+                                eprintln!(
+                                    "[m1] pos={base_pos} base={base_tok} draft={d0} row0argmax={a0}"
+                                );
                             }
                             // Snapshot post-base recurrent state: on a rejected draft
                             // we rewind here (the M=1 analogue of M=2's post_row0_ckpt).
@@ -1935,7 +1941,8 @@ impl SpeculativeCausalLm {
                 {
                     let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                     sched.record_acceptance(accepted_count, verify_len);
-                    if sched.should_adapt_draft()
+                    if !Self::m1_verify_enabled()
+                        && sched.should_adapt_draft()
                         && !self.drafting_disabled.swap(true, std::sync::atomic::Ordering::Relaxed)
                     {
                         eprintln!(
