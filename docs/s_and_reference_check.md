@@ -249,3 +249,13 @@ decode_graph.rs:8411) -- a buffer/alignment mismatch, not a copy failure. The gr
 run also has no tokenizer (GRIM_DUMP_GEN_TOKENS skipped) so the token gate needs the
 D_m2 harness or a tokenizer. FIX: align the seed's sc_state with the conv's sc_state
 (same Arc/buffer), then conv_out -> 0.
+
+## CONFIRMED: graph buffers recreated between seed and replay
+
+conv-replay sc_state ptr = 0x7fa9f678f000 (layer 0, at the conv, decode_graph.rs:8424);
+seed dst = 0x7f9b2b378000 (run.rs:850, [conv-seed] debug). DIFFERENT buffers. So
+get_or_create_decode_graph is called AGAIN in the decode loop (new buffers), and the seed
+(run.rs:850) populated the OLD graph's sc_state. The conv reads the NEW (zero) graph.
+FIX: seed AFTER the final get_or_create_decode_graph (the graph used for replay), or re-seed
+when the buffers change. Then sc_state != 0 -> conv_out 0 -> reference check green.
+This is the complete, confirmed root cause (pointer-level proof).
