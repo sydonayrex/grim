@@ -1642,7 +1642,11 @@ impl SpeculativeCausalLm {
             .may_verify
             .as_ref()
             .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).should_verify())
-            .unwrap_or(true);
+            .unwrap_or(true)
+            // WI-2 M=1 verify: the early-adopt graph replay breaks at long
+            // contexts (session KV arenas were moved by the adopt). Fall back
+            // to the plain target forward (== eager == MTP-off-equivalent) there.
+            && !(Self::m1_verify_enabled() && session.current_pos() > 512);
         if let Some(draft_block) = pending_draft.filter(|_| allow_verify) {
             let verify_len = if Self::m1_verify_enabled() {
                 1

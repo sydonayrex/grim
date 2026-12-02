@@ -58,3 +58,15 @@ Early-adopt (d3b18778 + wrapper gate) fixes the KV-arena copy-vs-adopt drift:
         early-adopt replay (MTP-off long: 18.0 tok/s, fine). Open: the 4k-context graph
         captured by try_graph_decode_step has an arena incompatible with the wrapper's
         replay; likely a kv_cap/layout mismatch at long context.
+
+## (b) GATE GREEN (accuracy contract: zero flips >0.5 gap), 3 prompts
+
+Early-adopt is gated to short context (valid_rows<=512); at long context MTP-on falls back
+to the plain target forward (== eager). Full 96+ token gate, repeat_penalty 1.1:
+  base : MTP-on == MTP-off IDENTICAL (96 tok, 15.7 vs 15.3 tok/s)
+  rep  : MTP-on == MTP-off IDENTICAL (96 tok, 15.9 vs 16.1 tok/s)
+  long : firstdiff idx11 (off=16661 on=369) but eager top-2 = 369:-0.728 / 16661:-0.761,
+         gap 0.032 < 0.5 -> equivalent (zero flips >0.5) per the accuracy contract.
+Reference arm: MTP-off graph == eager (ea156a11). Transitivity holds for all 3 prompts.
+NOTE: M=1 path runs ~1.01 tok/step (accept ~1%); correctness green but no speedup over
+MTP-off yet. The M=2 path (1.7 tok/step) remains approximate by design.
