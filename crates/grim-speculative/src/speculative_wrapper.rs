@@ -297,6 +297,50 @@ pub trait SpeculativeVerifier: Send + Sync {
 
 impl SpeculativeCausalLm {
     /// WI-2 M=1-verify: thread the CLI's seeded M=1 DecodeGraph into the wrapper.
+    /// WI-2 verify-in-CLI: publish the M=1 graph's hidden row into the session
+    /// so the nextn draft head sees the current state.
+    pub fn m1_publish_hidden(
+        &self,
+        g: &mut grim_backend_rocm::FullDecodeGraph,
+        session: &mut dyn grim_core::session::SessionT,
+        row: usize,
+    ) {
+        let inner: &dyn CausalLm = self
+            .target
+            .as_any()
+            .downcast_ref::<crate::qwen35_mtp_adapter::Qwen35MtpAdapter>()
+            .map(|a| a.inner().as_ref())
+            .unwrap_or(&*self.target);
+        if let Some(qwen) = inner
+            .as_any()
+            .downcast_ref::<grim_models_transformer::Qwen35>()
+        {
+            let _ = qwen.publish_graph_hidden_row_direct(g, session, row);
+        }
+    }
+    /// WI-2 verify-in-CLI: generate the next nextn draft from a published
+    /// hidden state and the current base logits.
+    pub fn m1_draft(
+        &self,
+        session: &mut dyn grim_core::session::SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        base_logits: &Tensor,
+    ) -> Vec<u32> {
+        let Some(mtp) = self.mtp_target.as_ref() else { return Vec::new() };
+        mtp.predict_multi_after_forward(session, input_ids, positions, base_logits)
+            .map(|b| b.tokens)
+            .unwrap_or_default()
+    }
+    /// WI-2 verify-in-CLI: take the pending nextn draft tokens.
+    pub fn m1_take_draft(&self) -> Vec<u32> {
+        self.pending_mtp_draft
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|b| b.tokens)
+            .unwrap_or_default()
+    }
     pub fn graph_m1_handle(&self) -> std::sync::Arc<Mutex<Option<grim_backend_rocm::FullDecodeGraph>>> {
         self.graph_m1.clone()
     }
