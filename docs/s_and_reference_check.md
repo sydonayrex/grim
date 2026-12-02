@@ -173,3 +173,12 @@ first replay (extend eager_kv_seed_sources / the pre-first-replay setup for Qwen
 the 6845 writeback off the NULL stream. Rebuild, re-run the reference check (expect graph M=1
 == eager == 248068) + full 96+ token gate -> check 3 (MTP-off tok/s before/after, Ollama
 re-run) -> item 5 (land on main) -> item 7 (K8V4).
+
+## sc_state seed did NOT fix it — conv_out divergence is UPSTREAM (conv input)
+
+Seeding graph `sc_state` from session `conv_state_dev` (compute stream) did NOT change the
+result (graph still 550). So the conv ring seeding was not the cause. Combined with the
+identical conv kernel (f32 batch=1) and exact alpha/beta, the conv_out |Δ|=29.15 must come
+from the conv's INPUT: `q_buf` (the attn_qkv / fused_qkv projection output the conv consumes)
+or x_normed feeding it. Next: dump `q_buf` (conv input) graph-vs-eager at layer 0 pos 7; if
+q_buf diverges, the seed is the fused_qkv projection (batch=1), not the conv.
