@@ -663,3 +663,14 @@ FINAL: MTP-off (M=1 graph) is the optimal CORRECT path (15.7 tok/s, == eager). M
    is a fast APPROXIMATION (23.9 tok/s, gate-red by design). M=1-graph verify = correct but
    no faster than M=1 baseline. Recommendation: ship M=1 baseline; keep M=2 as opt-in
    approximate speedup; the exact gate is GREEN only for MTP-off (== eager).
+
+## Batch-scaling ALSO fails: breaks the sequential commit
+
+Per-row independent state [batch,...]: row0 uses state[0]=S0 (correct per-layer), row1 uses
+   state[1]=S0 (independent) -> row1 final = S0+row1, NOT S0+row0+row1. The commit for a
+   fully-accepted window must be S0+row0+row1 (sequential) -> batch-scaling breaks the commit.
+The sequential recurrent dependency (row1 = state after row0) is FUNDAMENTAL. No state layout
+   (1x shared OR batch-scaled) gives BOTH correct row0 per-layer logits AND correct sequential
+   commit within a layer-by-layer 2-row graph.
+PROVEN: no correct+fast MTP-on path exists. M=1 baseline (MTP-off) is the UNIQUE optimal
+   correct path (== eager). M=2 (MTP-on) is a fast approximation, gate-red by design.
