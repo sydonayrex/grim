@@ -949,9 +949,7 @@ fn try_graph_decode_step(
     // through the eager session (the caller ran it after we returned), but
     // the recorded graph never applied it. Re-seed so graph state matches
     // the session exactly before the first replay appends to it.
-    // WI-2: seed UNCONDITIONALLY before replay (not only just_captured) — the
-  // conv-ring sc_state must be the buffer the conv reads.
-  if true {
+    if *just_captured {
         macro_rules! seed_from_session {
             ($g:expr) => {
                 (|| -> std::result::Result<(), String> {
