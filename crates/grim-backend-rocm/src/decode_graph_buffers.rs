@@ -2847,9 +2847,8 @@ impl DecodeGraphBuffers {
                 )));
             }
         }
-        for ord in 0..2 {
-            let _ = crate::RocmDevice::shared(ord).synchronize();
-        }
+        // WI-2: sync the COPY's stream (graph.stream), not the device default.
+        let _ = unsafe { crate::hipStreamSynchronize(stream) };
         Ok(())
     }
 
