@@ -7294,7 +7294,7 @@ impl Qwen35 {
                             let _ = std::fs::write(format!("/tmp/hdump_b{}_pos{}.bin", graph.buffers.batch, pos), hv.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
                         }
                     }
-                    if let Ok(lo) = as_rocm(&graph.buffers.layer_output[0]) {
+                    if let Ok(lo) = as_rocm(&graph.buffers.layer_output[3]) {
                         let mut ov = vec![0f32; 8];
                         let op = lo.device_ptr_u64().unwrap_or(0) as *const std::ffi::c_void;
                         if op != std::ptr::null() {

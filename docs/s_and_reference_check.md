@@ -588,3 +588,14 @@ head_input (final hidden) M=1 vs M=2 max|d|=3.318 (LARGE).
    differs: M=1 65536 vs M=2 32768) / kv_ring params in the rowwise launch.
 NEXT: dump layer_output[3] row0 M=1 vs M=2 to confirm attention onset; inspect the
    rowwise launch's eff_batch/arena_slot_stride for the M=2 graph.
+
+## CONFIRMED: divergence STARTS at first attention layer (layer 3)
+
+layer_output[0] (recurrent) max|d|=0.037; layer_output[3] (first full-attn) max|d|=0.737;
+head_input max|d|=3.318. So the M=2 attention (layer 3) row0 is the ONSET (0.737), growing
+through subsequent attention layers to 3.3. Recurrent state confirmed NOT the issue.
+The M=2 rowwise row0 attention differs from M=1 despite identical q (layer2 out) / kv /
+kv_len (pos+1). Remaining suspect: the rowwise launch params eff_batch (=2) and
+arena_slot_stride (=max_ctx*kv_stride; M=2 max_ctx=32768 vs M=1 65536) and kv_ring.
+NEXT: equalize M=2 max_ctx to M=1 (65536) OR pass M=1-equivalent arena_slot_stride/eff_batch
+to the row0 launch; verify layer_output[3] row0 -> 0.
