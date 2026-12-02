@@ -1807,6 +1807,12 @@ impl SpeculativeCausalLm {
                             .unwrap_or(u32::MAX);
                             // Greedy M=1 verify: accept draft[0] iff == argmax(row0).
                             let d0 = draft_block.tokens.first().copied().unwrap_or(u32::MAX);
+                            if std::env::var_os("GRIM_M1_DEBUG").is_some() {
+                                eprintln!(
+                                    "[m1] pos={base_pos} base={base_tok} a0={a0} d0={d0} match={}",
+                                    d0 == a0
+                                );
+                            }
                             if verify_len >= 1 && d0 == a0 {
                                 // Accepted: replay the draft; row1 := the draft's
                                 // own logits (argmax(row1) = the next new token).
@@ -1891,6 +1897,12 @@ impl SpeculativeCausalLm {
                 input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
                 )?;
                 let accepted_count = verification.accepted_count;
+                if std::env::var_os("GRIM_M1_DEBUG").is_some() && Self::m1_verify_enabled() {
+                    eprintln!(
+                        "[m1] accept={accepted_count} emitted={:?}",
+                        verification.emitted_tokens
+                    );
+                }
                 session.set_emitted_token_ids(verification.emitted_tokens);
                 if let Some(gate_mtx) = &self.may_verify {
                     gate_mtx
