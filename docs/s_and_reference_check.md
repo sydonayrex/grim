@@ -351,3 +351,24 @@ attention-kernel reduction-order flip (graph dev_q81 vs eager wmma).
 an M=2 graph that always processes 2 rows. With MTP OFF the 2nd row is a dummy -> the
 "2.00 tok/step" and a numerics/perf difference. FIX (check 3): capture a steps=1 (M=1)
 graph for MTP-off; keep the M=2 graph only for MTP verify. Do NOT branch inside a graph.
+
+## Check 1 RESOLVED (premise false): MTP-off M=1 is 1.00 tok/step, single launch
+
+With `GRIM_MTP=off GRIM_DECODE_GRAPH_M2=1 GRIM_KDA_ROWWISE_ATTN=1`, NO `[rowwise-graph]`
+lines appear: the rowwise 2-launch paths are gated on `buffers.batch.max(1) >= 2`
+(decode_graph.rs:3631/4502/4698/5315/5560), and the M=1 graph has batch=1 -> single
+M=1 launch. The "2.00 tok/step" in the S table is the MTP-ON verify path (2 accepted rows),
+NOT MTP-off. So MTP-off decode does NOT replay a 2-row graph with a dummy row; there is no
+steps=2 tiling to remove for M=1. No code change needed for check 1.
+
+## Check 3 (MTP-off tok/s, graph, median of 3, repeat_penalty 1.1, 48-64 tok)
+
+| context | decode tok/s | tok/step |
+|---|---|---|
+| ~4k  | 13.0 | 1.00 |
+| ~16k | 13.0 | 1.00 |
+| ~32k | 12.6 | 1.00 |
+
+MTP-off is flat ~13 tok/s, 1.00 tok/step at all lengths (no collapse). Because M=1 is
+already single-launch, there is no "before/after" delta for the MTP-off path; these are
+the figures the Ollama comparison should cite for grim MTP-off.
