@@ -7126,12 +7126,21 @@ impl Qwen35 {
     pub fn publish_graph_hidden_row(
         &self,
         graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
-        _session: &mut dyn grim_core::session::SessionT,
+        session: &mut dyn grim_core::session::SessionT,
         row: usize,
     ) -> Result<()> {
         let Some(g) = graph_slot.as_mut().and_then(|a| a.downcast_mut::<DecodeGraph>()) else {
             return Ok(());
         };
+        self.publish_graph_hidden_row_direct(g, session, row)
+    }
+    /// Same as publish_graph_hidden_row but takes the graph directly (M=1 path).
+    pub fn publish_graph_hidden_row_direct(
+        &self,
+        g: &mut DecodeGraph,
+        _session: &mut dyn grim_core::session::SessionT,
+        row: usize,
+    ) -> Result<()> {
         let hidden = self.cfg.hidden_size;
         let need_bytes = (row + 1) * hidden * std::mem::size_of::<f32>();
         let h_src = if mtp_pre_norm_h_enabled() && !self.blocks.is_empty()

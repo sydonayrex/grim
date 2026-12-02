@@ -1931,14 +1931,29 @@ impl SpeculativeCausalLm {
                 // WI-2 M=1 recurrent commit: on a rejected draft, rewind the
                 // graph to its post-base snapshot (the draft was replayed to
                 // build row1 but must not advance the state).
-                if Self::m1_verify_enabled() && accepted_count == 0 {
+                if Self::m1_verify_enabled() {
                     if let Ok(mut g1) = self.graph_m1.lock() {
                         if let Some(g) = g1.as_mut() {
-                            if let Some(ckpt) = g.buffers.recurrent_ckpt.as_ref() {
-                                let _ = g.buffers
-                                    .restore_recurrent_state(ckpt, std::ptr::null_mut());
+                            let inner: &dyn CausalLm = self
+                                .target.as_any()
+                                .downcast_ref::<crate::qwen35_mtp_adapter::Qwen35MtpAdapter>()
+                                .map(|a| a.inner().as_ref())
+                                .unwrap_or(&*self.target);
+                            if let Some(qwen) = inner.as_any()
+                                .downcast_ref::<grim_models_transformer::Qwen35>()
+                            {
+                                let _ = qwen.publish_graph_hidden_row_direct(
+                                    g, session, accepted_count,
+                                );
                             }
-                            g.buffers.current_pos = g.buffers.current_pos.wrapping_sub(1);
+                            if accepted_count == 0 {
+                                if let Some(ckpt) = g.buffers.recurrent_ckpt.as_ref() {
+                                    let _ = g.buffers
+                                        .restore_recurrent_state(ckpt, std::ptr::null_mut());
+                                }
+                                g.buffers.current_pos =
+                                    g.buffers.current_pos.wrapping_sub(1);
+                            }
                         }
                     }
                 }
