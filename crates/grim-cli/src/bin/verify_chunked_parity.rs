@@ -172,6 +172,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[parity-gate] Verifying 32 teacher-forced decode steps...");
         let mut test_curr = unchunked_top5[0].0;
         let mut decode_diffs = 0;
+        let mut arm_u = Vec::with_capacity(32);
+        let mut arm_c = Vec::with_capacity(32);
         for step in 0..32 {
             let next_pos = seq_len + step;
             let in_tok = build_t(&[test_curr as f32], &Shape::new(vec![1]), &device)?;
@@ -181,6 +183,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .to_vec_f32()?;
             let out_c = CausalLm::forward(&*model, &mut sess_chunked, &in_tok, &p_tok, &[])?
                 .to_vec_f32()?;
+
+            arm_u.push(grim_backend_tests::logprob_diag::Top2Logprob::from_logits(&out_u));
+            arm_c.push(grim_backend_tests::logprob_diag::Top2Logprob::from_logits(&out_c));
 
             let mut best_u = 0u32;
             let mut best_u_val = f32::NEG_INFINITY;
@@ -206,7 +211,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             test_curr = best_u;
         }
 
-        eprintln!("[parity-gate] Teacher-forced 32 tokens decode mismatches: {decode_diffs}/32");
+        let verdict = grim_backend_tests::logprob_diag::classify_divergence(&arm_u, &arm_c);
+        eprintln!(
+            "[parity-gate] Teacher-forced 32 tokens decode mismatches: {decode_diffs}/32 (verdict={verdict:?})"
+        );
         if decode_diffs > 4 {
             return Err(
                 "Teacher-forced decode mismatches > 4 between chunked and unchunked prefill".into(),

@@ -527,6 +527,7 @@ impl Worker {
             adapter_ids: vec![],
             input_ids: Some(prompt_ids.clone()),
             session: None,
+            turn_boundaries: Vec::new(),
         };
 
         let mut history: Vec<u32> = prompt_ids.clone();
