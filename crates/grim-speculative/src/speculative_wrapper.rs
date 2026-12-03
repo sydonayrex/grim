@@ -1508,6 +1508,29 @@ impl SpeculativeCausalLm {
         }
         let depth = mtp.mtp_depth();
         let context_len = input_ids.shape().elem_count();
+        let step_t0 = std::time::Instant::now();
+        // DG-2: consult unified propose-depth authority (`AdaptiveDepthBandit` default,
+        // or `SpeculativeDepthPidController` under `GRIM_SPEC_DEPTH_MODE=pid`).
+        // When `chosen == 0`, clear `pending_mtp_draft` so no stale draft corrupts
+        // the next `d >= 1` probe, route to `GraphM1` (`plain_step_after_draft_disable`),
+        // and record `(0, 0, elapsed_ms)` to keep T[0] calibrated.
+        let chosen_depth = self
+            .depth_tuner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .choose(depth);
+        if chosen_depth == 0 {
+            *self
+                .pending_mtp_draft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            let out = self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?;
+            self.depth_tuner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(0, 0, step_t0.elapsed().as_secs_f64() * 1e3);
+            return Ok(out);
+        }
         if let Some(gate) = self.may_verify.as_ref() {
             gate.lock()
                 .unwrap_or_else(|e| e.into_inner())
