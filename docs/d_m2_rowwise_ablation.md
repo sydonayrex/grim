@@ -284,3 +284,8 @@ Layer-3 attention output is bit-identical in both. Implication: with the
 kv_len fixed, the batched M=2 path reproduces M=1 bits at this window without
 ANY of the rowwise ops, so the rowwise set is a candidate for default-OFF
 (performance win) subject to more prompts and positions.
+
+Multi-window validation after `7db98fac` (same prompt, max_tokens 6):
+window bases 7, 9, 11 - for every one of the 64 layers, both window rows are
+BIT-IDENTICAL to the M=1 decode at the matching position (row0 vs base,
+row1 vs base+1; base 11 row0 only - the M=1 arm had no position 12 dump).
