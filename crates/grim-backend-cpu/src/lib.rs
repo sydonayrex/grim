@@ -1,6 +1,7 @@
 //! CPU reference backend: host buffers, SIMD GEMM, scalar fallback routines.
 
 pub mod cache;
+pub mod canonical_attn;
 pub mod dequant_gemm;
 pub mod deterministic_rng;
 pub mod device;
