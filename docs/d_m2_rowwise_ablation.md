@@ -899,3 +899,43 @@ Token streams are identical at all three sizes. The speedup does not collapse
 with context (S 1.06-1.43), but acceptance is prompt-dependent and a single
 prompt per size is weak evidence. TTFT is ~3-5% HIGHER with MTP at every size
 (draft load + per-step overhead), not lower.
+
+### ROOT CAUSE OF THE WHOLE SAGA (recorded 2026-12-03)
+
+The window-1 / layer-3 seed divergence was an OFF-BY-ONE in the attention
+kv_len, fixed by `7db98fac`: the kernel computes `total = *total_dev + steps`,
+and the per-row launches were passing `base+1`, so row 0 attended one key from
+the future (position base+1 instead of base). That single extra key is the
+small seed at layer 3, and it is why the rowwise arm "did not work" in the
+graph.
+
+CORRECTION: earlier statements in this document (e.g. the "within batch-shape
+numeric noise (6e-3)" reading of the batched arm and the "rowwise launch is
+~150x worse, not a fix" conclusion) attributed the drift to arithmetic
+non-bit-exactness of the batch-2 window. That attribution was WRONG - the
+batched arm was also attending one future key. Do not cite those readings;
+the kv_len off-by-one is the cause. The `GRIM_KDA_ROWWISE_ATTN` set remains
+useful (it is required at long context for other reasons), but it was not the
+fix for the window-1 seed.
+
+### Per-card roofline arithmetic (2026-12-03, arithmetic only - not measured)
+
+Trunk GGUF = 16,464,440,224 B (15.33 GiB); 64 layers split 32/32, so each card
+reads ~8.23 GB of weights per decoded token (plus KV: 2.4 GB total at 65536
+rows, ~1.15 GB/card here at 32768). Advertised card bandwidths from the
+placement banner: gfx1201 (rocm:0) 640 GB/s, gfx1200 (rocm:1) 320 GB/s.
+Layers run sequentially across the cards, so the ideal per-token time is the
+SUM of per-card times:
+
+| split | dev0 ms | dev1 ms | ideal total | max tok/s |
+|---|---|---|---|---|
+| 32/32 (current) | 12.9 | 25.7 | 38.6 ms | 25.9 |
+| 40/24 | 16.1 | 19.3 | 35.4 ms | 28.3 |
+| 44/20 | 17.7 | 16.1 | 33.8 ms | 29.6 |
+| 47/17 | 18.9 | 13.6 | 32.5 ms | 30.8 |
+
+Measured plain decode (MTP off, ~2-3k ctx): 56.6 ms/token = 17.7 tok/s = 68%
+of the 32/32 roofline. The reported llama.cpp figure (21.36 tok/s = 46.8 ms) is
+82% of the same roofline. So the gap to llama.cpp is largely efficiency, and
+the split (equal layers on a 2:1 bandwidth ratio) is leaving ~10-20% on the
+table by arithmetic alone - to be confirmed by the GRIM_SPLIT_LAYERS sweep.
