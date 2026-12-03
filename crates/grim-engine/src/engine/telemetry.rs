@@ -205,7 +205,7 @@ impl Engine {
             .resident_bytes(grim_memory::elastic_slab::SlabKind::Weight)
     }
 
-    /// hrx P2.2: total bounded working-window bytes in `Engine::weight_window_pipeline`.
+    /// total bounded working-window bytes in `Engine::weight_window_pipeline`.
     pub fn window_pipeline_bytes(&self) -> usize {
         self.weight_window_pipeline.total_window_bytes()
     }

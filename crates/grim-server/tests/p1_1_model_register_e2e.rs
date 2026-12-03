@@ -1,4 +1,4 @@
-//! hrx P1.1 E2E tests: `POST /v1/models/register` portable model card + `bind_unix_socket`.
+//! E2E tests: `POST /v1/models/register` portable model card + `bind_unix_socket`.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

@@ -1,4 +1,4 @@
-//! openset P1.2: Canonical-order 1024-key chunked online-softmax attention.
+//! Canonical-order 1024-key chunked online-softmax attention.
 //!
 //! Keys are partitioned into fixed absolute chunks of `CANONICAL_CHUNK = 1024`
 //! and tiles of `CANONICAL_TILE = 32`. Chunk partials `(m, l, O)` are merged

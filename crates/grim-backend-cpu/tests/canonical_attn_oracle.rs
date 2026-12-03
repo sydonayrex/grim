@@ -1,4 +1,4 @@
-//! Golden oracle & bit-identity tests for openset P1.2 canonical 1024-key chunked attention.
+//! Golden oracle & bit-identity tests for canonical 1024-key chunked attention.
 
 use grim_backend_cpu::canonical_attn::{canonical_attn_batch, canonical_attn_row};
 

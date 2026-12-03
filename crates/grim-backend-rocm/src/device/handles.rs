@@ -254,7 +254,7 @@ pub unsafe fn hipStreamDestroy(stream: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipStreamDestroy(stream as _) as HipErrorT }
 }
 
-/// hrx P1.2b: optionally create a CU-subset stream when `GRIM_CU_SPLIT_DECODE_FRAC`
+/// optionally create a CU-subset stream when `GRIM_CU_SPLIT_DECODE_FRAC`
 /// is set (e.g. `0.25` -> 25% CUs for decode, 75% for prefill). Returns `None` when unconfigured.
 #[cfg(feature = "rocm")]
 pub fn create_cu_masked_stream_if_configured(

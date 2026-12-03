@@ -4995,7 +4995,7 @@ const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 #[cfg(test)]
 mod tests;
 
-/// hrx P1.1/P1.3: Bind a Unix domain socket (`--listen=unix:<path>`) for sandboxed HTTP relay.
+/// Bind a Unix domain socket (`--listen=unix:<path>`) for sandboxed HTTP relay.
 /// Refuses to overwrite an already-existing socket path (prevents hijacking another server).
 #[cfg(unix)]
 pub fn bind_unix_socket(path: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {

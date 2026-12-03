@@ -123,7 +123,7 @@ mod tests {
     }
 }
 
-/// hrx P2.1: Compute a deterministic kernel specialization key from linear layer dimensions
+/// Compute a deterministic kernel specialization key from linear layer dimensions
 /// and optional physical weight encoding using `ValueFacts`.
 pub fn linear_specialization_key(in_dim: u64, out_dim: u64, encoding: Option<&str>) -> String {
     let mut facts = crate::facts::ValueFacts::constant(in_dim)

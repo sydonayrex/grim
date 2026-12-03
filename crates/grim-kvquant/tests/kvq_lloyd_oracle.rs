@@ -1,4 +1,4 @@
-//! Golden oracle & mutation-killing tests for openset P1.1 `KV4`/`KV5`/`KV6`
+//! Golden oracle & mutation-killing tests for `KV4`/`KV5`/`KV6`
 //! Hadamard + Lloyd-Max KV row quantizer.
 
 use grim_kvquant::kvq_lloyd::{

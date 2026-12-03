@@ -1,4 +1,4 @@
-//! hrx P1.2b: CU-subset compute queues (`hipExtStreamCreateWithCUMask`)
+//! CU-subset compute queues (`hipExtStreamCreateWithCUMask`)
 //! for prefill/decode QoS isolation on AMD GPUs.
 
 use std::ffi::c_void;

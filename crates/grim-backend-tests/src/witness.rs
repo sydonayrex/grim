@@ -1,5 +1,5 @@
-//! WS-4: Unified 3-class evidence witness (`hrx` Numerical / Compiler / Physical gate)
-//! and deterministic paired bootstrap median CI (`openset` `analyze.py` pattern).
+//! WS-4: Unified 3-class evidence witness (Numerical / Compiler / Physical gate)
+//! and deterministic paired bootstrap median CI.
 
 use crate::logprob_diag::DivergenceVerdict;
 use serde::{Deserialize, Serialize};

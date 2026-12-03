@@ -1,4 +1,4 @@
-//! hrx P2.1: SSA fact propagation (`range`, `multiple_of`, `power_of_two`, `encoding`)
+//! SSA fact propagation (`range`, `multiple_of`, `power_of_two`, `encoding`)
 //! for compile-time kernel specialization in `grim-graph`.
 
 /// Compiler-visible integer/layout facts attached to an SSA dimension or config value.
