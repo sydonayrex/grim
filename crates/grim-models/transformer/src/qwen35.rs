@@ -2582,14 +2582,14 @@ impl Qwen35Nextn {
 }
 
 fn qwen35_mtp_mode() -> String {
-    // Default `auto` (2026-12-03): loads/reserves nextn only when a valid block
-    // is present, so MTP-less models are unaffected. Gate (1) lossless greedy
-    // passed at 5 prompts x 1024 tokens (S 1.16-1.31x), sampling no longer
-    // speculates, and the low-acceptance fallback is lossless at S >= 1.
-    // `on` requires a loadable nextn block; `off` preserves no-load behavior.
-    // The >=128k LONGCTX profile still pins `off` until a long-context gate.
+    // Default `off` (2026-12-03, owner decision): MTP is opt-in via
+    // `GRIM_MTP=auto|on` until the unexplained p2 divergence is explained or
+    // bounded by a 500-run soak. One divergence in 43 runs is ~2%; 42 clean
+    // runs only cap the rate at ~7% (95%). The speedup is real (S 1.16-1.31x),
+    // so flipping back is one line. `auto` loads nextn only when a valid block
+    // is present; `on` requires a loadable nextn block.
     std::env::var("GRIM_MTP")
-        .unwrap_or_else(|_| "auto".to_string())
+        .unwrap_or_else(|_| "off".to_string())
         .to_ascii_lowercase()
 }
 

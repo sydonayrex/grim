@@ -822,3 +822,64 @@ p2 stress under the lever: 10 runs (p2, forced reject, 64 tokens,
 `GRIM_MTP_DRAFT_PENALTY=1`): 10/10 lossless, no divergence. The lever touches
 draft token choice only (verification still decides what is emitted), so this
 is a consistency check, not evidence about the unexplained one-off.
+
+### Record clarifications (2026-12-03)
+
+What closed the W1 batch-2 divergence: `7db98fac` (the kernel computes
+`total = *total_dev + steps`, so the per-row launches must pass `base`, not
+`base+1`). That is the root cause of the window-1 layer-3 seed divergence; the
+rowwise gate and the `attn_kvlen_step0` zero-init are separate fixes (see
+below).
+
+Two different faults, not one:
+- The M=4 leg of `qwen35_m_row_parity` (graph, batch=4) page-faulted in
+  `grim_qkv_attention_dev_q81_splitk` because `attn_kvlen_step0` was
+  uninitialized. FIXED by zero-initializing it; M=4 rows are now bitwise 0.
+- `GRIM_MTP_DEPTH=3` in the CLI is a different path: the graph refuses it
+  (`commit_graph_spec_state: expected M=2 verify batch, got batch=4`) and the
+  eager fallback is lossy (first diff token 11) and then GPU page-faults.
+  NOT fixed. Unreachable by default: `mtp_depth()` is 1.
+
+Gate coverage so far: the diagnostic prompts p1/p2/p4/p5/p6 (rp 1.1, greedy,
+~2-3k prompts, KV cap 32768), plus the forced-reject stress on p2. NOT yet
+covered: held-out prompts, a >=32k long-context prompt, a tool-call/JSON
+prompt, or rp at other values.
+
+Sampling default: greedy is not the default for `grim run` (temperature 0.7,
+top-p 0.9, top-k 40, rp 1.1 unless the model recommends others). In non-greedy
+mode the MTP adapter now returns an empty draft, so the sampled path is the
+plain decode path by construction (1.00 tok/step, zero verify lines), i.e.
+bit-identical to MTP-off - but it gets NO speedup.
+
+TTFT and K8V4 work: NOT STARTED (TTFT is printed per run and is ~7.2 s at a
+2609-token prompt; no K8V4 measurement exists for these gates).
+
+### DECISION: GRIM_MTP default reverted to `off` (2026-12-03, owner)
+
+The default flip to `auto` (`e1e6b439`) is reverted: `GRIM_MTP` defaults to
+`off` again, with `auto` and `on` opt-in, until the p2 divergence is explained
+or bounded.
+
+Why: one divergence in 43 runs is ~2%; 42 clean runs only cap the per-run rate
+at ~7% (rule of three) and an intermittent divergence in a speculative path is
+exactly the shape of a timing-dependent race (the snapshot race behaved the
+same way). The requirement is 100% correct output for coding and agentic use;
+the speedup (S 1.16-1.31x) is real but a wrong token cannot be undone, and
+flipping back costs one line.
+
+To close p2 and flip back:
+1. Capture it if it recurs: first differing token, window index, base
+   position, accepted count, top-2 gap, path (graph_m2 or the plain step after
+   a draft-disable), KV format.
+2. Stress the timing class: MTP-on vs MTP-off under GPU contention, with
+   sync-everything after every window, and with a second process on the second
+   card. A change in failure rate under any of these points at ordering.
+3. Soak: >=500 runs across held-out prompts, >=20% long-context,
+   repeat_penalty 1.1, tool-call and JSON prompts, including the
+   low-acceptance prompt and runs crossing the EMA-disable boundary. Zero
+   divergences bounds the per-run rate under ~0.6%.
+4. Flip back to `auto` only when p2 is reproduced and fixed, or the soak is
+   clean with the stress variants included.
+
+Sampling mode stays out of speculation until it has its own losslessness
+test.
