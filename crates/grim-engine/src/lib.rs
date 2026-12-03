@@ -301,6 +301,8 @@ pub struct Engine {
     pub disk_prefix_hits: u64,
     pub disk_prefix_lora_bypasses: u64,
     pub sig_splits: u64,
+    /// HW-1: per-request `user`/`tool` turn-start token offsets forwarded from `Request::turn_boundaries`.
+    pub request_turn_boundaries: HashMap<u64, Vec<usize>>,
     /// WS-5b: elastic weight/state/workspace slab residency tracker (Conflict #2 guarded).
     pub elastic_slabs: grim_memory::elastic_slab::ElasticSlabPool,
     /// hrx P2.2: bounded-window shared-backing weight staging pipeline.
