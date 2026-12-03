@@ -3189,6 +3189,21 @@ pub struct BoundaryExtra {
 }
 
 /// Spec §Phase 2: wraps HIP graph state + fixed buffers.
+/// DG-1: VMM-backed elastic slab state attached to a `DecodeGraph`.
+struct VmmSlabState {
+    pool: grim_memory::elastic_slab::ElasticSlabPool,
+    backend: crate::memory::vmm_slab::RocmVmmSlabBackend,
+    slab_ids: Vec<u64>,
+}
+
+impl std::fmt::Debug for VmmSlabState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmmSlabState")
+            .field("slab_count", &self.slab_ids.len())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub struct DecodeGraph {
     pub graph: *mut c_void,
@@ -3254,6 +3269,11 @@ pub struct DecodeGraph {
     pub boundary_extra_staging: Vec<Vec<Option<crate::p2p_route::HostStagingBuffer>>>,
     /// WI-0: per-segment timing event pairs (start, stop) under GRIM_SEGMENT_TIMING=1.
     pub segment_timing_evs: Vec<(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
+    /// DG-3: optional CU-masked decode stream owned by this graph when `GRIM_CU_SPLIT_DECODE_FRAC` is set.
+    owned_cu_stream: Option<*mut c_void>,
+    /// DG-1: optional VMM-backed elastic slab pool whose VAs are referenced by captured graph nodes.
+    /// `replay()` ensures every tracked slab is physically resident before `hipGraphLaunch`.
+    vmm_slabs: std::sync::Mutex<Option<VmmSlabState>>,
     ordinal: usize,
 }
 
@@ -3338,10 +3358,13 @@ impl DecodeGraph {
         }
     }
     pub fn new(dev: &RocmDevice, buffers: DecodeGraphBuffers, stream: *mut c_void) -> Self {
+        let owned_cu_stream =
+            crate::device::handles::create_cu_masked_stream_if_configured(64, true);
+        let active_stream = owned_cu_stream.unwrap_or(stream);
         Self {
             graph: std::ptr::null_mut(),
             exec: std::ptr::null_mut(),
-            stream,
+            stream: active_stream,
             buffers,
             is_captured: false,
             capturing: false,
@@ -3362,8 +3385,61 @@ impl DecodeGraph {
             boundary_extra_evs: Vec::new(),
             boundary_extra_staging: Vec::new(),
             segment_timing_evs: Vec::new(),
+            owned_cu_stream,
+            vmm_slabs: std::sync::Mutex::new(None),
             ordinal: dev.ordinal,
         }
+    }
+
+    /// DG-1: Attach a VMM-backed `ElasticSlabPool` whose slab VAs are read by this graph.
+    pub fn attach_vmm_slabs(
+        &self,
+        pool: grim_memory::elastic_slab::ElasticSlabPool,
+        backend: crate::memory::vmm_slab::RocmVmmSlabBackend,
+        slab_ids: Vec<u64>,
+    ) {
+        let mut guard = self.vmm_slabs.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(VmmSlabState {
+            pool,
+            backend,
+            slab_ids,
+        });
+    }
+
+    /// DG-1: Ensure all attached VMM slabs are physically mapped at their reserved VAs before replay.
+    pub fn ensure_vmm_slabs_resident(&self) -> Result<usize> {
+        let mut guard = self.vmm_slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else {
+            return Ok(0);
+        };
+        let mut remapped = 0usize;
+        for &id in &state.slab_ids {
+            state
+                .pool
+                .ensure_resident_with_backend(id, &mut state.backend)
+                .map_err(|e| Error::Backend(format!("DG-1 VMM ensure_resident({id}): {e}")))?;
+            remapped += 1;
+        }
+        Ok(remapped)
+    }
+
+    /// DG-1: Reclaim physical backing for idle VMM slabs while keeping their VAs reserved.
+    pub fn reclaim_idle_vmm_slabs(&self) -> usize {
+        let mut guard = self.vmm_slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else {
+            return 0;
+        };
+        let now = std::time::Instant::now();
+        let mut reclaimed = 0usize;
+        for &id in &state.slab_ids {
+            if matches!(
+                state.pool.reclaim_one_with_backend(id, now, &mut state.backend),
+                grim_memory::elastic_slab::ReclaimOutcome::Reclaimed { .. }
+            ) {
+                reclaimed += 1;
+            }
+        }
+        reclaimed
     }
 
     /// Register additional state tensors to hand off at each segment
@@ -4093,6 +4169,7 @@ impl DecodeGraph {
     /// A4 lands a split graph refuses to replay rather than silently
     /// producing wrong output.
     pub fn replay(&self) -> Result<()> {
+        self.ensure_vmm_slabs_resident()?;
         if self.split_capture() {
             return self.replay_chain();
         }
@@ -4359,6 +4436,11 @@ impl Drop for DecodeGraph {
             if !self.graph.is_null() {
                 let _ = hipGraphDestroy(self.graph);
                 self.graph = std::ptr::null_mut();
+            }
+            if let Some(cu_stream) = self.owned_cu_stream.take() {
+                if !cu_stream.is_null() {
+                    let _ = crate::device::handles::hipStreamDestroy(cu_stream);
+                }
             }
             // Per-segment graphs + the boundary events (tasks A2/A4).
             for s in self.segments.iter_mut() {
