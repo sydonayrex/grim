@@ -73,3 +73,29 @@ fn golden_oracle_f64_parity_and_0_ulp_batch_vs_decode_identity() {
         }
     }
 }
+
+#[test]
+fn mutation_kill_empty_keys_and_extreme_score_shift_across_chunks() {
+    let dk = 4;
+    let dv = 4;
+    let q = [1.0f32; 4];
+    // n_keys == 0 -> all zeros, no NaN/Inf.
+    let empty = canonical_attn_row(&q, &[], &[], 0, dk, dv, 0.5);
+    assert_eq!(empty, vec![0.0f32; dv]);
+
+    // 1025 keys: chunk 0 has scores ~ -100, chunk 1 (pos 1024) has score ~ +100.
+    // Kills missing `m_new` shift in `merge_chunk_partials` (would overflow exp(+100) to Inf/NaN).
+    let n_keys = 1025;
+    let mut k = vec![-25.0f32; n_keys * dk];
+    let mut v = vec![0.0f32; n_keys * dv];
+    for d in 0..dk {
+        k[1024 * dk + d] = 25.0;
+    }
+    for d in 0..dv {
+        v[1024 * dv + d] = 7.5;
+    }
+    let out = canonical_attn_row(&q, &k, &v, n_keys, dk, dv, 1.0);
+    for d in 0..dv {
+        assert!(out[d].is_finite() && (out[d] - 7.5).abs() < 1e-4, "got {}", out[d]);
+    }
+}

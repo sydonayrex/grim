@@ -52,3 +52,25 @@ fn golden_oracle_relative_mse_strictly_decreases_kv4_to_kv5_to_kv6() {
     assert!(m6 < 0.0015, "KV6 rel_mse too high: {m6}");
     assert!(m6 < m5 && m5 < m4, "strict ordering failed: m6={m6} m5={m5} m4={m4}");
 }
+
+#[test]
+fn mutation_kill_all_zeros_and_sign_bit_byte_boundary() {
+    let zeros = [0.0f32; KVQ_BLOCK_ELEMS];
+    for fmt in [KvqBits::Kv4, KvqBits::Kv5, KvqBits::Kv6] {
+        let blk = quantize_block(&zeros, fmt);
+        let rec = dequantize_block(&blk, fmt);
+        assert!(rec.iter().all(|&v| v == 0.0 && v.is_finite()));
+    }
+    // Alternating signs test bit-packing across byte boundaries in 5-bit and 6-bit modes.
+    let mut alt = [0.0f32; KVQ_BLOCK_ELEMS];
+    for i in 0..KVQ_BLOCK_ELEMS {
+        alt[i] = if i % 2 == 0 { 1.0 } else { -1.0 };
+    }
+    for fmt in [KvqBits::Kv5, KvqBits::Kv6] {
+        let blk = quantize_block(&alt, fmt);
+        let rec = dequantize_block(&blk, fmt);
+        for i in 0..KVQ_BLOCK_ELEMS {
+            assert_eq!(rec[i].signum(), alt[i].signum(), "sign flipped at {i} for {fmt:?}");
+        }
+    }
+}
