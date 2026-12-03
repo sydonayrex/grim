@@ -1987,12 +1987,20 @@ fn render_chat_prompt(
                     Some(tools),
                     tool_choice,
                 );
+                let _turn_boundaries = grim_format::render_turn_boundaries(
+                    t,
+                    &effective_messages,
+                    Some(tools),
+                    tool_choice,
+                );
                 (text, family)
             }
-            Some(t) => (
-                grim_format::render_messages_or_last(t, &effective_messages),
-                None,
-            ),
+            Some(t) => {
+                let text = grim_format::render_messages_or_last(t, &effective_messages);
+                let _turn_boundaries =
+                    grim_format::render_turn_boundaries(t, &effective_messages, None, None);
+                (text, None)
+            }
             None => (
                 effective_messages
                     .last()

@@ -253,6 +253,21 @@ pub unsafe fn hipStreamCreateWithFlags(
 pub unsafe fn hipStreamDestroy(stream: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipStreamDestroy(stream as _) as HipErrorT }
 }
+
+/// hrx P1.2b: optionally create a CU-subset stream when `GRIM_CU_SPLIT_DECODE_FRAC`
+/// is set (e.g. `0.25` -> 25% CUs for decode, 75% for prefill). Returns `None` when unconfigured.
+#[cfg(feature = "rocm")]
+pub fn create_cu_masked_stream_if_configured(
+    total_cus: usize,
+    is_decode: bool,
+) -> Option<*mut c_void> {
+    let frac: f32 = std::env::var("GRIM_CU_SPLIT_DECODE_FRAC")
+        .ok()
+        .and_then(|s| s.parse().ok())?;
+    let (dec_mask, pref_mask) = crate::cu_mask::CuMask::split_decode_prefill(total_cus, frac);
+    let mask = if is_decode { dec_mask } else { pref_mask };
+    mask.create_hip_stream().ok()
+}
 pub unsafe fn hipStreamSynchronize(stream: *mut c_void) -> HipErrorT {
     const HIP_EVENT_BLOCKING_SYNC: u32 = 0x01;
     const HIP_EVENT_DISABLE_TIMING: u32 = 0x02;

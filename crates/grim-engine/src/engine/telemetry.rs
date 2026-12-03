@@ -199,6 +199,12 @@ impl Engine {
         )
     }
 
+    /// WS-5b: total resident weight slab bytes tracked by `Engine::elastic_slabs`.
+    pub fn elastic_weight_resident_bytes(&self) -> u64 {
+        self.elastic_slabs
+            .resident_bytes(grim_memory::elastic_slab::SlabKind::Weight)
+    }
+
     /// Layer 1.5 gate: models with recurrent/SSM/conv state that a paged-KV
     /// prefix seed cannot reconstruct must NOT receive a radix seed. Prefix
     /// reuse for those requires recurrent checkpoints (see T2/`GRIM_HYBRID_PREFIX`).

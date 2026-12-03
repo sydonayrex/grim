@@ -301,6 +301,8 @@ pub struct Engine {
     pub disk_prefix_hits: u64,
     pub disk_prefix_lora_bypasses: u64,
     pub sig_splits: u64,
+    /// WS-5b: elastic weight/state/workspace slab residency tracker (Conflict #2 guarded).
+    pub elastic_slabs: grim_memory::elastic_slab::ElasticSlabPool,
     /// Persistent GPU buffers for decode-step inputs (token ID, position).
     /// Used by graph capture to enable in-place updates between replays.
     /// Maps request_id → (input_ids_gpu, positions_gpu).
