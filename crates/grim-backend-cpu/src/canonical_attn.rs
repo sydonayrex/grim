@@ -149,3 +149,54 @@ pub fn canonical_attn_batch(
     }
     out
 }
+
+/// HW-3: Causal GQA canonical-order 1024-key chunked attention for `[seq_len, num_heads, head_dim]`
+/// Q and `[kv_seq_len, num_kv_heads, head_dim]` K/V.
+/// Uses repeat-interleave `kv_h = h / (num_heads / num_kv_heads)` and causal cap
+/// `valid_keys = (cache_offset + r + 1).min(kv_seq_len)` so prefill row `r` is 0-ULP
+/// bit-identical to single-token decode at `kv_seq_len = cache_offset + r + 1`.
+pub fn canonical_qkv_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    num_heads: usize,
+    num_kv_heads: usize,
+    seq_len: usize,
+    kv_seq_len: usize,
+    head_dim: usize,
+    cache_offset: usize,
+) -> Vec<f32> {
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let group = (num_heads / num_kv_heads.max(1)).max(1);
+    let mut out = vec![0.0f32; seq_len * num_heads * head_dim];
+
+    for kv_h in 0..num_kv_heads {
+        // Gather contiguous [kv_seq_len, head_dim] slice for this KV head.
+        let mut k_h = Vec::with_capacity(kv_seq_len * head_dim);
+        let mut v_h = Vec::with_capacity(kv_seq_len * head_dim);
+        for t in 0..kv_seq_len {
+            let base = (t * num_kv_heads + kv_h) * head_dim;
+            k_h.extend_from_slice(&k[base..base + head_dim]);
+            v_h.extend_from_slice(&v[base..base + head_dim]);
+        }
+        let h_start = kv_h * group;
+        let h_end = (h_start + group).min(num_heads);
+        for h in h_start..h_end {
+            for r in 0..seq_len {
+                let valid_keys = (cache_offset + r + 1).min(kv_seq_len);
+                let q_base = (r * num_heads + h) * head_dim;
+                let row = canonical_attn_row(
+                    &q[q_base..q_base + head_dim],
+                    &k_h,
+                    &v_h,
+                    valid_keys,
+                    head_dim,
+                    head_dim,
+                    scale,
+                );
+                out[q_base..q_base + head_dim].copy_from_slice(&row);
+            }
+        }
+    }
+    out
+}
