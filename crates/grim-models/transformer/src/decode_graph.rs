@@ -4596,6 +4596,10 @@ impl Qwen35Block {
                         if t == 0 {
                             m2_dump_slot(10, &buffers.attn_out_row_scratch[base + t], n_q)?;
                         }
+                        if t == 0 {
+                            m2_dump_slot(12, &buffers.attn_max_buf[layer_idx], nh)?;
+                            m2_dump_slot(13, &buffers.attn_sum_buf[layer_idx], nh)?;
+                        }
                         launches += 1;
                     }
                     eprintln!("[rowwise-graph] attn2 layer {layer_idx} rows=2 launches={launches}");
@@ -4636,6 +4640,8 @@ impl Qwen35Block {
                         "qkv_attention_dev_q81: {e}"
                     ))
                 })?;
+                m2_dump_slot(12, &buffers.attn_max_buf[layer_idx], nh)?;
+                m2_dump_slot(13, &buffers.attn_sum_buf[layer_idx], nh)?;
                 }
             } else {
                 grim_backend_rocm::launch_qkv_attention_dev_batch(
