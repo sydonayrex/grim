@@ -939,3 +939,14 @@ of the 32/32 roofline. The reported llama.cpp figure (21.36 tok/s = 46.8 ms) is
 82% of the same roofline. So the gap to llama.cpp is largely efficiency, and
 the split (equal layers on a 2:1 bandwidth ratio) is leaving ~10-20% on the
 table by arithmetic alone - to be confirmed by the GRIM_SPLIT_LAYERS sweep.
+
+### p2 soak: 200/200 clean on held-out prompts (2026-12-03)
+
+200 MTP-on runs (GRIM_MTP=on, 64 tokens, greedy, rp 1.1, KV cap 32768)
+round-robin over 5 HELD-OUT prompts (macroeconomics, music theory, water
+boiling, contract law, stellar astrophysics; 7 sections each), each diffed
+against its own MTP-off stream: 200/200 identical, zero divergences.
+Rule-of-three bound: <~1.5% per run (95%). The contention and
+sync-everything stress variants from the owner's plan were NOT included
+(the GPU was otherwise idle), so the default flip still needs the owner's
+go or those variants.
