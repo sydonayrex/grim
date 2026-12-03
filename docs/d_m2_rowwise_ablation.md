@@ -795,3 +795,30 @@ Mean tok/step 1.256 -> 1.358 (+8%); mean ms/token 50.98 -> 49.76 (-2.4%). Four
 of five improve, p2 regresses. PROMISING BUT NOT ESTABLISHED: single run per
 arm, and acceptance varies run to run, so a repeat of the sweep is needed
 before any default. The lever stays env-gated and uncommitted.
+
+### Draft-penalty A/B, repeated 3x interleaved (2026-12-03)
+
+Same binary, same session, 3 interleaved runs per arm (5 prompts x 2 arms x 3
+reps). Tokens/step has ZERO spread within each arm - the earlier run-to-run
+"variance" was between different EMA-disable policies, not noise:
+
+| prompt | base tok/step | penalty tok/step | delta |
+|---|---|---|---|
+| p1 | 1.100 | 1.680 | +0.58 |
+| p2 | 1.110 | 1.110 | 0.00 |
+| p4 | 1.140 | 1.480 | +0.34 |
+| p5 | 1.240 | 1.380 | +0.14 |
+| p6 | 1.070 | 1.140 | +0.07 |
+
+Four of five prompts improve with a gain larger than the (zero) spread; p2 is
+neutral. The history convention was audited: the verify uses
+`generated_history + base + drafts[..i]`, the lever uses
+`generated_history + bonus_token + tokens[..i]` with `bonus_token == base` and
+`tokens == drafts`; `apply_repeat_penalty` dedups, so duplicate entries are
+harmless. Wall-clock is mixed (clock variation across the long sweep), so the
+tok/step result is the evidence; the lever remains env-gated.
+
+p2 stress under the lever: 10 runs (p2, forced reject, 64 tokens,
+`GRIM_MTP_DRAFT_PENALTY=1`): 10/10 lossless, no divergence. The lever touches
+draft token choice only (verification still decides what is emitted), so this
+is a consistency check, not evidence about the unexplained one-off.
