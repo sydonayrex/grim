@@ -241,8 +241,10 @@ pub struct StreamingBlockForward {
 
 impl StreamingBlockForward {
     /// Create a new `StreamingBlockForward` instance.
+    /// Automatically enables `WindowPipeline` bounded eviction when `GRIM_STREAMING_WINDOW_SLOTS`
+    /// is set to a positive integer.
     pub fn new(num_layers: usize, hidden_size: usize) -> Self {
-        Self {
+        let base = Self {
             num_layers,
             hidden_size,
             checkpoint_buffer: GradientCheckpointBuffer::new(),
@@ -252,7 +254,16 @@ impl StreamingBlockForward {
             window_slot_keys: std::sync::Mutex::new(Vec::new()),
             window_evict_cursor: std::sync::atomic::AtomicUsize::new(0),
             scythe_route: None,
+        };
+        if let Ok(raw) = std::env::var("GRIM_STREAMING_WINDOW_SLOTS") {
+            if let Ok(slots) = raw.trim().parse::<usize>() {
+                if slots > 0 {
+                    let window_bytes = hidden_size.saturating_mul(hidden_size).saturating_mul(16).max(4096);
+                    return base.with_window_slots(slots, window_bytes);
+                }
+            }
         }
+        base
     }
 
     /// HW-6: bound resident `block_cache` entries to `num_slots` using `WindowPipeline`.

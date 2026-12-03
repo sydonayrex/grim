@@ -237,3 +237,103 @@ extern "C" __global__ void grim_kvq_lloyd_flash_decode(
     out[(size_t)h * head_dim + tid] = o_rot[tid];
 }
 "#;
+
+/// KVQ-2 production launcher: invoke `grim_kvq_lloyd_flash_decode` on `dev` for
+/// `bits ∈ {4, 5, 6}` and `head_dim ∈ {64, 128, 256}`.
+#[cfg(feature = "rocm")]
+pub fn launch_kvq_lloyd_flash_decode_rocm(
+    dev: &crate::RocmDevice,
+    q_ptr: *const std::ffi::c_void,
+    k_ptr: *const std::ffi::c_void,
+    v_ptr: *const std::ffi::c_void,
+    out_ptr: *mut std::ffi::c_void,
+    total_kv: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    bits: u32,
+    stream: *mut std::ffi::c_void,
+) -> grim_tensor::Result<()> {
+    let (hsaco_path, lowered) = dev.jit_compile_or_cache(
+        KERNEL_SOURCE,
+        "grim_kvq_lloyd_flash_decode",
+        None,
+    )?;
+    let hsaco_c = std::ffi::CString::new(hsaco_path.to_string_lossy().as_ref())
+        .map_err(|e| grim_tensor::Error::Backend(format!("hsaco path: {e}")))?;
+    let name_c = std::ffi::CString::new(lowered.as_str())
+        .map_err(|e| grim_tensor::Error::Backend(format!("kernel name: {e}")))?;
+    let mut module: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut func: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe { crate::device::handles::hipModuleLoad(&mut module, hsaco_c.as_ptr()) };
+    if rc != 0 {
+        return Err(grim_tensor::Error::Backend(format!(
+            "hipModuleLoad(kvq_lloyd) failed: {rc}"
+        )));
+    }
+    let rc = unsafe {
+        crate::device::handles::hipModuleGetFunction(&mut func, module, name_c.as_ptr())
+    };
+    if rc != 0 {
+        let _ = unsafe { crate::device::handles::hipModuleUnload(module) };
+        return Err(grim_tensor::Error::Backend(format!(
+            "hipModuleGetFunction(kvq_lloyd) failed: {rc}"
+        )));
+    }
+
+    // Device-side total_kv scalar so the kernel signature stays 100% graph-capturable.
+    let mut total_dev: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe { crate::device::handles::hipMalloc(&mut total_dev, 4) };
+    if rc != 0 {
+        let _ = unsafe { crate::device::handles::hipModuleUnload(module) };
+        return Err(grim_tensor::Error::Backend(format!(
+            "hipMalloc(total_dev) failed: {rc}"
+        )));
+    }
+    let _ = unsafe {
+        crate::device::handles::hipMemcpy(
+            total_dev,
+            (&total_kv as *const u32).cast(),
+            4,
+            crate::device::handles::HipMemcpyKind::HostToDevice,
+        )
+    };
+
+    let scale: f32 = 1.0 / (head_dim as f32).sqrt();
+    let mut args: [*mut std::ffi::c_void; 10] = [
+        (&q_ptr as *const _ as *mut std::ffi::c_void),
+        (&k_ptr as *const _ as *mut std::ffi::c_void),
+        (&v_ptr as *const _ as *mut std::ffi::c_void),
+        (&out_ptr as *const _ as *mut std::ffi::c_void),
+        (&total_dev as *const _ as *mut std::ffi::c_void),
+        (&num_heads as *const u32 as *mut std::ffi::c_void),
+        (&num_kv_heads as *const u32 as *mut std::ffi::c_void),
+        (&head_dim as *const u32 as *mut std::ffi::c_void),
+        (&bits as *const u32 as *mut std::ffi::c_void),
+        (&scale as *const f32 as *mut std::ffi::c_void),
+    ];
+    let launch_rc = unsafe {
+        crate::device::handles::hipModuleLaunchKernel(
+            func,
+            num_heads,
+            1,
+            1,
+            head_dim,
+            1,
+            1,
+            0,
+            stream,
+            args.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    let _ = unsafe { crate::device::handles::hipStreamSynchronize(stream) };
+    let _ = unsafe { crate::device::handles::hipFree(total_dev) };
+    let _ = unsafe { crate::device::handles::hipModuleUnload(module) };
+    if launch_rc != 0 {
+        return Err(grim_tensor::Error::Backend(format!(
+            "hipModuleLaunchKernel(grim_kvq_lloyd_flash_decode) failed: {launch_rc}"
+        )));
+    }
+    Ok(())
+}

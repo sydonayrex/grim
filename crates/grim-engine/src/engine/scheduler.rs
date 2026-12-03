@@ -236,13 +236,18 @@ impl Engine {
                 .request_adapters
                 .get(&id)
                 .map_or(false, |a| !a.is_empty());
+            let mut ckpt_skip_tokens = 0usize;
             if has_lora {
                 self.disk_prefix_lora_bypasses += 1;
             } else {
-                let mut ckpt_hit = self
+                let mut ckpt_hit = false;
+                if let Some(restored) = self
                     .conversation_ckpts
                     .restore_if_prefix_matches(&full_input)
-                    .is_some();
+                {
+                    ckpt_hit = true;
+                    ckpt_skip_tokens = restored.key.len();
+                }
                 if !ckpt_hit {
                     if let Some(ref store) = self.disk_prefix_store {
                         let model_fp = {
@@ -265,15 +270,24 @@ impl Engine {
                             std::hash::Hash::hash(&full_input, &mut h);
                             std::hash::Hasher::finish(&h)
                         };
-                        if let Ok(Some(_loaded)) =
+                        if let Ok(Some(loaded)) =
                             store.load_with_env(model_fp, env_hash, tok_hash)
                         {
                             ckpt_hit = true;
+                            ckpt_skip_tokens = loaded.meta.prefix_len;
                         }
                     }
                 }
                 if ckpt_hit {
                     self.conv_ckpt_hits += 1;
+                }
+            }
+            if ckpt_skip_tokens >= grim_memory::BLOCK_SIZE && !self.model_uses_hybrid_kv(id) {
+                let cap = full_input.len().saturating_sub(1);
+                let aligned = ckpt_skip_tokens.min(cap);
+                let aligned = aligned - (aligned % grim_memory::BLOCK_SIZE);
+                if aligned > 0 {
+                    self.prefill_progress.insert(id, aligned);
                 }
             }
         }
@@ -574,6 +588,24 @@ impl Engine {
                     grim_memory::CheckpointKind::MsgStart,
                 );
                 if let Some(ref store) = self.disk_prefix_store {
+                    let mut kv_bytes = Vec::new();
+                    let mut num_attn_layers = 0u32;
+                    if let Some(session) = self.sessions.get(&id) {
+                        if let (Some(kv), Some(table)) = (session.kv_cache(), session.block_table()) {
+                            num_attn_layers = kv.num_layers() as u32;
+                            for layer in 0..kv.num_layers() {
+                                for &b_id in table {
+                                    if let Some((k_slice, v_slice)) =
+                                        kv.layer_block_slice(layer, b_id as usize)
+                                    {
+                                        for &v in k_slice.iter().chain(v_slice.iter()) {
+                                            kv_bytes.extend_from_slice(&v.to_le_bytes());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let model_fp = {
                         let mut h = std::collections::hash_map::DefaultHasher::new();
                         std::hash::Hash::hash(
@@ -600,10 +632,10 @@ impl Engine {
                             env_hash,
                             kv_dtype: grim_memory::PrefixKvDtype::F16,
                             prefix_len: full_input.len(),
-                            num_attn_layers: 0,
+                            num_attn_layers,
                             num_gdn_layers: 0,
                         },
-                        kv_bytes: Vec::new(),
+                        kv_bytes,
                         recurrent_bytes: Vec::new(),
                     };
                     let _ = store.save(tok_hash, &ckpt);
