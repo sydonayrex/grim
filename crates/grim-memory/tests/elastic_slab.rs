@@ -48,3 +48,21 @@ fn conflict2_guard_blocks_detach_when_pinned_or_live_graph() {
         ReclaimOutcome::Reclaimed { bytes: 512 }
     );
 }
+
+#[test]
+fn mutation_kill_idle_boundary_and_workspace_duration() {
+    let mut pool = ElasticSlabPool::new(Duration::from_secs(10), Duration::from_secs(3));
+    let w = pool.register("m1", SlabKind::Weight, 1000, true);
+    let ws = pool.register("m1", SlabKind::Workspace, 256, false);
+
+    // At +4s: workspace (idle=3s) is reclaimable, weight (idle=10s) is NOT.
+    // Kills swapped parameter_idle vs workspace_idle.
+    let t4 = Instant::now() + Duration::from_secs(4);
+    assert_eq!(pool.try_reclaim_one(w, t4), ReclaimOutcome::SkippedNotIdle);
+    assert_eq!(
+        pool.try_reclaim_one(ws, t4),
+        ReclaimOutcome::Reclaimed { bytes: 256 }
+    );
+    // Second reclaim on already-detached slab must return SkippedNotIdle (not double-reclaim).
+    assert_eq!(pool.try_reclaim_one(ws, t4), ReclaimOutcome::SkippedNotIdle);
+}
