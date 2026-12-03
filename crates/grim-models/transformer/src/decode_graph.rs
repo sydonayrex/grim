@@ -7778,6 +7778,9 @@ impl Qwen35 {
             };
             for (l, buf) in g.buffers.layer_input.iter().enumerate() {
                 dump(&format!("layer{l:03}"), buf);
+                if let Some(a) = g.buffers.attn_out_buf.get(l) {
+                    dump(&format!("attn_out{l:03}"), a);
+                }
             }
             dump("head_input", &g.buffers.head_input);
         }
