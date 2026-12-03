@@ -219,6 +219,34 @@ impl Engine {
         // ids, claim matched prefix blocks (tree refcount +1), seed + hydrate
         // the session's paged KV from the shared pool, and start the prefill
         // cursor past the matched tokens.
+        // WS-3b: divergence-signature learning (strictly scoped to `Some(session)`),
+        // LoRA disk-prefix bypass accounting, and conversation checkpoint lookup.
+        if already0 == 0 && has_real_ids && !full_input.is_empty() {
+            if let Some(&sess_hash) = self.request_session.get(&id) {
+                if let Some(prev) = self.last_session_prompt.get(&sess_hash) {
+                    self.divergence_sigs.observe_prompt_pair(prev, &full_input);
+                }
+                let splits = self.divergence_sigs.find_split_points(&full_input);
+                if !splits.is_empty() {
+                    self.sig_splits += splits.len() as u64;
+                }
+                self.last_session_prompt.insert(sess_hash, full_input.clone());
+            }
+            let has_lora = self
+                .request_adapters
+                .get(&id)
+                .map_or(false, |a| !a.is_empty());
+            if has_lora {
+                self.disk_prefix_lora_bypasses += 1;
+            } else if self
+                .conversation_ckpts
+                .restore_if_prefix_matches(&full_input)
+                .is_some()
+            {
+                self.conv_ckpt_hits += 1;
+            }
+        }
+
         let mut already = already0;
         if self.radix_enabled && already0 == 0 && has_real_ids && !full_input.is_empty() {
             let (matched_blocks, matched_tokens, promoted) = {

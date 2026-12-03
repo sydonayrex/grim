@@ -290,6 +290,17 @@ pub struct Engine {
     pub radix_lookups: u64,
     pub radix_hit_requests: u64,
     pub radix_hit_tokens: u64,
+    /// WS-3b: cost-aware conversation checkpoint cache, divergence-signature ring,
+    /// per-session last prompt (only populated when `request.session.is_some()`),
+    /// and auto-probed disk prefix store.
+    pub conversation_ckpts: grim_memory::ConversationCheckpointCache,
+    pub divergence_sigs: grim_memory::DivergenceSignatureRing,
+    pub last_session_prompt: HashMap<u64, Vec<u32>>,
+    pub disk_prefix_store: Option<grim_memory::DiskPrefixStore>,
+    pub conv_ckpt_hits: u64,
+    pub disk_prefix_hits: u64,
+    pub disk_prefix_lora_bypasses: u64,
+    pub sig_splits: u64,
     /// Persistent GPU buffers for decode-step inputs (token ID, position).
     /// Used by graph capture to enable in-place updates between replays.
     /// Maps request_id → (input_ids_gpu, positions_gpu).
