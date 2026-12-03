@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const MAGIC: &[u8; 8] = b"GRIMKV01";
-const FORMAT_VERSION: u32 = 1;
-const HEADER_BYTES: usize = 60;
+const FORMAT_VERSION: u32 = 2;
+const HEADER_BYTES: usize = 68;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -52,10 +52,77 @@ impl PrefixKvDtype {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixCheckpointMeta {
     pub model_fingerprint: u64,
+    /// Per-model runtime environment fingerprint (WS-3a Conflict #1 resolution).
+    pub env_hash: u64,
     pub kv_dtype: PrefixKvDtype,
     pub prefix_len: usize,
     pub num_attn_layers: u32,
     pub num_gdn_layers: u32,
+}
+
+/// Per-model runtime environment fingerprint (`env_hash`) so binary rebuilds,
+/// kernel/KV flag changes, or hot-swapped presets never load stale disk state.
+pub struct ModelEnvFingerprint;
+
+impl ModelEnvFingerprint {
+    pub fn compute(
+        model_path: Option<&Path>,
+        kv_dtype: PrefixKvDtype,
+        fa_mode: u32,
+        has_draft: bool,
+        extra_tag: &str,
+    ) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        };
+        if let Some(p) = model_path {
+            mix(p.to_string_lossy().as_bytes());
+            if let Ok(md) = fs::metadata(p) {
+                mix(&md.len().to_le_bytes());
+                if let Ok(mt) = md.modified() {
+                    if let Ok(d) = mt.duration_since(SystemTime::UNIX_EPOCH) {
+                        mix(&d.as_nanos().to_le_bytes());
+                    }
+                }
+            }
+            if let Ok(mut f) = File::open(p) {
+                let mut head = vec![0u8; 1 << 20];
+                if let Ok(n) = f.read(&mut head) {
+                    mix(&head[..n]);
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Ok(md) = fs::metadata(&exe) {
+                mix(&md.len().to_le_bytes());
+                if let Ok(mt) = md.modified() {
+                    if let Ok(d) = mt.duration_since(SystemTime::UNIX_EPOCH) {
+                        mix(&d.as_nanos().to_le_bytes());
+                    }
+                }
+            }
+        }
+        mix(&(kv_dtype as u32).to_le_bytes());
+        mix(&fa_mode.to_le_bytes());
+        mix(&[has_draft as u8]);
+        mix(extra_tag.as_bytes());
+
+        let mut env_pairs: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("GRIM_") && !k.starts_with("GRIM_PREFIX_DIR"))
+            .collect();
+        env_pairs.sort();
+        for (k, v) in env_pairs {
+            mix(k.as_bytes());
+            mix(b"=");
+            mix(v.as_bytes());
+            mix(b"\0");
+        }
+        h
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +169,29 @@ impl DiskPrefixStore {
         Ok(Self { dir, budget_bytes })
     }
 
+    /// Open `DiskPrefixStore` after probing directory writability (Conflict #4 resolution).
+    /// Returns `None` (fail-closed to in-RAM only) if `dir` is read-only or unwritable.
+    pub fn open_or_disable(dir: impl AsRef<Path>, budget_bytes: u64) -> Option<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        if fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let probe = dir.join(format!(".grim_probe_{}", std::process::id()));
+        match File::create(&probe) {
+            Ok(mut f) => {
+                let ok = f.write_all(b"ok").is_ok();
+                drop(f);
+                let _ = fs::remove_file(&probe);
+                if ok {
+                    Some(Self { dir, budget_bytes })
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
     pub fn checkpoint_path(&self, model_fingerprint: u64, token_hash: u64) -> PathBuf {
         self.dir
             .join(format!("{model_fingerprint:016x}_{token_hash:016x}.grimkv"))
@@ -121,6 +211,7 @@ impl DiskPrefixStore {
         hdr.extend_from_slice(MAGIC);
         hdr.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         hdr.extend_from_slice(&ckpt.meta.model_fingerprint.to_le_bytes());
+        hdr.extend_from_slice(&ckpt.meta.env_hash.to_le_bytes());
         hdr.extend_from_slice(&(ckpt.meta.kv_dtype as u32).to_le_bytes());
         hdr.extend_from_slice(&(ckpt.meta.prefix_len as u64).to_le_bytes());
         hdr.extend_from_slice(&ckpt.meta.num_attn_layers.to_le_bytes());
@@ -142,12 +233,11 @@ impl DiskPrefixStore {
         Ok(final_path)
     }
 
-    /// Load and validate a checkpoint. Returns `Ok(None)` on miss, fingerprint/dtype
-    /// mismatch, or CRC32 corruption (unlinking corrupted files).
-    pub fn load(
+    /// Load and validate a v2 checkpoint, checking `env_hash` (unlinks stale v1/mismatched files).
+    pub fn load_with_env(
         &self,
         expected_model_fingerprint: u64,
-        expected_kv_dtype: PrefixKvDtype,
+        expected_env_hash: u64,
         token_hash: u64,
     ) -> std::io::Result<Option<PrefixCheckpoint>> {
         let path = self.checkpoint_path(expected_model_fingerprint, token_hash);
@@ -166,18 +256,24 @@ impl DiskPrefixStore {
         }
         let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
         let model_fp = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
-        let dtype_raw = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
-        let prefix_len = u64::from_le_bytes(hdr[24..32].try_into().unwrap()) as usize;
-        let num_attn = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
-        let num_gdn = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
-        let kv_len = u64::from_le_bytes(hdr[40..48].try_into().unwrap()) as usize;
-        let rec_len = u64::from_le_bytes(hdr[48..56].try_into().unwrap()) as usize;
-        let stored_crc = u32::from_le_bytes(hdr[56..60].try_into().unwrap());
+        let env_hash = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
+        let dtype_raw = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
+        let prefix_len = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+        let num_attn = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+        let num_gdn = u32::from_le_bytes(hdr[44..48].try_into().unwrap());
+        let kv_len = u64::from_le_bytes(hdr[48..56].try_into().unwrap()) as usize;
+        let rec_len = u64::from_le_bytes(hdr[56..64].try_into().unwrap()) as usize;
+        let stored_crc = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
 
-        if version != FORMAT_VERSION
-            || model_fp != expected_model_fingerprint
-            || PrefixKvDtype::from_u32(dtype_raw) != Some(expected_kv_dtype)
-        {
+        if version != FORMAT_VERSION || env_hash != expected_env_hash {
+            let _ = fs::remove_file(&path);
+            return Ok(None);
+        }
+        let Some(kv_dtype) = PrefixKvDtype::from_u32(dtype_raw) else {
+            let _ = fs::remove_file(&path);
+            return Ok(None);
+        };
+        if model_fp != expected_model_fingerprint {
             return Ok(None);
         }
 
@@ -195,7 +291,8 @@ impl DiskPrefixStore {
         Ok(Some(PrefixCheckpoint {
             meta: PrefixCheckpointMeta {
                 model_fingerprint: model_fp,
-                kv_dtype: expected_kv_dtype,
+                env_hash,
+                kv_dtype,
                 prefix_len,
                 num_attn_layers: num_attn,
                 num_gdn_layers: num_gdn,
@@ -203,6 +300,22 @@ impl DiskPrefixStore {
             kv_bytes,
             recurrent_bytes,
         }))
+    }
+
+    /// Load and validate a checkpoint (legacy signature checking `kv_dtype` with `env_hash == 0`).
+    pub fn load(
+        &self,
+        expected_model_fingerprint: u64,
+        expected_kv_dtype: PrefixKvDtype,
+        token_hash: u64,
+    ) -> std::io::Result<Option<PrefixCheckpoint>> {
+        let Some(ckpt) = self.load_with_env(expected_model_fingerprint, 0, token_hash)? else {
+            return Ok(None);
+        };
+        if ckpt.meta.kv_dtype != expected_kv_dtype {
+            return Ok(None);
+        }
+        Ok(Some(ckpt))
     }
 
     fn enforce_budget(&self, keep: &Path) -> std::io::Result<()> {
