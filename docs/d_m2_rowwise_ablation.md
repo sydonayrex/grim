@@ -177,6 +177,12 @@ position shift: best delta 0 gives 0.64). Findings:
 - not stale memory: `GRIM_POISON_ALLOC=nan` leaves slot 1 unchanged.
 - not the nextn backfill: `GRIM_MTP_NEXTN_BACKFILL=0` leaves slot 1 unchanged.
 - stable across steps within a run: slot 1 is the same at window bases 7, 9, 11.
+- not allocation-dependent: `GRIM_KV_CACHE_LEN=8192` vs 65536 gives byte-identical
+  slot 1 in the MTP-on arm (still different from MTP-off).
+- not a RoPE position shift: per-head K norms at slot 1 differ between the arms
+  (rope is norm-preserving per head), so the underlying pre-rope vector differs.
+- the nextn block has its own KV cache (`Qwen35LayerCache`), not the main arenas,
+  so the draft forward is not an arena writer.
 
 Conclusion: the layer-3 attention divergence at window 1 is explained by the KV
 arena content at prefill position 1 differing between the MTP-on and MTP-off
