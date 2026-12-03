@@ -640,6 +640,31 @@ fn resolve_graph_model_inner<'a>(model: &'a dyn CausalLm, allow_speculative: boo
     }
 }
 
+/// Probe hook (`GRIM_M2_ARENA_DUMP`): raw first 64 KiB of layer 3's K/V arena,
+/// tagged so pre-window and post-replay snapshots can be compared byte-wise.
+fn dump_layer3_kv_arena(dir: &str, tag: &str, buffers: &grim_backend_rocm::DecodeGraphBuffers) {
+    use grim_tensor::BackendStorage as _;
+    let _ = std::fs::create_dir_all(dir);
+    for (name, arena) in [("k", &buffers.k_arena[3]), ("v", &buffers.v_arena[3])] {
+        let _gd = grim_backend_rocm::device::util::DeviceGuard::set(
+            arena.device_ordinal() as i32,
+        );
+        if let Some(p) = arena.device_ptr() {
+            let n = 64 * 1024;
+            let mut host = vec![0u8; n];
+            unsafe {
+                let _ = grim_backend_rocm::hipMemcpy(
+                    host.as_mut_ptr() as *mut std::ffi::c_void,
+                    p as *const std::ffi::c_void,
+                    n,
+                    grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                );
+            }
+            let _ = std::fs::write(format!("{dir}/{tag}_arena_{name}3.bin"), &host);
+        }
+    }
+}
+
 /// i-was-dumb-graph.md Phase 5 + twinkie-zombieland P0: decode-loop graph trigger (LFM2 + ROCm only).
 /// If GPU sampler can be used, samples directly from device logits with zero D2H!
 /// Falls back to reading logits to host only when repeat penalty or CPU sampler is forced.
@@ -894,6 +919,13 @@ fn try_graph_decode_step(
                 if std::env::var("GRIM_CAPTURE_TRACE").is_ok() {
                     eprintln!("[capture-trace] warmup1={w1:?} warmup2={w2:?}");
                 }
+                // Pre-window probe: the arena right after the two warmup walks
+                // (which write KV state that the seed is supposed to discard).
+                if std::env::var_os("GRIM_M2_ARENA_DUMP").is_some() {
+                    if let Ok(dir) = std::env::var("GRIM_M2_LAYER_DUMP") {
+                        dump_layer3_kv_arena(&dir, "afterwarm", &g.buffers);
+                    }
+                }
 
                 if let Err(e) = seed_from_session!(g) {
                     graph_retry.note_fail(step);
@@ -908,6 +940,14 @@ fn try_graph_decode_step(
                         }
                     }
                     return None;
+                }
+                // Pre-window probe: the arena the first replay starts from,
+                // after the seed (compare against "afterwarm" to see what the
+                // seed actually restores).
+                if std::env::var_os("GRIM_M2_ARENA_DUMP").is_some() {
+                    if let Ok(dir) = std::env::var("GRIM_M2_LAYER_DUMP") {
+                        dump_layer3_kv_arena(&dir, "postseed", &g.buffers);
+                    }
                 }
 
                 // First step: capture. Any failure -> abort the open capture
@@ -3662,6 +3702,46 @@ pub async fn cmd_run(
                 };
                 if is_prefill {
                     grim_backend_rocm::set_prefill_in_flight(false);
+                    // Probe (GRIM_M2_ARENA_DUMP): layer-3 K arena straight after
+                    // prefill, before any draft step or graph creation, so a
+                    // row-1 difference can be attributed to prefill vs draft.
+                    if std::env::var_os("GRIM_M2_ARENA_DUMP").is_some() {
+                        if let (Some(gm), Ok(dir)) = (
+                            gm_ref.or_else(|| resolve_graph_model_inner(&*model, true)),
+                            std::env::var("GRIM_M2_LAYER_DUMP"),
+                        ) {
+                            let valid = session.current_pos() as u32;
+                            match gm.eager_kv_seed_sources(&session, valid) {
+                                Ok(srcs) => {
+                                    if let Some(Some(s)) = srcs.get(3) {
+                                        let ord = match device {
+                                            Device::Rocm(o) => o,
+                                            _ => 0,
+                                        };
+                                        let _gd = grim_backend_rocm::device::util::DeviceGuard::set(
+                                            ord as i32,
+                                        );
+                                        let n = 64 * 1024;
+                                        let mut host = vec![0u8; n];
+                                        unsafe {
+                                            let _ = grim_backend_rocm::hipMemcpy(
+                                                host.as_mut_ptr() as *mut std::ffi::c_void,
+                                                s.k_dev as *const std::ffi::c_void,
+                                                n,
+                                                grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                                            );
+                                        }
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        let _ = std::fs::write(
+                                            format!("{dir}/prefill_arena_k3.bin"),
+                                            &host,
+                                        );
+                                    }
+                                }
+                                Err(e) => eprintln!("[prefill-probe] seed sources: {e}"),
+                            }
+                        }
+                    }
                 }
                 let step_us = step_start.elapsed().as_micros() as u64;
                 let emitted = session.last_accepted_tokens().max(1);
