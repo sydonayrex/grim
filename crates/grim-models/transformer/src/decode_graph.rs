@@ -7060,8 +7060,20 @@ impl Qwen35 {
     fn dump_l3_arena(dir: &str, tag: &str, buffers: &DecodeGraphBuffers) {
         use grim_tensor::BackendStorage as _;
         let _ = std::fs::create_dir_all(dir);
-        for (name, arena) in [("k", &buffers.k_arena[3]), ("v", &buffers.v_arena[3])] {
+        let mut arenas: Vec<(&str, &grim_backend_rocm::RocmStorage)> = vec![
+            ("k", &buffers.k_arena[3]),
+            ("v", &buffers.v_arena[3]),
+        ];
+        // Q8_1 scale sidecars, one f32 per (row, kv_head).
+        if let Some(a) = buffers.k_scale_arena.get(3) {
+            arenas.push(("kscale", a));
+        }
+        if let Some(a) = buffers.v_scale_arena.get(3) {
+            arenas.push(("vscale", a));
+        }
+        for (name, arena) in arenas {
             let _dg = grim_backend_rocm::DeviceGuard::set(arena.device_ordinal() as i32);
+            let _ = name;
             if let Some(p) = arena.device_ptr() {
                 let n = 64 * 1024;
                 let mut host = vec![0u8; n];
