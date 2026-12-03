@@ -13,6 +13,24 @@ fn split_decode_prefill_is_disjoint_and_covers_all_cus() {
     }
 }
 
+#[test]
+fn mutation_kill_cu_mask_edge_clamping() {
+    // total_cus == 1 -> both masks get the single CU (no zero-CU panic).
+    let (d1, p1) = CuMask::split_decode_prefill(1, 0.5);
+    assert_eq!(d1.enabled_count(), 1);
+    assert_eq!(p1.enabled_count(), 1);
+
+    // Out-of-bounds start_cu -> 0 enabled CUs.
+    assert_eq!(CuMask::range(16, 16, 4).enabled_count(), 0);
+    assert_eq!(CuMask::range(16, 20, 4).enabled_count(), 0);
+
+    // Extreme decode_fraction clamped so both sides keep >= 1 CU.
+    let (d_lo, p_lo) = CuMask::split_decode_prefill(16, 0.0);
+    assert!(d_lo.enabled_count() >= 1 && p_lo.enabled_count() >= 1);
+    let (d_hi, p_hi) = CuMask::split_decode_prefill(16, 1.0);
+    assert!(d_hi.enabled_count() >= 1 && p_hi.enabled_count() >= 1);
+}
+
 #[cfg(feature = "rocm")]
 #[test]
 fn live_gpu_cu_mask_stream_create_and_sync() {
