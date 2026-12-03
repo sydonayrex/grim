@@ -12,6 +12,7 @@ pub mod fusion;
 pub mod gguf;
 pub mod imatrix;
 pub mod gptq;
+pub mod mmap_drop;
 pub mod onnx;
 pub mod ostquant;
 pub mod prism_hadamard;
