@@ -335,6 +335,7 @@ impl Engine {
             disk_prefix_hits: 0,
             disk_prefix_lora_bypasses: 0,
             sig_splits: 0,
+            request_turn_boundaries: HashMap::new(),
             elastic_slabs: grim_memory::elastic_slab::ElasticSlabPool::new(
                 std::time::Duration::from_secs(300),
                 std::time::Duration::from_secs(60),

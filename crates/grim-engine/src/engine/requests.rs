@@ -19,6 +19,10 @@ impl Engine {
             self.request_session
                 .insert(request.id, std::hash::Hasher::finish(&h));
         }
+        if !request.turn_boundaries.is_empty() {
+            self.request_turn_boundaries
+                .insert(request.id, request.turn_boundaries.clone());
+        }
         // SCYTHE-2 farm mode: pin the request to a controller-chosen replica BEFORE the session exists, so its
         // KV pages are allocated on the pinned replica's device and stay there for the request's lifetime.
         let base_for_pin = request
@@ -300,6 +304,7 @@ impl Engine {
         // request; the session-scoped slot + its LRU entry persist by design
         // (that IS the affinity).
         self.request_session.remove(&id);
+        self.request_turn_boundaries.remove(&id);
         self.request_last_token.remove(&id);
         self.decode_graph_input_buffers.remove(&id);
         // Release the farm slot so the controller's load view stays honest.
