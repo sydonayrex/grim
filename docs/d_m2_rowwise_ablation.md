@@ -773,3 +773,25 @@ bound <~7% for these conditions). The original divergence is still
 UNREPRODUCED, so the p2 item stays open; the doc does not claim a clearance.
 A mixed-prompt single-process sequence (to vary allocator history within one
 process) is not supported by the one-shot CLI and remains a suggested harness.
+
+### Draft-penalty A/B (GRIM_MTP_DRAFT_PENALTY=1, 2026-12-03)
+
+The draft head argmaxes RAW logits while the target samples under
+`repeat_penalty` (rp 1.1), so it can propose tokens the target penalizes away.
+Lever: re-argmax each draft row after applying the same penalty over the same
+history convention. Five prompts, 1024 tokens, greedy, single run per arm
+(the baseline is the same-binary default-auto run; the streams are lossless
+vs MTP-off in all five):
+
+| prompt | tok/step base -> penalty | ms/token base -> penalty |
+|---|---|---|
+| p1 | 1.63 -> 1.68 | 45.12 -> 44.80 |
+| p2 | 1.19 -> 1.11 | 51.96 -> 54.74 |
+| p4 | 1.14 -> 1.48 | 52.55 -> 46.68 |
+| p5 | 1.25 -> 1.38 | 50.15 -> 48.34 |
+| p6 | 1.07 -> 1.14 | 55.12 -> 54.23 |
+
+Mean tok/step 1.256 -> 1.358 (+8%); mean ms/token 50.98 -> 49.76 (-2.4%). Four
+of five improve, p2 regresses. PROMISING BUT NOT ESTABLISHED: single run per
+arm, and acceptance varies run to run, so a repeat of the sweep is needed
+before any default. The lever stays env-gated and uncommitted.
