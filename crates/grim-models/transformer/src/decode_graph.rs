@@ -7019,14 +7019,22 @@ impl Qwen35 {
         }
     }
 
-    /// Snapshot row 0 (attention sink) of adopted KV arenas before `forward_capture`
-    /// warmup runs with `total_tokens_dev == 0` (which overwrites row 0).
+    /// Snapshot the first `rows` rows of adopted KV arenas before
+    /// `forward_capture` warmup runs with `total_tokens_dev == 0` (which
+    /// overwrites them). The arena is position-major with a row stride of
+    /// exactly `row_bytes` (arena size == kv_cap * row_bytes), so a contiguous
+    /// copy of `rows * row_bytes` from the arena start covers rows `0..rows`.
+    /// `rows` MUST be the batch the warmup/capture forwards run with: the M=2
+    /// verify warms up at batch 2 and writes rows 0 AND 1; saving only row 0
+    /// left row 1 holding warmup garbage in every adopted prompt arena.
     fn snapshot_adopted_row0(
         g: &DecodeGraph,
         adopted_mask: &[bool],
         k_row_bytes: usize,
         v_row_bytes: usize,
+        rows: usize,
     ) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+        let rows = rows.max(1);
         let mut saved = Vec::new();
         for (l, &is_adopted) in adopted_mask.iter().enumerate() {
             if !is_adopted {
@@ -7034,8 +7042,8 @@ impl Qwen35 {
             }
             let k_a = &g.buffers.k_arena[l];
             let v_a = &g.buffers.v_arena[l];
-            let mut k_buf = vec![0u8; k_row_bytes];
-            let mut v_buf = vec![0u8; v_row_bytes];
+            let mut k_buf = vec![0u8; k_row_bytes * rows];
+            let mut v_buf = vec![0u8; v_row_bytes * rows];
             let ord = k_a.device_ordinal();
             let _dg = grim_backend_rocm::DeviceGuard::set(ord as i32);
             if let (Some(kp), Some(vp)) = (k_a.device_ptr_u64(), v_a.device_ptr_u64()) {
@@ -7043,13 +7051,13 @@ impl Qwen35 {
                     let _ = grim_backend_rocm::device::handles::hipMemcpy(
                         k_buf.as_mut_ptr() as *mut std::ffi::c_void,
                         kp as *const std::ffi::c_void,
-                        k_row_bytes,
+                        k_row_bytes * rows,
                         grim_backend_rocm::HipMemcpyKind::DeviceToHost,
                     );
                     let _ = grim_backend_rocm::device::handles::hipMemcpy(
                         v_buf.as_mut_ptr() as *mut std::ffi::c_void,
                         vp as *const std::ffi::c_void,
-                        v_row_bytes,
+                        v_row_bytes * rows,
                         grim_backend_rocm::HipMemcpyKind::DeviceToHost,
                     );
                 }
@@ -7059,7 +7067,8 @@ impl Qwen35 {
         saved
     }
 
-    /// Restore row 0 (attention sink) of adopted KV arenas after `end_capture()`.
+    /// Restore the rows saved by [`Self::snapshot_adopted_row0`] (buffer length
+    /// carries the row count) after `end_capture()`.
     fn restore_adopted_row0(g: &DecodeGraph, saved: &[(usize, Vec<u8>, Vec<u8>)]) {
         for (l, k_buf, v_buf) in saved {
             let k_a = &g.buffers.k_arena[*l];
@@ -7482,7 +7491,9 @@ impl Qwen35 {
                 k_row_bytes
             };
             let saved_row0 = if any_adopted {
-                Self::snapshot_adopted_row0(&g, &adopted_mask, k_row_bytes, v_row_bytes)
+                // The warmup + capture forwards run at `batch`, so they write
+                // rows 0..batch of every adopted arena; save all of them.
+                Self::snapshot_adopted_row0(&g, &adopted_mask, k_row_bytes, v_row_bytes, batch)
             } else {
                 Vec::new()
             };
@@ -8479,7 +8490,9 @@ impl DecodeGraphModel for Qwen35 {
         } else {
             k_row_bytes
         };
-        Self::snapshot_adopted_row0(g, adopted_mask, k_row_bytes, v_row_bytes)
+        // M=1 graph: the warmup/capture forwards run at batch 1, so row 0 is
+        // the only row they can overwrite.
+        Self::snapshot_adopted_row0(g, adopted_mask, k_row_bytes, v_row_bytes, 1)
     }
 
     fn restore_adopted_kv_row0(
