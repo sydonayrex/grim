@@ -16,6 +16,21 @@ The rowwise verify path (`rowwise_op_enabled`, master `GRIM_KDA_STEP_WINDOW=1`) 
 M=1 kernel once per row so the M=2 window reproduces M=1 bits. Each op can be forced
 off (`GRIM_KDA_ROWWISE_<OP>=0`) to measure its contribution.
 
+**Graph capture defaults rowwise ON** (`decode_graph.rs`: `rowwise = batch >= 2 &&
+GRIM_KDA_ROWWISE_ATTN != 0`), independent of `GRIM_KDA_STEP_WINDOW`. Any comparison of
+the graph M=2 path against a non-rowwise arm therefore needs an EXPLICIT off arm
+(`GRIM_KDA_ROWWISE_ATTN=0`) and must show `rowwise launches = 0` in its log; otherwise
+both arms are rowwise-on. (Learned 2026-12-03: a "rowwise off" CLI run was actually
+on-vs-on and its bit-identical logits proved nothing.) `GRIM_KDA_ROWWISE_ATTN` is
+Q8_1-only, so f32-KV runs cannot exercise rowwise attention at all.
+
+Provenance: this is a code-level fact read from `decode_graph.rs` on `main` (2026-12-03),
+not a speed or losslessness measurement. The D_m2 0.0 result with both flags is a
+teacher-forced SNAPSHOT-state probe on the eager forward; it says nothing about
+`graph_m2` end-to-end, where window-1 row 0 still differs from the MTP-off reference
+(first divergent op: layer 3's full-attention block). Treat graph-path rowwise as
+wired-but-unverified until that bisect finishes. No S claim is made here.
+
 ## Reproduce
 
 - Branch: `wi2-verify-probes`
