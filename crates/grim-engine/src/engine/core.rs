@@ -339,6 +339,10 @@ impl Engine {
                 std::time::Duration::from_secs(300),
                 std::time::Duration::from_secs(60),
             ),
+            weight_window_pipeline: grim_memory::window_pipeline::WindowPipeline::new(
+                2,
+                64 * 1024 * 1024,
+            ),
             decode_graph_input_buffers: HashMap::new(),
             graph_capture_logits: HashMap::new(),
             decode_graphs: HashMap::new(),

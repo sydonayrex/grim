@@ -303,6 +303,8 @@ pub struct Engine {
     pub sig_splits: u64,
     /// WS-5b: elastic weight/state/workspace slab residency tracker (Conflict #2 guarded).
     pub elastic_slabs: grim_memory::elastic_slab::ElasticSlabPool,
+    /// hrx P2.2: bounded-window shared-backing weight staging pipeline.
+    pub weight_window_pipeline: grim_memory::window_pipeline::WindowPipeline,
     /// Persistent GPU buffers for decode-step inputs (token ID, position).
     /// Used by graph capture to enable in-place updates between replays.
     /// Maps request_id → (input_ids_gpu, positions_gpu).
