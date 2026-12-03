@@ -4529,6 +4529,12 @@ impl Qwen35Block {
                     && !matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
                         Ok("0" | "off" | "false")
+                    )
+                    // Per-op switch for the bisect: disable ONLY this launch
+                    // while the other rowwise ops (o_proj etc.) stay on.
+                    && !matches!(
+                        std::env::var("GRIM_KDA_ROWWISE_ATTN_LAUNCH").as_deref(),
+                        Ok("0" | "off" | "false")
                     );
                 if rowwise_attn2 {
                     let base = layer_idx * 2;
