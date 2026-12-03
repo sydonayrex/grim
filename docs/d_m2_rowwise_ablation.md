@@ -113,3 +113,22 @@ append; launches the existing M=1 Q8_1 attend kernel once per row with `kv_len=p
 Shipping fix (next): match the 2-row kernel's reduction order (split-K / chunking) to the
 M=1 tiling so row0 is bit-exact without two launches per full-attn layer. Do NOT ship the
 rowwise-attention experiment itself (2 launches + per-row K/V re-read is costlier at long context).
+## Buffer aliasing table (2026-12-03)
+
+Post-replay reads of `DecodeGraphBuffers` fields are only layer-specific when the
+entry is per-layer. Audited by dumping layers 0 and 3 in one M=2 run and comparing:
+
+| buffer | per-layer? | evidence |
+|---|---|---|
+| `layer_input[l]` | YES | layer0 vs layer3 differ (max 23.0) |
+| `layer_totals[l]` | YES | layer0=17 vs layer3=19 at window base 17 |
+| `attn_kvlen_step0[l]` | YES (values equal by geometry, not aliasing) | both 18 at base 17 |
+| `norm_buf[l]` | NO (shared scratch) | layer0 vs layer3 bit-identical |
+| `attn_out_buf[l]` | NO (shared scratch) | layer0 vs layer3 bit-identical |
+| `q_head_buf[l]` | NO (shared scratch) | layer0 vs layer3 bit-identical |
+| `k_buf[l]` | NO (shared scratch) | layer0 vs layer3 bit-identical |
+| `v_buf[l]` | NO (shared scratch) | layer0 vs layer3 bit-identical |
+
+Consequence: any per-layer conclusion drawn from the shared-scratch buffers is void.
+Only `layer_input` (and the KV length buffers) can be used as a per-layer oracle
+until explicit per-layer copy nodes are added.
