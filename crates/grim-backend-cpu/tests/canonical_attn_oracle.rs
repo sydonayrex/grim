@@ -99,3 +99,81 @@ fn mutation_kill_empty_keys_and_extreme_score_shift_across_chunks() {
         assert!(out[d].is_finite() && (out[d] - 7.5).abs() < 1e-4, "got {}", out[d]);
     }
 }
+
+#[test]
+fn hw3_cpu_device_strict_qkv_attention_0_ulp_causal_prefill_vs_decode_and_gqa_kill() {
+    use grim_backend_cpu::{CpuDevice, CpuStorage};
+    use grim_tensor::{AttentionOps, DType, Shape};
+
+    unsafe { std::env::set_var("GRIM_DETERMINISM", "strict") };
+    let dev = CpuDevice::new();
+    let num_heads = 4;
+    let num_kv_heads = 2; // GQA group = 2 (kills h % n_kv tiled bug)
+    let head_dim = 8;
+    let seq_len = 6;
+    let kv_seq_len = 6;
+
+    let mut s: u64 = 0x5EED_3333_0000_0001;
+    let mut next_f32 = || -> f32 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (((s & 0xFFFF) as f32) / 32768.0) - 1.0
+    };
+    let q_data: Vec<f32> = (0..(seq_len * num_heads * head_dim)).map(|_| next_f32()).collect();
+    let k_data: Vec<f32> = (0..(kv_seq_len * num_kv_heads * head_dim)).map(|_| next_f32()).collect();
+    let v_data: Vec<f32> = (0..(kv_seq_len * num_kv_heads * head_dim)).map(|_| next_f32()).collect();
+
+    let q_st = CpuStorage::new(q_data.clone(), Shape::new(vec![seq_len, num_heads, head_dim]), DType::F32);
+    let k_st = CpuStorage::new(k_data.clone(), Shape::new(vec![kv_seq_len, num_kv_heads, head_dim]), DType::F32);
+    let v_st = CpuStorage::new(v_data.clone(), Shape::new(vec![kv_seq_len, num_kv_heads, head_dim]), DType::F32);
+
+    let (prefill_out, _) = dev
+        .qkv_attention(
+            &q_st,
+            &k_st,
+            &v_st,
+            num_kv_heads,
+            kv_seq_len,
+            0,
+            None,
+            &Shape::new(vec![seq_len, num_heads, head_dim]),
+            None,
+            None,
+        )
+        .expect("strict causal prefill");
+    let prefill_vec = prefill_out.to_cpu_vec_f32().expect("to_vec");
+
+    // Compare every prefill row r against single-token decode at kv_seq_len = r + 1: MUST be 0-ULP!
+    for r in 0..seq_len {
+        let q1 = CpuStorage::new(
+            q_data[r * num_heads * head_dim..(r + 1) * num_heads * head_dim].to_vec(),
+            Shape::new(vec![1, num_heads, head_dim]),
+            DType::F32,
+        );
+        let (dec_out, _) = dev
+            .qkv_attention(
+                &q1,
+                &k_st,
+                &v_st,
+                num_kv_heads,
+                r + 1,
+                r as u32,
+                None,
+                &Shape::new(vec![1, num_heads, head_dim]),
+                None,
+                None,
+            )
+            .expect("strict decode");
+        let dec_vec = dec_out.to_cpu_vec_f32().expect("to_vec");
+        let pre_slice = &prefill_vec[r * num_heads * head_dim..(r + 1) * num_heads * head_dim];
+        for i in 0..dec_vec.len() {
+            assert_eq!(
+                pre_slice[i].to_bits(),
+                dec_vec[i].to_bits(),
+                "0-ULP mismatch at row={r} elem={i}"
+            );
+        }
+    }
+    unsafe { std::env::remove_var("GRIM_DETERMINISM") };
+}
