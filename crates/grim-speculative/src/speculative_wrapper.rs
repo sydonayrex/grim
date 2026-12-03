@@ -129,7 +129,7 @@ use grim_tensor::{ArithType, Device, Tensor};
 
 use crate::confidence_head::ConfidenceHead;
 use crate::confidence_scheduler::{ConfidenceScheduler, SpeculationConfig, ThroughputProfile};
-use crate::depth_tuner::SpeculativeDepthPidController;
+use crate::depth_tuner::{DepthController, SpeculativeDepthPidController};
 use crate::draft_backbone::{DraftBackbone, DraftBlock};
 use crate::markov_head::MarkovHead;
 
@@ -234,7 +234,7 @@ pub struct SpeculativeCausalLm {
     scheduler: Mutex<ConfidenceScheduler>,
     /// PID depth controller driving the DSpark draft block length K.
     /// Fed by observed (accepted, proposed) counts each DSpark step.
-    depth_tuner: Mutex<SpeculativeDepthPidController>,
+    depth_tuner: Mutex<DepthController>,
     /// astrum P5: optional E/cost draft-source policy (output-neutral observation; default OFF).
     astrum_draft_policy: Option<Mutex<crate::draft_policy::DraftPolicy>>,
     /// Trigram suffix prompt-lookup drafter paired with `astrum_draft_policy`.
@@ -392,7 +392,7 @@ impl SpeculativeCausalLm {
                 ThroughputProfile::default(),
                 SpeculationConfig::default(),
             )),
-            depth_tuner: Mutex::new(SpeculativeDepthPidController::with_default_config()),
+            depth_tuner: Mutex::new(DepthController::from_env()),
             astrum_draft_policy: crate::draft_policy::DraftPolicy::from_env().map(std::sync::Mutex::new),
             astrum_suffix_drafter: Mutex::new(crate::suffix_drafter::SuffixDrafter::new(8192)),
             astum_last_draft_ms: Mutex::new(0.0),
@@ -446,7 +446,7 @@ impl SpeculativeCausalLm {
             markov: Some(markov),
             confidence: Some(confidence),
             scheduler: Mutex::new(scheduler),
-            depth_tuner: Mutex::new(depth_tuner),
+            depth_tuner: Mutex::new(DepthController::Pid(depth_tuner)),
             astrum_draft_policy: crate::draft_policy::DraftPolicy::from_env().map(std::sync::Mutex::new),
             astrum_suffix_drafter: Mutex::new(crate::suffix_drafter::SuffixDrafter::new(8192)),
             astum_last_draft_ms: Mutex::new(0.0),
@@ -477,7 +477,7 @@ impl SpeculativeCausalLm {
                 ThroughputProfile::default(),
                 SpeculationConfig::default(),
             )),
-            depth_tuner: Mutex::new(SpeculativeDepthPidController::with_default_config()),
+            depth_tuner: Mutex::new(DepthController::from_env()),
             astrum_draft_policy: crate::draft_policy::DraftPolicy::from_env().map(std::sync::Mutex::new),
             astrum_suffix_drafter: Mutex::new(crate::suffix_drafter::SuffixDrafter::new(8192)),
             astum_last_draft_ms: Mutex::new(0.0),
@@ -652,10 +652,18 @@ impl SpeculativeCausalLm {
         used_suffix: bool,
         suffix_cost_ms: f64,
     ) {
+        let step_ms = if used_suffix {
+            suffix_cost_ms
+        } else {
+            *self
+                .astum_last_draft_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         self.depth_tuner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .update(accepted, drafted);
+            .record(drafted, accepted, if step_ms > 0.0 { step_ms } else { 1.0 });
         if let Some(fallback) = Self::spec_fallback(session) {
             fallback.observe(accepted, drafted);
         }
@@ -1115,13 +1123,22 @@ impl SpeculativeCausalLm {
                 let markov = self.markov.as_ref().unwrap();
                 let confidence = self.confidence.as_ref().unwrap();
 
-                // T2-4 (closed): the draft block length K is PID-tuned online
-                // from observed acceptance — not the old hardcoded 3.
+                let step_t0 = std::time::Instant::now();
+                // WS-1: sole propose-depth authority (`AdaptiveDepthBandit` default,
+                // or `SpeculativeDepthPidController` under `GRIM_SPEC_DEPTH_MODE=pid`).
                 let draft_depth_k = self
                     .depth_tuner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .current_depth();
+                    .choose(5);
+                if draft_depth_k == 0 {
+                    let out = self.target.forward(session, input_ids, positions, adapters)?;
+                    self.depth_tuner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(0, 0, step_t0.elapsed().as_secs_f64() * 1e3);
+                    return Ok(out);
+                }
                 let draft_block = draft.draft_block(session, input_ids, draft_depth_k)?;
                 if draft_block.tokens.is_empty() {
                     return self.target.forward(session, input_ids, positions, adapters);
@@ -1233,12 +1250,16 @@ impl SpeculativeCausalLm {
                     }
                 }
 
-                // Feed the PID depth controller: next step's draft block
-                // length follows observed acceptance.
+                // Feed the unified depth controller (AdaptiveDepthBandit / PID):
+                // next step's draft block length follows observed acceptance & wall time.
                 self.depth_tuner
                     .lock()
-                    .unwrap()
-                    .update(accepted_count, verify_len);
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(
+                        verify_len,
+                        accepted_count,
+                        step_t0.elapsed().as_secs_f64() * 1e3,
+                    );
                 if let Some(policy_mtx) = &self.astrum_draft_policy {
                     let mut pol = policy_mtx.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = pol.observe_and_select(
