@@ -7815,11 +7815,13 @@ impl Qwen35 {
                     }
                     eprintln!("[kvlen-m2] pos={pos} {name}={v}");
                 };
-                if let Some(t) = g.buffers.attn_kvlen_step0.get(3) {
-                    read("attn_kvlen_step0[3]", t);
-                }
-                if let Some(t) = g.buffers.layer_totals.get(3) {
-                    read("layer_totals[3]", t);
+                for l in [0usize, 3] {
+                    if let Some(t) = g.buffers.attn_kvlen_step0.get(l) {
+                        read(&format!("attn_kvlen_step0[{l}]"), t);
+                    }
+                    if let Some(t) = g.buffers.layer_totals.get(l) {
+                        read(&format!("layer_totals[{l}]"), t);
+                    }
                 }
             }
         }
