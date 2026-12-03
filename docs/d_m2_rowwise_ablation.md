@@ -237,3 +237,13 @@ within batch-shape numeric noise (6e-3). Prime suspects in the rowwise path:
 the per-row q/out copies and the per-row `kv_len` source (row0 uses
 `attn_kvlen_step0`, row1 `layer_totals`), plus the shared `attn_max_buf`/
 `attn_sum_buf` reuse across the two launches.
+
+#### Rowwise attention launch: per-row kv_len is read before the bump
+
+Code read (decode_graph.rs, rowwise_attn2 block vs the following bumps): the
+per-row launch for t=1 uses `layer_totals[layer_idx]` as kv_len, but the
+`launch_bump_i32_slots(layer_totals, steps)` happens AFTER the attention block.
+So row1 attends with `base` rows instead of `base+2` (measured: rowwise row1 vs
+batched row1 differs by 0.60). Row0 uses `attn_kvlen_step0 = base+1`, which is
+correct, so row0's 1.34 difference is still unexplained and needs a per-row
+scratch dump (q/out/max/sum) to localize.
