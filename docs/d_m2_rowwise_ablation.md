@@ -132,3 +132,63 @@ entry is per-layer. Audited by dumping layers 0 and 3 in one M=2 run and compari
 Consequence: any per-layer conclusion drawn from the shared-scratch buffers is void.
 Only `layer_input` (and the KV length buffers) can be used as a per-layer oracle
 until explicit per-layer copy nodes are added.
+
+## Window-1 op bisect (2026-12-02) — seed is the KV arena, not an op
+
+Per-layer copy nodes were added: `DecodeGraphBuffers::m2_dump` holds
+`M2_DUMP_SLOTS = 9` `[batch, dump_w]` snapshots per layer, filled for layer 3 only
+when `GRIM_M2_LAYER_DUMP` is set (copies are exact D2D, captured like any other
+copy). Slot order: 0 norm out, 1 q pre-qk-norm, 2 q post-qk-norm, 3 q post-rope,
+4 k post-qk-norm, 5 k post-rope, 6 v projection, 7 attention out (pre gate),
+8 wo out. `GRIM_M2_ARENA_DUMP=1` additionally writes 64 KiB of the layer-3 K/V
+arena as raw bytes.
+
+Run pair: `GRIM_MTP=on` (window [7,8]) vs `GRIM_MTP=off` (M=1 reference at 7),
+prompt "Explain how a transistor works.", `GRIM_KV_CACHE_LEN=65536` (Q8_1 arena),
+same placement (32/32).
+
+Row 0 (position 7), window base 7:
+
+| slot | op | row0 vs M=1 |
+|---|---|---|
+| 0 | norm out | bit-identical |
+| 1 | q pre-qk-norm | bit-identical |
+| 2 | q post-qk-norm | bit-identical |
+| 3 | q post-rope | bit-identical |
+| 4 | k post-qk-norm | bit-identical |
+| 5 | k post-rope | bit-identical |
+| 6 | v projection | bit-identical |
+| 7 | attention out (pre gate) | **FIRST DIVERGENCE** max 4.58 |
+| 8 | wo out | max 0.78 |
+
+So norm, QKV projections, per-head q/k norms, RoPE and the V projection are all
+excluded; the divergence appears at the attention output even with rowwise
+attention ON (log: `attn2 layer 3 rows=2 launches=2`). `attn_kvlen_step0[3]` = 8 in
+both arms, so the kv_len is not the difference.
+
+KV arena (layer 3, per-layer so post-replay read is valid), codes at 1152 B/slot:
+only slot 1 differs between the arms (K 1058/1152 bytes, V 1075/1152); slots
+0,2..7 are byte-identical, slot 8 is the expected row-1 append. Dequantized slot 1
+has cos 0.64 vs the M=1 reference with near-equal norms (not garbage, not a RoPE
+position shift: best delta 0 gives 0.64). Findings:
+
+- deterministic: MTP-on reruns agree byte-for-byte; MTP-off reruns agree; the
+  arms differ only at slot 1.
+- not stale memory: `GRIM_POISON_ALLOC=nan` leaves slot 1 unchanged.
+- not the nextn backfill: `GRIM_MTP_NEXTN_BACKFILL=0` leaves slot 1 unchanged.
+- stable across steps within a run: slot 1 is the same at window bases 7, 9, 11.
+
+Conclusion: the layer-3 attention divergence at window 1 is explained by the KV
+arena content at prefill position 1 differing between the MTP-on and MTP-off
+processes, not by the attention kernel or the rowwise set. The cross-run M=2 vs
+M=1 comparison is therefore confounded at position 1 and cannot attribute the
+window difference to the verify math. The M=2 window's own correctness needs a
+same-state comparison (or the arena difference must be explained first).
+
+Next discriminating steps:
+1. Dump the arena right after prefill (before graph capture/replay) to confirm
+   the difference predates the window.
+2. Identify slot 1's content: rerun MTP-off with a prompt whose position-1 token
+   differs and match, or dump the per-layer K at position 1 in both arms.
+3. Check whether the nextn/draft forward writes into the main arenas
+   (`GRIM_MTP_NEXTN_GRAPH`, depth-0 draft) before suspecting the prefill kernel.

@@ -3597,6 +3597,26 @@ impl Qwen35Block {
         }
         let normed: &Storage = &buffers.norm_buf[layer_idx];
 
+        // M=2 bisect snapshots: under GRIM_M2_LAYER_DUMP, layer 3 copies each
+        // full-attention intermediate into its own per-layer slot right after
+        // the op that produces it. Shared scratch (norm_buf, q_head_buf,
+        // k_buf, v_buf, attn_out_buf) is otherwise only readable for the LAST
+        // layer after replay; these copies make layer 3's values readable.
+        // Copies are exact D2D, so they cannot change the numbers.
+        let m2_dump = std::env::var_os("GRIM_M2_LAYER_DUMP").is_some() && layer_idx == 3;
+        let m2_dump_slot =
+            |slot: usize, src: &grim_backend_rocm::RocmStorage, len: usize| -> Result<()> {
+                if !m2_dump {
+                    return Ok(());
+                }
+                let stride = grim_backend_rocm::decode_graph_buffers::M2_DUMP_SLOTS;
+                dev.copy_slice_range(&buffers.m2_dump[layer_idx * stride + slot], 0, src, 0, len)
+                    .map_err(|e| {
+                        grim_core::error::Error::Backend(format!("m2 dump slot {slot}: {e}"))
+                    })
+            };
+        m2_dump_slot(0, &buffers.norm_buf[layer_idx], batch * self.hidden_size)?;
+
         let hd = self.head_dim;
         let nh = self.num_heads;
         let nkv = self.num_kv_heads;
@@ -3821,6 +3841,7 @@ impl Qwen35Block {
                     true,
                 )?;
             }
+            m2_dump_slot(6, &buffers.v_buf[layer_idx], batch * nkv * hd)?;
 
             // 3. Split the fused Q|gate. `q_buf` holds [batch, 2*q_dim] where each
             // row `t` is `[Q_t (q_dim) | gate_t (q_dim)]`; the norm and RoPE below
@@ -3841,6 +3862,7 @@ impl Qwen35Block {
                     e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
                 }
             }
+            m2_dump_slot(1, &buffers.q_head_buf[layer_idx], batch * q_dim)?;
 
             // 3b. Optional per-head Q/K norm
             if let Some(qn) = &self.attn_q_norm {
@@ -3885,6 +3907,7 @@ impl Qwen35Block {
                     );
                 }
             }
+            m2_dump_slot(2, &buffers.q_head_buf[layer_idx], batch * q_dim)?;
             if let Some(kn) = &self.attn_k_norm {
                 let kn_shape = Shape::new(vec![batch * nkv, hd]);
                 dev.rms_norm_into(
@@ -3926,6 +3949,7 @@ impl Qwen35Block {
                     );
                 }
             }
+            m2_dump_slot(4, &buffers.k_buf[layer_idx], batch * nkv * hd)?;
 
             // 4. RoPE. Partial rotary + NeoX half-split pairing, matching
             // the eager path exactly (qwen35.rs builds the same RopeConfig):
@@ -3961,6 +3985,7 @@ impl Qwen35Block {
             if let Some(e) = emit.as_deref_mut() {
                 e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
             }
+            m2_dump_slot(3, &buffers.q_head_buf[layer_idx], batch * q_dim)?;
 
             // WhiteCrow arenas: the K rope is FUSED into the append
             // (grim_rope_append_whitecrow_k reads PRE-rope K from k_buf,
@@ -3986,6 +4011,7 @@ impl Qwen35Block {
                     e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
                 }
             }
+            m2_dump_slot(5, &buffers.k_buf[layer_idx], batch * nkv * hd)?;
 
             // 5. KV append to arenas
             let kv_stride = nkv * hd;
@@ -4640,6 +4666,7 @@ impl Qwen35Block {
             if let Some(e) = emit.as_deref_mut() {
                 e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
             }
+            m2_dump_slot(7, &buffers.attn_out_buf[layer_idx], batch * nh * hd)?;
 
             // Bump pos_dev
             grim_backend_rocm::launch_bump_i32_slots(
@@ -4749,6 +4776,7 @@ impl Qwen35Block {
                     true,
                 )?;
             }
+            m2_dump_slot(8, &buffers.norm_buf[layer_idx], batch * self.hidden_size)?;
         } else {
             // KDA Recurrent layer forward pass inside captured HIP graph
             // 1. Projections: QKV -> q_buf, alpha -> kda_alpha, beta -> kda_beta, gate (z) -> gate_buf
@@ -7786,6 +7814,45 @@ impl Qwen35 {
                 }
             }
             dump("head_input", &g.buffers.head_input);
+            // Per-op layer-3 snapshots: valid per layer (the shared-scratch
+            // dumps below are only the LAST layer's values). Same slot order
+            // as M2_DUMP_SLOTS.
+            {
+                let stride = grim_backend_rocm::decode_graph_buffers::M2_DUMP_SLOTS;
+                for slot in 0..stride {
+                    if let Some(buf) = g.buffers.m2_dump.get(3 * stride + slot) {
+                        dump(&format!("m2slot{slot:02}"), buf);
+                    }
+                }
+            }
+            // Layer-3 KV arena raw bytes (per-layer arenas, so valid): the
+            // first slots hold prefill + the rows appended this step. Same
+            // byte range in both arms, so a diff localizes append/quant
+            // differences that the attention output only shows indirectly.
+            if std::env::var_os("GRIM_M2_ARENA_DUMP").is_some() {
+                for (tag, arena) in [("k", &g.buffers.k_arena[3]), ("v", &g.buffers.v_arena[3])]
+                {
+                    let _gd = grim_backend_rocm::device::util::DeviceGuard::set(
+                        arena.device_ordinal() as i32,
+                    );
+                    if let Some(p) = arena.device_ptr() {
+                        let n = 64 * 1024;
+                        let mut host = vec![0u8; n];
+                        unsafe {
+                            let _ = grim_backend_rocm::hipMemcpy(
+                                host.as_mut_ptr() as *mut std::ffi::c_void,
+                                p as *const std::ffi::c_void,
+                                n,
+                                grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                            );
+                        }
+                        let _ = std::fs::write(
+                            format!("{dir}/p{pos:06}_arena_{tag}3.bin"),
+                            &host,
+                        );
+                    }
+                }
+            }
             for (l, name) in [(0usize, "000"), (3usize, "003")] {
                 if let Some(q) = g.buffers.q_head_buf.get(l) {
                     dump(&format!("q_head{name}"), q);

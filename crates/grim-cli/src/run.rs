@@ -1215,6 +1215,36 @@ fn try_graph_decode_step(
                 dump(&format!("attn_out{l:03}"), a);
             }
         }
+        // Per-op layer-3 snapshots (same slot order as M2_DUMP_SLOTS) so the
+        // M=1 reference can be diffed op-by-op against the M=2 verify window.
+        {
+            let stride = grim_backend_rocm::decode_graph_buffers::M2_DUMP_SLOTS;
+            for slot in 0..stride {
+                if let Some(buf) = g.buffers.m2_dump.get(3 * stride + slot) {
+                    dump(&format!("m2slot{slot:02}"), buf);
+                }
+            }
+        }
+        // Layer-3 KV arena raw bytes, matching the M=2 arm's dump.
+        if std::env::var_os("GRIM_M2_ARENA_DUMP").is_some() {
+            for (tag, arena) in [("k", &g.buffers.k_arena[3]), ("v", &g.buffers.v_arena[3])] {
+                let _gd =
+                    grim_backend_rocm::device::util::DeviceGuard::set(arena.device_ordinal() as i32);
+                if let Some(p) = arena.device_ptr() {
+                    let n = 64 * 1024;
+                    let mut host = vec![0u8; n];
+                    unsafe {
+                        let _ = grim_backend_rocm::hipMemcpy(
+                            host.as_mut_ptr() as *mut std::ffi::c_void,
+                            p as *const std::ffi::c_void,
+                            n,
+                            grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                        );
+                    }
+                    let _ = std::fs::write(format!("{dir}/p{pos:06}_arena_{tag}3.bin"), &host);
+                }
+            }
+        }
         if std::env::var_os("GRIM_M2_KVLEN").is_some() {
             let read = |name: &str, b: &grim_backend_rocm::RocmStorage| {
                 let mut v = 0u32;
