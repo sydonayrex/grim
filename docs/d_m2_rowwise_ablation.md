@@ -219,3 +219,21 @@ what writes row 1 before the m2 graph exists (prefill vs the eager draft step).
    differs and match, or dump the per-layer K at position 1 in both arms.
 3. Check whether the nextn/draft forward writes into the main arenas
    (`GRIM_MTP_NEXTN_GRAPH`, depth-0 draft) before suspecting the prefill kernel.
+
+### Rowwise attention is the LARGEST residual error (2026-12-02)
+
+After the warmup-restore fixes, comparing the M=2 window against the fixed M=1
+reference at window base 7:
+
+| M=2 arm | layer_input[4] row0 max | layer-3 attn out max |
+|---|---|---|
+| rowwise attention ON (default) | 1.14e-1 | 1.34 |
+| `GRIM_KDA_ROWWISE_ATTN=0` | 8.9e-3 | 6.3e-3 |
+
+Q/K/V projections, qk norms, RoPE and the K/V code arenas are bit-identical in
+both arms, so the per-row attention launch itself is the dominant error source,
+not a fix: it is ~150x worse than the batched 2-row kernel, which is already
+within batch-shape numeric noise (6e-3). Prime suspects in the rowwise path:
+the per-row q/out copies and the per-row `kv_len` source (row0 uses
+`attn_kvlen_step0`, row1 `layer_totals`), plus the shared `attn_max_buf`/
+`attn_sum_buf` reuse across the two launches.
