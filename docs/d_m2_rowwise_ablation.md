@@ -194,6 +194,18 @@ same-state comparison (or the arena difference must be explained first).
 Next discriminating steps:
 1. Dump the arena right after prefill (before graph capture/replay) to confirm
    the difference predates the window.
+
+Progress on (1), 2026-12-02: pre-replay arena snapshots were added inside
+`run_m2_graph_step_ex` (`prewarm`, `afterwarm`, `postrestore`, `prereplay` tags).
+Result at window base 7: `prewarm` already has slot 1 different from the M=1
+reference (row 7 too, which is the draft's own row and is rewritten by the
+replay). The m2 warmup then corrupts rows 0 and 1; the restore puts row 0 back
+but row 1 is restored to its already-corrupt pre-warmup value. So the slot-1
+corruption predates the m2 graph creation. Also fixed along the way (defensive,
+not the root cause): the adopted-row snapshot now saves `buffers.batch` rows
+(the warmup runs at the buffer allocation batch, not at `tokens.len()`), in both
+`run_m2_graph_step_ex` and `snapshot_adopted_kv_row0`. The remaining question is
+what writes row 1 before the m2 graph exists (prefill vs the eager draft step).
 2. Identify slot 1's content: rerun MTP-off with a prompt whose position-1 token
    differs and match, or dump the per-layer K at position 1 in both arms.
 3. Check whether the nextn/draft forward writes into the main arenas

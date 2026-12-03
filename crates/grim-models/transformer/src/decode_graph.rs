@@ -7055,6 +7055,29 @@ impl Qwen35 {
     /// `rows` MUST be the batch the warmup/capture forwards run with: the M=2
     /// verify warms up at batch 2 and writes rows 0 AND 1; saving only row 0
     /// left row 1 holding warmup garbage in every adopted prompt arena.
+    /// Probe (`GRIM_M2_ARENA_DUMP`): raw first 64 KiB of layer 3's K/V arena,
+    /// tagged so the warmup / restore / pre-replay states can be compared.
+    fn dump_l3_arena(dir: &str, tag: &str, buffers: &DecodeGraphBuffers) {
+        use grim_tensor::BackendStorage as _;
+        let _ = std::fs::create_dir_all(dir);
+        for (name, arena) in [("k", &buffers.k_arena[3]), ("v", &buffers.v_arena[3])] {
+            let _dg = grim_backend_rocm::DeviceGuard::set(arena.device_ordinal() as i32);
+            if let Some(p) = arena.device_ptr() {
+                let n = 64 * 1024;
+                let mut host = vec![0u8; n];
+                unsafe {
+                    let _ = grim_backend_rocm::hipMemcpy(
+                        host.as_mut_ptr() as *mut std::ffi::c_void,
+                        p as *const std::ffi::c_void,
+                        n,
+                        grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                    );
+                }
+                let _ = std::fs::write(format!("{dir}/{tag}_arena_{name}3.bin"), &host);
+            }
+        }
+    }
+
     fn snapshot_adopted_row0(
         g: &DecodeGraph,
         adopted_mask: &[bool],
@@ -7519,9 +7542,16 @@ impl Qwen35 {
                 k_row_bytes
             };
             let saved_row0 = if any_adopted {
-                // The warmup + capture forwards run at `batch`, so they write
-                // rows 0..batch of every adopted arena; save all of them.
-                Self::snapshot_adopted_row0(&g, &adopted_mask, k_row_bytes, v_row_bytes, batch)
+                // The warmup forward runs at the BUFFER allocation batch
+                // (`forward_graph` reads `buffers.batch`, and `set_active_batch`
+                // only rewrites shapes), so it can write up to `buffers.batch`
+                // rows even when this call carries fewer tokens. Saving only
+                // `batch` rows left row 1 of the adopted arena holding warmup KV
+                // (measured: window base 7, slot 1 differed from the M=1
+                // reference while slot 0 was restored). Save the whole
+                // allocation batch.
+                let rows = g.buffers.batch.max(batch);
+                Self::snapshot_adopted_row0(&g, &adopted_mask, k_row_bytes, v_row_bytes, rows)
             } else {
                 Vec::new()
             };
@@ -7531,13 +7561,31 @@ impl Qwen35 {
             }
             let dev = dev_for_qwen35(self)?;
             let _ = crate::lfm2_graph::write_batch_embeddings(&dev, &g.buffers.token_ids_dev, tokens);
+            if let (true, Ok(dir)) = (
+                std::env::var_os("GRIM_M2_ARENA_DUMP").is_some(),
+                std::env::var("GRIM_M2_LAYER_DUMP"),
+            ) {
+                Self::dump_l3_arena(&dir, "prewarm", &g.buffers);
+            }
             let _ = self.forward_capture(&mut g, tokens[0]);
+            if let (true, Ok(dir)) = (
+                std::env::var_os("GRIM_M2_ARENA_DUMP").is_some(),
+                std::env::var("GRIM_M2_LAYER_DUMP"),
+            ) {
+                Self::dump_l3_arena(&dir, "afterwarm", &g.buffers);
+            }
             if g.begin_capture().is_ok() {
                 let ok = self.forward_capture(&mut g, tokens[0]).is_ok();
                 let end_ok = g.end_capture().is_ok();
                 if ok && end_ok {
                     if any_adopted {
                         Self::restore_adopted_row0(&g, &saved_row0);
+                        if let (true, Ok(dir)) = (
+                            std::env::var_os("GRIM_M2_ARENA_DUMP").is_some(),
+                            std::env::var("GRIM_M2_LAYER_DUMP"),
+                        ) {
+                            Self::dump_l3_arena(&dir, "postrestore", &g.buffers);
+                        }
                         g.buffers.current_pos = pos;
                         if std::env::var("GRIM_SPARSE_DECODE_PCT")
                             .ok()
@@ -7586,6 +7634,12 @@ impl Qwen35 {
                             "[decode-graph] released {:.1} MiB of duplicate eager KV arenas after graph seed",
                             freed_bytes as f64 / (1024.0 * 1024.0)
                         );
+                    }
+                    if let (true, Ok(dir)) = (
+                        std::env::var_os("GRIM_M2_ARENA_DUMP").is_some(),
+                        std::env::var("GRIM_M2_LAYER_DUMP"),
+                    ) {
+                        Self::dump_l3_arena(&dir, "prereplay", &g.buffers);
                     }
                     *graph_slot = Some(Box::new(g));
                 } else {
@@ -8637,9 +8691,14 @@ impl DecodeGraphModel for Qwen35 {
         } else {
             k_row_bytes
         };
-        // M=1 graph: the warmup/capture forwards run at batch 1, so row 0 is
-        // the only row they can overwrite.
-        Self::snapshot_adopted_row0(g, adopted_mask, k_row_bytes, v_row_bytes, 1)
+        // The warmup forward runs at the BUFFER allocation batch
+        // (`forward_graph` reads `buffers.batch`; `set_active_batch` only
+        // rewrites shapes), so an M=1 verify can still overwrite rows 0..N of
+        // a pool allocated for N rows. Saving only row 0 left row 1 holding
+        // warmup KV (measured: window base 7, slot 1 differed from the M=1
+        // reference while slot 0 was restored). Save the whole allocation batch.
+        let rows = g.buffers.batch.max(1);
+        Self::snapshot_adopted_row0(g, adopted_mask, k_row_bytes, v_row_bytes, rows)
     }
 
     fn restore_adopted_kv_row0(
