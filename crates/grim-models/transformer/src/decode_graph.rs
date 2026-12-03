@@ -8691,13 +8691,15 @@ impl DecodeGraphModel for Qwen35 {
         } else {
             k_row_bytes
         };
-        // The warmup forward runs at the BUFFER allocation batch
+        // The warmup forwards run at the BUFFER allocation batch
         // (`forward_graph` reads `buffers.batch`; `set_active_batch` only
-        // rewrites shapes), so an M=1 verify can still overwrite rows 0..N of
-        // a pool allocated for N rows. Saving only row 0 left row 1 holding
-        // warmup KV (measured: window base 7, slot 1 differed from the M=1
-        // reference while slot 0 was restored). Save the whole allocation batch.
-        let rows = g.buffers.batch.max(1);
+        // rewrites shapes) and the driver runs TWO of them, each appending a
+        // batch and bumping layer_totals: with layer_totals starting at 0 they
+        // overwrite rows 0..2*batch. Saving only row 0 left row 1 holding
+        // warmup KV (measured: window base 7, the M=1 arm's slot 1 differed
+        // from its own prefill value while slot 0 was restored). Save the whole
+        // warmup range.
+        let rows = 2 * g.buffers.batch.max(1);
         Self::snapshot_adopted_row0(g, adopted_mask, k_row_bytes, v_row_bytes, rows)
     }
 
