@@ -195,6 +195,15 @@ Next discriminating steps:
 1. Dump the arena right after prefill (before graph capture/replay) to confirm
    the difference predates the window.
 
+Residual after the row-1 restore fix (both arms rerun with `3a23566c`): layer-3
+Q/K/V projections, qk norms and RoPE are bit-identical, and the K/V CODE arenas
+match for every slot the window reads (0..7); only the attention output differs
+(max 1.34). Prime suspect: the Q8_1 SCALE sidecar (`k_scale_arena` /
+`v_scale_arena`, one f32 per (row, kv_head)) is not part of
+`snapshot_adopted_row0`/`restore_adopted_row0`, so the warmup-written scale rows
+survive the restore while the code rows are restored. Next step: dump the scale
+sidecars alongside the codes at the same tags and compare rows 0..7.
+
 Progress on (1), 2026-12-02: pre-replay arena snapshots were added inside
 `run_m2_graph_step_ex` (`prewarm`, `afterwarm`, `postrestore`, `prereplay` tags).
 Result at window base 7: `prewarm` already has slot 1 different from the M=1
