@@ -4053,6 +4053,7 @@ pub fn build_router_with_auth(state: Arc<AppState>, api_keys: Vec<String>) -> Ro
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/models/load", post(load_model))
+        .route("/v1/models/register", post(routes::models::register_model_route))
         .route("/v1/models/unload", post(unload_model))
         .route(
             "/v1/adapters",
@@ -4956,3 +4957,16 @@ const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 #[cfg(test)]
 mod tests;
+
+/// hrx P1.1/P1.3: Bind a Unix domain socket (`--listen=unix:<path>`) for sandboxed HTTP relay.
+/// Refuses to overwrite an already-existing socket path (prevents hijacking another server).
+#[cfg(unix)]
+pub fn bind_unix_socket(path: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
+    if path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("unix socket path already exists: {}", path.display()),
+        ));
+    }
+    tokio::net::UnixListener::bind(path)
+}
