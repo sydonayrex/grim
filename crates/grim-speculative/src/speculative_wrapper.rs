@@ -1103,7 +1103,7 @@ impl SpeculativeCausalLm {
             Strategy::Plain => self.target.forward(session, input_ids, positions, adapters),
             Strategy::NativeMtp => Ok(
                 if self.drafting_disabled.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.target.forward(session, input_ids, positions, adapters)?
+                    self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?
                 } else if let Some(out) = self.decode_tree(session, input_ids, positions, adapters)? {
                     out
                 } else {
@@ -1431,6 +1431,44 @@ impl SpeculativeCausalLm {
             rows,
             grim_tensor::Shape::new(vec![1, t_vocab]),
         )))
+    }
+
+    /// Plain single-token decode used after the EMA disables drafting.
+    ///
+    /// An eager forward is only valid when the session still owns the KV. With
+    /// the M=2 graph active the KV arena was zero-copy adopted into the graph
+    /// (`session cache[3]: k_dev=false, host len 0`), so an eager step would
+    /// attend an empty cache. Serve the step with a batch=1 replay of the same
+    /// graph instead; fall back to eager only when no graph is attached.
+    fn plain_step_after_draft_disable(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        adapters: &[AdapterHandle],
+    ) -> Result<Tensor> {
+        if input_ids.shape().elem_count() == 1 {
+            if let Some(mtp) = self.mtp_target.as_ref() {
+                let toks: Vec<u32> = input_ids
+                    .to_vec_f32()?
+                    .iter()
+                    .map(|&v| v as u32)
+                    .collect();
+                let pos = positions
+                    .to_vec_f32()
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0.0) as u32;
+                let mut g = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_some() {
+                    if let Some(out) = mtp.forward_m2_graph(&mut g, session, &toks, pos)? {
+                        session.advance_pos(1);
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        self.target.forward(session, input_ids, positions, adapters)
     }
 
     fn decode_native_mtp(
@@ -2018,6 +2056,12 @@ impl SpeculativeCausalLm {
                 {
                     let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                     sched.record_acceptance(accepted_count, verify_len);
+                    // Disabling drafting is allowed again: the disabled path
+                    // serves plain decode through a batch=1 replay of the M=2
+                    // graph (`plain_step_after_draft_disable`), so it no longer
+                    // falls back to an eager forward over the adopted-away KV
+                    // (measured at the disable step: graph pos=2919 vs session
+                    // cache[3] pos=2608, k_dev=false, host len 0).
                     if !Self::m1_verify_enabled()
                         && sched.should_adapt_draft()
                         && !self.drafting_disabled.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -2134,16 +2178,111 @@ impl SpeculativeCausalLm {
                     // Fast-path (~1 ms, zero GEMVs): publish row `accepted_count` of `head_input`
                     // from the M-token verify pass and roll back only the recurrent/KV state to
                     // `base_pos_rec + 1 + accepted_count` using the already-computed projections!
+                    let reject_dump = std::env::var_os("GRIM_REJECT_DUMP").is_some();
+                    if reject_dump {
+                        eprintln!(
+                            "[reject-dump] session before rollback: pos={} kv_len={:?} kv_len_before={kv_len_before:?} base={base_pos_rec} accepted={accepted_count}",
+                            session.current_pos(),
+                            session.kv_mut().map(|kv| kv.len()),
+                        );
+                        // The eager fallback (after the EMA disables drafting) reads
+                        // these caches. If k_device was adopted into the graph, the
+                        // eager path has no KV at all.
+                        if let Some(caches) = session.model_state().and_then(|s| {
+                            s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                        }) {
+                            if let Some(c) = caches.get(3) {
+                                eprintln!(
+                                    "[reject-dump] session cache[3]: pos={} k_dev={} v_dev={} k_host_len={}",
+                                    c.current_pos,
+                                    c.k_device.is_some(),
+                                    c.v_device.is_some(),
+                                    c.k_cache.len(),
+                                );
+                            }
+                        }
+                    }
+                    let dump_graph = |g: &mut Option<Box<dyn std::any::Any + Send>>, phase: &str| {
+                        use grim_tensor::BackendStorage as _;
+                        let Some(g) = g
+                            .as_mut()
+                            .and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+                        else {
+                            return;
+                        };
+                        // Layer 3 is a full-attention layer for the 27B (interval 4).
+                        let li = 3usize.min(g.buffers.k_arena.len().saturating_sub(1));
+                        let ord = g.buffers.k_arena.get(li).map(|a| a.device_ordinal()).unwrap_or(0);
+                        let dev = grim_backend_rocm::RocmDevice::shared(ord);
+                        let _ = dev.synchronize();
+                        let read_u32 = |s: &grim_backend_rocm::RocmStorage| {
+                            s.copy_to_host().ok().and_then(|b| {
+                                (b.len() >= 4).then(|| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            })
+                        };
+                        let lt = g.buffers.layer_totals.get(li).and_then(read_u32);
+                        let kv0 = g.buffers.attn_kvlen_step0.get(li).and_then(read_u32);
+                        let mut hashes = [0u64; 2];
+                        if let Some(arena) = g.buffers.k_arena.get(li) {
+                            let rows = g.buffers.max_ctx.max(1);
+                            let stride = arena.bytes() / rows;
+                            if let Some(p) = arena.device_ptr() {
+                                for (i, r) in
+                                    [base_pos_rec as usize, base_pos_rec as usize + 1].iter().enumerate()
+                                {
+                                    let mut host = vec![0u8; stride];
+                                    let res: grim_backend_rocm::HipErrorT = unsafe {
+                                        grim_backend_rocm::hipMemcpy(
+                                            host.as_mut_ptr() as *mut std::ffi::c_void,
+                                            (p as *const u8).add(r * stride)
+                                                as *const std::ffi::c_void,
+                                            stride,
+                                            grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                                        )
+                                    };
+                                    if res == grim_backend_rocm::hipSuccess {
+                                        hashes[i] = host.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                                            (h ^ b as u64).wrapping_mul(0x100000001b3)
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        eprintln!(
+                            "[reject-dump] graph {phase}: pos={} batch={} lt[{li}]={lt:?} kv0[{li}]={kv0:?} krow[{}]={:016x} krow[{}]={:016x}",
+                            g.buffers.current_pos,
+                            g.buffers.batch,
+                            base_pos_rec,
+                            hashes[0],
+                            base_pos_rec + 1,
+                            hashes[1],
+                        );
+                    };
                     let fast_recovered = if use_m2_graph {
                         let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                        if reject_dump {
+                            dump_graph(&mut g_guard, "before rollback");
+                        }
                         let _ = mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count);
-                        mtp.rollback_m2_graph_to_accepted(&mut g_guard, base_pos_rec, 1 + accepted_count)
-                            .unwrap_or(false)
+                        let recovered = mtp
+                            .rollback_m2_graph_to_accepted(&mut g_guard, base_pos_rec, 1 + accepted_count)
+                            .unwrap_or(false);
+                        if reject_dump {
+                            dump_graph(&mut g_guard, "after rollback");
+                        }
+                        recovered
                     } else {
                         false
                     };
                     let (last_rec_logits, last_rec_input, last_rec_pos) = if fast_recovered {
                         session.advance_pos(1 + accepted_count);
+                        if reject_dump {
+                            eprintln!(
+                                "[reject-dump] session after advance: pos={} kv_len={:?}",
+                                session.current_pos(),
+                                session.kv_mut().map(|kv| kv.len()),
+                            );
+                        }
                         let last_tok = *accepted_toks.last().unwrap_or(&base_tok_rec);
                         let last_abs_pos = (base_last_pos as usize).saturating_add(accepted_count);
                         (

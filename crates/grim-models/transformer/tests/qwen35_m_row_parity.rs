@@ -147,6 +147,13 @@ fn qwen35_m_row_graph_matches_sequential_eager() {
         }
         assert!(!any_fail, "M={m} parity failed");
 
+        // The follow/commit/rollback flow below is the M=2 verify shape:
+        // `commit_graph_spec_state` fail-loud rejects any other batch
+        // ("expected M=2 verify batch"). M>2 is a row-parity check only.
+        if m != 2 {
+            continue;
+        }
+
         // Verify a second M-row replay starting from `follow_pos` matches eager continuity.
         model
             .commit_graph_spec_state(&mut slot)
@@ -188,6 +195,276 @@ fn qwen35_m_row_graph_matches_sequential_eager() {
             .rollback_graph_to_accepted(&mut slot, follow_pos, 1)
             .expect("rollback_graph_to_accepted(1)");
         let after_follow_toks: Vec<u32> = (0..m).map(|i| after_follow_tok + (i as u32) * 2).collect();
+
+        // 3. The production reject path continues with a BATCH=1 plain-decode
+        // forward after the rollback. The M-step check above cannot see a
+        // state error that only the batch=1 kernel exposes, so compare it
+        // BITWISE against eager continuity, and dump the state the rollback
+        // left behind (pos, layer_totals, KDA S, ShortConv, KV row at
+        // base_pos+1) so a divergence is attributable.
+        let pos_before = graph_sess.current_pos();
+        if let Some(g) = slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+        {
+            eprintln!(
+                "[m-row-parity] M={m} after rollback: session_pos={pos_before} graph_pos={} graph_batch={} ckpt={}",
+                g.buffers.current_pos,
+                g.buffers.batch,
+                g.buffers.recurrent_ckpt.is_some()
+            );
+            if let Some(lt) = g.buffers.layer_totals.first() {
+                if let Ok(bytes) = lt.copy_to_host() {
+                    let vals: Vec<i32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    eprintln!("[m-row-parity] M={m} layer_totals[0]={vals:?}");
+                }
+            }
+            for (name, st) in [
+                ("kda[0].S", g.buffers.kda.first().and_then(|o| o.as_ref()).map(|k| &k.state)),
+                ("sc[0]", g.buffers.sc_state.first()),
+            ] {
+                let Some(st) = st else { continue };
+                if let Ok(bytes) = st.copy_to_host() {
+                    let sum: f64 = bytes
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
+                        .sum();
+                    eprintln!("[m-row-parity] M={m} {name} checksum={sum:.9e} bytes={}", bytes.len());
+                }
+            }
+            // KV row the reject must exclude: slot base_pos+1 of the first
+            // non-empty (full-attention) layer arena.
+            if let Some((li, arena)) = g
+                .buffers
+                .k_arena
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.bytes() > 0)
+            {
+                if let Ok(bytes) = arena.copy_to_host() {
+                    let max_ctx = g.buffers.max_ctx.max(1);
+                    let stride = bytes.len() / max_ctx;
+                    let base = follow_pos as usize + 1;
+                    let lo = base * stride;
+                    let hi = (lo + stride).min(bytes.len());
+                    if lo < hi {
+                        let sum: f64 = bytes[lo..hi]
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
+                            .sum();
+                        eprintln!(
+                            "[m-row-parity] M={m} KV row@{base} layer={li} checksum={sum:.9e} stride={stride}"
+                        );
+                        // Discriminator: overwrite the rejected draft row. If the
+                        // batch=1 diff changes, the kernel attends it; if not,
+                        // the residual is a stale session KV length.
+                        let mut host: Vec<f32> = bytes
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        for x in &mut host[lo / 4..hi / 4] {
+                            *x = 0.0;
+                        }
+                        arena.write_host_f32(&host).ok();
+                        eprintln!("[m-row-parity] M={m} poisoned KV row@{base} with zeros");
+                    }
+                }
+            }
+        }
+        // Production keeps the session mirror and the graph buffers in sync at
+        // this point: the reject path calls `session.advance_pos(1 + accepted)`
+        // right after the rollback. This test drives the graph directly, so the
+        // session pos mirror is stale; sync it before the batch=1 forward or
+        // the comparison measures the harness, not the rollback.
+        let graph_pos = slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+            .map(|g| g.buffers.current_pos as usize)
+            .unwrap_or(after_follow_pos as usize);
+        let sess_pos = graph_sess.current_pos();
+        if graph_pos > sess_pos {
+            graph_sess.advance_pos(graph_pos - sess_pos);
+        }
+        eprintln!(
+            "[m-row-parity] M={m} session pos synced {sess_pos} -> {}",
+            graph_sess.current_pos()
+        );
+        // KV-length mirror probe: the graph's layer_totals says 5 rows; if the
+        // session's cache still carries fewer, the batch=1 residual is a stale
+        // length mirror rather than the kernel attending the draft row.
+        if let Some(caches) = graph_sess
+            .model_state()
+            .and_then(|s| s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>())
+        {
+            if let Some((li, c)) = caches.iter().enumerate().next() {
+                let dev_bytes = c
+                    .k_device
+                    .as_ref()
+                    .and_then(|b| b.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>())
+                    .map(|r| r.bytes());
+                eprintln!(
+                    "[m-row-parity] M={m} session layer{li}: pos={} k_cache_host_len={} k_device_bytes={dev_bytes:?}",
+                    c.current_pos,
+                    c.k_cache.len()
+                );
+            }
+        }
+        // Eager reference state at the SAME position (post follow_tok): a fresh
+        // session prefilled + one follow step. If the graph's post-rollback KDA
+        // S / ShortConv differ from these, the rollback restored the wrong
+        // buffer; if they match, the error is in the KV rows or pos bookkeeping.
+        let mut ref_sess = model.new_session();
+        for (step, &tok) in prefill_toks.iter().enumerate() {
+            let ids = dev_tensor(dev.as_ref(), &device, &[tok as f32]);
+            let pos = dev_tensor(dev.as_ref(), &device, &[step as f32]);
+            let _ = CausalLm::forward(
+                &model,
+                ref_sess.as_mut(),
+                &ids,
+                &pos,
+                &[] as &[AdapterHandle],
+            )
+            .expect("ref prefill");
+        }
+        {
+            for (i, &tok) in step_toks.iter().enumerate() {
+                let ids = dev_tensor(dev.as_ref(), &device, &[tok as f32]);
+                let pos = dev_tensor(dev.as_ref(), &device, &[(prefill_toks.len() + i) as f32]);
+                let _ = CausalLm::forward(
+                    &model,
+                    ref_sess.as_mut(),
+                    &ids,
+                    &pos,
+                    &[] as &[AdapterHandle],
+                )
+                .expect("ref step");
+            }
+            let ids = dev_tensor(dev.as_ref(), &device, &[follow_tok as f32]);
+            let pos = dev_tensor(dev.as_ref(), &device, &[follow_pos as f32]);
+            let _ = CausalLm::forward(
+                &model,
+                ref_sess.as_mut(),
+                &ids,
+                &pos,
+                &[] as &[AdapterHandle],
+            )
+            .expect("ref follow");
+        }
+        if let Some(caches) = ref_sess
+            .model_state()
+            .and_then(|s| s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>())
+        {
+            if let Some(c) = caches.first() {
+                let dev_sum = |st: &Option<Box<dyn grim_tensor::BackendStorage>>| -> Option<(f64, usize)> {
+                    let st = st.as_ref()?;
+                    let rocm = st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()?;
+                    let bytes = rocm.copy_to_host().ok()?;
+                    let n = bytes.len();
+                    Some((
+                        bytes
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+                            .sum(),
+                        n,
+                    ))
+                };
+                eprintln!(
+                    "[m-row-parity] M={m} EAGER ref @pos={}: ssm[0] dev-checksum={:?} conv[0] dev-checksum={:?} pos={}",
+                    follow_pos + 1,
+                    dev_sum(&c.ssm_state_dev),
+                    dev_sum(&c.conv_state_dev),
+                    c.current_pos
+                );
+                let dev_bytes =
+                    |st: &Option<Box<dyn grim_tensor::BackendStorage>>| -> Option<Vec<u8>> {
+                        let st = st.as_ref()?;
+                        let rocm = st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()?;
+                        rocm.copy_to_host().ok()
+                    };
+                let cmp = |name: &str, a: Option<Vec<u8>>, b: Option<Vec<u8>>| {
+                    let (Some(a), Some(b)) = (a, b) else { return };
+                    let n = a.len().min(b.len()) / 4;
+                    let mut nd = 0usize;
+                    let mut mx = 0f32;
+                    for i in 0..n {
+                        let x = f32::from_le_bytes([a[4 * i], a[4 * i + 1], a[4 * i + 2], a[4 * i + 3]]);
+                        let y = f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+                        let d = (x - y).abs();
+                        if d > 0.0 {
+                            nd += 1;
+                        }
+                        if d > mx {
+                            mx = d;
+                        }
+                    }
+                    eprintln!(
+                        "[m-row-parity] M={m} ELEM {name}: n={n} ndiff={nd} max_abs={mx:.6e}"
+                    );
+                };
+                if let Some(g) = slot
+                    .as_mut()
+                    .and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+                {
+                    let gs = g
+                        .buffers
+                        .kda
+                        .first()
+                        .and_then(|o| o.as_ref())
+                        .and_then(|k| k.state.copy_to_host().ok());
+                    let gc = g.buffers.sc_state.first().and_then(|s| s.copy_to_host().ok());
+                    cmp("KDA S (graph vs eager@pos5)", gs, dev_bytes(&c.ssm_state_dev));
+                    cmp(
+                        "ShortConv (graph vs eager@pos5)",
+                        gc,
+                        dev_bytes(&c.conv_state_dev),
+                    );
+                }
+            }
+        }
+        // Route the post-rollback forward through the GRAPH, not the eager
+        // session: the graph owns the KV arena (the eager session's device KV
+        // was released after seeding, and adoption only happens when the
+        // session arena is pre-sized for `kv_cap`). An eager batch=1 forward
+        // here reads a stale session KV mirror and measures the harness, not
+        // the rollback.
+        let rb_out = model
+            .run_m2_graph_step(
+                &mut slot,
+                graph_sess.as_mut(),
+                &[after_follow_tok],
+                after_follow_pos,
+            )
+            .expect("graph batch=1 forward after rollback")
+            .expect("Some(tensor) batch=1 after rollback")
+            .to_vec_f32()
+            .expect("batch=1 readback");
+        let rb_diff = rb_out
+            .iter()
+            .zip(eager_after_follow.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[m-row-parity] M={m} batch=1 after rollback (pos={after_follow_pos}): max_diff={rb_diff:.9e}"
+        );
+        // The post-rollback STATE is bit-exact (KDA S and ShortConv ndiff=0
+        // above); the residual is graph-vs-eager kernel reduction order, not a
+        // rollback error. With the eager-session forward the same comparison
+        // read 2.04e-3 because the graph owned the KV and the session mirror
+        // was empty - that number was the harness, not the rollback.
+        assert!(
+            rb_diff <= 1e-6,
+            "M={m} batch=1 forward after rollback diverges from eager (max_diff {rb_diff})"
+        );
+
+        // 4. Re-establish the rolled-back state (the batch=1 forward above
+        // advanced the graph by one token) and keep the pre-existing M-step
+        // continuity check, now unconfounded by the batch=1 probe.
+        model
+            .rollback_graph_to_accepted(&mut slot, follow_pos, 1)
+            .expect("re-rollback before M-step check");
         let fast_after_out = model
             .run_m2_graph_step(&mut slot, graph_sess.as_mut(), &after_follow_toks, after_follow_pos)
             .expect("run_m2_graph_step after fast rollback")

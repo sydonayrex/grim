@@ -2533,8 +2533,10 @@ pub async fn cmd_run(
     // One-file speculative loading: fall back to an embedded MTP sidecar
     // when --draft-model was not given.
     let draft_model = draft_model.or_else(|| embedded_mtp_draft_path(&model_path_str));
+    // Default `auto`: use in-model MTP only when the checkpoint carries a
+    // valid nextn block. The >=128k LONGCTX profile still pins `off`.
     let mtp_mode = std::env::var("GRIM_MTP")
-        .unwrap_or_else(|_| "off".to_string())
+        .unwrap_or_else(|_| "auto".to_string())
         .to_ascii_lowercase();
     let model: Box<dyn CausalLm> = if let Some(ref d_path) = draft_model {
         let dev = model.device().clone();
