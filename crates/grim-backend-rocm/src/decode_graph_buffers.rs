@@ -3361,6 +3361,29 @@ impl DecodeGraph {
         let owned_cu_stream =
             crate::device::handles::create_cu_masked_stream_if_configured(64, true);
         let active_stream = owned_cu_stream.unwrap_or(stream);
+        let initial_vmm_slabs = std::env::var("GRIM_VMM_SLAB_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&bytes| bytes > 0)
+            .and_then(|slab_bytes| {
+                let backend = crate::memory::vmm_slab::RocmVmmSlabBackend::new();
+                let mut pool = grim_memory::elastic_slab::ElasticSlabPool::new(
+                    std::time::Duration::from_secs(30),
+                    std::time::Duration::from_secs(30),
+                );
+                let id = pool.register(
+                    "decode-graph-slab",
+                    grim_memory::elastic_slab::SlabKind::Workspace,
+                    slab_bytes as u64,
+                    true,
+                );
+                let _va = backend.reserve_and_map(id, dev.ordinal as i32, slab_bytes).ok()?;
+                Some(VmmSlabState {
+                    pool,
+                    backend,
+                    slab_ids: vec![id],
+                })
+            });
         Self {
             graph: std::ptr::null_mut(),
             exec: std::ptr::null_mut(),
@@ -3386,7 +3409,7 @@ impl DecodeGraph {
             boundary_extra_staging: Vec::new(),
             segment_timing_evs: Vec::new(),
             owned_cu_stream,
-            vmm_slabs: std::sync::Mutex::new(None),
+            vmm_slabs: std::sync::Mutex::new(initial_vmm_slabs),
             ordinal: dev.ordinal,
         }
     }

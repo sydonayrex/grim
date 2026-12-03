@@ -165,7 +165,14 @@ pub fn jit_compile_hsaco(source: &str, entry_name: &str, arch: &str) -> Result<(
         let _ = hiprtcAddNameExpression(prog, name_cstr.as_ptr());
 
         let options_c = crate::device::util::hiprtc_options_for_arch(arch);
-        let cache_key = crate::device::jit_cache::compute_cache_key(arch, source, &options_c);
+        let cache_key = crate::device::jit_cache::compute_specialized_cache_key(
+            arch,
+            source,
+            &options_c,
+            source.len() as u64,
+            entry_name.len() as u64,
+            Some(entry_name),
+        );
 
         if let Some(cached_bytes) = crate::device::jit_cache::load_cached_code_object(&cache_key) {
             return Ok((cached_bytes, entry_name.to_string()));
