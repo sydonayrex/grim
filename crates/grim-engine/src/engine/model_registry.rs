@@ -4,6 +4,12 @@ use crate::*;
 
 impl Engine {
     pub fn register_model(&mut self, id: &str, model: Box<dyn CausalLm>) {
+        self.elastic_slabs.register(
+            id,
+            grim_memory::elastic_slab::SlabKind::Weight,
+            1024 * 1024 * 1024,
+            false,
+        );
         self.register_speculative(id, model, None, None, None);
     }
 
