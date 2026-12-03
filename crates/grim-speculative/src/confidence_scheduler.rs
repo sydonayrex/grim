@@ -97,8 +97,16 @@ impl Default for AdaptationConfig {
     fn default() -> Self {
         Self {
             ema_alpha: 0.15,
-            min_accept_rate: 0.3,
-            min_steps_before_trigger: 10,
+            // Measured break-even is ~0.32 (74.6 ms/step at 1.69 tok/step vs
+            // 56.6 ms plain): below it a speculative step costs more than
+            // decoding the same tokens. 0.33 keeps the disable just above the
+            // boundary. The disable is one-way for the session, so there is no
+            // re-enable to flap into; hysteresis would need a periodic re-probe.
+            min_accept_rate: 0.33,
+            // Warm-up: alpha 0.15 gives the EMA ~7 steps of memory, so at 10
+            // steps a short reject streak can trip the one-way disable. 32
+            // steps protects the start of a session from a noise dip.
+            min_steps_before_trigger: 32,
         }
     }
 }

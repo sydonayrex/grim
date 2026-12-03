@@ -673,3 +673,103 @@ Re-verified under the new default:
 - 5-prompt sweep re-run under the default: all five (p1/p2/p4/p5/p6)
   identical to the recorded MTP-off streams (first_diff=none; 1286/1354/
   1718/1580/1024 tokens).
+
+### Arm and provenance for the lossless results (2026-12-03)
+
+The arm matters: `GRIM_MTP=auto` with depth 1 runs the M=2 verify with
+ROW-WISE attention ON (`GRIM_KDA_ROWWISE_ATTN` default; the launch is gated to
+`batch == 2`). All losslessness results below are established for THAT arm
+only. A non-rowwise M=2 path (e.g. `GRIM_KDA_ROWWISE_ATTN=0`) or any other
+verify shape is unproven - the layer-3 bisect that saw `layer_input[4]`
+diverge was on the batched path.
+
+Provenance for the 5-prompt sweep (all S figures): commit `e1e6b439` plus the
+`GRIM_MTP` default flip (the sweep set `GRIM_MTP` explicitly, so behavior is
+identical), 27B Q4_K_M, 2 devices, raw prompt, temp 0, rp 1.1, seed 0,
+1024 max tokens, KV cap/context 32768, Q8_1 arena, rowwise attention on,
+MTP-off arm from the SAME session and binary for each prompt. Prompt tokens
+2601/1844/1956/2109/2632; on/off ms per token 44.31/56.55, 45.79/56.17,
+44.12/56.28, 43.56/56.87, 49.56/57.53; first diff NONE on all five over the
+full 1024-token streams. Absolute tok/s is cross-session-incomparable (an
+earlier session measured plain decode at 13.4-16.0 tok/s); only the within-pair
+ratios count. The matched llama.cpp numbers (21.36 vs 15.44 tok/s) are an OPEN
+external comparison, not established here: our MTP at ~22.6 tok/s is faster
+than OUR plain decode (17.4-17.8), and only ~6% ahead of that llama.cpp figure
+if it is accurate.
+
+### EMA-fire path on more prompts + a_min 0.33 + auto on a non-MTP model (2026-12-03)
+
+EMA-fire path (forced low acceptance, 1024 tokens, full-stream diff vs the
+same-session MTP-off arm):
+- p4: lossless, p5: lossless.
+- p2: ONE run diverged at token 18, and did NOT reproduce (the 64-token rerun
+  with and without the debug dump, and the 1024-token rerun, are all
+  lossless). 1 of 4 identical p2 runs diverged -> an OPEN non-determinism
+  risk, not a clean pass. Allocation-history-dependent behavior has been seen
+  in this codebase before; root cause unknown.
+
+a_min: raised 0.30 -> 0.33 (measured break-even ~0.32). The disable is
+one-way for the session, so there is no re-enable to flap into; hysteresis
+would need a periodic re-probe. Exact-prompt low-acceptance run with 0.33:
+EMA fires at 0.326, stream identical to MTP-off (1243/1243), 55.48 vs
+56.65 ms/token (S = 1.02). grim-speculative tests green.
+
+auto on a non-MTP model: Llama-3.2-1B with `GRIM_MTP=auto` has no nextn, stays
+at 1.00 tok/step and the same decode path as `off` (25.6 vs 26.5 ms/token =
+noise). The LFM2 family (230M and 350M) still SIGSEGVs in
+`Lfm2Block::forward` after "decode-graph: KV seed failed ... eager fallback"
+with `auto` AND with `off` - a pre-existing LFM2 decode-graph/eager-KV bug,
+unchanged by the MTP default.
+
+### Status of `auto` while p2 is open (2026-12-03)
+
+`GRIM_MTP=auto` is lossless in every observed run EXCEPT one unexplained
+divergence at token 18 on the p2 prompt (1 of 4 identical forced-reject runs;
+3 reruns clean). Treat it as "validated except p2", not as lossless, until a
+30-50 run stress bounds or reproduces it. Stream-ordering audit of the reject
+path: the rollback copies run on the active stream, the replay path records an
+event on the graph stream and makes the active stream wait after replay, and a
+full device sync precedes every sync-path replay - so the simple
+copy-vs-replay race is already ordered; the p2 one-off is not attributable to
+that ordering from code reading alone.
+
+a_min warm-up: `min_steps_before_trigger` raised 10 -> 32 (EMA alpha 0.15 has
+~7 steps of memory; 10 steps let a short reject streak trip the one-way
+disable). LFM2 decode-graph/eager-KV SIGSEGV is tracked as its own bug, not
+part of the MTP work: it reproduces with `GRIM_MTP=off`.
+
+### p2 stress (2026-12-03): 30/30 clean
+
+30 identical runs (p2, forced reject, 64 tokens, dump OFF, full-stream diff vs
+the MTP-off prefix): 30 clean, 0 divergences. By the rule of three this bounds
+the divergence rate at roughly <10% (95% upper bound) FOR THIS CONDITION ONLY
+- versus the ~60% bound three reruns gave. The original divergence was in a
+1024-token run, so a session-length- or allocator-state-dependent hazard is
+not bounded by the 64-token stress. The default is therefore described as
+"lossless in every observed run except one p2 divergence, UNREPRODUCED AT 64
+TOKENS". A forced-sync discriminator cannot help until it reproduces.
+
+### Draft-side ordering audit (2026-12-03)
+
+Beyond the rollback copy, the pre-replay work on the draft side is:
+- nextn KV backfill (prefill only): writes on `RocmDevice::active_stream()`
+  (the default stream outside capture);
+- the draft head's read of `h_prev` (last hidden state from the base forward):
+  the post-replay event recorded on `graph.stream` and waited by the active
+  stream orders it before the draft runs;
+- verify-input uploads (token ids, positions): active stream, before the
+  replay, and every sync-path replay is preceded by a full
+  `hipDeviceSynchronize` per device.
+
+So all three are covered by the same pre-replay barrier / post-replay event
+pair in the default (sync) path; the nosync/chained path (off by default) uses
+explicit event waits instead. No unguarded draft-side producer/consumer pair is
+visible from code reading; the p2 one-off remains unattributed.
+
+Long-form stress (2026-12-03): 12 runs of p2 at 1024 tokens (forced reject,
+dump OFF), full-stream diff vs MTP-off: 12/12 clean, 0 divergences. Combined
+with the 64-token stress: 42 clean runs since the single one-off (rule-of-three
+bound <~7% for these conditions). The original divergence is still
+UNREPRODUCED, so the p2 item stays open; the doc does not claim a clearance.
+A mixed-prompt single-process sequence (to vary allocator history within one
+process) is not supported by the one-shot CLI and remains a suggested harness.
