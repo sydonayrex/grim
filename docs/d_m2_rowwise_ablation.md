@@ -977,3 +977,29 @@ prefill. The prefill gap is the larger one.
 
 40,24 is ~3.6% faster than 32,32; placing more than ~40 layers on dev0 spills
 to GTT and is much worse. Single runs - needs medians before any default.
+
+### Context control: one prompt, 3 sizes, medians of 3 (2026-12-03)
+
+Same p4 prompt padded to three lengths, paired on/off runs, medians:
+
+| prompt tokens | off ms | on ms | tok/step | S | TTFT off/on |
+|---|---|---|---|---|---|
+| 2981 | 58.57 | 55.46 | 1.12 | 1.06 | 7.8 / 8.2 s |
+| 11939 | 103.00 | 77.60 | 1.94 | 1.33 | 31.8 / 33.2 s |
+| 23322 | 68.49 | 54.28 | 1.78 | 1.26 | 68.2 / 71.4 s |
+
+The 3k S=1.06 is an ACCEPTANCE effect (tok/step 1.12), not a context effect;
+the speedup does not degrade with context. TTFT is 3-5% higher with MTP at
+every size.
+
+### TTFT overhead attribution at 3k (2026-12-03)
+
+| arm | TTFT |
+|---|---|
+| MTP off | 7838.79 ms |
+| MTP on, nextn backfill ON | 8207.42 ms |
+| MTP on, nextn backfill OFF | 7971.98 ms |
+
+The nextn KV backfill accounts for ~235 ms of the ~369 ms MTP TTFT overhead
+(64%); the rest (~133 ms) is nextn setup. Deferring the backfill until after
+the first token is emitted would recover most of it.
