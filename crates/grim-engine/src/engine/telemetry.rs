@@ -188,6 +188,17 @@ impl Engine {
         )
     }
 
+    /// WS-3b: agent-loop resume & disk-prefix telemetry:
+    /// `(conv_ckpt_hits, disk_prefix_hits, disk_prefix_lora_bypasses, sig_splits)`.
+    pub fn resume_telemetry(&self) -> (u64, u64, u64, u64) {
+        (
+            self.conv_ckpt_hits,
+            self.disk_prefix_hits,
+            self.disk_prefix_lora_bypasses,
+            self.sig_splits,
+        )
+    }
+
     /// Layer 1.5 gate: models with recurrent/SSM/conv state that a paged-KV
     /// prefix seed cannot reconstruct must NOT receive a radix seed. Prefix
     /// reuse for those requires recurrent checkpoints (see T2/`GRIM_HYBRID_PREFIX`).

@@ -302,6 +302,39 @@ impl Engine {
             radix_lookups: 0,
             radix_hit_requests: 0,
             radix_hit_tokens: 0,
+            conversation_ckpts: grim_memory::ConversationCheckpointCache::default(),
+            divergence_sigs: grim_memory::DivergenceSignatureRing::default(),
+            last_session_prompt: HashMap::new(),
+            disk_prefix_store: {
+                let resume_v2 = !matches!(
+                    std::env::var("GRIM_RESUME_V2").as_deref(),
+                    Ok("0") | Ok("false") | Ok("off")
+                );
+                let has_offload = std::env::var("GRIM_WEIGHT_STREAMING").is_ok();
+                grim_backend_rocm::wait_mode::set_global_wait_mode(
+                    grim_backend_rocm::wait_mode::auto_detect_from_env(has_offload),
+                );
+                if resume_v2 {
+                    std::env::var("GRIM_PREFIX_DIR").ok().and_then(|dir| {
+                        let store = grim_memory::DiskPrefixStore::open_or_disable(
+                            &dir,
+                            2 * 1024 * 1024 * 1024,
+                        );
+                        if store.is_none() {
+                            log::warn!(
+                                "[grim-engine] GRIM_PREFIX_DIR='{dir}' is read-only/unwritable; auto-disabling DiskPrefixStore"
+                            );
+                        }
+                        store
+                    })
+                } else {
+                    None
+                }
+            },
+            conv_ckpt_hits: 0,
+            disk_prefix_hits: 0,
+            disk_prefix_lora_bypasses: 0,
+            sig_splits: 0,
             decode_graph_input_buffers: HashMap::new(),
             graph_capture_logits: HashMap::new(),
             decode_graphs: HashMap::new(),
