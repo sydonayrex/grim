@@ -57,6 +57,7 @@ pub use crate::scythe_task_descriptors::{
 };
 pub mod speculative;
 pub mod trace;
+pub mod wait_mode;
 
 /// SCYTHE-2 WI-2: capability profiler re-export.
 pub use device::capability_profiler::{
