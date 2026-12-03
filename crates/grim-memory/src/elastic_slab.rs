@@ -1,4 +1,4 @@
-//! WS-5b: Elastic slab-backed weight/state/workspace pool (`hrx` `loom-serve` pattern)
+//! WS-5b: Elastic slab-backed weight/state/workspace pool
 //! with Conflict #2 safety guard (refuses weight deactivation while pinned or when
 //! non-VMM captured graphs are not invalidated).
 

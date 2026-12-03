@@ -1,4 +1,4 @@
-//! Tests for hrx P1.2b CU-subset compute queues (`CuMask` + live-GPU `hipExtStreamCreateWithCUMask`).
+//! Tests for CU-subset compute queues (`CuMask` + live-GPU `hipExtStreamCreateWithCUMask`).
 
 use grim_backend_rocm::cu_mask::CuMask;
 

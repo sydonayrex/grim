@@ -34,7 +34,7 @@ pub mod bufplan;
 /// WS-5b: Elastic slab pool with Conflict #2 pin/graph safety guard.
 pub mod elastic_slab;
 
-/// hrx P2.2: Bounded-window shared-backing weight pipeline.
+/// Bounded-window shared-backing weight pipeline.
 pub mod window_pipeline;
 
 /// Semantic-aware state caching for recurrent/hybrid-attention models.

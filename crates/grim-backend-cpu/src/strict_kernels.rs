@@ -583,7 +583,7 @@ mod tests {
     }
 }
 
-/// openset P1.2: strict canonical-order 1024-key chunked attention (0-ULP batch/decode parity).
+/// strict canonical-order 1024-key chunked attention (0-ULP batch/decode parity).
 pub fn strict_canonical_attention(
     q: &[f32],
     k: &[f32],

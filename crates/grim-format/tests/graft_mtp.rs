@@ -1,4 +1,4 @@
-//! Tests for openset P2.1 MTP sidecar grafting (`plan_mtp_graft` + `atomic_stage_write`).
+//! Tests for MTP sidecar grafting (`plan_mtp_graft` + `atomic_stage_write`).
 
 use grim_format::graft_mtp::{GraftHeaderMeta, atomic_stage_write, plan_mtp_graft};
 

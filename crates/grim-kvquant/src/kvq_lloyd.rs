@@ -1,4 +1,4 @@
-//! openset P1.1: Hadamard + Lloyd-Max `KV4` / `KV5` / `KV6` 256-dim KV row quantizer.
+//! Hadamard + Lloyd-Max `KV4` / `KV5` / `KV6` 256-dim KV row quantizer.
 //!
 //! Block layout (one 256-value `(token, kv_head)` row):
 //! - 4 B `f32` least-squares gain `d`

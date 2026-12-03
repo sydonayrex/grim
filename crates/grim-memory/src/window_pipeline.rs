@@ -1,4 +1,4 @@
-//! hrx P2.2: Bounded-window shared-backing weight pipeline (`libamdf` fabric pattern).
+//! Bounded-window shared-backing weight pipeline.
 //!
 //! Coordinates a fixed ring of `num_slots` working-storage windows (sized to the active
 //! pipeline window, not the full model) between a producer (unpack/prefetch) and

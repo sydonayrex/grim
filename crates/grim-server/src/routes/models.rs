@@ -22,7 +22,7 @@ pub struct UnloadModelRequest {
     pub model: String,
 }
 
-/// hrx P1.1: Portable model card / deployment registration payload for `POST /v1/models/register`.
+/// Portable model card / deployment registration payload for `POST /v1/models/register`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RegisterModelRequest {
     /// Server alias exposed via `/v1/models` and `/v1/chat/completions`.
@@ -37,7 +37,7 @@ pub struct RegisterModelRequest {
     pub context_capacity: Option<usize>,
 }
 
-/// hrx P1.1: Hot model registration endpoint (`POST /v1/models/register`).
+/// Hot model registration endpoint (`POST /v1/models/register`).
 /// Registers a model under `req.name` without restarting the server.
 pub async fn register_model_route(
     State(state): State<Arc<AppState>>,

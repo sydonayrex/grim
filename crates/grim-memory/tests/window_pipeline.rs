@@ -1,4 +1,4 @@
-//! Tests for hrx P2.2 bounded-window shared-backing `WindowPipeline`.
+//! Tests for bounded-window shared-backing `WindowPipeline`.
 
 use grim_memory::window_pipeline::WindowPipeline;
 

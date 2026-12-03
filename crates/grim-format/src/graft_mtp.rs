@@ -1,4 +1,4 @@
-//! openset P2.1: MTP sidecar grafting validator & atomic staging planner.
+//! MTP sidecar grafting validator & atomic staging planner.
 //!
 //! Validates base + MTP sidecar compatibility (`general.architecture`, `embedding_length`,
 //! non-empty `blk.<n_layer>.*` tensors, distinct output path) and produces the exact

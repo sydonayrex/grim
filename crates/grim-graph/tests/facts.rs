@@ -1,4 +1,4 @@
-//! Mutation-killing & property tests for hrx P2.1 SSA `ValueFacts` propagation.
+//! Mutation-killing & property tests for SSA `ValueFacts` propagation.
 
 use grim_graph::facts::ValueFacts;
 
