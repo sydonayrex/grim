@@ -120,6 +120,24 @@ pub fn compute_cache_key(arch: &str, source: &str, options: &[std::ffi::CString]
     )
 }
 
+/// HW-5: Compute a shape- and encoding-specialized HSACO cache key by incorporating
+/// `grim_graph::linear::linear_specialization_key(in_dim, out_dim, encoding)`.
+pub fn compute_specialized_cache_key(
+    arch: &str,
+    source: &str,
+    options: &[std::ffi::CString],
+    in_dim: u64,
+    out_dim: u64,
+    encoding: Option<&str>,
+) -> String {
+    let spec = grim_graph::linear::linear_specialization_key(in_dim, out_dim, encoding);
+    let mut opts = options.to_vec();
+    if let Ok(cs) = std::ffi::CString::new(format!("-DGRIM_SPEC={spec}")) {
+        opts.push(cs);
+    }
+    compute_cache_key(arch, source, &opts)
+}
+
 /// Attempt to read a cached HSA code object from disk.
 pub fn load_cached_code_object(cache_key: &str) -> Option<Vec<u8>> {
     let path = jit_cache_dir().join(format!("{}.hsaco", cache_key));
