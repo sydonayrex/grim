@@ -27,6 +27,7 @@ pub use std::sync::Arc;
 // Each sub-module owns its own implementation.
 
 pub mod autotune;
+pub mod cu_mask;
 pub mod decode_capture;
 pub mod decode_graph_buffers;
 pub mod device;
