@@ -637,7 +637,10 @@ impl GgufProvider {
                 self.mmap.len()
             )));
         }
-        Ok(self.mmap[start..end].to_vec())
+        let slice = &self.mmap[start..end];
+        let out = slice.to_vec();
+        crate::mmap_drop::drop_clean_mmap_pages(slice.as_ptr(), slice.len());
+        Ok(out)
     }
 }
 
@@ -931,7 +934,10 @@ impl SafetensorsProvider {
                 self.mmap.len()
             )));
         }
-        Ok(self.mmap[start..end].to_vec())
+        let slice = &self.mmap[start..end];
+        let out = slice.to_vec();
+        crate::mmap_drop::drop_clean_mmap_pages(slice.as_ptr(), slice.len());
+        Ok(out)
     }
 }
 
