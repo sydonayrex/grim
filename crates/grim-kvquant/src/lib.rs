@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 pub mod channel_importance;
 pub mod kv_omni;
+pub mod kvq_lloyd;
 pub use kv_omni::{KvOmniConfig, KvOmniEvictor, ModalityPolicy, OmniKvCompressor};
 
 /// Modality tag for KV-cache blocks, used by KV-OMNI routing.
