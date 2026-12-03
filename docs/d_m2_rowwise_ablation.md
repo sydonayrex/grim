@@ -266,3 +266,21 @@ Fix direction: the per-row launch must yield `total = base+1` for row0 and
 respectively (e.g. write attn_kvlen_step0 = base and bump layer_totals before
 the launches, or add a dedicated per-row kv_len scalar). The M=1 path should
 also be corrected to `base` so it stops attending the stale row.
+
+## RESOLVED: kv_len double-count was the whole window divergence (2026-12-02)
+
+Fix `7db98fac`: the kernel computes `total = *total_dev + steps`, so the
+step0 launches must pass `base`, not `base+1`.
+
+Verification at window base 7 (M=2 row0 vs M=1 reference, prompt
+"Explain how a transistor works."):
+
+| arm | non-identical layer_input layers (of 64) |
+|---|---|
+| rowwise attention ON (default) | 0 |
+| `GRIM_KDA_ROWWISE_ATTN=0` (batched) | 0 |
+
+Layer-3 attention output is bit-identical in both. Implication: with the
+kv_len fixed, the batched M=2 path reproduces M=1 bits at this window without
+ANY of the rowwise ops, so the rowwise set is a candidate for default-OFF
+(performance win) subject to more prompts and positions.
