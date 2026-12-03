@@ -79,4 +79,20 @@ impl Engine {
     pub fn unload_model(&mut self, name: &str) -> bool {
         self.models.remove(name).is_some()
     }
+
+    /// DG-1: Reclaim physical backing for idle VMM slabs across all captured decode graphs
+    /// while preserving their reserved virtual addresses (zero graph invalidation).
+    pub fn reclaim_idle_slabs(&self) -> usize {
+        #[cfg(feature = "rocm")]
+        {
+            self.decode_graphs
+                .values()
+                .map(|g| g.reclaim_idle_vmm_slabs())
+                .sum()
+        }
+        #[cfg(not(feature = "rocm"))]
+        {
+            0
+        }
+    }
 }
