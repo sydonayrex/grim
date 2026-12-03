@@ -15,6 +15,8 @@ grim-backend-metal = { workspace = true, optional = true }
 grim-backend-rocm = { workspace = true, optional = true }
 grim-backend-cuda = { workspace = true, optional = true }
 rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [features]
 default = []
