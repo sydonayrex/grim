@@ -48,7 +48,8 @@ pub use kv_mirror::{KvDeviceMirror, KvDeviceMirrorConfig, MirrorSyncState};
 pub mod prefix_store;
 
 pub use prefix_store::{
-    hash_tokens_u64, DiskPrefixStore, PrefixCheckpoint, PrefixCheckpointMeta, PrefixKvDtype,
+    hash_tokens_u64, DiskPrefixStore, ModelEnvFingerprint, PrefixCheckpoint, PrefixCheckpointMeta,
+    PrefixKvDtype,
 };
 
 /// Chunk-aligned intermediate hidden-state cache on host pinned memory.
@@ -63,8 +64,12 @@ pub mod encoder_cache;
 
 pub use encoder_cache::{EncoderCache, EncoderEmbedding, EncoderKey, SharedEncoderCache};
 
-/// Conversation checkpoint cache (astrum P10).
+/// Conversation checkpoint cache (astrum P10 + WS-3a cost-aware & divergence-sig).
 pub mod conversation_checkpoint;
+pub use conversation_checkpoint::{
+    CheckpointKind, ConversationCheckpoint, ConversationCheckpointCache, DivergenceSignatureRing,
+    RestoredState,
+};
 
 /// Heterogeneous KV layer grouping and layout metadata.
 pub mod layer_groups;

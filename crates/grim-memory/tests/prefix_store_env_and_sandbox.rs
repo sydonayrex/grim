@@ -124,7 +124,7 @@ fn readonly_dir_auto_disables_disk_prefix_store() {
 #[test]
 fn seeded_property_cache_cap_and_split_invariants_over_1000_trials() {
     let mut cache = ConversationCheckpointCache::new(4);
-    let mut ring = DivergenceSignatureRing::new(4, 4);
+    let ring = DivergenceSignatureRing::new(4, 4);
     let mut state: u64 = 0x5EED_3A00_0000_0003;
     let mut next_u64 = || -> u64 {
         state ^= state << 13;
