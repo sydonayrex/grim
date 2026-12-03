@@ -227,6 +227,13 @@ pub struct StreamingBlockForward {
     /// Session-lifetime cache of materialized `LlamaBlock`s, keyed by `(layer_idx, device)` so block weights are loaded/uploaded once and reused across forward and recompute passes.
     /// Cleared explicitly via [`Self::clear_block_cache`] when the model or configuration changes.
     block_cache: std::sync::Mutex<HashMap<(usize, Device), LlamaBlock>>,
+    /// HW-6: optional bounded-window ring buffer (`WindowPipeline`) capping `block_cache`
+    /// residency via `acquire_write` / `publish` / `release_read` eviction.
+    window_pipeline: Option<std::sync::Mutex<grim_memory::window_pipeline::WindowPipeline>>,
+    /// Maps each `WindowPipeline` slot id to the `(layer_idx, device)` currently resident in it.
+    window_slot_keys: std::sync::Mutex<Vec<Option<(usize, Device)>>>,
+    /// Round-robin eviction cursor for `window_slot_keys`.
+    window_evict_cursor: std::sync::atomic::AtomicUsize,
     /// Optional SCYTHE-2 routing (WI-INF3). `None` keeps blocks on the
     /// incoming tensor's device — unchanged behavior and the default.
     pub scythe_route: Option<ScytheRoute>,
@@ -241,8 +248,30 @@ impl StreamingBlockForward {
             checkpoint_buffer: GradientCheckpointBuffer::new(),
             rope_scaling: None,
             block_cache: std::sync::Mutex::new(HashMap::new()),
+            window_pipeline: None,
+            window_slot_keys: std::sync::Mutex::new(Vec::new()),
+            window_evict_cursor: std::sync::atomic::AtomicUsize::new(0),
             scythe_route: None,
         }
+    }
+
+    /// HW-6: bound resident `block_cache` entries to `num_slots` using `WindowPipeline`.
+    pub fn with_window_slots(mut self, num_slots: usize, window_bytes: usize) -> Self {
+        let n = num_slots.max(1);
+        self.window_pipeline = Some(std::sync::Mutex::new(
+            grim_memory::window_pipeline::WindowPipeline::new(n, window_bytes),
+        ));
+        self.window_slot_keys = std::sync::Mutex::new(vec![None; n]);
+        self.window_evict_cursor = std::sync::atomic::AtomicUsize::new(0);
+        self
+    }
+
+    /// Number of `LlamaBlock`s currently resident in `block_cache`.
+    pub fn cached_block_count(&self) -> usize {
+        self.block_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Attach SCYTHE-2 placement routing (WI-INF3). While attached, every
@@ -351,6 +380,32 @@ impl StreamingBlockForward {
         let block_ws = ws.pp("layers").pp(&layer_idx.to_string());
         let block = LlamaBlock::load(&block_ws, cfg)?;
         prefetch_block_weights(&block)?;
+        if let Some(ref pipe_mtx) = self.window_pipeline {
+            let mut pipe = pipe_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot_keys = self
+                .window_slot_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slot_id = match pipe.acquire_write() {
+                Some(id) => id,
+                None => {
+                    let n = slot_keys.len().max(1);
+                    let victim = self
+                        .window_evict_cursor
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        % n;
+                    let _ = pipe.release_read(victim);
+                    if let Some(old_key) = slot_keys[victim].take() {
+                        cache.remove(&old_key);
+                    }
+                    pipe.acquire_write().unwrap_or(victim)
+                }
+            };
+            let _ = pipe.publish(slot_id, 1);
+            if slot_id < slot_keys.len() {
+                slot_keys[slot_id] = Some((layer_idx, device.clone()));
+            }
+        }
         cache.insert((layer_idx, device.clone()), block.clone());
         Ok(block)
     }
