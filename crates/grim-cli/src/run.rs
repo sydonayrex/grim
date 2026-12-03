@@ -1137,9 +1137,24 @@ fn try_graph_decode_step(
                 );
             }
         }
+        // kd4 mirrors the [m2state] probe so the reference arm is comparable
+        // field-for-field (position, base token id, sc4, kda head).
+        let mut kd4 = [0f32; 4];
+        if let Some(k0) = g.buffers.kda[0].as_ref() {
+            if let Some(p) = k0.state.device_ptr() {
+                unsafe {
+                    grim_backend_rocm::hipMemcpy(
+                        kd4.as_mut_ptr() as *mut std::ffi::c_void,
+                        p as *const std::ffi::c_void,
+                        16,
+                        grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                    );
+                }
+            }
+        }
         eprintln!(
-            "[offstate] cursor={} token={} sc4={:?}",
-            g.buffers.current_pos, token_id, sc4
+            "[offstate] cursor={} token={} sc4={:?} kd4={:?}",
+            g.buffers.current_pos, token_id, sc4, kd4
         );
     }
     if m1_early_adopt {
