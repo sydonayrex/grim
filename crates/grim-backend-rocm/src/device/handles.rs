@@ -254,7 +254,52 @@ pub unsafe fn hipStreamDestroy(stream: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipStreamDestroy(stream as _) as HipErrorT }
 }
 pub unsafe fn hipStreamSynchronize(stream: *mut c_void) -> HipErrorT {
-    unsafe { ffi::hipStreamSynchronize(stream as _) as HipErrorT }
+    const HIP_EVENT_BLOCKING_SYNC: u32 = 0x01;
+    const HIP_EVENT_DISABLE_TIMING: u32 = 0x02;
+
+    match crate::wait_mode::global_wait_mode() {
+        crate::wait_mode::WaitMode::Legacy => {
+            unsafe { ffi::hipStreamSynchronize(stream as _) as HipErrorT }
+        }
+        crate::wait_mode::WaitMode::Blocking => {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            let flags = HIP_EVENT_BLOCKING_SYNC | HIP_EVENT_DISABLE_TIMING;
+            if unsafe { hipEventCreateWithFlags(&mut ev, flags) } == 0
+                && !ev.is_null()
+                && unsafe { hipEventRecord(ev, stream) } == 0
+            {
+                let rc = unsafe { hipEventSynchronize(ev) };
+                let _ = unsafe { hipEventDestroy(ev) };
+                rc
+            } else {
+                if !ev.is_null() {
+                    let _ = unsafe { hipEventDestroy(ev) };
+                }
+                unsafe { ffi::hipStreamSynchronize(stream as _) as HipErrorT }
+            }
+        }
+        crate::wait_mode::WaitMode::Active { spin_ns } => crate::wait_mode::poll_until_ready(
+            spin_ns,
+            || unsafe { hipStreamQuery(stream) },
+            || {
+                let mut ev: *mut c_void = std::ptr::null_mut();
+                let flags = HIP_EVENT_BLOCKING_SYNC | HIP_EVENT_DISABLE_TIMING;
+                if unsafe { hipEventCreateWithFlags(&mut ev, flags) } == 0
+                    && !ev.is_null()
+                    && unsafe { hipEventRecord(ev, stream) } == 0
+                {
+                    let rc = unsafe { hipEventSynchronize(ev) };
+                    let _ = unsafe { hipEventDestroy(ev) };
+                    rc
+                } else {
+                    if !ev.is_null() {
+                        let _ = unsafe { hipEventDestroy(ev) };
+                    }
+                    unsafe { ffi::hipStreamSynchronize(stream as _) as HipErrorT }
+                }
+            },
+        ),
+    }
 }
 /// Non-blocking query: `hipSuccess` when every operation on the stream has
 /// completed, `hipErrorNotReady` while any is still in flight.
