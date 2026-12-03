@@ -123,3 +123,36 @@ fn seeded_property_poll_never_hangs_over_1000_trials() {
         assert_eq!(rc, 0);
     }
 }
+
+#[cfg(feature = "rocm")]
+#[test]
+fn hardware_hip_stream_synchronize_succeeds_in_all_wait_modes() {
+    use grim_backend_rocm::device::handles::{
+        hipGetDeviceCount, hipStreamCreateWithFlags, hipStreamDestroy, hipStreamSynchronize,
+    };
+
+    let mut count = 0i32;
+    let rc = unsafe { hipGetDeviceCount(&mut count) };
+    if rc != 0 || count <= 0 {
+        eprintln!("[ws2-gpu] skipping hardware test: no ROCm GPU detected (rc={rc}, count={count})");
+        return;
+    }
+
+    let mut stream: *mut std::ffi::c_void = std::ptr::null_mut();
+    let crc = unsafe { hipStreamCreateWithFlags(&mut stream, 0, 0) };
+    assert_eq!(crc, 0, "hipStreamCreateWithPriority failed: {crc}");
+    assert!(!stream.is_null());
+
+    let prev = global_wait_mode();
+    for mode in [
+        WaitMode::Legacy,
+        WaitMode::Blocking,
+        WaitMode::Active { spin_ns: 1_000_000 },
+    ] {
+        set_global_wait_mode(mode);
+        let src = unsafe { hipStreamSynchronize(stream) };
+        assert_eq!(src, 0, "hipStreamSynchronize failed under {mode:?}: {src}");
+    }
+    set_global_wait_mode(prev);
+    let _ = unsafe { hipStreamDestroy(stream) };
+}
