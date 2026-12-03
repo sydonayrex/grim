@@ -1669,6 +1669,47 @@ pub fn render_messages_or_last(tokenizer: &GgufTokenizer, messages: &[ChatMessag
     render_messages_or_last_with_tools(tokenizer, messages, None, None)
 }
 
+/// WS-3b: Return sorted token offsets where `role == "user"` or `role == "tool"` turns begin
+/// via template-agnostic prefix-render diffing (`messages[..i]` with `add_generation_prompt = false`).
+pub fn render_turn_boundaries(
+    tokenizer: &GgufTokenizer,
+    messages: &[ChatMessage],
+    tools: Option<&[ToolDef]>,
+    tool_choice: Option<&ToolChoice>,
+) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let Some(tpl) = tokenizer.chat_template.as_deref() else {
+        return offsets;
+    };
+    let bos = tokenizer
+        .bos_token_id
+        .and_then(|id| tokenizer.tokens.get(id as usize))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let eos = tokenizer
+        .eos_token_id
+        .and_then(|id| tokenizer.tokens.get(id as usize))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+
+    for (i, msg) in messages.iter().enumerate().skip(1) {
+        if msg.role != "user" && msg.role != "tool" {
+            continue;
+        }
+        if let Ok(prefix_text) =
+            render_chat_template(tpl, &messages[..i], false, bos, eos, tools, tool_choice)
+        {
+            let tok_len = tokenizer.encode(&prefix_text).len();
+            if tok_len > 0 {
+                offsets.push(tok_len);
+            }
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
 /// Convenience: as [`render_messages_or_last`] but additionally exposes the provided `tools` / `tool_choice` to the template's own Jinja logic.
 /// Use this path for tool-calling requests; the tool-less overload keeps existing call sites unchanged.
 pub fn render_messages_or_last_with_tools(

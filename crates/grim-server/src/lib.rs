@@ -2991,6 +2991,11 @@ async fn metrics_endpoint(
              grim_response_tokens_per_second {dec_tps:.2}\n"
         ));
     }
+    let (conv_ckpt_hits, disk_prefix_hits, disk_prefix_lora_bypasses, sig_splits) = state
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resume_telemetry();
     prometheus_text.push_str(&format!(
         "# HELP grim_radix_lookups_total Radix prefix-cache lookups (one per request with token ids)\n\
          # TYPE grim_radix_lookups_total counter\n\
@@ -3003,7 +3008,19 @@ async fn metrics_endpoint(
          grim_radix_hit_tokens_total {radix_hit_tokens}\n\
          # HELP grim_radix_hit_rate Fraction of requests that hit the radix prefix cache\n\
          # TYPE grim_radix_hit_rate gauge\n\
-         grim_radix_hit_rate {radix_hit_rate:.4}\n"
+         grim_radix_hit_rate {radix_hit_rate:.4}\n\
+         # HELP grim_conv_ckpt_hits_total Conversation checkpoint cache hits\n\
+         # TYPE grim_conv_ckpt_hits_total counter\n\
+         grim_conv_ckpt_hits_total {conv_ckpt_hits}\n\
+         # HELP grim_disk_prefix_hits_total Disk prefix store hits\n\
+         # TYPE grim_disk_prefix_hits_total counter\n\
+         grim_disk_prefix_hits_total {disk_prefix_hits}\n\
+         # HELP grim_disk_prefix_lora_bypasses_total Requests bypassing disk prefix store due to active LoRA\n\
+         # TYPE grim_disk_prefix_lora_bypasses_total counter\n\
+         grim_disk_prefix_lora_bypasses_total {disk_prefix_lora_bypasses}\n\
+         # HELP grim_sig_splits_total Prefill split points triggered by learned divergence signatures\n\
+         # TYPE grim_sig_splits_total counter\n\
+         grim_sig_splits_total {sig_splits}\n"
     ));
 
     if let Some(pref_tps) = prefill_tps {
