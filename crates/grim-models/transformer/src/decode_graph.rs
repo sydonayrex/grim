@@ -7786,6 +7786,15 @@ impl Qwen35 {
             if let Some(q) = g.buffers.q_head_buf.get(3) {
                 dump("q_head003", q);
             }
+            if let Some(k) = g.buffers.k_buf.get(3) {
+                dump("k_buf003", k);
+            }
+            if let Some(v) = g.buffers.v_buf.get(3) {
+                dump("v_buf003", v);
+            }
+            if let Some(nb) = g.buffers.norm_buf.get(3) {
+                dump("norm003", nb);
+            }
             if std::env::var_os("GRIM_M2_KVLEN").is_some() {
                 let read = |name: &str, b: &grim_backend_rocm::RocmStorage| {
                     let mut v = 0u32;
