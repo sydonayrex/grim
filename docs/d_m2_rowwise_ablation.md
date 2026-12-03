@@ -247,3 +247,22 @@ So row1 attends with `base` rows instead of `base+2` (measured: rowwise row1 vs
 batched row1 differs by 0.60). Row0 uses `attn_kvlen_step0 = base+1`, which is
 correct, so row0's 1.34 difference is still unexplained and needs a per-row
 scratch dump (q/out/max/sum) to localize.
+
+#### ROOT CAUSE of the per-row attention error: kv_len is double-counted
+
+`grim_qkv_attention_dev_q81_gqa_splitk` computes `total = *total_dev + steps`
+(kernels/qkv_attention.rs:5334). The per-row launch passes `steps = 1` and
+`total_dev = attn_kvlen_step0 = base + 1`, so row0 attends `base + 2` rows -
+including slot `base+1`, which is exactly the row-1 draft token appended this
+step. The M=1 launch has the same off-by-one but its extra row is stale/zero,
+so the two arms attend different extra content.
+
+Evidence: row0's softmax max is LARGER than the M=1 launch exactly for the
+differing heads (7.20 vs 6.34, 14.89 vs 14.24, 14.71 vs 13.38) - the signature
+of an extra key - and the q/out copies are bit-exact, K/V rows 0..7 identical.
+
+Fix direction: the per-row launch must yield `total = base+1` for row0 and
+`base+2` for row1. With `steps=1` that means passing `base` and `base+1`
+respectively (e.g. write attn_kvlen_step0 = base and bump layer_totals before
+the launches, or add a dedicated per-row kv_len scalar). The M=1 path should
+also be corrected to `base` so it stops attending the stale row.
