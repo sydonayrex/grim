@@ -29,7 +29,10 @@ pub use confidence_head::ConfidenceHead;
 pub use confidence_scheduler::{
     ConfidenceScheduler, SpeculationConfig, SpeculationDepthConfig, ThroughputProfile,
 };
-pub use depth_tuner::{SpeculativeDepthPidConfig, SpeculativeDepthPidController};
+pub use depth_tuner::{
+    AdaptiveDepthBandit, AdaptiveDepthConfig, DepthController, SpeculativeDepthPidConfig,
+    SpeculativeDepthPidController,
+};
 pub use draft_policy::{draft_policy_enabled, DraftPolicy, DraftSource};
 pub use may_verify::{spec_may_verify_enabled, FallbackConfig, MayVerifyGate, SpecFallback};
 pub use mtp_provider_adapter::MtpProviderAdapter;
