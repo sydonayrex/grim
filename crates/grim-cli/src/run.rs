@@ -1212,7 +1212,32 @@ fn try_graph_decode_step(
                 dump(&format!("attn_out{l:03}"), a);
             }
         }
+        if std::env::var_os("GRIM_M2_KVLEN").is_some() {
+            let read = |name: &str, b: &grim_backend_rocm::RocmStorage| {
+                let mut v = 0u32;
+                if let Some(p) = b.device_ptr() {
+                    unsafe {
+                        let _ = grim_backend_rocm::hipMemcpy(
+                            &mut v as *mut u32 as *mut std::ffi::c_void,
+                            p as *const std::ffi::c_void,
+                            4,
+                            grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                        );
+                    }
+                }
+                eprintln!("[kvlen-ref] pos={pos} {name}={v}");
+            };
+            if let Some(t) = g.buffers.layer_totals.get(3) {
+                read("layer_totals[3]", t);
+            }
+            if let Some(t) = g.buffers.attn_kvlen_step0.get(3) {
+                read("attn_kvlen_step0[3]", t);
+            }
+        }
         dump("head_input", &g.buffers.head_input);
+        if let Some(q) = g.buffers.q_head_buf.get(3) {
+            dump("q_head003", q);
+        }
     }
     if m1_early_adopt {
         // WI-2 verify-in-CLI: greedy MTP verify on the adopted M=1 graph.
