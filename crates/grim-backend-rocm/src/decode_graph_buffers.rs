@@ -106,7 +106,7 @@ pub const KV_ARENA_BITS_K8V4: u32 = 84;
 /// Order is fixed by the writer in `decode_graph.rs` (forward_graph_...):
 /// 0 norm out, 1 q pre-norm, 2 q post-qk-norm, 3 q post-rope, 4 k post-qk-norm,
 /// 5 k post-rope, 6 v projection, 7 attention out (pre gate), 8 wo out.
-pub const M2_DUMP_SLOTS: usize = 9;
+pub const M2_DUMP_SLOTS: usize = 11;
 
 /// Spec §Phase 1: owns all decode intermediates at fixed addresses.
 /// Allocated once at model load, never freed until unload.

@@ -4550,6 +4550,9 @@ impl Qwen35Block {
                             n_q,
                         )
                         .map_err(|e| grim_core::error::Error::Backend(format!("attn rowwise q copy: {e}")))?;
+                        if t == 0 {
+                            m2_dump_slot(9, &buffers.attn_q_row_scratch[base + t], n_q)?;
+                        }
                         let kv_src: &RocmStorage = if t == 0 {
                             &buffers.attn_kvlen_step0[layer_idx]
                         } else {
@@ -4590,6 +4593,9 @@ impl Qwen35Block {
                             n_q,
                         )
                         .map_err(|e| grim_core::error::Error::Backend(format!("attn rowwise out copy: {e}")))?;
+                        if t == 0 {
+                            m2_dump_slot(10, &buffers.attn_out_row_scratch[base + t], n_q)?;
+                        }
                         launches += 1;
                     }
                     eprintln!("[rowwise-graph] attn2 layer {layer_idx} rows=2 launches={launches}");
