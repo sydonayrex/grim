@@ -41,6 +41,10 @@ async fn all_six_wired_paths_integrate_without_errors() {
         engine.elastic_weight_resident_bytes() > 0,
         "register_model must register weight slab in Engine::elastic_slabs"
     );
+    assert!(
+        engine.window_pipeline_bytes() > 0,
+        "Engine must initialize bounded WindowPipeline"
+    );
 
     // 2. Tokenizer + render_turn_boundaries + grim-server HTTP chat completion wiring.
     let mut meta = HashMap::new();

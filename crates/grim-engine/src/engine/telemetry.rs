@@ -205,6 +205,11 @@ impl Engine {
             .resident_bytes(grim_memory::elastic_slab::SlabKind::Weight)
     }
 
+    /// hrx P2.2: total bounded working-window bytes in `Engine::weight_window_pipeline`.
+    pub fn window_pipeline_bytes(&self) -> usize {
+        self.weight_window_pipeline.total_window_bytes()
+    }
+
     /// Layer 1.5 gate: models with recurrent/SSM/conv state that a paged-KV
     /// prefix seed cannot reconstruct must NOT receive a radix seed. Prefix
     /// reuse for those requires recurrent checkpoints (see T2/`GRIM_HYBRID_PREFIX`).

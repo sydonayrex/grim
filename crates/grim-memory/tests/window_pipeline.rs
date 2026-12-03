@@ -25,3 +25,17 @@ fn bounded_window_ring_refcounts_and_reclaims_on_last_reader() {
     assert_eq!(pipe.free_slots(), 1);
     assert_eq!(pipe.acquire_write(), Some(s0));
 }
+
+#[test]
+fn mutation_kill_invalid_transitions_and_zero_readers() {
+    let mut pipe = WindowPipeline::new(1, 1024);
+    // Releasing Free slot or invalid ID must error.
+    assert!(pipe.release_read(0).is_err());
+    assert!(pipe.release_read(99).is_err());
+    assert!(pipe.publish(0, 1).is_err());
+
+    // Publishing with 0 readers immediately returns slot to Free.
+    let s = pipe.acquire_write().expect("acquire");
+    pipe.publish(s, 0).expect("publish 0 readers");
+    assert_eq!(pipe.free_slots(), 1);
+}
