@@ -8626,7 +8626,15 @@ pub(crate) fn kv_arena_dtype_for(format: grim_backend_rocm::KvArenaFormat) -> DT
         // WhiteCrow is also byte-addressed: its arena is a sequence of
         // interleaved 67-byte blocks (64 B u4 codes + 2 B bf16 scale + 1 B u8
         // zero per 128 values), so the storage element is a U8 byte.
-        F::Int8 | F::Int4 | F::Int2V4 | F::WhiteCrow | F::Q8_1 | F::K8V4 => DType {
+        F::Int8
+        | F::Int4
+        | F::Int2V4
+        | F::WhiteCrow
+        | F::Q8_1
+        | F::K8V4
+        | F::Kv4
+        | F::Kv5
+        | F::Kv6 => DType {
             arith: ArithType::U8,
             storage: Storage::Native,
         },
@@ -8669,6 +8677,9 @@ pub(crate) fn kv_arena_head_extent(
         // production Qwen head_dim = 128 case); the append/attention paths
         // enforce that alignment rather than silently straddling heads.
         F::WhiteCrow => (head_dim.div_ceil(128)) * 67,
+        F::Kv4 => 4 + (head_dim * 4).div_ceil(8),
+        F::Kv5 => 4 + (head_dim * 5).div_ceil(8),
+        F::Kv6 => 4 + (head_dim * 6).div_ceil(8),
     }
 }
 
@@ -8697,6 +8708,9 @@ pub(crate) fn kv_arena_bytes_per_kv_elem(format: grim_backend_rocm::KvArenaForma
         // WhiteCrow: the amortized width of its interleaved blocks — 67 bytes
         // per 128 values (u4 codes + inline bf16 scale + u8 zero).
         F::WhiteCrow => 67.0 / 128.0,
+        F::Kv4 => 36.0 / 64.0,
+        F::Kv5 => 44.0 / 64.0,
+        F::Kv6 => 52.0 / 64.0,
     }
 }
 
@@ -8712,7 +8726,14 @@ pub(crate) fn kv_arena_row_scale_bytes(
     use grim_backend_rocm::KvArenaFormat as F;
     match format {
         F::Int8 | F::Int4 | F::Int2V4 => nkv * 4 * 2,
-        F::F32 | F::F16 | F::WhiteCrow | F::Q8_1 | F::K8V4 => 0,
+        F::F32
+        | F::F16
+        | F::WhiteCrow
+        | F::Q8_1
+        | F::K8V4
+        | F::Kv4
+        | F::Kv5
+        | F::Kv6 => 0,
     }
 }
 
