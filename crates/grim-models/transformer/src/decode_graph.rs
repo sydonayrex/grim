@@ -7786,14 +7786,16 @@ impl Qwen35 {
                 }
             }
             dump("head_input", &g.buffers.head_input);
-            if let Some(q) = g.buffers.q_head_buf.get(3) {
-                dump("q_head003", q);
-            }
-            if let Some(k) = g.buffers.k_buf.get(3) {
-                dump("k_buf003", k);
-            }
-            if let Some(v) = g.buffers.v_buf.get(3) {
-                dump("v_buf003", v);
+            for (l, name) in [(0usize, "000"), (3usize, "003")] {
+                if let Some(q) = g.buffers.q_head_buf.get(l) {
+                    dump(&format!("q_head{name}"), q);
+                }
+                if let Some(k) = g.buffers.k_buf.get(l) {
+                    dump(&format!("k_buf{name}"), k);
+                }
+                if let Some(v) = g.buffers.v_buf.get(l) {
+                    dump(&format!("v_buf{name}"), v);
+                }
             }
             if let Some(nb) = g.buffers.norm_buf.get(3) {
                 dump("norm003", nb);
