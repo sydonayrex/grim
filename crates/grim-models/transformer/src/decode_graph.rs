@@ -4525,7 +4525,12 @@ impl Qwen35Block {
             } else if arena_q81 {
                 // WI-2 rowwise attention (env-gated): TWO steps=1 launches (per-row
                 // kv_len) so the graph M=2 verify reproduces the eager 2x M=1 bits.
-                let rowwise_attn2 = buffers.batch.max(1) >= 2
+                // Exactly TWO rows: the launch pair only carries two kv lengths
+                // (`layer_totals` and `attn_kvlen_step0` = base+1). At batch 4 the
+                // rows 2/3 were silently left with the previous launch's output
+                // (measured 2e-3 vs eager), so wider verify batches use the
+                // batched launch instead.
+                let rowwise_attn2 = buffers.batch == 2
                     && !matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
                         Ok("0" | "off" | "false")

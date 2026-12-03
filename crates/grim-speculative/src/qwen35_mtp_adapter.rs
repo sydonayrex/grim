@@ -124,6 +124,14 @@ impl NativeMtp for Qwen35MtpAdapter {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         }
 
+        // Sampling-mode speculation is not lossless yet: the draft token is
+        // `argmax` (a deterministic proposal) while the verify applies the
+        // `min(1, p/q)` rejection rule, whose guarantee assumes the draft was
+        // SAMPLED from q. Decode plainly until a sampled proposal exists.
+        if !session.sampling_greedy() {
+            return Ok(empty_block(grim_core::Model::device(qwen)));
+        }
+
         // The trunk hidden state saved by the base forward is the nextn block's input. Without
         // it we cannot draft; return empty and let the caller fall back to a plain step.
         let Some(h_prev) = session.get_last_hidden_state() else {

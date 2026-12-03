@@ -1273,12 +1273,34 @@ impl DecodeGraphBuffers {
                 }
             }
             let u32dt = DType { arith: ArithType::U32, storage: grim_tensor::Storage::Native };
-            attn_kvlen_step0.push(RocmStorage::alloc_gpu(
+            let kvlen0 = RocmStorage::alloc_gpu(
                 &Shape::new(vec![1]),
                 u32dt.clone(),
                 &l_dev.allocator,
                 l_dev.ordinal,
-            )?);
+            )?;
+            // Zero like `layer_totals`: the per-row attention launch reads this
+            // as the row-1 kv length during the pre-capture warmup forward,
+            // which runs before any replay writes it. Uninitialized pool bytes
+            // made `kv_seq_len = total + steps` garbage-huge and the split-K
+            // kernel read past the KV arena (M=4 page fault).
+            {
+                let _g = crate::device::util::DeviceGuard::set(l_dev.ordinal as i32);
+                let p = kvlen0
+                    .device_ptr
+                    .ok_or_else(|| Error::Backend("attn_kvlen_step0 has no ptr".into()))?;
+                let res: crate::HipErrorT = unsafe {
+                    crate::device::handles::hipMemset(
+                        p as *mut std::ffi::c_void,
+                        0,
+                        std::mem::size_of::<u32>(),
+                    )
+                };
+                if res != crate::hipSuccess {
+                    return Err(Error::Backend(format!("zero attn_kvlen_step0: {res}")));
+                }
+            }
+            attn_kvlen_step0.push(kvlen0);
             for _ in 0..2 {
                 attn_q_row_scratch.push(RocmStorage::alloc_gpu(
                     &Shape::new(vec![1, nqk]),

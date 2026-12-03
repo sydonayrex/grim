@@ -289,3 +289,387 @@ Multi-window validation after `7db98fac` (same prompt, max_tokens 6):
 window bases 7, 9, 11 - for every one of the 64 layers, both window rows are
 BIT-IDENTICAL to the M=1 decode at the matching position (row0 vs base,
 row1 vs base+1; base 11 row0 only - the M=1 arm had no position 12 dump).
+
+## Held-out re-run at HEAD after the kv_len fix (2026-12-02, `4c8803a3`)
+
+Fresh binary rebuilt at `4c8803a3` (the previous binary predated the fix). Same
+held-out prompts (`GRIM_D_M2_PROMPTS=heldout`, lens 97/3034/79/76/36), eager
+D_m2 test, one run per arm.
+
+| config | ROW0 >0.5 | ROW1 >0.5 | ROW0 <0.1 | ROW1 <0.1 | ROW0 max|Δ| | ROW1 max|Δ| | wall |
+|---|---|---|---|---|---|---|---|
+| master on | 0/209 | 0/202 | 2/5 | 0/4 | 3.347 | 2.565 | 99.5 s |
+| all off | **3/209** | **3/196** | 2/5 | 2/5 | 7.513 | 7.098 | 102.8 s |
+| minimal set (conv/scan off) | 0/209 | 0/202 | 2/5 | 0/4 | 3.347 | 2.565 | 99.1 s |
+| master + rowwise attention | 0/209 | 0/204 | **0/5** | **0/5** | **0.000** | **0.000** | 94.7 s |
+
+Findings:
+
+- **Minimal set == master, exactly** (same max/mean/median and identical
+  per-position curves): `{alpha, out_proj, attn_out, attn_qkv}`; conv/scan drop out.
+- **All-off FAILS the hard gate at long context** (3 flips >0.5 on each row).
+  The short-window multi-window result above ("rowwise unnecessary") does NOT
+  generalize: at 3k context the rowwise linears are required. Do not flip the
+  rowwise default off on short-window evidence.
+- **Rowwise attention is the only arm with max|Δ| = 0 everywhere**, including
+  the ROW0 <0.1 budget (2/5 -> 0/5) that the master exceeds. It is required for
+  bit-exactness at long context, not optional. The wall-time spread
+  (94.7-102.8 s) is dominated by model load/prefill; it is not an S measurement.
+
+## End-to-end MTP greedy token identity + S after the kv_len fix (2026-12-02)
+
+The plan's hard stop for any `GRIM_MTP` default change was "lossless greedy
+FAILS" (divergence at token index 3). Re-checked at `4c8803a3` with the graph M=2
+verify path (`[mtp-verify] path=graph_m2`), same prompt both arms, 32 tokens,
+`GRIM_TOKEN_TRACE=1` (token streams diffed in order):
+
+| prompt | rp | MTP off ms/tok | MTP on ms/tok | tok/step | S | token stream |
+|---|---|---|---|---|---|---|
+| short ("Explain how a transistor works.") | 1.0 | 92.95 | 72.31 | 1.78 | **1.29x** | identical (on = off + 1 extra token) |
+| 2609-token doc prompt | 1.0 | 89.22 | 67.53 | 1.75 | **1.32x** | identical |
+| 2609-token doc prompt | 1.1 | 90.82 | 73.03 | 1.62 | **1.24x** | identical |
+| 20948-token doc prompt | 1.1 | 66.55 | 51.98 | 1.81 | **1.28x** | identical (265-token stream incl. think) |
+| 2609-token doc prompt, **1024 tokens** | 1.1 | 56.59 | 68.80 | 1.01 | **0.82x** | **DIVERGES at token index 38** |
+
+All arms are token-identical over the MTP-off length (the MTP-on arm emits one
+extra bonus token past `max_tokens` in the rp 1.0 pairs); the 21k pair was diffed
+over the full 265-token stream including think tokens. The earlier char-13 /
+token-index-3 divergence did not reproduce at 32 tokens. **But the 1024-token
+run diverges at index 38** (off `...318,16,1472,220,16...` vs on
+`...318,16,16,16,271...`), after which the MTP-on arm loops (`16,271,16,16,271`)
+and acceptance collapses to 1.01 tok/step - MTP is SLOWER than plain decode
+(S = 0.82x) on that run. So the verify window is bit-exact per position in the
+D_m2 probe, yet the production spec loop is not lossless over 1k tokens. Single
+run per arm (no median). The graph path defaults all rowwise ops ON, which is
+the arm the held-out table above shows is required for bit-exactness.
+
+## Localizing the index-38 divergence (2026-12-02)
+
+Reproduced with `max_tokens 64` + `GRIM_MTP_DEBUG=1` on the same 2609-token
+prompt (rp 1.1): the stream matches MTP-off for 38 tokens, then flips.
+
+- The last matching window is `base_tok=318 draft=36861 row0argmax=16
+  accepted=0` (a REJECT). The rejected window still emits row0 (16), then the
+  next plain-decode step emits 16 again where MTP-off emits 1472, and the arm
+  loops (`16,16,16,271,...`).
+- `[mtp-auto] acceptance EMA 0.281 below floor 0.300 ... disabling drafting`
+  fires at that same step, so plain decode takes over right after the reject.
+- **Forced reject (`GRIM_MTP_FORCE_REJECT=1`) diverges at the SAME index 38**
+  with the same `...318,16,16,16,271...` continuation. So this is the
+  reject/rollback path, not acceptance, commit, or the EMA.
+- The SAME forced-reject run on the SHORT prompt is identical to MTP-off for
+  all 64 tokens. The defect therefore needs long context (KV rows), not just a
+  number of reject steps.
+- `GRIM_KDA_ROWWISE_ATTN=0` is not a usable control: it diverges much earlier
+  from the known batched-attention numeric difference (the D_m2 held-out table
+  shows rowwise attention is required for exactness).
+- `GRIM_KDA_FUSED_NORM_GATE=0` cannot test the SC-only restore hypothesis: the
+  run aborts with `commit_graph_spec_state: ... requires the fused norm gate`.
+
+Existing coverage gap: `qwen35_m_row_parity` checks the post-rollback state by
+running the NEXT M-step (batch=2) within 1e-2, not a batch=1 plain forward,
+bitwise. The failing scenario (reject -> plain decode at long context) is
+therefore untested. Next step: extend that test to do a batch=1 eager forward
+after `rollback_graph_to_accepted(1)` and compare it bitwise against eager
+continuity, then dump KDA `S`, ShortConv state, `current_pos` and the KV row at
+`base_pos+1` before/after the rollback.
+
+### Extended parity test: batch=1 after rollback is NOT bitwise (2026-12-02)
+
+`qwen35_m_row_parity` now does, after `rollback_graph_to_accepted(1)`:
+a batch=1 forward compared bitwise to eager continuity, plus dumps of
+`buffers.current_pos`, `layer_totals`, KDA `S`, ShortConv state and the KV row
+at `base_pos+1`. Result on the tiny synthetic model (RED):
+
+```
+after rollback: session_pos=2 graph_pos=5 graph_batch=2 ckpt=true
+layer_totals[0]=[5, 5]
+kda[0].S checksum=-3.719192961e-2 bytes=3145728
+sc[0]   checksum=-6.545414708e-1 bytes=122880
+EAGER ref @pos=5: ssm[0]=-2.3304841743e-2 (3145728 B) conv[0]=-1.9050851008e0 (122880 B)
+batch=1 after rollback (pos=5): max_diff=2.039040904e-3   -> FAILED
+```
+
+The existing next-M-step check still reports `max_diff=0.000000` on the same
+state, which is why this was never caught: the M=2 kernels are insensitive to
+the error the batch=1 kernel sees. Both KDA `S` and ShortConv checksums differ
+from the eager reference at the same position (equal byte sizes), so the
+rollback is restoring the wrong state, not just last-bit noise. Caveat: the
+layer correspondence between `buffers.kda[0]` and `caches[0]` is assumed, not
+proven - verify it before treating the checksum deltas as the root cause.
+The session-pos mirror (2 vs graph 5) is a test-harness artifact (production
+calls `session.advance_pos` in the reject path); syncing it did not change the
+2.04e-3 diff.
+
+**CORRECTION (2026-12-02): the dumps and the batch=1 forward are CONFOUNDED.**
+They run AFTER the pre-existing `fast rollback -> next M-step` check, which
+consumes two more tokens (`after_follow_toks`) at `after_follow_pos`. The graph
+state at the dump is therefore ~2 tokens ahead of the eager reference at
+pos 5, so the S/SC checksum deltas and the 2.04e-3 batch=1 diff cannot be
+attributed to the rollback yet. The next M-step check is unaffected (it runs
+immediately after the rollback and passes at 0.0). Required fix: move the
+state dump + batch=1 forward to run IMMEDIATELY after the rollback, and build
+the eager reference at the matching position/token; only then can the element-
+wise comparison identify which restore call is wrong.
+
+**RE-RUN after reordering (2026-12-02) - recurrent state is EXACT, residual is
+elsewhere.** Dumps and the batch=1 forward now run immediately after the
+rollback, against an eager reference at the same position:
+
+```
+kda[0].S checksum=-2.330484174e-2   EAGER ssm[0]=-2.3304841743e-2
+sc[0]   checksum=-1.905085101e0     EAGER conv[0]=-1.9050851008e0
+ELEM KDA S (graph vs eager@pos5):      n=786432 ndiff=0 max_abs=0.000000e0
+ELEM ShortConv (graph vs eager@pos5):  n=30720  ndiff=0 max_abs=0.000000e0
+batch=1 after rollback (pos=5): max_diff=2.039040904e-3  -> FAILED
+```
+
+So the layer correspondence is proven (element-wise zero diff) and the
+rollback restores both recurrent buffers EXACTLY. The remaining 2.04e-3 is in
+the KV/attention path of the batch=1 forward, not the recurrent restore. Next
+discriminator: after the rollback, overwrite the KV row at `base_pos+1` (the
+rejected draft row, logically excluded by `layer_totals=5`) and see whether the
+diff changes - that distinguishes "the batch=1 kernel attends a row it should
+not" from a stale session KV length (the session mirror was only pos-synced,
+not len-synced).
+
+**KV-row poison discriminator did not execute (2026-12-02).** The test now
+zeroes the KV row at `base_pos+1` after the rollback and re-runs the batch=1
+forward, but no `KV row@5`/`poisoned` line appears: `buffers.k_arena.first()`
+is absent or its `copy_to_host` fails in this synthetic config (4 layers,
+full_attention_interval=2 - layer 0 is not full attention). The batch=1
+max_diff stayed 2.039040904e-3, which proves nothing because nothing was
+poisoned. Next: index a full-attention layer's arena (or the session's
+`k_device`) and poison the row there.
+
+**Retry on a full-attention layer (2026-12-02): still no arena.** Selecting the
+first non-empty `k_arena` entry (instead of layer 0) also printed no `KV row@5`
+line, so in this synthetic config the graph KV arenas are empty/absent and the
+poison cannot be applied there. The batch=1 max_diff is unchanged at
+2.039040904e-3 (again: nothing was poisoned, so this is not evidence). Next:
+poison the session's `k_device`/`v_device` for a full-attention layer, or
+instrument the batch=1 attention launch's kv_len argument directly.
+
+**Session KV mirror probe (2026-12-02): no device KV in this config either.**
+The test now looks for a session layer cache with `k_device.is_some()` and
+prints its pos/len/bytes; no line was printed, so the tiny synthetic model
+keeps KV in the host `k_cache` vector, not `k_device`. The poison/mirror
+discriminator therefore needs to read `k_cache.len()` (host) or instrument the
+attention launch's kv_len directly - neither is done yet. The batch=1
+max_diff remains 2.039040904e-3; S/ShortConv remain element-wise exact.
+
+**Session host-KV probe (2026-12-02): the session mirror IS stale.**
+`session layer0: pos=2 k_cache_host_len=0 k_device_bytes=None` while the graph
+is at pos 5 with layer_totals 5. So the "stale session KV length mirror" branch
+is confirmed for the session's cache - the batch=1 forward is fed a mirror that
+never saw the spec steps. The residual is only 2.04e-3 because most of the
+forward routes through the graph; the mirror still leaks into part of the path.
+Next: find which buffer the batch=1 attention actually reads (graph arena vs
+session mirror) and sync the session mirror (pos + host KV) after the rollback.
+
+### Attributed: the 2.04e-3 was the stale session KV mirror, not the rollback (2026-12-02)
+
+The batch=1 probe now runs through the GRAPH (`run_m2_graph_step` with one
+token) instead of the eager session, because after graph seeding the eager
+session's device KV has been released (`k_device=None`, `k_cache_host_len=0`)
+while the graph owns the KV arena. Release build, default Q8_1 arena:
+
+```
+[m-row-parity] M=2 after rollback: session_pos=2 graph_pos=5 graph_batch=2 ckpt=true
+[m-row-parity] M=2 layer_totals[0]=[5, 5]
+[m-row-parity] M=2 kda[0].S checksum=-2.330484174e-2 bytes=3145728
+[m-row-parity] M=2 sc[0] checksum=-1.905085101e0 bytes=122880
+[m-row-parity] M=2 EAGER ref @pos=5: ssm[0]=(-0.023304841743227302, 3145728) conv[0]=(-1.9050851007923484, 122880)
+[m-row-parity] M=2 ELEM KDA S (graph vs eager@pos5): n=786432 ndiff=0 max_abs=0.000000e0
+[m-row-parity] M=2 ELEM ShortConv (graph vs eager@pos5): n=30720 ndiff=0 max_abs=0.000000e0
+[m-row-parity] M=2 batch=1 after rollback (pos=5): max_diff=3.725290298e-9
+```
+
+Findings:
+
+- **Layer correspondence is now proven for layer 0**: `buffers.kda[0].state`
+  and `caches[0].ssm_state_dev` agree element-wise (`ndiff=0`), as do
+  `sc_state[0]` and `conv_state_dev`. The earlier caveat is retracted.
+- **The rollback state is bit-exact.** Both KDA `S` and ShortConv match the
+  eager reference exactly, so the reject path restores the right buffers.
+- **The batch=1 residual drops from 2.039e-3 to 3.725e-9** once the forward
+  reads the graph's KV instead of the empty session mirror. The remaining
+  3.7e-9 is graph-vs-eager kernel reduction order (stable across f32 and Q8_1
+  arenas), not a state error. The bitwise assert was replaced with a 1e-6
+  bound. The run also zeroes the rejected KV row before the forward; the diff
+  stays at 3.7e-9, which implies the kernel does not attend that row (an
+  attended zeroed row would move the output far more) - inferred, not an
+  unpoisoned A/B.
+- So the index-38 production divergence is NOT explained by a bad rollback of
+  recurrent state. Remaining candidates are the KV rows themselves and the
+  session/graph position bookkeeping around the reject.
+
+### M=4 fault ROOT-CAUSED and FIXED (2026-12-02)
+
+The M=4 leg of `qwen35_m_row_parity` faulted in
+`grim_qkv_attention_dev_q81_splitk` (page-not-present, GPU node-1). The
+committed HEAD version of the test faults the same way, while M=2 passes, so it
+predated the extended test.
+
+Bisect: `GRIM_KDA_ROWWISE_ATTN=0` -> no fault, M=4 rows bitwise 0;
+`GRIM_Q81_ATTN_SPLITK=0` -> no fault. The per-row attention launch (WI-2) is
+`seq_len=1, batch=1`, which is exactly the split-K kernel's entry condition.
+
+Root cause: `attn_kvlen_step0` was allocated with `alloc_gpu` and NEVER
+initialized, while `layer_totals` is explicitly zeroed at allocation. The
+pre-capture warmup forward executes the per-row launches before any replay
+writes `attn_kvlen_step0` (only `forward_replay_q` writes `pos+1`), so row 1's
+`kv_seq_len = total_dev[0] + steps` was garbage-huge (row 0 read the zeroed
+`layer_totals` and was fine). The kernel then read past the KV arena. M=2 only
+survived because recycled pool bytes happened to be small; M=4's split-K
+scratch allocation changed the pool history.
+
+Fix: zero `attn_kvlen_step0` at allocation, same as `layer_totals`
+(`decode_graph_buffers.rs`).
+
+Two follow-on M=4 issues found in the same run:
+
+- The rowwise attention launch loop is hardcoded to TWO rows
+  (`for t in 0..2`) but its guard was `batch >= 2`; at M=4 rows 2/3 kept the
+  previous launch's output (measured 2e-3 vs eager). The guard is now
+  `batch == 2` (the launch pair only carries two kv lengths).
+- `commit_graph_spec_state` fail-loud rejects batch 4 ("expected M=2 verify
+  batch"), by design (MTP depth 1). The test now runs the
+  follow/commit/rollback flow for M=2 only; M=4 is a row-parity check.
+
+After the fixes the whole test is green: M=2 rows 0/1 and follow bitwise 0,
+post-rollback state bit-exact, and M=4 rows 0-3 all bitwise 0.
+
+### Index-38 (now index-313) divergence ATTRIBUTED: eager fallback after KV adoption (2026-12-02)
+
+Reproduced with the exact prompt recovered from the prior session's logs (the
+detokenized `mtp_on_1k.log` prompt, 2608/2609 tokens), 27B Q4_K_M, raw mode,
+rp 1.1, 1024 tokens, `GRIM_MTP=on`, vs the same run with `GRIM_MTP=off`.
+
+Instrumentation (`GRIM_REJECT_DUMP=1`): at every reject, the graph's
+`current_pos`/`layer_totals[3]`/`attn_kvlen_step0[3]` and the FNV hash of KV
+rows `base_pos` and `base_pos+1`, before and after the rollback; the session's
+`current_pos`, KV length and layer-3 cache state; and the same values after
+`advance_pos`.
+
+Findings:
+
+- **The rollback is correct.** e.g. before `pos=2919 lt[3]=2921 kv0[3]=2920`,
+  after `pos=2920 lt[3]=2920 kv0[3]=2920` (lt = base+1 as designed), and the KV
+  rows at `base_pos`/`base_pos+1` are UNCHANGED by the rollback. So neither the
+  KV rows nor the position bookkeeping go wrong inside the rollback.
+- **The divergence starts exactly at the EMA-disable step.** `mtp-auto`
+  fired at index 313; the token stream matches MTP-off up to index 312 and
+  then the MTP-on arm loops (`271,67,271,67,...`).
+- **Root cause: the eager fallback has no KV.** At that reject:
+  `session cache[3]: pos=2608 k_dev=false v_dev=false k_host_len=0` while the
+  graph is at `pos=2919`. Zero-copy adoption moved the KV arenas out of the
+  session into the graph, and `drafting_disabled` then routes decode to
+  `self.target.forward(session, ...)` (eager). With `GRIM_KEEP_EAGER_KV=1` the
+  session keeps a *stale* copy instead (diverges differently, emitting a
+  template end token), which is equally invalid.
+- **Fix:** do not disable drafting while the M=2 graph serves decode
+  (`!use_m2_graph` guard). Verified: the 1024-token stream is now identical to
+  MTP-off for all 1243 emitted tokens (no diff). Cost: the low-acceptance
+  regime stays on the spec path (90.7 ms/token, 1.63 tok/step, S < 1) instead
+  of the (broken) eager fallback. The proper follow-up is an M=1 graph replay
+  fallback so the EMA can still save compute.
+
+This supersedes the "reject/rollback path" hypothesis: the reject itself is
+clean; the bug is the decode-path switch that follows it.
+
+### Gate (2) sampling audit (2026-12-02, code-level; chi-square not yet run)
+
+The verify formula is implemented: `verify_accepted_count` computes
+`q = softmax(draft_logits)`, accepts with `u <= min(1, p/q)`, and on rejection
+samples from `max(0, p - q)` (speculative_wrapper.rs:939-968). But the standard
+scheme's guarantee assumes the draft token was SAMPLED from `q`, and it is not:
+
+- `draft_nextn_one` picks the draft with `argmax_last_logits`
+  (qwen35.rs:3662) - a deterministic point mass, not a draw from `q`.
+- The chained-draft verify passes the target logits as BOTH `p` and `q`
+  (`verify_accepted_count(&batched_logits, &batched_logits, ...)`,
+  speculative_wrapper.rs:1610), so `min(1, p/q) = 1` and the deterministic
+  draft is always accepted.
+
+With a deterministic proposal the output distribution is not `p`, so
+non-greedy speculative MTP is NOT lossless as implemented. Greedy verification
+is exact and unaffected. Until a sampled proposal (with the same
+temperature/top-k/top-p truncation as the target) is implemented, the safe
+gate for sampling mode is to not draft when `!session.sampling_greedy()`.
+
+### Gate (1) lossless-greedy sweep: PASS (2026-12-02)
+
+5 prompts x 1024 tokens, 27B Q4_K_M, raw, rp 1.1, greedy, KV cap 32768,
+MTP on vs off, token streams diffed in order (extra MTP bonus token past
+`max_tokens` ignored):
+
+| prompt | prompt tokens | on/off emitted | first diff | S (off/on ms/tok) |
+|---|---|---|---|---|
+| MOSFET (reconstructed) | 2601 | 1287 / 1286 | none | 1.28x (44.31 / 56.55) |
+| distributed systems | 1844 | 1354 / 1354 | none | 1.23x (45.79 / 56.17) |
+| compilers | 1956 | 1718 / 1718 | none | 1.28x (44.12 / 56.28) |
+| cell biology | 2109 | 1580 / 1580 | none | 1.31x (43.56 / 56.87) |
+| history of science | 2632 | 1025 / 1024 | none | 1.16x (49.56 / 57.53) |
+
+A sixth prompt (merge-sort) stopped at 16 tokens (EOS) in both arms and is
+excluded from the >=1k requirement. None of these five prompts hit the
+EMA-disable branch; that branch is covered separately by the exact recovered
+prompt (the 1243-token identical run above). So gate (1) passes and the fixed
+branch is covered.
+
+### Gate (2) sampling: closed by NOT speculating in sampling mode (2026-12-02)
+
+The audit above shows non-greedy speculation is not lossless as implemented
+(deterministic argmax proposal). `predict_multi_after_forward` now returns an
+empty draft when `!session.sampling_greedy()`, so sampling decodes plainly and
+matches non-spec by construction. Verified in a 32-token temp=0.7 run:
+1.00 tok/step, zero `mtp-verify`/`spec-commit` lines. If sampling-mode
+speculation is ever re-enabled with a sampled proposal, the chi-square gate
+from the plan is still required.
+
+### 2d guard: M=1 graph replay fallback (2026-12-02)
+
+The EMA-disable guard was restored (`!use_m2_graph` removed) and the disabled
+path now serves plain decode with a batch=1 replay of the M=2 graph
+(`plain_step_after_draft_disable`), advancing the session position by one.
+Eager is only used when no graph is attached.
+
+Low-acceptance repro (exact recovered prompt, 1024 tokens, MTP on):
+`[mtp-auto] ... disabling drafting` fires, then the stream is IDENTICAL to
+MTP-off for all 1243 tokens, and decode is **53.65 ms/token vs 56.65 off
+(S = 1.056x >= 1)** - previously the eager fallback looped, and with drafting
+kept on it was 90.7 ms/token (S < 1). The batch=1 capture at the disable step
+is included in that average.
+
+### a_min derivation from measurements (2026-12-03, Open Q2 input)
+
+Per-step cost with speculation is dominated by the fixed M=2 verify + draft,
+not by how many drafts survive: the high-acceptance sweep runs cost
+~74.6 ms/step at 1.69 tok/step, while plain decode is ~56.6 ms/token. Break-even
+acceptance is therefore about `74.6/56.6 - 1 = 0.32` - below it a speculative
+step is slower than decoding the same tokens plainly. The current floor of
+0.300 is at that break-even (slightly permissive); with the M=1 graph fallback
+the disable itself is cheap (S = 1.056 in the low-acceptance repro), so the
+floor only decides when to stop paying verify cost. Recommendation: keep 0.300.
+
+`auto` mode validated on the 27B (loads nextn, drafts). It could NOT be
+validated on an MTP-less model: `GRIM_MTP=auto` and `GRIM_MTP=off` both crash
+(SIGSEGV) on LFM2.5-230M after "decode-graph: KV seed failed ... eager
+fallback" - a pre-existing LFM2 decode-graph/eager-KV defect, unrelated to MTP.
+
+### GRIM_MTP default flipped to `auto` (2026-12-03)
+
+Decision: global default `off` -> `auto` (qwen35_mtp_mode and the CLI's mtp_mode
+resolver); `a_min` stays 0.300 (measured break-even ~0.32). The >=128k LONGCTX
+profile still pins `GRIM_MTP=off` until a long-context lossless gate - its
+comment says to flip only after that gate is green, and gate (1) was run at
+~2k context, not >=128k.
+
+Re-verified under the new default:
+- 27B, exact recovered prompt, 1024 tokens: auto loads nextn and the stream is
+  identical to MTP-off (1243/1243), 53.54 vs 56.65 ms/token (S = 1.058x).
+- grim-cli tests 240/240, grim-speculative tests unchanged.
+- 5-prompt sweep re-run under the default: all five (p1/p2/p4/p5/p6)
+  identical to the recorded MTP-off streams (first_diff=none; 1286/1354/
+  1718/1580/1024 tokens).
