@@ -883,3 +883,19 @@ To close p2 and flip back:
 
 Sampling mode stays out of speculation until it has its own losslessness
 test.
+
+### Context scaling of MTP decode (2026-12-03, p4 repeated to length)
+
+27B Q4_K_M, greedy, rp 1.1, KV cap 32768, paired same-session on/off runs,
+token-traced streams diffed:
+
+| prompt tokens | on ms/tok | off ms/tok | S | tok/step | TTFT on/off |
+|---|---|---|---|---|---|
+| 2981 | 54.98 | 58.47 | 1.06 | 1.12 | 8.17 / 7.80 s |
+| 11939 | 70.17 | 100.03 | 1.43 | 1.94 | 32.96 / 31.65 s |
+| 23322 | 54.30 | 67.93 | 1.25 | 1.78 | 71.25 / 68.06 s |
+
+Token streams are identical at all three sizes. The speedup does not collapse
+with context (S 1.06-1.43), but acceptance is prompt-dependent and a single
+prompt per size is weak evidence. TTFT is ~3-5% HIGHER with MTP at every size
+(draft load + per-step overhead), not lower.
