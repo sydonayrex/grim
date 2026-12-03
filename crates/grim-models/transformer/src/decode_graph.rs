@@ -7745,6 +7745,42 @@ impl Qwen35 {
             grim_tensor::dtype::DType::F32,
         )?;
         dev.copy_slice_into(cloned.as_ref(), logits_dev, 0, batch * vocab)?;
+        // Per-layer input dump for the M=2 vs M=1 bisect: layer_input[l] holds
+        // [batch, hidden] for BOTH rows after the batched replay (and the
+        // logits copy above is ordered on this stream), so the files are
+        // directly comparable against the batch-1 decode dump keyed by pos.
+        if let Ok(dir) = std::env::var("GRIM_M2_LAYER_DUMP") {
+            use grim_tensor::BackendStorage as _;
+            let _ = std::fs::create_dir_all(&dir);
+            let dump = |name: &str, buf: &grim_backend_rocm::RocmStorage| {
+                let n: usize = buf.shape().elem_count();
+                if n == 0 {
+                    return;
+                }
+                if let Some(p) = buf.device_ptr() {
+                    let mut host = vec![0f32; n];
+                    unsafe {
+                        let _ = grim_backend_rocm::hipMemcpy(
+                            host.as_mut_ptr() as *mut std::ffi::c_void,
+                            p as *const std::ffi::c_void,
+                            n * 4,
+                            grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                        );
+                    }
+                    let path = format!("{dir}/p{pos:06}_{name}.bin");
+                    if let Ok(mut f) = std::fs::File::create(&path) {
+                        use std::io::Write as _;
+                        for x in &host {
+                            let _ = f.write_all(&x.to_le_bytes());
+                        }
+                    }
+                }
+            };
+            for (l, buf) in g.buffers.layer_input.iter().enumerate() {
+                dump(&format!("layer{l:03}"), buf);
+            }
+            dump("head_input", &g.buffers.head_input);
+        }
         Ok(Some(grim_tensor::Tensor::new(
             std::sync::Arc::from(cloned),
             grim_tensor::Shape::new(vec![batch, vocab]),

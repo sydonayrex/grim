@@ -1175,6 +1175,42 @@ fn try_graph_decode_step(
             }
         }
     }
+    // Reference-arm per-layer input dump (batch-1 decode), keyed by position:
+    // p{pos}_layer{l}.bin holds [1, hidden]; the M=2 dump holds [2, hidden] at
+    // the same key, so row r is the r-th hidden slice.
+    if let Ok(dir) = std::env::var("GRIM_M2_LAYER_DUMP") {
+        use grim_tensor::BackendStorage as _;
+        let _ = std::fs::create_dir_all(&dir);
+        let pos = g.buffers.current_pos.saturating_sub(1);
+        let dump = |name: &str, buf: &grim_backend_rocm::RocmStorage| {
+            let n: usize = buf.shape().elem_count();
+            if n == 0 {
+                return;
+            }
+            if let Some(p) = buf.device_ptr() {
+                let mut host = vec![0f32; n];
+                unsafe {
+                    let _ = grim_backend_rocm::hipMemcpy(
+                        host.as_mut_ptr() as *mut std::ffi::c_void,
+                        p as *const std::ffi::c_void,
+                        n * 4,
+                        grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                    );
+                }
+                let path = format!("{dir}/p{pos:06}_{name}.bin");
+                if let Ok(mut f) = std::fs::File::create(&path) {
+                    use std::io::Write as _;
+                    for x in &host {
+                        let _ = f.write_all(&x.to_le_bytes());
+                    }
+                }
+            }
+        };
+        for (l, buf) in g.buffers.layer_input.iter().enumerate() {
+            dump(&format!("layer{l:03}"), buf);
+        }
+        dump("head_input", &g.buffers.head_input);
+    }
     if m1_early_adopt {
         // WI-2 verify-in-CLI: greedy MTP verify on the adopted M=1 graph.
         let sampler = sampling_params.into_sampler(seed);
