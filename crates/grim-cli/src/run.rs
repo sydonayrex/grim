@@ -1157,6 +1157,24 @@ fn try_graph_decode_step(
             g.buffers.current_pos, token_id, sc4, kd4
         );
     }
+    // Reference-arm logits dump, keyed by the position just processed, so the
+    // MTP-off rows can be compared in floats against the M=2 verify rows
+    // (GRIM_MTP_LOGITS_PREFIX on the speculative path: p{pos}.r0 = row after
+    // the token at pos, p{pos}.r1 = row after the draft at pos+1).
+    if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
+        if let Ok(flat) = g.read_logits_f32() {
+            if flat.len() >= vocab {
+                let pos = g.buffers.current_pos.saturating_sub(1);
+                let path = format!("{prefix}.p{pos:06}.r0.bin");
+                if let Ok(mut f) = std::fs::File::create(&path) {
+                    use std::io::Write as _;
+                    for x in &flat[flat.len() - vocab..] {
+                        let _ = f.write_all(&x.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
     if m1_early_adopt {
         // WI-2 verify-in-CLI: greedy MTP verify on the adopted M=1 graph.
         let sampler = sampling_params.into_sampler(seed);
