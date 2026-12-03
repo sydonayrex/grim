@@ -1,6 +1,9 @@
 //! Known-Answer Tests (KAT) and backend parity verification.
 //! Multi-format numerical parity tests across CPU, ROCm, and CUDA backends.
 
+pub mod logprob_diag;
+pub mod witness;
+
 use grim_quant::QuantFormat;
 
 /// List of standard quantized formats tested in the parity matrix.
