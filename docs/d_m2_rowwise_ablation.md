@@ -950,3 +950,30 @@ Rule-of-three bound: <~1.5% per run (95%). The contention and
 sync-everything stress variants from the owner's plan were NOT included
 (the GPU was otherwise idle), so the default flip still needs the owner's
 go or those variants.
+
+### Matched llama.cpp baseline at 4k (2026-12-03)
+
+Same GGUF (sha256 322e194ff797...3482), same 4k prompt, temp 0, rp 1.1,
+-ngl 99, n=32:
+
+| engine | generation | prompt processing |
+|---|---|---|
+| llama.cpp b12128 | 18.5 tok/s | 959.5 tok/s |
+| grim, MTP off | 17.1 tok/s (58.38 ms/tok) | ~400 tok/s (TTFT ~10 s) |
+
+The earlier "21.36 vs 15.44" figures did NOT reproduce under matched settings;
+use these. Grim is ~7.5% behind llama.cpp on decode and ~2.4x behind on
+prefill. The prefill gap is the larger one.
+
+### GRIM_SPLIT_LAYERS sweep at 4k (single runs, 2026-12-03)
+
+| split | ms/token |
+|---|---|
+| 32,32 (current) | 58.38 |
+| 40,24 | **56.25** |
+| 44,20 | 84.25 (GTT spill) |
+| 47,17 | 83.37 (GTT spill) |
+| 24,40 | 59.50 |
+
+40,24 is ~3.6% faster than 32,32; placing more than ~40 layers on dev0 spills
+to GTT and is much worse. Single runs - needs medians before any default.
