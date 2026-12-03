@@ -159,12 +159,44 @@ impl NativeMtp for Qwen35MtpAdapter {
         // Trunk seed is post-output_norm hidden (`h_nextn`-equivalent, llama.cpp qwen3next /
         // Strata normed-seed contract); nextn applies its own enorm/hnorm in forward_step.
         // TODO(gpu-verify): confirm acceptance/identity on clean sequential GPUs.
-        let (tokens, step_logits) = qwen.predict_nextn_draft(
+        let (mut tokens, step_logits) = qwen.predict_nextn_draft(
             bonus_token,
             &h_prev,
             bonus_pos.saturating_add(1),
             depth,
         )?;
+
+        // A/B lever (GRIM_MTP_DRAFT_PENALTY=1): the draft head argmaxes RAW
+        // logits while the target samples under `repeat_penalty`, so the draft
+        // can propose a token the target then penalizes away. Re-argmax each
+        // draft row after applying the same penalty over the same history
+        // convention as the verify (generated + bonus + drafts[..row]).
+        if std::env::var("GRIM_MTP_DRAFT_PENALTY").as_deref() == Ok("1")
+            && !tokens.is_empty()
+            && vocab_size > 0
+        {
+            let rp = session.repeat_penalty();
+            if rp != 1.0 {
+                let mut hist: Vec<u32> = session.generated_history().to_vec();
+                hist.push(bonus_token);
+                for (i, logits) in step_logits.iter().enumerate() {
+                    if let Ok(v) = logits.to_vec_f32() {
+                        if v.len() >= vocab_size {
+                            let row = &v[v.len() - vocab_size..];
+                            let pen = grim_tensor::apply_repeat_penalty(row, rp, &hist);
+                            let (best, _) = pen.iter().enumerate().fold(
+                                (0usize, f32::NEG_INFINITY),
+                                |(bi, bv), (j, &x)| if x > bv { (j, x) } else { (bi, bv) },
+                            );
+                            tokens[i] = best as u32;
+                        }
+                    }
+                    if let Some(t) = tokens.get(i) {
+                        hist.push(*t);
+                    }
+                }
+            }
+        }
 
         if tokens.is_empty() {
             return Ok(DraftBlock {
