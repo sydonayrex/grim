@@ -4553,10 +4553,14 @@ impl Qwen35Block {
                         if t == 0 {
                             m2_dump_slot(9, &buffers.attn_q_row_scratch[base + t], n_q)?;
                         }
+                        // The kernel computes total = *total_dev + steps. With
+                        // steps=1 each launch must supply one less: row0 base
+                        // (layer_totals, pre-bump) and row1 base+1
+                        // (attn_kvlen_step0).
                         let kv_src: &RocmStorage = if t == 0 {
-                            &buffers.attn_kvlen_step0[layer_idx]
-                        } else {
                             &buffers.layer_totals[layer_idx]
+                        } else {
+                            &buffers.attn_kvlen_step0[layer_idx]
                         };
                         grim_backend_rocm::launch_qkv_attention_dev_batch_q81(
                             dev,
@@ -4604,11 +4608,9 @@ impl Qwen35Block {
                     }
                     eprintln!("[rowwise-graph] attn2 layer {layer_idx} rows=2 launches={launches}");
                 } else {
-                let kv_src: &RocmStorage = if steps == 1 {
-                    &buffers.attn_kvlen_step0[layer_idx]
-                } else {
-                    &buffers.layer_totals[layer_idx]
-                };
+                // The kernel adds `steps` to this value, so layer_totals
+                // (pre-bump base) yields exactly base+steps live rows.
+                let kv_src: &RocmStorage = &buffers.layer_totals[layer_idx];
                 grim_backend_rocm::launch_qkv_attention_dev_batch_q81(
                     dev,
                     &buffers.q_head_buf[layer_idx],
