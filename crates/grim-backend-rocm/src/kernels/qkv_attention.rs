@@ -154,6 +154,12 @@ pub enum KvArenaFormat {
     /// per-element width is the non-uniform 67/128 ≈ 0.523 (codes + inline
     /// scale/zero amortized over the group).
     WhiteCrow,
+    /// FWHT + Lloyd-Max 4-bit KV quantization (`grim_kvq_lloyd_*`, KVQ-1..3).
+    Kv4,
+    /// FWHT + Lloyd-Max 5-bit KV quantization (`grim_kvq_lloyd_*`, KVQ-1..3).
+    Kv5,
+    /// FWHT + Lloyd-Max 6-bit KV quantization (`grim_kvq_lloyd_*`, KVQ-1..3).
+    Kv6,
 }
 
 impl KvArenaFormat {
@@ -171,6 +177,19 @@ impl KvArenaFormat {
             KvArenaFormat::Int4 => 0.5,
             KvArenaFormat::Int2V4 => 0.375,
             KvArenaFormat::WhiteCrow => 67.0 / 128.0,
+            KvArenaFormat::Kv4 => 36.0 / 64.0,
+            KvArenaFormat::Kv5 => 44.0 / 64.0,
+            KvArenaFormat::Kv6 => 52.0 / 64.0,
+        }
+    }
+
+    /// Returns `Some(4 | 5 | 6)` for FWHT+Lloyd-Max KVQ formats, `None` otherwise.
+    pub fn kvq_lloyd_bits(self) -> Option<u32> {
+        match self {
+            KvArenaFormat::Kv4 => Some(4),
+            KvArenaFormat::Kv5 => Some(5),
+            KvArenaFormat::Kv6 => Some(6),
+            _ => None,
         }
     }
 
@@ -187,7 +206,10 @@ impl KvArenaFormat {
             | KvArenaFormat::K8V4
             | KvArenaFormat::Int4
             | KvArenaFormat::Int2V4
-            | KvArenaFormat::WhiteCrow => true,
+            | KvArenaFormat::WhiteCrow
+            | KvArenaFormat::Kv4
+            | KvArenaFormat::Kv5
+            | KvArenaFormat::Kv6 => true,
         }
     }
 
@@ -203,7 +225,14 @@ impl KvArenaFormat {
     pub fn graph_kernel_pair(self) -> bool {
         matches!(
             self,
-            KvArenaFormat::Q8_1 | KvArenaFormat::K8V4 | KvArenaFormat::Int8 | KvArenaFormat::Int4 | KvArenaFormat::WhiteCrow
+            KvArenaFormat::Q8_1
+                | KvArenaFormat::K8V4
+                | KvArenaFormat::Int8
+                | KvArenaFormat::Int4
+                | KvArenaFormat::WhiteCrow
+                | KvArenaFormat::Kv4
+                | KvArenaFormat::Kv5
+                | KvArenaFormat::Kv6
         )
     }
 }
@@ -227,6 +256,10 @@ pub fn parse_kv_arena_env(v: &str) -> Option<KvArenaFormat> {
         "int2v4" | "i2v4" | "k2v4" => Some(KvArenaFormat::Int2V4),
         // WhiteCrow u4 group-128 OSTQuant (sudot8-friendly on RDNA3/4).
         "whitecrow" | "w4a4" => Some(KvArenaFormat::WhiteCrow),
+        // KVQ-2: FWHT + Lloyd-Max 4/5/6-bit KV quantization.
+        "kv4" => Some(KvArenaFormat::Kv4),
+        "kv5" => Some(KvArenaFormat::Kv5),
+        "kv6" => Some(KvArenaFormat::Kv6),
         _ => None,
     }
 }
