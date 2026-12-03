@@ -102,6 +102,12 @@ pub const KV_ARENA_BITS_WHITECROW: u32 = 67;
 pub const KV_ARENA_BITS_Q8_1: u32 = 36;
 pub const KV_ARENA_BITS_K8V4: u32 = 84;
 
+/// Slots per layer in `DecodeGraphBuffers::m2_dump` (M=2 bisect copies).
+/// Order is fixed by the writer in `decode_graph.rs` (forward_graph_...):
+/// 0 norm out, 1 q pre-norm, 2 q post-qk-norm, 3 q post-rope, 4 k post-qk-norm,
+/// 5 k post-rope, 6 v projection, 7 attention out (pre gate), 8 wo out.
+pub const M2_DUMP_SLOTS: usize = 9;
+
 /// Spec §Phase 1: owns all decode intermediates at fixed addresses.
 /// Allocated once at model load, never freed until unload.
 /// `batch` parameterizes all per-step slots as `[batch, dim]` so the same
@@ -298,6 +304,12 @@ pub struct DecodeGraphBuffers {
     pub attn_kvlen_step0: Vec<RocmStorage>,
     pub attn_q_row_scratch: Vec<RocmStorage>,
     pub attn_out_row_scratch: Vec<RocmStorage>,
+    /// M=2 bisect copies (flat `num_layers * M2_DUMP_SLOTS`, layer-major):
+    /// per-layer `[batch, dump_w]` snapshots of one full-attention layer's
+    /// internals, copied right after each op so shared scratch can be read
+    /// back per layer after replay. Allocated only when `GRIM_M2_LAYER_DUMP`
+    /// is set; empty otherwise (all users loop over it).
+    pub m2_dump: Vec<RocmStorage>,
     /// GRAVE Phase 4: per-layer GDN-2 buffers (`None` for softmax layers).
     /// Filled by [`DecodeGraphBuffers::allocate_gdl_layer`] — never inside
     /// capture (the Taylor-default H2D uploads + sync live there).
@@ -640,6 +652,7 @@ impl DecodeGraphBuffers {
         for s in &mut self.activated_buf { set_b(s); }
         for s in &mut self.act_q81_buf { set_b(s); }
         for s in &mut self.fused_qkv_out { set_b(s); }
+        for s in &mut self.m2_dump { set_b(s); }
         set_b(&mut self.head_input);
         if let Some(ho) = std::sync::Arc::get_mut(&mut self.head_output) {
             set_b(ho);
@@ -975,6 +988,15 @@ impl DecodeGraphBuffers {
         let mut attn_kvlen_step0 = Vec::with_capacity(num_layers);
         let mut attn_q_row_scratch = Vec::with_capacity(num_layers * 2);
         let mut attn_out_row_scratch = Vec::with_capacity(num_layers * 2);
+        // M=2 bisect copies: only under the probe env, so production runs
+        // allocate nothing.
+        let m2_dump_enabled = std::env::var_os("GRIM_M2_LAYER_DUMP").is_some();
+        let m2_dump_w = hidden_size.max(n_attn_out).max(n_k).max(n_v);
+        let mut m2_dump = Vec::with_capacity(if m2_dump_enabled {
+            num_layers * M2_DUMP_SLOTS
+        } else {
+            0
+        });
         let mut k_arena = Vec::with_capacity(num_layers);
         let mut v_arena = Vec::with_capacity(num_layers);
         let tiering = std::env::var("GRIM_KV_TIER").ok().as_deref() == Some("1");
@@ -1239,6 +1261,16 @@ impl DecodeGraphBuffers {
                     &l_dev.allocator,
                     l_dev.ordinal,
                 )?);
+            }
+            if m2_dump_enabled {
+                for _ in 0..M2_DUMP_SLOTS {
+                    m2_dump.push(RocmStorage::alloc_gpu(
+                        &Shape::new(vec![batch, m2_dump_w]),
+                        dt.clone(),
+                        &l_dev.allocator,
+                        l_dev.ordinal,
+                    )?);
+                }
             }
             let u32dt = DType { arith: ArithType::U32, storage: grim_tensor::Storage::Native };
             attn_kvlen_step0.push(RocmStorage::alloc_gpu(
@@ -1707,6 +1739,7 @@ impl DecodeGraphBuffers {
             attn_kvlen_step0,
             attn_q_row_scratch,
             attn_out_row_scratch,
+            m2_dump,
             gdl: (0..num_layers).map(|_| None).collect(),
             kda: (0..num_layers).map(|_| None).collect(),
             wc_split_pm: Vec::new(),
