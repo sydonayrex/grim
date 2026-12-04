@@ -2,6 +2,33 @@
 
 /// HIP source for `grim_wmma_gemm`.
 pub const KERNEL_SOURCE: &str = r#"
+// L2-aware grouped CTA ordering (mirrors kernels::tile_geometry::swizzle_tile).
+// Consecutive pids sweep GRIM_SWIZZLE_GROUP_M rows of the M axis before
+// advancing N, so a run of CTAs reuses the same weight tiles in L2. The
+// group_m <= 1 branch is the identity order the launchers always produced.
+#ifndef GRIM_SWIZZLE_GROUP_M
+#define GRIM_SWIZZLE_GROUP_M 8
+#endif
+
+__device__ __forceinline__ void grim_swizzle_tile(
+    unsigned int pid, unsigned int grid_m, unsigned int grid_n, unsigned int group_m,
+    unsigned int* out_m, unsigned int* out_n)
+{
+    if (group_m <= 1 || grid_m == 0 || grid_n == 0) {
+        *out_n = (grid_n == 0) ? 0 : pid % grid_n;
+        *out_m = (grid_n == 0) ? 0 : pid / grid_n;
+        return;
+    }
+    const unsigned int tiles_per_group = group_m * grid_n;
+    const unsigned int group = pid / tiles_per_group;
+    const unsigned int first_m = group * group_m;
+    const unsigned int remaining = grid_m - first_m;
+    const unsigned int group_rows = (remaining < group_m) ? remaining : group_m;
+    const unsigned int idx = pid % tiles_per_group;
+    *out_m = first_m + idx % group_rows;
+    *out_n = idx / group_rows;
+}
+
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__)
 #include <rocwmma/rocwmma.hpp>
 using namespace rocwmma;
@@ -14,9 +41,16 @@ extern "C" __global__ void grim_wmma_gemm(
     int stride_a, int stride_b, int stride_c)
 {
     // Wave Matrix Multiply-Accumulate implementation using rocWMMA.
-    // 2D grid: blockIdx.y = tile_row (M / 16), blockIdx.x = tile_col (N / 16).
-    const int tile_row = blockIdx.y;
-    const int tile_col = blockIdx.x;
+    // 2D grid: blockIdx.y = M tile, blockIdx.x = N tile; the tile decode goes
+    // through the L2-aware swizzle (identity when GRIM_SWIZZLE_GROUP_M <= 1).
+    const unsigned int grid_m = (unsigned int)((M + 15) / 16);
+    const unsigned int grid_n = (unsigned int)((N + 15) / 16);
+    const unsigned int pid = blockIdx.y * gridDim.x + blockIdx.x;
+    unsigned int tile_m = 0;
+    unsigned int tile_n = 0;
+    grim_swizzle_tile(pid, grid_m, grid_n, GRIM_SWIZZLE_GROUP_M, &tile_m, &tile_n);
+    const int tile_row = (int)tile_m;
+    const int tile_col = (int)tile_n;
 
     if (tile_row * 16 >= M || tile_col * 16 >= N) return;
 
@@ -110,8 +144,15 @@ extern "C" __global__ void grim_wmma_gemm_b_transposed(
     int M, int N, int K,
     int stride_a, int stride_b_col, int stride_c)
 {
-    const int tile_row = blockIdx.y;
-    const int tile_col_base = blockIdx.x * 2; // 2 tiles of 16 along N
+    // Tile decode through the L2-aware swizzle; 2 tiles of 16 along N per CTA.
+    const unsigned int grid_m = (unsigned int)((M + 15) / 16);
+    const unsigned int grid_n = (unsigned int)((N + 31) / 32);
+    const unsigned int pid = blockIdx.y * gridDim.x + blockIdx.x;
+    unsigned int tile_m = 0;
+    unsigned int tile_n = 0;
+    grim_swizzle_tile(pid, grid_m, grid_n, GRIM_SWIZZLE_GROUP_M, &tile_m, &tile_n);
+    const int tile_row = (int)tile_m;
+    const int tile_col_base = (int)tile_n * 2; // 2 tiles of 16 along N
 
     if (tile_row * 16 >= M || tile_col_base * 16 >= N) return;
 
@@ -234,13 +275,20 @@ extern "C" __global__ void grim_wmma_gemm_b_transposed_rdna4(
     int M, int N, int K,
     int stride_a, int stride_b_col, int stride_c)
 {
-    const int tile_row = blockIdx.y;
+    // Tile decode through the L2-aware swizzle; 4 tiles of 16 along N per CTA.
+    const unsigned int grid_m = (unsigned int)((M + 15) / 16);
+    const unsigned int grid_n = (unsigned int)((N + 63) / 64);
+    const unsigned int pid = blockIdx.y * gridDim.x + blockIdx.x;
+    unsigned int tile_m = 0;
+    unsigned int tile_n = 0;
+    grim_swizzle_tile(pid, grid_m, grid_n, GRIM_SWIZZLE_GROUP_M, &tile_m, &tile_n);
+    const int tile_row = (int)tile_m;
     const int wave_id = threadIdx.x / 32;
     const int lane_id = threadIdx.x % 32;
     // 4 tiles of 16 along N per workgroup (64 elements of N per block)
-    const int tile_col_base = blockIdx.x * 4 + wave_id * 2;
+    const int tile_col_base = (int)tile_n * 4 + wave_id * 2;
 
-    if (tile_row * 16 >= M || (blockIdx.x * 4) * 16 >= N) return;
+    if (tile_row * 16 >= M || tile_n * 64 >= (unsigned int)N) return;
 
     fragment<matrix_a, 16, 16, 16, _Float16, row_major> frag_a;
     fragment<matrix_b, 16, 16, 16, _Float16, col_major> frag_b0;
