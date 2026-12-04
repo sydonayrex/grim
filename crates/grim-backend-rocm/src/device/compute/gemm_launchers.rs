@@ -13,7 +13,11 @@ use grim_tensor::error::{Error, Result};
 use grim_tensor::{BackendStorage, Shape};
 use std::sync::Arc;
 
-use crate::device::gemm_tuning::{lookup_gemm_config_for_shape, lookup_solution_index};
+use crate::device::gemm_tuning::{
+    GemmTileConfig, lookup_gemm_config_for_shape, lookup_solution_index,
+};
+use crate::device::hardware_spec::HardwareSpec;
+use crate::kernels::tile_picker::{ShapeDims, pick_tiles_for_quant};
 use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{
@@ -2989,6 +2993,12 @@ impl RocmDevice {
             crate::autotune::ShapeClass::Decode => "grim_decode_gemm",
         };
         let tuned_split_k = self.lookup_tuned_gemm_split_k(entry, m, n, k);
+        // K-quant weights store their scales once per 256-weight super-block, so
+        // a K tile that straddles a super-block re-derives scales and reruns the
+        // boundary path on every tile. For those weights take the geometry from
+        // `pick_tiles_for_quant`, which rounds `block_k` up to the super-block.
+        // Non-K-quant weights (and shapes with an offline-tuned split) keep the
+        // static table exactly as before.
         let tile_config = match tuned_split_k {
             Some(split_k) => {
                 let mut cfg =
@@ -2996,7 +3006,26 @@ impl RocmDevice {
                 cfg.split_k = split_k;
                 cfg
             }
-            None => lookup_gemm_config_for_shape(m, n, k, self.props.wavefront_size, shape_class),
+            None => match kquant_superblock_tag(&b_storage.dtype.storage) {
+                Some(type_tag) => {
+                    let spec = self.cached_hardware_spec();
+                    let tiles = pick_tiles_for_quant(
+                        &spec,
+                        shape_class,
+                        ShapeDims::new(m as u32, n as u32, k as u32),
+                        type_tag,
+                    );
+                    GemmTileConfig {
+                        block_m: tiles.block_m,
+                        block_n: tiles.block_n,
+                        block_k: tiles.block_k,
+                        split_k: tiles.split_k,
+                    }
+                }
+                None => {
+                    lookup_gemm_config_for_shape(m, n, k, self.props.wavefront_size, shape_class)
+                }
+            },
         };
         // Offline-tuned solution_index per (M,N,K) for FP32. Falls back to 0 for [see: `examples/tune_gemm.rs`]
         let solution_index = lookup_solution_index(m, n, k, &self.gpu_target, dtype_out.arith);
@@ -4479,6 +4508,34 @@ impl RocmDevice {
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         self.matmul_op(a, b, out_shape, crate::autotune::GemmOp::LmHead)
+    }
+
+    /// Per-ordinal [`HardwareSpec`] cache. `hardware_spec()` probes HIP
+    /// (wavefront, LDS, CU count, P2P), so the tile picker must not pay that
+    /// cost on every quantized GEMM dispatch.
+    fn cached_hardware_spec(&self) -> HardwareSpec {
+        static SPECS: OnceLock<std::sync::Mutex<HashMap<usize, HardwareSpec>>> = OnceLock::new();
+        let specs = SPECS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut guard = specs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(spec) = guard.get(&self.ordinal) {
+            return spec.clone();
+        }
+        let spec = self.hardware_spec();
+        guard.insert(self.ordinal, spec.clone());
+        spec
+    }
+}
+
+/// Type tag for the K-quant schemes whose scales live on 256-weight
+/// super-blocks. Other schemes keep the pre-existing tile geometry.
+fn kquant_superblock_tag(storage: &DTypeStorage) -> Option<&'static str> {
+    match storage {
+        DTypeStorage::KQuant(grim_tensor::KQuantScheme::Q2K) => Some("q2_k"),
+        DTypeStorage::KQuant(grim_tensor::KQuantScheme::Q3K) => Some("q3_k"),
+        DTypeStorage::KQuant(grim_tensor::KQuantScheme::Q4K) => Some("q4_k"),
+        DTypeStorage::KQuant(grim_tensor::KQuantScheme::Q5K) => Some("q5_k"),
+        DTypeStorage::KQuant(grim_tensor::KQuantScheme::Q6K) => Some("q6_k"),
+        _ => None,
     }
 }
 
