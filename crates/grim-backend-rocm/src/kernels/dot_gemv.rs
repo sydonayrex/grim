@@ -1244,6 +1244,94 @@ extern "C" __global__ void grim_quantize_q8_1(
     }
 }
 
+// Q8_1 quantizer with an optional f16 mirror, for callers that need the q8_1
+// payload AND the same activation as f16 (a later GEMM's A operand) from one
+// pass over the tensor.
+//
+// The body is duplicated VERBATIM from grim_quantize_q8_1 on purpose: that
+// kernel is on the Gate D path and this source is append-only, so the existing
+// entry stays byte-identical. The q8_1 stores here are the same code in the
+// same order; the mirror store is the only addition, and it reuses `val`,
+// which is already in a register. `dst_f16 == nullptr` is a no-op and must
+// stay byte-identical to the 4-argument entry
+// (tests/quantize_q8_1_f16_mirror.rs asserts codes, scale and sum bitwise).
+__launch_bounds__(32)
+extern "C" __global__ void grim_quantize_q8_1_f16(
+    const float* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    int K,
+    int n_rows,
+    _Float16* __restrict__ dst_f16)
+{
+    const int global_blk = blockIdx.x;
+    const int n_q_blocks = K / GRIM_Q8_1_BLOCK_SIZE;
+    const int row = global_blk / n_q_blocks;
+    const int blk = global_blk % n_q_blocks;
+    if (row >= n_rows) return;
+
+    const int tid = threadIdx.x;
+    const float* row_src = src + (long long)row * K + blk * GRIM_Q8_1_BLOCK_SIZE;
+    unsigned char* row_dst = dst + (long long)row * n_q_blocks * GRIM_Q8_1_BYTES
+                                 + blk * GRIM_Q8_1_BYTES;
+
+    float val = (tid < GRIM_Q8_1_BLOCK_SIZE) ? row_src[tid] : 0.0f;
+
+    // Sequential max on lane 0 (matching CPU reference order), then broadcast.
+    float amax = __builtin_fabsf(val);
+    if (tid == 0) {
+        for (int i = 1; i < GRIM_Q8_1_BLOCK_SIZE; i++) {
+            const float v = __builtin_fabsf(row_src[i]);
+            if (v > amax) amax = v;
+        }
+    }
+    const unsigned long long shfl_mask = 0xffffffffffffffffULL;
+    amax = __shfl_sync(shfl_mask, amax, 0);
+
+    const float d = (amax > 1e-9f) ? (amax / 127.0f) : 0.0f;
+    float q_flt = (d > 0.0f) ? __builtin_roundf(val / d) : 0.0f;
+    if (q_flt > 127.0f) q_flt = 127.0f;
+    if (q_flt < -127.0f) q_flt = -127.0f;
+    signed char qi = (signed char)q_flt;
+
+    // Sequential sum on lane 0, then broadcast. Lane 0 accumulates all 32
+    // codes itself, so it starts from 0.
+    float fsum = 0.0f;
+    if (tid == 0) {
+        for (int i = 0; i < GRIM_Q8_1_BLOCK_SIZE; i++) {
+            float qi_f = (d > 0.0f) ? __builtin_roundf(row_src[i] / d) : 0.0f;
+            if (qi_f > 127.0f) qi_f = 127.0f;
+            if (qi_f < -127.0f) qi_f = -127.0f;
+            fsum += qi_f;
+        }
+    }
+    fsum = __shfl_sync(shfl_mask, fsum, 0);
+
+    if (tid == 0) {
+        // Overflow guard: clamp scale and sum to the finite half range.
+        const float d_finite = (d > 65504.0f) ? 65504.0f : d;
+        const float s_val = fsum * d;
+        const float s_finite = (s_val > 65504.0f) ? 65504.0f : ((s_val < -65504.0f) ? -65504.0f : s_val);
+        _Float16 hd = (_Float16)d_finite;
+        _Float16 hs = (_Float16)s_finite;
+        unsigned short wd, ws;
+        __builtin_memcpy(&wd, &hd, 2);
+        __builtin_memcpy(&ws, &hs, 2);
+        row_dst[0] = (unsigned char)(wd & 0xFF);
+        row_dst[1] = (unsigned char)(wd >> 8);
+        row_dst[2] = (unsigned char)(ws & 0xFF);
+        row_dst[3] = (unsigned char)(ws >> 8);
+    }
+
+    if (tid < GRIM_Q8_1_BLOCK_SIZE) {
+        ((signed char*)(row_dst + 4))[tid] = qi;
+        // Optional f16 mirror: one store from the register the q8_1 code above
+        // was derived from, instead of a second full read+write pass.
+        if (dst_f16 != nullptr) {
+            dst_f16[(long long)row * K + blk * GRIM_Q8_1_BLOCK_SIZE + tid] = (_Float16)val;
+        }
+    }
+}
+
 // SPEED-FP32-GEMV: custom FP32 matrix-vector multiply for the output projection
 // (lm_head). rocBLAS is pathologically slow at M=1 GEMV (1.45 ms for N=65536,
 // K=1024) because it dispatches a full GEMM kernel with workspace allocation and

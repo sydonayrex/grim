@@ -364,6 +364,12 @@ impl RocmDevice {
                 .ok_or_else(|| Error::Backend("cvt A: dst ptr".into()))?;
             let mut n_i = a_elems as i32;
             let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+            // Kept standalone: no quantizer produced this tensor on this path.
+            // The Q8_1 quantizer runs on the dot4 arms (m <= 63 decode, or a
+            // type with no f16 prefill arm); this conversion feeds the m >= 64
+            // f16 prefill GEMM. They are mutually exclusive branches of the
+            // same dispatch, so there is no in-register activation to mirror
+            // here. A fusion that cannot be expressed is not a fusion.
             self.launch_compute_kernel(
                 "grim_cvt_f32_f16",
                 HipDim3::new(1024, 1, 1),
@@ -389,6 +395,60 @@ impl RocmDevice {
             self.launch_rocblas_gemm_f16_f32(a_act, w_f16, out_storage, m, n, k)?;
         }
         Ok(())
+    }
+
+    /// Launch the Q8_1 activation quantizer with an optional f16 mirror.
+    ///
+    /// The mirror is written from the activation value the quantizer already
+    /// holds in a register, so a caller that needs both the q8_1 payload and
+    /// the same tensor as f16 pays one pass instead of a quantize plus a
+    /// standalone `grim_cvt_f32_f16`.
+    ///
+    /// `dst_f16 = None` passes a null mirror pointer: the kernel must then be
+    /// byte-identical to [`Self::launch_quantize_q8_1`]. The 4-argument entry
+    /// stays in place for every existing caller (its only launch site lives in
+    /// `device/compute/dot_gemv.rs`), which is why this is a second kernel
+    /// entry rather than a changed ABI.
+    pub fn launch_quantize_q8_1_f16(
+        &self,
+        src: &RocmStorage,
+        dst_q8: &RocmStorage,
+        dst_f16: Option<&RocmStorage>,
+        m: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let src_ptr = src
+            .device_ptr
+            .ok_or_else(|| Error::Backend("quantize_q8_1_f16: src has no device ptr".into()))?;
+        let dst_ptr = dst_q8
+            .device_ptr
+            .ok_or_else(|| Error::Backend("quantize_q8_1_f16: dst has no device ptr".into()))?;
+        let mut f16_ptr: u64 = match dst_f16 {
+            Some(t) => t.device_ptr.ok_or_else(|| {
+                Error::Backend("quantize_q8_1_f16: dst_f16 has no device ptr".into())
+            })?,
+            None => 0,
+        };
+        let n_q_blocks = k / 32;
+        let total_blocks = (n_q_blocks * m) as u32;
+        let grid_dim = HipDim3::new(total_blocks, 1, 1);
+        let block_dim = HipDim3::new(32, 1, 1);
+        let mut sptr = src_ptr;
+        let mut dptr = dst_ptr;
+        let mut kk = k as i32;
+        let mut mm = m as i32;
+        self.launch_compute_kernel(
+            "grim_quantize_q8_1_f16",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut sptr),
+                arg(&mut dptr),
+                arg(&mut kk),
+                arg(&mut mm),
+                arg(&mut f16_ptr),
+            ],
+        )
     }
 
     pub(crate) fn launch_wmma_f16_tn_128x128x32(
