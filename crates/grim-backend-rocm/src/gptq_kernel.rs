@@ -123,13 +123,7 @@ void gptq_scale_fit_kernel(
 
 /// Returns the wavefront size for a given AMD GCN architecture identifier.
 pub fn wavefront_size_for_gcn(gcn: &str) -> u32 {
-    match gcn {
-        "gfx90a" | "gfx942" | "gfx90c" => 64, // CDNA2/3 (MI210, MI250, MI300X)
-        "gfx1200" | "gfx1201" | "gfx1100" | "gfx1102" | "gfx11" => 32, // RDNA4/3
-        "gfx1030" | "gfx1036" => 32,          // RDNA2 (RX 6700, RDNA2 iGPU)
-        "gfx1031" | "gfx1032" | "gfx1033" | "gfx1034" | "gfx1035" => 32, // RDNA2 variants
-        _ => 32,                              // safe default: this project is RDNA-first (Wave32)
-    }
+    crate::device::arch::physical_wave_size(gcn)
 }
 
 /// Compile a GPTQ HIP kernel and return the compiled HSACO bytes.
