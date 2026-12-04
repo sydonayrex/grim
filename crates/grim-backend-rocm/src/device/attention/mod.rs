@@ -2,6 +2,7 @@
 //! by kernel family (RoPE, flash decode, paged attention).
 
 mod attention_ops;
+pub mod fa_config;
 mod flash_decode;
 mod paged_attention;
 mod rope;
