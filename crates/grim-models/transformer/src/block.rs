@@ -17,6 +17,51 @@ pub enum AttentionType {
     Sliding,
 }
 
+/// `GRIM_FUSED_QKV=0` restores the three separate Q/K/V projections.
+/// Default ON.
+pub fn fused_qkv_gemm_enabled() -> bool {
+    crate::shared_attention::fused_qkv_enabled()
+}
+
+/// `GRIM_FUSED_ATTN_O=0` restores the separate attention-out projection.
+/// Default ON.
+///
+/// The fused O-projection is not wired into the block: its epilogue
+/// accumulates across heads with `atomicAdd`, which is not bit-identical to
+/// the O-projection GEMM (see `tests/fused_dense_wiring.rs`). The escape is
+/// kept as the documented switch for a future bit-identical epilogue.
+pub fn fused_attn_o_enabled() -> bool {
+    std::env::var("GRIM_FUSED_ATTN_O").as_deref() != Ok("0")
+}
+
+/// `GRIM_FUSED_ADD_NORM=0` restores the separate residual add and RMSNorm.
+/// Default ON.
+pub fn fused_add_norm_enabled() -> bool {
+    std::env::var("GRIM_FUSED_ADD_NORM").as_deref() != Ok("0")
+}
+
+/// Whether `fused_add_rms_norm` is bit-identical to `add` + `rms_norm` at this
+/// shape.
+///
+/// Both sides choose between a decode kernel and a warp-per-row kernel, and
+/// the two choices agree bit for bit only when they pick the same one:
+/// `rms_norm` takes `grim_rms_norm_decode` for `row_len >= 1024`, while
+/// `fused_add_rms_norm` takes `grim_add_rms_norm_decode` only for
+/// `row_len >= 1024 && rows <= 16`. Above 16 rows the reference is on a
+/// different reduction order, so the fused result differs in the last
+/// mantissas and the fusion must not be used.
+pub fn fused_add_norm_bit_identical(rows: usize, row_len: usize) -> bool {
+    let decode_enabled = !matches!(
+        std::env::var("GRIM_RMS_NORM_DECODE").as_deref(),
+        Ok("0" | "false" | "off")
+    );
+    if row_len >= 1024 && decode_enabled {
+        rows <= 16
+    } else {
+        true
+    }
+}
+
 /// Standard ALiBi slopes for `n` heads (Press et al., 2021): `slope_i = 2^(-(i+1) * 2^-(log2(n)-3))`
 /// for power-of-two `n`; non-powers of two interleave the slopes of the two nearest powers of two.
 pub fn alibi_slopes_for(num_heads: usize) -> Vec<f32> {
@@ -405,8 +450,14 @@ pub struct LlamaBlock {
     /// Per-head ALiBi slopes (Press et al.). `None` = no position bias.
     /// Score bias for query abs position `i` / key `j`: `slopes[h] * (j - i)`.
     pub alibi_slopes: Option<Vec<f32>>,
-    /// Fused Q8_0 QKV projection blob on ROCm (Item 1). Issues 1 dot4 GEMV
-    /// instead of 3 when single-token decoding.
+    /// Fused Q8_0 QKV projection blob on ROCm (Item 1), built once at load.
+    /// Issues 1 dot4 GEMV instead of 3 when single-token decoding.
+    ///
+    /// Q8_0-ONLY: the decode graph reads this slot and launches
+    /// `launch_fused_qkv_dot4_into` on its storage, so nothing else may be
+    /// stored here. The F32 `fused_qkv_proj` GEMM has no state slot in the
+    /// block and stays unwired (see `tests/fused_dense_wiring.rs`).
+    /// `GRIM_FUSED_QKV=0` leaves it `None`.
     pub wqkv_q80_fused: Option<std::sync::Arc<grim_backend_rocm::FusedQkvWeights>>,
     /// Fused Q8_0 Gate+Up projection blob on ROCm (Phase 4c). Issues 1 dot4 GEMV
     /// instead of 2 when single-token decoding.
@@ -580,13 +631,14 @@ impl LlamaBlock {
             plan_kv_head_sharding(num_heads, num_kv_heads, tp.world_size)?;
 
         // On ROCm, fuse Q/K/V Q8_0 weights into one storage for single-token dot4 decode GEMV.
+        //
+        // This slot is Q8_0-ONLY: the decode graph
+        // (`decode_graph.rs`) reads it and calls `launch_fused_qkv_dot4_into`
+        // on its storage. An F32 concatenation must not be stored here.
         let wqkv_q80_fused = if tp.world_size == 1
             && matches!(&device, Device::Rocm(_))
-            && crate::shared_attention::fused_qkv_enabled()
+            && fused_qkv_gemm_enabled()
         {
-            let wq_s = wq.weight().storage();
-            let wk_s = wk.weight().storage();
-            let wv_s = wv.weight().storage();
             let is_q80 = |s: &grim_tensor::Tensor| {
                 matches!(
                     s.dtype().storage,
@@ -601,9 +653,9 @@ impl LlamaBlock {
                 match grim_backend_rocm::RocmDevice::try_new(ordinal) {
                     Ok(rocm_dev) => {
                         match rocm_dev.build_fused_qkv_q80(
-                            wq_s.as_ref(),
-                            wk_s.as_ref(),
-                            wv_s.as_ref(),
+                            wq.weight().storage().as_ref(),
+                            wk.weight().storage().as_ref(),
+                            wv.weight().storage().as_ref(),
                         ) {
                             Ok(fused) => Some(std::sync::Arc::new(fused)),
                             Err(e) => {
@@ -1008,6 +1060,15 @@ impl LlamaBlock {
             } else {
                 attn_out
             };
+            // `fused_attn_o_proj` is deliberately not called here. Its
+            // O-projection epilogue accumulates across heads with atomicAdd
+            // (`qkv_attention.rs:546`) while this GEMM reduces over
+            // num_heads*head_dim, so the two agree to ~1e-5 relative but are
+            // not bit-identical (137/320 mantissas on a 5x4x16 fixture).
+            // Task 5's invariant is bit-identity, so the fusion stays dormant;
+            // `GRIM_FUSED_ATTN_O` is the escape for a future bit-identical
+            // epilogue. The decode path already fuses `wo` through
+            // `launch_qkv_attention_dev`'s `fuse_o` epilogue.
             let attn_out = self.wo.forward(&attn_out)?;
             crate::lora::apply_adapters_to_projection(
                 &attn_out,
@@ -1022,12 +1083,22 @@ impl LlamaBlock {
         // add: `olmo2.cpp:157-162` normalises `cur`, then
         // `ggml_add(ctx0, cur, inpSA)` at `:162`. Applying it after the add
         // would normalise the residual too and change every downstream value.
-        let added = match &self.attn_post_norm {
-            Some(n) => {
-                let normed = n.forward(&attn_out)?;
-                grim_nn::modules::add_on_device(x_2d, &normed)?
+        //
+        // When the layer is a plain sequential RMSNorm layer, `fused_add_rms_norm`
+        // replaces the add AND the pre-FFN norm with one launch; the sum it
+        // returns is still the residual the final add needs.
+        let (added, fused_x_norm) = match self.try_fused_add_rms_norm(x_2d, &attn_out)? {
+            Some((sum, norm)) => (sum, Some(norm)),
+            None => {
+                let added = match &self.attn_post_norm {
+                    Some(n) => {
+                        let normed = n.forward(&attn_out)?;
+                        grim_nn::modules::add_on_device(x_2d, &normed)?
+                    }
+                    None => grim_nn::modules::add_on_device(x_2d, &attn_out)?,
+                };
+                (added, None)
             }
-            None => grim_nn::modules::add_on_device(x_2d, &attn_out)?,
         };
 
         // MoE layers: the dense SwiGLU triple is disabled; the caller routes `added` (post-attention residual) through a `MoeBlock`.
@@ -1046,7 +1117,9 @@ impl LlamaBlock {
         // * sequential (default) -- `ffn(ln2(x + attn(ln1(x))))`, so `added`.
         // * parallel -- `ffn(ln2(x))`, the layer input, matching
         //   `gptneox.cpp:149` where `build_norm` is applied to `inpL`.
-        let x_norm = if self.use_parallel_residual {
+        let x_norm = if let Some(norm) = fused_x_norm {
+            norm
+        } else if self.use_parallel_residual {
             self.ffn_norm.forward(&x_2d)?
         } else {
             self.ffn_norm.forward(&added)?
@@ -1386,6 +1459,62 @@ impl LlamaBlock {
             norm_x.device().clone(),
         );
         Ok((q, k, v))
+    }
+
+    /// Fused residual add + pre-FFN RMSNorm, when it is bit-identical to the
+    /// split path ([`fused_add_norm_bit_identical`]) and the layer shape
+    /// allows it. Returns `(sum, norm)`.
+    fn try_fused_add_rms_norm(
+        &self,
+        x: &Tensor,
+        attn_out: &Tensor,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        if !fused_add_norm_enabled()
+            || self.attn_post_norm.is_some()
+            || self.use_parallel_residual
+            || self.ffn_disabled
+        {
+            return Ok(None);
+        }
+        if self.ffn_norm.kind != NormKind::Rms || self.ffn_norm.bias.is_some() {
+            return Ok(None);
+        }
+        let Some(weight) = &self.ffn_norm.weight else {
+            return Ok(None);
+        };
+        let Device::Rocm(ordinal) = x.device() else {
+            return Ok(None);
+        };
+        if attn_out.shape() != x.shape() {
+            return Ok(None);
+        }
+        let dim = x.shape().dims().last().copied().unwrap_or(0);
+        if dim == 0 || weight.shape().elem_count() != dim {
+            return Ok(None);
+        }
+        let rows = x.shape().elem_count() / dim;
+        if !fused_add_norm_bit_identical(rows, dim) {
+            return Ok(None);
+        }
+        let dev = grim_backend_rocm::RocmDevice::shared(*ordinal);
+        let (sum, norm, handle) = dev.fused_add_rms_norm(
+            x.storage().as_ref(),
+            attn_out.storage().as_ref(),
+            weight.storage().as_ref(),
+            self.ffn_norm.eps,
+            x.shape(),
+        )?;
+        let _ = handle;
+        let wrap = |storage: Box<dyn grim_tensor::BackendStorage>| {
+            Tensor::new(
+                std::sync::Arc::from(storage),
+                x.shape().clone(),
+                DType::F32,
+                x.provenance().clone(),
+                x.device().clone(),
+            )
+        };
+        Ok(Some((wrap(sum), wrap(norm))))
     }
 
     /// Single-token decode dot4 GEMV over fused Q8_0 weights [n_gate + n_up, hidden].
