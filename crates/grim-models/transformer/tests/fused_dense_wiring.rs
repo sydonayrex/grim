@@ -1,17 +1,18 @@
 //! Task 5 of PLAN-competitor-axe: the dormant dense fusions.
 //!
-//! What landed: `fused_add_rms_norm` is wired into the block forward behind
-//! `GRIM_FUSED_ADD_NORM` (default ON), bit-identical to `add` + `rms_norm`.
+//! What landed:
+//!
+//! * `fused_add_rms_norm` is wired into the block forward behind
+//!   `GRIM_FUSED_ADD_NORM` (default ON), bit-identical to `add` + `rms_norm`.
+//! * `fused_qkv_proj` is wired into the PREFILL path behind `GRIM_FUSED_QKV`,
+//!   over a separate F32 weight slot (`wqkv_f32_fused`). The decode path keeps
+//!   its Q8_0 blob (`wqkv_q80_fused`): the two slots never share storage
+//!   because the decode graph reads the Q8_0 one as raw bytes. The fused GEMM
+//!   is only built for F32 Q/K/V weights, because a dequantised F32 weight is
+//!   not bit-identical to a quantized dot product.
 //!
 //! What did not land, with the exact reason:
 //!
-//! * `fused_qkv_proj` needs a load-time concatenated weight, and the block has
-//!   no state slot for it. `LlamaBlock`'s only fused-QKV slot
-//!   (`wqkv_q80_fused`) is consumed as a Q8_0 blob by the decode graph
-//!   (`decode_graph.rs` calls `launch_fused_qkv_dot4_into` on it), and adding
-//!   a field would break the struct literals in `model.rs` and
-//!   `decode_graph.rs`, which this task does not own. The GEMM itself is
-//!   proven bit-identical below.
 //! * `fused_attn_o_proj` is not bit-identical to attention followed by the
 //!   O-projection GEMM: its epilogue accumulates across heads with
 //!   `atomicAdd`. The tripwire test below records the measured mismatch.
@@ -30,8 +31,9 @@ use std::sync::Arc;
 use grim_backend_rocm::RocmDevice;
 use grim_models_transformer::LlamaConfig;
 use grim_models_transformer::block::{
-    LlamaBlock, fused_add_norm_bit_identical, fused_add_norm_enabled, fused_attn_o_enabled,
-    fused_qkv_gemm_enabled,
+    FUSED_QKV_PREFILL_BIT_IDENTICAL, LlamaBlock, fused_add_norm_bit_identical,
+    fused_add_norm_enabled, fused_attn_o_enabled, fused_qkv_gemm_enabled,
+    fused_qkv_prefill_enabled,
 };
 use grim_nn::WeightSource;
 use grim_tensor::dtype::{DType, QuantProvenance};
@@ -144,6 +146,30 @@ fn add_norm_fusion_boundary_is_rows_16() {
     temp_env::with_var("GRIM_RMS_NORM_DECODE", Some("0"), || {
         assert!(fused_add_norm_bit_identical(17, 1024));
         assert!(fused_add_norm_bit_identical(4096, 4096));
+    });
+}
+
+/// The prefill fused-QKV GEMM has its own default, derived from the measured
+/// parity result, while the decode Q8_0 blob keeps its default-ON gate.
+#[test]
+fn prefill_qkv_gate_defaults_to_the_measured_parity_result() {
+    temp_env::with_var("GRIM_FUSED_QKV", None::<&str>, || {
+        assert_eq!(
+            fused_qkv_prefill_enabled(),
+            FUSED_QKV_PREFILL_BIT_IDENTICAL,
+            "unset must follow the measured prefill parity result"
+        );
+        assert!(
+            fused_qkv_gemm_enabled(),
+            "the decode Q8_0 blob stays default ON"
+        );
+    });
+    temp_env::with_var("GRIM_FUSED_QKV", Some("1"), || {
+        assert!(fused_qkv_prefill_enabled(), "=1 forces the prefill GEMM");
+    });
+    temp_env::with_var("GRIM_FUSED_QKV", Some("0"), || {
+        assert!(!fused_qkv_prefill_enabled(), "=0 disables the prefill GEMM");
+        assert!(!fused_qkv_gemm_enabled(), "=0 also disables the decode blob");
     });
 }
 
@@ -285,8 +311,8 @@ fn input(dev: &RocmDevice, seq: usize, seed: f32) -> Tensor {
 // ---------------------------------------------------------------------------
 
 /// The fused QKV GEMM is bit-identical to the three separate GEMMs and issues
-/// one launch instead of three. This is the op-level proof; the block cannot
-/// hold the concatenated weight (see the module docs).
+/// one launch instead of three. This is the op-level proof; the block-level
+/// wiring is proven by `fused_qkv_prefill_matches_unfused_block`.
 #[test]
 #[ignore]
 fn fused_qkv_proj_matches_three_separate_projections() {
@@ -338,6 +364,89 @@ fn fused_qkv_proj_matches_three_separate_projections() {
     assert_eq!(fused_launches, 1, "fused QKV is one GEMM launch");
     assert_eq!(plain_launches, 3, "unfused QKV is three GEMM launches");
     eprintln!("QKV launches: unfused {plain_launches} -> fused {fused_launches}, 0 bit mismatches");
+}
+
+/// One warmed block forward inside a forced `GRIM_FUSED_QKV` value. Returns
+/// the output, the steady-state launch count and whether the F32 prefill slot
+/// was built at load.
+fn run_block(dev: &RocmDevice, seq: usize, fused: bool) -> (Tensor, usize, bool) {
+    temp_env::with_var(
+        "GRIM_FUSED_QKV",
+        Some(if fused { "1" } else { "0" }),
+        || {
+            let block = load_block();
+            let has_slot = block.wqkv_f32_fused.is_some();
+            let x = input(dev, seq, 0.9);
+            let positions: Vec<u32> = (0..seq as u32).collect();
+            // Warm-up: lazy kernel module loads must not pollute the count.
+            block.forward_with_kv(&x, &positions).unwrap();
+            dev.reset_launch_count();
+            let (out, _, _) = block.forward_with_kv(&x, &positions).unwrap();
+            (out, dev.launch_count(), has_slot)
+        },
+    )
+}
+
+/// The prefill block forward runs the fused QKV GEMM when the F32 slot exists
+/// and `GRIM_FUSED_QKV=1`, and its output is bit-identical to the three
+/// separate projections. The fused path is 1 GEMM + 3 column copies, so it is
+/// exactly one launch more than the 3 GEMMs it replaces.
+///
+/// M-FUSE-02: swapping the K and V split ranges in
+/// `LlamaBlock::fused_qkv_prefill_project` makes this fail at seq=2 with 128
+/// mismatching mantissas; reverting makes it pass.
+#[test]
+#[ignore]
+fn fused_qkv_prefill_matches_unfused_block() {
+    let Some(dev) = shared_device() else {
+        eprintln!("skipping: GPU test gate off");
+        return;
+    };
+    let _gpu = grim_backend_rocm::device::util::gpu_test_lock();
+
+    // seq <= 32 takes the custom F32 tile kernel; seq > 32 takes rocBLAS.
+    // Both dispatch regimes must agree bit for bit.
+    for seq in [2usize, 4, 16, 64] {
+        let (want, plain_launches, _) = run_block(&dev, seq, false);
+        let (got, fused_launches, has_slot) = run_block(&dev, seq, true);
+        assert!(has_slot, "F32 weights must build the fused prefill slot");
+        let want = want.to_vec_f32().unwrap();
+        let got = got.to_vec_f32().unwrap();
+        let mismatches = bit_mismatches(&want, &got);
+        eprintln!(
+            "prefill seq={seq}: launches {plain_launches} -> {fused_launches}, bit mismatches {mismatches}"
+        );
+        assert_eq!(
+            mismatches, 0,
+            "fused prefill QKV is not bit-identical to the three projections at seq={seq}"
+        );
+        assert_eq!(
+            fused_launches,
+            plain_launches + 1,
+            "1 GEMM + 3 column copies must replace 3 GEMMs at seq={seq}"
+        );
+    }
+}
+
+/// The prefill gate must not touch decode: at seq=1 the block still issues the
+/// same launches and the same bits with the F32 slot present.
+#[test]
+#[ignore]
+fn fused_qkv_prefill_gate_leaves_decode_unchanged() {
+    let Some(dev) = shared_device() else {
+        eprintln!("skipping: GPU test gate off");
+        return;
+    };
+    let _gpu = grim_backend_rocm::device::util::gpu_test_lock();
+
+    let (want, plain_launches, _) = run_block(&dev, 1, false);
+    let (got, fused_launches, has_slot) = run_block(&dev, 1, true);
+    assert!(has_slot, "F32 weights must build the fused prefill slot");
+    assert_bit_identical("decode with the prefill slot present", &want, &got);
+    assert_eq!(
+        fused_launches, plain_launches,
+        "decode must not take the prefill fused path"
+    );
 }
 
 /// `fused_add_rms_norm` in the block is bit-identical to add + RMSNorm and

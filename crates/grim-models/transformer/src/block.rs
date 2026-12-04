@@ -7,7 +7,7 @@ use grim_nn::{
     ColumnParallelLinear, Linear, Norm, NormKind, RmsNorm, Rope, RowParallelLinear,
     TensorParallelConfig, WeightSource,
 };
-use grim_tensor::{CoreTensorOps, DType, Device, MemoryOps, Shape, Tensor};
+use grim_tensor::{CoreTensorOps, DType, Device, ElementwiseOps, MemoryOps, Shape, Tensor};
 
 use crate::model::LlamaConfig;
 
@@ -21,6 +21,35 @@ pub enum AttentionType {
 /// Default ON.
 pub fn fused_qkv_gemm_enabled() -> bool {
     crate::shared_attention::fused_qkv_enabled()
+}
+
+/// Measured parity of the fused QKV GEMM against the three separate
+/// projections on the prefill path.
+///
+/// The fused GEMM is one `[seq, qkv]` matmul; the unfused path is three
+/// `[seq, q]` matmuls, and the GEMM dispatcher picks its tile / split-K from
+/// `(m, n, k)`, so a different N can change the accumulation order. Measured
+/// bit-identical (0 differing mantissas) at seq 2, 4, 16 and 64 on the block
+/// fixture, covering both the custom F32 tile kernel (m <= 32) and rocBLAS
+/// (m > 32); see
+/// `tests/fused_dense_wiring.rs::fused_qkv_prefill_matches_unfused_block`,
+/// which fails if this ever stops holding. If it were `false` the prefill
+/// GEMM would default off and `GRIM_FUSED_QKV=1` would be required to force
+/// it.
+pub const FUSED_QKV_PREFILL_BIT_IDENTICAL: bool = true;
+
+/// Whether the F32 fused-QKV PREFILL GEMM may run.
+///
+/// `GRIM_FUSED_QKV=0` disables it and `GRIM_FUSED_QKV=1` forces it; unset
+/// follows [`FUSED_QKV_PREFILL_BIT_IDENTICAL`]. This is deliberately separate
+/// from [`fused_qkv_gemm_enabled`], which gates the Q8_0 decode blob and stays
+/// default ON.
+pub fn fused_qkv_prefill_enabled() -> bool {
+    match std::env::var("GRIM_FUSED_QKV").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => FUSED_QKV_PREFILL_BIT_IDENTICAL,
+    }
 }
 
 /// `GRIM_FUSED_ATTN_O=0` restores the separate attention-out projection.
@@ -455,10 +484,20 @@ pub struct LlamaBlock {
     ///
     /// Q8_0-ONLY: the decode graph reads this slot and launches
     /// `launch_fused_qkv_dot4_into` on its storage, so nothing else may be
-    /// stored here. The F32 `fused_qkv_proj` GEMM has no state slot in the
-    /// block and stays unwired (see `tests/fused_dense_wiring.rs`).
+    /// stored here. The F32 `fused_qkv_proj` GEMM uses
+    /// [`Self::wqkv_f32_fused`] instead.
     /// `GRIM_FUSED_QKV=0` leaves it `None`.
     pub wqkv_q80_fused: Option<std::sync::Arc<grim_backend_rocm::FusedQkvWeights>>,
+    /// F32 concatenation of the Q/K/V projection weights
+    /// `[q_dim + 2*kv_dim, hidden]`, built once at load for the PREFILL
+    /// `fused_qkv_proj` GEMM.
+    ///
+    /// SEPARATE from [`Self::wqkv_q80_fused`] on purpose: the decode graph
+    /// reads that slot as raw Q8_0 bytes, so F32 data must never live there.
+    /// Only built for F32 Q/K/V weights on ROCm with TP=1 and `GRIM_FUSED_QKV`
+    /// not `0`: a dequantised F32 weight is not bit-identical to a quantized
+    /// dot, so quantized checkpoints keep their three quantized projections.
+    pub wqkv_f32_fused: Option<Tensor>,
     /// Fused Q8_0 Gate+Up projection blob on ROCm (Phase 4c). Issues 1 dot4 GEMV
     /// instead of 2 when single-token decoding.
     pub w_gate_up_q80_fused: Option<std::sync::Arc<grim_backend_rocm::FusedGateUpWeights>>,
@@ -678,6 +717,55 @@ impl LlamaBlock {
             None
         };
 
+        // F32 fused QKV for the PREFILL GEMM. A separate slot from the Q8_0
+        // blob above: decode reads that one as raw Q8_0 bytes. Only F32
+        // weights are fused, because a dequantised F32 weight is not
+        // bit-identical to the quantized dot the unfused path runs.
+        let wqkv_f32_fused = if tp.world_size == 1
+            && matches!(&device, Device::Rocm(_))
+            && fused_qkv_gemm_enabled()
+        {
+            let is_f32 = |t: &Tensor| {
+                t.dtype().arith == grim_tensor::ArithType::F32
+                    && matches!(t.dtype().storage, grim_tensor::Storage::Native)
+            };
+            let dims = [
+                wq.weight().shape().dims().to_vec(),
+                wk.weight().shape().dims().to_vec(),
+                wv.weight().shape().dims().to_vec(),
+            ];
+            match (&dims[0][..], &dims[1][..], &dims[2][..]) {
+                ([q_rows, hidden], [k_rows, hidden_k], [v_rows, hidden_v])
+                    if is_f32(wq.weight())
+                        && is_f32(wk.weight())
+                        && is_f32(wv.weight())
+                        && hidden_k == hidden
+                        && hidden_v == hidden
+                        && *hidden > 0 =>
+                {
+                    let q_w = wq.weight().to_vec_f32()?;
+                    let k_w = wk.weight().to_vec_f32()?;
+                    let v_w = wv.weight().to_vec_f32()?;
+                    let fused =
+                        grim_backend_rocm::concat_qkv_weights(&q_w, &k_w, &v_w, *hidden)?;
+                    let qkv_dim = *q_rows + *k_rows + *v_rows;
+                    let shape = Shape::new(vec![qkv_dim, *hidden]);
+                    let dev = grim_nn::modules::pick_device_for_storage_device(&device);
+                    let storage = dev.from_cpu(&fused, &shape, DType::F32)?;
+                    Some(Tensor::new(
+                        Arc::from(storage),
+                        shape,
+                        DType::F32,
+                        grim_tensor::QuantProvenance::GrimNative,
+                        device.clone(),
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         // On ROCm, fuse Gate/Up Q8_0 weights into one storage for single-token dot4 decode GEMV.
         let w_gate_up_q80_fused = if tp.world_size == 1
             && matches!(&device, Device::Rocm(_))
@@ -755,6 +843,7 @@ impl LlamaBlock {
             silu_q81_scratch: std::sync::Arc::new(std::sync::Mutex::new(None)),
             alibi_slopes: None,
             wqkv_q80_fused,
+            wqkv_f32_fused,
             w_gate_up_q80_fused,
         })
     }
@@ -822,7 +911,36 @@ impl LlamaBlock {
         let _t1 = std::time::Instant::now();
 
         let seq_tokens = x_2d.shape().dims().first().copied().unwrap_or(0);
-        let (q, k, v, k_raw) = if seq_tokens == 1 && self.wqkv_q80_fused.is_some() {
+        // Prefill fused QKV: one GEMM over the F32 concatenated weight, then
+        // three column copies. Decode (seq == 1) keeps the Q8_0 blob below.
+        let (q, k, v, k_raw) = if let Some((q_raw, k_raw, v_raw)) =
+            self.fused_qkv_prefill_project(&x_norm)?
+        {
+            let q_raw = crate::lora::apply_adapters_to_projection(
+                &x_norm,
+                &q_raw,
+                adapters,
+                layer,
+                grim_core::model::TargetModule::AttnQ,
+            )?;
+            let k_raw = crate::lora::apply_adapters_to_projection(
+                &x_norm,
+                &k_raw,
+                adapters,
+                layer,
+                grim_core::model::TargetModule::AttnK,
+            )?;
+            let v = crate::lora::apply_adapters_to_projection(
+                &x_norm,
+                &v_raw,
+                adapters,
+                layer,
+                grim_core::model::TargetModule::AttnV,
+            )?;
+            let q = self.apply_qk_norm(&self.q_norm, &q_raw, self._cfg.local_num_heads)?;
+            let k = self.apply_qk_norm(&self.k_norm, &k_raw, self._cfg.local_num_kv_heads)?;
+            (q, k, v, Some(k_raw))
+        } else if seq_tokens == 1 && self.wqkv_q80_fused.is_some() {
             if let Some(ref fused) = self.wqkv_q80_fused {
                 let (q_raw, k_raw, v_raw) = self.fused_qkv_dot4_decode(&x_norm, fused)?;
                 let q_raw = crate::lora::apply_adapters_to_projection(
@@ -1062,10 +1180,13 @@ impl LlamaBlock {
             };
             // `fused_attn_o_proj` is deliberately not called here. Its
             // O-projection epilogue accumulates across heads with atomicAdd
-            // (`qkv_attention.rs:546`) while this GEMM reduces over
-            // num_heads*head_dim, so the two agree to ~1e-5 relative but are
-            // not bit-identical (137/320 mantissas on a 5x4x16 fixture).
-            // Task 5's invariant is bit-identity, so the fusion stays dormant;
+            // (`qkv_attention.rs:546`), so the summation order is not the
+            // O-projection GEMM's order over num_heads*head_dim: the two agree
+            // to ~1e-5 relative but are not bit-identical. Task 5's invariant
+            // is bit-identity, so the fusion stays dormant. The divergence is
+            // MEASURED (not folklore) by
+            // `tests/fused_dense_wiring.rs::fused_attn_o_is_not_bit_identical_so_the_block_stays_unfused`,
+            // which fails if the epilogue ever becomes bit-identical.
             // `GRIM_FUSED_ATTN_O` is the escape for a future bit-identical
             // epilogue. The decode path already fuses `wo` through
             // `launch_qkv_attention_dev`'s `fuse_o` epilogue.
@@ -1365,6 +1486,60 @@ impl LlamaBlock {
                 reshaped_view(&rope_out, &Shape::new(vec![b, s, num_heads * head_dim]))
             }
         }
+    }
+
+    /// Prefill fused-QKV GEMM over the load-time F32 concatenated weight.
+    ///
+    /// One `[rows, qkv]` matmul replaces three `[rows, q]` matmuls; the output
+    /// is split back into q/k/v with three device column copies (the fused
+    /// buffer interleaves the projections per row, so no single view can
+    /// address one projection across rows). Returns `None` when the slot is
+    /// absent, the shape is not prefill, the escape is off, or the layer is
+    /// not on ROCm.
+    fn fused_qkv_prefill_project(&self, x_norm: &Tensor) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        let Some(fused) = &self.wqkv_f32_fused else {
+            return Ok(None);
+        };
+        let dims = x_norm.shape().dims();
+        let rows = dims.first().copied().unwrap_or(0);
+        let hidden = dims.last().copied().unwrap_or(0);
+        // Prefill only: single-token decode keeps the Q8_0 dot4 blob path.
+        if rows <= 1 || hidden == 0 || !fused_qkv_prefill_enabled() {
+            return Ok(None);
+        }
+        let Device::Rocm(ordinal) = x_norm.device() else {
+            return Ok(None);
+        };
+        let q_dim = self._cfg.local_num_heads * self._cfg.head_dim;
+        let kv_dim = self._cfg.local_num_kv_heads * self._cfg.head_dim;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        if q_dim == 0 || kv_dim == 0 || fused.shape().elem_count() != qkv_dim * hidden {
+            return Ok(None);
+        }
+        let dev = grim_backend_rocm::RocmDevice::shared(*ordinal);
+        let out_shape = Shape::new(vec![rows, qkv_dim]);
+        let (out, _handle) = dev.fused_qkv_proj(
+            x_norm.storage().as_ref(),
+            fused.storage().as_ref(),
+            &out_shape,
+        )?;
+        let out: Arc<dyn grim_tensor::BackendStorage> = Arc::from(out);
+        let part = |start: usize, cols: usize| -> Result<Tensor> {
+            let shape = Shape::new(vec![rows, cols]);
+            let (storage, _h) =
+                dev.narrow_cols(out.as_ref(), qkv_dim, start, rows, cols, &shape)?;
+            Ok(Tensor::new(
+                Arc::from(storage),
+                shape,
+                DType::F32,
+                x_norm.provenance().clone(),
+                x_norm.device().clone(),
+            ))
+        };
+        let q = part(0, q_dim)?;
+        let k = part(q_dim, kv_dim)?;
+        let v = part(q_dim + kv_dim, kv_dim)?;
+        Ok(Some((q, k, v)))
     }
 
     /// Single-token decode dot4 GEMV over fused Q8_0 weights [n_q + 2*n_kv, hidden].
@@ -2558,6 +2733,7 @@ mod tests {
             _cfg: cfg,
             alibi_slopes: None,
             wqkv_q80_fused: None,
+            wqkv_f32_fused: None,
             w_gate_up_q80_fused: None,
         }
     }
