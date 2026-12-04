@@ -231,6 +231,16 @@ impl QuantOps for RocmDevice {
                 // dequant's own intermediates — d/sc/qs bytes were all
                 // correct, the nibble was a 28-bit shift). Partial tiles are
                 // masked in-kernel.
+                // MEASURED (tests/midm_crossover.rs, gfx1201 RX 9070 XT, median
+                // of 25, device-synced): the 64x128 WMMA big tile beats
+                // dequant+rocBLAS f16 at m = 64..112 on both [4096,5120] and
+                // [5120,17408] -- e.g. m=64 591 vs 732 us on the small shape,
+                // m=112 2072 vs 3271 us on the large one. At m=128 the shapes
+                // disagree (rocBLAS wins on [4096,5120], big64x128 on
+                // [5120,17408]), so m >= 128 stays with rocBLAS. The big-tile
+                // branch further down still owns m = 33..63.
+                } else if is_rdna34 && m >= 64 && m <= 112 && n % 128 == 0 && k % 256 == 0 {
+                    self.launch_wmma_big64x128_q4k(a_storage, b_storage, &out_storage, m, n, k)?;
                 } else if matches!(self.gpu_target.as_str(), "gfx1201" | "gfx1200")
                     && m >= 64
                     && k % 256 == 0
