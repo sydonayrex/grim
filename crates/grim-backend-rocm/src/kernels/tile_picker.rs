@@ -3,6 +3,7 @@
 use crate::autotune::ShapeClass;
 use crate::device::hardware_spec::HardwareSpec;
 use crate::device::roc_device::RocmDevice;
+use crate::kernels::streamk_fixup::{STREAMK_MIN_TILES_PER_CTA, streamk_schedule};
 use crate::kernels::tile_geometry::{align_k_to_superblock, swizzle_tile};
 
 /// Group width for L2-aware CTA swizzling. Eight consecutive CTAs share the
@@ -160,6 +161,36 @@ pub fn pick_tiles_for_quant(
 /// CTAs reuses the same weight rows in L2.
 pub fn swizzled_cta(pid: u32, grid_m: u32, grid_n: u32) -> (u32, u32) {
     swizzle_tile(pid, grid_m, grid_n, SWIZZLE_GROUP_M)
+}
+
+/// Stream-K split count when the tiled grid underfills the device, or `None`
+/// to keep the existing split-K choice.
+///
+/// Underfill is `tiles < ctas / STREAMK_MIN_TILES_PER_CTA`. The returned count
+/// is the number of [`streamk_schedule`] segments; it is only usable when it
+/// divides K, because the batched partial GEMM gives every batch the same K
+/// extent.
+pub fn streamk_split_for(
+    spec: &HardwareSpec,
+    dims: ShapeDims,
+    block_m: u32,
+    block_n: u32,
+    block_k: u32,
+) -> Option<u32> {
+    let ctas = spec.cu_count;
+    if ctas == 0 || block_m == 0 || block_n == 0 || block_k == 0 || dims.k == 0 {
+        return None;
+    }
+    let tiles = dims.m.div_ceil(block_m) * dims.n.div_ceil(block_n);
+    if tiles == 0 || tiles >= ctas / STREAMK_MIN_TILES_PER_CTA {
+        return None;
+    }
+    let k_iters = dims.k.div_ceil(block_k);
+    let segments = streamk_schedule(tiles, k_iters, ctas).len() as u32;
+    if segments <= 1 || dims.k % segments != 0 {
+        return None;
+    }
+    Some(segments)
 }
 
 /// Static roofline execution latency estimate in seconds for pre-filtering candidate configurations.
@@ -565,6 +596,33 @@ mod tests {
         assert!(
             ns.iter().all(|&n| n == ns[0]),
             "first group must share one N (weight) column: {ns:?}"
+        );
+    }
+
+    #[test]
+    fn streamk_split_only_when_grid_underfills() {
+        let spec = make_test_spec("gfx1036", 64);
+        // One 32x32 tile over k=5120: the grid underfills. k_iters=80,
+        // per=ceil(80/64)=2 -> 40 segments, and 5120 % 40 == 0.
+        assert_eq!(
+            streamk_split_for(&spec, ShapeDims::new(32, 32, 5120), 32, 32, 64),
+            Some(40)
+        );
+        // A real prefill shape fills the grid: keep split-K.
+        assert_eq!(
+            streamk_split_for(&spec, ShapeDims::new(512, 4096, 5120), 32, 32, 64),
+            None
+        );
+        // K not divisible by the segment count: the uniform-K partial GEMM
+        // cannot express it, so refuse rather than silently change the sum.
+        assert_eq!(
+            streamk_split_for(&spec, ShapeDims::new(32, 32, 1000), 32, 32, 64),
+            None
+        );
+        // Degenerate geometry never divides by zero.
+        assert_eq!(
+            streamk_split_for(&spec, ShapeDims::new(32, 32, 5120), 0, 32, 64),
+            None
         );
     }
 }

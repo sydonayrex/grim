@@ -84,6 +84,8 @@ pub mod rho_microbench;
 pub mod selective_scan;
 pub mod shared_device_fns;
 pub mod source_asm;
+/// Stream-K work decomposition and the deterministic (no-atomics) fixup.
+pub mod streamk_fixup;
 pub mod tile_geometry;
 pub mod tile_picker;
 pub mod wmma_big_gemm;

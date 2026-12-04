@@ -17,7 +17,7 @@ use crate::device::gemm_tuning::{
     GemmTileConfig, lookup_gemm_config_for_shape, lookup_solution_index,
 };
 use crate::device::hardware_spec::HardwareSpec;
-use crate::kernels::tile_picker::{ShapeDims, pick_tiles_for_quant};
+use crate::kernels::tile_picker::{ShapeDims, pick_tiles_for_quant, streamk_split_for};
 use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{
@@ -3090,20 +3090,51 @@ impl RocmDevice {
         // Offline-tuned solution_index per (M,N,K) for FP32. Falls back to 0 for [see: `examples/tune_gemm.rs`]
         let solution_index = lookup_solution_index(m, n, k, &self.gpu_target, dtype_out.arith);
         // WI 2.4.3 — split_k clamp gate.
-        let split_k_effective: u32 = {
-            let split_k_enabled = self
-                .split_k_config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .enabled;
-            if split_k_enabled
-                && tile_config.split_k > 1
-                && (k % tile_config.split_k as usize == 0)
-                && (m > 1 || k > 8192)
-            {
-                tile_config.split_k
-            } else {
-                1
+        let split_k_enabled = self
+            .split_k_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enabled;
+        // Stream-K: when the tiled grid underfills the device, the schedule's
+        // segment count replaces the capped split-K factor. Opt-in
+        // (`GRIM_STREAMK=1`); `GRIM_STREAMK_SPLITS` pins the count for parity
+        // and measurement. F32 only: the fixup reduces F32 partials.
+        let streamk_split: Option<u32> = if split_k_enabled
+            && streamk_enabled()
+            && dtype_out.arith == ArithType::F32
+            && self.active_capture_stream().is_none()
+            && (m > 1 || k > 8192)
+        {
+            let spec = self.cached_hardware_spec();
+            let pinned = std::env::var("GRIM_STREAMK_SPLITS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok());
+            pinned
+                .or_else(|| {
+                    streamk_split_for(
+                        &spec,
+                        ShapeDims::new(m as u32, n as u32, k as u32),
+                        tile_config.block_m,
+                        tile_config.block_n,
+                        tile_config.block_k,
+                    )
+                })
+                .filter(|s| *s > 1 && *s <= spec.cu_count && k % *s as usize == 0)
+        } else {
+            None
+        };
+        let split_k_effective: u32 = match streamk_split {
+            Some(split_k) => split_k,
+            None => {
+                if split_k_enabled
+                    && tile_config.split_k > 1
+                    && (k % tile_config.split_k as usize == 0)
+                    && (m > 1 || k > 8192)
+                {
+                    tile_config.split_k
+                } else {
+                    1
+                }
             }
         };
 
@@ -3252,14 +3283,24 @@ impl RocmDevice {
             self.launch_counter.fetch_add(1, Ordering::Relaxed);
             crate::device::compute::kernel_infra::record_kernel_route(entry);
 
-            // Sum up the partials along the batch dimension using the hand-written reduction kernel
-            let stream = self.launch_split_k_reduction(
-                &partials_storage,
-                out_storage,
-                m,
-                n,
-                split_k_effective,
-            )?;
+            // Sum up the partials along the batch dimension. Stream-K uses the
+            // deterministic fixup (ascending segment order, no atomics); the
+            // existing path keeps the split-K reduction kernel.
+            let stream = match streamk_split {
+                Some(_) => self.launch_streamk_fixup(
+                    &partials_storage,
+                    out_storage,
+                    m * n,
+                    split_k_effective,
+                )?,
+                None => self.launch_split_k_reduction(
+                    &partials_storage,
+                    out_storage,
+                    m,
+                    n,
+                    split_k_effective,
+                )?,
+            };
             let compute_handle = Box::new(RocmHandle::new(Some(stream)));
             return Ok(compute_handle);
         }
@@ -4599,6 +4640,16 @@ fn kquant_superblock_tag(storage: &DTypeStorage) -> Option<&'static str> {
     }
 }
 
+/// Stream-K is opt-in: the schedule adds a fixup launch that only pays when
+/// the tile grid underfills the device, and the measured short-prompt arms do
+/// not beat split-K (see the Task 10 measurement in the plan).
+fn streamk_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_STREAMK").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
 /// Synthetic route name for a GEMM dispatched to the vendor BLASLt library
 /// rather than to a named HIP compute kernel.
 ///
@@ -5411,6 +5462,78 @@ impl RocmDevice {
                 arg(&mut cptr),
             ],
         )
+    }
+
+    /// Deterministic Stream-K fixup reduction: `out[i] = sum_s partials[s][i]`
+    /// in ascending segment order (no atomics). `partials` is `[splits][total]`
+    /// F32; the returned storage is `[total]` F32.
+    ///
+    /// Public for the parity gate: the fixup must be bitwise equal to the
+    /// split-K reduction kernel on the same partials.
+    pub fn streamk_fixup(
+        &self,
+        partials: &dyn BackendStorage,
+        total: usize,
+        splits: u32,
+    ) -> Result<Box<dyn BackendStorage>> {
+        let partials = partials
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("streamk_fixup: partials is not RocmStorage".into()))?;
+        if total == 0 || splits == 0 {
+            return Err(Error::Backend("streamk_fixup: empty reduction".into()));
+        }
+        let need = total * splits as usize * 4;
+        if partials.bytes < need {
+            return Err(Error::Backend(format!(
+                "streamk_fixup: partials {}B < {need}B",
+                partials.bytes
+            )));
+        }
+        let dtype = DType {
+            arith: ArithType::F32,
+            storage: DTypeStorage::Native,
+        };
+        let out = RocmStorage::alloc_gpu(
+            &Shape::from_slice(&[total]),
+            dtype,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        self.launch_streamk_fixup(partials, &out, total, splits)?;
+        Ok(Box::new(out))
+    }
+
+    /// Launch [`crate::kernels::streamk_fixup::STREAMK_FIXUP_KERNEL_SOURCE`] as
+    /// a standalone module (it shares no code with the aggregate source).
+    fn launch_streamk_fixup(
+        &self,
+        partials: &RocmStorage,
+        out: &RocmStorage,
+        total: usize,
+        splits: u32,
+    ) -> Result<*mut c_void> {
+        let mut p = partials.device_ptr_checked()? as *mut c_void;
+        let mut o = out.device_ptr_checked()? as *mut c_void;
+        let mut total_i = total as i32;
+        let mut splits_i = splits as i32;
+        const BLOCK: usize = 256;
+        self.launch_from_source(
+            crate::kernels::streamk_fixup::STREAMK_FIXUP_KERNEL_SOURCE,
+            "grim_streamk_fixup_f32",
+            HipDim3::new(total.div_ceil(BLOCK) as u32, 1, 1),
+            HipDim3::new(BLOCK as u32, 1, 1),
+            &mut [
+                arg(&mut p),
+                arg(&mut o),
+                arg(&mut total_i),
+                arg(&mut splits_i),
+            ],
+        )?;
+        // `launch_from_source` returns the hipFunction, not a stream. The
+        // caller wraps this in a `RocmHandle` and synchronizes it, so hand
+        // back the stream the kernel was actually enqueued on.
+        Ok(self.active_stream())
     }
 }
 
