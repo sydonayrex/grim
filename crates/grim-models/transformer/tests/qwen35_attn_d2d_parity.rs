@@ -100,13 +100,13 @@ fn build_block_scaled(device: &Device, dev: Option<&RocmDevice>, scale: f32) -> 
         match dev {
             Some(d) => to_dev(d, &data, shape, device),
             None => grim_backend_cpu::cpu_tensor(data, shape),
-        ffn_peer: None,
         }
     };
     let lin =
         |data: Vec<f32>, shape: Shape| -> Linear { Linear::from_tensor(mk(data, shape), None) };
     Qwen35Block {
         device: device.clone(),
+        ffn_peer: None,
         layer_idx: 3, // (3+1) % 4 == 0 -> full attention
         num_heads: HEADS,
         num_kv_heads: KV_HEADS,
@@ -295,7 +295,6 @@ fn qwen35_attention_device_kernel_writes_every_element() {
             );
             assert_eq!(
                 bad, 0,
-        ffn_peer: None,
                 "device attention is wrong at heads={heads} kv={kvheads} hd={hd} with a \
                  {label} arena: {bad}/{qd} elements differ from V-broadcast"
             );
