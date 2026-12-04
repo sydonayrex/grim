@@ -84,6 +84,7 @@ pub mod rho_microbench;
 pub mod selective_scan;
 pub mod shared_device_fns;
 pub mod source_asm;
+pub mod tile_geometry;
 pub mod tile_picker;
 pub mod wmma_big_gemm;
 pub mod wmma_fp8_gemm;

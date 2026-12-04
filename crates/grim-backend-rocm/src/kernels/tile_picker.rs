@@ -3,6 +3,11 @@
 use crate::autotune::ShapeClass;
 use crate::device::hardware_spec::HardwareSpec;
 use crate::device::roc_device::RocmDevice;
+use crate::kernels::tile_geometry::{align_k_to_superblock, swizzle_tile};
+
+/// Group width for L2-aware CTA swizzling. Eight consecutive CTAs share the
+/// same M rows, keeping their weight tiles resident in L2.
+pub const SWIZZLE_GROUP_M: u32 = 8;
 
 /// Hardware-adaptive GEMM tile configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +135,31 @@ pub fn pick_tiles(spec: &HardwareSpec, shape_class: ShapeClass, dims: ShapeDims)
         use_mfma,
         threads,
     }
+}
+
+/// Quant-aware variant of [`pick_tiles`]: after the K tile is chosen, rounds
+/// `block_k` up to the K-quant super-block for K-quant weight tags. This only
+/// changes launch geometry - the kernel still reads the same weights - and
+/// non-K-quant tags pass through unchanged.
+///
+/// `pick_tiles` itself is quant-scheme agnostic, so the dispatch site that
+/// knows the weight type calls this instead.
+pub fn pick_tiles_for_quant(
+    spec: &HardwareSpec,
+    shape_class: ShapeClass,
+    dims: ShapeDims,
+    type_tag: &str,
+) -> TileConfig {
+    let mut tiles = pick_tiles(spec, shape_class, dims);
+    tiles.block_k = align_k_to_superblock(tiles.block_k, type_tag);
+    tiles
+}
+
+/// Grouped CTA launch order for a `grid_m x grid_n` tiled grid: consecutive
+/// pids sweep [`SWIZZLE_GROUP_M`] rows of M before advancing N, so a run of
+/// CTAs reuses the same weight rows in L2.
+pub fn swizzled_cta(pid: u32, grid_m: u32, grid_n: u32) -> (u32, u32) {
+    swizzle_tile(pid, grid_m, grid_n, SWIZZLE_GROUP_M)
 }
 
 /// Static roofline execution latency estimate in seconds for pre-filtering candidate configurations.
@@ -508,6 +538,33 @@ mod tests {
         assert!(
             cycles > 0,
             "non-zero measurement must persist as non-zero cycles"
+        );
+    }
+
+    #[test]
+    fn pick_tiles_for_quant_aligns_only_kquant_k() {
+        let spec = make_test_spec("gfx1036", 64);
+        let dims = ShapeDims::new(32, 32, 512);
+        let base = pick_tiles(&spec, ShapeClass::Prefill, dims);
+        assert_eq!(base.block_k, 64);
+
+        let q4k = pick_tiles_for_quant(&spec, ShapeClass::Prefill, dims, "q4_k");
+        assert_eq!(q4k.block_k, 256, "q4_k must round block_k to the superblock");
+        // Only K geometry moves; M/N geometry is untouched.
+        assert_eq!((q4k.block_m, q4k.block_n), (base.block_m, base.block_n));
+
+        let q80 = pick_tiles_for_quant(&spec, ShapeClass::Prefill, dims, "q8_0");
+        assert_eq!(q80.block_k, base.block_k, "non-K-quant tags are unchanged");
+    }
+
+    #[test]
+    fn swizzled_cta_groups_consecutive_pids_on_one_weight_column() {
+        let ns: Vec<u32> = (0..SWIZZLE_GROUP_M)
+            .map(|pid| swizzled_cta(pid, 64, 64).1)
+            .collect();
+        assert!(
+            ns.iter().all(|&n| n == ns[0]),
+            "first group must share one N (weight) column: {ns:?}"
         );
     }
 }
