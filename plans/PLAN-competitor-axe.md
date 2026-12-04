@@ -108,7 +108,13 @@ Run each arm three times. Quote per-dispatch GPU time from `rocprof`. Expected: 
 
 If MMQ on is not at least 5% faster, stop. Do not start Task 1. Write the measured number here and close the plan. If it wins, record the number and continue.
 
-**Recorded result:** (fill after the spike; a plan without this number is not executable)
+**Recorded result:** 27B Q4_K_M, 4k prompt, split 40,24, `GRIM_TTFT_PROFILE` per-chunk totals.
+
+- MMQ off, six chunks: 5234.05 4915.19 5106.19 5320.91 5475.44 5655.00 ms, sum 31706.78
+- MMQ on, six chunks: 5093.54 4900.47 5090.77 5290.82 5485.85 5670.21 ms, sum 31531.66
+- Delta: **0.55%** prefill, against a within-arm spread of 4900 to 5670 ms per chunk.
+
+**Verdict: gate NOT met.** 0.55% is far below the 5% bar and inside run-to-run noise. Tasks 3 and 8 do not proceed. `GRIM_Q4K_MMQ` stays off. One caveat: this used the TTFT profile split, not `rocprof` per-dispatch time, so it cannot resolve a small kernel-level win; it does establish that there is no 5% win to chase.
 
 ---
 
