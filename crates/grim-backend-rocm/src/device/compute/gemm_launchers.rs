@@ -4104,45 +4104,45 @@ impl RocmDevice {
                 }
                 if !(self.is_dot4_arch && !dot_disabled && k % 256 == 0) {
                     // No dot4 GEMV on this arch (or k not 256-aligned): the
-                    // WMMA fused-dequant leg is the capture-safe fallback —
-                    // the same launch shape the Q8_0 arm uses.
-                    self.launch_quantize_q8_1(a_s, act_q81, m, k)?;
+                    // WMMA fused-dequant leg is the capture-safe fallback.
+                    // These kernels read `A` as `const float*`, so pass `a_s`
+                    // directly (never `act_q81`, which is packed Q8_1 bytes).
                     match scheme {
                         KQuantScheme::Q4K => {
-                            self.launch_wmma_fused_dequant_q4k(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_q4k(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::Q5K => {
-                            self.launch_wmma_fused_dequant_q5k(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_q5k(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::Q6K => {
-                            self.launch_wmma_fused_dequant_q6k(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_q6k(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::Q3K => {
-                            self.launch_wmma_fused_dequant_q3k(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_q3k(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::Q2K => {
-                            self.launch_wmma_fused_dequant_q2k(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_q2k(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::IQ3S => {
-                            self.launch_wmma_fused_dequant_iq3s(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_iq3s(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::IQ4NL => {
-                            self.launch_wmma_fused_dequant_iq4nl(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_iq4nl(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::IQ4XS => {
-                            self.launch_wmma_fused_dequant_iq4xs(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_iq4xs(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::IQ2S => {
-                            self.launch_wmma_fused_dequant_iq2s(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_iq2s(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::IQ2XS => {
-                            self.launch_wmma_fused_dequant_iq2xs(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_iq2xs(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::IQ2XXS => {
-                            self.launch_wmma_fused_dequant_iq2xxs(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_iq2xxs(a_s, w, out, m, n, k)?;
                         }
                         KQuantScheme::IQ3XXS => {
-                            self.launch_wmma_fused_dequant_iq3xxs(act_q81, w, out, m, n, k)?;
+                            self.launch_wmma_fused_dequant_iq3xxs(a_s, w, out, m, n, k)?;
                         }
                         other => {
                             return Err(Error::Backend(format!(
