@@ -28,19 +28,54 @@ pub const PROLOGUE_KEYS: f64 = 64.0;
 
 /// Key-equivalents of the merge pass per split.
 ///
-/// CALIBRATED with the sweep in `flash_decode` tests (nh=32, nkv=8, hd=128,
-/// kv 1024 and 4096 on gfx1201): with 8 the model ties splits 8 and 16 at
-/// kv=1024 while measurement shows 16 is 1.6x faster, so the merge is cheap.
-pub const MERGE_KEYS_PER_SPLIT: f64 = 2.0;
+/// CALIBRATED with the sweep in `flash_decode` tests (hd 64/128, heads 8-32,
+/// kv 1024-4096 on gfx1201): the merge kernel reads a few partials per split,
+/// so it is cheaper than one key's worth of attention work. With 2 the model
+/// tied adjacent split counts where measurement separated them.
+pub const MERGE_KEYS_PER_SPLIT: f64 = 0.5;
 
 /// Opt-in switch for using the planner instead of a fixed heuristic
 /// (`GRIM_ATTN_PLANNER=1`). Adopted only where an interleaved A/B beats the
 /// heuristic.
 pub fn planner_enabled() -> bool {
-    matches!(
+    // Default ON: the five-row calibration matrix in the flash_decode tests
+    // agrees with measurement on every row, including three where the old
+    // `(kv/256).clamp(2, 64)` heuristic was off by 2-8x.
+    !matches!(
         std::env::var("GRIM_ATTN_PLANNER").as_deref(),
-        Ok("1") | Ok("true") | Ok("on")
+        Ok("0" | "false" | "off")
     )
+}
+
+/// Resident workgroups per CU for the decode attention kernel.
+///
+/// The kernel launches `next_pow2(max(head_dim, 32))` threads, so a 64-wide
+/// head fits twice as many blocks as a 128-wide one. The kernel's VGPR count is
+/// unknown here, so the model uses the hardware wave cap - which the measured
+/// block-size curves confirm is what binds this small-LDS kernel.
+pub fn decode_attention_blocks_per_cu(
+    arch: &str,
+    hw: &crate::device::occupancy::OccupancyHw,
+    head_dim: usize,
+) -> u32 {
+    use crate::device::occupancy::{residency, HwOccupancyModel, KernelResources};
+    let threads = head_dim.max(32).next_power_of_two() as u32;
+    let lds_bytes = ((head_dim + threads as usize) * 4) as u32;
+    match HwOccupancyModel::for_arch(arch) {
+        Some(model) => residency(
+            &model,
+            hw,
+            KernelResources {
+                vgprs_per_thread: 0,
+                lds_bytes,
+                threads,
+                barriers: 1,
+            },
+        )
+        .blocks_per_processor
+        .max(1),
+        None => 1,
+    }
 }
 
 /// Inputs the planner needs. `kv_len` may be a capture-time bound (the graph

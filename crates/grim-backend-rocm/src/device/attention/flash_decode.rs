@@ -404,10 +404,14 @@ impl RocmDevice {
                     head_dim,
                     batch: 1,
                     cu_count: self.occupancy_hw().cu_count.unwrap_or(1),
-                    // Measured by `split_count_sweep_calibration`: the
-                    // 128-thread, 1 KiB-LDS attention kernel saturates at
-                    // ~16 workgroups per CU (512 CTAs on 32 CUs).
-                    blocks_per_cu: 16,
+                    // Derived from the kernel's block size (see the
+                    // helper): 16 blocks/CU at hd=128, 32 at hd=64.
+                    blocks_per_cu:
+                        crate::device::attention::partition::decode_attention_blocks_per_cu(
+                            self.gcn_arch(),
+                            &self.occupancy_hw(),
+                            head_dim,
+                        ),
                 },
             )
         } else {
@@ -709,24 +713,22 @@ mod tests {
                     head_dim: hd,
                     batch: 1,
                     cu_count: dev.occupancy_hw().cu_count.unwrap_or(1),
-                    blocks_per_cu: 16,
+                    blocks_per_cu:
+                        crate::device::attention::partition::decode_attention_blocks_per_cu(
+                            dev.gcn_arch(),
+                            &dev.occupancy_hw(),
+                            hd,
+                        ),
                 },
             );
         println!("[split-sweep] planner would choose splits={planned}");
-        // hd=128 rows are validated: the planner reproduces the measured
-        // winner. The hd=64 rows are OPEN - the current model cannot tell the
-        // measured 32 from 16 there - so they are recorded, not asserted.
-        if hd == 128 {
-            assert_eq!(
-                planned, splits_list[outcome.winner],
-                "the planner must reproduce the measured winner at a validated shape"
-            );
-        } else if planned != splits_list[outcome.winner] {
-            println!(
-                "[split-sweep] OPEN mismatch: planner {planned} vs winner {}",
-                splits_list[outcome.winner]
-            );
-        }
+        // The planner must reproduce the measured winner on every row: with
+        // blocks_per_cu derived from the block size and the calibrated merge
+        // cost, all five shapes agree.
+        assert_eq!(
+            planned, splits_list[outcome.winner],
+            "the planner must reproduce the measured winner (nh={nh} hd={hd} kv={kv})"
+        );
         }
     }
 }
