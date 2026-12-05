@@ -21,7 +21,7 @@ use crate::kernels::tile_picker::{ShapeDims, pick_tiles_for_quant, streamk_split
 use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{
-    HipDim3, RocmHandle, arg, check_hip, hipMemGetInfo, rocblas_set_stream,
+    HipDim3, RocmHandle, arg, check_hip, hipMemGetInfo,
 };
 
 impl RocmDevice {
@@ -3846,45 +3846,6 @@ impl RocmDevice {
                 let compute_handle = Box::new(RocmHandle::new(Some(stream)));
                 return Ok(compute_handle);
             }
-        }
-
-        // Get rocBLAS handle and execute sgemm. If handle is null (due to memory error fallback),
-        // execute using WMMA HIP GEMM kernel directly.
-        let handle = match self.get_rocblas_handle() {
-            Ok(h) if !h.0.is_null() => h,
-            _ => {
-                let stream = self.launch_wmma_gemm(a_storage, b_storage, out_storage, m, n, k)?;
-                let compute_handle = Box::new(RocmHandle::new(Some(stream)));
-                return Ok(compute_handle);
-            }
-        };
-        let _ = unsafe { rocblas_set_stream(handle, self.active_stream()) };
-
-
-        // In ROCm/rocBLAS (column-major), row-major C[M,N] = A[M,K] @ B[K,N] is
-
-        if self.gpu_target == "gfx1200"
-            && m > 32
-            && a_storage.dtype.arith == ArithType::F16
-            && b_storage.dtype.arith == ArithType::F16
-            && dtype_out.arith == ArithType::F32
-            && k % 16 == 0
-            && n % 16 == 0
-        {
-            self.launch_wmma_f16_tn_128x128x32(a_storage, b_storage, out_storage, m, n, k)?;
-            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
-        }
-
-        if self.is_rdna34
-            && m <= 32
-            && a_storage.dtype.arith == ArithType::F16
-            && b_storage.dtype.arith == ArithType::F16
-            && dtype_out.arith == ArithType::F32
-            && k % 16 == 0
-            && n % 16 == 0
-        {
-            self.launch_wmma_gemm_b_transposed(a_storage, b_storage, out_storage, m, n, k)?;
-            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
         }
 
         if self.is_rdna34
