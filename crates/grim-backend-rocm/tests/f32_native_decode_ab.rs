@@ -7,6 +7,11 @@
 //! each graph is non-empty before its numbers are trusted.
 //!
 //! Gated on `GRIM_GPU_TEST=1`. Prints the table; it does not assert a winner.
+//!
+//! POLICY: the rocBLAS arm is a yardstick, never a destination. grim keeps its
+//! own kernel for every decode shape even where rocBLAS currently wins - the
+//! point of the exercise is to own the scheduler - so a losing row is an
+//! optimization target for the grim kernel, not a routing decision.
 
 use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::as_rocm;
