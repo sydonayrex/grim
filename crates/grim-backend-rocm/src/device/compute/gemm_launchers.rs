@@ -103,6 +103,241 @@ impl RocmDevice {
         )
     }
 
+    /// Sibling residual-add RDNA MMQ: `out[m, n] = act_q81[m, k] @ B_q[n, k]^T + resid[m, n]`.
+    /// Covers all 4 tile shapes (`wmma_64x64`, `wmma_64x128`, `wmma_128x128`, `dp4a_64x64`)
+    /// without altering the ABI of the existing `launch_mmq_rdna` entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mmq_rdna_resid(
+        &self,
+        fmt: crate::kernels::mmq_rdna::MmqFormat,
+        act_q81: &RocmStorage,
+        b_quant: &RocmStorage,
+        out: &RocmStorage,
+        resid: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        use crate::kernels::mmq_rdna::{mmq_entry_resid, mmq_rdna_resid_source_for};
+        if out.dtype().arith != ArithType::F32 || resid.dtype().arith != ArithType::F32 {
+            return Err(Error::Backend(
+                "mmq_rdna_resid: out and resid must be F32".into(),
+            ));
+        }
+        let entry = mmq_entry_resid(fmt, crate::quantization::gcn_arch(&self.gpu_target), m, n);
+        let (tile_m, tile_n, threads) = if entry.contains("_wmma_128x128_") {
+            (128u32, 128u32, 256u32)
+        } else if entry.contains("_wmma_64x128_") {
+            (64u32, 128u32, 256u32)
+        } else {
+            (64u32, 64u32, 128u32)
+        };
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_rdna_resid: act_q81 has no device ptr".into()))?;
+        let b_ptr = b_quant
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_rdna_resid: b has no device ptr".into()))?;
+        let out_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_rdna_resid: out has no device ptr".into()))?;
+        let resid_ptr = resid
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_rdna_resid: resid has no device ptr".into()))?;
+        let grid = HipDim3::new(
+            (n as u32).div_ceil(tile_n),
+            (m as u32).div_ceil(tile_m),
+            1,
+        );
+        let block = HipDim3::new(threads, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut rptr = resid_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        let src = mmq_rdna_resid_source_for(fmt);
+        self.launch_from_source(
+            &src,
+            &entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut rptr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// CU-bounded persistent multi-row (`M = 1..=32`) quantized panel kernel.
+    /// Grid is clamped to `min(total_tiles, 4 * self.props.cu_count)` (capture-safe).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_quant_panel_rdna(
+        &self,
+        fmt: crate::kernels::mmq_rdna::MmqFormat,
+        act_q81: &RocmStorage,
+        b_quant: &RocmStorage,
+        out: &RocmStorage,
+        resid: Option<&RocmStorage>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        use crate::kernels::quant_panel_rdna::{
+            panel_count_for_m, panel_entry_name, panel_grid_x, quant_panel_source_for,
+        };
+        if m == 0 || m > 32 {
+            return Err(Error::Backend(format!(
+                "quant_panel_rdna: M={m} out of supported 1..=32 range"
+            )));
+        }
+        if out.dtype().arith != ArithType::F32 {
+            return Err(Error::Backend("quant_panel_rdna: out must be F32".into()));
+        }
+        let panels = panel_count_for_m(m);
+        let entry = panel_entry_name(fmt, panels, resid.is_some());
+        let grid = HipDim3::new(panel_grid_x(n, m, self.props.cu_count), 1, 1);
+        let block = HipDim3::new(256, 1, 1);
+        let mut aptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("quant_panel_rdna: act_q81 has no device ptr".into()))?;
+        let mut bptr = b_quant
+            .device_ptr
+            .ok_or_else(|| Error::Backend("quant_panel_rdna: b has no device ptr".into()))?;
+        let mut optr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("quant_panel_rdna: out has no device ptr".into()))?;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        let src = quant_panel_source_for(fmt);
+        if let Some(r_buf) = resid {
+            let mut rptr = r_buf
+                .device_ptr
+                .ok_or_else(|| Error::Backend("quant_panel_rdna: resid has no device ptr".into()))?;
+            self.launch_from_source(
+                &src,
+                &entry,
+                grid,
+                block,
+                &mut [
+                    arg(&mut aptr),
+                    arg(&mut bptr),
+                    arg(&mut optr),
+                    arg(&mut rptr),
+                    arg(&mut mm),
+                    arg(&mut nn),
+                    arg(&mut kk),
+                ],
+            )
+        } else {
+            self.launch_from_source(
+                &src,
+                &entry,
+                grid,
+                block,
+                &mut [
+                    arg(&mut aptr),
+                    arg(&mut bptr),
+                    arg(&mut optr),
+                    arg(&mut mm),
+                    arg(&mut nn),
+                    arg(&mut kk),
+                ],
+            )
+        }
+    }
+
+    /// Single-launch mixed-quant `Q + Gate + K + V` attention input projection (`M <= 4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mixed_qkv_gate_proj(
+        &self,
+        fmt_qgate: crate::kernels::mmq_rdna::MmqFormat,
+        fmt_k: crate::kernels::mmq_rdna::MmqFormat,
+        fmt_v: crate::kernels::mmq_rdna::MmqFormat,
+        act_q81: &RocmStorage,
+        w_qgate: &RocmStorage,
+        w_k: &RocmStorage,
+        w_v: &RocmStorage,
+        q_out: &RocmStorage,
+        gate_out: &RocmStorage,
+        k_out: &RocmStorage,
+        v_out: &RocmStorage,
+        m: usize,
+        k: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<*mut c_void> {
+        use crate::kernels::mixed_qkv_gate_proj::{mixed_qkv_gate_entry, mixed_qkv_gate_source};
+        if m == 0 || m > 4 {
+            return Err(Error::Backend(format!(
+                "mixed_qkv_gate_proj: M={m} out of supported 1..=4 range"
+            )));
+        }
+        let total_rows = (q_heads * 2 + kv_heads * 2) * head_dim;
+        let entry = mixed_qkv_gate_entry(fmt_qgate, fmt_k, fmt_v);
+        let src = mixed_qkv_gate_source(fmt_qgate, fmt_k, fmt_v);
+        let grid = HipDim3::new(total_rows as u32, m as u32, 1);
+        let block = HipDim3::new(64, 1, 1);
+        let mut aptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: act_q81 has no device ptr".into()))?;
+        let mut wqptr = w_qgate
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: w_qgate has no device ptr".into()))?;
+        let mut wkptr = w_k
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: w_k has no device ptr".into()))?;
+        let mut wvptr = w_v
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: w_v has no device ptr".into()))?;
+        let mut qptr = q_out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: q_out has no device ptr".into()))?;
+        let mut gptr = gate_out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: gate_out has no device ptr".into()))?;
+        let mut kptr = k_out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: k_out has no device ptr".into()))?;
+        let mut vptr = v_out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: v_out has no device ptr".into()))?;
+        let mut mm = m as i32;
+        let mut kk = k as i32;
+        let mut qh = q_heads as i32;
+        let mut kvh = kv_heads as i32;
+        let mut hd = head_dim as i32;
+        self.launch_from_source(
+            &src,
+            &entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut wqptr),
+                arg(&mut wkptr),
+                arg(&mut wvptr),
+                arg(&mut qptr),
+                arg(&mut gptr),
+                arg(&mut kptr),
+                arg(&mut vptr),
+                arg(&mut mm),
+                arg(&mut kk),
+                arg(&mut qh),
+                arg(&mut kvh),
+                arg(&mut hd),
+            ],
+        )
+    }
+
     /// Unified decode GEMV for the zero-rocBLAS RDNA engine: one thread per
     /// output column, `out[m, n] = act_q81[m, k] @ B_q[n, k]^T`.
     pub fn launch_gemv_rdna(

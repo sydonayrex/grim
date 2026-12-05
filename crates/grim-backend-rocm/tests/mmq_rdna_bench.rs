@@ -72,6 +72,8 @@ fn quant_format(fmt: MmqFormat) -> Option<QuantFormat> {
         MmqFormat::IQ1S => QuantFormat::Iq1S,
         MmqFormat::IQ1M => QuantFormat::Iq1M,
         MmqFormat::Pq2_0 => return None,
+        MmqFormat::Q2_0 => QuantFormat::Q2_0,
+        MmqFormat::GsqRco3p5 => QuantFormat::GsqRco3p5,
     })
 }
 
@@ -97,6 +99,8 @@ fn storage_for(fmt: MmqFormat) -> Storage {
         MmqFormat::IQ1S => Storage::KQuant(KQuantScheme::IQ1S),
         MmqFormat::IQ1M => Storage::KQuant(KQuantScheme::IQ1M),
         MmqFormat::Pq2_0 => Storage::Block(BlockDtype::Pq2_0),
+        MmqFormat::Q2_0 => Storage::KQuant(KQuantScheme::Q2_0),
+        MmqFormat::GsqRco3p5 => Storage::KQuant(KQuantScheme::GsqRco3p5),
     }
 }
 

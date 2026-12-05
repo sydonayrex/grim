@@ -388,6 +388,40 @@ pub fn embedding_gather_on_device(
     ))
 }
 
+/// Elementwise `a + b` on device.
+pub fn linear_add_residual_on_device(
+    linear: &Linear,
+    x: &Tensor,
+    resid: &Tensor,
+) -> Result<Tensor> {
+    if linear.bias.is_none() && resid.device() == x.device() {
+        if let grim_tensor::Device::Rocm(ord) = *x.device() {
+            let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+            let mut out_dims = x.shape().dims().to_vec();
+            if let Some(last) = out_dims.last_mut() {
+                *last = linear.weight.shape().dims().first().copied().unwrap_or(*last);
+            }
+            let out_shape = Shape::new(out_dims);
+            if let Ok(Some((s, _h))) = rocm.quantized_matmul_add_residual(
+                x.storage().as_ref(),
+                linear.weight.storage().as_ref(),
+                resid.storage().as_ref(),
+                &out_shape,
+            ) {
+                return Ok(Tensor::new(
+                    Arc::from(s),
+                    out_shape,
+                    DType::F32,
+                    x.provenance().clone(),
+                    x.device().clone(),
+                ));
+            }
+        }
+    }
+    let proj = linear.forward(x)?;
+    add_on_device(resid, &proj)
+}
+
 /// True when the error means "this backend lacks the kernel" (as opposed to
 /// a real failure, which must propagate).
 pub fn is_kernel_unimplemented(e: &Error) -> bool {

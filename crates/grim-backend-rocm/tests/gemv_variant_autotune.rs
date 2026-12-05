@@ -70,7 +70,7 @@ impl Lcg {
 }
 
 /// Nearest-rank percentile of an ASCENDING slice: index `ceil(p/100 * n) - 1`
-/// (the hrx rule, no interpolation).
+/// (nearest-rank, no interpolation).
 fn nearest_rank(sorted: &[f64], p: u32) -> f64 {
     assert!(!sorted.is_empty());
     let idx = ((sorted.len() as u64 * p as u64).div_ceil(100) as usize).saturating_sub(1);
@@ -82,7 +82,7 @@ fn nearest_rank(sorted: &[f64], p: u32) -> f64 {
 struct ArmStats {
     p50_ms: f64,
     p90_ms: f64,
-    /// `(p90 - p50) / p50` in parts per million: the hrx stability metric.
+    /// `(p90 - p50) / p50` in parts per million: the stability metric.
     spread_ppm: u64,
 }
 

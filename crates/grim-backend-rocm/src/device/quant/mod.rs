@@ -3127,10 +3127,14 @@ fn try_mmq_rdna(
         return Ok(false);
     }
     let m_cut = crate::kernels::mmq_rdna::mmq_m_cut(&dev.gpu_target, fmt, n, k);
+    let m_cut_panel = crate::kernels::mmq_rdna::mmq_m_cut_panel(arch, &dev.gpu_target, fmt, n, k);
+    let use_panel = crate::kernels::mmq_rdna::quant_panel_enabled()
+        && m >= 2
+        && m <= m_cut_panel.min(32);
     let small_m = m <= m_cut;
     // Decode shapes keep their tuned per-format GEMV; the auto table is
     // measured at m > M_cut only. GRIM_MMQ=all still forces the engine.
-    if !force_all && !is_block && small_m {
+    if !force_all && !is_block && !use_panel && small_m {
         return Ok(false);
     }
     let a_f32 = a_storage.dtype().arith == ArithType::F32
@@ -3140,7 +3144,9 @@ fn try_mmq_rdna(
         return Ok(false);
     }
     if a_prequant {
-        if small_m {
+        if use_panel {
+            dev.launch_quant_panel_rdna(fmt, a_storage, b_storage, out_storage, None, m, n, k)?;
+        } else if small_m {
             dev.launch_gemv_rdna(fmt, a_storage, b_storage, out_storage, m, n, k)?;
         } else {
             dev.launch_mmq_rdna(fmt, a_storage, b_storage, out_storage, m, n, k)?;
@@ -3179,17 +3185,162 @@ fn try_mmq_rdna(
     let mut tag = dev.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
     let want_tag = (a_storage.uid, m, k);
     if !cache_on || *tag != want_tag {
-        let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
-        fence_act_quant(dev, q_stream);
+        if matches!(
+            std::env::var("GRIM_Q81_CHECK_NONFINITE").as_deref(),
+            Ok("1" | "true" | "on")
+        ) && !dev.is_capturing()
+        {
+            let flag = RocmStorage::alloc_gpu(
+                &Shape::new(vec![1]),
+                DType::U32,
+                &dev.allocator,
+                dev.ordinal,
+            )?;
+            dev.launch_quantize_q8_1_checked(a_storage, act_q81, &flag, m, k)?;
+            dev.synchronize();
+            let raw = flag.copy_to_host()?;
+            if raw.len() >= 4 && u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0 {
+                return Err(Error::Backend(
+                    "grim_quantize_q8_1_checked: non-finite (NaN/Inf) activation detected".into(),
+                ));
+            }
+        } else {
+            let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
+            fence_act_quant(dev, q_stream);
+        }
         *tag = want_tag;
     }
     drop(tag);
-    if small_m {
+    if use_panel {
+        dev.launch_quant_panel_rdna(fmt, act_q81, b_storage, out_storage, None, m, n, k)?;
+    } else if small_m {
         dev.launch_gemv_rdna(fmt, act_q81, b_storage, out_storage, m, n, k)?;
     } else {
         dev.launch_mmq_rdna(fmt, act_q81, b_storage, out_storage, m, n, k)?;
     }
     Ok(true)
+}
+
+impl RocmDevice {
+    /// Fused `out = x @ weight^T + resid` for `MmqFormat` weights on RDNA2/3/4.
+    ///
+    /// Returns `Ok(None)` when `GRIM_RESID_EPILOGUE=0`, the weight is not an
+    /// `MmqFormat`, or the shape is outside the panel/MMQ regime, letting the
+    /// caller fall back cleanly to `linear.forward(x) + resid`.
+    pub fn quantized_matmul_add_residual(
+        &self,
+        a: &dyn BackendStorage,
+        b_packed: &dyn BackendStorage,
+        resid: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<Option<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)>> {
+        use crate::quantization::GcnArch;
+        if matches!(
+            std::env::var("GRIM_RESID_EPILOGUE").as_deref(),
+            Ok("0" | "false" | "off")
+        ) {
+            return Ok(None);
+        }
+        let Some(a_storage) = a.as_any().downcast_ref::<RocmStorage>() else {
+            return Ok(None);
+        };
+        let Some(b_storage) = b_packed.as_any().downcast_ref::<RocmStorage>() else {
+            return Ok(None);
+        };
+        let Some(r_storage) = resid.as_any().downcast_ref::<RocmStorage>() else {
+            return Ok(None);
+        };
+        let Some(fmt) = crate::kernels::mmq_rdna::mmq_format_for(&b_storage.dtype().storage) else {
+            return Ok(None);
+        };
+        let dims = out_shape.dims();
+        let (m, n) = match dims.len() {
+            2 => (dims[0], dims[1]),
+            _ => (
+                dims[..dims.len().saturating_sub(1)].iter().product(),
+                dims.last().copied().unwrap_or(0),
+            ),
+        };
+        let k = b_storage.shape().dims().last().copied().unwrap_or(0);
+        if m == 0 || n == 0 || k == 0 || k % fmt.block_elems() != 0 || b_storage.is_released() {
+            return Ok(None);
+        }
+        if a_storage.dtype().arith != ArithType::F32
+            || !matches!(a_storage.dtype().storage, DTypeStorage::Native)
+            || r_storage.dtype().arith != ArithType::F32
+            || !matches!(r_storage.dtype().storage, DTypeStorage::Native)
+        {
+            return Ok(None);
+        }
+        let arch = crate::quantization::gcn_arch(&self.gpu_target);
+        if !matches!(
+            arch,
+            GcnArch::RDNA2 | GcnArch::RDNA3 | GcnArch::RDNA4 | GcnArch::UDNA
+        ) {
+            return Ok(None);
+        }
+        let m_cut = crate::kernels::mmq_rdna::mmq_m_cut(&self.gpu_target, fmt, n, k);
+        let m_cut_panel =
+            crate::kernels::mmq_rdna::mmq_m_cut_panel(arch, &self.gpu_target, fmt, n, k);
+        let use_panel = crate::kernels::mmq_rdna::quant_panel_enabled()
+            && m >= 2
+            && m <= m_cut_panel.min(32);
+        if !use_panel && m <= m_cut {
+            return Ok(None);
+        }
+
+        let out_storage = RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
+        let q81_bytes = (k / 32) * 36 * m;
+        let q81_shape = Shape::new(vec![q81_bytes]);
+        let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
+        let need_alloc = match buf_guard.as_ref() {
+            Some(s) => s.bytes < q81_bytes,
+            None => true,
+        };
+        if need_alloc {
+            *buf_guard = Some(RocmStorage::alloc_gpu(
+                &q81_shape,
+                DType {
+                    arith: ArithType::U8,
+                    storage: DTypeStorage::Native,
+                },
+                &self.allocator,
+                self.ordinal,
+            )?);
+        }
+        let act_q81 = buf_guard
+            .as_ref()
+            .ok_or_else(|| Error::Backend("quantized_matmul_add_residual: act_q81 None".into()))?;
+        let q_stream = self.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
+        fence_act_quant(self, q_stream);
+        if use_panel {
+            self.launch_quant_panel_rdna(
+                fmt,
+                act_q81,
+                b_storage,
+                &out_storage,
+                Some(r_storage),
+                m,
+                n,
+                k,
+            )?;
+        } else {
+            self.launch_mmq_rdna_resid(
+                fmt,
+                act_q81,
+                b_storage,
+                &out_storage,
+                r_storage,
+                m,
+                n,
+                k,
+            )?;
+        }
+        Ok(Some((
+            Box::new(out_storage),
+            Box::new(RocmHandle::new(Some(self.active_stream()))),
+        )))
+    }
 }
 
 /// IQ1_S / IQ1_M int8 dot4 GEMV dispatch (opt-in).
@@ -3281,8 +3432,29 @@ fn try_iq1_dot4(
     let mut tag = dev.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
     let want_tag = (a_storage.uid, m, k);
     if !cache_on || *tag != want_tag {
-        let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
-        fence_act_quant(dev, q_stream);
+        if matches!(
+            std::env::var("GRIM_Q81_CHECK_NONFINITE").as_deref(),
+            Ok("1" | "true" | "on")
+        ) && !dev.is_capturing()
+        {
+            let flag = RocmStorage::alloc_gpu(
+                &Shape::new(vec![1]),
+                DType::U32,
+                &dev.allocator,
+                dev.ordinal,
+            )?;
+            dev.launch_quantize_q8_1_checked(a_storage, act_q81, &flag, m, k)?;
+            dev.synchronize();
+            let raw = flag.copy_to_host()?;
+            if raw.len() >= 4 && u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0 {
+                return Err(Error::Backend(
+                    "grim_quantize_q8_1_checked: non-finite (NaN/Inf) activation detected".into(),
+                ));
+            }
+        } else {
+            let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
+            fence_act_quant(dev, q_stream);
+        }
         *tag = want_tag;
     }
     drop(tag);

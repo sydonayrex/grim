@@ -1,10 +1,10 @@
 //! Analytic AMDGPU residency model: how many waves a kernel can keep resident
 //! per SIMD from its VGPR, LDS, thread and barrier footprint.
 //!
-//! The algorithms mirror hrx's occupancy model (`_wave_limit` /
+//! The algorithms mirror a reference AMDGPU occupancy model (`_wave_limit` /
 //! `_pressure_cliffs` in its generated occupancy tables, and the residency
 //! evaluation in `loom/.../planning/occupancy.c`), but the hardware constants
-//! are treated as HYPOTHESES: they are attributed to hrx here and must
+//! are treated as HYPOTHESES: they are taken from that reference model here and must
 //! reproduce HIP's own answer (`hipModuleOccupancyMaxActiveBlocksPerMultiprocessor`)
 //! in the calibration test before anything keys a decision on them.
 //!
@@ -36,11 +36,11 @@ pub struct HwOccupancyModel {
 impl HwOccupancyModel {
     /// RDNA4 (gfx1200/gfx1201), wave32.
     ///
-    /// Provenance: hrx's RDNA occupancy rows supply the pool sizes (1536
+    /// Provenance: the reference AMDGPU occupancy model's RDNA rows supply the pool sizes (1536
     /// VGPR/SIMD, 16 waves/SIMD, 4 SIMD, 128 KiB LDS, 1 KiB LDS granule, 32
     /// barriers). The LDS figure is confirmed by the device's measured
     /// occupancy curve (small-block residency caps at exactly
-    /// `128 KiB / rounded LDS`). The VGPR granule is CALIBRATED: with hrx's 24
+    /// `128 KiB / rounded LDS`). The VGPR granule is CALIBRATED: with the reference model's 24
     /// a 98-VGPR kernel predicts 12 workgroups per processor while HIP reports
     /// 14; the 8-register granule (98 -> 104, 1536/104 = 14) matches.
     ///
@@ -174,7 +174,7 @@ pub fn round_up(value: u32, multiple: u32) -> u32 {
     value.div_ceil(multiple) * multiple
 }
 
-/// Waves per SIMD an allocation of `units` supports (hrx `_wave_limit`).
+/// Waves per SIMD an allocation of `units` supports (`_wave_limit` in the reference model).
 pub fn wave_limit(model: &HwOccupancyModel, units: u32) -> u32 {
     let rounded = round_up(units.max(1), model.vgpr_granule);
     (model.vgpr_pool_per_simd / rounded).min(model.max_waves_per_simd)

@@ -226,6 +226,13 @@ pub struct Qwen35LayerCache {
     /// token before any arithmetic happens.
     #[doc(hidden)]
     pub ssm_state_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// WS3 Target B: optional `T`-slot device ring for O(1) speculative KDA rollback
+    /// (`GRIM_RECURRENT_RING=1`, VRAM-budget gated).
+    #[doc(hidden)]
+    pub ssm_state_ring_dev: Option<(
+        Box<dyn grim_tensor::BackendStorage>,
+        grim_backend_rocm::kernels::recurrent_ring::DeviceStateRing,
+    )>,
     /// T2 KV bridge: the post-RoPE K/V of the most recent prefill chunk,
     /// stashed so `Qwen35::forward` can append it to the shared paged store
     /// AFTER the layer loop (the session's model-state and KV borrows cannot
@@ -274,6 +281,7 @@ impl Clone for Qwen35LayerCache {
             block_table: None,
             conv_state_dev: None,
             ssm_state_dev: None,
+            ssm_state_ring_dev: None,
             bridge_kv: None,
         }
     }
@@ -308,6 +316,7 @@ impl Qwen35LayerCache {
             block_table: None,
             conv_state_dev: None,
             ssm_state_dev: None,
+            ssm_state_ring_dev: None,
             bridge_kv: None,
         }
     }

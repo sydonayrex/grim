@@ -1349,20 +1349,23 @@ impl LlamaBlock {
         } else {
             grim_nn::modules::silu_mul_on_device(&gate, &up)?
         };
-        let ffn_out = self
+        let w_down = self
             .w_down
             .as_ref()
-            .ok_or_else(|| grim_core::error::Error::Backend("dense FFN w_down missing".into()))?
-            .forward(&silu_storage)?;
-        let ffn_out = crate::lora::apply_adapters_to_projection(
-            &silu_storage,
-            &ffn_out,
-            adapters,
-            layer,
-            grim_core::model::TargetModule::FfnDown,
-        )?;
-
-        let out = grim_nn::modules::add_on_device(&added, &ffn_out)?;
+            .ok_or_else(|| grim_core::error::Error::Backend("dense FFN w_down missing".into()))?;
+        let out = if adapters.is_empty() && w_down.tp_config.world_size <= 1 {
+            grim_nn::modules::linear_add_residual_on_device(&w_down.inner, &silu_storage, &added)?
+        } else {
+            let ffn_out = w_down.forward(&silu_storage)?;
+            let ffn_out = crate::lora::apply_adapters_to_projection(
+                &silu_storage,
+                &ffn_out,
+                adapters,
+                layer,
+                grim_core::model::TargetModule::FfnDown,
+            )?;
+            grim_nn::modules::add_on_device(&added, &ffn_out)?
+        };
         Ok((out, k, v))
     }
 
