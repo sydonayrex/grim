@@ -562,6 +562,11 @@ impl RocmDevice {
         let out_ptr = out_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_q80_f32act_gemv: out has no device ptr".into()))?;
+        // MEASURED NEGATIVE (tests/gemv_wave_ab.rs, gfx1201, n=k=4096,
+        // interleaved, stable, bit-identical output): the 4-wave variant is
+        // 1.02x slower at m=1 and 1.05x at m=2 than the 1-wave. The reference
+        // repos' 8-wave whitelist for simple vec-dot formats does not transfer
+        // to this kernel, so the wave count stays env-opt-in.
         let waves4 = v2
             && matches!(
                 std::env::var("GRIM_DOT4_WAVES").as_deref(),
