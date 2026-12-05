@@ -394,7 +394,25 @@ impl RocmDevice {
         head_dim: usize,
         kv_seq_len: usize,
     ) -> usize {
-        let heuristic = (kv_seq_len / 256).clamp(2, 64);
+        let heuristic = if crate::device::attention::partition::planner_enabled() {
+            // Wave cost model (opt-in, GRIM_ATTN_PLANNER=1).
+            crate::device::attention::partition::plan_kv_splits(
+                &crate::device::attention::partition::SplitPlanInputs {
+                    kv_len: kv_seq_len,
+                    heads: num_heads,
+                    kv_heads: num_kv_heads,
+                    head_dim,
+                    batch: 1,
+                    cu_count: self.occupancy_hw().cu_count.unwrap_or(1),
+                    // Measured by `split_count_sweep_calibration`: the
+                    // 128-thread, 1 KiB-LDS attention kernel saturates at
+                    // ~16 workgroups per CU (512 CTAs on 32 CUs).
+                    blocks_per_cu: 16,
+                },
+            )
+        } else {
+            (kv_seq_len / 256).clamp(2, 64)
+        };
         let arch_leak: &'static str = self.intern_str(&self.gpu_target);
         let key = crate::autotune::KernelKey {
             kernel: "grim_flash_decode",
@@ -605,5 +623,92 @@ impl RocmDevice {
             self.gpu_target
         )));
         Some(best.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::compute::bench::{AbConfig, time_interleaved};
+
+    /// Calibration for [`crate::device::attention::partition::plan_kv_splits`]:
+    /// time the split-KV attention across partition counts on one shape.
+    /// GPU-gated; prints the table so the planner's constants stay measured
+    /// rather than guessed.
+    #[test]
+    fn split_count_sweep_calibration() {
+        if !crate::device::util::gpu_test_enabled() {
+            return;
+        }
+        let Some(dev) = crate::device::util::require_gpu_device() else {
+            return;
+        };
+        for kv in [1024usize, 4096] {
+        let (nh, nkv, hd) = (32usize, 8usize, 128usize);
+        let alloc = |elems: usize| {
+            RocmStorage::alloc_gpu(
+                &Shape::new(vec![elems]),
+                dtype_f32(),
+                &dev.allocator,
+                dev.ordinal,
+            )
+            .expect("alloc")
+        };
+        let q = alloc(nh * hd);
+        let k = alloc(kv * nkv * hd);
+        let v = alloc(kv * nkv * hd);
+        let out = alloc(nh * hd);
+        let splits_list = [2usize, 4, 8, 16, 32, 64];
+        // Warm up every candidate so no JIT lands in the timed window.
+        for &s in &splits_list {
+            dev.launch_flash_decode(&q, &k, &v, &out, nh, nkv, hd, kv, s)
+                .expect("warmup");
+        }
+        dev.synchronize();
+        let labels = ["2", "4", "8", "16", "32", "64"];
+        let (qr, kr, vr, orr, dr) = (&q, &k, &v, &out, &dev);
+        let mut arms: Vec<(&str, Box<dyn FnMut() + '_>)> = Vec::new();
+        for (i, &s) in splits_list.iter().enumerate() {
+            arms.push((
+                labels[i],
+                Box::new(move || {
+                    dr.launch_flash_decode(qr, kr, vr, orr, nh, nkv, hd, kv, s)
+                        .expect("flash");
+                }),
+            ));
+        }
+        let outcome = time_interleaved(&dev, &mut arms, &AbConfig::default()).expect("timing");
+        println!(
+            "[split-sweep] nh={nh} nkv={nkv} hd={hd} kv={kv} cu={:?}",
+            dev.occupancy_hw().cu_count
+        );
+        for (i, &s) in splits_list.iter().enumerate() {
+            println!(
+                "[split-sweep] splits={s:<3} {:.5} ms (p90 {:.5}, spread {} ppm)",
+                outcome.stats[i].p50_ms, outcome.stats[i].p90_ms, outcome.stats[i].spread_ppm
+            );
+        }
+        println!(
+            "[split-sweep] winner splits={} stable={}",
+            splits_list[outcome.winner], outcome.stable
+        );
+        let planned =
+            crate::device::attention::partition::plan_kv_splits(
+                &crate::device::attention::partition::SplitPlanInputs {
+                    kv_len: kv,
+                    heads: nh,
+                    kv_heads: nkv,
+                    head_dim: hd,
+                    batch: 1,
+                    cu_count: dev.occupancy_hw().cu_count.unwrap_or(1),
+                    blocks_per_cu: 16,
+                },
+            );
+        println!("[split-sweep] planner would choose splits={planned}");
+        assert_eq!(
+            planned, splits_list[outcome.winner],
+            "the planner must reproduce the measured winner at a calibration shape"
+        );
+        }
     }
 }
