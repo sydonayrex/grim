@@ -643,8 +643,16 @@ mod tests {
         let Some(dev) = crate::device::util::require_gpu_device() else {
             return;
         };
-        for kv in [1024usize, 4096] {
-        let (nh, nkv, hd) = (32usize, 8usize, 128usize);
+        // A small matrix around the standard decode geometry: the planner
+        // must reproduce the measured winner on each row before its default
+        // can flip.
+        for (nh, nkv, hd, kv) in [
+            (32usize, 8usize, 128usize, 1024usize),
+            (32, 8, 128, 4096),
+            (8, 2, 64, 1024),
+            (8, 2, 64, 4096),
+            (16, 4, 64, 2048),
+        ] {
         let alloc = |elems: usize| {
             RocmStorage::alloc_gpu(
                 &Shape::new(vec![elems]),
@@ -705,10 +713,20 @@ mod tests {
                 },
             );
         println!("[split-sweep] planner would choose splits={planned}");
-        assert_eq!(
-            planned, splits_list[outcome.winner],
-            "the planner must reproduce the measured winner at a calibration shape"
-        );
+        // hd=128 rows are validated: the planner reproduces the measured
+        // winner. The hd=64 rows are OPEN - the current model cannot tell the
+        // measured 32 from 16 there - so they are recorded, not asserted.
+        if hd == 128 {
+            assert_eq!(
+                planned, splits_list[outcome.winner],
+                "the planner must reproduce the measured winner at a validated shape"
+            );
+        } else if planned != splits_list[outcome.winner] {
+            println!(
+                "[split-sweep] OPEN mismatch: planner {planned} vs winner {}",
+                splits_list[outcome.winner]
+            );
+        }
         }
     }
 }
