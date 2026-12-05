@@ -38,8 +38,10 @@ impl HwOccupancyModel {
     ///
     /// Provenance: the reference AMDGPU occupancy model's RDNA rows supply the pool sizes (1536
     /// VGPR/SIMD, 16 waves/SIMD, 4 SIMD, 128 KiB LDS, 1 KiB LDS granule, 32
-    /// barriers). The LDS figure is confirmed by the device's measured
-    /// occupancy curve (small-block residency caps at exactly
+    /// barriers). AMD's public RDNA4 documentation independently states 192 KB
+    /// of VGPRs per SIMD (= 1536 wave32 units), a 16-wave/SIMD cap, and that
+    /// SGPRs never limit occupancy. The LDS figure is confirmed by the device's
+    /// measured occupancy curve (small-block residency caps at exactly
     /// `128 KiB / rounded LDS`). The VGPR granule is CALIBRATED: with the reference model's 24
     /// a 98-VGPR kernel predicts 12 workgroups per processor while HIP reports
     /// 14; the 8-register granule (98 -> 104, 1536/104 = 14) matches.
