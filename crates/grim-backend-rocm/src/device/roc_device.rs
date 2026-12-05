@@ -253,6 +253,10 @@ impl BlasLtScratch {
 pub struct RocmDevice {
     pub(crate) ordinal: usize,
     pub(crate) props: RocmDeviceProps,
+    /// Cheap, capture-safe occupancy inputs (device attributes only - no
+    /// throughput probing). Built eagerly at construction so no probe can
+    /// first run inside HIP graph capture.
+    pub(crate) occupancy_hw: crate::device::occupancy::OccupancyHw,
     handle_cache: Mutex<Option<RocblasHandle>>,
     pub(crate) stream_pool: Mutex<Vec<*mut c_void>>,
     /// M1: Direct pointer to stream 0 from the pool, eliminating Mutex locks on active_stream()
@@ -1001,6 +1005,7 @@ impl RocmDevice {
 
         Self {
             ordinal,
+            occupancy_hw: crate::device::occupancy::OccupancyHw::from_probe(ordinal),
             props: RocmDeviceProps {
                 wavefront_size,
                 xnack_enabled,
@@ -1285,6 +1290,14 @@ impl RocmDevice {
         self.launch_counter.load(Ordering::SeqCst)
     }
 
+    /// Cheap, capture-safe occupancy inputs (device attributes only).
+    ///
+    /// Built at construction; fields are `None` when the runtime query failed,
+    /// so a caller can tell a real answer from a fallback.
+    pub fn occupancy_hw(&self) -> crate::device::occupancy::OccupancyHw {
+        self.occupancy_hw
+    }
+
     /// `hipModuleOccupancyMaxActiveBlocksPerMultiprocessor` for a kernel entry that has already been launched (and thus resolved) on this device.
     /// Returns `None` if the entry is not in the resolved-kernel cache yet.
     pub fn kernel_max_blocks_per_cu(&self, entry: &str, block_size: u32) -> Option<i32> {
@@ -1310,6 +1323,47 @@ impl RocmDevice {
             return None;
         }
         Some(blocks)
+    }
+
+    /// One module-API attribute (`HIP_FUNC_ATTRIBUTE_*`) of a kernel entry
+    /// that has already been launched on this device.
+    pub fn kernel_attribute(&self, entry: &str, attribute: i32) -> Option<u32> {
+        let func = self
+            .resolved_kernel_cache
+            .read()
+            .ok()
+            .and_then(|c| c.iter().find(|(k, _)| k.0 == entry).map(|(_, &f)| f))?;
+        if func.is_null() {
+            return None;
+        }
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut v: i32 = 0;
+        let status = unsafe {
+            crate::device::handles::hipFuncGetAttribute(&mut v, attribute, func)
+        };
+        (status == hipSuccess && v >= 0).then_some(v as u32)
+    }
+
+    /// Resource attributes of a kernel entry that has already been launched on
+    /// this device: `(VGPRs per thread, static LDS bytes, max threads per
+    /// block)`, from the module API (`hipFuncGetAttribute`).
+    ///
+    /// These are the values HIP's occupancy calculation sees - the runtime
+    /// kernel, not a separately compiled probe. `None` when the entry is not
+    /// resolved yet or an attribute cannot be read.
+    pub fn kernel_resource_attributes(&self, entry: &str) -> Option<(u32, u32, u32)> {
+        use crate::device::handles::{
+            HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, HIP_FUNC_ATTRIBUTE_NUM_REGS,
+            HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+        };
+        let regs = self.kernel_attribute(entry, HIP_FUNC_ATTRIBUTE_NUM_REGS)?;
+        let lds = self
+            .kernel_attribute(entry, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
+            .unwrap_or(0);
+        let threads = self
+            .kernel_attribute(entry, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
+            .unwrap_or(0);
+        Some((regs, lds, threads))
     }
 
     /// Phase-3 §3.1: get a pooled scratch buffer. [see: `hipMalloc`, `Result`]

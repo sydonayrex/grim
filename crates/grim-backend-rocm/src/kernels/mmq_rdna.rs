@@ -1456,6 +1456,36 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn occupancy_veto_only_downgrades() {
+        let fmt = MmqFormat::Q4_0;
+        // 128x128 cannot hold a workgroup, 64x128 can: exactly one step down.
+        let veto = occupancy_veto(fmt, &fmt.wmma_entry(128, 128), |entry, _| {
+            if entry.ends_with("_wmma_128x128") {
+                Some(0)
+            } else {
+                Some(3)
+            }
+        });
+        assert_eq!(veto, fmt.wmma_entry(64, 128));
+
+        // Nothing resident: the smallest tile, never a bigger one.
+        let veto = occupancy_veto(fmt, &fmt.wmma_entry(64, 128), |_, _| Some(0));
+        assert_eq!(veto, fmt.wmma_entry(64, 64));
+
+        // Unresolved (None) keeps the shape rule's choice.
+        let veto = occupancy_veto(fmt, &fmt.wmma_entry(128, 128), |_, _| None);
+        assert_eq!(veto, fmt.wmma_entry(128, 128));
+
+        // Never upgrades: a 64x64 shape stays 64x64 with perfect residency.
+        let veto = occupancy_veto(fmt, &fmt.wmma_entry(64, 64), |_, _| Some(99));
+        assert_eq!(veto, fmt.wmma_entry(64, 64));
+
+        // The DP4A entry is not a WMMA tile and passes through untouched.
+        let veto = occupancy_veto(fmt, &fmt.dp4a_entry(), |_, _| Some(0));
+        assert_eq!(veto, fmt.dp4a_entry());
+    }
 }
 
 /// Full HIP source for the MMQ engine (shared prelude + per-format kernels).
@@ -1663,4 +1693,68 @@ pub fn mmq_entry(fmt: MmqFormat, arch: GcnArch, m: usize, n: usize) -> String {
             }
         }
     }
+}
+
+/// Opt-in occupancy veto for the WMMA tile choice
+/// (`GRIM_MMQ_OCCUPANCY_TILES`).
+fn occupancy_tiles_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MMQ_OCCUPANCY_TILES").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
+}
+
+/// Downgrade-only occupancy veto for a shape-rule choice.
+///
+/// `blocks_per_processor(entry, threads)` is HIP's measured answer
+/// (`RocmDevice::kernel_max_blocks_per_cu`). A tile is kept when it is
+/// resident or not resolved yet (`None`); it is stepped DOWN only when it
+/// measurably cannot hold a single workgroup. The ladder never upgrades: grid
+/// fill dominates the tile choice at small M/N, and this guard exists for a
+/// future register regression, not to retune.
+fn occupancy_veto(
+    fmt: MmqFormat,
+    base: &str,
+    blocks_per_processor: impl Fn(&str, u32) -> Option<u32>,
+) -> String {
+    if !base.contains("_wmma_") {
+        return base.to_string();
+    }
+    let ladder: &[(usize, usize)] = if base.ends_with("_wmma_128x128") {
+        &[(128, 128), (64, 128), (64, 64)]
+    } else if base.ends_with("_wmma_64x128") {
+        &[(64, 128), (64, 64)]
+    } else {
+        &[(64, 64)]
+    };
+    for &(tile_m, tile_n) in ladder {
+        let entry = fmt.wmma_entry(tile_m, tile_n);
+        let threads = if tile_m == 64 && tile_n == 64 { 128 } else { 256 };
+        match blocks_per_processor(&entry, threads) {
+            Some(0) => continue,
+            _ => return entry,
+        }
+    }
+    fmt.wmma_entry(64, 64)
+}
+
+/// [`mmq_entry`] with the occupancy veto applied.
+///
+/// Default OFF: without `GRIM_MMQ_OCCUPANCY_TILES` this is exactly
+/// [`mmq_entry`]. Measured on gfx1201 today, every WMMA tile is resident
+/// (14 / 7 / 4 workgroups per processor for 64x64 / 64x128 / 128x128), so the
+/// veto changes nothing until a kernel's registers regress past the point
+/// where a workgroup fits.
+pub fn mmq_entry_with_occupancy(
+    fmt: MmqFormat,
+    arch: GcnArch,
+    m: usize,
+    n: usize,
+    blocks_per_processor: impl Fn(&str, u32) -> Option<u32>,
+) -> String {
+    let base = mmq_entry(fmt, arch, m, n);
+    if !occupancy_tiles_enabled() {
+        return base;
+    }
+    occupancy_veto(fmt, &base, blocks_per_processor)
 }

@@ -3093,11 +3093,13 @@ fn try_mmq_rdna(
     let is_block = matches!(b_storage.dtype().storage, DTypeStorage::Block(_));
     // The measured book can ask for the engine even where the static table
     // does not (e.g. PQ2_0, which also has a dedicated GEMV).
-    let table_wants_engine = crate::device::compute::gemv_dispatch_table::variant_for(
+    let table_wants_engine = crate::device::compute::gemv_dispatch_table::variant_for_k(
         dev.gcn_arch(),
         fmt.tag(),
         m,
         n,
+        k,
+        fmt.block_elems(),
     ) == crate::device::compute::gemv_dispatch_table::GemvVariant::Mmq;
     let engine_wanted = force_all
         || table_wants_engine
@@ -3205,7 +3207,7 @@ fn try_iq1_dot4(
     k: usize,
     is_m: bool,
 ) -> Result<bool> {
-    use crate::device::compute::gemv_dispatch_table::{variant_for, GemvVariant};
+    use crate::device::compute::gemv_dispatch_table::{variant_for_k, GemvVariant};
     let tag = if is_m { "iq1m" } else { "iq1s" };
     let env_switch = if is_m { "GRIM_IQ1M_DOT4" } else { "GRIM_IQ1S_DOT4" };
     let dot_disabled = matches!(
@@ -3223,7 +3225,8 @@ fn try_iq1_dot4(
         std::env::var(env_switch).as_deref(),
         Ok("1" | "true" | "on")
     );
-    let table_on = variant_for(dev.gcn_arch(), tag, m, n) != GemvVariant::Plain;
+    // IQ1 blocks are 256 elements (k % 256 == 0 is required above).
+    let table_on = variant_for_k(dev.gcn_arch(), tag, m, n, k, 256) != GemvVariant::Plain;
     // Measured on gfx1201 (n=4096, k=4096): rows_r2 beats the fused-dequant
     // default at M=2 (iq1s 0.105 vs 0.137 ms, iq1m 0.102 vs 0.149 ms), while
     // the fused path still wins at M=4-8 and the MMQ engine from M=16. So M=2

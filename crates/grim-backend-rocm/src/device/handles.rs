@@ -649,6 +649,24 @@ pub unsafe fn hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
     }
 }
 
+/// `HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` (module-API attribute id).
+pub const HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 0;
+/// `HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`: static LDS per block.
+pub const HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: i32 = 1;
+/// `HIP_FUNC_ATTRIBUTE_NUM_REGS`: VGPRs per thread.
+pub const HIP_FUNC_ATTRIBUTE_NUM_REGS: i32 = 4;
+
+/// One attribute of an already-loaded module function
+/// (`hipFuncGetAttribute`, the module API - NOT `hipFuncGetAttributes`, which
+/// takes a host function pointer).
+pub unsafe fn hipFuncGetAttribute(
+    value: *mut i32,
+    attribute: i32,
+    func: *mut c_void,
+) -> HipErrorT {
+    unsafe { ffi::hipFuncGetAttribute(value, attribute as _, func as _) as HipErrorT }
+}
+
 // ---- peer access ----
 pub unsafe fn hipDeviceCanAccessPeer(can_access: *mut i32, device: i32, peer_device: i32) -> HipErrorT {
     unsafe { ffi::hipDeviceCanAccessPeer(can_access, device, peer_device) as HipErrorT }

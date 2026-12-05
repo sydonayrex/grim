@@ -84,6 +84,20 @@ pub fn wavefront_size(device_ordinal: usize) -> u32 {
     }
 }
 
+/// Query a device attribute, returning `None` when the runtime rejects it.
+///
+/// Unlike the `max_*` helpers this never substitutes a default: callers that
+/// must record "the query failed" (occupancy inputs, capability snapshots)
+/// can distinguish a real answer from a fallback.
+pub fn try_device_attribute(device_ordinal: usize, attribute: i32) -> Option<u32> {
+    let mut val: i32 = 0;
+    let _guard = DeviceGuard::set(device_ordinal as i32);
+    unsafe {
+        let status = hipDeviceGetAttribute(&mut val, attribute, device_ordinal as i32);
+        (status == 0 && val > 0).then_some(val as u32)
+    }
+}
+
 /// Query maximum shared memory (LDS) in bytes per block for a specific device ordinal.
 pub fn max_shared_mem(device_ordinal: usize) -> u32 {
     let mut val: i32 = 0;

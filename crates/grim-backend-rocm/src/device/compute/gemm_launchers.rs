@@ -41,14 +41,23 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        use crate::kernels::mmq_rdna::mmq_entry;
+        use crate::kernels::mmq_rdna::mmq_entry_with_occupancy;
         if out.dtype().arith != ArithType::F32 {
             return Err(Error::Backend(format!(
                 "mmq_rdna: output must be F32, got {:?}",
                 out.dtype()
             )));
         }
-        let entry = mmq_entry(fmt, crate::quantization::gcn_arch(&self.gpu_target), m, n);
+        // Veto-only occupancy guard (default OFF -> today's shape rule): a
+        // tile is stepped down only when HIP measurably cannot hold one
+        // workgroup of it.
+        let entry = mmq_entry_with_occupancy(
+            fmt,
+            crate::quantization::gcn_arch(&self.gpu_target),
+            m,
+            n,
+            |e, t| self.kernel_max_blocks_per_cu(e, t).map(|b| b as u32),
+        );
         // Tile and thread count follow the entry name; the DP4A kernel is a
         // 64x64 tile with 128 threads.
         let (tile_m, tile_n, threads) = if entry.ends_with("_wmma_128x128") {
