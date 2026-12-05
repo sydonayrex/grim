@@ -262,7 +262,7 @@ impl QuantOps for RocmDevice {
                             Ok("0" | "false" | "off")
                         ))
                 {
-                    self.launch_iq_prefill_dequant_rocblas_f16(
+                    self.launch_iq_prefill_dequant_f16(
                         a_storage,
                         b_storage,
                         &out_storage,
@@ -415,7 +415,7 @@ impl QuantOps for RocmDevice {
                             Ok("0" | "false" | "off")
                         ))
                 {
-                    self.launch_iq_prefill_dequant_rocblas_f16(
+                    self.launch_iq_prefill_dequant_f16(
                         a_storage,
                         b_storage,
                         &out_storage,
@@ -1027,7 +1027,7 @@ impl QuantOps for RocmDevice {
                             Ok("0" | "false" | "off")
                         ))
                 {
-                    self.launch_iq_prefill_dequant_rocblas_f16(
+                    self.launch_iq_prefill_dequant_f16(
                         a_storage,
                         b_storage,
                         &out_storage,
