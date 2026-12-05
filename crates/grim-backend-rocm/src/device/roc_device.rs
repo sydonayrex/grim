@@ -79,10 +79,7 @@ use crate::{
     HipMemcpyKind,
     // kernel cache + graph capture
     HsacoKernelCache,
-    ROCBLAS_GEMM_FLAGS_NONE,
     RocblasHandle,
-    RocblasInt,
-    RocblasOperation,
     RocmCachingAllocator,
     RocmDeviceProps,
     RocmPinnedBuffer,
@@ -94,8 +91,6 @@ use crate::{
     // lib.rs helpers (re-exported from memory/, device::util/, etc.)
     arg,
     // rocBLAS FFI
-    arith_to_compute_dtype,
-    arith_to_rocblas_dtype,
     as_rocm,
     // device helpers
     check_hip,
@@ -122,10 +117,8 @@ use crate::{
     linear_launch,
     rocblas_create_handle,
     rocblas_destroy_handle,
-    rocblas_gemm_strided_batched_ex,
     rocblas_set_stream,
     rocblas_status_success,
-    select_gemm_algo,
 };
 
 /// Return type for [`RocmDevice::charon_grouped_backward_roundtrip`].
@@ -1904,7 +1897,7 @@ impl RocmDevice {
                         let _ = rocblas_set_stream(h, stream);
                     }
                 }
-                self.launch_rocblas_gemm_f16(a, b, out, m, n, k)?;
+                self.launch_f16_gemm(a, b, out, m, n, k)?;
                 Ok(())
             })();
             self.set_capture_gate(prev.is_some(), prev);
@@ -2089,11 +2082,27 @@ impl RocmDevice {
             self.ordinal,
         )?;
         let stream = self.active_stream();
-        let handle = self.get_rocblas_handle()?;
-        // Bind rocBLAS to the same stream the D2D input copies use, so the copies
-        unsafe {
-            let _ = rocblas_set_stream(handle, stream);
+        // All-grim batched GEMM: the strided F32 tile covers any batch and
+        // shape. There is no hand-tuned batched kernel for other dtypes yet,
+        // and silently reaching a vendor library is not an option.
+        if dtype_out.arith != ArithType::F32 {
+            return Err(Error::Backend(format!(
+                "matmul_batched: no hand-tuned batched kernel for {:?}",
+                dtype_out.arith
+            )));
         }
+        self.launch_f32_tiled_batched_gemm(
+            &a_packed,
+            &b_packed,
+            &d_packed,
+            m,
+            n,
+            k,
+            batch,
+            stride_a as i64,
+            stride_b as i64,
+            stride_d as i64,
+        )?;
         let a_elem_size = a0.dtype.arith.byte_size();
         let b_elem_size = b0.dtype.arith.byte_size();
 
@@ -2120,63 +2129,6 @@ impl RocmDevice {
             })?;
         }
 
-        let alpha: f32 = 1.0;
-        let beta: f32 = 0.0;
-        let a_type = arith_to_rocblas_dtype(a0.dtype.arith);
-        let b_type = arith_to_rocblas_dtype(b0.dtype.arith);
-        let out_type = arith_to_rocblas_dtype(dtype_out.arith);
-        let compute_type = arith_to_compute_dtype(dtype_out.arith);
-
-        // Look up the offline-tuned solution index for this shape/dtype, so
-        // matmul_batched routes through the same autotune table as matmul.
-        let solution_index = lookup_solution_index(m, n, k, &self.gpu_target, dtype_out.arith);
-
-        // SPEED-ROC-16: row-major C[M,N] = A[M,K] @ B[N,K]^T via rocBLAS
-        // column-major recipe [see: single `matmul`]: C_colmajor[N,M] = B @ A^T
-        // with b transA=Trans (op=[N,K]) and a transB=NoTrans (op=[K,M]).
-        unsafe {
-            crate::device::roc_device::note_rocblas_launch();
-            let status = rocblas_gemm_strided_batched_ex(
-                handle,
-                RocblasOperation::Transpose,
-                RocblasOperation::None,
-                n as RocblasInt,
-                m as RocblasInt,
-                k as RocblasInt,
-                &alpha as *const f32 as *const c_void,
-                b_packed.device_ptr_checked()? as *const c_void,
-                b_type,
-                k as RocblasInt,
-                (stride_b) as i64,
-                a_packed.device_ptr_checked()? as *const c_void,
-                a_type,
-                k as RocblasInt,
-                (stride_a) as i64,
-                &beta as *const f32 as *const c_void,
-                d_packed.device_ptr_checked()? as *const c_void,
-                out_type,
-                n as RocblasInt,
-                (stride_d) as i64,
-                d_packed.device_ptr_checked()? as *mut c_void,
-                out_type,
-                n as RocblasInt,
-                (stride_d) as i64,
-                batch as RocblasInt,
-                compute_type,
-                // Wire `lookup_solution_index` to `algo` via `select_gemm_algo`
-                // so rocBLAS honors the autotuned solution index. [see: `select_gemm_algo`, `standard`]
-                select_gemm_algo(solution_index),
-                solution_index as RocblasInt,
-                ROCBLAS_GEMM_FLAGS_NONE,
-            );
-            // NOTE: do NOT reset the handle to the null (default) stream here.
-            // Every eager GEMM dispatch re-binds the handle to `active_stream()` before its call (P0-17 fix), so.
-            if status != rocblas_status_success {
-                return Err(Error::Backend(format!(
-                    "rocblas_gemm_strided_batched_ex failed with status {status}"
-                )));
-            }
-        }
 
         // Split the packed device-resident result into per-batch storages via
         // device-to-device strided copies — no D2H/H2D round-trip. [see: `active_stream`]
