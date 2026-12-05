@@ -4035,11 +4035,118 @@ grim_f32_tiled_batched_gemm_128x64x16(
         }
     }
 }
+// ---- Split-K partial GEMM, modeled on the 64x64x16 tile above. One CTA per
+// (64x64 tile, K-slice): blockIdx.z selects the slice, so batch b computes
+// C_partial[b] = A[:, b*k_part..] @ B[:, b*k_part..]^T with the FULL K row
+// stride. The reduction kernel then sums the slices. `k_part` must be a
+// multiple of 16 so a slice never reads keys that belong to the next one. ----
+extern "C" __global__ void __launch_bounds__(128)
+grim_f32_splitk_partial_64x64x16(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K,
+    int k_part,
+    long long stride_c)
+{
+    __shared__ __align__(16) float lds_a[2][16][64 + 4];
+    __shared__ __align__(16) float lds_b[2][16][64 + 4];
+
+    const int tid = threadIdx.x;
+    const int grid_m = (M + 63) >> 6;
+    const int grid_n = (N + 63) >> 6;
+    const int pid = blockIdx.y * grid_n + blockIdx.x;
+    const int group = pid / (8 * grid_n);
+    const int first_m = group * 8;
+    const int group_rows = min(grid_m - first_m, 8);
+    const int idx = pid % (8 * grid_n);
+    const int bm = (first_m + idx % group_rows) * 64;
+    const int bn = (idx / group_rows) * 64;
+
+    const int k_begin = blockIdx.z * k_part;
+    const int k_end = min(k_begin + k_part, K);
+    float* Cz = C + (long long)blockIdx.z * stride_c;
+
+    const bool a_vec = ((K & 3) == 0) && ((((unsigned long long)A) & 15ull) == 0ull);
+    const bool b_vec = ((K & 3) == 0) && ((((unsigned long long)B) & 15ull) == 0ull);
+
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = 0.0f;
+
+    float4 pa[2], pb[2];
+    grim_load_64x16(pa, A, bm, k_begin, M, K, tid, a_vec);
+    grim_load_64x16(pb, B, bn, k_begin, N, K, tid, b_vec);
+    grim_store_64x16(lds_a[0], pa, tid);
+    grim_store_64x16(lds_b[0], pb, tid);
+    __syncthreads();
+
+    const int m0 = (tid >> 4) * 8;
+    const int n0 = (tid & 15) * 4;
+
+    int buf = 0;
+    for (int k0 = k_begin; k0 < k_end; k0 += 16) {
+        const int nbuf = buf ^ 1;
+        const bool more = (k0 + 16 < k_end);
+        if (more) {
+            grim_load_64x16(pa, A, bm, k0 + 16, M, K, tid, a_vec);
+            grim_load_64x16(pb, B, bn, k0 + 16, N, K, tid, b_vec);
+        }
+        #pragma unroll
+        for (int k = 0; k < 16; k++) {
+            const float4 a0 = *reinterpret_cast<const float4*>(&lds_a[buf][k][m0]);
+            const float4 a1 = *reinterpret_cast<const float4*>(&lds_a[buf][k][m0 + 4]);
+            const float4 bv = *reinterpret_cast<const float4*>(&lds_b[buf][k][n0]);
+            acc[0][0] += a0.x * bv.x; acc[0][1] += a0.x * bv.y; acc[0][2] += a0.x * bv.z; acc[0][3] += a0.x * bv.w;
+            acc[1][0] += a0.y * bv.x; acc[1][1] += a0.y * bv.y; acc[1][2] += a0.y * bv.z; acc[1][3] += a0.y * bv.w;
+            acc[2][0] += a0.z * bv.x; acc[2][1] += a0.z * bv.y; acc[2][2] += a0.z * bv.z; acc[2][3] += a0.z * bv.w;
+            acc[3][0] += a0.w * bv.x; acc[3][1] += a0.w * bv.y; acc[3][2] += a0.w * bv.z; acc[3][3] += a0.w * bv.w;
+            acc[4][0] += a1.x * bv.x; acc[4][1] += a1.x * bv.y; acc[4][2] += a1.x * bv.z; acc[4][3] += a1.x * bv.w;
+            acc[5][0] += a1.y * bv.x; acc[5][1] += a1.y * bv.y; acc[5][2] += a1.y * bv.z; acc[5][3] += a1.y * bv.w;
+            acc[6][0] += a1.z * bv.x; acc[6][1] += a1.z * bv.y; acc[6][2] += a1.z * bv.z; acc[6][3] += a1.z * bv.w;
+            acc[7][0] += a1.w * bv.x; acc[7][1] += a1.w * bv.y; acc[7][2] += a1.w * bv.z; acc[7][3] += a1.w * bv.w;
+        }
+        if (more) {
+            grim_store_64x16(lds_a[nbuf], pa, tid);
+            grim_store_64x16(lds_b[nbuf], pb, tid);
+        }
+        __syncthreads();
+        buf = nbuf;
+    }
+
+    const int cm = bm + m0;
+    const int cn = bn + n0;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        if (cm + i < M) {
+            if (cn + 3 < N) {
+                *reinterpret_cast<float4*>(&Cz[(long long)(cm + i) * N + cn]) =
+                    make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (cn + j < N) {
+                        Cz[(long long)(cm + i) * N + cn + j] = acc[i][j];
+                    }
+                }
+            }
+        }
+    }
+}
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_splitk_partial_kernel_presence() {
+        assert!(OTHER_KERNEL_SOURCE.contains("grim_f32_splitk_partial_64x64x16"));
+        assert!(OTHER_KERNEL_SOURCE.contains("grim_f32_tiled_batched_gemm_64x64x16"));
+    }
 
     #[test]
     fn test_kda_mla_short_conv_kernel_presence() {
