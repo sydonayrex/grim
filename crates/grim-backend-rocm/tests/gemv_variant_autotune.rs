@@ -9,6 +9,14 @@
 //! Weights are synthesized (random block bytes with a small finite fp16
 //! scale): no local checkpoint carries these formats, and the variant choice
 //! depends on shapes and kernel structure, not on weight values.
+//!
+//! Multi-token reuse (Stage 1.2, measured at n=k=4096 on gfx1201, interleaved):
+//! `rows_r2` vs plain at m=4 is format-dependent - IQ3_XXS 1.60x (stable),
+//! IQ2_XS 1.29x (stable), IQ1_S 1.87x and IQ3_S 1.68x (unstable), while Q4_K
+//! and Q5_K prefer plain. `rows_r2` is already default-on for m >= 2, so these
+//! wins are captured today. A `rows_r4` kernel is sequenced after MTP makes the
+//! 3-16 token window common; the per-token cost at m=4 (0.0146 ms/token vs
+//! 0.0166 at m=2 for IQ2_XS) says there is reuse left to capture.
 
 use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::as_rocm;
