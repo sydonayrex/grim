@@ -4955,7 +4955,7 @@ impl RocmDevice {
     /// Per-ordinal [`HardwareSpec`] cache. `hardware_spec()` probes HIP
     /// (wavefront, LDS, CU count, P2P), so the tile picker must not pay that
     /// cost on every quantized GEMM dispatch.
-    fn cached_hardware_spec(&self) -> HardwareSpec {
+    pub fn cached_hardware_spec(&self) -> HardwareSpec {
         static SPECS: OnceLock<std::sync::Mutex<HashMap<usize, HardwareSpec>>> = OnceLock::new();
         let specs = SPECS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         let mut guard = specs.lock().unwrap_or_else(|e| e.into_inner());

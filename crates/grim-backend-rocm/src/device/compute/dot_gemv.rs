@@ -8152,52 +8152,9 @@ impl RocmDevice {
         )
     }
 
-    /// Launch IQ2_S dual-row weight-reuse GEMV.
-    pub fn launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(
-        &self,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend("dot4_iq2s_q81_gemv_rows_r2: act_q81 has no device ptr".into())
-        })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2s_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2s_q81_gemv_rows_r2: out has no device ptr".into()))?;
-        let grid_dim = HipDim3::new((n as u32).div_ceil(4), (m as u32).div_ceil(2), 1);
-        let block_dim = HipDim3::new(32, 1, 1);
-        let mut a_arg = a_ptr;
-        let mut b_arg = b_ptr;
-        let mut out_arg = out_ptr;
-        let mut m_arg = m as i32;
-        let mut n_arg = n as i32;
-        let mut k_arg = k as i32;
-        let mut kernel_args: [*mut c_void; 6] = [
-            &mut a_arg as *mut _ as *mut c_void,
-            &mut b_arg as *mut _ as *mut c_void,
-            &mut out_arg as *mut _ as *mut c_void,
-            &mut m_arg as *mut _ as *mut c_void,
-            &mut n_arg as *mut _ as *mut c_void,
-            &mut k_arg as *mut _ as *mut c_void,
-        ];
-        self.launch_compute_kernel(
-            "grim_dot4_iq2s_q81_gemv_rows_r2",
-            grid_dim,
-            block_dim,
-            &mut kernel_args,
-        )
-    }
-
-    /// Master IQ2_S dispatch. Defaults to base for M=1 and `rows_r2` for M=2
-    /// (the old "base wins on register pressure" note is re-measured by
-    /// tests/gemv_variant_autotune.rs and the measured table overrides this).
+    /// Master IQ2_S dispatch. Base at every M: the measured table
+    /// (tests/gemv_variant_autotune.rs) shows no multi-row win for IQ2_S
+    /// (0.93-0.96x at M <= 16), matching the register-pressure note.
     pub fn launch_dot4_iq2s_q81_gemv(
         &self,
         act_q81: &RocmStorage,
@@ -8207,10 +8164,6 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m == 2 {
-            self.launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else {
-            self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        }
+        self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
     }
 }
