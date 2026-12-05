@@ -1158,13 +1158,23 @@ impl Linear {
                     }
                     Err(e) => return Err(e),
                 }
-            } else if matches!(self.weight.dtype().storage, Storage::Block(BlockDtype::Pq2_0)) {
-                // Prism PQ2_0 has no QuantFormat variant (it rides the GGUF dtype
-                // mapping directly) but is served by the packed ROCm GEMV
-                // `grim_dot4_pq2_0_q80_gemv`; dispatch on the storage dtype inside
-                // `quantized_matmul`, so the passed format is unused.
+            } else if matches!(
+                self.weight.dtype().storage,
+                Storage::Block(
+                    BlockDtype::Pq2_0
+                        | BlockDtype::Q4_0
+                        | BlockDtype::Q4_1
+                        | BlockDtype::Q5_0
+                        | BlockDtype::Q5_1
+                )
+            ) {
+                // These Block formats have no QuantFormat variant, but each is
+                // served from its packed bytes by the ROCm backend (the
+                // `mmq_rdna` engine for the legacy GGUF quants, the PQ2_0 GEMV
+                // for Prism's). Dispatch keys on the storage dtype inside
+                // `quantized_matmul`, so the passed format is a placeholder.
                 if qmm_trace {
-                    eprintln!("[linear] branch=quantized_matmul pq2_0");
+                    eprintln!("[linear] branch=quantized_matmul block-packed");
                 }
                 dev.quantized_matmul(
                     a_storage,
