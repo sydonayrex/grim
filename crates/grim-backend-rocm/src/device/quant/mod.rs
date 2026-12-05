@@ -961,7 +961,7 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_Q3K_DOT4").as_deref(),
                     Ok("1" | "true" | "on")
                 ) && (is_rdna2 || is_rdna34)
-                    && m <= 2
+                    && m == 1
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()

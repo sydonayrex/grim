@@ -154,7 +154,6 @@ fn run_case(fmt: F, m: usize, n: usize, k: usize, seed: u64) -> Result<(), Strin
     let q_r = as_rocm(q81_st.as_ref()).unwrap();
     let o_r = as_rocm(out_st.as_ref()).unwrap();
     match (fmt, m) {
-        (F::Iq2s, 2) => dev.launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(q_r, b_r, o_r, m, n, k),
         (F::Iq2s, _) => dev.launch_dot4_iq2s_q81_gemv_for_ab(q_r, b_r, o_r, m, n, k),
         (F::Q3k, _) => dev.launch_dot4_q3k_q81_gemv(q_r, b_r, o_r, m, n, k),
     }
