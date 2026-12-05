@@ -8076,7 +8076,9 @@ impl RocmDevice {
             )
     }
 
-    /// Master IQ2_XS dispatch. Defaults to base for M=1, `rows_r2` for M=2.
+    /// Master IQ2_XS dispatch. `rows_r2` handles any M >= 2 (grid_y is
+    /// ceil(m/2)); measured at n=k=4096 it beats the base kernel at m=8
+    /// (0.103 vs 0.134 ms) and m=16 (0.183 vs 0.231).
     pub fn launch_dot4_iq2xs_q81_gemv(
         &self,
         act_q81: &RocmStorage,
@@ -8086,7 +8088,7 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m == 2 {
+        if m >= 2 {
             self.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
         } else {
             self.launch_dot4_iq2xs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
