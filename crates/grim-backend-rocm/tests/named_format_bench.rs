@@ -128,6 +128,33 @@ fn named_formats_throughput() -> Result<(), String> {
     let (n, k) = (4096usize, 4096usize);
     let w = rand_vec(n * k, 0x2222);
 
+    // PQ2_0: 2.125 bpw, 128 values per 34-byte block, codebook (q-1)*d.
+    // No host packer exists, so the blocks are synthesized with a small finite
+    // fp16 scale (the engine's correctness on such bytes is oracle-covered).
+    {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut pq = Vec::with_capacity((n * k / 128) * 34);
+        for _ in 0..(n * k / 128) {
+            let mut b = [0u8; 34];
+            for x in b.iter_mut() {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *x = (rng >> 33) as u8;
+            }
+            b[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+            pq.extend_from_slice(&b);
+        }
+        run(
+            &dev,
+            "pq2_0",
+            QuantFormat::Q8_0,
+            Storage::Block(grim_tensor::BlockDtype::Pq2_0),
+            pq,
+            2.125,
+            n,
+            k,
+        );
+    }
+
     // TreePie: 5.0 bpw, 32 values per 20-byte group.
     let tp = grim_quant::tree_pie::pack_tree_pie_bytes(&w);
     run(

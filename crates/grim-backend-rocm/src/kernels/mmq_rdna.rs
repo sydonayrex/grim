@@ -39,6 +39,8 @@ pub enum MmqFormat {
     IQ2XXS,
     IQ1S,
     IQ1M,
+    /// Prism `PQ2_0` (34 B / 128 weights, codebook `(q-1)*d`).
+    Pq2_0,
 }
 
 /// Centralized geometry for one engine format: everything the tile loader
@@ -58,7 +60,7 @@ pub struct QuantLayoutDesc {
 }
 
 impl MmqFormat {
-    pub const ALL: [MmqFormat; 19] = [
+    pub const ALL: [MmqFormat; 20] = [
         MmqFormat::Q4_0,
         MmqFormat::Q4_1,
         MmqFormat::Q5_0,
@@ -78,6 +80,7 @@ impl MmqFormat {
         MmqFormat::IQ2XXS,
         MmqFormat::IQ1S,
         MmqFormat::IQ1M,
+        MmqFormat::Pq2_0,
     ];
 
     /// Stable tag used in kernel entry names (`grim_mmq_<tag>_...`).
@@ -102,6 +105,7 @@ impl MmqFormat {
             MmqFormat::IQ2XXS => "iq2xxs",
             MmqFormat::IQ1S => "iq1s",
             MmqFormat::IQ1M => "iq1m",
+            MmqFormat::Pq2_0 => "pq2_0",
         }
     }
 
@@ -114,6 +118,7 @@ impl MmqFormat {
             | MmqFormat::Q5_1
             | MmqFormat::Q8_0
             | MmqFormat::IQ4NL => 32,
+            MmqFormat::Pq2_0 => 128,
             _ => 256,
         }
     }
@@ -139,6 +144,7 @@ impl MmqFormat {
             MmqFormat::IQ2XXS => 66,
             MmqFormat::IQ1S => 50,
             MmqFormat::IQ1M => 56,
+            MmqFormat::Pq2_0 => 34,
         }
     }
 
@@ -159,13 +165,49 @@ impl MmqFormat {
     pub fn has_min32(self) -> bool {
         matches!(
             self,
-            MmqFormat::Q4_1 | MmqFormat::Q5_1 | MmqFormat::Q4K | MmqFormat::Q5K
+            MmqFormat::Q4_1
+                | MmqFormat::Q5_1
+                | MmqFormat::Q4K
+                | MmqFormat::Q5K
         )
     }
 
     /// Nonzero additive minimum on 16-wide sub-blocks (`Q2_K`).
     pub fn has_min16(self) -> bool {
         matches!(self, MmqFormat::Q2K)
+    }
+
+    /// Whether the engine is the only kernel for this format. `PQ2_0` has a
+    /// dedicated GEMV, so for it the measured book decides instead.
+    pub fn engine_only(self) -> bool {
+        !matches!(self, MmqFormat::Pq2_0)
+    }
+
+    /// Tensor storage this format is carried as.
+    pub fn storage(self) -> grim_tensor::dtype::Storage {
+        use grim_tensor::dtype::{BlockDtype, KQuantScheme, Storage};
+        match self {
+            MmqFormat::Q4_0 => Storage::Block(BlockDtype::Q4_0),
+            MmqFormat::Q4_1 => Storage::Block(BlockDtype::Q4_1),
+            MmqFormat::Q5_0 => Storage::Block(BlockDtype::Q5_0),
+            MmqFormat::Q5_1 => Storage::Block(BlockDtype::Q5_1),
+            MmqFormat::Q8_0 => Storage::KQuant(KQuantScheme::Q80),
+            MmqFormat::Q2K => Storage::KQuant(KQuantScheme::Q2K),
+            MmqFormat::Q3K => Storage::KQuant(KQuantScheme::Q3K),
+            MmqFormat::Q4K => Storage::KQuant(KQuantScheme::Q4K),
+            MmqFormat::Q5K => Storage::KQuant(KQuantScheme::Q5K),
+            MmqFormat::Q6K => Storage::KQuant(KQuantScheme::Q6K),
+            MmqFormat::IQ4NL => Storage::KQuant(KQuantScheme::IQ4NL),
+            MmqFormat::IQ4XS => Storage::KQuant(KQuantScheme::IQ4XS),
+            MmqFormat::IQ3S => Storage::KQuant(KQuantScheme::IQ3S),
+            MmqFormat::IQ3XXS => Storage::KQuant(KQuantScheme::IQ3XXS),
+            MmqFormat::IQ2S => Storage::KQuant(KQuantScheme::IQ2S),
+            MmqFormat::IQ2XS => Storage::KQuant(KQuantScheme::IQ2XS),
+            MmqFormat::IQ2XXS => Storage::KQuant(KQuantScheme::IQ2XXS),
+            MmqFormat::IQ1S => Storage::KQuant(KQuantScheme::IQ1S),
+            MmqFormat::IQ1M => Storage::KQuant(KQuantScheme::IQ1M),
+            MmqFormat::Pq2_0 => Storage::Block(BlockDtype::Pq2_0),
+        }
     }
 
     /// Centralized layout description (see [`QuantLayoutDesc`]).
@@ -181,6 +223,7 @@ impl MmqFormat {
                 MmqFormat::IQ2S => 1024,
                 MmqFormat::IQ2XS => 512,
                 MmqFormat::IQ2XXS | MmqFormat::IQ1S | MmqFormat::IQ1M => 2048,
+                MmqFormat::Pq2_0 => 4,
                 _ => 0,
             },
         }
@@ -582,6 +625,18 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     *sc = d * (2.0f * ((qh16 >> 12) & 7) + 1.0f) * 0.125f;
     *mn = 0.0f;
 "#,
+        MmqFormat::Pq2_0 => r#"
+    float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
+    const unsigned char* qs = blk + 2;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int e = in_sb + i;
+        int q = (qs[e >> 2] >> (2 * (e & 3))) & 3;
+        out[i] = (signed char)(q - 1);
+    }
+    // The -1 bias lives in the codes; adding a -d min term too would count it twice.
+    *sc = d; *mn = 0.0f;
+"#,
         MmqFormat::IQ1M => r#"
     const unsigned char* qs = blk;
     const unsigned char* qh = blk + 32;
@@ -623,7 +678,7 @@ __device__ __forceinline__ void grim_mmq_unpack_{tag}(
 /// int8 MACs per `dot4`, the same 16-element unpack as the MMQ tile loader.
 fn gemv_kernel(fmt: MmqFormat) -> String {
     let sub16 = fmt.sub_width() == 16;
-    let bps = if fmt.is_superblock() { 8 } else { 1 };
+    let bps = fmt.block_elems() / 32;
     let body = if sub16 {
         let min_expr = if fmt.has_min16() {
             "resc += mn * da * (float)(grim_mmq_dot4(aq[0], 0x01010101, 0)
@@ -919,8 +974,8 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
             const int gn = cta_n + r_idx;
             if (gn < N) {{
                 const unsigned char* bp = B_q + (long long)gn * b_row_bytes
-                    + (long long)(kb / {blks_per_sb}) * {blk_bytes};
-                const int in_sb = (kb % {blks_per_sb}) * 32 + k_off;
+                    + (long long)(kb / {blks_per_block}) * {blk_bytes};
+                const int in_sb = (kb % {blks_per_block}) * 32 + k_off;
                 signed char codes[16]; float sc, mn;
                 grim_mmq_unpack_{tag}(bp, in_sb, codes, &sc, &mn);
                 {b_scale_guard}
@@ -1007,7 +1062,7 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
         sum_decl = sum_decl,
         blk_elems = fmt.block_elems(),
         blk_bytes = fmt.block_bytes(),
-        blks_per_sb = if fmt.is_superblock() { 8 } else { 1 },
+        blks_per_block = fmt.block_elems() / 32,
         b_scale_guard = b_scale_guard,
         scale_zero = scale_zero,
         sum_stage = sum_stage,
@@ -1200,8 +1255,8 @@ extern "C" __global__ __launch_bounds__(128) void grim_mmq_{tag}_dp4a_64x64(
             const int gn = cta_n + r_idx;
             if (gn < N) {{
                 const unsigned char* bp = B_q + (long long)gn * b_row_bytes
-                    + (long long)(kb / {blks_per_sb}) * {blk_bytes};
-                const int in_sb = (kb % {blks_per_sb}) * 32 + k_half * 16;
+                    + (long long)(kb / {blks_per_block}) * {blk_bytes};
+                const int in_sb = (kb % {blks_per_block}) * 32 + k_half * 16;
                 signed char codes[16]; float sc, mn;
                 grim_mmq_unpack_{tag}(bp, in_sb, codes, &sc, &mn);
                 {b_scale_guard}
@@ -1239,7 +1294,7 @@ extern "C" __global__ __launch_bounds__(128) void grim_mmq_{tag}_dp4a_64x64(
         sum_decl = sum_decl,
         blk_elems = fmt.block_elems(),
         blk_bytes = fmt.block_bytes(),
-        blks_per_sb = if fmt.is_superblock() { 8 } else { 1 },
+        blks_per_block = fmt.block_elems() / 32,
         b_scale_guard = if sub16 {
             scale_store.to_string()
         } else {
@@ -1271,12 +1326,12 @@ mod tests {
         let mut tags = std::collections::HashSet::new();
         for f in MmqFormat::ALL {
             assert!(tags.insert(f.tag()), "duplicate tag {}", f.tag());
-            assert!(f.block_elems() == 32 || f.block_elems() == 256);
+            assert!(matches!(f.block_elems(), 32 | 128 | 256));
             // At least one bit per weight (the sparsest IQ1 block is 50 B / 256).
             assert!(f.block_bytes() >= f.block_elems() / 8);
             assert!(f.sub_width() == 16 || f.sub_width() == 32);
         }
-        assert_eq!(tags.len(), 19);
+        assert_eq!(tags.len(), MmqFormat::ALL.len());
     }
 
     #[test]
@@ -1344,6 +1399,8 @@ mod tests {
         assert!(mmq_auto_preferred(MmqFormat::IQ1M, 16));
         assert!(mmq_auto_preferred(MmqFormat::IQ2XS, 8));
         assert!(mmq_auto_preferred(MmqFormat::Q5_0, 8));
+        assert!(mmq_auto_preferred(MmqFormat::Pq2_0, 1));
+        assert!(mmq_auto_preferred(MmqFormat::Pq2_0, 64));
     }
 
     #[test]
@@ -1381,7 +1438,10 @@ mod tests {
             assert_eq!(f.has_min16(), f == MmqFormat::Q2K, "{}", f.tag());
             assert_eq!(
                 f.has_min32(),
-                matches!(f, MmqFormat::Q4_1 | MmqFormat::Q5_1 | MmqFormat::Q4K | MmqFormat::Q5K),
+                matches!(
+                    f,
+                    MmqFormat::Q4_1 | MmqFormat::Q5_1 | MmqFormat::Q4K | MmqFormat::Q5K
+                ),
                 "{}",
                 f.tag()
             );
@@ -1434,6 +1494,9 @@ pub fn mmq_rdna_source() -> String {
 /// - `IQ1_S` / `IQ1_M`: lose at 8 (0.72/0.86), win from 16 (1.5-20x).
 /// - `IQ4_XS`: wins only at 32..64 (1.5-2.0), loses elsewhere (0.65-0.93).
 /// - `IQ4_NL`: loses at every M (0.13-0.54).
+/// - `PQ2_0`: the engine wins at every M over its dedicated GEMV
+///   (1.93x at 1, 2.47x at 2, 6.7x at 4, 14x at 8, 28x at 16, 54x at 32,
+///   105x at 64; the GEMV grid scales with M while the engine tiles it).
 /// - The legacy Block formats have no other kernel, so they always use it.
 ///
 /// The windows are shape-scoped (one N/K): they are the measured evidence, not
@@ -1450,6 +1513,7 @@ pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
         MmqFormat::IQ1S | MmqFormat::IQ1M => m >= 16,
         MmqFormat::IQ4XS => (32..=64).contains(&m),
         MmqFormat::IQ4NL => false,
+        MmqFormat::Pq2_0 => true,
     }
 }
 
@@ -1565,6 +1629,7 @@ pub fn mmq_format_for(storage: &grim_tensor::dtype::Storage) -> Option<MmqFormat
             BlockDtype::Q4_1 => MmqFormat::Q4_1,
             BlockDtype::Q5_0 => MmqFormat::Q5_0,
             BlockDtype::Q5_1 => MmqFormat::Q5_1,
+            BlockDtype::Pq2_0 => MmqFormat::Pq2_0,
             _ => return None,
         }),
         _ => None,

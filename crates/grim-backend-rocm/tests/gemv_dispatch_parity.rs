@@ -13,6 +13,8 @@ fn table_lookup_and_default_off() {
                 arch: "gfx110x".to_string(),
                 tokens: 2,
                 rows_class: 1,
+                backend: String::new(),
+                k_blocks_class: None,
             },
             GemvVariant::RowsR2,
             1.70,
@@ -26,7 +28,7 @@ fn table_lookup_and_default_off() {
                 arch: "gfx110x".to_string(),
                 tokens: 2,
                 rows_class: 1,
-            }
+            backend: String::new(),            k_blocks_class: None,            }
         ),
         GemvVariant::RowsR2
     );
@@ -39,7 +41,7 @@ fn table_lookup_and_default_off() {
                 arch: "gfx110x".to_string(),
                 tokens: 2,
                 rows_class: 1,
-            }
+            backend: String::new(),            k_blocks_class: None,            }
         ),
         GemvVariant::Plain
     );
@@ -51,7 +53,7 @@ fn table_lookup_and_default_off() {
                 arch: "gfx1030".to_string(),
                 tokens: 2,
                 rows_class: 1,
-            }
+            backend: String::new(),            k_blocks_class: None,            }
         ),
         GemvVariant::Plain
     );
@@ -64,7 +66,7 @@ fn table_lookup_and_default_off() {
             arch: "gfx110x".to_string(),
             tokens: 2,
             rows_class: 1,
-        }),
+        backend: String::new(),        k_blocks_class: None,        }),
         GemvVariant::Plain
     );
 }

@@ -3080,6 +3080,9 @@ fn try_mmq_rdna(
     use crate::kernels::mmq_rdna::mmq_format_for;
     use crate::quantization::GcnArch;
     let Some(fmt) = mmq_format_for(&b_storage.dtype().storage) else {
+        if std::env::var_os("GRIM_MMQ_TRACE").is_some() {
+            eprintln!("[mmq-trace] no engine format for {:?}", b_storage.dtype().storage);
+        }
         return Ok(false);
     };
     let mode = std::env::var("GRIM_MMQ").unwrap_or_default();
@@ -3088,13 +3091,27 @@ fn try_mmq_rdna(
     }
     let force_all = matches!(mode.as_str(), "1" | "true" | "on" | "all");
     let is_block = matches!(b_storage.dtype().storage, DTypeStorage::Block(_));
-    if !force_all
-        && !is_block
-        && !crate::kernels::mmq_rdna::mmq_auto_preferred(fmt, m)
-    {
+    // The measured book can ask for the engine even where the static table
+    // does not (e.g. PQ2_0, which also has a dedicated GEMV).
+    let table_wants_engine = crate::device::compute::gemv_dispatch_table::variant_for(
+        dev.gcn_arch(),
+        fmt.tag(),
+        m,
+        n,
+    ) == crate::device::compute::gemv_dispatch_table::GemvVariant::Mmq;
+    let engine_wanted = force_all
+        || table_wants_engine
+        || crate::kernels::mmq_rdna::mmq_auto_preferred(fmt, m);
+    if !engine_wanted && !fmt.engine_only() {
+        if std::env::var_os("GRIM_MMQ_TRACE").is_some() {
+            eprintln!("[mmq-trace] {fmt:?} not wanted (mode={mode:?} auto={})", crate::kernels::mmq_rdna::mmq_auto_preferred(fmt, m));
+        }
         return Ok(false);
     }
     if m == 0 || n == 0 || k == 0 || k % fmt.block_elems() != 0 {
+        if std::env::var_os("GRIM_MMQ_TRACE").is_some() {
+            eprintln!("[mmq-trace] bad shape m={m} n={n} k={k} block={}", fmt.block_elems());
+        }
         return Ok(false);
     }
     let arch = crate::quantization::gcn_arch(&dev.gpu_target);
