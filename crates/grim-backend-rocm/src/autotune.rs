@@ -669,7 +669,10 @@ impl Autotuner {
         // Seeded defaults exist to avoid first-token sweep latency. With the
         // attention sweep explicitly enabled they would make it inert (a
         // lookup hit skips the search), so do not seed then.
-        if should_preseed(attention_autotune_enabled()) {
+        if should_preseed(
+            attention_autotune_enabled()
+                || crate::device::attention::partition::planner_enabled(),
+        ) {
             tuner.preseed_standard_shapes();
         }
         tuner
@@ -942,10 +945,10 @@ pub fn attention_autotune_enabled() -> bool {
 
 /// Whether to pre-seed attention defaults.
 ///
-/// Never when the sweep is enabled: a pre-seeded entry is a lookup hit, and a
-/// hit skips the search - the sweep would silently never run.
-fn should_preseed(attention_autotune: bool) -> bool {
-    !attention_autotune
+/// Never when a tuner is enabled: a pre-seeded entry is a lookup hit, and a
+/// hit skips the search (or the planner) - it would silently never run.
+fn should_preseed(attention_tuning_enabled: bool) -> bool {
+    !attention_tuning_enabled
 }
 
 impl Autotuner {
