@@ -49,6 +49,7 @@ pub mod kv_lloyd_attention;
 pub mod log_softmax_vjp;
 pub mod marlin_gemm;
 pub mod mla_decode;
+pub mod mmq_rdna;
 pub mod moe_mega_kernel;
 pub mod mrope;
 pub mod mxfp4_gemm;

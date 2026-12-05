@@ -4068,7 +4068,7 @@ impl RocmDevice {
         )
     }
 
-    pub(crate) fn launch_dot4_q3k_q81_gemv(
+    pub fn launch_dot4_q3k_q81_gemv(
         &self,
         act_q81: &RocmStorage,
         b_storage: &RocmStorage,
@@ -7789,6 +7789,173 @@ impl RocmDevice {
     }
 
 
+    /// Shared launch for the IQ1 dot4 GEMVs: `rows` activation rows per CTA
+    /// (1 = base, 2 = rows_r2), 32-lane waves, 4 output columns per wave.
+    fn launch_iq1_gemv_named(
+        &self,
+        kernel_name: &str,
+        rows: usize,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend(format!("{kernel_name}: act_q81 has no device ptr"))
+        })?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
+        let grid_dim = HipDim3::new(
+            (n as u32).div_ceil(4),
+            (m as u32).div_ceil(rows.max(1) as u32),
+            1,
+        );
+        let block_dim = HipDim3::new(32, 1, 1);
+        let mut a_arg = a_ptr;
+        let mut b_arg = b_ptr;
+        let mut out_arg = out_ptr;
+        let mut m_arg = m as i32;
+        let mut n_arg = n as i32;
+        let mut k_arg = k as i32;
+        let mut kernel_args: [*mut c_void; 6] = [
+            &mut a_arg as *mut _ as *mut c_void,
+            &mut b_arg as *mut _ as *mut c_void,
+            &mut out_arg as *mut _ as *mut c_void,
+            &mut m_arg as *mut _ as *mut c_void,
+            &mut n_arg as *mut _ as *mut c_void,
+            &mut k_arg as *mut _ as *mut c_void,
+        ];
+        self.launch_compute_kernel(kernel_name, grid_dim, block_dim, &mut kernel_args)
+    }
+
+    /// Launch base IQ1_S dot4 GEMV (`grim_dot4_iq1s_q81_gemv`).
+    pub fn launch_dot4_iq1s_q81_gemv_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_iq1_gemv_named(
+            "grim_dot4_iq1s_q81_gemv",
+            1,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+        )
+    }
+
+    /// Launch IQ1_S dual-row weight-reuse GEMV.
+    pub fn launch_dot4_iq1s_q81_gemv_rows_r2_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_iq1_gemv_named(
+            "grim_dot4_iq1s_q81_gemv_rows_r2",
+            2,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+        )
+    }
+
+    /// Master IQ1_S dispatch: base for M=1, `rows_r2` for M=2.
+    pub fn launch_dot4_iq1s_q81_gemv(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        if m == 2 {
+            self.launch_dot4_iq1s_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        } else {
+            self.launch_dot4_iq1s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        }
+    }
+
+    /// Launch base IQ1_M dot4 GEMV (`grim_dot4_iq1m_q81_gemv`).
+    pub fn launch_dot4_iq1m_q81_gemv_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_iq1_gemv_named(
+            "grim_dot4_iq1m_q81_gemv",
+            1,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+        )
+    }
+
+    /// Launch IQ1_M dual-row weight-reuse GEMV.
+    pub fn launch_dot4_iq1m_q81_gemv_rows_r2_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_iq1_gemv_named(
+            "grim_dot4_iq1m_q81_gemv_rows_r2",
+            2,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+        )
+    }
+
+    /// Master IQ1_M dispatch: base for M=1, `rows_r2` for M=2.
+    pub fn launch_dot4_iq1m_q81_gemv(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        if m == 2 {
+            self.launch_dot4_iq1m_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        } else {
+            self.launch_dot4_iq1m_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        }
+    }
+
     fn launch_dot4_iq2xs_q81_gemv_with(
         &self,
         act_q81: &RocmStorage,
@@ -7985,7 +8152,52 @@ impl RocmDevice {
         )
     }
 
-    /// Master IQ2_S dispatch. Defaults to base for M=1 and M=2 (base outperforms multi-row due to register pressure).
+    /// Launch IQ2_S dual-row weight-reuse GEMV.
+    pub fn launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq2s_q81_gemv_rows_r2: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("dot4_iq2s_q81_gemv_rows_r2: b has no device ptr".into()))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("dot4_iq2s_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(4), (m as u32).div_ceil(2), 1);
+        let block_dim = HipDim3::new(32, 1, 1);
+        let mut a_arg = a_ptr;
+        let mut b_arg = b_ptr;
+        let mut out_arg = out_ptr;
+        let mut m_arg = m as i32;
+        let mut n_arg = n as i32;
+        let mut k_arg = k as i32;
+        let mut kernel_args: [*mut c_void; 6] = [
+            &mut a_arg as *mut _ as *mut c_void,
+            &mut b_arg as *mut _ as *mut c_void,
+            &mut out_arg as *mut _ as *mut c_void,
+            &mut m_arg as *mut _ as *mut c_void,
+            &mut n_arg as *mut _ as *mut c_void,
+            &mut k_arg as *mut _ as *mut c_void,
+        ];
+        self.launch_compute_kernel(
+            "grim_dot4_iq2s_q81_gemv_rows_r2",
+            grid_dim,
+            block_dim,
+            &mut kernel_args,
+        )
+    }
+
+    /// Master IQ2_S dispatch. Defaults to base for M=1 and `rows_r2` for M=2
+    /// (the old "base wins on register pressure" note is re-measured by
+    /// tests/gemv_variant_autotune.rs and the measured table overrides this).
     pub fn launch_dot4_iq2s_q81_gemv(
         &self,
         act_q81: &RocmStorage,
@@ -7995,6 +8207,10 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        if m == 2 {
+            self.launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        } else {
+            self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        }
     }
 }

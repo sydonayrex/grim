@@ -129,6 +129,14 @@ impl QuantOps for RocmDevice {
             self.ordinal,
         )?;
 
+        // Zero-rocBLAS RDNA MMQ engine (kernels/mmq_rdna.rs). Default mode
+        // "auto" serves only formats that have no other fused kernel (the
+        // legacy Block quants); GRIM_MMQ=all routes every standard format
+        // here, GRIM_MMQ=off disables. See try_mmq_rdna for the contract.
+        if try_mmq_rdna(self, a_storage, b_storage, &out_storage, m, n, k)? {
+            return Ok((Box::new(out_storage), Box::new(ReadyHandle)));
+        }
+
         use grim_tensor::{BlockDtype, FloatPackScheme, KQuantScheme};
         match b_storage.dtype().storage {
             DTypeStorage::KQuant(KQuantScheme::Q4K) => {
@@ -953,7 +961,7 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_Q3K_DOT4").as_deref(),
                     Ok("1" | "true" | "on")
                 ) && (is_rdna2 || is_rdna34)
-                    && m == 1
+                    && m <= 2
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()
@@ -1058,13 +1066,21 @@ impl QuantOps for RocmDevice {
                 // state aliased IQ1_S to IQ2S here, whose 66 B/256 kernel
                 // read 32% past the 50 B/256 allocation — the 27B
                 // Swift-1.5 artifact's `Page not present` fault.
-                self.launch_fused_dequant_gemm_iq1s(a_storage, b_storage, &out_storage, m, n, k)?;
+                //
+                // The int8 dot4 GEMV (kernels/mmq's IQ1 fold: 8*grid+dsign is
+                // an exact int8 code) is opt-in until its measured table says
+                // otherwise.
+                if !try_iq1_dot4(self, a_storage, b_storage, &out_storage, m, n, k, false)? {
+                    self.launch_fused_dequant_gemm_iq1s(a_storage, b_storage, &out_storage, m, n, k)?;
+                }
             }
             DTypeStorage::KQuant(KQuantScheme::IQ1M) => {
                 // Scalar fused-dequant GEMM ported from llama.cpp
                 // dequantize_row_iq1_m (ggml-quants.c:2675); same
                 // mis-aliasing history as IQ1S above (56 vs 66 B/256).
-                self.launch_fused_dequant_gemm_iq1m(a_storage, b_storage, &out_storage, m, n, k)?;
+                if !try_iq1_dot4(self, a_storage, b_storage, &out_storage, m, n, k, true)? {
+                    self.launch_fused_dequant_gemm_iq1m(a_storage, b_storage, &out_storage, m, n, k)?;
+                }
             }
             DTypeStorage::KQuant(KQuantScheme::IQ2XXS) => {
                 let dot_disabled = matches!(
@@ -3039,6 +3055,223 @@ fn fence_act_quant(dev: &RocmDevice, quantize_stream: *mut c_void) {
             let _ = hipEventDestroy(ev);
         }
     }
+}
+
+/// Zero-rocBLAS RDNA MMQ dispatch (see `kernels/mmq_rdna.rs`).
+///
+/// Serves the 19 standard Q/K/I formats through one generated engine.
+/// Mode is read from `GRIM_MMQ`:
+/// - unset / `auto`: only formats with no other fused kernel (the legacy
+///   `Block` quants Q4_0/Q4_1/Q5_0/Q5_1, which otherwise refuse);
+/// - `all` / `1` / `on`: every standard format at `m > M_cut`
+///   (`M_cut = 8` on RDNA 2, `4` elsewhere);
+/// - `off` / `0`: disabled.
+///
+/// Returns `Ok(true)` when the kernel was launched (output already written).
+fn try_mmq_rdna(
+    dev: &RocmDevice,
+    a_storage: &RocmStorage,
+    b_storage: &RocmStorage,
+    out_storage: &RocmStorage,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<bool> {
+    use crate::kernels::mmq_rdna::mmq_format_for;
+    use crate::quantization::GcnArch;
+    let Some(fmt) = mmq_format_for(&b_storage.dtype().storage) else {
+        return Ok(false);
+    };
+    let mode = std::env::var("GRIM_MMQ").unwrap_or_default();
+    if matches!(mode.as_str(), "0" | "false" | "off") {
+        return Ok(false);
+    }
+    let force_all = matches!(mode.as_str(), "1" | "true" | "on" | "all");
+    let is_block = matches!(b_storage.dtype().storage, DTypeStorage::Block(_));
+    if !force_all
+        && !is_block
+        && !crate::kernels::mmq_rdna::mmq_auto_preferred(fmt, m)
+    {
+        return Ok(false);
+    }
+    if m == 0 || n == 0 || k == 0 || k % fmt.block_elems() != 0 {
+        return Ok(false);
+    }
+    let arch = crate::quantization::gcn_arch(&dev.gpu_target);
+    if !matches!(
+        arch,
+        GcnArch::RDNA2 | GcnArch::RDNA3 | GcnArch::RDNA4 | GcnArch::UDNA
+    ) {
+        return Ok(false);
+    }
+    if b_storage.is_released() {
+        return Ok(false);
+    }
+    let m_cut = crate::kernels::mmq_rdna::mmq_m_cut(&dev.gpu_target, fmt, n, k);
+    let small_m = m <= m_cut;
+    // Decode shapes keep their tuned per-format GEMV; the auto table is
+    // measured at m > M_cut only. GRIM_MMQ=all still forces the engine.
+    if !force_all && !is_block && small_m {
+        return Ok(false);
+    }
+    let a_f32 = a_storage.dtype().arith == ArithType::F32
+        && matches!(a_storage.dtype().storage, DTypeStorage::Native);
+    let a_prequant = a_storage.dtype().arith == ArithType::U8;
+    if !a_f32 && !a_prequant {
+        return Ok(false);
+    }
+    if a_prequant {
+        if small_m {
+            dev.launch_gemv_rdna(fmt, a_storage, b_storage, out_storage, m, n, k)?;
+        } else {
+            dev.launch_mmq_rdna(fmt, a_storage, b_storage, out_storage, m, n, k)?;
+        }
+        return Ok(true);
+    }
+
+    // Quantize the f32 activation into the shared Q8_1 scratch (same buffer
+    // discipline as the dot4 GEMV arms: reuse while (src, m, k) is unchanged).
+    let q81_bytes = (k / 32) * 36 * m;
+    let shape = Shape::new(vec![q81_bytes]);
+    let mut buf_guard = dev.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
+    let need_alloc = match buf_guard.as_ref() {
+        Some(s) => s.bytes < q81_bytes,
+        None => true,
+    };
+    if need_alloc {
+        *buf_guard = Some(RocmStorage::alloc_gpu(
+            &shape,
+            DType {
+                arith: ArithType::U8,
+                storage: DTypeStorage::Native,
+            },
+            &dev.allocator,
+            dev.ordinal,
+        )?);
+    }
+    let act_q81 = buf_guard
+        .as_ref()
+        .ok_or_else(|| Error::Backend("mmq_rdna: act_q81 scratch is None".into()))?;
+    let cache_on = !dev.is_capturing()
+        && !matches!(
+            std::env::var("GRIM_EAGER_Q81_CACHE").as_deref(),
+            Ok("0" | "false" | "off")
+        );
+    let mut tag = dev.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
+    let want_tag = (a_storage.uid, m, k);
+    if !cache_on || *tag != want_tag {
+        let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
+        fence_act_quant(dev, q_stream);
+        *tag = want_tag;
+    }
+    drop(tag);
+    if small_m {
+        dev.launch_gemv_rdna(fmt, act_q81, b_storage, out_storage, m, n, k)?;
+    } else {
+        dev.launch_mmq_rdna(fmt, act_q81, b_storage, out_storage, m, n, k)?;
+    }
+    Ok(true)
+}
+
+/// IQ1_S / IQ1_M int8 dot4 GEMV dispatch (opt-in).
+///
+/// The IQ1 GEMVs are selected by `GRIM_IQ1S_DOT4` / `GRIM_IQ1M_DOT4`, or by a
+/// measured `GemvTable` entry (non-`Plain`) for `(arch, format, m, n_rows)`.
+/// Only `m <= 2` and `k % 256 == 0` are served (base and `rows_r2`).
+fn try_iq1_dot4(
+    dev: &RocmDevice,
+    a_storage: &RocmStorage,
+    b_storage: &RocmStorage,
+    out_storage: &RocmStorage,
+    m: usize,
+    n: usize,
+    k: usize,
+    is_m: bool,
+) -> Result<bool> {
+    use crate::device::compute::gemv_dispatch_table::{variant_for, GemvVariant};
+    let tag = if is_m { "iq1m" } else { "iq1s" };
+    let env_switch = if is_m { "GRIM_IQ1M_DOT4" } else { "GRIM_IQ1S_DOT4" };
+    let dot_disabled = matches!(
+        std::env::var("GRIM_DOT_GEMV").as_deref(),
+        Ok("0" | "false" | "off")
+    );
+    if dot_disabled || !dev.is_dot4_arch || m == 0 || m > 2 || k % 256 != 0 {
+        return Ok(false);
+    }
+    let env_off = matches!(
+        std::env::var(env_switch).as_deref(),
+        Ok("0" | "false" | "off")
+    );
+    let env_on = matches!(
+        std::env::var(env_switch).as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    let table_on = variant_for(dev.gcn_arch(), tag, m, n) != GemvVariant::Plain;
+    // Measured on gfx1201 (n=4096, k=4096): rows_r2 beats the fused-dequant
+    // default at M=2 (iq1s 0.105 vs 0.137 ms, iq1m 0.102 vs 0.149 ms), while
+    // the fused path still wins at M=4-8 and the MMQ engine from M=16. So M=2
+    // is the only default-on point.
+    let default_on = m == 2;
+    if !(env_on || table_on || (default_on && !env_off)) {
+        return Ok(false);
+    }
+    if b_storage.is_released() {
+        return Ok(false);
+    }
+    let a_f32 = a_storage.dtype().arith == ArithType::F32
+        && matches!(a_storage.dtype().storage, DTypeStorage::Native);
+    let a_prequant = a_storage.dtype().arith == ArithType::U8;
+    if !a_f32 && !a_prequant {
+        return Ok(false);
+    }
+    let q81_bytes = (k / 32) * 36 * m;
+    let shape = Shape::new(vec![q81_bytes]);
+    let mut buf_guard = dev.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
+    let need_alloc = match buf_guard.as_ref() {
+        Some(s) => s.bytes < q81_bytes,
+        None => true,
+    };
+    if need_alloc {
+        *buf_guard = Some(RocmStorage::alloc_gpu(
+            &shape,
+            DType {
+                arith: ArithType::U8,
+                storage: DTypeStorage::Native,
+            },
+            &dev.allocator,
+            dev.ordinal,
+        )?);
+    }
+    let act_q81 = buf_guard
+        .as_ref()
+        .ok_or_else(|| Error::Backend("iq1_dot4: act_q81 scratch is None".into()))?;
+    if a_prequant {
+        if is_m {
+            dev.launch_dot4_iq1m_q81_gemv(a_storage, b_storage, out_storage, m, n, k)?;
+        } else {
+            dev.launch_dot4_iq1s_q81_gemv(a_storage, b_storage, out_storage, m, n, k)?;
+        }
+        return Ok(true);
+    }
+    let cache_on = !dev.is_capturing()
+        && !matches!(
+            std::env::var("GRIM_EAGER_Q81_CACHE").as_deref(),
+            Ok("0" | "false" | "off")
+        );
+    let mut tag = dev.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
+    let want_tag = (a_storage.uid, m, k);
+    if !cache_on || *tag != want_tag {
+        let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
+        fence_act_quant(dev, q_stream);
+        *tag = want_tag;
+    }
+    drop(tag);
+    if is_m {
+        dev.launch_dot4_iq1m_q81_gemv(act_q81, b_storage, out_storage, m, n, k)?;
+    } else {
+        dev.launch_dot4_iq1s_q81_gemv(act_q81, b_storage, out_storage, m, n, k)?;
+    }
+    Ok(true)
 }
 
 /// Whether a quantized GEMM may use the f16-WMMA matrix-core path.

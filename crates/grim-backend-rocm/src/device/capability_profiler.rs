@@ -386,6 +386,7 @@ fn measure_device_throughput(ordinal: usize, gcn: &str) -> Option<(f32, f32, f32
     let beta: f32 = 0.0;
     let n_dim = GEMM_DIM as i32;
     let run_gemm = |handle: RocblasHandle| unsafe {
+        crate::device::roc_device::note_rocblas_launch();
         rocblas_gemm_ex(
             handle,
             RocblasOperation::None,
