@@ -201,9 +201,9 @@ fn iq2s_rows_r2_and_q3k_m2_match_the_oracle() -> Result<(), String> {
     for m in [1usize, 2] {
         run_case(F::Q3k, m, 64, 512, 0x73C)?;
     }
-    // The IQ2_XS master routes every m >= 2 to rows_r2, so the odd and wider
-    // rows are oracle-checked too (not just the m == 2 it used to gate on).
-    for m in [1usize, 2, 3, 8] {
+    // The IQ2_XS master routes m >= 4 to rows_r4 (two waves, row pair per
+    // warp) and m in 2..4 to rows_r2, so every tier is oracle-checked.
+    for m in [1usize, 2, 3, 4, 5, 8, 9] {
         run_case(F::Iq2xs, m, 64, 512, 0x2A7)?;
     }
     Ok(())
