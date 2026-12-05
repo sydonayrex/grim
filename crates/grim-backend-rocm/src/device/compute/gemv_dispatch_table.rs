@@ -18,6 +18,8 @@ pub enum GemvVariant {
     Prefetch,
     PrefetchR2,
     KGroupSkip,
+    /// Route the matmul to the `mmq_rdna` engine instead of a dot4 GEMV.
+    Mmq,
 }
 
 /// Dispatch key for a GEMV call.
@@ -60,6 +62,13 @@ pub struct GemvTable {
 }
 
 impl GemvTable {
+    /// Persist the table as JSON (the inverse of [`load_gemv_table`]).
+    pub fn save_json(&self, path: &str) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(path, text)
+    }
+
     /// Construct a table (convenience for tests).
     pub fn from_entries(arch: impl Into<String>, entries: Vec<(GemvKey, GemvVariant, f64)>) -> Self {
         Self {
@@ -118,6 +127,15 @@ pub fn lookup_variant(table: &GemvTable, key: &GemvKey) -> GemvVariant {
         .unwrap_or(GemvVariant::Plain)
 }
 
+/// Variant for one call, or `Plain` when no table is loaded.
+///
+/// `arch` is the device's GCN target string, `rows` the weight row count (the
+/// key's rows class). Thin wrapper over [`current_variant`] so every format's
+/// launcher builds the same key.
+pub fn variant_for(arch: &str, quant: &str, m: usize, rows: usize) -> GemvVariant {
+    current_variant(&GemvKey::new(quant, arch, m as u32, rows))
+}
+
 /// Load a GEMV dispatch table from JSON.
 pub fn load_gemv_table(path: &str) -> Option<GemvTable> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -148,5 +166,41 @@ pub fn current_variant(key: &GemvKey) -> GemvVariant {
     match table.as_ref() {
         Some(t) => lookup_variant(t, key),
         None => GemvVariant::Plain,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_round_trips_through_json() {
+        let table = GemvTable::from_entries(
+            "gfx1201",
+            vec![
+                (
+                    GemvKey::new("iq2xxs", "gfx1201", 2, 4096),
+                    GemvVariant::RowsR2,
+                    1.4,
+                ),
+                (GemvKey::new("iq1s", "gfx1201", 2, 4096), GemvVariant::Mmq, 2.1),
+            ],
+        );
+        let path = std::env::temp_dir().join(format!("gemv_table_test_{}.json", std::process::id()));
+        table.save_json(path.to_str().unwrap()).unwrap();
+        let back = load_gemv_table(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            lookup_variant(&back, &GemvKey::new("iq2xxs", "gfx1201", 2, 4096)),
+            GemvVariant::RowsR2
+        );
+        assert_eq!(
+            lookup_variant(&back, &GemvKey::new("iq1s", "gfx1201", 2, 4096)),
+            GemvVariant::Mmq
+        );
+        assert_eq!(
+            lookup_variant(&back, &GemvKey::new("iq1s", "gfx1201", 4, 4096)),
+            GemvVariant::Plain
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

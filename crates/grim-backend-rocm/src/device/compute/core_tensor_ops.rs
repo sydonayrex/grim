@@ -277,6 +277,7 @@ impl CoreTensorOps for RocmDevice {
                 // rocBLAS as its transpose; to get C_colmajor[N,M] = B @ A^T we pass
                 // b_ptr with transA=Trans (→ op(A)=[N,K]) and a_ptr with transB=NoTrans
                 // (→ op(B)=[K,M]=A^T): m=N, n=M, k=K, lda=K, ldb=K, ldc=N.
+                crate::device::roc_device::note_rocblas_launch();
                 rocblas_gemm_ex(
                     handle,
                     RocblasOperation::Transpose,
@@ -304,6 +305,7 @@ impl CoreTensorOps for RocmDevice {
                     ROCBLAS_GEMM_FLAGS_NONE,
                 )
             } else {
+                crate::device::roc_device::note_rocblas_launch();
                 rocblas_sgemm(
                     handle,
                     RocblasOperation::Transpose,

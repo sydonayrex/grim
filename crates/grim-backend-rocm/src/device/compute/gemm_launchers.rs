@@ -28,6 +28,216 @@ use crate::{
 };
 
 impl RocmDevice {
+    /// Zero-rocBLAS RDNA MMQ: `out[m, n] = act_q81[m, k] @ B_q[n, k]^T` for one
+    /// of the 19 standard formats. `act_q81` is a packed Q8_1 activation
+    /// buffer (produced by `grim_quantize_q8_1`), `b_quant` the packed weight.
+    pub fn launch_mmq_rdna(
+        &self,
+        fmt: crate::kernels::mmq_rdna::MmqFormat,
+        act_q81: &RocmStorage,
+        b_quant: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        use crate::kernels::mmq_rdna::mmq_entry;
+        let entry = mmq_entry(fmt, crate::quantization::gcn_arch(&self.gpu_target), m, n);
+        // Tile and thread count follow the entry name; the DP4A kernel is a
+        // 64x64 tile with 128 threads.
+        let (tile_m, tile_n, threads) = if entry.ends_with("_wmma_128x128") {
+            (128u32, 128u32, 256u32)
+        } else if entry.ends_with("_wmma_64x128") {
+            (64u32, 128u32, 256u32)
+        } else {
+            (64u32, 64u32, 128u32)
+        };
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_rdna: act_q81 has no device ptr".into()))?;
+        let b_ptr = b_quant
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_rdna: b has no device ptr".into()))?;
+        let out_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_rdna: out has no device ptr".into()))?;
+        let grid = HipDim3::new(
+            (n as u32).div_ceil(tile_n),
+            (m as u32).div_ceil(tile_m),
+            1,
+        );
+        let block = HipDim3::new(threads, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            &entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// Unified decode GEMV for the zero-rocBLAS RDNA engine: one thread per
+    /// output column, `out[m, n] = act_q81[m, k] @ B_q[n, k]^T`.
+    pub fn launch_gemv_rdna(
+        &self,
+        fmt: crate::kernels::mmq_rdna::MmqFormat,
+        act_q81: &RocmStorage,
+        b_quant: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let entry = fmt.gemv_entry();
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("gemv_rdna: act_q81 has no device ptr".into()))?;
+        let b_ptr = b_quant
+            .device_ptr
+            .ok_or_else(|| Error::Backend("gemv_rdna: b has no device ptr".into()))?;
+        let out_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("gemv_rdna: out has no device ptr".into()))?;
+        let grid = HipDim3::new((n as u32).div_ceil(128), m as u32, 1);
+        let block = HipDim3::new(128, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            &entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// Dense F32 tiled GEMM (and strided-batched): `C[m, n] = A[m, k] @ B[n, k]^T`
+    /// for `batch_count` batches, each offset by its own stride. Kernel
+    /// `grim_f32_tiled_batched_gemm_64x64x16`: 64x64 tile, 128 threads, 16-deep
+    /// LDS staging, 8x4 register outer product.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_f32_tiled_batched_gemm(
+        &self,
+        a: &RocmStorage,
+        b: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+        batch_count: usize,
+        stride_a: i64,
+        stride_b: i64,
+        stride_c: i64,
+    ) -> Result<*mut c_void> {
+        let a_ptr = a
+            .device_ptr
+            .ok_or_else(|| Error::Backend("f32_tiled_gemm: a has no device ptr".into()))?;
+        let b_ptr = b
+            .device_ptr
+            .ok_or_else(|| Error::Backend("f32_tiled_gemm: b has no device ptr".into()))?;
+        let out_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("f32_tiled_gemm: out has no device ptr".into()))?;
+        // tile_m = 128 selects the 8x8 register-tile variant.
+        let tile_m: usize = if std::env::var("GRIM_F32_TILE128").as_deref() == Ok("1") {
+            128
+        } else {
+            64
+        };
+        let grid = HipDim3::new(
+            (n as u32).div_ceil(64),
+            (m as u32).div_ceil(tile_m as u32),
+            batch_count.max(1) as u32,
+        );
+        let block = HipDim3::new(128, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        let mut sa = stride_a;
+        let mut sb = stride_b;
+        let mut sc = stride_c;
+        let entry = if tile_m == 128 {
+            "grim_f32_tiled_batched_gemm_128x64x16"
+        } else {
+            "grim_f32_tiled_batched_gemm_64x64x16"
+        };
+        self.launch_compute_kernel(
+            entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+                arg(&mut sa),
+                arg(&mut sb),
+                arg(&mut sc),
+            ],
+        )
+    }
+
+    /// F32 GEMM on the BF16 matrix cores via hi/lo splitting (gfx12).
+    pub fn launch_f32_bf16x3_wmma(
+        &self,
+        a: &RocmStorage,
+        b: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let aptr = a.device_ptr_checked()?;
+        let bptr = b.device_ptr_checked()?;
+        let optr = out.device_ptr_checked()?;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        let mut ap = aptr;
+        let mut bp = bptr;
+        let mut op = optr;
+        self.launch_compute_kernel(
+            "grim_f32_bf16x3_wmma_128x128x32",
+            HipDim3::new((n as u32).div_ceil(128), (m as u32).div_ceil(128), 1),
+            HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut ap),
+                arg(&mut bp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
     /// WI 2.4.4-2c — dispatch `grim_decode_gemm_f16` and return the [see: `launch_compute_kernel`, `DecodeGemmConfig::enabled`]
     pub(crate) fn launch_decode_gemm_f16(
         &self,
@@ -117,6 +327,7 @@ impl RocmDevice {
         unsafe {
             // SPEED-ROC-16: C = A @ B^T, B stored (N, K). transA=Trans, transB=NoTrans;
             // m=N, n=M, k=K, A=b_ptr (lda=K), B=a_ptr (ldb=K), C=D=out (ldc/ldd=N).
+            crate::device::roc_device::note_rocblas_launch();
             let mut status = rocblas_gemm_ex(
                 handle,
                 RocblasOperation::Transpose,
@@ -146,6 +357,7 @@ impl RocmDevice {
             if status != rocblas_status_success && solution_index != 0 {
                 // Tuned solution_index may not exist on this arch or kernel configuration (status 11: invalid value);
                 // fall back to default standard rocBLAS algorithm.
+                crate::device::roc_device::note_rocblas_launch();
                 status = rocblas_gemm_ex(
                     handle,
                     RocblasOperation::Transpose,
@@ -210,6 +422,7 @@ impl RocmDevice {
         unsafe {
             // C = A @ B^T, B stored (N, K). transA=Trans, transB=NoTrans;
             // m=N, n=M, k=K, A=b_ptr (lda=K), B=a_ptr (ldb=K), C=D=out (ldc/ldd=N).
+            crate::device::roc_device::note_rocblas_launch();
             let status = rocblas_gemm_ex(
                 handle,
                 RocblasOperation::Transpose,
@@ -451,7 +664,7 @@ impl RocmDevice {
         )
     }
 
-    pub(crate) fn launch_wmma_f16_tn_128x128x32(
+    pub fn launch_wmma_f16_tn_128x128x32(
         &self,
         a_storage: &RocmStorage,
         b_storage: &RocmStorage,
@@ -471,6 +684,42 @@ impl RocmDevice {
         let block_dim = HipDim3::new(256, 1, 1);
         self.launch_compute_kernel(
             "grim_wmma_f16_tn_128x128x32",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// Dense BF16 x BF16 -> F32 TN GEMM via the gfx12 BF16 WMMA kernel.
+    /// Only defined for `gfx1200`/`gfx1201` (see the kernel's note on the
+    /// RDNA3 256-bit-source form).
+    pub fn launch_wmma_bf16_tn_128x128x32(
+        &self,
+        a_storage: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut aptr = a_storage.device_ptr_checked()?;
+        let mut bptr = b_storage.device_ptr_checked()?;
+        let mut optr = out_storage.device_ptr_checked()?;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        let grid_dim = HipDim3::new(n.div_ceil(128) as u32, m.div_ceil(128) as u32, 1);
+        let block_dim = HipDim3::new(256, 1, 1);
+        self.launch_compute_kernel(
+            "grim_wmma_bf16_tn_128x128x32",
             grid_dim,
             block_dim,
             &mut [
@@ -3208,6 +3457,23 @@ impl RocmDevice {
             }
         }
 
+        // Zero-rocBLAS BF16 TN GEMM on gfx12, ahead of the legacy WMMA
+        // dispatch (which assumes B = [K, N] and must not intercept this).
+        // Opt-in until its GPU parity gate has run; gfx12-only because
+        // RDNA3's BF16 WMMA is a different 256-bit-source form.
+        if matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
+            && a_storage.dtype.arith == ArithType::BF16
+            && b_storage.dtype.arith == ArithType::BF16
+            && k % 32 == 0
+            && !matches!(
+                std::env::var("GRIM_BF16_WMMA").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+        {
+            self.launch_wmma_bf16_tn_128x128x32(a_storage, b_storage, out_storage, m, n, k)?;
+            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
+        }
+
         if split_k_effective > 1 {
             let k_part = k / split_k_effective as usize;
             let partials_shape = Shape::from_slice(&[split_k_effective as usize, m, n]);
@@ -3242,6 +3508,7 @@ impl RocmDevice {
                 // a_ptr as rocBLAS B with None. m=N, n=M, k=k_part.
                 // lda=k (B full row stride), stride_a=k_part (advance k_part cols per batch).
                 // ldb=k (A full row stride), stride_b=k_part (advance k_part cols per batch).
+                crate::device::roc_device::note_rocblas_launch();
                 rocblas_gemm_strided_batched_ex(
                     handle,
                     RocblasOperation::Transpose,
@@ -3443,6 +3710,41 @@ impl RocmDevice {
             return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
         }
 
+        // F32 on the BF16 matrix cores (hi/lo split). Measured on gfx1201,
+        // n=4096, k=4096 against the reference GEMM: 1.30x at m=128, 1.76x at
+        // 256, 2.03x at 512, 2.32x at 1024 (0.85x at 64, so the window starts
+        // at 128); parity vs the f64 oracle is 5.4e-6 worst. Opt out with
+        // GRIM_F32_EMU=0.
+        if matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
+            && a_storage.dtype.arith == ArithType::F32
+            && b_storage.dtype.arith == ArithType::F32
+            && !matches!(
+                std::env::var("GRIM_F32_EMU").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+            && m >= 128
+            && n >= 128
+            && k % 32 == 0
+        {
+            self.launch_f32_bf16x3_wmma(a_storage, b_storage, out_storage, m, n, k)?;
+            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
+        }
+
+        // Zero-rocBLAS dense F32 GEMM (opt-in until its GPU parity gate and a
+        // measured comparison against rocBLAS justify promotion).
+        if matches!(
+            std::env::var("GRIM_F32_TILED").as_deref(),
+            Ok("1" | "true" | "on")
+        ) && a_storage.dtype.arith == ArithType::F32
+            && b_storage.dtype.arith == ArithType::F32
+            && dtype_out.arith == ArithType::F32
+        {
+            self.launch_f32_tiled_batched_gemm(
+                a_storage, b_storage, out_storage, m, n, k, 1, 0, 0, 0,
+            )?;
+            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
+        }
+
         unsafe {
             let status = if use_gemm_ex
                 || dtype_out.arith == ArithType::F16
@@ -3458,6 +3760,7 @@ impl RocmDevice {
                 // rocBLAS as its transpose; to get C_colmajor[N,M] = B @ A^T we pass
                 // b_ptr with transA=Trans (→ op(A)=[N,K]) and a_ptr with transB=NoTrans
                 // (→ op(B)=[K,M]=A^T): m=N, n=M, k=K, lda=K, ldb=K, ldc=N.
+                crate::device::roc_device::note_rocblas_launch();
                 rocblas_gemm_ex(
                     handle,
                     RocblasOperation::Transpose,
@@ -3485,6 +3788,7 @@ impl RocmDevice {
                     ROCBLAS_GEMM_FLAGS_NONE,
                 )
             } else {
+                crate::device::roc_device::note_rocblas_launch();
                 rocblas_sgemm(
                     handle,
                     RocblasOperation::Transpose,
@@ -4591,6 +4895,43 @@ impl RocmDevice {
                 }
                 self.launch_quant_q8_0(a_rocm, act_q81, m * k)?;
                 self.launch_dot4_pq2_0_q80_gemv(act_q81, w, out, m, n, k)?;
+                Ok(Box::new(RocmHandle::new(Some(self.active_stream()))))
+            }
+            // Legacy GGUF Block formats served by the zero-rocBLAS RDNA
+            // engine (kernels/mmq_rdna.rs): unified decode GEMV for small M,
+            // WMMA/DP4A MMQ otherwise. Capture-safe: act_q81 is caller-owned
+            // and no allocation happens on this path.
+            DTypeStorage::Block(
+                grim_tensor::dtype::BlockDtype::Q4_0
+                | grim_tensor::dtype::BlockDtype::Q4_1
+                | grim_tensor::dtype::BlockDtype::Q5_0
+                | grim_tensor::dtype::BlockDtype::Q5_1,
+            ) => {
+                let fmt = crate::kernels::mmq_rdna::mmq_format_for(&w.dtype().storage)
+                    .ok_or_else(|| {
+                        Error::Backend(format!(
+                            "linear_decode_into: no MMQ format for {:?}",
+                            w.dtype().storage
+                        ))
+                    })?;
+                if act_q81.bytes < need_q81 {
+                    return Err(Error::Backend(format!(
+                        "linear_decode_into: act scratch {}B < {need_q81}B",
+                        act_q81.bytes
+                    )));
+                }
+                let a_rocm = a.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
+                    Error::Backend("linear_decode_into: a not RocmStorage".into())
+                })?;
+                if !q81_ready {
+                    self.launch_quantize_q8_1(a_rocm, act_q81, m, k)?;
+                }
+                let m_cut = crate::kernels::mmq_rdna::mmq_m_cut(&self.gpu_target, fmt, n, k);
+                if m <= m_cut {
+                    self.launch_gemv_rdna(fmt, act_q81, w, out, m, n, k)?;
+                } else {
+                    self.launch_mmq_rdna(fmt, act_q81, w, out, m, n, k)?;
+                }
                 Ok(Box::new(RocmHandle::new(Some(self.active_stream()))))
             }
             _ => Err(Error::Unimplemented(format!(

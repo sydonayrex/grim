@@ -1104,6 +1104,8 @@ fn dequant_to_f32(raw: &RawTensor, dtype: &DType) -> Result<Vec<f32>> {
             // Legacy GGUF Q4_0 (18 B blocks, w = (q - 8) * scale).
             BlockDtype::Q4_0 => grim_quant::dequant_q4_0(&raw.bytes, n),
             BlockDtype::Q4_1 => grim_quant::dequant_q4_1(&raw.bytes, n),
+            BlockDtype::Q5_0 => grim_quant::dequant_q5_0(&raw.bytes, n),
+            BlockDtype::Q5_1 => grim_quant::dequant_q5_1(&raw.bytes, n),
             // GreyRaven-HW tiled: hardware order + sidx words decode to the
             // coupled-pruned dense model. Row/col counts from the tensor shape.
             BlockDtype::Fp8Sparse24Hw => {

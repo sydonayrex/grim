@@ -48,6 +48,25 @@ pub static FUSED_FORWARD_DISPATCH_STATS: FusedForwardDispatchStats = FusedForwar
     last_backup2_scale_offset: AtomicUsize::new(0),
 };
 
+/// Process-wide count of rocBLAS GEMM launches (one per issued
+/// `rocblas_gemm_ex` / `rocblas_gemm_strided_batched_ex` / `rocblas_sgemm`).
+///
+/// The zero-rocBLAS route gate reads this: a compliant code path leaves it
+/// unchanged across a launch. Tests take a delta around the call under test
+/// rather than the absolute value, since other work in the process may have
+/// launched rocBLAS earlier.
+pub static ROCBLAS_LAUNCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Record one issued rocBLAS GEMM launch.
+pub fn note_rocblas_launch() {
+    ROCBLAS_LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Current rocBLAS GEMM launch count.
+pub fn rocblas_launch_count() -> usize {
+    ROCBLAS_LAUNCH_COUNT.load(Ordering::Relaxed)
+}
+
 // Symbols that lib.rs re-exports publicly. They live in sub-modules [see: `crate::*`, `pub use`]
 use crate::{
     CapturedGraph,
@@ -2031,6 +2050,7 @@ impl RocmDevice {
         // column-major recipe [see: single `matmul`]: C_colmajor[N,M] = B @ A^T
         // with b transA=Trans (op=[N,K]) and a transB=NoTrans (op=[K,M]).
         unsafe {
+            crate::device::roc_device::note_rocblas_launch();
             let status = rocblas_gemm_strided_batched_ex(
                 handle,
                 RocblasOperation::Transpose,
