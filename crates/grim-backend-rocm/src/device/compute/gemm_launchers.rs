@@ -3407,6 +3407,18 @@ impl RocmDevice {
     /// dispatch as [`Self::matmul_op`] (scythe route, split-K, dot paths,
     /// WMMA, rocBLAS). `out` must hold `m*n` F32 elems for `a:[M,K]`,
     /// `b:[N,K]`.
+    /// Under capture, record grim's own GEMM instead of a rocBLAS node.
+    ///
+    /// Default ON; `GRIM_DECODE_GRAPH_GRIM=0` restores the legacy rocBLAS
+    /// capture. The replay A/B (`tests/decode_graph_gemm_ab.rs`) is what
+    /// decides any per-shape exception.
+    fn decode_graph_grim_enabled() -> bool {
+        !matches!(
+            std::env::var("GRIM_DECODE_GRAPH_GRIM").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    }
+
     pub fn matmul_op_into(
         &self,
         a: &dyn BackendStorage,
@@ -3655,7 +3667,13 @@ impl RocmDevice {
                 // decode GEMM. Replay is pointer-bound via DecodeGraphKey, so a
                 // recycled buffer re-captures instead of replaying stale memory;
                 // any capture failure falls back to the direct launch.
-                if self.graph_capture_enabled() {
+                //
+                // Stage B: when `decode_graph_grim_enabled()` (default) the
+                // rocBLAS capture is skipped and the grim launches below are
+                // recorded by the capture gate instead, so replay runs grim's
+                // kernel and grim owns the selection. `GRIM_DECODE_GRAPH_GRIM=0`
+                // restores the legacy rocBLAS capture.
+                if self.graph_capture_enabled() && !Self::decode_graph_grim_enabled() {
                     let key = crate::graph_capture::DecodeGraphKey {
                         batch: m as u32,
                         seq_len: 1,

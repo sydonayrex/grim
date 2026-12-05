@@ -3042,15 +3042,48 @@ impl QuantOps for RocmDevice {
 /// quantize stream and make the compute stream wait on it.
 fn fence_act_quant(dev: &RocmDevice, quantize_stream: *mut c_void) {
     use crate::device::handles::{
-        hipEventCreate, hipEventDestroy, hipEventRecord, hipStreamWaitEvent, hipSuccess,
+        hipEventCreate, hipEventCreateWithFlags, hipEventDestroy, hipEventRecord,
+        hipStreamWaitEvent, hipSuccess,
     };
     use std::ptr::null_mut;
+    let active = dev.active_stream();
+    // Same stream: the quantizer's launch is already ordered before its
+    // consumer. This is every capture-reachable call (kernel launches route
+    // through `active_stream()`), so capture never touches event state.
+    if quantize_stream == active {
+        return;
+    }
     let _dev_guard = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
+    if dev.is_capturing() {
+        // Cross-stream under capture: a per-call event would be destroyed
+        // while the captured wait may still reference it. Reuse one event for
+        // the process lifetime and never destroy it, so the captured wait can
+        // never dangle. Creation is host-side work, legal inside capture.
+        let mut guard = dev
+            .act_quant_event
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let mut ev: *mut c_void = null_mut();
+            // Flags 0x2 = hipEventDisableTiming: this event only orders streams.
+            if unsafe { hipEventCreateWithFlags(&mut ev, 0x2) } == hipSuccess && !ev.is_null() {
+                *guard = Some(ev);
+            }
+        }
+        if let Some(ev) = *guard {
+            unsafe {
+                if hipEventRecord(ev, quantize_stream) == hipSuccess {
+                    let _ = hipStreamWaitEvent(active, ev, 0);
+                }
+            }
+        }
+        return;
+    }
     unsafe {
         let mut ev: *mut c_void = null_mut();
         if hipEventCreate(&mut ev) == hipSuccess {
             if hipEventRecord(ev, quantize_stream) == hipSuccess {
-                let _ = hipStreamWaitEvent(dev.active_stream(), ev, 0);
+                let _ = hipStreamWaitEvent(active, ev, 0);
             }
             let _ = hipEventDestroy(ev);
         }
