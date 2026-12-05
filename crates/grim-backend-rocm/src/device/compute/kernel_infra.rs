@@ -987,7 +987,11 @@ impl RocmDevice {
             m: dims.m as usize,
             n: dims.n as usize,
             k: dims.k as usize,
-        };
+                    cu_count: None,
+            quant: None,
+            token_bucket: None,
+            occupancy_class: None,
+};
         let config = crate::autotune::AutotuneConfig {
             block_dim: winner.threads,
             tile_kv: winner.block_k,
@@ -1022,7 +1026,11 @@ impl RocmDevice {
             m,
             n,
             k,
-        };
+                    cu_count: None,
+            quant: None,
+            token_bucket: None,
+            occupancy_class: None,
+};
         let split_k = autotuner.lookup(key)?.split_k;
         (split_k > 1).then_some(split_k)
     }
@@ -1065,7 +1073,11 @@ impl RocmDevice {
             m: dims.m as usize,
             n: dims.n as usize,
             k: dims.k as usize,
-        };
+                    cu_count: None,
+            quant: None,
+            token_bucket: None,
+            occupancy_class: None,
+};
 
         // 1. Hot path: in-memory table hit.
         {

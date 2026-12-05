@@ -98,6 +98,9 @@ impl FusedGateUpQ4KWeights {
 }
 
 pub mod autograd_ops;
+/// Shared measurement discipline for autotune sweeps (event timing, stability
+/// rule, tie band).
+pub mod bench;
 pub mod core_tensor_ops;
 pub mod dot_gemv;
 pub mod gemv_dispatch_table;

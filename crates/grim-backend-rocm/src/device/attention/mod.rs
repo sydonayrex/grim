@@ -77,7 +77,11 @@ mod attention_dispatch_selection_tests {
             m: 8,
             n: 64,
             k: 8192,
-        };
+                    cu_count: None,
+            quant: None,
+            token_bucket: None,
+            occupancy_class: None,
+};
         let mut called = 0;
         let r = dev.autotune_attention_block_dim(key, 128, 8192, 4096, |_| {
             called += 1;
@@ -96,7 +100,11 @@ mod attention_dispatch_selection_tests {
             m: 8,
             n: 64,
             k: 128,
-        };
+                    cu_count: None,
+            quant: None,
+            token_bucket: None,
+            occupancy_class: None,
+};
         let mut called = 0;
         let r = dev.autotune_attention_block_dim(key, 128, 128, 4096, |_| {
             called += 1;

@@ -838,7 +838,11 @@ impl AttentionOps for RocmDevice {
             m: config.num_heads,
             n: config.head_dim,
             k: kv_seq_len.clamp(1, 1 << 16),
-        };
+                    cu_count: None,
+            quant: None,
+            token_bucket: None,
+            occupancy_class: None,
+};
         let mut tuned_block_dim: Option<u32> = None;
         if let Ok(tuner) = self.autotuner.lock() {
             if let Some(cfg) = tuner.lookup(key) {
