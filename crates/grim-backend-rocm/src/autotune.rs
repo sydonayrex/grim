@@ -686,29 +686,34 @@ impl Autotuner {
         for &nh in &head_counts {
             for &hd in &head_dims {
                 for &kv_len in &kv_lengths {
-                    // Flash decode split-KV configuration
-                    let flash_key = KernelKey {
-                        kernel: "grim_flash_decode",
-                        gpu_arch: arch,
-                        m: nh,
-                        n: hd,
-                        k: kv_len.clamp(1, 1 << 16),
-                                            cu_count: None,
-                        quant: None,
-                        token_bucket: None,
-                        occupancy_class: None,
-};
-                    let heuristic_splits = (kv_len / 256).clamp(2, 64) as u32;
-                    self.cache.entry(flash_key).or_insert(AutotuneConfig {
-                        block_dim: 256,
-                        tile_kv: heuristic_splits,
-                        grid_stride: 1,
-                        cycles_per_invocation: 0,
-                        spec_gamma: 4,
-                        spec_acceptance_threshold: 0.6,
-                        spec_alpha: 0.0,
-                        split_k: 0,
-                    });
+                    // Flash decode split-KV configuration. Skipped when the
+                    // split planner is on: a seeded entry is a lookup hit that
+                    // would shadow the planner (the qkv/paged seeds below are
+                    // unaffected).
+                    if !crate::device::attention::partition::planner_enabled() {
+                        let flash_key = KernelKey {
+                            kernel: "grim_flash_decode",
+                            gpu_arch: arch,
+                            m: nh,
+                            n: hd,
+                            k: kv_len.clamp(1, 1 << 16),
+                                                cu_count: None,
+                            quant: None,
+                            token_bucket: None,
+                            occupancy_class: None,
+    };
+                        let heuristic_splits = (kv_len / 256).clamp(2, 64) as u32;
+                        self.cache.entry(flash_key).or_insert(AutotuneConfig {
+                            block_dim: 256,
+                            tile_kv: heuristic_splits,
+                            grid_stride: 1,
+                            cycles_per_invocation: 0,
+                            spec_gamma: 4,
+                            spec_acceptance_threshold: 0.6,
+                            spec_alpha: 0.0,
+                            split_k: 0,
+                        });
+                    }
 
                     // QKV attention dense block dimension
                     let qkv_key = KernelKey {
@@ -942,10 +947,10 @@ pub fn attention_autotune_enabled() -> bool {
 
 /// Whether to pre-seed attention defaults.
 ///
-/// Never when the sweep is enabled: a pre-seeded entry is a lookup hit, and a
-/// hit skips the search - the sweep would silently never run.
-fn should_preseed(attention_autotune: bool) -> bool {
-    !attention_autotune
+/// Never when a tuner is enabled: a pre-seeded entry is a lookup hit, and a
+/// hit skips the search (or the planner) - it would silently never run.
+fn should_preseed(attention_tuning_enabled: bool) -> bool {
+    !attention_tuning_enabled
 }
 
 impl Autotuner {
