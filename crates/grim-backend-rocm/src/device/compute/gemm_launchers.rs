@@ -42,6 +42,12 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         use crate::kernels::mmq_rdna::mmq_entry;
+        if out.dtype().arith != ArithType::F32 {
+            return Err(Error::Backend(format!(
+                "mmq_rdna: output must be F32, got {:?}",
+                out.dtype()
+            )));
+        }
         let entry = mmq_entry(fmt, crate::quantization::gcn_arch(&self.gpu_target), m, n);
         // Tile and thread count follow the entry name; the DP4A kernel is a
         // 64x64 tile with 128 threads.
@@ -100,6 +106,12 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if out.dtype().arith != ArithType::F32 {
+            return Err(Error::Backend(format!(
+                "gemv_rdna: output must be F32, got {:?}",
+                out.dtype()
+            )));
+        }
         let entry = fmt.gemv_entry();
         let a_ptr = act_q81
             .device_ptr
@@ -3464,6 +3476,9 @@ impl RocmDevice {
         if matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
             && a_storage.dtype.arith == ArithType::BF16
             && b_storage.dtype.arith == ArithType::BF16
+            // The kernel writes float C: a BF16 output buffer would be a
+            // 2x heap overflow.
+            && out_storage.dtype.arith == ArithType::F32
             && k % 32 == 0
             && !matches!(
                 std::env::var("GRIM_BF16_WMMA").as_deref(),
@@ -3722,6 +3737,7 @@ impl RocmDevice {
                 std::env::var("GRIM_F32_EMU").as_deref(),
                 Ok("0" | "false" | "off")
             )
+            && out_storage.dtype.arith == ArithType::F32
             && m >= 128
             && n >= 128
             && k % 32 == 0
@@ -3738,6 +3754,7 @@ impl RocmDevice {
         ) && a_storage.dtype.arith == ArithType::F32
             && b_storage.dtype.arith == ArithType::F32
             && dtype_out.arith == ArithType::F32
+            && out_storage.dtype.arith == ArithType::F32
         {
             self.launch_f32_tiled_batched_gemm(
                 a_storage, b_storage, out_storage, m, n, k, 1, 0, 0, 0,
