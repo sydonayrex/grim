@@ -772,6 +772,12 @@ pub enum WavefrontSize {
 pub struct RocmDeviceProps {
     pub wavefront_size: WavefrontSize,
     pub xnack_enabled: bool,
+    /// Active compute unit count sampled once at device construction (capture-safe).
+    pub cu_count: u32,
+    /// Max LDS (shared memory) bytes per workgroup sampled once at construction.
+    pub max_lds_bytes: u32,
+    /// Max threads per workgroup sampled once at construction.
+    pub max_threads_per_block: u32,
 }
 
 // ======== per-module tests ========

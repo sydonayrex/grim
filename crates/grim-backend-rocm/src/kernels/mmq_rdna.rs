@@ -41,6 +41,10 @@ pub enum MmqFormat {
     IQ1M,
     /// Prism `PQ2_0` (34 B / 128 weights, codebook `(q-1)*d`).
     Pq2_0,
+    /// Upstream GGUF `Q2_0` (18 B / 64 weights, codebook `(q-1)*d`).
+    Q2_0,
+    /// Prism GSQ-RCO 3.5-bit (18 B / 64 weights, codebook `(q-2)*d`).
+    GsqRco3p5,
 }
 
 /// Centralized geometry for one engine format: everything the tile loader
@@ -60,7 +64,7 @@ pub struct QuantLayoutDesc {
 }
 
 impl MmqFormat {
-    pub const ALL: [MmqFormat; 20] = [
+    pub const ALL: [MmqFormat; 22] = [
         MmqFormat::Q4_0,
         MmqFormat::Q4_1,
         MmqFormat::Q5_0,
@@ -81,6 +85,8 @@ impl MmqFormat {
         MmqFormat::IQ1S,
         MmqFormat::IQ1M,
         MmqFormat::Pq2_0,
+        MmqFormat::Q2_0,
+        MmqFormat::GsqRco3p5,
     ];
 
     /// Stable tag used in kernel entry names (`grim_mmq_<tag>_...`).
@@ -106,10 +112,12 @@ impl MmqFormat {
             MmqFormat::IQ1S => "iq1s",
             MmqFormat::IQ1M => "iq1m",
             MmqFormat::Pq2_0 => "pq2_0",
+            MmqFormat::Q2_0 => "q2_0",
+            MmqFormat::GsqRco3p5 => "gsq_rco_3p5",
         }
     }
 
-    /// Elements per quant block (32 for the legacy Q formats, 256 for K/I).
+    /// Elements per quant block (32 for the legacy Q formats, 64 for Q2_0/GSQ, 128 for PQ2_0, 256 for K/I).
     pub fn block_elems(self) -> usize {
         match self {
             MmqFormat::Q4_0
@@ -118,6 +126,7 @@ impl MmqFormat {
             | MmqFormat::Q5_1
             | MmqFormat::Q8_0
             | MmqFormat::IQ4NL => 32,
+            MmqFormat::Q2_0 | MmqFormat::GsqRco3p5 => 64,
             MmqFormat::Pq2_0 => 128,
             _ => 256,
         }
@@ -145,6 +154,7 @@ impl MmqFormat {
             MmqFormat::IQ1S => 50,
             MmqFormat::IQ1M => 56,
             MmqFormat::Pq2_0 => 34,
+            MmqFormat::Q2_0 | MmqFormat::GsqRco3p5 => 18,
         }
     }
 
@@ -177,10 +187,10 @@ impl MmqFormat {
         matches!(self, MmqFormat::Q2K)
     }
 
-    /// Whether the engine is the only kernel for this format. `PQ2_0` has a
-    /// dedicated GEMV, so for it the measured book decides instead.
+    /// Whether the engine is the only kernel for this format. `PQ2_0`, `Q2_0`,
+    /// and `GsqRco3p5` have dedicated GEMVs, so for them the measured book decides.
     pub fn engine_only(self) -> bool {
-        !matches!(self, MmqFormat::Pq2_0)
+        !matches!(self, MmqFormat::Pq2_0 | MmqFormat::Q2_0 | MmqFormat::GsqRco3p5)
     }
 
     /// Tensor storage this format is carried as.
@@ -207,6 +217,8 @@ impl MmqFormat {
             MmqFormat::IQ1S => Storage::KQuant(KQuantScheme::IQ1S),
             MmqFormat::IQ1M => Storage::KQuant(KQuantScheme::IQ1M),
             MmqFormat::Pq2_0 => Storage::Block(BlockDtype::Pq2_0),
+            MmqFormat::Q2_0 => Storage::KQuant(KQuantScheme::Q2_0),
+            MmqFormat::GsqRco3p5 => Storage::KQuant(KQuantScheme::GsqRco3p5),
         }
     }
 
@@ -223,7 +235,7 @@ impl MmqFormat {
                 MmqFormat::IQ2S => 1024,
                 MmqFormat::IQ2XS => 512,
                 MmqFormat::IQ2XXS | MmqFormat::IQ1S | MmqFormat::IQ1M => 2048,
-                MmqFormat::Pq2_0 => 4,
+                MmqFormat::Pq2_0 | MmqFormat::Q2_0 | MmqFormat::GsqRco3p5 => 4,
                 _ => 0,
             },
         }
@@ -634,7 +646,7 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     *sc = d * (2.0f * ((qh16 >> 12) & 7) + 1.0f) * 0.125f;
     *mn = 0.0f;
 "#,
-        MmqFormat::Pq2_0 => r#"
+        MmqFormat::Pq2_0 | MmqFormat::Q2_0 => r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     #pragma unroll
@@ -644,6 +656,18 @@ fn unpack_fn(fmt: MmqFormat) -> String {
         out[i] = (signed char)(q - 1);
     }
     // The -1 bias lives in the codes; adding a -d min term too would count it twice.
+    *sc = d; *mn = 0.0f;
+"#,
+        MmqFormat::GsqRco3p5 => r#"
+    float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
+    const unsigned char* qs = blk + 2;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int e = in_sb + i;
+        int q = (qs[e >> 2] >> (2 * (e & 3))) & 3;
+        out[i] = (signed char)(q - 2);
+    }
+    // The -2 bias lives in the codes (`{-2,-1,0,+1}` codebook).
     *sc = d; *mn = 0.0f;
 "#,
         MmqFormat::IQ1M => r#"
@@ -773,7 +797,7 @@ extern "C" __global__ __launch_bounds__(128) void grim_mmq_{tag}_gemv(
 }
 
 /// WMMA MMQ kernel (RDNA 3/4) for one format and N tile.
-fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize) -> String {
+fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize, add_resid: bool) -> String {
     // 128 threads for a 64x64 tile (4 warps), 256 otherwise (8 warps). Every
     // warp computes a 2 x nt_count grid of 16x16 WMMA tiles.
     let threads = if tile_m == 64 && tile_n == 64 { 128 } else { 256 };
@@ -915,13 +939,24 @@ fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize) -> String {
         ""
     };
     let b_scale_guard = scale_store.to_string();
+    let suffix = if add_resid { "_resid" } else { "" };
+    let resid_param = if add_resid {
+        "\n    const float* __restrict__ resid,"
+    } else {
+        ""
+    };
+    let store_expr = if add_resid {
+        "if (row < M) { const long long oi = (long long)row * N + col; C[oi] = f_acc[mt][nt][e] + resid[oi]; }"
+    } else {
+        "if (row < M) C[(long long)row * N + col] = f_acc[mt][nt][e];"
+    };
 
     format!(
         r#"
-extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{tile_m}x{tile_n}(
+extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{tile_m}x{tile_n}{suffix}(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_q,
-    float* __restrict__ C,
+    float* __restrict__ C,{resid_param}
     int M, int N, int K)
 {{
     int cta_m, cta_n;
@@ -1047,7 +1082,7 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
 #else
                     const int row = cta_m + wm + mt * 16 + e * 2 + lane_h;
 #endif
-                    if (row < M) C[(long long)row * N + col] = f_acc[mt][nt][e];
+                    {store_expr}
                 }}
             }}
         }}
@@ -1055,6 +1090,9 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
 }}
 "#,
         tag = fmt.tag(),
+        suffix = suffix,
+        resid_param = resid_param,
+        store_expr = store_expr,
         tile_n = tile_n,
         threads = threads,
         tile_m = tile_m,
@@ -1081,7 +1119,7 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
 }
 
 /// DP4A MMQ kernel (RDNA 2; compiles everywhere via `grim_mmq_dot4`).
-fn dp4a_kernel(fmt: MmqFormat) -> String {
+fn dp4a_kernel(fmt: MmqFormat, add_resid: bool) -> String {
     let sub16 = fmt.sub_width() == 16;
     let sidecar_decl = if sub16 {
         "__shared__ float sSc[64][2];\n    __shared__ float sMin[64][2];"
@@ -1206,12 +1244,23 @@ fn dp4a_kernel(fmt: MmqFormat) -> String {
             }
 "#
     };
+    let suffix = if add_resid { "_resid" } else { "" };
+    let resid_param = if add_resid {
+        "\n    const float* __restrict__ resid,"
+    } else {
+        ""
+    };
+    let store_expr = if add_resid {
+        "if (col < N) { const long long oi = (long long)row * N + col; C[oi] = f_acc[r][c] + resid[oi]; }"
+    } else {
+        "if (col < N) C[(long long)row * N + col] = f_acc[r][c];"
+    };
     format!(
         r#"
-extern "C" __global__ __launch_bounds__(128) void grim_mmq_{tag}_dp4a_64x64(
+extern "C" __global__ __launch_bounds__(128) void grim_mmq_{tag}_dp4a_64x64{suffix}(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_q,
-    float* __restrict__ C,
+    float* __restrict__ C,{resid_param}
     int M, int N, int K)
 {{
     int cta_m, cta_n;
@@ -1293,12 +1342,15 @@ extern "C" __global__ __launch_bounds__(128) void grim_mmq_{tag}_dp4a_64x64(
         #pragma unroll
         for (int c = 0; c < 8; ++c) {{
             const int col = cta_n + col_base + c;
-            if (col < N) C[(long long)row * N + col] = f_acc[r][c];
+            {store_expr}
         }}
     }}
 }}
 "#,
         tag = fmt.tag(),
+        suffix = suffix,
+        resid_param = resid_param,
+        store_expr = store_expr,
         sidecar_decl = sidecar_decl,
         sum_decl = sum_decl,
         blk_elems = fmt.block_elems(),
@@ -1335,7 +1387,12 @@ mod tests {
         let mut tags = std::collections::HashSet::new();
         for f in MmqFormat::ALL {
             assert!(tags.insert(f.tag()), "duplicate tag {}", f.tag());
-            assert!(matches!(f.block_elems(), 32 | 128 | 256));
+            assert!(
+                f.block_elems() % 32 == 0,
+                "{}: block_elems {} is not a whole number of 32-wide Q8_1 sub-blocks",
+                f.tag(),
+                f.block_elems()
+            );
             // At least one bit per weight (the sparsest IQ1 block is 50 B / 256).
             assert!(f.block_bytes() >= f.block_elems() / 8);
             assert!(f.sub_width() == 16 || f.sub_width() == 32);
@@ -1434,7 +1491,7 @@ mod tests {
             for t in [64usize, 128] {
                 std::fs::write(
                     format!("/tmp/mmq_snap/{}_64x{t}.hipsrc", f.tag()),
-                    wmma_kernel(f, 64, t),
+                    wmma_kernel(f, 64, t, false),
                 )
                 .unwrap();
             }
@@ -1488,6 +1545,61 @@ mod tests {
     }
 }
 
+/// Shared prelude + optional IQ1S lattice + unpack helpers for a specific format list.
+/// Used by isolated per-format modules (`mmq_rdna_resid_source_for`, `quant_panel_rdna`,
+/// `mixed_qkv_gate_proj`) so they reuse the exact same unpackers without duplicating math.
+pub(crate) fn mmq_prelude_and_unpacks(formats: &[MmqFormat]) -> String {
+    let mut s = String::with_capacity(16 * 1024);
+    s.push_str(
+        r#"#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+__device__ __forceinline__ float fp16_to_float_device(unsigned short h) {
+    __half hv = *reinterpret_cast<const __half*>(&h);
+    return __half2float(hv);
+}
+"#,
+    );
+    s.push_str(PRELUDE);
+    s.push_str(C_ROW_MACRO);
+    let needs_iq1 = formats
+        .iter()
+        .any(|f| matches!(f, MmqFormat::IQ1S | MmqFormat::IQ1M));
+    if needs_iq1 {
+        s.push_str("__constant__ unsigned long long grim_mmq_iq1s_grid[2048] = {\n");
+        for (i, v) in grim_quant::IQ1S_GRID.iter().enumerate() {
+            if i % 4 == 0 {
+                s.push_str("    ");
+            }
+            s.push_str(&format!("0x{v:016x}ull,"));
+            if i % 4 == 3 {
+                s.push('\n');
+            }
+        }
+        s.push_str("\n};\n");
+    }
+    let mut emitted = Vec::with_capacity(formats.len());
+    for &f in formats {
+        if !emitted.contains(&f) {
+            emitted.push(f);
+            s.push_str(&unpack_fn(f));
+        }
+    }
+    s
+}
+
+/// Isolated per-format HIP source for the sibling residual-add MMQ kernels
+/// (`grim_mmq_<tag>_{wmma_64x64,wmma_64x128,wmma_128x128,dp4a_64x64}_resid`).
+/// Compiled as its own HSACO module so existing `mmq_rdna_source()` ABIs and
+/// compile times remain untouched.
+pub fn mmq_rdna_resid_source_for(fmt: MmqFormat) -> String {
+    let mut s = mmq_prelude_and_unpacks(&[fmt]);
+    s.push_str(&wmma_kernel(fmt, 64, 64, true));
+    s.push_str(&wmma_kernel(fmt, 64, 128, true));
+    s.push_str(&wmma_kernel(fmt, 128, 128, true));
+    s.push_str(&dp4a_kernel(fmt, true));
+    s
+}
+
 /// Full HIP source for the MMQ engine (shared prelude + per-format kernels).
 pub fn mmq_rdna_source() -> String {
     let mut s = String::with_capacity(64 * 1024);
@@ -1508,10 +1620,10 @@ pub fn mmq_rdna_source() -> String {
     for f in MmqFormat::ALL {
         s.push_str(&unpack_fn(f));
         s.push_str(&gemv_kernel(f));
-        s.push_str(&wmma_kernel(f, 64, 64));
-        s.push_str(&wmma_kernel(f, 64, 128));
-        s.push_str(&wmma_kernel(f, 128, 128));
-        s.push_str(&dp4a_kernel(f));
+        s.push_str(&wmma_kernel(f, 64, 64, false));
+        s.push_str(&wmma_kernel(f, 64, 128, false));
+        s.push_str(&wmma_kernel(f, 128, 128, false));
+        s.push_str(&dp4a_kernel(f, false));
     }
     s
 }
@@ -1553,6 +1665,8 @@ pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
         MmqFormat::IQ4XS => (32..=64).contains(&m),
         MmqFormat::IQ4NL => false,
         MmqFormat::Pq2_0 => true,
+        // M <= 4 keeps dedicated `grim_dot4_q2_0_q80_gemv`; M > 4 routes to MMQ/panel.
+        MmqFormat::Q2_0 | MmqFormat::GsqRco3p5 => m > 4,
     }
 }
 
@@ -1661,7 +1775,10 @@ pub fn mmq_format_for(storage: &grim_tensor::dtype::Storage) -> Option<MmqFormat
             KQuantScheme::IQ2XXS => MmqFormat::IQ2XXS,
             KQuantScheme::IQ1S => MmqFormat::IQ1S,
             KQuantScheme::IQ1M => MmqFormat::IQ1M,
-            _ => return None,
+            KQuantScheme::Q2_0 => MmqFormat::Q2_0,
+            // GsqRco3p5 is repacked to a CityCrow u4-lane blob on upload by `from_cpu_bytes`
+            // (`device/quant/mod.rs:463`); do not route that blob into raw-18B MMQ kernels.
+            KQuantScheme::GsqRco3p5 => return None,
         }),
         Storage::Block(b) => Some(match b {
             BlockDtype::Q4_0 => MmqFormat::Q4_0,
@@ -1757,4 +1874,68 @@ pub fn mmq_entry_with_occupancy(
         return base;
     }
     occupancy_veto(fmt, &base, blocks_per_processor)
+}
+
+/// Sibling residual-add entry-point selection covering all 4 tile shapes
+/// (`wmma_64x64_resid`, `wmma_64x128_resid`, `wmma_128x128_resid`, `dp4a_64x64_resid`).
+pub fn mmq_entry_resid(fmt: MmqFormat, arch: GcnArch, m: usize, n: usize) -> String {
+    format!("{}_resid", mmq_entry(fmt, arch, m, n))
+}
+
+/// Separate panel-band crossover (`M_cut_panel`) keyed with `"panel:"` prefix
+/// so existing `m_cut` JSON files remain 100% backward-compatible.
+///
+/// Opt-in (`GRIM_QUANT_PANEL=1`) until measured on `gfx1201`.
+pub fn default_m_cut_panel(_arch: GcnArch) -> usize {
+    32
+}
+
+pub fn mcut_panel_key(gpu_target: &str, fmt: MmqFormat, n: usize, k: usize) -> String {
+    format!(
+        "panel:{gpu_target}:{}:{}:{}",
+        fmt.tag(),
+        n.next_power_of_two(),
+        k.next_power_of_two()
+    )
+}
+
+pub fn quant_panel_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_QUANT_PANEL").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
+}
+
+fn panel_mcut_table() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static PANEL_TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    > = std::sync::OnceLock::new();
+    PANEL_TABLE.get_or_init(|| std::sync::Mutex::new(load_mcut_table()))
+}
+
+pub fn mmq_m_cut_panel(
+    arch: GcnArch,
+    gpu_target: &str,
+    fmt: MmqFormat,
+    n: usize,
+    k: usize,
+) -> usize {
+    let key = mcut_panel_key(gpu_target, fmt, n, k);
+    let table = panel_mcut_table().lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .get(&key)
+        .copied()
+        .unwrap_or_else(|| default_m_cut_panel(arch))
+}
+
+pub fn record_m_cut_panel(
+    gpu_target: &str,
+    fmt: MmqFormat,
+    n: usize,
+    k: usize,
+    m_cut_panel: usize,
+) {
+    let key = mcut_panel_key(gpu_target, fmt, n, k);
+    let mut table = panel_mcut_table().lock().unwrap_or_else(|e| e.into_inner());
+    table.insert(key, m_cut_panel);
 }

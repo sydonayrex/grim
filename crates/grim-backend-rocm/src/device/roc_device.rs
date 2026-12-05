@@ -1003,12 +1003,23 @@ impl RocmDevice {
             }
         }
 
+        let occupancy_hw = crate::device::occupancy::OccupancyHw::from_probe(ordinal);
+        let cu_count = occupancy_hw
+            .cu_count
+            .filter(|&c| c > 0)
+            .unwrap_or_else(|| crate::device::probe::active_cu_count(ordinal));
+        let max_lds_bytes = occupancy_hw.max_shared_mem_per_block.unwrap_or(65_536);
+        let max_threads_per_block = occupancy_hw.max_threads_per_block.unwrap_or(1024);
+
         Self {
             ordinal,
-            occupancy_hw: crate::device::occupancy::OccupancyHw::from_probe(ordinal),
+            occupancy_hw,
             props: RocmDeviceProps {
                 wavefront_size,
                 xnack_enabled,
+                cu_count,
+                max_lds_bytes,
+                max_threads_per_block,
             },
             handle_cache: Mutex::new(handle_cache),
             default_stream: streams.first().copied().unwrap_or(std::ptr::null_mut()),
