@@ -4,6 +4,12 @@ use crate::*;
 
 impl Engine {
     pub fn register_model(&mut self, id: &str, model: Box<dyn CausalLm>) {
+        self.elastic_slabs.register(
+            id,
+            grim_memory::elastic_slab::SlabKind::Weight,
+            1024 * 1024 * 1024,
+            false,
+        );
         self.register_speculative(id, model, None, None, None);
     }
 
@@ -72,5 +78,21 @@ impl Engine {
     /// Unload a model from memory by its name. Returns true if the model was loaded.
     pub fn unload_model(&mut self, name: &str) -> bool {
         self.models.remove(name).is_some()
+    }
+
+    /// DG-1: Reclaim physical backing for idle VMM slabs across all captured decode graphs
+    /// while preserving their reserved virtual addresses (zero graph invalidation).
+    pub fn reclaim_idle_slabs(&self) -> usize {
+        #[cfg(feature = "rocm")]
+        {
+            self.decode_graphs
+                .values()
+                .map(|g| g.reclaim_idle_vmm_slabs())
+                .sum()
+        }
+        #[cfg(not(feature = "rocm"))]
+        {
+            0
+        }
     }
 }

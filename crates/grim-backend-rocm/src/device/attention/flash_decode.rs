@@ -402,7 +402,11 @@ impl RocmDevice {
             m: num_heads,
             n: head_dim,
             k: kv_seq_len.clamp(1, 1 << 16),
-        };
+                    cu_count: None,
+            quant: None,
+            token_bucket: None,
+            occupancy_class: None,
+};
         let Ok(mut tuner) = self.autotuner.lock() else {
             return heuristic;
         };

@@ -22,6 +22,79 @@ pub struct UnloadModelRequest {
     pub model: String,
 }
 
+/// Portable model card / deployment registration payload for `POST /v1/models/register`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RegisterModelRequest {
+    /// Server alias exposed via `/v1/models` and `/v1/chat/completions`.
+    pub name: String,
+    /// Model identifier resolved via Grim's catalog/models dir (no path traversal).
+    pub model: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub max_sessions: Option<usize>,
+    #[serde(default)]
+    pub context_capacity: Option<usize>,
+}
+
+/// Hot model registration endpoint (`POST /v1/models/register`).
+/// Registers a model under `req.name` without restarting the server.
+pub async fn register_model_route(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterModelRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if req.name.trim().is_empty()
+        || req.model.contains("..")
+        || req.model.starts_with('/')
+        || req.model.contains('\\')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "status": "error",
+                "message": format!("Invalid model card registration: name='{}', model='{}'", req.name, req.model),
+            })),
+        );
+    }
+
+    let Some(model_path) = grim_core::catalog::resolve_model_preferring_grim(&req.model) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "status": "error",
+                "message": format!("Model '{}' not found in catalog or models dir.", req.model),
+            })),
+        );
+    };
+
+    let model_path_str = model_path.to_string_lossy().to_string();
+    match model_loader::load_from_path(&model_path_str) {
+        Ok(m) => {
+            let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+            engine.register_model(&req.name, m);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "registered",
+                    "name": req.name,
+                    "model": req.model,
+                    "preset": req.preset,
+                    "max_sessions": req.max_sessions,
+                    "context_capacity": req.context_capacity,
+                    "resolved_path": model_path_str,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "status": "error",
+                "message": format!("Failed to load '{}': {e}", req.model),
+            })),
+        ),
+    }
+}
+
 /// Dynamic model loading endpoint.
 pub async fn load_model_route(
     State(state): State<Arc<AppState>>,

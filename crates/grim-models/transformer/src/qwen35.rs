@@ -226,6 +226,13 @@ pub struct Qwen35LayerCache {
     /// token before any arithmetic happens.
     #[doc(hidden)]
     pub ssm_state_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// WS3 Target B: optional `T`-slot device ring for O(1) speculative KDA rollback
+    /// (`GRIM_RECURRENT_RING=1`, VRAM-budget gated).
+    #[doc(hidden)]
+    pub ssm_state_ring_dev: Option<(
+        Box<dyn grim_tensor::BackendStorage>,
+        grim_backend_rocm::kernels::recurrent_ring::DeviceStateRing,
+    )>,
     /// T2 KV bridge: the post-RoPE K/V of the most recent prefill chunk,
     /// stashed so `Qwen35::forward` can append it to the shared paged store
     /// AFTER the layer loop (the session's model-state and KV borrows cannot
@@ -274,6 +281,7 @@ impl Clone for Qwen35LayerCache {
             block_table: None,
             conv_state_dev: None,
             ssm_state_dev: None,
+            ssm_state_ring_dev: None,
             bridge_kv: None,
         }
     }
@@ -308,6 +316,7 @@ impl Qwen35LayerCache {
             block_table: None,
             conv_state_dev: None,
             ssm_state_dev: None,
+            ssm_state_ring_dev: None,
             bridge_kv: None,
         }
     }
@@ -1508,6 +1517,35 @@ impl Qwen35Block {
                             self.head_dim,
                             seq_len,
                             None,
+                            &device,
+                        )?
+                    }
+                    _ if format.kvq_lloyd_bits().is_some() => {
+                        let bits = format.kvq_lloyd_bits().unwrap();
+                        let ord = match device {
+                            Device::Rocm(o) => o,
+                            _ => 0,
+                        };
+                        let rocm_dev = grim_backend_rocm::RocmDevice::new(ord);
+                        let q_shape = Shape::new(vec![seq_len, self.num_heads, self.head_dim]);
+                        let q_st = <grim_backend_rocm::RocmDevice as grim_tensor::backend::CoreTensorOps>::from_cpu(
+                            &rocm_dev,
+                            &q_all,
+                            &q_shape,
+                            DType::F32,
+                        )
+                        .map_err(grim_core::error::Error::Tensor)?;
+                        kvq_lloyd_attention_rocm_device(
+                            &rocm_dev,
+                            q_st.as_ref(),
+                            k_dev.as_ref(),
+                            v_dev.as_ref(),
+                            total_kv,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            seq_len,
+                            bits,
                             &device,
                         )?
                     }
@@ -7475,6 +7513,27 @@ fn attention_layer_d2d(
                 &device,
             )?
         }
+        _ if format.kvq_lloyd_bits().is_some() => {
+            let bits = format.kvq_lloyd_bits().unwrap();
+            let ord = match device {
+                Device::Rocm(o) => o,
+                _ => 0,
+            };
+            let rocm_dev = grim_backend_rocm::RocmDevice::new(ord);
+            kvq_lloyd_attention_rocm_device(
+                &rocm_dev,
+                q_rope.storage().as_ref(),
+                k_arena.as_ref(),
+                v_arena.as_ref(),
+                total_kv,
+                blk.num_heads,
+                blk.num_kv_heads,
+                blk.head_dim,
+                seq_len,
+                bits,
+                &device,
+            )?
+        }
         _ if format == grim_backend_rocm::KvArenaFormat::WhiteCrow => {
             crate::shared_attention::fused_or_scalar_attention_whitecrow_arena_device(
                 q_rope.storage().as_ref(),
@@ -8609,6 +8668,75 @@ pub(crate) fn kv_arena_dtype(device: &Device) -> DType {
     kv_arena_dtype_for(kv_arena_format_qwen(device))
 }
 
+/// KVQ-2: dispatch FWHT+Lloyd-Max KV4/KV5/KV6 flash decode on ROCm.
+#[allow(clippy::too_many_arguments)]
+fn kvq_lloyd_attention_rocm_device(
+    rocm_dev: &grim_backend_rocm::RocmDevice,
+    q_st: &dyn grim_tensor::BackendStorage,
+    k_arena: &dyn grim_tensor::BackendStorage,
+    v_arena: &dyn grim_tensor::BackendStorage,
+    total_kv: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    bits: u32,
+    device: &Device,
+) -> Result<Tensor> {
+    let out_shape = Shape::new(vec![seq_len, num_heads * head_dim]);
+    let out_storage = <grim_backend_rocm::RocmDevice as grim_tensor::backend::CoreTensorOps>::zeros(
+        rocm_dev,
+        &out_shape,
+        DType::F32,
+    )
+    .map_err(grim_core::error::Error::Tensor)?;
+    let q_ptr = q_st
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("KVQ Lloyd requires RocmStorage Q".into()))?
+        .device_ptr_checked()
+        .map_err(grim_core::error::Error::Tensor)? as *const std::ffi::c_void;
+    let k_ptr = k_arena
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("KVQ Lloyd requires RocmStorage K".into()))?
+        .device_ptr_checked()
+        .map_err(grim_core::error::Error::Tensor)? as *const std::ffi::c_void;
+    let v_ptr = v_arena
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("KVQ Lloyd requires RocmStorage V".into()))?
+        .device_ptr_checked()
+        .map_err(grim_core::error::Error::Tensor)? as *const std::ffi::c_void;
+    let out_ptr = out_storage
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("KVQ Lloyd requires RocmStorage O".into()))?
+        .device_ptr_checked()
+        .map_err(grim_core::error::Error::Tensor)? as *mut std::ffi::c_void;
+    grim_backend_rocm::kernels::kv_lloyd_attention::launch_kvq_lloyd_flash_decode_rocm(
+        rocm_dev,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        out_ptr,
+        total_kv as u32,
+        num_heads as u32,
+        num_kv_heads as u32,
+        head_dim as u32,
+        bits,
+        std::ptr::null_mut(),
+    )
+    .map_err(grim_core::error::Error::Tensor)?;
+    Ok(Tensor::new(
+        std::sync::Arc::from(out_storage),
+        out_shape,
+        DType::F32,
+        Default::default(),
+        device.clone(),
+    ))
+}
+
 /// [`kv_arena_dtype`] keyed by format, so the size arithmetic below can be
 /// tested without a device.
 pub(crate) fn kv_arena_dtype_for(format: grim_backend_rocm::KvArenaFormat) -> DType {
@@ -8626,7 +8754,15 @@ pub(crate) fn kv_arena_dtype_for(format: grim_backend_rocm::KvArenaFormat) -> DT
         // WhiteCrow is also byte-addressed: its arena is a sequence of
         // interleaved 67-byte blocks (64 B u4 codes + 2 B bf16 scale + 1 B u8
         // zero per 128 values), so the storage element is a U8 byte.
-        F::Int8 | F::Int4 | F::Int2V4 | F::WhiteCrow | F::Q8_1 | F::K8V4 => DType {
+        F::Int8
+        | F::Int4
+        | F::Int2V4
+        | F::WhiteCrow
+        | F::Q8_1
+        | F::K8V4
+        | F::Kv4
+        | F::Kv5
+        | F::Kv6 => DType {
             arith: ArithType::U8,
             storage: Storage::Native,
         },
@@ -8669,6 +8805,9 @@ pub(crate) fn kv_arena_head_extent(
         // production Qwen head_dim = 128 case); the append/attention paths
         // enforce that alignment rather than silently straddling heads.
         F::WhiteCrow => (head_dim.div_ceil(128)) * 67,
+        F::Kv4 => 4 + (head_dim * 4).div_ceil(8),
+        F::Kv5 => 4 + (head_dim * 5).div_ceil(8),
+        F::Kv6 => 4 + (head_dim * 6).div_ceil(8),
     }
 }
 
@@ -8697,6 +8836,9 @@ pub(crate) fn kv_arena_bytes_per_kv_elem(format: grim_backend_rocm::KvArenaForma
         // WhiteCrow: the amortized width of its interleaved blocks — 67 bytes
         // per 128 values (u4 codes + inline bf16 scale + u8 zero).
         F::WhiteCrow => 67.0 / 128.0,
+        F::Kv4 => 36.0 / 64.0,
+        F::Kv5 => 44.0 / 64.0,
+        F::Kv6 => 52.0 / 64.0,
     }
 }
 
@@ -8712,7 +8854,14 @@ pub(crate) fn kv_arena_row_scale_bytes(
     use grim_backend_rocm::KvArenaFormat as F;
     match format {
         F::Int8 | F::Int4 | F::Int2V4 => nkv * 4 * 2,
-        F::F32 | F::F16 | F::WhiteCrow | F::Q8_1 | F::K8V4 => 0,
+        F::F32
+        | F::F16
+        | F::WhiteCrow
+        | F::Q8_1
+        | F::K8V4
+        | F::Kv4
+        | F::Kv5
+        | F::Kv6 => 0,
     }
 }
 

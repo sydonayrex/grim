@@ -73,6 +73,8 @@ pub struct Request {
     /// radix LRU doesn't reclaim the session's cached prefix between turns.
     /// `None` degrades to exactly the Layer 1.5 behavior.
     pub session: Option<String>,
+    /// HW-1: token offsets where `user` or `tool` turns begin (for MsgStart checkpointing).
+    pub turn_boundaries: Vec<usize>,
 }
 
 /// Admission decision for an incoming request.

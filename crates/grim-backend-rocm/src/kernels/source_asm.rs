@@ -71,6 +71,10 @@ pub fn compute_kernel_source() -> String {
     // res0-T1-3: INT8 WMMA probe (rocwmma iu8, RDNA4). Probe launcher only —
     // not in the dispatch.
     s.push_str(crate::kernels::wmma_i8_gemm::WMMA_I8_KERNEL_SOURCE);
+    // Zero-rocBLAS RDNA MMQ engine. After wmma_i8_gemm (canonical gfx12
+    // fragment reference) and after iq_gemm/charon, whose device-side IQ grid
+    // tables it reads.
+    s.push_str(&crate::kernels::mmq_rdna::mmq_rdna_source());
     s.push_str(crate::kernels::wmma_gemm::KERNEL_SOURCE);
     s.push_str(crate::kernels::q4k_dequant::Q8_0_DEQUANT_SOURCE);
     // grim_dequant_q4k must ride in the same aggregate unit — without this

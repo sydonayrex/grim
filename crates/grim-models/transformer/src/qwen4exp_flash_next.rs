@@ -2203,13 +2203,24 @@ impl Qwen38FlashNextBlock {
                     }
                 }
                 };
+                if x.shape().dims().last() == Some(&cfg.hidden_size) {
+                    return Ok(grim_nn::modules::linear_add_residual_on_device(
+                        wo,
+                        &attn_tensor,
+                        x,
+                    )?);
+                }
                 Ok(wo.forward(&attn_tensor)?)
                 })?
             }
         };
 
         let res1 = if x.shape().dims().last() == Some(&cfg.hidden_size) {
-            grim_nn::modules::add_on_device(x, &attn_out)?
+            if !matches!(self.attn, Qwen38Attention::Linear { .. }) {
+                attn_out
+            } else {
+                grim_nn::modules::add_on_device(x, &attn_out)?
+            }
         } else {
             self.hc_attn.inject(x, &x_norm_attn, &attn_out, &cfg)?
         };
@@ -2444,9 +2455,20 @@ pub struct Qwen38NgramEmbedding {
 }
 
 impl Qwen38NgramEmbedding {
-    /// Performs N-gram lookup and projection for a sequence of tokens.
+    /// Performs N-gram lookup and projection for a sequence of tokens (fresh sequence, no prior history).
     /// # Contract * `tokens.len() == seq_len`.
     pub fn lookup_and_project(&self, tokens: &[u32]) -> Result<Tensor> {
+        self.lookup_and_project_with_history(tokens, &[])
+    }
+
+    /// Performs N-gram lookup and projection using `prev_history` (the last
+    /// `ngram_size - 1` committed tokens, oldest-first) so decode and chunked
+    /// prefill produce identical predecessor contexts to single-shot prefill.
+    pub fn lookup_and_project_with_history(
+        &self,
+        tokens: &[u32],
+        prev_history: &[u32],
+    ) -> Result<Tensor> {
         let seq_len = tokens.len();
         if seq_len == 0 {
             return Ok(cpu_tensor(
@@ -2468,10 +2490,22 @@ impl Qwen38NgramEmbedding {
         let row_dim = n_heads * self.ngram_dim;
         let mut gathered_ngram = vec![0.0f32; seq_len * row_dim];
 
-        let n_prev = self.addressing.ngram_size - 1;
+        let n_prev = self.addressing.ngram_size.saturating_sub(1);
         for i in 0..seq_len {
+            // Oldest-first predecessors across [prev_history, tokens[..i]].
             let prev: Vec<Option<u32>> = (0..n_prev)
-                .map(|j| tokens.get(i + 1 + j).copied())
+                .map(|j| {
+                    let back = n_prev - j;
+                    if let Some(tok_idx) = i.checked_sub(back) {
+                        tokens.get(tok_idx).copied()
+                    } else {
+                        let hist_back = back - i;
+                        prev_history
+                            .len()
+                            .checked_sub(hist_back)
+                            .and_then(|h_idx| prev_history.get(h_idx).copied())
+                    }
+                })
                 .collect();
             let ctx = self.addressing.context_at(tokens[i], &prev);
             let rows = self.addressing.rows_for_context(&ctx);
@@ -2545,6 +2579,9 @@ pub struct Qwen38GdnSession {
     /// pooling, then the norm and the rotation, to the pooled result. Caching a
     /// normed or rotated key would not commute with the mean.
     pub qsa_keys: Vec<Vec<f32>>,
+    /// Last `ngram_size - 1` committed token IDs (oldest-first) for PLE N-gram
+    /// predecessor context across decode and chunked prefill steps.
+    pub ngram_history: Vec<u32>,
 }
 
 impl Qwen38GdnSession {
@@ -3034,6 +3071,11 @@ impl CausalLm for Qwen38FlashNext {
         let seq_len = ids_f32.len();
         let ids_u32: Vec<u32> = ids_f32.iter().map(|&v| v as u32).collect();
 
+        let mut gdn_state = match session.model_state_mut().and_then(|s| s.downcast_mut()) {
+            Some(s) => std::mem::take(s),
+            None => Qwen38GdnSession::default(),
+        };
+
         let mut h = if self.device != Device::Cpu {
             let mut h_dev = grim_nn::modules::embedding_gather_on_device(
                 &self.tok_embeddings.weight,
@@ -3042,7 +3084,8 @@ impl CausalLm for Qwen38FlashNext {
                 self.cfg.hidden_size,
             )?;
             if let Some(ref ngram_emb) = self.ngram_embeddings {
-                let ngram_h = ngram_emb.lookup_and_project(&ids_u32)?;
+                let ngram_h =
+                    ngram_emb.lookup_and_project_with_history(&ids_u32, &gdn_state.ngram_history)?;
                 let ngram_h_dev = grim_nn::modules::move_to_device(&ngram_h, &self.device)?;
                 h_dev = grim_nn::modules::add_on_device(&h_dev, &ngram_h_dev)?;
             }
@@ -3065,7 +3108,8 @@ impl CausalLm for Qwen38FlashNext {
 
             // Auxiliary Position-aware / Prompt-Lookup N-gram Embedding (PLE) fusion
             if let Some(ref ngram_emb) = self.ngram_embeddings {
-                let ngram_h = ngram_emb.lookup_and_project(&ids_u32)?;
+                let ngram_h =
+                    ngram_emb.lookup_and_project_with_history(&ids_u32, &gdn_state.ngram_history)?;
                 let ng_vec = ngram_h.to_vec_f32()?;
                 for i in 0..h_vec.len().min(ng_vec.len()) {
                     h_vec[i] += ng_vec[i];
@@ -3078,16 +3122,19 @@ impl CausalLm for Qwen38FlashNext {
             )
         };
 
-        // Per-session GDN state. Created on first use and reused thereafter, so
-        // the recurrence accumulates across decode steps within a request and
-        // starts clean for the next one.
-        // Take the typed slot out of the session, use it, and put it back: the
-        // borrow checker cannot hold a `&mut dyn Any` across the layer loop
-        // while also borrowing `self`.
-        let mut gdn_state = match session.model_state_mut().and_then(|s| s.downcast_mut()) {
-            Some(s) => std::mem::take(s),
-            None => Qwen38GdnSession::default(),
-        };
+        // Advance the session's N-gram predecessor history (keep last ngram_size - 1 tokens).
+        if let Some(ref ngram_emb) = self.ngram_embeddings {
+            let keep = ngram_emb.addressing.ngram_size.saturating_sub(1);
+            if keep > 0 && !ids_u32.is_empty() {
+                gdn_state.ngram_history.extend_from_slice(&ids_u32);
+                if gdn_state.ngram_history.len() > keep {
+                    let drop_n = gdn_state.ngram_history.len() - keep;
+                    gdn_state.ngram_history.drain(..drop_n);
+                }
+            }
+        }
+
+        // Per-session GDN state.
         gdn_state.ensure(&self.layers, &self.cfg);
         if gdn_state.qsa_keys.len() < self.layers.len() {
             gdn_state.qsa_keys.resize(self.layers.len(), Vec::new());

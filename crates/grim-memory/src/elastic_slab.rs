@@ -1,4 +1,4 @@
-//! WS-5b: Elastic slab-backed weight/state/workspace pool (`hrx` `loom-serve` pattern)
+//! WS-5b: Elastic slab-backed weight/state/workspace pool
 //! with Conflict #2 safety guard (refuses weight deactivation while pinned or when
 //! non-VMM captured graphs are not invalidated).
 
@@ -35,6 +35,15 @@ pub enum ReclaimOutcome {
     SkippedLiveGraph,
     SkippedNotIdle,
     SkippedStatePreserved,
+    BackendError(String),
+}
+
+/// Hardware backing hook for Path-A stable-VA physical slab detach/reattach.
+pub trait PhysicalSlabBackend: Send + Sync {
+    /// Detach and release physical backing while keeping the virtual address reserved.
+    fn detach_slab(&self, slab_id: u64) -> Result<(), String>;
+    /// Allocate and map fresh physical backing at the same reserved virtual address.
+    fn reattach_slab(&self, slab_id: u64) -> Result<(), String>;
 }
 
 /// Manages physical backing residency for weight, state, and workspace slabs.
@@ -129,6 +138,46 @@ impl ElasticSlabPool {
         }
         s.resident = false;
         ReclaimOutcome::Reclaimed { bytes: s.bytes }
+    }
+
+    /// Reclaim an idle slab and detach its physical backing via `backend` (Path-A VMM).
+    pub fn reclaim_one_with_backend(
+        &mut self,
+        id: u64,
+        now: Instant,
+        backend: &dyn PhysicalSlabBackend,
+    ) -> ReclaimOutcome {
+        let outcome = self.try_reclaim_one(id, now);
+        if let ReclaimOutcome::Reclaimed { bytes } = outcome {
+            if let Err(err) = backend.detach_slab(id) {
+                if let Some(s) = self.slabs.get_mut(&id) {
+                    s.resident = true;
+                }
+                return ReclaimOutcome::BackendError(err);
+            }
+            return ReclaimOutcome::Reclaimed { bytes };
+        }
+        outcome
+    }
+
+    /// Ensure a slab has resident physical backing; remaps at the same VA if detached.
+    /// Returns `Ok(true)` if physical backing was reattached, `Ok(false)` if already resident.
+    pub fn ensure_resident_with_backend(
+        &mut self,
+        id: u64,
+        backend: &dyn PhysicalSlabBackend,
+    ) -> Result<bool, String> {
+        let Some(s) = self.slabs.get_mut(&id) else {
+            return Err(format!("unknown slab id {id}"));
+        };
+        if s.resident {
+            s.last_used = Instant::now();
+            return Ok(false);
+        }
+        backend.reattach_slab(id)?;
+        s.resident = true;
+        s.last_used = Instant::now();
+        Ok(true)
     }
 
     pub fn resident_bytes(&self, kind: SlabKind) -> u64 {

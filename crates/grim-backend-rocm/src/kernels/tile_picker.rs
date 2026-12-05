@@ -2,7 +2,38 @@
 
 use crate::autotune::ShapeClass;
 use crate::device::hardware_spec::HardwareSpec;
+use crate::device::occupancy::{HwOccupancyModel, KernelResources, OccupancyHw, residency};
 use crate::device::roc_device::RocmDevice;
+use crate::kernels::streamk_fixup::{STREAMK_MIN_TILES_PER_CTA, streamk_schedule};
+use crate::kernels::tile_geometry::{align_k_to_superblock, swizzle_tile};
+
+/// Opt-in switch for the residency model in tile geometry.
+///
+/// Default OFF. The model's LDS pool is confirmed by the device's measured
+/// occupancy curve, but its exact block counts are only validated for
+/// feasibility and rank against HIP (`occupancy_model_agrees_with_hip_on_feasibility_and_rank`),
+/// so enabling this is a deliberate experiment.
+fn occupancy_tiles_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_OCCUPANCY_TILES").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
+}
+
+/// LDS bytes a processor provides: the calibrated model when `spec`'s arch has
+/// one, else the legacy 64 KiB assumption.
+fn lds_budget(spec: &HardwareSpec) -> u32 {
+    if occupancy_tiles_enabled() {
+        if let Some(model) = HwOccupancyModel::for_arch(&spec.gcn_arch) {
+            return model.lds_bytes_per_processor;
+        }
+    }
+    64 * 1024
+}
+
+/// Group width for L2-aware CTA swizzling. Eight consecutive CTAs share the
+/// same M rows, keeping their weight tiles resident in L2.
+pub const SWIZZLE_GROUP_M: u32 = 8;
 
 /// Hardware-adaptive GEMM tile configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +100,7 @@ impl TileConfig {
             * (self.block_m * self.block_k
                 + self.block_k * self.block_n
                 + self.block_m * self.block_n);
-        self.lds_double_buffer = 64 * 1024 >= 2 * lds_per_tile;
+        self.lds_double_buffer = lds_budget(spec) >= 2 * lds_per_tile;
         self
     }
 }
@@ -77,8 +108,7 @@ impl TileConfig {
 /// Derive hardware-adaptive GEMM tile parameters from hardware spec, shape class, and dimensions.
 pub fn pick_tiles(spec: &HardwareSpec, shape_class: ShapeClass, dims: ShapeDims) -> TileConfig {
     let wave = spec.wavefront_size;
-    let lds_per_cu = 64 * 1024;
-    let max_lds = lds_per_cu;
+    let max_lds = lds_budget(spec);
     let max_threads = spec.max_threads_per_block;
 
     let (block_m, block_n) = raw_block_mn(shape_class);
@@ -100,12 +130,34 @@ pub fn pick_tiles(spec: &HardwareSpec, shape_class: ShapeClass, dims: ShapeDims)
     let lds_double_buffer = max_lds >= 2 * lds_per_tile;
 
     let vgpr_per_thread = estimate_vgpr_per_thread(block_m, block_n, block_k);
-    let vgpr_file: u32 = 512;
-    let waves_vgpr = vgpr_file / (vgpr_per_thread * wave).max(1);
-    let waves_lds =
-        lds_per_cu / (lds_per_tile + if lds_double_buffer { lds_per_tile } else { 0 }).max(1);
-    let waves_thread = max_threads / wave;
-    let target_waves = waves_vgpr.min(waves_lds).min(waves_thread).clamp(1, 4);
+    let target_waves = if occupancy_tiles_enabled() {
+        match HwOccupancyModel::for_arch(&spec.gcn_arch) {
+            // One wave per block probes the per-SIMD resident-wave limit
+            // with granule-rounded VGPR accounting.
+            Some(model) => {
+                let r = residency(
+                    &model,
+                    &OccupancyHw::from(spec),
+                    KernelResources {
+                        vgprs_per_thread: vgpr_per_thread,
+                        lds_bytes: lds_per_tile * if lds_double_buffer { 2 } else { 1 },
+                        threads: wave,
+                        barriers: 1,
+                    },
+                );
+                r.waves_per_simd
+            }
+            None => 1,
+        }
+    } else {
+        let vgpr_file: u32 = 512;
+        let waves_vgpr = vgpr_file / (vgpr_per_thread * wave).max(1);
+        let waves_lds =
+            max_lds / (lds_per_tile + if lds_double_buffer { lds_per_tile } else { 0 }).max(1);
+        let waves_thread = max_threads / wave;
+        waves_vgpr.min(waves_lds).min(waves_thread)
+    }
+    .clamp(1, 4);
     let threads = target_waves * wave;
     assert!(threads <= max_threads && threads % wave == 0);
 
@@ -132,6 +184,61 @@ pub fn pick_tiles(spec: &HardwareSpec, shape_class: ShapeClass, dims: ShapeDims)
     }
 }
 
+/// Quant-aware variant of [`pick_tiles`]: after the K tile is chosen, rounds
+/// `block_k` up to the K-quant super-block for K-quant weight tags. This only
+/// changes launch geometry - the kernel still reads the same weights - and
+/// non-K-quant tags pass through unchanged.
+///
+/// `pick_tiles` itself is quant-scheme agnostic, so the dispatch site that
+/// knows the weight type calls this instead.
+pub fn pick_tiles_for_quant(
+    spec: &HardwareSpec,
+    shape_class: ShapeClass,
+    dims: ShapeDims,
+    type_tag: &str,
+) -> TileConfig {
+    let mut tiles = pick_tiles(spec, shape_class, dims);
+    tiles.block_k = align_k_to_superblock(tiles.block_k, type_tag);
+    tiles
+}
+
+/// Grouped CTA launch order for a `grid_m x grid_n` tiled grid: consecutive
+/// pids sweep [`SWIZZLE_GROUP_M`] rows of M before advancing N, so a run of
+/// CTAs reuses the same weight rows in L2.
+pub fn swizzled_cta(pid: u32, grid_m: u32, grid_n: u32) -> (u32, u32) {
+    swizzle_tile(pid, grid_m, grid_n, SWIZZLE_GROUP_M)
+}
+
+/// Stream-K split count when the tiled grid underfills the device, or `None`
+/// to keep the existing split-K choice.
+///
+/// Underfill is `tiles < ctas / STREAMK_MIN_TILES_PER_CTA`. The returned count
+/// is the number of [`streamk_schedule`] segments; it is only usable when it
+/// divides K, because the batched partial GEMM gives every batch the same K
+/// extent.
+pub fn streamk_split_for(
+    spec: &HardwareSpec,
+    dims: ShapeDims,
+    block_m: u32,
+    block_n: u32,
+    block_k: u32,
+) -> Option<u32> {
+    let ctas = spec.cu_count;
+    if ctas == 0 || block_m == 0 || block_n == 0 || block_k == 0 || dims.k == 0 {
+        return None;
+    }
+    let tiles = dims.m.div_ceil(block_m) * dims.n.div_ceil(block_n);
+    if tiles == 0 || tiles >= ctas / STREAMK_MIN_TILES_PER_CTA {
+        return None;
+    }
+    let k_iters = dims.k.div_ceil(block_k);
+    let segments = streamk_schedule(tiles, k_iters, ctas).len() as u32;
+    if segments <= 1 || dims.k % segments != 0 {
+        return None;
+    }
+    Some(segments)
+}
+
 /// Static roofline execution latency estimate in seconds for pre-filtering candidate configurations.
 /// Compute time uses peak FP16 FLOPS/s (not bandwidth) - dividing FLOPs by a bandwidth term.
 pub fn roofline_cost(spec: &HardwareSpec, dims: ShapeDims, _tiles: &TileConfig) -> f64 {
@@ -155,7 +262,7 @@ pub fn estimate_vgpr_per_thread(block_m: u32, block_n: u32, block_k: u32) -> u32
 
 /// Resource validator checking physical LDS, max threads, and dimension positivity.
 pub fn candidate_valid(spec: &HardwareSpec, cand: &TileConfig) -> bool {
-    let lds_per_cu = 64 * 1024;
+    let lds_per_cu = lds_budget(spec);
     let lds_per_tile = 2
         * ((cand.block_m as u64) * (cand.block_k as u64) * 2
             + (cand.block_k as u64) * (cand.block_n as u64) * 2
@@ -508,6 +615,63 @@ mod tests {
         assert!(
             cycles > 0,
             "non-zero measurement must persist as non-zero cycles"
+        );
+    }
+
+    #[test]
+    fn pick_tiles_for_quant_aligns_only_kquant_k() {
+        let spec = make_test_spec("gfx1036", 64);
+        let dims = ShapeDims::new(32, 32, 512);
+        let base = pick_tiles(&spec, ShapeClass::Prefill, dims);
+        assert_eq!(base.block_k, 64);
+
+        let q4k = pick_tiles_for_quant(&spec, ShapeClass::Prefill, dims, "q4_k");
+        assert_eq!(
+            q4k.block_k, 256,
+            "q4_k must round block_k to the superblock"
+        );
+        // Only K geometry moves; M/N geometry is untouched.
+        assert_eq!((q4k.block_m, q4k.block_n), (base.block_m, base.block_n));
+
+        let q80 = pick_tiles_for_quant(&spec, ShapeClass::Prefill, dims, "q8_0");
+        assert_eq!(q80.block_k, base.block_k, "non-K-quant tags are unchanged");
+    }
+
+    #[test]
+    fn swizzled_cta_groups_consecutive_pids_on_one_weight_column() {
+        let ns: Vec<u32> = (0..SWIZZLE_GROUP_M)
+            .map(|pid| swizzled_cta(pid, 64, 64).1)
+            .collect();
+        assert!(
+            ns.iter().all(|&n| n == ns[0]),
+            "first group must share one N (weight) column: {ns:?}"
+        );
+    }
+
+    #[test]
+    fn streamk_split_only_when_grid_underfills() {
+        let spec = make_test_spec("gfx1036", 64);
+        // One 32x32 tile over k=5120: the grid underfills. k_iters=80,
+        // per=ceil(80/64)=2 -> 40 segments, and 5120 % 40 == 0.
+        assert_eq!(
+            streamk_split_for(&spec, ShapeDims::new(32, 32, 5120), 32, 32, 64),
+            Some(40)
+        );
+        // A real prefill shape fills the grid: keep split-K.
+        assert_eq!(
+            streamk_split_for(&spec, ShapeDims::new(512, 4096, 5120), 32, 32, 64),
+            None
+        );
+        // K not divisible by the segment count: the uniform-K partial GEMM
+        // cannot express it, so refuse rather than silently change the sum.
+        assert_eq!(
+            streamk_split_for(&spec, ShapeDims::new(32, 32, 1000), 32, 32, 64),
+            None
+        );
+        // Degenerate geometry never divides by zero.
+        assert_eq!(
+            streamk_split_for(&spec, ShapeDims::new(32, 32, 5120), 0, 32, 64),
+            None
         );
     }
 }

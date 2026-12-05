@@ -2,6 +2,33 @@
 
 /// HIP source for `grim_wmma_gemm`.
 pub const KERNEL_SOURCE: &str = r#"
+// L2-aware grouped CTA ordering (mirrors kernels::tile_geometry::swizzle_tile).
+// Consecutive pids sweep GRIM_SWIZZLE_GROUP_M rows of the M axis before
+// advancing N, so a run of CTAs reuses the same weight tiles in L2. The
+// group_m <= 1 branch is the identity order the launchers always produced.
+#ifndef GRIM_SWIZZLE_GROUP_M
+#define GRIM_SWIZZLE_GROUP_M 8
+#endif
+
+__device__ __forceinline__ void grim_swizzle_tile(
+    unsigned int pid, unsigned int grid_m, unsigned int grid_n, unsigned int group_m,
+    unsigned int* out_m, unsigned int* out_n)
+{
+    if (group_m <= 1 || grid_m == 0 || grid_n == 0) {
+        *out_n = (grid_n == 0) ? 0 : pid % grid_n;
+        *out_m = (grid_n == 0) ? 0 : pid / grid_n;
+        return;
+    }
+    const unsigned int tiles_per_group = group_m * grid_n;
+    const unsigned int group = pid / tiles_per_group;
+    const unsigned int first_m = group * group_m;
+    const unsigned int remaining = grid_m - first_m;
+    const unsigned int group_rows = (remaining < group_m) ? remaining : group_m;
+    const unsigned int idx = pid % tiles_per_group;
+    *out_m = first_m + idx % group_rows;
+    *out_n = idx / group_rows;
+}
+
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__)
 #include <rocwmma/rocwmma.hpp>
 using namespace rocwmma;
@@ -14,9 +41,16 @@ extern "C" __global__ void grim_wmma_gemm(
     int stride_a, int stride_b, int stride_c)
 {
     // Wave Matrix Multiply-Accumulate implementation using rocWMMA.
-    // 2D grid: blockIdx.y = tile_row (M / 16), blockIdx.x = tile_col (N / 16).
-    const int tile_row = blockIdx.y;
-    const int tile_col = blockIdx.x;
+    // 2D grid: blockIdx.y = M tile, blockIdx.x = N tile; the tile decode goes
+    // through the L2-aware swizzle (identity when GRIM_SWIZZLE_GROUP_M <= 1).
+    const unsigned int grid_m = (unsigned int)((M + 15) / 16);
+    const unsigned int grid_n = (unsigned int)((N + 15) / 16);
+    const unsigned int pid = blockIdx.y * gridDim.x + blockIdx.x;
+    unsigned int tile_m = 0;
+    unsigned int tile_n = 0;
+    grim_swizzle_tile(pid, grid_m, grid_n, GRIM_SWIZZLE_GROUP_M, &tile_m, &tile_n);
+    const int tile_row = (int)tile_m;
+    const int tile_col = (int)tile_n;
 
     if (tile_row * 16 >= M || tile_col * 16 >= N) return;
 
@@ -110,8 +144,15 @@ extern "C" __global__ void grim_wmma_gemm_b_transposed(
     int M, int N, int K,
     int stride_a, int stride_b_col, int stride_c)
 {
-    const int tile_row = blockIdx.y;
-    const int tile_col_base = blockIdx.x * 2; // 2 tiles of 16 along N
+    // Tile decode through the L2-aware swizzle; 2 tiles of 16 along N per CTA.
+    const unsigned int grid_m = (unsigned int)((M + 15) / 16);
+    const unsigned int grid_n = (unsigned int)((N + 31) / 32);
+    const unsigned int pid = blockIdx.y * gridDim.x + blockIdx.x;
+    unsigned int tile_m = 0;
+    unsigned int tile_n = 0;
+    grim_swizzle_tile(pid, grid_m, grid_n, GRIM_SWIZZLE_GROUP_M, &tile_m, &tile_n);
+    const int tile_row = (int)tile_m;
+    const int tile_col_base = (int)tile_n * 2; // 2 tiles of 16 along N
 
     if (tile_row * 16 >= M || tile_col_base * 16 >= N) return;
 
@@ -234,13 +275,20 @@ extern "C" __global__ void grim_wmma_gemm_b_transposed_rdna4(
     int M, int N, int K,
     int stride_a, int stride_b_col, int stride_c)
 {
-    const int tile_row = blockIdx.y;
+    // Tile decode through the L2-aware swizzle; 4 tiles of 16 along N per CTA.
+    const unsigned int grid_m = (unsigned int)((M + 15) / 16);
+    const unsigned int grid_n = (unsigned int)((N + 63) / 64);
+    const unsigned int pid = blockIdx.y * gridDim.x + blockIdx.x;
+    unsigned int tile_m = 0;
+    unsigned int tile_n = 0;
+    grim_swizzle_tile(pid, grid_m, grid_n, GRIM_SWIZZLE_GROUP_M, &tile_m, &tile_n);
+    const int tile_row = (int)tile_m;
     const int wave_id = threadIdx.x / 32;
     const int lane_id = threadIdx.x % 32;
     // 4 tiles of 16 along N per workgroup (64 elements of N per block)
-    const int tile_col_base = blockIdx.x * 4 + wave_id * 2;
+    const int tile_col_base = (int)tile_n * 4 + wave_id * 2;
 
-    if (tile_row * 16 >= M || (blockIdx.x * 4) * 16 >= N) return;
+    if (tile_row * 16 >= M || tile_n * 64 >= (unsigned int)N) return;
 
     fragment<matrix_a, 16, 16, 16, _Float16, row_major> frag_a;
     fragment<matrix_b, 16, 16, 16, _Float16, col_major> frag_b0;
@@ -982,6 +1030,249 @@ grim_wmma_f16_tn_128x128x32(
     }
 }
 #endif
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+typedef __bf16 grim_bfloat8 __attribute__((ext_vector_type(8)));
+typedef short grim_bf16_bits8 __attribute__((ext_vector_type(8)));
+typedef float grim_f32x8 __attribute__((ext_vector_type(8)));
+
+// Tiled RDNA4 BF16xBF16->F32 TN GEMM: C[M, N] = A[M, K] @ B[N, K]^T (row-major).
+//
+// Line-for-line mirror of grim_wmma_f16_tn_128x128x32 with __bf16 LDS staging
+// (2 x 128 x (32 + 8) x 2 B = 20 KB) and the gfx12 BF16 WMMA.
+// NOTE: the non-gfx12 spelling `__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32`
+// (RDNA3) is a 256-bit-source instruction: it takes 16 bf16 per lane per operand
+// (LLVM builtin signature V8fV16sV16sV8f) and RDNA3 lanes 0-15 must be replicated
+// into lanes 16-31, so it cannot share this 8-bf16-per-lane body. This kernel is
+// therefore gfx12-only, exactly like its F16 sibling.
+extern "C" __global__ void __launch_bounds__(256)
+grim_wmma_bf16_tn_128x128x32(
+    const __bf16* __restrict__ A,
+    const __bf16* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
+    __shared__ __bf16 sA[BM][BK + PAD];
+    __shared__ __bf16 sB[BN][BK + PAD];
+
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = (wave_id >> 2) * 64;
+    const int wn = (wave_id & 3) * 32;
+
+    const int bm = blockIdx.y * BM;
+    const int bn = blockIdx.x * BN;
+
+    grim_f32x8 acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+        #pragma unroll
+        for (int j = 0; j < 2; j++)
+            acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    const int row0 = tid >> 2;
+    const int row1 = row0 + 64;
+    const int col  = (tid & 3) * 8;
+    const int lane_r = lane & 15;
+    const int lane_h = lane >> 4;
+
+    const bool full_m = (bm + BM <= M);
+    const bool full_n = (bn + BN <= N);
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        if (full_m && k0 + BK <= K) {
+            *reinterpret_cast<uint4*>(&sA[row0][col]) = *reinterpret_cast<const uint4*>(&A[(long long)(bm + row0) * K + k0 + col]);
+            *reinterpret_cast<uint4*>(&sA[row1][col]) = *reinterpret_cast<const uint4*>(&A[(long long)(bm + row1) * K + k0 + col]);
+        } else {
+            #pragma unroll
+            for (int t = 0; t < 8; t++) {
+                sA[row0][col + t] = (bm + row0 < M && k0 + col + t < K) ? A[(long long)(bm + row0) * K + k0 + col + t] : (__bf16)0.0f;
+                sA[row1][col + t] = (bm + row1 < M && k0 + col + t < K) ? A[(long long)(bm + row1) * K + k0 + col + t] : (__bf16)0.0f;
+            }
+        }
+        if (full_n && k0 + BK <= K) {
+            *reinterpret_cast<uint4*>(&sB[row0][col]) = *reinterpret_cast<const uint4*>(&B[(long long)(bn + row0) * K + k0 + col]);
+            *reinterpret_cast<uint4*>(&sB[row1][col]) = *reinterpret_cast<const uint4*>(&B[(long long)(bn + row1) * K + k0 + col]);
+        } else {
+            #pragma unroll
+            for (int t = 0; t < 8; t++) {
+                sB[row0][col + t] = (bn + row0 < N && k0 + col + t < K) ? B[(long long)(bn + row0) * K + k0 + col + t] : (__bf16)0.0f;
+                sB[row1][col + t] = (bn + row1 < N && k0 + col + t < K) ? B[(long long)(bn + row1) * K + k0 + col + t] : (__bf16)0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ks++) {
+            const int koff = ks * 16 + lane_h * 8;
+            grim_bf16_bits8 va[4], vb[2];
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                va[i] = *reinterpret_cast<const grim_bf16_bits8*>(&sA[wm + i * 16 + lane_r][koff]);
+            #pragma unroll
+            for (int j = 0; j < 2; j++)
+                vb[j] = *reinterpret_cast<const grim_bf16_bits8*>(&sB[wn + j * 16 + lane_r][koff]);
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                #pragma unroll
+                for (int j = 0; j < 2; j++)
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va[i], vb[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        #pragma unroll
+        for (int j = 0; j < 2; j++) {
+            int c = bn + wn + j * 16 + lane_r;
+            if (c < N) {
+                #pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    int row = bm + wm + i * 16 + lane_h * 8 + r;
+                    if (row < M) C[(long long)row * N + c] = acc[i][j][r];
+                }
+            }
+        }
+    }
+}
+#endif
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+// F32 GEMM emulated on the BF16 matrix cores by hi/lo splitting:
+//   a = a_hi + a_lo (exactly representable bf16 parts), same for b,
+//   a*b ~= a_hi*b_hi + a_hi*b_lo + a_lo*b_hi   (the dropped lo*lo is 2^-16).
+// Three BF16 WMMA steps with F32 accumulate per K=16 against one F32 SIMT
+// multiply, on cores that run BF16 ~4x the FP32 vector rate.
+typedef __bf16 grim_bf16_t;
+typedef short grim_bf16_bits8 __attribute__((ext_vector_type(8)));
+typedef float grim_emu_f32x8 __attribute__((ext_vector_type(8)));
+
+extern "C" __global__ void __launch_bounds__(256)
+grim_f32_bf16x3_wmma_128x128x32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
+    __shared__ grim_bf16_t sAh[BM][BK + PAD];
+    __shared__ grim_bf16_t sAl[BM][BK + PAD];
+    __shared__ grim_bf16_t sBh[BN][BK + PAD];
+    __shared__ grim_bf16_t sBl[BN][BK + PAD];
+
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = (wave_id >> 2) * 64;
+    const int wn = (wave_id & 3) * 32;
+
+    const int bm = blockIdx.y * BM;
+    const int bn = blockIdx.x * BN;
+
+    grim_emu_f32x8 acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+        #pragma unroll
+        for (int j = 0; j < 2; j++)
+            acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    const int row0 = tid >> 2;
+    const int row1 = row0 + 64;
+    const int col  = (tid & 3) * 8;
+    const int lane_r = lane & 15;
+    const int lane_h = lane >> 4;
+
+    const bool full_m = (bm + BM <= M);
+    const bool full_n = (bn + BN <= N);
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const int row = r == 0 ? row0 : row1;
+            const int g = bm + row;
+            float v[8];
+            if (full_m && k0 + BK <= K) {
+                #pragma unroll
+                for (int t = 0; t < 8; t++) v[t] = A[(long long)g * K + k0 + col + t];
+            } else {
+                #pragma unroll
+                for (int t = 0; t < 8; t++)
+                    v[t] = (g < M && k0 + col + t < K) ? A[(long long)g * K + k0 + col + t] : 0.0f;
+            }
+            #pragma unroll
+            for (int t = 0; t < 8; t++) {
+                grim_bf16_t hi = (grim_bf16_t)v[t];
+                sAh[row][col + t] = hi;
+                sAl[row][col + t] = (grim_bf16_t)(v[t] - (float)hi);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const int row = r == 0 ? row0 : row1;
+            const int g = bn + row;
+            float v[8];
+            if (full_n && k0 + BK <= K) {
+                #pragma unroll
+                for (int t = 0; t < 8; t++) v[t] = B[(long long)g * K + k0 + col + t];
+            } else {
+                #pragma unroll
+                for (int t = 0; t < 8; t++)
+                    v[t] = (g < N && k0 + col + t < K) ? B[(long long)g * K + k0 + col + t] : 0.0f;
+            }
+            #pragma unroll
+            for (int t = 0; t < 8; t++) {
+                grim_bf16_t hi = (grim_bf16_t)v[t];
+                sBh[row][col + t] = hi;
+                sBl[row][col + t] = (grim_bf16_t)(v[t] - (float)hi);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ks++) {
+            const int koff = ks * 16 + lane_h * 8;
+            grim_bf16_bits8 ah[4], al[4], bh[2], bl[2];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                ah[i] = *reinterpret_cast<const grim_bf16_bits8*>(&sAh[wm + i * 16 + lane_r][koff]);
+                al[i] = *reinterpret_cast<const grim_bf16_bits8*>(&sAl[wm + i * 16 + lane_r][koff]);
+            }
+            #pragma unroll
+            for (int j = 0; j < 2; j++) {
+                bh[j] = *reinterpret_cast<const grim_bf16_bits8*>(&sBh[wn + j * 16 + lane_r][koff]);
+                bl[j] = *reinterpret_cast<const grim_bf16_bits8*>(&sBl[wn + j * 16 + lane_r][koff]);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                #pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ah[i], bh[j], acc[i][j]);
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ah[i], bl[j], acc[i][j]);
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(al[i], bh[j], acc[i][j]);
+                }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        #pragma unroll
+        for (int j = 0; j < 2; j++) {
+            int c = bn + wn + j * 16 + lane_r;
+            if (c < N) {
+                #pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    int row = bm + wm + i * 16 + lane_h * 8 + r;
+                    if (row < M) C[(long long)row * N + c] = acc[i][j][r];
+                }
+            }
+        }
+    }
+}
+#endif
 "#;
 
 #[cfg(test)]
@@ -1060,6 +1351,39 @@ mod self_tests {
         );
     }
     
+    /// Plan §3.2: the BF16 TN GEMM mirrors the F16 kernel with __bf16 LDS
+    /// staging and the gfx12 BF16 WMMA, guarded to gfx1200/gfx1201.
+    #[test]
+    fn source_contains_bf16_wmma_tn_kernel_guarded() {
+        assert!(
+            KERNEL_SOURCE.contains("grim_wmma_bf16_tn_128x128x32"),
+            "BF16 WMMA TN kernel must be JIT-discoverable by name"
+        );
+        assert!(
+            KERNEL_SOURCE.contains("__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12"),
+            "BF16 WMMA kernel must use the gfx12 BF16 intrinsic"
+        );
+        assert!(
+            KERNEL_SOURCE.contains("__shared__ __bf16 sA")
+                && KERNEL_SOURCE.contains("__shared__ __bf16 sB"),
+            "BF16 WMMA kernel must stage A/B in __bf16 LDS"
+        );
+        // The kernel must sit inside a gfx1200/gfx1201 guard: the nearest
+        // preceding `#if` is the gfx12 guard and no `#endif` intervenes.
+        let kernel_pos = KERNEL_SOURCE
+            .find("grim_wmma_bf16_tn_128x128x32")
+            .expect("BF16 kernel present");
+        let before = &KERNEL_SOURCE[..kernel_pos];
+        let guard_pos = before
+            .rfind("#if defined(__gfx1200__) || defined(__gfx1201__)")
+            .expect("gfx12 guard precedes the BF16 kernel");
+        let last_endif = before.rfind("#endif").unwrap_or(0);
+        assert!(
+            guard_pos > last_endif,
+            "BF16 WMMA kernel must be arch-guarded to gfx1200/gfx1201"
+        );
+    }
+
     /// Verifies the standalone FP8 dequant kernel (fp8_standalone.rs) is present in the compute_kernel_source.
     /// This is the scalar FP8 E4M3→F32 dequant path used by the non-MFMA FP8 GEMM fallback.
     #[test]

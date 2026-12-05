@@ -301,6 +301,12 @@ pub struct Engine {
     pub disk_prefix_hits: u64,
     pub disk_prefix_lora_bypasses: u64,
     pub sig_splits: u64,
+    /// HW-1: per-request `user`/`tool` turn-start token offsets forwarded from `Request::turn_boundaries`.
+    pub request_turn_boundaries: HashMap<u64, Vec<usize>>,
+    /// WS-5b: elastic weight/state/workspace slab residency tracker (Conflict #2 guarded).
+    pub elastic_slabs: grim_memory::elastic_slab::ElasticSlabPool,
+    /// bounded-window shared-backing weight staging pipeline.
+    pub weight_window_pipeline: grim_memory::window_pipeline::WindowPipeline,
     /// Persistent GPU buffers for decode-step inputs (token ID, position).
     /// Used by graph capture to enable in-place updates between replays.
     /// Maps request_id → (input_ids_gpu, positions_gpu).

@@ -910,6 +910,32 @@ fn has_packed_matmul(storage: &Storage) -> bool {
     ) || grim_tensor::QuantFormat::try_from(storage).is_ok()
 }
 
+/// Whether the packed weight can stay resident on THIS device.
+///
+/// The legacy GGUF block formats (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`) have no
+/// `QuantFormat` mapping, but the ROCm backend now serves them from their
+/// packed bytes (the `mmq_rdna` engine handles `Block` storage in
+/// `quantized_matmul` and `linear_decode_into`). Keeping them packed there
+/// halves VRAM against the f32 expansion and avoids a host dequant at load.
+/// Other backends keep the f32 materialization they had.
+fn packed_matmul_on(storage: &Storage, device: &Device) -> bool {
+    if has_packed_matmul(storage) {
+        return true;
+    }
+    match device {
+        Device::Rocm(_) => matches!(
+            storage,
+            Storage::Block(
+                grim_tensor::dtype::BlockDtype::Q4_0
+                    | grim_tensor::dtype::BlockDtype::Q4_1
+                    | grim_tensor::dtype::BlockDtype::Q5_0
+                    | grim_tensor::dtype::BlockDtype::Q5_1
+            )
+        ),
+        _ => false,
+    }
+}
+
 fn materialize(
     raw: RawTensor,
     shape: Shape,
@@ -940,7 +966,7 @@ fn materialize(
     if dtype.is_quantized()
         && !matches!(dtype.storage, Storage::ResidualPacked(_))
         && !matches!(dtype.storage, Storage::GroupInt(_))
-        && has_packed_matmul(&dtype.storage)
+        && packed_matmul_on(&dtype.storage, device)
     {
         #[cfg(feature = "rocm-mem")]
         if let Device::Rocm(ordinal) = device {
@@ -1104,6 +1130,8 @@ fn dequant_to_f32(raw: &RawTensor, dtype: &DType) -> Result<Vec<f32>> {
             // Legacy GGUF Q4_0 (18 B blocks, w = (q - 8) * scale).
             BlockDtype::Q4_0 => grim_quant::dequant_q4_0(&raw.bytes, n),
             BlockDtype::Q4_1 => grim_quant::dequant_q4_1(&raw.bytes, n),
+            BlockDtype::Q5_0 => grim_quant::dequant_q5_0(&raw.bytes, n),
+            BlockDtype::Q5_1 => grim_quant::dequant_q5_1(&raw.bytes, n),
             // GreyRaven-HW tiled: hardware order + sidx words decode to the
             // coupled-pruned dense model. Row/col counts from the tensor shape.
             BlockDtype::Fp8Sparse24Hw => {

@@ -139,9 +139,19 @@ impl CapabilityProfiler {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
+static MEASURE_CAPABILITY_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of times [`measure_capability`] has been entered in this process.
+/// Used by capture-safety tests to assert zero capability probes under HIP graph capture.
+pub fn measure_capability_call_count() -> usize {
+    MEASURE_CAPABILITY_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Measure one GPU's capability snapshot. WI-SB0: the snapshot prefers *measured* numbers - one small FP16 GEMM plus
 /// a device-to-device copy sweep per device, run once per process and cached by `(gcn_arch, clock_mhz)` in [`calibrate_capability`].
 pub(crate) fn measure_capability(ordinal: usize) -> GpuCapability {
+    MEASURE_CAPABILITY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Base probe from the existing infrastructure.
     let host_cap = match probe_host_gpu(ordinal) {
         Ok(c) => c,
@@ -386,6 +396,7 @@ fn measure_device_throughput(ordinal: usize, gcn: &str) -> Option<(f32, f32, f32
     let beta: f32 = 0.0;
     let n_dim = GEMM_DIM as i32;
     let run_gemm = |handle: RocblasHandle| unsafe {
+        crate::device::roc_device::note_rocblas_launch();
         rocblas_gemm_ex(
             handle,
             RocblasOperation::None,

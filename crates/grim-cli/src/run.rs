@@ -390,11 +390,27 @@ pub(crate) fn should_prewarm_decode_graph(kv_cap: usize, min_free_mb: Option<u64
     true
 }
 
+/// gfx12 (RDNA4) tolerates a much larger prefill chunk than the conservative
+/// default. Measured on gfx12: 20K prompt +12.1%, 64K +2.6%, UD-Q4_K_XL 20K
+/// +26%, first-token KL <= 5e-5.
+pub(crate) const PREFILL_CHUNK_CEILING_GFX12: usize = 32768;
+/// Conservative ceiling for every other arch.
+pub(crate) const PREFILL_CHUNK_CEILING_DEFAULT: usize = 4096;
+
+/// Pure arch -> chunk ceiling. Unknown arch never raises the ceiling.
+pub(crate) fn chunk_ceiling_for_arch(gcn_arch: &str) -> usize {
+    match gcn_arch {
+        "gfx1200" | "gfx1201" => PREFILL_CHUNK_CEILING_GFX12,
+        _ => PREFILL_CHUNK_CEILING_DEFAULT,
+    }
+}
+
 /// Pure VRAM -> chunk_size mapping with an explicit `>= 512` floor so 200k KV
 /// shrinking free VRAM never collapses chunk size below 512.
-pub(crate) fn compute_auto_chunk_size_for_vram(min_free_mb: u64) -> usize {
+pub(crate) fn compute_auto_chunk_size_for_vram(min_free_mb: u64, gcn_arch: &str) -> usize {
+    let ceiling = chunk_ceiling_for_arch(gcn_arch);
     if min_free_mb >= 2560 {
-        4096
+        ceiling
     } else if min_free_mb >= 1200 {
         2048
     } else if min_free_mb >= 640 {
@@ -410,8 +426,9 @@ pub(crate) fn compute_auto_chunk_size_for_vram(min_free_mb: u64) -> usize {
 pub(crate) fn compute_auto_chunk_size_for_vram_after_kv(
     min_free_mb: u64,
     planned_kv_mb: u64,
+    gcn_arch: &str,
 ) -> usize {
-    compute_auto_chunk_size_for_vram(min_free_mb.saturating_sub(planned_kv_mb))
+    compute_auto_chunk_size_for_vram(min_free_mb.saturating_sub(planned_kv_mb), gcn_arch)
 }
 
 /// Env vars the >=128k long-context auto-profile would set. Any of these being
@@ -541,7 +558,8 @@ pub(crate) fn compute_auto_chunk_size(prompt_len: usize, _max_tokens: usize) -> 
         if let Some(mb) = min_free_rocm_vram_mb() {
             let kv_mb = planned_kv_arena_per_card_mb(prompt_len);
             let residual_mb = mb.saturating_sub(kv_mb);
-            let chunk = compute_auto_chunk_size_for_vram_after_kv(mb, kv_mb);
+            let arch = grim_backend_rocm::device::util::detect_gpu_arch(0);
+            let chunk = compute_auto_chunk_size_for_vram_after_kv(mb, kv_mb, &arch);
             if chunk < 4096 && prompt_len > chunk {
                 eprintln!(
                     "[prefill-chunk] clamped chunk_size 4096 -> {chunk} (min_free_vram={mb} MiB, planned_kv={kv_mb} MiB, residual={residual_mb} MiB, prompt_len={prompt_len})"
@@ -5154,30 +5172,79 @@ mod tests {
     }
 
     #[test]
-    fn auto_chunk_size_enforces_512_floor() {
-        assert_eq!(compute_auto_chunk_size_for_vram(4096), 4096);
-        assert_eq!(compute_auto_chunk_size_for_vram(2560), 4096);
-        assert_eq!(compute_auto_chunk_size_for_vram(2000), 2048);
-        assert_eq!(compute_auto_chunk_size_for_vram(1000), 1024);
-        assert_eq!(compute_auto_chunk_size_for_vram(500), 512);
-        assert_eq!(compute_auto_chunk_size_for_vram(0), 512);
+    fn chunk_ladder_by_arch() {
+        // gfx12 gets the 32768 ceiling.
+        assert_eq!(super::chunk_ceiling_for_arch("gfx1201"), 32768);
+        assert_eq!(super::chunk_ceiling_for_arch("gfx1200"), 32768);
+        // Every other arch keeps 4096.
+        assert_eq!(super::chunk_ceiling_for_arch("gfx1100"), 4096);
+        assert_eq!(super::chunk_ceiling_for_arch("gfx1036"), 4096);
+        // Totality: unknown and empty never raise the ceiling, never panic.
+        assert_eq!(super::chunk_ceiling_for_arch("gfx0000"), 4096);
+        assert_eq!(super::chunk_ceiling_for_arch(""), 4096);
+    }
+
+    #[test]
+    fn chunk_size_clamps_to_ceiling_and_never_below_512() {
+        // gfx12: ample VRAM takes the ceiling.
+        assert_eq!(super::compute_auto_chunk_size_for_vram(20_480, "gfx1201"), 32768);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(3_072, "gfx1201"), 32768);
+        // RDNA3 keeps the old answers at the old thresholds.
+        assert_eq!(super::compute_auto_chunk_size_for_vram(4_096, "gfx1100"), 4096);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(2_560, "gfx1100"), 4096);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(2_000, "gfx1100"), 2048);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(1_000, "gfx1100"), 1024);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(500, "gfx1100"), 512);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(0, "gfx1100"), 512);
+        // +/-1 around every ladder step, on gfx12.
+        assert_eq!(super::compute_auto_chunk_size_for_vram(2_559, "gfx1201"), 2048);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(2_560, "gfx1201"), 32768);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(1_199, "gfx1201"), 1024);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(1_200, "gfx1201"), 2048);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(639, "gfx1201"), 512);
+        assert_eq!(super::compute_auto_chunk_size_for_vram(640, "gfx1201"), 1024);
+    }
+
+    #[test]
+    fn planned_kv_subtracts_before_the_ladder() {
+        // 20480 - 19456 = 1024 MiB residual -> the 1024 rung, not the ceiling.
+        assert_eq!(
+            super::compute_auto_chunk_size_for_vram_after_kv(20_480, 19 * 1024, "gfx1201"),
+            1024
+        );
+        // KV larger than free VRAM saturates at the 512 floor.
+        assert_eq!(
+            super::compute_auto_chunk_size_for_vram_after_kv(20_480, 20_480, "gfx1201"),
+            512
+        );
+        assert_eq!(
+            super::compute_auto_chunk_size_for_vram_after_kv(20_480, 0, "gfx1201"),
+            32768
+        );
     }
 
     #[test]
     fn auto_chunk_size_subtracts_planned_kv_vram() {
         // 200k Q8_1: 4096 MiB pre-KV free - 3600 MiB KV = 496 MiB residual -> must clamp to 512
         // (activation footprint 512 * 49152 = 24 MiB << 496 MiB residual).
-        let c200k = compute_auto_chunk_size_for_vram_after_kv(4096, 3600);
+        let c200k = compute_auto_chunk_size_for_vram_after_kv(4096, 3600, "gfx1100");
         assert_eq!(c200k, 512);
         assert!((c200k * 49_152) < (496 * 1024 * 1024));
 
         // 262k Q8_1: 4096 MiB pre-KV free - 4608 MiB KV = 0 MiB residual -> 512 floor.
-        assert_eq!(compute_auto_chunk_size_for_vram_after_kv(4096, 4608), 512);
+        assert_eq!(compute_auto_chunk_size_for_vram_after_kv(4096, 4608, "gfx1100"), 512);
 
         // 64k Q8_1: 4864 MiB pre-KV free - 1152 MiB KV = 3712 MiB residual -> 4096.
-        assert_eq!(compute_auto_chunk_size_for_vram_after_kv(4864, 1152), 4096);
+        assert_eq!(compute_auto_chunk_size_for_vram_after_kv(4864, 1152, "gfx1100"), 4096);
 
         // 128k Q8_1: 4096 MiB pre-KV free - 2304 MiB KV = 1792 MiB residual -> 2048.
-        assert_eq!(compute_auto_chunk_size_for_vram_after_kv(4096, 2304), 2048);
+        assert_eq!(compute_auto_chunk_size_for_vram_after_kv(4096, 2304, "gfx1100"), 2048);
+    }
+
+    /// M-CHUNK-01: with PREFILL_CHUNK_CEILING_GFX12 mutated to 4096 this fails.
+    #[test]
+    fn mutation_chunk_01_gfx12_ceiling_is_detected() {
+        assert_eq!(super::chunk_ceiling_for_arch("gfx1201"), 32768);
+        assert_ne!(super::chunk_ceiling_for_arch("gfx1201"), super::PREFILL_CHUNK_CEILING_DEFAULT);
     }
 }

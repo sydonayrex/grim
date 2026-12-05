@@ -236,14 +236,59 @@ impl Engine {
                 .request_adapters
                 .get(&id)
                 .map_or(false, |a| !a.is_empty());
+            let mut ckpt_skip_tokens = 0usize;
             if has_lora {
                 self.disk_prefix_lora_bypasses += 1;
-            } else if self
-                .conversation_ckpts
-                .restore_if_prefix_matches(&full_input)
-                .is_some()
-            {
-                self.conv_ckpt_hits += 1;
+            } else {
+                let mut ckpt_hit = false;
+                if let Some(restored) = self
+                    .conversation_ckpts
+                    .restore_if_prefix_matches(&full_input)
+                {
+                    ckpt_hit = true;
+                    ckpt_skip_tokens = restored.key.len();
+                }
+                if !ckpt_hit {
+                    if let Some(ref store) = self.disk_prefix_store {
+                        let model_fp = {
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            std::hash::Hash::hash(
+                                self.request_model_ids.get(&id).map(String::as_str).unwrap_or(""),
+                                &mut h,
+                            );
+                            std::hash::Hasher::finish(&h)
+                        };
+                        let env_hash = grim_memory::ModelEnvFingerprint::compute(
+                            None,
+                            grim_memory::PrefixKvDtype::F16,
+                            0,
+                            false,
+                            "",
+                        );
+                        let tok_hash = {
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            std::hash::Hash::hash(&full_input, &mut h);
+                            std::hash::Hasher::finish(&h)
+                        };
+                        if let Ok(Some(loaded)) =
+                            store.load_with_env(model_fp, env_hash, tok_hash)
+                        {
+                            ckpt_hit = true;
+                            ckpt_skip_tokens = loaded.meta.prefix_len;
+                        }
+                    }
+                }
+                if ckpt_hit {
+                    self.conv_ckpt_hits += 1;
+                }
+            }
+            if ckpt_skip_tokens >= grim_memory::BLOCK_SIZE && !self.model_uses_hybrid_kv(id) {
+                let cap = full_input.len().saturating_sub(1);
+                let aligned = ckpt_skip_tokens.min(cap);
+                let aligned = aligned - (aligned % grim_memory::BLOCK_SIZE);
+                if aligned > 0 {
+                    self.prefill_progress.insert(id, aligned);
+                }
             }
         }
 
@@ -496,6 +541,104 @@ impl Engine {
                                 .insert(id, skip_blocks + registered_now);
                         }
                     }
+                }
+            }
+
+            // HW-1: persist conversation checkpoints at turn boundaries (MsgStart) and
+            // learned divergence-signature splits (Signature), plus DiskPrefixStore when
+            // no LoRA adapter is active.
+            let has_lora = self
+                .request_adapters
+                .get(&id)
+                .map_or(false, |a| !a.is_empty());
+            if !has_lora && has_real_ids && !full_input.is_empty() {
+                let kv_block_ids: Vec<grim_memory::BlockId> = self
+                    .sessions
+                    .get(&id)
+                    .and_then(|s| s.block_table())
+                    .map(|t| t.iter().map(|&b| b as grim_memory::BlockId).collect())
+                    .unwrap_or_default();
+                if let Some(boundaries) = self.request_turn_boundaries.get(&id).cloned() {
+                    for b in boundaries {
+                        if b > 0 && b <= full_input.len() {
+                            self.conversation_ckpts.save_with_kind(
+                                full_input[..b].to_vec(),
+                                Vec::new(),
+                                kv_block_ids.clone(),
+                                grim_memory::CheckpointKind::MsgStart,
+                            );
+                        }
+                    }
+                }
+                let sig_splits = self.divergence_sigs.find_split_points(&full_input);
+                for s in sig_splits {
+                    if s > 0 && s <= full_input.len() {
+                        self.conversation_ckpts.save_with_kind(
+                            full_input[..s].to_vec(),
+                            Vec::new(),
+                            kv_block_ids.clone(),
+                            grim_memory::CheckpointKind::Signature,
+                        );
+                    }
+                }
+                self.conversation_ckpts.save_with_kind(
+                    full_input.clone(),
+                    Vec::new(),
+                    kv_block_ids,
+                    grim_memory::CheckpointKind::MsgStart,
+                );
+                if let Some(ref store) = self.disk_prefix_store {
+                    let mut kv_bytes = Vec::new();
+                    let mut num_attn_layers = 0u32;
+                    if let Some(session) = self.sessions.get(&id) {
+                        if let (Some(kv), Some(table)) = (session.kv_cache(), session.block_table()) {
+                            num_attn_layers = kv.num_layers() as u32;
+                            for layer in 0..kv.num_layers() {
+                                for &b_id in table {
+                                    if let Some((k_slice, v_slice)) =
+                                        kv.layer_block_slice(layer, b_id as usize)
+                                    {
+                                        for &v in k_slice.iter().chain(v_slice.iter()) {
+                                            kv_bytes.extend_from_slice(&v.to_le_bytes());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let model_fp = {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        std::hash::Hash::hash(
+                            self.request_model_ids.get(&id).map(String::as_str).unwrap_or(""),
+                            &mut h,
+                        );
+                        std::hash::Hasher::finish(&h)
+                    };
+                    let env_hash = grim_memory::ModelEnvFingerprint::compute(
+                        None,
+                        grim_memory::PrefixKvDtype::F16,
+                        0,
+                        false,
+                        "",
+                    );
+                    let tok_hash = {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        std::hash::Hash::hash(&full_input, &mut h);
+                        std::hash::Hasher::finish(&h)
+                    };
+                    let ckpt = grim_memory::PrefixCheckpoint {
+                        meta: grim_memory::PrefixCheckpointMeta {
+                            model_fingerprint: model_fp,
+                            env_hash,
+                            kv_dtype: grim_memory::PrefixKvDtype::F16,
+                            prefix_len: full_input.len(),
+                            num_attn_layers,
+                            num_gdn_layers: 0,
+                        },
+                        kv_bytes,
+                        recurrent_bytes: Vec::new(),
+                    };
+                    let _ = store.save(tok_hash, &ckpt);
                 }
             }
 

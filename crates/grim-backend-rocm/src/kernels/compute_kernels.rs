@@ -3742,6 +3742,299 @@ extern "C" __global__ void grim_kda_step_window(
     }
 }
 #endif
+
+// Dense F32 strided-batched TN GEMM: C[m, n] = sum_k A[m, k] * B[n, k].
+// A is [M, K] row-major, B is [N, K] row-major, C is [M, N] row-major.
+// blockIdx.z selects the batch slice: A + z*stride_a, B + z*stride_b,
+// C + z*stride_c (batch_count = 1 with zero strides for a plain GEMM; also
+// handles split-K partials when paired with the streamk fixup).
+//
+// Tile 64x64x16, block = (128, 1, 1) (4 Wave32), grid = (ceil(N/64), ceil(M/64), batch).
+// Each thread owns an 8x4 C tile (32 f32 accumulators) and stages two float4
+// per operand per K-step (8 floats x 128 threads = 64x16 = 4 KB per buffer).
+// LDS is double-buffered and padded (+4 floats) so multi-row stores stay at
+// most 2-way bank conflicted.
+__device__ __forceinline__ void grim_load_64x16(
+    float4 raw[2],
+    const float* __restrict__ src,
+    int row_base, int k_base, int rows, int k_total,
+    int tid, bool vec_ok)
+{
+    const int ld_row = tid >> 2;        // 0..31
+    const int ld_col = (tid & 3) << 2;  // 0, 4, 8, 12
+    #pragma unroll
+    for (int t = 0; t < 2; t++) {
+        const int m = ld_row + t * 32;
+        const int g = row_base + m;
+        const int kk = k_base + ld_col;
+        if (vec_ok && g < rows && kk + 3 < k_total) {
+            raw[t] = *reinterpret_cast<const float4*>(&src[(long long)g * k_total + kk]);
+        } else {
+            raw[t].x = (g < rows && kk + 0 < k_total) ? src[(long long)g * k_total + kk + 0] : 0.0f;
+            raw[t].y = (g < rows && kk + 1 < k_total) ? src[(long long)g * k_total + kk + 1] : 0.0f;
+            raw[t].z = (g < rows && kk + 2 < k_total) ? src[(long long)g * k_total + kk + 2] : 0.0f;
+            raw[t].w = (g < rows && kk + 3 < k_total) ? src[(long long)g * k_total + kk + 3] : 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ void grim_store_64x16(
+    float dst[16][64 + 4], const float4 raw[2], int tid)
+{
+    const int ld_row = tid >> 2;
+    const int ld_col = (tid & 3) << 2;
+    #pragma unroll
+    for (int t = 0; t < 2; t++) {
+        const int m = ld_row + t * 32;
+        dst[ld_col + 0][m] = raw[t].x;
+        dst[ld_col + 1][m] = raw[t].y;
+        dst[ld_col + 2][m] = raw[t].z;
+        dst[ld_col + 3][m] = raw[t].w;
+    }
+}
+
+__device__ __forceinline__ void grim_stage_64x16(
+    float dst[16][64 + 4],
+    const float* __restrict__ src,
+    int row_base, int k_base, int rows, int k_total,
+    int tid, bool vec_ok)
+{
+    // Flat tile index f = tid*4 and 512 + tid*4; row = f / 16, col = f % 16.
+    const int ld_row = tid >> 2;        // 0..31
+    const int ld_col = (tid & 3) << 2;  // 0, 4, 8, 12
+    #pragma unroll
+    for (int t = 0; t < 2; t++) {
+        const int m = ld_row + t * 32;
+        const int g = row_base + m;
+        const int kk = k_base + ld_col;
+        if (vec_ok && g < rows && kk + 3 < k_total) {
+            const float4 v = *reinterpret_cast<const float4*>(&src[(long long)g * k_total + kk]);
+            dst[ld_col + 0][m] = v.x;
+            dst[ld_col + 1][m] = v.y;
+            dst[ld_col + 2][m] = v.z;
+            dst[ld_col + 3][m] = v.w;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const bool ok = (g < rows) && (kk + j < k_total);
+                dst[ld_col + j][m] = ok ? src[(long long)g * k_total + kk + j] : 0.0f;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+grim_f32_tiled_batched_gemm_64x64x16(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K,
+    long long stride_a, long long stride_b, long long stride_c)
+{
+    // 16-byte aligned so the inner loop can read the operands as float4
+    // (ds_read_b128): 12 scalar LDS reads per k-step collapse to 3.
+    __shared__ __align__(16) float lds_a[2][16][64 + 4];
+    __shared__ __align__(16) float lds_b[2][16][64 + 4];
+
+    const int tid = threadIdx.x;
+    // Grouped tile order (8-wide M groups): consecutive CTAs share the same
+    // weight tile, so B streams from DRAM once per group instead of once per
+    // M-tile.
+    const int grid_m = (M + 63) >> 6;
+    const int grid_n = (N + 63) >> 6;
+    const int pid = blockIdx.y * grid_n + blockIdx.x;
+    const int group = pid / (8 * grid_n);
+    const int first_m = group * 8;
+    const int group_rows = min(grid_m - first_m, 8);
+    const int idx = pid % (8 * grid_n);
+    const int bm = (first_m + idx % group_rows) * 64;
+    const int bn = (idx / group_rows) * 64;
+
+    const float* Az = A + (long long)blockIdx.z * stride_a;
+    const float* Bz = B + (long long)blockIdx.z * stride_b;
+    float* Cz = C + (long long)blockIdx.z * stride_c;
+
+    // float4 staging is only legal while the row stride keeps 16 B alignment.
+    const bool a_vec = ((K & 3) == 0) && ((((unsigned long long)Az) & 15ull) == 0ull);
+    const bool b_vec = ((K & 3) == 0) && ((((unsigned long long)Bz) & 15ull) == 0ull);
+
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = 0.0f;
+
+    float4 pa[2], pb[2];
+    grim_load_64x16(pa, Az, bm, 0, M, K, tid, a_vec);
+    grim_load_64x16(pb, Bz, bn, 0, N, K, tid, b_vec);
+    grim_store_64x16(lds_a[0], pa, tid);
+    grim_store_64x16(lds_b[0], pb, tid);
+    __syncthreads();
+
+    const int m0 = (tid >> 4) * 8;
+    const int n0 = (tid & 15) * 4;
+
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const int nbuf = buf ^ 1;
+        // Issue the next tile's global loads BEFORE the FMAs, so their
+        // latency is covered by the multiply; the LDS stores land after it.
+        const bool more = (k0 + 16 < K);
+        if (more) {
+            grim_load_64x16(pa, Az, bm, k0 + 16, M, K, tid, a_vec);
+            grim_load_64x16(pb, Bz, bn, k0 + 16, N, K, tid, b_vec);
+        }
+        #pragma unroll
+        for (int k = 0; k < 16; k++) {
+            // m0 is a multiple of 8 and n0 of 4, and the 68-float row stride is
+            // 16-byte aligned, so these three float4 reads are legal.
+            const float4 a0 = *reinterpret_cast<const float4*>(&lds_a[buf][k][m0]);
+            const float4 a1 = *reinterpret_cast<const float4*>(&lds_a[buf][k][m0 + 4]);
+            const float4 bv = *reinterpret_cast<const float4*>(&lds_b[buf][k][n0]);
+            acc[0][0] += a0.x * bv.x; acc[0][1] += a0.x * bv.y; acc[0][2] += a0.x * bv.z; acc[0][3] += a0.x * bv.w;
+            acc[1][0] += a0.y * bv.x; acc[1][1] += a0.y * bv.y; acc[1][2] += a0.y * bv.z; acc[1][3] += a0.y * bv.w;
+            acc[2][0] += a0.z * bv.x; acc[2][1] += a0.z * bv.y; acc[2][2] += a0.z * bv.z; acc[2][3] += a0.z * bv.w;
+            acc[3][0] += a0.w * bv.x; acc[3][1] += a0.w * bv.y; acc[3][2] += a0.w * bv.z; acc[3][3] += a0.w * bv.w;
+            acc[4][0] += a1.x * bv.x; acc[4][1] += a1.x * bv.y; acc[4][2] += a1.x * bv.z; acc[4][3] += a1.x * bv.w;
+            acc[5][0] += a1.y * bv.x; acc[5][1] += a1.y * bv.y; acc[5][2] += a1.y * bv.z; acc[5][3] += a1.y * bv.w;
+            acc[6][0] += a1.z * bv.x; acc[6][1] += a1.z * bv.y; acc[6][2] += a1.z * bv.z; acc[6][3] += a1.z * bv.w;
+            acc[7][0] += a1.w * bv.x; acc[7][1] += a1.w * bv.y; acc[7][2] += a1.w * bv.z; acc[7][3] += a1.w * bv.w;
+        }
+        if (more) {
+            grim_store_64x16(lds_a[nbuf], pa, tid);
+            grim_store_64x16(lds_b[nbuf], pb, tid);
+        }
+        __syncthreads();
+        buf = nbuf;
+    }
+
+    const int cm = bm + m0;
+    const int cn = bn + n0;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        if (cm + i < M) {
+            if (cn + 3 < N) {
+                // Contiguous, 16-byte aligned row segment: one vector store.
+                *reinterpret_cast<float4*>(&Cz[(long long)(cm + i) * N + cn]) =
+                    make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (cn + j < N) {
+                        Cz[(long long)(cm + i) * N + cn + j] = acc[i][j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 128x64x16 variant: doubles the register tile (8x8 vs 8x4) so each
+// LDS read feeds twice as many FMAs. Additive: the plan-specified 64x64x16
+// kernel above stays the default until this one measures faster. ----
+__device__ __forceinline__ void grim_stage_128x16(
+    float dst[16][128 + 4],
+    const float* __restrict__ src,
+    int row_base, int k_base, int rows, int k_total,
+    int tid, bool vec_ok)
+{
+    // Flat tile index f = tid*4 + t*512; row = f / 16, col = f % 16.
+    const int ld_row = tid >> 2;        // 0..31
+    const int ld_col = (tid & 3) << 2;  // 0, 4, 8, 12
+    #pragma unroll
+    for (int t = 0; t < 4; t++) {
+        const int m = ld_row + t * 32;
+        const int g = row_base + m;
+        const int kk = k_base + ld_col;
+        if (vec_ok && g < rows && kk + 3 < k_total) {
+            const float4 v = *reinterpret_cast<const float4*>(&src[(long long)g * k_total + kk]);
+            dst[ld_col + 0][m] = v.x;
+            dst[ld_col + 1][m] = v.y;
+            dst[ld_col + 2][m] = v.z;
+            dst[ld_col + 3][m] = v.w;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const bool ok = (g < rows) && (kk + j < k_total);
+                dst[ld_col + j][m] = ok ? src[(long long)g * k_total + kk + j] : 0.0f;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+grim_f32_tiled_batched_gemm_128x64x16(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K,
+    long long stride_a, long long stride_b, long long stride_c)
+{
+    __shared__ float lds_a[2][16][128 + 4];
+    __shared__ float lds_b[2][16][64 + 4];
+
+    const int tid = threadIdx.x;
+    const int bm = blockIdx.y * 128;
+    const int bn = blockIdx.x * 64;
+
+    const float* Az = A + (long long)blockIdx.z * stride_a;
+    const float* Bz = B + (long long)blockIdx.z * stride_b;
+    float* Cz = C + (long long)blockIdx.z * stride_c;
+
+    const bool a_vec = ((K & 3) == 0) && ((((unsigned long long)Az) & 15ull) == 0ull);
+    const bool b_vec = ((K & 3) == 0) && ((((unsigned long long)Bz) & 15ull) == 0ull);
+
+    float acc[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+
+    grim_stage_128x16(lds_a[0], Az, bm, 0, M, K, tid, a_vec);
+    grim_stage_64x16(lds_b[0], Bz, bn, 0, N, K, tid, b_vec);
+    __syncthreads();
+
+    const int m0 = (tid >> 3) * 8;
+    const int n0 = (tid & 7) * 8;
+
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const int nbuf = buf ^ 1;
+        if (k0 + 16 < K) {
+            grim_stage_128x16(lds_a[nbuf], Az, bm, k0 + 16, M, K, tid, a_vec);
+            grim_stage_64x16(lds_b[nbuf], Bz, bn, k0 + 16, N, K, tid, b_vec);
+        }
+        #pragma unroll
+        for (int k = 0; k < 16; k++) {
+            float a[8], b[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) a[i] = lds_a[buf][k][m0 + i];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) b[j] = lds_b[buf][k][n0 + j];
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                #pragma unroll
+                for (int j = 0; j < 8; j++) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+        buf = nbuf;
+    }
+
+    const int cm = bm + m0;
+    const int cn = bn + n0;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        if (cm + i < M) {
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                if (cn + j < N) {
+                    Cz[(long long)(cm + i) * N + cn + j] = acc[i][j];
+                }
+            }
+        }
+    }
+}
 "#;
 
 #[cfg(test)]
@@ -3857,6 +4150,37 @@ mod tests {
         assert!(
             OTHER_KERNEL_SOURCE.contains("grim_rmsnorm_rope"),
             "grim_rmsnorm_rope kernel missing from OTHER_KERNEL_SOURCE"
+        );
+    }
+
+    /// Plan §3.3: dense F32 strided-batched TN GEMM (64x64x16, 128 threads,
+    /// double-buffered padded LDS, batch indexed by blockIdx.z).
+    #[test]
+    fn test_f32_tiled_batched_gemm_kernel_presence() {
+        assert!(
+            OTHER_KERNEL_SOURCE.contains("grim_f32_tiled_batched_gemm_64x64x16"),
+            "grim_f32_tiled_batched_gemm_64x64x16 kernel missing from OTHER_KERNEL_SOURCE"
+        );
+        assert!(
+            OTHER_KERNEL_SOURCE.contains("__launch_bounds__(128)"),
+            "F32 batched GEMM must launch 128 threads"
+        );
+        assert!(
+            OTHER_KERNEL_SOURCE.contains("__shared__ __align__(16) float lds_a[2][16][64 + 4]")
+                && OTHER_KERNEL_SOURCE.contains("__shared__ __align__(16) float lds_b[2][16][64 + 4]"),
+            "F32 batched GEMM must double-buffer padded, 16-byte-aligned 64x16 LDS tiles \
+             (the alignment is what makes the float4 LDS reads legal)"
+        );
+        assert!(
+            OTHER_KERNEL_SOURCE.contains("A + (long long)blockIdx.z * stride_a")
+                && OTHER_KERNEL_SOURCE.contains("B + (long long)blockIdx.z * stride_b")
+                && OTHER_KERNEL_SOURCE.contains("C + (long long)blockIdx.z * stride_c"),
+            "F32 batched GEMM must index every operand by blockIdx.z batch strides"
+        );
+        assert!(
+            OTHER_KERNEL_SOURCE.contains("*reinterpret_cast<const float4*>(&src[")
+                && OTHER_KERNEL_SOURCE.contains("*reinterpret_cast<const float4*>(&lds_a["),
+            "F32 batched GEMM must use coalesced float4 global loads and float4 LDS reads"
         );
     }
 

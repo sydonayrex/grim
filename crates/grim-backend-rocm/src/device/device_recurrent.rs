@@ -1543,6 +1543,393 @@ impl RocmDevice {
         )
     }
 
+    /// WS-A1: Fused `RMSNorm(K) + RoPE(K) + Selective Prefix KV Append` into Grim's KV arena.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_norm_rope_kv_append_into(
+        &self,
+        k_in: &RocmStorage,
+        v_in: &RocmStorage,
+        k_norm_w: Option<&RocmStorage>,
+        positions: &RocmStorage,
+        counts: &RocmStorage,
+        lanes: &RocmStorage,
+        k_cache: &RocmStorage,
+        v_cache: &RocmStorage,
+        batch: usize,
+        width: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        max_seq_len: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> Result<()> {
+        let mut ki_ptr = dev_ptr(k_in)?;
+        let mut vi_ptr = dev_ptr(v_in)?;
+        let mut kn_ptr = match k_norm_w {
+            Some(w) => dev_ptr(w)?,
+            None => 0u64,
+        };
+        let mut pos_ptr = dev_ptr(positions)?;
+        let mut cnt_ptr = dev_ptr(counts)?;
+        let mut lane_ptr = dev_ptr(lanes)?;
+        let mut kc_ptr = dev_ptr(k_cache)?;
+        let mut vc_ptr = dev_ptr(v_cache)?;
+        let mut b_i = batch as i32;
+        let mut w_i = width as i32;
+        let mut h_i = num_kv_heads as i32;
+        let mut d_i = head_dim as i32;
+        let mut rd_i = rotary_dim as i32;
+        let mut ms_i = max_seq_len as i32;
+        let mut eps_f = eps;
+        let mut th_f = rope_theta;
+        self.launch_from_source(
+            crate::kernels::fused_norm_rope_kv::FUSED_NORM_ROPE_KV_SOURCE,
+            "grim_fused_norm_rope_kv_append",
+            HipDim3::new(num_kv_heads as u32, width as u32, batch as u32),
+            HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut ki_ptr),
+                arg(&mut vi_ptr),
+                arg(&mut kn_ptr),
+                arg(&mut pos_ptr),
+                arg(&mut cnt_ptr),
+                arg(&mut lane_ptr),
+                arg(&mut kc_ptr),
+                arg(&mut vc_ptr),
+                arg(&mut b_i),
+                arg(&mut w_i),
+                arg(&mut h_i),
+                arg(&mut d_i),
+                arg(&mut rd_i),
+                arg(&mut ms_i),
+                arg(&mut eps_f),
+                arg(&mut th_f),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// WS-A2: Device-only QSA block scorer + deterministic `(score DESC, idx ASC)` top-k.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_block_score_and_topk_into(
+        &self,
+        pooled_k: &RocmStorage,
+        q_idx: &RocmStorage,
+        block_bias: Option<&RocmStorage>,
+        step_n_kv: &RocmStorage,
+        cell_scores: &RocmStorage,
+        top_indices: &RocmStorage,
+        idx_dim: usize,
+        n_idx_h: usize,
+        compress_ratio: usize,
+        max_cells: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        let mut pk_ptr = dev_ptr(pooled_k)?;
+        let mut qi_ptr = dev_ptr(q_idx)?;
+        let mut bb_ptr = match block_bias {
+            Some(b) => dev_ptr(b)?,
+            None => 0u64,
+        };
+        let mut st_ptr = dev_ptr(step_n_kv)?;
+        let mut cs_ptr = dev_ptr(cell_scores)?;
+        let mut ti_ptr = dev_ptr(top_indices)?;
+        let mut id_i = idx_dim as i32;
+        let mut nh_i = n_idx_h as i32;
+        let mut cr_i = compress_ratio as i32;
+        let mut mc_i = max_cells as i32;
+        let mut tk_i = top_k as i32;
+        let max_blocks = max_cells.div_ceil(compress_ratio.max(1));
+        self.launch_from_source(
+            crate::kernels::qsa_device_score::QSA_DEVICE_SCORE_SOURCE,
+            "grim_qsa_block_score_f32",
+            HipDim3::new((max_blocks as u32).div_ceil(256).max(1), 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut pk_ptr),
+                arg(&mut qi_ptr),
+                arg(&mut bb_ptr),
+                arg(&mut st_ptr),
+                arg(&mut cs_ptr),
+                arg(&mut id_i),
+                arg(&mut nh_i),
+                arg(&mut cr_i),
+                arg(&mut mc_i),
+            ],
+        )?;
+        self.launch_from_source(
+            crate::kernels::qsa_device_score::QSA_DEVICE_SCORE_SOURCE,
+            "grim_qsa_topk_deterministic",
+            HipDim3::new(1, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut cs_ptr),
+                arg(&mut st_ptr),
+                arg(&mut ti_ptr),
+                arg(&mut tk_i),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// WS-E: Fail-loud finite-guarded `Q8_1` activation quantizer.
+    /// Sets `*nonfinite_flag |= 1` on device if any input lane is `NaN` or `Inf`.
+    pub fn launch_quantize_q8_1_checked(
+        &self,
+        src: &RocmStorage,
+        dst: &RocmStorage,
+        nonfinite_flag: &RocmStorage,
+        m: usize,
+        k: usize,
+    ) -> Result<()> {
+        let mut s_ptr = dev_ptr(src)?;
+        let mut d_ptr = dev_ptr(dst)?;
+        let mut f_ptr = dev_ptr(nonfinite_flag)?;
+        let mut k_i = k as i32;
+        let mut m_i = m as i32;
+        let total_blocks = ((k / 32) * m) as u32;
+        self.launch_from_source(
+            crate::kernels::q8_1_checked::Q8_1_CHECKED_SOURCE,
+            "grim_quantize_q8_1_checked",
+            HipDim3::new(total_blocks.max(1), 1, 1),
+            HipDim3::new(32, 1, 1),
+            &mut [
+                arg(&mut s_ptr),
+                arg(&mut d_ptr),
+                arg(&mut k_i),
+                arg(&mut m_i),
+                arg(&mut f_ptr),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// WS-B (Option 1): Single-launch fused GDN step + head RMSNorm + SiLU(z) gate
+    /// over Grim's existing `[num_v, head_dim, head_dim]` state layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_norm_fused_into(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state_in: &RocmStorage,
+        state_out: Option<&RocmStorage>,
+        out: &RocmStorage,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let mut cm_ptr = dev_ptr(as_rocm(conv_out)?)?;
+        let mut al_ptr = dev_ptr(as_rocm(alpha)?)?;
+        let mut be_ptr = dev_ptr(as_rocm(beta)?)?;
+        let mut db_ptr = dev_ptr(as_rocm(dt_bias)?)?;
+        let mut sa_ptr = dev_ptr(as_rocm(ssm_a)?)?;
+        let mut nw_ptr = dev_ptr(as_rocm(norm_weight)?)?;
+        let mut z_ptr = match z {
+            Some(zz) => dev_ptr(as_rocm(zz)?)?,
+            None => 0u64,
+        };
+        let mut sin_ptr = dev_ptr(state_in)?;
+        let mut sout_ptr = match state_out {
+            Some(so) => dev_ptr(so)?,
+            None => 0u64,
+        };
+        let mut out_ptr = dev_ptr(out)?;
+        let mut nv_i = num_value_heads as i32;
+        let mut nk_i = num_key_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut eps_f = eps;
+        let mut has_z_i = i32::from(z.is_some());
+        self.launch_from_source(
+            crate::kernels::gdn_coalesced_fused::GDN_COALESCED_FUSED_SOURCE,
+            "grim_gdn_step_norm_fused",
+            HipDim3::new(num_value_heads as u32, 1, 1),
+            HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut cm_ptr),
+                arg(&mut al_ptr),
+                arg(&mut be_ptr),
+                arg(&mut db_ptr),
+                arg(&mut sa_ptr),
+                arg(&mut nw_ptr),
+                arg(&mut z_ptr),
+                arg(&mut sin_ptr),
+                arg(&mut sout_ptr),
+                arg(&mut out_ptr),
+                arg(&mut nv_i),
+                arg(&mut nk_i),
+                arg(&mut hd_i),
+                arg(&mut eps_f),
+                arg(&mut has_z_i),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Target A (WS3): Fork-safe ShortConv fused step writing to a distinct ring
+    /// output slot (`state_in` -> `state_out`), leaving committed history untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn short_conv1d_fused_step_ring_into(
+        &self,
+        proj: &RocmStorage,
+        weight: &dyn BackendStorage,
+        state_in: &RocmStorage,
+        state_out: &RocmStorage,
+        y_out: &RocmStorage,
+        batch: usize,
+        channels: usize,
+        kernel_size: usize,
+    ) -> Result<()> {
+        let w_s = as_rocm(weight)?;
+        let mut proj_ptr = dev_ptr(proj)?;
+        let mut w_ptr = dev_ptr(w_s)?;
+        let mut sin_ptr = dev_ptr(state_in)?;
+        let mut sout_ptr = dev_ptr(state_out)?;
+        let mut y_ptr = dev_ptr(y_out)?;
+        let mut b_i = batch as i32;
+        let mut c_i = channels as i32;
+        let mut k_i = kernel_size as i32;
+        let (grid, block) = linear_launch(batch * channels);
+        self.launch_from_source(
+            crate::kernels::recurrent_ring::RECURRENT_RING_SOURCE,
+            "grim_short_conv1d_fused_step_ring",
+            grid,
+            block,
+            &mut [
+                arg(&mut proj_ptr),
+                arg(&mut w_ptr),
+                arg(&mut sin_ptr),
+                arg(&mut sout_ptr),
+                arg(&mut y_ptr),
+                arg(&mut b_i),
+                arg(&mut c_i),
+                arg(&mut k_i),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Target B (WS3): Fork-safe `T`-slot ring KDA gated delta rule step.
+    /// Step `t` in `0..batch` reads `state_ring[slot(t)]` and writes
+    /// `state_ring[slot(t + 1)]`, preserving committed history for O(1) rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kda_gated_delta_rule_batched_ring_into(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state_ring: &RocmStorage,
+        ring: &crate::kernels::recurrent_ring::DeviceStateRing,
+        acc_scratch: &RocmStorage,
+        out: &RocmStorage,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let cm_s = as_rocm(conv_out)?;
+        let al_s = as_rocm(alpha)?;
+        let be_s = as_rocm(beta)?;
+        let db_s = as_rocm(dt_bias)?;
+        let sa_s = as_rocm(ssm_a)?;
+        let nw_s = as_rocm(norm_weight)?;
+        let z_s = match z {
+            Some(zz) => Some(as_rocm(zz)?),
+            None => None,
+        };
+
+        let cm_base = dev_ptr(cm_s)?;
+        let al_base = dev_ptr(al_s)?;
+        let be_base = dev_ptr(be_s)?;
+        let mut db_ptr = dev_ptr(db_s)?;
+        let mut sa_ptr = dev_ptr(sa_s)?;
+        let ring_base = dev_ptr(state_ring)?;
+        let mut acc_ptr = dev_ptr(acc_scratch)?;
+        let mut nw_ptr = dev_ptr(nw_s)?;
+        let z_base = match z_s {
+            Some(zz) => dev_ptr(zz)?,
+            None => 0u64,
+        };
+        let out_base = dev_ptr(out)?;
+        let mut nv_i = num_value_heads as i32;
+        let mut nk_i = num_key_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut eps_f = eps;
+        let mut has_z_i = i32::from(z_s.is_some());
+
+        let out_dims = out.shape().dims();
+        let batch = out_dims[..out_dims.len().saturating_sub(1)]
+            .iter()
+            .product::<usize>()
+            .max(1);
+        let cm_dims = cm_s.shape().dims();
+        let conv_channels = cm_dims.last().copied().unwrap_or(0);
+        let value_dim = num_value_heads * head_dim;
+
+        let (grid, block) = linear_launch(num_value_heads * head_dim);
+        let (grid2, block2) = linear_launch(num_value_heads);
+
+        for t in 0..batch {
+            let mut cm_ptr = cm_base + (t * conv_channels * 4) as u64;
+            let mut al_ptr = al_base + (t * num_value_heads * 4) as u64;
+            let mut be_ptr = be_base + (t * num_value_heads * 4) as u64;
+            let mut s_in_ptr = ring_base + ring.slot_byte_offset(ring.read_slot_for_step(t));
+            let mut s_out_ptr = ring_base + ring.slot_byte_offset(ring.write_slot_for_step(t));
+            self.launch_from_source(
+                crate::kernels::recurrent_ring::RECURRENT_RING_SOURCE,
+                "grim_kda_gated_delta_rule_batched_ring",
+                grid,
+                block,
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut al_ptr),
+                    arg(&mut be_ptr),
+                    arg(&mut db_ptr),
+                    arg(&mut sa_ptr),
+                    arg(&mut s_in_ptr),
+                    arg(&mut s_out_ptr),
+                    arg(&mut acc_ptr),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut hd_i),
+                    arg(&mut eps_f),
+                ],
+            )?;
+            let mut z_ptr = if z_base != 0 {
+                z_base + (t * value_dim * 4) as u64
+            } else {
+                0u64
+            };
+            let mut out_ptr = out_base + (t * value_dim * 4) as u64;
+            self.launch_compute_kernel(
+                "grim_kda_head_norm_gate",
+                grid2,
+                block2,
+                &mut [
+                    arg(&mut acc_ptr),
+                    arg(&mut nw_ptr),
+                    arg(&mut z_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut nv_i),
+                    arg(&mut hd_i),
+                    arg(&mut eps_f),
+                    arg(&mut has_z_i),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Graph-capture safe KDA gated delta rule + head norm gate without dynamic allocations.
     #[allow(clippy::too_many_arguments)]
     pub fn kda_gated_delta_rule_batched_into(
@@ -1604,6 +1991,29 @@ impl RocmDevice {
 
         let (grid, block) = linear_launch(num_value_heads * head_dim);
         let (grid2, block2) = linear_launch(num_value_heads);
+        let use_fused_norm = head_dim <= 256
+            && matches!(
+                std::env::var("GRIM_GDN_FUSED_NORM").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+        if use_fused_norm && batch == 1 {
+            return self.gdn_step_norm_fused_into(
+                conv_out,
+                alpha,
+                beta,
+                dt_bias,
+                ssm_a,
+                norm_weight,
+                z,
+                s_s,
+                None,
+                out,
+                num_value_heads,
+                num_key_heads,
+                head_dim,
+                eps,
+            );
+        }
 
         for t in 0..batch {
             let mut cm_ptr = cm_base + (t * conv_channels * 4) as u64;

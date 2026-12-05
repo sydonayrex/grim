@@ -13,6 +13,9 @@ pub mod charon_backward;
 /// Charon - WMMA / tensor-core grouped forward (WI-Charon-2).
 /// Grouped (token-sorted, matching `grim_moe_fused_grouped`'s sort/pad contract) rocWMMA 16×16 tile GEMM for gate/up/down, FP32 accumulation, gated.
 pub mod charon_wmma;
+/// Native ELF64 note reader for AMDGPU code objects: per-entry VGPR/SGPR/LDS
+/// from the MessagePack metadata note, with no external dependency.
+pub mod code_object;
 pub mod comm_fuse;
 pub mod compressed_gemm;
 pub mod compute_kernels;
@@ -32,6 +35,8 @@ pub mod fwht;
 pub mod fp8_standalone;
 pub mod fused_dequant_gemm;
 pub mod fused_linear_ce;
+pub mod fused_norm_rope_kv;
+pub mod gdn_coalesced_fused;
 pub mod gla_kernels;
 pub mod gla_mega_kernel;
 /// GPTQ/EfficientQAT GroupInt fused dequant-GEMM (forward + backward).
@@ -45,9 +50,12 @@ pub mod iq_dequant;
 pub mod iq_gemm;
 pub mod jit_cache;
 pub mod kv_dequant_attention;
+pub mod kv_lloyd_attention;
 pub mod log_softmax_vjp;
 pub mod marlin_gemm;
+pub mod mixed_qkv_gate_proj;
 pub mod mla_decode;
+pub mod mmq_rdna;
 pub mod moe_mega_kernel;
 pub mod mrope;
 pub mod mxfp4_gemm;
@@ -60,9 +68,13 @@ pub mod q4k_dequant;
 pub mod q4k_gemm;
 pub mod q5k_gemm;
 pub mod q6k_gemm;
+pub mod q8_1_checked;
 pub mod qkv_attention;
+pub mod qsa_device_score;
+pub mod quant_panel_rdna;
 pub mod quant_standalone;
 pub mod quant_tiled_gemm;
+pub mod recurrent_ring;
 pub mod rmsnorm_quant;
 pub mod rwkv;
 pub mod sage_attention;
@@ -83,6 +95,9 @@ pub mod rho_microbench;
 pub mod selective_scan;
 pub mod shared_device_fns;
 pub mod source_asm;
+/// Stream-K work decomposition and the deterministic (no-atomics) fixup.
+pub mod streamk_fixup;
+pub mod tile_geometry;
 pub mod tile_picker;
 pub mod wmma_big_gemm;
 pub mod wmma_fp8_gemm;

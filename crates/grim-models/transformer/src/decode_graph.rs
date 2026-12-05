@@ -13959,6 +13959,7 @@ mod tests {
                 _cfg: cfg_refs,
                 alibi_slopes: None,
                 wqkv_q80_fused,
+                wqkv_f32_fused: None,
                 w_gate_up_q80_fused,
                 ffn_disabled: false,
                 silu_q81_scratch: Arc::new(std::sync::Mutex::new(None)),

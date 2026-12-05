@@ -1,3 +1,4 @@
+pub mod facts;
 pub mod norm;
 pub mod linear;
 

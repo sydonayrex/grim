@@ -253,6 +253,21 @@ pub unsafe fn hipStreamCreateWithFlags(
 pub unsafe fn hipStreamDestroy(stream: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipStreamDestroy(stream as _) as HipErrorT }
 }
+
+/// optionally create a CU-subset stream when `GRIM_CU_SPLIT_DECODE_FRAC`
+/// is set (e.g. `0.25` -> 25% CUs for decode, 75% for prefill). Returns `None` when unconfigured.
+#[cfg(feature = "rocm")]
+pub fn create_cu_masked_stream_if_configured(
+    total_cus: usize,
+    is_decode: bool,
+) -> Option<*mut c_void> {
+    let frac: f32 = std::env::var("GRIM_CU_SPLIT_DECODE_FRAC")
+        .ok()
+        .and_then(|s| s.parse().ok())?;
+    let (dec_mask, pref_mask) = crate::cu_mask::CuMask::split_decode_prefill(total_cus, frac);
+    let mask = if is_decode { dec_mask } else { pref_mask };
+    mask.create_hip_stream().ok()
+}
 pub unsafe fn hipStreamSynchronize(stream: *mut c_void) -> HipErrorT {
     const HIP_EVENT_BLOCKING_SYNC: u32 = 0x01;
     const HIP_EVENT_DISABLE_TIMING: u32 = 0x02;
@@ -634,6 +649,24 @@ pub unsafe fn hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
     }
 }
 
+/// `HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` (module-API attribute id).
+pub const HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 0;
+/// `HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`: static LDS per block.
+pub const HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: i32 = 1;
+/// `HIP_FUNC_ATTRIBUTE_NUM_REGS`: VGPRs per thread.
+pub const HIP_FUNC_ATTRIBUTE_NUM_REGS: i32 = 4;
+
+/// One attribute of an already-loaded module function
+/// (`hipFuncGetAttribute`, the module API - NOT `hipFuncGetAttributes`, which
+/// takes a host function pointer).
+pub unsafe fn hipFuncGetAttribute(
+    value: *mut i32,
+    attribute: i32,
+    func: *mut c_void,
+) -> HipErrorT {
+    unsafe { ffi::hipFuncGetAttribute(value, attribute as _, func as _) as HipErrorT }
+}
+
 // ---- peer access ----
 pub unsafe fn hipDeviceCanAccessPeer(can_access: *mut i32, device: i32, peer_device: i32) -> HipErrorT {
     unsafe { ffi::hipDeviceCanAccessPeer(can_access, device, peer_device) as HipErrorT }
@@ -739,6 +772,12 @@ pub enum WavefrontSize {
 pub struct RocmDeviceProps {
     pub wavefront_size: WavefrontSize,
     pub xnack_enabled: bool,
+    /// Active compute unit count sampled once at device construction (capture-safe).
+    pub cu_count: u32,
+    /// Max LDS (shared memory) bytes per workgroup sampled once at construction.
+    pub max_lds_bytes: u32,
+    /// Max threads per workgroup sampled once at construction.
+    pub max_threads_per_block: u32,
 }
 
 // ======== per-module tests ========

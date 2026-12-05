@@ -154,6 +154,12 @@ pub enum KvArenaFormat {
     /// per-element width is the non-uniform 67/128 ≈ 0.523 (codes + inline
     /// scale/zero amortized over the group).
     WhiteCrow,
+    /// FWHT + Lloyd-Max 4-bit KV quantization (`grim_kvq_lloyd_*`, KVQ-1..3).
+    Kv4,
+    /// FWHT + Lloyd-Max 5-bit KV quantization (`grim_kvq_lloyd_*`, KVQ-1..3).
+    Kv5,
+    /// FWHT + Lloyd-Max 6-bit KV quantization (`grim_kvq_lloyd_*`, KVQ-1..3).
+    Kv6,
 }
 
 impl KvArenaFormat {
@@ -171,6 +177,19 @@ impl KvArenaFormat {
             KvArenaFormat::Int4 => 0.5,
             KvArenaFormat::Int2V4 => 0.375,
             KvArenaFormat::WhiteCrow => 67.0 / 128.0,
+            KvArenaFormat::Kv4 => 36.0 / 64.0,
+            KvArenaFormat::Kv5 => 44.0 / 64.0,
+            KvArenaFormat::Kv6 => 52.0 / 64.0,
+        }
+    }
+
+    /// Returns `Some(4 | 5 | 6)` for FWHT+Lloyd-Max KVQ formats, `None` otherwise.
+    pub fn kvq_lloyd_bits(self) -> Option<u32> {
+        match self {
+            KvArenaFormat::Kv4 => Some(4),
+            KvArenaFormat::Kv5 => Some(5),
+            KvArenaFormat::Kv6 => Some(6),
+            _ => None,
         }
     }
 
@@ -187,7 +206,10 @@ impl KvArenaFormat {
             | KvArenaFormat::K8V4
             | KvArenaFormat::Int4
             | KvArenaFormat::Int2V4
-            | KvArenaFormat::WhiteCrow => true,
+            | KvArenaFormat::WhiteCrow
+            | KvArenaFormat::Kv4
+            | KvArenaFormat::Kv5
+            | KvArenaFormat::Kv6 => true,
         }
     }
 
@@ -203,7 +225,14 @@ impl KvArenaFormat {
     pub fn graph_kernel_pair(self) -> bool {
         matches!(
             self,
-            KvArenaFormat::Q8_1 | KvArenaFormat::K8V4 | KvArenaFormat::Int8 | KvArenaFormat::Int4 | KvArenaFormat::WhiteCrow
+            KvArenaFormat::Q8_1
+                | KvArenaFormat::K8V4
+                | KvArenaFormat::Int8
+                | KvArenaFormat::Int4
+                | KvArenaFormat::WhiteCrow
+                | KvArenaFormat::Kv4
+                | KvArenaFormat::Kv5
+                | KvArenaFormat::Kv6
         )
     }
 }
@@ -227,6 +256,10 @@ pub fn parse_kv_arena_env(v: &str) -> Option<KvArenaFormat> {
         "int2v4" | "i2v4" | "k2v4" => Some(KvArenaFormat::Int2V4),
         // WhiteCrow u4 group-128 OSTQuant (sudot8-friendly on RDNA3/4).
         "whitecrow" | "w4a4" => Some(KvArenaFormat::WhiteCrow),
+        // KVQ-2: FWHT + Lloyd-Max 4/5/6-bit KV quantization.
+        "kv4" => Some(KvArenaFormat::Kv4),
+        "kv5" => Some(KvArenaFormat::Kv5),
+        "kv6" => Some(KvArenaFormat::Kv6),
         _ => None,
     }
 }
@@ -13243,68 +13276,6 @@ pub fn launch_qkv_attention_dev_batch_i4(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    });
-    if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
-        const SPLIT_K: usize = 8;
-        let total_h = (seq_len as usize) * (num_heads as usize);
-        let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
-        if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = SPLIT_K as i32;
-        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
-        let split_block = crate::HipDim3::new(128, 1, 1);
-        dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_q81_splitk",
-            split_grid,
-            split_block,
-            &mut [
-                arg(&mut q_ptr),
-                arg(&mut k_ptr),
-                arg(&mut v_ptr),
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut nh),
-                arg(&mut nkv),
-                arg(&mut hd),
-                arg(&mut tot_ptr),
-                arg(&mut steps_i),
-                arg(&mut isd),
-                arg(&mut wl),
-                arg(&mut sc),
-                arg(&mut asl),
-                arg(&mut ha),
-                arg(&mut slot_stride_i),
-                arg(&mut cap_rows_i),
-                arg(&mut split_k_i),
-            ],
-        )?;
-        let mut total_h_i = total_h as i32;
-        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
-        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
-        return dev.launch_compute_kernel(
-            "grim_qkv_attention_splitk_combine",
-            comb_grid,
-            comb_block,
-            &mut [
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut o_ptr),
-                arg(&mut om_ptr),
-                arg(&mut os_ptr),
-                arg(&mut total_h_i),
-                arg(&mut hd),
-                arg(&mut split_k_i),
-            ],
-        );
-        }
-    }
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
     let block_dim = crate::HipDim3::new(128, 1, 1);
     dev.launch_compute_kernel(
