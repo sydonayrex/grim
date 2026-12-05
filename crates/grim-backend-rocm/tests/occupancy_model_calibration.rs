@@ -127,6 +127,16 @@ fn measure(
         "[calibrate] {entry}: vgpr={vgpr} lds={lds} threads={threads} -> model {} ({:?}, waves/SIMD {}), HIP {hip_blocks}",
         r.blocks_per_processor, r.limiting, r.waves_per_simd
     );
+    // Diagnostic: HIP's block-size curve. At small block sizes the only cap
+    // is LDS (known), so the plateau reveals the per-SIMD wave limit.
+    if std::env::var_os("GRIM_CALIBRATE_CURVE").is_some() {
+        let curve: Vec<(u32, i32)> = [32u32, 64, 96, 128]
+            .into_iter()
+            .filter_map(|bs| dev.kernel_max_blocks_per_cu(&entry, bs).map(|b| (bs, b)))
+            .collect();
+        let waves: Vec<u32> = curve.iter().map(|&(bs, b)| b as u32 * bs.div_ceil(32)).collect();
+        println!("[calibrate]   curve {curve:?} -> max waves {waves:?}");
+    }
     Ok(Point {
         entry,
         vgpr,
