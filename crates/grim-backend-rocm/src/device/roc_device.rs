@@ -257,6 +257,11 @@ pub struct RocmDevice {
     /// throughput probing). Built eagerly at construction so no probe can
     /// first run inside HIP graph capture.
     pub(crate) occupancy_hw: crate::device::occupancy::OccupancyHw,
+    /// One reusable event for a cross-stream activation-quantizer fence during
+    /// HIP graph capture. A fresh event per fence is destroyed while a
+    /// captured wait may still reference it; this one is kept for the process
+    /// lifetime so a captured wait can never dangle. `None` until first use.
+    pub(crate) act_quant_event: Mutex<Option<*mut c_void>>,
     handle_cache: Mutex<Option<RocblasHandle>>,
     pub(crate) stream_pool: Mutex<Vec<*mut c_void>>,
     /// M1: Direct pointer to stream 0 from the pool, eliminating Mutex locks on active_stream()
@@ -1014,6 +1019,7 @@ impl RocmDevice {
         Self {
             ordinal,
             occupancy_hw,
+            act_quant_event: Mutex::new(None),
             props: RocmDeviceProps {
                 wavefront_size,
                 xnack_enabled,
@@ -1882,13 +1888,27 @@ impl RocmDevice {
             ..key
         };
         mgr.get_or_capture(key, |stream| {
-            if let Ok(h) = self.get_rocblas_handle() {
-                unsafe {
-                    let _ = rocblas_set_stream(h, stream);
+            // The GEMM must be recorded, not executed eagerly. rocBLAS binds
+            // to `active_stream()` inside the launcher, and `get_or_capture`
+            // only begins capture on ITS stream - without this gate the
+            // rocBLAS launch went to the default stream during capture and
+            // every replay was a no-op on an empty graph (measured: a zeroed
+            // output stayed zero after a replay).
+            // Restore the previous gate state so a nested call cannot disarm
+            // an outer capture.
+            let prev = self.active_capture_stream();
+            self.set_capture_gate(true, Some(stream));
+            let result = (|| {
+                if let Ok(h) = self.get_rocblas_handle() {
+                    unsafe {
+                        let _ = rocblas_set_stream(h, stream);
+                    }
                 }
-            }
-            self.launch_rocblas_gemm_f16(a, b, out, m, n, k)?;
-            Ok(())
+                self.launch_rocblas_gemm_f16(a, b, out, m, n, k)?;
+                Ok(())
+            })();
+            self.set_capture_gate(prev.is_some(), prev);
+            result
         })?;
         mgr.replay(key)?;
         Ok(true)
