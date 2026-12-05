@@ -72,12 +72,8 @@ tempfile = "3"
 # ROCm only by default. CUDA, Metal and Vulkan are optional — enable with
 # --features cuda / metal / vulkan. This avoids requiring the CUDA
 # toolkit/SDK (or SPIR-V toolchain) at build time for ROCm-only hosts.
-# cubecl (the second HIP JIT toolchain) is parity/test config, not ship
-# config: it is out of grim-backend-rocm's default and reachable only via
-# the `parity-tests` feature (Phase 7 item 1).
 default = ["rocm"]
 rocm = ["grim-backend-rocm/rocm"]
-parity-tests = ["grim-backend-rocm/parity-tests"]
 cuda = ["dep:grim-backend-cuda", "grim-engine/cuda"]
 # `metal` also turns on engine's Metal load-fallback probe + the nn/autograd
 # `metal-mem` dispatch arms; `vulkan` turns on the nn/autograd `vulkan-mem`

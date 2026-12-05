@@ -371,16 +371,11 @@ fn raw_hip_ffi_outside_the_backend_crate_is_guarded() {
         if rel.starts_with("grim-backend-rocm/") {
             continue;
         }
-        // Sanctioned raw-FFI adapter crates (1a3727cc): grim-hip-sys holds the
+        // Sanctioned raw-FFI adapter crate (1a3727cc): grim-hip-sys holds the
         // raw extern declarations BY DESIGN (it is the adapter everything else
-        // routes through), and grim-cl-hip / cubecl-hip are vendored third-
-        // party compute stacks whose kernels pin their device upstream. Their
-        // device-context discipline is enforced at their own seams, not by
-        // this workspace-wide scan.
-        if rel.starts_with("grim-hip-sys/")
-            || rel.starts_with("grim-cl-hip/")
-            || rel.starts_with("cubecl-hip")
-        {
+        // routes through). Its device-context discipline is enforced at its
+        // own seam, not by this workspace-wide scan.
+        if rel.starts_with("grim-hip-sys/") {
             continue;
         }
         // `fn` declarations in an extern block are the backend's re-exports.
