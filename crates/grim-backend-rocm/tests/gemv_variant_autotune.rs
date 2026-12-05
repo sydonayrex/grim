@@ -88,6 +88,8 @@ enum Variant {
     Mmq,
     /// The production default for IQ1: the fused-dequant grouped GEMM.
     Fused,
+    /// PQ2_0's f32-activation GEMV twin (`GRIM_PQ2_F32ACT`).
+    F32Act,
 }
 
 type LaunchFn = fn(
@@ -125,7 +127,7 @@ fn dispatch(
             .launch_mmq_rdna(mmqf, a, b, o, m, n, k)
             .map(|_| ())
             .map_err(|e| e.to_string()),
-        Variant::Fused => Err("no fused baseline".into()),
+        Variant::Fused | Variant::F32Act => Err("n/a".into()),
     }
 }
 
@@ -155,7 +157,7 @@ fn fmt_cases() -> Vec<FormatCase> {
                 Variant::Plain => d.launch_dot4_iq2xxs_q81_gemv_for_ab(a, b, o, m, n, k).map(|_| ()).map_err(|e| e.to_string()),
                 Variant::RowsR2 => d.launch_dot4_iq2xxs_q81_gemv_rows_r2_for_ab(a, b, o, m, n, k).map(|_| ()).map_err(|e| e.to_string()),
                 Variant::Mmq => mmq_launch(MmqFormat::IQ2XXS, d, a, b, o, m, n, k),
-                Variant::Fused => Err("no fused baseline".into()),
+                Variant::Fused | Variant::F32Act => Err("n/a".into()),
             },
         },
         FormatCase {
@@ -167,7 +169,7 @@ fn fmt_cases() -> Vec<FormatCase> {
                 Variant::Plain => d.launch_dot4_iq2xs_q81_gemv_for_ab(a, b, o, m, n, k).map(|_| ()).map_err(|e| e.to_string()),
                 Variant::RowsR2 => d.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(a, b, o, m, n, k).map(|_| ()).map_err(|e| e.to_string()),
                 Variant::Mmq => mmq_launch(MmqFormat::IQ2XS, d, a, b, o, m, n, k),
-                Variant::Fused => Err("no fused baseline".into()),
+                Variant::Fused | Variant::F32Act => Err("n/a".into()),
             },
         },
         FormatCase {
@@ -180,7 +182,7 @@ fn fmt_cases() -> Vec<FormatCase> {
                 // No rows_r2 for IQ2_S: measured 0.93-0.96x, reverted.
                 Variant::RowsR2 => Err("no rows_r2 for iq2s".into()),
                 Variant::Mmq => mmq_launch(MmqFormat::IQ2S, d, a, b, o, m, n, k),
-                Variant::Fused => Err("no fused baseline".into()),
+                Variant::Fused | Variant::F32Act => Err("n/a".into()),
             },
         },
         FormatCase {
@@ -193,6 +195,7 @@ fn fmt_cases() -> Vec<FormatCase> {
                 Variant::RowsR2 => d.launch_dot4_iq1s_q81_gemv_rows_r2_for_ab(a, b, o, m, n, k).map(|_| ()).map_err(|e| e.to_string()),
                 Variant::Mmq => mmq_launch(MmqFormat::IQ1S, d, a, b, o, m, n, k),
                 Variant::Fused => d.launch_fused_dequant_gemm_iq1s(a, b, o, m, n, k).map(|_| ()).map_err(|e| e.to_string()),
+                Variant::F32Act => Err("n/a".into()),
             },
         },
         FormatCase {
@@ -205,6 +208,7 @@ fn fmt_cases() -> Vec<FormatCase> {
                 Variant::RowsR2 => d.launch_dot4_iq1m_q81_gemv_rows_r2_for_ab(a, b, o, m, n, k).map(|_| ()).map_err(|e| e.to_string()),
                 Variant::Mmq => mmq_launch(MmqFormat::IQ1M, d, a, b, o, m, n, k),
                 Variant::Fused => d.launch_fused_dequant_gemm_iq1m(a, b, o, m, n, k).map(|_| ()).map_err(|e| e.to_string()),
+                Variant::F32Act => Err("n/a".into()),
             },
         },
         FormatCase {
@@ -248,6 +252,16 @@ fn fmt_cases() -> Vec<FormatCase> {
             launch: |d,a,b,o,m,n,k,v| dispatch(d, MmqFormat::IQ3XXS, RocmDevice::launch_dot4_iq3xxs_q81_gemv_for_ab, Some(RocmDevice::launch_dot4_iq3xxs_q81_gemv_rows_r2_for_ab), a,b,o,m,n,k,v),
         },
         FormatCase {
+            tag: "pq2_0",
+            block_elems: 128, block_bytes: 34, scale_offsets: &[0],
+            launch: |d,a,b,o,m,n,k,v| match v {
+                Variant::Plain => d.launch_dot4_pq2_0_q80_gemv(a,b,o,m,n,k).map(|_| ()).map_err(|e| e.to_string()),
+                Variant::F32Act => d.launch_dot4_pq2_0_f32act_gemv(a,b,o,m,n,k).map(|_| ()).map_err(|e| e.to_string()),
+                Variant::Mmq => d.launch_mmq_rdna(MmqFormat::Pq2_0, a,b,o,m,n,k).map(|_| ()).map_err(|e| e.to_string()),
+                _ => Err("n/a".into()),
+            },
+        },
+        FormatCase {
             tag: "q3k",
             block_elems: 256,
             block_bytes: 110,
@@ -259,7 +273,7 @@ fn fmt_cases() -> Vec<FormatCase> {
                 Variant::RowsR2 if m == 2 => d.launch_dot4_q3k_q81_gemv(a, b, o, 2, n, k).map(|_| ()).map_err(|e| e.to_string()),
                 Variant::RowsR2 => Err("no rows_r2 beyond M=2".into()),
                 Variant::Mmq => mmq_launch(MmqFormat::Q3K, d, a, b, o, m, n, k),
-                Variant::Fused => Err("no fused baseline".into()),
+                Variant::Fused | Variant::F32Act => Err("n/a".into()),
             },
         },
     ]
@@ -308,7 +322,7 @@ fn autotune_gemv_variants() -> Result<(), String> {
         )
         .map_err(|e| format!("{} weight h2d: {e}", case.tag))?;
         let b_r = as_rocm(b_st.as_ref()).unwrap();
-        for m in [2usize, 4, 8, 16, 32, 64] {
+        for m in [1usize, 2, 4, 8, 16, 32, 64] {
             let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
             let a_st = MemoryOps::from_cpu_bytes(
                 &dev,
@@ -348,7 +362,7 @@ fn autotune_gemv_variants() -> Result<(), String> {
             let o_r = as_rocm(out_st.as_ref()).unwrap();
 
             let mut best = (Variant::Plain, f64::INFINITY);
-            for v in [Variant::Plain, Variant::RowsR2, Variant::Mmq, Variant::Fused] {
+            for v in [Variant::Plain, Variant::RowsR2, Variant::Mmq, Variant::Fused, Variant::F32Act] {
                 let launch = || {
                     (case.launch)(&dev, q_r, b_r, o_r, m, n, k, v)
                 };
@@ -360,6 +374,9 @@ fn autotune_gemv_variants() -> Result<(), String> {
                     }
                     Variant::RowsR2 => {
                         (((n as u32).div_ceil(4), (m as u32).div_ceil(2)), 32u32)
+                    }
+                    Variant::F32Act => {
+                        (((n as u32).div_ceil(4), m as u32), 32u32)
                     }
                     Variant::Mmq => {
                         if m >= 256 && n >= 128 {
@@ -373,7 +390,8 @@ fn autotune_gemv_variants() -> Result<(), String> {
                 };
                 let (waves, fill) = occupancy(&dev, grid, thr);
                 let _ = waves;
-                if launch().is_err() {
+                if let Err(e) = launch() {
+                    println!("[autotune] {:<6} m={m:<3} {v:?}: skip ({e})", case.tag);
                     continue;
                 }
                 dev.synchronize();
@@ -403,6 +421,8 @@ fn autotune_gemv_variants() -> Result<(), String> {
                     Variant::Mmq => GemvVariant::Mmq,
                     // The fused path is the production default: nothing to record.
                     Variant::Fused => continue,
+                    // The f32-act GEMV is a runtime env switch, not a book variant.
+                    Variant::F32Act => GemvVariant::Plain,
                 };
                 let speedup = plain_ms / best.1;
                 // 5% noise floor: below it the variants are a tie and the
@@ -430,8 +450,10 @@ fn autotune_gemv_variants() -> Result<(), String> {
     Ok(())
 }
 
-/// Opt-in M_cut sweep (plan §2.3): times the engine GEMV against MMQ per M and
-/// records the crossover through `record_m_cut`, the function's first caller.
+/// Opt-in M_cut sweep (plan §2.3) for EVERY engine format: times the engine
+/// GEMV against MMQ per M and records the crossover through `record_m_cut`.
+/// Run with `GRIM_AUTOTUNE_MCUT=1`; set HOME to a scratch dir to inspect the
+/// table without touching the real cache.
 #[test]
 fn autotune_m_cut() -> Result<(), String> {
     let Some(dev) = gpu_device() else {
@@ -441,91 +463,103 @@ fn autotune_m_cut() -> Result<(), String> {
         eprintln!("SKIP: GRIM_AUTOTUNE_MCUT != 1");
         return Ok(());
     }
-    use grim_backend_rocm::kernels::mmq_rdna::MmqFormat;
-    let fmt = MmqFormat::Q4K;
     let (n, k) = (4096usize, 4096usize);
     let mut rng = Lcg(0x4C07);
-    let w: Vec<f32> = (0..n * k).map(|_| rng.next_f32()).collect();
-    let packed = grim_quant::quant_q4k(&w).map_err(|e| format!("q4k: {e}"))?;
-    let b_st = MemoryOps::from_cpu_bytes(
-        &dev,
-        &packed,
-        &Shape::new(vec![n, k]),
-        DType {
-            arith: ArithType::F32,
-            storage: Storage::KQuant(grim_tensor::KQuantScheme::Q4K),
-        },
-    )
-    .map_err(|e| format!("weight h2d: {e}"))?;
-    let b_r = as_rocm(b_st.as_ref()).unwrap();
-    let mut crossover = None;
-    let mut prev_gemv = f64::INFINITY;
-    for m in [2usize, 4, 8, 16] {
-        let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
-        let a_st = MemoryOps::from_cpu_bytes(
+    let dummy: fn(
+        &RocmDevice,
+        &grim_backend_rocm::RocmStorage,
+        &grim_backend_rocm::RocmStorage,
+        &grim_backend_rocm::RocmStorage,
+        usize,
+        usize,
+        usize,
+        Variant,
+    ) -> Result<(), String> = |_, _, _, _, _, _, _, _| Err("n/a".into());
+    for fmt in MmqFormat::ALL {
+        // Same synthetic packing as the variant harness; the values only feed
+        // timing, and correctness of these bytes is covered by the oracle.
+        let case = FormatCase {
+            tag: fmt.tag(),
+            block_elems: fmt.block_elems(),
+            block_bytes: fmt.block_bytes(),
+            scale_offsets: if fmt == MmqFormat::IQ1M { &[48] } else { &[0] },
+            launch: dummy,
+        };
+        let packed = pack_synth(&case, n, k, &mut rng);
+        let b_st = MemoryOps::from_cpu_bytes(
             &dev,
-            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const u8, a.len() * 4) },
-            &Shape::new(vec![m, k]),
+            &packed,
+            &Shape::new(vec![n, k]),
             DType {
                 arith: ArithType::F32,
-                storage: Storage::Native,
+                storage: fmt.storage(),
             },
         )
-        .map_err(|e| format!("act: {e}"))?;
-        let a_r = as_rocm(a_st.as_ref()).unwrap();
-        let q81_len = m * (k / 32) * 36;
-        let q81_st = MemoryOps::from_cpu_bytes(
-            &dev,
-            &vec![0u8; q81_len],
-            &Shape::new(vec![q81_len]),
-            DType {
-                arith: ArithType::U8,
-                storage: Storage::Native,
-            },
-        )
-        .map_err(|e| format!("q81: {e}"))?;
-        let q_r = as_rocm(q81_st.as_ref()).unwrap();
-        let out_st = MemoryOps::alloc_storage(
-            &dev,
-            &Shape::new(vec![m, n]),
-            DType {
-                arith: ArithType::F32,
-                storage: Storage::Native,
-            },
-        )
-        .map_err(|e| format!("out: {e}"))?;
-        let o_r = as_rocm(out_st.as_ref()).unwrap();
-        dev.launch_quantize_q8_1(a_r, q_r, m, k)
-            .map_err(|e| format!("quantize: {e}"))?;
-        dev.synchronize();
-        dev.launch_gemv_rdna(fmt, q_r, b_r, o_r, m, n, k)
-            .map_err(|e| format!("gemv: {e}"))?;
-        dev.synchronize();
-        let gemv_ms = time_median_ms(&dev, || {
-            dev.launch_gemv_rdna(fmt, q_r, b_r, o_r, m, n, k).expect("gemv");
-        });
-        dev.launch_mmq_rdna(fmt, q_r, b_r, o_r, m, n, k)
-            .map_err(|e| format!("mmq: {e}"))?;
-        dev.synchronize();
-        let mmq_ms = time_median_ms(&dev, || {
-            dev.launch_mmq_rdna(fmt, q_r, b_r, o_r, m, n, k).expect("mmq");
-        });
-        println!("[mcut] {fmt:?} m={m}: gemv {gemv_ms:.4} ms | mmq {mmq_ms:.4} ms");
-        if crossover.is_none() && mmq_ms < gemv_ms && prev_gemv.is_finite() {
-            crossover = Some(m - 1);
+        .map_err(|e| format!("{} weight h2d: {e}", fmt.tag()))?;
+        let b_r = as_rocm(b_st.as_ref()).unwrap();
+        let mut crossover = None;
+        let mut prev_gemv = f64::INFINITY;
+        for m in [2usize, 4, 8, 16] {
+            let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
+            let a_st = MemoryOps::from_cpu_bytes(
+                &dev,
+                unsafe { std::slice::from_raw_parts(a.as_ptr() as *const u8, a.len() * 4) },
+                &Shape::new(vec![m, k]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
+            )
+            .map_err(|e| format!("act: {e}"))?;
+            let a_r = as_rocm(a_st.as_ref()).unwrap();
+            let q81_len = m * (k / 32) * 36;
+            let q81_st = MemoryOps::from_cpu_bytes(
+                &dev,
+                &vec![0u8; q81_len],
+                &Shape::new(vec![q81_len]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
+            )
+            .map_err(|e| format!("q81: {e}"))?;
+            let q_r = as_rocm(q81_st.as_ref()).unwrap();
+            let out_st = MemoryOps::alloc_storage(
+                &dev,
+                &Shape::new(vec![m, n]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
+            )
+            .map_err(|e| format!("out: {e}"))?;
+            let o_r = as_rocm(out_st.as_ref()).unwrap();
+            dev.launch_quantize_q8_1(a_r, q_r, m, k)
+                .map_err(|e| format!("quantize: {e}"))?;
+            dev.synchronize();
+            if dev.launch_gemv_rdna(fmt, q_r, b_r, o_r, m, n, k).is_err()
+                || dev.launch_mmq_rdna(fmt, q_r, b_r, o_r, m, n, k).is_err()
+            {
+                continue;
+            }
+            dev.synchronize();
+            let gemv_ms = time_median_ms(&dev, || {
+                dev.launch_gemv_rdna(fmt, q_r, b_r, o_r, m, n, k).expect("gemv");
+            });
+            let mmq_ms = time_median_ms(&dev, || {
+                dev.launch_mmq_rdna(fmt, q_r, b_r, o_r, m, n, k).expect("mmq");
+            });
+            println!("[mcut] {:<7} m={m:<3}: gemv {gemv_ms:>8.4} ms | mmq {mmq_ms:>8.4} ms", fmt.tag());
+            if crossover.is_none() && mmq_ms < gemv_ms && prev_gemv.is_finite() {
+                crossover = Some(m - 1);
+            }
+            prev_gemv = gemv_ms;
         }
-        prev_gemv = gemv_ms;
-    }
-    if let Some(m_cut) = crossover {
-        grim_backend_rocm::kernels::mmq_rdna::record_m_cut(
-            dev.gpu_target_str(),
-            fmt,
-            n,
-            k,
-            m_cut,
-        )
-        .map_err(|e| format!("record_m_cut: {e}"))?;
-        println!("[mcut] recorded M_cut={m_cut} for {fmt:?} n={n} k={k}");
+        if let Some(m_cut) = crossover {
+            grim_backend_rocm::kernels::mmq_rdna::record_m_cut(dev.gpu_target_str(), fmt, n, k, m_cut)
+                .map_err(|e| format!("record_m_cut: {e}"))?;
+            println!("[mcut] {:<7} recorded M_cut={m_cut}", fmt.tag());
+        }
     }
     Ok(())
 }

@@ -22,15 +22,45 @@ pub enum GemvVariant {
     Mmq,
 }
 
+/// Bucket an M value for the table: exact up to 16, then the next power of
+/// two. Decode shapes are small and few; prefill shapes only need the order of
+/// magnitude to classify.
+pub fn bucket_tokens(m: usize) -> u32 {
+    if m <= 16 {
+        m as u32
+    } else {
+        m.next_power_of_two() as u32
+    }
+}
+
+/// Class of the K extent in quant blocks: 0 = < 64, 1 = 64..255, 2 = >= 256.
+/// The reference PQ/ternary kernels switch their tile at these boundaries.
+pub fn k_blocks_class(k: usize, block_elems: usize) -> u32 {
+    let blocks = k / block_elems.max(1);
+    if blocks < 64 {
+        0
+    } else if blocks < 256 {
+        1
+    } else {
+        2
+    }
+}
+
 /// Dispatch key for a GEMV call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GemvKey {
     pub quant: String,
     pub arch: String,
-    /// Token count (M) bucket/value used by the harness (e.g. 1, 2).
+    /// Bucketed token count (see [`bucket_tokens`]).
     pub tokens: u32,
     /// Row-count class: 0 = <1024 rows, 1 = >=1024 rows.
     pub rows_class: u32,
+    /// Backend the measurement came from ("rocm", "cuda", ...). Empty = any.
+    #[serde(default)]
+    pub backend: String,
+    /// K-blocks class (see [`k_blocks_class`]); `None` = any.
+    #[serde(default)]
+    pub k_blocks_class: Option<u32>,
 }
 
 impl GemvKey {
@@ -38,9 +68,23 @@ impl GemvKey {
         Self {
             quant: quant.into(),
             arch: arch.into(),
-            tokens,
+            tokens: bucket_tokens(tokens as usize),
             rows_class: if n_rows >= 1024 { 1 } else { 0 },
+            backend: String::new(),
+            k_blocks_class: None,
         }
+    }
+
+    /// Constrain the key to one backend.
+    pub fn with_backend(mut self, backend: impl Into<String>) -> Self {
+        self.backend = backend.into();
+        self
+    }
+
+    /// Constrain the key to one K-blocks class.
+    pub fn with_k_blocks(mut self, k: usize, block_elems: usize) -> Self {
+        self.k_blocks_class = Some(k_blocks_class(k, block_elems));
+        self
     }
 }
 
@@ -49,8 +93,21 @@ struct TableEntry {
     quant: String,
     tokens: u32,
     rows_class: u32,
+    /// `None` = any backend (older tables had no backend field).
+    #[serde(default)]
+    backend: Option<String>,
+    /// `None` = any K-blocks class.
+    #[serde(default)]
+    k_blocks_class: Option<u32>,
     variant: GemvVariant,
     speedup: f64,
+    /// False for an entry that records "the default won" rather than a win.
+    #[serde(default = "default_measured")]
+    measured: bool,
+}
+
+fn default_measured() -> bool {
+    true
 }
 
 /// Measured GEMV dispatch table for one arch.
@@ -79,8 +136,15 @@ impl GemvTable {
                     quant: k.quant,
                     tokens: k.tokens,
                     rows_class: k.rows_class,
+                    backend: if k.backend.is_empty() {
+                        None
+                    } else {
+                        Some(k.backend)
+                    },
+                    k_blocks_class: k.k_blocks_class,
                     variant,
                     speedup,
+                    measured: true,
                 })
                 .collect(),
         }
@@ -104,8 +168,15 @@ impl From<(GemvKey, GemvVariant, f64)> for TableEntry {
             quant: k.quant,
             tokens: k.tokens,
             rows_class: k.rows_class,
+            backend: if k.backend.is_empty() {
+                None
+            } else {
+                Some(k.backend)
+            },
+            k_blocks_class: k.k_blocks_class,
             variant,
             speedup,
+            measured: true,
         }
     }
 }
@@ -122,6 +193,14 @@ pub fn lookup_variant(table: &GemvTable, key: &GemvKey) -> GemvVariant {
             e.quant.eq_ignore_ascii_case(&key.quant)
                 && e.tokens == key.tokens
                 && e.rows_class == key.rows_class
+                // An entry without context fields is a wildcard; a key without
+                // them accepts any entry.
+                && e.backend.as_ref().map_or(true, |b| {
+                    key.backend.is_empty() || b.eq_ignore_ascii_case(&key.backend)
+                })
+                && e.k_blocks_class.map_or(true, |kc| {
+                    key.k_blocks_class.map_or(true, |kk| kk == kc)
+                })
         })
         .map(|e| e.variant)
         .unwrap_or(GemvVariant::Plain)
@@ -179,11 +258,14 @@ mod tests {
             "gfx1201",
             vec![
                 (
-                    GemvKey::new("iq2xxs", "gfx1201", 2, 4096),
+                    GemvKey::new("iq2xxs", "gfx1201", 2, 4096)
+                        .with_backend("rocm")
+                        .with_k_blocks(4096, 256),
                     GemvVariant::RowsR2,
                     1.4,
                 ),
                 (GemvKey::new("iq1s", "gfx1201", 2, 4096), GemvVariant::Mmq, 2.1),
+                (GemvKey::new("pq2_0", "gfx1201", 4, 4096), GemvVariant::Plain, 1.0),
             ],
         );
         let path = std::env::temp_dir().join(format!("gemv_table_test_{}.json", std::process::id()));
@@ -192,6 +274,25 @@ mod tests {
         assert_eq!(
             lookup_variant(&back, &GemvKey::new("iq2xxs", "gfx1201", 2, 4096)),
             GemvVariant::RowsR2
+        );
+        // Context matching: a constrained entry matches its own key, and a
+        // wildcard key accepts a constrained entry.
+        assert_eq!(
+            lookup_variant(
+                &back,
+                &GemvKey::new("iq2xxs", "gfx1201", 2, 4096)
+                    .with_backend("rocm")
+                    .with_k_blocks(4096, 256)
+            ),
+            GemvVariant::RowsR2
+        );
+        assert_eq!(
+            lookup_variant(
+                &back,
+                &GemvKey::new("iq2xxs", "gfx1201", 2, 4096)
+                    .with_backend("cuda")
+            ),
+            GemvVariant::Plain
         );
         assert_eq!(
             lookup_variant(&back, &GemvKey::new("iq1s", "gfx1201", 2, 4096)),

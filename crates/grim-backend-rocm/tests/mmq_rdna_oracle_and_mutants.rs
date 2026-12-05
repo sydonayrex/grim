@@ -105,6 +105,7 @@ fn host_dequant(fmt: MmqFormat, bytes: &[u8], n: usize) -> Result<Vec<f32>, Stri
         MmqFormat::IQ2XXS => gq::dequant_iq2xxs(bytes, n),
         MmqFormat::IQ1S => gq::dequant_iq1s(bytes, n),
         MmqFormat::IQ1M => gq::dequant_iq1_m(bytes, n),
+        MmqFormat::Pq2_0 => gq::dequant_pq2_0(bytes, n),
     };
     r.map_err(|e| format!("{fmt:?} host dequant: {e}"))
 }
@@ -335,7 +336,7 @@ fn run_case(fmt: MmqFormat, m: usize, n: usize, k: usize, seed: u64) -> Result<(
     Ok(())
 }
 
-const FORMATS: [MmqFormat; 19] = MmqFormat::ALL;
+const FORMATS: &[MmqFormat] = &MmqFormat::ALL;
 
 #[test]
 fn mmq_rdna_matches_host_oracle_all_formats() -> Result<(), String> {
