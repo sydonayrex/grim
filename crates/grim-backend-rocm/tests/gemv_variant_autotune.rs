@@ -673,6 +673,40 @@ fn fmt_cases() -> Vec<FormatCase> {
             },
         },
         FormatCase {
+            tag: "q2_0",
+            block_elems: 64,
+            block_bytes: 18,
+            scale_offsets: &[0],
+            launch: |d, a, b, o, m, n, k, v| match v {
+                Variant::Plain => d
+                    .launch_dot4_q2_0_q80_gemv(a, b, o, m, n, k)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Variant::Mmq => d
+                    .launch_mmq_rdna(MmqFormat::Q2_0, a, b, o, m, n, k)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                _ => Err("n/a".into()),
+            },
+        },
+        FormatCase {
+            tag: "gsq_rco_3p5",
+            block_elems: 64,
+            block_bytes: 18,
+            scale_offsets: &[0],
+            launch: |d, a, b, o, m, n, k, v| match v {
+                Variant::Plain => d
+                    .launch_gemv_rdna(MmqFormat::GsqRco3p5, a, b, o, m, n, k)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Variant::Mmq => d
+                    .launch_mmq_rdna(MmqFormat::GsqRco3p5, a, b, o, m, n, k)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                _ => Err("n/a".into()),
+            },
+        },
+        FormatCase {
             tag: "q3k",
             block_elems: 256,
             block_bytes: 110,
