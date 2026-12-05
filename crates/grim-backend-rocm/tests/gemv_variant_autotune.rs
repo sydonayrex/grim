@@ -63,9 +63,9 @@ fn time_median_ms(dev: &RocmDevice, mut f: impl FnMut()) -> f64 {
 
 /// Waves a launch puts on the device, and how much of the machine that fills.
 ///
-/// The strata sizing rule (`128 / (gx * gy)` blocks desired) generalizes to:
-/// a variant that leaves most CUs idle cannot be trusted to be "the fastest
-/// kernel" - it may just be measuring a different occupancy regime.
+/// A variant that leaves most CUs idle cannot be trusted to be "the fastest
+/// kernel" - it may just be measuring a different occupancy regime, so the
+/// CTA/wave count is reported next to every timing.
 fn occupancy(dev: &RocmDevice, grid: (u32, u32), block_threads: u32) -> (u32, f64) {
     let waves = ((grid.0 * grid.1) as f64 * (block_threads as f64 / 32.0)).ceil() as u32;
     let cus = dev.cached_hardware_spec().cu_count.max(1);
@@ -366,8 +366,8 @@ fn autotune_gemv_variants() -> Result<(), String> {
                 let launch = || {
                     (case.launch)(&dev, q_r, b_r, o_r, m, n, k, v)
                 };
-                // Occupancy context for the row (strata-style capacity rule):
-                // a variant that leaves most CUs idle is a different regime.
+                // Occupancy context: a variant that leaves most CUs idle is a
+                // different regime, not a fair comparison.
                 let (grid, thr) = match v {
                     Variant::Plain | Variant::Fused => {
                         (((n as u32).div_ceil(4), m as u32), 32u32)

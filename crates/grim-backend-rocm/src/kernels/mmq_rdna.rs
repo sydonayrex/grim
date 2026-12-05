@@ -291,6 +291,15 @@ __device__ __forceinline__ void grim_mmq_swizzle(
     *cta_n = n * tile_n;
 }
 
+// Byte-safe unaligned 32-bit read. Block payloads are only 2-byte aligned
+// (e.g. 34 B PQ2_0 blocks, qh at offset 2 of Q5_0), and a misaligned dword
+// load is not safe without xnack.
+__device__ __forceinline__ unsigned int grim_mmq_ld_u32(const unsigned char* p) {
+    unsigned int v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+
 __device__ __forceinline__ unsigned int grim_mmq_pack4(const signed char* c) {
     return (unsigned int)(unsigned char)c[0]
          | ((unsigned int)(unsigned char)c[1] << 8)
@@ -331,7 +340,7 @@ fn unpack_fn(fmt: MmqFormat) -> String {
 "#,
         MmqFormat::Q5_0 => r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
-    unsigned int qh = *(const unsigned int*)(blk + 2);
+    unsigned int qh = grim_mmq_ld_u32(blk + 2);
     const unsigned char* qs = blk + 6;
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
@@ -344,7 +353,7 @@ fn unpack_fn(fmt: MmqFormat) -> String {
         MmqFormat::Q5_1 => r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     float m = fp16_to_float_device(((const unsigned short*)blk)[1]);
-    unsigned int qh = *(const unsigned int*)(blk + 4);
+    unsigned int qh = grim_mmq_ld_u32(blk + 4);
     const unsigned char* qs = blk + 8;
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
@@ -509,7 +518,7 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     const unsigned char* qs = blk + 2;
     const unsigned char* ss = blk + 66;
     int ib32 = in_sb >> 5;
-    unsigned int aux = *(const unsigned int*)(ss + 4 * ib32);
+    unsigned int aux = grim_mmq_ld_u32(ss + 4 * ib32);
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         int e = in_sb + i;
@@ -549,7 +558,7 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     const unsigned char* qs = blk + 2;
     int ib32 = in_sb >> 5;
     const unsigned char* aux8 = qs + 8 * ib32;
-    unsigned int aux32 = *(const unsigned int*)(aux8 + 4);
+    unsigned int aux32 = grim_mmq_ld_u32(aux8 + 4);
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         int e = in_sb + i;
@@ -896,7 +905,7 @@ fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize) -> String {
             .to_string()
     };
     let sum_decl = if fmt.has_min16() {
-        format!("__shared__ int sSum16[{tile_n}][2];")
+        format!("__shared__ int sSum16[{tile_m}][2];")
     } else {
         String::new()
     };
