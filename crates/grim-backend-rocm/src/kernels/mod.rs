@@ -13,6 +13,9 @@ pub mod charon_backward;
 /// Charon - WMMA / tensor-core grouped forward (WI-Charon-2).
 /// Grouped (token-sorted, matching `grim_moe_fused_grouped`'s sort/pad contract) rocWMMA 16×16 tile GEMM for gate/up/down, FP32 accumulation, gated.
 pub mod charon_wmma;
+/// Native ELF64 note reader for AMDGPU code objects: per-entry VGPR/SGPR/LDS
+/// from the MessagePack metadata note, with no external dependency.
+pub mod code_object;
 pub mod comm_fuse;
 pub mod compressed_gemm;
 pub mod compute_kernels;

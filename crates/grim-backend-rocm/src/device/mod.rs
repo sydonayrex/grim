@@ -27,6 +27,9 @@ pub mod jit_cache;
 pub mod layout;
 pub mod moe_hybrid_exec;
 pub mod mmvq_config;
+/// Analytic AMDGPU residency model (VGPR/LDS/threads/barriers) with
+/// device-calibrated constants.
+pub mod occupancy;
 pub mod parallel_comm;
 pub mod probe;
 pub mod quant;

@@ -104,40 +104,12 @@ fn disassemble(code: &[u8], arch: &str, tag: &str) -> Option<String> {
 }
 
 /// VGPR count reported by the code object's AMDHSA kernel metadata
-/// (`NT_AMDGPU_METADATA`, printed by `llvm-readelf -n`). `None` when the tool
-/// or the metadata is absent, so the caller can fall back instead of
+/// (`NT_AMDGPU_METADATA`), decoded natively by
+/// [`grim_backend_rocm::kernels::code_object`] - no `llvm-readelf` needed.
+/// `None` when the metadata is absent, so the caller can fall back instead of
 /// guessing.
-fn vgpr_count(code: &[u8], arch: &str, entry: &str, tag: &str) -> Option<u32> {
-    let readelf = tool_path([
-        "/opt/rocm/lib/llvm/bin/llvm-readelf",
-        "/usr/bin/llvm-readelf",
-    ])?;
-    let path = std::env::temp_dir().join(format!(
-        "grim-mmq-{tag}-{arch}-{}.hsaco",
-        std::process::id()
-    ));
-    std::fs::write(&path, code).expect("write code object");
-    let out = std::process::Command::new(readelf)
-        .args(["-n", path.to_str().unwrap()])
-        .output()
-        .expect("run llvm-readelf");
-    let _ = std::fs::remove_file(&path);
-    let text = String::from_utf8_lossy(&out.stdout);
-
-    // The metadata is YAML: one kernel block per entry, fields alphabetical.
-    // Track the current `.name:` and read the `.vgpr_count:` that follows it.
-    let mut current: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix(".name:") {
-            current = Some(rest.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix(".vgpr_count:") {
-            if current.as_deref() == Some(entry) {
-                return rest.trim().parse().ok();
-            }
-        }
-    }
-    None
+fn vgpr_count(code: &[u8], entry: &str) -> Option<u32> {
+    grim_backend_rocm::kernels::code_object::entry_resources(code, entry)?.vgprs
 }
 
 /// hipRTC must compile the MMQ TU for every RDNA generation and every gated
@@ -184,7 +156,7 @@ fn gfx1201_wmma_entries_stay_within_vgpr_cap() {
     for fmt in [MmqFormat::Q4_0, MmqFormat::Q4K, MmqFormat::IQ1S] {
         let entry = fmt.wmma_entry(64, 64);
         let (code, lowered) = compile("gfx1201", &entry);
-        match vgpr_count(&code, "gfx1201", &entry, fmt.tag()) {
+        match vgpr_count(&code, &entry) {
             Some(vgpr) => {
                 eprintln!("[vgpr] gfx1201/{entry}: {vgpr} VGPRs (cap {GFX1201_WMMA_VGPR_CAP})");
                 if vgpr > GFX1201_WMMA_VGPR_CAP {
@@ -206,4 +178,37 @@ fn gfx1201_wmma_entries_stay_within_vgpr_cap() {
          (§2.3): {}",
         over_cap.join(", ")
     );
+}
+
+/// Resource inventory of the three WMMA tiles from ONE code object.
+///
+/// The whole TU is compiled per entry, so any entry's code object carries the
+/// metadata of all three WMMA variants. This asserts they are all present in a
+/// single parse and prints VGPR/SGPR/LDS per tile - the measurement the
+/// occupancy-driven tile selector needs before it may change a default.
+#[test]
+fn gfx1201_wmma_tile_resource_inventory() {
+    let resources = grim_backend_rocm::kernels::code_object::mmq_tu_resources("gfx1201")
+        .expect("gfx1201 MMQ TU has no decodable AMDGPU metadata note");
+    let mut names: Vec<_> = resources
+        .values()
+        .filter(|e| e.name.contains("_wmma_"))
+        .collect();
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in &names {
+        eprintln!(
+            "[inventory] {}: vgpr={:?} sgpr={:?} lds={:?}",
+            e.name, e.vgprs, e.sgprs, e.lds_bytes
+        );
+    }
+    for tile in [
+        MmqFormat::Q4_0.wmma_entry(64, 64),
+        MmqFormat::Q4_0.wmma_entry(64, 128),
+        MmqFormat::Q4_0.wmma_entry(128, 128),
+    ] {
+        assert!(
+            resources.contains_key(&tile),
+            "one code object must carry every WMMA tile's metadata; {tile} missing"
+        );
+    }
 }

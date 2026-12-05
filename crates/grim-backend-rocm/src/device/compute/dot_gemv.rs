@@ -748,6 +748,9 @@ impl RocmDevice {
         // astrum P2: measured dispatch table (default OFF -> Plain = existing heuristics).
         {
             use crate::device::compute::gemv_dispatch_table::{current_variant, GemvKey, GemvVariant};
+            // ForestRaven is per-channel int8: its block is the whole row, so a
+            // K-block context would always be 1 and carries no information.
+            // The key stays context-free (no K constraint).
             let key = GemvKey::new("forest", self.gcn_arch(), m as u32, n);
             match current_variant(&key) {
                 GemvVariant::Plain => {} // fall through to existing heuristics
