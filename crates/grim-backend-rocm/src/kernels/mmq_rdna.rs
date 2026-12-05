@@ -1448,8 +1448,14 @@ mod tests {
 
     #[test]
     fn auto_preference_follows_the_measured_sweep() {
-        assert!(mmq_auto_preferred(MmqFormat::Q6K, 8));
+        // Re-measured 2026-12-05 (event-timed, interleaved): the GEMV/rows_r2
+        // path owns the MTP window below these cutoffs.
+        assert!(!mmq_auto_preferred(MmqFormat::Q6K, 8));
+        assert!(!mmq_auto_preferred(MmqFormat::Q6K, 16));
+        assert!(mmq_auto_preferred(MmqFormat::Q6K, 32));
         assert!(mmq_auto_preferred(MmqFormat::Q6K, 1024));
+        assert!(!mmq_auto_preferred(MmqFormat::IQ2XS, 16));
+        assert!(mmq_auto_preferred(MmqFormat::IQ2XS, 32));
         assert!(mmq_auto_preferred(MmqFormat::Q4K, 64));
         assert!(mmq_auto_preferred(MmqFormat::Q4K, 1024));
         assert!(!mmq_auto_preferred(MmqFormat::Q4K, 32));
@@ -1463,7 +1469,8 @@ mod tests {
         assert!(!mmq_auto_preferred(MmqFormat::IQ4XS, 128));
         assert!(!mmq_auto_preferred(MmqFormat::IQ4NL, 1024));
         assert!(mmq_auto_preferred(MmqFormat::IQ1M, 16));
-        assert!(mmq_auto_preferred(MmqFormat::IQ2XS, 8));
+        assert!(!mmq_auto_preferred(MmqFormat::IQ2XS, 8));
+        assert!(mmq_auto_preferred(MmqFormat::IQ2XS, 32));
         assert!(mmq_auto_preferred(MmqFormat::Q5_0, 8));
         assert!(mmq_auto_preferred(MmqFormat::Pq2_0, 1));
         assert!(mmq_auto_preferred(MmqFormat::Pq2_0, 64));
@@ -1655,7 +1662,14 @@ pub fn mmq_rdna_source() -> String {
 pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
     match fmt {
         MmqFormat::Q4_0 | MmqFormat::Q4_1 | MmqFormat::Q5_0 | MmqFormat::Q5_1 => true,
-        MmqFormat::Q6K | MmqFormat::IQ2S | MmqFormat::IQ2XS | MmqFormat::IQ2XXS => true,
+        // Re-measured 2026-12-05 with event-timed interleaved runs (n=k=4096,
+        // gfx1201); the old wall-clock table said "always". IQ2_XS: rows_r2
+        // wins at m=8 (2.8x) and 16 (1.6x), MMQ at 32 (1.2x) and 64 (2.2x).
+        // Q6_K: GEMV wins through 16 (2.1-3.7x), is a tie at 32 (1.11x,
+        // unstable) and MMQ wins at 64 (1.6x) - so the switch stays at 32.
+        MmqFormat::Q6K => m >= 32,
+        MmqFormat::IQ2XS => m > 16,
+        MmqFormat::IQ2S | MmqFormat::IQ2XXS => true,
         MmqFormat::Q8_0 => m >= 32,
         MmqFormat::Q4K | MmqFormat::Q5K | MmqFormat::Q2K => m >= 64,
         MmqFormat::Q3K => m <= 256,

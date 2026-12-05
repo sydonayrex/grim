@@ -148,7 +148,7 @@ fn main() {
         // 1. Warmup
         for _ in 0..WARMUP {
             decode_test_shim::launch_decode_gemm_f16(&dev, a, b, out_decode, m, n, k).unwrap();
-            decode_test_shim::launch_rocblas_gemm_f16(&dev, a, b, out_rocblas, m, n, k).unwrap();
+            decode_test_shim::launch_f16_gemm(&dev, a, b, out_rocblas, m, n, k).unwrap();
             decode_test_shim::launch_wmma_gemm_b_transposed(&dev, a, b_col, out_wmma_t, m, n, k)
                 .unwrap();
             decode_test_shim::launch_wmma_gemm_b_transposed_rdna4(
@@ -192,7 +192,7 @@ fn main() {
         // 3. Benchmark rocBLAS
         let t0 = Instant::now();
         for _ in 0..iters {
-            decode_test_shim::launch_rocblas_gemm_f16(&dev, a, b, out_rocblas, m, n, k).unwrap();
+            decode_test_shim::launch_f16_gemm(&dev, a, b, out_rocblas, m, n, k).unwrap();
         }
         dev.synchronize();
         let rocblas_us = t0.elapsed().as_secs_f64() / iters as f64 * 1e6;

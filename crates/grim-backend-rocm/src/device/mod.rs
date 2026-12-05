@@ -9,8 +9,6 @@ pub mod blaslt;
 /// SCYTHE-2 WI-2: live GPU capability profiler.
 pub mod capability_profiler;
 pub mod compute;
-#[cfg(feature = "cubecl")]
-pub mod cubecl;
 pub mod device_recurrent;
 pub mod device_serve;
 pub mod eplb;
@@ -437,7 +435,7 @@ pub mod decode_test_shim {
         dev.launch_wmma_gemm_b_transposed_rdna4(a, b_col, out, m, n, k)
     }
 
-    pub fn launch_rocblas_gemm_f16(
+    pub fn launch_f16_gemm(
         dev: &RocmDevice,
         a: &RocmStorage,
         b: &RocmStorage,
@@ -446,6 +444,6 @@ pub mod decode_test_shim {
         n: usize,
         k: usize,
     ) -> Result<*mut std::ffi::c_void> {
-        dev.launch_rocblas_gemm_f16(a, b, out, m, n, k)
+        dev.launch_f16_gemm(a, b, out, m, n, k)
     }
 }

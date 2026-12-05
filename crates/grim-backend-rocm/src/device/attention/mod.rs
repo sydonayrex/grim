@@ -4,6 +4,8 @@
 mod attention_ops;
 pub mod fa_config;
 mod flash_decode;
+/// Wave cost model for decode-attention KV partitions.
+pub mod partition;
 mod paged_attention;
 mod rope;
 

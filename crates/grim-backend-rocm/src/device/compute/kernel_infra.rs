@@ -739,6 +739,11 @@ impl RocmDevice {
     }
 
     /// Launch the JIT compiled SplitK reduction kernel (WI-D).
+    ///
+    /// Kept for the split-K restore: the partial GEMM producer was a rocBLAS
+    /// call that is disconnected from production, so nothing calls this until
+    /// the hand-tuned tile can compute K-slices (explicit leading dimension).
+    #[allow(dead_code)]
     pub(crate) fn launch_split_k_reduction(
         &self,
         partials_storage: &RocmStorage,
