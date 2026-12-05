@@ -582,3 +582,17 @@ mod tests {
         );
     }
 }
+
+/// strict canonical-order 1024-key chunked attention (0-ULP batch/decode parity).
+pub fn strict_canonical_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    m_queries: usize,
+    n_keys: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+) -> Vec<f32> {
+    crate::canonical_attn::canonical_attn_batch(q, k, v, m_queries, n_keys, dk, dv, scale)
+}

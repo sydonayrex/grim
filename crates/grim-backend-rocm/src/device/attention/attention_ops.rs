@@ -686,7 +686,14 @@ impl AttentionOps for RocmDevice {
             && config.num_kv_heads > 0
             && config.num_heads % config.num_kv_heads == 0
         {
+            use crate::device::attention::fa_config::fa_config;
             let q_per_kv = config.num_heads / config.num_kv_heads;
+            // RDNA FA dispatch: the v3/v4 kernels map one 32-lane wave to one
+            // query head and derive their own block from the ratio
+            // (qkv_attention.rs:7189), so their block stays `q_per_kv * 32`.
+            // The v2/v1 fallback tiles 32 KV columns and takes its block from
+            // `fa_config`. `fa_ncols2` is tested but has no consumer here: the
+            // v3 grid is `(seq/16, num_kv_heads)` with no tile-width argument.
             let use_v3 = !matches!(
                 std::env::var("GRIM_PREFILL_WMMA_V3").as_deref(),
                 Ok("0" | "false" | "off")
@@ -698,6 +705,7 @@ impl AttentionOps for RocmDevice {
                 std::env::var("GRIM_PREFILL_WMMA_V4").as_deref(),
                 Ok("0" | "false" | "off")
             );
+            let fallback_cfg = fa_config(&self.gpu_target, 32);
             let (kname, wmma_grid, wmma_block) = if use_v3 {
                 (
                     if use_v4_bc64 {
@@ -715,13 +723,13 @@ impl AttentionOps for RocmDevice {
                 (
                     "grim_qkv_attention_wmma_f16",
                     crate::HipDim3::new(seq_len.div_ceil(64) as u32, config.num_heads as u32, 1),
-                    crate::HipDim3::new(128, 1, 1),
+                    crate::HipDim3::new(fallback_cfg.nthreads, 1, 1),
                 )
             } else {
                 (
                     "grim_qkv_attention_wmma_f16_v2",
                     crate::HipDim3::new(seq_len.div_ceil(64) as u32, config.num_heads as u32, 1),
-                    crate::HipDim3::new(128, 1, 1),
+                    crate::HipDim3::new(fallback_cfg.nthreads, 1, 1),
                 )
             };
             let stream = self.launch_compute_kernel(
@@ -830,7 +838,11 @@ impl AttentionOps for RocmDevice {
             m: config.num_heads,
             n: config.head_dim,
             k: kv_seq_len.clamp(1, 1 << 16),
-        };
+                    cu_count: None,
+            quant: None,
+            token_bucket: None,
+            occupancy_class: None,
+};
         let mut tuned_block_dim: Option<u32> = None;
         if let Ok(tuner) = self.autotuner.lock() {
             if let Some(cfg) = tuner.lookup(key) {

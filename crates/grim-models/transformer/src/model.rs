@@ -501,6 +501,7 @@ impl Llama {
                 },
                 alibi_slopes: None,
                 wqkv_q80_fused: None,
+                wqkv_f32_fused: None,
                 w_gate_up_q80_fused: None,
             });
         }

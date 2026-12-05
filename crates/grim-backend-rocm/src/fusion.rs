@@ -49,7 +49,7 @@ impl Default for QkvAttentionFusionConfig {
             num_kv_heads: 8,
             head_dim: 128,
             max_seq_len: 4096,
-            wavefront_size: 32,
+            wavefront_size: crate::device::arch::DEFAULT_WAVEFRONT_SIZE,
             quant_mode: QuantMode::Fp32,
         }
     }

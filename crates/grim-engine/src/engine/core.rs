@@ -335,6 +335,15 @@ impl Engine {
             disk_prefix_hits: 0,
             disk_prefix_lora_bypasses: 0,
             sig_splits: 0,
+            request_turn_boundaries: HashMap::new(),
+            elastic_slabs: grim_memory::elastic_slab::ElasticSlabPool::new(
+                std::time::Duration::from_secs(300),
+                std::time::Duration::from_secs(60),
+            ),
+            weight_window_pipeline: grim_memory::window_pipeline::WindowPipeline::new(
+                2,
+                64 * 1024 * 1024,
+            ),
             decode_graph_input_buffers: HashMap::new(),
             graph_capture_logits: HashMap::new(),
             decode_graphs: HashMap::new(),

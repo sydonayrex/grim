@@ -114,6 +114,18 @@ fn tp_pid_alive(pid: u32) -> bool {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Graft MTP sidecar `blk.<n_layer>.*` tensors onto a base GGUF file (HW-4).
+    GraftMtp {
+        /// Path to the base GGUF file.
+        #[arg(long)]
+        base: String,
+        /// Path to the MTP sidecar GGUF file.
+        #[arg(long)]
+        sidecar: String,
+        /// Output path for the grafted GGUF file (must be distinct from base and sidecar).
+        #[arg(short, long)]
+        out: String,
+    },
     /// Start the inference HTTP server (Ollama-compatible, default port 11434). Used by systemd/launchd.
     Serve {
         /// Optional model name or path to preload upon server startup.
@@ -1638,6 +1650,21 @@ async fn main() -> Result<()> {
                 measured_iterations: steps,
                 device,
             })?;
+        }
+        Commands::GraftMtp { base, sidecar, out } => {
+            let plan = grim_format::graft_mtp::graft_gguf_files(
+                std::path::Path::new(&base),
+                std::path::Path::new(&sidecar),
+                std::path::Path::new(&out),
+            )
+            .map_err(grim_core::error::Error::Config)?;
+            println!(
+                "[grim graft-mtp] wrote '{}' (block_count={}, nextn_predict_layers={}, grafted={} tensors)",
+                out,
+                plan.new_block_count,
+                plan.nextn_predict_layers,
+                plan.grafted_tensors.len(),
+            );
         }
         Commands::Bench {
             tokens,

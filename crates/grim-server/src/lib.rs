@@ -155,6 +155,9 @@ impl Drop for RequestCleanupGuard {
             if let Ok(mut sess) = REQUEST_SESSIONS.lock() {
                 sess.remove(&self.request_id);
             }
+            if let Ok(mut tb) = REQUEST_TURN_BOUNDARIES.lock() {
+                tb.remove(&self.request_id);
+            }
         }
         LIVE_CLEANUP_GUARDS.fetch_sub(1, Ordering::Relaxed);
     }
@@ -510,6 +513,12 @@ static REQUEST_SESSIONS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<u64, String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// HW-1: per-request chat turn boundary offsets (token/message indices) from
+/// `render_turn_boundaries`, attached to `grim_scheduler::Request` at enqueue.
+static REQUEST_TURN_BOUNDARIES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, Vec<usize>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 /// Client-supplied sampler overrides for one request.
 /// `None` fields fall back to the corresponding `GRIM_SAMPLE_*` env default (the env vars are no.
 #[derive(Debug, Clone, Copy, Default)]
@@ -746,6 +755,11 @@ fn sample_next_token(
             .lock()
             .ok()
             .and_then(|mut m| m.remove(&request_id));
+        let turn_boundaries = REQUEST_TURN_BOUNDARIES
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&request_id))
+            .unwrap_or_default();
         let req = grim_scheduler::Request {
             id: request_id,
             prompt_tokens: prompt_tokens.len(),
@@ -756,6 +770,7 @@ fn sample_next_token(
             adapter_ids: vec![],
             input_ids: Some(prompt_tokens.to_vec()),
             session,
+            turn_boundaries,
         };
         let _ = engine.enqueue_request(req);
     }
@@ -1374,6 +1389,7 @@ async fn chat_completions(
         tools_active,
         template_family: prompt.template_family,
         prompt_tokens: prompt.tokens,
+        turn_boundaries: prompt.turn_boundaries,
         vocab_size: prompt.vocab_size,
         eos_token_id: prompt.eos_token_id,
         ticket,
@@ -1421,6 +1437,7 @@ struct ChatRequestParts {
     tools_active: bool,
     template_family: Option<String>,
     prompt_tokens: Vec<u32>,
+    turn_boundaries: Vec<usize>,
     vocab_size: usize,
     eos_token_id: Option<u32>,
     ticket: AdmissionTicket,
@@ -1437,6 +1454,7 @@ struct ChatSampling {
 /// Prompt rendered from the messages and validated against the model context window.
 struct ChatPrompt {
     tokens: Vec<u32>,
+    turn_boundaries: Vec<usize>,
     clamped_max_tokens: u64,
     vocab_size: usize,
     eos_token_id: Option<u32>,
@@ -1957,7 +1975,7 @@ fn render_chat_prompt(
 ) -> std::result::Result<ChatPrompt, Response> {
     // `template_family` drives WI-TOOLS-4's per-family output parsing.
     // We resolve it from the loaded tokenizer's embedded chat template so the same model template.
-    let (prompt_text, template_family) = {
+    let (prompt_text, template_family, turn_boundaries) = {
         let tok = state.tokenizer.lock().unwrap_or_else(|e| e.into_inner());
         let effective_messages = if !messages.iter().any(|m| m.role == "system") {
             if let Some(default_sys) = tok.as_ref().and_then(|t| t.default_system_prompt()) {
@@ -1987,18 +2005,27 @@ fn render_chat_prompt(
                     Some(tools),
                     tool_choice,
                 );
-                (text, family)
+                let turn_boundaries = grim_format::render_turn_boundaries(
+                    t,
+                    &effective_messages,
+                    Some(tools),
+                    tool_choice,
+                );
+                (text, family, turn_boundaries)
             }
-            Some(t) => (
-                grim_format::render_messages_or_last(t, &effective_messages),
-                None,
-            ),
+            Some(t) => {
+                let text = grim_format::render_messages_or_last(t, &effective_messages);
+                let turn_boundaries =
+                    grim_format::render_turn_boundaries(t, &effective_messages, None, None);
+                (text, None, turn_boundaries)
+            }
             None => (
                 effective_messages
                     .last()
                     .map(|m| m.content.clone())
                     .unwrap_or_default(),
                 None,
+                Vec::new(),
             ),
         }
     };
@@ -2130,6 +2157,7 @@ fn render_chat_prompt(
 
     Ok(ChatPrompt {
         tokens: prompt_tokens,
+        turn_boundaries,
         clamped_max_tokens,
         vocab_size,
         eos_token_id,
@@ -2154,6 +2182,7 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
         tools_active,
         template_family,
         prompt_tokens,
+        turn_boundaries,
         vocab_size,
         eos_token_id,
         ticket,
@@ -2185,6 +2214,11 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
     if let Some(sess) = &session_tag_for_task {
         if let Ok(mut map) = REQUEST_SESSIONS.lock() {
             map.insert(session_request_id, sess.clone());
+        }
+    }
+    if !turn_boundaries.is_empty() {
+        if let Ok(mut map) = REQUEST_TURN_BOUNDARIES.lock() {
+            map.insert(session_request_id, turn_boundaries);
         }
     }
     // T1.3: request params feed the device-side sampler for this stream.
@@ -2474,7 +2508,7 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
 async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -> Response {
     let ChatRequestParts {
         body_obj,
-        session_tag: _,
+        session_tag,
         requested_model,
         adapter_names,
         stream_requested: _,
@@ -2486,12 +2520,23 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
         tools_active,
         template_family,
         prompt_tokens,
+        turn_boundaries,
         vocab_size,
         eos_token_id,
         ticket: _ticket,
     } = parts;
     let mut content = String::new();
     let request_id = REQUEST_ID_COUNTER.fetch_add(1, Ordering::SeqCst);
+    if let Some(sess) = &session_tag {
+        if let Ok(mut map) = REQUEST_SESSIONS.lock() {
+            map.insert(request_id, sess.clone());
+        }
+    }
+    if !turn_boundaries.is_empty() {
+        if let Ok(mut map) = REQUEST_TURN_BOUNDARIES.lock() {
+            map.insert(request_id, turn_boundaries);
+        }
+    }
     // T1.3: request params feed the device-side sampler for this request.
     register_request_sampler_params(request_id, &body_obj);
     let _adapter_ids: Vec<u32> = {
@@ -4045,6 +4090,7 @@ pub fn build_router_with_auth(state: Arc<AppState>, api_keys: Vec<String>) -> Ro
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/models/load", post(load_model))
+        .route("/v1/models/register", post(routes::models::register_model_route))
         .route("/v1/models/unload", post(unload_model))
         .route(
             "/v1/adapters",
@@ -4948,3 +4994,16 @@ const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 #[cfg(test)]
 mod tests;
+
+/// Bind a Unix domain socket (`--listen=unix:<path>`) for sandboxed HTTP relay.
+/// Refuses to overwrite an already-existing socket path (prevents hijacking another server).
+#[cfg(unix)]
+pub fn bind_unix_socket(path: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
+    if path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("unix socket path already exists: {}", path.display()),
+        ));
+    }
+    tokio::net::UnixListener::bind(path)
+}

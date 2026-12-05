@@ -427,3 +427,65 @@ fn a_missing_offset_term_would_change_the_answer() {
     assert_eq!(a.head_offsets[2], 7);
     assert_eq!(a.head_offsets[3], 70);
 }
+
+#[test]
+fn lookup_and_project_prefill_matches_chunked_and_token_decode() {
+    use grim_backend_cpu::cpu_tensor;
+    use grim_models_transformer::qwen4exp_flash_next::Qwen38NgramEmbedding;
+    use grim_tensor::Shape;
+
+    let addressing = tiny();
+    let ngram_dim = 4usize;
+    let hidden_size = addressing.n_heads() * ngram_dim;
+    let total_rows = addressing.table_rows();
+    // Deterministic per-row values so any wrong row index immediately diverges.
+    let table_data: Vec<f32> = (0..total_rows * ngram_dim)
+        .map(|i| ((i % 997) as f32) * 0.01)
+        .collect();
+    let emb = Qwen38NgramEmbedding {
+        ngram_vocab_size: total_rows,
+        ngram_dim,
+        hidden_size,
+        table: cpu_tensor(table_data, Shape::new(vec![total_rows, ngram_dim])),
+        proj: None,
+        addressing,
+        spill: None,
+        offloaded_ple: None,
+    };
+
+    let tokens = [11u32, 22, 33, 44, 55, 66];
+    let full = emb.lookup_and_project(&tokens).expect("full prefill").to_vec_f32().unwrap();
+
+    // 1. Two-chunk prefill: [11, 22, 33] then [44, 55, 66] with history [22, 33].
+    let c0 = emb
+        .lookup_and_project_with_history(&tokens[..3], &[])
+        .expect("chunk 0")
+        .to_vec_f32()
+        .unwrap();
+    let c1 = emb
+        .lookup_and_project_with_history(&tokens[3..], &tokens[1..3])
+        .expect("chunk 1")
+        .to_vec_f32()
+        .unwrap();
+    let mut chunked = Vec::with_capacity(full.len());
+    chunked.extend_from_slice(&c0);
+    chunked.extend_from_slice(&c1);
+    assert_eq!(chunked, full, "chunked prefill must match single-shot prefill bitwise");
+
+    // 2. Token-by-token decode: 1 token at a time with rolling history.
+    let mut decoded = Vec::with_capacity(full.len());
+    let mut hist: Vec<u32> = Vec::new();
+    for &tok in &tokens {
+        let step = emb
+            .lookup_and_project_with_history(&[tok], &hist)
+            .expect("decode step")
+            .to_vec_f32()
+            .unwrap();
+        decoded.extend_from_slice(&step);
+        hist.push(tok);
+        if hist.len() > 2 {
+            hist.remove(0);
+        }
+    }
+    assert_eq!(decoded, full, "1-token decode with history must match full prefill bitwise");
+}

@@ -34,6 +34,9 @@ pub mod bufplan;
 /// WS-5b: Elastic slab pool with Conflict #2 pin/graph safety guard.
 pub mod elastic_slab;
 
+/// Bounded-window shared-backing weight pipeline.
+pub mod window_pipeline;
+
 /// Semantic-aware state caching for recurrent/hybrid-attention models.
 pub mod semantic_anchor;
 

@@ -1408,6 +1408,35 @@ impl AttentionOps for CpuDevice {
         _out_max: Option<&dyn BackendStorage>,
         _out_sum: Option<&dyn BackendStorage>,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        // HW-3: Under `GRIM_DETERMINISM=strict` (no sliding window), route to
+        // canonical 1024-key chunked GQA attention for 0-ULP prefill/decode parity.
+        if window.is_none()
+            && std::env::var("GRIM_DETERMINISM").as_deref() == Ok("strict")
+            && out_shape.dims().len() == 3
+        {
+            if let (Ok(qs), Ok(ks), Ok(vs)) = (a_storage(q), a_storage(k), a_storage(v)) {
+                let d = out_shape.dims();
+                let (seq_len, num_heads, head_dim) = (d[0], d[1], d[2]);
+                if qs.data.len() == seq_len * num_heads * head_dim
+                    && ks.data.len() >= kv_seq_len * num_kv_heads * head_dim
+                    && vs.data.len() >= kv_seq_len * num_kv_heads * head_dim
+                {
+                    let out = crate::canonical_attn::canonical_qkv_attention(
+                        &qs.data,
+                        &ks.data,
+                        &vs.data,
+                        num_heads,
+                        num_kv_heads,
+                        seq_len,
+                        kv_seq_len,
+                        head_dim,
+                        cache_offset as usize,
+                    );
+                    let storage = CpuStorage::new(out, out_shape.clone(), DType::F32);
+                    return Ok((Box::new(storage), Box::new(ReadyHandle)));
+                }
+            }
+        }
         self.qkv_attention_inner(
             q,
             k,
@@ -4029,6 +4058,8 @@ impl BackendStorage for CpuStorage {
             Storage::Block(block_type) => match block_type {
                 grim_tensor::dtype::BlockDtype::Q4_0 => grim_quant::dequant_q4_0(raw, n),
                 grim_tensor::dtype::BlockDtype::Q4_1 => grim_quant::dequant_q4_1(raw, n),
+                grim_tensor::dtype::BlockDtype::Q5_0 => grim_quant::dequant_q5_0(raw, n),
+                grim_tensor::dtype::BlockDtype::Q5_1 => grim_quant::dequant_q5_1(raw, n),
                 grim_tensor::dtype::BlockDtype::Fp4 => grim_quant::dequant_fp4(raw, n),
                 grim_tensor::dtype::BlockDtype::Nf4 => grim_quant::dequant_nf4(raw, n),
                 grim_tensor::dtype::BlockDtype::Fp8 => grim_quant::dequant_fp8(raw, n),

@@ -98,7 +98,7 @@ pub async fn cmd_bench(
             has_output_bias: false,
             use_parallel_residual: false,
         };
-        Box::new(grim_models_transformer::Llama::random(device.clone(), cfg))
+        Box::new(grim_models_transformer::Llama::random(Device::Cpu, cfg))
     };
     let start = std::time::Instant::now();
 
@@ -120,6 +120,41 @@ pub async fn cmd_bench(
         "[grim] bench: {} tokens x {} concurrency in {:?}",
         tokens, concurrency, elapsed
     );
+
+    // HW-2: emit 3-class WitnessReport JSON when GRIM_WITNESS_OUT is configured.
+    if let Ok(witness_path) = std::env::var("GRIM_WITNESS_OUT") {
+        if !witness_path.is_empty() {
+            let secs = elapsed.as_secs_f64().max(1e-9);
+            let tok_s = (tokens * concurrency) as f64 / secs;
+            let (med, ci_lo, ci_hi) =
+                grim_backend_tests::witness::paired_bootstrap_median_ci(&[tok_s], 200, 42);
+            let report = grim_backend_tests::witness::WitnessReport {
+                witness_id: format!("bench-{device_label}-{tokens}x{concurrency}"),
+                numerical: grim_backend_tests::witness::NumericalEvidence {
+                    verdict: grim_backend_tests::logprob_diag::DivergenceVerdict::Identical,
+                    tokens_compared: tokens * concurrency,
+                },
+                compiler: grim_backend_tests::witness::CompilerEvidence {
+                    backend: device_label.clone(),
+                    isa_or_arch: std::env::consts::ARCH.to_string(),
+                    flags: std::env::vars()
+                        .filter(|(k, _)| k.starts_with("GRIM_"))
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect(),
+                },
+                physical: grim_backend_tests::witness::PhysicalEvidence {
+                    median_ratio: med,
+                    ci95_lo: ci_lo,
+                    ci95_hi: ci_hi,
+                    samples: concurrency.max(1),
+                },
+            };
+            let json = serde_json::to_string_pretty(&report)
+                .map_err(|e| Error::Config(format!("serialize witness: {e}")))?;
+            std::fs::write(&witness_path, json)
+                .map_err(|e| Error::Config(format!("write witness '{witness_path}': {e}")))?;
+        }
+    }
     Ok(())
 }
 

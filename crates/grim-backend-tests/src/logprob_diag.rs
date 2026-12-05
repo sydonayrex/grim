@@ -1,4 +1,4 @@
-//! WS-4: Top-2 logprob near-tie parity diagnostic (`openset` `lp.py` pattern).
+//! WS-4: Top-2 logprob near-tie parity diagnostic.
 //!
 //! Classifies greedy token divergences across backends/kernels into benign FP
 //! near-ties (`margin < 0.05 nats`) vs hard numeric bugs (`margin >= 0.10 nats`).
