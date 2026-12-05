@@ -3982,6 +3982,13 @@ impl RocmDevice {
             && b_storage.dtype.arith == ArithType::F32
             && dtype_out.arith == ArithType::F32
             && k % 4 == 0
+            // Measured (tests/f32_native_decode_ab.rs, gfx1201, graph replay,
+            // interleaved): the grim tile beats rocBLAS at every decode shape
+            // except skinny-K with more than one row - m=8, n=14336, k=24 is
+            // 0.037 ms vs 0.019 ms. The crossover between k=24 and the k>=4096
+            // shapes grim wins is unmeasured, so keep rocBLAS only below one
+            // 32-wide block.
+            && !(m > 1 && k < 32)
         {
             self.launch_fp32_mm_tile_for_ab(a_storage, b_storage, out_storage, m, n, k)?;
             return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
