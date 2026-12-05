@@ -9,8 +9,6 @@ pub mod blaslt;
 /// SCYTHE-2 WI-2: live GPU capability profiler.
 pub mod capability_profiler;
 pub mod compute;
-#[cfg(feature = "cubecl")]
-pub mod cubecl;
 pub mod device_recurrent;
 pub mod device_serve;
 pub mod eplb;
