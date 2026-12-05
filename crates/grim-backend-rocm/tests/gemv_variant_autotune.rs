@@ -12,12 +12,13 @@
 
 use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::as_rocm;
+use grim_backend_rocm::device::compute::bench::{AbConfig, preflight_f32, time_interleaved};
 use grim_backend_rocm::device::compute::gemv_dispatch_table::{GemvKey, GemvTable, GemvVariant};
 use grim_backend_rocm::device::occupancy::{
     HwOccupancyModel, KernelResources, Residency, residency,
 };
 use grim_backend_rocm::kernels::mmq_rdna::{MmqFormat, mmq_entry};
-use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
+use grim_tensor::{ArithType, BackendStorage, DType, MemoryOps, Shape, Storage};
 
 fn gpu_device() -> Option<RocmDevice> {
     if !grim_backend_rocm::gpu_test_enabled() {
@@ -69,139 +70,6 @@ impl Lcg {
     }
 }
 
-/// Nearest-rank percentile of an ASCENDING slice: index `ceil(p/100 * n) - 1`
-/// (nearest-rank, no interpolation).
-fn nearest_rank(sorted: &[f64], p: u32) -> f64 {
-    assert!(!sorted.is_empty());
-    let idx = ((sorted.len() as u64 * p as u64).div_ceil(100) as usize).saturating_sub(1);
-    sorted[idx.min(sorted.len() - 1)]
-}
-
-/// Interleaved timing statistics for one arm.
-#[derive(Debug, Clone, Copy)]
-struct ArmStats {
-    p50_ms: f64,
-    p90_ms: f64,
-    /// `(p90 - p50) / p50` in parts per million: the stability metric.
-    spread_ppm: u64,
-}
-
-impl ArmStats {
-    fn from_samples(mut samples: Vec<f64>) -> Self {
-        assert!(!samples.is_empty());
-        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let p50_ms = nearest_rank(&samples, 50);
-        let p90_ms = nearest_rank(&samples, 90);
-        let spread_ppm =
-            (((p90_ms - p50_ms).max(0.0) / p50_ms.max(f64::MIN_POSITIVE)) * 1e6) as u64;
-        Self {
-            p50_ms,
-            p90_ms,
-            spread_ppm,
-        }
-    }
-}
-
-/// Stop rule and noise policy for [`time_interleaved`].
-struct AbConfig {
-    min_rounds: u32,
-    max_rounds: u32,
-    /// Accept the run when every arm's p90-to-p50 spread is at most this.
-    stable_ppm: u64,
-    /// Minimum duration of one sample; launches are batched up to it.
-    target_sample_ms: f64,
-}
-
-impl Default for AbConfig {
-    fn default() -> Self {
-        Self {
-            min_rounds: 9,
-            max_rounds: 31,
-            stable_ppm: 100_000,
-            target_sample_ms: 0.2,
-        }
-    }
-}
-
-/// One interleaved comparison.
-struct AbOutcome {
-    stats: Vec<ArmStats>,
-    /// False when the spread never fell under the threshold by `max_rounds`.
-    stable: bool,
-    rounds: u32,
-    /// Fastest arm by p50, and the next one.
-    winner: usize,
-    runner_up: usize,
-    /// `runner_up.p50 / winner.p50` (the winner's speedup over second place).
-    ratio: f64,
-}
-
-/// Round-robin interleaved timing with a p90/p50 stability stop rule.
-///
-/// Every round runs each arm once in a rotated order, so slow drift (clocks,
-/// other tenants) hits all arms equally instead of whichever arm happened to
-/// run later. One sample is `launches_per_sample` launches, sized from one
-/// calibration launch per arm so a sample lasts at least
-/// `cfg.target_sample_ms`: a ~50 us GEMV timed through a synchronized launch
-/// is mostly launch/sync noise otherwise.
-fn time_interleaved(
-    dev: &RocmDevice,
-    arms: &mut [(&str, Box<dyn FnMut() + '_>)],
-    cfg: &AbConfig,
-) -> AbOutcome {
-    assert!(!arms.is_empty());
-    let mut launches_per_sample = 1u32;
-    for (_, f) in arms.iter_mut() {
-        f();
-        dev.synchronize();
-        let t0 = std::time::Instant::now();
-        f();
-        dev.synchronize();
-        let one_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let need = (cfg.target_sample_ms / one_ms.max(1e-6)).ceil() as u32;
-        launches_per_sample = launches_per_sample.max(need.clamp(1, 4096));
-    }
-    let mut samples: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
-    let mut rounds = 0u32;
-    let mut stable = false;
-    while rounds < cfg.max_rounds {
-        for step in 0..arms.len() {
-            let idx = (step + rounds as usize) % arms.len();
-            let (_, f) = &mut arms[idx];
-            let t0 = std::time::Instant::now();
-            for _ in 0..launches_per_sample {
-                f();
-            }
-            dev.synchronize();
-            samples[idx].push(t0.elapsed().as_secs_f64() * 1000.0 / launches_per_sample as f64);
-        }
-        rounds += 1;
-        if rounds >= cfg.min_rounds {
-            let stats: Vec<ArmStats> = samples
-                .iter()
-                .map(|s| ArmStats::from_samples(s.clone()))
-                .collect();
-            if stats.iter().all(|s| s.spread_ppm <= cfg.stable_ppm) {
-                stable = true;
-                break;
-            }
-        }
-    }
-    let stats: Vec<ArmStats> = samples.into_iter().map(ArmStats::from_samples).collect();
-    let mut order: Vec<usize> = (0..arms.len()).collect();
-    order.sort_by(|&a, &b| stats[a].p50_ms.total_cmp(&stats[b].p50_ms));
-    let winner = order[0];
-    let runner_up = *order.get(1).unwrap_or(&order[0]);
-    let ratio = stats[runner_up].p50_ms / stats[winner].p50_ms;
-    AbOutcome {
-        stats,
-        stable,
-        rounds,
-        winner,
-        runner_up,
-        ratio,
-    }
-}
 
 /// Waves a launch puts on the device and, when the arch has a calibrated
 /// residency model and the runtime kernel attributes are known, the predicted
@@ -749,6 +617,48 @@ fn pack_synth(case: &FormatCase, n: usize, k: usize, rng: &mut Lcg) -> Vec<u8> {
     out
 }
 
+/// The preflight is the gate that stops a candidate which launches but does
+/// not compute: an unwritten poisoned buffer and a garbage write must both be
+/// rejected, a finite write accepted.
+#[test]
+fn preflight_rejects_unwritten_or_nonfinite_output() -> Result<(), String> {
+    let Some(dev) = gpu_device() else {
+        return Ok(());
+    };
+    let out = MemoryOps::alloc_storage(
+        &dev,
+        &Shape::new(vec![16]),
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        },
+    )
+    .map_err(|e| format!("out: {e}"))?;
+    let o = as_rocm(out.as_ref()).unwrap();
+    let ptr = o.device_ptr().unwrap();
+
+    // Nothing launched: the NaN poison stays and is rejected.
+    assert!(preflight_f32(&dev, o, || Ok(())).is_err());
+
+    // A finite write is accepted.
+    let values = preflight_f32(&dev, o, || {
+        unsafe { grim_backend_rocm::hipMemset(ptr as *mut std::ffi::c_void, 0, 64) };
+        Ok(())
+    })
+    .map_err(|e| format!("finite write: {e}"))?;
+    assert_eq!(values, vec![0.0f32; 16]);
+
+    // A NaN write is rejected even though the kernel ran.
+    assert!(
+        preflight_f32(&dev, o, || {
+            unsafe { grim_backend_rocm::hipMemset(ptr as *mut std::ffi::c_void, 0xff, 64) };
+            Ok(())
+        })
+        .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn autotune_gemv_variants() -> Result<(), String> {
     let Some(dev) = gpu_device() else {
@@ -822,7 +732,9 @@ fn autotune_gemv_variants() -> Result<(), String> {
             .map_err(|e| format!("out: {e}"))?;
             let o_r = as_rocm(out_st.as_ref()).unwrap();
 
-            // Validate each variant once; keep the ones that launch.
+            // Validate each variant once: it must launch AND write finite
+            // output over a poisoned buffer. A candidate that silently writes
+            // nothing or garbage cannot enter the comparison.
             let mut supported: Vec<Variant> = Vec::new();
             for v in [
                 Variant::Plain,
@@ -831,10 +743,13 @@ fn autotune_gemv_variants() -> Result<(), String> {
                 Variant::Fused,
                 Variant::F32Act,
             ] {
-                if (case.launch)(&dev, q_r, b_r, o_r, m, n, k, v).is_ok() {
-                    supported.push(v);
-                } else {
-                    println!("[autotune] {:<6} m={m:<3} {v:?}: skip", case.tag);
+                let launch = || {
+                    (case.launch)(&dev, q_r, b_r, o_r, m, n, k, v)
+                        .map_err(grim_tensor::error::Error::Backend)
+                };
+                match preflight_f32(&dev, o_r, launch) {
+                    Ok(_) => supported.push(v),
+                    Err(e) => println!("[autotune] {:<6} m={m:<3} {v:?}: skip ({e})", case.tag),
                 }
             }
             dev.synchronize();
@@ -855,7 +770,8 @@ fn autotune_gemv_variants() -> Result<(), String> {
                     (variant_name(v), Box::new(launch) as Box<dyn FnMut() + '_>)
                 })
                 .collect();
-            let outcome = time_interleaved(&dev, &mut arms, &AbConfig::default());
+            let outcome = time_interleaved(&dev, &mut arms, &AbConfig::default())
+                .map_err(|e| format!("interleaved timing: {e}"))?;
             let mut winner_residency: Option<Residency> = None;
             for (i, v) in supported.iter().enumerate() {
                 let s = outcome.stats[i];
@@ -1058,7 +974,8 @@ fn autotune_m_cut() -> Result<(), String> {
                     }),
                 ),
             ];
-            let outcome = time_interleaved(&dev, &mut arms, &AbConfig::default());
+            let outcome = time_interleaved(&dev, &mut arms, &AbConfig::default())
+                .map_err(|e| format!("interleaved timing: {e}"))?;
             let (gemv_ms, mmq_ms) = (outcome.stats[0].p50_ms, outcome.stats[1].p50_ms);
             println!(
                 "[mcut] {:<7} m={m:<3}: gemv {gemv_ms:>8.4} ms | mmq {mmq_ms:>8.4} ms (stable={}, spread {} / {} ppm)",
