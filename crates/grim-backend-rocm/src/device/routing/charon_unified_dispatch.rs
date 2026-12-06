@@ -57,7 +57,7 @@ impl RocmDevice {
         up_row_bytes: usize,
         down_row_bytes: usize,
         routed_scaling_factor: f32,
-    ) -> Result<*mut c_void> {
+    ) -> Result<()> {
         Self::validate_unified_fmts(gate_fmt.id() as i32, up_fmt.id() as i32, down_fmt.id() as i32)?;
         if block_size == 0 || block_size > MAX_SLOTS_PER_BLOCK {
             return Err(Error::Backend(format!(
@@ -67,6 +67,141 @@ impl RocmDevice {
         let lds_bytes = block_size * inter * 4;
         if lds_bytes > 32 * 1024 {
             return Err(Error::Backend(format!(
+                "charon unified: LDS {lds_bytes} B (block_size {block_size} x inter {inter}) exceeds the 32 KiB dynamic-LDS budget"
+            )));
+        }
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+
+        // ── Tuned slots-per-block ────────────────────────────────────────
+        // Key: geometry only; the tuned value rides the config (tile_kv =
+        // slots) exactly like flash-decode's split counts.
+        let moe_key = crate::autotune::MoeKernelKey {
+            kernel: "grim_moe_fused_grouped_unified".to_string(),
+            gpu_arch: self.gpu_target.clone(),
+            hidden,
+            inter,
+            num_experts,
+            top_k: if batch > 0 { num_pairs / batch } else { 1 },
+            skew_bucket: 0, // routing histogram unavailable at launch; uniform bucket
+        };
+        let tuned: Option<usize> = {
+            let tuner = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+            tuner.lookup_moe(&moe_key).and_then(|cfg| {
+                let slots = cfg.tile_kv as usize;
+                (slots > 0 && slots <= MAX_SLOTS_PER_BLOCK).then_some(slots)
+            })
+        };
+        let run = |slots: usize| -> Result<()> {
+            Self::dispatch_unified_impl(
+                self, activations, gate_ptrs, up_ptrs, down_ptrs,
+                routing_tokens, routing_experts, routing_weights, num_pairs, out,
+                hidden, inter, num_experts, batch, slots,
+                gate_fmt, up_fmt, down_fmt,
+                gate_row_bytes, up_row_bytes, down_row_bytes, routed_scaling_factor,
+            )
+        };
+        let slots = if let Some(slots) = tuned {
+            slots
+        } else {
+            let gate_on = matches!(
+                std::env::var("GRIM_MOE_AUTOTUNE").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+            // batch 1 forces slots=1 (deterministic epilogue) — nothing to tune.
+            let candidates = if gate_on && batch > 1 && self.active_capture_stream().is_none() {
+                crate::autotune::charon_unified_candidates(inter)
+            } else {
+                Vec::new()
+            };
+            if candidates.len() >= 2 {
+                // Measured sweep: interleaved rounds over full real dispatches,
+                // QD adoption bar (max(1%, 2x elite spread) over >= 3 rounds).
+                let mut arms: Vec<(&str, Box<dyn FnMut() + '_>)> = candidates
+                    .iter()
+                    .map(|(sl, _)| {
+                        let sl = *sl as usize;
+                        (
+                            match sl { 1 => "s1", 2 => "s2", 4 => "s4", 8 => "s8", _ => "s16" },
+                            Box::new(move || {
+                                Self::dispatch_unified_impl(
+                                    self, activations, gate_ptrs, up_ptrs, down_ptrs,
+                                    routing_tokens, routing_experts, routing_weights, num_pairs, out,
+                                    hidden, inter, num_experts, batch, sl,
+                                    gate_fmt, up_fmt, down_fmt,
+                                    gate_row_bytes, up_row_bytes, down_row_bytes,
+                                    routed_scaling_factor,
+                                )
+                                .expect("charon autotune arm");
+                            }) as Box<dyn FnMut() + '_>,
+                        )
+                    })
+                    .collect();
+                let cfg = crate::device::compute::bench::AbConfig::default();
+                let outcome = crate::device::compute::bench::time_interleaved(self, &mut arms, &cfg)
+                    .map_err(|e| grim_tensor::error::Error::Backend(format!("charon autotune sweep: {e}")))?;
+                let winner_slots = outcome
+                    .adopt(&cfg)
+                    .map(|i| match arms[i].0 { "s1" => 1usize, "s2" => 2, "s4" => 4, "s8" => 8, _ => 16 })
+                    .unwrap_or(block_size);
+                if outcome.adopt(&cfg).is_some() {
+                    let stats = &outcome.stats[outcome.winner];
+                    let mut t = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+                    t.record_moe(
+                        moe_key.clone(),
+                        crate::autotune::AutotuneConfig {
+                            block_dim: 256,
+                            tile_kv: winner_slots as u32,
+                            cycles_per_invocation: (stats.p50_ms * 1e6) as u64,
+                            ..Default::default()
+                        },
+                    )?;
+                    drop(t);
+                    self.save_default_autotune_cache()?;
+                }
+                winner_slots
+            } else {
+                block_size
+            }
+        };
+        run(slots)
+    }
+
+    /// The full dispatch sequence at an EXPLICIT slots-per-block: memset-free
+    /// (caller zeroes), route + decode + deterministic reduce. Public
+    /// wrappers resolve the tuned config around this.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_unified_impl(
+        &self,
+        activations: &RocmStorage,
+        gate_ptrs: &RocmStorage,
+        up_ptrs: &RocmStorage,
+        down_ptrs: &RocmStorage,
+        routing_tokens: &RocmStorage,
+        routing_experts: &RocmStorage,
+        routing_weights: &RocmStorage,
+        num_pairs: usize,
+        out: &RocmStorage,
+        hidden: usize,
+        inter: usize,
+        num_experts: usize,
+        batch: usize,
+        block_size: usize,
+        gate_fmt: UnifiedFmt,
+        up_fmt: UnifiedFmt,
+        down_fmt: UnifiedFmt,
+        gate_row_bytes: usize,
+        up_row_bytes: usize,
+        down_row_bytes: usize,
+        routed_scaling_factor: f32,
+    ) -> Result<()> {
+        if block_size == 0 || block_size > MAX_SLOTS_PER_BLOCK {
+            return Err(grim_tensor::error::Error::Backend(format!(
+                "charon unified: block_size {block_size} out of 1..={MAX_SLOTS_PER_BLOCK}"
+            )));
+        }
+        let lds_bytes = block_size * inter * 4;
+        if lds_bytes > 32 * 1024 {
+            return Err(grim_tensor::error::Error::Backend(format!(
                 "charon unified: LDS {lds_bytes} B (block_size {block_size} x inter {inter}) exceeds the 32 KiB dynamic-LDS budget"
             )));
         }
@@ -230,7 +365,7 @@ impl RocmDevice {
                 &mut [arg(&mut pov), arg(&mut o2), arg(&mut hi2), arg(&mut np2)],
             )?;
         }
-        Ok(self.active_stream())
+        Ok(())
     }
 
     /// Zero `out` then run the unified dispatch (batch 1 uses the
@@ -259,7 +394,7 @@ impl RocmDevice {
         up_row_bytes: usize,
         down_row_bytes: usize,
         routed_scaling_factor: f32,
-    ) -> Result<*mut c_void> {
+    ) -> Result<()> {
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         check_hip("unified hipMemsetAsync(out, 0)", unsafe {
             hipMemsetAsync(

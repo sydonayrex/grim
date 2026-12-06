@@ -1690,3 +1690,22 @@ pub fn reset_kernel_route_counters() {
         m.clear();
     }
 }
+
+impl RocmDevice {
+    /// Public read access to the persisted MoE autotune keys (tests/gates).
+    pub fn autotune_moe_keys(&self) -> Vec<crate::autotune::MoeKernelKey> {
+        match self.autotuner.lock() {
+            Ok(t) => t.list_moe_keys(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Public lookup of one tuned MoE config (tests/gates).
+    pub fn autotune_moe_lookup(
+        &self,
+        key: &crate::autotune::MoeKernelKey,
+    ) -> Option<crate::autotune::AutotuneConfig> {
+        let t = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+        t.lookup_moe(key)
+    }
+}
