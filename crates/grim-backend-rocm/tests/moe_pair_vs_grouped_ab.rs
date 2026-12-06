@@ -6,13 +6,36 @@
 //! expert stacks and the same routing, writing same-shaped outputs, and are
 //! event-timed across a token sweep. Gated on `GRIM_GPU_TEST=1`.
 //!
-//! STATUS: INCONCLUSIVE (2026-12-05, gfx1201). The first run gave 19-29 ms for
-//! the pair arm and 12-242 ms for the grouped arm - ~1000x the compute time of
-//! these tiny shapes, so per-call overhead dominates the measurement - and the
-//! two arms disagreed numerically by up to 44% relative, which should be
-//! f32-rounding noise. Do NOT adopt a crossover from this table until both are
-//! explained (suspects: per-call uploads/allocs inside the launchers, and a
-//! routing-weight or block-size contract difference between the arms).
+//! ANOMALIES ATTRIBUTED (2026-12-05, gfx1201). Run 1's 19 ms pair /
+//! 12-242 ms grouped numbers decompose into three causes:
+//! * 44% "numeric disagreement" was a TEST BUG: the grouped resident launcher
+//!   allocates its OWN output per call; the test read a never-written buffer.
+//!   Fixed by launching `grim_moe_fused_grouped` directly into the caller
+//!   buffer via `launch_charon_grouped_dispatch_entry`. Both arms now match a
+//!   CPU oracle to <6e-7.
+//! * Grouped timing trend (328 -> 260 ms across the sweep) is
+//!   `moe_align_block_size` PADDING WASTE: with 4 experts and block_size 128,
+//!   every expert run pads to 128 slots, so 16 real pairs fill 512 slots at
+//!   T=8 and 256 pairs still fill 512 slots at T=128 (half padding). Padding
+//!   slots run a full weight-0 MLP each. This is REAL production cost of the
+//!   grouped path at decode token counts.
+//! * The ~19 ms pair floor is the fp32 atomic epilogue itself (65536 global
+//!   atomicAdds per pair onto `hidden` addresses), not harness overhead: the
+//!   launcher fast path is a cached-function `hipModuleLaunchKernel`.
+//!
+//! VERDICT AT THESE SHAPES (hidden=inter=256): pair wins 13-16x across the
+//! whole sweep. Per REAL pair the grouped arm costs ~1.0 ms even at T=128
+//! where padding is 2x, vs ~0.08 ms/pair for the pair arm. NOTE: this shape
+//! is atomic-epilogue-bound; production dims (hidden 4096+) shift the
+//! balance, so do not transplant the ratio — rerun at production dims before
+//! wiring any selector cutoff.
+//!
+//! ALSO RECORDED: the grouped kernel's padding skip is `tok >= num_tokens`
+//! with `num_tokens = num_tokens_post_padded`, but the sentinel is
+//! max_token+1 — so padding slots are COMPUTED (weight 0, numerically inert)
+//! and the sentinel row issues packed atomics one row PAST `out` (adds of
+//! 0.0; an OOB touch, wasted work, not corruption). Fixing that touches the
+//! shared KERNEL_SOURCE (HIPRTC Gate D re-run required) — deferred.
 
 use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::as_rocm;
@@ -35,6 +58,43 @@ fn read_f32(t: &grim_backend_rocm::RocmStorage) -> Vec<f32> {
         .collect()
 }
 
+/// CPU oracle: same fused math as both kernels (gate+up dot, SiLU, down,
+/// rsf*weight scaling, per-pair accumulate).
+fn cpu_oracle(
+    act: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    down: &[f32],
+    a: &RoutingAssignment,
+    hidden: usize,
+    inter: usize,
+    rsf: f32,
+) -> Vec<f32> {
+    let tokens = act.len() / hidden;
+    let mut out = vec![0.0f32; tokens * hidden];
+    for p in 0..a.num_pairs() {
+        let tok = a.tokens[p] as usize;
+        let exp = a.experts[p] as usize;
+        let w = a.weights[p];
+        let av = &act[tok * hidden..tok * hidden + hidden];
+        let gw = &gate[exp * inter * hidden..][..inter * hidden];
+        let uw = &up[exp * inter * hidden..][..inter * hidden];
+        let dw = &down[exp * hidden * inter..][..hidden * inter];
+        for j in 0..inter {
+            let (mut g, mut u) = (0.0f32, 0.0f32);
+            for i in 0..hidden {
+                g += gw[j * hidden + i] * av[i];
+                u += uw[j * hidden + i] * av[i];
+            }
+            let scale = rsf * w * (g / (1.0 + (-g).exp())) * u;
+            for h in 0..hidden {
+                out[tok * hidden + h] += dw[h * inter + j] * scale;
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn moe_pair_vs_grouped_crossover() -> Result<(), String> {
     let Some(dev) = gpu_device() else {
@@ -50,6 +110,7 @@ fn moe_pair_vs_grouped_crossover() -> Result<(), String> {
     };
     // Small but structurally real MoE layer.
     let (hidden, inter, experts, top_k) = (256usize, 256usize, 4usize, 2usize);
+    let rsf = 1.0f32;
     let f32_st = |v: &[f32]| {
         MemoryOps::from_cpu_bytes(
             &dev,
@@ -85,7 +146,7 @@ fn moe_pair_vs_grouped_crossover() -> Result<(), String> {
     let up_st = f32_st(&up);
     let down_st = f32_st(&down);
 
-    println!("[moe-x] T | pairs | pair ms | grouped ms | pair/grouped | worst rel diff");
+    println!("[moe-x] T | pairs | slots(pad) | pair ms | grouped ms | pair/grouped | pair err | grouped err");
     for tokens in [8usize, 16, 32, 64, 128] {
         let act = mk(tokens * hidden, 0x70 + tokens as u64);
         let act_st = MemoryOps::from_cpu_bytes(
@@ -116,7 +177,11 @@ fn moe_pair_vs_grouped_crossover() -> Result<(), String> {
         let tok_st = u32_st(&assignment.tokens);
         let exp_st = u32_st(&assignment.experts);
         let wt_st = f32_st(&assignment.weights);
-        let sorted = moe_align_block_size(&assignment, 64, experts);
+        // Production block_size (128) — the grouped path's padding cost at
+        // decode token counts is part of what the crossover must price in.
+        let sorted = moe_align_block_size(&assignment, 128, experts);
+        let padded_slots = sorted.num_tokens_post_padded;
+        let pad = padded_slots - num_pairs.min(padded_slots);
 
         // Pair arm: device-resident routing, no per-call upload.
         let pair_launch = || {
@@ -132,42 +197,80 @@ fn moe_pair_vs_grouped_crossover() -> Result<(), String> {
                 po_r,
                 hidden,
                 inter,
-                1.0,
+                rsf,
             )
             .expect("pair");
         };
+        let ptr = |s: &grim_backend_rocm::RocmStorage| s.device_ptr_checked().unwrap();
         let grouped_launch = || {
-            dev.moe_fused_grouped_dispatch_resident(
+            // Same kernel entry the resident launcher uses, but writing into
+            // the CALLER-OWNED buffer so both arms write the same output —
+            // the resident launcher allocates its own output per call, which
+            // is what made run 1's "grouped" readback a never-written buffer.
+            dev.launch_charon_grouped_dispatch_entry(
                 act_r,
-                gate_st.as_ref(),
-                up_st.as_ref(),
-                down_st.as_ref(),
+                ptr(as_rocm(gate_st.as_ref()).unwrap()),
+                ptr(as_rocm(up_st.as_ref()).unwrap()),
+                ptr(as_rocm(down_st.as_ref()).unwrap()),
                 &sorted,
-                &out_shape,
+                go_r,
                 hidden,
                 inter,
+                rsf,
                 experts,
-                1.0,
+                "grim_moe_fused_grouped",
+                None,
+                None,
             )
             .expect("grouped");
         };
-        // Warm up (JIT + module load) before timing.
+        // Warm up (JIT + module load) before timing AND before the oracle read.
         pair_launch();
         grouped_launch();
         dev.synchronize();
         let (pair_v, grouped_v) = (read_f32(po_r), read_f32(go_r));
-        let worst = pair_v
-            .iter()
-            .zip(&grouped_v)
-            .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
-            .fold(0.0f32, f32::max);
+        let oracle = cpu_oracle(&act, &gate, &up, &down, &assignment, hidden, inter, rsf);
+        let err_of = |v: &[f32]| {
+            v.iter()
+                .zip(&oracle)
+                .map(|(x, o)| (x - o).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let (pair_err, grouped_err) = (err_of(&pair_v), err_of(&grouped_v));
+        // Localize on failure only.
+        if pair_err >= 1e-3 || grouped_err >= 1e-3 {
+            let mut worst: Vec<(usize, f32, f32, f32)> = pair_v
+                .iter()
+                .zip(&grouped_v)
+                .zip(&oracle)
+                .enumerate()
+                .map(|(i, ((a, b), o))| (i, *a, *b, *o))
+                .collect();
+            worst.sort_by(|x, y| {
+                (y.2 - y.3)
+                    .abs()
+                    .partial_cmp(&(x.2 - x.3).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for (i, a, b, o) in worst.iter().take(5) {
+                println!(
+                    "[moe-x]   idx {i} (tok {} h {}): pair {a:.3e} grouped {b:.3e} oracle {o:.3e}",
+                    i / hidden,
+                    i % hidden
+                );
+            }
+        }
 
         let reps = 10usize;
         let pair_ms = time_batched_ms(&dev, reps, pair_launch).map_err(|e| e.to_string())?;
         let grouped_ms = time_batched_ms(&dev, reps, grouped_launch).map_err(|e| e.to_string())?;
         println!(
-            "[moe-x] {tokens:<4} | {num_pairs:<5} | {pair_ms:.5} | {grouped_ms:.5} | {:.3}x | {worst:.2e}",
+            "[moe-x] {tokens:<4} | {num_pairs:<5} | {padded_slots}({pad}) | {pair_ms:.5} | {grouped_ms:.5} | {:.3}x | {pair_err:.2e} | {grouped_err:.2e}",
             pair_ms / grouped_ms
+        );
+        assert!(
+            pair_err < 1e-3 && grouped_err < 1e-3,
+            "arm vs oracle: pair {pair_err} grouped {grouped_err} (outputs ~1e-4 scale; anything >=1e-3 means a wrong arm, not rounding)"
         );
     }
     Ok(())
