@@ -47,6 +47,12 @@ const HIDDEN: usize = 256;
 const INTER: usize = 256;
 const EXPERTS: usize = 4;
 const TOP_K: usize = 2;
+fn as_rocm(b: &Box<dyn BackendStorage>) -> &RocmStorage { b.as_any().downcast_ref::<RocmStorage>().unwrap() }
+
+use grim_tensor::backend::BackendStorage;
+
+
+
 const IQ3S_ROW_BYTES: usize = 110; // 256 weights per row = 1 super-block
 const Q4K_ROW_BYTES: usize = 144;
 
@@ -95,8 +101,10 @@ fn unified_sort_decode_parity() -> Result<(), String> {
     let mut u_deq = Vec::new();
     let mut d_deq = Vec::new();
     for e in 0..EXPERTS {
-        let gb = bank_bytes(INTER * IQ3S_ROW_BYTES, 0xA0 + e as u64);
-        let ub = bank_bytes(INTER * IQ3S_ROW_BYTES, 0xB0 + e as u64);
+        let mut gb = bank_bytes(INTER * IQ3S_ROW_BYTES, 0xA0 + e as u64);
+        let mut ub = bank_bytes(INTER * IQ3S_ROW_BYTES, 0xB0 + e as u64);
+        for blk in gb.chunks_exact_mut(IQ3S_ROW_BYTES) { blk[0] = 0x00; blk[1] = 0x34; }
+        for blk in ub.chunks_exact_mut(IQ3S_ROW_BYTES) { blk[0] = 0x00; blk[1] = 0x34; }
         // Down: host-quantize random weights so the oracle is exact.
         let dw: Vec<f32> = (0..HIDDEN * INTER)
             .map(|i| (((i as u64).wrapping_mul(2654435761).wrapping_add((e as u64) * 97) >> 33) as f32 / u32::MAX as f32 - 0.5) * 0.25)
@@ -153,7 +161,6 @@ fn unified_sort_decode_parity() -> Result<(), String> {
     let exp_st = up_st(&assignment.experts);
     let wt_st = MemoryOps::from_cpu_bytes(dev, &w_bytes, &Shape::new(vec![num_pairs]), f32ty.clone()).unwrap();
 
-    fn as_rocm(b: &Box<dyn BackendStorage>) -> &RocmStorage { b.as_any().downcast_ref::<RocmStorage>().unwrap() }
     let block_size = 4usize;
 
     let launch = |out: &RocmStorage| -> Result<(), String> {
@@ -195,9 +202,304 @@ fn unified_sort_decode_parity() -> Result<(), String> {
             }
         }
     }
-    let max_err = run1.iter().zip(&oracle).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    println!("[unified] IQ3S/IQ3S/Q4K mixed-projection max abs err = {max_err:.3e}");
-    assert!(max_err < 1e-3, "unified mixed-projection parity: {max_err}");
+    let mut max_err = 0f32;
+    let mut saw_nan = false;
+    for (a, b) in run1.iter().zip(&oracle) {
+        if !a.is_finite() || !b.is_finite() { saw_nan = true; }
+        let d = match (a - b).abs() { x if x.is_finite() => x, _ => f32::INFINITY };
+        let rel = d / b.abs().max(1e-6);
+        if rel > max_err { max_err = rel; }
+    }
+    println!("[unified] IQ3S/IQ3S/Q4K mixed-projection max rel err = {max_err:.3e} (nan={saw_nan})");
+    assert!(!saw_nan && max_err < 1e-3, "unified mixed-projection parity: {max_err} nan={saw_nan}");
 
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Per-format sweep: decode parity for every format with a grim_quant host
+// oracle. Banks are deterministic pseudo-random bytes (decode-parity, no
+// encoder needed); the oracle is the host dequant of the SAME bytes. All
+// three projections ride the same format per row — the mixed-projection
+// contract is covered by the IQ3S/IQ3S/Q4K test above.
+// IQ1M is skipped with a recorded note (no host dequant_iq1m oracle yet).
+// ─────────────────────────────────────────────────────────────────────────
+
+fn fmt_row_bytes(fmt: UnifiedFmt) -> usize {
+    // hidden = 256 weights per row.
+    match fmt {
+        UnifiedFmt::Iq4Nl | UnifiedFmt::Q4_0 => 8 * 18,      // 144
+        UnifiedFmt::Iq4Xs => 136,
+        UnifiedFmt::Iq3Xxs => 98,
+        UnifiedFmt::Iq3S => 110,
+        UnifiedFmt::Iq2Xxs => 66,
+        UnifiedFmt::Iq2Xs => 74,
+        UnifiedFmt::Iq2S => 82,
+        UnifiedFmt::Iq1S => 50,
+        UnifiedFmt::Q2K => 84,
+        UnifiedFmt::Q3K => 110,
+        UnifiedFmt::Q4K => 144,
+        UnifiedFmt::Q5K => 176,
+        UnifiedFmt::Q6K => 210,
+        UnifiedFmt::Q4_1 => 8 * 20,                          // 160
+        UnifiedFmt::Q5_0 => 8 * 22,                          // 176
+        UnifiedFmt::Q5_1 => 8 * 24,                          // 192
+        UnifiedFmt::Q8_0 => 8 * 34,                          // 272
+        UnifiedFmt::Pq2_0 => 2 * 34,                         // 68 (128 w)
+        UnifiedFmt::Q2_0 | UnifiedFmt::GsqRco => 4 * 18,     // 72 (64 w)
+        UnifiedFmt::TreePie => 8 * 20,                       // 160
+        UnifiedFmt::Nutcracker => 16 * 9,                    // 144
+        UnifiedFmt::ScrubJay => 0,                           // planar
+        UnifiedFmt::Iq1M => 56,
+    }
+}
+
+/// f16 field offsets within one block, per format: (offsets to force to a
+/// finite 0.25). Random-byte banks would otherwise carry NaN/Inf f16 scales
+/// and the whole oracle would NaN out.
+fn fmt_f16_offsets(fmt: UnifiedFmt) -> &'static [usize] {
+    match fmt {
+        // d at 0; q4_1/q5_1 also dmin at 2.
+        UnifiedFmt::Iq4Nl | UnifiedFmt::Iq4Xs | UnifiedFmt::Iq3Xxs | UnifiedFmt::Iq3S
+        | UnifiedFmt::Iq2Xxs | UnifiedFmt::Iq2Xs | UnifiedFmt::Iq2S | UnifiedFmt::Iq1S
+        | UnifiedFmt::Q4_0 | UnifiedFmt::Q5_0 | UnifiedFmt::Q8_0 | UnifiedFmt::Pq2_0
+        | UnifiedFmt::Q2_0 | UnifiedFmt::GsqRco => &[0],
+        UnifiedFmt::Q4_1 | UnifiedFmt::Q5_1 => &[0, 2],
+        UnifiedFmt::Q2K => &[80, 82],
+        UnifiedFmt::Q3K => &[108],
+        // iq1m packs its f16 scale across sc16[0..4] nibbles: zero the field.
+        UnifiedFmt::Iq1M => &[48, 49, 50, 51, 52, 53, 54, 55],
+        UnifiedFmt::Q4K => &[0, 2],
+        UnifiedFmt::Q5K => &[0],
+        UnifiedFmt::Q6K => &[0],
+        // treepie/nutcracker/scrubjay carry no f16.
+        _ => &[],
+    }
+}
+
+/// Force every block's f16 header fields to finite 0.25 (f16 LE 0x00 0x34).
+fn sanitize_bank(fmt: UnifiedFmt, bytes: &mut [u8]) {
+    let bb = fmt.block_bytes() as usize;
+    let offs = fmt_f16_offsets(fmt);
+    for blk in bytes.chunks_exact_mut(bb) {
+        for &o in offs {
+            blk[o] = 0x00;
+            blk[o + 1] = 0x34;
+        }
+    }
+}
+
+fn fmt_oracle(fmt: UnifiedFmt, bytes: &[u8], n: usize) -> Option<Vec<f32>> {
+    match fmt {
+        UnifiedFmt::Iq4Nl => grim_quant::dequant_iq4nl(bytes, n).ok(),
+        UnifiedFmt::Iq4Xs => grim_quant::dequant_iq4xs(bytes, n).ok(),
+        UnifiedFmt::Iq3Xxs => grim_quant::dequant_iq3xxs(bytes, n).ok(),
+        UnifiedFmt::Iq3S => grim_quant::dequant_iq3s(bytes, n).ok(),
+        UnifiedFmt::Iq2Xxs => grim_quant::dequant_iq2xxs(bytes, n).ok(),
+        UnifiedFmt::Iq2Xs => grim_quant::dequant_iq2xs(bytes, n).ok(),
+        UnifiedFmt::Iq2S => grim_quant::dequant_iq2s(bytes, n).ok(),
+        UnifiedFmt::Iq1S => grim_quant::dequant_iq1s(bytes, n).ok(),
+        UnifiedFmt::Q2K => grim_quant::dequant_q2k(bytes, n).ok(),
+        UnifiedFmt::Q3K => grim_quant::dequant_q3k(bytes, n).ok(),
+        UnifiedFmt::Q4K => grim_quant::dequant_q4k(bytes, n).ok(),
+        UnifiedFmt::Q5K => grim_quant::dequant_q5k(bytes, n).ok(),
+        UnifiedFmt::Q6K => grim_quant::dequant_q6k(bytes, n).ok(),
+        UnifiedFmt::Q4_0 => grim_quant::dequant_q4_0(bytes, n).ok(),
+        UnifiedFmt::Q4_1 => grim_quant::dequant_q4_1(bytes, n).ok(),
+        UnifiedFmt::Q5_0 => grim_quant::dequant_q5_0(bytes, n).ok(),
+        UnifiedFmt::Q5_1 => grim_quant::dequant_q5_1(bytes, n).ok(),
+        UnifiedFmt::Q8_0 => grim_quant::dequant_q80(bytes, n).ok(),
+        UnifiedFmt::Pq2_0 => grim_quant::dequant_pq2_0(bytes, n).ok(),
+        UnifiedFmt::Q2_0 => grim_quant::dequant_q2_0(bytes, n).ok(),
+        UnifiedFmt::GsqRco => grim_quant::dequant_gsq_rco_3p5(bytes, n).ok(),
+        UnifiedFmt::TreePie => Some(grim_quant::tree_pie::dequant_tree_pie_bytes(bytes, n)),
+        UnifiedFmt::Nutcracker => grim_quant::dequant_nutcracker(bytes, n).ok(),
+        UnifiedFmt::ScrubJay => None, // planar: dedicated test below
+        UnifiedFmt::Iq1M => None,
+    }
+}
+
+#[test]
+fn unified_format_sweep_parity() -> Result<(), String> {
+    let Some(dev) = gpu_device() else { return Ok(()); };
+    let dev = &dev;
+    let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+    use grim_tensor::backend::BackendStorage;
+
+    let batch = 3usize;
+    let num_pairs = batch * TOP_K;
+    let block_size = 2usize;
+    let act: Vec<f32> = (0..batch * HIDDEN)
+        .map(|i| (((i as u64).wrapping_mul(40503) >> 20) as f32 / 1024.0 - 0.5) * 0.25)
+        .collect();
+
+    println!("[unified-sweep] fmt | max abs err");
+    let mut skipped = Vec::new();
+    for fmt in UnifiedFmt::ALL {
+        if let Ok(only) = std::env::var("UNIFIED_SWEEP_ONLY") {
+            let want = match only.as_str() {
+                "treepie" => Some(UnifiedFmt::TreePie),
+                "iq3s" => Some(UnifiedFmt::Iq3S),
+                _ => None,
+            };
+            if let Some(w) = want { if fmt != w { continue; } }
+        }
+        if fmt == UnifiedFmt::Iq1M {
+            skipped.push("Iq1M (no host dequant_iq1m oracle)");
+            continue;
+        }
+        if fmt == UnifiedFmt::ScrubJay {
+            continue; // planar: dedicated test
+        }
+        let rb = fmt_row_bytes(fmt);
+        assert_eq!(rb, fmt.block_bytes() as usize * (HIDDEN / fmt.block_elems() as usize));
+
+        let weights = INTER * HIDDEN;
+        #[allow(unused_variables)]
+        let mk_bank = |salt: u64| -> (Vec<u8>, Vec<f32>) {
+            let b = bank_bytes(rb * INTER, salt);
+            let o = fmt_oracle(fmt, &b, weights).expect("oracle exists");
+            (b, o)
+        };
+        let mk_finite = |salt: u64| -> (Vec<u8>, Vec<f32>) {
+            // K-quants: use the proven quantize->dequant pair (the raw-byte
+            // host dequant returned all-zero banks here; the mixed test
+            // proves the quant_q4k/dequant_q4k path end-to-end).
+            let (b, o) = match fmt {
+                UnifiedFmt::Q4K | UnifiedFmt::Q5K | UnifiedFmt::Q6K => {
+                    let dw: Vec<f32> = (0..weights)
+                        .map(|i| (((i as u64).wrapping_mul(2654435761).wrapping_add(salt) >> 33) as f32 / u32::MAX as f32 - 0.5) * 0.25)
+                        .collect();
+                    let q = match fmt {
+                        UnifiedFmt::Q4K => grim_quant::quant_q4k(&dw).unwrap(),
+                        UnifiedFmt::Q5K => grim_quant::quant_q5k(&dw).unwrap(),
+                        _ => grim_quant::quant_q6k(&dw).unwrap(),
+                    };
+                    let o = match fmt {
+                        UnifiedFmt::Q4K => grim_quant::dequant_q4k(&q, weights).unwrap(),
+                        UnifiedFmt::Q5K => grim_quant::dequant_q5k(&q, weights).unwrap(),
+                        _ => grim_quant::dequant_q6k(&q, weights).unwrap(),
+                    };
+                    (q, o)
+                }
+                _ => {
+                    let mut b = bank_bytes(rb * INTER, salt);
+                    sanitize_bank(fmt, &mut b);
+                    let o = fmt_oracle(fmt, &b, weights).expect("oracle exists");
+                    (b, o)
+                }
+            };
+            (b, o)
+        };
+        let (gb, g_or) = mk_finite(0x100 + fmt.id() as u64);
+        let (ub, u_or) = mk_finite(0x200 + fmt.id() as u64);
+        let (db, d_or) = mk_finite(0x300 + fmt.id() as u64);
+        let gate_banks: Vec<Box<dyn BackendStorage>> =
+            (0..EXPERTS).map(|_e| {
+                MemoryOps::from_cpu_bytes(dev, &gb, &Shape::new(vec![gb.len()]), u8ty.clone()).unwrap()
+            }).collect();
+        let up_banks: Vec<Box<dyn BackendStorage>> =
+            (0..EXPERTS).map(|_e| {
+                MemoryOps::from_cpu_bytes(dev, &ub, &Shape::new(vec![ub.len()]), u8ty.clone()).unwrap()
+            }).collect();
+        let down_banks: Vec<Box<dyn BackendStorage>> =
+            (0..EXPERTS).map(|_e| {
+                MemoryOps::from_cpu_bytes(dev, &db, &Shape::new(vec![db.len()]), u8ty.clone()).unwrap()
+            }).collect();
+        {
+            let g0 = gate_banks[0].as_any().downcast_ref::<RocmStorage>().unwrap();
+            let back: Vec<u8> = g0.copy_to_host().unwrap();
+            let nz = back.iter().filter(|b| **b != 0).count();
+            println!("[unified-sweep]   bank check: {}/{} bytes nonzero, first 8 {:?}", nz, back.len(), &back[..8.min(back.len())]);
+        }
+        let ptrs = |banks: &[Box<dyn BackendStorage>]| -> Box<dyn BackendStorage> {
+            u64_ptr_storage(dev, &banks.iter()
+                .map(|b| b.as_any().downcast_ref::<RocmStorage>().unwrap().device_ptr_checked().unwrap())
+                .collect::<Vec<_>>())
+        };
+        let (gate_ptrs, up_ptrs, down_ptrs) = (ptrs(&gate_banks), ptrs(&up_banks), ptrs(&down_banks));
+
+        let act_st = MemoryOps::from_cpu_bytes(dev,
+            unsafe { std::slice::from_raw_parts(act.as_ptr() as *const u8, act.len() * 4) },
+            &Shape::new(vec![batch, HIDDEN]), f32ty.clone()).map_err(|e| e.to_string())?;
+        let out_st = MemoryOps::alloc_storage(dev, &Shape::new(vec![batch, HIDDEN]), f32ty.clone())
+            .map_err(|e| e.to_string())?;
+        let assignment = RoutingAssignment {
+            tokens: (0..num_pairs).map(|p| (p / TOP_K) as u32).collect(),
+            experts: (0..num_pairs).map(|p| (p % EXPERTS) as u32).collect(),
+            weights: vec![0.5f32; num_pairs],
+        };
+        let up_st = |v: &[u32]| {
+            let mut b = Vec::with_capacity(v.len() * 4);
+            for x in v { b.extend_from_slice(&x.to_le_bytes()); }
+            MemoryOps::from_cpu_bytes(dev, &b, &Shape::new(vec![v.len()]),
+                DType { arith: ArithType::U32, storage: Storage::Native }).unwrap()
+        };
+        let w_bytes: Vec<u8> = assignment.weights.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let tok_st = up_st(&assignment.tokens);
+        let exp_st = up_st(&assignment.experts);
+        let wt_st = MemoryOps::from_cpu_bytes(dev, &w_bytes, &Shape::new(vec![num_pairs]), f32ty.clone()).unwrap();
+
+        dev.moe_fused_grouped_unified_zeroed(
+            as_rocm(&act_st), as_rocm(&gate_ptrs), as_rocm(&up_ptrs), as_rocm(&down_ptrs),
+            as_rocm(&tok_st), as_rocm(&exp_st), as_rocm(&wt_st),
+            num_pairs, as_rocm(&out_st),
+            HIDDEN, INTER, EXPERTS, batch, block_size,
+            fmt, fmt, fmt, rb, rb, rb, 1.0,
+        ).map_err(|e| e.to_string())?;
+        dev.synchronize();
+        let got = read_f32(as_rocm(&out_st));
+
+        let mut oracle = vec![0f32; batch * HIDDEN];
+        for p in 0..num_pairs {
+            let (t, e, w) = (assignment.tokens[p] as usize, assignment.experts[p] as usize, assignment.weights[p]);
+            let _ = e;
+            for j in 0..INTER {
+                let (mut g, mut u) = (0f32, 0f32);
+                for i in 0..HIDDEN {
+                    g += g_or[j * HIDDEN + i] * act[t * HIDDEN + i];
+                    u += u_or[j * HIDDEN + i] * act[t * HIDDEN + i];
+                }
+                let silu = g / (1.0 + (-g).exp());
+                for h in 0..HIDDEN {
+                    oracle[t * HIDDEN + h] += w * silu * u * d_or[h * INTER + j];
+                }
+            }
+        }
+        // NaN-proof metric: NaN oracle/gpu values must FAIL, not vanish in
+        // f32::max(0, NaN) = 0.0 (the vacuous-green trap).
+        let mut max_err = 0f32;
+        let mut saw_nan = false;
+        for (a, b) in got.iter().zip(&oracle) {
+            if !a.is_finite() || !b.is_finite() { saw_nan = true; }
+            if b.abs() < 1e-30 { continue; } // denormal zone: not decidable
+
+            // Relative: banks from raw scale bytes reach |w| ~ 1e3 and dots
+            // ~1e6, so absolute thresholds are meaningless here.
+            let d = match (a - b).abs() { x if x.is_finite() => x, _ => f32::INFINITY };
+            let rel = d / b.abs().max(1e-6);
+            if rel > max_err { max_err = rel; }
+        }
+        let nonzero = got.iter().filter(|v| v.abs() > 0.0).count();
+        let onc = oracle.iter().filter(|v| v.abs() > 0.0).count();
+        println!("[unified-sweep] {:?} | err {max_err:.3e} | gpu nonzero {nonzero}/{} | oracle nonzero {onc}/{} | gpu[0..3] {:?} oracle[0..3] {:?}",
+            fmt, got.len(), oracle.len(), &got[..3], &oracle[..3]);
+        if max_err >= 1e-3 {
+            let mut shown = 0;
+            for (i, (a, b)) in got.iter().zip(&oracle).enumerate() {
+                if (*a - *b).abs() >= 1e-3 {
+                    println!("[unified-sweep]   idx {i} (tok {} h {}): gpu {a:.4e} oracle {b:.4e}", i / HIDDEN, i % HIDDEN);
+                    shown += 1;
+                    if shown >= 6 { break; }
+                }
+            }
+        }
+        assert!(!saw_nan, "fmt {:?} produced non-finite values (oracle bytes must decode finite)", fmt);
+        assert!(max_err < 2e-3, "fmt {:?} parity err {max_err}", fmt);
+    }
+    for s in &skipped {
+        println!("[unified-sweep] SKIPPED {s}");
+    }
     Ok(())
 }
