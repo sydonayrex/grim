@@ -122,7 +122,10 @@ impl RocmDevice {
         let mut se = se_ptr as *mut c_void;
         let mut sw = sw_ptr as *mut c_void;
         let mut pl = plan_ptr as *mut c_void;
-        self.launch_compute_kernel(
+        // Dynamic LDS: the route's smem histogram is num_experts words — the
+        // size MUST be passed at launch (unsized dynamic LDS page-faults; the
+        // kq_native launcher comment is the standing warning).
+        self.launch_compute_kernel_with_solution(
             "grim_charon_u_route",
             HipDim3::new(1, 1, 1),
             HipDim3::new(512, 1, 1),
@@ -131,6 +134,8 @@ impl RocmDevice {
                 arg(&mut np), arg(&mut ne), arg(&mut nrt), arg(&mut bs), arg(&mut ms),
                 arg(&mut st), arg(&mut se), arg(&mut sw), arg(&mut pl),
             ],
+            None,
+            num_experts * std::mem::size_of::<u32>(),
         )?;
 
         // 2. Decode. Worst-case grid; blocks past the device total exit.
@@ -184,7 +189,7 @@ impl RocmDevice {
         let mut rsf = routed_scaling_factor;
         let mut det_i: i32 = if det { 1 } else { 0 };
         let mut po_ptr_v = pair_out_ptr.unwrap_or(0) as *mut c_void;
-        self.launch_compute_kernel(
+        self.launch_compute_kernel_with_solution(
             "grim_moe_fused_grouped_unified",
             HipDim3::new(worst_blocks, 1, 1),
             HipDim3::new(256, 1, 1),
@@ -200,6 +205,8 @@ impl RocmDevice {
                 arg(&mut det_i),
                 arg(&mut po_ptr_v),
             ],
+            None,
+            bs_eff * inter * std::mem::size_of::<f32>(),
         )?;
         // DETERMINISTIC epilogue: fixed-order slot reduce (nanoattention
         // audit — a reassociated float combine flipped MoE picks).

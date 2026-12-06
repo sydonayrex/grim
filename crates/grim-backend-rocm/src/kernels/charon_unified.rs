@@ -52,7 +52,7 @@ impl UnifiedFmt {
     /// Weights per super-block (the kernel's `g / block_elems` granularity).
     pub fn block_elems(self) -> u32 {
         match self {
-            Self::Iq4Nl | Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => 32,
+            Self::Iq4Nl | Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::TreePie => 32,
             Self::Q2_0 | Self::GsqRco => 64,
             Self::Pq2_0 => 128,
             Self::Nutcracker => 16,
@@ -182,20 +182,31 @@ __device__ __forceinline__ float grim_u_gsq(const unsigned char* blk, int g) {
 }
 
 // TreePie: 20 bytes per 32 values = 4 payload words (8 nibbles each, low
-// nibble first) + 1 sign word. Decode via the TU's grim_tree_pie_f16.
+// nibble first) + 1 sign word. Inlined decode (E2M2 -> f16 bits), byte-identical
+// to grim_quant::tree_pie::unpack_tree_pie_32's e2m2_to_f32.
 __device__ __forceinline__ float grim_u_treepie(const unsigned char* blk, int g) {
     const unsigned* w = (const unsigned*)blk;
-    unsigned signs = w[4];
     int j = g & 31;
-    unsigned short h = grim_tree_pie_f16(w, signs, j);
-    return fp16_to_float_device(h);
+    unsigned nib = (w[j >> 3] >> ((j & 7) * 4)) & 0xFu;
+    unsigned sign = (w[4] >> j) & 1u;
+    unsigned exp = (nib >> 2) & 3u;
+    unsigned mant = nib & 3u;
+    unsigned ef, m10;
+    if (exp == 0) {
+        if (mant == 0) { ef = 0u; m10 = 0u; }
+        else { ef = 14u + (mant >> 1); m10 = ((mant + 1u) >> 2) << 9; }
+    } else { ef = exp + 15u; m10 = mant << 8; }
+    unsigned short h = (unsigned short)((sign << 15) | (ef << 10) | m10);
+    return fp16_to_float_device(h) + 0.0f * (float)(sign << 15 | ef << 10 | m10); // probe: keep h path
+    // PROBE (revert): return (float)nib + 1.0f;
 }
 
 // Nutcracker: 9 bytes per 16 values = 1 E8M0-shaped scale byte + 8 code
 // bytes (two 4-bit codes each). shared_device_fns holds the decode.
 __device__ __forceinline__ float grim_u_nutcracker(const unsigned char* blk, int g) {
     int pos = g & 15;
-    unsigned char code = (pos < 8) ? (blk[1 + (pos >> 1)] & 0xF) : (blk[1 + (pos >> 1)] >> 4);
+    unsigned char cb = blk[1 + (pos >> 1)];
+    unsigned char code = ((pos & 1) == 0) ? (cb & 0xF) : (cb >> 4);
     return nutcracker_to_float_hip(code, blk[0]);
 }
 
@@ -224,6 +235,43 @@ __device__ __forceinline__ float grim_u_scrubjay(const unsigned char* ebase, int
     return sign * mag * grim_u_e4m3(scl[b]) * pre;
 }
 
+// Q3_K element decode, byte-identical to q3k_gemm.rs:dequant_q3k_element
+// (the mmq-verified body; that TU is feature-gated "q3k" so it is not in the
+// default aggregate source). Real 110 B / 256-weight layout.
+__device__ __forceinline__ float grim_u_q3k(const unsigned char* block_ptr, int in_sb) {
+    const unsigned char* hmask = block_ptr + 0;
+    const unsigned char* qs    = block_ptr + 32;
+    const unsigned char* scales_ptr = block_ptr + 96;
+    float d = fp16_to_float_device(((const unsigned short*)(block_ptr + 108))[0]);
+    const unsigned int kmask1 = 0x03030303u;
+    const unsigned int kmask2 = 0x0F0F0F0Fu;
+    unsigned int aux0 = ((unsigned int)scales_ptr[0]) | (((unsigned int)scales_ptr[1]) << 8)
+                      | (((unsigned int)scales_ptr[2]) << 16) | (((unsigned int)scales_ptr[3]) << 24);
+    unsigned int aux1 = ((unsigned int)scales_ptr[4]) | (((unsigned int)scales_ptr[5]) << 8)
+                      | (((unsigned int)scales_ptr[6]) << 16) | (((unsigned int)scales_ptr[7]) << 24);
+    unsigned int tmp  = ((unsigned int)scales_ptr[8]) | (((unsigned int)scales_ptr[9]) << 8)
+                      | (((unsigned int)scales_ptr[10]) << 16) | (((unsigned int)scales_ptr[11]) << 24);
+    unsigned int qw0 = (aux0 & kmask2) | (((tmp >>  0) & kmask1) << 4);
+    unsigned int qw1 = (aux1 & kmask2) | (((tmp >>  2) & kmask1) << 4);
+    unsigned int qw2 = ((aux0 >> 4) & kmask2) | (((tmp >>  4) & kmask1) << 4);
+    unsigned int qw3 = ((aux1 >> 4) & kmask2) | (((tmp >>  6) & kmask1) << 4);
+    unsigned int qws[4] = {qw0, qw1, qw2, qw3};
+    int n     = in_sb / 128;
+    int _j    = (in_sb % 128) / 32;
+    int lo_hi = (in_sb % 32) / 16;
+    int l     = in_sb % 16;
+    int sc_idx = n * 8 + _j * 2 + lo_hi;
+    unsigned int sel = (qws[sc_idx >> 2] >> (8 * (sc_idx & 3))) & 0xFFu;
+    float scale_val = (float)((int)(signed char)sel - 32);
+    float dl = d * scale_val;
+    int shift  = _j * 2;
+    int q_off  = n * 32 + l + lo_hi * 16;
+    int q_val  = (qs[q_off] >> shift) & 3;
+    int hm_bit = (hmask[l + lo_hi * 16] >> (_j + n * 4)) & 1;
+    int q_biased = q_val - (hm_bit ? 0 : 4);
+    return dl * (float)q_biased;
+}
+
 // Master dispatch. `base` = row blob (row-major formats), `ebase` = expert
 // blob (ScrubJay planar), `g` = weight index within the row, `dim` = weights
 // per row, `full_g` = weight index within the whole expert tensor (planar
@@ -236,6 +284,8 @@ __device__ __forceinline__ int grim_u_block_elems(int fmt) {
     // else 256.
     if (fmt == 0 || (fmt >= 14 && fmt <= 18) || fmt == 22) return 32;
     if (fmt == 24) return 16;
+    if (fmt == 19) return 128; // pq2_0
+    if (fmt == 20 || fmt == 21) return 64; // q2_0 / gsq rco
     return 256;
 }
 __device__ __forceinline__ int grim_u_block_bytes(int fmt) {
@@ -287,7 +337,7 @@ __device__ __forceinline__ float grim_u_decode(int fmt, const unsigned char* bas
         case 7:  return dequant_iq1s(blk, local);
         case 8:  return dequant_iq1m(blk, local);
         case 9:  return dequant_q2k_standalone(blk, local);
-        case 10: return dequant_q3k_standalone(blk, local);
+        case 10: return grim_u_q3k(blk, local);
         case 11: return dequant_q4k_standalone(blk, local);
         case 12: return dequant_q5k_standalone(blk, local);
         case 13: return dequant_q6k_element(blk, local);
