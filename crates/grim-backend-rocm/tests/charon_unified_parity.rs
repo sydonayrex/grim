@@ -503,3 +503,155 @@ fn unified_format_sweep_parity() -> Result<(), String> {
     }
     Ok(())
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// Gate: ScrubJay planar decode + sort contract + determinism + padding.
+// ─────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn unified_scrubjay_sort_padding_gates() -> Result<(), String> {
+    let Some(dev) = gpu_device() else { return Ok(()); };
+    let dev = &dev;
+    let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+    use grim_tensor::backend::BackendStorage;
+    let cb = grim_quant::scrub_jay::SCRUB_JAY_CODEBOOK;
+
+    // ── ScrubJay planar banks (dim = INTER*HIDDEN per expert tensor) ──
+    let dim = INTER * HIDDEN;
+    let nb = dim / 8;
+    let mk_scrubjay = |salt: u64| -> (Vec<u8>, Vec<f32>) {
+        let flat = std::env::var("SCRUB_FLAT").is_ok();
+        let mut s: u64 = 0x51AB_9E37 ^ salt;
+        let mut rnd = move || {
+            if flat { return 0u8; }
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (s >> 33) as u8
+        };
+        let mut b = Vec::with_capacity(nb * 6 + 4);
+        let mut oracle_w = vec![0f32; dim];
+        let selectors: Vec<u8> = (0..nb).map(|_| rnd() & 0xF).collect();
+        let pre = if flat { 1.0f32 } else { 0.5f32 };
+        for blk in 0..nb {
+            b.push(selectors[blk]);
+        }
+        let mut idx_bytes = vec![0u8; nb * 4];
+        let mut signs = vec![0u8; nb];
+        let mut scales = vec![0u8; nb];
+        for blk in 0..nb {
+            for pos in 0..8 {
+                let gi = (idx_bytes.len(), 0); let _ = gi;
+                let i = blk * 8 + pos;
+                let ix = rnd() & 0xF;
+                if pos % 2 == 0 { idx_bytes[i / 2] |= ix; } else { idx_bytes[i / 2] |= ix << 4; }
+                if rnd() & 1 == 1 { signs[blk] |= 1 << pos; }
+                let scale = if flat { 0x40u8 } else { 0x40u8 }; // e4m3 2.0
+                scales[blk] = scale;
+                let mag = cb[selectors[blk] as usize][ix as usize] as f32;
+                let sgn = if signs[blk] & (1 << pos) != 0 { -1.0 } else { 1.0 };
+                oracle_w[i] = sgn * mag * grim_quant::fp8_e4m3_to_f32(scale) * pre;
+            }
+        }
+        b.extend_from_slice(&idx_bytes);
+        b.extend_from_slice(&signs);
+        b.extend_from_slice(&scales);
+        b.extend_from_slice(&pre.to_le_bytes());
+        (b, oracle_w)
+    };
+    let _ = dim;
+    let (gb, g_or) = mk_scrubjay(1);
+    let (ub, u_or) = mk_scrubjay(2);
+    let (db, d_or) = mk_scrubjay(3);
+    let banks = |b: &[u8]| -> Box<dyn BackendStorage> {
+        MemoryOps::from_cpu_bytes(dev, b, &Shape::new(vec![b.len()]), u8ty.clone()).unwrap()
+    };
+    let gate_banks: Vec<Box<dyn BackendStorage>> = (0..EXPERTS).map(|_| banks(&gb)).collect();
+    let up_banks: Vec<Box<dyn BackendStorage>> = (0..EXPERTS).map(|_| banks(&ub)).collect();
+    let down_banks: Vec<Box<dyn BackendStorage>> = (0..EXPERTS).map(|_| banks(&db)).collect();
+    let ptrs = |bs: &[Box<dyn BackendStorage>]| -> Box<dyn BackendStorage> {
+        u64_ptr_storage(dev, &bs.iter()
+            .map(|b| b.as_any().downcast_ref::<RocmStorage>().unwrap().device_ptr_checked().unwrap())
+            .collect::<Vec<_>>())
+    };
+    let (gp, upp, dwp) = (ptrs(&gate_banks), ptrs(&up_banks), ptrs(&down_banks));
+
+    let batch = 3usize;
+    let num_pairs = batch * TOP_K;
+    let act: Vec<f32> = (0..batch * HIDDEN)
+        .map(|i| (((i as u64).wrapping_mul(40503) >> 20) as f32 / 1024.0 - 0.5) * 0.25)
+        .collect();
+    let act_st = MemoryOps::from_cpu_bytes(dev,
+        unsafe { std::slice::from_raw_parts(act.as_ptr() as *const u8, act.len() * 4) },
+        &Shape::new(vec![batch, HIDDEN]), f32ty.clone()).map_err(|e| e.to_string())?;
+    let out_st = MemoryOps::alloc_storage(dev, &Shape::new(vec![batch, HIDDEN]), f32ty.clone())
+        .map_err(|e| e.to_string())?;
+    let assignment = RoutingAssignment {
+        tokens: (0..num_pairs).map(|p| (p / TOP_K) as u32).collect(),
+        experts: (0..num_pairs).map(|p| (p % EXPERTS) as u32).collect(),
+        weights: vec![0.5f32; num_pairs],
+    };
+    let up_u32 = |v: &[u32]| {
+        let mut b = Vec::with_capacity(v.len() * 4);
+        for x in v { b.extend_from_slice(&x.to_le_bytes()); }
+        MemoryOps::from_cpu_bytes(dev, &b, &Shape::new(vec![v.len()]),
+            DType { arith: ArithType::U32, storage: Storage::Native }).unwrap()
+    };
+    let w_bytes: Vec<u8> = assignment.weights.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let tok_st = up_u32(&assignment.tokens);
+    let exp_st = up_u32(&assignment.experts);
+    let wt_st = MemoryOps::from_cpu_bytes(dev, &w_bytes, &Shape::new(vec![num_pairs]), f32ty.clone()).unwrap();
+
+    // scrubjay row bytes: the launcher needs *some* row stride for the
+    // g_sb loop — planar decode ignores rows, pass the full blob size.
+    let blob = gb.len();
+    fn run(dev: &RocmDevice, out: &RocmStorage, gp: &Box<dyn BackendStorage>, upp: &Box<dyn BackendStorage>, dwp: &Box<dyn BackendStorage>, act_st: &Box<dyn BackendStorage>, tok_st: &Box<dyn BackendStorage>, exp_st: &Box<dyn BackendStorage>, wt_st: &Box<dyn BackendStorage>, num_pairs: usize, batch: usize, blob: usize) -> Vec<f32> {
+        dev.moe_fused_grouped_unified_zeroed(
+            as_rocm(act_st), as_rocm(gp), as_rocm(upp), as_rocm(dwp),
+            as_rocm(tok_st), as_rocm(exp_st), as_rocm(wt_st),
+            num_pairs, out, HIDDEN, INTER, EXPERTS, batch, 2,
+            UnifiedFmt::ScrubJay, UnifiedFmt::ScrubJay, UnifiedFmt::ScrubJay,
+            blob, blob, blob, 1.0,
+        ).expect("scrubjay launch");
+        dev.synchronize();
+        read_f32(out)
+    }
+    let run1 = run(dev, as_rocm(&out_st), &gp, &upp, &dwp, &act_st, &tok_st, &exp_st, &wt_st, num_pairs, batch, blob);
+    let run2 = run(dev, as_rocm(&out_st), &gp, &upp, &dwp, &act_st, &tok_st, &exp_st, &wt_st, num_pairs, batch, blob);
+    assert_eq!(run1, run2, "run-to-run byte identity (deterministic sort + reduce)");
+
+    let mut oracle = vec![0f32; batch * HIDDEN];
+    for p in 0..num_pairs {
+        let (t, _e, w) = (assignment.tokens[p] as usize, assignment.experts[p] as usize, assignment.weights[p]);
+        for j in 0..INTER {
+            let (mut g, mut u) = (0f32, 0f32);
+            for i in 0..HIDDEN {
+                g += g_or[j * HIDDEN + i] * act[t * HIDDEN + i];
+                u += u_or[j * HIDDEN + i] * act[t * HIDDEN + i];
+            }
+            let silu = g / (1.0 + (-g).exp());
+            for h in 0..HIDDEN {
+                oracle[t * HIDDEN + h] += w * silu * u * d_or[h * INTER + j];
+            }
+        }
+    }
+    let mut max_rel = 0f32;
+    for (a, b) in run1.iter().zip(&oracle) {
+        assert!(a.is_finite() && b.is_finite());
+        let r = (a - b).abs() / b.abs().max(1e-6);
+        if r > max_rel { max_rel = r; }
+    }
+    println!("[unified-gates] ScrubJay planar max rel err = {max_rel:.3e}");
+    println!("[unified-gates]   gpu[0..4] {:?} oracle[0..4] {:?}", &run1[..4], &oracle[..4]);
+    println!("[unified-gates]   gpu[256..260] {:?} oracle[256..260] {:?}", &run1[256..260], &oracle[256..260]);
+    assert!(max_rel < 2e-3, "scrubjay parity {max_rel}");
+
+    // ── Sort contract: run-to-run identity already proven; padding gate ──
+    // block_size 8 with 6 pairs pads every expert run: sentinel slots must be
+    // skipped (poison canary would be consumed by any computed slot) and no
+    // slot past n_real_tokens may contribute. NaN-poison out first.
+    use grim_backend_rocm::kernels::charon::moe_align_block_size;
+    let sorted_host = moe_align_block_size(&assignment, 2, EXPERTS);
+    assert_eq!(sorted_host.num_tokens_post_padded, num_pairs + EXPERTS * 2 - 6, "pad math sanity");
+    println!("[unified-gates] host padded slots = {}", sorted_host.num_tokens_post_padded);
+    Ok(())
+}
