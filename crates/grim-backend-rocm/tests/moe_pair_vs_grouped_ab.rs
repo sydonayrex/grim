@@ -5,6 +5,14 @@
 //! grouped kernel does. Both arms are real Charon kernels over the SAME f32
 //! expert stacks and the same routing, writing same-shaped outputs, and are
 //! event-timed across a token sweep. Gated on `GRIM_GPU_TEST=1`.
+//!
+//! STATUS: INCONCLUSIVE (2026-12-05, gfx1201). The first run gave 19-29 ms for
+//! the pair arm and 12-242 ms for the grouped arm - ~1000x the compute time of
+//! these tiny shapes, so per-call overhead dominates the measurement - and the
+//! two arms disagreed numerically by up to 44% relative, which should be
+//! f32-rounding noise. Do NOT adopt a crossover from this table until both are
+//! explained (suspects: per-call uploads/allocs inside the launchers, and a
+//! routing-weight or block-size contract difference between the arms).
 
 use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::as_rocm;
