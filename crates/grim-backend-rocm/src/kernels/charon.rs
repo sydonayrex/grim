@@ -3422,8 +3422,16 @@ pub enum CharonVariant {
 /// Only `LargeGroupPrefill` (the compute-bound, many-tokens-per-expert regime where tensor-core tiling pays) resolves to the WMMA grouped.
 pub fn grouped_dispatch_entry(variant: CharonVariant) -> &'static str {
     match variant {
-        CharonVariant::SmallBatchDecode | CharonVariant::HighSkew => "grim_moe_fused_grouped",
-        CharonVariant::LargeGroupPrefill => "grim_moe_fused_grouped_wmma",
+        // Large-group prefill is served by the segment GEMM pipeline at the
+        // model layer (`moe_dequant_gemm_prefill_into`: gather rows -> real
+        // WMMA/MMQ/tile dispatch per expert segment -> SiLU -> down GEMM ->
+        // scatter/reduce), so Charon's grouped kernel is only the in-kernel
+        // fallback for every variant. The former `grim_moe_fused_grouped_wmma`
+        // target is a correct-but-wasteful reference (one 16x16x16 mma per
+        // scalar dot, 4096-float per-thread act array) and is NOT selectable.
+        CharonVariant::SmallBatchDecode
+        | CharonVariant::HighSkew
+        | CharonVariant::LargeGroupPrefill => "grim_moe_fused_grouped",
     }
 }
 

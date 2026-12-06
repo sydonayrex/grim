@@ -338,11 +338,35 @@ fn run_case(fmt: MmqFormat, m: usize, n: usize, k: usize, seed: u64) -> Result<(
     Ok(())
 }
 
-const FORMATS: &[MmqFormat] = &MmqFormat::ALL;
+/// Formats under test: every format, or the comma-separated tags in
+/// `GRIM_ORACLE_FORMATS`. A scoped change (e.g. one new tile variant over
+/// unchanged unpack code) is validated on a representative subset instead of
+/// re-running the whole matrix.
+fn formats() -> Vec<MmqFormat> {
+    match std::env::var("GRIM_ORACLE_FORMATS") {
+        Ok(list) => {
+            let wanted: Vec<&str> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let selected: Vec<MmqFormat> = MmqFormat::ALL
+                .into_iter()
+                .filter(|f| wanted.iter().any(|w| *w == f.tag()))
+                .collect();
+            assert!(
+                !selected.is_empty(),
+                "GRIM_ORACLE_FORMATS={list:?} matched no format tag"
+            );
+            selected
+        }
+        Err(_) => MmqFormat::ALL.to_vec(),
+    }
+}
 
 #[test]
 fn mmq_rdna_matches_host_oracle_all_formats() -> Result<(), String> {
-    for (i, fmt) in FORMATS.iter().enumerate() {
+    for (i, fmt) in formats().iter().enumerate() {
         for (m, n, k) in [(1usize, 64usize, 256usize), (2, 64, 256), (5, 64, 256), (33, 64, 256)] {
             run_case(*fmt, m, n, k, 0x51D0 + i as u64)?;
         }
@@ -375,7 +399,7 @@ fn mmq_rdna_handles_n_and_k_tails() -> Result<(), String> {
 /// Every format through the 128x128 tile (selected at m >= 256, n >= 128).
 #[test]
 fn mmq_rdna_128x128_tile_all_formats() -> Result<(), String> {
-    for (i, fmt) in FORMATS.iter().enumerate() {
+    for (i, fmt) in formats().iter().enumerate() {
         let k = if fmt.block_elems() == 32 { 288 } else { 512 };
         run_case(*fmt, 257, 128, k, 0x1280 + i as u64)?;
     }

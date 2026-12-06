@@ -145,3 +145,76 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod splitk_tests {
+    use crate::*;
+    use grim_tensor::dtype::ArithType;
+    use grim_tensor::{DType, MemoryOps, Shape, Storage};
+
+    /// The hand-tuned K-partial tile plus the reduction must equal the single
+    /// hand-tuned GEMM. Splitting changes only the summation order.
+    #[test]
+    fn split_k_f32_matches_single_gemm() {
+        if !crate::device::util::gpu_test_enabled() {
+            return;
+        }
+        let Some(dev) = crate::device::util::require_gpu_device() else {
+            return;
+        };
+        let (m, n, k) = (8usize, 256usize, 1024usize);
+        let f32ty = DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        };
+        let a_host: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.125).collect();
+        let b_host: Vec<f32> = (0..n * k).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+        let a_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            unsafe { std::slice::from_raw_parts(a_host.as_ptr() as *const u8, a_host.len() * 4) },
+            &Shape::new(vec![m, k]),
+            f32ty.clone(),
+        )
+        .unwrap();
+        let b_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            unsafe { std::slice::from_raw_parts(b_host.as_ptr() as *const u8, b_host.len() * 4) },
+            &Shape::new(vec![n, k]),
+            f32ty.clone(),
+        )
+        .unwrap();
+        let single = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m, n]), f32ty.clone()).unwrap();
+        let split_out = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m, n]), f32ty.clone()).unwrap();
+        let splits = 4usize;
+        let partials = MemoryOps::alloc_storage(&dev, &Shape::new(vec![splits, m, n]), f32ty.clone()).unwrap();
+        let (a_r, b_r) = (as_rocm(a_st.as_ref()).unwrap(), as_rocm(b_st.as_ref()).unwrap());
+        let (s_r, o_r, p_r) = (
+            as_rocm(single.as_ref()).unwrap(),
+            as_rocm(split_out.as_ref()).unwrap(),
+            as_rocm(partials.as_ref()).unwrap(),
+        );
+
+        dev.launch_f32_tiled_batched_gemm(a_r, b_r, s_r, m, n, k, 1, 0, 0, 0)
+            .unwrap();
+        dev.launch_f32_splitk_partial(a_r, b_r, p_r, m, n, k, k / splits, splits)
+            .unwrap();
+        dev.launch_split_k_reduction(p_r, o_r, m, n, splits as u32)
+            .unwrap();
+        dev.synchronize();
+
+        let read = |t: &crate::memory::storage::RocmStorage| -> Vec<f32> {
+            t.copy_to_host()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let (want, got) = (read(s_r), read(o_r));
+        let worst = want
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+            .fold(0.0f32, f32::max);
+        assert!(worst <= 1e-5, "split-K disagrees with the single GEMM: {worst:.3e}");
+    }
+}
