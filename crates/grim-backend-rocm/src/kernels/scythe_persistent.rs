@@ -108,7 +108,10 @@ struct __align__(32) kda_task_descriptor_t {
 
 // The forward-declared Charon kernel (defined in charon.rs's KERNEL_SOURCE).
 // One persistent kernel dispatch wave calls this inline for opcode=6 - no separate hipLaunchKernel, per.
-extern "C" __device__ void grim_moe_fused_grouped_device(
+// The declaration MUST match the definition exactly (15 parameters, C++
+// linkage): a shorter `extern "C"` declaration used to bind the call to an
+// undefined overload instead of the real function.
+__device__ void grim_moe_fused_grouped_device(
     const float* activations,
     const float* expert_gate_w,
     const float* expert_up_w,
@@ -118,7 +121,9 @@ extern "C" __device__ void grim_moe_fused_grouped_device(
     const float* sorted_weights,
     float* out,
     int hidden, int inter, int num_tokens, int block_size,
-    float routed_scaling_factor);
+    float routed_scaling_factor,
+    float* stash_hg,
+    float* stash_hu);
 
 // ──────────────────────────────────────────────────────────────────────── grim_scythe_persistent_dispatch - the persistent dispatch-loop kernel.
 // One wave of this kernel is launched per CU (or per persistent wave, per the.
@@ -277,7 +282,8 @@ extern "C" __global__ void grim_scythe_persistent_dispatch(
                     out,
                     (int)moe->hidden, (int)moe->inter,
                     (int)moe->num_tokens, (int)moe->block_size,
-                    moe->routed_scaling_factor);
+                    moe->routed_scaling_factor,
+                    nullptr, nullptr);
             } else {
                 if (threadIdx.x == 0) atomicExch((unsigned int*)&desc->status, ST_ERROR);
             }
