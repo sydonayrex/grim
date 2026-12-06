@@ -14467,6 +14467,144 @@ grim_dot4_iq2xs_q81_gemv_rows_r2(
     }
 }
 
+// IQ2_XS Quad-Row Weight Reuse (M=4, two waves): each warp runs the
+// row-pair body above on its own pair, so per-thread registers match rows_r2.
+extern "C" __global__ void
+__launch_bounds__(64, 1)
+grim_dot4_iq2xs_q81_gemv_rows_r4(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_iq2xs,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    __shared__ unsigned long long s_grid[512];
+    #pragma unroll
+    for (int i = threadIdx.x; i < 512; i += 64) {
+        s_grid[i] = IQ2XS_GRID[i];
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = blockIdx.x * 4;
+    const int row_base = blockIdx.y * 4 + warp * 2;
+    if (row_base >= M || col_base >= N) return;
+
+    const bool r1_valid = (row_base + 1 < M);
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / 256;
+    const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row0 = A_q81 + (long long)row_base * a_row_stride;
+    const unsigned char* a_row1 = A_q81 + (long long)(r1_valid ? (row_base + 1) : row_base) * a_row_stride;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 74;
+    const unsigned char* b0 = B_iq2xs + (long long)col_base * col_stride;
+
+    float facc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float facc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a0 = 0.0f, d_a1 = 0.0f;
+        int a4_0[8] = {0}, a4_1[8] = {0};
+        if (sb_valid) {
+            const unsigned char* a_blk0 = a_row0 + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            d_a0 = fp16_to_float_device(((const unsigned short*)a_blk0)[0]);
+            __builtin_memcpy(a4_0, a_blk0 + 4, 32);
+
+            if (r1_valid) {
+                const unsigned char* a_blk1 = a_row1 + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+                d_a1 = fp16_to_float_device(((const unsigned short*)a_blk1)[0]);
+                __builtin_memcpy(a4_1, a_blk1 + 4, 32);
+            }
+        }
+
+        float db0_col[4], db1_col[4];
+        uint4 raw_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 74;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* scales = b_sb + 66;
+                const uint8_t sc = scales[sub];
+                db0_col[j] = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f;
+                db1_col[j] = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+                const unsigned char* qs = b_sb + 2;
+                raw_col[j] = ((const uint4*)(qs + sub * 8))[0];
+            } else {
+                db0_col[j] = 0.0f;
+                db1_col[j] = 0.0f;
+                raw_col[j] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const uint16_t* q16 = (const uint16_t*)&raw_col[j];
+            int sumi0_lo = 0, sumi1_lo = 0;
+            #pragma unroll
+            for (int l = 0; l < 2; l++) {
+                const uint16_t q_val = q16[l];
+                const unsigned long long gv = s_grid[q_val & 511u];
+                const uint32_t g0 = (uint32_t)gv;
+                const uint32_t g1 = (uint32_t)(gv >> 32);
+                const uint32_t s = grim_unpack_ksigns((uint8_t)(q_val >> 9)) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi0_lo = grim_sdot4(a4_0[2 * l + 0], grid_l, sumi0_lo);
+                sumi0_lo = grim_sdot4(a4_0[2 * l + 1], grid_h, sumi0_lo);
+                if (r1_valid) {
+                    sumi1_lo = grim_sdot4(a4_1[2 * l + 0], grid_l, sumi1_lo);
+                    sumi1_lo = grim_sdot4(a4_1[2 * l + 1], grid_h, sumi1_lo);
+                }
+            }
+            int sumi0_hi = 0, sumi1_hi = 0;
+            #pragma unroll
+            for (int l = 2; l < 4; l++) {
+                const uint16_t q_val = q16[l];
+                const unsigned long long gv = s_grid[q_val & 511u];
+                const uint32_t g0 = (uint32_t)gv;
+                const uint32_t g1 = (uint32_t)(gv >> 32);
+                const uint32_t s = grim_unpack_ksigns((uint8_t)(q_val >> 9)) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi0_hi = grim_sdot4(a4_0[2 * l + 0], grid_l, sumi0_hi);
+                sumi0_hi = grim_sdot4(a4_0[2 * l + 1], grid_h, sumi0_hi);
+                if (r1_valid) {
+                    sumi1_hi = grim_sdot4(a4_1[2 * l + 0], grid_l, sumi1_hi);
+                    sumi1_hi = grim_sdot4(a4_1[2 * l + 1], grid_h, sumi1_hi);
+                }
+            }
+            facc0[j] += (db0_col[j] * (float)sumi0_lo + db1_col[j] * (float)sumi0_hi) * d_a0;
+            if (r1_valid) {
+                facc1[j] += (db0_col[j] * (float)sumi1_lo + db1_col[j] * (float)sumi1_hi) * d_a1;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            facc0[j] += __shfl_xor(facc0[j], off);
+            if (r1_valid)
+                facc1[j] += __shfl_xor(facc1[j], off);
+        }
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++) {
+            C[(long long)row_base * N + col_base + j] = facc0[j];
+            if (r1_valid)
+                C[(long long)(row_base + 1) * N + col_base + j] = facc1[j];
+        }
+    }
+}
+
 
 
 // ----------------------------------------------------------------------------
