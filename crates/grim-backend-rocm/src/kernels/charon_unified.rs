@@ -222,13 +222,15 @@ __device__ __forceinline__ float grim_u_scrubjay(const unsigned char* ebase, int
     const unsigned char* scl = sgn + nb;
     // pre_scale is the 4 trailing bytes (f32 LE).
     float pre;
-    unsigned raw = (unsigned)ebase[nb * 6] | ((unsigned)ebase[nb * 6 + 1] << 8)
-                 | ((unsigned)ebase[nb * 6 + 2] << 16) | ((unsigned)ebase[nb * 6 + 3] << 24);
+    unsigned raw = (unsigned)ebase[nb * 7] | ((unsigned)ebase[nb * 7 + 1] << 8)
+                 | ((unsigned)ebase[nb * 7 + 2] << 16) | ((unsigned)ebase[nb * 7 + 3] << 24);
     pre = *((const float*)&raw);
     int b = g >> 3;
     int pos = g & 7;
-    unsigned char ix = idx[(b >> 1)];
-    int index = (b & 1) ? (ix >> 4) : (ix & 0xF);
+    // One 4-bit index PER VALUE: 8 values per block -> 4 bytes per block,
+    // packed two-per-byte low-nibble-first (grim_quant::scrub_jay wire).
+    unsigned char ix = idx[(b << 2) + (pos >> 1)];
+    int index = (pos & 1) ? (ix >> 4) : (ix & 0xF);
     int book = sel[b] & 0xF;
     float mag = (float)GRIM_SCRUB_JAY_CB[book * 16 + index];
     float sign = ((sgn[b] >> pos) & 1) ? -1.0f : 1.0f;
@@ -495,7 +497,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) grim_moe_fused_grouped_unif
             const int lim = (hidden - kb) < grim_u_block_elems(gate_fmt)
                           ? hidden - kb : grim_u_block_elems(gate_fmt);
             for (int i = 0; i < lim; ++i) {
-                float w = grim_u_decode(gate_fmt, grow, gb, kb + i, 0, tensor_dim);
+                float w = grim_u_decode(gate_fmt, grow, gb, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim);
                 for (int t = 0; t < n_toks; ++t)
                     gacc[t] += w * activations[(unsigned long long)toks[t] * hidden + kb + i];
             }
@@ -505,7 +507,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) grim_moe_fused_grouped_unif
             const int lim = (hidden - kb) < grim_u_block_elems(up_fmt)
                           ? hidden - kb : grim_u_block_elems(up_fmt);
             for (int i = 0; i < lim; ++i) {
-                float w = grim_u_decode(up_fmt, urow, ub, kb + i, 0, tensor_dim);
+                float w = grim_u_decode(up_fmt, urow, ub, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim);
                 for (int t = 0; t < n_toks; ++t)
                     uacc[t] += w * activations[(unsigned long long)toks[t] * hidden + kb + i];
             }
@@ -528,7 +530,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) grim_moe_fused_grouped_unif
             const int lim = (inter - kb) < grim_u_block_elems(down_fmt)
                           ? inter - kb : grim_u_block_elems(down_fmt);
             for (int i = 0; i < lim; ++i) {
-                float w = grim_u_decode(down_fmt, drow, db, kb + i, 0, down_tensor_dim);
+                float w = grim_u_decode(down_fmt, drow, db, kb + i, (unsigned long long)h * inter + kb + i, down_tensor_dim);
                 for (int t = 0; t < n_toks; ++t)
                     acc[t] += w * s_act[t * inter + kb + i];
             }
