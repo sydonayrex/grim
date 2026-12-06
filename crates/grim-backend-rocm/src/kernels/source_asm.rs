@@ -87,6 +87,9 @@ pub fn compute_kernel_source() -> String {
     #[cfg(feature = "q6k")]
     s.push_str(crate::kernels::q6k_gemm::KERNEL_SOURCE);
     // SPEED-ROC-8: LDS-tiled quant GEMMs (macro-stamped from the q4k tiling
+    // Unified Charon MoE decode: LAST — its dispatch calls decoders from
+    // shared_device_fns/iq_gemm/q2_0_gemm/scrub_jay/tree_pie above.
+    s.push_str(crate::kernels::charon_unified::UNIFIED_SOURCE);
     // skeleton). Must come after iq_gemm/q5k_gemm/q6k_gemm — the tiled
     // kernels call those files' dequant_* device helpers.
     //
