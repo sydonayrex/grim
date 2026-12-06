@@ -100,6 +100,7 @@ impl RocmDevice {
                 gate_row_bytes, up_row_bytes, down_row_bytes, routed_scaling_factor,
             )
         };
+        let mut candidates_reached = false;
         let slots = if let Some(slots) = tuned {
             slots
         } else {
@@ -113,6 +114,7 @@ impl RocmDevice {
             } else {
                 Vec::new()
             };
+            candidates_reached = candidates.len() >= 2;
             if candidates.len() >= 2 {
                 // Measured sweep: interleaved rounds over full real dispatches,
                 // QD adoption bar (max(1%, 2x elite spread) over >= 3 rounds).
@@ -163,6 +165,19 @@ impl RocmDevice {
                 block_size
             }
         };
+        // Sweep arms accumulated into `out` via atomicAdd — re-zero before the
+        // final run so the caller gets THIS dispatch's result, not the sweep's
+        // sum.
+        if tuned.is_none() && candidates_reached {
+            check_hip("charon autotune re-zero out", unsafe {
+                hipMemsetAsync(
+                    out.device_ptr_checked()? as *mut c_void,
+                    0,
+                    out.bytes(),
+                    self.active_stream(),
+                )
+            })?;
+        }
         run(slots)
     }
 
