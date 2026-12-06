@@ -64,6 +64,7 @@ fn dequant_q81(packed: &[u8], len: usize) -> Vec<f32> {
 enum F {
     Iq2s,
     Q3k,
+    Iq2xs,
 }
 
 impl F {
@@ -71,18 +72,21 @@ impl F {
         match self {
             F::Iq2s => (256, 82),
             F::Q3k => (256, 110),
+            F::Iq2xs => (256, 74),
         }
     }
     fn scale_offset(self) -> usize {
         match self {
             F::Iq2s => 0,
             F::Q3k => 108,
+            F::Iq2xs => 0,
         }
     }
     fn host_dequant(self, bytes: &[u8], n: usize) -> Result<Vec<f32>, String> {
         match self {
             F::Iq2s => grim_quant::dequant_iq2s(bytes, n),
             F::Q3k => grim_quant::dequant_q3k(bytes, n),
+            F::Iq2xs => grim_quant::dequant_iq2xs(bytes, n),
         }
         .map_err(|e| format!("host dequant: {e}"))
     }
@@ -156,6 +160,7 @@ fn run_case(fmt: F, m: usize, n: usize, k: usize, seed: u64) -> Result<(), Strin
     match (fmt, m) {
         (F::Iq2s, _) => dev.launch_dot4_iq2s_q81_gemv_for_ab(q_r, b_r, o_r, m, n, k),
         (F::Q3k, _) => dev.launch_dot4_q3k_q81_gemv(q_r, b_r, o_r, m, n, k),
+        (F::Iq2xs, _) => dev.launch_dot4_iq2xs_q81_gemv(q_r, b_r, o_r, m, n, k),
     }
     .map_err(|e| format!("launch: {e}"))?;
     dev.synchronize();
@@ -195,6 +200,11 @@ fn iq2s_rows_r2_and_q3k_m2_match_the_oracle() -> Result<(), String> {
     }
     for m in [1usize, 2] {
         run_case(F::Q3k, m, 64, 512, 0x73C)?;
+    }
+    // The IQ2_XS master routes m >= 4 to rows_r4 (two waves, row pair per
+    // warp) and m in 2..4 to rows_r2, so every tier is oracle-checked.
+    for m in [1usize, 2, 3, 4, 5, 8, 9] {
+        run_case(F::Iq2xs, m, 64, 512, 0x2A7)?;
     }
     Ok(())
 }

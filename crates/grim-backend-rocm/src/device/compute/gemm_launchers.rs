@@ -21,7 +21,7 @@ use crate::kernels::tile_picker::{ShapeDims, pick_tiles_for_quant, streamk_split
 use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{
-    HipDim3, RocmHandle, arg, check_hip, hipMemGetInfo, rocblas_set_stream,
+    HipDim3, RocmHandle, arg, check_hip, hipMemGetInfo,
 };
 
 impl RocmDevice {
@@ -61,6 +61,8 @@ impl RocmDevice {
             (128u32, 128u32, 256u32)
         } else if entry.ends_with("_wmma_64x128") {
             (64u32, 128u32, 256u32)
+        } else if entry.ends_with("_wmma_32x64") {
+            (32u32, 64u32, 128u32)
         } else {
             (64u32, 64u32, 128u32)
         };
@@ -452,6 +454,60 @@ impl RocmDevice {
                 arg(&mut kk),
                 arg(&mut sa),
                 arg(&mut sb),
+                arg(&mut sc),
+            ],
+        )
+    }
+
+    /// F32 split-K partial GEMM: `partials[b] = A[:, b*k_part..] @ B[:, b*k_part..]^T`
+    /// with the FULL K row stride, one 64x64 tile per CTA and `blockIdx.z` the
+    /// K-slice. `k_part` must be a multiple of 16 so no slice reads keys of its
+    /// neighbour. The reduction kernel sums the slices into the output.
+    pub fn launch_f32_splitk_partial(
+        &self,
+        a: &RocmStorage,
+        b: &RocmStorage,
+        partials: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+        k_part: usize,
+        batch: usize,
+    ) -> Result<*mut c_void> {
+        if k_part == 0 || k_part % 16 != 0 || batch == 0 {
+            return Err(Error::Backend(format!(
+                "f32_splitk_partial: bad geometry k_part={k_part} batch={batch}"
+            )));
+        }
+        let a_ptr = a
+            .device_ptr
+            .ok_or_else(|| Error::Backend("f32_splitk_partial: a has no device ptr".into()))?;
+        let b_ptr = b
+            .device_ptr
+            .ok_or_else(|| Error::Backend("f32_splitk_partial: b has no device ptr".into()))?;
+        let c_ptr = partials
+            .device_ptr
+            .ok_or_else(|| Error::Backend("f32_splitk_partial: c has no device ptr".into()))?;
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut cptr = c_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        let mut kp = k_part as i32;
+        let mut sc = (m * n) as i64;
+        self.launch_compute_kernel(
+            "grim_f32_splitk_partial_64x64x16",
+            HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(64), batch as u32),
+            HipDim3::new(128, 1, 1),
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut cptr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+                arg(&mut kp),
                 arg(&mut sc),
             ],
         )
@@ -3678,13 +3734,41 @@ impl RocmDevice {
             return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
         }
 
-        // Split-K / stream-K partial GEMMs were produced by rocBLAS. The
-        // hand-tuned F32 tile fixes ld = K, so it cannot compute K-slices of a
-        // row-major matrix; until it takes an explicit leading dimension the
-        // split is not used and the single GEMM below handles the shape. The
-        // planning above stays intact so restoring the path needs only the
-        // kernel change.
-        let _ = (split_k_effective, streamk_split);
+        // Split-K for F32: the hand-tuned K-partial tile produces the slices,
+        // grim's reduction sums them. Stream-K's variable-length segments
+        // still have no grim producer, so it stays disconnected.
+        let split_k_plain = if streamk_split.is_none() {
+            split_k_effective
+        } else {
+            1
+        };
+        if split_k_plain > 1
+            && dtype_out.arith == ArithType::F32
+            && k % (split_k_plain as usize * 16) == 0
+        {
+            let k_part = k / split_k_plain as usize;
+            let partials_storage = RocmStorage::alloc_gpu(
+                &Shape::from_slice(&[split_k_plain as usize, m, n]),
+                dtype_out.clone(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            self.launch_f32_splitk_partial(
+                a_storage,
+                b_storage,
+                &partials_storage,
+                m,
+                n,
+                k,
+                k_part,
+                split_k_plain as usize,
+            )?;
+            let stream =
+                self.launch_split_k_reduction(&partials_storage, out_storage, m, n, split_k_plain)?;
+            self.launch_counter.fetch_add(1, Ordering::Relaxed);
+            crate::device::compute::kernel_infra::record_kernel_route(entry);
+            return Ok(Box::new(RocmHandle::new(Some(stream))));
+        }
         #[cfg(feature = "rocm-profile")]
         println!(
             "[RocmDevice] GEMM Dispatch: Shape ({}, {}, {}) resolved to autotune tile config {:?} on Wavefront {:?}, solution_index={}",
@@ -3762,45 +3846,6 @@ impl RocmDevice {
                 let compute_handle = Box::new(RocmHandle::new(Some(stream)));
                 return Ok(compute_handle);
             }
-        }
-
-        // Get rocBLAS handle and execute sgemm. If handle is null (due to memory error fallback),
-        // execute using WMMA HIP GEMM kernel directly.
-        let handle = match self.get_rocblas_handle() {
-            Ok(h) if !h.0.is_null() => h,
-            _ => {
-                let stream = self.launch_wmma_gemm(a_storage, b_storage, out_storage, m, n, k)?;
-                let compute_handle = Box::new(RocmHandle::new(Some(stream)));
-                return Ok(compute_handle);
-            }
-        };
-        let _ = unsafe { rocblas_set_stream(handle, self.active_stream()) };
-
-
-        // In ROCm/rocBLAS (column-major), row-major C[M,N] = A[M,K] @ B[K,N] is
-
-        if self.gpu_target == "gfx1200"
-            && m > 32
-            && a_storage.dtype.arith == ArithType::F16
-            && b_storage.dtype.arith == ArithType::F16
-            && dtype_out.arith == ArithType::F32
-            && k % 16 == 0
-            && n % 16 == 0
-        {
-            self.launch_wmma_f16_tn_128x128x32(a_storage, b_storage, out_storage, m, n, k)?;
-            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
-        }
-
-        if self.is_rdna34
-            && m <= 32
-            && a_storage.dtype.arith == ArithType::F16
-            && b_storage.dtype.arith == ArithType::F16
-            && dtype_out.arith == ArithType::F32
-            && k % 16 == 0
-            && n % 16 == 0
-        {
-            self.launch_wmma_gemm_b_transposed(a_storage, b_storage, out_storage, m, n, k)?;
-            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
         }
 
         if self.is_rdna34

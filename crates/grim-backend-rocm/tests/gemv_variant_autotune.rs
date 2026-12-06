@@ -206,6 +206,8 @@ fn launch_geometry(
                 (((n as u32).div_ceil(128), (m as u32).div_ceil(128)), 256u32)
             } else if entry.ends_with("_wmma_64x128") {
                 (((n as u32).div_ceil(128), (m as u32).div_ceil(64)), 256u32)
+            } else if entry.ends_with("_wmma_32x64") {
+                (((n as u32).div_ceil(64), (m as u32).div_ceil(32)), 128u32)
             } else {
                 (((n as u32).div_ceil(64), (m as u32).div_ceil(64)), 128u32)
             }

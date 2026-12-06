@@ -796,11 +796,30 @@ extern "C" __global__ __launch_bounds__(128) void grim_mmq_{tag}_gemv(
     )
 }
 
+/// Thread count for one WMMA tile: the smallest that keeps staging valid
+/// (two threads per row: `threads/2 >= tile_n`) and gives every warp at least
+/// one 16-wide column tile (`tile_n / (wc*16) >= 1` with
+/// `wc = (threads/32) / (tile_m/32)`).
+pub fn wmma_threads(tile_m: usize, tile_n: usize) -> u32 {
+    if tile_m == 32 {
+        128u32.max((tile_n * 2) as u32)
+    } else if tile_m == 64 && tile_n == 64 {
+        128
+    } else {
+        256
+    }
+}
+
 /// WMMA MMQ kernel (RDNA 3/4) for one format and N tile.
 fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize, add_resid: bool) -> String {
-    // 128 threads for a 64x64 tile (4 warps), 256 otherwise (8 warps). Every
-    // warp computes a 2 x nt_count grid of 16x16 WMMA tiles.
-    let threads = if tile_m == 64 && tile_n == 64 { 128 } else { 256 };
+    // Threads are the smallest count that keeps the staging valid and every
+    // warp busy; see `wmma_threads`.
+    // - 64x64:  128 threads, warp_rows 2, wc 2, 2 column tiles per warp.
+    // - 32x64:  128 threads, warp_rows 1, wc 4, 1 column tile per warp.
+    // - 32x128: 256 threads (staging needs 128 rows), warp_rows 1, wc 8, 1.
+    // - 64x128 / 128x128: 256 threads.
+    // Every warp computes a 2 x nt_count grid of 16x16 WMMA tiles.
+    let threads = wmma_threads(tile_m, tile_n) as usize;
     // Two threads per staged row. The staging is parameterized for four, but
     // that variant is NOT wired: it was tried to halve the accumulator tile
     // for the VGPR budget and failed the oracle, so only tpr = 2 is used.
@@ -1401,7 +1420,30 @@ mod tests {
     }
 
     #[test]
-    fn source_emits_one_unpack_and_three_kernels_per_format() {
+    fn wmma_threads_keeps_staging_valid_and_warps_busy() {
+        for (tile_m, tile_n) in [(32usize, 64usize), (32, 128), (64, 64), (64, 128), (128, 128)] {
+            let threads = wmma_threads(tile_m, tile_n);
+            // Two threads per staged row: A rows and B columns both fit.
+            assert!(
+                threads as usize / 2 >= tile_n.max(tile_m),
+                "{tile_m}x{tile_n}: {threads} threads cannot stage the tile"
+            );
+            // Warp columns divide evenly and each warp owns a column tile.
+            let warps = threads / 32;
+            let warp_rows = (tile_m / 32) as u32;
+            assert_eq!(warps % warp_rows, 0, "{tile_m}x{tile_n}: ragged warp rows");
+            let wc = warps / warp_rows;
+            assert!(
+                tile_n as u32 / (wc * 16) >= 1,
+                "{tile_m}x{tile_n}: {threads} threads leave a warp without a column tile"
+            );
+            // And it is the SMALLEST useful count (128 or 256, never more).
+            assert!(threads == 128 || threads == 256, "{threads}");
+        }
+    }
+
+    #[test]
+    fn source_emits_one_unpack_and_four_kernels_per_format() {
         let src = mmq_rdna_source();
         for f in MmqFormat::ALL {
             assert!(
@@ -1409,6 +1451,7 @@ mod tests {
                 "missing unpack for {}",
                 f.tag()
             );
+            assert!(src.contains(&f.wmma_entry(32, 64)));
             assert!(src.contains(&f.wmma_entry(64, 64)));
             assert!(src.contains(&f.wmma_entry(64, 128)));
             assert!(src.contains(&f.wmma_entry(128, 128)));
@@ -1627,6 +1670,8 @@ pub fn mmq_rdna_source() -> String {
     for f in MmqFormat::ALL {
         s.push_str(&unpack_fn(f));
         s.push_str(&gemv_kernel(f));
+        // Few-row tile for the MTP / verify window: half the rows of 64x64.
+        s.push_str(&wmma_kernel(f, 32, 64, false));
         s.push_str(&wmma_kernel(f, 64, 64, false));
         s.push_str(&wmma_kernel(f, 64, 128, false));
         s.push_str(&wmma_kernel(f, 128, 128, false));
@@ -1815,7 +1860,11 @@ pub fn mmq_entry(fmt: MmqFormat, arch: GcnArch, m: usize, n: usize) -> String {
     match arch {
         GcnArch::RDNA2 | GcnArch::RDNA1 => fmt.dp4a_entry(),
         _ => {
-            if m >= 256 && n >= 128 {
+            if m <= 32 {
+                // Few-row window (MTP / verify): the 32-row tile does half the
+                // fixed WMMA work of the 64-row one.
+                fmt.wmma_entry(32, 64)
+            } else if m >= 256 && n >= 128 {
                 fmt.wmma_entry(128, 128)
             } else if n >= 128 {
                 fmt.wmma_entry(64, 128)
@@ -1852,15 +1901,17 @@ fn occupancy_veto(
         return base.to_string();
     }
     let ladder: &[(usize, usize)] = if base.ends_with("_wmma_128x128") {
-        &[(128, 128), (64, 128), (64, 64)]
+        &[(128, 128), (64, 128), (64, 64), (32, 64)]
     } else if base.ends_with("_wmma_64x128") {
-        &[(64, 128), (64, 64)]
+        &[(64, 128), (64, 64), (32, 64)]
+    } else if base.ends_with("_wmma_32x64") {
+        &[(32, 64)]
     } else {
-        &[(64, 64)]
+        &[(64, 64), (32, 64)]
     };
     for &(tile_m, tile_n) in ladder {
         let entry = fmt.wmma_entry(tile_m, tile_n);
-        let threads = if tile_m == 64 && tile_n == 64 { 128 } else { 256 };
+        let threads = wmma_threads(tile_m, tile_n);
         match blocks_per_processor(&entry, threads) {
             Some(0) => continue,
             _ => return entry,
