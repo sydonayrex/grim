@@ -189,8 +189,16 @@ impl RocmDevice {
         let mut rsf = routed_scaling_factor;
         let mut det_i: i32 = if det { 1 } else { 0 };
         let mut po_ptr_v = pair_out_ptr.unwrap_or(0) as *mut c_void;
+        // bs 1 = the decode-graph case: the s1 specialization has no slot or
+        // accumulator arrays (scalar registers, unrollable) and vectorized
+        // decoders for the hot contracts.
+        let entry = if bs_eff == 1 {
+            "grim_moe_fused_grouped_unified_s1"
+        } else {
+            "grim_moe_fused_grouped_unified"
+        };
         self.launch_compute_kernel_with_solution(
-            "grim_moe_fused_grouped_unified",
+            entry,
             HipDim3::new(worst_blocks, 1, 1),
             HipDim3::new(256, 1, 1),
             &mut [
