@@ -30,6 +30,19 @@
 //! balance, so do not transplant the ratio — rerun at production dims before
 //! wiring any selector cutoff.
 //!
+//! ARM SCOPE (why f32/atomic): this sweep prices the FP32 arms only — the
+//! f32 pair kernel IS live production code (the decode graph's resident
+//! stacked-weights path, decode_graph.rs) and the f32 Charon grouped kernel
+//! is the eager fallback for f32 stacks. It is NOT the eager default for
+//! K-quant models, which run `moe_fused_dispatch_kq_native_into`
+//! (GRIM_MOE_KQ_NATIVE, IQ3_S gate/up + Q4_K down). That arm has NO grouped
+//! counterpart over the same weights: `grim_moe_fused_grouped_iqk` consumes
+//! uniform-format banks plus per-token act scales — a different weight
+//! contract, not an alternative dispatch of the same banks. So there is no
+//! K-quant pair-vs-grouped decision to make today; building one would mean a
+//! NEW heterogeneous grouped kernel, and the f32 verdict (grouped loses via
+//! structural padding at decode counts) gives no reason to.
+//!
 //! ALSO RECORDED: the grouped kernel's padding skip is `tok >= num_tokens`
 //! with `num_tokens = num_tokens_post_padded`, but the sentinel is
 //! max_token+1 — so padding slots are COMPUTED (weight 0, numerically inert)
