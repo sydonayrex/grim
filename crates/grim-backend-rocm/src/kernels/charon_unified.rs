@@ -492,24 +492,43 @@ extern "C" __global__ void __launch_bounds__(256, 1) grim_moe_fused_grouped_unif
         const unsigned char* urow = ub + (unsigned long long)j * up_row_bytes;
         float gacc[16], uacc[16];
         for (int t = 0; t < n_toks; ++t) { gacc[t] = 0.0f; uacc[t] = 0.0f; }
-        for (int b = 0; b < g_sb; ++b) {
-            const int kb = b * grim_u_block_elems(gate_fmt);
-            const int lim = (hidden - kb) < grim_u_block_elems(gate_fmt)
-                          ? hidden - kb : grim_u_block_elems(gate_fmt);
-            for (int i = 0; i < lim; ++i) {
-                float w = grim_u_decode(gate_fmt, grow, gb, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim);
-                for (int t = 0; t < n_toks; ++t)
-                    gacc[t] += w * activations[(unsigned long long)toks[t] * hidden + kb + i];
+        // Single interleaved pass: gate and up decoded once per element,
+        // activations read once per element (not once per projection).
+        if (gate_fmt == up_fmt && gate_row_bytes == up_row_bytes) {
+            for (int b = 0; b < g_sb; ++b) {
+                const int kb = b * grim_u_block_elems(gate_fmt);
+                const int lim = (hidden - kb) < grim_u_block_elems(gate_fmt)
+                              ? hidden - kb : grim_u_block_elems(gate_fmt);
+                for (int i = 0; i < lim; ++i) {
+                    float wg = grim_u_decode(gate_fmt, grow, gb, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim);
+                    float wu = grim_u_decode(up_fmt, urow, ub, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim);
+                    for (int t = 0; t < n_toks; ++t) {
+                        float a = activations[(unsigned long long)toks[t] * hidden + kb + i];
+                        gacc[t] += wg * a;
+                        uacc[t] += wu * a;
+                    }
+                }
             }
-        }
-        for (int b = 0; b < u_sb; ++b) {
-            const int kb = b * grim_u_block_elems(up_fmt);
-            const int lim = (hidden - kb) < grim_u_block_elems(up_fmt)
-                          ? hidden - kb : grim_u_block_elems(up_fmt);
-            for (int i = 0; i < lim; ++i) {
-                float w = grim_u_decode(up_fmt, urow, ub, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim);
-                for (int t = 0; t < n_toks; ++t)
-                    uacc[t] += w * activations[(unsigned long long)toks[t] * hidden + kb + i];
+        } else {
+            for (int b = 0; b < g_sb; ++b) {
+                const int kb = b * grim_u_block_elems(gate_fmt);
+                const int lim = (hidden - kb) < grim_u_block_elems(gate_fmt)
+                              ? hidden - kb : grim_u_block_elems(gate_fmt);
+                for (int i = 0; i < lim; ++i) {
+                    float w = grim_u_decode(gate_fmt, grow, gb, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim);
+                    for (int t = 0; t < n_toks; ++t)
+                        gacc[t] += w * activations[(unsigned long long)toks[t] * hidden + kb + i];
+                }
+            }
+            for (int b = 0; b < u_sb; ++b) {
+                const int kb = b * grim_u_block_elems(up_fmt);
+                const int lim = (hidden - kb) < grim_u_block_elems(up_fmt)
+                              ? hidden - kb : grim_u_block_elems(up_fmt);
+                for (int i = 0; i < lim; ++i) {
+                    float w = grim_u_decode(up_fmt, urow, ub, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim);
+                    for (int t = 0; t < n_toks; ++t)
+                        uacc[t] += w * activations[(unsigned long long)toks[t] * hidden + kb + i];
+                }
             }
         }
         for (int t = 0; t < n_toks; ++t) {
@@ -548,6 +567,150 @@ extern "C" __global__ void __launch_bounds__(256, 1) grim_moe_fused_grouped_unif
                 float term = routed_scaling_factor * ws[t] * acc[t];
                 atomicAdd(out + (unsigned long long)toks[t] * hidden + h, term);
             }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// S1 specialization (block_size == 1, the decode-graph case): one slot per
+// block, NO slot/accumulator arrays — everything is a scalar register, the
+// compiler can unroll, and the hot formats get the same vectorized decoders
+// kq_native uses (dequant_iq3s_x4 interleaved gate|up; dequant_q4k_element
+// with unroll 8). Other formats take the per-element generic path — the
+// format table stays total, only the hot contract is specialized.
+// ═══════════════════════════════════════════════════════════════════════════
+extern "C" __global__ void __launch_bounds__(256, 1) grim_moe_fused_grouped_unified_s1(
+    const float* __restrict__ activations,
+    const unsigned long long* __restrict__ gate_ptrs,
+    const unsigned long long* __restrict__ up_ptrs,
+    const unsigned long long* __restrict__ down_ptrs,
+    const unsigned int* __restrict__ sorted_tok,
+    const unsigned int* __restrict__ sorted_exp,
+    const float* __restrict__ sorted_w,
+    const unsigned int* __restrict__ plan,
+    float* __restrict__ out,
+    int hidden, int inter, int num_experts, int batch, int n_real_tokens,
+    int block_size, int gate_fmt, int up_fmt, int down_fmt,
+    int gate_row_bytes, int up_row_bytes, int down_row_bytes,
+    float routed_scaling_factor, int deterministic,
+    float* __restrict__ pair_out)
+{
+    const int slot = (int)blockIdx.x;
+    if (slot >= (int)plan[0]) return;
+    const unsigned int tok = sorted_tok[slot];
+    if (tok >= (unsigned int)n_real_tokens) return;             // sentinel / padding
+    const float w = sorted_w[slot];
+    if (w == 0.0f) return;
+    const unsigned int e0 = sorted_exp[slot];
+    if (e0 >= (unsigned int)num_experts) return;
+    const int nt = (int)blockDim.x;
+    const int tid = threadIdx.x;
+
+    const unsigned char* gb = (const unsigned char*)gate_ptrs[e0];
+    const unsigned char* ub = (const unsigned char*)up_ptrs[e0];
+    const unsigned char* db = (const unsigned char*)down_ptrs[e0];
+    extern __shared__ float s_act[]; // [inter]
+    const float* a = activations + (unsigned long long)tok * hidden;
+
+    const bool same_gu = (gate_fmt == up_fmt) && (gate_row_bytes == up_row_bytes);
+    const int tensor_dim_gu = inter * hidden;
+    // Phase 1: fused gate|up. Hot contract (IQ3_S both) uses the vectorized
+    // x4 decoder in ONE interleaved pass — the exact kq_native schedule.
+    if (same_gu && gate_fmt == 3) {
+        const int g_sb = gate_row_bytes / 110;
+        for (int j = tid; j < inter; j += nt) {
+            const unsigned char* gblk = gb + (unsigned long long)j * gate_row_bytes;
+            const unsigned char* ublk = ub + (unsigned long long)j * gate_row_bytes;
+            float g = 0.0f, u = 0.0f;
+            for (int b = 0; b < g_sb; ++b) {
+                const int kb = b * 256;
+                #pragma unroll 2
+                for (int i = 0; i < 256; i += 4) {
+                    float g4[4], u4[4];
+                    dequant_iq3s_x4(gblk + b * 110, i, g4);
+                    dequant_iq3s_x4(ublk + b * 110, i, u4);
+                    g += a[kb + i + 0] * g4[0] + a[kb + i + 1] * g4[1]
+                       + a[kb + i + 2] * g4[2] + a[kb + i + 3] * g4[3];
+                    u += a[kb + i + 0] * u4[0] + a[kb + i + 1] * u4[1]
+                       + a[kb + i + 2] * u4[2] + a[kb + i + 3] * u4[3];
+                }
+            }
+            s_act[j] = (g / (1.0f + expf(-g))) * u;
+        }
+    } else {
+        // Generic interleaved pass (single activation read per element).
+        const int be_g = grim_u_block_elems(gate_fmt);
+        const int bb_g = grim_u_block_bytes(gate_fmt);
+        const int be_u = grim_u_block_elems(up_fmt);
+        const int bb_u = grim_u_block_bytes(up_fmt);
+        const bool same = same_gu && be_g == be_u;
+        const int sb = same ? (gate_row_bytes + bb_g - 1) / bb_g
+                            : (gate_row_bytes + bb_g - 1) / bb_g; // gate geometry drives the walk
+        for (int j = tid; j < inter; j += nt) {
+            const unsigned char* grow = gb + (unsigned long long)j * gate_row_bytes;
+            const unsigned char* urow = ub + (unsigned long long)j * up_row_bytes;
+            float g = 0.0f, u = 0.0f;
+            if (same) {
+                for (int b = 0; b < sb; ++b) {
+                    const int kb = b * be_g;
+                    const int lim = (hidden - kb) < be_g ? hidden - kb : be_g;
+                    for (int i = 0; i < lim; ++i) {
+                        float wg = grim_u_decode(gate_fmt, grow, gb, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim_gu);
+                        float wu = grim_u_decode(up_fmt, urow, ub, kb + i, (unsigned long long)j * hidden + kb + i, tensor_dim_gu);
+                        g += wg * a[kb + i];
+                        u += wu * a[kb + i];
+                    }
+                }
+            } else {
+                for (int i = 0; i < hidden; ++i) {
+                    g += grim_u_decode(gate_fmt, grow, gb, i, (unsigned long long)j * hidden + i, tensor_dim_gu) * a[i];
+                }
+                for (int i = 0; i < hidden; ++i) {
+                    u += grim_u_decode(up_fmt, urow, ub, i, (unsigned long long)j * hidden + i, tensor_dim_gu) * a[i];
+                }
+            }
+            s_act[j] = (g / (1.0f + expf(-g))) * u;
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: down projection — per-fmt hoisted, like kq_native's down_fmt.
+    const int d_sb = (down_row_bytes + grim_u_block_bytes(down_fmt) - 1) / grim_u_block_bytes(down_fmt);
+    for (int h = tid; h < hidden; h += nt) {
+        const unsigned char* drow = db + (unsigned long long)h * down_row_bytes;
+        float acc = 0.0f;
+        if (down_fmt == 11) { // Q4_K: per-element verified decoder, unrolled
+            for (int b = 0; b < d_sb; ++b) {
+                const int kb = b * 256;
+                #pragma unroll 8
+                for (int i = 0; i < 256; ++i)
+                    acc += s_act[kb + i] * dequant_q4k_element(drow + b * 144, i);
+            }
+        } else if (down_fmt == 3) { // IQ3_S x4
+            for (int b = 0; b < d_sb; ++b) {
+                const int kb = b * 256;
+                for (int i = 0; i < 256; i += 4) {
+                    float w4[4];
+                    dequant_iq3s_x4(drow + b * 110, i, w4);
+                    acc += s_act[kb + i + 0] * w4[0] + s_act[kb + i + 1] * w4[1]
+                         + s_act[kb + i + 2] * w4[2] + s_act[kb + i + 3] * w4[3];
+                }
+            }
+        } else {
+            const int be = grim_u_block_elems(down_fmt);
+            const int bb = grim_u_block_bytes(down_fmt);
+            for (int b = 0; b < d_sb; ++b) {
+                const int kb = b * be;
+                const int lim = (inter - kb) < be ? inter - kb : be;
+                for (int i = 0; i < lim; ++i)
+                    acc += grim_u_decode(down_fmt, drow, db, kb + i, (unsigned long long)h * inter + kb + i, hidden * inter) * s_act[kb + i];
+            }
+        }
+        float term = routed_scaling_factor * w * acc;
+        if (deterministic) {
+            pair_out[(unsigned long long)slot * hidden + h] = term;
+        } else {
+            atomicAdd(out + (unsigned long long)tok * hidden + h, term);
         }
     }
 }
