@@ -6225,7 +6225,11 @@ impl Qwen35 {
                     .into(),
             )
         })?;
-        g.buffers.commit_kda_spec_state(ckpt, std::ptr::null_mut())?;
+        if g.buffers.batch == 2 {
+            g.buffers.commit_kda_spec_state(ckpt, std::ptr::null_mut())?;
+        }
+        // For batch > 2 (M=3..8, MTP depth=2..4), all M rows updated `S` in-place during the
+        // verify pass (and `ckpt` holds pre-row-0 for rollback), so full-accept needs zero D2D copy!
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             eprintln!(
                 "[spec-commit] batch={} fuse_norm_gate={} ckpt_present=true committed=true",
