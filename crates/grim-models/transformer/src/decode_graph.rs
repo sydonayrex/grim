@@ -6204,9 +6204,9 @@ impl Qwen35 {
         })?;
         const FUSE_NORM_GATE: bool = true;
         let fuse_norm_gate = FUSE_NORM_GATE;
-        if g.buffers.batch != 2 {
+        if g.buffers.batch < 2 {
             return Err(grim_core::error::Error::Config(format!(
-                "commit_graph_spec_state: expected M=2 verify batch, got batch={}; \
+                "commit_graph_spec_state: expected M>=2 verify batch, got batch={}; \
                  recurrent state would not be committed",
                 g.buffers.batch
             )));

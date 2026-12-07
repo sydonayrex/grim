@@ -2106,8 +2106,13 @@ impl SpeculativeCausalLm {
                     // falls back to an eager forward over the adopted-away KV
                     // (measured at the disable step: graph pos=2919 vs session
                     // cache[3] pos=2608, k_dev=false, host len 0).
+                    // With multi-row `4row_u4_multi` verify costing ~1-3ms/step over M=1,
+                    // even 15-20% acceptance is a net speedup. Only disable drafting permanently
+                    // if EMA collapses below 0.10 after 128+ steps.
                     if !Self::m1_verify_enabled()
                         && sched.should_adapt_draft()
+                        && sched.adaptation_state.steps_observed >= 128
+                        && sched.adaptation_state.accept_rate_ema < 0.10
                         && !self.drafting_disabled.swap(true, std::sync::atomic::Ordering::Relaxed)
                     {
                         eprintln!(

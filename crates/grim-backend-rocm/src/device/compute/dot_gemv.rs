@@ -3380,6 +3380,17 @@ impl RocmDevice {
                 k,
             );
         }
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_iq4xs_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_iq4xs_q81_gemv_4row_u4",
@@ -4239,6 +4250,17 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_q4k_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_q4k_q81_gemv_4row_u4",
@@ -4437,6 +4459,17 @@ impl RocmDevice {
         }
         if m >= 2 && rows_r2 {
             return self.launch_dot4_q5k_q81_gemv_rows_r2_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_q5k_q81_gemv_4row_u4_multi",
                 act_q81,
                 b_storage,
                 out_storage,
@@ -5239,6 +5272,17 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_q6k_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_q6k_q81_gemv_4row_u4",
@@ -5815,6 +5859,32 @@ impl RocmDevice {
             m,
             n,
             k,
+        )
+    }
+
+    pub fn launch_dot4_4row_u4_multi_for_ab(
+        &self,
+        kernel_name: &str,
+        act_q81: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        // Single grid_y=1 launch: each wave reuses the loaded weight super-block across all M rows!
+        let grid_dim = HipDim3::new((n as u32).div_ceil(4), 1, 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
         )
     }
 
