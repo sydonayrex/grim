@@ -1499,8 +1499,10 @@ impl RocmDevice {
                     hipModuleUnload(module);
                 }
                 return Err(Error::Backend(format!(
-                    "hipModuleGetFunction failed: {}",
-                    res
+                    "hipModuleGetFunction failed: {} for entry={:?} (path={})",
+                    res,
+                    entry_c.to_string_lossy(),
+                    path.display()
                 )));
             }
             self.module_load_count.fetch_add(1, Ordering::SeqCst);
