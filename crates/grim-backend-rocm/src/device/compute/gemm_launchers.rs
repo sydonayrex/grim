@@ -3742,21 +3742,45 @@ impl RocmDevice {
         } else {
             1
         };
+        // FIX (seam audit): no mid-capture allocation. Under a whole-graph
+        // capture bracket (gate raised around the whole record closure) a
+        // hipMalloc here poisons the capture — decline split-K entirely and
+        // fall through to the tiled F32 path, exactly like the Stream-K arm
+        // above.
         if split_k_plain > 1
             && dtype_out.arith == ArithType::F32
             && k % (split_k_plain as usize * 16) == 0
+            && self.active_capture_stream().is_none()
         {
             let k_part = k / split_k_plain as usize;
-            let partials_storage = RocmStorage::alloc_gpu(
-                &Shape::from_slice(&[split_k_plain as usize, m, n]),
-                dtype_out.clone(),
-                &self.allocator,
-                self.ordinal,
-            )?;
+            // FIX (seam audit): pool the partials buffer. The previous
+            // alloc-per-call dropped the storage while both kernels were in
+            // flight, forcing a device-wide hipDeviceSynchronize inside the
+            // prefill loop on every split-K GEMM (pooling off by default).
+            use grim_tensor::{ArithType as _AT, Storage as _ST};
+            static PARTIALS: std::sync::OnceLock<
+                std::sync::Mutex<Option<(usize, (usize, usize, usize), RocmStorage)>>,
+            > = std::sync::OnceLock::new();
+            let cell = PARTIALS.get_or_init(|| std::sync::Mutex::new(None));
+            let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (split_k_plain as usize, m, n);
+            if !matches!(guard.as_ref(), Some((ord, k2, _)) if *ord == self.ordinal && *k2 == key) {
+                let po = RocmStorage::alloc_gpu(
+                    &Shape::from_slice(&[split_k_plain as usize, m, n]),
+                    DType { arith: _AT::F32, storage: _ST::Native },
+                    &self.allocator,
+                    self.ordinal,
+                )?;
+                *guard = Some((self.ordinal, key, po));
+            }
+            // The guard (and the pooled buffer) stays held across both
+            // launches — no Drop, no device sync; the buffer is reused by the
+            // next same-shape split-K GEMM.
+            let partials_ref = &guard.as_ref().unwrap().2;
             self.launch_f32_splitk_partial(
                 a_storage,
                 b_storage,
-                &partials_storage,
+                partials_ref,
                 m,
                 n,
                 k,
@@ -3764,7 +3788,8 @@ impl RocmDevice {
                 split_k_plain as usize,
             )?;
             let stream =
-                self.launch_split_k_reduction(&partials_storage, out_storage, m, n, split_k_plain)?;
+                self.launch_split_k_reduction(partials_ref, out_storage, m, n, split_k_plain)?;
+            drop(guard);
             self.launch_counter.fetch_add(1, Ordering::Relaxed);
             crate::device::compute::kernel_infra::record_kernel_route(entry);
             return Ok(Box::new(RocmHandle::new(Some(stream))));

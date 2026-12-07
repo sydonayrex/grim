@@ -226,6 +226,16 @@ pub struct Qwen35LayerCache {
     /// token before any arithmetic happens.
     #[doc(hidden)]
     pub ssm_state_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// GDN gate fusion (launch-count lever): ONE Q4_K bank `[z|alpha|beta] x
+    /// hidden` built once per layer on the first prefill chunk, so the three
+    /// gate projections run as a single GEMM. `None` = unfused (original
+    /// three-forward path). Row order z-first so z is a contiguous prefix.
+    #[doc(hidden)]
+    pub gdn_gates_fused: Option<std::sync::Arc<dyn grim_tensor::BackendStorage>>,
+    #[doc(hidden)]
+    pub gdn_gates_z_rows: usize,
+    #[doc(hidden)]
+    pub gdn_gates_ab_rows: usize,
     /// WS3 Target B: optional `T`-slot device ring for O(1) speculative KDA rollback
     /// (`GRIM_RECURRENT_RING=1`, VRAM-budget gated).
     #[doc(hidden)]
@@ -283,6 +293,9 @@ impl Clone for Qwen35LayerCache {
             ssm_state_dev: None,
             ssm_state_ring_dev: None,
             bridge_kv: None,
+            gdn_gates_fused: None,
+            gdn_gates_z_rows: 0,
+            gdn_gates_ab_rows: 0,
         }
     }
 }
@@ -318,6 +331,9 @@ impl Qwen35LayerCache {
             ssm_state_dev: None,
             ssm_state_ring_dev: None,
             bridge_kv: None,
+            gdn_gates_fused: None,
+            gdn_gates_z_rows: 0,
+            gdn_gates_ab_rows: 0,
         }
     }
 }
@@ -5909,6 +5925,171 @@ fn linear_rowwise_into_2d(
     ))
 }
 
+/// GDN gate fusion (launch-count lever): ONE Q4_K GEMM `[z|alpha|beta] x hidden`
+/// replaces the three separate gate projections. The bank is built once per
+/// layer-cache (D2D row-concat of the three packed banks — rows are quantized
+/// independently, so byte-concat IS a valid packed matrix) and cached in
+/// `Qwen35LayerCache`. z is placed FIRST so its output is a contiguous prefix;
+/// alpha/beta are contiguous flat ranges afterward, split via `narrow_rows`
+/// (3 small copies replace 2 full GEMMs + 2 q8_1 quantizes). Returns None
+/// when fusion does not apply (non-Q4K banks, bias present, or
+/// `GRIM_GDN_GATE_FUSE=0`), and the caller falls back to the original path.
+/// The rowwise verify window never takes this path (checked by the caller).
+#[allow(clippy::too_many_arguments)]
+fn gdn_gates_fused_forward(
+    cache: &mut Qwen35LayerCache,
+    dev: &std::sync::Arc<dyn grim_tensor::backend::BackendDevice>,
+    device: &Device,
+    gate_lin: &Linear,
+    alpha_lin: &Linear,
+    beta_lin: &Linear,
+    x: &Tensor,
+    seq_len: usize,
+    value_dim: usize,
+    n_val_heads: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    if std::env::var("GRIM_GDN_GATE_FUSE").as_deref() == Ok("0") {
+        return Ok(None);
+    }
+    if cache.gdn_gates_fused.is_none() {
+        let q4k = |l: &Linear| {
+            matches!(
+                l.weight.dtype().storage,
+                Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q4K)
+            )
+        };
+        let f32_bank = |l: &Linear| {
+            l.weight.dtype().arith == ArithType::F32
+                && l.weight.dtype().storage == Storage::Native
+        };
+        let ab_rows = alpha_lin.weight.shape().dims()[0];
+        let same_bias_free = gate_lin.bias.is_none()
+            && alpha_lin.bias.is_none()
+            && beta_lin.bias.is_none();
+        let same_hidden =
+            gate_lin.weight.shape().dims()[1] == alpha_lin.weight.shape().dims()[1]
+                && beta_lin.weight.shape().dims()[1] == alpha_lin.weight.shape().dims()[1]
+                && beta_lin.weight.shape().dims()[0] == ab_rows;
+        if !same_bias_free || !same_hidden {
+            return Ok(None);
+        }
+        let ordinal = match device {
+            Device::Rocm(o) => *o,
+            _ => return Ok(None),
+        };
+        let dev_shared = grim_backend_rocm::RocmDevice::shared(ordinal);
+        // Two fusion tiers, both launching fewer GEMMs than the 3-forward path:
+        // - all-Q4K (requires GRIM_SSM_AB_F32=0 at load): 3 -> 1, z-first so
+        //   z is a contiguous prefix.
+        // - default F32 alpha/beta: the gate PAIR fuses 3 -> 2 (z keeps its
+        //   own Q4_K GEMM; the gate coefficients stay full-precision by
+        //   design, so upcasting/requantizing z or them is not on the table).
+        if q4k(gate_lin) && q4k(alpha_lin) && q4k(beta_lin) {
+            let fused = dev_shared
+                .build_fused_q4k_row_concat(&[
+                    gate_lin.weight.storage().as_ref(),
+                    alpha_lin.weight.storage().as_ref(),
+                    beta_lin.weight.storage().as_ref(),
+                ])
+                .map_err(|e| {
+                    grim_core::error::Error::Backend(format!("gdn gate fusion build: {e}"))
+                })?;
+            cache.gdn_gates_z_rows = gate_lin.weight.shape().dims()[0];
+            cache.gdn_gates_ab_rows = ab_rows;
+            cache.gdn_gates_fused = Some(std::sync::Arc::new(fused));
+        } else if f32_bank(alpha_lin) && f32_bank(beta_lin) {
+            let fused = dev_shared
+                .build_fused_row_concat_f32(&[
+                    alpha_lin.weight.storage().as_ref(),
+                    beta_lin.weight.storage().as_ref(),
+                ])
+                .map_err(|e| {
+                    grim_core::error::Error::Backend(format!("gdn gate fusion build: {e}"))
+                })?;
+            cache.gdn_gates_z_rows = 0; // z NOT fused: separate Q4_K GEMM
+            cache.gdn_gates_ab_rows = ab_rows;
+            cache.gdn_gates_fused = Some(std::sync::Arc::new(fused));
+        } else {
+            return Ok(None);
+        }
+    }
+    let z_rows = cache.gdn_gates_z_rows;
+    let ab_rows = cache.gdn_gates_ab_rows;
+    let fused_storage = cache
+        .gdn_gates_fused
+        .as_ref()
+        .ok_or_else(|| grim_core::error::Error::Backend("gdn gate fusion: bank vanished".into()))?
+        .clone();
+    let ab_total_rows = 2 * ab_rows;
+    let fused_w = Tensor::new(
+        fused_storage,
+        Shape::new(vec![ab_total_rows, x.shape().dims()[1]]),
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q4K),
+        },
+        QuantProvenance::GrimNative,
+        device.clone(),
+    );
+    let fused_lin = Linear::from_tensor(fused_w, None);
+    let fo = fused_lin.forward(x)?;
+    // z: fused 3->1 mode puts z first as a contiguous prefix; F32-pair mode
+    // (z_rows == 0) keeps z on its own Q4_K GEMM.
+    let z = if z_rows > 0 {
+        let (z_s, _) = dev.narrow_rows(
+            fo.storage().as_ref(),
+            0,
+            seq_len,
+            value_dim,
+            &Shape::new(vec![seq_len, value_dim]),
+        )?;
+        Tensor::new(
+            Arc::from(z_s),
+            Shape::new(vec![seq_len, value_dim]),
+            DType::F32,
+            QuantProvenance::GrimNative,
+            device.clone(),
+        )
+    } else {
+        gate_lin.forward(x)?
+    };
+    // alpha/beta: contiguous flat ranges after the (optional) z block, viewed
+    // as rows of width n_val_heads.
+    let a_start = if z_rows > 0 {
+        seq_len * (z_rows / n_val_heads)
+    } else {
+        0
+    };
+    let (alpha_s, _) = dev.narrow_rows(
+        fo.storage().as_ref(),
+        a_start,
+        seq_len,
+        n_val_heads,
+        &Shape::new(vec![seq_len, n_val_heads]),
+    )?;
+    let (beta_s, _) = dev.narrow_rows(
+        fo.storage().as_ref(),
+        a_start + seq_len,
+        seq_len,
+        n_val_heads,
+        &Shape::new(vec![seq_len, n_val_heads]),
+    )?;
+    let mk = |b: Box<dyn grim_tensor::backend::BackendStorage>, shape: Shape| {
+        Tensor::new(
+            Arc::from(b),
+            shape,
+            DType::F32,
+            QuantProvenance::GrimNative,
+            device.clone(),
+        )
+    };
+    Ok(Some((
+        z,
+        mk(alpha_s, Shape::new(vec![seq_len, n_val_heads])),
+        mk(beta_s, Shape::new(vec![seq_len, n_val_heads])),
+    )))
+}
+
 fn gated_delta_net_forward_d2d(
     blk: &Qwen35Block,
     cache: &mut Qwen35LayerCache,
@@ -6054,22 +6235,35 @@ fn gated_delta_net_forward_d2d(
     // GEMV. Measured at layer 1 with bit-identical x_normed: alpha differed by
     // 2.4e-6 and beta by 3.0e-6. Use the row-wise path for the verify window
     // so both shapes produce the same bits.
-    let (alpha, beta) = if rowwise_op_enabled("alpha", seq_len) && head_dim <= 1024 {
+    let (alpha, beta, z) = if rowwise_op_enabled("alpha", seq_len) && head_dim <= 1024 {
+        // WI-2: the row-wise verify path must stay bit-identical to the M=1
+        // decode GEMV — gate fusion is deliberately NOT applied here.
         (
             linear_rowwise_into_2d(&dev, alpha_lin, x_normed, seq_len, n_val_heads)?,
             linear_rowwise_into_2d(&dev, beta_lin, x_normed, seq_len, n_val_heads)?,
+            gate_lin.forward(&x_normed_t)?,
         )
+    } else if let Some((fz, fa, fb)) = gdn_gates_fused_forward(
+        cache,
+        &dev,
+        x_normed.device(),
+        gate_lin,
+        alpha_lin,
+        beta_lin,
+        &x_normed_t,
+        seq_len,
+        value_dim,
+        n_val_heads,
+    )? {
+        // Fused: one Q4_K GEMM [z|alpha|beta] x hidden (launch-count lever).
+        (fa, fb, fz)
     } else {
         (
             alpha_lin.forward(x_normed)?,
             beta_lin.forward(x_normed)?,
+            gate_lin.forward(&x_normed_t)?,
         )
     };
-    // z is the KDA output gate. `attn_gate` is loaded at
-    // `q_dim.max(value_dim)` because the same tensor serves both layer types;
-    // the op reads the leading `value_dim` elements, which is the same slice
-    // the host path reaches through `z_stride`.
-    let z = gate_lin.forward(&x_normed_t)?;
 
     // EAGER-PROBE: layer-0 KDA intermediates for the graph-vs-eager diff
     // (gated like the state dump in the model forward loop).

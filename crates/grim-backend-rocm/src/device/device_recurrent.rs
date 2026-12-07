@@ -55,10 +55,18 @@ pub fn kda_scan_choice(
     chunked_requested: bool,
     reg_disabled: bool,
 ) -> KdaScanChoice {
-    let chunked = head_dim == 128
+    // Measured (tests/kda_scan_variant_bench.rs, gfx1201, 27B geometry, after
+    // the cheap-barrier fix): v4_wy32 chunked and v3_reg128 sequential TIE at
+    // seq_len >= 512 (within 1%) and v4 wins only at 128 (1.18x). Per the
+    // tie-band rule the chunked path stays behind the explicit
+    // GRIM_KDA_SCAN_CHUNKED request; the arch gate keeps non-gfx12 on v3.
+    // GRIM_KDA_SCAN_V3=1 forces the sequential v3 arm (bisection/bench lever).
+    let force_v3 = std::env::var("GRIM_KDA_SCAN_V3").as_deref() == Ok("1");
+    let chunked = !force_v3
+        && head_dim == 128
         && seq_len >= 128
-        && matches!(gpu_target, "gfx1200" | "gfx1201")
         && chunked_requested
+        && matches!(gpu_target, "gfx1200" | "gfx1201")
         && !reg_disabled;
     if chunked {
         return KdaScanChoice {
