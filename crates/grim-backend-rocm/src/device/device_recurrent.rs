@@ -39,6 +39,10 @@ pub struct KdaScanChoice {
 /// GPU-less box.
 ///
 /// Conditions, in dispatch order:
+/// * `v5_chunk64` — 3-stage chunked CH=64 WY/Gram prefill
+///   (`prep_cumsum` -> `kkt` -> `fwd`). Needs `head_dim == 128`,
+///   `seq_len >= 64`, a gfx1200/1201 target, and the explicit
+///   `GRIM_KDA_SCAN_V5` request (default OFF — unmeasured vs the v3/v4 tie).
 /// * `v4_wy32` — chunked WY-32 + WMMA. Needs `head_dim == 128` (its LDS tiles
 ///   are sized for it), `seq_len >= 128` (below one chunk there is nothing to
 ///   chunk), a gfx1200/1201 target, `chunked_requested`, and REG not disabled.
@@ -62,6 +66,27 @@ pub fn kda_scan_choice(
     // GRIM_KDA_SCAN_CHUNKED request; the arch gate keeps non-gfx12 on v3.
     // GRIM_KDA_SCAN_V3=1 forces the sequential v3 arm (bisection/bench lever).
     let force_v3 = std::env::var("GRIM_KDA_SCAN_V3").as_deref() == Ok("1");
+    // v5_chunk64 sits behind its own explicit request: it has NO measurement
+    // anywhere yet (PLAN-qwen38-top5-perf Phase 0 lands it parity-only), so it
+    // must never win a default dispatch.
+    let v5_requested = matches!(
+        std::env::var("GRIM_KDA_SCAN_V5").as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    let chunk64 = !force_v3
+        && v5_requested
+        && head_dim == 128
+        && seq_len >= 64
+        && matches!(gpu_target, "gfx1200" | "gfx1201")
+        && !reg_disabled;
+    if chunk64 {
+        return KdaScanChoice {
+            variant: "v5_chunk64",
+            kernel: "grim_gdn_chunk64_fwd",
+            grid: num_value_heads as u32,
+            block: 128,
+        };
+    }
     let chunked = !force_v3
         && head_dim == 128
         && seq_len >= 128
@@ -683,9 +708,14 @@ impl RecurrentOps for RocmDevice {
             seq_len,
             num_value_heads,
             self.gpu_target.as_str(),
-            matches!(
+            // Default ON (2026-12-06): v4_wy32 with the LDS-barrier rider
+            // measured 1.34-1.59x over v3 at EVERY length (variant bench,
+            // same-session A/B, 27B geometry) — the old tie was v4's
+            // unconverted barriers. `GRIM_KDA_SCAN_CHUNKED=0` escapes;
+            // `GRIM_KDA_SCAN_V3=1` still forces the sequential arm.
+            !matches!(
                 std::env::var("GRIM_KDA_SCAN_CHUNKED").as_deref(),
-                Ok("1" | "true" | "on")
+                Ok("0" | "false" | "off")
             ),
             matches!(
                 std::env::var("GRIM_KDA_SCAN_REG").as_deref(),
@@ -703,17 +733,19 @@ impl RecurrentOps for RocmDevice {
         // `variant=v3_reg128` and looked like the flag had done nothing. With
         // one slot per variant the prefill's variant always appears alongside,
         // and a run that mixes them says so.
-        static SEEN: [std::sync::OnceLock<()>; 4] = [
+        static SEEN: [std::sync::OnceLock<()>; 5] = [
+            std::sync::OnceLock::new(),
             std::sync::OnceLock::new(),
             std::sync::OnceLock::new(),
             std::sync::OnceLock::new(),
             std::sync::OnceLock::new(),
         ];
         let slot = match choice.variant {
-            "v4_wy32" => &SEEN[0],
-            "v3_reg128" => &SEEN[1],
-            "v2" => &SEEN[2],
-            _ => &SEEN[3],
+            "v5_chunk64" => &SEEN[0],
+            "v4_wy32" => &SEEN[1],
+            "v3_reg128" => &SEEN[2],
+            "v2" => &SEEN[3],
+            _ => &SEEN[4],
         };
         slot.get_or_init(|| {
             eprintln!(
@@ -727,6 +759,123 @@ impl RecurrentOps for RocmDevice {
             HipDim3::new(choice.grid, 1, 1),
             HipDim3::new(choice.block, 1, 1),
         );
+        if choice.variant == "v5_chunk64" {
+            // 3-stage chunked prefill: prep_cumsum -> kkt -> fwd. Scratch
+            // layout matches the kernels: gcum/beta [T,nv], A/P
+            // [chunks,nv,64,64], nq/nk [chunks,nv,64,128].
+            let n_chunks = seq_len.div_ceil(64);
+            let gcum_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq_len, num_value_heads]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let beta_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq_len, num_value_heads]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let a_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![n_chunks, num_value_heads, 64, 64]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let p_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![n_chunks, num_value_heads, 64, 64]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let nq_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![n_chunks, num_value_heads, 64, 128]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let nk_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![n_chunks, num_value_heads, 64, 128]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let mut gcum_ptr = dev_ptr(&gcum_buf)?;
+            let mut beta_ptr = dev_ptr(&beta_buf)?;
+            let mut a_ptr = dev_ptr(&a_buf)?;
+            let mut p_ptr = dev_ptr(&p_buf)?;
+            let mut nq_ptr = dev_ptr(&nq_buf)?;
+            let mut nk_ptr = dev_ptr(&nk_buf)?;
+
+            // Stage 1: per-chunk cumsum of log-decay g and sigmoid(beta).
+            self.launch_compute_kernel(
+                "grim_gdn_chunk64_prep_cumsum",
+                HipDim3::new(n_chunks as u32, num_value_heads as u32, 1),
+                HipDim3::new(64, 1, 1),
+                &mut [
+                    arg(&mut al_ptr),
+                    arg(&mut be_ptr),
+                    arg(&mut db_ptr),
+                    arg(&mut sa_ptr),
+                    arg(&mut gcum_ptr),
+                    arg(&mut beta_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                ],
+            )?;
+
+            // Stage 2: normalize Q/K and build the 64x64 decayed Gram
+            // matrices A (strict lower) and P (lower triangular).
+            self.launch_compute_kernel(
+                "grim_gdn_chunk64_kkt",
+                HipDim3::new(n_chunks as u32, num_value_heads as u32, 1),
+                HipDim3::new(128, 1, 1),
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut gcum_ptr),
+                    arg(&mut beta_ptr),
+                    arg(&mut a_ptr),
+                    arg(&mut p_ptr),
+                    arg(&mut nq_ptr),
+                    arg(&mut nk_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut eps_f),
+                ],
+            )?;
+
+            // Stage 3: chunk-serial forward solve, register-resident state
+            // update, RMS norm + gate.
+            self.launch_compute_kernel(
+                "grim_gdn_chunk64_fwd",
+                HipDim3::new(num_value_heads as u32, 1, 1),
+                HipDim3::new(128, 1, 1),
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut gcum_ptr),
+                    arg(&mut beta_ptr),
+                    arg(&mut a_ptr),
+                    arg(&mut p_ptr),
+                    arg(&mut nq_ptr),
+                    arg(&mut nk_ptr),
+                    arg(&mut nw_ptr),
+                    arg(&mut z_ptr),
+                    arg(&mut s_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut eps_f),
+                    arg(&mut has_z_i),
+                ],
+            )?;
+
+            return Ok((
+                Box::new(storage),
+                Box::new(RocmHandle::new(Some(self.active_stream()))),
+            ));
+        }
         self.launch_compute_kernel(
             kernel,
             grid,

@@ -13040,68 +13040,11 @@ pub fn launch_qkv_attention_dev_batch_i8(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    });
-    if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
-        const SPLIT_K: usize = 8;
-        let total_h = (seq_len as usize) * (num_heads as usize);
-        let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
-        if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = SPLIT_K as i32;
-        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
-        let split_block = crate::HipDim3::new(128, 1, 1);
-        dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_q81_splitk",
-            split_grid,
-            split_block,
-            &mut [
-                arg(&mut q_ptr),
-                arg(&mut k_ptr),
-                arg(&mut v_ptr),
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut nh),
-                arg(&mut nkv),
-                arg(&mut hd),
-                arg(&mut tot_ptr),
-                arg(&mut steps_i),
-                arg(&mut isd),
-                arg(&mut wl),
-                arg(&mut sc),
-                arg(&mut asl),
-                arg(&mut ha),
-                arg(&mut slot_stride_i),
-                arg(&mut cap_rows_i),
-                arg(&mut split_k_i),
-            ],
-        )?;
-        let mut total_h_i = total_h as i32;
-        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
-        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
-        return dev.launch_compute_kernel(
-            "grim_qkv_attention_splitk_combine",
-            comb_grid,
-            comb_block,
-            &mut [
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut o_ptr),
-                arg(&mut om_ptr),
-                arg(&mut os_ptr),
-                arg(&mut total_h_i),
-                arg(&mut hd),
-                arg(&mut split_k_i),
-            ],
-        );
-        }
-    }
+    // NOTE: no Q8_1 split-K branch here. `grim_qkv_attention_dev_q81_splitk`
+    // reads 36-byte Q8_1 blocks with embedded scales; the int8 arena is
+    // 1 byte/elem plus separate scale sidecars, so routing int8 decode through
+    // that kernel merged garbage (the same defect `1fc2d495` fixed for the i4
+    // lane). The dense i8 kernel below runs for every shape.
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
     let block_dim = crate::HipDim3::new(128, 1, 1);
     dev.launch_compute_kernel(
@@ -14106,68 +14049,11 @@ pub fn launch_qkv_attention_dev_batch_whitecrow(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    });
-    if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
-        const SPLIT_K: usize = 8;
-        let total_h = (seq_len as usize) * (num_heads as usize);
-        let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
-        if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = SPLIT_K as i32;
-        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
-        let split_block = crate::HipDim3::new(128, 1, 1);
-        dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_q81_splitk",
-            split_grid,
-            split_block,
-            &mut [
-                arg(&mut q_ptr),
-                arg(&mut k_ptr),
-                arg(&mut v_ptr),
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut nh),
-                arg(&mut nkv),
-                arg(&mut hd),
-                arg(&mut tot_ptr),
-                arg(&mut steps_i),
-                arg(&mut isd),
-                arg(&mut wl),
-                arg(&mut sc),
-                arg(&mut asl),
-                arg(&mut ha),
-                arg(&mut slot_stride_i),
-                arg(&mut cap_rows_i),
-                arg(&mut split_k_i),
-            ],
-        )?;
-        let mut total_h_i = total_h as i32;
-        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
-        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
-        return dev.launch_compute_kernel(
-            "grim_qkv_attention_splitk_combine",
-            comb_grid,
-            comb_block,
-            &mut [
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut o_ptr),
-                arg(&mut om_ptr),
-                arg(&mut os_ptr),
-                arg(&mut total_h_i),
-                arg(&mut hd),
-                arg(&mut split_k_i),
-            ],
-        );
-        }
-    }
+    // NOTE: no Q8_1 split-K branch here either. The WhiteCrow arena is
+    // inline-scale byte-addressed (not 36-byte Q8_1 blocks), so routing
+    // whitecrow decode through `grim_qkv_attention_dev_q81_splitk` merged
+    // garbage (same defect class as the i4 lane, fixed in `1fc2d495`). The
+    // dense whitecrow kernel below runs for every shape.
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
     let block_dim = crate::HipDim3::new(128, 1, 1);
     dev.launch_compute_kernel(
@@ -15636,15 +15522,19 @@ fn get_or_alloc_splitk_scratch(
     Ok(Some((po_new, pm_new, ps_new)))
 }
 
-/// Pre-allocate per-device split-KV scratch (`SPLIT_K=8`, `max_seq=3`) before
-/// HIP stream capture so `grim_qkv_attention_dev_{f16,q81}_splitk` never falls
-/// back to serial inside a captured decode graph.
+/// Pre-allocate per-device split-KV scratch before HIP stream capture so the
+/// `{f16,q81}_splitk` paths never fall back to serial inside a captured decode
+/// graph. Sized to `SPLIT_K=64` — the SAME constant `get_or_alloc_splitk_scratch`
+/// uses (the q81 GQA path requests 64 splits). Sizing the prewarm smaller than
+/// the pool requirement made capture take the split-K branch only when some
+/// earlier eager call happened to have grown the pool — process-history
+/// dependent capture, i.e. "sometimes garbage, sometimes correct".
 pub fn prewarm_splitk_scratch_ordinal(
     dev_idx: usize,
     num_heads: u32,
     head_dim: u32,
 ) -> Result<(), crate::Error> {
-    const SPLIT_K: usize = 8;
+    const SPLIT_K: usize = 64;
     let alloc_h = 3usize * (num_heads as usize);
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();

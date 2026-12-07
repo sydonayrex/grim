@@ -5973,7 +5973,11 @@ fn gdn_gates_fused_forward(
         if !same_bias_free || !same_hidden {
             return Ok(None);
         }
-        let ordinal = match device {
+        // HIP seam rule: build the fused bank on the GATE WEIGHT's device —
+        // layers 41-64 live on rocm:1 while x_normed may report the model
+        // device (rocm:0); a bank on the wrong ordinal makes the first launch
+        // fail with 901 (invalid device pointer) and wedges the capture.
+        let ordinal = match gate_lin.weight.device() {
             Device::Rocm(o) => *o,
             _ => return Ok(None),
         };

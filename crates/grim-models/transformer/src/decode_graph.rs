@@ -8147,25 +8147,18 @@ impl DecodeGraphModel for Qwen35 {
         // Refuse capture for any arena whose DEVICE-TOTAL kernel pair does not
         // exist. Asked of the resolved FORMAT, not of an env spelling list.
         //
-        // Task 2.3 ON-FAILURE (2026-11-03): the int8 kernel PAIR is gated
-        // green at the tiny-cfg geometry, but the seeded int8 REPLAY serves
-        // garbage/early-EOS at real 27B geometry (GRIM_CONTEXT>=4096,
-        // hd=256/nkv=4: greedy output flips to "<|im_end|>" while the same
-        // int8 EAGER path answers correctly). Until that is root-caused,
-        // refuse int8 capture so an explicit int8 opt-in gets the CORRECT
-        // eager path (loud notice) instead of a silently corrupt replay.
-        // `launch_kv_append_i8` + `launch_qkv_attention_dev_batch_i8` remain
-        // gated by graph_i8_append_and_attend_match_eager_f32 for the day the
-        // geometry defect lands.
-        if crate::qwen35::kv_arena_format_qwen(&self.device)
-            == grim_backend_rocm::KvArenaFormat::Int8
-            && std::env::var_os("GRIM_ALLOW_INT8_GRAPH").as_deref() != Some(std::ffi::OsStr::new("1"))
-        {
-            return Err(grim_core::error::Error::Backend(
-                "decode graph: int8 KV replay is disabled (serves garbage at 27B geometry;                  eager int8 is correct) — falling back to eager"
-                    .into(),
-            ));
-        }
+        // Task 2.3 ROOT-CAUSED + LIFTED (2026-12-06): the seeded int8 replay
+        // served garbage/early-EOS at real 27B geometry because the int8
+        // launcher's copy-pasted Q8_1 split-K branch (seq_len <= 3, batch <= 1,
+        // default on) ran the 36-byte-block Q8_1 kernel over the 1-byte/elem
+        // int8 arena at every decode step — decode is exactly the shape that
+        // branch captured. The branch is removed (commit 209627ce, same class
+        // as the i4 lane fix 1fc2d495), the dense i8 kernel runs for every
+        // shape, and i8_arena_attention_matches_f32_at_27b_geometry
+        // (hd=256/nkv=4) passes at 1.7e-3 and guards the default suite. int8
+        // capture is no longer refused; the old GRIM_ALLOW_INT8_GRAPH bypass
+        // is gone with the refusal. A real 27B graph-replay e2e run must
+        // confirm this before it is called production-clean.
         refuse_uncapturable_kv_arena(&self.device)?;
         // A per-layer KV budget table (`GRIM_KV_ARENA_ROWS=4096,2048,...`) cannot
         // be honored by the graph, which captures ONE ring for every layer:

@@ -3473,14 +3473,14 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
                 s_G[t] = g_acc;
                 s_beta[t] = 1.0f / (1.0f + expf(-beta_t));
             }
-            __syncthreads();
+            grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
         }
         // Zero-pad unused rows of s_K if partial tail chunk
         for (int t = c_len; t < C; ++t) {
             s_K[t][tid] = (_Float16)0.0f;
             if (tid == 0) { s_G[t] = g_acc; s_beta[t] = 0.0f; }
         }
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
 
         // Write Q_scaled[t][tid] = exp(G[t]) * q_col[t] into s_Q
         for (int t = 0; t < c_len; ++t) {
@@ -3492,7 +3492,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
 
         // 2. Compute strictly lower-triangular WY matrix L[t][s] = beta[t] * exp(G[t] - G[s]) * (k_t . k_s)
         //    using WMMA: K @ K^T (32x128 @ 128x32 -> 4 16x16 tiles, 1 tile per wave!).
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
         {
             const int mt = wave >> 1; // 0 or 1
             const int nt = wave & 1;  // 0 or 1
@@ -3514,7 +3514,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
                 }
             }
         }
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
 
         // 3. Forward substitution for W[t][tid] and U[t][tid] in registers (ZERO barriers!)
         float u_col[C];
@@ -3547,7 +3547,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
                 }
             }
         }
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
 
         // 4. Inter-chunk WMMA:
         //    SW = S_0 @ W^T ([128, 128] @ [128, 32] -> [128, 32])
@@ -3577,7 +3577,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
                 sq_acc[mt][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vs, vq1, sq_acc[mt][1]);
             }
         }
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
 
         // Store SW into s_W[t][j] and SQ into s_Q[t][j] so thread `tid` can read row `tid` across t=0..c_len-1
         #pragma unroll
@@ -3601,7 +3601,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
         for (int t = c_len; t < C; ++t) {
             s_S[t][tid] = (_Float16)0.0f;
         }
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
         {
             const int mt = wave >> 1;
             const int nt = wave & 1;
@@ -3623,7 +3623,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
                 }
             }
         }
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
 
         // 5. Compute delta[t][tid] = u_col[t] - SW[t][tid], O = SQ + delta @ QK^T, RMSNorm + SiLU(z) -> out_seq
         float delta_col[C];
@@ -3644,7 +3644,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
                 g = zv / (1.0f + expf(-zv));
             }
             out_seq[(long long)(t0 + t) * value_dim + h * 128 + tid] = a_scaled * inv_rms * nw_tid * g;
-            __syncthreads();
+            grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
         }
 
         // 6. Update persistent F32 state S:
@@ -3660,7 +3660,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
             s_S[tid][t] = (_Float16)0.0f;
             s_S[tid][32 + t] = (_Float16)0.0f;
         }
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
 
         #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
@@ -3683,7 +3683,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v4_wy32(
                 s_acc[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vd1, vk, s_acc[1][nt]);
             }
         }
-        __syncthreads();
+        grim_kda_lds_barrier(); // LDS-only ordering (Strata gw_lds_barrier pattern)
     }
 
     // Write back persistent F32 state S[h][128][128]
@@ -4145,6 +4145,272 @@ grim_f32_splitk_partial_64x64x16(
                 }
             }
         }
+    }
+}
+
+// ============================================================================
+// Chunked GDN (CH=64) 3-stage prefill kernels (v5_chunk64)
+// Ported from Strata's CH=64 WY/Gram decomposition (`cumsum` -> `kkt` -> `fwd`),
+// matching Grim's `v3_reg128` FP32 arithmetic across all ROCm architectures.
+// ============================================================================
+
+extern "C" __global__ void grim_gdn_chunk64_prep_cumsum(
+    const float* __restrict__ alpha_seq,
+    const float* __restrict__ beta_seq,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    float* __restrict__ gcum_out,
+    float* __restrict__ beta_out,
+    int seq_len, int num_v)
+{
+    const int ch = blockIdx.x;
+    const int h = blockIdx.y;
+    const int lt = threadIdx.x; // 0..63
+    const int t = ch * 64 + lt;
+
+    __shared__ float sh[64];
+    float g = 0.0f;
+    float b = 0.0f;
+    if (t < seq_len) {
+        const long long idx = (long long)t * num_v + h;
+        g = kda_softplus_dev(alpha_seq[idx] + dt_bias[h]) * ssm_a[h];
+        b = 1.0f / (1.0f + expf(-beta_seq[idx]));
+        beta_out[idx] = b;
+    }
+    sh[lt] = g;
+    __syncthreads();
+
+    #pragma unroll
+    for (int off = 1; off < 64; off <<= 1) {
+        const float add = (lt >= off) ? sh[lt - off] : 0.0f;
+        __syncthreads();
+        sh[lt] += add;
+        __syncthreads();
+    }
+    if (t < seq_len) {
+        gcum_out[(long long)t * num_v + h] = sh[lt];
+    }
+}
+
+extern "C" __global__ void grim_gdn_chunk64_kkt(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ gcum_seq,
+    const float* __restrict__ beta_sig_seq,
+    float* __restrict__ A_out,
+    float* __restrict__ P_out,
+    float* __restrict__ nq_out,
+    float* __restrict__ nk_out,
+    int seq_len, int num_v, int num_k, float eps)
+{
+    const int ch = blockIdx.x;
+    const int h = blockIdx.y;
+    const int j = threadIdx.x; // 0..127
+    const int base_t = ch * 64;
+    const int len = (seq_len - base_t < 64) ? (seq_len - base_t) : 64;
+    if (len <= 0) return;
+
+    const int key_dim = num_k * 128;
+    const int value_dim = num_v * 128;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const int kh_off = (h % num_k) * 128;
+
+    __shared__ float s_red[32];
+    // RDNA2/3/4 hard static LDS limit is 64 KiB (65,536 B).
+    // Keep full ks[64][129] (33,024 B) + half-tiled qs[32][129] (16,512 B) = 50,176 B total.
+    __shared__ float ks[64][129];
+    __shared__ float qs[32][129];
+    __shared__ float g_sh[64];
+    __shared__ float b_sh[64];
+
+    if (j < len) {
+        const long long idx = (long long)(base_t + j) * num_v + h;
+        g_sh[j] = gcum_seq[idx];
+        b_sh[j] = beta_sig_seq[idx];
+    }
+    __syncthreads();
+
+    // Normalize Q and K for each token in the chunk; cache all K and first 32 Q rows in LDS.
+    const long long ch_woff = ((long long)ch * num_v + h) * (64 * 128);
+    for (int lt = 0; lt < len; ++lt) {
+        const float* conv_tok = conv_out_seq + (long long)(base_t + lt) * conv_dim;
+        const float qq = kda_silu_dev(conv_tok[kh_off + j]);
+        const float kk = kda_silu_dev(conv_tok[key_dim + kh_off + j]);
+        const float qden = sqrtf(kda_block_sum(qq * qq, s_red) + eps);
+        const float kden = sqrtf(kda_block_sum(kk * kk, s_red) + eps);
+        const float nq = (qden > 0.0f) ? (qq / qden) : qq;
+        const float nk = (kden > 0.0f) ? (kk / kden) : kk;
+        if (lt < 32) {
+            qs[lt][j] = nq;
+        }
+        ks[lt][j] = nk;
+        const long long woff = ch_woff + lt * 128 + j;
+        nq_out[woff] = nq;
+        nk_out[woff] = nk;
+    }
+    __syncthreads();
+
+    // Compute 64x64 Gram matrices A (strict lower) and P (lower triangular) in two 32-row halves.
+    float* A_ch = A_out + ((long long)ch * num_v + h) * (64 * 64);
+    float* P_ch = P_out + ((long long)ch * num_v + h) * (64 * 64);
+    for (int half = 0; half < 2; ++half) {
+        const int t_start = half * 32;
+        if (half == 1 && len > 32) {
+            for (int lt = 32; lt < len; ++lt) {
+                qs[lt - 32][j] = nq_out[ch_woff + lt * 128 + j];
+            }
+            __syncthreads();
+        }
+        for (int local_idx = j; local_idx < 32 * 64; local_idx += 128) {
+            const int lt = local_idx >> 6;
+            const int t = t_start + lt;
+            const int s = local_idx & 63;
+            const int idx = t * 64 + s;
+            if (t < len && s <= t) {
+                const float dec = expf(g_sh[t] - g_sh[s]);
+                float dot_qk = 0.0f;
+                float dot_kk = 0.0f;
+                #pragma unroll 4
+                for (int d = 0; d < 128; ++d) {
+                    dot_qk += qs[lt][d] * ks[s][d];
+                    if (s < t) {
+                        dot_kk += ks[t][d] * ks[s][d];
+                    }
+                }
+                P_ch[idx] = dec * dot_qk;
+                A_ch[idx] = (s < t) ? (b_sh[t] * dec * dot_kk) : 0.0f;
+            } else {
+                P_ch[idx] = 0.0f;
+                A_ch[idx] = 0.0f;
+            }
+        }
+        if (half == 0) {
+            __syncthreads();
+        }
+    }
+}
+
+extern "C" __global__ void grim_gdn_chunk64_fwd(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ gcum_seq,
+    const float* __restrict__ beta_sig_seq,
+    const float* __restrict__ A_all,
+    const float* __restrict__ P_all,
+    const float* __restrict__ nq_all,
+    const float* __restrict__ nk_all,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ z_seq,
+    float* __restrict__ S,
+    float* __restrict__ out_seq,
+    int seq_len, int num_v, int num_k, float eps, int has_z)
+{
+    const int h = blockIdx.x;
+    const int j = threadIdx.x; // 0..127 (value col)
+
+    const int key_dim = num_k * 128;
+    const int value_dim = num_v * 128;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const float rstd_d = rsqrtf(128.0f);
+    const float nw_j = norm_weight[j];
+
+    float* s_row = S + ((long long)h * 128 + j) * 128;
+    float s_reg[128];
+    #pragma unroll 4
+    for (int i = 0; i < 128; ++i) {
+        s_reg[i] = s_row[i];
+    }
+
+    __shared__ float s_red[32];
+    __shared__ float g_sh[64];
+    __shared__ float b_sh[64];
+
+    const int n_chunks = (seq_len + 63) / 64;
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        const int base_t = ch * 64;
+        const int len = (seq_len - base_t < 64) ? (seq_len - base_t) : 64;
+
+        if (j < len) {
+            const long long idx = (long long)(base_t + j) * num_v + h;
+            g_sh[j] = gcum_seq[idx];
+            b_sh[j] = beta_sig_seq[idx];
+        }
+        __syncthreads();
+
+        const float* A_ch = A_all + ((long long)ch * num_v + h) * (64 * 64);
+        const float* P_ch = P_all + ((long long)ch * num_v + h) * (64 * 64);
+        const float* nq_ch = nq_all + ((long long)ch * num_v + h) * (64 * 128);
+        const float* nk_ch = nk_all + ((long long)ch * num_v + h) * (64 * 128);
+
+        float w_reg[64];
+        float o_reg[64];
+
+        // 1. Compute RHS u_t = beta_t * (v_t - exp(g_t) * (nk_t . S_0)) and solve (I + A) w = u.
+        for (int t = 0; t < len; ++t) {
+            const float* conv_tok = conv_out_seq + (long long)(base_t + t) * conv_dim;
+            const float vv = kda_silu_dev(conv_tok[2 * key_dim + h * 128 + j]);
+            const float dec_t = expf(g_sh[t]);
+            const float* nk_t = nk_ch + t * 128;
+            float pred = 0.0f;
+            #pragma unroll 8
+            for (int i = 0; i < 128; ++i) {
+                pred += nk_t[i] * s_reg[i];
+            }
+            float rhs = b_sh[t] * (vv - dec_t * pred);
+            const float* A_row = A_ch + t * 64;
+            for (int s = 0; s < t; ++s) {
+                rhs -= A_row[s] * w_reg[s];
+            }
+            w_reg[t] = rhs;
+        }
+
+        // 2. Output a_t = exp(g_t) * (nq_t . S_0) + sum_{s<=t} P[t][s] * w[s].
+        for (int t = 0; t < len; ++t) {
+            const float dec_t = expf(g_sh[t]);
+            const float* nq_t = nq_ch + t * 128;
+            float a = 0.0f;
+            #pragma unroll 8
+            for (int i = 0; i < 128; ++i) {
+                a += nq_t[i] * s_reg[i];
+            }
+            a *= dec_t;
+            const float* P_row = P_ch + t * 64;
+            for (int s = 0; s <= t; ++s) {
+                a += P_row[s] * w_reg[s];
+            }
+            o_reg[t] = a * rstd_d;
+        }
+
+        // 3. Update state S_end = exp(g_last) * S_0 + sum_{t=0..len} exp(g_last - g_t) * nk_t * w_t.
+        const float g_last = g_sh[len - 1];
+        const float dec_end = expf(g_last);
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            s_reg[i] *= dec_end;
+        }
+        for (int t = 0; t < len; ++t) {
+            const float wt = expf(g_last - g_sh[t]) * w_reg[t];
+            const float* nk_t = nk_ch + t * 128;
+            #pragma unroll 8
+            for (int i = 0; i < 128; ++i) {
+                s_reg[i] += nk_t[i] * wt;
+            }
+        }
+
+        // 4. Per-head RMS norm + optional SiLU(z) gate + write out_seq.
+        for (int t = 0; t < len; ++t) {
+            const float a_scaled = o_reg[t];
+            const float ss = kda_block_sum(a_scaled * a_scaled, s_red);
+            const float inv_rms = 1.0f / sqrtf(ss * rstd_d * rstd_d + eps);
+            float g = 1.0f;
+            if (has_z) {
+                g = kda_silu_dev(z_seq[(long long)(base_t + t) * value_dim + h * 128 + j]);
+            }
+            out_seq[(long long)(base_t + t) * value_dim + h * 128 + j] = a_scaled * inv_rms * nw_j * g;
+        }
+    }
+
+    #pragma unroll 4
+    for (int i = 0; i < 128; ++i) {
+        s_row[i] = s_reg[i];
     }
 }
 "#;
