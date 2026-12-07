@@ -89,7 +89,7 @@ pub(crate) fn default_hsaco_cache_dir() -> PathBuf {
 /// per `(arch_suffix, toolchain, source_hash)` (~5 MB total, 1 compile instead of 100+).
 fn split_shared_tu_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("grim_")?;
-    let gfx_pos = rest.find("_gfx")?;
+    let gfx_pos = rest.rfind("_gfx")?;
     let kname = &rest[..gfx_pos];
     let arch_suffix = &rest[gfx_pos + 1..];
     if kname.is_empty() || arch_suffix.is_empty() {
