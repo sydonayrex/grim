@@ -3439,7 +3439,11 @@ impl RocmDevice {
             && dtype_out.arith == ArithType::F32
             && k % 4 == 0
         {
-            self.launch_fp32_mm_tile_for_ab(a_storage, b_storage, out_storage, m, n, k)?;
+            if m == 1 || (m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0) {
+                self.launch_fp32_gemv(a_storage, b_storage, out_storage, m, n, k)?;
+            } else {
+                self.launch_fp32_mm_tile_for_ab(a_storage, b_storage, out_storage, m, n, k)?;
+            }
             return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
         }
 

@@ -3206,14 +3206,23 @@ impl RocmDevice {
         let mut rr = rows as i32;
         let mut dr = d_rel as i32;
         let mut re = rel_extent as i32;
-        let (grid, block) = linear_launch(rows * rel_extent);
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-        let stream = self.launch_compute_kernel(
-            "grim_inkling2_rel_proj",
-            grid,
-            block,
-            &mut [arg(&mut rptr), arg(&mut pptr), arg(&mut optr), arg(&mut rr), arg(&mut dr), arg(&mut re)],
-        )?;
+        let stream = if d_rel >= 64 {
+            self.launch_compute_kernel(
+                "grim_inkling2_rel_proj_reduce",
+                crate::HipDim3::new(rel_extent as u32, rows as u32, 1),
+                crate::HipDim3::new(128, 1, 1),
+                &mut [arg(&mut rptr), arg(&mut pptr), arg(&mut optr), arg(&mut rr), arg(&mut dr), arg(&mut re)],
+            )?
+        } else {
+            let (grid, block) = linear_launch(rows * rel_extent);
+            self.launch_compute_kernel(
+                "grim_inkling2_rel_proj",
+                grid,
+                block,
+                &mut [arg(&mut rptr), arg(&mut pptr), arg(&mut optr), arg(&mut rr), arg(&mut dr), arg(&mut re)],
+            )?
+        };
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
@@ -3510,7 +3519,7 @@ impl RocmDevice {
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             "grim_nvfp4_moe_grouped",
-            crate::HipDim3::new(n as u32, k_top as u32, 1),
+            crate::HipDim3::new((n as u32).div_ceil(4), k_top as u32, 1),
             crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut aptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
