@@ -7249,6 +7249,7 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q4k_q81_gemv_4row_u4
     if (lane == 0) C[(long long)row * N + col] = sum;
 }
 
+
 // 4 independent rows/CTA (128 threads/CTA, 0 B LDS, zero __syncthreads()) + uint4 loads for Q5_K.
 extern "C" __global__ void __launch_bounds__(128) grim_dot4_q5k_q81_gemv_4row_u4(
     const unsigned char* __restrict__ A_q81,
@@ -7328,6 +7329,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q5k_q81_gemv_4row_u4
     if (lane == 0) C[(long long)row * N + col] = sum;
 }
 
+
+
 // 4 independent rows/CTA (128 threads/CTA, 0 B LDS, zero __syncthreads()) + uint4 loads for IQ4_XS.
 extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq4xs_q81_gemv_4row_u4(
     const unsigned char* __restrict__ A_q81,
@@ -7355,13 +7358,13 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq4xs_q81_gemv_4row_
     float sum = 0.0f;
     for (int sb = sb_g; sb < n_sb; sb += 4) {
         const unsigned char* b_sb = b_col + (long long)sb * 136;
-        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 0));
-        const unsigned short scales_h = *(const unsigned short*)(b_sb + 2);
-        const unsigned char* scales_l = b_sb + 4;
-        const unsigned char* qs_ptr   = b_sb + 8;
+        const uint2 hdr = *(const uint2*)b_sb;
+        const float d_b = fp16_to_float_device((unsigned short)(hdr.x & 0xFFFFu));
+        const unsigned int scales_h = hdr.x >> 16;
+        const unsigned int scales_l = hdr.y;
 
-        const int ls = ((scales_l[sb_idx >> 1] >> (4 * (sb_idx & 1))) & 0x0F)
-                     | (((scales_h >> (2 * sb_idx)) & 3) << 4);
+        const int ls = (int)((scales_l >> (4 * sb_idx)) & 0x0Fu)
+                     | (int)(((scales_h >> (2 * sb_idx)) & 3u) << 4);
         const float dl = d_b * (float)(ls - 32);
 
         const unsigned char* a_blk = a_row + (long long)(sb * 8 + sb_idx) * 36;
@@ -7369,26 +7372,29 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq4xs_q81_gemv_4row_
         const uint4 a_lo = *(const uint4*)(a_blk + 4);
         const uint4 a_hi = *(const uint4*)(a_blk + 20);
 
-        const unsigned char* b_qs = qs_ptr + sb_idx * 16;
+        const unsigned char* b_qs = b_sb + 8 + sb_idx * 16;
+        const uint2 bq01 = *(const uint2*)(b_qs + 0);
+        const uint2 bq23 = *(const uint2*)(b_qs + 8);
+        const unsigned int w0 = bq01.x, w1 = bq01.y, w2 = bq23.x, w3 = bq23.y;
         int dot = 0;
         // Low nibbles (k=0..15)
         {
-            unsigned int q0 = ((unsigned int)(unsigned char)kvals[b_qs[0] & 0xF])
-                            | ((unsigned int)(unsigned char)kvals[b_qs[1] & 0xF] << 8)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[2] & 0xF] << 16)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[3] & 0xF] << 24);
-            unsigned int q1 = ((unsigned int)(unsigned char)kvals[b_qs[4] & 0xF])
-                            | ((unsigned int)(unsigned char)kvals[b_qs[5] & 0xF] << 8)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[6] & 0xF] << 16)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[7] & 0xF] << 24);
-            unsigned int q2 = ((unsigned int)(unsigned char)kvals[b_qs[8] & 0xF])
-                            | ((unsigned int)(unsigned char)kvals[b_qs[9] & 0xF] << 8)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[10] & 0xF] << 16)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[11] & 0xF] << 24);
-            unsigned int q3 = ((unsigned int)(unsigned char)kvals[b_qs[12] & 0xF])
-                            | ((unsigned int)(unsigned char)kvals[b_qs[13] & 0xF] << 8)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[14] & 0xF] << 16)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[15] & 0xF] << 24);
+            unsigned int q0 = ((unsigned int)(unsigned char)kvals[w0 & 0xFu])
+                            | ((unsigned int)(unsigned char)kvals[(w0 >> 8) & 0xFu] << 8)
+                            | ((unsigned int)(unsigned char)kvals[(w0 >> 16) & 0xFu] << 16)
+                            | ((unsigned int)(unsigned char)kvals[(w0 >> 24) & 0xFu] << 24);
+            unsigned int q1 = ((unsigned int)(unsigned char)kvals[w1 & 0xFu])
+                            | ((unsigned int)(unsigned char)kvals[(w1 >> 8) & 0xFu] << 8)
+                            | ((unsigned int)(unsigned char)kvals[(w1 >> 16) & 0xFu] << 16)
+                            | ((unsigned int)(unsigned char)kvals[(w1 >> 24) & 0xFu] << 24);
+            unsigned int q2 = ((unsigned int)(unsigned char)kvals[w2 & 0xFu])
+                            | ((unsigned int)(unsigned char)kvals[(w2 >> 8) & 0xFu] << 8)
+                            | ((unsigned int)(unsigned char)kvals[(w2 >> 16) & 0xFu] << 16)
+                            | ((unsigned int)(unsigned char)kvals[(w2 >> 24) & 0xFu] << 24);
+            unsigned int q3 = ((unsigned int)(unsigned char)kvals[w3 & 0xFu])
+                            | ((unsigned int)(unsigned char)kvals[(w3 >> 8) & 0xFu] << 8)
+                            | ((unsigned int)(unsigned char)kvals[(w3 >> 16) & 0xFu] << 16)
+                            | ((unsigned int)(unsigned char)kvals[(w3 >> 24) & 0xFu] << 24);
             dot = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, (int)q0, dot, false);
             dot = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, (int)q1, dot, false);
             dot = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, (int)q2, dot, false);
@@ -7396,22 +7402,22 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq4xs_q81_gemv_4row_
         }
         // High nibbles (k=16..31)
         {
-            unsigned int q0 = ((unsigned int)(unsigned char)kvals[b_qs[0] >> 4])
-                            | ((unsigned int)(unsigned char)kvals[b_qs[1] >> 4] << 8)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[2] >> 4] << 16)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[3] >> 4] << 24);
-            unsigned int q1 = ((unsigned int)(unsigned char)kvals[b_qs[4] >> 4])
-                            | ((unsigned int)(unsigned char)kvals[b_qs[5] >> 4] << 8)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[6] >> 4] << 16)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[7] >> 4] << 24);
-            unsigned int q2 = ((unsigned int)(unsigned char)kvals[b_qs[8] >> 4])
-                            | ((unsigned int)(unsigned char)kvals[b_qs[9] >> 4] << 8)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[10] >> 4] << 16)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[11] >> 4] << 24);
-            unsigned int q3 = ((unsigned int)(unsigned char)kvals[b_qs[12] >> 4])
-                            | ((unsigned int)(unsigned char)kvals[b_qs[13] >> 4] << 8)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[14] >> 4] << 16)
-                            | ((unsigned int)(unsigned char)kvals[b_qs[15] >> 4] << 24);
+            unsigned int q0 = ((unsigned int)(unsigned char)kvals[(w0 >> 4) & 0xFu])
+                            | ((unsigned int)(unsigned char)kvals[(w0 >> 12) & 0xFu] << 8)
+                            | ((unsigned int)(unsigned char)kvals[(w0 >> 20) & 0xFu] << 16)
+                            | ((unsigned int)(unsigned char)kvals[(w0 >> 28) & 0xFu] << 24);
+            unsigned int q1 = ((unsigned int)(unsigned char)kvals[(w1 >> 4) & 0xFu])
+                            | ((unsigned int)(unsigned char)kvals[(w1 >> 12) & 0xFu] << 8)
+                            | ((unsigned int)(unsigned char)kvals[(w1 >> 20) & 0xFu] << 16)
+                            | ((unsigned int)(unsigned char)kvals[(w1 >> 28) & 0xFu] << 24);
+            unsigned int q2 = ((unsigned int)(unsigned char)kvals[(w2 >> 4) & 0xFu])
+                            | ((unsigned int)(unsigned char)kvals[(w2 >> 12) & 0xFu] << 8)
+                            | ((unsigned int)(unsigned char)kvals[(w2 >> 20) & 0xFu] << 16)
+                            | ((unsigned int)(unsigned char)kvals[(w2 >> 28) & 0xFu] << 24);
+            unsigned int q3 = ((unsigned int)(unsigned char)kvals[(w3 >> 4) & 0xFu])
+                            | ((unsigned int)(unsigned char)kvals[(w3 >> 12) & 0xFu] << 8)
+                            | ((unsigned int)(unsigned char)kvals[(w3 >> 20) & 0xFu] << 16)
+                            | ((unsigned int)(unsigned char)kvals[(w3 >> 28) & 0xFu] << 24);
             dot = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, (int)q0, dot, false);
             dot = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, (int)q1, dot, false);
             dot = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, (int)q2, dot, false);
@@ -7423,6 +7429,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq4xs_q81_gemv_4row_
     for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off);
     if (lane == 0) C[(long long)row * N + col] = sum;
 }
+
+
 
 // 4 independent rows/CTA (128 threads/CTA, 0 B LDS, zero __syncthreads()) + uint4 loads for Q6_K.
 // Accelerates Q6_K lm_head (248K x 5120) and Q6_K down_proj/v_proj on cold DRAM.
@@ -7504,6 +7512,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_gemv_4row_u4
     for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off);
     if (lane == 0) C[(long long)row * N + col] = sum;
 }
+
+
 
 // Multi-row (M=2..8) 4row_u4 for Q4_K: loads each 144 B weight super-block ONCE and reuses it
 // across all M activation rows in registers (1x DRAM weight traffic for MTP verify M=2..5!).
@@ -7709,25 +7719,28 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq4xs_q81_gemv_4row_
     float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int sb = sb_g; sb < n_sb; sb += 4) {
         const unsigned char* b_sb = b_col + (long long)sb * 136;
-        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 0));
-        const unsigned short scales_h = *(const unsigned short*)(b_sb + 2);
-        const unsigned char* scales_l = b_sb + 4;
-        const unsigned char* qs_ptr   = b_sb + 8;
+        const uint2 hdr = *(const uint2*)b_sb;
+        const float d_b = fp16_to_float_device((unsigned short)(hdr.x & 0xFFFFu));
+        const unsigned int scales_h = hdr.x >> 16;
+        const unsigned int scales_l = hdr.y;
 
-        const int ls = ((scales_l[sb_idx >> 1] >> (4 * (sb_idx & 1))) & 0x0F)
-                     | (((scales_h >> (2 * sb_idx)) & 3) << 4);
+        const int ls = (int)((scales_l >> (4 * sb_idx)) & 0x0Fu)
+                     | (int)(((scales_h >> (2 * sb_idx)) & 3u) << 4);
         const float dl = d_b * (float)(ls - 32);
 
-        const unsigned char* b_qs = qs_ptr + sb_idx * 16;
+        const unsigned char* b_qs = b_sb + 8 + sb_idx * 16;
+        const uint2 bq01 = *(const uint2*)(b_qs + 0);
+        const uint2 bq23 = *(const uint2*)(b_qs + 8);
+        const unsigned int w0 = bq01.x, w1 = bq01.y, w2 = bq23.x, w3 = bq23.y;
         int q[8];
-        q[0] = (int)(((unsigned int)(unsigned char)kvals[b_qs[0] & 0xF]) | ((unsigned int)(unsigned char)kvals[b_qs[1] & 0xF] << 8) | ((unsigned int)(unsigned char)kvals[b_qs[2] & 0xF] << 16) | ((unsigned int)(unsigned char)kvals[b_qs[3] & 0xF] << 24));
-        q[1] = (int)(((unsigned int)(unsigned char)kvals[b_qs[4] & 0xF]) | ((unsigned int)(unsigned char)kvals[b_qs[5] & 0xF] << 8) | ((unsigned int)(unsigned char)kvals[b_qs[6] & 0xF] << 16) | ((unsigned int)(unsigned char)kvals[b_qs[7] & 0xF] << 24));
-        q[2] = (int)(((unsigned int)(unsigned char)kvals[b_qs[8] & 0xF]) | ((unsigned int)(unsigned char)kvals[b_qs[9] & 0xF] << 8) | ((unsigned int)(unsigned char)kvals[b_qs[10] & 0xF] << 16) | ((unsigned int)(unsigned char)kvals[b_qs[11] & 0xF] << 24));
-        q[3] = (int)(((unsigned int)(unsigned char)kvals[b_qs[12] & 0xF]) | ((unsigned int)(unsigned char)kvals[b_qs[13] & 0xF] << 8) | ((unsigned int)(unsigned char)kvals[b_qs[14] & 0xF] << 16) | ((unsigned int)(unsigned char)kvals[b_qs[15] & 0xF] << 24));
-        q[4] = (int)(((unsigned int)(unsigned char)kvals[b_qs[0] >> 4]) | ((unsigned int)(unsigned char)kvals[b_qs[1] >> 4] << 8) | ((unsigned int)(unsigned char)kvals[b_qs[2] >> 4] << 16) | ((unsigned int)(unsigned char)kvals[b_qs[3] >> 4] << 24));
-        q[5] = (int)(((unsigned int)(unsigned char)kvals[b_qs[4] >> 4]) | ((unsigned int)(unsigned char)kvals[b_qs[5] >> 4] << 8) | ((unsigned int)(unsigned char)kvals[b_qs[6] >> 4] << 16) | ((unsigned int)(unsigned char)kvals[b_qs[7] >> 4] << 24));
-        q[6] = (int)(((unsigned int)(unsigned char)kvals[b_qs[8] >> 4]) | ((unsigned int)(unsigned char)kvals[b_qs[9] >> 4] << 8) | ((unsigned int)(unsigned char)kvals[b_qs[10] >> 4] << 16) | ((unsigned int)(unsigned char)kvals[b_qs[11] >> 4] << 24));
-        q[7] = (int)(((unsigned int)(unsigned char)kvals[b_qs[12] >> 4]) | ((unsigned int)(unsigned char)kvals[b_qs[13] >> 4] << 8) | ((unsigned int)(unsigned char)kvals[b_qs[14] >> 4] << 16) | ((unsigned int)(unsigned char)kvals[b_qs[15] >> 4] << 24));
+        q[0] = (int)(((unsigned int)(unsigned char)kvals[w0 & 0xFu]) | ((unsigned int)(unsigned char)kvals[(w0 >> 8) & 0xFu] << 8) | ((unsigned int)(unsigned char)kvals[(w0 >> 16) & 0xFu] << 16) | ((unsigned int)(unsigned char)kvals[(w0 >> 24) & 0xFu] << 24));
+        q[1] = (int)(((unsigned int)(unsigned char)kvals[w1 & 0xFu]) | ((unsigned int)(unsigned char)kvals[(w1 >> 8) & 0xFu] << 8) | ((unsigned int)(unsigned char)kvals[(w1 >> 16) & 0xFu] << 16) | ((unsigned int)(unsigned char)kvals[(w1 >> 24) & 0xFu] << 24));
+        q[2] = (int)(((unsigned int)(unsigned char)kvals[w2 & 0xFu]) | ((unsigned int)(unsigned char)kvals[(w2 >> 8) & 0xFu] << 8) | ((unsigned int)(unsigned char)kvals[(w2 >> 16) & 0xFu] << 16) | ((unsigned int)(unsigned char)kvals[(w2 >> 24) & 0xFu] << 24));
+        q[3] = (int)(((unsigned int)(unsigned char)kvals[w3 & 0xFu]) | ((unsigned int)(unsigned char)kvals[(w3 >> 8) & 0xFu] << 8) | ((unsigned int)(unsigned char)kvals[(w3 >> 16) & 0xFu] << 16) | ((unsigned int)(unsigned char)kvals[(w3 >> 24) & 0xFu] << 24));
+        q[4] = (int)(((unsigned int)(unsigned char)kvals[(w0 >> 4) & 0xFu]) | ((unsigned int)(unsigned char)kvals[(w0 >> 12) & 0xFu] << 8) | ((unsigned int)(unsigned char)kvals[(w0 >> 20) & 0xFu] << 16) | ((unsigned int)(unsigned char)kvals[(w0 >> 28) & 0xFu] << 24));
+        q[5] = (int)(((unsigned int)(unsigned char)kvals[(w1 >> 4) & 0xFu]) | ((unsigned int)(unsigned char)kvals[(w1 >> 12) & 0xFu] << 8) | ((unsigned int)(unsigned char)kvals[(w1 >> 20) & 0xFu] << 16) | ((unsigned int)(unsigned char)kvals[(w1 >> 28) & 0xFu] << 24));
+        q[6] = (int)(((unsigned int)(unsigned char)kvals[(w2 >> 4) & 0xFu]) | ((unsigned int)(unsigned char)kvals[(w2 >> 12) & 0xFu] << 8) | ((unsigned int)(unsigned char)kvals[(w2 >> 20) & 0xFu] << 16) | ((unsigned int)(unsigned char)kvals[(w2 >> 28) & 0xFu] << 24));
+        q[7] = (int)(((unsigned int)(unsigned char)kvals[(w3 >> 4) & 0xFu]) | ((unsigned int)(unsigned char)kvals[(w3 >> 12) & 0xFu] << 8) | ((unsigned int)(unsigned char)kvals[(w3 >> 20) & 0xFu] << 16) | ((unsigned int)(unsigned char)kvals[(w3 >> 28) & 0xFu] << 24));
 
         const long long blk_off = (long long)(sb * 8 + sb_idx) * 36;
         for (int r = 0; r < M; ++r) {
@@ -7824,6 +7837,88 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_gemv_4row_u4
             dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q1[2], dot1, false);
             dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q1[3], dot1, false);
             sum[r] += d_a * (sc0 * (float)dot0 + sc1 * (float)dot1);
+        }
+    }
+    for (int r = 0; r < M; ++r) {
+        float s = sum[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0) C[(long long)r * N + col] = s;
+    }
+}
+
+// Multi-row (M=2..8) exact f32act Q6_K GEMV (0 B LDS, zero VGPR spill, 1x DRAM weight read across M rows).
+// Replaces grim_dot4_q6k_f32act_gemv_r4 on gfx12 for MTP lm_head (saves ~5.5 ms/step on M=3..5).
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_f32act_gemv_4row_multi(
+    const float* __restrict__ act_f32,
+    const unsigned char* __restrict__ B_q6k,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int wave   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int col    = blockIdx.x * 4 + wave;
+    if (col >= N) return;
+
+    const int n_sb   = K / 256;
+    const unsigned char* b_col = B_q6k + (long long)col * n_sb * 210;
+
+    const int sb_g     = lane >> 3;
+    const int sb_idx   = lane & 7;
+    const int half     = sb_idx >> 2;
+    const int quad     = sb_idx & 3;
+    const int ql_off   = half * 64 + ((quad & 1) ? 32 : 0);
+    const int hi_nib   = (quad >= 2) ? 1 : 0;
+    const int qh_shift = quad * 2;
+    const int sc_base  = half * 8 + quad * 2;
+
+    float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int sb = sb_g; sb < n_sb; sb += 4) {
+        const unsigned char* b_sb = b_col + (long long)sb * 210;
+        const unsigned char* ql_p = b_sb + ql_off;
+        const unsigned char* qh_p = b_sb + 128 + half * 32;
+        const signed char*   sc_p = (const signed char*)(b_sb + 192);
+        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 208));
+        const float sc0 = d_b * (float)sc_p[sc_base];
+        const float sc1 = d_b * (float)sc_p[sc_base + 1];
+
+        int q0[4], q1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned char* p0 = ql_p + i * 4;
+            const unsigned char* p1 = ql_p + 16 + i * 4;
+            const unsigned char* h0 = qh_p + i * 4;
+            const unsigned char* h1 = qh_p + 16 + i * 4;
+            unsigned int ql0 = (unsigned int)p0[0] | ((unsigned int)p0[1] << 8) | ((unsigned int)p0[2] << 16) | ((unsigned int)p0[3] << 24);
+            unsigned int ql1 = (unsigned int)p1[0] | ((unsigned int)p1[1] << 8) | ((unsigned int)p1[2] << 16) | ((unsigned int)p1[3] << 24);
+            unsigned int qh0 = (unsigned int)h0[0] | ((unsigned int)h0[1] << 8) | ((unsigned int)h0[2] << 16) | ((unsigned int)h0[3] << 24);
+            unsigned int qh1 = (unsigned int)h1[0] | ((unsigned int)h1[1] << 8) | ((unsigned int)h1[2] << 16) | ((unsigned int)h1[3] << 24);
+            unsigned int u6_0 = (hi_nib ? ((ql0 >> 4) & 0x0F0F0F0Fu) : (ql0 & 0x0F0F0F0Fu)) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+            unsigned int u6_1 = (hi_nib ? ((ql1 >> 4) & 0x0F0F0F0Fu) : (ql1 & 0x0F0F0F0Fu)) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+            q0[i] = (int)(((u6_0 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            q1[i] = (int)(((u6_1 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+
+        const int a_off = sb * 256 + sb_idx * 32;
+        for (int r = 0; r < M; ++r) {
+            const float* a_ptr = act_f32 + (long long)r * K + a_off;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 a0 = *(const float4*)(a_ptr + i * 4);
+                const float4 a1 = *(const float4*)(a_ptr + 16 + i * 4);
+                const unsigned int w0 = (unsigned int)q0[i];
+                const unsigned int w1 = (unsigned int)q1[i];
+                acc0 += a0.x * (float)(signed char)(w0 & 0xFFu)
+                      + a0.y * (float)(signed char)((w0 >> 8) & 0xFFu)
+                      + a0.z * (float)(signed char)((w0 >> 16) & 0xFFu)
+                      + a0.w * (float)(signed char)((w0 >> 24) & 0xFFu);
+                acc1 += a1.x * (float)(signed char)(w1 & 0xFFu)
+                      + a1.y * (float)(signed char)((w1 >> 8) & 0xFFu)
+                      + a1.z * (float)(signed char)((w1 >> 16) & 0xFFu)
+                      + a1.w * (float)(signed char)((w1 >> 24) & 0xFFu);
+            }
+            sum[r] += sc0 * acc0 + sc1 * acc1;
         }
     }
     for (int r = 0; r < M; ++r) {

@@ -5761,6 +5761,25 @@ impl RocmDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_q6k_f32act_gemv: out has no device ptr".into()))?;
         let grid_x = (n as u32).div_ceil(4);
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            let grid_dim = HipDim3::new(grid_x, 1, 1);
+            let block_dim = HipDim3::new(128, 1, 1);
+            let (mut aptr, mut bptr, mut optr) = (a_ptr, b_ptr, out_ptr);
+            let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+            return self.launch_compute_kernel(
+                "grim_dot4_q6k_f32act_gemv_4row_multi",
+                grid_dim,
+                block_dim,
+                &mut [
+                    arg(&mut aptr),
+                    arg(&mut bptr),
+                    arg(&mut optr),
+                    arg(&mut mm),
+                    arg(&mut nn),
+                    arg(&mut kk),
+                ],
+            );
+        }
         let (kernel_name, grid_y) = if m >= 3 {
             ("grim_dot4_q6k_f32act_gemv_r4", (m as u32).div_ceil(4))
         } else if m == 2 {

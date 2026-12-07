@@ -1851,10 +1851,15 @@ grim_add_rms_norm_quant_q81_dual(const float* x, const float* residual,
     float* norm_row = norm_out + f32_off;
     unsigned char* out_q81_row = out_q81 + q81_off;
 
+    float y_reg[32];
     float local_ss = 0.0f;
-    for (int col = tid; col < row_len; col += 256) {
-        const float y = x_row[col] + res_row[col];
-        y_row[col] = y;
+    int n_iter = 0;
+    for (int blk = warp_id; blk < n_q_blocks; blk += 8) {
+        const int col = blk * 32 + lane;
+        const float y = (col < row_len) ? (x_row[col] + res_row[col]) : 0.0f;
+        if (col < row_len) y_row[col] = y;
+        if (n_iter < 32) y_reg[n_iter] = y;
+        n_iter++;
         local_ss += y * y;
     }
     for (int off = 16; off > 0; off >>= 1) {
@@ -1877,10 +1882,12 @@ grim_add_rms_norm_quant_q81_dual(const float* x, const float* residual,
     __syncthreads();
 
     const float inv_rms = s_rms;
+    int it = 0;
     for (int blk = warp_id; blk < n_q_blocks; blk += 8) {
         const int col = blk * 32 + lane;
         const bool live = col < row_len;
-        const float y = live ? y_row[col] : 0.0f;
+        const float y = (it < 32) ? y_reg[it] : (live ? y_row[col] : 0.0f);
+        it++;
         const float v = live ? (y * inv_rms * w[col]) : 0.0f;
         if (live) norm_row[col] = v;
 
@@ -1889,8 +1896,9 @@ grim_add_rms_norm_quant_q81_dual(const float* x, const float* residual,
         for (int mask = 16; mask > 0; mask >>= 1)
             amax = fmaxf(amax, __shfl_xor_sync(shfl_mask, amax, mask));
 
-        const float d = (amax > 1e-9f) ? (amax / 127.0f) : 0.0f;
-        float q_flt = (d > 0.0f) ? __builtin_roundf(v / d) : 0.0f;
+        const float d = (amax > 1e-9f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv_d = (amax > 1e-9f) ? (127.0f / amax) : 0.0f;
+        float q_flt = __builtin_roundf(v * inv_d);
         if (q_flt > 127.0f) q_flt = 127.0f;
         if (q_flt < -127.0f) q_flt = -127.0f;
         const signed char qi = (signed char)q_flt;
@@ -1911,10 +1919,7 @@ grim_add_rms_norm_quant_q81_dual(const float* x, const float* residual,
             unsigned short wd, ws;
             __builtin_memcpy(&wd, &hd, 2);
             __builtin_memcpy(&ws, &hs, 2);
-            row_dst[0] = (unsigned char)(wd & 0xFF);
-            row_dst[1] = (unsigned char)(wd >> 8);
-            row_dst[2] = (unsigned char)(ws & 0xFF);
-            row_dst[3] = (unsigned char)(ws >> 8);
+            *(unsigned int*)row_dst = (unsigned int)wd | ((unsigned int)ws << 16);
         }
         row_dst[4 + lane] = (unsigned char)qi;
     }
@@ -2759,21 +2764,108 @@ extern "C" __global__ void __launch_bounds__(256) grim_kda_gated_delta_rule_norm
     int num_v, int num_k, int head_dim, float eps, int has_z
 ) {
     __shared__ float s_warp_sums[8];
+    __shared__ float s_warp_sums2[8];
     __shared__ float s_inv_rms;
+    __shared__ float q_s[128];
+    __shared__ float k_s[128];
+    __shared__ float v_s[128];
+    __shared__ float acc_s[128];
     const int h = blockIdx.x;
     const int d = threadIdx.x;
     if (h >= num_v || d >= head_dim) return;
     const int idx = h * head_dim + d;
-
-    kda_delta_rule_batched_dev(
-        conv_out, alpha, beta, dt_bias, ssm_a, S, acc,
-        idx, num_v, num_k, head_dim, eps, S_out
-    );
-
-    const float a = acc[idx];
-    float ss = a * a;
     const int warp_id = d >> 5;
     const int lane = d & 31;
+
+    float a;
+    if (head_dim == 128) {
+        // Fast 100% coalesced wave32-per-row path (1-pass S load/store, 1x SiLU expf per elem).
+        const int key_dim = num_k * 128;
+        const float* q_raw = conv_out + (h % num_k) * 128;
+        const float* k_raw = conv_out + key_dim + (h % num_k) * 128;
+        const float* v_raw = conv_out + 2 * key_dim + h * 128;
+
+        const float qv = kda_silu_dev(q_raw[d]);
+        const float kv = kda_silu_dev(k_raw[d]);
+        v_s[d] = kda_silu_dev(v_raw[d]);
+
+        float qss = qv * qv;
+        float kss = kv * kv;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            qss += __shfl_xor(qss, off);
+            kss += __shfl_xor(kss, off);
+        }
+        if (lane == 0) {
+            s_warp_sums[warp_id] = qss;
+            s_warp_sums2[warp_id] = kss;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            float qt = (lane < 4) ? s_warp_sums[lane] : 0.0f;
+            float kt = (lane < 4) ? s_warp_sums2[lane] : 0.0f;
+            qt += __shfl_xor(qt, 2); qt += __shfl_xor(qt, 1);
+            kt += __shfl_xor(kt, 2); kt += __shfl_xor(kt, 1);
+            if (lane == 0) {
+                s_warp_sums[0] = rsqrtf(qt + eps);
+                s_warp_sums2[0] = rsqrtf(kt + eps);
+            }
+        }
+        __syncthreads();
+        const float q_inv = s_warp_sums[0] * 0.08838834764831845f; // * rsqrtf(128.0f)
+        const float k_inv = s_warp_sums2[0];
+        q_s[d] = qv * q_inv;
+        k_s[d] = kv * k_inv;
+        __syncthreads();
+
+        const float gate = kda_softplus_dev(alpha[h] + dt_bias[h]) * ssm_a[h];
+        const float beta_val = 1.0f / (1.0f + expf(-beta[h]));
+        const float decay = expf(gate);
+
+        const float k0 = k_s[lane], k1 = k_s[lane + 32], k2 = k_s[lane + 64], k3 = k_s[lane + 96];
+        const float q0 = q_s[lane], q1 = q_s[lane + 32], q2 = q_s[lane + 64], q3 = q_s[lane + 96];
+        float* S_dst_base = (S_out ? S_out : S) + (long long)h * 16384;
+        float* S_src_base = S + (long long)h * 16384;
+
+        const int j_start = warp_id * 32;
+        for (int j = j_start; j < j_start + 32; ++j) {
+            float* s_row = S_src_base + j * 128;
+            float* s_out_row = S_dst_base + j * 128;
+            float s0 = decay * s_row[lane];
+            float s1 = decay * s_row[lane + 32];
+            float s2 = decay * s_row[lane + 64];
+            float s3 = decay * s_row[lane + 96];
+            float pred = fmaf(s0, k0, fmaf(s1, k1, fmaf(s2, k2, s3 * k3)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) pred += __shfl_xor(pred, off);
+            const float delta = beta_val * (v_s[j] - pred);
+            s0 = fmaf(k0, delta, s0);
+            s1 = fmaf(k1, delta, s1);
+            s2 = fmaf(k2, delta, s2);
+            s3 = fmaf(k3, delta, s3);
+            s_out_row[lane]      = s0;
+            s_out_row[lane + 32] = s1;
+            s_out_row[lane + 64] = s2;
+            s_out_row[lane + 96] = s3;
+            float y = fmaf(s0, q0, fmaf(s1, q1, fmaf(s2, q2, s3 * q3)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) y += __shfl_xor(y, off);
+            if (lane == 0) {
+                acc_s[j] = y;
+                acc[h * 128 + j] = y;
+            }
+        }
+        __syncthreads();
+        a = acc_s[d];
+    } else {
+        kda_delta_rule_batched_dev(
+            conv_out, alpha, beta, dt_bias, ssm_a, S, acc,
+            idx, num_v, num_k, head_dim, eps, S_out
+        );
+        a = acc[idx];
+    }
+
+    float ss = a * a;
     const int num_warps = (head_dim + 31) >> 5;
     for (int off = 16; off > 0; off >>= 1) {
         ss += __shfl_xor(ss, off);

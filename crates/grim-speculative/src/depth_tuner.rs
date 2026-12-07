@@ -196,7 +196,7 @@ impl AdaptiveDepthBandit {
         } else {
             1e-3
         };
-        if self.step_n[di] == 0 {
+        if self.step_n[di] == 0 || (self.step_n[di] == 1 && ms < self.step_ms[di] * 0.5) {
             self.step_ms[di] = ms;
         } else {
             let a = self.config.time_ema_alpha.clamp(0.01, 1.0);
