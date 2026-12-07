@@ -3334,7 +3334,7 @@ impl RocmDevice {
         let stream = self.launch_compute_kernel(
             "grim_inkling2_sigmoid_topk_router",
             crate::HipDim3::new(seq as u32, 1, 1),
-            crate::HipDim3::new(1, 1, 1),
+            crate::HipDim3::new(32, 1, 1),
             &mut [
                 arg(&mut lptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
                 arg(&mut seq_i), arg(&mut ne_i), arg(&mut kt_i), arg(&mut rs_f),

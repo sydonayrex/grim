@@ -10173,7 +10173,8 @@ extern "C" __global__ void grim_inkling2_moe_scatter_add(
 // Sigmoid top-k router on GPU: logits [seq, n_exp], optional bias [n_exp] ->
 // out_ids [seq, k_top] (u32), out_weights [seq, k_top] (f32).
 // Selection uses sigmoid(logit) + bias; weights use unbiased sigmoid(logit) normalized by sum + 1e-20 * route_scale.
-extern "C" __global__ void grim_inkling2_sigmoid_topk_router(
+// Wave32 parallel (32 threads/CTA): parallel expf + LDS + wave32 argmax passes (zero global sort writes).
+extern "C" __global__ void __launch_bounds__(32) grim_inkling2_sigmoid_topk_router(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
     unsigned int* __restrict__ out_ids,
@@ -10181,37 +10182,58 @@ extern "C" __global__ void grim_inkling2_sigmoid_topk_router(
     int seq, int n_exp, int k_top, float route_scale
 ) {
     const int s = blockIdx.x;
-    if (s >= seq || threadIdx.x != 0) return;
+    if (s >= seq) return;
+    const int lane = threadIdx.x;
     const float* row = logits + (long long)s * n_exp;
     unsigned int* ids = out_ids + (long long)s * k_top;
     float* wts = out_weights + (long long)s * k_top;
-    float sel[16];
-    float raw[16];
-    for (int j = 0; j < k_top; ++j) {
-        ids[j] = 0u;
-        sel[j] = -1e30f;
-        raw[j] = 0.0f;
-    }
-    for (int e = 0; e < n_exp; ++e) {
+
+    __shared__ float s_sc[256];
+    __shared__ float s_sig[256];
+    for (int e = lane; e < n_exp; e += 32) {
         float sig = 1.0f / (1.0f + expf(-row[e]));
-        float sc = (bias != nullptr) ? (sig + bias[e]) : sig;
-        if (sc > sel[k_top - 1]) {
-            int pos = k_top - 1;
-            while (pos > 0 && sc > sel[pos - 1]) {
-                sel[pos] = sel[pos - 1];
-                raw[pos] = raw[pos - 1];
-                ids[pos] = ids[pos - 1];
-                --pos;
+        s_sig[e] = sig;
+        s_sc[e] = (bias != nullptr) ? (sig + bias[e]) : sig;
+    }
+    __builtin_amdgcn_wave_barrier();
+
+    float sum = 1e-20f;
+    float chosen_sig[16];
+    unsigned int chosen_id[16];
+    for (int j = 0; j < k_top; ++j) {
+        float best_sc = -1e30f;
+        int best_e = 0;
+        for (int e = lane; e < n_exp; e += 32) {
+            float v = s_sc[e];
+            if (v > best_sc || (v == best_sc && e < best_e)) {
+                best_sc = v;
+                best_e = e;
             }
-            sel[pos] = sc;
-            raw[pos] = sig;
-            ids[pos] = (unsigned int)e;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float o_sc = __shfl_xor(best_sc, off);
+            int o_e = __shfl_xor(best_e, off);
+            if (o_sc > best_sc || (o_sc == best_sc && o_e < best_e)) {
+                best_sc = o_sc;
+                best_e = o_e;
+            }
+        }
+        if (lane == 0) {
+            chosen_id[j] = (unsigned int)best_e;
+            chosen_sig[j] = s_sig[best_e];
+            sum += s_sig[best_e];
+            s_sc[best_e] = -1e30f;
+        }
+        __builtin_amdgcn_wave_barrier();
+    }
+    if (lane == 0) {
+        const float inv = route_scale / sum;
+        for (int j = 0; j < k_top; ++j) {
+            ids[j] = chosen_id[j];
+            wts[j] = chosen_sig[j] * inv;
         }
     }
-    float sum = 1e-20f;
-    for (int j = 0; j < k_top; ++j) sum += raw[j];
-    const float inv = route_scale / sum;
-    for (int j = 0; j < k_top; ++j) wts[j] = raw[j] * inv;
 }
 
 // Per-row RMSNorm on GPU: x [rows, dim] -> out [rows, dim] (w nullable)
