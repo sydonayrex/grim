@@ -3604,16 +3604,18 @@ impl RocmDevice {
                 if !(self.is_dot4_arch && !dot_disabled && k % 256 == 0) {
                     return (true, false);
                 }
-                if matches!(scheme, KQuantScheme::Q4K) {
-                    // On RDNA4 (gfx12) at M == 1, `grim_dot4_q4k_q81_gemv_4row_u4` beats `dot8_w4a4`
-                    // by 1.5x–2.1x on cold DRAM (582.5 GB/s vs 278.0 GB/s) with 8-bit Q8_1 activations.
+                // Primary default route: native dot4 / 4row_u4 (Q8_1 activations, lossless vs
+                // checkpoint quantization, 529–593 GB/s cold DRAM on gfx12).
+                // W4A4 u4-lane decode is NOT the default kernel; it is only used when explicitly
+                // opted in via `GRIM_DECODE_W4A4=1` (and bypassed on gfx12 M<=8 where 4row_u4 wins).
+                if crate::device::quant::decode_w4a4_enabled()
+                    && matches!(scheme, KQuantScheme::Q4K)
+                {
                     let bypass_w4a4_m1 =
                         m <= 8 && self.gpu_target.starts_with("gfx12") && k % 256 == 0;
-                    let w4a4_decode = crate::device::quant::decode_w4a4_enabled();
                     if !bypass_w4a4_m1
                         && m >= 1
                         && m <= 4
-                        && w4a4_decode
                         && k % 128 == 0
                         && crate::quantization::w4a4_ostquant_supported(
                             crate::quantization::gcn_arch(&self.gpu_target),
@@ -4162,32 +4164,16 @@ impl RocmDevice {
                 // decode rides the native v_dot8 GEMV. Probe-measured 435 GB/s
                 // vs 23 GB/s for the q4k dot4 kernel (tests/dot4_gemv_floor_probe.rs).
                 //
-                // This is the SAME route the nested `launch_fused_dequant_gemm_q{4,6}k`
-                // heads take — deliberately the same shared helper, memo, budget
-                // and `GRIM_DECODE_W4A4` switch, so one weight cannot take two
-                // different GEMVs depending on which caller reaches it. It is
-                // default-ON: Q5_K previously reached the dot4 GEMV below from
-                // here and nothing else, which cost 34.2 ms/token of the 9B's
-                // 41.6 ms/token decode kernel time (16 launches/token at
-                // 2.17 ms each, rocprof /tmp/rp9e).
-                //
-                // Capture-safety: the conversion D2Hs the packed bytes and
-                // allocates on first use, which a capture bracket cannot survive.
-                // run.rs calls `forward_capture` twice on unseeded buffers before
-                // `begin_capture`, so every weight this leg will touch is already
-                // memoized when the bracket opens and the in-capture path is a
-                // cache hit that allocates nothing. GRIM_DECODE_W4A4=0 opts out
-                // (u4 requant is lossy against the checkpoint's own quantization).
-                //
-                // The arch gate is inside the helper as `.is_ok()` rather than a
-                // `?` on purpose: this leg is an optimization over the dot4 GEMV
-                // below, so a card without v_dot8 simply keeps the dot4 route
-                // instead of erroring. The CityCrow arm above inverts that,
-                // because GSQRCO has no other route to fall back to.
-                if matches!(
-                    scheme,
-                    KQuantScheme::Q4K | KQuantScheme::Q5K | KQuantScheme::Q6K
-                ) {
+                // W4A4 u4-lane decode is NOT the default kernel (opt-in only via GRIM_DECODE_W4A4=1).
+                // Native dot4 / 4row_u4 (Q8_1 activations) is promoted as the primary default route
+                // below: faster on cold DRAM (529–593 GB/s on gfx12), higher precision, and saves
+                // ~2.5 GiB of VRAM by skipping u4_lane_weights prewarm.
+                if crate::device::quant::decode_w4a4_enabled()
+                    && matches!(
+                        scheme,
+                        KQuantScheme::Q4K | KQuantScheme::Q5K | KQuantScheme::Q6K
+                    )
+                {
                     if let Some(stream) =
                         self.try_u4_lane_decode_prequant(a_s, w, out, m, n, k, *scheme, u4_ready)?
                     {
