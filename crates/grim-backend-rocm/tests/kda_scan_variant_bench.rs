@@ -1,10 +1,16 @@
-//! GDN scan variant bench: v3_reg128 (sequential, the default) vs v4_wy32
-//! (chunked WMMA, GRIM_KDA_SCAN_CHUNKED=1) at 27B geometry
-//! (nv=48, nk=16, d_state=128), seq_len 128..4096.
+//! GDN scan variant bench: v3_reg128 (sequential, the default), v4_wy32
+//! (chunked WMMA, GRIM_KDA_SCAN_CHUNKED=1), and v5_chunk64 (3-stage CH=64,
+//! GRIM_KDA_SCAN_V5=1) at 27B geometry (nv=48, nk=16, d_state=128),
+//! seq_len 128..4096.
 //!
 //! Reports ms/launch and effective TFLOPS for each arm, cross-checked
-//! within f32 tolerance between variants (the chunked parity test asserts
+//! within f32 tolerance between variants (the chunked parity tests assert
 //! the exact math separately).
+//!
+//! NOTE: the v5 arm pays 6 scratch hipMallocs per scan call (its launcher
+//! allocates per call); v3/v4 write straight into caller-provided buffers.
+//! The ms column is therefore the honest end-to-end production cost for each
+//! arm, not kernel-only time.
 //!
 //! RUN: GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm \
 //!   --test kda_scan_variant_bench -- --nocapture
@@ -34,15 +40,52 @@ fn upload(
     CoreTensorOps::from_cpu(dev.as_ref(), data, &shape, DType::F32).expect("from_cpu")
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Arm {
+    V3,
+    V4,
+    V5,
+}
+
+impl Arm {
+    #[allow(dead_code)]
+    fn name(self) -> &'static str {
+        match self {
+            Arm::V3 => "v3_reg128",
+            Arm::V4 => "v4_wy32",
+            Arm::V5 => "v5_chunk64",
+        }
+    }
+}
+
 fn bench_variant(
     dev: &Arc<RocmDevice>,
-    chunked: bool,
+    arm: Arm,
     seq_len: usize,
     dt_bias: &Box<dyn grim_tensor::BackendStorage>,
     norm_w: &Box<dyn grim_tensor::BackendStorage>,
     reps: usize,
 ) -> Result<(f64, Vec<f32>), String> {
-    unsafe { std::env::set_var("GRIM_KDA_SCAN_CHUNKED", if chunked { "1" } else { "0" }) };
+    // Arms are selected per-call by env (no OnceLock on the Rust dispatch
+    // side), so setting the vars here is enough — but a bench arm MUST be
+    // forced explicitly: under a default-on policy the "v3" arm silently
+    // picks the chunked variant (maxd 0.0 gives it away).
+    unsafe {
+        match arm {
+            Arm::V3 => {
+                std::env::set_var("GRIM_KDA_SCAN_CHUNKED", "0");
+                std::env::remove_var("GRIM_KDA_SCAN_V5");
+            }
+            Arm::V4 => {
+                std::env::set_var("GRIM_KDA_SCAN_CHUNKED", "1");
+                std::env::remove_var("GRIM_KDA_SCAN_V5");
+            }
+            Arm::V5 => {
+                std::env::set_var("GRIM_KDA_SCAN_CHUNKED", "0");
+                std::env::set_var("GRIM_KDA_SCAN_V5", "1");
+            }
+        }
+    }
 
     let conv_dim = 2 * NK * D + NV * D;
     let mk = |n: usize, seed: u64| -> Vec<f32> {
@@ -132,26 +175,33 @@ fn kda_scan_variant_bench() -> Result<(), String> {
         f32ty.clone(),
     ).expect("norm_w");
 
-    println!("[gdn-bench] seq | v3 ms | v4 ms | v4/v3 | v3 TFLOPS | v4 TFLOPS");
+    println!("[gdn-bench] seq | v3 ms | v4 ms | v5 ms | v4/v3 | v5/v3 | v3 TFLOPS | v5 TFLOPS");
     for seq_len in [128usize, 512, 2048, 4096] {
         let reps = (4096 / seq_len).max(4);
-        let (ms3, out3) = bench_variant(&dev, false, seq_len, &dt_bias, &norm_w, reps)?;
-        let (ms4, out4) = bench_variant(&dev, true, seq_len, &dt_bias, &norm_w, reps)?;
+        let (ms3, out3) = bench_variant(&dev, Arm::V3, seq_len, &dt_bias, &norm_w, reps)?;
+        let (ms4, out4) = bench_variant(&dev, Arm::V4, seq_len, &dt_bias, &norm_w, reps)?;
+        let (ms5, out5) = bench_variant(&dev, Arm::V5, seq_len, &dt_bias, &norm_w, reps)?;
         // Dominant-state FLOP model: per token per v-head ~3 d_state FMAs
         // (pred, update, out) -> 3*d_state*nv*seq*2.
         let flop = 3.0 * D as f64 * NV as f64 * seq_len as f64 * 2.0;
         let tf3 = flop / (ms3 / 1000.0) / 1e12;
-        let tf4 = flop / (ms4 / 1000.0) / 1e12;
-        let max_d = out3
+        let tf5 = flop / (ms5 / 1000.0) / 1e12;
+        let max_d34 = out3
             .iter()
             .zip(&out4)
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
+        let max_d35 = out3
+            .iter()
+            .zip(&out5)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
         println!(
-            "[gdn-bench] {:>4} | {:>8.3} | {:>8.3} | {:>5.2}x | {:>7.2} | {:>7.2} | maxd {:.2e}",
-            seq_len, ms3, ms4, ms3 / ms4, tf3, tf4, max_d
+            "[gdn-bench] {:>4} | {:>8.3} | {:>8.3} | {:>8.3} | {:>5.2}x | {:>5.2}x | {:>7.2} | {:>7.2} | d34 {:.2e} d35 {:.2e}",
+            seq_len, ms3, ms4, ms5, ms3 / ms4, ms3 / ms5, tf3, tf5, max_d34, max_d35
         );
-        assert!(max_d < 1e-2, "variant outputs diverge: {max_d}");
+        assert!(max_d34 < 1e-2, "v3/v4 outputs diverge: {max_d34}");
+        assert!(max_d35 < 1e-2, "v3/v5 outputs diverge: {max_d35}");
     }
     Ok(())
 }
