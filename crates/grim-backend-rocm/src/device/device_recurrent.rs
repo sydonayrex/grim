@@ -708,9 +708,14 @@ impl RecurrentOps for RocmDevice {
             seq_len,
             num_value_heads,
             self.gpu_target.as_str(),
-            matches!(
+            // Default ON (2026-12-06): v4_wy32 with the LDS-barrier rider
+            // measured 1.34-1.59x over v3 at EVERY length (variant bench,
+            // same-session A/B, 27B geometry) — the old tie was v4's
+            // unconverted barriers. `GRIM_KDA_SCAN_CHUNKED=0` escapes;
+            // `GRIM_KDA_SCAN_V3=1` still forces the sequential arm.
+            !matches!(
                 std::env::var("GRIM_KDA_SCAN_CHUNKED").as_deref(),
-                Ok("1" | "true" | "on")
+                Ok("0" | "false" | "off")
             ),
             matches!(
                 std::env::var("GRIM_KDA_SCAN_REG").as_deref(),
