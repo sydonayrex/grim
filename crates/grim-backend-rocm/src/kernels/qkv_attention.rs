@@ -10101,6 +10101,41 @@ extern "C" __global__ void grim_inkling2_rel_proj(
     out[tid] = acc;
 }
 
+// Cooperative 128-thread reduction for large-K (d_rel >= 64) projections:
+// msg_gate (4608x64), router (2304x128), k/v_conv_proj (2304x32).
+// Grid: (rel_extent, rows, 1), Block: (128, 1, 1).
+extern "C" __global__ void __launch_bounds__(128) grim_inkling2_rel_proj_reduce(
+    const float* __restrict__ rel,
+    const float* __restrict__ proj,
+    float* __restrict__ out,
+    int rows, int d_rel, int rel_extent
+) {
+    const int e = blockIdx.x;
+    const int r = blockIdx.y;
+    if (r >= rows || e >= rel_extent) return;
+    const int tid = threadIdx.x;
+    const float* r_ptr = rel + (long long)r * d_rel;
+    float acc = 0.0f;
+    for (int d = tid; d < d_rel; d += 128) {
+        acc += r_ptr[d] * proj[(long long)d * rel_extent + e];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off);
+    }
+    __shared__ float s_w[4];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) s_w[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 4) ? s_w[lane] : 0.0f;
+        v += __shfl_xor(v, 2);
+        v += __shfl_xor(v, 1);
+        if (lane == 0) out[(long long)r * rel_extent + e] = v;
+    }
+}
+
 // Gather x_all [seq, hidden] -> x_out [m, hidden] using tok_ids[offset..offset+m]
 extern "C" __global__ void grim_inkling2_moe_gather(
     const float* __restrict__ x_all,
