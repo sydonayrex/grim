@@ -36,6 +36,7 @@ members = [
     "crates/grim-compress",
     "crates/grim-backend-tests",
     "crates/grim-graph",
+    "crates/grim-loops",
 ]
 
 [workspace.package]
@@ -92,6 +93,7 @@ grim-garage        = { path = "crates/grim-garage" }
 grim-constrain     = { path = "crates/grim-constrain" }
 grim-graph         = { path = "crates/grim-graph" }
 grim-compress      = { path = "crates/grim-compress" }
+grim-loops         = { path = "crates/grim-loops" }
 
 # External (only commonly-needed / safe defaults; backends add their own)
 thiserror = "1"

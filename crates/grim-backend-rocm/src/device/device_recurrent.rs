@@ -34,41 +34,63 @@ pub struct KdaScanChoice {
     pub block: u32,
 }
 
-/// Which GDN scan kernel to launch, from the conditions that actually decide
-/// it. Pure: no env reads, no device, so the selection is unit-testable on a
-/// GPU-less box.
+/// Unified troubleshooting flags parsed once from `GRIM_GDN_DEBUG`
+/// (comma-separated: `trace`, `force_v3`, `force_v2`, `force_host`).
+/// Normal users never need this; all production fast paths are always-on by default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GdnDebugFlags {
+    pub trace: bool,
+    pub force_v3: bool,
+    pub force_v2: bool,
+    pub force_host: bool,
+    pub force_fp32: bool,
+}
+
+impl GdnDebugFlags {
+    pub fn get() -> Self {
+        static FLAGS: std::sync::OnceLock<GdnDebugFlags> = std::sync::OnceLock::new();
+        *FLAGS.get_or_init(|| {
+            let mut f = GdnDebugFlags::default();
+            if let Ok(raw) = std::env::var("GRIM_GDN_DEBUG") {
+                for tok in raw.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                    match tok.as_str() {
+                        "trace" | "1" | "all" => f.trace = true,
+                        "force_v3" | "v3" => f.force_v3 = true,
+                        "force_v2" | "v2" => f.force_v2 = true,
+                        "force_host" | "host" => f.force_host = true,
+                        "force_fp32" | "fp32" => f.force_fp32 = true,
+                        _ => {}
+                    }
+                }
+            }
+            f
+        })
+    }
+}
+
+/// Which GDN scan kernel to launch, from geometry alone (compile-time policy,
+/// zero runtime env gates).
 ///
 /// Conditions, in dispatch order:
-/// * `v4_wy32` — chunked WY-32 + WMMA. Needs `head_dim == 128` (its LDS tiles
-///   are sized for it), `seq_len >= 128` (below one chunk there is nothing to
-///   chunk), a gfx1200/1201 target, `chunked_requested`, and REG not disabled.
-/// * `v3_reg128` — the landed default. Needs `head_dim == 128`,
-///   `seq_len >= 16`, and REG not disabled.
-/// * `v2` — one block per value head, `head_dim` threads. Covers
-///   `head_dim <= 1024` (its shared arrays are 1024).
-/// * `v1` — the legacy flat layout, a linear launch.
+/// * `v5_chunk64` — 3-stage chunked `CH=64` WY/Gram prefill (`cumsum` -> `kkt` -> `fwd`).
+///   Needs `head_dim == 128` and `seq_len >= 64`. Works on all ROCm architectures in FP32.
+/// * `v3_reg128` — register-resident token scan. Needs `head_dim == 128` and `seq_len >= 16`.
+/// * `v2` — one block per value head, `head_dim` threads (`head_dim <= 1024`).
+/// * `v1` — legacy flat layout, linear launch.
 pub fn kda_scan_choice(
     head_dim: usize,
     seq_len: usize,
     num_value_heads: usize,
-    gpu_target: &str,
-    chunked_requested: bool,
-    reg_disabled: bool,
 ) -> KdaScanChoice {
-    let chunked = head_dim == 128
-        && seq_len >= 128
-        && matches!(gpu_target, "gfx1200" | "gfx1201")
-        && chunked_requested
-        && !reg_disabled;
-    if chunked {
+    if head_dim == 128 && seq_len >= 64 {
         return KdaScanChoice {
-            variant: "v4_wy32",
-            kernel: "grim_kda_gated_delta_rule_scan_v4_wy32",
+            variant: "v5_chunk64",
+            kernel: "grim_gdn_chunk64_fwd",
             grid: num_value_heads as u32,
             block: 128,
         };
     }
-    if head_dim == 128 && seq_len >= 16 && !reg_disabled {
+    if head_dim == 128 && seq_len >= 16 {
         return KdaScanChoice {
             variant: "v3_reg128",
             kernel: "grim_kda_gated_delta_rule_scan_v3_reg128",
@@ -670,49 +692,178 @@ impl RecurrentOps for RocmDevice {
         //
         // The selection itself lives in `kda_scan_choice` (WI-1) so the
         // observability line below cannot contradict the launched kernel.
-        let choice = kda_scan_choice(
-            head_dim,
-            seq_len,
-            num_value_heads,
-            self.gpu_target.as_str(),
-            matches!(
-                std::env::var("GRIM_KDA_SCAN_CHUNKED").as_deref(),
-                Ok("1" | "true" | "on")
-            ),
-            matches!(
-                std::env::var("GRIM_KDA_SCAN_REG").as_deref(),
-                Ok("0" | "false" | "off")
-            ),
-        );
+        let dbg = GdnDebugFlags::get();
+        let mut choice = kda_scan_choice(head_dim, seq_len, num_value_heads);
+        if dbg.force_v2 && head_dim <= 1024 {
+            choice = KdaScanChoice {
+                variant: "v2",
+                kernel: "grim_kda_gated_delta_rule_scan_v2",
+                grid: num_value_heads as u32,
+                block: head_dim as u32,
+            };
+        } else if dbg.force_v3 && head_dim == 128 {
+            choice = KdaScanChoice {
+                variant: "v3_reg128",
+                kernel: "grim_kda_gated_delta_rule_scan_v3_reg128",
+                grid: num_value_heads as u32,
+                block: 128,
+            };
+        }
 
-        // WI-1 observability: a benchmark row is not comparable without
-        // knowing which variant produced it. Logged ONCE per process (first
-        // scan call) rather than per call: prefill makes one call per layer,
-        // and per-call logging would bury the one line that matters.
-        // One OnceLock PER VARIANT, not one overall. A single lock reports the
-        // first scan call, which in practice is a small warmup (T=16) that
-        // correctly takes v3 — so a run whose prefill used v4 logged
-        // `variant=v3_reg128` and looked like the flag had done nothing. With
-        // one slot per variant the prefill's variant always appears alongside,
-        // and a run that mixes them says so.
-        static SEEN: [std::sync::OnceLock<()>; 4] = [
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-        ];
-        let slot = match choice.variant {
-            "v4_wy32" => &SEEN[0],
-            "v3_reg128" => &SEEN[1],
-            "v2" => &SEEN[2],
-            _ => &SEEN[3],
-        };
-        slot.get_or_init(|| {
+        if dbg.trace {
             eprintln!(
-                "[kda-scan] variant={} kernel={} T={seq_len} gpu={}",
+                "[gdn-debug] variant={} kernel={} T={seq_len} nv={num_value_heads} nk={num_key_heads} hd={head_dim} gpu={}",
                 choice.variant, choice.kernel, self.gpu_target
             );
-        });
+        } else {
+            static SEEN: [std::sync::OnceLock<()>; 4] = [
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+            ];
+            let slot = match choice.variant {
+                "v5_chunk64" => &SEEN[0],
+                "v3_reg128" => &SEEN[1],
+                "v2" => &SEEN[2],
+                _ => &SEEN[3],
+            };
+            slot.get_or_init(|| {
+                eprintln!(
+                    "[kda-scan] variant={} kernel={} T={seq_len} gpu={}",
+                    choice.variant, choice.kernel, self.gpu_target
+                );
+            });
+        }
+
+        if choice.variant == "v5_chunk64" {
+            let n_chunks = seq_len.div_ceil(64);
+            let gcum_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq_len, num_value_heads]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let beta_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq_len, num_value_heads]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let a_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![n_chunks, num_value_heads, 64, 64]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let p_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![n_chunks, num_value_heads, 64, 64]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let nq_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![n_chunks, num_value_heads, 64, 128]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let nk_buf = RocmStorage::alloc_gpu(
+                &Shape::new(vec![n_chunks, num_value_heads, 64, 128]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?;
+            let mut gcum_ptr = dev_ptr(&gcum_buf)?;
+            let mut beta_ptr = dev_ptr(&beta_buf)?;
+            let mut a_ptr = dev_ptr(&a_buf)?;
+            let mut p_ptr = dev_ptr(&p_buf)?;
+            let mut nq_ptr = dev_ptr(&nq_buf)?;
+            let mut nk_ptr = dev_ptr(&nk_buf)?;
+
+            // Stage 1: per-chunk cumsum of log-decay g and sigmoid(beta).
+            self.launch_compute_kernel(
+                "grim_gdn_chunk64_prep_cumsum",
+                HipDim3::new(n_chunks as u32, num_value_heads as u32, 1),
+                HipDim3::new(64, 1, 1),
+                &mut [
+                    arg(&mut al_ptr),
+                    arg(&mut be_ptr),
+                    arg(&mut db_ptr),
+                    arg(&mut sa_ptr),
+                    arg(&mut gcum_ptr),
+                    arg(&mut beta_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                ],
+            )?;
+
+            // Stage 2: normalize Q/K and build 64x64 decayed Gram matrices A, P.
+            // On RDNA4 (gfx1200/gfx1201), use hardware WMMA12 (FP16 operands, FP32 accumulators)
+            // unless `GRIM_GDN_DEBUG=force_fp32` is set.
+            let kkt_kernel = if !dbg.force_fp32
+                && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
+            {
+                "grim_gdn_chunk64_kkt_wmma12"
+            } else {
+                "grim_gdn_chunk64_kkt"
+            };
+            self.launch_compute_kernel(
+                kkt_kernel,
+                HipDim3::new(n_chunks as u32, num_value_heads as u32, 1),
+                HipDim3::new(128, 1, 1),
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut gcum_ptr),
+                    arg(&mut beta_ptr),
+                    arg(&mut a_ptr),
+                    arg(&mut p_ptr),
+                    arg(&mut nq_ptr),
+                    arg(&mut nk_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut eps_f),
+                ],
+            )?;
+
+            // Stage 3: chunk-serial forward solve, register-resident state update, RMS norm + gate.
+            let fwd_kernel = if !dbg.force_fp32
+                && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
+            {
+                "grim_gdn_chunk64_fwd_wmma12"
+            } else {
+                "grim_gdn_chunk64_fwd"
+            };
+            self.launch_compute_kernel(
+                fwd_kernel,
+                HipDim3::new(num_value_heads as u32, 1, 1),
+                HipDim3::new(128, 1, 1),
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut gcum_ptr),
+                    arg(&mut beta_ptr),
+                    arg(&mut a_ptr),
+                    arg(&mut p_ptr),
+                    arg(&mut nq_ptr),
+                    arg(&mut nk_ptr),
+                    arg(&mut nw_ptr),
+                    arg(&mut z_ptr),
+                    arg(&mut s_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut eps_f),
+                    arg(&mut has_z_i),
+                ],
+            )?;
+
+            return Ok((
+                Box::new(storage),
+                Box::new(RocmHandle::new(Some(self.active_stream()))),
+            ));
+        }
 
         let kernel = choice.kernel;
         let (grid, block) = (
@@ -2037,82 +2188,58 @@ mod scan_variant_tests {
     /// to chunk), a gfx1200/1201 target, `GRIM_KDA_SCAN_CHUNKED` on, and
     /// `GRIM_KDA_SCAN_REG` not explicitly off.
     #[test]
-    fn chunked_scan_needs_all_five_conditions() {
-        let v4 = |hd, t, gpu, chunked, reg_off| {
-            kda_scan_choice(hd, t, 48, gpu, chunked, reg_off).kernel
-        };
-        let want = "grim_kda_gated_delta_rule_scan_v4_wy32";
+    fn chunked_scan_v5_chunk64_is_automatic_from_geometry() {
+        let pick = |hd, t| kda_scan_choice(hd, t, 48).kernel;
+        let want = "grim_gdn_chunk64_fwd";
 
-        // All five satisfied.
-        assert_eq!(v4(128, 128, "gfx1201", true, false), want);
-        assert_eq!(v4(128, 512, "gfx1200", true, false), want);
-        assert_eq!(v4(128, 32768, "gfx1201", true, false), want);
+        assert_eq!(pick(128, 64), want);
+        assert_eq!(pick(128, 128), want);
+        assert_eq!(pick(128, 512), want);
+        assert_eq!(pick(128, 32768), want);
 
-        // Each condition alone must veto it.
-        assert_ne!(v4(64, 512, "gfx1201", true, false), want, "head_dim");
-        assert_ne!(v4(128, 127, "gfx1201", true, false), want, "T below one chunk");
-        assert_ne!(v4(128, 512, "gfx1100", true, false), want, "other arch");
-        assert_ne!(v4(128, 512, "gfx1201", false, false), want, "env off");
-        assert_ne!(v4(128, 512, "gfx1201", true, true), want, "REG forced off");
+        assert_ne!(pick(64, 512), want, "head_dim != 128");
+        assert_ne!(pick(128, 63), want, "T below one CH=64 chunk");
     }
 
-    /// The fallbacks are part of the contract too: with the chunked scan off
-    /// (the landing default) a 27B prefill must still take `v3_reg128`, and a
-    /// head_dim the v3 kernel cannot cover must fall further back rather than
-    /// launching a kernel sized for 128.
     #[test]
     fn non_chunked_fallbacks_are_explicit() {
-        let pick = |hd, t, reg_off| kda_scan_choice(hd, t, 48, "gfx1201", false, reg_off).kernel;
+        let pick = |hd, t| kda_scan_choice(hd, t, 48).kernel;
 
-        // Default path at the 27B geometry.
-        assert_eq!(pick(128, 512, false), "grim_kda_gated_delta_rule_scan_v3_reg128");
-        // REG off drops to the legacy per-element kernel.
-        assert_eq!(pick(128, 512, true), "grim_kda_gated_delta_rule_scan_v2");
-        // head_dim beyond v3's tile support.
-        assert_eq!(pick(256, 512, false), "grim_kda_gated_delta_rule_scan_v2");
-        // head_dim beyond v2's shared-array limit -> the v1 layout.
-        assert_eq!(pick(2048, 512, false), "grim_kda_gated_delta_rule_scan");
+        assert_eq!(pick(128, 16), "grim_kda_gated_delta_rule_scan_v3_reg128");
+        assert_eq!(pick(128, 63), "grim_kda_gated_delta_rule_scan_v3_reg128");
+        assert_eq!(pick(128, 15), "grim_kda_gated_delta_rule_scan_v2");
+        assert_eq!(pick(256, 512), "grim_kda_gated_delta_rule_scan_v2");
+        assert_eq!(pick(2048, 512), "grim_kda_gated_delta_rule_scan");
     }
 
-    /// The launch geometry travels with the kernel: v4 and v3 are one block
-    /// per value head with a 128-thread block, v2 uses head_dim threads, and
-    /// v1 is a flat `num_v * head_dim` linear launch. A launch with the wrong
-    /// block size is a silent miscompute, not a crash.
     #[test]
     fn launch_geometry_matches_the_kernel_layout() {
-        let v4 = kda_scan_choice(128, 512, 48, "gfx1201", true, false);
-        assert_eq!((v4.grid, v4.block), (48, 128));
-        assert_eq!(v4.variant, "v4_wy32");
+        let v5 = kda_scan_choice(128, 512, 48);
+        assert_eq!((v5.grid, v5.block), (48, 128));
+        assert_eq!(v5.variant, "v5_chunk64");
 
-        let v3 = kda_scan_choice(128, 512, 48, "gfx1201", false, false);
+        let v3 = kda_scan_choice(128, 32, 48);
         assert_eq!((v3.grid, v3.block), (48, 128));
         assert_eq!(v3.variant, "v3_reg128");
 
-        let v2 = kda_scan_choice(64, 512, 48, "gfx1201", false, false);
+        let v2 = kda_scan_choice(64, 512, 48);
         assert_eq!((v2.grid, v2.block), (48, 64));
         assert_eq!(v2.variant, "v2");
 
-        let v1 = kda_scan_choice(2048, 512, 48, "gfx1201", false, false);
+        let v1 = kda_scan_choice(2048, 512, 48);
         assert_eq!(v1.variant, "v1");
         assert_eq!(v1.block, 256, "v1 is a linear launch of 256-thread blocks");
         assert_eq!(v1.grid, (48u32 * 2048).div_ceil(256));
     }
 
-    /// v3 needs at least 16 rows (its reg-tile loop has nothing to cover
-    /// below that); under 16 a 128-wide head falls to v2. Only v4 is
-    /// seq_len-sensitive above 16.
     #[test]
-    fn v3_needs_at_least_sixteen_rows() {
-        assert_eq!(
-            kda_scan_choice(128, 15, 48, "gfx1201", false, false).variant,
-            "v2",
-        );
-        for t in [16usize, 127, 128, 2048] {
-            assert_eq!(
-                kda_scan_choice(128, t, 48, "gfx1201", false, false).variant,
-                "v3_reg128",
-                "T={t}",
-            );
+    fn v3_covers_16_to_63_and_v5_covers_64_plus() {
+        assert_eq!(kda_scan_choice(128, 15, 48).variant, "v2");
+        for t in [16usize, 32, 63] {
+            assert_eq!(kda_scan_choice(128, t, 48).variant, "v3_reg128", "T={t}");
+        }
+        for t in [64usize, 128, 2048] {
+            assert_eq!(kda_scan_choice(128, t, 48).variant, "v5_chunk64", "T={t}");
         }
     }
 }

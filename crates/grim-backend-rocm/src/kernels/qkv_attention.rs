@@ -160,6 +160,9 @@ pub enum KvArenaFormat {
     Kv5,
     /// FWHT + Lloyd-Max 6-bit KV quantization (`grim_kvq_lloyd_*`, KVQ-1..3).
     Kv6,
+    /// FP4 E2M1 group-32 KV quantization (`grim_kv_append_fp4_e2m1` / `grim_kv_attend_fp4_e2m1`).
+    /// 20 bytes per 32 values: `[scale: f32][16 x u8 packed E2M1 nibbles]` = 0.625 B/elem.
+    Fp4,
 }
 
 impl KvArenaFormat {
@@ -180,6 +183,7 @@ impl KvArenaFormat {
             KvArenaFormat::Kv4 => 36.0 / 64.0,
             KvArenaFormat::Kv5 => 44.0 / 64.0,
             KvArenaFormat::Kv6 => 52.0 / 64.0,
+            KvArenaFormat::Fp4 => 20.0 / 32.0,
         }
     }
 
@@ -209,7 +213,8 @@ impl KvArenaFormat {
             | KvArenaFormat::WhiteCrow
             | KvArenaFormat::Kv4
             | KvArenaFormat::Kv5
-            | KvArenaFormat::Kv6 => true,
+            | KvArenaFormat::Kv6
+            | KvArenaFormat::Fp4 => true,
         }
     }
 
@@ -260,6 +265,7 @@ pub fn parse_kv_arena_env(v: &str) -> Option<KvArenaFormat> {
         "kv4" => Some(KvArenaFormat::Kv4),
         "kv5" => Some(KvArenaFormat::Kv5),
         "kv6" => Some(KvArenaFormat::Kv6),
+        "fp4" | "e2m1" | "kv_fp4" => Some(KvArenaFormat::Fp4),
         _ => None,
     }
 }

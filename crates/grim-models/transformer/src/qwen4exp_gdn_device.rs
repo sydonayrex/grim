@@ -13,16 +13,11 @@ use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
 
 use crate::qwen4exp_gdn::Qwen38GdnCache;
 
-/// Returns `true` when `GRIM_GDN_DEVICE` is truthy (`1` or `true`).
+/// Device GDN is always-on for GPU tensors unless `GRIM_GDN_DEBUG=force_host` is set
+/// for troubleshooting parity against the CPU reference.
 #[inline]
 pub fn gdn_device_enabled() -> bool {
-    std::env::var("GRIM_GDN_DEVICE")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    !grim_backend_rocm::device::device_recurrent::GdnDebugFlags::get().force_host
 }
 
 /// Per-layer device-resident GDN recurrent state and scratch buffers.

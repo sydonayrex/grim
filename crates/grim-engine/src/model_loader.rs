@@ -1,5 +1,113 @@
 //! Model loading utilities for GGUF and safetensors files.
 
+/// When a `grim-loops` adapter is configured on a 64-layer 2-GPU ROCm `Qwen35`
+/// and the user did not explicitly set `GRIM_LAYER_SPLIT`, default to `40,24`
+/// so Prelude (`L0..23`) + 100% of Core (`L24..39`) stay on `GPU0` (1 PCIe hop/tok
+/// instead of 5 across the core loop).
+fn maybe_apply_qwen35_loop_split(num_layers: usize, devices: &[Device]) {
+    let has_adapter = std::env::var("GRIM_LOOP_ADAPTER")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !has_adapter || num_layers != 64 || devices.len() != 2 {
+        return;
+    }
+    let both_rocm = devices.iter().all(|d| matches!(d, Device::Rocm(_)));
+    if !both_rocm {
+        return;
+    }
+    if std::env::var_os("GRIM_LAYER_SPLIT").is_none() {
+        log::info!(
+            "[grim-loops] 2-GPU ROCm 64L Qwen35 with loop adapter: defaulting GRIM_LAYER_SPLIT=40,24 (Prelude+Core on GPU0, Coda on GPU1)"
+        );
+        // SAFETY: called during single-threaded model load before worker threads read env.
+        unsafe {
+            std::env::set_var("GRIM_LAYER_SPLIT", "40,24");
+        }
+    }
+}
+
+/// Load and attach a `grim-loops` adapter to `Qwen35` when `GRIM_LOOP_ADAPTER` is set.
+fn maybe_attach_qwen35_loop_adapter(model: &mut Qwen35) -> Result<()> {
+    let Ok(path) = std::env::var("GRIM_LOOP_ADAPTER") else {
+        return Ok(());
+    };
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok(());
+    }
+    let mut overrides = grim_loops::LoopOverrides::default();
+    if let Ok(v) = std::env::var("GRIM_LOOP_PASSES") {
+        if let Ok(t) = v.trim().parse::<usize>() {
+            overrides.num_passes = Some(t);
+        }
+    }
+    if let Ok(v) = std::env::var("GRIM_LOOP_CD_OMEGA") {
+        if let Ok(w) = v.trim().parse::<f32>() {
+            overrides.loop_cd_omega = Some(w);
+        }
+    }
+    if let Ok(v) = std::env::var("GRIM_LOOP_CD_REF") {
+        overrides.loop_cd_ref = match v.trim().to_ascii_lowercase().as_str() {
+            "first" | "pass0" | "0" => Some(grim_loops::LoopCdRef::First),
+            "prev" | "previous" => Some(grim_loops::LoopCdRef::Prev),
+            _ => None,
+        };
+    }
+    if let Ok(v) = std::env::var("GRIM_LOOP_CONTROL_T1") {
+        if matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ) {
+            overrides.control_t1 = Some(true);
+        }
+    }
+    log::info!("[grim-loops] Loading loop adapter from {path} (overrides={overrides:?})");
+    let adapter = grim_loops::load_loop_adapter(std::path::Path::new(path), &overrides)?;
+    model.attach_loop_adapter(adapter)?;
+    Ok(())
+}
+
+/// Load and attach a `grim-loops` adapter to `Qwen38FlashNext` when `GRIM_LOOP_ADAPTER` is set.
+fn maybe_attach_qwen38_flash_next_loop_adapter(model: &mut Qwen38FlashNext) -> Result<()> {
+    let Ok(path) = std::env::var("GRIM_LOOP_ADAPTER") else {
+        return Ok(());
+    };
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok(());
+    }
+    let mut overrides = grim_loops::LoopOverrides::default();
+    if let Ok(v) = std::env::var("GRIM_LOOP_PASSES") {
+        if let Ok(t) = v.trim().parse::<usize>() {
+            overrides.num_passes = Some(t);
+        }
+    }
+    if let Ok(v) = std::env::var("GRIM_LOOP_CD_OMEGA") {
+        if let Ok(w) = v.trim().parse::<f32>() {
+            overrides.loop_cd_omega = Some(w);
+        }
+    }
+    if let Ok(v) = std::env::var("GRIM_LOOP_CD_REF") {
+        overrides.loop_cd_ref = match v.trim().to_ascii_lowercase().as_str() {
+            "first" | "pass0" | "0" => Some(grim_loops::LoopCdRef::First),
+            "prev" | "previous" => Some(grim_loops::LoopCdRef::Prev),
+            _ => None,
+        };
+    }
+    if let Ok(v) = std::env::var("GRIM_LOOP_CONTROL_T1") {
+        if matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ) {
+            overrides.control_t1 = Some(true);
+        }
+    }
+    log::info!("[grim-loops] Loading Qwen3.8-Flash-Next loop adapter from {path} (overrides={overrides:?})");
+    let adapter = grim_loops::load_loop_adapter(std::path::Path::new(path), &overrides)?;
+    model.attach_loop_adapter(adapter)?;
+    Ok(())
+}
+
 use grim_core::architecture::{ModelArchitecture, TensorNamingRegistry};
 use grim_core::error::{Error, Result};
 use grim_core::grim_plugins_dir;
@@ -1729,7 +1837,9 @@ fn load_model_from_config(
                 devices,
             };
             log::info!("[grim] Loading Qwen3.5 model with config: {:?}", qwen35_cfg);
-            let m = Qwen35::load_tp(qwen_primary, &ws, qwen35_cfg, qwen_tp)?;
+            maybe_apply_qwen35_loop_split(qwen35_cfg.num_layers, &qwen35_cfg.devices);
+            let mut m = Qwen35::load_tp(qwen_primary, &ws, qwen35_cfg, qwen_tp)?;
+            maybe_attach_qwen35_loop_adapter(&mut m)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Qwen35Moe => {
@@ -1788,7 +1898,8 @@ fn load_model_from_config(
             let hidden = qwen38_cfg.hidden_size;
             let eps = qwen38_cfg.rms_norm_eps;
             let n_layers = qwen38_cfg.num_layers;
-            let m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
+            let mut m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
+            maybe_attach_qwen38_flash_next_loop_adapter(&mut m)?;
             if grim_nn::mtp_hc_enabled() {
                 let mtp_ws = ws.scoped("mtp");
                 let blk_ws = ws.scoped("blk").scoped(&n_layers.to_string());
@@ -3880,7 +3991,9 @@ fn load_model_with_providers(
             };
             let ssm_dt_rank = qwen35_cfg.ssm_dt_rank;
             let ssm_n_group = qwen35_cfg.ssm_n_group;
+            maybe_apply_qwen35_loop_split(qwen35_cfg.num_layers, &qwen35_cfg.devices);
             let mut m = Qwen35::load_tp(qwen_primary, &ws, qwen35_cfg, qwen_tp)?;
+            maybe_attach_qwen35_loop_adapter(&mut m)?;
             if let Some(plan) = hadamard_entry.take() {
                 let mut plan = plan;
                 if plan.gdn_v_grouped {
@@ -3952,7 +4065,8 @@ fn load_model_with_providers(
             let hidden = qwen38_cfg.hidden_size;
             let eps = qwen38_cfg.rms_norm_eps;
             let n_layers = qwen38_cfg.num_layers;
-            let m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
+            let mut m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
+            maybe_attach_qwen38_flash_next_loop_adapter(&mut m)?;
             if grim_nn::mtp_hc_enabled() {
                 let mtp_ws = ws.scoped("mtp");
                 let blk_ws = ws.scoped("blk").scoped(&n_layers.to_string());

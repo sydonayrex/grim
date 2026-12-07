@@ -4025,6 +4025,7 @@ pub async fn cmd_run(
                     tok.eos_token_id,
                     &stop_tokens,
                 ) {
+                    generated_tokens.pop();
                     eprintln!("[grim] EOS token {} reached, stopping generation.", next_token);
                     stop_generation = true;
                     break;
