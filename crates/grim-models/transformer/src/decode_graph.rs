@@ -8195,9 +8195,9 @@ impl DecodeGraphModel for Qwen35 {
         use grim_backend_rocm::RocmStorage;
         use grim_nn::modules::Linear;
         use grim_tensor::Storage;
-        if matches!(
+        if !matches!(
             std::env::var("GRIM_DECODE_W4A4").as_deref(),
-            Ok("0" | "false" | "off")
+            Ok("1" | "true" | "on")
         ) {
             return Ok(());
         }

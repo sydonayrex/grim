@@ -3122,8 +3122,8 @@ pub(crate) fn kquant_dot4_ok_for(n: usize) -> bool {
 
 pub(crate) fn decode_w4a4_enabled() -> bool {
     std::env::var("GRIM_DECODE_W4A4")
-        .map(|v| v != "0" && v != "false" && v != "off")
-        .unwrap_or(true)
+        .map(|v| v == "1" || v == "true" || v == "on")
+        .unwrap_or(false)
 }
 
 pub(crate) fn exact_decode_gemv() -> bool {
