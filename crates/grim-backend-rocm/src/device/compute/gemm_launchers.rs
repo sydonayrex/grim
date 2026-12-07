@@ -3605,8 +3605,13 @@ impl RocmDevice {
                     return (true, false);
                 }
                 if matches!(scheme, KQuantScheme::Q4K) {
+                    // On RDNA4 (gfx12) at M == 1, `grim_dot4_q4k_q81_gemv_4row_u4` beats `dot8_w4a4`
+                    // by 1.5x–2.1x on cold DRAM (582.5 GB/s vs 278.0 GB/s) with 8-bit Q8_1 activations.
+                    let bypass_w4a4_m1 =
+                        m == 1 && self.gpu_target.starts_with("gfx12") && k % 256 == 0;
                     let w4a4_decode = crate::device::quant::decode_w4a4_enabled();
-                    if m >= 1
+                    if !bypass_w4a4_m1
+                        && m >= 1
                         && m <= 4
                         && w4a4_decode
                         && k % 128 == 0
