@@ -110,6 +110,7 @@ pub mod configs;
 pub mod dbrx;
 pub mod deci;
 pub mod decode_graph;
+pub mod decode_graph_loop;
 pub use decode_graph::{DecodeGraphModel, llama_wrapper_graph_model};
 pub mod deepseek;
 pub mod deepseek2;

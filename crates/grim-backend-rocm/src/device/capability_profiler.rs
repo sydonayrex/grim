@@ -243,13 +243,7 @@ fn calibrate_capability(ordinal: usize, gcn: &str) -> Option<(f32, f32, f32)> {
 /// key next to the HSACO cache; all failures fall through to measuring.
 /// `GRIM_DISABLE_CALIBRATION` (checked by the caller) skips everything.
 fn disk_calibration_path(gcn: &str, clock_bucket: u32) -> std::path::PathBuf {
-    let mut dir = std::env::var("GRIM_HSACO_CACHE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            let mut d = std::env::temp_dir();
-            d.push("grim_hsaco_cache");
-            d
-        });
+    let mut dir = crate::kernels::jit_cache::default_hsaco_cache_dir();
     let _ = std::fs::create_dir_all(&dir);
     dir.push(format!(
         "calib_{gcn}_{clock_bucket}_{}.txt",

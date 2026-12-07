@@ -62,15 +62,31 @@ pub struct HsacoKernelCache {
     entries: RwLock<HashMap<String, (PathBuf, SystemTime, String)>>,
 }
 
+/// Resolve persistent HSACO cache directory so compiled GPU kernels survive reboots.
+/// Precedence: `GRIM_HSACO_CACHE_DIR` -> `$XDG_CACHE_HOME/grim/hsaco_cache` ->
+/// `$HOME/.cache/grim/hsaco_cache` -> `<tmp>/grim_hsaco_cache`.
+pub(crate) fn default_hsaco_cache_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("GRIM_HSACO_CACHE_DIR") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("grim").join("hsaco_cache");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".cache").join("grim").join("hsaco_cache");
+        }
+    }
+    std::env::temp_dir().join("grim_hsaco_cache")
+}
+
 impl HsacoKernelCache {
     pub fn new() -> Self {
-        let cache_dir = std::env::var("GRIM_HSACO_CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                let mut dir = std::env::temp_dir();
-                dir.push("grim_hsaco_cache");
-                dir
-            });
+        let cache_dir = default_hsaco_cache_dir();
 
         if !cache_dir.exists() {
             let _ = fs::create_dir_all(&cache_dir);

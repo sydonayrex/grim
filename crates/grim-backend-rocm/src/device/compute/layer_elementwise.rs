@@ -1134,4 +1134,411 @@ impl RocmDevice {
         )?;
         Ok(())
     }
+
+    /// Capture-safe grouped FP32 RMS match:
+    /// `out[g, :] = src[g, :] * (rms(ref[g, :]) / rms(src[g, :]))` for `group_len` channels per group.
+    pub fn rms_match_into(
+        &self,
+        src: &dyn BackendStorage,
+        ref_t: &dyn BackendStorage,
+        out: &RocmStorage,
+        group_len: usize,
+        eps: f32,
+    ) -> Result<()> {
+        use crate::device::util::dev_ptr_dyn;
+        let total = src.shape().elem_count();
+        if group_len == 0 || total % group_len != 0 || ref_t.shape().elem_count() != total || out.shape().elem_count() != total {
+            return Err(Error::Shape(format!(
+                "rms_match_into: shape mismatch total={total} group_len={group_len} ref={} out={}",
+                ref_t.shape().elem_count(),
+                out.shape().elem_count()
+            )));
+        }
+        let mut src_ptr = dev_ptr_dyn(src)?;
+        let mut ref_ptr = dev_ptr_dyn(ref_t)?;
+        let mut out_ptr = dev_ptr(out)?;
+        let mut group_i = group_len as i32;
+        let mut eps_f = eps;
+        let mut total_i = total as i32;
+        let (grid, block) = warp_rows_launch(total / group_len);
+        self.launch_compute_kernel(
+            "grim_rms_match_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut src_ptr),
+                arg(&mut ref_ptr),
+                arg(&mut out_ptr),
+                arg(&mut group_i),
+                arg(&mut eps_f),
+                arg(&mut total_i),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Capture-safe fixed-address pre-folded LoRA accumulate:
+    /// `out += (x @ a_t) @ b_eff_t` using pre-allocated `scratch_r` (`[rows, rank]`) and
+    /// `delta_scratch` (`[rows, out_dim]`) with zero `hipMalloc` and zero host syncs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_addmm_into(
+        &self,
+        x: &dyn BackendStorage,
+        a_t: &dyn BackendStorage,
+        b_eff_t: &dyn BackendStorage,
+        scratch_r: &RocmStorage,
+        delta_scratch: &RocmStorage,
+        out: &RocmStorage,
+    ) -> Result<()> {
+        self.matmul_into(x, a_t, scratch_r)?;
+        self.matmul_into(scratch_r, b_eff_t, delta_scratch)?;
+        self.add_into(out, delta_scratch, out)?;
+        Ok(())
+    }
+
+    /// Capture-safe loop cross-pass blend kernel:
+    /// - `mode == 0` (WorkspaceEntry): `out = a + w_b * (b - a) + w_c * c`
+    /// - `mode == 1` (CrossPassMixer): `out = a + w_b * a + w_c * c`
+    /// - `mode == 2` (LoopCD-Hidden):  `out = a + omega * (a - b)`
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_blend_into(
+        &self,
+        a: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        c: &dyn BackendStorage,
+        w_b: &dyn BackendStorage,
+        w_c: &dyn BackendStorage,
+        out: &RocmStorage,
+        cols: usize,
+        mode: i32,
+        omega: f32,
+    ) -> Result<()> {
+        use crate::device::util::dev_ptr_dyn;
+        let total = a.shape().elem_count();
+        if cols == 0 || total % cols != 0 || out.shape().elem_count() != total {
+            return Err(Error::Shape(format!(
+                "loop_blend_into: shape mismatch total={total} cols={cols} out={}",
+                out.shape().elem_count()
+            )));
+        }
+        let mut a_ptr = dev_ptr_dyn(a)?;
+        let mut b_ptr = dev_ptr_dyn(b)?;
+        let mut c_ptr = dev_ptr_dyn(c)?;
+        let mut wb_ptr = dev_ptr_dyn(w_b)?;
+        let mut wc_ptr = dev_ptr_dyn(w_c)?;
+        let mut out_ptr = dev_ptr(out)?;
+        let mut cols_i = cols as i32;
+        let mut total_i = total as i32;
+        let mut mode_i = mode;
+        let mut omega_f = omega;
+        let (grid, block) = linear_launch(total);
+        self.launch_compute_kernel(
+            "grim_loop_blend_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut a_ptr),
+                arg(&mut b_ptr),
+                arg(&mut c_ptr),
+                arg(&mut wb_ptr),
+                arg(&mut wc_ptr),
+                arg(&mut out_ptr),
+                arg(&mut cols_i),
+                arg(&mut total_i),
+                arg(&mut mode_i),
+                arg(&mut omega_f),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fused `silu(x * scale)` on GPU (eliminates separate mul_scalar + silu launches
+    /// in `Qwen38HyperConnection::prepare`).
+    pub fn scale_silu(
+        &self,
+        x: &dyn BackendStorage,
+        scale: f32,
+        shape: &Shape,
+    ) -> Result<RocmStorage> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let x_s = as_rocm(x)?;
+        let out = RocmStorage::alloc_gpu(shape, dtype_f32(), &self.allocator, self.ordinal)?;
+        let n = shape.elem_count();
+        let mut x_ptr = dev_ptr(x_s)?;
+        let mut out_ptr = dev_ptr(&out)?;
+        let mut scale_f = scale;
+        let mut n_i = n as i32;
+        let (grid, block) = linear_launch(n);
+        self.launch_compute_kernel(
+            "grim_scale_silu_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut x_ptr),
+                arg(&mut out_ptr),
+                arg(&mut scale_f),
+                arg(&mut n_i),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Fused `sum_{c=0..hc_count-1} sigmoid(mix[t, c*H + d]) * x_norm[t, c*H + d]` on GPU
+    /// (eliminates separate sigmoid + reduce_weighted_streams launches in `Qwen38HyperConnection::prepare`).
+    pub fn sigmoid_weighted_stream_reduce(
+        &self,
+        x_norm: &dyn BackendStorage,
+        mix: &dyn BackendStorage,
+        seq_len: usize,
+        hc_count: usize,
+        hidden_size: usize,
+    ) -> Result<RocmStorage> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let xn_s = as_rocm(x_norm)?;
+        let mix_s = as_rocm(mix)?;
+        let out_shape = Shape::new(vec![seq_len, hidden_size]);
+        let out = RocmStorage::alloc_gpu(&out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
+        let total = seq_len * hidden_size;
+        let mut xn_ptr = dev_ptr(xn_s)?;
+        let mut mix_ptr = dev_ptr(mix_s)?;
+        let mut out_ptr = dev_ptr(&out)?;
+        let mut seq_i = seq_len as i32;
+        let mut hc_i = hc_count as i32;
+        let mut hid_i = hidden_size as i32;
+        let (grid, block) = linear_launch(total);
+        self.launch_compute_kernel(
+            "grim_sigmoid_weighted_stream_reduce_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut xn_ptr),
+                arg(&mut mix_ptr),
+                arg(&mut out_ptr),
+                arg(&mut seq_i),
+                arg(&mut hc_i),
+                arg(&mut hid_i),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Quantize & append `n_rows` FP32 K/V rows (`[n_rows, kv_dim]`) into an E2M1 FP4
+    /// KV arena (`dst_packed`: `[max_seq, kv_dim / 2]` u8, `dst_scales`: `[max_seq, kv_dim / 16]` f32).
+    pub fn kv_append_fp4(
+        &self,
+        src: &dyn BackendStorage,
+        dst_packed: &dyn BackendStorage,
+        dst_scales: &dyn BackendStorage,
+        n_rows: usize,
+        kv_dim: usize,
+        start_row: usize,
+    ) -> Result<()> {
+        if n_rows == 0 || kv_dim == 0 {
+            return Ok(());
+        }
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let src_s = as_rocm(src)?;
+        let pk_s = as_rocm(dst_packed)?;
+        let sc_s = as_rocm(dst_scales)?;
+        let mut src_ptr = dev_ptr(src_s)?;
+        let mut pk_ptr = dev_ptr(pk_s)?;
+        let mut sc_ptr = dev_ptr(sc_s)?;
+        let mut nr_i = n_rows as i32;
+        let mut kvd_i = kv_dim as i32;
+        let mut sr_i = start_row as i32;
+        let total_groups = n_rows * (kv_dim / 16);
+        let (grid, block) = linear_launch(total_groups);
+        self.launch_compute_kernel(
+            "grim_kv_append_fp4_e2m1",
+            grid,
+            block,
+            &mut [
+                arg(&mut src_ptr),
+                arg(&mut pk_ptr),
+                arg(&mut sc_ptr),
+                arg(&mut nr_i),
+                arg(&mut kvd_i),
+                arg(&mut sr_i),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fused GQA single-query decode attention over an E2M1 FP4 KV arena.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_attend_fp4(
+        &self,
+        q: &dyn BackendStorage,
+        k_packed: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_packed: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        out: &dyn BackendStorage,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+    ) -> Result<()> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let q_s = as_rocm(q)?;
+        let kp_s = as_rocm(k_packed)?;
+        let ks_s = as_rocm(k_scales)?;
+        let vp_s = as_rocm(v_packed)?;
+        let vs_s = as_rocm(v_scales)?;
+        let o_s = as_rocm(out)?;
+        let mut q_ptr = dev_ptr(q_s)?;
+        let mut kp_ptr = dev_ptr(kp_s)?;
+        let mut ks_ptr = dev_ptr(ks_s)?;
+        let mut vp_ptr = dev_ptr(vp_s)?;
+        let mut vs_ptr = dev_ptr(vs_s)?;
+        let mut o_ptr = dev_ptr(o_s)?;
+        let mut nh_i = num_heads as i32;
+        let mut nkv_i = num_kv_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut seq_i = seq_len as i32;
+        let mut inv_sqrt_d = (head_dim as f32).sqrt().recip();
+        self.launch_compute_kernel(
+            "grim_kv_attend_fp4_e2m1",
+            crate::HipDim3::new(num_heads as u32, 1, 1),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut q_ptr),
+                arg(&mut kp_ptr),
+                arg(&mut ks_ptr),
+                arg(&mut vp_ptr),
+                arg(&mut vs_ptr),
+                arg(&mut o_ptr),
+                arg(&mut nh_i),
+                arg(&mut nkv_i),
+                arg(&mut hd_i),
+                arg(&mut seq_i),
+                arg(&mut inv_sqrt_d),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Pack `(exp_ids[k], weights[k] * scale)` into a single contiguous `[2 * k]` u32
+    /// buffer so host readback is 1 D2H copy instead of 2.
+    pub fn pack_router_topk_into(
+        &self,
+        exp_ids: &dyn BackendStorage,
+        weights: &dyn BackendStorage,
+        packed_out: &dyn BackendStorage,
+        k: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if k == 0 {
+            return Ok(());
+        }
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let e_s = as_rocm(exp_ids)?;
+        let w_s = as_rocm(weights)?;
+        let p_s = as_rocm(packed_out)?;
+        let mut e_ptr = dev_ptr(e_s)?;
+        let mut w_ptr = dev_ptr(w_s)?;
+        let mut p_ptr = dev_ptr(p_s)?;
+        let mut k_i = k as i32;
+        let mut scale_f = scale;
+        let (grid, block) = linear_launch(k);
+        self.launch_compute_kernel(
+            "grim_pack_router_u32_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut e_ptr),
+                arg(&mut w_ptr),
+                arg(&mut p_ptr),
+                arg(&mut k_i),
+                arg(&mut scale_f),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Commit `n_accept` accepted speculative tokens into `ssm_state` (`[num_v, 128, 128]`)
+    /// in 1 GPU launch (zero D2H/H2D).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_commit_ssm_n(
+        &self,
+        ssm_state: &dyn BackendStorage,
+        nk_win: &dyn BackendStorage,
+        v_win: &dyn BackendStorage,
+        decay_win: &dyn BackendStorage,
+        beta_win: &dyn BackendStorage,
+        num_v: usize,
+        num_k: usize,
+        n_accept: usize,
+    ) -> Result<()> {
+        if n_accept == 0 || num_v == 0 || num_k == 0 {
+            return Ok(());
+        }
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let s_s = as_rocm(ssm_state)?;
+        let nk_s = as_rocm(nk_win)?;
+        let v_s = as_rocm(v_win)?;
+        let dec_s = as_rocm(decay_win)?;
+        let b_s = as_rocm(beta_win)?;
+        let mut s_ptr = dev_ptr(s_s)?;
+        let mut nk_ptr = dev_ptr(nk_s)?;
+        let mut v_ptr = dev_ptr(v_s)?;
+        let mut dec_ptr = dev_ptr(dec_s)?;
+        let mut b_ptr = dev_ptr(b_s)?;
+        let mut nv_i = num_v as i32;
+        let mut nk_i = num_k as i32;
+        let mut n_i = n_accept as i32;
+        self.launch_compute_kernel(
+            "grim_gdn_commit_ssm_n",
+            crate::HipDim3::new(num_v as u32, 1, 1),
+            crate::HipDim3::new(128, 1, 1),
+            &mut [
+                arg(&mut s_ptr),
+                arg(&mut nk_ptr),
+                arg(&mut v_ptr),
+                arg(&mut dec_ptr),
+                arg(&mut b_ptr),
+                arg(&mut nv_i),
+                arg(&mut nk_i),
+                arg(&mut n_i),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Commit `n_accept` accepted speculative tokens from `qkv_window` (`[n_accept, channels]`)
+    /// into `conv_state` (`[channels, k_minus_1]`) in 1 GPU launch (zero D2H/H2D).
+    pub fn gdn_commit_conv_n(
+        &self,
+        conv_state: &dyn BackendStorage,
+        qkv_window: &dyn BackendStorage,
+        channels: usize,
+        k_minus_1: usize,
+        n_accept: usize,
+    ) -> Result<()> {
+        if n_accept == 0 || k_minus_1 == 0 || channels == 0 {
+            return Ok(());
+        }
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let st_s = as_rocm(conv_state)?;
+        let qkv_s = as_rocm(qkv_window)?;
+        let mut st_ptr = dev_ptr(st_s)?;
+        let mut qkv_ptr = dev_ptr(qkv_s)?;
+        let mut ch_i = channels as i32;
+        let mut km1_i = k_minus_1 as i32;
+        let mut n_i = n_accept as i32;
+        let (grid, block) = linear_launch(channels);
+        self.launch_compute_kernel(
+            "grim_gdn_commit_conv_n",
+            grid,
+            block,
+            &mut [
+                arg(&mut st_ptr),
+                arg(&mut qkv_ptr),
+                arg(&mut ch_i),
+                arg(&mut km1_i),
+                arg(&mut n_i),
+            ],
+        )?;
+        Ok(())
+    }
 }

@@ -2530,6 +2530,7 @@ dependencies = [
  "grim-cl-hip",
  "grim-core",
  "grim-format",
+ "grim-graph",
  "grim-hip-sys",
  "grim-kvquant",
  "grim-memory",
@@ -2618,6 +2619,7 @@ dependencies = [
  "grim-backend-cuda",
  "grim-backend-metal",
  "grim-backend-rocm",
+ "grim-backend-tests",
  "grim-backend-vulkan",
  "grim-core",
  "grim-disagg",
@@ -2716,6 +2718,7 @@ dependencies = [
  "grim-format",
  "grim-kvquant",
  "grim-kvtransport",
+ "grim-loops",
  "grim-memory",
  "grim-models-audio",
  "grim-models-diffusion",
@@ -2838,6 +2841,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "grim-loops"
+version = "0.1.0"
+dependencies = [
+ "grim-backend-cpu",
+ "grim-core",
+ "grim-format",
+ "grim-nn",
+ "grim-tensor",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "grim-memory"
 version = "0.1.0"
 dependencies = [
@@ -2904,6 +2922,7 @@ dependencies = [
  "grim-engine",
  "grim-format",
  "grim-graph",
+ "grim-loops",
  "grim-memory",
  "grim-models-vision",
  "grim-nn",
