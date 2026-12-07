@@ -1462,3 +1462,24 @@ mod tests {
         assert!(!back.cache.contains_key(&other));
     }
 }
+
+/// Candidate launch shapes for the unified Charon grouped decode: the REAL
+/// knobs are slots-per-block (LDS-capped: slots*inter*4 <= 32 KiB) and the
+/// decode block's thread count. The bs==1 case always maps to the s1
+/// specialization regardless of threads.
+pub fn charon_unified_candidates(inter: usize) -> Vec<(u8, u32)> {
+    const MAX_SLOTS: u8 = 16;
+    let lds_cap_slots = (32 * 1024 / (inter.max(1) * 4)).min(MAX_SLOTS as usize) as u8;
+    let mut out = Vec::new();
+    for slots in [1u8, 2, 4, 8, 16] {
+        if slots <= lds_cap_slots {
+            out.push((slots, 256));
+        }
+    }
+    // threads knob: only meaningful for the multi-slot generic entry; a
+    // secondary arm at 128 threads for the largest LDS-legal slot count.
+    if lds_cap_slots >= 2 {
+        out.push((lds_cap_slots.min(8), 128));
+    }
+    out
+}

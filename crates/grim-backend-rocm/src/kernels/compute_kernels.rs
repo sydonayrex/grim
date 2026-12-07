@@ -2830,15 +2830,26 @@ extern "C" __global__ void __launch_bounds__(256) grim_kda_fused_step(
 // reductions run over a partial warp, which is fine — every lane of warp 0
 // exists and participates.
 
+// Strata `gw_lds_barrier` pattern: these reductions order ONLY shared-memory
+// accesses (warp shuffles + s_red), so a full __syncthreads — which also
+// waits on outstanding global loads — is more fence than needed. The
+// waitcnt+barrier pair keeps the LDS ordering (including the trailing
+// barrier that stops wave 0 overwriting s_red[0] before other waves read it)
+// without stalling on global traffic.
+__device__ __forceinline__ void grim_kda_lds_barrier() {
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_s_barrier();
+}
+
 __device__ inline float kda_block_sum(float v, float* s_red) {
     // full-warp shuffle reduction, then one value per warp into s_red,
-    // then warp 0 finishes. Callers must __syncthreads() before reading.
+    // then warp 0 finishes. Callers must grim_kda_lds_barrier() before reading.
     for (int off = 16; off > 0; off >>= 1)
         v += __shfl_xor(v, off);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) s_red[warp] = v;
-    __syncthreads();
+    grim_kda_lds_barrier();
     if (warp == 0) {
         const int nwarp = (blockDim.x + 31) >> 5;
         float w = (lane < nwarp) ? s_red[lane] : 0.0f;
@@ -2846,9 +2857,9 @@ __device__ inline float kda_block_sum(float v, float* s_red) {
             w += __shfl_xor(w, off);
         if (lane == 0) s_red[0] = w;
     }
-    __syncthreads();
+    grim_kda_lds_barrier();
     float out = s_red[0];
-    __syncthreads();
+    grim_kda_lds_barrier();
     return out;
 }
 
@@ -2992,7 +3003,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v3_reg128(
 
         s_nk[j] = (kden > 0.0f) ? (kk / kden) : kk;
         s_nq[j] = (qden > 0.0f) ? (qq / qden) : qq;
-        __syncthreads();
+        grim_kda_lds_barrier();
 
         float pred = 0.0f;
         #pragma unroll 8
@@ -3018,7 +3029,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v3_reg128(
             g = zv / (1.0f + expf(-zv));
         }
         out_seq[(long long)t * value_dim + h * 128 + j] = a_scaled * inv_rms * nw_j * g;
-        __syncthreads();
+        grim_kda_lds_barrier();
     }
 
     #pragma unroll 4

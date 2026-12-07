@@ -7,6 +7,7 @@ pub mod bitnet_gemm;
 pub mod blend_kv_rope;
 /// Charon — P-DAFD fused MoE dispatch kernel (`rocm_kernel_plan.md` WI-A).
 pub mod charon;
+pub mod charon_unified;
 /// Charon - MoE backward pass (expert-weight gradients, WI-Charon-1).
 /// FP32 expert-weight backward: `d_gate_w`/`d_up_w`/`d_down_w`/`d_x` for the grouped (token-sorted) shape, mirroring `wmma_gemm::grim_fused_dequant_backward_gemm_{fp8,mxfp4,mxfp8}`'s dense-GEMM backward structure adapted.
 pub mod charon_backward;
