@@ -5811,6 +5811,11 @@ impl Inkling2Loop {
                             *slot = rep;
                         }
                     }
+                    if base_pos == 0 && seq > 1 {
+                        if let Some(ref mtp) = self.mtp_head {
+                            mtp.set_prefill_taps(base_pos, mtp_taps.clone());
+                        }
+                    }
                     if let Ok(mut g) = self.last_mtp_hiddens.lock() {
                         *g = (base_pos, seq, mtp_taps);
                     }
@@ -7784,6 +7789,11 @@ pub struct Inkling2MtpHead {
     /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
     swa_window: usize,
     kv_cache: std::sync::Mutex<Inkling2MtpKvCache>,
+    /// Taps of the last PREFILL forward (base_pos 0, seq>1). A single-token
+    /// step-0 forward overwrites `last_mtp_hiddens` before the first draft
+    /// call, which would leave the draft ctx KV seeded with 1 row instead of
+    /// the whole prompt (observed: degenerate drafts, acceptance ~0.3/step).
+    prefill_taps: std::sync::Mutex<Option<(usize, Vec<Vec<f32>>)>>,
 }
 
 impl Inkling2MtpHead {
@@ -7862,6 +7872,7 @@ impl Inkling2MtpHead {
             markov,
             layers,
             swa_window,
+            prefill_taps: std::sync::Mutex::new(None),
             kv_cache: std::sync::Mutex::new(Inkling2MtpKvCache {
                 k_ctx: vec![Vec::new(); n_layers],
                 v_ctx: vec![Vec::new(); n_layers],
@@ -7870,25 +7881,70 @@ impl Inkling2MtpHead {
         })
     }
 
+    /// Remember the prefill forward's taps for ctx seeding.
+    pub fn set_prefill_taps(&self, base_pos: usize, taps: Vec<Vec<f32>>) {
+        *self.prefill_taps.lock().unwrap_or_else(|e| e.into_inner()) = Some((base_pos, taps));
+    }
+
+    /// Seed the draft ctx KV with the prefill taps when the cache is cold and
+    /// the current call only carries the step-0 single-token row. The seed pass
+    /// reuses forward_draft_at (its block output is discarded); the caller's
+    /// own forward_draft_at call then truncates to its base_pos and re-extends,
+    /// so positions stay consistent.
+    pub fn ensure_ctx_seeded(&self, cur_ctx_rows: usize, cur_base_pos: usize) {
+        let cold = self
+            .kv_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cached_len
+            == 0;
+        if !cold || cur_ctx_rows >= 2 {
+            return;
+        }
+        let stored = self.prefill_taps.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some((base_pos, taps)) = stored else {
+            return;
+        };
+        if taps.is_empty() || taps.iter().any(|t| t.is_empty()) {
+            return;
+        }
+        let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
+        let empty_embeds = vec![0.0f32; self.cfg.hidden_size];
+        let rows = refs.first().map(|r| r.len() / self.cfg.hidden_size).unwrap_or(1);
+        let _ = self.forward_draft_at(&refs, base_pos, rows, &empty_embeds);
+        let _ = cur_base_pos;
+    }
+
     /// Run the 3-layer DFlare MTP head given fused target context `[ctx_seq, H]` at `base_pos`
     /// and draft token embeddings `[draft_seq, H]`, returning draft hidden states `[draft_seq, H]`.
     pub fn forward_draft(&self, target_hiddens: &[&[f32]], draft_embeds: &[f32]) -> Result<Vec<f32>> {
-        self.forward_draft_at(target_hiddens, 0, draft_embeds)
+        let rows = target_hiddens.first().map(|t| t.len() / self.cfg.hidden_size).unwrap_or(1);
+        self.forward_draft_at(target_hiddens, 0, rows, draft_embeds)
     }
 
     pub fn forward_draft_at(
         &self,
         target_hiddens: &[&[f32]],
         base_pos: usize,
+        committed_rows: usize,
         draft_embeds: &[f32],
     ) -> Result<Vec<f32>> {
         let h = self.cfg.hidden_size;
         let seq = draft_embeds.len() / h;
-        let ctx_seq = target_hiddens
-            .first()
-            .map(|t| t.len() / h)
-            .unwrap_or(0)
-            .max(1);
+        // Only COMMITTED rows may enter the draft ctx KV (rejected draft rows
+        // of a verify batch would pollute the drafter's context). The block
+        // itself starts at base_pos + committed_rows — the true next position —
+        // not at base_pos + ctx_seq: the trained drafter expects block row s at
+        // position apos+s with apos the next unfilled position, and the old
+        // ctx_seq-based offset shifted every draft row's RoPE by the
+        // acceptance-dependent remainder of the last batch.
+        let ctx_seq = committed_rows.max(1).min(
+            target_hiddens
+                .first()
+                .map(|t| t.len() / h)
+                .unwrap_or(0)
+                .max(1),
+        );
         let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
         let nh = self.cfg.num_attention_heads;
         let nkv = self.cfg.num_key_value_heads;
@@ -7908,7 +7964,7 @@ impl Inkling2MtpHead {
             }
             kv.cached_len = base_pos;
         }
-        let draft_pos = base_pos + ctx_seq;
+        let draft_pos = base_pos + ctx_seq; // ctx rows fill [base_pos, base_pos+ctx_seq); block continues here
 
         for (li, layer) in self.layers.iter().enumerate() {
             let mut ctx = vec![0.0f32; ctx_seq * h];
@@ -8089,7 +8145,12 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             }
         }
         let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
-        let draft_hs = mtp.forward_draft_at(&refs, base_pos, &block_embeds)?;
+        mtp.ensure_ctx_seeded(ctx_seq, base_pos);
+        // The base token plus the accepted drafts are committed; rejected
+        // draft rows of the last verify batch must not condition the drafter.
+        let accepted = _session.last_accepted_tokens();
+        let committed = (1 + accepted).min(ctx_seq);
+        let draft_hs = mtp.forward_draft_at(&refs, base_pos, committed, &block_embeds)?;
 
         let mut preds = Vec::with_capacity(depth);
         if let Some(ref mk) = mtp.markov {
@@ -8100,7 +8161,9 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
             let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
             let mut ctx_m = vec![0.0f32; h];
-            let last_off = (ctx_seq - 1) * h;
+            // f_rnn conditions on the last COMMITTED row (rejected draft rows
+            // of the previous verify batch are not context).
+            let last_off = (committed.max(1) - 1) * h;
             for (ti, th) in refs.iter().take(nt).enumerate() {
                 let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
                 for (d, &v) in ctx_m.iter_mut().zip(th[last_off..last_off + h].iter()) {
@@ -8138,6 +8201,18 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                     out_h[d] = hidden_i[d] + delta[d] + mk.hidden_bias[d];
                 }
                 let logits_v = linear_on_device(&self.device, &self.unembed, &out_h, 1, h);
+                if std::env::var_os("GRIM_DRAFT_PROBE").is_some() {
+                    let mut top: Vec<(usize, f32)> =
+                        logits_v.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    top.truncate(3);
+                    eprintln!(
+                        "[draft-probe] anchor={cur_tok} k={k} top={:?} margin0={:.3} margin1={:.3}",
+                        top.iter().map(|(i, _)| i).collect::<Vec<_>>(),
+                        top[0].1 - top[1].1,
+                        top[1].1 - top.get(2).map(|x| x.1).unwrap_or(f32::MIN),
+                    );
+                }
                 let next_tok = logits_v
                     .iter()
                     .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
