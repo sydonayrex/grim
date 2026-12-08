@@ -13337,7 +13337,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq4nl_q81_gemv_fast(
 // - When `input_per_expert == 0` (w13): all `k_top` experts read `A_q81[0]`, writing `C[k_idx * N + col]`.
 // - When `input_per_expert != 0` (w2): expert `k_idx` reads `A_q81[k_idx]`, and if `scatter_add != 0`
 //   atomically accumulates `facc * expert_weights[k_idx] * s2` into `C[col]`.
-extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq4nl_q81_moe_grouped(
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq4nl_q81_moe_grouped(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_bank,
     const unsigned int* __restrict__ expert_ids,
@@ -13347,8 +13347,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq4nl_q81_moe_grouped
     int k_top, int N, int K,
     int input_per_expert, int scatter_add, float s2)
 {
-    const int lane = threadIdx.x;
-    const int col_base = blockIdx.x * 4;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = (blockIdx.x * 4 + wave) * 4;
     const int k_idx = blockIdx.y;
     if (k_idx >= k_top || col_base >= N) return;
 
@@ -16406,7 +16407,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2s_q81_gemv_v2_lds(
 // grim_dot4_iq4nl_q81_moe_grouped but B blocks are GGML Q8_0
 // ([f16 d][32 x i8], 34 bytes) and A is the shared q8_1 activation layout.
 // All second-level scaling is already folded into the Q8_0 repack.
-extern "C" __global__ void __launch_bounds__(32) grim_dot4_q80_q81_moe_grouped(
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_q80_q81_moe_grouped(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_bank,
     const unsigned int* __restrict__ expert_ids,
@@ -16416,8 +16417,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q80_q81_moe_grouped(
     int k_top, int N, int K,
     int input_per_expert, int scatter_add, float s2)
 {
-    const int lane = threadIdx.x;
-    const int col_base = blockIdx.x * 4;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = (blockIdx.x * 4 + wave) * 4;
     const int k_idx = blockIdx.y;
     if (k_idx >= k_top || col_base >= N) return;
 
@@ -16492,7 +16494,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q80_q81_moe_grouped(
 }
 
 // Grouped Q3_K-weight MoE GEMV (110 B / 256 weights, 128-bit vectorized loads).
-extern "C" __global__ void __launch_bounds__(32) grim_dot4_q3k_q81_moe_grouped(
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_q3k_q81_moe_grouped(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_bank,
     const unsigned int* __restrict__ expert_ids,
@@ -16502,8 +16504,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q3k_q81_moe_grouped(
     int k_top, int N, int K,
     int input_per_expert, int scatter_add, float s2)
 {
-    const int lane = threadIdx.x;
-    const int col_base = blockIdx.x * 4;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = (blockIdx.x * 4 + wave) * 4;
     const int k_idx = blockIdx.y;
     if (k_idx >= k_top || col_base >= N) return;
 
@@ -16632,7 +16635,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q3k_q81_moe_grouped(
 }
 
 // Grouped Q4_K-weight MoE GEMV (144 B / 256 weights).
-extern "C" __global__ void __launch_bounds__(32) grim_dot4_q4k_q81_moe_grouped(
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_q4k_q81_moe_grouped(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_bank,
     const unsigned int* __restrict__ expert_ids,
@@ -16642,8 +16645,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q4k_q81_moe_grouped(
     int k_top, int N, int K,
     int input_per_expert, int scatter_add, float s2)
 {
-    const int lane = threadIdx.x;
-    const int col_base = blockIdx.x * 4;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = (blockIdx.x * 4 + wave) * 4;
     const int k_idx = blockIdx.y;
     if (k_idx >= k_top || col_base >= N) return;
 
@@ -16725,7 +16729,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q4k_q81_moe_grouped(
 }
 
 // Grouped Q5_K-weight MoE GEMV (176 B / 256 weights).
-extern "C" __global__ void __launch_bounds__(32) grim_dot4_q5k_q81_moe_grouped(
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_q5k_q81_moe_grouped(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_bank,
     const unsigned int* __restrict__ expert_ids,
@@ -16735,8 +16739,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q5k_q81_moe_grouped(
     int k_top, int N, int K,
     int input_per_expert, int scatter_add, float s2)
 {
-    const int lane = threadIdx.x;
-    const int col_base = blockIdx.x * 4;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = (blockIdx.x * 4 + wave) * 4;
     const int k_idx = blockIdx.y;
     if (k_idx >= k_top || col_base >= N) return;
 
@@ -16822,7 +16827,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q5k_q81_moe_grouped(
 }
 
 // Grouped Q6_K-weight MoE GEMV (210 B / 256 weights).
-extern "C" __global__ void __launch_bounds__(32) grim_dot4_q6k_q81_moe_grouped(
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_moe_grouped(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_bank,
     const unsigned int* __restrict__ expert_ids,
@@ -16832,8 +16837,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q6k_q81_moe_grouped(
     int k_top, int N, int K,
     int input_per_expert, int scatter_add, float s2)
 {
-    const int lane = threadIdx.x;
-    const int col_base = blockIdx.x * 4;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = (blockIdx.x * 4 + wave) * 4;
     const int k_idx = blockIdx.y;
     if (k_idx >= k_top || col_base >= N) return;
 
