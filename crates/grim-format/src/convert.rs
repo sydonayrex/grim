@@ -297,6 +297,71 @@ fn dequant_group_int_bytes(
     )
 }
 
+fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0F) as i32;
+    let mant = (b & 0x07) as u32;
+    if exp == 0 {
+        sign * (mant as f32) * (1.0f32 / 512.0f32)
+    } else if exp == 15 && mant == 7 {
+        0.0f32
+    } else {
+        let f_exp = exp - 7;
+        sign * (1.0f32 + (mant as f32) / 8.0f32) * 2.0f32.powi(f_exp)
+    }
+}
+
+fn unpack_nvfp4_u8_to_f32(
+    packed: &[u8],
+    scales: &[u8],
+    amax: Option<&[u8]>,
+    denom: f32,
+    shape: &[usize],
+) -> Vec<f32> {
+    const NVFP4_LUT: [f32; 16] = [
+         0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    let n_elems = packed.len() * 2;
+    let mut out = vec![0.0f32; n_elems];
+    let n_experts = if shape.len() >= 3 { shape[0].max(1) } else { 1 };
+    let elems_per_expert = n_elems / n_experts;
+    let amax_vals: Vec<f32> = amax
+        .map(|b| {
+            b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let d = if denom > 0.0 { denom } else { 2688.0 };
+    for (byte_idx, &byte) in packed.iter().enumerate() {
+        let e0 = byte_idx * 2;
+        let blk = e0 / 16;
+        let s = if blk < scales.len() { fp8_e4m3_to_f32(scales[blk]) } else { 1.0 };
+        let exp_idx = if elems_per_expert > 0 { e0 / elems_per_expert } else { 0 };
+        let s2 = amax_vals.get(exp_idx).copied().map(|a| a / d).unwrap_or(1.0);
+        let eff = s * s2;
+        out[e0] = NVFP4_LUT[(byte & 0x0F) as usize] * eff;
+        out[e0 + 1] = NVFP4_LUT[(byte >> 4) as usize] * eff;
+    }
+    out
+}
+
+fn unpack_mxfp8_u8_to_f32(packed: &[u8], scales: &[u8]) -> Vec<f32> {
+    let mut out = vec![0.0f32; packed.len()];
+    for (idx, &byte) in packed.iter().enumerate() {
+        let blk = idx / 32;
+        let shared = if blk < scales.len() {
+            2.0f32.powi(scales[blk] as i32 - 127)
+        } else {
+            1.0
+        };
+        let v = fp8_e4m3_to_f32(byte) * shared;
+        out[idx] = if v.is_finite() { v } else { 0.0 };
+    }
+    out
+}
+
 fn dequant_tensor_data(raw: &grim_tensor::RawTensor, elem_count: usize) -> Result<Vec<f32>> {
     match &raw.dtype.storage {
         // Native covers F16 and BF16 as well as F32 — their payloads are TWO
@@ -319,6 +384,11 @@ fn dequant_tensor_data(raw: &grim_tensor::RawTensor, elem_count: usize) -> Resul
                 .bytes
                 .chunks_exact(2)
                 .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()),
+            grim_tensor::dtype::ArithType::U8 => Ok(raw
+                .bytes
+                .iter()
+                .map(|&b| b as f32)
                 .collect()),
             other => Err(Error::Backend(format!(
                 "cannot materialize native tensor of arith type {other:?} to f32; \
@@ -908,7 +978,31 @@ fn pack_tensors(
         }
     }
 
-    let total = names.len();
+    // Strip NVFP4 auxiliary tensors (*_scale, *_amax, *_outer_scale_denominator) whose
+    // parent U8 weight is unpacked to f32 and re-quantized below.
+    let name_set: std::collections::HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
+    let keep_indices: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            for suffix in ["_scale", "_amax", "_outer_scale_denominator"] {
+                if let Some(parent) = n.strip_suffix(suffix) {
+                    if name_set.contains(parent) {
+                        if let Ok(pm) = provider.meta(parent) {
+                            if matches!(pm.dtype.storage, grim_tensor::dtype::Storage::Native)
+                                && pm.dtype.arith == grim_tensor::dtype::ArithType::U8
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let total = keep_indices.len();
     let completed = AtomicUsize::new(0);
     use std::sync::Mutex;
     let progress_mutex = progress.as_mut().map(|cb| Mutex::new(cb));
@@ -919,19 +1013,62 @@ fn pack_tensors(
             crate::spec::GrimTensorExt,
             Option<crate::gguf::GrimQuantOverride>,
         )>,
-    > = names
+    > = keep_indices
         .par_iter()
-        .enumerate()
-        .map(|(i, name)| {
+        .map(|&i| {
+            let name = &names[i];
             let raw = provider.get(name)?;
-            let meta = provider.meta(name)?;
+            let mut meta = provider.meta(name)?;
             if meta.provenance.is_external_qat() {
                 println!(
                     "[WARN] Re-quantizing external QAT tensor '{}' may lead to accuracy loss.",
                     name
                 );
             }
-            let elem_count: usize = raw.shape.iter().product();
+            let mut elem_count: usize = raw.shape.iter().product();
+            let nvfp4_unpacked: Option<Vec<f32>> = if matches!(
+                raw.dtype.storage,
+                grim_tensor::dtype::Storage::Native
+            ) && raw.dtype.arith == grim_tensor::dtype::ArithType::U8
+            {
+                if let Ok(scale_raw) = provider.get(&format!("{name}_scale")) {
+                    if raw.bytes.len() == scale_raw.bytes.len() * 32 {
+                        // MXFP8: 1 FP8 E4M3 byte per element, 1 E8M0 scale per 32 elements.
+                        let vals = unpack_mxfp8_u8_to_f32(&raw.bytes, &scale_raw.bytes);
+                        elem_count = vals.len();
+                        Some(vals)
+                    } else {
+                        let amax_raw = provider.get(&format!("{name}_amax")).ok();
+                        let denom = provider
+                            .get(&format!("{name}_outer_scale_denominator"))
+                            .ok()
+                            .and_then(|d| {
+                                (d.bytes.len() >= 4).then(|| {
+                                    f32::from_le_bytes([
+                                        d.bytes[0], d.bytes[1], d.bytes[2], d.bytes[3],
+                                    ])
+                                })
+                            })
+                            .unwrap_or(2688.0);
+                        let vals = unpack_nvfp4_u8_to_f32(
+                            &raw.bytes,
+                            &scale_raw.bytes,
+                            amax_raw.as_ref().map(|r| r.bytes.as_slice()),
+                            denom,
+                            &meta.shape,
+                        );
+                        if let Some(last) = meta.shape.last_mut() {
+                            *last *= 2;
+                        }
+                        elem_count = vals.len();
+                        Some(vals)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             // Corvid formats are packed kernel layouts whose byte arrange no
             // `pack_row_bpw_for_wave` mode reproduces. If the source provider
@@ -1056,7 +1193,9 @@ fn pack_tensors(
                     raw.bytes.len()
                 );
             }
-            let f32_values = if let Some(gpu) = gpu_dequant {
+            let f32_values = if let Some(vals) = nvfp4_unpacked {
+                vals
+            } else if let Some(gpu) = gpu_dequant {
                 match gpu.dequantize(&raw.dtype.storage, &raw.bytes, elem_count)? {
                     Some(vals) => vals,
                     None => dequant_tensor_data(&raw, elem_count)?,

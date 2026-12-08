@@ -845,32 +845,51 @@ fn gguf_is_split(path: &str) -> Result<bool> {
     Ok(count > 1)
 }
 
-/// Load a model from a native `.grim` file with a sibling `.gguf` file containing metadata.
+/// Load a model from a native `.grim` file with either a sibling `.gguf` file
+/// (GGUF-origin `.grim`) or a sibling `config.json` (safetensors-origin `.grim`).
 pub fn load_model_from_grim(path: &str, device: Device) -> Result<Box<dyn CausalLm>> {
-    let gguf_path = std::path::Path::new(path).with_extension("gguf");
-    let gguf_path_str = gguf_path.to_str().ok_or_else(|| {
-        Error::Config(format!(
-            "Invalid path for sibling GGUF file: {:?}",
-            gguf_path
-        ))
-    })?;
-    let gguf_provider = GgufProvider::open(gguf_path_str)?;
+    let path_obj = Path::new(path);
+    let gguf_path = path_obj.with_extension("gguf");
     let grim_provider = grim_format::tprov::GrimProvider::open(path)?;
 
-    // P0-3.1: Wave64/Wave32 compatibility guard.
-    // `.grim` files may be compiled with `wavefront_size = 64` (Wave64, CDNA) but an RDNA2 host.
-    let grim_wf = grim_provider.wavefront_size();
-    if let Some(host_wf) = probe_host_wavefront_size(&device) {
-        if grim_wf != 0 && host_wf != 0 && grim_wf != host_wf {
-            log::info!(
-                "[grim] .grim wavefront_size={grim_wf} incompatible with host GPU wavefront_size={host_wf} \
-                 (RDNA2/Wave32 host); falling back to GGUF sibling '{gguf_path_str}'"
-            );
-            return load_model_from_gguf(gguf_path_str, device);
+    if gguf_path.exists() {
+        let gguf_path_str = gguf_path.to_str().ok_or_else(|| {
+            Error::Config(format!(
+                "Invalid path for sibling GGUF file: {:?}",
+                gguf_path
+            ))
+        })?;
+        let gguf_provider = GgufProvider::open(gguf_path_str)?;
+
+        // P0-3.1: Wave64/Wave32 compatibility guard.
+        // `.grim` files may be compiled with `wavefront_size = 64` (Wave64, CDNA) but an RDNA2 host.
+        let grim_wf = grim_provider.wavefront_size();
+        if let Some(host_wf) = probe_host_wavefront_size(&device) {
+            if grim_wf != 0 && host_wf != 0 && grim_wf != host_wf {
+                log::info!(
+                    "[grim] .grim wavefront_size={grim_wf} incompatible with host GPU wavefront_size={host_wf} \
+                     (RDNA2/Wave32 host); falling back to GGUF sibling '{gguf_path_str}'"
+                );
+                return load_model_from_gguf(gguf_path_str, device);
+            }
         }
+
+        return load_model_with_providers(&gguf_provider, &grim_provider, device, path);
     }
 
-    load_model_with_providers(&gguf_provider, &grim_provider, device, path)
+    // No sibling `.gguf`: load directly from `.grim` using sibling `config.json`.
+    let config_path = path_obj.parent().unwrap_or(path_obj).join("config.json");
+    if config_path.exists() {
+        let config_str = std::fs::read_to_string(&config_path)
+            .map_err(|e| Error::Config(format!("Failed to read config.json: {e}")))?;
+        let config: SafetensorsConfig = parse_safetensors_config(&config_str)?;
+        return load_model_from_config(config, &grim_provider, device, path, Some(&config_str));
+    }
+
+    Err(Error::Config(format!(
+        "Cannot load GRIM model '{}': neither sibling GGUF '{:?}' nor sibling '{:?}' found",
+        path, gguf_path, config_path
+    )))
 }
 
 /// Load a model from a safetensors file with a sibling config.json.
@@ -1515,7 +1534,7 @@ fn gemma4_config_from_hf(config: &SafetensorsConfig) -> Gemma4Config {
 
 fn load_model_from_config(
     config: SafetensorsConfig,
-    provider: &SafetensorsProvider,
+    provider: &dyn TensorProvider,
     device: Device,
     _path: &str,
     raw_config_str: Option<&str>,

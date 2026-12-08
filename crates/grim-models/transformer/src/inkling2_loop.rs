@@ -2359,13 +2359,16 @@ impl Inkling2Loop {
             let mut nvfp4_gpu0: Option<ContiguousNvFp4Bank> = None;
             let mut nvfp4_gpu1: Option<(usize, ContiguousNvFp4Bank)> = None;
             let mut all_on_gpu = false;
+            let is_mxfp8_two_plane = fmt == ExpertFormat::MxFp8
+                && matches!(w13.dtype.storage, grim_tensor::Storage::Native)
+                && !w13s.bytes.is_empty();
             let can_gpu_slice = is_rocm
                 && w13.dtype != grim_tensor::DType::U8
                 // MXFP8 planes (F8_E4M3 + E8M0 scales) need the two-level repack
                 // (pack_mxfp8_as_q8_0_expert); raw slicing would upload undecoded
                 // E4M3 bytes that Linear's quant reader then decodes as garbage
                 // (the layer-20+ NaN explosion).
-                && fmt != ExpertFormat::MxFp8
+                && !is_mxfp8_two_plane
                 && w13.bytes.len() % cfg.n_routed_experts == 0
                 && w2.bytes.len() % cfg.n_routed_experts == 0;
             let is_iq4nl_bankable = can_gpu_slice
@@ -2378,7 +2381,7 @@ impl Inkling2Loop {
                     grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4NL)
                 )
                 && std::env::var("GRIM_INKLING2_GROUPED_IQ4NL").as_deref() != Ok("0");
-            if w13.dtype == grim_tensor::DType::U8 {
+            if w13.dtype == grim_tensor::DType::U8 || w13s.bytes.is_empty() {
                 w13_interleaved_default = true;
             }
             let can_gpu_pack_safetensors = is_rocm
@@ -2535,9 +2538,8 @@ impl Inkling2Loop {
                         if nvfp4_gpu1.is_none() { all_on_gpu = false; }
                     }
                 }
-            } else if fmt == ExpertFormat::MxFp8
+            } else if is_mxfp8_two_plane
                 && is_rocm
-                && !w13s.bytes.is_empty()
                 && !w2s.bytes.is_empty()
                 // Grouped Q8_0 bank (grim_dot4_q80_q81_moe_grouped) for the
                 // MXFP8 layers: same zero-host-sync contract as the NVFP4 bank.
