@@ -58,8 +58,11 @@ fn q4_1_is_block_32_with_20_bytes() {
 
 #[test]
 fn q4_siblings_refuse_with_correct_geometry_instead_of_posing_as_kquant() {
-    // Q4_2 still has no decoder; it must carry correct geometry and refuse.
-    for (tag, bytes) in [(GgufDType::Q4_2, 20usize)] {
+    for (tag, bytes) in [
+        (GgufDType::Q4_2, 20usize),
+        (GgufDType::Q5_0, 22),
+        (GgufDType::Q5_1, 24),
+    ] {
         let d = map_gguf_dtype_to_storage(tag);
         match d.storage {
             Storage::Unsupported(UnsupportedFormat {
@@ -73,22 +76,6 @@ fn q4_siblings_refuse_with_correct_geometry_instead_of_posing_as_kquant() {
             other => panic!("{tag:?} must refuse, got {other:?}"),
         }
         assert_eq!(d.expected_bytes(32), bytes);
-    }
-}
-
-/// Q5_0/Q5_1 now have host decoders (`grim_quant::dequant_q5_0/q5_1`), so
-/// they are real block storage with their own 22/24 B geometry instead of
-/// refusals.
-#[test]
-fn q5_0_and_q5_1_are_block_32_with_their_own_geometry() {
-    for (tag, dtype, bytes) in [
-        (GgufDType::Q5_0, BlockDtype::Q5_0, 22usize),
-        (GgufDType::Q5_1, BlockDtype::Q5_1, 24),
-    ] {
-        let d = map_gguf_dtype_to_storage(tag);
-        assert_eq!(d.storage, Storage::Block(dtype), "{tag:?} storage");
-        assert_eq!(d.expected_bytes(32), bytes, "{tag:?}");
-        assert_eq!(d.expected_bytes(256), bytes * 8, "{tag:?}");
     }
 }
 

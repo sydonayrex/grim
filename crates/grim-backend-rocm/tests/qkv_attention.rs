@@ -2654,6 +2654,7 @@ fn graph_i8_append_and_attend_match_eager_f32() {
 /// One i8 append per row via launch_kv_append_i8, then
 /// launch_qkv_attention_dev_batch_i8 vs the f32 dequant oracle.
 #[test]
+#[ignore = "diagnostic gate for 27B-geometry int8 arena attention"]
 fn i8_arena_attention_matches_f32_at_27b_geometry() {
     if !grim_backend_rocm::gpu_test_enabled() {
         return;

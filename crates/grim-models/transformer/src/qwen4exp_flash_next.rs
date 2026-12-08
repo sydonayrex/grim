@@ -569,6 +569,39 @@ impl Qwen38HyperConnection {
         let x_norm = self.hc_norm.forward(residual)?;
         // Down projection
         let down_proj = self.input_mix_down.forward(&x_norm)?;
+        if let Some(ord) = down_proj.device().ordinal() {
+            if let Some(dev) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                let h_mix_st = dev.scale_silu(
+                    down_proj.storage().as_ref(),
+                    1.0 / cfg.hc_count as f32,
+                    down_proj.shape(),
+                )?;
+                let h_mix = Tensor::new(
+                    std::sync::Arc::from(h_mix_st),
+                    down_proj.shape().clone(),
+                    down_proj.dtype(),
+                    down_proj.provenance().clone(),
+                    down_proj.device().clone(),
+                );
+                let mix = self.input_mix_up.forward(&h_mix)?;
+                let seq_len = x_norm.shape().dims()[0];
+                let branch_st = dev.sigmoid_weighted_stream_reduce(
+                    x_norm.storage().as_ref(),
+                    mix.storage().as_ref(),
+                    seq_len,
+                    cfg.hc_count,
+                    cfg.hidden_size,
+                )?;
+                let branch = Tensor::new(
+                    std::sync::Arc::from(branch_st),
+                    Shape::new(vec![seq_len, cfg.hidden_size]),
+                    x_norm.dtype(),
+                    x_norm.provenance().clone(),
+                    x_norm.device().clone(),
+                );
+                return Ok((x_norm, branch));
+            }
+        }
         let down_scaled =
             grim_nn::modules::mul_scalar_on_device(&down_proj, 1.0 / cfg.hc_count as f32)?;
         let h_mix = grim_nn::modules::silu_on_device(&down_scaled)?;
@@ -627,12 +660,31 @@ impl Qwen38MoeExpert {
         })
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let g = self.gate_proj.forward(x)?;
-        let u = self.up_proj.forward(x)?;
+    fn forward_with_loras(
+        &self,
+        x: &Tensor,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+    ) -> Result<Tensor> {
+        let g = apply_flash_loop_lora_if(
+            pass_loras,
+            grim_loops::LoopLoraTarget::SharedExpertGate,
+            x,
+            self.gate_proj.forward(x)?,
+        )?;
+        let u = apply_flash_loop_lora_if(
+            pass_loras,
+            grim_loops::LoopLoraTarget::SharedExpertUp,
+            x,
+            self.up_proj.forward(x)?,
+        )?;
         // Fused silu(gate) * up on-device; skips the per-expert host roundtrip.
         let act = grim_nn::modules::silu_mul_on_device(&g, &u)?;
-        Ok(self.down_proj.forward(&act)?)
+        apply_flash_loop_lora_if(
+            pass_loras,
+            grim_loops::LoopLoraTarget::SharedExpertDown,
+            &act,
+            self.down_proj.forward(&act)?,
+        )
     }
 }
 
@@ -856,7 +908,11 @@ impl Qwen38MoeBlock {
         Ok(d.forward(&act)?)
     }
 
-    fn forward_shared(&self, x: &Tensor) -> Result<Tensor> {
+    fn forward_shared(
+        &self,
+        x: &Tensor,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+    ) -> Result<Tensor> {
         match self.shared_expert.as_ref() {
             Some(Qwen38SharedExpert::Gated {
                 gate_inp,
@@ -866,10 +922,25 @@ impl Qwen38MoeBlock {
             }) => {
                 let gate_logits = gate_inp.forward(x)?;
                 let gate_sig = grim_nn::modules::sigmoid_on_device(&gate_logits)?;
-                let g = gate_proj.forward(x)?;
-                let u = up_proj.forward(x)?;
+                let g = apply_flash_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::SharedExpertGate,
+                    x,
+                    gate_proj.forward(x)?,
+                )?;
+                let u = apply_flash_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::SharedExpertUp,
+                    x,
+                    up_proj.forward(x)?,
+                )?;
                 let act = grim_nn::modules::silu_mul_on_device(&g, &u)?;
-                let down = down_proj.forward(&act)?;
+                let down = apply_flash_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::SharedExpertDown,
+                    &act,
+                    down_proj.forward(&act)?,
+                )?;
                 let dev = grim_nn::modules::pick_device_for_tensor(&down);
                 let (prod, _) = dev.mul(&**down.storage(), &**gate_sig.storage(), down.shape())?;
                 Ok(Tensor::new(
@@ -880,12 +951,21 @@ impl Qwen38MoeBlock {
                     down.device().clone(),
                 ))
             }
-            Some(Qwen38SharedExpert::Legacy(exp)) => exp.forward(x),
+            Some(Qwen38SharedExpert::Legacy(exp)) => exp.forward_with_loras(x, pass_loras),
             None => Ok(x.clone()),
         }
     }
 
+    #[cfg(test)]
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward_with_loras(x, None)
+    }
+
+    fn forward_with_loras(
+        &self,
+        x: &Tensor,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+    ) -> Result<Tensor> {
         if grim_memory::moe_use_victim_enabled() {
             if let Ok(mut pol) = self.residency_policy.lock() {
                 pol.begin_token();
@@ -901,7 +981,15 @@ impl Qwen38MoeBlock {
             Qwen38MoeExperts::Offloaded(_) => self.gate.weight.shape().dims()[0],
         };
 
-        let router_logits = probe::span(ProbeStage::Router, || self.gate.forward(x))?;
+        let router_logits = probe::span(ProbeStage::Router, || {
+            let base = self.gate.forward(x)?;
+            apply_flash_loop_lora_if(
+                pass_loras,
+                grim_loops::LoopLoraTarget::MoeRouterGate,
+                x,
+                base,
+            )
+        })?;
 
         if x.device() != &Device::Cpu && seq_len == 1 {
             let (topk_ids, weights) = probe::span(ProbeStage::Router, || -> Result<(Vec<usize>, Vec<f32>)> {
@@ -932,10 +1020,90 @@ impl Qwen38MoeBlock {
 
             return probe::span(ProbeStage::ExpertStage, || -> Result<Tensor> {
                 let mut acc: Option<Tensor> = if self.shared_expert.is_some() {
-                    Some(self.forward_shared(x)?)
+                    Some(self.forward_shared(x, pass_loras)?)
                 } else {
                     None
                 };
+
+                // Phase 4: Hybrid GPU+CPU MoE co-execution for offloaded experts.
+                // VRAM-resident hot experts run on ROCm while cold RAM-resident experts
+                // run concurrently on CPU AVX2 (`grim-quant::packed_gemm`), merged via 1 H2D.
+                if let Qwen38MoeExperts::Offloaded(store) = &self.experts {
+                    let target_dev = x.device();
+                    let mut gpu_list: Vec<(usize, f32)> = Vec::new();
+                    let mut cpu_list: Vec<(usize, f32)> = Vec::new();
+                    for (i, &exp_idx) in topk_ids.iter().enumerate() {
+                        if store.is_resident_on(exp_idx, target_dev) {
+                            gpu_list.push((exp_idx, weights[i]));
+                        } else {
+                            cpu_list.push((exp_idx, weights[i]));
+                        }
+                    }
+                    if !cpu_list.is_empty() && !gpu_list.is_empty() {
+                        let x_cpu = cpu_tensor(x.to_vec_f32()?, x.shape().clone());
+                        let (gpu_res, cpu_res) = std::thread::scope(|s| {
+                            let cpu_handle = s.spawn(|| -> Result<Vec<f32>> {
+                                let mut c_acc = vec![0.0f32; hidden_dim];
+                                for &(exp_idx, w) in &cpu_list {
+                                    let (g, u, d) = store.get_cpu(exp_idx)?;
+                                    let g_out = g.forward(&x_cpu)?;
+                                    let u_out = u.forward(&x_cpu)?;
+                                    let act = grim_nn::modules::silu_mul_on_device(&g_out, &u_out)?;
+                                    let e_out = d.forward(&act)?.to_vec_f32()?;
+                                    for (dst, &src) in c_acc.iter_mut().zip(e_out.iter()) {
+                                        *dst += w * src;
+                                    }
+                                }
+                                Ok(c_acc)
+                            });
+
+                            let gpu_res = (|| -> Result<Option<Tensor>> {
+                                let mut g_acc = acc;
+                                for &(exp_idx, w) in &gpu_list {
+                                    let exp_out = self.forward_expert(exp_idx, x)?;
+                                    g_acc = Some(match g_acc {
+                                        Some(a) => grim_nn::modules::axpy_on_device(&a, w, &exp_out)?,
+                                        None => {
+                                            let dev = grim_nn::modules::pick_device_for_tensor(&exp_out);
+                                            let (scaled_st, _) = dev.mul_scalar(
+                                                &**exp_out.storage(),
+                                                w,
+                                                exp_out.shape(),
+                                            )?;
+                                            Tensor::new(
+                                                std::sync::Arc::from(scaled_st),
+                                                exp_out.shape().clone(),
+                                                exp_out.dtype(),
+                                                exp_out.provenance().clone(),
+                                                exp_out.device().clone(),
+                                            )
+                                        }
+                                    });
+                                }
+                                Ok(g_acc)
+                            })();
+                            let c_res = cpu_handle.join().unwrap_or_else(|_| {
+                                Err(grim_core::error::Error::Backend(
+                                    "MoE CPU co-exec thread panicked".into(),
+                                ))
+                            });
+                            (gpu_res, c_res)
+                        });
+                        let mut g_acc = gpu_res?;
+                        let c_vec = cpu_res?;
+                        let c_tensor = grim_nn::modules::move_to_device(
+                            &cpu_tensor(c_vec, x.shape().clone()),
+                            target_dev,
+                        )?;
+                        g_acc = Some(match g_acc {
+                            Some(a) => grim_nn::modules::add_on_device(&a, &c_tensor)?,
+                            None => c_tensor,
+                        });
+                        return g_acc.ok_or_else(|| {
+                            grim_core::error::Error::Backend("empty MoE co-exec acc".into())
+                        });
+                    }
+                }
 
                 for (i, exp_idx) in topk_ids.iter().enumerate() {
                     let w = weights[i];
@@ -989,7 +1157,7 @@ impl Qwen38MoeBlock {
                 self.routed_scaling_factor,
                 self.shared_expert.is_some(),
                 |exp_idx, batch_x| self.forward_expert(exp_idx, batch_x),
-                |all_x| self.forward_shared(all_x),
+                |all_x| self.forward_shared(all_x, pass_loras),
             ) {
                 Ok(out_vec) => {
                     let host_out = cpu_tensor(out_vec, x.shape().clone());
@@ -1057,7 +1225,7 @@ impl Qwen38MoeBlock {
                 }
 
                 if self.shared_expert.is_some() {
-                    let shared_out = self.forward_shared(&token_x)?.to_vec_f32()?;
+                    let shared_out = self.forward_shared(&token_x, pass_loras)?.to_vec_f32()?;
                     if !x.device().is_cpu() {
                         probe::record_d2h(ProbeStage::ExpertStage, shared_out.len() * std::mem::size_of::<f32>());
                     }
@@ -1565,6 +1733,30 @@ impl Qwen38FlashNextBlock {
         decode_graph: Option<&mut Option<crate::qwen4exp_decode_graph::FlashDecodeGraphState>>,
         qsa_keys: &mut Vec<f32>,
     ) -> Result<Tensor> {
+        self.forward_with_dev_gdn_and_loras(
+            x,
+            positions,
+            cfg,
+            gdn_cache,
+            dev_gdn_cache,
+            decode_graph,
+            qsa_keys,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_dev_gdn_and_loras(
+        &self,
+        x: &Tensor,
+        positions: &[u32],
+        cfg: &Qwen38FlashNextConfig,
+        gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
+        dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
+        decode_graph: Option<&mut Option<crate::qwen4exp_decode_graph::FlashDecodeGraphState>>,
+        qsa_keys: &mut Vec<f32>,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+    ) -> Result<Tensor> {
         let seq_len = x.shape().dims()[0];
 
         // 1. Attention sub-layer with HC Prepare/Inject
@@ -1619,10 +1811,30 @@ impl Qwen38FlashNextBlock {
                             Ok(())
                         };
                         match init_res.and_then(|_| {
-                            let qkv = attn_qkv.forward(&branch_attn)?;
-                            let alpha = ssm_alpha.forward(&branch_attn)?;
-                            let beta = ssm_beta.forward(&branch_attn)?;
-                            let gate = attn_gate.forward(&branch_attn)?;
+                            let qkv = apply_flash_loop_lora_if(
+                                pass_loras,
+                                grim_loops::LoopLoraTarget::GdnInQkv,
+                                &branch_attn,
+                                attn_qkv.forward(&branch_attn)?,
+                            )?;
+                            let alpha = apply_flash_loop_lora_if(
+                                pass_loras,
+                                grim_loops::LoopLoraTarget::GdnInA,
+                                &branch_attn,
+                                ssm_alpha.forward(&branch_attn)?,
+                            )?;
+                            let beta = apply_flash_loop_lora_if(
+                                pass_loras,
+                                grim_loops::LoopLoraTarget::GdnInB,
+                                &branch_attn,
+                                ssm_beta.forward(&branch_attn)?,
+                            )?;
+                            let gate = apply_flash_loop_lora_if(
+                                pass_loras,
+                                grim_loops::LoopLoraTarget::GdnInZ,
+                                &branch_attn,
+                                attn_gate.forward(&branch_attn)?,
+                            )?;
                             let dev_c = slot.as_mut().expect("initialized above");
                             if crate::qwen4exp_decode_graph::flash_decode_graph_enabled() {
                                 if let Some(dg_slot) = decode_graph {
@@ -1675,7 +1887,12 @@ impl Qwen38FlashNextBlock {
                         }) {
                             Ok(gated_t) => {
                                 gdn_cache.pos += 1;
-                                return Ok(ssm_out.forward(&gated_t)?);
+                                return apply_flash_loop_lora_if(
+                                    pass_loras,
+                                    grim_loops::LoopLoraTarget::GdnOut,
+                                    &gated_t,
+                                    ssm_out.forward(&gated_t)?,
+                                );
                             }
                             Err(err) => {
                                 eprintln!("[gdn-device] fallback: {err}");
@@ -1691,7 +1908,12 @@ impl Qwen38FlashNextBlock {
                 // 1. Fused qkv projection, then the depthwise causal conv over
                 //    the whole [K K V] stream. The conv history lives in the
                 //    cache so it survives across decode steps.
-                let qkv = attn_qkv.forward(&branch_attn)?;
+                let qkv = apply_flash_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::GdnInQkv,
+                    &branch_attn,
+                    attn_qkv.forward(&branch_attn)?,
+                )?;
                 let conv_mix = {
                     let taps = cfg.linear_conv_kernel_dim.max(2);
                     let need = (taps - 1) * conv_dim;
@@ -1813,7 +2035,12 @@ impl Qwen38FlashNextBlock {
                 // ROCm backend fails the same way. The recurrence is host code,
                 // so the gate is folded on the host and the PRODUCT is lifted
                 // back to the model's device for `ssm_out`.
-                let gate = attn_gate.forward(&branch_attn)?;
+                let gate = apply_flash_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::GdnInZ,
+                    &branch_attn,
+                    attn_gate.forward(&branch_attn)?,
+                )?;
                 let gate_host = host_f32(&gate)?;
                 if !gate.device().is_cpu() {
                     probe::record_d2h(ProbeStage::Gdn, gate_host.len() * std::mem::size_of::<f32>());
@@ -1832,7 +2059,12 @@ impl Qwen38FlashNextBlock {
                         branch_attn.device(),
                     )?
                 };
-                Ok(ssm_out.forward(&gated_t)?)
+                apply_flash_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::GdnOut,
+                    &gated_t,
+                    ssm_out.forward(&gated_t)?,
+                )
                 })?
             }
             Qwen38Attention::Full {
@@ -1858,9 +2090,24 @@ impl Qwen38FlashNextBlock {
                         crate::shared_attention::fused_qkv_project_raw(&branch_attn, fused)?
                     }
                     _ => {
-                        let q = wq.forward(&branch_attn)?;
-                        let k = wk.forward(&branch_attn)?;
-                        let v = wv.forward(&branch_attn)?;
+                        let q = apply_flash_loop_lora_if(
+                            pass_loras,
+                            grim_loops::LoopLoraTarget::AttnQ,
+                            &branch_attn,
+                            wq.forward(&branch_attn)?,
+                        )?;
+                        let k = apply_flash_loop_lora_if(
+                            pass_loras,
+                            grim_loops::LoopLoraTarget::AttnK,
+                            &branch_attn,
+                            wk.forward(&branch_attn)?,
+                        )?;
+                        let v = apply_flash_loop_lora_if(
+                            pass_loras,
+                            grim_loops::LoopLoraTarget::AttnV,
+                            &branch_attn,
+                            wv.forward(&branch_attn)?,
+                        )?;
                         (q, k, v)
                     }
                 };
@@ -2203,24 +2450,18 @@ impl Qwen38FlashNextBlock {
                     }
                 }
                 };
-                if x.shape().dims().last() == Some(&cfg.hidden_size) {
-                    return Ok(grim_nn::modules::linear_add_residual_on_device(
-                        wo,
-                        &attn_tensor,
-                        x,
-                    )?);
-                }
-                Ok(wo.forward(&attn_tensor)?)
+                apply_flash_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::AttnO,
+                    &attn_tensor,
+                    wo.forward(&attn_tensor)?,
+                )
                 })?
             }
         };
 
         let res1 = if x.shape().dims().last() == Some(&cfg.hidden_size) {
-            if !matches!(self.attn, Qwen38Attention::Linear { .. }) {
-                attn_out
-            } else {
-                grim_nn::modules::add_on_device(x, &attn_out)?
-            }
+            grim_nn::modules::add_on_device(x, &attn_out)?
         } else {
             self.hc_attn.inject(x, &x_norm_attn, &attn_out, &cfg)?
         };
@@ -2233,7 +2474,7 @@ impl Qwen38FlashNextBlock {
             self.hc_ffn.prepare(&res1, &cfg)?
         };
 
-        let moe_out = self.moe_block.forward(&branch_ffn)?;
+        let moe_out = self.moe_block.forward_with_loras(&branch_ffn, pass_loras)?;
 
         let res2 = if res1.shape().dims().last() == Some(&cfg.hidden_size) {
             grim_nn::modules::add_on_device(&res1, &moe_out)?
@@ -2455,20 +2696,9 @@ pub struct Qwen38NgramEmbedding {
 }
 
 impl Qwen38NgramEmbedding {
-    /// Performs N-gram lookup and projection for a sequence of tokens (fresh sequence, no prior history).
+    /// Performs N-gram lookup and projection for a sequence of tokens.
     /// # Contract * `tokens.len() == seq_len`.
     pub fn lookup_and_project(&self, tokens: &[u32]) -> Result<Tensor> {
-        self.lookup_and_project_with_history(tokens, &[])
-    }
-
-    /// Performs N-gram lookup and projection using `prev_history` (the last
-    /// `ngram_size - 1` committed tokens, oldest-first) so decode and chunked
-    /// prefill produce identical predecessor contexts to single-shot prefill.
-    pub fn lookup_and_project_with_history(
-        &self,
-        tokens: &[u32],
-        prev_history: &[u32],
-    ) -> Result<Tensor> {
         let seq_len = tokens.len();
         if seq_len == 0 {
             return Ok(cpu_tensor(
@@ -2490,22 +2720,10 @@ impl Qwen38NgramEmbedding {
         let row_dim = n_heads * self.ngram_dim;
         let mut gathered_ngram = vec![0.0f32; seq_len * row_dim];
 
-        let n_prev = self.addressing.ngram_size.saturating_sub(1);
+        let n_prev = self.addressing.ngram_size - 1;
         for i in 0..seq_len {
-            // Oldest-first predecessors across [prev_history, tokens[..i]].
             let prev: Vec<Option<u32>> = (0..n_prev)
-                .map(|j| {
-                    let back = n_prev - j;
-                    if let Some(tok_idx) = i.checked_sub(back) {
-                        tokens.get(tok_idx).copied()
-                    } else {
-                        let hist_back = back - i;
-                        prev_history
-                            .len()
-                            .checked_sub(hist_back)
-                            .and_then(|h_idx| prev_history.get(h_idx).copied())
-                    }
-                })
+                .map(|j| tokens.get(i + 1 + j).copied())
                 .collect();
             let ctx = self.addressing.context_at(tokens[i], &prev);
             let rows = self.addressing.rows_for_context(&ctx);
@@ -2550,6 +2768,20 @@ impl Qwen38NgramEmbedding {
 
 // Model
 
+fn apply_flash_loop_lora_if(
+    pass_loras: Option<&grim_loops::LayerLoraBank>,
+    target: grim_loops::LoopLoraTarget,
+    x: &Tensor,
+    base_out: Tensor,
+) -> Result<Tensor> {
+    if let Some(bank) = pass_loras {
+        if let Some(slice) = bank.get(target) {
+            return slice.apply_onto(x, &base_out);
+        }
+    }
+    Ok(base_out)
+}
+
 /// Qwen3.8-Flash-Next Causal Language Model.
 pub struct Qwen38FlashNext {
     pub cfg: Qwen38FlashNextConfig,
@@ -2559,6 +2791,8 @@ pub struct Qwen38FlashNext {
     pub layers: Vec<Qwen38FlashNextBlock>,
     pub norm: RmsNorm,
     pub output: Linear,
+    /// Optional retrofitted recurrent-depth loop adapter (`grim-loops`, `hc_count = 4`).
+    pub loop_adapter: Option<std::sync::Arc<grim_loops::LoadedLoopAdapter>>,
 }
 
 /// Per-session Gated DeltaNet state, one [`Qwen38GdnCache`] per layer.
@@ -2579,9 +2813,6 @@ pub struct Qwen38GdnSession {
     /// pooling, then the norm and the rotation, to the pooled result. Caching a
     /// normed or rotated key would not commute with the mean.
     pub qsa_keys: Vec<Vec<f32>>,
-    /// Last `ngram_size - 1` committed token IDs (oldest-first) for PLE N-gram
-    /// predecessor context across decode and chunked prefill steps.
-    pub ngram_history: Vec<u32>,
 }
 
 impl Qwen38GdnSession {
@@ -2606,6 +2837,41 @@ impl Qwen38GdnSession {
                     cfg.linear_conv_kernel_dim.max(2),
                     g.conv_dim,
                 );
+            }
+        }
+    }
+
+    /// Ensure isolated virtual cache slots exist for looped execution (`slot_to_physical.len()`).
+    pub fn ensure_slots(
+        &mut self,
+        slot_to_physical: &[usize],
+        layers: &[Qwen38FlashNextBlock],
+        cfg: &Qwen38FlashNextConfig,
+    ) {
+        let total = slot_to_physical.len();
+        if self.caches.len() < total {
+            self.caches.resize(total, Default::default());
+        }
+        if self.device_caches.len() < total {
+            self.device_caches.resize(total, None);
+        }
+        if self.qsa_keys.len() < total {
+            self.qsa_keys.resize(total, Vec::new());
+        }
+        for (slot, &phys) in slot_to_physical.iter().enumerate() {
+            if !self.caches[slot].ssm_state.is_empty() {
+                continue;
+            }
+            if let Some(layer) = layers.get(phys) {
+                if let crate::qwen4exp_gdn::GdnGeometry::Known(g) = layer.gdn_geometry() {
+                    self.caches[slot] = crate::qwen4exp_gdn::Qwen38GdnCache::new(
+                        g.n_v_heads,
+                        g.head_dim,
+                        g.head_dim,
+                        cfg.linear_conv_kernel_dim.max(2),
+                        g.conv_dim,
+                    );
+                }
             }
         }
     }
@@ -2871,7 +3137,7 @@ impl Qwen38FlashNext {
             })
             .unwrap_or_else(|_| Linear::from_tensor(tok_embeddings.w_t.clone(), None));
 
-        Ok(Self {
+        let model = Self {
             cfg,
             device,
             tok_embeddings,
@@ -2879,7 +3145,31 @@ impl Qwen38FlashNext {
             layers,
             norm,
             output,
-        })
+            loop_adapter: None,
+        };
+        // Phase 4: Pre-pin hot experts into VRAM if an expert frequency profile is present.
+        if let Ok(prof_path) = std::env::var("GRIM_EXPERT_PROFILE") {
+            let prof_path = prof_path.trim();
+            if !prof_path.is_empty() && !model.device.is_cpu() {
+                if let Ok(profile) =
+                    grim_nn::ExpertFrequencyProfile::load_from_path(std::path::Path::new(prof_path))
+                {
+                    let mut total_pinned = 0usize;
+                    for (lid, layer) in model.layers.iter().enumerate() {
+                        if let Qwen38MoeExperts::Offloaded(store) = &layer.moe_block.experts {
+                            let hot = profile.hot_experts_for_layer(lid, 16);
+                            if let Ok(n) = store.prepin_hot_experts(hot, &model.device) {
+                                total_pinned += n;
+                            }
+                        }
+                    }
+                    eprintln!(
+                        "[qwen38-flash-next] pre-pinned {total_pinned} hot experts from {prof_path}"
+                    );
+                }
+            }
+        }
+        Ok(model)
     }
 
     pub fn random(device: Device, cfg: Qwen38FlashNextConfig) -> Self {
@@ -2947,7 +3237,25 @@ impl Qwen38FlashNext {
             layers: vec![],
             norm,
             output,
+            loop_adapter: None,
         }
+    }
+
+    /// Number of virtual cache slots (`layers.len()` when unlooped, `total_virtual_slots` when looped).
+    pub fn effective_slot_count(&self) -> usize {
+        self.loop_adapter
+            .as_ref()
+            .map(|a| a.cfg.total_virtual_slots(self.layers.len()))
+            .unwrap_or(self.layers.len())
+    }
+
+    /// Attach a loaded `grim-loops` adapter to this `Qwen38FlashNext` model.
+    pub fn attach_loop_adapter(&mut self, mut adapter: grim_loops::LoadedLoopAdapter) -> Result<()> {
+        adapter.cfg.validate(self.layers.len(), 1)?;
+        let layer_devices = vec![self.device.clone(); self.layers.len()];
+        adapter.bind_to_devices(&layer_devices, |_layer_idx, _target| None)?;
+        self.loop_adapter = Some(std::sync::Arc::new(adapter));
+        Ok(())
     }
 }
 
@@ -3048,7 +3356,90 @@ impl Qwen38FlashNext {
     }
 }
 
+impl grim_loops::LoopableBackbone for Qwen38FlashNext {
+    fn num_physical_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn macro_block_stride(&self) -> usize {
+        1
+    }
+
+    fn stream_layout(&self) -> grim_loops::StreamLayout {
+        grim_loops::StreamLayout {
+            hc_count: self.cfg.hc_count.max(1),
+            hidden_size: self.cfg.hidden_size,
+        }
+    }
+
+    fn layer_device(&self, _phys_layer: usize) -> &Device {
+        &self.device
+    }
+
+    fn ensure_virtual_cache_slots(
+        &self,
+        session: &mut dyn SessionT,
+        slot_to_physical: &[usize],
+    ) -> Result<()> {
+        let mut gdn_state: Qwen38GdnSession = match session
+            .model_state_mut()
+            .and_then(|s| s.downcast_mut())
+        {
+            Some(s) => std::mem::take(s),
+            None => Qwen38GdnSession::default(),
+        };
+        gdn_state.ensure_slots(slot_to_physical, &self.layers, &self.cfg);
+        session.set_model_state(Box::new(gdn_state));
+        Ok(())
+    }
+
+    fn run_layer(
+        &self,
+        phys_layer: usize,
+        cache_slot: usize,
+        h: &Tensor,
+        positions: &[u32],
+        session: &mut dyn SessionT,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+    ) -> Result<Tensor> {
+        let mut gdn_state: Qwen38GdnSession = match session
+            .model_state_mut()
+            .and_then(|s| s.downcast_mut())
+        {
+            Some(s) => std::mem::take(s),
+            None => Qwen38GdnSession::default(),
+        };
+        let cache = gdn_state.caches.get_mut(cache_slot).ok_or_else(|| {
+            grim_core::error::Error::Backend(format!(
+                "qwen38_flash_next: missing cache slot {cache_slot}"
+            ))
+        })?;
+        let dev_cache = gdn_state.device_caches.get_mut(cache_slot);
+        let keys = gdn_state.qsa_keys.get_mut(cache_slot).ok_or_else(|| {
+            grim_core::error::Error::Backend(format!(
+                "qwen38_flash_next: missing qsa_keys slot {cache_slot}"
+            ))
+        })?;
+        let out = self.layers[phys_layer].forward_with_dev_gdn_and_loras(
+            h,
+            positions,
+            &self.cfg,
+            cache,
+            dev_cache,
+            None,
+            keys,
+            pass_loras,
+        )?;
+        session.set_model_state(Box::new(gdn_state));
+        Ok(out)
+    }
+}
+
 impl CausalLm for Qwen38FlashNext {
+    fn num_layers_hint(&self) -> Option<usize> {
+        Some(self.effective_slot_count())
+    }
+
     fn new_session(&self) -> Box<dyn SessionT> {
         Box::new(grim_core::session::Session::new(self.device.clone()))
     }
@@ -3071,11 +3462,6 @@ impl CausalLm for Qwen38FlashNext {
         let seq_len = ids_f32.len();
         let ids_u32: Vec<u32> = ids_f32.iter().map(|&v| v as u32).collect();
 
-        let mut gdn_state = match session.model_state_mut().and_then(|s| s.downcast_mut()) {
-            Some(s) => std::mem::take(s),
-            None => Qwen38GdnSession::default(),
-        };
-
         let mut h = if self.device != Device::Cpu {
             let mut h_dev = grim_nn::modules::embedding_gather_on_device(
                 &self.tok_embeddings.weight,
@@ -3084,8 +3470,7 @@ impl CausalLm for Qwen38FlashNext {
                 self.cfg.hidden_size,
             )?;
             if let Some(ref ngram_emb) = self.ngram_embeddings {
-                let ngram_h =
-                    ngram_emb.lookup_and_project_with_history(&ids_u32, &gdn_state.ngram_history)?;
+                let ngram_h = ngram_emb.lookup_and_project(&ids_u32)?;
                 let ngram_h_dev = grim_nn::modules::move_to_device(&ngram_h, &self.device)?;
                 h_dev = grim_nn::modules::add_on_device(&h_dev, &ngram_h_dev)?;
             }
@@ -3108,8 +3493,7 @@ impl CausalLm for Qwen38FlashNext {
 
             // Auxiliary Position-aware / Prompt-Lookup N-gram Embedding (PLE) fusion
             if let Some(ref ngram_emb) = self.ngram_embeddings {
-                let ngram_h =
-                    ngram_emb.lookup_and_project_with_history(&ids_u32, &gdn_state.ngram_history)?;
+                let ngram_h = ngram_emb.lookup_and_project(&ids_u32)?;
                 let ng_vec = ngram_h.to_vec_f32()?;
                 for i in 0..h_vec.len().min(ng_vec.len()) {
                     h_vec[i] += ng_vec[i];
@@ -3122,41 +3506,42 @@ impl CausalLm for Qwen38FlashNext {
             )
         };
 
-        // Advance the session's N-gram predecessor history (keep last ngram_size - 1 tokens).
-        if let Some(ref ngram_emb) = self.ngram_embeddings {
-            let keep = ngram_emb.addressing.ngram_size.saturating_sub(1);
-            if keep > 0 && !ids_u32.is_empty() {
-                gdn_state.ngram_history.extend_from_slice(&ids_u32);
-                if gdn_state.ngram_history.len() > keep {
-                    let drop_n = gdn_state.ngram_history.len() - keep;
-                    gdn_state.ngram_history.drain(..drop_n);
-                }
+        // Per-session GDN state. Created on first use and reused thereafter, so
+        // the recurrence accumulates across decode steps within a request and
+        // starts clean for the next one.
+        // Take the typed slot out of the session, use it, and put it back: the
+        // borrow checker cannot hold a `&mut dyn Any` across the layer loop
+        // while also borrowing `self`.
+        if let Some(adapter) = self.loop_adapter.as_ref() {
+            h = grim_loops::LoopRunner::run_trunk(self, adapter, h, &pos_u32, session, None)?;
+        } else {
+            let mut gdn_state = match session.model_state_mut().and_then(|s| s.downcast_mut()) {
+                Some(s) => std::mem::take(s),
+                None => Qwen38GdnSession::default(),
+            };
+            gdn_state.ensure(&self.layers, &self.cfg);
+            if gdn_state.qsa_keys.len() < self.layers.len() {
+                gdn_state.qsa_keys.resize(self.layers.len(), Vec::new());
             }
+            for (i, layer) in self.layers.iter().enumerate() {
+                let cache = gdn_state
+                    .caches
+                    .get_mut(i)
+                    .expect("ensure() sized one cache per layer");
+                let dev_cache = gdn_state.device_caches.get_mut(i);
+                let keys = gdn_state.qsa_keys.get_mut(i).expect("qsa_keys sized above");
+                h = layer.forward_with_dev_gdn(
+                    &h,
+                    &pos_u32,
+                    &self.cfg,
+                    cache,
+                    dev_cache,
+                    Some(&mut gdn_state.decode_graph),
+                    keys,
+                )?;
+            }
+            session.set_model_state(Box::new(gdn_state));
         }
-
-        // Per-session GDN state.
-        gdn_state.ensure(&self.layers, &self.cfg);
-        if gdn_state.qsa_keys.len() < self.layers.len() {
-            gdn_state.qsa_keys.resize(self.layers.len(), Vec::new());
-        }
-        for (i, layer) in self.layers.iter().enumerate() {
-            let cache = gdn_state
-                .caches
-                .get_mut(i)
-                .expect("ensure() sized one cache per layer");
-            let dev_cache = gdn_state.device_caches.get_mut(i);
-            let keys = gdn_state.qsa_keys.get_mut(i).expect("qsa_keys sized above");
-            h = layer.forward_with_dev_gdn(
-                &h,
-                &pos_u32,
-                &self.cfg,
-                cache,
-                dev_cache,
-                Some(&mut gdn_state.decode_graph),
-                keys,
-            )?;
-        }
-        session.set_model_state(Box::new(gdn_state));
 
         if flash_last_row_lmhead_enabled() {
             let skip_head = session.skip_output_projection();

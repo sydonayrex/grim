@@ -71,10 +71,6 @@ pub fn compute_kernel_source() -> String {
     // res0-T1-3: INT8 WMMA probe (rocwmma iu8, RDNA4). Probe launcher only —
     // not in the dispatch.
     s.push_str(crate::kernels::wmma_i8_gemm::WMMA_I8_KERNEL_SOURCE);
-    // Zero-rocBLAS RDNA MMQ engine. After wmma_i8_gemm (canonical gfx12
-    // fragment reference) and after iq_gemm/charon, whose device-side IQ grid
-    // tables it reads.
-    s.push_str(&crate::kernels::mmq_rdna::mmq_rdna_source());
     s.push_str(crate::kernels::wmma_gemm::KERNEL_SOURCE);
     s.push_str(crate::kernels::q4k_dequant::Q8_0_DEQUANT_SOURCE);
     // grim_dequant_q4k must ride in the same aggregate unit — without this
@@ -87,9 +83,6 @@ pub fn compute_kernel_source() -> String {
     #[cfg(feature = "q6k")]
     s.push_str(crate::kernels::q6k_gemm::KERNEL_SOURCE);
     // SPEED-ROC-8: LDS-tiled quant GEMMs (macro-stamped from the q4k tiling
-    // Unified Charon MoE decode: LAST — its dispatch calls decoders from
-    // shared_device_fns/iq_gemm/q2_0_gemm/scrub_jay/tree_pie above.
-    s.push_str(crate::kernels::charon_unified::UNIFIED_SOURCE);
     // skeleton). Must come after iq_gemm/q5k_gemm/q6k_gemm — the tiled
     // kernels call those files' dequant_* device helpers.
     //

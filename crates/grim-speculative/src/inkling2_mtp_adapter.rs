@@ -1,0 +1,189 @@
+//! `NativeMtp` adapter for `Inkling2Loop` that serves the MTP verify batch
+//! through the seq=N HIP decode graph (`inkling2_run_mn_graph_step`) and drafts
+//! with the folded DFlare head — `MtpProviderAdapter` plus a graph verify path.
+
+use std::sync::Arc;
+
+use grim_core::error::Result;
+use grim_core::model::CausalLm;
+use grim_core::session::SessionT;
+use grim_models_transformer::{Inkling2Loop, MtpDepthProvider};
+use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
+
+use crate::draft_backbone::DraftBlock;
+use crate::native_mtp::NativeMtp;
+
+/// True while an `Inkling2MtpGraphAdapter` was constructed this process: the
+/// decode driver must NOT allocate its own M=1 graph — both graphs' scratch
+/// arenas together exceed single-GPU free VRAM and the M=n capture OOMs
+/// (observed: 32 MiB hipMalloc denial at graph pool alloc).
+pub fn inkling2_graph_mtp_active() -> bool {
+    static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub struct Inkling2MtpGraphAdapter {
+    inner: Arc<Inkling2Loop>,
+}
+
+impl Inkling2MtpGraphAdapter {
+    pub fn new(inner: Arc<Inkling2Loop>) -> Self {
+        static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self { inner }
+    }
+
+    pub fn inner(&self) -> &Arc<Inkling2Loop> {
+        &self.inner
+    }
+}
+
+impl grim_core::Model for Inkling2MtpGraphAdapter {
+    fn config(&self) -> &dyn grim_core::model::ModelConfig {
+        self.inner.config()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn device(&self) -> &Device {
+        self.inner.device()
+    }
+    fn param_arith(&self) -> grim_tensor::ArithType {
+        self.inner.param_arith()
+    }
+}
+
+impl CausalLm for Inkling2MtpGraphAdapter {
+    fn new_session(&self) -> Box<dyn SessionT> {
+        self.inner.new_session()
+    }
+    fn has_recurrent_state(&self) -> bool {
+        self.inner.has_recurrent_state()
+    }
+    fn forward(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        adapters: &[grim_core::model::AdapterHandle],
+    ) -> Result<Tensor> {
+        self.inner.forward(session, input_ids, positions, adapters)
+    }
+}
+
+impl NativeMtp for Inkling2MtpGraphAdapter {
+    fn as_causal_lm(&self) -> &dyn CausalLm {
+        self.inner.as_ref()
+    }
+
+    fn mtp_depth(&self) -> usize {
+        self.inner.mtp_depth()
+    }
+
+    fn predict_multi(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+    ) -> Result<DraftBlock> {
+        let base_logits = self.inner.forward(session, input_ids, positions, &[])?;
+        self.predict_multi_after_forward(session, input_ids, positions, &base_logits)
+    }
+
+    fn predict_multi_after_forward(
+        &self,
+        session: &mut dyn SessionT,
+        _input_ids: &Tensor,
+        _positions: &Tensor,
+        base_logits: &Tensor,
+    ) -> Result<DraftBlock> {
+        // Greedy-only adapter: stochastic speculation without real q is not
+        // lossless, so decline under sampling and let the wrapper fall back.
+        if !session.sampling_greedy() {
+            return Ok(empty_draft());
+        }
+        let tokens = self
+            .inner
+            .predict_mtp_tokens_after_forward(session, base_logits)?;
+        if tokens.is_empty() {
+            return Ok(empty_draft());
+        }
+        let n = tokens.len();
+        Ok(DraftBlock {
+            tokens,
+            base_logits: empty_logits(),
+            confidence: vec![1.0; n],
+        })
+    }
+
+    fn rollback_m2_graph_to_accepted(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        base_pos: u32,
+        accepted_tokens: usize,
+    ) -> Result<bool> {
+        let _ = graph_slot;
+        // Commit = 1 base token + accepted drafts. Ring state restores from the
+        // per-replay in-graph snapshots (zero recomputation); device KV rows
+        // beyond the target are dead (never read; overwritten by the next
+        // replay's cache_offset).
+        let target = base_pos as usize + 1 + accepted_tokens;
+        Ok(self.inner.inkling2_rollback_mn(target, 1 + accepted_tokens))
+    }
+
+    fn forward_m2_graph(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        session: &mut dyn SessionT,
+        tokens: &[u32],
+        pos: u32,
+    ) -> Result<Option<Tensor>> {
+        // A detach (eager multi-token forward) moved the slots back to the
+        // session: any retained graph slot is stale (its adopted arenas are
+        // gone) — drop it so run_mn re-captures against the new state.
+        if !self.inner.inkling2_adopted() {
+            if graph_slot.is_some() {
+                *graph_slot = None;
+            }
+        }
+        match self
+            .inner
+            .inkling2_run_mn_graph_step(session, graph_slot, tokens, pos)
+        {
+            Ok(t) => Ok(Some(t)),
+            // Capture unavailable (VRAM, guards): fall back to eager verify.
+            // Log once — a per-step retry storm would hide the root cause.
+            Err(e) => {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    eprintln!("[inkling2 m=n graph: {e}; eager verify fallback]");
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn empty_draft() -> DraftBlock {
+    DraftBlock {
+        tokens: Vec::new(),
+        base_logits: empty_logits(),
+        confidence: Vec::new(),
+    }
+}
+
+fn empty_logits() -> Tensor {
+    let storage = Arc::new(grim_backend_cpu::CpuStorage::new(
+        vec![0.0f32],
+        Shape::new(vec![1, 1]),
+        DType::F32,
+    )) as Arc<dyn grim_tensor::BackendStorage>;
+    Tensor::new(
+        storage,
+        Shape::new(vec![1, 1]),
+        DType::F32,
+        QuantProvenance::GrimNative,
+        Device::Cpu,
+    )
+}

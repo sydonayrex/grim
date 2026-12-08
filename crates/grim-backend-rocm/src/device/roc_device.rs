@@ -48,25 +48,6 @@ pub static FUSED_FORWARD_DISPATCH_STATS: FusedForwardDispatchStats = FusedForwar
     last_backup2_scale_offset: AtomicUsize::new(0),
 };
 
-/// Process-wide count of rocBLAS GEMM launches (one per issued
-/// `rocblas_gemm_ex` / `rocblas_gemm_strided_batched_ex` / `rocblas_sgemm`).
-///
-/// The zero-rocBLAS route gate reads this: a compliant code path leaves it
-/// unchanged across a launch. Tests take a delta around the call under test
-/// rather than the absolute value, since other work in the process may have
-/// launched rocBLAS earlier.
-pub static ROCBLAS_LAUNCH_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Record one issued rocBLAS GEMM launch.
-pub fn note_rocblas_launch() {
-    ROCBLAS_LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Current rocBLAS GEMM launch count.
-pub fn rocblas_launch_count() -> usize {
-    ROCBLAS_LAUNCH_COUNT.load(Ordering::Relaxed)
-}
-
 // Symbols that lib.rs re-exports publicly. They live in sub-modules [see: `crate::*`, `pub use`]
 use crate::{
     CapturedGraph,
@@ -79,7 +60,10 @@ use crate::{
     HipMemcpyKind,
     // kernel cache + graph capture
     HsacoKernelCache,
+    ROCBLAS_GEMM_FLAGS_NONE,
     RocblasHandle,
+    RocblasInt,
+    RocblasOperation,
     RocmCachingAllocator,
     RocmDeviceProps,
     RocmPinnedBuffer,
@@ -91,6 +75,8 @@ use crate::{
     // lib.rs helpers (re-exported from memory/, device::util/, etc.)
     arg,
     // rocBLAS FFI
+    arith_to_compute_dtype,
+    arith_to_rocblas_dtype,
     as_rocm,
     // device helpers
     check_hip,
@@ -117,8 +103,10 @@ use crate::{
     linear_launch,
     rocblas_create_handle,
     rocblas_destroy_handle,
+    rocblas_gemm_strided_batched_ex,
     rocblas_set_stream,
     rocblas_status_success,
+    select_gemm_algo,
 };
 
 /// Return type for [`RocmDevice::charon_grouped_backward_roundtrip`].
@@ -246,15 +234,6 @@ impl BlasLtScratch {
 pub struct RocmDevice {
     pub(crate) ordinal: usize,
     pub(crate) props: RocmDeviceProps,
-    /// Cheap, capture-safe occupancy inputs (device attributes only - no
-    /// throughput probing). Built eagerly at construction so no probe can
-    /// first run inside HIP graph capture.
-    pub(crate) occupancy_hw: crate::device::occupancy::OccupancyHw,
-    /// One reusable event for a cross-stream activation-quantizer fence during
-    /// HIP graph capture. A fresh event per fence is destroyed while a
-    /// captured wait may still reference it; this one is kept for the process
-    /// lifetime so a captured wait can never dangle. `None` until first use.
-    pub(crate) act_quant_event: Mutex<Option<*mut c_void>>,
     handle_cache: Mutex<Option<RocblasHandle>>,
     pub(crate) stream_pool: Mutex<Vec<*mut c_void>>,
     /// M1: Direct pointer to stream 0 from the pool, eliminating Mutex locks on active_stream()
@@ -1001,24 +980,11 @@ impl RocmDevice {
             }
         }
 
-        let occupancy_hw = crate::device::occupancy::OccupancyHw::from_probe(ordinal);
-        let cu_count = occupancy_hw
-            .cu_count
-            .filter(|&c| c > 0)
-            .unwrap_or_else(|| crate::device::probe::active_cu_count(ordinal));
-        let max_lds_bytes = occupancy_hw.max_shared_mem_per_block.unwrap_or(65_536);
-        let max_threads_per_block = occupancy_hw.max_threads_per_block.unwrap_or(1024);
-
         Self {
             ordinal,
-            occupancy_hw,
-            act_quant_event: Mutex::new(None),
             props: RocmDeviceProps {
                 wavefront_size,
                 xnack_enabled,
-                cu_count,
-                max_lds_bytes,
-                max_threads_per_block,
             },
             handle_cache: Mutex::new(handle_cache),
             default_stream: streams.first().copied().unwrap_or(std::ptr::null_mut()),
@@ -1300,14 +1266,6 @@ impl RocmDevice {
         self.launch_counter.load(Ordering::SeqCst)
     }
 
-    /// Cheap, capture-safe occupancy inputs (device attributes only).
-    ///
-    /// Built at construction; fields are `None` when the runtime query failed,
-    /// so a caller can tell a real answer from a fallback.
-    pub fn occupancy_hw(&self) -> crate::device::occupancy::OccupancyHw {
-        self.occupancy_hw
-    }
-
     /// `hipModuleOccupancyMaxActiveBlocksPerMultiprocessor` for a kernel entry that has already been launched (and thus resolved) on this device.
     /// Returns `None` if the entry is not in the resolved-kernel cache yet.
     pub fn kernel_max_blocks_per_cu(&self, entry: &str, block_size: u32) -> Option<i32> {
@@ -1333,47 +1291,6 @@ impl RocmDevice {
             return None;
         }
         Some(blocks)
-    }
-
-    /// One module-API attribute (`HIP_FUNC_ATTRIBUTE_*`) of a kernel entry
-    /// that has already been launched on this device.
-    pub fn kernel_attribute(&self, entry: &str, attribute: i32) -> Option<u32> {
-        let func = self
-            .resolved_kernel_cache
-            .read()
-            .ok()
-            .and_then(|c| c.iter().find(|(k, _)| k.0 == entry).map(|(_, &f)| f))?;
-        if func.is_null() {
-            return None;
-        }
-        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-        let mut v: i32 = 0;
-        let status = unsafe {
-            crate::device::handles::hipFuncGetAttribute(&mut v, attribute, func)
-        };
-        (status == hipSuccess && v >= 0).then_some(v as u32)
-    }
-
-    /// Resource attributes of a kernel entry that has already been launched on
-    /// this device: `(VGPRs per thread, static LDS bytes, max threads per
-    /// block)`, from the module API (`hipFuncGetAttribute`).
-    ///
-    /// These are the values HIP's occupancy calculation sees - the runtime
-    /// kernel, not a separately compiled probe. `None` when the entry is not
-    /// resolved yet or an attribute cannot be read.
-    pub fn kernel_resource_attributes(&self, entry: &str) -> Option<(u32, u32, u32)> {
-        use crate::device::handles::{
-            HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, HIP_FUNC_ATTRIBUTE_NUM_REGS,
-            HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
-        };
-        let regs = self.kernel_attribute(entry, HIP_FUNC_ATTRIBUTE_NUM_REGS)?;
-        let lds = self
-            .kernel_attribute(entry, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
-            .unwrap_or(0);
-        let threads = self
-            .kernel_attribute(entry, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
-            .unwrap_or(0);
-        Some((regs, lds, threads))
     }
 
     /// Phase-3 §3.1: get a pooled scratch buffer. [see: `hipMalloc`, `Result`]
@@ -1881,27 +1798,13 @@ impl RocmDevice {
             ..key
         };
         mgr.get_or_capture(key, |stream| {
-            // The GEMM must be recorded, not executed eagerly. rocBLAS binds
-            // to `active_stream()` inside the launcher, and `get_or_capture`
-            // only begins capture on ITS stream - without this gate the
-            // rocBLAS launch went to the default stream during capture and
-            // every replay was a no-op on an empty graph (measured: a zeroed
-            // output stayed zero after a replay).
-            // Restore the previous gate state so a nested call cannot disarm
-            // an outer capture.
-            let prev = self.active_capture_stream();
-            self.set_capture_gate(true, Some(stream));
-            let result = (|| {
-                if let Ok(h) = self.get_rocblas_handle() {
-                    unsafe {
-                        let _ = rocblas_set_stream(h, stream);
-                    }
+            if let Ok(h) = self.get_rocblas_handle() {
+                unsafe {
+                    let _ = rocblas_set_stream(h, stream);
                 }
-                self.launch_f16_gemm(a, b, out, m, n, k)?;
-                Ok(())
-            })();
-            self.set_capture_gate(prev.is_some(), prev);
-            result
+            }
+            self.launch_rocblas_gemm_f16(a, b, out, m, n, k)?;
+            Ok(())
         })?;
         mgr.replay(key)?;
         Ok(true)
@@ -2082,27 +1985,11 @@ impl RocmDevice {
             self.ordinal,
         )?;
         let stream = self.active_stream();
-        // All-grim batched GEMM: the strided F32 tile covers any batch and
-        // shape. There is no hand-tuned batched kernel for other dtypes yet,
-        // and silently reaching a vendor library is not an option.
-        if dtype_out.arith != ArithType::F32 {
-            return Err(Error::Backend(format!(
-                "matmul_batched: no hand-tuned batched kernel for {:?}",
-                dtype_out.arith
-            )));
+        let handle = self.get_rocblas_handle()?;
+        // Bind rocBLAS to the same stream the D2D input copies use, so the copies
+        unsafe {
+            let _ = rocblas_set_stream(handle, stream);
         }
-        self.launch_f32_tiled_batched_gemm(
-            &a_packed,
-            &b_packed,
-            &d_packed,
-            m,
-            n,
-            k,
-            batch,
-            stride_a as i64,
-            stride_b as i64,
-            stride_d as i64,
-        )?;
         let a_elem_size = a0.dtype.arith.byte_size();
         let b_elem_size = b0.dtype.arith.byte_size();
 
@@ -2129,6 +2016,62 @@ impl RocmDevice {
             })?;
         }
 
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let a_type = arith_to_rocblas_dtype(a0.dtype.arith);
+        let b_type = arith_to_rocblas_dtype(b0.dtype.arith);
+        let out_type = arith_to_rocblas_dtype(dtype_out.arith);
+        let compute_type = arith_to_compute_dtype(dtype_out.arith);
+
+        // Look up the offline-tuned solution index for this shape/dtype, so
+        // matmul_batched routes through the same autotune table as matmul.
+        let solution_index = lookup_solution_index(m, n, k, &self.gpu_target, dtype_out.arith);
+
+        // SPEED-ROC-16: row-major C[M,N] = A[M,K] @ B[N,K]^T via rocBLAS
+        // column-major recipe [see: single `matmul`]: C_colmajor[N,M] = B @ A^T
+        // with b transA=Trans (op=[N,K]) and a transB=NoTrans (op=[K,M]).
+        unsafe {
+            let status = rocblas_gemm_strided_batched_ex(
+                handle,
+                RocblasOperation::Transpose,
+                RocblasOperation::None,
+                n as RocblasInt,
+                m as RocblasInt,
+                k as RocblasInt,
+                &alpha as *const f32 as *const c_void,
+                b_packed.device_ptr_checked()? as *const c_void,
+                b_type,
+                k as RocblasInt,
+                (stride_b) as i64,
+                a_packed.device_ptr_checked()? as *const c_void,
+                a_type,
+                k as RocblasInt,
+                (stride_a) as i64,
+                &beta as *const f32 as *const c_void,
+                d_packed.device_ptr_checked()? as *const c_void,
+                out_type,
+                n as RocblasInt,
+                (stride_d) as i64,
+                d_packed.device_ptr_checked()? as *mut c_void,
+                out_type,
+                n as RocblasInt,
+                (stride_d) as i64,
+                batch as RocblasInt,
+                compute_type,
+                // Wire `lookup_solution_index` to `algo` via `select_gemm_algo`
+                // so rocBLAS honors the autotuned solution index. [see: `select_gemm_algo`, `standard`]
+                select_gemm_algo(solution_index),
+                solution_index as RocblasInt,
+                ROCBLAS_GEMM_FLAGS_NONE,
+            );
+            // NOTE: do NOT reset the handle to the null (default) stream here.
+            // Every eager GEMM dispatch re-binds the handle to `active_stream()` before its call (P0-17 fix), so.
+            if status != rocblas_status_success {
+                return Err(Error::Backend(format!(
+                    "rocblas_gemm_strided_batched_ex failed with status {status}"
+                )));
+            }
+        }
 
         // Split the packed device-resident result into per-batch storages via
         // device-to-device strided copies — no D2H/H2D round-trip. [see: `active_stream`]

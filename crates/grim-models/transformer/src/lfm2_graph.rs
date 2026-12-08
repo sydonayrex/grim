@@ -1805,31 +1805,16 @@ impl Lfm2Block {
         // whose `n_shortconv_l_cache` isn't 3 (finite, plausible-looking
         // output — the failure mode that matters).
         let l_cache = conv.shape().dims().last().copied().unwrap_or(3);
-        let ring_stride = buffers.sc_proj_buf.len();
-        if let Some(ring_out) = buffers.sc_state.get(layer_idx + ring_stride) {
-            dev.short_conv1d_fused_step_ring_into(
-                &buffers.sc_proj_buf[layer_idx],
-                conv.storage().as_ref(),
-                &buffers.sc_state[layer_idx],
-                ring_out,
-                &buffers.sc_y[layer_idx],
-                buffers.batch.max(1),
-                hidden,
-                l_cache,
-            )
-            .map_err(|e| grim_core::error::Error::Backend(format!("sc fused conv ring: {e}")))?;
-        } else {
-            dev.short_conv1d_fused_step_into(
-                &buffers.sc_proj_buf[layer_idx],
-                conv.storage().as_ref(),
-                &buffers.sc_state[layer_idx],
-                &buffers.sc_y[layer_idx],
-                buffers.batch.max(1),
-                hidden,
-                l_cache,
-            )
-            .map_err(|e| grim_core::error::Error::Backend(format!("sc fused conv: {e}")))?;
-        }
+        dev.short_conv1d_fused_step_into(
+            &buffers.sc_proj_buf[layer_idx],
+            conv.storage().as_ref(),
+            &buffers.sc_state[layer_idx],
+            &buffers.sc_y[layer_idx],
+            buffers.batch.max(1),
+            hidden,
+            l_cache,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(format!("sc fused conv: {e}")))?;
 
         // 4. Out projection into staging, then residual add in place
         //    (layer_output currently holds the pre-block residual).

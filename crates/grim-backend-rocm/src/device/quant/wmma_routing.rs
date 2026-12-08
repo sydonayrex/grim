@@ -101,7 +101,7 @@ impl RocmDevice {
         };
         if prefill_dequant_on && m >= effective_min_m && !b.is_released() {
             if let Some(format_tag) = format_tag_hint {
-                self.launch_iq_prefill_dequant_f16(a, b, out, m, n, k, format_tag)?;
+                self.launch_iq_prefill_dequant_rocblas_f16(a, b, out, m, n, k, format_tag)?;
                 return Ok(());
             }
         }

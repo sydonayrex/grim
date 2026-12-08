@@ -7,16 +7,12 @@ pub mod bitnet_gemm;
 pub mod blend_kv_rope;
 /// Charon — P-DAFD fused MoE dispatch kernel (`rocm_kernel_plan.md` WI-A).
 pub mod charon;
-pub mod charon_unified;
 /// Charon - MoE backward pass (expert-weight gradients, WI-Charon-1).
 /// FP32 expert-weight backward: `d_gate_w`/`d_up_w`/`d_down_w`/`d_x` for the grouped (token-sorted) shape, mirroring `wmma_gemm::grim_fused_dequant_backward_gemm_{fp8,mxfp4,mxfp8}`'s dense-GEMM backward structure adapted.
 pub mod charon_backward;
 /// Charon - WMMA / tensor-core grouped forward (WI-Charon-2).
 /// Grouped (token-sorted, matching `grim_moe_fused_grouped`'s sort/pad contract) rocWMMA 16×16 tile GEMM for gate/up/down, FP32 accumulation, gated.
 pub mod charon_wmma;
-/// Native ELF64 note reader for AMDGPU code objects: per-entry VGPR/SGPR/LDS
-/// from the MessagePack metadata note, with no external dependency.
-pub mod code_object;
 pub mod comm_fuse;
 pub mod compressed_gemm;
 pub mod compute_kernels;
@@ -36,8 +32,6 @@ pub mod fwht;
 pub mod fp8_standalone;
 pub mod fused_dequant_gemm;
 pub mod fused_linear_ce;
-pub mod fused_norm_rope_kv;
-pub mod gdn_coalesced_fused;
 pub mod gla_kernels;
 pub mod gla_mega_kernel;
 /// GPTQ/EfficientQAT GroupInt fused dequant-GEMM (forward + backward).
@@ -54,9 +48,7 @@ pub mod kv_dequant_attention;
 pub mod kv_lloyd_attention;
 pub mod log_softmax_vjp;
 pub mod marlin_gemm;
-pub mod mixed_qkv_gate_proj;
 pub mod mla_decode;
-pub mod mmq_rdna;
 pub mod moe_mega_kernel;
 pub mod mrope;
 pub mod mxfp4_gemm;
@@ -69,13 +61,9 @@ pub mod q4k_dequant;
 pub mod q4k_gemm;
 pub mod q5k_gemm;
 pub mod q6k_gemm;
-pub mod q8_1_checked;
 pub mod qkv_attention;
-pub mod qsa_device_score;
-pub mod quant_panel_rdna;
 pub mod quant_standalone;
 pub mod quant_tiled_gemm;
-pub mod recurrent_ring;
 pub mod rmsnorm_quant;
 pub mod rwkv;
 pub mod sage_attention;

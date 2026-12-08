@@ -114,19 +114,18 @@ fn load_run_tokenizer(
     }
     if use_grim {
         let gguf_path = path_obj.with_extension("gguf");
-        if !gguf_path.exists() {
-            return Ok(None);
+        if gguf_path.exists() {
+            let gguf_str = gguf_path.to_str().ok_or_else(|| {
+                grim_core::error::Error::Config(format!(
+                    "sibling GGUF path is not valid UTF-8: {}",
+                    gguf_path.display()
+                ))
+            })?;
+            let provider = grim_format::GgufProvider::open(gguf_str)?;
+            return Ok(Some(provider.tokenizer()?));
         }
-        let gguf_str = gguf_path.to_str().ok_or_else(|| {
-            grim_core::error::Error::Config(format!(
-                "sibling GGUF path is not valid UTF-8: {}",
-                gguf_path.display()
-            ))
-        })?;
-        let provider = grim_format::GgufProvider::open(gguf_str)?;
-        return Ok(Some(provider.tokenizer()?));
     }
-    if use_safetensors {
+    if use_safetensors || use_grim {
         let dir = path_obj.parent().unwrap_or(std::path::Path::new("."));
         let tokenizer_json = dir.join("tokenizer.json");
         if !tokenizer_json.exists() {
@@ -719,6 +718,11 @@ fn try_graph_decode_step(
     // `GRIM_GRAPH_RETRY_INTERVAL` eager steps (default 32), capped by
     // `GRIM_GRAPH_MAX_RETRIES` (default 3; 0 = old one-shot behaviour).
     if !graph_retry.should_attempt(step) || !grim_backend_rocm::decode_graph_enabled() {
+        return None;
+    }
+    // Graph-served MTP (seq=N verify) owns the VRAM budget: the M=1 driver
+    // graph's scratch arena on top of it OOMs the M=n capture.
+    if grim_speculative::inkling2_graph_mtp_active() {
         return None;
     }
     if !matches!(device, Device::Rocm(_)) {
@@ -2594,6 +2598,11 @@ pub async fn cmd_run(
             .downcast_ref::<grim_models_transformer::Qwen38FlashNextMtp>()
             .map(|m| grim_models_transformer::MtpDepthProvider::mtp_depth(m))
             .unwrap_or(0);
+        let inkling2_mtp_depth = model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+            .map(|m| grim_models_transformer::MtpDepthProvider::mtp_depth(m))
+            .unwrap_or(0);
         if wants_mtp && qwen_has_mtp && std::env::var("GRIM_SCORE_MTP_EVAL").as_deref() != Ok("1") {
             let depth = model
                 .as_any()
@@ -2634,6 +2643,47 @@ pub async fn cmd_run(
                 Box::new(grim_speculative::MtpProviderAdapter::new(arc_flash)),
                 adapter,
             );
+            wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+            Box::new(wrapped) as Box<dyn CausalLm>
+        } else if wants_mtp && inkling2_mtp_depth > 0 {
+            eprintln!(
+                "[grim] Native MTP: enabling Inkling2Loop DFlare MTP (GRIM_MTP={mtp_mode}, depth={inkling2_mtp_depth})"
+            );
+            let arc_ink = Arc::new(
+                *model
+                    .as_any()
+                    .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+                    .map(|_| ())
+                    .ok_or_else(|| {
+                        grim_core::error::Error::Config("Inkling2Loop downcast failed".into())
+                    })
+                    .map(|_| {
+                        let raw = Box::into_raw(model) as *mut grim_models_transformer::Inkling2Loop;
+                        unsafe { Box::from_raw(raw) }
+                    })?,
+            );
+            // Graph-served verify when the seq=N decode graph is enabled
+            // (default on; GRIM_DECODE_GRAPH_M2=0 forces the eager verify).
+            let use_graph_verify =
+                !matches!(std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(), Ok("0") | Ok("off"));
+            let (c_lm, adapter): (Box<dyn CausalLm>, Arc<dyn grim_speculative::NativeMtp>) =
+                if use_graph_verify {
+                    let a: Arc<grim_speculative::Inkling2MtpGraphAdapter> =
+                        Arc::new(grim_speculative::Inkling2MtpGraphAdapter::new(arc_ink.clone()));
+                    (
+                        Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)),
+                        a,
+                    )
+                } else {
+                    let a: Arc<grim_speculative::MtpProviderAdapter<grim_models_transformer::Inkling2Loop>> =
+                        Arc::new(grim_speculative::MtpProviderAdapter::new(arc_ink.clone()));
+                    (
+                        Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)),
+                        a,
+                    )
+                };
+            let mut wrapped =
+                grim_speculative::SpeculativeCausalLm::with_native_mtp(c_lm, adapter);
             wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
             Box::new(wrapped) as Box<dyn CausalLm>
         } else if mtp_mode == "on"
@@ -4025,6 +4075,7 @@ pub async fn cmd_run(
                     tok.eos_token_id,
                     &stop_tokens,
                 ) {
+                    generated_tokens.pop();
                     eprintln!("[grim] EOS token {} reached, stopping generation.", next_token);
                     stop_generation = true;
                     break;

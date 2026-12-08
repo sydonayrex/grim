@@ -364,7 +364,6 @@ mod tests {
         PrefixCheckpoint {
             meta: PrefixCheckpointMeta {
                 model_fingerprint: fp,
-                env_hash: 0,
                 kv_dtype: dtype,
                 prefix_len: 28_000,
                 num_attn_layers: 16,

@@ -21,536 +21,16 @@ use crate::kernels::tile_picker::{ShapeDims, pick_tiles_for_quant, streamk_split
 use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{
-    HipDim3, RocmHandle, arg, check_hip, hipMemGetInfo,
+    HipDim3, ROCBLAS_GEMM_FLAGS_NONE, RocblasInt, RocblasOperation, RocmHandle, arg,
+    arith_to_compute_dtype, arith_to_rocblas_dtype, check_hip, hipMemGetInfo, rocblas_gemm_ex,
+    rocblas_gemm_strided_batched_ex, rocblas_set_stream, rocblas_sgemm, rocblas_status_success,
+    select_gemm_algo,
 };
 
 impl RocmDevice {
-    /// Zero-rocBLAS RDNA MMQ: `out[m, n] = act_q81[m, k] @ B_q[n, k]^T` for one
-    /// of the 19 standard formats. `act_q81` is a packed Q8_1 activation
-    /// buffer (produced by `grim_quantize_q8_1`), `b_quant` the packed weight.
-    pub fn launch_mmq_rdna(
-        &self,
-        fmt: crate::kernels::mmq_rdna::MmqFormat,
-        act_q81: &RocmStorage,
-        b_quant: &RocmStorage,
-        out: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        use crate::kernels::mmq_rdna::mmq_entry_with_occupancy;
-        if out.dtype().arith != ArithType::F32 {
-            return Err(Error::Backend(format!(
-                "mmq_rdna: output must be F32, got {:?}",
-                out.dtype()
-            )));
-        }
-        // Veto-only occupancy guard (default OFF -> today's shape rule): a
-        // tile is stepped down only when HIP measurably cannot hold one
-        // workgroup of it.
-        let entry = mmq_entry_with_occupancy(
-            fmt,
-            crate::quantization::gcn_arch(&self.gpu_target),
-            m,
-            n,
-            |e, t| self.kernel_max_blocks_per_cu(e, t).map(|b| b as u32),
-        );
-        // Tile and thread count follow the entry name; the DP4A kernel is a
-        // 64x64 tile with 128 threads.
-        let (tile_m, tile_n, threads) = if entry.ends_with("_wmma_128x128") {
-            (128u32, 128u32, 256u32)
-        } else if entry.ends_with("_wmma_64x128") {
-            (64u32, 128u32, 256u32)
-        } else if entry.ends_with("_wmma_32x64") {
-            (32u32, 64u32, 128u32)
-        } else {
-            (64u32, 64u32, 128u32)
-        };
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_rdna: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_quant
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_rdna: b has no device ptr".into()))?;
-        let out_ptr = out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_rdna: out has no device ptr".into()))?;
-        let grid = HipDim3::new(
-            (n as u32).div_ceil(tile_n),
-            (m as u32).div_ceil(tile_m),
-            1,
-        );
-        let block = HipDim3::new(threads, 1, 1);
-        let mut aptr = a_ptr;
-        let mut bptr = b_ptr;
-        let mut optr = out_ptr;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        self.launch_compute_kernel(
-            &entry,
-            grid,
-            block,
-            &mut [
-                arg(&mut aptr),
-                arg(&mut bptr),
-                arg(&mut optr),
-                arg(&mut mm),
-                arg(&mut nn),
-                arg(&mut kk),
-            ],
-        )
-    }
-
-    /// Sibling residual-add RDNA MMQ: `out[m, n] = act_q81[m, k] @ B_q[n, k]^T + resid[m, n]`.
-    /// Covers all 4 tile shapes (`wmma_64x64`, `wmma_64x128`, `wmma_128x128`, `dp4a_64x64`)
-    /// without altering the ABI of the existing `launch_mmq_rdna` entries.
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_mmq_rdna_resid(
-        &self,
-        fmt: crate::kernels::mmq_rdna::MmqFormat,
-        act_q81: &RocmStorage,
-        b_quant: &RocmStorage,
-        out: &RocmStorage,
-        resid: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        use crate::kernels::mmq_rdna::{mmq_entry_resid, mmq_rdna_resid_source_for};
-        if out.dtype().arith != ArithType::F32 || resid.dtype().arith != ArithType::F32 {
-            return Err(Error::Backend(
-                "mmq_rdna_resid: out and resid must be F32".into(),
-            ));
-        }
-        let entry = mmq_entry_resid(fmt, crate::quantization::gcn_arch(&self.gpu_target), m, n);
-        let (tile_m, tile_n, threads) = if entry.contains("_wmma_128x128_") {
-            (128u32, 128u32, 256u32)
-        } else if entry.contains("_wmma_64x128_") {
-            (64u32, 128u32, 256u32)
-        } else {
-            (64u32, 64u32, 128u32)
-        };
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_rdna_resid: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_quant
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_rdna_resid: b has no device ptr".into()))?;
-        let out_ptr = out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_rdna_resid: out has no device ptr".into()))?;
-        let resid_ptr = resid
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_rdna_resid: resid has no device ptr".into()))?;
-        let grid = HipDim3::new(
-            (n as u32).div_ceil(tile_n),
-            (m as u32).div_ceil(tile_m),
-            1,
-        );
-        let block = HipDim3::new(threads, 1, 1);
-        let mut aptr = a_ptr;
-        let mut bptr = b_ptr;
-        let mut optr = out_ptr;
-        let mut rptr = resid_ptr;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        let src = mmq_rdna_resid_source_for(fmt);
-        self.launch_from_source(
-            &src,
-            &entry,
-            grid,
-            block,
-            &mut [
-                arg(&mut aptr),
-                arg(&mut bptr),
-                arg(&mut optr),
-                arg(&mut rptr),
-                arg(&mut mm),
-                arg(&mut nn),
-                arg(&mut kk),
-            ],
-        )
-    }
-
-    /// CU-bounded persistent multi-row (`M = 1..=32`) quantized panel kernel.
-    /// Grid is clamped to `min(total_tiles, 4 * self.props.cu_count)` (capture-safe).
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_quant_panel_rdna(
-        &self,
-        fmt: crate::kernels::mmq_rdna::MmqFormat,
-        act_q81: &RocmStorage,
-        b_quant: &RocmStorage,
-        out: &RocmStorage,
-        resid: Option<&RocmStorage>,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        use crate::kernels::quant_panel_rdna::{
-            panel_count_for_m, panel_entry_name, panel_grid_x, quant_panel_source_for,
-        };
-        if m == 0 || m > 32 {
-            return Err(Error::Backend(format!(
-                "quant_panel_rdna: M={m} out of supported 1..=32 range"
-            )));
-        }
-        if out.dtype().arith != ArithType::F32 {
-            return Err(Error::Backend("quant_panel_rdna: out must be F32".into()));
-        }
-        let panels = panel_count_for_m(m);
-        let entry = panel_entry_name(fmt, panels, resid.is_some());
-        let grid = HipDim3::new(panel_grid_x(n, m, self.props.cu_count), 1, 1);
-        let block = HipDim3::new(256, 1, 1);
-        let mut aptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("quant_panel_rdna: act_q81 has no device ptr".into()))?;
-        let mut bptr = b_quant
-            .device_ptr
-            .ok_or_else(|| Error::Backend("quant_panel_rdna: b has no device ptr".into()))?;
-        let mut optr = out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("quant_panel_rdna: out has no device ptr".into()))?;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        let src = quant_panel_source_for(fmt);
-        if let Some(r_buf) = resid {
-            let mut rptr = r_buf
-                .device_ptr
-                .ok_or_else(|| Error::Backend("quant_panel_rdna: resid has no device ptr".into()))?;
-            self.launch_from_source(
-                &src,
-                &entry,
-                grid,
-                block,
-                &mut [
-                    arg(&mut aptr),
-                    arg(&mut bptr),
-                    arg(&mut optr),
-                    arg(&mut rptr),
-                    arg(&mut mm),
-                    arg(&mut nn),
-                    arg(&mut kk),
-                ],
-            )
-        } else {
-            self.launch_from_source(
-                &src,
-                &entry,
-                grid,
-                block,
-                &mut [
-                    arg(&mut aptr),
-                    arg(&mut bptr),
-                    arg(&mut optr),
-                    arg(&mut mm),
-                    arg(&mut nn),
-                    arg(&mut kk),
-                ],
-            )
-        }
-    }
-
-    /// Single-launch mixed-quant `Q + Gate + K + V` attention input projection (`M <= 4`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_mixed_qkv_gate_proj(
-        &self,
-        fmt_qgate: crate::kernels::mmq_rdna::MmqFormat,
-        fmt_k: crate::kernels::mmq_rdna::MmqFormat,
-        fmt_v: crate::kernels::mmq_rdna::MmqFormat,
-        act_q81: &RocmStorage,
-        w_qgate: &RocmStorage,
-        w_k: &RocmStorage,
-        w_v: &RocmStorage,
-        q_out: &RocmStorage,
-        gate_out: &RocmStorage,
-        k_out: &RocmStorage,
-        v_out: &RocmStorage,
-        m: usize,
-        k: usize,
-        q_heads: usize,
-        kv_heads: usize,
-        head_dim: usize,
-    ) -> Result<*mut c_void> {
-        use crate::kernels::mixed_qkv_gate_proj::{mixed_qkv_gate_entry, mixed_qkv_gate_source};
-        if m == 0 || m > 4 {
-            return Err(Error::Backend(format!(
-                "mixed_qkv_gate_proj: M={m} out of supported 1..=4 range"
-            )));
-        }
-        let total_rows = (q_heads * 2 + kv_heads * 2) * head_dim;
-        let entry = mixed_qkv_gate_entry(fmt_qgate, fmt_k, fmt_v);
-        let src = mixed_qkv_gate_source(fmt_qgate, fmt_k, fmt_v);
-        let grid = HipDim3::new(total_rows as u32, m as u32, 1);
-        let block = HipDim3::new(64, 1, 1);
-        let mut aptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: act_q81 has no device ptr".into()))?;
-        let mut wqptr = w_qgate
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: w_qgate has no device ptr".into()))?;
-        let mut wkptr = w_k
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: w_k has no device ptr".into()))?;
-        let mut wvptr = w_v
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: w_v has no device ptr".into()))?;
-        let mut qptr = q_out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: q_out has no device ptr".into()))?;
-        let mut gptr = gate_out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: gate_out has no device ptr".into()))?;
-        let mut kptr = k_out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: k_out has no device ptr".into()))?;
-        let mut vptr = v_out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mixed_qkv_gate_proj: v_out has no device ptr".into()))?;
-        let mut mm = m as i32;
-        let mut kk = k as i32;
-        let mut qh = q_heads as i32;
-        let mut kvh = kv_heads as i32;
-        let mut hd = head_dim as i32;
-        self.launch_from_source(
-            &src,
-            &entry,
-            grid,
-            block,
-            &mut [
-                arg(&mut aptr),
-                arg(&mut wqptr),
-                arg(&mut wkptr),
-                arg(&mut wvptr),
-                arg(&mut qptr),
-                arg(&mut gptr),
-                arg(&mut kptr),
-                arg(&mut vptr),
-                arg(&mut mm),
-                arg(&mut kk),
-                arg(&mut qh),
-                arg(&mut kvh),
-                arg(&mut hd),
-            ],
-        )
-    }
-
-    /// Unified decode GEMV for the zero-rocBLAS RDNA engine: one thread per
-    /// output column, `out[m, n] = act_q81[m, k] @ B_q[n, k]^T`.
-    pub fn launch_gemv_rdna(
-        &self,
-        fmt: crate::kernels::mmq_rdna::MmqFormat,
-        act_q81: &RocmStorage,
-        b_quant: &RocmStorage,
-        out: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        if out.dtype().arith != ArithType::F32 {
-            return Err(Error::Backend(format!(
-                "gemv_rdna: output must be F32, got {:?}",
-                out.dtype()
-            )));
-        }
-        let entry = fmt.gemv_entry();
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("gemv_rdna: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_quant
-            .device_ptr
-            .ok_or_else(|| Error::Backend("gemv_rdna: b has no device ptr".into()))?;
-        let out_ptr = out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("gemv_rdna: out has no device ptr".into()))?;
-        let grid = HipDim3::new((n as u32).div_ceil(128), m as u32, 1);
-        let block = HipDim3::new(128, 1, 1);
-        let mut aptr = a_ptr;
-        let mut bptr = b_ptr;
-        let mut optr = out_ptr;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        self.launch_compute_kernel(
-            &entry,
-            grid,
-            block,
-            &mut [
-                arg(&mut aptr),
-                arg(&mut bptr),
-                arg(&mut optr),
-                arg(&mut mm),
-                arg(&mut nn),
-                arg(&mut kk),
-            ],
-        )
-    }
-
-    /// Dense F32 tiled GEMM (and strided-batched): `C[m, n] = A[m, k] @ B[n, k]^T`
-    /// for `batch_count` batches, each offset by its own stride. Kernel
-    /// `grim_f32_tiled_batched_gemm_64x64x16`: 64x64 tile, 128 threads, 16-deep
-    /// LDS staging, 8x4 register outer product.
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_f32_tiled_batched_gemm(
-        &self,
-        a: &RocmStorage,
-        b: &RocmStorage,
-        out: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-        batch_count: usize,
-        stride_a: i64,
-        stride_b: i64,
-        stride_c: i64,
-    ) -> Result<*mut c_void> {
-        let a_ptr = a
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f32_tiled_gemm: a has no device ptr".into()))?;
-        let b_ptr = b
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f32_tiled_gemm: b has no device ptr".into()))?;
-        let out_ptr = out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f32_tiled_gemm: out has no device ptr".into()))?;
-        // tile_m = 128 selects the 8x8 register-tile variant.
-        let tile_m: usize = if std::env::var("GRIM_F32_TILE128").as_deref() == Ok("1") {
-            128
-        } else {
-            64
-        };
-        let grid = HipDim3::new(
-            (n as u32).div_ceil(64),
-            (m as u32).div_ceil(tile_m as u32),
-            batch_count.max(1) as u32,
-        );
-        let block = HipDim3::new(128, 1, 1);
-        let mut aptr = a_ptr;
-        let mut bptr = b_ptr;
-        let mut optr = out_ptr;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        let mut sa = stride_a;
-        let mut sb = stride_b;
-        let mut sc = stride_c;
-        let entry = if tile_m == 128 {
-            "grim_f32_tiled_batched_gemm_128x64x16"
-        } else {
-            "grim_f32_tiled_batched_gemm_64x64x16"
-        };
-        self.launch_compute_kernel(
-            entry,
-            grid,
-            block,
-            &mut [
-                arg(&mut aptr),
-                arg(&mut bptr),
-                arg(&mut optr),
-                arg(&mut mm),
-                arg(&mut nn),
-                arg(&mut kk),
-                arg(&mut sa),
-                arg(&mut sb),
-                arg(&mut sc),
-            ],
-        )
-    }
-
-    /// F32 split-K partial GEMM: `partials[b] = A[:, b*k_part..] @ B[:, b*k_part..]^T`
-    /// with the FULL K row stride, one 64x64 tile per CTA and `blockIdx.z` the
-    /// K-slice. `k_part` must be a multiple of 16 so no slice reads keys of its
-    /// neighbour. The reduction kernel sums the slices into the output.
-    pub fn launch_f32_splitk_partial(
-        &self,
-        a: &RocmStorage,
-        b: &RocmStorage,
-        partials: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-        k_part: usize,
-        batch: usize,
-    ) -> Result<*mut c_void> {
-        if k_part == 0 || k_part % 16 != 0 || batch == 0 {
-            return Err(Error::Backend(format!(
-                "f32_splitk_partial: bad geometry k_part={k_part} batch={batch}"
-            )));
-        }
-        let a_ptr = a
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f32_splitk_partial: a has no device ptr".into()))?;
-        let b_ptr = b
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f32_splitk_partial: b has no device ptr".into()))?;
-        let c_ptr = partials
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f32_splitk_partial: c has no device ptr".into()))?;
-        let mut aptr = a_ptr;
-        let mut bptr = b_ptr;
-        let mut cptr = c_ptr;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        let mut kp = k_part as i32;
-        let mut sc = (m * n) as i64;
-        self.launch_compute_kernel(
-            "grim_f32_splitk_partial_64x64x16",
-            HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(64), batch as u32),
-            HipDim3::new(128, 1, 1),
-            &mut [
-                arg(&mut aptr),
-                arg(&mut bptr),
-                arg(&mut cptr),
-                arg(&mut mm),
-                arg(&mut nn),
-                arg(&mut kk),
-                arg(&mut kp),
-                arg(&mut sc),
-            ],
-        )
-    }
-
-    /// F32 GEMM on the BF16 matrix cores via hi/lo splitting (gfx12).
-    pub fn launch_f32_bf16x3_wmma(
-        &self,
-        a: &RocmStorage,
-        b: &RocmStorage,
-        out: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        let aptr = a.device_ptr_checked()?;
-        let bptr = b.device_ptr_checked()?;
-        let optr = out.device_ptr_checked()?;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        let mut ap = aptr;
-        let mut bp = bptr;
-        let mut op = optr;
-        self.launch_compute_kernel(
-            "grim_f32_bf16x3_wmma_128x128x32",
-            HipDim3::new((n as u32).div_ceil(128), (m as u32).div_ceil(128), 1),
-            HipDim3::new(256, 1, 1),
-            &mut [
-                arg(&mut ap),
-                arg(&mut bp),
-                arg(&mut op),
-                arg(&mut mm),
-                arg(&mut nn),
-                arg(&mut kk),
-            ],
-        )
-    }
-
     /// WI 2.4.4-2c — dispatch `grim_decode_gemm_f16` and return the [see: `launch_compute_kernel`, `DecodeGemmConfig::enabled`]
     pub(crate) fn launch_decode_gemm_f16(
         &self,
-
         a_storage: &RocmStorage,
         b_storage: &RocmStorage,
         out_storage: &RocmStorage,
@@ -608,9 +88,9 @@ impl RocmDevice {
             0,
         )
     }
-    /// Universal scalar F16 x F16 -> F32 GEMM (`grim_decode_gemm_f16_f32`):
-    /// any M/N/K, any arch. The fallback when no WMMA tile covers the shape.
-    pub(crate) fn launch_decode_gemm_f16_f32(
+
+    /// Launch rocBLAS F16 GEMM directly on active stream (used for decode dispatch and graph capture).
+    pub(crate) fn launch_rocblas_gemm_f16(
         &self,
         a_storage: &RocmStorage,
         b_storage: &RocmStorage,
@@ -619,47 +99,92 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = a_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("decode_gemm: a has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("decode_gemm: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("decode_gemm: out has no device ptr".into()))?;
-        const BLOCK_SIZE: usize = 256;
-        let grid_x = ((m * n).div_ceil(BLOCK_SIZE)) as u32;
-        let mut aptr = a_ptr;
-        let mut bptr = b_ptr;
-        let mut optr = out_ptr;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        // Row-major strides in f16 elements (not bytes).
-        let (mut sa, mut sb, mut sc) = (k as i32, k as i32, n as i32);
-        self.launch_compute_kernel(
-            "grim_decode_gemm_f16_f32",
-            HipDim3::new(grid_x, 1, 1),
-            HipDim3::new(BLOCK_SIZE as u32, 1, 1),
-            &mut [
-                arg(&mut aptr),
-                arg(&mut bptr),
-                arg(&mut optr),
-                arg(&mut mm),
-                arg(&mut nn),
-                arg(&mut kk),
-                arg(&mut sa),
-                arg(&mut sb),
-                arg(&mut sc),
-            ],
-        )
+        use crate::device::rocblas::*;
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let handle = self.get_rocblas_handle()?;
+        let stream = self.active_stream();
+        unsafe {
+            let _ = rocblas_set_stream(handle, stream);
+        }
+        let alpha: f32 = 1.0f32;
+        let beta: f32 = 0.0f32;
+        let a_ptr_void = a_storage.device_ptr_checked()? as *const c_void;
+        let b_ptr_void = b_storage.device_ptr_checked()? as *const c_void;
+        let out_ptr_void = out_storage.device_ptr_checked()? as *mut c_void;
+        let alpha_ptr = &alpha as *const f32 as *const c_void;
+        let beta_ptr = &beta as *const f32 as *const c_void;
+        let solution_index = lookup_solution_index(m, n, k, &self.gpu_target, ArithType::F16);
+        unsafe {
+            // SPEED-ROC-16: C = A @ B^T, B stored (N, K). transA=Trans, transB=NoTrans;
+            // m=N, n=M, k=K, A=b_ptr (lda=K), B=a_ptr (ldb=K), C=D=out (ldc/ldd=N).
+            let mut status = rocblas_gemm_ex(
+                handle,
+                RocblasOperation::Transpose,
+                RocblasOperation::None,
+                n as RocblasInt,
+                m as RocblasInt,
+                k as RocblasInt,
+                alpha_ptr,
+                b_ptr_void,
+                rocblas_datatype::f16_r,
+                k as RocblasInt,
+                a_ptr_void,
+                rocblas_datatype::f16_r,
+                k as RocblasInt,
+                beta_ptr,
+                out_ptr_void,
+                rocblas_datatype::f16_r,
+                n as RocblasInt,
+                out_ptr_void,
+                rocblas_datatype::f16_r,
+                n as RocblasInt,
+                rocblas_datatype::f32_r,
+                select_gemm_algo(solution_index),
+                solution_index as RocblasInt,
+                ROCBLAS_GEMM_FLAGS_NONE,
+            );
+            if status != rocblas_status_success && solution_index != 0 {
+                // Tuned solution_index may not exist on this arch or kernel configuration (status 11: invalid value);
+                // fall back to default standard rocBLAS algorithm.
+                status = rocblas_gemm_ex(
+                    handle,
+                    RocblasOperation::Transpose,
+                    RocblasOperation::None,
+                    n as RocblasInt,
+                    m as RocblasInt,
+                    k as RocblasInt,
+                    alpha_ptr,
+                    b_ptr_void,
+                    rocblas_datatype::f16_r,
+                    k as RocblasInt,
+                    a_ptr_void,
+                    rocblas_datatype::f16_r,
+                    k as RocblasInt,
+                    beta_ptr,
+                    out_ptr_void,
+                    rocblas_datatype::f16_r,
+                    n as RocblasInt,
+                    out_ptr_void,
+                    rocblas_datatype::f16_r,
+                    n as RocblasInt,
+                    rocblas_datatype::f32_r,
+                    rocblas_gemm_algo::standard,
+                    0 as RocblasInt,
+                    ROCBLAS_GEMM_FLAGS_NONE,
+                );
+            }
+            if status != rocblas_status_success {
+                return Err(Error::Backend(format!(
+                    "rocblas_gemm_ex failed with code {status}"
+                )));
+            }
+        }
+        Ok(stream)
     }
 
-    /// Hand-tuned F16 GEMM on the active stream: WMMA-T for 16-aligned
-    /// shapes, the scalar decode kernel otherwise. Used by decode dispatch and
-    /// graph capture - never a vendor GEMM library.
-    pub(crate) fn launch_f16_gemm(
+    /// Launch rocBLAS F16 x F16 -> F32 GEMM directly on active stream.
+    /// Used for accelerated prefill dequant GEMM (A: f16, B: f16, C/D: f32, compute: f32).
+    pub(crate) fn launch_rocblas_gemm_f16_f32(
         &self,
         a_storage: &RocmStorage,
         b_storage: &RocmStorage,
@@ -668,40 +193,63 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        // The R3 single-wave WMMA-T tile mis-computes on RDNA4 wave32 when N or
-        // K is not 16-aligned (observed at 8x64x8), so irregular shapes take
-        // the scalar kernel - the same rule the decode branch uses.
-        if n % 16 == 0 && k % 16 == 0 {
-            self.launch_wmma_gemm_b_transposed(a_storage, b_storage, out_storage, m, n, k)
-        } else {
-            self.launch_decode_gemm_f16(a_storage, b_storage, out_storage, m, n, k)
+        use crate::device::rocblas::*;
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let handle = self.get_rocblas_handle()?;
+        let stream = self.active_stream();
+        unsafe {
+            let _ = rocblas_set_stream(handle, stream);
         }
+        let alpha: f32 = 1.0f32;
+        let beta: f32 = 0.0f32;
+        let a_ptr_void = a_storage.device_ptr_checked()? as *const c_void;
+        let b_ptr_void = b_storage.device_ptr_checked()? as *const c_void;
+        let out_ptr_void = out_storage.device_ptr_checked()? as *mut c_void;
+        let alpha_ptr = &alpha as *const f32 as *const c_void;
+        let beta_ptr = &beta as *const f32 as *const c_void;
+        unsafe {
+            // C = A @ B^T, B stored (N, K). transA=Trans, transB=NoTrans;
+            // m=N, n=M, k=K, A=b_ptr (lda=K), B=a_ptr (ldb=K), C=D=out (ldc/ldd=N).
+            let status = rocblas_gemm_ex(
+                handle,
+                RocblasOperation::Transpose,
+                RocblasOperation::None,
+                n as RocblasInt,
+                m as RocblasInt,
+                k as RocblasInt,
+                alpha_ptr,
+                b_ptr_void,
+                rocblas_datatype::f16_r,
+                k as RocblasInt,
+                a_ptr_void,
+                rocblas_datatype::f16_r,
+                k as RocblasInt,
+                beta_ptr,
+                out_ptr_void,
+                rocblas_datatype::f32_r,
+                n as RocblasInt,
+                out_ptr_void,
+                rocblas_datatype::f32_r,
+                n as RocblasInt,
+                rocblas_datatype::f32_r,
+                rocblas_gemm_algo::standard,
+                0 as RocblasInt,
+                ROCBLAS_GEMM_FLAGS_NONE,
+            );
+            if status != rocblas_status_success {
+                return Err(Error::Backend(format!(
+                    "rocblas_gemm_ex (f16,f16->f32) failed with code {status}"
+                )));
+            }
+        }
+        Ok(stream)
     }
 
-    /// Hand-tuned F16 x F16 -> F32 GEMM: the gfx12 WMMA TN tile where
-    /// available, the universal scalar f32-output kernel otherwise. No vendor
-    /// GEMM library.
-    pub(crate) fn launch_f16_f32_gemm(
-        &self,
-        a_storage: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        if matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201") {
-            // The TN tile masks edges; its parity gate covers misaligned shapes.
-            self.launch_wmma_f16_tn_128x128x32(a_storage, b_storage, out_storage, m, n, k)
-        } else {
-            self.launch_decode_gemm_f16_f32(a_storage, b_storage, out_storage, m, n, k)
-        }
-    }
     /// SPEED-ROC-PREFILL: Accelerated prefill GEMM for IQ-family weights (IQ4_NL, IQ4_XS, IQ3_S)
     /// Dequantizes the packed weight once directly to F16 into transient prefill scratch,
     /// converts activation A from F32 to F16 (or reuses F16 A), then executes rocBLAS gemm_ex
     /// with mixed precision (A: F16, B: F16 -> C/D: F32).
-    pub(crate) fn launch_iq_prefill_dequant_f16(
+    pub(crate) fn launch_iq_prefill_dequant_rocblas_f16(
         &self,
         a_storage: &RocmStorage,
         b_storage: &RocmStorage,
@@ -774,7 +322,7 @@ impl RocmDevice {
             }
             other => {
                 return Err(Error::Backend(format!(
-                    "launch_iq_prefill_dequant_f16 unsupported format {other}"
+                    "launch_iq_prefill_dequant_rocblas_f16 unsupported format {other}"
                 )));
             }
         }
@@ -844,7 +392,7 @@ impl RocmDevice {
         if matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201") && k % 16 == 0 && n % 16 == 0 {
             self.launch_wmma_f16_tn_128x128x32(a_act, w_f16, out_storage, m, n, k)?;
         } else {
-            self.launch_f16_f32_gemm(a_act, w_f16, out_storage, m, n, k)?;
+            self.launch_rocblas_gemm_f16_f32(a_act, w_f16, out_storage, m, n, k)?;
         }
         Ok(())
     }
@@ -903,7 +451,7 @@ impl RocmDevice {
         )
     }
 
-    pub fn launch_wmma_f16_tn_128x128x32(
+    pub(crate) fn launch_wmma_f16_tn_128x128x32(
         &self,
         a_storage: &RocmStorage,
         b_storage: &RocmStorage,
@@ -923,42 +471,6 @@ impl RocmDevice {
         let block_dim = HipDim3::new(256, 1, 1);
         self.launch_compute_kernel(
             "grim_wmma_f16_tn_128x128x32",
-            grid_dim,
-            block_dim,
-            &mut [
-                arg(&mut aptr),
-                arg(&mut bptr),
-                arg(&mut optr),
-                arg(&mut mm),
-                arg(&mut nn),
-                arg(&mut kk),
-            ],
-        )
-    }
-
-    /// Dense BF16 x BF16 -> F32 TN GEMM via the gfx12 BF16 WMMA kernel.
-    /// Only defined for `gfx1200`/`gfx1201` (see the kernel's note on the
-    /// RDNA3 256-bit-source form).
-    pub fn launch_wmma_bf16_tn_128x128x32(
-        &self,
-        a_storage: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-        let mut aptr = a_storage.device_ptr_checked()?;
-        let mut bptr = b_storage.device_ptr_checked()?;
-        let mut optr = out_storage.device_ptr_checked()?;
-        let mut mm = m as i32;
-        let mut nn = n as i32;
-        let mut kk = k as i32;
-        let grid_dim = HipDim3::new(n.div_ceil(128) as u32, m.div_ceil(128) as u32, 1);
-        let block_dim = HipDim3::new(256, 1, 1);
-        self.launch_compute_kernel(
-            "grim_wmma_bf16_tn_128x128x32",
             grid_dim,
             block_dim,
             &mut [
@@ -3390,18 +2902,6 @@ impl RocmDevice {
     /// dispatch as [`Self::matmul_op`] (scythe route, split-K, dot paths,
     /// WMMA, rocBLAS). `out` must hold `m*n` F32 elems for `a:[M,K]`,
     /// `b:[N,K]`.
-    /// Under capture, record grim's own GEMM instead of a rocBLAS node.
-    ///
-    /// Default ON; `GRIM_DECODE_GRAPH_GRIM=0` restores the legacy rocBLAS
-    /// capture. The replay A/B (`tests/decode_graph_gemm_ab.rs`) is what
-    /// decides any per-shape exception.
-    fn decode_graph_grim_enabled() -> bool {
-        !matches!(
-            std::env::var("GRIM_DECODE_GRAPH_GRIM").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    }
-
     pub fn matmul_op_into(
         &self,
         a: &dyn BackendStorage,
@@ -3588,7 +3088,7 @@ impl RocmDevice {
             },
         };
         // Offline-tuned solution_index per (M,N,K) for FP32. Falls back to 0 for [see: `examples/tune_gemm.rs`]
-        let _solution_index = lookup_solution_index(m, n, k, &self.gpu_target, dtype_out.arith);
+        let solution_index = lookup_solution_index(m, n, k, &self.gpu_target, dtype_out.arith);
         // WI 2.4.3 — split_k clamp gate.
         let split_k_enabled = self
             .split_k_config
@@ -3650,13 +3150,7 @@ impl RocmDevice {
                 // decode GEMM. Replay is pointer-bound via DecodeGraphKey, so a
                 // recycled buffer re-captures instead of replaying stale memory;
                 // any capture failure falls back to the direct launch.
-                //
-                // Stage B: when `decode_graph_grim_enabled()` (default) the
-                // rocBLAS capture is skipped and the grim launches below are
-                // recorded by the capture gate instead, so replay runs grim's
-                // kernel and grim owns the selection. `GRIM_DECODE_GRAPH_GRIM=0`
-                // restores the legacy rocBLAS capture.
-                if self.graph_capture_enabled() && !Self::decode_graph_grim_enabled() {
+                if self.graph_capture_enabled() {
                     let key = crate::graph_capture::DecodeGraphKey {
                         batch: m as u32,
                         seq_len: 1,
@@ -3714,85 +3208,101 @@ impl RocmDevice {
             }
         }
 
-        // Zero-rocBLAS BF16 TN GEMM on gfx12, ahead of the legacy WMMA
-        // dispatch (which assumes B = [K, N] and must not intercept this).
-        // Opt-in until its GPU parity gate has run; gfx12-only because
-        // RDNA3's BF16 WMMA is a different 256-bit-source form.
-        if matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
-            && a_storage.dtype.arith == ArithType::BF16
-            && b_storage.dtype.arith == ArithType::BF16
-            // The kernel writes float C: a BF16 output buffer would be a
-            // 2x heap overflow.
-            && out_storage.dtype.arith == ArithType::F32
-            && k % 32 == 0
-            && !matches!(
-                std::env::var("GRIM_BF16_WMMA").as_deref(),
-                Ok("0" | "false" | "off")
-            )
-        {
-            self.launch_wmma_bf16_tn_128x128x32(a_storage, b_storage, out_storage, m, n, k)?;
-            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
-        }
-
-        // Split-K for F32: the hand-tuned K-partial tile produces the slices,
-        // grim's reduction sums them. Stream-K's variable-length segments
-        // still have no grim producer, so it stays disconnected.
-        let split_k_plain = if streamk_split.is_none() {
-            split_k_effective
-        } else {
-            1
-        };
-        // FIX (seam audit): no mid-capture allocation. Under a whole-graph
-        // capture bracket (gate raised around the whole record closure) a
-        // hipMalloc here poisons the capture — decline split-K entirely and
-        // fall through to the tiled F32 path, exactly like the Stream-K arm
-        // above.
-        if split_k_plain > 1
-            && dtype_out.arith == ArithType::F32
-            && k % (split_k_plain as usize * 16) == 0
-            && self.active_capture_stream().is_none()
-        {
-            let k_part = k / split_k_plain as usize;
-            // FIX (seam audit): pool the partials buffer. The previous
-            // alloc-per-call dropped the storage while both kernels were in
-            // flight, forcing a device-wide hipDeviceSynchronize inside the
-            // prefill loop on every split-K GEMM (pooling off by default).
-            use grim_tensor::{ArithType as _AT, Storage as _ST};
-            static PARTIALS: std::sync::OnceLock<
-                std::sync::Mutex<Option<(usize, (usize, usize, usize), RocmStorage)>>,
-            > = std::sync::OnceLock::new();
-            let cell = PARTIALS.get_or_init(|| std::sync::Mutex::new(None));
-            let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (split_k_plain as usize, m, n);
-            if !matches!(guard.as_ref(), Some((ord, k2, _)) if *ord == self.ordinal && *k2 == key) {
-                let po = RocmStorage::alloc_gpu(
-                    &Shape::from_slice(&[split_k_plain as usize, m, n]),
-                    DType { arith: _AT::F32, storage: _ST::Native },
-                    &self.allocator,
-                    self.ordinal,
-                )?;
-                *guard = Some((self.ordinal, key, po));
-            }
-            // The guard (and the pooled buffer) stays held across both
-            // launches — no Drop, no device sync; the buffer is reused by the
-            // next same-shape split-K GEMM.
-            let partials_ref = &guard.as_ref().unwrap().2;
-            self.launch_f32_splitk_partial(
-                a_storage,
-                b_storage,
-                partials_ref,
-                m,
-                n,
-                k,
-                k_part,
-                split_k_plain as usize,
+        if split_k_effective > 1 {
+            let k_part = k / split_k_effective as usize;
+            let partials_shape = Shape::from_slice(&[split_k_effective as usize, m, n]);
+            let partials_storage = RocmStorage::alloc_gpu(
+                &partials_shape,
+                dtype_out.clone(),
+                &self.allocator,
+                self.ordinal,
             )?;
-            let stream =
-                self.launch_split_k_reduction(partials_ref, out_storage, m, n, split_k_plain)?;
-            drop(guard);
+
+            let handle = self.get_rocblas_handle()?;
+            // Bind the rocBLAS handle to the active stream so GEMM executes on the correct stream and the returned ComputeHandle synchronizes correctly.
+            // [P0-17 fix: previously missing - caused sync-lie and split-K race.]
+            let _ = unsafe { rocblas_set_stream(handle, self.active_stream()) };
+            let alpha: f32 = 1.0f32;
+            let beta: f32 = 0.0f32;
+
+            let a_ptr_void = a_storage.device_ptr_checked()? as *const c_void;
+            let b_ptr_void = b_storage.device_ptr_checked()? as *const c_void;
+            let partials_ptr_void = partials_storage.device_ptr_checked()? as *mut c_void;
+
+            let status = unsafe {
+                let a_type = arith_to_rocblas_dtype(a_storage.dtype.arith);
+                let b_type = arith_to_rocblas_dtype(b_storage.dtype.arith);
+                let out_type = arith_to_rocblas_dtype(dtype_out.arith);
+                let compute_type = arith_to_compute_dtype(dtype_out.arith);
+                let alpha_ptr = &alpha as *const f32 as *const c_void;
+                let beta_ptr = &beta as *const f32 as *const c_void;
+
+                // SPEED-ROC-16: C = A @ B^T, B=[N,K], A=[M,K], split along K.
+                // Mirror non-split-K rocBLAS layout: pass b_ptr as rocBLAS A with Transpose,
+                // a_ptr as rocBLAS B with None. m=N, n=M, k=k_part.
+                // lda=k (B full row stride), stride_a=k_part (advance k_part cols per batch).
+                // ldb=k (A full row stride), stride_b=k_part (advance k_part cols per batch).
+                rocblas_gemm_strided_batched_ex(
+                    handle,
+                    RocblasOperation::Transpose,
+                    RocblasOperation::None,
+                    n as RocblasInt,
+                    m as RocblasInt,
+                    k_part as RocblasInt,
+                    alpha_ptr,
+                    b_ptr_void,
+                    b_type,
+                    k as RocblasInt,
+                    k_part as i64,
+                    a_ptr_void,
+                    a_type,
+                    k as RocblasInt,
+                    k_part as i64,
+                    beta_ptr,
+                    partials_ptr_void,
+                    out_type,
+                    n as RocblasInt,
+                    (m * n) as i64,
+                    partials_ptr_void,
+                    out_type,
+                    n as RocblasInt,
+                    (m * n) as i64,
+                    split_k_effective as RocblasInt,
+                    compute_type,
+                    select_gemm_algo(solution_index),
+                    solution_index,
+                    ROCBLAS_GEMM_FLAGS_NONE,
+                )
+            };
+
+            if status != rocblas_status_success {
+                return Err(Error::Backend(format!(
+                    "rocblas_gemm_strided_batched_ex failed with status {status}"
+                )));
+            }
             self.launch_counter.fetch_add(1, Ordering::Relaxed);
             crate::device::compute::kernel_infra::record_kernel_route(entry);
-            return Ok(Box::new(RocmHandle::new(Some(stream))));
+
+            // Sum up the partials along the batch dimension. Stream-K uses the
+            // deterministic fixup (ascending segment order, no atomics); the
+            // existing path keeps the split-K reduction kernel.
+            let stream = match streamk_split {
+                Some(_) => self.launch_streamk_fixup(
+                    &partials_storage,
+                    out_storage,
+                    m * n,
+                    split_k_effective,
+                )?,
+                None => self.launch_split_k_reduction(
+                    &partials_storage,
+                    out_storage,
+                    m,
+                    n,
+                    split_k_effective,
+                )?,
+            };
+            let compute_handle = Box::new(RocmHandle::new(Some(stream)));
+            return Ok(compute_handle);
         }
         #[cfg(feature = "rocm-profile")]
         println!(
@@ -3873,6 +3383,55 @@ impl RocmDevice {
             }
         }
 
+        // Get rocBLAS handle and execute sgemm. If handle is null (due to memory error fallback),
+        // execute using WMMA HIP GEMM kernel directly.
+        let handle = match self.get_rocblas_handle() {
+            Ok(h) if !h.0.is_null() => h,
+            _ => {
+                let stream = self.launch_wmma_gemm(a_storage, b_storage, out_storage, m, n, k)?;
+                let compute_handle = Box::new(RocmHandle::new(Some(stream)));
+                return Ok(compute_handle);
+            }
+        };
+        let _ = unsafe { rocblas_set_stream(handle, self.active_stream()) };
+
+        let alpha: f32 = 1.0f32;
+        let beta: f32 = 0.0f32;
+
+        let a_ptr_void = a_storage.device_ptr_checked()? as *const c_void;
+        let b_ptr_void = b_storage.device_ptr_checked()? as *const c_void;
+        let out_ptr_void = out_storage.device_ptr_checked()? as *mut c_void;
+
+        // In ROCm/rocBLAS (column-major), row-major C[M,N] = A[M,K] @ B[K,N] is
+
+        let use_gemm_ex = cfg!(feature = "rocm-aiter")
+            || self.gpu_target == "gfx90a"
+            || self.gpu_target == "gfx942";
+
+        if self.gpu_target == "gfx1200"
+            && m > 32
+            && a_storage.dtype.arith == ArithType::F16
+            && b_storage.dtype.arith == ArithType::F16
+            && dtype_out.arith == ArithType::F32
+            && k % 16 == 0
+            && n % 16 == 0
+        {
+            self.launch_wmma_f16_tn_128x128x32(a_storage, b_storage, out_storage, m, n, k)?;
+            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
+        }
+
+        if self.is_rdna34
+            && m <= 32
+            && a_storage.dtype.arith == ArithType::F16
+            && b_storage.dtype.arith == ArithType::F16
+            && dtype_out.arith == ArithType::F32
+            && k % 16 == 0
+            && n % 16 == 0
+        {
+            self.launch_wmma_gemm_b_transposed(a_storage, b_storage, out_storage, m, n, k)?;
+            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
+        }
+
         if self.is_rdna34
             && m <= 32
             && a_storage.dtype.arith == ArithType::F32
@@ -3880,50 +3439,87 @@ impl RocmDevice {
             && dtype_out.arith == ArithType::F32
             && k % 4 == 0
         {
-            self.launch_fp32_mm_tile_for_ab(a_storage, b_storage, out_storage, m, n, k)?;
+            if m == 1 || (m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0) {
+                self.launch_fp32_gemv(a_storage, b_storage, out_storage, m, n, k)?;
+            } else {
+                self.launch_fp32_mm_tile_for_ab(a_storage, b_storage, out_storage, m, n, k)?;
+            }
             return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
         }
 
-        // F32 on the BF16 matrix cores (hi/lo split). Measured on gfx1201,
-        // n=4096, k=4096 against the reference GEMM: 1.30x at m=128, 1.76x at
-        // 256, 2.03x at 512, 2.32x at 1024 (0.85x at 64, so the window starts
-        // at 128); parity vs the f64 oracle is 5.4e-6 worst. Opt out with
-        // GRIM_F32_EMU=0.
-        if matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
-            && a_storage.dtype.arith == ArithType::F32
-            && b_storage.dtype.arith == ArithType::F32
-            && !matches!(
-                std::env::var("GRIM_F32_EMU").as_deref(),
-                Ok("0" | "false" | "off")
-            )
-            && out_storage.dtype.arith == ArithType::F32
-            && m >= 128
-            && n >= 128
-            && k % 32 == 0
-        {
-            self.launch_f32_bf16x3_wmma(a_storage, b_storage, out_storage, m, n, k)?;
-            return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
-        }
+        unsafe {
+            let status = if use_gemm_ex
+                || dtype_out.arith == ArithType::F16
+                || dtype_out.arith == ArithType::BF16
+            {
+                let a_type = arith_to_rocblas_dtype(a_storage.dtype.arith);
+                let b_type = arith_to_rocblas_dtype(b_storage.dtype.arith);
+                let out_type = arith_to_rocblas_dtype(dtype_out.arith);
+                let compute_type = arith_to_compute_dtype(dtype_out.arith);
+                let alpha_ptr = &alpha as *const f32 as *const c_void;
+                let beta_ptr = &beta as *const f32 as *const c_void;
+                // SPEED-ROC-16: C = A @ B^T, B stored (N, K). Row-major data is read by
+                // rocBLAS as its transpose; to get C_colmajor[N,M] = B @ A^T we pass
+                // b_ptr with transA=Trans (→ op(A)=[N,K]) and a_ptr with transB=NoTrans
+                // (→ op(B)=[K,M]=A^T): m=N, n=M, k=K, lda=K, ldb=K, ldc=N.
+                rocblas_gemm_ex(
+                    handle,
+                    RocblasOperation::Transpose,
+                    RocblasOperation::None,
+                    n as RocblasInt,
+                    m as RocblasInt,
+                    k as RocblasInt,
+                    alpha_ptr,
+                    b_ptr_void,
+                    b_type,
+                    k as RocblasInt,
+                    a_ptr_void,
+                    a_type,
+                    k as RocblasInt,
+                    beta_ptr,
+                    out_ptr_void,
+                    out_type,
+                    n as RocblasInt,
+                    out_ptr_void,
+                    out_type,
+                    n as RocblasInt,
+                    compute_type,
+                    select_gemm_algo(solution_index),
+                    solution_index as RocblasInt,
+                    ROCBLAS_GEMM_FLAGS_NONE,
+                )
+            } else {
+                rocblas_sgemm(
+                    handle,
+                    RocblasOperation::Transpose,
+                    RocblasOperation::None,
+                    n as RocblasInt,
+                    m as RocblasInt,
+                    k as RocblasInt,
+                    &alpha,
+                    b_ptr_void as *const f32,
+                    k as RocblasInt,
+                    a_ptr_void as *const f32,
+                    k as RocblasInt,
+                    &beta,
+                    out_ptr_void as *mut f32,
+                    n as RocblasInt,
+                )
+            };
 
-        // All-grim fallback: production dispatch never reaches a vendor GEMM
-        // library. Each dtype gets the hand-tuned kernel that covers it, and an
-        // unsupported combination fails loudly instead of silently falling back.
-        if dtype_out.arith == ArithType::F32 {
-            // Universal SIMT F32 tile: masked edges, any M/N/K.
-            self.launch_f32_tiled_batched_gemm(
-                a_storage, b_storage, out_storage, m, n, k, 1, 0, 0, 0,
-            )?;
-        } else if dtype_out.arith == ArithType::F16 && n % 16 == 0 && k % 16 == 0 {
-            self.launch_wmma_gemm_b_transposed(a_storage, b_storage, out_storage, m, n, k)?;
-        } else if dtype_out.arith == ArithType::F16 {
-            self.launch_decode_gemm_f16(a_storage, b_storage, out_storage, m, n, k)?;
-        } else {
-            // BF16 / mixed output: the legacy hand-written WMMA GEMM.
-            self.launch_wmma_gemm(a_storage, b_storage, out_storage, m, n, k)?;
-        }
-        self.launch_counter.fetch_add(1, Ordering::Relaxed);
-        crate::device::compute::kernel_infra::record_kernel_route(entry);
-        Ok(Box::new(RocmHandle::new(Some(self.active_stream()))))
+            if status != rocblas_status_success {
+                // If rocBLAS matmul returns an error (e.g. status 1 = invalid handle),
+                // fall back seamlessly to WMMA HIP GEMM kernel.
+                let stream = self.launch_wmma_gemm(a_storage, b_storage, out_storage, m, n, k)?;
+                let compute_handle = Box::new(RocmHandle::new(Some(stream)));
+                return Ok(compute_handle);
+            }
+            self.launch_counter.fetch_add(1, Ordering::Relaxed);
+            crate::device::compute::kernel_infra::record_kernel_route(entry);
+        };
+
+        let compute_handle = Box::new(RocmHandle::new(Some(self.active_stream())));
+        Ok(compute_handle)
     }
 
     /// `C = A @ B^T` (SPEED-ROC-16 contract) writing into CALLER-PROVIDED
@@ -4012,11 +3608,18 @@ impl RocmDevice {
                 if !(self.is_dot4_arch && !dot_disabled && k % 256 == 0) {
                     return (true, false);
                 }
-                if matches!(scheme, KQuantScheme::Q4K) {
-                    let w4a4_decode = crate::device::quant::decode_w4a4_enabled();
-                    if m >= 1
+                // Primary default route: native dot4 / 4row_u4 (Q8_1 activations, lossless vs
+                // checkpoint quantization, 529–593 GB/s cold DRAM on gfx12).
+                // W4A4 u4-lane decode is NOT the default kernel; it is only used when explicitly
+                // opted in via `GRIM_DECODE_W4A4=1` (and bypassed on gfx12 M<=8 where 4row_u4 wins).
+                if crate::device::quant::decode_w4a4_enabled()
+                    && matches!(scheme, KQuantScheme::Q4K)
+                {
+                    let bypass_w4a4_m1 =
+                        m <= 8 && self.gpu_target.starts_with("gfx12") && k % 256 == 0;
+                    if !bypass_w4a4_m1
+                        && m >= 1
                         && m <= 4
-                        && w4a4_decode
                         && k % 128 == 0
                         && crate::quantization::w4a4_ostquant_supported(
                             crate::quantization::gcn_arch(&self.gpu_target),
@@ -4565,32 +4168,16 @@ impl RocmDevice {
                 // decode rides the native v_dot8 GEMV. Probe-measured 435 GB/s
                 // vs 23 GB/s for the q4k dot4 kernel (tests/dot4_gemv_floor_probe.rs).
                 //
-                // This is the SAME route the nested `launch_fused_dequant_gemm_q{4,6}k`
-                // heads take — deliberately the same shared helper, memo, budget
-                // and `GRIM_DECODE_W4A4` switch, so one weight cannot take two
-                // different GEMVs depending on which caller reaches it. It is
-                // default-ON: Q5_K previously reached the dot4 GEMV below from
-                // here and nothing else, which cost 34.2 ms/token of the 9B's
-                // 41.6 ms/token decode kernel time (16 launches/token at
-                // 2.17 ms each, rocprof /tmp/rp9e).
-                //
-                // Capture-safety: the conversion D2Hs the packed bytes and
-                // allocates on first use, which a capture bracket cannot survive.
-                // run.rs calls `forward_capture` twice on unseeded buffers before
-                // `begin_capture`, so every weight this leg will touch is already
-                // memoized when the bracket opens and the in-capture path is a
-                // cache hit that allocates nothing. GRIM_DECODE_W4A4=0 opts out
-                // (u4 requant is lossy against the checkpoint's own quantization).
-                //
-                // The arch gate is inside the helper as `.is_ok()` rather than a
-                // `?` on purpose: this leg is an optimization over the dot4 GEMV
-                // below, so a card without v_dot8 simply keeps the dot4 route
-                // instead of erroring. The CityCrow arm above inverts that,
-                // because GSQRCO has no other route to fall back to.
-                if matches!(
-                    scheme,
-                    KQuantScheme::Q4K | KQuantScheme::Q5K | KQuantScheme::Q6K
-                ) {
+                // W4A4 u4-lane decode is NOT the default kernel (opt-in only via GRIM_DECODE_W4A4=1).
+                // Native dot4 / 4row_u4 (Q8_1 activations) is promoted as the primary default route
+                // below: faster on cold DRAM (529–593 GB/s on gfx12), higher precision, and saves
+                // ~2.5 GiB of VRAM by skipping u4_lane_weights prewarm.
+                if crate::device::quant::decode_w4a4_enabled()
+                    && matches!(
+                        scheme,
+                        KQuantScheme::Q4K | KQuantScheme::Q5K | KQuantScheme::Q6K
+                    )
+                {
                     if let Some(stream) =
                         self.try_u4_lane_decode_prequant(a_s, w, out, m, n, k, *scheme, u4_ready)?
                     {
@@ -5001,43 +4588,6 @@ impl RocmDevice {
                 self.launch_dot4_pq2_0_q80_gemv(act_q81, w, out, m, n, k)?;
                 Ok(Box::new(RocmHandle::new(Some(self.active_stream()))))
             }
-            // Legacy GGUF Block formats served by the zero-rocBLAS RDNA
-            // engine (kernels/mmq_rdna.rs): unified decode GEMV for small M,
-            // WMMA/DP4A MMQ otherwise. Capture-safe: act_q81 is caller-owned
-            // and no allocation happens on this path.
-            DTypeStorage::Block(
-                grim_tensor::dtype::BlockDtype::Q4_0
-                | grim_tensor::dtype::BlockDtype::Q4_1
-                | grim_tensor::dtype::BlockDtype::Q5_0
-                | grim_tensor::dtype::BlockDtype::Q5_1,
-            ) => {
-                let fmt = crate::kernels::mmq_rdna::mmq_format_for(&w.dtype().storage)
-                    .ok_or_else(|| {
-                        Error::Backend(format!(
-                            "linear_decode_into: no MMQ format for {:?}",
-                            w.dtype().storage
-                        ))
-                    })?;
-                if act_q81.bytes < need_q81 {
-                    return Err(Error::Backend(format!(
-                        "linear_decode_into: act scratch {}B < {need_q81}B",
-                        act_q81.bytes
-                    )));
-                }
-                let a_rocm = a.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
-                    Error::Backend("linear_decode_into: a not RocmStorage".into())
-                })?;
-                if !q81_ready {
-                    self.launch_quantize_q8_1(a_rocm, act_q81, m, k)?;
-                }
-                let m_cut = crate::kernels::mmq_rdna::mmq_m_cut(&self.gpu_target, fmt, n, k);
-                if m <= m_cut {
-                    self.launch_gemv_rdna(fmt, act_q81, w, out, m, n, k)?;
-                } else {
-                    self.launch_mmq_rdna(fmt, act_q81, w, out, m, n, k)?;
-                }
-                Ok(Box::new(RocmHandle::new(Some(self.active_stream()))))
-            }
             _ => Err(Error::Unimplemented(format!(
                 "linear_decode_into: unsupported weight dtype for graph decode: {:?}",
                 w.dtype()
@@ -5059,7 +4609,7 @@ impl RocmDevice {
     /// Per-ordinal [`HardwareSpec`] cache. `hardware_spec()` probes HIP
     /// (wavefront, LDS, CU count, P2P), so the tile picker must not pay that
     /// cost on every quantized GEMM dispatch.
-    pub fn cached_hardware_spec(&self) -> HardwareSpec {
+    fn cached_hardware_spec(&self) -> HardwareSpec {
         static SPECS: OnceLock<std::sync::Mutex<HashMap<usize, HardwareSpec>>> = OnceLock::new();
         let specs = SPECS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         let mut guard = specs.lock().unwrap_or_else(|e| e.into_inner());

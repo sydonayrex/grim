@@ -45,6 +45,9 @@ pub trait SessionT: Send {
     fn device(&self) -> &Device;
     fn current_pos(&self) -> usize;
     fn advance_pos(&mut self, by: usize);
+    fn set_pos(&mut self, pos: usize) {
+        let _ = pos;
+    }
     fn has_kv(&self) -> bool;
     fn append_kv(&mut self, _k: &Tensor, _v: &Tensor) -> Result<()>;
     /// Append K/V for one transformer layer into the session's paged store.
@@ -114,6 +117,13 @@ pub trait SessionT: Send {
     fn recurrent_hooks(&self) -> Option<std::sync::Arc<dyn RecurrentHooks>> {
         None
     }
+    /// Whether this session is currently inside a `<think>...</think>` span for
+    /// `grim-loops` `LoopCD-Hidden` gating.
+    fn loop_thinking_state(&self) -> bool {
+        false
+    }
+    /// Update the `<think>...</think>` span state for `grim-loops` `LoopCD-Hidden`.
+    fn set_loop_thinking_state(&mut self, _in_thinking: bool) {}
 
     // NOTE: a trait method returning two mutable borrows cannot be called on
     // `&mut dyn SessionT` — the `&mut (dyn KvCache + 'static)` return makes the
@@ -263,6 +273,8 @@ pub struct Inner {
     pub last_hidden_state: Option<Tensor>,
     /// Model-specific per-request state (e.g. LFM2 layer caches).
     pub model_state: Option<Box<dyn std::any::Any + Send>>,
+    /// `<think>...</think>` span state for `grim-loops` `LoopCD-Hidden`.
+    pub loop_in_thinking: bool,
     /// Per-request RNG for deterministic sampling (e.g., speculative rejection).
     pub request_rng: Option<SimpleRng>,
     /// Last speculative accept count from decode_one.
@@ -305,6 +317,7 @@ impl Inner {
             hip_graph_handle: None,
             last_hidden_state: None,
             model_state: None,
+            loop_in_thinking: false,
             request_rng: None,
             last_accepted_tokens: 1,
             emitted_token_ids: Vec::new(),
@@ -328,6 +341,7 @@ impl Inner {
             hip_graph_handle: None,
             last_hidden_state: None,
             model_state: None,
+            loop_in_thinking: false,
             request_rng: None,
             last_accepted_tokens: 1,
             emitted_token_ids: Vec::new(),
@@ -354,6 +368,9 @@ impl SessionT for Inner {
     }
     fn advance_pos(&mut self, by: usize) {
         self.current_pos += by;
+    }
+    fn set_pos(&mut self, pos: usize) {
+        self.current_pos = pos;
     }
     fn has_kv(&self) -> bool {
         self.kv.is_some()
@@ -431,6 +448,12 @@ impl SessionT for Inner {
     }
     fn set_model_state(&mut self, state: Box<dyn std::any::Any + Send>) {
         self.model_state = Some(state);
+    }
+    fn loop_thinking_state(&self) -> bool {
+        self.loop_in_thinking
+    }
+    fn set_loop_thinking_state(&mut self, in_thinking: bool) {
+        self.loop_in_thinking = in_thinking;
     }
     fn request_rng(&self) -> Option<&SimpleRng> {
         self.request_rng.as_ref()

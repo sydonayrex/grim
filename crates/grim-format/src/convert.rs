@@ -297,6 +297,71 @@ fn dequant_group_int_bytes(
     )
 }
 
+fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0F) as i32;
+    let mant = (b & 0x07) as u32;
+    if exp == 0 {
+        sign * (mant as f32) * (1.0f32 / 512.0f32)
+    } else if exp == 15 && mant == 7 {
+        0.0f32
+    } else {
+        let f_exp = exp - 7;
+        sign * (1.0f32 + (mant as f32) / 8.0f32) * 2.0f32.powi(f_exp)
+    }
+}
+
+fn unpack_nvfp4_u8_to_f32(
+    packed: &[u8],
+    scales: &[u8],
+    amax: Option<&[u8]>,
+    denom: f32,
+    shape: &[usize],
+) -> Vec<f32> {
+    const NVFP4_LUT: [f32; 16] = [
+         0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    let n_elems = packed.len() * 2;
+    let mut out = vec![0.0f32; n_elems];
+    let n_experts = if shape.len() >= 3 { shape[0].max(1) } else { 1 };
+    let elems_per_expert = n_elems / n_experts;
+    let amax_vals: Vec<f32> = amax
+        .map(|b| {
+            b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let d = if denom > 0.0 { denom } else { 2688.0 };
+    for (byte_idx, &byte) in packed.iter().enumerate() {
+        let e0 = byte_idx * 2;
+        let blk = e0 / 16;
+        let s = if blk < scales.len() { fp8_e4m3_to_f32(scales[blk]) } else { 1.0 };
+        let exp_idx = if elems_per_expert > 0 { e0 / elems_per_expert } else { 0 };
+        let s2 = amax_vals.get(exp_idx).copied().map(|a| a / d).unwrap_or(1.0);
+        let eff = s * s2;
+        out[e0] = NVFP4_LUT[(byte & 0x0F) as usize] * eff;
+        out[e0 + 1] = NVFP4_LUT[(byte >> 4) as usize] * eff;
+    }
+    out
+}
+
+fn unpack_mxfp8_u8_to_f32(packed: &[u8], scales: &[u8]) -> Vec<f32> {
+    let mut out = vec![0.0f32; packed.len()];
+    for (idx, &byte) in packed.iter().enumerate() {
+        let blk = idx / 32;
+        let shared = if blk < scales.len() {
+            2.0f32.powi(scales[blk] as i32 - 127)
+        } else {
+            1.0
+        };
+        let v = fp8_e4m3_to_f32(byte) * shared;
+        out[idx] = if v.is_finite() { v } else { 0.0 };
+    }
+    out
+}
+
 fn dequant_tensor_data(raw: &grim_tensor::RawTensor, elem_count: usize) -> Result<Vec<f32>> {
     match &raw.dtype.storage {
         // Native covers F16 and BF16 as well as F32 — their payloads are TWO
@@ -319,6 +384,11 @@ fn dequant_tensor_data(raw: &grim_tensor::RawTensor, elem_count: usize) -> Resul
                 .bytes
                 .chunks_exact(2)
                 .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()),
+            grim_tensor::dtype::ArithType::U8 => Ok(raw
+                .bytes
+                .iter()
+                .map(|&b| b as f32)
                 .collect()),
             other => Err(Error::Backend(format!(
                 "cannot materialize native tensor of arith type {other:?} to f32; \
@@ -418,8 +488,6 @@ fn dequant_tensor_data(raw: &grim_tensor::RawTensor, elem_count: usize) -> Resul
                 .map_err(|e| grim_tensor::error::Error::Backend(e.to_string())),
             grim_tensor::dtype::BlockDtype::Q4_0 => grim_quant::dequant_q4_0(&raw.bytes, elem_count),
             grim_tensor::dtype::BlockDtype::Q4_1 => grim_quant::dequant_q4_1(&raw.bytes, elem_count),
-            grim_tensor::dtype::BlockDtype::Q5_0 => grim_quant::dequant_q5_0(&raw.bytes, elem_count),
-            grim_tensor::dtype::BlockDtype::Q5_1 => grim_quant::dequant_q5_1(&raw.bytes, elem_count),
             grim_tensor::dtype::BlockDtype::Nf4 => grim_quant::dequant_nf4(&raw.bytes, elem_count),
             grim_tensor::dtype::BlockDtype::Fp8 | grim_tensor::dtype::BlockDtype::Fp8Block16 => {
                 grim_quant::dequant_fp8_block16(&raw.bytes, elem_count)
@@ -848,9 +916,62 @@ fn build_entries_from_source(
     } else if lower.ends_with(".safetensors") || lower.ends_with(".bin") {
         let provider = crate::tprov::SafetensorsProvider::open(input_path)?;
         let mut names: Vec<String> = provider.tensors().keys().cloned().collect();
+        let mtp_path = std::path::Path::new(input_path)
+            .parent()
+            .map(|p| p.join("mtp.safetensors"));
+        let mtp_provider = mtp_path
+            .as_ref()
+            .filter(|p| p.exists() && p.as_path() != std::path::Path::new(input_path))
+            .and_then(|p| p.to_str())
+            .and_then(|s| crate::tprov::SafetensorsProvider::open(s).ok());
+        if let Some(ref mtp) = mtp_provider {
+            let mtp_count = mtp.tensors().len();
+            eprintln!(
+                "[grim convert] Folding sibling mtp.safetensors ({mtp_count} tensors under 'mtp.' prefix)"
+            );
+            for k in mtp.tensors().keys() {
+                names.push(format!("mtp.{k}"));
+            }
+        }
         names.sort();
+
+        struct MtpOverlayProvider<'a> {
+            base: &'a crate::tprov::SafetensorsProvider,
+            mtp: Option<&'a crate::tprov::SafetensorsProvider>,
+        }
+        impl<'a> TensorProvider for MtpOverlayProvider<'a> {
+            fn get(&self, name: &str) -> Result<grim_tensor::RawTensor> {
+                if let (Some(mtp), Some(rest)) = (self.mtp, name.strip_prefix("mtp.")) {
+                    return mtp.get(rest);
+                }
+                self.base.get(name)
+            }
+            fn get_packed(&self, name: &str) -> Result<grim_tensor::RawTensor> {
+                if let (Some(mtp), Some(rest)) = (self.mtp, name.strip_prefix("mtp.")) {
+                    return mtp.get_packed(rest);
+                }
+                self.base.get_packed(name)
+            }
+            fn meta(&self, name: &str) -> Result<grim_tensor::TensorMeta> {
+                if let (Some(mtp), Some(rest)) = (self.mtp, name.strip_prefix("mtp.")) {
+                    return mtp.meta(rest);
+                }
+                self.base.meta(name)
+            }
+            fn tensor_names(&self) -> Vec<String> {
+                let mut v = self.base.tensor_names();
+                if let Some(mtp) = self.mtp {
+                    v.extend(mtp.tensor_names().into_iter().map(|k| format!("mtp.{k}")));
+                }
+                v
+            }
+        }
+        let overlay = MtpOverlayProvider {
+            base: &provider,
+            mtp: mtp_provider.as_ref(),
+        };
         pack_tensors(
-            &provider,
+            &overlay,
             &names,
             target_bpw,
             evopress_bitwidths,
@@ -910,7 +1031,37 @@ fn pack_tensors(
         }
     }
 
-    let total = names.len();
+    // Strip NVFP4/MXFP8 auxiliary tensors (*_scale, *_amax, *_outer_scale_denominator) whose
+    // parent U8 or Fp8 weight is unpacked to f32 and re-quantized below.
+    let is_scaled_fp = |dt: &grim_tensor::DType| -> bool {
+        (matches!(dt.storage, grim_tensor::dtype::Storage::Native)
+            && dt.arith == grim_tensor::dtype::ArithType::U8)
+            || matches!(
+                dt.storage,
+                grim_tensor::dtype::Storage::FloatPack(grim_tensor::dtype::FloatPackScheme::Fp8)
+            )
+    };
+    let name_set: std::collections::HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
+    let keep_indices: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            for suffix in ["_scale", "_amax", "_outer_scale_denominator"] {
+                if let Some(parent) = n.strip_suffix(suffix) {
+                    if name_set.contains(parent) {
+                        if let Ok(pm) = provider.meta(parent) {
+                            if is_scaled_fp(&pm.dtype) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let total = keep_indices.len();
     let completed = AtomicUsize::new(0);
     use std::sync::Mutex;
     let progress_mutex = progress.as_mut().map(|cb| Mutex::new(cb));
@@ -921,19 +1072,58 @@ fn pack_tensors(
             crate::spec::GrimTensorExt,
             Option<crate::gguf::GrimQuantOverride>,
         )>,
-    > = names
+    > = keep_indices
         .par_iter()
-        .enumerate()
-        .map(|(i, name)| {
+        .map(|&i| {
+            let name = &names[i];
             let raw = provider.get(name)?;
-            let meta = provider.meta(name)?;
+            let mut meta = provider.meta(name)?;
             if meta.provenance.is_external_qat() {
                 println!(
                     "[WARN] Re-quantizing external QAT tensor '{}' may lead to accuracy loss.",
                     name
                 );
             }
-            let elem_count: usize = raw.shape.iter().product();
+            let mut elem_count: usize = raw.shape.iter().product();
+            let nvfp4_unpacked: Option<Vec<f32>> = if is_scaled_fp(&raw.dtype) {
+                if let Ok(scale_raw) = provider.get(&format!("{name}_scale")) {
+                    if raw.bytes.len() == scale_raw.bytes.len() * 32 {
+                        // MXFP8: 1 FP8 E4M3 byte per element, 1 E8M0 scale per 32 elements.
+                        let vals = unpack_mxfp8_u8_to_f32(&raw.bytes, &scale_raw.bytes);
+                        elem_count = vals.len();
+                        Some(vals)
+                    } else {
+                        let amax_raw = provider.get(&format!("{name}_amax")).ok();
+                        let denom = provider
+                            .get(&format!("{name}_outer_scale_denominator"))
+                            .ok()
+                            .and_then(|d| {
+                                (d.bytes.len() >= 4).then(|| {
+                                    f32::from_le_bytes([
+                                        d.bytes[0], d.bytes[1], d.bytes[2], d.bytes[3],
+                                    ])
+                                })
+                            })
+                            .unwrap_or(2688.0);
+                        let vals = unpack_nvfp4_u8_to_f32(
+                            &raw.bytes,
+                            &scale_raw.bytes,
+                            amax_raw.as_ref().map(|r| r.bytes.as_slice()),
+                            denom,
+                            &meta.shape,
+                        );
+                        if let Some(last) = meta.shape.last_mut() {
+                            *last *= 2;
+                        }
+                        elem_count = vals.len();
+                        Some(vals)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             // Corvid formats are packed kernel layouts whose byte arrange no
             // `pack_row_bpw_for_wave` mode reproduces. If the source provider
@@ -946,32 +1136,36 @@ fn pack_tensors(
             // names the scheme; the override is authoritative. GreyRaven's true
             // density is 4.75 bpw, which no u8 holds, so it records 4 the same
             // way WhiteCrow records 4 for its true 4.19.
-            let corvid_tag = match &raw.dtype.storage {
-                grim_tensor::dtype::Storage::FloatPack(
-                    grim_tensor::dtype::FloatPackScheme::Fp8Blocked16,
-                ) => Some((
-                    crate::gguf::GgufDType::WhiteRaven,
-                    8u8,
-                )),
-                grim_tensor::dtype::Storage::FloatPack(
-                    grim_tensor::dtype::FloatPackScheme::Fp8,
-                ) => Some((crate::gguf::GgufDType::Raven, 8u8)),
-                grim_tensor::dtype::Storage::W4A4OstQuant(_) => Some((
-                    crate::gguf::GgufDType::WhiteCrow,
-                    4u8,
-                )),
-                grim_tensor::dtype::Storage::Block(
-                    grim_tensor::dtype::BlockDtype::Fp8Sparse24,
-                ) => Some((crate::gguf::GgufDType::GreyRaven, 4u8)),
-                // HW-tiled sources (already kernel-ordered) pass through as
-                // 673: re-encoding through f32 would lose the coupling.
-                grim_tensor::dtype::Storage::Block(
-                    grim_tensor::dtype::BlockDtype::Fp8Sparse24Hw,
-                ) => Some((crate::gguf::GgufDType::GreyRavenHw, 4u8)),
-                grim_tensor::dtype::Storage::Block(
-                    grim_tensor::dtype::BlockDtype::Int8PerChannel,
-                ) => Some((crate::gguf::GgufDType::ForestRaven, 8u8)),
-                _ => None,
+            let corvid_tag = if nvfp4_unpacked.is_some() {
+                None
+            } else {
+                match &raw.dtype.storage {
+                    grim_tensor::dtype::Storage::FloatPack(
+                        grim_tensor::dtype::FloatPackScheme::Fp8Blocked16,
+                    ) => Some((
+                        crate::gguf::GgufDType::WhiteRaven,
+                        8u8,
+                    )),
+                    grim_tensor::dtype::Storage::FloatPack(
+                        grim_tensor::dtype::FloatPackScheme::Fp8,
+                    ) => Some((crate::gguf::GgufDType::Raven, 8u8)),
+                    grim_tensor::dtype::Storage::W4A4OstQuant(_) => Some((
+                        crate::gguf::GgufDType::WhiteCrow,
+                        4u8,
+                    )),
+                    grim_tensor::dtype::Storage::Block(
+                        grim_tensor::dtype::BlockDtype::Fp8Sparse24,
+                    ) => Some((crate::gguf::GgufDType::GreyRaven, 4u8)),
+                    // HW-tiled sources (already kernel-ordered) pass through as
+                    // 673: re-encoding through f32 would lose the coupling.
+                    grim_tensor::dtype::Storage::Block(
+                        grim_tensor::dtype::BlockDtype::Fp8Sparse24Hw,
+                    ) => Some((crate::gguf::GgufDType::GreyRavenHw, 4u8)),
+                    grim_tensor::dtype::Storage::Block(
+                        grim_tensor::dtype::BlockDtype::Int8PerChannel,
+                    ) => Some((crate::gguf::GgufDType::ForestRaven, 8u8)),
+                    _ => None,
+                }
             };
             if let Some((tag, bpw)) = corvid_tag {
                 let entry = crate::format::GrimTensorEntry {
@@ -1058,7 +1252,9 @@ fn pack_tensors(
                     raw.bytes.len()
                 );
             }
-            let f32_values = if let Some(gpu) = gpu_dequant {
+            let f32_values = if let Some(vals) = nvfp4_unpacked {
+                vals
+            } else if let Some(gpu) = gpu_dequant {
                 match gpu.dequantize(&raw.dtype.storage, &raw.bytes, elem_count)? {
                     Some(vals) => vals,
                     None => dequant_tensor_data(&raw, elem_count)?,
@@ -1322,10 +1518,20 @@ fn pack_tensors(
                     8 => Some((8, 32, crate::gguf::GgufDType::Q8_0)),
                     _ => None,
                 };
-                if let Some((bits, block, gdtype)) = tier {
+                if let Some((mut bits, mut block, mut gdtype)) = tier {
+                    let last_dim = meta.shape.last().copied().unwrap_or(0);
+                    if block == 256 && last_dim % 256 != 0 && last_dim % 32 == 0 {
+                        // Row width is not a multiple of 256 (e.g. 1152 in MoE down-proj):
+                        // 256-element K-quants would straddle row boundaries and corrupt GEMV.
+                        // Fall back to 32-element IQ4_NL (4.5 bpw, native ROCm dot4 kernel).
+                        bits = 4;
+                        block = 32;
+                        gdtype = crate::gguf::GgufDType::IQ4_NL;
+                    }
                     if meta.shape.len() >= 2
                         && meta.shape.iter().all(|d| *d > 0)
-                        && meta.shape.last().copied().unwrap_or(0) >= 64
+                        && last_dim >= 64
+                        && last_dim % block == 0
                         && elem_count % block == 0
                     {
                         let bytes = match gdtype {
@@ -1334,6 +1540,7 @@ fn pack_tensors(
                             crate::gguf::GgufDType::Q4K => grim_quant::quant_q4k(&f32_values),
                             crate::gguf::GgufDType::Q5K => grim_quant::quant_q5k(&f32_values),
                             crate::gguf::GgufDType::Q6K => grim_quant::quant_q6k(&f32_values),
+                            crate::gguf::GgufDType::IQ4_NL => grim_quant::quant_iq4nl(&f32_values),
                             _ => grim_quant::quant_q80(&f32_values),
                         }
                         .map_err(|e| {

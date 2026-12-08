@@ -1299,6 +1299,7 @@ grim_nvfp4_gemm_tiled(
 // slot_scale[s] folds the per-expert second-level scale (amax/2688).
 // stage 1 (scatter_add=0): C[k_idx*N + col] = dot * slot_scale[slot]
 // stage 2 (scatter_add=1): atomicAdd(C[col], dot * slot_scale[slot] * expert_weights[k_idx] * s2)
+// 4 independent rows/CTA (1 wave32 per row, 0 B LDS, zero __syncthreads(), float4 A loads).
 extern "C" __global__ void __launch_bounds__(128)
 grim_nvfp4_moe_grouped(
     const float* __restrict__ A,                // [k_top or 1, K]
@@ -1311,9 +1312,10 @@ grim_nvfp4_moe_grouped(
     int k_top, int N, int K,
     int input_per_expert, int scatter_add, float s2)
 {
-    const int col = blockIdx.x;
+    const int wave  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int col   = blockIdx.x * 4 + wave;
     const int k_idx = blockIdx.y;
-    const int tid = threadIdx.x;
     if (k_idx >= k_top || col >= N) return;
 
     const unsigned int e = expert_ids[k_idx];
@@ -1326,46 +1328,43 @@ grim_nvfp4_moe_grouped(
     const unsigned char* b_col = B_bank + (size_t)slot * expert_stride + (size_t)col * col_bytes_stride;
     const float* a_row = A + (input_per_expert ? (size_t)k_idx * K : 0);
 
+    static __constant__ float nvfp4_lut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
     float acc = 0.0f;
-    for (int b = tid; b < blocks_per_col; b += blockDim.x) {
+    for (int b = lane; b < blocks_per_col; b += 32) {
         const unsigned char* blk = b_col + (size_t)b * 9;
-        float scale = nvfp4_block_scale(blk[0]);
+        const float scale = nvfp4_block_scale(blk[0]);
         const unsigned char* codes = blk + 1;
         const float* a_ptr = a_row + b * 16;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            unsigned char c_byte = codes[i];
-            float w0 = nvfp4_decode_code(c_byte & 0x0F, scale);
-            float w1 = nvfp4_decode_code((c_byte >> 4) & 0x0F, scale);
-            acc += a_ptr[i * 2 + 0] * w0 + a_ptr[i * 2 + 1] * w1;
-        }
+        const float4 a0 = *(const float4*)(a_ptr + 0);
+        const float4 a1 = *(const float4*)(a_ptr + 4);
+        const float4 a2 = *(const float4*)(a_ptr + 8);
+        const float4 a3 = *(const float4*)(a_ptr + 12);
+        unsigned char c0 = codes[0], c1 = codes[1], c2 = codes[2], c3 = codes[3];
+        unsigned char c4 = codes[4], c5 = codes[5], c6 = codes[6], c7 = codes[7];
+        float blk_acc = a0.x * nvfp4_lut[c0 & 0x0F] + a0.y * nvfp4_lut[c0 >> 4]
+                      + a0.z * nvfp4_lut[c1 & 0x0F] + a0.w * nvfp4_lut[c1 >> 4]
+                      + a1.x * nvfp4_lut[c2 & 0x0F] + a1.y * nvfp4_lut[c2 >> 4]
+                      + a1.z * nvfp4_lut[c3 & 0x0F] + a1.w * nvfp4_lut[c3 >> 4]
+                      + a2.x * nvfp4_lut[c4 & 0x0F] + a2.y * nvfp4_lut[c4 >> 4]
+                      + a2.z * nvfp4_lut[c5 & 0x0F] + a2.w * nvfp4_lut[c5 >> 4]
+                      + a3.x * nvfp4_lut[c6 & 0x0F] + a3.y * nvfp4_lut[c6 >> 4]
+                      + a3.z * nvfp4_lut[c7 & 0x0F] + a3.w * nvfp4_lut[c7 >> 4];
+        acc += scale * blk_acc;
     }
 
     #pragma unroll
-    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
-        acc += __shfl_down(acc, offset, warpSize);
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off);
     }
-    const int lane = tid % warpSize;
-    const int wid = tid / warpSize;
-    __shared__ float s_red[8];
     if (lane == 0) {
-        s_red[wid] = acc;
-    }
-    __syncthreads();
-    if (wid == 0) {
-        int num_warps = blockDim.x / warpSize;
-        float wave_sum = (lane < num_warps) ? s_red[lane] : 0.0f;
-        #pragma unroll
-        for (int offset = warpSize / 2; offset > 0; offset /= 2) {
-            wave_sum += __shfl_down(wave_sum, offset, warpSize);
-        }
-        if (lane == 0) {
-            float val = wave_sum * slot_scale[slot];
-            if (scatter_add) {
-                atomicAdd(&C[col], val * expert_weights[k_idx] * s2);
-            } else {
-                C[(size_t)k_idx * N + col] = val;
-            }
+        float val = acc * slot_scale[slot];
+        if (scatter_add) {
+            atomicAdd(&C[col], val * expert_weights[k_idx] * s2);
+        } else {
+            C[(size_t)k_idx * N + col] = val;
         }
     }
 }

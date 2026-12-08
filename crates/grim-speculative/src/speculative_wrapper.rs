@@ -1551,13 +1551,34 @@ impl SpeculativeCausalLm {
                 );
             }
             // Target-only window: exactly the plain forward, with no stale
-            // pending draft carried into the probe step.
+            // pending draft carried into the probe step. When the m=n graph
+            // already adopted the session state, eager forwards are invalid —
+            // serve the plain step through the graph (padded M=1 replay).
             *self
                 .pending_mtp_draft
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             session.set_last_accepted_tokens(1);
             session.set_emitted_token_ids(Vec::new());
+            {
+                let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                if g_guard.is_some() {
+                    let tok = input_ids
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.last().copied())
+                        .map(|f| f as u32)
+                        .unwrap_or(0);
+                    let pos = positions
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.last().copied())
+                        .unwrap_or(0.0) as u32;
+                    if let Ok(Some(t)) = mtp.forward_m2_graph(&mut g_guard, session, &[tok], pos) {
+                        return Ok(t);
+                    }
+                }
+            }
             return self.target.forward(session, input_ids, positions, adapters);
         }
 
@@ -1565,8 +1586,23 @@ impl SpeculativeCausalLm {
         // and projection-skipped passes take the plain target forward, and prefill immediately
         // seeds `pending_mtp_draft` from the last hidden state so decode step 0 runs on M=2 graph!
         if depth == 0 || context_len != 1 || session.skip_output_projection() {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[mtp-plain] depth={depth} ctx={context_len} skip={} pos={} accepted_last={}",
+                    session.skip_output_projection(),
+                    session.current_pos(),
+                    session.last_accepted_tokens(),
+                );
+            }
             session.set_last_accepted_tokens(1);
-            let out = self.target.forward(session, input_ids, positions, adapters)?;
+            // Decode steps with drafting disabled (chosen_depth == 0) go
+            // through the graph-aware plain step: the m=n graph ADOPTED the
+            // session state, so a bare eager forward would run on empty slots.
+            let out = if context_len == 1 && !session.skip_output_projection() {
+                self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?
+            } else {
+                self.target.forward(session, input_ids, positions, adapters)?
+            };
             let mtp_1pass = mtp_1pass_enabled();
             if mtp_1pass
                 && depth > 0
@@ -1999,6 +2035,33 @@ impl SpeculativeCausalLm {
                     }
                     }
                 } else {
+                    // Graph adopted the session state: every trunk verify must
+                    // go through the graph (padded M=1 replay when use_m2_graph
+                    // is off, e.g. replay-ring flush windows).
+                    let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                    if g_guard.is_some() {
+                        let base_tok = batched_input
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .map(|f| f as u32)
+                            .unwrap_or(0);
+                        let base_p = positions
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as u32;
+                        match mtp.forward_m2_graph(&mut g_guard, session, &[base_tok], base_p) {
+                            Ok(Some(t)) => {
+                                log_verify_path_once(MtpVerifyPath::GraphM1);
+                                session.set_full_output_logits(prev_full);
+                                session.set_last_accepted_tokens(1);
+                                session.advance_pos(1);
+                                return Ok(t);
+                            }
+                            _ => {}
+                        }
+                    }
                     log_verify_path_once(MtpVerifyPath::EagerDraftRows);
                     self.target.forward(session, &batched_input, &batched_positions, adapters)
                 };
@@ -2106,8 +2169,13 @@ impl SpeculativeCausalLm {
                     // falls back to an eager forward over the adopted-away KV
                     // (measured at the disable step: graph pos=2919 vs session
                     // cache[3] pos=2608, k_dev=false, host len 0).
+                    // With multi-row `4row_u4_multi` verify costing ~1-3ms/step over M=1,
+                    // even 15-20% acceptance is a net speedup. Only disable drafting permanently
+                    // if EMA collapses below 0.10 after 128+ steps.
                     if !Self::m1_verify_enabled()
                         && sched.should_adapt_draft()
+                        && sched.adaptation_state.steps_observed >= 128
+                        && sched.adaptation_state.accept_rate_ema < 0.10
                         && !self.drafting_disabled.swap(true, std::sync::atomic::Ordering::Relaxed)
                     {
                         eprintln!(
@@ -2136,7 +2204,7 @@ impl SpeculativeCausalLm {
                 }
                 let t_step0 = std::time::Instant::now();
                 let mut t_rb_ms = 0.0f64;
-                let mut t_draft_ms = 0.0f64;
+                let t_draft_ms: f64;
                 let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
@@ -2362,8 +2430,49 @@ impl SpeculativeCausalLm {
                         *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
                     }
                     t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
-                } else if let Some(kv) = session.kv_mut() {
-                    kv.commit(accepted_count)?;
+                } else {
+                    if let Some(kv) = session.kv_mut() {
+                        kv.commit(accepted_count)?;
+                    }
+                    // Base position = first row of the verify block (the anchor token's
+                    // position); `positions.last()` is the last DRAFT row, not the base.
+                    let base_last_pos = positions
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0.0) as usize;
+                    // Roll back session logical position so rejected draft tokens do not
+                    // advance `current_pos` past `base_pos + 1 + accepted_count`.
+                    session.set_pos(base_last_pos.saturating_add(1 + accepted_count));
+                    // Immediately re-draft from the accepted suffix so non-recurrent
+                    // MTP models (e.g. Inkling2Loop DFlare) stay in 1-pass batched
+                    // verify instead of dropping to a wasted M=1 base step.
+                    let t_d0 = std::time::Instant::now();
+                    let last_tok = if accepted_count > 0 {
+                        draft_block.tokens[accepted_count - 1]
+                    } else {
+                        input_ids
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as u32
+                    };
+                    let last_abs_pos = base_last_pos.saturating_add(accepted_count);
+                    if let Ok(last_pos_t) = self.scalar_position_tensor(positions, last_abs_pos) {
+                        let last_in_t = self.scalar_token_tensor(last_tok);
+                        if let Ok(next_draft) = mtp.predict_multi_after_forward(
+                            session,
+                            &last_in_t,
+                            &last_pos_t,
+                            &emitted_logits,
+                        ) {
+                            *self
+                                .pending_mtp_draft
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
+                        }
+                    }
+                    t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
                 }
                 if std::env::var_os("GRIM_MTP_TIMING").is_some() {
                     eprintln!(

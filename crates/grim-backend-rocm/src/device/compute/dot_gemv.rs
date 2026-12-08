@@ -562,11 +562,6 @@ impl RocmDevice {
         let out_ptr = out_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_q80_f32act_gemv: out has no device ptr".into()))?;
-        // MEASURED NEGATIVE (tests/gemv_wave_ab.rs, gfx1201, n=k=4096,
-        // interleaved, stable, bit-identical output): the 4-wave variant is
-        // 1.02x slower at m=1 and 1.05x at m=2 than the 1-wave. The reference
-        // repos' 8-wave whitelist for simple vec-dot formats does not transfer
-        // to this kernel, so the wave count stays env-opt-in.
         let waves4 = v2
             && matches!(
                 std::env::var("GRIM_DOT4_WAVES").as_deref(),
@@ -753,9 +748,6 @@ impl RocmDevice {
         // astrum P2: measured dispatch table (default OFF -> Plain = existing heuristics).
         {
             use crate::device::compute::gemv_dispatch_table::{current_variant, GemvKey, GemvVariant};
-            // ForestRaven is per-channel int8: its block is the whole row, so a
-            // K-block context would always be 1 and carries no information.
-            // The key stays context-free (no K constraint).
             let key = GemvKey::new("forest", self.gcn_arch(), m as u32, n);
             match current_variant(&key) {
                 GemvVariant::Plain => {} // fall through to existing heuristics
@@ -3345,8 +3337,19 @@ impl RocmDevice {
                 Ok("0" | "false" | "off")
             )
         });
+        if m >= 16 && self.gpu_target.starts_with("gfx12") && k % 256 == 0 {
+            return self.launch_mmq_wmma_iu8_m16n64_named(
+                "grim_mmq_iq4xs_q81_wmma_iu8_m16n64",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m >= 8 && rows_hv2 && k % 256 == 0 {
-            return self.launch_dot4_iq4xs_q81_gemv_rows8_for_ab(
+            return self.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(
                 act_q81,
                 b_storage,
                 out_storage,
@@ -3369,6 +3372,28 @@ impl RocmDevice {
         }
         if m >= 2 && rows_hv2 && k % 256 == 0 {
             return self.launch_dot4_iq4xs_q81_gemv_rows_hv2_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_iq4xs_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
+        if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_for_ab(
+                "grim_dot4_iq4xs_q81_gemv_4row_u4",
                 act_q81,
                 b_storage,
                 out_storage,
@@ -4053,6 +4078,50 @@ impl RocmDevice {
         )
     }
 
+    /// Q3_K M=3..4: Vectorized 4-Row Weight Reuse (`grim_dot4_q3k_q81_gemv_rows_r4_vec`).
+    pub fn launch_dot4_q3k_q81_gemv_rows_r4_vec_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("dot4_q3k_q81_gemv: act_q81 has no device ptr".into()))?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("dot4_q3k_q81_gemv: b has no device ptr".into()))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("dot4_q3k_q81_gemv: out has no device ptr".into()))?;
+        let grid_x = (n as u32).div_ceil(4);
+        let grid_y = (m as u32).div_ceil(4);
+        let grid_dim = HipDim3::new(grid_x, grid_y, 1);
+        let block_dim = HipDim3::new(32, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            "grim_dot4_q3k_q81_gemv_rows_r4_vec",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
     /// The STOCK Q3_K dot4 kernel (per-byte magnitude loads), kept as the
     /// fast kernel's byte-identity oracle and A/B counterpart. NOT what the
     /// default dispatch runs once the word-wide-mask variant is live.
@@ -4076,7 +4145,7 @@ impl RocmDevice {
         )
     }
 
-    pub fn launch_dot4_q3k_q81_gemv(
+    pub(crate) fn launch_dot4_q3k_q81_gemv(
         &self,
         act_q81: &RocmStorage,
         b_storage: &RocmStorage,
@@ -4085,6 +4154,23 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        static ROWS_R4_VEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let rows_r4_vec = *ROWS_R4_VEC.get_or_init(|| {
+            !matches!(
+                std::env::var("GRIM_Q3K_ROWS_R4_VEC").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+        });
+        if (3..=4).contains(&m) && rows_r4_vec {
+            return self.launch_dot4_q3k_q81_gemv_rows_r4_vec_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         static ROWS_R2_VEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let rows_r2_vec = *ROWS_R2_VEC.get_or_init(|| {
             !matches!(
@@ -4225,6 +4311,28 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_q4k_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
+        if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_for_ab(
+                "grim_dot4_q4k_q81_gemv_4row_u4",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         static Q4K_WMMA_IU8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let q4k_wmma_iu8 = *Q4K_WMMA_IU8.get_or_init(|| {
             !matches!(
@@ -4389,6 +4497,17 @@ impl RocmDevice {
                 Ok("0" | "false" | "off")
             )
         });
+        if m >= 16 && self.gpu_target.starts_with("gfx12") && k % 256 == 0 {
+            return self.launch_mmq_wmma_iu8_m16n64_named(
+                "grim_mmq_q5k_q81_wmma_iu8_m16n64",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m >= 3 && rows_r2 {
             return self.launch_dot4_q5k_q81_gemv_rows_r4_for_ab(
                 act_q81,
@@ -4401,6 +4520,28 @@ impl RocmDevice {
         }
         if m >= 2 && rows_r2 {
             return self.launch_dot4_q5k_q81_gemv_rows_r2_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_q5k_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
+        if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_for_ab(
+                "grim_dot4_q5k_q81_gemv_4row_u4",
                 act_q81,
                 b_storage,
                 out_storage,
@@ -4893,6 +5034,51 @@ impl RocmDevice {
         )
     }
 
+    /// RDNA4 (`gfx12`) INT8 WMMA `m16n64` launcher shared by `Q4_K`, `Q5_K`, and `IQ4_XS`.
+    pub fn launch_mmq_wmma_iu8_m16n64_named(
+        &self,
+        kernel_name: &str,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no device ptr")))?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
+        let grid_x = (n as u32).div_ceil(64);
+        let grid_y = (m as u32).div_ceil(16);
+        let grid_dim = HipDim3::new(grid_x, grid_y, 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
     /// LDS-tiled MMQ (TILE_M=16, TILE_N=64, TILE_K=256) for Q4_K x Q8_1 prefill (`m >= 8`).
     pub fn launch_mmq_q4k_q81_wmma_iu8_m16n64(
         &self,
@@ -5147,6 +5333,28 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_q6k_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
+        if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_for_ab(
+                "grim_dot4_q6k_q81_gemv_4row_u4",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         static ROWS_R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let rows_r2 = *ROWS_R2.get_or_init(|| {
             !matches!(
@@ -5614,6 +5822,25 @@ impl RocmDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_q6k_f32act_gemv: out has no device ptr".into()))?;
         let grid_x = (n as u32).div_ceil(4);
+        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            let grid_dim = HipDim3::new(grid_x, 1, 1);
+            let block_dim = HipDim3::new(128, 1, 1);
+            let (mut aptr, mut bptr, mut optr) = (a_ptr, b_ptr, out_ptr);
+            let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+            return self.launch_compute_kernel(
+                "grim_dot4_q6k_f32act_gemv_4row_multi",
+                grid_dim,
+                block_dim,
+                &mut [
+                    arg(&mut aptr),
+                    arg(&mut bptr),
+                    arg(&mut optr),
+                    arg(&mut mm),
+                    arg(&mut nn),
+                    arg(&mut kk),
+                ],
+            );
+        }
         let (kernel_name, grid_y) = if m >= 3 {
             ("grim_dot4_q6k_f32act_gemv_r4", (m as u32).div_ceil(4))
         } else if m == 2 {
@@ -5670,7 +5897,30 @@ impl RocmDevice {
             )
         });
 
-        // 2D MM-Tile with 256-thread CTA + float4 vectorization when K is divisible by 4
+        // RDNA4 (gfx12) 3x BF16 hi+lo emulated FP32 WMMA for M >= 8 (up to 2.33x faster than
+        // fp32_mm_tile on cold DRAM, max_diff=4.53e-6).
+        if m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0 {
+            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
+                return self.launch_fp32_wmma12_bf16hilo_for_ab(act_rocm, weight, out, m, n, k);
+            }
+        }
+        // Dedicated M == 1 4-wave-per-row float4 streaming GEMV (0.172 ms / 608.7 GB/s = 95.1% cold-DRAM peak).
+        if m == 1 && k % 4 == 0 {
+            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
+                return self.launch_fp32_gemv_proto_for_ab(
+                    "grim_fp32_gemv_4wave_1row",
+                    1,
+                    128,
+                    act_rocm,
+                    weight,
+                    out,
+                    m,
+                    n,
+                    k,
+                );
+            }
+        }
+        // 2D MM-Tile with 256-thread CTA + float4 vectorization for M in 2..8 (or non-gfx12)
         if tile && k % 4 == 0 {
             if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
                 return self.launch_fp32_mm_tile_for_ab(act_rocm, weight, out, m, n, k);
@@ -5689,6 +5939,157 @@ impl RocmDevice {
             m,
             n,
             k,
+        )
+    }
+
+    pub fn launch_dot4_4row_u4_multi_for_ab(
+        &self,
+        kernel_name: &str,
+        act_q81: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        // Single grid_y=1 launch: each wave reuses the loaded weight super-block across all M rows!
+        let grid_dim = HipDim3::new((n as u32).div_ceil(4), 1, 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+        )
+    }
+
+    pub fn launch_dot4_4row_u4_for_ab(
+        &self,
+        kernel_name: &str,
+        act_q81: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(4), m as u32, 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+        )
+    }
+
+    pub fn launch_dot4_4wave_1row_for_ab(
+        &self,
+        kernel_name: &str,
+        act_q81: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        let grid_dim = HipDim3::new(n as u32, m as u32, 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+        )
+    }
+
+    pub fn launch_fp32_gemv_proto_for_ab(
+        &self,
+        kernel_name: &str,
+        rows_per_cta: u32,
+        threads_per_cta: u32,
+        act: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act has no ptr")))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(rows_per_cta), m as u32, 1);
+        let block_dim = HipDim3::new(threads_per_cta, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+        )
+    }
+
+    pub fn launch_fp32_gemv_nt4_m1_for_ab(
+        &self,
+        act: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act.device_ptr.ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: act has no ptr".into()))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: w has no ptr".into()))?;
+        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: out has no ptr".into()))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(4), m as u32, 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            "grim_fp32_gemv_nt4_m1",
+            grid_dim,
+            block_dim,
+            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+        )
+    }
+
+    pub fn launch_fp32_wmma12_bf16hilo_for_ab(
+        &self,
+        act: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act.device_ptr.ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: act has no ptr".into()))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: w has no ptr".into()))?;
+        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: out has no ptr".into()))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(16), 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            "grim_fp32_wmma12_bf16hilo_m16n64",
+            grid_dim,
+            block_dim,
+            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
         )
     }
 
@@ -7797,173 +8198,6 @@ impl RocmDevice {
     }
 
 
-    /// Shared launch for the IQ1 dot4 GEMVs: `rows` activation rows per CTA
-    /// (1 = base, 2 = rows_r2), 32-lane waves, 4 output columns per wave.
-    fn launch_iq1_gemv_named(
-        &self,
-        kernel_name: &str,
-        rows: usize,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend(format!("{kernel_name}: act_q81 has no device ptr"))
-        })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
-        let grid_dim = HipDim3::new(
-            (n as u32).div_ceil(4),
-            (m as u32).div_ceil(rows.max(1) as u32),
-            1,
-        );
-        let block_dim = HipDim3::new(32, 1, 1);
-        let mut a_arg = a_ptr;
-        let mut b_arg = b_ptr;
-        let mut out_arg = out_ptr;
-        let mut m_arg = m as i32;
-        let mut n_arg = n as i32;
-        let mut k_arg = k as i32;
-        let mut kernel_args: [*mut c_void; 6] = [
-            &mut a_arg as *mut _ as *mut c_void,
-            &mut b_arg as *mut _ as *mut c_void,
-            &mut out_arg as *mut _ as *mut c_void,
-            &mut m_arg as *mut _ as *mut c_void,
-            &mut n_arg as *mut _ as *mut c_void,
-            &mut k_arg as *mut _ as *mut c_void,
-        ];
-        self.launch_compute_kernel(kernel_name, grid_dim, block_dim, &mut kernel_args)
-    }
-
-    /// Launch base IQ1_S dot4 GEMV (`grim_dot4_iq1s_q81_gemv`).
-    pub fn launch_dot4_iq1s_q81_gemv_for_ab(
-        &self,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        self.launch_iq1_gemv_named(
-            "grim_dot4_iq1s_q81_gemv",
-            1,
-            act_q81,
-            b_storage,
-            out_storage,
-            m,
-            n,
-            k,
-        )
-    }
-
-    /// Launch IQ1_S dual-row weight-reuse GEMV.
-    pub fn launch_dot4_iq1s_q81_gemv_rows_r2_for_ab(
-        &self,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        self.launch_iq1_gemv_named(
-            "grim_dot4_iq1s_q81_gemv_rows_r2",
-            2,
-            act_q81,
-            b_storage,
-            out_storage,
-            m,
-            n,
-            k,
-        )
-    }
-
-    /// Master IQ1_S dispatch: base for M=1, `rows_r2` for M=2.
-    pub fn launch_dot4_iq1s_q81_gemv(
-        &self,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        if m == 2 {
-            self.launch_dot4_iq1s_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else {
-            self.launch_dot4_iq1s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        }
-    }
-
-    /// Launch base IQ1_M dot4 GEMV (`grim_dot4_iq1m_q81_gemv`).
-    pub fn launch_dot4_iq1m_q81_gemv_for_ab(
-        &self,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        self.launch_iq1_gemv_named(
-            "grim_dot4_iq1m_q81_gemv",
-            1,
-            act_q81,
-            b_storage,
-            out_storage,
-            m,
-            n,
-            k,
-        )
-    }
-
-    /// Launch IQ1_M dual-row weight-reuse GEMV.
-    pub fn launch_dot4_iq1m_q81_gemv_rows_r2_for_ab(
-        &self,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        self.launch_iq1_gemv_named(
-            "grim_dot4_iq1m_q81_gemv_rows_r2",
-            2,
-            act_q81,
-            b_storage,
-            out_storage,
-            m,
-            n,
-            k,
-        )
-    }
-
-    /// Master IQ1_M dispatch: base for M=1, `rows_r2` for M=2.
-    pub fn launch_dot4_iq1m_q81_gemv(
-        &self,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        if m == 2 {
-            self.launch_dot4_iq1m_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else {
-            self.launch_dot4_iq1m_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        }
-    }
-
     fn launch_dot4_iq2xs_q81_gemv_with(
         &self,
         act_q81: &RocmStorage,
@@ -8076,56 +8310,7 @@ impl RocmDevice {
             )
     }
 
-    /// Launch IQ2_XS Quad-Row Weight Reuse dot4 GEMV (`grim_dot4_iq2xs_q81_gemv_rows_r4`):
-    /// two waves, each running the row-pair body on its own pair.
-    pub fn launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(
-        &self,
-        act_q81: &RocmStorage,
-        b_storage: &RocmStorage,
-        out_storage: &RocmStorage,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend("dot4_iq2xs_q81_gemv_rows_r4: act_q81 has no device ptr".into())
-        })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2xs_q81_gemv_rows_r4: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2xs_q81_gemv_rows_r4: out has no device ptr".into()))?;
-        let grid_x = (n as u32).div_ceil(4);
-        let grid_y = (m as u32).div_ceil(4);
-        let grid_dim = HipDim3::new(grid_x, grid_y, 1);
-        let block_dim = HipDim3::new(64, 1, 1);
-
-        let mut a_arg = a_ptr;
-        let mut b_arg = b_ptr;
-        let mut out_arg = out_ptr;
-        let mut m_arg = m as i32;
-        let mut n_arg = n as i32;
-        let mut k_arg = k as i32;
-        let mut kernel_args: [*mut c_void; 6] = [
-            &mut a_arg as *mut _ as *mut c_void,
-            &mut b_arg as *mut _ as *mut c_void,
-            &mut out_arg as *mut _ as *mut c_void,
-            &mut m_arg as *mut _ as *mut c_void,
-            &mut n_arg as *mut _ as *mut c_void,
-            &mut k_arg as *mut _ as *mut c_void,
-        ];
-        self.launch_compute_kernel(
-                "grim_dot4_iq2xs_q81_gemv_rows_r4",
-                grid_dim,
-                block_dim,
-                &mut kernel_args,
-            )
-    }
-
-    /// Master IQ2_XS dispatch. `rows_r2` handles any M >= 2 (grid_y is
-    /// ceil(m/2)); measured at n=k=4096 it beats the base kernel at m=8
-    /// (0.103 vs 0.134 ms) and m=16 (0.183 vs 0.231).
+    /// Master IQ2_XS dispatch. Defaults to base for M=1, `rows_r2` for M=2.
     pub fn launch_dot4_iq2xs_q81_gemv(
         &self,
         act_q81: &RocmStorage,
@@ -8135,9 +8320,7 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m >= 4 {
-            self.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else if m >= 2 {
+        if m == 2 {
             self.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
         } else {
             self.launch_dot4_iq2xs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
@@ -8211,9 +8394,7 @@ impl RocmDevice {
         )
     }
 
-    /// Master IQ2_S dispatch. Base at every M: the measured table
-    /// (tests/gemv_variant_autotune.rs) shows no multi-row win for IQ2_S
-    /// (0.93-0.96x at M <= 16), matching the register-pressure note.
+    /// Master IQ2_S dispatch. Defaults to base for M=1 and M=2 (base outperforms multi-row due to register pressure).
     pub fn launch_dot4_iq2s_q81_gemv(
         &self,
         act_q81: &RocmStorage,

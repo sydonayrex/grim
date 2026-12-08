@@ -8,11 +8,6 @@ use serde::{Deserialize, Serialize};
 use grim_tensor::error::{Error, Result};
 
 /// Cache slot identity. [see: `kernel`, `extern "C"`, `"grim_qkv_attention"`, `gpu_arch`]
-///
-/// The first five fields are the original identity. The context axes below are
-/// optional refinements: an entry recorded with one of them set only matches a
-/// key with the same value, while `None` matches anything - so old entries
-/// keep working unchanged.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KernelKey {
     #[serde(default)]
@@ -25,19 +20,6 @@ pub struct KernelKey {
     pub n: usize,
     #[serde(default)]
     pub k: usize,
-    /// Active compute unit count the measurement was taken on. Occupancy and
-    /// grid-fill decisions change with it.
-    #[serde(default)]
-    pub cu_count: Option<u32>,
-    /// Weight/activation quant format tag (e.g. `"q4k"`).
-    #[serde(default)]
-    pub quant: Option<&'static str>,
-    /// Token-count bucket (see `gemv_dispatch_table::bucket_tokens`).
-    #[serde(default)]
-    pub token_bucket: Option<u32>,
-    /// Occupancy class of the measured kernel (`device::occupancy`).
-    #[serde(default)]
-    pub occupancy_class: Option<u32>,
 }
 
 impl KernelKey {
@@ -54,7 +36,6 @@ impl KernelKey {
             m: num_heads,
             n: head_dim,
             k: kv_seq_len,
-            ..Self::bare(gpu_arch)
         }
     }
 
@@ -71,38 +52,7 @@ impl KernelKey {
             m: num_heads,
             n: head_dim,
             k: kv_seq_len,
-            ..Self::bare(gpu_arch)
         }
-    }
-
-    /// A key with only the arch set (all other fields zero / unconstrained).
-    pub fn bare(gpu_arch: &'static str) -> Self {
-        Self {
-            kernel: "",
-            gpu_arch,
-            m: 0,
-            n: 0,
-            k: 0,
-            cu_count: None,
-            quant: None,
-            token_bucket: None,
-            occupancy_class: None,
-        }
-    }
-
-    /// Constrain the context axes; `None` leaves an axis unconstrained.
-    pub fn with_context(
-        mut self,
-        cu_count: Option<u32>,
-        quant: Option<&'static str>,
-        token_bucket: Option<u32>,
-        occupancy_class: Option<u32>,
-    ) -> Self {
-        self.cu_count = cu_count;
-        self.quant = quant;
-        self.token_bucket = token_bucket;
-        self.occupancy_class = occupancy_class;
-        self
     }
 }
 
@@ -666,12 +616,7 @@ impl Autotuner {
             moe_cache: HashMap::new(),
             cache_dir: None,
         };
-        // Seeded defaults exist to avoid first-token sweep latency. With the
-        // attention sweep explicitly enabled they would make it inert (a
-        // lookup hit skips the search), so do not seed then.
-        if should_preseed(attention_autotune_enabled()) {
-            tuner.preseed_standard_shapes();
-        }
+        tuner.preseed_standard_shapes();
         tuner
     }
 
@@ -686,34 +631,25 @@ impl Autotuner {
         for &nh in &head_counts {
             for &hd in &head_dims {
                 for &kv_len in &kv_lengths {
-                    // Flash decode split-KV configuration. Skipped when the
-                    // split planner is on: a seeded entry is a lookup hit that
-                    // would shadow the planner (the qkv/paged seeds below are
-                    // unaffected).
-                    if !crate::device::attention::partition::planner_enabled() {
-                        let flash_key = KernelKey {
-                            kernel: "grim_flash_decode",
-                            gpu_arch: arch,
-                            m: nh,
-                            n: hd,
-                            k: kv_len.clamp(1, 1 << 16),
-                                                cu_count: None,
-                            quant: None,
-                            token_bucket: None,
-                            occupancy_class: None,
-    };
-                        let heuristic_splits = (kv_len / 256).clamp(2, 64) as u32;
-                        self.cache.entry(flash_key).or_insert(AutotuneConfig {
-                            block_dim: 256,
-                            tile_kv: heuristic_splits,
-                            grid_stride: 1,
-                            cycles_per_invocation: 0,
-                            spec_gamma: 4,
-                            spec_acceptance_threshold: 0.6,
-                            spec_alpha: 0.0,
-                            split_k: 0,
-                        });
-                    }
+                    // Flash decode split-KV configuration
+                    let flash_key = KernelKey {
+                        kernel: "grim_flash_decode",
+                        gpu_arch: arch,
+                        m: nh,
+                        n: hd,
+                        k: kv_len.clamp(1, 1 << 16),
+                    };
+                    let heuristic_splits = (kv_len / 256).clamp(2, 64) as u32;
+                    self.cache.entry(flash_key).or_insert(AutotuneConfig {
+                        block_dim: 256,
+                        tile_kv: heuristic_splits,
+                        grid_stride: 1,
+                        cycles_per_invocation: 0,
+                        spec_gamma: 4,
+                        spec_acceptance_threshold: 0.6,
+                        spec_alpha: 0.0,
+                        split_k: 0,
+                    });
 
                     // QKV attention dense block dimension
                     let qkv_key = KernelKey {
@@ -722,11 +658,7 @@ impl Autotuner {
                         m: nh,
                         n: hd,
                         k: kv_len.clamp(1, 1 << 16),
-                                            cu_count: None,
-                        quant: None,
-                        token_bucket: None,
-                        occupancy_class: None,
-};
+                    };
                     self.cache.entry(qkv_key).or_insert(AutotuneConfig {
                         block_dim: 256,
                         tile_kv: 64,
@@ -745,11 +677,7 @@ impl Autotuner {
                         m: nh,
                         n: hd,
                         k: kv_len.clamp(1, 1 << 16),
-                                            cu_count: None,
-                        quant: None,
-                        token_bucket: None,
-                        occupancy_class: None,
-};
+                    };
                     self.cache.entry(paged_key).or_insert(AutotuneConfig {
                         block_dim: 256,
                         tile_kv: 64,
@@ -871,20 +799,9 @@ impl Autotuner {
     }
 }
 
-/// On-disk autotune snapshot schema.
-///
-/// Bump when the key or config shape changes: a file with a different schema is
-/// REJECTED as a whole (`from_json_bytes` errors, the caller keeps a fresh
-/// tuner) rather than partially applied with silently-missing fields.
-pub const AUTOTUNE_SCHEMA: u32 = 1;
-
 /// On-disk JSON shape. Uses owned `String`s for kernel/arch.
 #[derive(Debug, Serialize, Deserialize)]
 struct AutotuneSnapshotOwned {
-    /// Schema of the writer; absent in pre-schema files (defaults to 0, which
-    /// never matches [`AUTOTUNE_SCHEMA`]).
-    #[serde(default)]
-    schema: u32,
     gpu_arch: String,
     entries: Vec<EntrySnapshotOwned>,
     #[serde(default)]
@@ -910,14 +827,6 @@ struct KernelKeyOwned {
     m: usize,
     n: usize,
     k: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cu_count: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    quant: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    token_bucket: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    occupancy_class: Option<u32>,
 }
 
 impl From<KernelKey> for KernelKeyOwned {
@@ -928,36 +837,14 @@ impl From<KernelKey> for KernelKeyOwned {
             m: k.m,
             n: k.n,
             k: k.k,
-            cu_count: k.cu_count,
-            quant: k.quant.map(|q| q.to_string()),
-            token_bucket: k.token_bucket,
-            occupancy_class: k.occupancy_class,
         }
     }
-}
-
-/// Whether the attention block-dim / flash split sweep is enabled
-/// (`GRIM_ATTENTION_AUTOTUNE=1`).
-pub fn attention_autotune_enabled() -> bool {
-    matches!(
-        std::env::var("GRIM_ATTENTION_AUTOTUNE").as_deref(),
-        Ok("1") | Ok("true") | Ok("on")
-    )
-}
-
-/// Whether to pre-seed attention defaults.
-///
-/// Never when a tuner is enabled: a pre-seeded entry is a lookup hit, and a
-/// hit skips the search (or the planner) - it would silently never run.
-fn should_preseed(attention_tuning_enabled: bool) -> bool {
-    !attention_tuning_enabled
 }
 
 impl Autotuner {
     /// Serialize the entire cache for persistence (owned-string wire format).
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
         let snap = AutotuneSnapshotOwned {
-            schema: AUTOTUNE_SCHEMA,
             gpu_arch: self.gpu_arch.to_string(),
             entries: self
                 .cache
@@ -1003,39 +890,17 @@ impl Autotuner {
                 e
             ))
         })?;
-        // Reject a stale or foreign snapshot as a WHOLE: partially applying it
-        // would leave the tuner with silently-missing fields.
-        if snap.schema != AUTOTUNE_SCHEMA {
-            return Err(Error::Backend(format!(
-                "Autotuner::from_json_bytes: snapshot schema {} != {AUTOTUNE_SCHEMA} (stale cache)",
-                snap.schema
-            )));
-        }
-        if !snap.gpu_arch.eq_ignore_ascii_case(gpu_arch) {
-            return Err(Error::Backend(format!(
-                "Autotuner::from_json_bytes: snapshot arch {:?} != {gpu_arch:?}",
-                snap.gpu_arch
-            )));
-        }
         let mut t = Self::for_device(device_ordinal, gpu_arch);
         for e in snap.entries {
             if e.key.gpu_arch == gpu_arch {
                 let kernel_str: &'static str = Box::leak(e.key.kernel.into_boxed_str());
                 let arch_str: &'static str = Box::leak(e.key.gpu_arch.into_boxed_str());
-                let quant_str: Option<&'static str> = e
-                    .key
-                    .quant
-                    .map(|q| &*Box::leak(q.into_boxed_str()));
                 let key = KernelKey {
                     kernel: kernel_str,
                     gpu_arch: arch_str,
                     m: e.key.m,
                     n: e.key.n,
                     k: e.key.k,
-                    cu_count: e.key.cu_count,
-                    quant: quant_str,
-                    token_bucket: e.key.token_bucket,
-                    occupancy_class: e.key.occupancy_class,
                 };
                 t.cache.insert(key, e.config);
             }
@@ -1426,60 +1291,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn preseed_is_skipped_when_the_sweep_is_enabled() {
-        assert!(should_preseed(false), "default: seed to avoid first-token stalls");
-        assert!(!should_preseed(true), "sweep enabled: a seed would make it inert");
-    }
-
-    #[test]
-    fn cache_schema_and_arch_are_validated_whole_file() {
-        let mut t = Autotuner::for_device(0, "gfx1201");
-        let key = KernelKey::bare("gfx1201").with_context(Some(32), Some("q4k"), Some(4), Some(2));
-        t.cache.insert(key, AutotuneConfig::default());
-        let bytes = t.to_json_bytes().unwrap();
-
-        // Same arch and schema: the entry round-trips, context axes included.
-        let back = Autotuner::from_json_bytes(0, "gfx1201", &bytes).unwrap();
-        assert!(back.cache.contains_key(&key), "context axes must survive");
-        assert_eq!(back.cache[&key], AutotuneConfig::default());
-
-        // A different arch is rejected as a whole, not silently filtered.
-        assert!(Autotuner::from_json_bytes(0, "gfx1100", &bytes).is_err());
-
-        // A stale schema (a pre-schema file has no field, hence 0) is rejected.
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains(&format!("\"schema\": {AUTOTUNE_SCHEMA}")));
-        let stale = text.replace(
-            &format!("\"schema\": {AUTOTUNE_SCHEMA}"),
-            "\"schema\": 0",
-        );
-        assert!(Autotuner::from_json_bytes(0, "gfx1201", stale.as_bytes()).is_err());
-
-        // An unrelated context axis does not match the recorded entry.
-        let other = KernelKey::bare("gfx1201").with_context(Some(32), Some("q5k"), Some(4), Some(2));
-        assert!(!back.cache.contains_key(&other));
-    }
-}
-
-/// Candidate launch shapes for the unified Charon grouped decode: the REAL
-/// knobs are slots-per-block (LDS-capped: slots*inter*4 <= 32 KiB) and the
-/// decode block's thread count. The bs==1 case always maps to the s1
-/// specialization regardless of threads.
-pub fn charon_unified_candidates(inter: usize) -> Vec<(u8, u32)> {
-    const MAX_SLOTS: u8 = 16;
-    let lds_cap_slots = (32 * 1024 / (inter.max(1) * 4)).min(MAX_SLOTS as usize) as u8;
-    let mut out = Vec::new();
-    for slots in [1u8, 2, 4, 8, 16] {
-        if slots <= lds_cap_slots {
-            out.push((slots, 256));
-        }
-    }
-    // threads knob: only meaningful for the multi-slot generic entry; a
-    // secondary arm at 128 threads for the largest LDS-legal slot count.
-    if lds_cap_slots >= 2 {
-        out.push((lds_cap_slots.min(8), 128));
-    }
-    out
 }
