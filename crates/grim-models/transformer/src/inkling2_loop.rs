@@ -7512,12 +7512,14 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             .map(|(i, _)| i as u32)
             .unwrap_or(0);
 
+        // DSpark block: slot 0 is the anchor token, slots 1..=depth are mask_embed.
         let emb_t = self.embed.forward(&[cur_tok], 1, h)?;
         let emb_raw = emb_t.to_vec_f32()?;
         let emb_0 = rms_norm(&emb_raw, Some(&self.embed_norm), self.cfg.rms_norm_eps, h);
-        let mut block_embeds = Vec::with_capacity(depth * h);
+        let block_len = depth + 1;
+        let mut block_embeds = Vec::with_capacity(block_len * h);
         block_embeds.extend_from_slice(&emb_0);
-        for _ in 1..depth {
+        for _ in 1..block_len {
             if let Some(ref me) = mtp.mask_embed {
                 block_embeds.extend_from_slice(me);
             } else {
@@ -7543,32 +7545,35 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                     *d += w * v;
                 }
             }
-            let ctx_mn = rms_norm(&ctx_m, Some(&mk.dflare_norm), mtp.cfg.rms_norm_eps, h);
+            let f_rnn = rms_norm(&ctx_m, Some(&mk.dflare_norm), mtp.cfg.rms_norm_eps, h);
             let rank = mk.rank;
             let rnn_in = 2 * h + 2 * rank;
-            let mut h_gru = vec![0.0f32; rank];
-            for k in 0..depth {
-                let xk = &draft_hs[k * h..(k + 1) * h];
+            let mut state = vec![0.0f32; rank];
+            for k in 1..block_len {
+                let hidden_i = &draft_hs[k * h..(k + 1) * h];
                 let tid = (cur_tok as usize).min(mk.vocab - 1);
-                let e_prev = &mk.markov_w1[tid * rank..(tid + 1) * rank];
+                let w1_prev = &mk.markov_w1[tid * rank..(tid + 1) * rank];
+                // Exact dspark.cpp concat order: [state, w1_prev, hidden_i, f_rnn]
                 let mut inp = Vec::with_capacity(rnn_in);
-                inp.extend_from_slice(xk);
-                inp.extend_from_slice(&ctx_mn);
-                inp.extend_from_slice(e_prev);
-                inp.extend_from_slice(&h_gru);
-                let mut gates = linear_device(&self.device, &inp, &mk.rnn_proj, 1, rnn_in, 3 * rank);
-                for (g, &b) in gates.iter_mut().zip(mk.rnn_bias.iter()) {
+                inp.extend_from_slice(&state);
+                inp.extend_from_slice(w1_prev);
+                inp.extend_from_slice(hidden_i);
+                inp.extend_from_slice(&f_rnn);
+                let mut joint = linear_device(&self.device, &inp, &mk.rnn_proj, 1, rnn_in, 3 * rank);
+                for (g, &b) in joint.iter_mut().zip(mk.rnn_bias.iter()) {
                     *g += b;
                 }
+                let mut markov = vec![0.0f32; rank];
                 for r_i in 0..rank {
-                    let z = 1.0 / (1.0 + (-gates[r_i]).exp());
-                    let n = gates[2 * rank + r_i].tanh();
-                    h_gru[r_i] = (1.0 - z) * n + z * h_gru[r_i];
+                    let gate = 1.0 / (1.0 + (-joint[r_i]).exp());
+                    let cand = joint[rank + r_i].tanh();
+                    state[r_i] = gate * state[r_i] + (1.0 - gate) * cand;
+                    markov[r_i] = joint[2 * rank + r_i].tanh();
                 }
-                let delta = linear_device(&self.device, &h_gru, &mk.hidden_out, 1, rank, h);
+                let delta = linear_device(&self.device, &markov, &mk.hidden_out, 1, rank, h);
                 let mut out_h = vec![0.0f32; h];
                 for d in 0..h {
-                    out_h[d] = xk[d] + delta[d] + mk.hidden_bias[d];
+                    out_h[d] = hidden_i[d] + delta[d] + mk.hidden_bias[d];
                 }
                 let logits_v = linear_on_device(&self.device, &self.unembed, &out_h, 1, h);
                 let next_tok = logits_v
@@ -7582,7 +7587,7 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                 cur_tok = next_tok;
             }
         } else {
-            for k in 0..depth {
+            for k in 1..block_len {
                 let xk = &draft_hs[k * h..(k + 1) * h];
                 let logits_v = linear_on_device(&self.device, &self.unembed, xk, 1, h);
                 let next_tok = logits_v
