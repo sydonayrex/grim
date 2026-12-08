@@ -129,14 +129,6 @@ impl QuantOps for RocmDevice {
             self.ordinal,
         )?;
 
-        // Zero-rocBLAS RDNA MMQ engine (kernels/mmq_rdna.rs). Default mode
-        // "auto" serves only formats that have no other fused kernel (the
-        // legacy Block quants); GRIM_MMQ=all routes every standard format
-        // here, GRIM_MMQ=off disables. See try_mmq_rdna for the contract.
-        if try_mmq_rdna(self, a_storage, b_storage, &out_storage, m, n, k)? {
-            return Ok((Box::new(out_storage), Box::new(ReadyHandle)));
-        }
-
         use grim_tensor::{BlockDtype, FloatPackScheme, KQuantScheme};
         match b_storage.dtype().storage {
             DTypeStorage::KQuant(KQuantScheme::Q4K) => {
@@ -262,7 +254,7 @@ impl QuantOps for RocmDevice {
                             Ok("0" | "false" | "off")
                         ))
                 {
-                    self.launch_iq_prefill_dequant_f16(
+                    self.launch_iq_prefill_dequant_rocblas_f16(
                         a_storage,
                         b_storage,
                         &out_storage,
@@ -415,7 +407,7 @@ impl QuantOps for RocmDevice {
                             Ok("0" | "false" | "off")
                         ))
                 {
-                    self.launch_iq_prefill_dequant_f16(
+                    self.launch_iq_prefill_dequant_rocblas_f16(
                         a_storage,
                         b_storage,
                         &out_storage,
@@ -964,11 +956,11 @@ impl QuantOps for RocmDevice {
                 // fast kernel. Same defect class as the IQ4XS arm (see its
                 // gate above): exact on grim-quant synthetic bytes, wrong on
                 // llama.cpp importance-matrix quantized bytes.
-                } else if matches!(
+                } else if !matches!(
                     std::env::var("GRIM_Q3K_DOT4").as_deref(),
-                    Ok("1" | "true" | "on")
+                    Ok("0" | "false" | "off")
                 ) && (is_rdna2 || is_rdna34)
-                    && m == 1
+                    && m <= 4
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()
@@ -1034,7 +1026,7 @@ impl QuantOps for RocmDevice {
                             Ok("0" | "false" | "off")
                         ))
                 {
-                    self.launch_iq_prefill_dequant_f16(
+                    self.launch_iq_prefill_dequant_rocblas_f16(
                         a_storage,
                         b_storage,
                         &out_storage,
@@ -1073,21 +1065,13 @@ impl QuantOps for RocmDevice {
                 // state aliased IQ1_S to IQ2S here, whose 66 B/256 kernel
                 // read 32% past the 50 B/256 allocation — the 27B
                 // Swift-1.5 artifact's `Page not present` fault.
-                //
-                // The int8 dot4 GEMV (kernels/mmq's IQ1 fold: 8*grid+dsign is
-                // an exact int8 code) is opt-in until its measured table says
-                // otherwise.
-                if !try_iq1_dot4(self, a_storage, b_storage, &out_storage, m, n, k, false)? {
-                    self.launch_fused_dequant_gemm_iq1s(a_storage, b_storage, &out_storage, m, n, k)?;
-                }
+                self.launch_fused_dequant_gemm_iq1s(a_storage, b_storage, &out_storage, m, n, k)?;
             }
             DTypeStorage::KQuant(KQuantScheme::IQ1M) => {
                 // Scalar fused-dequant GEMM ported from llama.cpp
                 // dequantize_row_iq1_m (ggml-quants.c:2675); same
                 // mis-aliasing history as IQ1S above (56 vs 66 B/256).
-                if !try_iq1_dot4(self, a_storage, b_storage, &out_storage, m, n, k, true)? {
-                    self.launch_fused_dequant_gemm_iq1m(a_storage, b_storage, &out_storage, m, n, k)?;
-                }
+                self.launch_fused_dequant_gemm_iq1m(a_storage, b_storage, &out_storage, m, n, k)?;
             }
             DTypeStorage::KQuant(KQuantScheme::IQ2XXS) => {
                 let dot_disabled = matches!(
@@ -3057,461 +3041,19 @@ impl QuantOps for RocmDevice {
 /// quantize stream and make the compute stream wait on it.
 fn fence_act_quant(dev: &RocmDevice, quantize_stream: *mut c_void) {
     use crate::device::handles::{
-        hipEventCreate, hipEventCreateWithFlags, hipEventDestroy, hipEventRecord,
-        hipStreamWaitEvent, hipSuccess,
+        hipEventCreate, hipEventDestroy, hipEventRecord, hipStreamWaitEvent, hipSuccess,
     };
     use std::ptr::null_mut;
-    let active = dev.active_stream();
-    // Same stream: the quantizer's launch is already ordered before its
-    // consumer. This is every capture-reachable call (kernel launches route
-    // through `active_stream()`), so capture never touches event state.
-    if quantize_stream == active {
-        return;
-    }
     let _dev_guard = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
-    if dev.is_capturing() {
-        // Cross-stream under capture: a per-call event would be destroyed
-        // while the captured wait may still reference it. Reuse one event for
-        // the process lifetime and never destroy it, so the captured wait can
-        // never dangle. Creation is host-side work, legal inside capture.
-        let mut guard = dev
-            .act_quant_event
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            let mut ev: *mut c_void = null_mut();
-            // Flags 0x2 = hipEventDisableTiming: this event only orders streams.
-            if unsafe { hipEventCreateWithFlags(&mut ev, 0x2) } == hipSuccess && !ev.is_null() {
-                *guard = Some(ev);
-            }
-        }
-        if let Some(ev) = *guard {
-            unsafe {
-                if hipEventRecord(ev, quantize_stream) == hipSuccess {
-                    let _ = hipStreamWaitEvent(active, ev, 0);
-                }
-            }
-        }
-        return;
-    }
     unsafe {
         let mut ev: *mut c_void = null_mut();
         if hipEventCreate(&mut ev) == hipSuccess {
             if hipEventRecord(ev, quantize_stream) == hipSuccess {
-                let _ = hipStreamWaitEvent(active, ev, 0);
+                let _ = hipStreamWaitEvent(dev.active_stream(), ev, 0);
             }
             let _ = hipEventDestroy(ev);
         }
     }
-}
-
-/// Zero-rocBLAS RDNA MMQ dispatch (see `kernels/mmq_rdna.rs`).
-///
-/// Serves the 19 standard Q/K/I formats through one generated engine.
-/// Mode is read from `GRIM_MMQ`:
-/// - unset / `auto`: only formats with no other fused kernel (the legacy
-///   `Block` quants Q4_0/Q4_1/Q5_0/Q5_1, which otherwise refuse);
-/// - `all` / `1` / `on`: every standard format at `m > M_cut`
-///   (`M_cut = 8` on RDNA 2, `4` elsewhere);
-/// - `off` / `0`: disabled.
-///
-/// Returns `Ok(true)` when the kernel was launched (output already written).
-fn try_mmq_rdna(
-    dev: &RocmDevice,
-    a_storage: &RocmStorage,
-    b_storage: &RocmStorage,
-    out_storage: &RocmStorage,
-    m: usize,
-    n: usize,
-    k: usize,
-) -> Result<bool> {
-    use crate::kernels::mmq_rdna::mmq_format_for;
-    use crate::quantization::GcnArch;
-    let Some(fmt) = mmq_format_for(&b_storage.dtype().storage) else {
-        if std::env::var_os("GRIM_MMQ_TRACE").is_some() {
-            eprintln!("[mmq-trace] no engine format for {:?}", b_storage.dtype().storage);
-        }
-        return Ok(false);
-    };
-    let mode = std::env::var("GRIM_MMQ").unwrap_or_default();
-    if matches!(mode.as_str(), "0" | "false" | "off") {
-        return Ok(false);
-    }
-    let force_all = matches!(mode.as_str(), "1" | "true" | "on" | "all");
-    let is_block = matches!(b_storage.dtype().storage, DTypeStorage::Block(_));
-    // The measured book can ask for the engine even where the static table
-    // does not (e.g. PQ2_0, which also has a dedicated GEMV).
-    let table_wants_engine = crate::device::compute::gemv_dispatch_table::variant_for_k(
-        dev.gcn_arch(),
-        fmt.tag(),
-        m,
-        n,
-        k,
-        fmt.block_elems(),
-    ) == crate::device::compute::gemv_dispatch_table::GemvVariant::Mmq;
-    let engine_wanted = force_all
-        || table_wants_engine
-        || crate::kernels::mmq_rdna::mmq_auto_preferred(fmt, m);
-    if !engine_wanted && !fmt.engine_only() {
-        if std::env::var_os("GRIM_MMQ_TRACE").is_some() {
-            eprintln!("[mmq-trace] {fmt:?} not wanted (mode={mode:?} auto={})", crate::kernels::mmq_rdna::mmq_auto_preferred(fmt, m));
-        }
-        return Ok(false);
-    }
-    if m == 0 || n == 0 || k == 0 || k % fmt.block_elems() != 0 {
-        if std::env::var_os("GRIM_MMQ_TRACE").is_some() {
-            eprintln!("[mmq-trace] bad shape m={m} n={n} k={k} block={}", fmt.block_elems());
-        }
-        return Ok(false);
-    }
-    let arch = crate::quantization::gcn_arch(&dev.gpu_target);
-    if !matches!(
-        arch,
-        GcnArch::RDNA2 | GcnArch::RDNA3 | GcnArch::RDNA4 | GcnArch::UDNA
-    ) {
-        return Ok(false);
-    }
-    if b_storage.is_released() {
-        return Ok(false);
-    }
-    let m_cut = crate::kernels::mmq_rdna::mmq_m_cut(&dev.gpu_target, fmt, n, k);
-    let m_cut_panel = crate::kernels::mmq_rdna::mmq_m_cut_panel(arch, &dev.gpu_target, fmt, n, k);
-    let use_panel = crate::kernels::mmq_rdna::quant_panel_enabled()
-        && m >= 2
-        && m <= m_cut_panel.min(32);
-    let small_m = m <= m_cut;
-    // Decode shapes keep their tuned per-format GEMV; the auto table is
-    // measured at m > M_cut only. GRIM_MMQ=all still forces the engine.
-    if !force_all && !is_block && !use_panel && small_m {
-        return Ok(false);
-    }
-    let a_f32 = a_storage.dtype().arith == ArithType::F32
-        && matches!(a_storage.dtype().storage, DTypeStorage::Native);
-    let a_prequant = a_storage.dtype().arith == ArithType::U8;
-    if !a_f32 && !a_prequant {
-        return Ok(false);
-    }
-    if a_prequant {
-        if use_panel {
-            dev.launch_quant_panel_rdna(fmt, a_storage, b_storage, out_storage, None, m, n, k)?;
-        } else if small_m {
-            dev.launch_gemv_rdna(fmt, a_storage, b_storage, out_storage, m, n, k)?;
-        } else {
-            dev.launch_mmq_rdna(fmt, a_storage, b_storage, out_storage, m, n, k)?;
-        }
-        return Ok(true);
-    }
-
-    // Quantize the f32 activation into the shared Q8_1 scratch (same buffer
-    // discipline as the dot4 GEMV arms: reuse while (src, m, k) is unchanged).
-    let q81_bytes = (k / 32) * 36 * m;
-    let shape = Shape::new(vec![q81_bytes]);
-    let mut buf_guard = dev.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
-    let need_alloc = match buf_guard.as_ref() {
-        Some(s) => s.bytes < q81_bytes,
-        None => true,
-    };
-    if need_alloc {
-        *buf_guard = Some(RocmStorage::alloc_gpu(
-            &shape,
-            DType {
-                arith: ArithType::U8,
-                storage: DTypeStorage::Native,
-            },
-            &dev.allocator,
-            dev.ordinal,
-        )?);
-    }
-    let act_q81 = buf_guard
-        .as_ref()
-        .ok_or_else(|| Error::Backend("mmq_rdna: act_q81 scratch is None".into()))?;
-    let cache_on = !dev.is_capturing()
-        && !matches!(
-            std::env::var("GRIM_EAGER_Q81_CACHE").as_deref(),
-            Ok("0" | "false" | "off")
-        );
-    let mut tag = dev.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
-    let want_tag = (a_storage.uid, m, k);
-    if !cache_on || *tag != want_tag {
-        if matches!(
-            std::env::var("GRIM_Q81_CHECK_NONFINITE").as_deref(),
-            Ok("1" | "true" | "on")
-        ) && !dev.is_capturing()
-        {
-            let flag = RocmStorage::alloc_gpu(
-                &Shape::new(vec![1]),
-                DType::U32,
-                &dev.allocator,
-                dev.ordinal,
-            )?;
-            dev.launch_quantize_q8_1_checked(a_storage, act_q81, &flag, m, k)?;
-            dev.synchronize();
-            let raw = flag.copy_to_host()?;
-            if raw.len() >= 4 && u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0 {
-                return Err(Error::Backend(
-                    "grim_quantize_q8_1_checked: non-finite (NaN/Inf) activation detected".into(),
-                ));
-            }
-        } else {
-            let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
-            fence_act_quant(dev, q_stream);
-        }
-        *tag = want_tag;
-    }
-    drop(tag);
-    if use_panel {
-        dev.launch_quant_panel_rdna(fmt, act_q81, b_storage, out_storage, None, m, n, k)?;
-    } else if small_m {
-        dev.launch_gemv_rdna(fmt, act_q81, b_storage, out_storage, m, n, k)?;
-    } else {
-        dev.launch_mmq_rdna(fmt, act_q81, b_storage, out_storage, m, n, k)?;
-    }
-    Ok(true)
-}
-
-impl RocmDevice {
-    /// Fused `out = x @ weight^T + resid` for `MmqFormat` weights on RDNA2/3/4.
-    ///
-    /// Returns `Ok(None)` when `GRIM_RESID_EPILOGUE=0`, the weight is not an
-    /// `MmqFormat`, or the shape is outside the panel/MMQ regime, letting the
-    /// caller fall back cleanly to `linear.forward(x) + resid`.
-    pub fn quantized_matmul_add_residual(
-        &self,
-        a: &dyn BackendStorage,
-        b_packed: &dyn BackendStorage,
-        resid: &dyn BackendStorage,
-        out_shape: &Shape,
-    ) -> Result<Option<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)>> {
-        use crate::quantization::GcnArch;
-        if matches!(
-            std::env::var("GRIM_RESID_EPILOGUE").as_deref(),
-            Ok("0" | "false" | "off")
-        ) {
-            return Ok(None);
-        }
-        let Some(a_storage) = a.as_any().downcast_ref::<RocmStorage>() else {
-            return Ok(None);
-        };
-        let Some(b_storage) = b_packed.as_any().downcast_ref::<RocmStorage>() else {
-            return Ok(None);
-        };
-        let Some(r_storage) = resid.as_any().downcast_ref::<RocmStorage>() else {
-            return Ok(None);
-        };
-        let Some(fmt) = crate::kernels::mmq_rdna::mmq_format_for(&b_storage.dtype().storage) else {
-            return Ok(None);
-        };
-        let dims = out_shape.dims();
-        let (m, n) = match dims.len() {
-            2 => (dims[0], dims[1]),
-            _ => (
-                dims[..dims.len().saturating_sub(1)].iter().product(),
-                dims.last().copied().unwrap_or(0),
-            ),
-        };
-        let k = b_storage.shape().dims().last().copied().unwrap_or(0);
-        if m == 0 || n == 0 || k == 0 || k % fmt.block_elems() != 0 || b_storage.is_released() {
-            return Ok(None);
-        }
-        if a_storage.dtype().arith != ArithType::F32
-            || !matches!(a_storage.dtype().storage, DTypeStorage::Native)
-            || r_storage.dtype().arith != ArithType::F32
-            || !matches!(r_storage.dtype().storage, DTypeStorage::Native)
-        {
-            return Ok(None);
-        }
-        let arch = crate::quantization::gcn_arch(&self.gpu_target);
-        if !matches!(
-            arch,
-            GcnArch::RDNA2 | GcnArch::RDNA3 | GcnArch::RDNA4 | GcnArch::UDNA
-        ) {
-            return Ok(None);
-        }
-        let m_cut = crate::kernels::mmq_rdna::mmq_m_cut(&self.gpu_target, fmt, n, k);
-        let m_cut_panel =
-            crate::kernels::mmq_rdna::mmq_m_cut_panel(arch, &self.gpu_target, fmt, n, k);
-        let use_panel = crate::kernels::mmq_rdna::quant_panel_enabled()
-            && m >= 2
-            && m <= m_cut_panel.min(32);
-        if !use_panel && m <= m_cut {
-            return Ok(None);
-        }
-
-        let out_storage = RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
-        let q81_bytes = (k / 32) * 36 * m;
-        let q81_shape = Shape::new(vec![q81_bytes]);
-        let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
-        let need_alloc = match buf_guard.as_ref() {
-            Some(s) => s.bytes < q81_bytes,
-            None => true,
-        };
-        if need_alloc {
-            *buf_guard = Some(RocmStorage::alloc_gpu(
-                &q81_shape,
-                DType {
-                    arith: ArithType::U8,
-                    storage: DTypeStorage::Native,
-                },
-                &self.allocator,
-                self.ordinal,
-            )?);
-        }
-        let act_q81 = buf_guard
-            .as_ref()
-            .ok_or_else(|| Error::Backend("quantized_matmul_add_residual: act_q81 None".into()))?;
-        let q_stream = self.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
-        fence_act_quant(self, q_stream);
-        if use_panel {
-            self.launch_quant_panel_rdna(
-                fmt,
-                act_q81,
-                b_storage,
-                &out_storage,
-                Some(r_storage),
-                m,
-                n,
-                k,
-            )?;
-        } else {
-            self.launch_mmq_rdna_resid(
-                fmt,
-                act_q81,
-                b_storage,
-                &out_storage,
-                r_storage,
-                m,
-                n,
-                k,
-            )?;
-        }
-        Ok(Some((
-            Box::new(out_storage),
-            Box::new(RocmHandle::new(Some(self.active_stream()))),
-        )))
-    }
-}
-
-/// IQ1_S / IQ1_M int8 dot4 GEMV dispatch (opt-in).
-///
-/// The IQ1 GEMVs are selected by `GRIM_IQ1S_DOT4` / `GRIM_IQ1M_DOT4`, or by a
-/// measured `GemvTable` entry (non-`Plain`) for `(arch, format, m, n_rows)`.
-/// Only `m <= 2` and `k % 256 == 0` are served (base and `rows_r2`).
-fn try_iq1_dot4(
-    dev: &RocmDevice,
-    a_storage: &RocmStorage,
-    b_storage: &RocmStorage,
-    out_storage: &RocmStorage,
-    m: usize,
-    n: usize,
-    k: usize,
-    is_m: bool,
-) -> Result<bool> {
-    use crate::device::compute::gemv_dispatch_table::{variant_for_k, GemvVariant};
-    let tag = if is_m { "iq1m" } else { "iq1s" };
-    let env_switch = if is_m { "GRIM_IQ1M_DOT4" } else { "GRIM_IQ1S_DOT4" };
-    let dot_disabled = matches!(
-        std::env::var("GRIM_DOT_GEMV").as_deref(),
-        Ok("0" | "false" | "off")
-    );
-    if dot_disabled || !dev.is_dot4_arch || m == 0 || m > 2 || k % 256 != 0 {
-        return Ok(false);
-    }
-    let env_off = matches!(
-        std::env::var(env_switch).as_deref(),
-        Ok("0" | "false" | "off")
-    );
-    let env_on = matches!(
-        std::env::var(env_switch).as_deref(),
-        Ok("1" | "true" | "on")
-    );
-    // IQ1 blocks are 256 elements (k % 256 == 0 is required above).
-    let table_on = variant_for_k(dev.gcn_arch(), tag, m, n, k, 256) != GemvVariant::Plain;
-    // Measured on gfx1201 (n=4096, k=4096): rows_r2 beats the fused-dequant
-    // default at M=2 (iq1s 0.105 vs 0.137 ms, iq1m 0.102 vs 0.149 ms), while
-    // the fused path still wins at M=4-8 and the MMQ engine from M=16. So M=2
-    // is the only default-on point.
-    let default_on = m == 2;
-    if !(env_on || table_on || (default_on && !env_off)) {
-        return Ok(false);
-    }
-    if b_storage.is_released() {
-        return Ok(false);
-    }
-    let a_f32 = a_storage.dtype().arith == ArithType::F32
-        && matches!(a_storage.dtype().storage, DTypeStorage::Native);
-    let a_prequant = a_storage.dtype().arith == ArithType::U8;
-    if !a_f32 && !a_prequant {
-        return Ok(false);
-    }
-    let q81_bytes = (k / 32) * 36 * m;
-    let shape = Shape::new(vec![q81_bytes]);
-    let mut buf_guard = dev.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
-    let need_alloc = match buf_guard.as_ref() {
-        Some(s) => s.bytes < q81_bytes,
-        None => true,
-    };
-    if need_alloc {
-        *buf_guard = Some(RocmStorage::alloc_gpu(
-            &shape,
-            DType {
-                arith: ArithType::U8,
-                storage: DTypeStorage::Native,
-            },
-            &dev.allocator,
-            dev.ordinal,
-        )?);
-    }
-    let act_q81 = buf_guard
-        .as_ref()
-        .ok_or_else(|| Error::Backend("iq1_dot4: act_q81 scratch is None".into()))?;
-    if a_prequant {
-        if is_m {
-            dev.launch_dot4_iq1m_q81_gemv(a_storage, b_storage, out_storage, m, n, k)?;
-        } else {
-            dev.launch_dot4_iq1s_q81_gemv(a_storage, b_storage, out_storage, m, n, k)?;
-        }
-        return Ok(true);
-    }
-    let cache_on = !dev.is_capturing()
-        && !matches!(
-            std::env::var("GRIM_EAGER_Q81_CACHE").as_deref(),
-            Ok("0" | "false" | "off")
-        );
-    let mut tag = dev.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
-    let want_tag = (a_storage.uid, m, k);
-    if !cache_on || *tag != want_tag {
-        if matches!(
-            std::env::var("GRIM_Q81_CHECK_NONFINITE").as_deref(),
-            Ok("1" | "true" | "on")
-        ) && !dev.is_capturing()
-        {
-            let flag = RocmStorage::alloc_gpu(
-                &Shape::new(vec![1]),
-                DType::U32,
-                &dev.allocator,
-                dev.ordinal,
-            )?;
-            dev.launch_quantize_q8_1_checked(a_storage, act_q81, &flag, m, k)?;
-            dev.synchronize();
-            let raw = flag.copy_to_host()?;
-            if raw.len() >= 4 && u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0 {
-                return Err(Error::Backend(
-                    "grim_quantize_q8_1_checked: non-finite (NaN/Inf) activation detected".into(),
-                ));
-            }
-        } else {
-            let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
-            fence_act_quant(dev, q_stream);
-        }
-        *tag = want_tag;
-    }
-    drop(tag);
-    if is_m {
-        dev.launch_dot4_iq1m_q81_gemv(act_q81, b_storage, out_storage, m, n, k)?;
-    } else {
-        dev.launch_dot4_iq1s_q81_gemv(act_q81, b_storage, out_storage, m, n, k)?;
-    }
-    Ok(true)
 }
 
 /// Whether a quantized GEMM may use the f16-WMMA matrix-core path.
@@ -3595,8 +3137,8 @@ pub(crate) fn kquant_dot4_ok_for(n: usize) -> bool {
 
 pub(crate) fn decode_w4a4_enabled() -> bool {
     std::env::var("GRIM_DECODE_W4A4")
-        .map(|v| v != "0" && v != "false" && v != "off")
-        .unwrap_or(true)
+        .map(|v| v == "1" || v == "true" || v == "on")
+        .unwrap_or(false)
 }
 
 pub(crate) fn exact_decode_gemv() -> bool {

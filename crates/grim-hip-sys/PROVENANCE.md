@@ -33,11 +33,14 @@ Apache-2.0 — both license texts ship in this directory.
 * `dynamic`: missing runtime = panic on the first HIP call; use
   `grim_hip_sys::is_available()` for a graceful probe. Off by default.
 
-## Consumers
+## cubecl-hip compat binding
 
-`grim-backend-rocm` is the only consumer: it routes every HIP call through
-these bindings (`crates/grim-backend-rocm/src/device/handles.rs`). The former
-cubecl-hip runtime fork (`grim-cl-hip`) that also consumed them was removed.
-The crates.io `cubecl-hip-sys` 7.2 file does not compile against ROCm 7.16
-headers (bindgen renamed the enum consts), so it never enters the graph.
+`crates/grim-cl-hip` (package `cubecl-hip` 0.10.0) deps
+`cubecl-hip-sys = { path = "../grim-hip-sys", package = "grim-hip-sys" }` —
+a Cargo dep-rename, so its vendored `cubecl_hip_sys::…` import paths resolve
+to these ROCm 7.16 bindings. The root `[patch.crates-io] cubecl-hip` entry
+binds upstream consumers to the vendored crate. This replaces the deleted
+`crates/cubecl-hip-sys` re-export shim: the crates.io `cubecl-hip-sys` 7.2
+file does not compile against ROCm 7.16 headers (bindgen renamed the enum
+consts), so it never enters the graph.
 

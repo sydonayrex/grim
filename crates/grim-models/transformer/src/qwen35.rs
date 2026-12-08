@@ -226,23 +226,6 @@ pub struct Qwen35LayerCache {
     /// token before any arithmetic happens.
     #[doc(hidden)]
     pub ssm_state_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
-    /// GDN gate fusion (launch-count lever): ONE Q4_K bank `[z|alpha|beta] x
-    /// hidden` built once per layer on the first prefill chunk, so the three
-    /// gate projections run as a single GEMM. `None` = unfused (original
-    /// three-forward path). Row order z-first so z is a contiguous prefix.
-    #[doc(hidden)]
-    pub gdn_gates_fused: Option<std::sync::Arc<dyn grim_tensor::BackendStorage>>,
-    #[doc(hidden)]
-    pub gdn_gates_z_rows: usize,
-    #[doc(hidden)]
-    pub gdn_gates_ab_rows: usize,
-    /// WS3 Target B: optional `T`-slot device ring for O(1) speculative KDA rollback
-    /// (`GRIM_RECURRENT_RING=1`, VRAM-budget gated).
-    #[doc(hidden)]
-    pub ssm_state_ring_dev: Option<(
-        Box<dyn grim_tensor::BackendStorage>,
-        grim_backend_rocm::kernels::recurrent_ring::DeviceStateRing,
-    )>,
     /// T2 KV bridge: the post-RoPE K/V of the most recent prefill chunk,
     /// stashed so `Qwen35::forward` can append it to the shared paged store
     /// AFTER the layer loop (the session's model-state and KV borrows cannot
@@ -291,11 +274,7 @@ impl Clone for Qwen35LayerCache {
             block_table: None,
             conv_state_dev: None,
             ssm_state_dev: None,
-            ssm_state_ring_dev: None,
             bridge_kv: None,
-            gdn_gates_fused: None,
-            gdn_gates_z_rows: 0,
-            gdn_gates_ab_rows: 0,
         }
     }
 }
@@ -329,11 +308,7 @@ impl Qwen35LayerCache {
             block_table: None,
             conv_state_dev: None,
             ssm_state_dev: None,
-            ssm_state_ring_dev: None,
             bridge_kv: None,
-            gdn_gates_fused: None,
-            gdn_gates_z_rows: 0,
-            gdn_gates_ab_rows: 0,
         }
     }
 }
@@ -958,6 +933,16 @@ impl Qwen35Block {
         positions: &[u32],
         cache: &mut Qwen35LayerCache,
     ) -> Result<Tensor> {
+        self.forward_with_loop_loras(x, positions, cache, None)
+    }
+
+    pub fn forward_with_loop_loras(
+        &self,
+        x: &Tensor,
+        positions: &[u32],
+        cache: &mut Qwen35LayerCache,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+    ) -> Result<Tensor> {
         let seq_len = positions.len();
         let device = x.device().clone();
         // WI-2 lossless fallback: run the verify window's rows as separate M=1
@@ -1142,7 +1127,13 @@ impl Qwen35Block {
                             // row boundaries and scrambles Q itself, not just the gate.
                             let (q_dev, q_gate) = match self.wq.as_ref() {
                                 Some(wq) => {
-                                    let full = wq.forward(&x_normed_t)?.to_vec_f32()?;
+                                    let full_t = apply_loop_lora_if(
+                                        pass_loras,
+                                        grim_loops::LoopLoraTarget::AttnQ,
+                                        &x_normed_t,
+                                        wq.forward(&x_normed_t)?,
+                                    )?;
+                                    let full = full_t.to_vec_f32()?;
                                     let wide = full.len() / seq_len.max(1);
                                     let mut q_rows = vec![0.0f32; seq_len * q_dim];
                                     let mut gate_rows = vec![0.0f32; seq_len * q_dim];
@@ -1189,7 +1180,16 @@ impl Qwen35Block {
                                 ),
                             };
                             let k_dev_t = match self.wk.as_ref() {
-                                Some(wk) => exact(wk.forward(&x_normed_t)?, seq_len, kv_dim)?,
+                                Some(wk) => exact(
+                                    apply_loop_lora_if(
+                                        pass_loras,
+                                        grim_loops::LoopLoraTarget::AttnK,
+                                        &x_normed_t,
+                                        wk.forward(&x_normed_t)?,
+                                    )?,
+                                    seq_len,
+                                    kv_dim,
+                                )?,
                                 None => Tensor::new(
                                     dev.zeros(&Shape::new(vec![seq_len, kv_dim]), DType::F32)?
                                         .into(),
@@ -1200,7 +1200,16 @@ impl Qwen35Block {
                                 ),
                             };
                             let v_dev_t = match self.wv.as_ref() {
-                                Some(wv) => exact(wv.forward(&x_normed_t)?, seq_len, kv_dim)?,
+                                Some(wv) => exact(
+                                    apply_loop_lora_if(
+                                        pass_loras,
+                                        grim_loops::LoopLoraTarget::AttnV,
+                                        &x_normed_t,
+                                        wv.forward(&x_normed_t)?,
+                                    )?,
+                                    seq_len,
+                                    kv_dim,
+                                )?,
                                 None => Tensor::new(
                                     dev.zeros(&Shape::new(vec![seq_len, kv_dim]), DType::F32)?
                                         .into(),
@@ -1835,8 +1844,14 @@ impl Qwen35Block {
             // the conv and recurrent state in VRAM across tokens; it declines
             // (without touching state) for prefill or any missing weight, in
             // which case the host reference runs instead.
-            let on_device =
-                gated_delta_net_forward_d2d(self, cache, &x_normed, seq_len, branch_width)?;
+            let on_device = gated_delta_net_forward_d2d(
+                self,
+                cache,
+                &x_normed,
+                seq_len,
+                branch_width,
+                pass_loras,
+            )?;
             match on_device {
                 Some(t) => branch_dev = Some(t),
                 None => {
@@ -1847,6 +1862,7 @@ impl Qwen35Block {
                         &mut out_branch,
                         seq_len,
                         branch_width,
+                        pass_loras,
                     )?;
                     // Prefill→decode handoff: the D2D decode step reads the
                     // device state buffers — publish the just-advanced host
@@ -1943,11 +1959,17 @@ impl Qwen35Block {
                 .unwrap_or_else(|_| branch_tensor.clone())
         };
         let proj_out = if let Some(ref wo) = self.wo {
-            linear_forward_verify(wo, &branch_tensor, seq_len, self.hidden_size)?
+            let base = linear_forward_verify(wo, &branch_tensor, seq_len, self.hidden_size)?;
+            apply_loop_lora_if(
+                pass_loras,
+                grim_loops::LoopLoraTarget::AttnO,
+                &branch_tensor,
+                base,
+            )?
         } else if let Some(ref out_proj) = self.ssm_out {
             // WI-2: M=2 projection sums differently from M=1 decode. Keep the
             // verify window bit-identical by running this projection row-wise.
-            if rowwise_op_enabled("out_proj", seq_len) {
+            let base = if rowwise_op_enabled("out_proj", seq_len) {
                 let dev_b = pick_device_for_tensor(&branch_tensor);
                 let rows = branch_tensor.shape().elem_count()
                     / branch_tensor.shape().dims().last().copied().unwrap_or(1);
@@ -1955,7 +1977,13 @@ impl Qwen35Block {
                 linear_rowwise_into_2d(&dev_b, out_proj, &branch_tensor, rows, out_dim)?
             } else {
                 out_proj.forward(&branch_tensor)?
-            }
+            };
+            apply_loop_lora_if(
+                pass_loras,
+                grim_loops::LoopLoraTarget::GdnOut,
+                &branch_tensor,
+                base,
+            )?
         } else {
             branch_tensor
         };
@@ -2189,10 +2217,22 @@ impl Qwen35Block {
                     linear_forward_verify_op(&self.ffn_up, &h_normed_t, seq_len, self.intermediate_size, "ffn")?,
                 ),
             };
+            let up = apply_loop_lora_if(
+                pass_loras,
+                grim_loops::LoopLoraTarget::MlpUp,
+                &h_normed_t,
+                up,
+            )?;
             let act = grim_nn::modules::silu_mul_on_device(&gate, &up)?;
             let act_t = crate::decode_graph::hadamard_transform_tensor(&act, self.layer_idx, "ffn.down")
                 .unwrap_or_else(|_| act.clone());
             let out = linear_forward_verify_op(&self.ffn_down, &act_t, seq_len, self.hidden_size, "ffn")?;
+            let out = apply_loop_lora_if(
+                pass_loras,
+                grim_loops::LoopLoraTarget::MlpDown,
+                &act_t,
+                out,
+            )?;
             (gate, up, out)
         };
         if ttft_detail {
@@ -2779,6 +2819,20 @@ fn qwen35_nextn_resident_bytes(ws: &WeightSource<'_>, idx: usize, convert_gsq_rc
 
 // Full Model
 
+fn apply_loop_lora_if(
+    pass_loras: Option<&grim_loops::LayerLoraBank>,
+    target: grim_loops::LoopLoraTarget,
+    x: &Tensor,
+    base_out: Tensor,
+) -> Result<Tensor> {
+    if let Some(bank) = pass_loras {
+        if let Some(slice) = bank.get(target) {
+            return slice.apply_onto(x, &base_out);
+        }
+    }
+    Ok(base_out)
+}
+
 pub struct Qwen35 {
     pub cfg: Qwen35Config,
     pub device: Device,
@@ -2792,6 +2846,9 @@ pub struct Qwen35 {
     pub hadamard_plan: Option<crate::decode_graph::HadamardPlan>,
     /// Optional native MTP/nextn block loaded from checkpoint (M0). Not used by trunk.
     pub nextn: Option<Qwen35Nextn>,
+    /// Optional retrofitted recurrent-depth loop adapter (`grim-loops`).
+    /// `None` => standard single-pass trunk.
+    pub loop_adapter: Option<Arc<grim_loops::LoadedLoopAdapter>>,
 }
 
 /// Phase A: Immutable, refcounted storage for a single device-resident recurrent
@@ -4167,7 +4224,76 @@ impl Qwen35 {
             output,
             hadamard_plan: None,
             nextn,
+            loop_adapter: None,
         })
+    }
+
+    /// Number of virtual cache slots for this model (`num_layers` when unlooped,
+    /// `total_virtual_slots()` when a loop adapter is attached).
+    pub fn effective_slot_count(&self) -> usize {
+        self.loop_adapter
+            .as_ref()
+            .map(|a| a.cfg.total_virtual_slots(self.blocks.len()))
+            .unwrap_or(self.blocks.len())
+    }
+
+    /// Owning device for each virtual cache slot.
+    pub fn slot_layer_devices(&self) -> Vec<Device> {
+        if let Some(adapter) = self.loop_adapter.as_ref() {
+            adapter
+                .cfg
+                .slot_to_physical(self.blocks.len())
+                .into_iter()
+                .map(|phys| self.blocks[phys].device.clone())
+                .collect()
+        } else {
+            self.blocks.iter().map(|b| b.device.clone()).collect()
+        }
+    }
+
+    /// Attach a loaded `grim-loops` adapter to this `Qwen35` model.
+    ///
+    /// Validates layer topology, pre-permutes `self_attn.q_proj` LoRA `B` rows
+    /// with the exact `attn_q_perm` permutation used when loading `wq`, and
+    /// uploads all pre-folded LoRA slices and cross-pass mixers to their owning
+    /// layer devices.
+    pub fn attach_loop_adapter(&mut self, mut adapter: grim_loops::LoadedLoopAdapter) -> Result<()> {
+        adapter.cfg.validate(
+            self.blocks.len(),
+            self.cfg.full_attention_interval.max(1),
+        )?;
+        let layer_devices: Vec<Device> = self.blocks.iter().map(|b| b.device.clone()).collect();
+        let head_dim = self.cfg.head_dim;
+        let n_heads = self.cfg.num_heads;
+        let q_dim = n_heads * head_dim;
+        let attn_q_perm_template: Vec<usize> = {
+            let mut perm = Vec::with_capacity(2 * q_dim);
+            for h in 0..n_heads {
+                let base = h * 2 * head_dim;
+                for d in 0..head_dim {
+                    perm.push(base + d);
+                }
+            }
+            for h in 0..n_heads {
+                let base = h * 2 * head_dim + head_dim;
+                for d in 0..head_dim {
+                    perm.push(base + d);
+                }
+            }
+            perm
+        };
+        let is_full_attn: Vec<bool> = self.blocks.iter().map(|b| b.is_full_attention).collect();
+        adapter.bind_to_devices(&layer_devices, |layer_idx, target| {
+            if target == grim_loops::LoopLoraTarget::AttnQ
+                && is_full_attn.get(layer_idx).copied().unwrap_or(false)
+            {
+                Some(attn_q_perm_template.clone())
+            } else {
+                None
+            }
+        })?;
+        self.loop_adapter = Some(Arc::new(adapter));
+        Ok(())
     }
 
     /// Construct a `LayerGroupRegistry` representing the model's heterogeneous layer layouts.
@@ -4334,14 +4460,85 @@ impl Qwen35 {
     }
 }
 
+impl grim_loops::LoopableBackbone for Qwen35 {
+    fn num_physical_layers(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn macro_block_stride(&self) -> usize {
+        self.cfg.full_attention_interval.max(1)
+    }
+
+    fn stream_layout(&self) -> grim_loops::StreamLayout {
+        grim_loops::StreamLayout {
+            hc_count: 1,
+            hidden_size: self.cfg.hidden_size,
+        }
+    }
+
+    fn layer_device(&self, physical_layer: usize) -> &Device {
+        &self.blocks[physical_layer].device
+    }
+
+    fn ensure_virtual_cache_slots(
+        &self,
+        session: &mut dyn SessionT,
+        slot_to_physical: &[usize],
+    ) -> Result<()> {
+        let needed = slot_to_physical.len();
+        let needs_resize = session
+            .model_state()
+            .and_then(|s| s.downcast_ref::<Vec<Qwen35LayerCache>>())
+            .map(|c| c.len() < needed)
+            .unwrap_or(true);
+        if needs_resize {
+            let fresh: Vec<Qwen35LayerCache> = (0..needed)
+                .map(|_| Qwen35LayerCache::new(&self.cfg))
+                .collect();
+            session.set_model_state(Box::new(fresh));
+        }
+        Ok(())
+    }
+
+    fn run_layer(
+        &self,
+        physical_layer: usize,
+        cache_slot: usize,
+        hidden: &Tensor,
+        positions: &[u32],
+        session: &mut dyn SessionT,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+    ) -> Result<Tensor> {
+        let caches = session
+            .model_state_mut()
+            .and_then(|s| s.downcast_mut::<Vec<Qwen35LayerCache>>())
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend(
+                    "Qwen35::run_layer: session.model_state must be Vec<Qwen35LayerCache>".into(),
+                )
+            })?;
+        let block = &self.blocks[physical_layer];
+        block.forward_with_loop_loras(
+            hidden,
+            positions,
+            &mut caches[cache_slot],
+            pass_loras,
+        )
+    }
+}
+
 impl CausalLm for Qwen35 {
+    fn num_layers_hint(&self) -> Option<usize> {
+        Some(self.effective_slot_count())
+    }
+
     fn new_session(&self) -> Box<dyn SessionT> {
-        let caches: Vec<Qwen35LayerCache> = (0..self.blocks.len())
+        let caches: Vec<Qwen35LayerCache> = (0..self.effective_slot_count())
             .map(|_| Qwen35LayerCache::new(&self.cfg))
             .collect();
         let mut session = Inner::new(self.device.clone());
         session.set_model_state(Box::new(caches));
-        let layer_devices: Vec<Device> = self.blocks.iter().map(|b| b.device.clone()).collect();
+        let layer_devices = self.slot_layer_devices();
         // M2: return a session capable of recurrent snapshot/restore.
         Box::new(Qwen35Session::new(session, layer_devices))
     }
@@ -4352,8 +4549,7 @@ impl CausalLm for Qwen35 {
         // checkpoint into a session that has not run yet (the hooks dispatch
         // needs a model-state payload to write into).
         if session.recurrent_hooks().is_none() {
-            let layer_devices: Vec<Device> =
-                self.blocks.iter().map(|b| b.device.clone()).collect();
+            let layer_devices = self.slot_layer_devices();
             let nextn_cache = self
                 .nextn
                 .as_ref()
@@ -4364,7 +4560,7 @@ impl CausalLm for Qwen35 {
             }));
         }
         if session.model_state().is_none() {
-            let caches: Vec<Qwen35LayerCache> = (0..self.blocks.len())
+            let caches: Vec<Qwen35LayerCache> = (0..self.effective_slot_count())
                 .map(|_| Qwen35LayerCache::new(&self.cfg))
                 .collect();
             session.set_model_state(Box::new(caches));
@@ -4485,8 +4681,7 @@ impl CausalLm for Qwen35 {
         // engine's model-agnostic `Inner` session can snapshot and restore the
         // GDN+conv state without a Qwen35-specific session type.
         if session.recurrent_hooks().is_none() {
-            let layer_devices: Vec<Device> =
-                self.blocks.iter().map(|b| b.device.clone()).collect();
+            let layer_devices = self.slot_layer_devices();
             let nextn_cache = self
                 .nextn
                 .as_ref()
@@ -4498,7 +4693,7 @@ impl CausalLm for Qwen35 {
         }
 
         if session.model_state().is_none() {
-            let fresh: Vec<Qwen35LayerCache> = (0..self.blocks.len())
+            let fresh: Vec<Qwen35LayerCache> = (0..self.effective_slot_count())
                 .map(|_| Qwen35LayerCache::new(&self.cfg))
                 .collect();
             session.set_model_state(Box::new(fresh));
@@ -4566,15 +4761,6 @@ impl CausalLm for Qwen35 {
                 }
             }
         }
-
-        let caches = session
-            .model_state_mut()
-            .and_then(|s| s.downcast_mut::<Vec<Qwen35LayerCache>>())
-            .ok_or_else(|| {
-                grim_core::error::Error::Backend(
-                    "Qwen35::forward: session.model_state must be Vec<Qwen35LayerCache>".into(),
-                )
-            })?;
 
         // Per-layer trace, off by default. A device page fault kills the
         // process with no stack, so the only way to learn which layer faulted
@@ -4681,19 +4867,35 @@ impl CausalLm for Qwen35 {
         // state at the same position, independent of what this window computes.
         if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
             if !dir.is_empty() {
-                use std::io::Write as _;
-                let pos = positions_vec.first().copied().unwrap_or(0);
-                let line = qwen35_state_hash_line(&caches, pos as usize);
-                let fname = format!("{dir}/state_hash_s{seq_len}_pre_p{pos:06}.txt");
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&fname)
+                if let Some(caches) = session
+                    .model_state()
+                    .and_then(|s| s.downcast_ref::<Vec<Qwen35LayerCache>>())
                 {
-                    let _ = writeln!(f, "{line}");
+                    use std::io::Write as _;
+                    let pos = positions_vec.first().copied().unwrap_or(0);
+                    let line = qwen35_state_hash_line(caches, pos as usize);
+                    let fname = format!("{dir}/state_hash_s{seq_len}_pre_p{pos:06}.txt");
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&fname)
+                    {
+                        let _ = writeln!(f, "{line}");
+                    }
                 }
             }
         }
+        if let Some(adapter) = self.loop_adapter.as_ref() {
+            h = grim_loops::LoopRunner::run_trunk(self, adapter, h, &positions_vec, session, None)?;
+        } else {
+        let caches = session
+            .model_state_mut()
+            .and_then(|s| s.downcast_mut::<Vec<Qwen35LayerCache>>())
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend(
+                    "Qwen35::forward: session.model_state must be Vec<Qwen35LayerCache>".into(),
+                )
+            })?;
         for (i, block) in self.blocks.iter().enumerate() {
             if h.device() != &block.device {
                 let tp0 = if ttft_prof {
@@ -4851,6 +5053,7 @@ impl CausalLm for Qwen35 {
                     }
                 }
             }
+        }
         }
         if let Some(t0) = ttft_t0 {
             let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -5354,6 +5557,7 @@ fn gated_delta_net_forward(
     out_branch: &mut [f32],
     seq_len: usize,
     branch_width: usize,
+    pass_loras: Option<&grim_loops::LayerLoraBank>,
 ) -> Result<()> {
     let n_val_heads = blk.cfg_ssm_num_value_heads();
     let n_key_heads = blk.cfg_ssm_num_key_heads();
@@ -5379,14 +5583,25 @@ fn gated_delta_net_forward(
     let x_normed_t = crate::decode_graph::hadamard_transform_tensor(x_normed, blk.layer_idx, "kda.attn_qkv")
         .unwrap_or_else(|_| x_normed.clone());
 
-    let qkv = qkv_lin.forward(&x_normed_t)?;
+    let qkv = apply_loop_lora_if(
+        pass_loras,
+        grim_loops::LoopLoraTarget::GdnInQkv,
+        &x_normed_t,
+        qkv_lin.forward(&x_normed_t)?,
+    )?;
     let qkv_vec = qkv.to_vec_f32()?;
     let per_tok = qkv_vec.len() / seq_len.max(1);
 
     // alpha / beta -> one scalar per value head per token.
     let mut alpha = vec![0.0f32; n_val_heads * seq_len];
     if let Some(ref al) = blk.ssm_alpha {
-        let v = al.forward(x_normed)?.to_vec_f32()?;
+        let v_t = apply_loop_lora_if(
+            pass_loras,
+            grim_loops::LoopLoraTarget::GdnInA,
+            x_normed,
+            al.forward(x_normed)?,
+        )?;
+        let v = v_t.to_vec_f32()?;
         let stride = v.len() / seq_len.max(1);
         for t in 0..seq_len {
             for h in 0..n_val_heads.min(stride) {
@@ -5398,7 +5613,13 @@ fn gated_delta_net_forward(
     // It is a per-value-head gate in (0,1), not a raw projection.
     let mut beta = vec![0.0f32; n_val_heads * seq_len];
     if let Some(ref bl) = blk.ssm_beta {
-        let v = bl.forward(x_normed)?.to_vec_f32()?;
+        let v_t = apply_loop_lora_if(
+            pass_loras,
+            grim_loops::LoopLoraTarget::GdnInB,
+            x_normed,
+            bl.forward(x_normed)?,
+        )?;
+        let v = v_t.to_vec_f32()?;
         let stride = v.len() / seq_len.max(1);
         for t in 0..seq_len {
             for h in 0..n_val_heads.min(stride) {
@@ -5925,181 +6146,13 @@ fn linear_rowwise_into_2d(
     ))
 }
 
-/// GDN gate fusion (launch-count lever): ONE Q4_K GEMM `[z|alpha|beta] x hidden`
-/// replaces the three separate gate projections. The bank is built once per
-/// layer-cache (D2D row-concat of the three packed banks — rows are quantized
-/// independently, so byte-concat IS a valid packed matrix) and cached in
-/// `Qwen35LayerCache`. z is placed FIRST so its output is a contiguous prefix;
-/// alpha/beta are contiguous flat ranges afterward, split via `narrow_rows`
-/// (3 small copies replace 2 full GEMMs + 2 q8_1 quantizes). Returns None
-/// when fusion does not apply (non-Q4K banks, bias present, or
-/// `GRIM_GDN_GATE_FUSE=0`), and the caller falls back to the original path.
-/// The rowwise verify window never takes this path (checked by the caller).
-#[allow(clippy::too_many_arguments)]
-fn gdn_gates_fused_forward(
-    cache: &mut Qwen35LayerCache,
-    dev: &std::sync::Arc<dyn grim_tensor::backend::BackendDevice>,
-    device: &Device,
-    gate_lin: &Linear,
-    alpha_lin: &Linear,
-    beta_lin: &Linear,
-    x: &Tensor,
-    seq_len: usize,
-    value_dim: usize,
-    n_val_heads: usize,
-) -> Result<Option<(Tensor, Tensor, Tensor)>> {
-    if std::env::var("GRIM_GDN_GATE_FUSE").as_deref() == Ok("0") {
-        return Ok(None);
-    }
-    if cache.gdn_gates_fused.is_none() {
-        let q4k = |l: &Linear| {
-            matches!(
-                l.weight.dtype().storage,
-                Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q4K)
-            )
-        };
-        let f32_bank = |l: &Linear| {
-            l.weight.dtype().arith == ArithType::F32
-                && l.weight.dtype().storage == Storage::Native
-        };
-        let ab_rows = alpha_lin.weight.shape().dims()[0];
-        let same_bias_free = gate_lin.bias.is_none()
-            && alpha_lin.bias.is_none()
-            && beta_lin.bias.is_none();
-        let same_hidden =
-            gate_lin.weight.shape().dims()[1] == alpha_lin.weight.shape().dims()[1]
-                && beta_lin.weight.shape().dims()[1] == alpha_lin.weight.shape().dims()[1]
-                && beta_lin.weight.shape().dims()[0] == ab_rows;
-        if !same_bias_free || !same_hidden {
-            return Ok(None);
-        }
-        // HIP seam rule: build the fused bank on the GATE WEIGHT's device —
-        // layers 41-64 live on rocm:1 while x_normed may report the model
-        // device (rocm:0); a bank on the wrong ordinal makes the first launch
-        // fail with 901 (invalid device pointer) and wedges the capture.
-        let ordinal = match gate_lin.weight.device() {
-            Device::Rocm(o) => *o,
-            _ => return Ok(None),
-        };
-        let dev_shared = grim_backend_rocm::RocmDevice::shared(ordinal);
-        // Two fusion tiers, both launching fewer GEMMs than the 3-forward path:
-        // - all-Q4K (requires GRIM_SSM_AB_F32=0 at load): 3 -> 1, z-first so
-        //   z is a contiguous prefix.
-        // - default F32 alpha/beta: the gate PAIR fuses 3 -> 2 (z keeps its
-        //   own Q4_K GEMM; the gate coefficients stay full-precision by
-        //   design, so upcasting/requantizing z or them is not on the table).
-        if q4k(gate_lin) && q4k(alpha_lin) && q4k(beta_lin) {
-            let fused = dev_shared
-                .build_fused_q4k_row_concat(&[
-                    gate_lin.weight.storage().as_ref(),
-                    alpha_lin.weight.storage().as_ref(),
-                    beta_lin.weight.storage().as_ref(),
-                ])
-                .map_err(|e| {
-                    grim_core::error::Error::Backend(format!("gdn gate fusion build: {e}"))
-                })?;
-            cache.gdn_gates_z_rows = gate_lin.weight.shape().dims()[0];
-            cache.gdn_gates_ab_rows = ab_rows;
-            cache.gdn_gates_fused = Some(std::sync::Arc::new(fused));
-        } else if f32_bank(alpha_lin) && f32_bank(beta_lin) {
-            let fused = dev_shared
-                .build_fused_row_concat_f32(&[
-                    alpha_lin.weight.storage().as_ref(),
-                    beta_lin.weight.storage().as_ref(),
-                ])
-                .map_err(|e| {
-                    grim_core::error::Error::Backend(format!("gdn gate fusion build: {e}"))
-                })?;
-            cache.gdn_gates_z_rows = 0; // z NOT fused: separate Q4_K GEMM
-            cache.gdn_gates_ab_rows = ab_rows;
-            cache.gdn_gates_fused = Some(std::sync::Arc::new(fused));
-        } else {
-            return Ok(None);
-        }
-    }
-    let z_rows = cache.gdn_gates_z_rows;
-    let ab_rows = cache.gdn_gates_ab_rows;
-    let fused_storage = cache
-        .gdn_gates_fused
-        .as_ref()
-        .ok_or_else(|| grim_core::error::Error::Backend("gdn gate fusion: bank vanished".into()))?
-        .clone();
-    let ab_total_rows = 2 * ab_rows;
-    let fused_w = Tensor::new(
-        fused_storage,
-        Shape::new(vec![ab_total_rows, x.shape().dims()[1]]),
-        DType {
-            arith: ArithType::F32,
-            storage: Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q4K),
-        },
-        QuantProvenance::GrimNative,
-        device.clone(),
-    );
-    let fused_lin = Linear::from_tensor(fused_w, None);
-    let fo = fused_lin.forward(x)?;
-    // z: fused 3->1 mode puts z first as a contiguous prefix; F32-pair mode
-    // (z_rows == 0) keeps z on its own Q4_K GEMM.
-    let z = if z_rows > 0 {
-        let (z_s, _) = dev.narrow_rows(
-            fo.storage().as_ref(),
-            0,
-            seq_len,
-            value_dim,
-            &Shape::new(vec![seq_len, value_dim]),
-        )?;
-        Tensor::new(
-            Arc::from(z_s),
-            Shape::new(vec![seq_len, value_dim]),
-            DType::F32,
-            QuantProvenance::GrimNative,
-            device.clone(),
-        )
-    } else {
-        gate_lin.forward(x)?
-    };
-    // alpha/beta: contiguous flat ranges after the (optional) z block, viewed
-    // as rows of width n_val_heads.
-    let a_start = if z_rows > 0 {
-        seq_len * (z_rows / n_val_heads)
-    } else {
-        0
-    };
-    let (alpha_s, _) = dev.narrow_rows(
-        fo.storage().as_ref(),
-        a_start,
-        seq_len,
-        n_val_heads,
-        &Shape::new(vec![seq_len, n_val_heads]),
-    )?;
-    let (beta_s, _) = dev.narrow_rows(
-        fo.storage().as_ref(),
-        a_start + seq_len,
-        seq_len,
-        n_val_heads,
-        &Shape::new(vec![seq_len, n_val_heads]),
-    )?;
-    let mk = |b: Box<dyn grim_tensor::backend::BackendStorage>, shape: Shape| {
-        Tensor::new(
-            Arc::from(b),
-            shape,
-            DType::F32,
-            QuantProvenance::GrimNative,
-            device.clone(),
-        )
-    };
-    Ok(Some((
-        z,
-        mk(alpha_s, Shape::new(vec![seq_len, n_val_heads])),
-        mk(beta_s, Shape::new(vec![seq_len, n_val_heads])),
-    )))
-}
-
 fn gated_delta_net_forward_d2d(
     blk: &Qwen35Block,
     cache: &mut Qwen35LayerCache,
     x_normed: &Tensor,
     seq_len: usize,
     branch_width: usize,
+    pass_loras: Option<&grim_loops::LayerLoraBank>,
 ) -> Result<Option<Tensor>> {
     // Accelerators only.
     if x_normed.device().is_cpu() {
@@ -6120,18 +6173,8 @@ fn gated_delta_net_forward_d2d(
             );
         }
     }
-    // TEMP discriminator: `GRIM_QWEN_KDA_D2D=0` forces every recurrent layer
-    // down the host reference loop, exactly as `GRIM_QWEN_ATTN_D2D=0` does for
-    // attention. If step-0 logprobs change with this set, the device KDA path
-    // carries the prefill divergence; if byte-identical, it does not.
-    static KDA_D2D_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *KDA_D2D_DISABLED.get_or_init(|| {
-        matches!(
-            std::env::var("GRIM_QWEN_KDA_D2D").as_deref(),
-            Ok("0" | "false" | "off" | "no")
-        )
-    }) {
-        d2d_decline!("kda: GRIM_QWEN_KDA_D2D is set to a disabling value");
+    if grim_backend_rocm::device::device_recurrent::GdnDebugFlags::get().force_host {
+        d2d_decline!("kda: GRIM_GDN_DEBUG=force_host requested CPU reference");
     }
     let n_val_heads = blk.cfg_ssm_num_value_heads();
     let n_key_heads = blk.cfg_ssm_num_key_heads();
@@ -6222,7 +6265,12 @@ fn gated_delta_net_forward_d2d(
     let x_normed_t = crate::decode_graph::hadamard_transform_tensor(x_normed, blk.layer_idx, "kda.attn_qkv")
         .unwrap_or_else(|_| x_normed.clone());
 
-    let qkv = qkv_lin.forward(&x_normed_t)?;
+    let qkv = apply_loop_lora_if(
+        pass_loras,
+        grim_loops::LoopLoraTarget::GdnInQkv,
+        &x_normed_t,
+        qkv_lin.forward(&x_normed_t)?,
+    )?;
     if qkv.device() != x_normed.device() {
         d2d_decline!("kda: attn_qkv projection landed on a different device than its input");
     }
@@ -6239,35 +6287,34 @@ fn gated_delta_net_forward_d2d(
     // GEMV. Measured at layer 1 with bit-identical x_normed: alpha differed by
     // 2.4e-6 and beta by 3.0e-6. Use the row-wise path for the verify window
     // so both shapes produce the same bits.
-    let (alpha, beta, z) = if rowwise_op_enabled("alpha", seq_len) && head_dim <= 1024 {
-        // WI-2: the row-wise verify path must stay bit-identical to the M=1
-        // decode GEMV — gate fusion is deliberately NOT applied here.
+    let (alpha_base, beta_base) = if rowwise_op_enabled("alpha", seq_len) && head_dim <= 1024 {
         (
             linear_rowwise_into_2d(&dev, alpha_lin, x_normed, seq_len, n_val_heads)?,
             linear_rowwise_into_2d(&dev, beta_lin, x_normed, seq_len, n_val_heads)?,
-            gate_lin.forward(&x_normed_t)?,
         )
-    } else if let Some((fz, fa, fb)) = gdn_gates_fused_forward(
-        cache,
-        &dev,
-        x_normed.device(),
-        gate_lin,
-        alpha_lin,
-        beta_lin,
-        &x_normed_t,
-        seq_len,
-        value_dim,
-        n_val_heads,
-    )? {
-        // Fused: one Q4_K GEMM [z|alpha|beta] x hidden (launch-count lever).
-        (fa, fb, fz)
     } else {
         (
             alpha_lin.forward(x_normed)?,
             beta_lin.forward(x_normed)?,
-            gate_lin.forward(&x_normed_t)?,
         )
     };
+    let alpha = apply_loop_lora_if(
+        pass_loras,
+        grim_loops::LoopLoraTarget::GdnInA,
+        x_normed,
+        alpha_base,
+    )?;
+    let beta = apply_loop_lora_if(
+        pass_loras,
+        grim_loops::LoopLoraTarget::GdnInB,
+        x_normed,
+        beta_base,
+    )?;
+    // z is the KDA output gate. `attn_gate` is loaded at
+    // `q_dim.max(value_dim)` because the same tensor serves both layer types;
+    // the op reads the leading `value_dim` elements, which is the same slice
+    // the host path reaches through `z_stride`.
+    let z = gate_lin.forward(&x_normed_t)?;
 
     // EAGER-PROBE: layer-0 KDA intermediates for the graph-vs-eager diff
     // (gated like the state dump in the model forward loop).
@@ -6912,6 +6959,7 @@ fn gated_delta_net_forward_d2d(
                 &mut host_branch,
                 seq_len,
                 branch_width,
+                pass_loras,
             );
             // The host run advanced the host mirror by this token; hand the
             // post-step mirrors back (device buffers stay authoritative for
@@ -8960,7 +9008,8 @@ pub(crate) fn kv_arena_dtype_for(format: grim_backend_rocm::KvArenaFormat) -> DT
         | F::K8V4
         | F::Kv4
         | F::Kv5
-        | F::Kv6 => DType {
+        | F::Kv6
+        | F::Fp4 => DType {
             arith: ArithType::U8,
             storage: Storage::Native,
         },
@@ -9006,6 +9055,7 @@ pub(crate) fn kv_arena_head_extent(
         F::Kv4 => 4 + (head_dim * 4).div_ceil(8),
         F::Kv5 => 4 + (head_dim * 5).div_ceil(8),
         F::Kv6 => 4 + (head_dim * 6).div_ceil(8),
+        F::Fp4 => head_dim.div_ceil(32) * 20,
     }
 }
 
@@ -9037,6 +9087,7 @@ pub(crate) fn kv_arena_bytes_per_kv_elem(format: grim_backend_rocm::KvArenaForma
         F::Kv4 => 36.0 / 64.0,
         F::Kv5 => 44.0 / 64.0,
         F::Kv6 => 52.0 / 64.0,
+        F::Fp4 => 20.0 / 32.0,
     }
 }
 
@@ -9059,7 +9110,8 @@ pub(crate) fn kv_arena_row_scale_bytes(
         | F::K8V4
         | F::Kv4
         | F::Kv5
-        | F::Kv6 => 0,
+        | F::Kv6
+        | F::Fp4 => 0,
     }
 }
 
@@ -11191,6 +11243,7 @@ mod tests {
             output: Linear::from_tensor(dummy, None),
             hadamard_plan: None,
             nextn: None,
+            loop_adapter: None,
         };
         let reg = qwen.layer_registry();
         let kv_layers_count = (0..8)
@@ -12520,6 +12573,7 @@ mod kv_eviction_tests {
             output: Linear::from_tensor(dummy, None),
             hadamard_plan: None,
             nextn: None,
+            loop_adapter: None,
         };
         assert!(!model.has_mtp());
         assert_eq!(model.mtp_depth(), 0);

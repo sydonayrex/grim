@@ -62,15 +62,45 @@ pub struct HsacoKernelCache {
     entries: RwLock<HashMap<String, (PathBuf, SystemTime, String)>>,
 }
 
+/// Resolve persistent HSACO cache directory so compiled GPU kernels survive reboots.
+/// Precedence: `GRIM_HSACO_CACHE_DIR` -> `$XDG_CACHE_HOME/grim/hsaco_cache` ->
+/// `$HOME/.cache/grim/hsaco_cache` -> `<tmp>/grim_hsaco_cache`.
+pub(crate) fn default_hsaco_cache_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("GRIM_HSACO_CACHE_DIR") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("grim").join("hsaco_cache");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".cache").join("grim").join("hsaco_cache");
+        }
+    }
+    std::env::temp_dir().join("grim_hsaco_cache")
+}
+
+/// Extract `(kernel_name, arch_suffix)` from a `grim_<kernel_name>_gfx...` cache key
+/// so all `extern "C"` kernels compiled from the same monolithic TU share ONE `.hsaco`
+/// per `(arch_suffix, toolchain, source_hash)` (~5 MB total, 1 compile instead of 100+).
+fn split_shared_tu_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("grim_")?;
+    let gfx_pos = rest.rfind("_gfx")?;
+    let kname = &rest[..gfx_pos];
+    let arch_suffix = &rest[gfx_pos + 1..];
+    if kname.is_empty() || arch_suffix.is_empty() {
+        return None;
+    }
+    Some((kname, arch_suffix))
+}
+
 impl HsacoKernelCache {
     pub fn new() -> Self {
-        let cache_dir = std::env::var("GRIM_HSACO_CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                let mut dir = std::env::temp_dir();
-                dir.push("grim_hsaco_cache");
-                dir
-            });
+        let cache_dir = default_hsaco_cache_dir();
 
         if !cache_dir.exists() {
             let _ = fs::create_dir_all(&cache_dir);
@@ -122,12 +152,28 @@ impl HsacoKernelCache {
         if let Some(hit) = self.get_cached_kernel(key) {
             return Some(hit);
         }
-        let stem = format!(
-            "{}_{}_{:016x}",
-            key,
-            crate::device::jit_cache::toolchain_fingerprint(),
-            source_hash
-        );
+        let tc = crate::device::jit_cache::toolchain_fingerprint();
+        // Fast path: shared monolithic TU `.hsaco` per `(arch_suffix, toolchain, source_hash)`.
+        // All `extern "C"` kernels in the same TU live inside the single compiled code object.
+        if let Some((kname, arch_suffix)) = split_shared_tu_key(key) {
+            let shared_path = self
+                .cache_dir
+                .join(format!("tu_{arch_suffix}_{tc}_{source_hash:016x}.hsaco"));
+            if let Ok(meta) = fs::metadata(&shared_path) {
+                if meta.len() > 0 {
+                    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    self.entries
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            key.to_string(),
+                            (shared_path.clone(), modified, kname.to_string()),
+                        );
+                    return Some((shared_path, kname.to_string()));
+                }
+            }
+        }
+        let stem = format!("{}_{}_{:016x}", key, tc, source_hash);
         let cache_path = self.cache_dir.join(format!("{stem}.hsaco"));
         let sidecar = self.cache_dir.join(format!("{stem}.lowered"));
         let bytes = fs::read(&cache_path).ok()?;
@@ -158,15 +204,15 @@ impl HsacoKernelCache {
         lowered_name: &str,
     ) -> Result<PathBuf> {
         let hash = seahash::hash(source.as_bytes());
-        // A code object compiled by a previous ROCm/HIPRTC build can fault in `hipModuleLoad` after a driver upgrade.
-        // Keep versions separate even when source and GPU target are unchanged.
-        let cache_key = format!(
-            "{}_{}_{:016x}.hsaco",
-            key,
-            crate::device::jit_cache::toolchain_fingerprint(),
-            hash
-        );
-        let cache_path = self.cache_dir.join(&cache_key);
+        let tc = crate::device::jit_cache::toolchain_fingerprint();
+        // Share ONE `.hsaco` per `(arch_suffix, toolchain, source_hash)` for `grim_*_gfx*` keys.
+        let cache_path = if let Some((_kname, arch_suffix)) = split_shared_tu_key(key) {
+            self.cache_dir
+                .join(format!("tu_{arch_suffix}_{tc}_{hash:016x}.hsaco"))
+        } else {
+            self.cache_dir
+                .join(format!("{}_{}_{:016x}.hsaco", key, tc, hash))
+        };
 
         let _ = fs::create_dir_all(&self.cache_dir);
         let tmp_path = self.cache_dir.join(format!(

@@ -2638,11 +2638,8 @@ fn shared_expert_tail(
 ) -> Result<Tensor> {
     match shared_expert {
         Some(shared) => {
-            let g = shared.gate.forward(x)?;
-            let u = shared.up.forward(x)?;
-            let act = grim_nn::modules::silu_mul_on_device(&g, &u)?;
-            grim_nn::modules::linear_add_residual_on_device(&shared.down, &act, &out)
-                .map_err(grim_core::error::Error::from)
+            let sh_out = expert_forward(shared, x)?;
+            grim_nn::modules::add_on_device(&out, &sh_out).map_err(grim_core::error::Error::from)
         }
         None => Ok(out),
     }

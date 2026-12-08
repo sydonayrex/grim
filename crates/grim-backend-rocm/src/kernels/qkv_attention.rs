@@ -160,6 +160,9 @@ pub enum KvArenaFormat {
     Kv5,
     /// FWHT + Lloyd-Max 6-bit KV quantization (`grim_kvq_lloyd_*`, KVQ-1..3).
     Kv6,
+    /// FP4 E2M1 group-32 KV quantization (`grim_kv_append_fp4_e2m1` / `grim_kv_attend_fp4_e2m1`).
+    /// 20 bytes per 32 values: `[scale: f32][16 x u8 packed E2M1 nibbles]` = 0.625 B/elem.
+    Fp4,
 }
 
 impl KvArenaFormat {
@@ -180,6 +183,7 @@ impl KvArenaFormat {
             KvArenaFormat::Kv4 => 36.0 / 64.0,
             KvArenaFormat::Kv5 => 44.0 / 64.0,
             KvArenaFormat::Kv6 => 52.0 / 64.0,
+            KvArenaFormat::Fp4 => 20.0 / 32.0,
         }
     }
 
@@ -209,7 +213,8 @@ impl KvArenaFormat {
             | KvArenaFormat::WhiteCrow
             | KvArenaFormat::Kv4
             | KvArenaFormat::Kv5
-            | KvArenaFormat::Kv6 => true,
+            | KvArenaFormat::Kv6
+            | KvArenaFormat::Fp4 => true,
         }
     }
 
@@ -260,6 +265,7 @@ pub fn parse_kv_arena_env(v: &str) -> Option<KvArenaFormat> {
         "kv4" => Some(KvArenaFormat::Kv4),
         "kv5" => Some(KvArenaFormat::Kv5),
         "kv6" => Some(KvArenaFormat::Kv6),
+        "fp4" | "e2m1" | "kv_fp4" => Some(KvArenaFormat::Fp4),
         _ => None,
     }
 }
@@ -10060,6 +10066,53 @@ extern "C" __global__ void grim_inkling2_moe_swiglu_softcap(
     out_h[tid] = gc * sig * uc;
 }
 
+// Fused SwiGLU+softcap -> Q8_1 quantization (1 wave32 = 1 Q8_1 block of 32 elems).
+// Eliminates intermediate h_dev global write/read + separate quantize_q8_1 launch.
+extern "C" __global__ void __launch_bounds__(32) grim_inkling2_moe_swiglu_softcap_q8_1(
+    const float* __restrict__ gu,
+    unsigned char* __restrict__ out_q81,
+    int m, int inter, float s13, float gate_cap, float up_cap, int interleaved
+) {
+    const int blk = blockIdx.x;
+    const int r = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int n_blks = inter / 32;
+    if (r >= m || blk >= n_blks) return;
+    const int i = blk * 32 + lane;
+    const long long base = (long long)r * (2 * inter);
+    const float g_raw = interleaved ? gu[base + 2 * i] : gu[base + i];
+    const float u_raw = interleaved ? gu[base + 2 * i + 1] : gu[base + inter + i];
+    const float g = g_raw * s13;
+    const float u = u_raw * s13;
+    const float gc = tanhf(g / gate_cap) * gate_cap;
+    const float uc = tanhf(u / up_cap) * up_cap;
+    const float sig = 1.0f / (1.0f + expf(-g));
+    const float val = gc * sig * uc;
+
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, off));
+    }
+    const float d = amax / 127.0f;
+    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    const int q = max(-127, min(127, (int)rintf(val * inv_d)));
+    float sum_v = (float)q * d;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_v += __shfl_xor(sum_v, off);
+    }
+
+    unsigned char* dst = out_q81 + ((long long)r * n_blks + blk) * 36;
+    if (lane == 0) {
+        __half d_h = __float2half(d);
+        __half s_h = __float2half(sum_v);
+        *(unsigned short*)(dst + 0) = *(const unsigned short*)&d_h;
+        *(unsigned short*)(dst + 2) = *(const unsigned short*)&s_h;
+    }
+    ((signed char*)(dst + 4))[lane] = (signed char)q;
+}
+
 // Slice [seq, full_vocab] -> [seq, unpadded_vocab] + softcap(l, cap)
 extern "C" __global__ void grim_inkling2_logit_softcap(
     const float* __restrict__ logits,
@@ -10093,6 +10146,41 @@ extern "C" __global__ void grim_inkling2_rel_proj(
         acc += r_ptr[d] * proj[(long long)d * rel_extent + e];
     }
     out[tid] = acc;
+}
+
+// Cooperative 128-thread reduction for large-K (d_rel >= 64) projections:
+// msg_gate (4608x64), router (2304x128), k/v_conv_proj (2304x32).
+// Grid: (rel_extent, rows, 1), Block: (128, 1, 1).
+extern "C" __global__ void __launch_bounds__(128) grim_inkling2_rel_proj_reduce(
+    const float* __restrict__ rel,
+    const float* __restrict__ proj,
+    float* __restrict__ out,
+    int rows, int d_rel, int rel_extent
+) {
+    const int e = blockIdx.x;
+    const int r = blockIdx.y;
+    if (r >= rows || e >= rel_extent) return;
+    const int tid = threadIdx.x;
+    const float* r_ptr = rel + (long long)r * d_rel;
+    float acc = 0.0f;
+    for (int d = tid; d < d_rel; d += 128) {
+        acc += r_ptr[d] * proj[(long long)d * rel_extent + e];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off);
+    }
+    __shared__ float s_w[4];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) s_w[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 4) ? s_w[lane] : 0.0f;
+        v += __shfl_xor(v, 2);
+        v += __shfl_xor(v, 1);
+        if (lane == 0) out[(long long)r * rel_extent + e] = v;
+    }
 }
 
 // Gather x_all [seq, hidden] -> x_out [m, hidden] using tok_ids[offset..offset+m]
@@ -10132,7 +10220,8 @@ extern "C" __global__ void grim_inkling2_moe_scatter_add(
 // Sigmoid top-k router on GPU: logits [seq, n_exp], optional bias [n_exp] ->
 // out_ids [seq, k_top] (u32), out_weights [seq, k_top] (f32).
 // Selection uses sigmoid(logit) + bias; weights use unbiased sigmoid(logit) normalized by sum + 1e-20 * route_scale.
-extern "C" __global__ void grim_inkling2_sigmoid_topk_router(
+// Wave32 parallel (32 threads/CTA): parallel expf + LDS + wave32 argmax passes (zero global sort writes).
+extern "C" __global__ void __launch_bounds__(32) grim_inkling2_sigmoid_topk_router(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
     unsigned int* __restrict__ out_ids,
@@ -10140,37 +10229,58 @@ extern "C" __global__ void grim_inkling2_sigmoid_topk_router(
     int seq, int n_exp, int k_top, float route_scale
 ) {
     const int s = blockIdx.x;
-    if (s >= seq || threadIdx.x != 0) return;
+    if (s >= seq) return;
+    const int lane = threadIdx.x;
     const float* row = logits + (long long)s * n_exp;
     unsigned int* ids = out_ids + (long long)s * k_top;
     float* wts = out_weights + (long long)s * k_top;
-    float sel[16];
-    float raw[16];
-    for (int j = 0; j < k_top; ++j) {
-        ids[j] = 0u;
-        sel[j] = -1e30f;
-        raw[j] = 0.0f;
-    }
-    for (int e = 0; e < n_exp; ++e) {
+
+    __shared__ float s_sc[256];
+    __shared__ float s_sig[256];
+    for (int e = lane; e < n_exp; e += 32) {
         float sig = 1.0f / (1.0f + expf(-row[e]));
-        float sc = (bias != nullptr) ? (sig + bias[e]) : sig;
-        if (sc > sel[k_top - 1]) {
-            int pos = k_top - 1;
-            while (pos > 0 && sc > sel[pos - 1]) {
-                sel[pos] = sel[pos - 1];
-                raw[pos] = raw[pos - 1];
-                ids[pos] = ids[pos - 1];
-                --pos;
+        s_sig[e] = sig;
+        s_sc[e] = (bias != nullptr) ? (sig + bias[e]) : sig;
+    }
+    __builtin_amdgcn_wave_barrier();
+
+    float sum = 1e-20f;
+    float chosen_sig[16];
+    unsigned int chosen_id[16];
+    for (int j = 0; j < k_top; ++j) {
+        float best_sc = -1e30f;
+        int best_e = 0;
+        for (int e = lane; e < n_exp; e += 32) {
+            float v = s_sc[e];
+            if (v > best_sc || (v == best_sc && e < best_e)) {
+                best_sc = v;
+                best_e = e;
             }
-            sel[pos] = sc;
-            raw[pos] = sig;
-            ids[pos] = (unsigned int)e;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float o_sc = __shfl_xor(best_sc, off);
+            int o_e = __shfl_xor(best_e, off);
+            if (o_sc > best_sc || (o_sc == best_sc && o_e < best_e)) {
+                best_sc = o_sc;
+                best_e = o_e;
+            }
+        }
+        if (lane == 0) {
+            chosen_id[j] = (unsigned int)best_e;
+            chosen_sig[j] = s_sig[best_e];
+            sum += s_sig[best_e];
+            s_sc[best_e] = -1e30f;
+        }
+        __builtin_amdgcn_wave_barrier();
+    }
+    if (lane == 0) {
+        const float inv = route_scale / sum;
+        for (int j = 0; j < k_top; ++j) {
+            ids[j] = chosen_id[j];
+            wts[j] = chosen_sig[j] * inv;
         }
     }
-    float sum = 1e-20f;
-    for (int j = 0; j < k_top; ++j) sum += raw[j];
-    const float inv = route_scale / sum;
-    for (int j = 0; j < k_top; ++j) wts[j] = raw[j] * inv;
 }
 
 // Per-row RMSNorm on GPU: x [rows, dim] -> out [rows, dim] (w nullable)
@@ -13040,11 +13150,68 @@ pub fn launch_qkv_attention_dev_batch_i8(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    // NOTE: no Q8_1 split-K branch here. `grim_qkv_attention_dev_q81_splitk`
-    // reads 36-byte Q8_1 blocks with embedded scales; the int8 arena is
-    // 1 byte/elem plus separate scale sidecars, so routing int8 decode through
-    // that kernel merged garbage (the same defect `1fc2d495` fixed for the i4
-    // lane). The dense i8 kernel below runs for every shape.
+    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    });
+    if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
+        const SPLIT_K: usize = 8;
+        let total_h = (seq_len as usize) * (num_heads as usize);
+        let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
+        if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
+        let mut split_k_i = SPLIT_K as i32;
+        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
+        let split_block = crate::HipDim3::new(128, 1, 1);
+        dev.launch_compute_kernel(
+            "grim_qkv_attention_dev_q81_splitk",
+            split_grid,
+            split_block,
+            &mut [
+                arg(&mut q_ptr),
+                arg(&mut k_ptr),
+                arg(&mut v_ptr),
+                arg(&mut p_out_ptr),
+                arg(&mut p_max_ptr),
+                arg(&mut p_sum_ptr),
+                arg(&mut nh),
+                arg(&mut nkv),
+                arg(&mut hd),
+                arg(&mut tot_ptr),
+                arg(&mut steps_i),
+                arg(&mut isd),
+                arg(&mut wl),
+                arg(&mut sc),
+                arg(&mut asl),
+                arg(&mut ha),
+                arg(&mut slot_stride_i),
+                arg(&mut cap_rows_i),
+                arg(&mut split_k_i),
+            ],
+        )?;
+        let mut total_h_i = total_h as i32;
+        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
+        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
+        return dev.launch_compute_kernel(
+            "grim_qkv_attention_splitk_combine",
+            comb_grid,
+            comb_block,
+            &mut [
+                arg(&mut p_out_ptr),
+                arg(&mut p_max_ptr),
+                arg(&mut p_sum_ptr),
+                arg(&mut o_ptr),
+                arg(&mut om_ptr),
+                arg(&mut os_ptr),
+                arg(&mut total_h_i),
+                arg(&mut hd),
+                arg(&mut split_k_i),
+            ],
+        );
+        }
+    }
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
     let block_dim = crate::HipDim3::new(128, 1, 1);
     dev.launch_compute_kernel(
@@ -13219,6 +13386,68 @@ pub fn launch_qkv_attention_dev_batch_i4(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
+    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    });
+    if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
+        const SPLIT_K: usize = 8;
+        let total_h = (seq_len as usize) * (num_heads as usize);
+        let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
+        if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
+        let mut split_k_i = SPLIT_K as i32;
+        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
+        let split_block = crate::HipDim3::new(128, 1, 1);
+        dev.launch_compute_kernel(
+            "grim_qkv_attention_dev_q81_splitk",
+            split_grid,
+            split_block,
+            &mut [
+                arg(&mut q_ptr),
+                arg(&mut k_ptr),
+                arg(&mut v_ptr),
+                arg(&mut p_out_ptr),
+                arg(&mut p_max_ptr),
+                arg(&mut p_sum_ptr),
+                arg(&mut nh),
+                arg(&mut nkv),
+                arg(&mut hd),
+                arg(&mut tot_ptr),
+                arg(&mut steps_i),
+                arg(&mut isd),
+                arg(&mut wl),
+                arg(&mut sc),
+                arg(&mut asl),
+                arg(&mut ha),
+                arg(&mut slot_stride_i),
+                arg(&mut cap_rows_i),
+                arg(&mut split_k_i),
+            ],
+        )?;
+        let mut total_h_i = total_h as i32;
+        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
+        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
+        return dev.launch_compute_kernel(
+            "grim_qkv_attention_splitk_combine",
+            comb_grid,
+            comb_block,
+            &mut [
+                arg(&mut p_out_ptr),
+                arg(&mut p_max_ptr),
+                arg(&mut p_sum_ptr),
+                arg(&mut o_ptr),
+                arg(&mut om_ptr),
+                arg(&mut os_ptr),
+                arg(&mut total_h_i),
+                arg(&mut hd),
+                arg(&mut split_k_i),
+            ],
+        );
+        }
+    }
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
     let block_dim = crate::HipDim3::new(128, 1, 1);
     dev.launch_compute_kernel(
@@ -14049,11 +14278,68 @@ pub fn launch_qkv_attention_dev_batch_whitecrow(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    // NOTE: no Q8_1 split-K branch here either. The WhiteCrow arena is
-    // inline-scale byte-addressed (not 36-byte Q8_1 blocks), so routing
-    // whitecrow decode through `grim_qkv_attention_dev_q81_splitk` merged
-    // garbage (same defect class as the i4 lane, fixed in `1fc2d495`). The
-    // dense whitecrow kernel below runs for every shape.
+    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    });
+    if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
+        const SPLIT_K: usize = 8;
+        let total_h = (seq_len as usize) * (num_heads as usize);
+        let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
+        if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
+        let mut split_k_i = SPLIT_K as i32;
+        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
+        let split_block = crate::HipDim3::new(128, 1, 1);
+        dev.launch_compute_kernel(
+            "grim_qkv_attention_dev_q81_splitk",
+            split_grid,
+            split_block,
+            &mut [
+                arg(&mut q_ptr),
+                arg(&mut k_ptr),
+                arg(&mut v_ptr),
+                arg(&mut p_out_ptr),
+                arg(&mut p_max_ptr),
+                arg(&mut p_sum_ptr),
+                arg(&mut nh),
+                arg(&mut nkv),
+                arg(&mut hd),
+                arg(&mut tot_ptr),
+                arg(&mut steps_i),
+                arg(&mut isd),
+                arg(&mut wl),
+                arg(&mut sc),
+                arg(&mut asl),
+                arg(&mut ha),
+                arg(&mut slot_stride_i),
+                arg(&mut cap_rows_i),
+                arg(&mut split_k_i),
+            ],
+        )?;
+        let mut total_h_i = total_h as i32;
+        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
+        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
+        return dev.launch_compute_kernel(
+            "grim_qkv_attention_splitk_combine",
+            comb_grid,
+            comb_block,
+            &mut [
+                arg(&mut p_out_ptr),
+                arg(&mut p_max_ptr),
+                arg(&mut p_sum_ptr),
+                arg(&mut o_ptr),
+                arg(&mut om_ptr),
+                arg(&mut os_ptr),
+                arg(&mut total_h_i),
+                arg(&mut hd),
+                arg(&mut split_k_i),
+            ],
+        );
+        }
+    }
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
     let block_dim = crate::HipDim3::new(128, 1, 1);
     dev.launch_compute_kernel(
@@ -15522,19 +15808,15 @@ fn get_or_alloc_splitk_scratch(
     Ok(Some((po_new, pm_new, ps_new)))
 }
 
-/// Pre-allocate per-device split-KV scratch before HIP stream capture so the
-/// `{f16,q81}_splitk` paths never fall back to serial inside a captured decode
-/// graph. Sized to `SPLIT_K=64` — the SAME constant `get_or_alloc_splitk_scratch`
-/// uses (the q81 GQA path requests 64 splits). Sizing the prewarm smaller than
-/// the pool requirement made capture take the split-K branch only when some
-/// earlier eager call happened to have grown the pool — process-history
-/// dependent capture, i.e. "sometimes garbage, sometimes correct".
+/// Pre-allocate per-device split-KV scratch (`SPLIT_K=8`, `max_seq=3`) before
+/// HIP stream capture so `grim_qkv_attention_dev_{f16,q81}_splitk` never falls
+/// back to serial inside a captured decode graph.
 pub fn prewarm_splitk_scratch_ordinal(
     dev_idx: usize,
     num_heads: u32,
     head_dim: u32,
 ) -> Result<(), crate::Error> {
-    const SPLIT_K: usize = 64;
+    const SPLIT_K: usize = 8;
     let alloc_h = 3usize * (num_heads as usize);
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();

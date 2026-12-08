@@ -1,20 +1,5 @@
 //! Charon WMMA / tensor-core grouped forward (WI-Charon-2).
 //! The v2 plan confirms `charon.rs`'s existing kernels are scalar per-thread FMA loops (verified by kernel-body.
-//!
-//! REFERENCE ONLY - NOT SELECTABLE. The kernel here is correct but wasteful: it
-//! runs one full 16x16x16 mma per scalar dot product (only `acc.x[0]` is read)
-//! and keeps a 4096-float per-thread activation array. Large-group prefill is
-//! served by the segment GEMM pipeline at the model layer
-//! (`moe_dequant_gemm_prefill_into`, which reuses the real WMMA/MMQ/tile
-//! dispatch), and `grouped_dispatch_entry` no longer routes any variant here.
-//! A genuine in-kernel WMMA MoE needs the act-materialization decision
-//! (activated intermediate in LDS with bounded token tiles, or in scratch) made
-//! with a benchmark first. That benchmark (tests/moe_wmma_design_ab.rs,
-//! gfx1201, 16 tokens, hidden=inter=4096) measures gate/up 1.30 ms, down
-//! 0.62 ms and a 256 KiB act copy 0.005 ms: keeping act in LDS forces gate/up
-//! to be recomputed hidden/(warps*16) times (32-128x), so it is 42-166 ms
-//! against 1.92 ms for the scratch design - the LDS variant is dominated
-//! 22-83x. Any future in-kernel WMMA MoE must materialize act in scratch.
 
 // `charon_wmma` exposes only the `KERNEL_SOURCE` literal and pure Rust unit tests asserting JIT-discoverability / sorted-routing contract / SiLU math - no host helpers
 // returning `Result`, so no `grim_tensor::error` import is needed (keeping the import would trip the workspace `unused_imports = "deny"` gate, see root `Cargo.toml` `[workspace.lints]`).

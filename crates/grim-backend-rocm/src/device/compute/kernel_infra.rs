@@ -987,11 +987,7 @@ impl RocmDevice {
             m: dims.m as usize,
             n: dims.n as usize,
             k: dims.k as usize,
-                    cu_count: None,
-            quant: None,
-            token_bucket: None,
-            occupancy_class: None,
-};
+        };
         let config = crate::autotune::AutotuneConfig {
             block_dim: winner.threads,
             tile_kv: winner.block_k,
@@ -1026,11 +1022,7 @@ impl RocmDevice {
             m,
             n,
             k,
-                    cu_count: None,
-            quant: None,
-            token_bucket: None,
-            occupancy_class: None,
-};
+        };
         let split_k = autotuner.lookup(key)?.split_k;
         (split_k > 1).then_some(split_k)
     }
@@ -1073,11 +1065,7 @@ impl RocmDevice {
             m: dims.m as usize,
             n: dims.n as usize,
             k: dims.k as usize,
-                    cu_count: None,
-            quant: None,
-            token_bucket: None,
-            occupancy_class: None,
-};
+        };
 
         // 1. Hot path: in-memory table hit.
         {
@@ -1511,8 +1499,10 @@ impl RocmDevice {
                     hipModuleUnload(module);
                 }
                 return Err(Error::Backend(format!(
-                    "hipModuleGetFunction failed: {}",
-                    res
+                    "hipModuleGetFunction failed: {} for entry={:?} (path={})",
+                    res,
+                    entry_c.to_string_lossy(),
+                    path.display()
                 )));
             }
             self.module_load_count.fetch_add(1, Ordering::SeqCst);
@@ -1688,24 +1678,5 @@ pub fn kernel_route_snapshot() -> Vec<(String, u64)> {
 pub fn reset_kernel_route_counters() {
     if let Ok(mut m) = route_counters().write() {
         m.clear();
-    }
-}
-
-impl RocmDevice {
-    /// Public read access to the persisted MoE autotune keys (tests/gates).
-    pub fn autotune_moe_keys(&self) -> Vec<crate::autotune::MoeKernelKey> {
-        match self.autotuner.lock() {
-            Ok(t) => t.list_moe_keys(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// Public lookup of one tuned MoE config (tests/gates).
-    pub fn autotune_moe_lookup(
-        &self,
-        key: &crate::autotune::MoeKernelKey,
-    ) -> Option<crate::autotune::AutotuneConfig> {
-        let t = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
-        t.lookup_moe(key)
     }
 }

@@ -7,16 +7,10 @@ use grim_backend_cpu::cpu_tensor;
 use grim_core::error::Result;
 use grim_tensor::{Shape, Tensor};
 
-/// Returns `true` when `GRIM_MOE_EXPERT_MAJOR` is truthy (`1` or `true`).
-#[inline]
-pub fn moe_expert_major_enabled() -> bool {
-    std::env::var("GRIM_MOE_EXPERT_MAJOR")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+/// Expert-major MoE prefill grouping is compile-time enabled (no env var required).
+#[inline(always)]
+pub const fn moe_expert_major_enabled() -> bool {
+    true
 }
 
 /// Host routing oracle matching `Qwen38MoeBlock::forward`:
@@ -149,16 +143,24 @@ where
     Ok(out_vec)
 }
 
-/// Returns `true` when `GRIM_MOE_DEVICE_ROUTER` is truthy (`1` or `true`).
-#[inline]
-pub fn moe_device_router_enabled() -> bool {
-    std::env::var("GRIM_MOE_DEVICE_ROUTER")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+/// Device top-k MoE router is compile-time enabled on GPU (no env var required).
+#[inline(always)]
+pub const fn moe_device_router_enabled() -> bool {
+    true
+}
+
+struct RouterScratch {
+    tok_st: Box<dyn grim_tensor::BackendStorage>,
+    exp_st: Box<dyn grim_tensor::BackendStorage>,
+    w_st: Box<dyn grim_tensor::BackendStorage>,
+    packed_st: Box<dyn grim_tensor::BackendStorage>,
+}
+
+fn router_scratch_pool() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, usize), RouterScratch>> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, usize), RouterScratch>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Device top-k router for Flash-Next (`seq_len == 1`) using `moe_route_topk_on_device`
@@ -190,28 +192,53 @@ pub fn route_topk_flash_next_on_device(
         })?;
 
     let k = top_k.min(num_experts);
-    let u32_dt = grim_tensor::DType {
-        arith: grim_tensor::ArithType::U32,
-        storage: grim_tensor::dtype::Storage::Native,
+    let mut pool = router_scratch_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let scratch = match pool.entry((ordinal, k)) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let u32_dt = grim_tensor::DType {
+                arith: grim_tensor::ArithType::U32,
+                storage: grim_tensor::dtype::Storage::Native,
+            };
+            let shape_k = Shape::new(vec![k]);
+            let shape_2k = Shape::new(vec![2 * k]);
+            use grim_tensor::CoreTensorOps;
+            let tok_st = dev.zeros(&shape_k, u32_dt.clone())?;
+            let exp_st = dev.zeros(&shape_k, u32_dt.clone())?;
+            let w_st = dev.zeros(&shape_k, grim_tensor::DType::F32)?;
+            let packed_st = dev.zeros(&shape_2k, u32_dt)?;
+            e.insert(RouterScratch {
+                tok_st,
+                exp_st,
+                w_st,
+                packed_st,
+            })
+        }
     };
-    let shape_k = Shape::new(vec![k]);
-    use grim_tensor::CoreTensorOps;
-    let tok_st = dev.zeros(&shape_k, u32_dt.clone())?;
-    let exp_st = dev.zeros(&shape_k, u32_dt)?;
-    let w_st = dev.zeros(&shape_k, grim_tensor::DType::F32)?;
 
-    let tok_rocm = tok_st
+    let tok_rocm = scratch
+        .tok_st
         .as_any()
         .downcast_ref::<grim_backend_rocm::RocmStorage>()
         .ok_or_else(|| grim_core::error::Error::Backend("tok_st not RocmStorage".into()))?;
-    let exp_rocm = exp_st
+    let exp_rocm = scratch
+        .exp_st
         .as_any()
         .downcast_ref::<grim_backend_rocm::RocmStorage>()
         .ok_or_else(|| grim_core::error::Error::Backend("exp_st not RocmStorage".into()))?;
-    let w_rocm = w_st
+    let w_rocm = scratch
+        .w_st
         .as_any()
         .downcast_ref::<grim_backend_rocm::RocmStorage>()
         .ok_or_else(|| grim_core::error::Error::Backend("w_st not RocmStorage".into()))?;
+
+    let packed_rocm = scratch
+        .packed_st
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("packed_st not RocmStorage".into()))?;
 
     dev.moe_route_topk_on_device(
         l_rocm,
@@ -225,19 +252,21 @@ pub fn route_topk_flash_next_on_device(
         0,
         false,
     )?;
+    dev.pack_router_topk_into(exp_rocm, w_rocm, packed_rocm, k, routed_scaling_factor)?;
     dev.synchronize();
 
-    let exp_bytes = exp_rocm.copy_to_host()?;
-    let w_bytes = w_rocm.copy_to_host()?;
-    probe::record_d2h(ProbeStage::Router, exp_bytes.len() + w_bytes.len());
+    // Single packed D2H copy of `[exp_ids[k] | scaled_weights[k]]`.
+    let packed_bytes = packed_rocm.copy_to_host()?;
+    probe::record_d2h(ProbeStage::Router, packed_bytes.len());
 
+    let (exp_bytes, w_bytes) = packed_bytes.split_at(k * 4);
     let ids: Vec<usize> = exp_bytes
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
         .collect();
     let weights: Vec<f32> = w_bytes
         .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * routed_scaling_factor)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     Ok((ids, weights))
 }

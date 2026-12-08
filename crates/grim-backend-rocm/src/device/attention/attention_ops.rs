@@ -838,11 +838,7 @@ impl AttentionOps for RocmDevice {
             m: config.num_heads,
             n: config.head_dim,
             k: kv_seq_len.clamp(1, 1 << 16),
-                    cu_count: None,
-            quant: None,
-            token_bucket: None,
-            occupancy_class: None,
-};
+        };
         let mut tuned_block_dim: Option<u32> = None;
         if let Ok(tuner) = self.autotuner.lock() {
             if let Some(cfg) = tuner.lookup(key) {
@@ -3210,14 +3206,23 @@ impl RocmDevice {
         let mut rr = rows as i32;
         let mut dr = d_rel as i32;
         let mut re = rel_extent as i32;
-        let (grid, block) = linear_launch(rows * rel_extent);
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-        let stream = self.launch_compute_kernel(
-            "grim_inkling2_rel_proj",
-            grid,
-            block,
-            &mut [arg(&mut rptr), arg(&mut pptr), arg(&mut optr), arg(&mut rr), arg(&mut dr), arg(&mut re)],
-        )?;
+        let stream = if d_rel >= 64 {
+            self.launch_compute_kernel(
+                "grim_inkling2_rel_proj_reduce",
+                crate::HipDim3::new(rel_extent as u32, rows as u32, 1),
+                crate::HipDim3::new(128, 1, 1),
+                &mut [arg(&mut rptr), arg(&mut pptr), arg(&mut optr), arg(&mut rr), arg(&mut dr), arg(&mut re)],
+            )?
+        } else {
+            let (grid, block) = linear_launch(rows * rel_extent);
+            self.launch_compute_kernel(
+                "grim_inkling2_rel_proj",
+                grid,
+                block,
+                &mut [arg(&mut rptr), arg(&mut pptr), arg(&mut optr), arg(&mut rr), arg(&mut dr), arg(&mut re)],
+            )?
+        };
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
@@ -3329,7 +3334,7 @@ impl RocmDevice {
         let stream = self.launch_compute_kernel(
             "grim_inkling2_sigmoid_topk_router",
             crate::HipDim3::new(seq as u32, 1, 1),
-            crate::HipDim3::new(1, 1, 1),
+            crate::HipDim3::new(32, 1, 1),
             &mut [
                 arg(&mut lptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
                 arg(&mut seq_i), arg(&mut ne_i), arg(&mut kt_i), arg(&mut rs_f),
@@ -3372,6 +3377,93 @@ impl RocmDevice {
             "grim_dot4_iq4nl_q81_moe_grouped",
             crate::HipDim3::new(n.div_ceil(4) as u32, k_top as u32, 1),
             crate::HipDim3::new(32, 1, 1),
+            &mut [
+                arg(&mut aptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
+                arg(&mut mptr), arg(&mut optr),
+                arg(&mut kt_i), arg(&mut n_i), arg(&mut k_i),
+                arg(&mut ipe_i), arg(&mut sa_i), arg(&mut s2_f),
+            ],
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
+    /// Fused SwiGLU+softcap -> Q8_1 quantization (`grim_inkling2_moe_swiglu_softcap_q8_1`).
+    pub fn inkling2_moe_swiglu_softcap_q8_1(
+        &self,
+        gu: &dyn BackendStorage,
+        m: usize,
+        inter: usize,
+        s13: f32,
+        gate_cap: f32,
+        up_cap: f32,
+        interleaved: bool,
+    ) -> Result<Box<dyn BackendStorage>> {
+        let mut gptr = asr!(self, gu)?.device_ptr.ok_or_else(|| Error::Backend("swiglu_q81: gu ptr".into()))?;
+        let n_blks = inter / 32;
+        let q81_bytes = m * n_blks * 36;
+        let out_st = RocmStorage::alloc_gpu(
+            &Shape::new(vec![q81_bytes]),
+            grim_tensor::dtype::DType::U8,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = out_st.device_ptr.ok_or_else(|| Error::Backend("swiglu_q81: out ptr".into()))?;
+        let mut m_i = m as i32;
+        let mut inter_i = inter as i32;
+        let mut s13_f = s13;
+        let mut gc_f = gate_cap;
+        let mut uc_f = up_cap;
+        let mut il_i = if interleaved { 1i32 } else { 0i32 };
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        self.launch_compute_kernel(
+            "grim_inkling2_moe_swiglu_softcap_q8_1",
+            crate::HipDim3::new(n_blks as u32, m as u32, 1),
+            crate::HipDim3::new(32, 1, 1),
+            &mut [
+                arg(&mut gptr), arg(&mut optr),
+                arg(&mut m_i), arg(&mut inter_i),
+                arg(&mut s13_f), arg(&mut gc_f), arg(&mut uc_f), arg(&mut il_i),
+            ],
+        )?;
+        Ok(Box::new(out_st))
+    }
+
+    /// Unified grouped MoE GEMV launcher for any dot4 quant kernel
+    /// (`grim_dot4_{iq4nl,q80,q3k,q4k,q5k,q6k}_q81_moe_grouped`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_dot4_quant_q81_moe_grouped(
+        &self,
+        kernel_name: &str,
+        a_q81: &dyn BackendStorage,
+        b_bank: &dyn BackendStorage,
+        expert_ids: &dyn BackendStorage,
+        expert_weights: &dyn BackendStorage,
+        expert_map: &dyn BackendStorage,
+        out_buf: &dyn BackendStorage,
+        k_top: usize,
+        n: usize,
+        k: usize,
+        input_per_expert: bool,
+        scatter_add: bool,
+        s2: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let mut aptr = asr!(self, a_q81)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: a ptr".into()))?;
+        let mut bptr = asr!(self, b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: b ptr".into()))?;
+        let mut iptr = asr!(self, expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: ids ptr".into()))?;
+        let mut wptr = asr!(self, expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: wts ptr".into()))?;
+        let mut mptr = asr!(self, expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: map ptr".into()))?;
+        let mut optr = asr!(self, out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: out ptr".into()))?;
+        let mut kt_i = k_top as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut ipe_i = if input_per_expert { 1i32 } else { 0i32 };
+        let mut sa_i = if scatter_add { 1i32 } else { 0i32 };
+        let mut s2_f = s2;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            kernel_name,
+            crate::HipDim3::new(n.div_ceil(16) as u32, k_top as u32, 1),
+            crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut aptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
                 arg(&mut mptr), arg(&mut optr),
@@ -3514,7 +3606,7 @@ impl RocmDevice {
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             "grim_nvfp4_moe_grouped",
-            crate::HipDim3::new(n as u32, k_top as u32, 1),
+            crate::HipDim3::new((n as u32).div_ceil(4), k_top as u32, 1),
             crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut aptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),

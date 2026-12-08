@@ -134,6 +134,21 @@ enum Commands {
         /// Optional speculative draft model (EAGLE3 or small draft checkpoint).
         #[arg(long)]
         draft_model: Option<String>,
+        /// Optional retrofitted recurrent-depth loop adapter path (`.safetensors` + sidecar `.json`).
+        #[arg(long)]
+        loop_adapter: Option<String>,
+        /// Override recurrent loop pass count `T` (e.g. `1`, `2`, `3`).
+        #[arg(long)]
+        loop_passes: Option<usize>,
+        /// Override `LoopCD-Hidden` contrastive strength `omega` (`0.0` disables).
+        #[arg(long)]
+        loop_cd_omega: Option<f32>,
+        /// Override `LoopCD-Hidden` reference pass (`pass0` or `prev`).
+        #[arg(long)]
+        loop_cd_ref: Option<String>,
+        /// Run `T=1` control mode (non-confounded baseline with adapter loaded).
+        #[arg(long)]
+        loop_control_t1: bool,
         /// Enable lookahead speculative decoding.
         #[arg(long)]
         lookahead: bool,
@@ -180,6 +195,21 @@ enum Commands {
         /// Optional speculative draft model (EAGLE3 or small draft checkpoint).
         #[arg(long)]
         draft_model: Option<String>,
+        /// Optional retrofitted recurrent-depth loop adapter path (`.safetensors` + sidecar `.json`).
+        #[arg(long)]
+        loop_adapter: Option<String>,
+        /// Override recurrent loop pass count `T` (e.g. `1`, `2`, `3`).
+        #[arg(long)]
+        loop_passes: Option<usize>,
+        /// Override `LoopCD-Hidden` contrastive strength `omega` (`0.0` disables).
+        #[arg(long)]
+        loop_cd_omega: Option<f32>,
+        /// Override `LoopCD-Hidden` reference pass (`pass0` or `prev`).
+        #[arg(long)]
+        loop_cd_ref: Option<String>,
+        /// Run `T=1` control mode (non-confounded baseline with adapter loaded).
+        #[arg(long)]
+        loop_control_t1: bool,
         /// Enable lookahead speculative decoding.
         #[arg(long)]
         lookahead: bool,
@@ -1096,6 +1126,11 @@ async fn main() -> Result<()> {
         Commands::Serve {
             model,
             draft_model,
+            loop_adapter,
+            loop_passes,
+            loop_cd_omega,
+            loop_cd_ref,
+            loop_control_t1,
             lookahead,
             backend,
             address,
@@ -1117,6 +1152,31 @@ async fn main() -> Result<()> {
             if let Some(ref b) = backend {
                 unsafe {
                     std::env::set_var("GRIM_BACKEND", b);
+                }
+            }
+            if let Some(ref path) = loop_adapter {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_ADAPTER", path);
+                }
+            }
+            if let Some(passes) = loop_passes {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_PASSES", passes.to_string());
+                }
+            }
+            if let Some(omega) = loop_cd_omega {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_CD_OMEGA", omega.to_string());
+                }
+            }
+            if let Some(ref r) = loop_cd_ref {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_CD_REF", r);
+                }
+            }
+            if loop_control_t1 {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_CONTROL_T1", "1");
                 }
             }
             // Tensor-parallel launcher (Design A, one OS process per rank): this process is rank 0; peers 1..tp_size-1 run as children with their rank and HTTP port stamped.
@@ -1374,6 +1434,11 @@ async fn main() -> Result<()> {
         Commands::Run {
             model,
             draft_model,
+            loop_adapter,
+            loop_passes,
+            loop_cd_omega,
+            loop_cd_ref,
+            loop_control_t1,
             lookahead,
             prompt,
             prompt_file,
@@ -1404,6 +1469,31 @@ async fn main() -> Result<()> {
                 // At this point no background worker tasks exist yet (engine hasn't been constructed), so no.
                 unsafe {
                     std::env::set_var("GRIM_BACKEND", dev);
+                }
+            }
+            if let Some(ref path) = loop_adapter {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_ADAPTER", path);
+                }
+            }
+            if let Some(passes) = loop_passes {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_PASSES", passes.to_string());
+                }
+            }
+            if let Some(omega) = loop_cd_omega {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_CD_OMEGA", omega.to_string());
+                }
+            }
+            if let Some(ref r) = loop_cd_ref {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_CD_REF", r);
+                }
+            }
+            if loop_control_t1 {
+                unsafe {
+                    std::env::set_var("GRIM_LOOP_CONTROL_T1", "1");
                 }
             }
             // --rocml-profile is a hint only; existing .grim conversions are auto-preferred (WI-S6).

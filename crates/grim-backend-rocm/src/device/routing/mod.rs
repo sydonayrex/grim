@@ -13,8 +13,6 @@ use crate::{RocmHandle, arg, as_rocm, dev_ptr};
 
 mod charon_fused;
 mod charon_grouped_dispatch;
-mod charon_unified_dispatch;
-pub mod charon_unified_table;
 mod charon_roundtrip;
 mod moe_dispatch;
 

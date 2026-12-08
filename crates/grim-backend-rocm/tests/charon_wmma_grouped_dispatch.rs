@@ -252,29 +252,39 @@ fn wmma_grouped_dispatch_matches_moe_ffn_oracle() {
     );
 }
 
-/// WI-F3 gate 3 - the selector routes the *dispatch target*, not just the
-/// enum. Large-group prefill is served by the segment GEMM pipeline at the
-/// model layer, so EVERY Charon variant resolves to the scalar grouped entry
-/// (the in-kernel fallback); the wasteful WMMA reference kernel is never
-/// selectable.
-// PASSED: 2026-08-20 on gfx1036 (ROCm); updated 2026-12-05 for the retired variant
+/// WI-F3 gate 3 — the selector routes the *dispatch target*, not just the
+/// enum: `LargeGroupPrefill` must resolve to the WMMA grouped kernel entry,
+/// and the decode/skew variants must keep the scalar grouped entry.
+// PASSED: 2026-08-20 on gfx1036 (ROCm)
 #[test]
 fn selector_routes_dispatch_target_not_just_enum() {
-    for v in [
-        CharonVariant::LargeGroupPrefill,
-        CharonVariant::SmallBatchDecode,
-        CharonVariant::HighSkew,
-    ] {
-        assert_eq!(grouped_dispatch_entry(v), "grim_moe_fused_grouped");
-    }
+    // Pure dispatch-target resolution.
+    assert_eq!(
+        grouped_dispatch_entry(CharonVariant::LargeGroupPrefill),
+        "grim_moe_fused_grouped_wmma",
+        "LargeGroupPrefill must route to the WMMA grouped kernel"
+    );
+    assert_eq!(
+        grouped_dispatch_entry(CharonVariant::SmallBatchDecode),
+        "grim_moe_fused_grouped",
+        "decode regime keeps the scalar grouped kernel"
+    );
+    assert_eq!(
+        grouped_dispatch_entry(CharonVariant::HighSkew),
+        "grim_moe_fused_grouped",
+        "high-skew regime keeps the scalar grouped kernel"
+    );
 
-    // End-to-end through the selector: the enum is still chosen per regime,
-    // and every regime resolves to a real kernel.
+    // End-to-end through the selector: a mid-skew prefill-shaped profile
+    // selects LargeGroupPrefill, and the resolved dispatch target is the
+    // WMMA entry — a regression that picks the right enum but maps it to the
+    // wrong kernel fails here.
     let mut sel = CharonSelector::new(default_variant_table(), 1);
     let v = sel.select(0.5, 16.0, 4096.0, 1e7, 0.2);
     assert_eq!(v, CharonVariant::LargeGroupPrefill);
-    assert_eq!(grouped_dispatch_entry(v), "grim_moe_fused_grouped");
+    assert_eq!(grouped_dispatch_entry(v), "grim_moe_fused_grouped_wmma");
 
+    // Decode-shaped profile keeps the scalar entry end-to-end.
     let mut sel = CharonSelector::new(default_variant_table(), 1);
     let v0 = sel.select(0.1, 1.0, 512.0, 1e5, 0.1);
     assert_eq!(v0, CharonVariant::SmallBatchDecode);

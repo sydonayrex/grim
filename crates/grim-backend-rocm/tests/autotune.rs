@@ -43,11 +43,7 @@ fn kernel_key_distinguishes_arch() -> TestResult {
         m: 1,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     let other_arch = KernelKey {
         gpu_arch: "gfx1200",
         ..base
@@ -67,11 +63,7 @@ fn kernel_key_distinguishes_every_field() -> TestResult {
         m: 1,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     let others = vec![
         KernelKey {
             kernel: "grim_matmul",
@@ -100,11 +92,7 @@ fn kernel_key_hash_and_eq_consistent() -> TestResult {
         m: 1,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     let b = a; // Copy
     let mut m = HashMap::new();
     m.insert(a, 1_u64);
@@ -122,11 +110,7 @@ fn kernel_key_debug_doesnt_panic() -> TestResult {
         m: 1,
         n: 2,
         k: 3,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     let _ = format!("{:?}", k);
     Ok(())
 }
@@ -206,11 +190,7 @@ fn get_or_tune_cache_hit_avoids_rerunning_benchmark() -> TestResult {
         m: 1,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
 
     let mut bench_runs = 0_u32;
     // First call: closure runs.
@@ -253,22 +233,14 @@ fn get_or_tune_distinct_keys_run_closure_independently() -> TestResult {
         m: 1,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     let key_b = KernelKey {
         kernel: "matmul",
         gpu_arch: "gfx1036",
         m: 1,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
 
     // Same arity: closure returns different config; we expect each to be retained.
     let ca = tuner
@@ -302,11 +274,7 @@ fn get_or_tune_records_closure_failure_as_err_and_does_not_cache() -> TestResult
         m: 1,
         n: 2,
         k: 3,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     // First call: closure returns Err -> public Err surfaces.
     let r1 = tuner.get_or_tune(key, |_| -> Result<_, Error> {
         Err(Error::Backend("synthetic failure".into()))
@@ -354,11 +322,7 @@ fn autotuner_load_save_round_trips_via_buffer() -> TestResult {
         m: 8,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     let cfg = AutotuneConfig {
         block_dim: 128,
         tile_kv: 128,
@@ -397,22 +361,14 @@ fn autotuner_per_arch_separation() -> TestResult {
         m: 1,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     let key_rdn4 = KernelKey {
         kernel: "qkv",
         gpu_arch: "gfx1200",
         m: 1,
         n: 4096,
         k: 4096,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     rdn2.record(key_rdn2, AutotuneConfig::default())?;
     rdn4.record(
         key_rdn4,
@@ -435,11 +391,7 @@ fn autotuner_lookup_returns_none_for_unknown_keys() -> TestResult {
         m: 1,
         n: 2,
         k: 3,
-            cu_count: None,
-        quant: None,
-        token_bucket: None,
-        occupancy_class: None,
-};
+    };
     assert!(tuner.lookup(key).is_none());
     Ok(())
 }

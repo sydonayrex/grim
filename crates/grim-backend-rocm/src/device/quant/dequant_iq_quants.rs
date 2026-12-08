@@ -708,7 +708,7 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         self.launch_fused_deq_gemm_simple("grim_fused_dequant_gemm_iq3s", a, b, out, m, n, k, 1)
     }
 
-    pub fn launch_fused_dequant_gemm_iq1s(
+    pub(crate) fn launch_fused_dequant_gemm_iq1s(
         &self,
         a: &RocmStorage,
         b: &RocmStorage,
@@ -826,7 +826,7 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         self.launch_fused_deq_gemm_simple("grim_fused_dequant_gemm_iq1s", a, b, out, m, n, k, 1)
     }
 
-    pub fn launch_fused_dequant_gemm_iq1m(
+    pub(crate) fn launch_fused_dequant_gemm_iq1m(
         &self,
         a: &RocmStorage,
         b: &RocmStorage,

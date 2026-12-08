@@ -35,6 +35,6 @@ pub use moe_deterministic::{DeterministicTokenMap, ScoreboardSync};
 pub use moe_hybrid::{HybridExecutor, PcieBench};
 pub use scythe2::{Scythe2Linear, slice_input_dim, slice_output_dim};
 pub use varbuilder::WeightSource;
-pub use expert_offload::ExpertOffloadBanks;
+pub use expert_offload::{ExpertFrequencyProfile, ExpertOffloadBanks};
 pub use mtp_hc::{mtp_hc_enabled, MtpHcBlock, MtpHcCarry};
 pub use ple_offload::OffloadedPleTable;

@@ -12,8 +12,11 @@ use crate::device::gemm_tuning::lookup_gemm_config;
 use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{
-    RocmHandle, arg, as_rocm, check_hip, dev_ptr, dtype_f32, hipFree, hipFreeAsync, hipMemAdvise,
-    hipMemsetAsync, hipSuccess, linear_launch, upload_device_buffer, warp_rows_launch,
+    ROCBLAS_GEMM_FLAGS_NONE, RocblasInt, RocblasOperation, RocmHandle, arg, arith_to_compute_dtype,
+    arith_to_rocblas_dtype, as_rocm, check_hip, dev_ptr, dtype_f32, hipFree, hipFreeAsync,
+    hipMemAdvise, hipMemsetAsync, hipSuccess, linear_launch, rocblas_gemm_ex, rocblas_set_stream,
+    rocblas_sgemm, rocblas_status_success, select_gemm_algo, upload_device_buffer,
+    warp_rows_launch,
 };
 
 impl CoreTensorOps for RocmDevice {
@@ -240,11 +243,92 @@ impl CoreTensorOps for RocmDevice {
             m, n, k, _tile_config, self.props.wavefront_size
         );
 
-        // All-grim: reuse the same dispatch as `matmul_op_into`. The solution
-        // index only ever tuned a rocBLAS kernel, and production no longer
-        // launches one.
-        let _ = solution_index;
-        self.matmul_op_into(a, b, &out_storage, crate::autotune::GemmOp::Other)?;
+        // Get rocBLAS handle and execute gemm_ex with the provided solution_index
+        let handle = self.get_rocblas_handle()?;
+        // Bind the rocBLAS handle to the active stream so GEMM executes on the correct stream and the returned ComputeHandle synchronizes correctly.
+        // [P0-17 fix: previously missing - caused sync-lie and split-K race.]
+        let _ = unsafe { rocblas_set_stream(handle, self.active_stream()) };
+
+        let alpha: f32 = 1.0f32;
+        let beta: f32 = 0.0f32;
+
+        let a_ptr_void = a_storage.device_ptr_checked()? as *const c_void;
+        let b_ptr_void = b_storage.device_ptr_checked()? as *const c_void;
+        let out_ptr_void = out_storage.device_ptr_checked()? as *mut c_void;
+
+        // In ROCm/rocBLAS (column-major), row-major C[M,N] = A[M,K] @ B[K,N] is
+
+        let use_gemm_ex = cfg!(feature = "rocm-aiter")
+            || self.gpu_target == "gfx90a"
+            || self.gpu_target == "gfx942";
+
+        unsafe {
+            let status = if use_gemm_ex
+                || dtype_out.arith == ArithType::F16
+                || dtype_out.arith == ArithType::BF16
+            {
+                let a_type = arith_to_rocblas_dtype(a_storage.dtype.arith);
+                let b_type = arith_to_rocblas_dtype(b_storage.dtype.arith);
+                let out_type = arith_to_rocblas_dtype(dtype_out.arith);
+                let compute_type = arith_to_compute_dtype(dtype_out.arith);
+                let alpha_ptr = &alpha as *const f32 as *const c_void;
+                let beta_ptr = &beta as *const f32 as *const c_void;
+                // SPEED-ROC-16: C = A @ B^T, B stored (N, K). Row-major data is read by
+                // rocBLAS as its transpose; to get C_colmajor[N,M] = B @ A^T we pass
+                // b_ptr with transA=Trans (→ op(A)=[N,K]) and a_ptr with transB=NoTrans
+                // (→ op(B)=[K,M]=A^T): m=N, n=M, k=K, lda=K, ldb=K, ldc=N.
+                rocblas_gemm_ex(
+                    handle,
+                    RocblasOperation::Transpose,
+                    RocblasOperation::None,
+                    n as RocblasInt,
+                    m as RocblasInt,
+                    k as RocblasInt,
+                    alpha_ptr,
+                    b_ptr_void,
+                    b_type,
+                    k as RocblasInt,
+                    a_ptr_void,
+                    a_type,
+                    k as RocblasInt,
+                    beta_ptr,
+                    out_ptr_void,
+                    out_type,
+                    n as RocblasInt,
+                    out_ptr_void,
+                    out_type,
+                    n as RocblasInt,
+                    compute_type,
+                    select_gemm_algo(solution_index),
+                    solution_index as RocblasInt,
+                    ROCBLAS_GEMM_FLAGS_NONE,
+                )
+            } else {
+                rocblas_sgemm(
+                    handle,
+                    RocblasOperation::Transpose,
+                    RocblasOperation::None,
+                    n as RocblasInt,
+                    m as RocblasInt,
+                    k as RocblasInt,
+                    &alpha,
+                    b_ptr_void as *const f32,
+                    k as RocblasInt,
+                    a_ptr_void as *const f32,
+                    k as RocblasInt,
+                    &beta,
+                    out_ptr_void as *mut f32,
+                    n as RocblasInt,
+                )
+            };
+
+            if status != rocblas_status_success {
+                return Err(Error::Backend(format!(
+                    "rocblas matmul_with_solution execution failed with error status {}",
+                    status
+                )));
+            }
+        };
 
         let compute_handle = Box::new(RocmHandle::new(Some(self.active_stream())));
         Ok((Box::new(out_storage), compute_handle))

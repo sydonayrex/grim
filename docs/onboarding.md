@@ -69,10 +69,11 @@ cargo test -p grim-engine
 ### Running GPU tests (ROCm)
 
 GPU tests are gated behind the `GRIM_RUN_GPU_TESTS` environment variable. The
-canonical incantation (matching the shipping build):
+canonical incantation (matching the shipping build, which compiles the ROCm
+backend with `cubecl`):
 
 ```bash
-GRIM_RUN_GPU_TESTS=1 cargo test -p grim-backend-rocm
+GRIM_RUN_GPU_TESTS=1 cargo test -p grim-backend-rocm --features cubecl
 ```
 
 ### Running a single test by name
@@ -219,4 +220,4 @@ Maintainer Status: Actively maintained. Please see the GitHub repository for the
 | Format check | `cargo fmt --check` |
 | Run specific crate tests | `cargo test -p <crate-name>` |
 | Enable ROCm features | `cargo build --features rocm` |
-| Run GPU tests | `GRIM_RUN_GPU_TESTS=1 cargo test -p grim-backend-rocm` |
+| Run GPU tests | `GRIM_RUN_GPU_TESTS=1 cargo test -p grim-backend-rocm --features cubecl` |

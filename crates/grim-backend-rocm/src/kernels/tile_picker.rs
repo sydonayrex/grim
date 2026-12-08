@@ -2,34 +2,9 @@
 
 use crate::autotune::ShapeClass;
 use crate::device::hardware_spec::HardwareSpec;
-use crate::device::occupancy::{HwOccupancyModel, KernelResources, OccupancyHw, residency};
 use crate::device::roc_device::RocmDevice;
 use crate::kernels::streamk_fixup::{STREAMK_MIN_TILES_PER_CTA, streamk_schedule};
 use crate::kernels::tile_geometry::{align_k_to_superblock, swizzle_tile};
-
-/// Opt-in switch for the residency model in tile geometry.
-///
-/// Default OFF. The model's LDS pool is confirmed by the device's measured
-/// occupancy curve, but its exact block counts are only validated for
-/// feasibility and rank against HIP (`occupancy_model_agrees_with_hip_on_feasibility_and_rank`),
-/// so enabling this is a deliberate experiment.
-fn occupancy_tiles_enabled() -> bool {
-    matches!(
-        std::env::var("GRIM_OCCUPANCY_TILES").as_deref(),
-        Ok("1") | Ok("true") | Ok("on")
-    )
-}
-
-/// LDS bytes a processor provides: the calibrated model when `spec`'s arch has
-/// one, else the legacy 64 KiB assumption.
-fn lds_budget(spec: &HardwareSpec) -> u32 {
-    if occupancy_tiles_enabled() {
-        if let Some(model) = HwOccupancyModel::for_arch(&spec.gcn_arch) {
-            return model.lds_bytes_per_processor;
-        }
-    }
-    64 * 1024
-}
 
 /// Group width for L2-aware CTA swizzling. Eight consecutive CTAs share the
 /// same M rows, keeping their weight tiles resident in L2.
@@ -100,7 +75,7 @@ impl TileConfig {
             * (self.block_m * self.block_k
                 + self.block_k * self.block_n
                 + self.block_m * self.block_n);
-        self.lds_double_buffer = lds_budget(spec) >= 2 * lds_per_tile;
+        self.lds_double_buffer = 64 * 1024 >= 2 * lds_per_tile;
         self
     }
 }
@@ -108,7 +83,8 @@ impl TileConfig {
 /// Derive hardware-adaptive GEMM tile parameters from hardware spec, shape class, and dimensions.
 pub fn pick_tiles(spec: &HardwareSpec, shape_class: ShapeClass, dims: ShapeDims) -> TileConfig {
     let wave = spec.wavefront_size;
-    let max_lds = lds_budget(spec);
+    let lds_per_cu = 64 * 1024;
+    let max_lds = lds_per_cu;
     let max_threads = spec.max_threads_per_block;
 
     let (block_m, block_n) = raw_block_mn(shape_class);
@@ -130,34 +106,12 @@ pub fn pick_tiles(spec: &HardwareSpec, shape_class: ShapeClass, dims: ShapeDims)
     let lds_double_buffer = max_lds >= 2 * lds_per_tile;
 
     let vgpr_per_thread = estimate_vgpr_per_thread(block_m, block_n, block_k);
-    let target_waves = if occupancy_tiles_enabled() {
-        match HwOccupancyModel::for_arch(&spec.gcn_arch) {
-            // One wave per block probes the per-SIMD resident-wave limit
-            // with granule-rounded VGPR accounting.
-            Some(model) => {
-                let r = residency(
-                    &model,
-                    &OccupancyHw::from(spec),
-                    KernelResources {
-                        vgprs_per_thread: vgpr_per_thread,
-                        lds_bytes: lds_per_tile * if lds_double_buffer { 2 } else { 1 },
-                        threads: wave,
-                        barriers: 1,
-                    },
-                );
-                r.waves_per_simd
-            }
-            None => 1,
-        }
-    } else {
-        let vgpr_file: u32 = 512;
-        let waves_vgpr = vgpr_file / (vgpr_per_thread * wave).max(1);
-        let waves_lds =
-            max_lds / (lds_per_tile + if lds_double_buffer { lds_per_tile } else { 0 }).max(1);
-        let waves_thread = max_threads / wave;
-        waves_vgpr.min(waves_lds).min(waves_thread)
-    }
-    .clamp(1, 4);
+    let vgpr_file: u32 = 512;
+    let waves_vgpr = vgpr_file / (vgpr_per_thread * wave).max(1);
+    let waves_lds =
+        lds_per_cu / (lds_per_tile + if lds_double_buffer { lds_per_tile } else { 0 }).max(1);
+    let waves_thread = max_threads / wave;
+    let target_waves = waves_vgpr.min(waves_lds).min(waves_thread).clamp(1, 4);
     let threads = target_waves * wave;
     assert!(threads <= max_threads && threads % wave == 0);
 
@@ -262,7 +216,7 @@ pub fn estimate_vgpr_per_thread(block_m: u32, block_n: u32, block_k: u32) -> u32
 
 /// Resource validator checking physical LDS, max threads, and dimension positivity.
 pub fn candidate_valid(spec: &HardwareSpec, cand: &TileConfig) -> bool {
-    let lds_per_cu = lds_budget(spec);
+    let lds_per_cu = 64 * 1024;
     let lds_per_tile = 2
         * ((cand.block_m as u64) * (cand.block_k as u64) * 2
             + (cand.block_k as u64) * (cand.block_n as u64) * 2
@@ -626,10 +580,7 @@ mod tests {
         assert_eq!(base.block_k, 64);
 
         let q4k = pick_tiles_for_quant(&spec, ShapeClass::Prefill, dims, "q4_k");
-        assert_eq!(
-            q4k.block_k, 256,
-            "q4_k must round block_k to the superblock"
-        );
+        assert_eq!(q4k.block_k, 256, "q4_k must round block_k to the superblock");
         // Only K geometry moves; M/N geometry is untouched.
         assert_eq!((q4k.block_m, q4k.block_n), (base.block_m, base.block_n));
 

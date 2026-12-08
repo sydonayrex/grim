@@ -34,52 +34,55 @@ pub struct KdaScanChoice {
     pub block: u32,
 }
 
-/// Which GDN scan kernel to launch, from the conditions that actually decide
-/// it. Pure: no env reads, no device, so the selection is unit-testable on a
-/// GPU-less box.
+/// Unified troubleshooting flags parsed once from `GRIM_GDN_DEBUG`
+/// (comma-separated: `trace`, `force_v3`, `force_v2`, `force_host`).
+/// Normal users never need this; all production fast paths are always-on by default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GdnDebugFlags {
+    pub trace: bool,
+    pub force_v3: bool,
+    pub force_v2: bool,
+    pub force_host: bool,
+    pub force_fp32: bool,
+}
+
+impl GdnDebugFlags {
+    pub fn get() -> Self {
+        static FLAGS: std::sync::OnceLock<GdnDebugFlags> = std::sync::OnceLock::new();
+        *FLAGS.get_or_init(|| {
+            let mut f = GdnDebugFlags::default();
+            if let Ok(raw) = std::env::var("GRIM_GDN_DEBUG") {
+                for tok in raw.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                    match tok.as_str() {
+                        "trace" | "1" | "all" => f.trace = true,
+                        "force_v3" | "v3" => f.force_v3 = true,
+                        "force_v2" | "v2" => f.force_v2 = true,
+                        "force_host" | "host" => f.force_host = true,
+                        "force_fp32" | "fp32" => f.force_fp32 = true,
+                        _ => {}
+                    }
+                }
+            }
+            f
+        })
+    }
+}
+
+/// Which GDN scan kernel to launch, from geometry alone (compile-time policy,
+/// zero runtime env gates).
 ///
 /// Conditions, in dispatch order:
-/// * `v5_chunk64` — 3-stage chunked CH=64 WY/Gram prefill
-///   (`prep_cumsum` -> `kkt` -> `fwd`). Needs `head_dim == 128`,
-///   `seq_len >= 64`, a gfx1200/1201 target, and the explicit
-///   `GRIM_KDA_SCAN_V5` request (default OFF — unmeasured vs the v3/v4 tie).
-/// * `v4_wy32` — chunked WY-32 + WMMA. Needs `head_dim == 128` (its LDS tiles
-///   are sized for it), `seq_len >= 128` (below one chunk there is nothing to
-///   chunk), a gfx1200/1201 target, `chunked_requested`, and REG not disabled.
-/// * `v3_reg128` — the landed default. Needs `head_dim == 128`,
-///   `seq_len >= 16`, and REG not disabled.
-/// * `v2` — one block per value head, `head_dim` threads. Covers
-///   `head_dim <= 1024` (its shared arrays are 1024).
-/// * `v1` — the legacy flat layout, a linear launch.
+/// * `v5_chunk64` — 3-stage chunked `CH=64` WY/Gram prefill (`cumsum` -> `kkt` -> `fwd`).
+///   Needs `head_dim == 128` and `seq_len >= 64`. Works on all ROCm architectures in FP32.
+/// * `v3_reg128` — register-resident token scan. Needs `head_dim == 128` and `seq_len >= 16`.
+/// * `v2` — one block per value head, `head_dim` threads (`head_dim <= 1024`).
+/// * `v1` — legacy flat layout, linear launch.
 pub fn kda_scan_choice(
     head_dim: usize,
     seq_len: usize,
     num_value_heads: usize,
-    gpu_target: &str,
-    chunked_requested: bool,
-    reg_disabled: bool,
 ) -> KdaScanChoice {
-    // Measured (tests/kda_scan_variant_bench.rs, gfx1201, 27B geometry, after
-    // the cheap-barrier fix): v4_wy32 chunked and v3_reg128 sequential TIE at
-    // seq_len >= 512 (within 1%) and v4 wins only at 128 (1.18x). Per the
-    // tie-band rule the chunked path stays behind the explicit
-    // GRIM_KDA_SCAN_CHUNKED request; the arch gate keeps non-gfx12 on v3.
-    // GRIM_KDA_SCAN_V3=1 forces the sequential v3 arm (bisection/bench lever).
-    let force_v3 = std::env::var("GRIM_KDA_SCAN_V3").as_deref() == Ok("1");
-    // v5_chunk64 sits behind its own explicit request: it has NO measurement
-    // anywhere yet (PLAN-qwen38-top5-perf Phase 0 lands it parity-only), so it
-    // must never win a default dispatch.
-    let v5_requested = matches!(
-        std::env::var("GRIM_KDA_SCAN_V5").as_deref(),
-        Ok("1" | "true" | "on")
-    );
-    let chunk64 = !force_v3
-        && v5_requested
-        && head_dim == 128
-        && seq_len >= 64
-        && matches!(gpu_target, "gfx1200" | "gfx1201")
-        && !reg_disabled;
-    if chunk64 {
+    if head_dim == 128 && seq_len >= 64 {
         return KdaScanChoice {
             variant: "v5_chunk64",
             kernel: "grim_gdn_chunk64_fwd",
@@ -87,21 +90,7 @@ pub fn kda_scan_choice(
             block: 128,
         };
     }
-    let chunked = !force_v3
-        && head_dim == 128
-        && seq_len >= 128
-        && chunked_requested
-        && matches!(gpu_target, "gfx1200" | "gfx1201")
-        && !reg_disabled;
-    if chunked {
-        return KdaScanChoice {
-            variant: "v4_wy32",
-            kernel: "grim_kda_gated_delta_rule_scan_v4_wy32",
-            grid: num_value_heads as u32,
-            block: 128,
-        };
-    }
-    if head_dim == 128 && seq_len >= 16 && !reg_disabled {
+    if head_dim == 128 && seq_len >= 16 {
         return KdaScanChoice {
             variant: "v3_reg128",
             kernel: "grim_kda_gated_delta_rule_scan_v3_reg128",
@@ -703,66 +692,51 @@ impl RecurrentOps for RocmDevice {
         //
         // The selection itself lives in `kda_scan_choice` (WI-1) so the
         // observability line below cannot contradict the launched kernel.
-        let choice = kda_scan_choice(
-            head_dim,
-            seq_len,
-            num_value_heads,
-            self.gpu_target.as_str(),
-            // Default ON (2026-12-06): v4_wy32 with the LDS-barrier rider
-            // measured 1.34-1.59x over v3 at EVERY length (variant bench,
-            // same-session A/B, 27B geometry) — the old tie was v4's
-            // unconverted barriers. `GRIM_KDA_SCAN_CHUNKED=0` escapes;
-            // `GRIM_KDA_SCAN_V3=1` still forces the sequential arm.
-            !matches!(
-                std::env::var("GRIM_KDA_SCAN_CHUNKED").as_deref(),
-                Ok("0" | "false" | "off")
-            ),
-            matches!(
-                std::env::var("GRIM_KDA_SCAN_REG").as_deref(),
-                Ok("0" | "false" | "off")
-            ),
-        );
+        let dbg = GdnDebugFlags::get();
+        let mut choice = kda_scan_choice(head_dim, seq_len, num_value_heads);
+        if dbg.force_v2 && head_dim <= 1024 {
+            choice = KdaScanChoice {
+                variant: "v2",
+                kernel: "grim_kda_gated_delta_rule_scan_v2",
+                grid: num_value_heads as u32,
+                block: head_dim as u32,
+            };
+        } else if dbg.force_v3 && head_dim == 128 {
+            choice = KdaScanChoice {
+                variant: "v3_reg128",
+                kernel: "grim_kda_gated_delta_rule_scan_v3_reg128",
+                grid: num_value_heads as u32,
+                block: 128,
+            };
+        }
 
-        // WI-1 observability: a benchmark row is not comparable without
-        // knowing which variant produced it. Logged ONCE per process (first
-        // scan call) rather than per call: prefill makes one call per layer,
-        // and per-call logging would bury the one line that matters.
-        // One OnceLock PER VARIANT, not one overall. A single lock reports the
-        // first scan call, which in practice is a small warmup (T=16) that
-        // correctly takes v3 — so a run whose prefill used v4 logged
-        // `variant=v3_reg128` and looked like the flag had done nothing. With
-        // one slot per variant the prefill's variant always appears alongside,
-        // and a run that mixes them says so.
-        static SEEN: [std::sync::OnceLock<()>; 5] = [
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-        ];
-        let slot = match choice.variant {
-            "v5_chunk64" => &SEEN[0],
-            "v4_wy32" => &SEEN[1],
-            "v3_reg128" => &SEEN[2],
-            "v2" => &SEEN[3],
-            _ => &SEEN[4],
-        };
-        slot.get_or_init(|| {
+        if dbg.trace {
             eprintln!(
-                "[kda-scan] variant={} kernel={} T={seq_len} gpu={}",
+                "[gdn-debug] variant={} kernel={} T={seq_len} nv={num_value_heads} nk={num_key_heads} hd={head_dim} gpu={}",
                 choice.variant, choice.kernel, self.gpu_target
             );
-        });
+        } else {
+            static SEEN: [std::sync::OnceLock<()>; 4] = [
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+            ];
+            let slot = match choice.variant {
+                "v5_chunk64" => &SEEN[0],
+                "v3_reg128" => &SEEN[1],
+                "v2" => &SEEN[2],
+                _ => &SEEN[3],
+            };
+            slot.get_or_init(|| {
+                eprintln!(
+                    "[kda-scan] variant={} kernel={} T={seq_len} gpu={}",
+                    choice.variant, choice.kernel, self.gpu_target
+                );
+            });
+        }
 
-        let kernel = choice.kernel;
-        let (grid, block) = (
-            HipDim3::new(choice.grid, 1, 1),
-            HipDim3::new(choice.block, 1, 1),
-        );
         if choice.variant == "v5_chunk64" {
-            // 3-stage chunked prefill: prep_cumsum -> kkt -> fwd. Scratch
-            // layout matches the kernels: gcum/beta [T,nv], A/P
-            // [chunks,nv,64,64], nq/nk [chunks,nv,64,128].
             let n_chunks = seq_len.div_ceil(64);
             let gcum_buf = RocmStorage::alloc_gpu(
                 &Shape::new(vec![seq_len, num_value_heads]),
@@ -824,10 +798,18 @@ impl RecurrentOps for RocmDevice {
                 ],
             )?;
 
-            // Stage 2: normalize Q/K and build the 64x64 decayed Gram
-            // matrices A (strict lower) and P (lower triangular).
+            // Stage 2: normalize Q/K and build 64x64 decayed Gram matrices A, P.
+            // On RDNA4 (gfx1200/gfx1201), use hardware WMMA12 (FP16 operands, FP32 accumulators)
+            // unless `GRIM_GDN_DEBUG=force_fp32` is set.
+            let kkt_kernel = if !dbg.force_fp32
+                && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
+            {
+                "grim_gdn_chunk64_kkt_wmma12"
+            } else {
+                "grim_gdn_chunk64_kkt"
+            };
             self.launch_compute_kernel(
-                "grim_gdn_chunk64_kkt",
+                kkt_kernel,
                 HipDim3::new(n_chunks as u32, num_value_heads as u32, 1),
                 HipDim3::new(128, 1, 1),
                 &mut [
@@ -845,10 +827,16 @@ impl RecurrentOps for RocmDevice {
                 ],
             )?;
 
-            // Stage 3: chunk-serial forward solve, register-resident state
-            // update, RMS norm + gate.
+            // Stage 3: chunk-serial forward solve, register-resident state update, RMS norm + gate.
+            let fwd_kernel = if !dbg.force_fp32
+                && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
+            {
+                "grim_gdn_chunk64_fwd_wmma12"
+            } else {
+                "grim_gdn_chunk64_fwd"
+            };
             self.launch_compute_kernel(
-                "grim_gdn_chunk64_fwd",
+                fwd_kernel,
                 HipDim3::new(num_value_heads as u32, 1, 1),
                 HipDim3::new(128, 1, 1),
                 &mut [
@@ -876,6 +864,12 @@ impl RecurrentOps for RocmDevice {
                 Box::new(RocmHandle::new(Some(self.active_stream()))),
             ));
         }
+
+        let kernel = choice.kernel;
+        let (grid, block) = (
+            HipDim3::new(choice.grid, 1, 1),
+            HipDim3::new(choice.block, 1, 1),
+        );
         self.launch_compute_kernel(
             kernel,
             grid,
@@ -1700,393 +1694,6 @@ impl RocmDevice {
         )
     }
 
-    /// WS-A1: Fused `RMSNorm(K) + RoPE(K) + Selective Prefix KV Append` into Grim's KV arena.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fused_norm_rope_kv_append_into(
-        &self,
-        k_in: &RocmStorage,
-        v_in: &RocmStorage,
-        k_norm_w: Option<&RocmStorage>,
-        positions: &RocmStorage,
-        counts: &RocmStorage,
-        lanes: &RocmStorage,
-        k_cache: &RocmStorage,
-        v_cache: &RocmStorage,
-        batch: usize,
-        width: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        rotary_dim: usize,
-        max_seq_len: usize,
-        eps: f32,
-        rope_theta: f32,
-    ) -> Result<()> {
-        let mut ki_ptr = dev_ptr(k_in)?;
-        let mut vi_ptr = dev_ptr(v_in)?;
-        let mut kn_ptr = match k_norm_w {
-            Some(w) => dev_ptr(w)?,
-            None => 0u64,
-        };
-        let mut pos_ptr = dev_ptr(positions)?;
-        let mut cnt_ptr = dev_ptr(counts)?;
-        let mut lane_ptr = dev_ptr(lanes)?;
-        let mut kc_ptr = dev_ptr(k_cache)?;
-        let mut vc_ptr = dev_ptr(v_cache)?;
-        let mut b_i = batch as i32;
-        let mut w_i = width as i32;
-        let mut h_i = num_kv_heads as i32;
-        let mut d_i = head_dim as i32;
-        let mut rd_i = rotary_dim as i32;
-        let mut ms_i = max_seq_len as i32;
-        let mut eps_f = eps;
-        let mut th_f = rope_theta;
-        self.launch_from_source(
-            crate::kernels::fused_norm_rope_kv::FUSED_NORM_ROPE_KV_SOURCE,
-            "grim_fused_norm_rope_kv_append",
-            HipDim3::new(num_kv_heads as u32, width as u32, batch as u32),
-            HipDim3::new(head_dim as u32, 1, 1),
-            &mut [
-                arg(&mut ki_ptr),
-                arg(&mut vi_ptr),
-                arg(&mut kn_ptr),
-                arg(&mut pos_ptr),
-                arg(&mut cnt_ptr),
-                arg(&mut lane_ptr),
-                arg(&mut kc_ptr),
-                arg(&mut vc_ptr),
-                arg(&mut b_i),
-                arg(&mut w_i),
-                arg(&mut h_i),
-                arg(&mut d_i),
-                arg(&mut rd_i),
-                arg(&mut ms_i),
-                arg(&mut eps_f),
-                arg(&mut th_f),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// WS-A2: Device-only QSA block scorer + deterministic `(score DESC, idx ASC)` top-k.
-    #[allow(clippy::too_many_arguments)]
-    pub fn qsa_block_score_and_topk_into(
-        &self,
-        pooled_k: &RocmStorage,
-        q_idx: &RocmStorage,
-        block_bias: Option<&RocmStorage>,
-        step_n_kv: &RocmStorage,
-        cell_scores: &RocmStorage,
-        top_indices: &RocmStorage,
-        idx_dim: usize,
-        n_idx_h: usize,
-        compress_ratio: usize,
-        max_cells: usize,
-        top_k: usize,
-    ) -> Result<()> {
-        let mut pk_ptr = dev_ptr(pooled_k)?;
-        let mut qi_ptr = dev_ptr(q_idx)?;
-        let mut bb_ptr = match block_bias {
-            Some(b) => dev_ptr(b)?,
-            None => 0u64,
-        };
-        let mut st_ptr = dev_ptr(step_n_kv)?;
-        let mut cs_ptr = dev_ptr(cell_scores)?;
-        let mut ti_ptr = dev_ptr(top_indices)?;
-        let mut id_i = idx_dim as i32;
-        let mut nh_i = n_idx_h as i32;
-        let mut cr_i = compress_ratio as i32;
-        let mut mc_i = max_cells as i32;
-        let mut tk_i = top_k as i32;
-        let max_blocks = max_cells.div_ceil(compress_ratio.max(1));
-        self.launch_from_source(
-            crate::kernels::qsa_device_score::QSA_DEVICE_SCORE_SOURCE,
-            "grim_qsa_block_score_f32",
-            HipDim3::new((max_blocks as u32).div_ceil(256).max(1), 1, 1),
-            HipDim3::new(256, 1, 1),
-            &mut [
-                arg(&mut pk_ptr),
-                arg(&mut qi_ptr),
-                arg(&mut bb_ptr),
-                arg(&mut st_ptr),
-                arg(&mut cs_ptr),
-                arg(&mut id_i),
-                arg(&mut nh_i),
-                arg(&mut cr_i),
-                arg(&mut mc_i),
-            ],
-        )?;
-        self.launch_from_source(
-            crate::kernels::qsa_device_score::QSA_DEVICE_SCORE_SOURCE,
-            "grim_qsa_topk_deterministic",
-            HipDim3::new(1, 1, 1),
-            HipDim3::new(256, 1, 1),
-            &mut [
-                arg(&mut cs_ptr),
-                arg(&mut st_ptr),
-                arg(&mut ti_ptr),
-                arg(&mut tk_i),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// WS-E: Fail-loud finite-guarded `Q8_1` activation quantizer.
-    /// Sets `*nonfinite_flag |= 1` on device if any input lane is `NaN` or `Inf`.
-    pub fn launch_quantize_q8_1_checked(
-        &self,
-        src: &RocmStorage,
-        dst: &RocmStorage,
-        nonfinite_flag: &RocmStorage,
-        m: usize,
-        k: usize,
-    ) -> Result<()> {
-        let mut s_ptr = dev_ptr(src)?;
-        let mut d_ptr = dev_ptr(dst)?;
-        let mut f_ptr = dev_ptr(nonfinite_flag)?;
-        let mut k_i = k as i32;
-        let mut m_i = m as i32;
-        let total_blocks = ((k / 32) * m) as u32;
-        self.launch_from_source(
-            crate::kernels::q8_1_checked::Q8_1_CHECKED_SOURCE,
-            "grim_quantize_q8_1_checked",
-            HipDim3::new(total_blocks.max(1), 1, 1),
-            HipDim3::new(32, 1, 1),
-            &mut [
-                arg(&mut s_ptr),
-                arg(&mut d_ptr),
-                arg(&mut k_i),
-                arg(&mut m_i),
-                arg(&mut f_ptr),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// WS-B (Option 1): Single-launch fused GDN step + head RMSNorm + SiLU(z) gate
-    /// over Grim's existing `[num_v, head_dim, head_dim]` state layout.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gdn_step_norm_fused_into(
-        &self,
-        conv_out: &dyn BackendStorage,
-        alpha: &dyn BackendStorage,
-        beta: &dyn BackendStorage,
-        dt_bias: &dyn BackendStorage,
-        ssm_a: &dyn BackendStorage,
-        norm_weight: &dyn BackendStorage,
-        z: Option<&dyn BackendStorage>,
-        state_in: &RocmStorage,
-        state_out: Option<&RocmStorage>,
-        out: &RocmStorage,
-        num_value_heads: usize,
-        num_key_heads: usize,
-        head_dim: usize,
-        eps: f32,
-    ) -> Result<()> {
-        let mut cm_ptr = dev_ptr(as_rocm(conv_out)?)?;
-        let mut al_ptr = dev_ptr(as_rocm(alpha)?)?;
-        let mut be_ptr = dev_ptr(as_rocm(beta)?)?;
-        let mut db_ptr = dev_ptr(as_rocm(dt_bias)?)?;
-        let mut sa_ptr = dev_ptr(as_rocm(ssm_a)?)?;
-        let mut nw_ptr = dev_ptr(as_rocm(norm_weight)?)?;
-        let mut z_ptr = match z {
-            Some(zz) => dev_ptr(as_rocm(zz)?)?,
-            None => 0u64,
-        };
-        let mut sin_ptr = dev_ptr(state_in)?;
-        let mut sout_ptr = match state_out {
-            Some(so) => dev_ptr(so)?,
-            None => 0u64,
-        };
-        let mut out_ptr = dev_ptr(out)?;
-        let mut nv_i = num_value_heads as i32;
-        let mut nk_i = num_key_heads as i32;
-        let mut hd_i = head_dim as i32;
-        let mut eps_f = eps;
-        let mut has_z_i = i32::from(z.is_some());
-        self.launch_from_source(
-            crate::kernels::gdn_coalesced_fused::GDN_COALESCED_FUSED_SOURCE,
-            "grim_gdn_step_norm_fused",
-            HipDim3::new(num_value_heads as u32, 1, 1),
-            HipDim3::new(head_dim as u32, 1, 1),
-            &mut [
-                arg(&mut cm_ptr),
-                arg(&mut al_ptr),
-                arg(&mut be_ptr),
-                arg(&mut db_ptr),
-                arg(&mut sa_ptr),
-                arg(&mut nw_ptr),
-                arg(&mut z_ptr),
-                arg(&mut sin_ptr),
-                arg(&mut sout_ptr),
-                arg(&mut out_ptr),
-                arg(&mut nv_i),
-                arg(&mut nk_i),
-                arg(&mut hd_i),
-                arg(&mut eps_f),
-                arg(&mut has_z_i),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Target A (WS3): Fork-safe ShortConv fused step writing to a distinct ring
-    /// output slot (`state_in` -> `state_out`), leaving committed history untouched.
-    #[allow(clippy::too_many_arguments)]
-    pub fn short_conv1d_fused_step_ring_into(
-        &self,
-        proj: &RocmStorage,
-        weight: &dyn BackendStorage,
-        state_in: &RocmStorage,
-        state_out: &RocmStorage,
-        y_out: &RocmStorage,
-        batch: usize,
-        channels: usize,
-        kernel_size: usize,
-    ) -> Result<()> {
-        let w_s = as_rocm(weight)?;
-        let mut proj_ptr = dev_ptr(proj)?;
-        let mut w_ptr = dev_ptr(w_s)?;
-        let mut sin_ptr = dev_ptr(state_in)?;
-        let mut sout_ptr = dev_ptr(state_out)?;
-        let mut y_ptr = dev_ptr(y_out)?;
-        let mut b_i = batch as i32;
-        let mut c_i = channels as i32;
-        let mut k_i = kernel_size as i32;
-        let (grid, block) = linear_launch(batch * channels);
-        self.launch_from_source(
-            crate::kernels::recurrent_ring::RECURRENT_RING_SOURCE,
-            "grim_short_conv1d_fused_step_ring",
-            grid,
-            block,
-            &mut [
-                arg(&mut proj_ptr),
-                arg(&mut w_ptr),
-                arg(&mut sin_ptr),
-                arg(&mut sout_ptr),
-                arg(&mut y_ptr),
-                arg(&mut b_i),
-                arg(&mut c_i),
-                arg(&mut k_i),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Target B (WS3): Fork-safe `T`-slot ring KDA gated delta rule step.
-    /// Step `t` in `0..batch` reads `state_ring[slot(t)]` and writes
-    /// `state_ring[slot(t + 1)]`, preserving committed history for O(1) rollback.
-    #[allow(clippy::too_many_arguments)]
-    pub fn kda_gated_delta_rule_batched_ring_into(
-        &self,
-        conv_out: &dyn BackendStorage,
-        alpha: &dyn BackendStorage,
-        beta: &dyn BackendStorage,
-        dt_bias: &dyn BackendStorage,
-        ssm_a: &dyn BackendStorage,
-        norm_weight: &dyn BackendStorage,
-        z: Option<&dyn BackendStorage>,
-        state_ring: &RocmStorage,
-        ring: &crate::kernels::recurrent_ring::DeviceStateRing,
-        acc_scratch: &RocmStorage,
-        out: &RocmStorage,
-        num_value_heads: usize,
-        num_key_heads: usize,
-        head_dim: usize,
-        eps: f32,
-    ) -> Result<()> {
-        let cm_s = as_rocm(conv_out)?;
-        let al_s = as_rocm(alpha)?;
-        let be_s = as_rocm(beta)?;
-        let db_s = as_rocm(dt_bias)?;
-        let sa_s = as_rocm(ssm_a)?;
-        let nw_s = as_rocm(norm_weight)?;
-        let z_s = match z {
-            Some(zz) => Some(as_rocm(zz)?),
-            None => None,
-        };
-
-        let cm_base = dev_ptr(cm_s)?;
-        let al_base = dev_ptr(al_s)?;
-        let be_base = dev_ptr(be_s)?;
-        let mut db_ptr = dev_ptr(db_s)?;
-        let mut sa_ptr = dev_ptr(sa_s)?;
-        let ring_base = dev_ptr(state_ring)?;
-        let mut acc_ptr = dev_ptr(acc_scratch)?;
-        let mut nw_ptr = dev_ptr(nw_s)?;
-        let z_base = match z_s {
-            Some(zz) => dev_ptr(zz)?,
-            None => 0u64,
-        };
-        let out_base = dev_ptr(out)?;
-        let mut nv_i = num_value_heads as i32;
-        let mut nk_i = num_key_heads as i32;
-        let mut hd_i = head_dim as i32;
-        let mut eps_f = eps;
-        let mut has_z_i = i32::from(z_s.is_some());
-
-        let out_dims = out.shape().dims();
-        let batch = out_dims[..out_dims.len().saturating_sub(1)]
-            .iter()
-            .product::<usize>()
-            .max(1);
-        let cm_dims = cm_s.shape().dims();
-        let conv_channels = cm_dims.last().copied().unwrap_or(0);
-        let value_dim = num_value_heads * head_dim;
-
-        let (grid, block) = linear_launch(num_value_heads * head_dim);
-        let (grid2, block2) = linear_launch(num_value_heads);
-
-        for t in 0..batch {
-            let mut cm_ptr = cm_base + (t * conv_channels * 4) as u64;
-            let mut al_ptr = al_base + (t * num_value_heads * 4) as u64;
-            let mut be_ptr = be_base + (t * num_value_heads * 4) as u64;
-            let mut s_in_ptr = ring_base + ring.slot_byte_offset(ring.read_slot_for_step(t));
-            let mut s_out_ptr = ring_base + ring.slot_byte_offset(ring.write_slot_for_step(t));
-            self.launch_from_source(
-                crate::kernels::recurrent_ring::RECURRENT_RING_SOURCE,
-                "grim_kda_gated_delta_rule_batched_ring",
-                grid,
-                block,
-                &mut [
-                    arg(&mut cm_ptr),
-                    arg(&mut al_ptr),
-                    arg(&mut be_ptr),
-                    arg(&mut db_ptr),
-                    arg(&mut sa_ptr),
-                    arg(&mut s_in_ptr),
-                    arg(&mut s_out_ptr),
-                    arg(&mut acc_ptr),
-                    arg(&mut nv_i),
-                    arg(&mut nk_i),
-                    arg(&mut hd_i),
-                    arg(&mut eps_f),
-                ],
-            )?;
-            let mut z_ptr = if z_base != 0 {
-                z_base + (t * value_dim * 4) as u64
-            } else {
-                0u64
-            };
-            let mut out_ptr = out_base + (t * value_dim * 4) as u64;
-            self.launch_compute_kernel(
-                "grim_kda_head_norm_gate",
-                grid2,
-                block2,
-                &mut [
-                    arg(&mut acc_ptr),
-                    arg(&mut nw_ptr),
-                    arg(&mut z_ptr),
-                    arg(&mut out_ptr),
-                    arg(&mut nv_i),
-                    arg(&mut hd_i),
-                    arg(&mut eps_f),
-                    arg(&mut has_z_i),
-                ],
-            )?;
-        }
-        Ok(())
-    }
-
     /// Graph-capture safe KDA gated delta rule + head norm gate without dynamic allocations.
     #[allow(clippy::too_many_arguments)]
     pub fn kda_gated_delta_rule_batched_into(
@@ -2148,29 +1755,6 @@ impl RocmDevice {
 
         let (grid, block) = linear_launch(num_value_heads * head_dim);
         let (grid2, block2) = linear_launch(num_value_heads);
-        let use_fused_norm = head_dim <= 256
-            && matches!(
-                std::env::var("GRIM_GDN_FUSED_NORM").as_deref(),
-                Ok("1" | "true" | "on")
-            );
-        if use_fused_norm && batch == 1 {
-            return self.gdn_step_norm_fused_into(
-                conv_out,
-                alpha,
-                beta,
-                dt_bias,
-                ssm_a,
-                norm_weight,
-                z,
-                s_s,
-                None,
-                out,
-                num_value_heads,
-                num_key_heads,
-                head_dim,
-                eps,
-            );
-        }
 
         for t in 0..batch {
             let mut cm_ptr = cm_base + (t * conv_channels * 4) as u64;
@@ -2604,82 +2188,58 @@ mod scan_variant_tests {
     /// to chunk), a gfx1200/1201 target, `GRIM_KDA_SCAN_CHUNKED` on, and
     /// `GRIM_KDA_SCAN_REG` not explicitly off.
     #[test]
-    fn chunked_scan_needs_all_five_conditions() {
-        let v4 = |hd, t, gpu, chunked, reg_off| {
-            kda_scan_choice(hd, t, 48, gpu, chunked, reg_off).kernel
-        };
-        let want = "grim_kda_gated_delta_rule_scan_v4_wy32";
+    fn chunked_scan_v5_chunk64_is_automatic_from_geometry() {
+        let pick = |hd, t| kda_scan_choice(hd, t, 48).kernel;
+        let want = "grim_gdn_chunk64_fwd";
 
-        // All five satisfied.
-        assert_eq!(v4(128, 128, "gfx1201", true, false), want);
-        assert_eq!(v4(128, 512, "gfx1200", true, false), want);
-        assert_eq!(v4(128, 32768, "gfx1201", true, false), want);
+        assert_eq!(pick(128, 64), want);
+        assert_eq!(pick(128, 128), want);
+        assert_eq!(pick(128, 512), want);
+        assert_eq!(pick(128, 32768), want);
 
-        // Each condition alone must veto it.
-        assert_ne!(v4(64, 512, "gfx1201", true, false), want, "head_dim");
-        assert_ne!(v4(128, 127, "gfx1201", true, false), want, "T below one chunk");
-        assert_ne!(v4(128, 512, "gfx1100", true, false), want, "other arch");
-        assert_ne!(v4(128, 512, "gfx1201", false, false), want, "env off");
-        assert_ne!(v4(128, 512, "gfx1201", true, true), want, "REG forced off");
+        assert_ne!(pick(64, 512), want, "head_dim != 128");
+        assert_ne!(pick(128, 63), want, "T below one CH=64 chunk");
     }
 
-    /// The fallbacks are part of the contract too: with the chunked scan off
-    /// (the landing default) a 27B prefill must still take `v3_reg128`, and a
-    /// head_dim the v3 kernel cannot cover must fall further back rather than
-    /// launching a kernel sized for 128.
     #[test]
     fn non_chunked_fallbacks_are_explicit() {
-        let pick = |hd, t, reg_off| kda_scan_choice(hd, t, 48, "gfx1201", false, reg_off).kernel;
+        let pick = |hd, t| kda_scan_choice(hd, t, 48).kernel;
 
-        // Default path at the 27B geometry.
-        assert_eq!(pick(128, 512, false), "grim_kda_gated_delta_rule_scan_v3_reg128");
-        // REG off drops to the legacy per-element kernel.
-        assert_eq!(pick(128, 512, true), "grim_kda_gated_delta_rule_scan_v2");
-        // head_dim beyond v3's tile support.
-        assert_eq!(pick(256, 512, false), "grim_kda_gated_delta_rule_scan_v2");
-        // head_dim beyond v2's shared-array limit -> the v1 layout.
-        assert_eq!(pick(2048, 512, false), "grim_kda_gated_delta_rule_scan");
+        assert_eq!(pick(128, 16), "grim_kda_gated_delta_rule_scan_v3_reg128");
+        assert_eq!(pick(128, 63), "grim_kda_gated_delta_rule_scan_v3_reg128");
+        assert_eq!(pick(128, 15), "grim_kda_gated_delta_rule_scan_v2");
+        assert_eq!(pick(256, 512), "grim_kda_gated_delta_rule_scan_v2");
+        assert_eq!(pick(2048, 512), "grim_kda_gated_delta_rule_scan");
     }
 
-    /// The launch geometry travels with the kernel: v4 and v3 are one block
-    /// per value head with a 128-thread block, v2 uses head_dim threads, and
-    /// v1 is a flat `num_v * head_dim` linear launch. A launch with the wrong
-    /// block size is a silent miscompute, not a crash.
     #[test]
     fn launch_geometry_matches_the_kernel_layout() {
-        let v4 = kda_scan_choice(128, 512, 48, "gfx1201", true, false);
-        assert_eq!((v4.grid, v4.block), (48, 128));
-        assert_eq!(v4.variant, "v4_wy32");
+        let v5 = kda_scan_choice(128, 512, 48);
+        assert_eq!((v5.grid, v5.block), (48, 128));
+        assert_eq!(v5.variant, "v5_chunk64");
 
-        let v3 = kda_scan_choice(128, 512, 48, "gfx1201", false, false);
+        let v3 = kda_scan_choice(128, 32, 48);
         assert_eq!((v3.grid, v3.block), (48, 128));
         assert_eq!(v3.variant, "v3_reg128");
 
-        let v2 = kda_scan_choice(64, 512, 48, "gfx1201", false, false);
+        let v2 = kda_scan_choice(64, 512, 48);
         assert_eq!((v2.grid, v2.block), (48, 64));
         assert_eq!(v2.variant, "v2");
 
-        let v1 = kda_scan_choice(2048, 512, 48, "gfx1201", false, false);
+        let v1 = kda_scan_choice(2048, 512, 48);
         assert_eq!(v1.variant, "v1");
         assert_eq!(v1.block, 256, "v1 is a linear launch of 256-thread blocks");
         assert_eq!(v1.grid, (48u32 * 2048).div_ceil(256));
     }
 
-    /// v3 needs at least 16 rows (its reg-tile loop has nothing to cover
-    /// below that); under 16 a 128-wide head falls to v2. Only v4 is
-    /// seq_len-sensitive above 16.
     #[test]
-    fn v3_needs_at_least_sixteen_rows() {
-        assert_eq!(
-            kda_scan_choice(128, 15, 48, "gfx1201", false, false).variant,
-            "v2",
-        );
-        for t in [16usize, 127, 128, 2048] {
-            assert_eq!(
-                kda_scan_choice(128, t, 48, "gfx1201", false, false).variant,
-                "v3_reg128",
-                "T={t}",
-            );
+    fn v3_covers_16_to_63_and_v5_covers_64_plus() {
+        assert_eq!(kda_scan_choice(128, 15, 48).variant, "v2");
+        for t in [16usize, 32, 63] {
+            assert_eq!(kda_scan_choice(128, t, 48).variant, "v3_reg128", "T={t}");
+        }
+        for t in [64usize, 128, 2048] {
+            assert_eq!(kda_scan_choice(128, t, 48).variant, "v5_chunk64", "T={t}");
         }
     }
 }

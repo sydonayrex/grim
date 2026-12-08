@@ -146,18 +146,6 @@ pub enum BlockDtype {
     /// bias 8 inside the nibble decode). Needed for the Llama-3.2-1B-Instruct
     /// Q4_1 checkpoint (condition-1 fixture, plan Phase M).
     Q4_1,
-    /// Legacy GGUF Q5_0 (type 6): 22-byte blocks of
-    /// `[f16 d][u32 qh][u8 qs[16]]`, one block per 32 weights,
-    /// `w = (q - 16) * d` with `q = nib | (qh_bit << 4)`.
-    ///
-    /// The nibble packing is Q4_0's (byte `j` = element `j` low, `j + 16`
-    /// high); `qh` supplies the 5th bit, bit `j` for the low half and bit
-    /// `j + 16` for the high half of the block.
-    Q5_0,
-    /// Legacy GGUF Q5_1 (type 7): 24-byte blocks of
-    /// `[f16 d][f16 m][u32 qh][u8 qs[16]]`, one block per 32 weights,
-    /// `w = q * d + m`. Same 5-bit reconstruction as Q5_0.
-    Q5_1,
     Fp4Block16,
     Fp8Block16,
     /// E4M3 codes with a 128x128 (row x col) grid of `f32` inverse scales —
@@ -523,8 +511,6 @@ impl DType {
                 // IQ4_NL but a different block (f16 scale, bias 8).
                 BlockDtype::Q4_0 => elem_count.div_ceil(32) * 18,
                 BlockDtype::Q4_1 => elem_count.div_ceil(32) * 20,
-                BlockDtype::Q5_0 => elem_count.div_ceil(32) * 22,
-                BlockDtype::Q5_1 => elem_count.div_ceil(32) * 24,
                 BlockDtype::Fp4Block16 => elem_count.div_ceil(2) + (elem_count.div_ceil(16)) * 2,
                 BlockDtype::Fp8Block16 => elem_count + (elem_count.div_ceil(16)) * 2,
                 // codes + 128x128 scale grid; the grid extent is in the blob
@@ -681,9 +667,7 @@ impl TryFrom<&Storage> for QuantFormat {
                 // Legacy Q4_0/Q4_1 share IQ4_NL's density but not their block,
                 // and no canonical QuantFormat names them yet; refuse rather
                 // than report a format a decoder would not honour.
-                BlockDtype::Q4_0 | BlockDtype::Q4_1 | BlockDtype::Q5_0 | BlockDtype::Q5_1 => {
-                    Err(())
-                }
+                BlockDtype::Q4_0 | BlockDtype::Q4_1 => Err(()),
                 // PQ2_0 rides the GGUF dtype mapping (tag 142) directly, not a
                 // QuantFormat conversion; report the same refusal shape.
                 BlockDtype::Pq2_0 => Err(()),

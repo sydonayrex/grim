@@ -33,33 +33,6 @@ extern "C" __global__ void grim_decode_gemm_f16(
 
     C[row * stride_c + col] = (_Float16)acc;
 }
-
-extern "C" __global__ void grim_decode_gemm_f16_f32(
-    const _Float16* __restrict__ A,
-    const _Float16* __restrict__ B,
-    float* __restrict__ C,
-    int M, int N, int K,
-    int stride_a, int stride_b, int stride_c)
-{
-    // Same scalar decode GEMM as grim_decode_gemm_f16, but writes f32 C - the
-    // universal fallback for F16 x F16 -> F32 on arches without a WMMA tile.
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = M * N;
-    if (idx >= total) return;
-
-    const int row = idx / N;
-    const int col = idx % N;
-
-    const _Float16* a_row = A + row * stride_a;
-    const _Float16* b_col = B + col * stride_b;
-    float acc = 0.0f;
-
-    for (int k = 0; k < K; ++k) {
-        acc += (float)a_row[k] * (float)b_col[k];
-    }
-
-    C[row * stride_c + col] = acc;
-}
 "#;
 
 #[cfg(test)]
@@ -85,11 +58,6 @@ mod self_tests {
         assert!(
             KERNEL_SOURCE.contains("for (int k = 0; k < K"),
             "must loop over K"
-        );
-        // The f32-output twin is the non-WMMA fallback for F16 x F16 -> F32.
-        assert!(
-            KERNEL_SOURCE.contains("extern \"C\" __global__ void grim_decode_gemm_f16_f32"),
-            "the f32-output fallback entry must be JIT-discoverable by name"
         );
     }
 }

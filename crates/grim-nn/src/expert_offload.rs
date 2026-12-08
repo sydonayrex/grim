@@ -2,7 +2,8 @@
 //! OS-evictable) and staged to the compute device only for the experts the
 //! router selects. Prevents materializing the full expert bank in RAM or VRAM.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use grim_backend_cpu::CpuDevice;
@@ -32,8 +33,103 @@ pub struct ExpertOffloadBanks {
     up: BankSpec,
     down: BankSpec,
     cache: Mutex<HashMap<usize, (Linear, Linear, Linear)>>,
+    /// Statically pinned hot experts (never evicted by dynamic residency policy).
+    pinned: Mutex<HashSet<usize>>,
     /// Use-capped residency state (cap 15, MRU tie-break) behind `GRIM_MOE_USE_VICTIM=1`.
     use_stats: Mutex<(Vec<u16>, Vec<u64>, u64)>,
+}
+
+/// Static per-layer expert frequency profile (Basalt `.prof` or JSON sidecar)
+/// for zero-cold-start hot-expert VRAM pinning.
+#[derive(Debug, Clone, Default)]
+pub struct ExpertFrequencyProfile {
+    /// `layers[layer_idx]` lists expert IDs sorted hottest-first.
+    pub layers: Vec<Vec<usize>>,
+}
+
+impl ExpertFrequencyProfile {
+    /// Parse a `.prof` or JSON expert frequency profile from disk.
+    ///
+    /// Supports:
+    /// - JSON: `{"layers": [[id0, id1, ...], ...]}`
+    /// - Plain text `.prof`: one line per layer (`layer_idx: id0 id1 ...` or `id0,id1,...`)
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Error::Backend(format!("expert profile {}: {e}", path.display())))?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') {
+            // Zero-dependency parser for `{"layers": [[id0, id1, ...], ...]}`.
+            let key_pos = trimmed
+                .find("\"layers\"")
+                .ok_or_else(|| Error::Backend("expert profile JSON missing 'layers' key".into()))?;
+            let rest = &trimmed[key_pos + "\"layers\"".len()..];
+            let start = rest
+                .find('[')
+                .ok_or_else(|| Error::Backend("expert profile JSON missing '['".into()))?;
+            let inner = &rest[start + 1..];
+            let mut layers = Vec::new();
+            let mut depth = 0usize;
+            let mut buf = String::new();
+            for ch in inner.chars() {
+                match ch {
+                    '[' => {
+                        depth += 1;
+                        if depth == 1 {
+                            buf.clear();
+                        }
+                    }
+                    ']' => {
+                        if depth == 1 {
+                            let ids: Vec<usize> = buf
+                                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                                .filter(|s| !s.is_empty())
+                                .filter_map(|s| s.parse::<usize>().ok())
+                                .collect();
+                            layers.push(ids);
+                            depth = 0;
+                        } else if depth == 0 {
+                            break;
+                        } else {
+                            depth -= 1;
+                        }
+                    }
+                    _ if depth >= 1 => buf.push(ch),
+                    _ => {}
+                }
+            }
+            return Ok(Self { layers });
+        }
+
+        let mut layers = Vec::new();
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let payload = match line.split_once(':') {
+                Some((_, rhs)) => rhs,
+                None => line,
+            };
+            let ids: Vec<usize> = payload
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<usize>().ok())
+                .collect();
+            layers.push(ids);
+        }
+        Ok(Self { layers })
+    }
+
+    pub fn hot_experts_for_layer(&self, layer_idx: usize, max_pin: usize) -> &[usize] {
+        match self.layers.get(layer_idx) {
+            Some(v) => &v[..v.len().min(max_pin)],
+            None => &[],
+        }
+    }
 }
 
 impl ExpertOffloadBanks {
@@ -77,8 +173,54 @@ impl ExpertOffloadBanks {
             up: props[1].clone(),
             down: props[2].clone(),
             cache: Mutex::new(HashMap::new()),
+            pinned: Mutex::new(HashSet::new()),
             use_stats: Mutex::new((vec![0u16; num_experts], vec![0u64; num_experts], 0u64)),
         })
+    }
+
+    /// Pre-pin `hot_ids` into VRAM on `target` at model load (never evicted).
+    pub fn prepin_hot_experts(&self, hot_ids: &[usize], target: &Device) -> Result<usize> {
+        let mut pinned_count = 0usize;
+        for &idx in hot_ids {
+            let triple = (
+                self.staged_bank_tensor(&self.gate, idx)?,
+                self.staged_bank_tensor(&self.up, idx)?,
+                self.staged_bank_tensor(&self.down, idx)?,
+            );
+            let lins = (
+                Linear::from_tensor(triple.0, None).staged_to(target)?,
+                Linear::from_tensor(triple.1, None).staged_to(target)?,
+                Linear::from_tensor(triple.2, None).staged_to(target)?,
+            );
+            self.cache.lock().unwrap().insert(idx, lins);
+            self.pinned.lock().unwrap().insert(idx);
+            pinned_count += 1;
+        }
+        Ok(pinned_count)
+    }
+
+    /// Returns `true` if expert `idx` is currently cached on `target` (e.g., VRAM-resident).
+    pub fn is_resident_on(&self, idx: usize, target: &Device) -> bool {
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&idx).map(|h| h.0.weight.device() == target))
+            .unwrap_or(false)
+    }
+
+    /// Stage expert `idx` directly on `Device::Cpu` for hybrid CPU/GPU co-execution
+    /// (uses `grim-quant::packed_gemm` AVX2 SIMD without evicting VRAM hot experts).
+    pub fn get_cpu(&self, idx: usize) -> Result<(Linear, Linear, Linear)> {
+        let triple = (
+            self.staged_bank_tensor(&self.gate, idx)?,
+            self.staged_bank_tensor(&self.up, idx)?,
+            self.staged_bank_tensor(&self.down, idx)?,
+        );
+        Ok((
+            Linear::from_tensor(triple.0, None),
+            Linear::from_tensor(triple.1, None),
+            Linear::from_tensor(triple.2, None),
+        ))
     }
 
     fn staged_bank_tensor(&self, bank: &BankSpec, idx: usize) -> Result<Tensor> {
@@ -139,11 +281,17 @@ impl ExpertOffloadBanks {
             Linear::from_tensor(triple.1, None).staged_to(target)?,
             Linear::from_tensor(triple.2, None).staged_to(target)?,
         );
+        let pinned_guard = self.pinned.lock().unwrap();
         let mut cache = self.cache.lock().unwrap();
-        if cache.len() >= 8 {
+        let dynamic_count = cache.keys().filter(|k| !pinned_guard.contains(k)).count();
+        if dynamic_count >= 8 {
             if use_victim {
                 if let Ok(st) = self.use_stats.lock() {
-                    let mut ids: Vec<usize> = cache.keys().copied().collect();
+                    let mut ids: Vec<usize> = cache
+                        .keys()
+                        .copied()
+                        .filter(|k| !pinned_guard.contains(k))
+                        .collect();
                     ids.sort_unstable_by(|a, b| {
                         st.0.get(*b)
                             .copied()
@@ -156,16 +304,35 @@ impl ExpertOffloadBanks {
                                     .cmp(&st.1.get(*a).copied().unwrap_or(0))
                             })
                     });
-                    let keep: std::collections::HashSet<usize> = ids.into_iter().take(7).collect();
-                    cache.retain(|k, _| keep.contains(k));
+                    let keep: HashSet<usize> = ids.into_iter().take(7).collect();
+                    cache.retain(|k, _| pinned_guard.contains(k) || keep.contains(k));
                 } else {
-                    cache.clear();
+                    cache.retain(|k, _| pinned_guard.contains(k));
                 }
             } else {
-                cache.clear();
+                cache.retain(|k, _| pinned_guard.contains(k));
             }
         }
         cache.insert(idx, lins.clone());
         Ok(lins)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expert_frequency_profile_parses_json_and_prof_formats() {
+        let json = r#"{"layers": [[12, 3, 99, 4], [7, 1]]}"#;
+        let p_json = ExpertFrequencyProfile::parse(json).unwrap();
+        assert_eq!(p_json.hot_experts_for_layer(0, 3), &[12, 3, 99]);
+        assert_eq!(p_json.hot_experts_for_layer(1, 5), &[7, 1]);
+        assert_eq!(p_json.hot_experts_for_layer(2, 5), &[] as &[usize]);
+
+        let prof = "# Qwen3.8-Flash-Next profile\n0: 12 3 99 4\n1: 7,1\n";
+        let p_prof = ExpertFrequencyProfile::parse(prof).unwrap();
+        assert_eq!(p_prof.hot_experts_for_layer(0, 3), &[12, 3, 99]);
+        assert_eq!(p_prof.hot_experts_for_layer(1, 5), &[7, 1]);
     }
 }

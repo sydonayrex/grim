@@ -170,6 +170,24 @@ pub trait DecodeGraphModel: Send + Sync {
             "model does not support m=2 DecodeGraph replay".into(),
         ))
     }
+
+    /// Record an N-token decode step (MTP verify batch: anchor + N-1 drafts)
+    /// into the provided DecodeGraph bracket. The graph must have been created
+    /// with `batch = tokens.len()`.
+    fn forward_capture_mn(&self, graph: &mut DecodeGraph, tokens: &[u32]) -> Result<()> {
+        let _ = (graph, tokens);
+        Err(grim_core::error::Error::Unimplemented(
+            "model does not support m=n DecodeGraph capture".into(),
+        ))
+    }
+
+    /// Replay an instantiated N-token decode graph with the given token ids.
+    fn forward_replay_mn(&self, graph: &mut DecodeGraph, tokens: &[u32]) -> Result<()> {
+        let _ = (graph, tokens);
+        Err(grim_core::error::Error::Unimplemented(
+            "model does not support m=n DecodeGraph replay".into(),
+        ))
+    }
     /// Replay WITHOUT the pre-launch device fence and WITHOUT the trailing
     /// device synchronize (chained-MTP path, `GRIM_MTP_DRAFT_CHAIN=1`).
     /// Contract: the caller has staged every input write on each device's
@@ -3487,10 +3505,38 @@ impl Qwen35Block {
         buffers: &DecodeGraphBuffers,
         dev: &Dev,
         ring: Option<&mut KdaRingDispatch<'_>>,
+        emit: Option<&mut LaunchEmitter<'_>>,
+        next_norm: Option<(&grim_tensor::Tensor, f32)>,
+        norm_already_fused: bool,
+        hadamard: Option<&HadamardPlan>,
+    ) -> Result<bool> {
+        self.forward_graph_with_hadamard_and_loras(
+            layer_idx,
+            buffers,
+            dev,
+            ring,
+            emit,
+            next_norm,
+            norm_already_fused,
+            hadamard,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_graph_with_hadamard_and_loras(
+        &self,
+        layer_idx: usize,
+        buffers: &DecodeGraphBuffers,
+        dev: &Dev,
+        ring: Option<&mut KdaRingDispatch<'_>>,
         mut emit: Option<&mut LaunchEmitter<'_>>,
         next_norm: Option<(&grim_tensor::Tensor, f32)>,
         norm_already_fused: bool,
         _hadamard: Option<&HadamardPlan>,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+        loop_scratch: Option<&crate::decode_graph_loop::LoopGraphScratch>,
     ) -> Result<bool> {
         let batch = buffers.batch.max(1);
         let act = &buffers.act_q81_buf[layer_idx];
@@ -3839,6 +3885,32 @@ impl Qwen35Block {
                     layer_idx,
                     flags,
                     true,
+                )?;
+            }
+            if let Some(scratch) = loop_scratch {
+                crate::decode_graph_loop::record_loop_lora_if(
+                    dev,
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::AttnQ,
+                    normed,
+                    &buffers.q_buf[layer_idx],
+                    scratch,
+                )?;
+                crate::decode_graph_loop::record_loop_lora_if(
+                    dev,
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::AttnK,
+                    normed,
+                    &buffers.k_buf[layer_idx],
+                    scratch,
+                )?;
+                crate::decode_graph_loop::record_loop_lora_if(
+                    dev,
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::AttnV,
+                    normed,
+                    &buffers.v_buf[layer_idx],
+                    scratch,
                 )?;
             }
             m2_dump_slot(6, &buffers.v_buf[layer_idx], batch * nkv * hd)?;
@@ -4801,11 +4873,50 @@ impl Qwen35Block {
                     true,
                 )?;
             }
+            if let Some(scratch) = loop_scratch {
+                crate::decode_graph_loop::record_loop_lora_if(
+                    dev,
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::AttnO,
+                    &buffers.attn_out_buf[layer_idx],
+                    &buffers.norm_buf[layer_idx],
+                    scratch,
+                )?;
+            }
             m2_dump_slot(8, &buffers.norm_buf[layer_idx], batch * self.hidden_size)?;
         } else {
             // KDA Recurrent layer forward pass inside captured HIP graph
             // 1. Projections: QKV -> q_buf, alpha -> kda_alpha, beta -> kda_beta, gate (z) -> gate_buf
             self.forward_graph_recurrent_projections(layer_idx, buffers, dev, normed, act)?;
+            if let (Some(scratch), Some(kda_buf)) = (
+                loop_scratch,
+                buffers.kda.get(layer_idx).and_then(|o| o.as_ref()),
+            ) {
+                crate::decode_graph_loop::record_loop_lora_if(
+                    dev,
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::GdnInQkv,
+                    normed,
+                    &buffers.q_buf[layer_idx],
+                    scratch,
+                )?;
+                crate::decode_graph_loop::record_loop_lora_if(
+                    dev,
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::GdnInA,
+                    normed,
+                    &kda_buf.alpha,
+                    scratch,
+                )?;
+                crate::decode_graph_loop::record_loop_lora_if(
+                    dev,
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::GdnInB,
+                    normed,
+                    &kda_buf.beta,
+                    scratch,
+                )?;
+            }
 
             // 2+3. The KDA STEP: the short conv causal step and the batched
             // gated delta rule + head norm. This is EXACTLY what the ring's
@@ -4869,6 +4980,19 @@ impl Qwen35Block {
 
             // 4. Output projection (ssm_out)
             self.forward_graph_recurrent_out(layer_idx, buffers, dev, act)?;
+            if let (Some(scratch), Some(kda_buf)) = (
+                loop_scratch,
+                buffers.kda.get(layer_idx).and_then(|o| o.as_ref()),
+            ) {
+                crate::decode_graph_loop::record_loop_lora_if(
+                    dev,
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::GdnOut,
+                    &kda_buf.branch,
+                    &buffers.norm_buf[layer_idx],
+                    scratch,
+                )?;
+            }
         }
 
         // Destination for final block output (residual add writes directly into next layer or head_input)
@@ -5056,6 +5180,16 @@ impl Qwen35Block {
                     flags,
                     false,
                 )?;
+                if let Some(scratch) = loop_scratch {
+                    crate::decode_graph_loop::record_loop_lora_if(
+                        dev,
+                        pass_loras,
+                        grim_loops::LoopLoraTarget::MlpUp,
+                        normed_ffn,
+                        &buffers.up_buf[layer_idx],
+                        scratch,
+                    )?;
+                }
 
         let ffn_k_pre = buffers.activated_buf[layer_idx]
             .shape()
@@ -5217,6 +5351,16 @@ impl Qwen35Block {
                     &[],
                 );
             }
+        }
+        if let Some(scratch) = loop_scratch {
+            crate::decode_graph_loop::record_loop_lora_if(
+                dev,
+                pass_loras,
+                grim_loops::LoopLoraTarget::MlpDown,
+                &buffers.activated_buf[layer_idx],
+                &buffers.norm_buf[layer_idx],
+                scratch,
+            )?;
         }
 
         // Residual 2 add: fuse with next layer's attn_norm (or output_norm on the last layer)
@@ -5501,10 +5645,8 @@ impl Qwen35Block {
         let channels = dims.first().copied().unwrap_or(0);
         let kernel_size = dims.get(1).copied().unwrap_or(0);
 
-        let use_fused_kda = !matches!(
-            std::env::var("GRIM_KDA_FUSED_STEP").as_deref(),
-            Ok("0" | "false" | "off")
-        );
+        const USE_FUSED_KDA: bool = true;
+        let use_fused_kda = USE_FUSED_KDA;
 
         if use_fused_kda {
             let post_row0_ckpt = if batch == 2 {
@@ -6078,13 +6220,11 @@ impl Qwen35 {
                     .into(),
             )
         })?;
-        let fuse_norm_gate = !matches!(
-            std::env::var("GRIM_KDA_FUSED_NORM_GATE").as_deref(),
-            Ok("0" | "false" | "off")
-        );
-        if g.buffers.batch != 2 {
+        const FUSE_NORM_GATE: bool = true;
+        let fuse_norm_gate = FUSE_NORM_GATE;
+        if g.buffers.batch < 2 {
             return Err(grim_core::error::Error::Config(format!(
-                "commit_graph_spec_state: expected M=2 verify batch, got batch={}; \
+                "commit_graph_spec_state: expected M>=2 verify batch, got batch={}; \
                  recurrent state would not be committed",
                 g.buffers.batch
             )));
@@ -6103,13 +6243,76 @@ impl Qwen35 {
                     .into(),
             )
         })?;
-        g.buffers.commit_kda_spec_state(ckpt, std::ptr::null_mut())?;
+        if g.buffers.batch == 2 {
+            g.buffers.commit_kda_spec_state(ckpt, std::ptr::null_mut())?;
+        }
+        // For batch > 2 (M=3..8, MTP depth=2..4), all M rows updated `S` in-place during the
+        // verify pass (and `ckpt` holds pre-row-0 for rollback), so full-accept needs zero D2D copy!
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             eprintln!(
                 "[spec-commit] batch={} fuse_norm_gate={} ckpt_present=true committed=true",
                 g.buffers.batch, fuse_norm_gate,
             );
         }
+        Ok(())
+    }
+
+    /// Multi-token (`n_accept >= 1`, e.g. MTP K3 / DFlash K7) on-device GDN state commit:
+    /// advances `sc_state[layer_idx]` via `grim_gdn_commit_conv_n` and `kda_buf[layer_idx].state`
+    /// via `grim_gdn_commit_ssm_n` in 1 launch each per GDN layer (zero D2H/H2D).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_graph_spec_window_n(
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        layer_idx: usize,
+        qkv_win: &dyn grim_tensor::BackendStorage,
+        nk_win: &dyn grim_tensor::BackendStorage,
+        v_win: &dyn grim_tensor::BackendStorage,
+        decay_win: &dyn grim_tensor::BackendStorage,
+        beta_win: &dyn grim_tensor::BackendStorage,
+        channels: usize,
+        k_minus_1: usize,
+        num_v: usize,
+        num_k: usize,
+        n_accept: usize,
+    ) -> Result<()> {
+        if n_accept == 0 {
+            return Ok(());
+        }
+        let g = graph_slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<DecodeGraph>())
+            .ok_or_else(|| {
+                grim_core::error::Error::Config(
+                    "commit_graph_spec_window_n: graph slot is not a captured DecodeGraph".into(),
+                )
+            })?;
+        let sc_st = g.buffers.sc_state.get(layer_idx).ok_or_else(|| {
+            grim_core::error::Error::Config(format!(
+                "commit_graph_spec_window_n: missing sc_state[{layer_idx}]"
+            ))
+        })?;
+        let kda_buf = g
+            .buffers
+            .kda
+            .get(layer_idx)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| {
+                grim_core::error::Error::Config(format!(
+                    "commit_graph_spec_window_n: missing kda[{layer_idx}]"
+                ))
+            })?;
+        let dev = grim_backend_rocm::RocmDevice::shared(sc_st.device_ordinal());
+        dev.gdn_commit_conv_n(sc_st, qkv_win, channels, k_minus_1, n_accept)?;
+        dev.gdn_commit_ssm_n(
+            &kda_buf.state,
+            nk_win,
+            v_win,
+            decay_win,
+            beta_win,
+            num_v,
+            num_k,
+            n_accept,
+        )?;
         Ok(())
     }
 
@@ -6743,10 +6946,8 @@ impl Qwen35 {
         //      When `accepted == 1` (the common M=2 reject case), restoring it completes rollback
         //      with ZERO KDA kernel replay!
         let post_row0_ready = g.buffers.batch == 2 && accepted == 1 && g.buffers.recurrent_ckpt.is_some();
-        let fuse_norm_gate = !matches!(
-            std::env::var("GRIM_KDA_FUSED_NORM_GATE").as_deref(),
-            Ok("0" | "false" | "off")
-        );
+        const FUSE_NORM_GATE: bool = true;
+        let fuse_norm_gate = FUSE_NORM_GATE;
         if let Some(ref ckpt) = g.buffers.recurrent_ckpt {
             if post_row0_ready && fuse_norm_gate {
                 // Lever 4: KDA `S` is already at `S_post_row0` (t=1 wrote to `S_spec`),
@@ -8016,9 +8217,9 @@ impl DecodeGraphModel for Qwen35 {
         use grim_backend_rocm::RocmStorage;
         use grim_nn::modules::Linear;
         use grim_tensor::Storage;
-        if matches!(
+        if !matches!(
             std::env::var("GRIM_DECODE_W4A4").as_deref(),
-            Ok("0" | "false" | "off")
+            Ok("1" | "true" | "on")
         ) {
             return Ok(());
         }
@@ -8147,18 +8348,33 @@ impl DecodeGraphModel for Qwen35 {
         // Refuse capture for any arena whose DEVICE-TOTAL kernel pair does not
         // exist. Asked of the resolved FORMAT, not of an env spelling list.
         //
-        // Task 2.3 ROOT-CAUSED + LIFTED (2026-12-06): the seeded int8 replay
-        // served garbage/early-EOS at real 27B geometry because the int8
-        // launcher's copy-pasted Q8_1 split-K branch (seq_len <= 3, batch <= 1,
-        // default on) ran the 36-byte-block Q8_1 kernel over the 1-byte/elem
-        // int8 arena at every decode step — decode is exactly the shape that
-        // branch captured. The branch is removed (commit 209627ce, same class
-        // as the i4 lane fix 1fc2d495), the dense i8 kernel runs for every
-        // shape, and i8_arena_attention_matches_f32_at_27b_geometry
-        // (hd=256/nkv=4) passes at 1.7e-3 and guards the default suite. int8
-        // capture is no longer refused; the old GRIM_ALLOW_INT8_GRAPH bypass
-        // is gone with the refusal. A real 27B graph-replay e2e run must
-        // confirm this before it is called production-clean.
+        // Task 2.3 ON-FAILURE (2026-11-03): the int8 kernel PAIR is gated
+        // green at the tiny-cfg geometry, but the seeded int8 REPLAY serves
+        // garbage/early-EOS at real 27B geometry (GRIM_CONTEXT>=4096,
+        // hd=256/nkv=4: greedy output flips to "<|im_end|>" while the same
+        // int8 EAGER path answers correctly). Until that is root-caused,
+        // refuse int8 capture so an explicit int8 opt-in gets the CORRECT
+        // eager path (loud notice) instead of a silently corrupt replay.
+        // `launch_kv_append_i8` + `launch_qkv_attention_dev_batch_i8` remain
+        // gated by graph_i8_append_and_attend_match_eager_f32 for the day the
+        // geometry defect lands.
+        if crate::qwen35::kv_arena_format_qwen(&self.device)
+            == grim_backend_rocm::KvArenaFormat::Int8
+            && std::env::var_os("GRIM_ALLOW_INT8_GRAPH").as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
+            return Err(grim_core::error::Error::Backend(
+                "decode graph: int8 KV replay is disabled (serves garbage at 27B geometry;                  eager int8 is correct) — falling back to eager"
+                    .into(),
+            ));
+        }
+        // Phase 3: Looped Qwen35 (`T >= 2`) unrolls `slot_to_physical` (`80` @ T=2, `96` @ T=3)
+        // directly into `DecodeGraphBuffers` and `capture_forward` with isolated virtual slots.
+        let slot_to_physical: Vec<usize> = self
+            .loop_adapter
+            .as_ref()
+            .map(|a| a.cfg.slot_to_physical(self.blocks.len()))
+            .unwrap_or_else(|| (0..self.blocks.len()).collect());
+        let total_slots = slot_to_physical.len();
         refuse_uncapturable_kv_arena(&self.device)?;
         // A per-layer KV budget table (`GRIM_KV_ARENA_ROWS=4096,2048,...`) cannot
         // be honored by the graph, which captures ONE ring for every layer:
@@ -8273,10 +8489,9 @@ impl DecodeGraphModel for Qwen35 {
         // their branch to `KdaLayerBuffers::branch` at value_dim — so it gets
         // the true `q_dim`. See `attn_out_buf`'s doc for the two references.
         let n_attn_out = self.cfg.num_heads * self.cfg.head_dim;
-        let layer_devices: Vec<usize> = self
-            .blocks
+        let layer_devices: Vec<usize> = slot_to_physical
             .iter()
-            .map(|b| match b.device {
+            .map(|&phys| match self.blocks[phys].device {
                 grim_tensor::Device::Rocm(ord) => ord,
                 _ => dev.ordinal(),
             })
@@ -8295,7 +8510,7 @@ impl DecodeGraphModel for Qwen35 {
         let mut buffers = DecodeGraphBuffers::allocate_with_layer_devices(
             &dev,
             Some(&layer_devices),
-            self.blocks.len(),
+            total_slots,
             hidden,
             n_q,
             n_attn_out,
@@ -8526,7 +8741,8 @@ impl DecodeGraphModel for Qwen35 {
             arith: grim_tensor::ArithType::F32,
             storage: grim_tensor::Storage::Native,
         };
-        for (layer_idx, block) in self.blocks.iter().enumerate() {
+        for (layer_idx, &phys_idx) in slot_to_physical.iter().enumerate() {
+            let block = &self.blocks[phys_idx];
             let width = if block.is_full_attention {
                 block
                     .wq
@@ -8566,7 +8782,8 @@ impl DecodeGraphModel for Qwen35 {
             let n_val = self.cfg.ssm_dt_rank;
             let n_key = self.cfg.ssm_n_group;
             let d_state = self.cfg.ssm_d_state;
-            for (layer_idx, block) in self.blocks.iter().enumerate() {
+            for (layer_idx, &phys_idx) in slot_to_physical.iter().enumerate() {
+                let block = &self.blocks[phys_idx];
                 if !block.is_full_attention {
                     let blk_ord = match block.device {
                         grim_tensor::Device::Rocm(ord) => ord,
@@ -8589,10 +8806,11 @@ impl DecodeGraphModel for Qwen35 {
         // doing this produced `hipMemcpyHostToDevice ... error code 906`. The
         // KDA buffers above are allocated in the same (non-capturing) place.
         //
-        // Indexed by LAYER (None for attention layers), so the emitter can look
-        // one up by the layer it is emitting.
-        let mut kda_desc_ptrs: Vec<Option<u64>> = vec![None; self.blocks.len()];
-        for (layer_idx, block) in self.blocks.iter().enumerate() {
+        // Indexed by virtual slot (None for attention slots), so the emitter can look
+        // one up by the slot it is emitting.
+        let mut kda_desc_ptrs: Vec<Option<u64>> = vec![None; total_slots];
+        for (layer_idx, &phys_idx) in slot_to_physical.iter().enumerate() {
+            let block = &self.blocks[phys_idx];
             if block.is_full_attention {
                 continue;
             }
@@ -8887,49 +9105,137 @@ impl DecodeGraphModel for Qwen35 {
             );
         }
 
-        // Forward all layers
+        // Forward all virtual slots (`0..num_layers` unlooped; `slot_to_physical` when looped).
+        let slot_to_physical: Vec<usize> = self
+            .loop_adapter
+            .as_ref()
+            .map(|a| a.cfg.slot_to_physical(self.blocks.len()))
+            .unwrap_or_else(|| (0..self.blocks.len()).collect());
+        let total_slots = slot_to_physical.len();
+        let loop_scratch = if let Some(plan) =
+            crate::decode_graph_loop::LoopedGraphPlan::from_qwen35(self)
+        {
+            Some(crate::decode_graph_loop::LoopGraphScratch::allocate(
+                &dev,
+                graph.buffers.batch.max(1),
+                self.cfg.hidden_size,
+                plan.max_lora_rank,
+                plan.max_lora_out_dim,
+                self.loop_adapter.as_deref(),
+            )?)
+        } else {
+            None
+        };
         let mut norm_already_fused = false;
-        for (i, block) in self.blocks.iter().enumerate() {
+        for (i, &phys_idx) in slot_to_physical.iter().enumerate() {
+            let block = &self.blocks[phys_idx];
+            let pass_loras = self.loop_adapter.as_ref().and_then(|adapter| {
+                let c_start = adapter.cfg.core_start;
+                let c_end = adapter.cfg.core_end;
+                let c_len = c_end.saturating_sub(c_start);
+                if i >= c_start && c_len > 0 {
+                    let core_slots = adapter.cfg.num_passes * c_len;
+                    if i < c_start + core_slots {
+                        let pass = (i - c_start) / c_len;
+                        if pass >= 1 {
+                            return adapter
+                                .core_loras
+                                .get(pass - 1)
+                                .and_then(|m| m.get(&phys_idx));
+                        }
+                        return None;
+                    }
+                    return adapter.coda_loras.get(&phys_idx);
+                }
+                None
+            });
             let blk_ord = match block.device {
                 grim_tensor::Device::Rocm(ord) => ord,
                 _ => dev.ordinal(),
             };
             let blk_dev = grim_backend_rocm::RocmDevice::shared(blk_ord);
             let _guard = grim_backend_rocm::DeviceGuard::set(blk_ord as i32);
+
+            // Phase 3: capture-safe loop boundary ops (anchor capture, WorkspaceEntry,
+            // CrossPassMixer) before running slot `i`.
+            if let (Some(adapter), Some(scratch)) = (self.loop_adapter.as_ref(), loop_scratch.as_ref()) {
+                let cfg = &adapter.cfg;
+                let c_start = cfg.core_start;
+                let c_len = cfg.core_end.saturating_sub(c_start);
+                let t_eff = cfg.effective_passes();
+                let is_core_exit = cfg.mixer_source == grim_loops::MixerSource::CoreExit;
+                let in_buf = &graph.buffers.layer_input[i];
+                if c_len > 0 && t_eff >= 2 {
+                    if i == c_start {
+                        if let Some(dst) = scratch.anchor_h.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                            scratch.copy_hidden_into(&blk_dev, in_buf, dst)?;
+                        }
+                    }
+                    if i >= c_start && i < c_start + t_eff * c_len {
+                        let pass = (i - c_start) / c_len;
+                        let offset_in_pass = (i - c_start) % c_len;
+                        if pass == 0 && !is_core_exit {
+                            if let Some(tap) = scratch.prev_taps.get(&phys_idx) {
+                                if let Some(dst) = tap.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                                    scratch.copy_hidden_into(&blk_dev, in_buf, dst)?;
+                                }
+                            }
+                        }
+                        if pass >= 1 {
+                            if offset_in_pass == 0 {
+                                scratch.record_workspace_entry(
+                                    &blk_dev,
+                                    pass - 1,
+                                    in_buf,
+                                    cfg.anchor_only,
+                                )?;
+                            }
+                            scratch.record_cross_pass_mixer(
+                                &blk_dev,
+                                pass - 1,
+                                phys_idx,
+                                in_buf,
+                                is_core_exit,
+                                cfg.anchor_only,
+                            )?;
+                        }
+                    }
+                }
+            }
+
             if std::env::var("GRIM_GRAPH_TRACE").is_ok() {
                 eprintln!(
-                    "[graph-trace] layer {i}/{} on rocm:{blk_ord} (capturing={})",
-                    self.blocks.len(),
+                    "[graph-trace] slot {i}/{total_slots} (phys {phys_idx}) on rocm:{blk_ord} (capturing={})",
                     graph.capturing
                 );
             }
-            // M7.1: the attention block names each of its launches as its own
-            // node, so the IR describes the walk exactly. The emitter is
-            // created here (it needs the graph's builder) and handed to the
-            // block, which names each launch WHERE it happens.
-            let is_attn = (i + 1) % self.cfg.full_attention_interval.max(1) == 0;
-            // The per-launch nodes are emitted ONLY during the capture
-            // bracket, like every other node: the warm-up calls run the same
-            // code with capturing=false, and a node pushed there would land
-            // in the IR before the embedding gather — a graph whose first
-            // node is not its first launch.
+            let is_attn = block.is_full_attention;
             let has_emitter = graph.emitter.is_some();
             let mut emitter = if is_attn && graph.capturing {
                 LaunchEmitter::new(&mut graph.emitter, emit_last, blk_ord as u8)
             } else {
                 None
             };
-            let next_norm = if has_emitter {
+            // Disable next-layer RMSNorm fusion when a loop boundary op sits between slot `i`
+            // and slot `i + 1` so the un-normed hidden state is preserved for the boundary op.
+            let next_has_loop_boundary = self.loop_adapter.as_ref().is_some_and(|adapter| {
+                let c_start = adapter.cfg.core_start;
+                let c_len = adapter.cfg.core_end.saturating_sub(c_start);
+                let t_eff = adapter.cfg.effective_passes();
+                c_len > 0 && t_eff >= 2 && (i + 1 >= c_start && i + 1 <= c_start + t_eff * c_len)
+            });
+            let next_norm = if has_emitter || next_has_loop_boundary {
                 None
-            } else if i + 1 < self.blocks.len() {
+            } else if i + 1 < total_slots {
+                let next_phys = slot_to_physical[i + 1];
                 Some((
-                    &self.blocks[i + 1].attn_norm.weight,
-                    self.blocks[i + 1].attn_norm.eps,
+                    &self.blocks[next_phys].attn_norm.weight,
+                    self.blocks[next_phys].attn_norm.eps,
                 ))
             } else {
                 Some((&self.output_norm.weight, self.output_norm.eps))
             };
-            norm_already_fused = block.forward_graph_with_hadamard(
+            norm_already_fused = block.forward_graph_with_hadamard_and_loras(
                 i,
                 &graph.buffers,
                 &blk_dev,
@@ -8938,7 +9244,47 @@ impl DecodeGraphModel for Qwen35 {
                 next_norm,
                 norm_already_fused,
                 self.hadamard_plan.as_ref(),
+                pass_loras,
+                loop_scratch.as_ref(),
             )?;
+
+            // Phase 3: post-slot Core pass boundary saves (`s_prev`, `s_0`, `s_ref`) and
+            // `LoopCD-Hidden` extrapolation right before Coda.
+            if let (Some(adapter), Some(scratch)) = (self.loop_adapter.as_ref(), loop_scratch.as_ref()) {
+                let cfg = &adapter.cfg;
+                let c_start = cfg.core_start;
+                let c_len = cfg.core_end.saturating_sub(c_start);
+                let t_eff = cfg.effective_passes();
+                if c_len > 0 && t_eff >= 2 && i >= c_start && i < c_start + t_eff * c_len {
+                    let pass = (i - c_start) / c_len;
+                    let offset_in_pass = (i - c_start) % c_len;
+                    if offset_in_pass + 1 == c_len {
+                        let out_buf = &graph.buffers.layer_output[i];
+                        if let Some(dst) = scratch.s_prev.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                            scratch.copy_hidden_into(&blk_dev, out_buf, dst)?;
+                        }
+                        if pass == 0 {
+                            if let Some(dst) = scratch.s_0.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                                scratch.copy_hidden_into(&blk_dev, out_buf, dst)?;
+                            }
+                        }
+                        if pass + 2 == t_eff {
+                            if let Some(dst) = scratch.s_ref.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                                scratch.copy_hidden_into(&blk_dev, out_buf, dst)?;
+                            }
+                        }
+                        if pass + 1 == t_eff && cfg.loop_cd_omega != 0.0 && !cfg.loop_cd_thinking {
+                            scratch.record_loop_cd_hidden(
+                                &blk_dev,
+                                out_buf,
+                                cfg.loop_cd_ref == grim_loops::LoopCdRef::First,
+                                cfg.loop_cd_omega,
+                                cfg.loop_cd_rms_match,
+                            )?;
+                        }
+                    }
+                }
+            }
             if let Some(e) = emitter.as_ref() {
                 emit_last = e.last();
             }
@@ -11008,9 +11354,18 @@ fn dev_for_glm4_moe_lite(m: &Glm4MoeLite) -> Result<Arc<Dev>> {
 
 
 /// Carve-arena size for one captured decode step (per-op launcher outputs,
-/// pooled block states/messages, hidden states). 256 MiB is ~10x the measured
-/// step churn; carve offsets reset per step so this is a high-water bound.
-const INKLING2_STEP_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+/// pooled block states/messages, hidden states). Carve offsets reset per step
+/// so this is a high-water bound; 384 MiB covers the widest observed
+/// single-GPU pass. `GRIM_INKLING2_SCRATCH_MB` can lower it (e.g. 256) when
+/// attach-time free VRAM is tight — an undersized arena resurfaces as a
+/// mid-capture hipMalloc (capture error 901), not a silent failure.
+pub(crate) fn inkling2_step_scratch_bytes() -> usize {
+    std::env::var("GRIM_INKLING2_SCRATCH_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb.max(64) * 1024 * 1024)
+        .unwrap_or(384 * 1024 * 1024)
+}
 
 impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
     fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph> {
@@ -11064,7 +11419,7 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         // (launcher outputs, pooled messages, hidden states) carves from here
         // (see grim_backend_rocm::memory::storage capture-scratch hook).
         let scratch = grim_backend_rocm::RocmStorage::alloc_gpu(
-            &grim_tensor::Shape::new(vec![INKLING2_STEP_SCRATCH_BYTES]),
+            &grim_tensor::Shape::new(vec![inkling2_step_scratch_bytes()]),
             grim_tensor::DType::U8,
             &dev.allocator_handle(),
             ord,
@@ -11094,7 +11449,7 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         } {
             let dev_i = grim_backend_rocm::RocmDevice::shared(ord);
             let arena = grim_backend_rocm::RocmStorage::alloc_gpu(
-                &grim_tensor::Shape::new(vec![INKLING2_STEP_SCRATCH_BYTES]),
+                &grim_tensor::Shape::new(vec![inkling2_step_scratch_bytes()]),
                 grim_tensor::DType::U8,
                 &dev_i.allocator_handle(),
                 ord,
@@ -11177,6 +11532,32 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         graph.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))
     }
 
+    fn forward_capture_mn(&self, graph: &mut DecodeGraph, tokens: &[u32]) -> Result<()> {
+        // warmup = !capturing (driver warmups execute; state restored after)
+        self.inkling2_forward_capture_step_n(graph, tokens, !graph.capturing)
+            .map_err(|e| e)
+    }
+
+    fn forward_replay_mn(&self, graph: &mut DecodeGraph, tokens: &[u32]) -> Result<()> {
+        if !graph.is_captured {
+            return Err(grim_core::error::Error::Backend("inkling2 replay: not captured".into()));
+        }
+        let ord = graph
+            .buffers
+            .inkling_step_scratch
+            .as_ref()
+            .map(|st| st.device_ordinal())
+            .unwrap_or(0);
+        grim_backend_rocm::decode_graph_buffers::write_embeddings_to_buffer_batch(
+            &grim_backend_rocm::RocmDevice::shared(ord),
+            &graph.buffers.token_ids_dev,
+            tokens,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        self.inkling2_write_replay_scalars_n(graph, tokens.len().max(1), tokens.len().max(1))?;
+        graph.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))
+    }
+
     /// Session KV/sconv state moves into the model's graph state; capture reads
     /// it without a session handle.
     fn attach_decode_graph_arenas(
@@ -11187,6 +11568,14 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         self.inkling2_attach_graph(session, buffers.max_ctx)
     }
 
+    /// Lazy capture + replay of an N-token MTP verify step. `graph_slot` holds
+    /// the captured graph across calls. On the first call the session's
+    /// post-prefill state is attached (real KV), two executed warmups run
+    /// outside the bracket, then the seq=N walk is captured; every later call
+    /// stages the block tokens + seq-aware scalars and replays. Returns
+    /// `[batch, unpadded_vocab]` logits (softcapped, D2H) and refreshes
+    /// `last_mtp_hiddens` from the graph-captured taps so the DFlare drafter
+    /// can draft from the replayed step.
     /// Restore on capture failure: slots move back into the session.
     fn return_pending_adopted_kv_to_session(
         &self,
@@ -14268,6 +14657,7 @@ mod tests {
             output: test_linear(&dev, 0, vocab_size, hidden_size, 999),
             hadamard_plan: None,
             nextn: None,
+            loop_adapter: None,
         };
 
         let mut graph = qwen
@@ -18276,4 +18666,118 @@ pub fn hadamard_inverse_token_embd(x: &grim_tensor::Tensor, hidden: usize) -> Re
         }
         _ => Ok(x.clone()),
     }
+}
+
+impl crate::inkling2_loop::Inkling2Loop {
+    pub fn inkling2_run_mn_graph_step(
+        &self,
+        session: &mut dyn grim_core::session::SessionT,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        tokens: &[u32],
+        pos: u32,
+    ) -> Result<grim_tensor::Tensor> {
+        let seq = tokens.len().max(1);
+        if graph_slot.is_none() {
+            let (free_b, _q, total_b) = grim_backend_rocm::vram_info_detailed(0);
+            let (f1, _q1, t1) = grim_backend_rocm::vram_info_detailed(1);
+            eprintln!(
+                "[inkling2 m=n] pre-alloc VRAM: gpu0 {}/{} MiB free, gpu1 {}/{} MiB free",
+                free_b / (1024 * 1024), total_b / (1024 * 1024),
+                f1 / (1024 * 1024), t1 / (1024 * 1024),
+            );
+            let kv_cap = std::env::var("GRIM_KV_CACHE_LEN")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 64)
+                .unwrap_or(4096);
+            let mut g = self.get_or_create_decode_graph(kv_cap, seq)?;
+            self.inkling2_attach_graph(session, g.buffers.max_ctx)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            // Two executed warmups (kernel modules resolved; ring taps restored
+            // by the walk's snapshot). The appended KV rows at pos..pos+seq are
+            // overwritten identically by the first replay.
+            self.inkling2_forward_capture_step_n(&mut g, tokens, true)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            self.inkling2_forward_capture_step_n(&mut g, tokens, true)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            if let Err(e) = g.begin_capture() {
+                let _ = g.abort_capture();
+                return Err(grim_core::error::Error::Backend(format!(
+                    "inkling2 m=n: begin_capture failed: {e}"
+                )));
+            }
+            // Keep the inner error: collapsing both results into one "capture
+            // failed" hid the actual cause at the exact moment it mattered.
+            if let Err(e) = self.inkling2_forward_capture_step_n(&mut g, tokens, false) {
+                let _ = g.abort_capture();
+                return Err(grim_core::error::Error::Backend(format!(
+                    "inkling2 m=n: capture walk failed: {e}"
+                )));
+            }
+            if let Err(e) = g.end_capture() {
+                let _ = g.abort_capture();
+                return Err(grim_core::error::Error::Backend(format!(
+                    "inkling2 m=n: end_capture failed: {e}"
+                )));
+            }
+            g.buffers.current_pos = pos;
+            *graph_slot = Some(Box::new(g));
+        }
+        let g = graph_slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<DecodeGraph>())
+            .ok_or_else(|| grim_core::error::Error::Backend("inkling2 m=n: bad graph slot".into()))?;
+        let captured_batch = g.buffers.head_output.shape().dims().first().copied().unwrap_or(seq);
+        // A LONGER window than the captured batch cannot be served: the
+        // `resize` below would truncate the token list while the logits slice
+        // still assumes `seq` rows (garbage rows, no error). Refuse loudly;
+        // the MTP adapter turns this into an eager-verify fallback.
+        if seq > captured_batch {
+            return Err(grim_core::error::Error::Backend(format!(
+                "inkling2 m=n: verify window {seq} longer than captured batch {captured_batch} \
+                 (recapture unsupported)"
+            )));
+        }
+        // Shorter real steps (e.g. plain M=1 after the bandit disables drafting)
+        // pad to the captured batch: the captured append always writes
+        // `batch` rows at cache_offset=pos and the causal dist<0 mask keeps
+        // the real rows' attention exact; the next replay overwrites the pad rows.
+        let mut stage_tokens = tokens.to_vec();
+        stage_tokens.resize(captured_batch, *tokens.last().unwrap_or(&0));
+        g.buffers.current_pos = pos;
+        self.inkling2_write_replay_scalars_n(g, captured_batch, seq)?;
+        {
+            let ord = g
+                .buffers
+                .inkling_step_scratch
+                .as_ref()
+                .map(|st| st.device_ordinal())
+                .unwrap_or(0);
+            grim_backend_rocm::decode_graph_buffers::write_embeddings_to_buffer_batch(
+                &grim_backend_rocm::RocmDevice::shared(ord),
+                &g.buffers.token_ids_dev,
+                &stage_tokens,
+            )
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        }
+        g.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+
+        // Logits readout: head_output is [batch, unpadded_vocab] (softcapped);
+        // serve only the real rows.
+        let logits_v = g
+            .buffers
+            .head_output
+            .to_cpu_vec_f32()
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        let vocab = self.cfg.unpadded_vocab_size;
+        let logits_v = logits_v.into_iter().take(seq * vocab).collect::<Vec<f32>>();
+        let logits = grim_backend_cpu::cpu_tensor(
+            logits_v,
+            grim_tensor::Shape::new(vec![seq, vocab]),
+        );
+
+        self.inkling2_publish_mn_taps(pos as usize, seq);
+        Ok(logits)
+    }
+
 }

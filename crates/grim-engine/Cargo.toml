@@ -17,6 +17,7 @@ grim-backend-metal = { workspace = true, optional = true }
 grim-memory = { workspace = true }
 grim-scheduler = { workspace = true }
 grim-models-transformer = { workspace = true }
+grim-loops = { workspace = true }
 grim-models-mamba = { workspace = true }
 grim-models-vision = { workspace = true }
 grim-models-audio = { workspace = true }

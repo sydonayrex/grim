@@ -2347,22 +2347,20 @@ pub fn map_gguf_dtype_to_storage(gguf_dtype: GgufDType) -> DType {
             arith: grim_tensor::ArithType::F32,
             storage: Storage::Block(grim_tensor::dtype::BlockDtype::Q4_1),
         },
-        // Q5_0/Q5_1 gained decoders (grim_quant::dequant_q5_0/q5_1) for the
-        // zero-rocBLAS RDNA linear engine; Q4_2 still has none.
-        GgufDType::Q5_0 => DType {
-            arith: grim_tensor::ArithType::F32,
-            storage: Storage::Block(grim_tensor::dtype::BlockDtype::Q5_0),
-        },
-        GgufDType::Q5_1 => DType {
-            arith: grim_tensor::ArithType::F32,
-            storage: Storage::Block(grim_tensor::dtype::BlockDtype::Q5_1),
-        },
-        GgufDType::Q4_2 => DType {
+        GgufDType::Q4_2 | GgufDType::Q5_0 | GgufDType::Q5_1 => DType {
             arith: grim_tensor::ArithType::F32,
             storage: Storage::Unsupported(grim_tensor::dtype::UnsupportedFormat {
-                name: "Q4_2",
+                name: match gguf_dtype {
+                    GgufDType::Q4_2 => "Q4_2",
+                    GgufDType::Q5_0 => "Q5_0",
+                    _ => "Q5_1",
+                },
                 block_size: Some(32),
-                bytes_per_block: Some(20),
+                bytes_per_block: Some(match gguf_dtype {
+                    GgufDType::Q4_1 | GgufDType::Q4_2 => 20,
+                    GgufDType::Q5_0 => 22,
+                    _ => 24,
+                }),
                 reason: format!("{gguf_dtype:?} has no decoder in grim"),
             }),
         },
