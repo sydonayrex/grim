@@ -406,6 +406,16 @@ fn softcap(x: f32, cap: f32) -> f32 {
     (x / cap).tanh() * cap
 }
 
+/// First context row a draft attention head scores. SWA layers (strata
+/// `is_swa = {1,0,1}`) see only the last `window` rows; full layers see all.
+fn swa_ctx_t0(swa: bool, window: usize, total_ctx: usize) -> usize {
+    if swa && window > 0 {
+        total_ctx.saturating_sub(window)
+    } else {
+        0
+    }
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -7345,6 +7355,9 @@ struct Inkling2MtpLayer {
     gate_proj: Linear,
     up_proj: Linear,
     down_proj: Linear,
+    /// Sliding-window attention (strata trains draft layers with is_swa = {1,0,1}):
+    /// when set, context keys are limited to the last `swa_window` rows.
+    swa: bool,
 }
 
 struct Inkling2MarkovHead {
@@ -7392,6 +7405,8 @@ pub struct Inkling2MtpHead {
     norm: Option<Vec<f32>>, // [H] final RMSNorm before unembed
     markov: Option<Inkling2MarkovHead>,
     layers: Vec<Inkling2MtpLayer>,
+    /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
+    swa_window: usize,
     kv_cache: std::sync::Mutex<Inkling2MtpKvCache>,
 }
 
@@ -7455,9 +7470,13 @@ impl Inkling2MtpHead {
                 gate_proj: Linear::load_shape(&mws.scoped("gate_proj"), [h, inter])?,
                 up_proj: Linear::load_shape(&mws.scoped("up_proj"), [h, inter])?,
                 down_proj: Linear::load_shape(&mws.scoped("down_proj"), [inter, h])?,
+                // strata trains the 3 draft layers with is_swa = {1, 0, 1}
+                swa: i % 2 == 0,
             });
         }
         let n_layers = layers.len();
+        // strata: SWA layers see window = sliding_window_size + 1 rows
+        let swa_window = cfg.sliding_window_size + 1;
         Ok(Self {
             cfg,
             device,
@@ -7466,6 +7485,7 @@ impl Inkling2MtpHead {
             norm,
             markov,
             layers,
+            swa_window,
             kv_cache: std::sync::Mutex::new(Inkling2MtpKvCache {
                 k_ctx: vec![Vec::new(); n_layers],
                 v_ctx: vec![Vec::new(); n_layers],
@@ -7550,13 +7570,16 @@ impl Inkling2MtpHead {
             let vc_all = &kv.v_ctx[li];
 
             let mut attn = vec![0.0f32; seq * nh * hd];
+            // Sliding-window layers (strata is_swa = {1,0,1}) attend only the last
+            // `swa_window` context rows; full layers attend everything.
+            let ctx_t0 = swa_ctx_t0(layer.swa, self.swa_window, total_ctx);
             for s in 0..seq {
                 for head in 0..nh {
                     let kv_h = head / groups;
                     let qh = &q[s * nh * hd + head * hd..s * nh * hd + (head + 1) * hd];
-                    let mut scores = Vec::with_capacity(total_ctx + seq);
+                    let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + seq);
                     let mut best = f32::NEG_INFINITY;
-                    for t in 0..total_ctx {
+                    for t in ctx_t0..total_ctx {
                         let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
                         let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
                         if zc > best { best = zc; }
@@ -7621,7 +7644,9 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(3)
-            .clamp(1, 4)
+            // the DSpark drafter is trained with block size 8 (anchor + 7 masks):
+            // drafting up to 7 lets the verifier accept any prefix of the block
+            .clamp(1, 7)
     }
 
     fn predict_mtp_tokens(
@@ -7795,6 +7820,22 @@ mod tests {
             "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64}
         }
     }"#;
+
+    #[test]
+    fn swa_window_bounds_are_total() {
+        // Full layers always start at 0.
+        assert_eq!(super::swa_ctx_t0(false, 1025, 10), 0);
+        assert_eq!(super::swa_ctx_t0(false, 1025, 100_000), 0);
+        // SWA layer with context shorter than the window sees everything.
+        assert_eq!(super::swa_ctx_t0(true, 1025, 0), 0);
+        assert_eq!(super::swa_ctx_t0(true, 1025, 1024), 0);
+        assert_eq!(super::swa_ctx_t0(true, 1025, 1025), 0);
+        // SWA layer past the window keeps exactly `window` rows.
+        assert_eq!(super::swa_ctx_t0(true, 1025, 1026), 1);
+        assert_eq!(super::swa_ctx_t0(true, 1025, 50_000), 50_000 - 1025);
+        // window=0 must not invert into "score nothing".
+        assert_eq!(super::swa_ctx_t0(true, 0, 7), 0);
+    }
 
     #[test]
     fn parses_inkling2_loop_config() {
