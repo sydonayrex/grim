@@ -5516,11 +5516,66 @@ impl Inkling2Loop {
             .map(|m| m.cfg.target_layer_ids.as_slice())
             .unwrap_or(&[]);
         let mut mtp_taps: Vec<Vec<f32>> = vec![Vec::new(); mtp_targets.len()];
-        let tap_mtp = |slot: usize, x_st: &dyn grim_tensor::BackendStorage, taps: &mut [Vec<f32>]| {
+        // Per-ordinal device scratch so tap capture moves only seq*hidden bytes
+        // D2H instead of the full layer output buffer (the buffer can be far
+        // larger than seq rows on loop-pass segments).
+        let mut tap_scratch: std::collections::HashMap<usize, Box<dyn grim_tensor::BackendStorage>> =
+            std::collections::HashMap::new();
+        let mut tap_mtp = |slot: usize, x_st: &dyn grim_tensor::BackendStorage, taps: &mut [Vec<f32>]| {
             if let Some(pos) = mtp_targets.iter().position(|&t| t == slot) {
+                let want_bytes = seq * hidden * 4;
+                let want_elems = seq * hidden;
+                if let Some(rs) = x_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                    if x_st.shape().elem_count() * 4 > want_bytes {
+                        // Device-resident layer output larger than the block rows:
+                        // partial D2D into per-ordinal scratch, then a small D2H.
+                        let ord = rs.device_ordinal();
+                        let scratch = match tap_scratch.entry(ord) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                match grim_backend_rocm::RocmDevice::shared(ord)
+                                    .zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)
+                                {
+                                    Ok(s) => e.insert(s),
+                                    Err(_) => {
+                                        // Scratch alloc failed (e.g. mid-capture):
+                                        // fall through to the full-buffer copy.
+                                        if let Ok(v) = rs.copy_to_host() {
+                                            let vals: Vec<f32> = v
+                                                .chunks_exact(4)
+                                                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                                .collect();
+                                            if vals.len() >= want_elems {
+                                                taps[pos] = vals[..want_elems].to_vec();
+                                            }
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        let dev = grim_backend_rocm::RocmDevice::shared(ord);
+                        if dev.copy_bytes_into(scratch.as_ref(), 0, x_st, 0, want_bytes).is_ok() {
+                            let host = scratch
+                                .as_any()
+                                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                                .and_then(|s| s.copy_to_host().ok());
+                            if let Some(v) = host {
+                                let vals: Vec<f32> = v
+                                    .chunks_exact(4)
+                                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                    .collect();
+                                if vals.len() >= want_elems {
+                                    taps[pos] = vals[..want_elems].to_vec();
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
                 if let Ok(v) = x_st.to_cpu_vec_f32() {
-                    if v.len() >= seq * hidden {
-                        taps[pos] = v[..seq * hidden].to_vec();
+                    if v.len() >= want_elems {
+                        taps[pos] = v[..want_elems].to_vec();
                     }
                 }
             }
