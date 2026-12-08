@@ -1325,8 +1325,9 @@ pub struct Inkling2Loop {
     w13_interleaved_default: bool,
     /// Optional folded 3-layer DFlare MTP speculative draft head (`mtp.*` inside `.grim`).
     pub mtp_head: Option<Inkling2MtpHead>,
-    /// Last-token hidden state `[H]` captured before unembed for `MtpDepthProvider`.
-    last_mtp_hidden: std::sync::Mutex<Vec<f32>>,
+    /// Last-token intermediate hidden states `[n_targets][H]` at `target_layer_ids`
+    /// (`[5, 23, 41, 48]`) captured during forward for `MtpDepthProvider`.
+    last_mtp_hiddens: std::sync::Mutex<Vec<Vec<f32>>>,
 }
 
 /// Quantized K8V4 KV entry for a single token's KV heads (used on the 8 full-attention
@@ -2984,7 +2985,7 @@ impl Inkling2Loop {
             capture_placement,
             w13_interleaved_default,
             mtp_head,
-            last_mtp_hidden: std::sync::Mutex::new(Vec::new()),
+            last_mtp_hiddens: std::sync::Mutex::new(Vec::new()),
             router_bias,
             router_bias_dev,
             router_bias_dev1,
@@ -5354,6 +5355,21 @@ impl Inkling2Loop {
         let row_bytes = seq * hidden * 4;
         let mut block_states_dev = rocm_cur.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
         let mut n_blocks = 0usize;
+        let mtp_targets: &[usize] = self
+            .mtp_head
+            .as_ref()
+            .map(|m| m.cfg.target_layer_ids.as_slice())
+            .unwrap_or(&[]);
+        let mut mtp_taps: Vec<Vec<f32>> = vec![Vec::new(); mtp_targets.len()];
+        let tap_mtp = |slot: usize, x_st: &dyn grim_tensor::BackendStorage, taps: &mut [Vec<f32>]| {
+            if let Some(pos) = mtp_targets.iter().position(|&t| t == slot) {
+                if let Ok(v) = x_st.to_cpu_vec_f32() {
+                    if v.len() >= hidden {
+                        taps[pos] = v[v.len() - hidden..].to_vec();
+                    }
+                }
+            }
+        };
 
         // Pre-loop layers
         for i in 0..loop_start {
@@ -5364,6 +5380,7 @@ impl Inkling2Loop {
             slot_idx += 1;
             x_dev = nx;
             n_blocks = nb;
+            tap_mtp(slot_idx, x_dev.as_ref(), &mut mtp_taps);
         }
 
         // Segment crossing 1: pre-loop -> loop passes (only when the loop
@@ -5411,6 +5428,7 @@ impl Inkling2Loop {
             slot_idx += 1;
             x_dev = nx;
             n_blocks = nb;
+            tap_mtp(slot_idx, x_dev.as_ref(), &mut mtp_taps);
         }
 
         // Loop passes 2..N (message-gated, 100% GPU-resident)
@@ -5461,6 +5479,7 @@ impl Inkling2Loop {
                 slot_idx += 1;
                 cur_dev = nx;
                 cur_nb = nb;
+                tap_mtp(slot_idx, cur_dev.as_ref(), &mut mtp_taps);
             }
             x_dev = cur_dev;
             n_blocks = cur_nb;
@@ -5498,6 +5517,7 @@ impl Inkling2Loop {
             slot_idx += 1;
             x_dev = nx;
             n_blocks = nb;
+            tap_mtp(slot_idx, x_dev.as_ref(), &mut mtp_taps);
         }
 
         let full_logits = session.full_output_logits()
@@ -5535,10 +5555,14 @@ impl Inkling2Loop {
         if self.mtp_head.is_some() {
             if let Ok(all_h) = n_tensor.to_vec_f32() {
                 if all_h.len() >= hidden {
-                    let start = all_h.len() - hidden;
-                    if let Ok(mut g) = self.last_mtp_hidden.lock() {
-                        g.clear();
-                        g.extend_from_slice(&all_h[start..]);
+                    let last_slice = &all_h[all_h.len() - hidden..];
+                    for slot in mtp_taps.iter_mut() {
+                        if slot.len() != hidden {
+                            *slot = last_slice.to_vec();
+                        }
+                    }
+                    if let Ok(mut g) = self.last_mtp_hiddens.lock() {
+                        *g = mtp_taps;
                     }
                 }
             }
@@ -6441,18 +6465,7 @@ impl Inkling2Loop {
                 grim_tensor::QuantProvenance::default(),
                 self.device.clone(),
             );
-            if self.mtp_head.is_some() {
-            if let Ok(all_h) = n_tensor.to_vec_f32() {
-                if all_h.len() >= hidden {
-                    let start = all_h.len() - hidden;
-                    if let Ok(mut g) = self.last_mtp_hidden.lock() {
-                        g.clear();
-                        g.extend_from_slice(&all_h[start..]);
-                    }
-                }
-            }
-        }
-        let logits_dev = self.unembed.forward(&n_tensor)?;
+            let logits_dev = self.unembed.forward(&n_tensor)?;
             let (capped, _) = rocm0.inkling2_logit_softcap(
                 logits_dev.storage().as_ref(),
                 1,
@@ -7299,13 +7312,13 @@ impl crate::MtpDepthProvider for Inkling2Loop {
         if depth == 0 {
             return Ok(Vec::new());
         }
-        let mut last_h = self
-            .last_mtp_hidden
+        let mut taps = self
+            .last_mtp_hiddens
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
         let h = self.cfg.hidden_size;
-        if last_h.len() != h {
+        if taps.is_empty() || taps.iter().any(|t| t.len() != h) {
             return Ok(Vec::new());
         }
         let base_v = base_logits.to_vec_f32()?;
@@ -7330,7 +7343,8 @@ impl crate::MtpDepthProvider for Inkling2Loop {
         for _ in 0..depth {
             let emb_t = self.embed.forward(&[cur_tok], 1, h)?;
             let emb_v = emb_t.to_vec_f32()?;
-            let draft_h = mtp.forward_draft(&[&last_h], &emb_v)?;
+            let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
+            let draft_h = mtp.forward_draft(&refs, &emb_v)?;
             let logits_v = linear_on_device(&self.device, &self.unembed, &draft_h, 1, h);
             let next_tok = logits_v
                 .iter()
@@ -7340,7 +7354,9 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                 .map(|(i, _)| i as u32)
                 .unwrap_or(0);
             preds.push(next_tok);
-            last_h = draft_h;
+            if let Some(last) = taps.last_mut() {
+                *last = draft_h;
+            }
             cur_tok = next_tok;
         }
         Ok(preds)
