@@ -18700,17 +18700,25 @@ impl crate::inkling2_loop::Inkling2Loop {
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
             self.inkling2_forward_capture_step_n(&mut g, tokens, true)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
-            if g.begin_capture().is_err() {
+            if let Err(e) = g.begin_capture() {
                 let _ = g.abort_capture();
-                return Err(grim_core::error::Error::Backend("inkling2 m=n: begin_capture failed".into()));
+                return Err(grim_core::error::Error::Backend(format!(
+                    "inkling2 m=n: begin_capture failed: {e}"
+                )));
             }
-            let ok = self
-                .inkling2_forward_capture_step_n(&mut g, tokens, false)
-                .is_ok();
-            let end_ok = g.end_capture().is_ok();
-            if !(ok && end_ok) {
+            // Keep the inner error: collapsing both results into one "capture
+            // failed" hid the actual cause at the exact moment it mattered.
+            if let Err(e) = self.inkling2_forward_capture_step_n(&mut g, tokens, false) {
                 let _ = g.abort_capture();
-                return Err(grim_core::error::Error::Backend("inkling2 m=n: capture failed".into()));
+                return Err(grim_core::error::Error::Backend(format!(
+                    "inkling2 m=n: capture walk failed: {e}"
+                )));
+            }
+            if let Err(e) = g.end_capture() {
+                let _ = g.abort_capture();
+                return Err(grim_core::error::Error::Backend(format!(
+                    "inkling2 m=n: end_capture failed: {e}"
+                )));
             }
             g.buffers.current_pos = pos;
             *graph_slot = Some(Box::new(g));
@@ -18720,6 +18728,16 @@ impl crate::inkling2_loop::Inkling2Loop {
             .and_then(|a| a.downcast_mut::<DecodeGraph>())
             .ok_or_else(|| grim_core::error::Error::Backend("inkling2 m=n: bad graph slot".into()))?;
         let captured_batch = g.buffers.head_output.shape().dims().first().copied().unwrap_or(seq);
+        // A LONGER window than the captured batch cannot be served: the
+        // `resize` below would truncate the token list while the logits slice
+        // still assumes `seq` rows (garbage rows, no error). Refuse loudly;
+        // the MTP adapter turns this into an eager-verify fallback.
+        if seq > captured_batch {
+            return Err(grim_core::error::Error::Backend(format!(
+                "inkling2 m=n: verify window {seq} longer than captured batch {captured_batch} \
+                 (recapture unsupported)"
+            )));
+        }
         // Shorter real steps (e.g. plain M=1 after the bandit disables drafting)
         // pad to the captured batch: the captured append always writes
         // `batch` rows at cache_offset=pos and the causal dist<0 mask keeps
