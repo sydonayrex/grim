@@ -2593,6 +2593,11 @@ pub async fn cmd_run(
             .downcast_ref::<grim_models_transformer::Qwen38FlashNextMtp>()
             .map(|m| grim_models_transformer::MtpDepthProvider::mtp_depth(m))
             .unwrap_or(0);
+        let inkling2_mtp_depth = model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+            .map(|m| grim_models_transformer::MtpDepthProvider::mtp_depth(m))
+            .unwrap_or(0);
         if wants_mtp && qwen_has_mtp && std::env::var("GRIM_SCORE_MTP_EVAL").as_deref() != Ok("1") {
             let depth = model
                 .as_any()
@@ -2631,6 +2636,30 @@ pub async fn cmd_run(
             let adapter = Arc::new(grim_speculative::MtpProviderAdapter::new(arc_flash.clone()));
             let mut wrapped = grim_speculative::SpeculativeCausalLm::with_native_mtp(
                 Box::new(grim_speculative::MtpProviderAdapter::new(arc_flash)),
+                adapter,
+            );
+            wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+            Box::new(wrapped) as Box<dyn CausalLm>
+        } else if wants_mtp && inkling2_mtp_depth > 0 {
+            eprintln!(
+                "[grim] Native MTP: enabling Inkling2Loop DFlare MTP (GRIM_MTP={mtp_mode}, depth={inkling2_mtp_depth})"
+            );
+            let arc_ink = Arc::new(
+                *model
+                    .as_any()
+                    .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+                    .map(|_| ())
+                    .ok_or_else(|| {
+                        grim_core::error::Error::Config("Inkling2Loop downcast failed".into())
+                    })
+                    .map(|_| {
+                        let raw = Box::into_raw(model) as *mut grim_models_transformer::Inkling2Loop;
+                        unsafe { Box::from_raw(raw) }
+                    })?,
+            );
+            let adapter = Arc::new(grim_speculative::MtpProviderAdapter::new(arc_ink.clone()));
+            let mut wrapped = grim_speculative::SpeculativeCausalLm::with_native_mtp(
+                Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)),
                 adapter,
             );
             wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
