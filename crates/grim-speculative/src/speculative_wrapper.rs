@@ -2141,7 +2141,7 @@ impl SpeculativeCausalLm {
                 }
                 let t_step0 = std::time::Instant::now();
                 let mut t_rb_ms = 0.0f64;
-                let mut t_draft_ms = 0.0f64;
+                let t_draft_ms: f64;
                 let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
@@ -2367,8 +2367,49 @@ impl SpeculativeCausalLm {
                         *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
                     }
                     t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
-                } else if let Some(kv) = session.kv_mut() {
-                    kv.commit(accepted_count)?;
+                } else {
+                    if let Some(kv) = session.kv_mut() {
+                        kv.commit(accepted_count)?;
+                    }
+                    // Base position = first row of the verify block (the anchor token's
+                    // position); `positions.last()` is the last DRAFT row, not the base.
+                    let base_last_pos = positions
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0.0) as usize;
+                    // Roll back session logical position so rejected draft tokens do not
+                    // advance `current_pos` past `base_pos + 1 + accepted_count`.
+                    session.set_pos(base_last_pos.saturating_add(1 + accepted_count));
+                    // Immediately re-draft from the accepted suffix so non-recurrent
+                    // MTP models (e.g. Inkling2Loop DFlare) stay in 1-pass batched
+                    // verify instead of dropping to a wasted M=1 base step.
+                    let t_d0 = std::time::Instant::now();
+                    let last_tok = if accepted_count > 0 {
+                        draft_block.tokens[accepted_count - 1]
+                    } else {
+                        input_ids
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as u32
+                    };
+                    let last_abs_pos = base_last_pos.saturating_add(accepted_count);
+                    if let Ok(last_pos_t) = self.scalar_position_tensor(positions, last_abs_pos) {
+                        let last_in_t = self.scalar_token_tensor(last_tok);
+                        if let Ok(next_draft) = mtp.predict_multi_after_forward(
+                            session,
+                            &last_in_t,
+                            &last_pos_t,
+                            &emitted_logits,
+                        ) {
+                            *self
+                                .pending_mtp_draft
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
+                        }
+                    }
+                    t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
                 }
                 if std::env::var_os("GRIM_MTP_TIMING").is_some() {
                     eprintln!(
