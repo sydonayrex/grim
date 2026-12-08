@@ -1325,9 +1325,9 @@ pub struct Inkling2Loop {
     w13_interleaved_default: bool,
     /// Optional folded 3-layer DFlare MTP speculative draft head (`mtp.*` inside `.grim`).
     pub mtp_head: Option<Inkling2MtpHead>,
-    /// Last-token intermediate hidden states `[n_targets][H]` at `target_layer_ids`
+    /// Intermediate hidden states `(base_pos, seq, [n_targets][seq * H])` at `target_layer_ids`
     /// (`[5, 23, 41, 48]`) captured during forward for `MtpDepthProvider`.
-    last_mtp_hiddens: std::sync::Mutex<Vec<Vec<f32>>>,
+    last_mtp_hiddens: std::sync::Mutex<(usize, usize, Vec<Vec<f32>>)>,
 }
 
 /// Quantized K8V4 KV entry for a single token's KV heads (used on the 8 full-attention
@@ -2985,7 +2985,7 @@ impl Inkling2Loop {
             capture_placement,
             w13_interleaved_default,
             mtp_head,
-            last_mtp_hiddens: std::sync::Mutex::new(Vec::new()),
+            last_mtp_hiddens: std::sync::Mutex::new((0, 0, Vec::new())),
             router_bias,
             router_bias_dev,
             router_bias_dev1,
@@ -5383,8 +5383,8 @@ impl Inkling2Loop {
         let tap_mtp = |slot: usize, x_st: &dyn grim_tensor::BackendStorage, taps: &mut [Vec<f32>]| {
             if let Some(pos) = mtp_targets.iter().position(|&t| t == slot) {
                 if let Ok(v) = x_st.to_cpu_vec_f32() {
-                    if v.len() >= hidden {
-                        taps[pos] = v[v.len() - hidden..].to_vec();
+                    if v.len() >= seq * hidden {
+                        taps[pos] = v[..seq * hidden].to_vec();
                     }
                 }
             }
@@ -5572,16 +5572,21 @@ impl Inkling2Loop {
             self.device.clone(),
         );
         if self.mtp_head.is_some() {
+            let base_pos = pos_v.first().copied().unwrap_or(0) as usize;
             if let Ok(all_h) = n_tensor.to_vec_f32() {
                 if all_h.len() >= hidden {
                     let last_slice = &all_h[all_h.len() - hidden..];
                     for slot in mtp_taps.iter_mut() {
-                        if slot.len() != hidden {
-                            *slot = last_slice.to_vec();
+                        if slot.len() != seq * hidden {
+                            let mut rep = Vec::with_capacity(seq * hidden);
+                            for _ in 0..seq {
+                                rep.extend_from_slice(last_slice);
+                            }
+                            *slot = rep;
                         }
                     }
                     if let Ok(mut g) = self.last_mtp_hiddens.lock() {
-                        *g = mtp_taps;
+                        *g = (base_pos, seq, mtp_taps);
                     }
                 }
             }
@@ -7194,6 +7199,31 @@ struct Inkling2MarkovHead {
     vocab: usize,
 }
 
+struct Inkling2MtpKvCache {
+    k_ctx: Vec<Vec<f32>>, // [n_layers][cached_len * nkv * hd]
+    v_ctx: Vec<Vec<f32>>, // [n_layers][cached_len * nkv * hd]
+    cached_len: usize,
+}
+
+fn apply_rope_neox_f32(buf: &mut [f32], seq: usize, n_heads: usize, hd: usize, pos_start: usize, theta: f32) {
+    let half = hd / 2;
+    for s in 0..seq {
+        let pos = (pos_start + s) as f32;
+        for head in 0..n_heads {
+            let base = (s * n_heads + head) * hd;
+            for i in 0..half {
+                let freq = theta.powf(-(2.0 * i as f32) / (hd as f32));
+                let ang = pos * freq;
+                let (sin_a, cos_a) = ang.sin_cos();
+                let x0 = buf[base + i];
+                let x1 = buf[base + half + i];
+                buf[base + i] = x0 * cos_a - x1 * sin_a;
+                buf[base + half + i] = x0 * sin_a + x1 * cos_a;
+            }
+        }
+    }
+}
+
 /// Inkling-2-Mini 3-layer DFlare MTP speculative draft head (`mtp.safetensors`).
 pub struct Inkling2MtpHead {
     pub cfg: Inkling2MtpConfig,
@@ -7203,6 +7233,7 @@ pub struct Inkling2MtpHead {
     norm: Option<Vec<f32>>, // [H] final RMSNorm before unembed
     markov: Option<Inkling2MarkovHead>,
     layers: Vec<Inkling2MtpLayer>,
+    kv_cache: std::sync::Mutex<Inkling2MtpKvCache>,
 }
 
 impl Inkling2MtpHead {
@@ -7267,6 +7298,7 @@ impl Inkling2MtpHead {
                 down_proj: load_f32(&mws.scoped("down_proj"), "weight", &[h, inter])?,
             });
         }
+        let n_layers = layers.len();
         Ok(Self {
             cfg,
             device,
@@ -7275,14 +7307,33 @@ impl Inkling2MtpHead {
             norm,
             markov,
             layers,
+            kv_cache: std::sync::Mutex::new(Inkling2MtpKvCache {
+                k_ctx: vec![Vec::new(); n_layers],
+                v_ctx: vec![Vec::new(); n_layers],
+                cached_len: 0,
+            }),
         })
     }
 
-    /// Run the 3-layer DFlare MTP head given fused target context `[seq, H]` and draft
-    /// token embeddings `[seq, H]`, returning draft hidden states `[seq, H]`.
+    /// Run the 3-layer DFlare MTP head given fused target context `[ctx_seq, H]` at `base_pos`
+    /// and draft token embeddings `[draft_seq, H]`, returning draft hidden states `[draft_seq, H]`.
     pub fn forward_draft(&self, target_hiddens: &[&[f32]], draft_embeds: &[f32]) -> Result<Vec<f32>> {
+        self.forward_draft_at(target_hiddens, 0, draft_embeds)
+    }
+
+    pub fn forward_draft_at(
+        &self,
+        target_hiddens: &[&[f32]],
+        base_pos: usize,
+        draft_embeds: &[f32],
+    ) -> Result<Vec<f32>> {
         let h = self.cfg.hidden_size;
         let seq = draft_embeds.len() / h;
+        let ctx_seq = target_hiddens
+            .first()
+            .map(|t| t.len() / h)
+            .unwrap_or(0)
+            .max(1);
         let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
         let nh = self.cfg.num_attention_heads;
         let nkv = self.cfg.num_key_value_heads;
@@ -7290,10 +7341,22 @@ impl Inkling2MtpHead {
         let groups = nh / nkv;
         let inter = self.cfg.intermediate_size;
         let scale = (hd as f32).sqrt().recip();
+        let theta = self.cfg.rope_theta;
         let mut x = draft_embeds.to_vec();
 
+        let mut kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let kv_row = nkv * hd;
+        if kv.cached_len > base_pos {
+            for l in 0..kv.k_ctx.len() {
+                kv.k_ctx[l].truncate(base_pos * kv_row);
+                kv.v_ctx[l].truncate(base_pos * kv_row);
+            }
+            kv.cached_len = base_pos;
+        }
+        let draft_pos = base_pos + ctx_seq;
+
         for (li, layer) in self.layers.iter().enumerate() {
-            let mut ctx = vec![0.0f32; seq * h];
+            let mut ctx = vec![0.0f32; ctx_seq * h];
             let row_base = li * nt;
             let row = &self.fuse_weight[row_base..(row_base + nt).min(self.fuse_weight.len())];
             let max_w = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -7301,49 +7364,60 @@ impl Inkling2MtpHead {
             let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
             for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
                 let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
-                for s in 0..seq {
-                    let dst = &mut ctx[s * h..(s + 1) * h];
-                    let src = &th[..h.min(th.len())];
-                    for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                        *d += w * v;
-                    }
+                for (d, &v) in ctx.iter_mut().zip(th.iter().take(ctx_seq * h)) {
+                    *d += w * v;
                 }
             }
             let xn = rms_norm(&x, Some(&layer.input_norm), self.cfg.rms_norm_eps, h);
             let cn = rms_norm(&ctx, Some(&layer.dflare_norm), self.cfg.rms_norm_eps, h);
             let q_raw = linear_device(&self.device, &xn, &layer.q_proj, seq, h, nh * hd);
             let k_self = linear_device(&self.device, &xn, &layer.k_proj, seq, h, nkv * hd);
-            let k_ctx = linear_device(&self.device, &cn, &layer.k_proj_ctx, seq, h, nkv * hd);
+            let k_ctx_new = linear_device(&self.device, &cn, &layer.k_proj_ctx, ctx_seq, h, nkv * hd);
             let v_self = linear_device(&self.device, &xn, &layer.v_proj, seq, h, nkv * hd);
-            let v_ctx = linear_device(&self.device, &cn, &layer.v_proj_ctx, seq, h, nkv * hd);
+            let v_ctx_new = linear_device(&self.device, &cn, &layer.v_proj_ctx, ctx_seq, h, nkv * hd);
 
-            let q = rms_norm(&q_raw, Some(&layer.q_norm), self.cfg.rms_norm_eps, hd);
-            let ks = rms_norm(&k_self, Some(&layer.k_norm), self.cfg.rms_norm_eps, hd);
-            let kc = rms_norm(&k_ctx, Some(&layer.k_norm_ctx), self.cfg.rms_norm_eps, hd);
+            let mut q = rms_norm(&q_raw, Some(&layer.q_norm), self.cfg.rms_norm_eps, hd);
+            let mut ks = rms_norm(&k_self, Some(&layer.k_norm), self.cfg.rms_norm_eps, hd);
+            let mut kc_new = rms_norm(&k_ctx_new, Some(&layer.k_norm_ctx), self.cfg.rms_norm_eps, hd);
+
+            apply_rope_neox_f32(&mut q, seq, nh, hd, draft_pos, theta);
+            apply_rope_neox_f32(&mut ks, seq, nkv, hd, draft_pos, theta);
+            apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
+
+            kv.k_ctx[li].extend_from_slice(&kc_new);
+            kv.v_ctx[li].extend_from_slice(&v_ctx_new);
+            let total_ctx = kv.k_ctx[li].len() / kv_row;
+            let kc_all = &kv.k_ctx[li];
+            let vc_all = &kv.v_ctx[li];
 
             let mut attn = vec![0.0f32; seq * nh * hd];
             for s in 0..seq {
                 for head in 0..nh {
                     let kv_h = head / groups;
                     let qh = &q[s * nh * hd + head * hd..s * nh * hd + (head + 1) * hd];
-                    let mut scores = Vec::with_capacity(2 * (s + 1));
+                    let mut scores = Vec::with_capacity(total_ctx + s + 1);
                     let mut best = f32::NEG_INFINITY;
-                    for t in 0..=s {
-                        let kh = &ks[t * nkv * hd + kv_h * hd..t * nkv * hd + (kv_h + 1) * hd];
-                        let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
-                        if z > best { best = z; }
-                        scores.push((false, t, z));
-                        let khc = &kc[t * nkv * hd + kv_h * hd..t * nkv * hd + (kv_h + 1) * hd];
+                    for t in 0..total_ctx {
+                        let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
                         let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
                         if zc > best { best = zc; }
                         scores.push((true, t, zc));
+                    }
+                    for t in 0..=s {
+                        let kh = &ks[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                        let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
+                        if z > best { best = z; }
+                        scores.push((false, t, z));
                     }
                     let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
                     let inv = 1.0 / exps.iter().sum::<f32>();
                     for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
                         let w = e * inv;
-                        let vsrc = if *is_ctx { &v_ctx } else { &v_self };
-                        let vh = &vsrc[*t * nkv * hd + kv_h * hd..*t * nkv * hd + (kv_h + 1) * hd];
+                        let vh = if *is_ctx {
+                            &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                        } else {
+                            &v_self[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                        };
                         for d in 0..hd {
                             attn[s * nh * hd + head * hd + d] += w * vh[d];
                         }
@@ -7368,6 +7442,8 @@ impl Inkling2MtpHead {
                 *xi += di;
             }
         }
+        kv.cached_len = base_pos + ctx_seq;
+        drop(kv);
         if let Some(ref nw) = self.norm {
             x = rms_norm(&x, Some(nw), self.cfg.rms_norm_eps, h);
         }
@@ -7409,13 +7485,13 @@ impl crate::MtpDepthProvider for Inkling2Loop {
         if depth == 0 {
             return Ok(Vec::new());
         }
-        let taps = self
+        let (base_pos, ctx_seq, taps) = self
             .last_mtp_hiddens
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|_| (0, 0, Vec::new()));
         let h = self.cfg.hidden_size;
-        if taps.is_empty() || taps.iter().any(|t| t.len() != h) {
+        if ctx_seq == 0 || taps.is_empty() || taps.iter().any(|t| t.len() != ctx_seq * h) {
             return Ok(Vec::new());
         }
         let base_v = base_logits.to_vec_f32()?;
@@ -7449,7 +7525,7 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             }
         }
         let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
-        let draft_hs = mtp.forward_draft(&refs, &block_embeds)?;
+        let draft_hs = mtp.forward_draft_at(&refs, base_pos, &block_embeds)?;
 
         let mut preds = Vec::with_capacity(depth);
         if let Some(ref mk) = mtp.markov {
@@ -7460,9 +7536,10 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
             let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
             let mut ctx_m = vec![0.0f32; h];
+            let last_off = (ctx_seq - 1) * h;
             for (ti, th) in refs.iter().take(nt).enumerate() {
                 let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
-                for (d, &v) in ctx_m.iter_mut().zip(th.iter()) {
+                for (d, &v) in ctx_m.iter_mut().zip(th[last_off..last_off + h].iter()) {
                     *d += w * v;
                 }
             }
