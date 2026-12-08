@@ -2378,10 +2378,12 @@ impl Inkling2Loop {
             if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
                 let is_loop_layer =
                     cfg.loop_layer_index_start <= i && i < cfg.loop_layer_index_end;
+                let gpu0_free = grim_backend_rocm::vram_info_detailed(0).0;
                 let spill_tail_to_gpu1 = placement_secondary_ord(0) == 0
                     && grim_backend_rocm::vram_info_detailed(1).2 > 0
+                    && gpu0_free < (2 * 1024 * 1024 * 1024)
                     && i >= cfg.num_hidden_layers.saturating_sub(2);
-                if !is_loop_layer && !spill_tail_to_gpu1 {
+                if (!is_loop_layer || placement_secondary_ord(0) == 0) && !spill_tail_to_gpu1 {
                     for e in 0..cfg.n_routed_experts {
                         expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
                     }
@@ -5880,7 +5882,7 @@ impl Inkling2Loop {
                 // reserve this used to carry was sized for a MoE bank fault that
                 // turned out to be the non-captured `copy_via_route` (now fixed),
                 // and it refused attach on cards that capture cleanly.
-                let need = (256 * 1024 * 1024) + (64 * 1024 * 1024);
+                let need = (384 * 1024 * 1024) + (64 * 1024 * 1024);
                 if free_b < need {
                     return Err(grim_core::error::Error::Backend(format!(
                         "inkling2 attach: GPU{d} has {} MiB free, capture needs {} MiB \
