@@ -4798,12 +4798,14 @@ impl Inkling2Loop {
                 use grim_tensor::MemoryOps;
                 let base_ord = rocm0.ordinal();
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+                let gu_reuse = rocm0.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
                 let run_grouped_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
                                            cb: &ContiguousIq4nlBank,
                                            x_tok: &dyn grim_tensor::BackendStorage,
                                            ids_tok: &dyn grim_tensor::BackendStorage,
                                            wts_tok: &dyn grim_tensor::BackendStorage,
-                                           out_tok: &dyn grim_tensor::BackendStorage|
+                                           out_tok: &dyn grim_tensor::BackendStorage,
+                                           gu_opt: Option<&dyn grim_tensor::BackendStorage>|
                  -> grim_tensor::error::Result<()> {
                     let grouped = |layout: BankLayout,
                                    a_q81: Box<dyn grim_tensor::BackendStorage>,
@@ -4822,10 +4824,16 @@ impl Inkling2Loop {
                         Ok(())
                     };
                     let x_q81 = rocm.inkling2_quantize_q8_1(x_tok, 1, hidden)?;
-                    let gu_dev = rocm.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
-                    grouped(cb.w13_layout, x_q81, cb.w13_bank.as_ref(), gu_dev.as_ref(), 2 * inter, hidden, false, false)?;
+                    let gu_owned;
+                    let gu_ref: &dyn grim_tensor::BackendStorage = if let Some(g) = gu_opt {
+                        g
+                    } else {
+                        gu_owned = rocm.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
+                        gu_owned.as_ref()
+                    };
+                    grouped(cb.w13_layout, x_q81, cb.w13_bank.as_ref(), gu_ref, 2 * inter, hidden, false, false)?;
                     let (h_dev, _) = rocm.inkling2_moe_swiglu_softcap(
-                        gu_dev.as_ref(), k_top, inter, 1.0,
+                        gu_ref, k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
                     let h_q81 = rocm.inkling2_quantize_q8_1(h_dev.as_ref(), k_top, inter)?;
@@ -4858,7 +4866,7 @@ impl Inkling2Loop {
                         (x_c, i_c, w_c, o)
                     };
                     if let Some(ref cb0) = bank.iq4nl_gpu0 {
-                        run_grouped_one_tok(rocm0, cb0, x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref())?;
+                        run_grouped_one_tok(rocm0, cb0, x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(), Some(gu_reuse.as_ref()))?;
                     }
                     if let Some((ord1, ref cb1)) = bank.iq4nl_gpu1 {
                         if !rocm0.is_capturing() {
@@ -4869,7 +4877,7 @@ impl Inkling2Loop {
                         let i1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, ids_tok.as_ref(), &Shape::new(vec![k_top]))?;
                         let w1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, wts_tok.as_ref(), &Shape::new(vec![k_top]))?;
                         let o1 = rocm1.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                        run_grouped_one_tok(&rocm1, cb1, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref())?;
+                        run_grouped_one_tok(&rocm1, cb1, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref(), None)?;
                         if !rocm1.is_capturing() {
                             rocm1.synchronize();
                         }
@@ -7395,7 +7403,7 @@ impl Inkling2MtpHead {
                 for head in 0..nh {
                     let kv_h = head / groups;
                     let qh = &q[s * nh * hd + head * hd..s * nh * hd + (head + 1) * hd];
-                    let mut scores = Vec::with_capacity(total_ctx + s + 1);
+                    let mut scores = Vec::with_capacity(total_ctx + seq);
                     let mut best = f32::NEG_INFINITY;
                     for t in 0..total_ctx {
                         let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
@@ -7403,7 +7411,9 @@ impl Inkling2MtpHead {
                         if zc > best { best = zc; }
                         scores.push((true, t, zc));
                     }
-                    for t in 0..=s {
+                    // Non-causal DFlash/DSpark draft block attention: every draft slot
+                    // attends to the full context KV ring plus all draft block keys.
+                    for t in 0..seq {
                         let kh = &ks[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
                         let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
                         if z > best { best = z; }
