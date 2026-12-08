@@ -1325,6 +1325,8 @@ pub struct Inkling2Loop {
     w13_interleaved_default: bool,
     /// Optional folded 3-layer DFlare MTP speculative draft head (`mtp.*` inside `.grim`).
     pub mtp_head: Option<Inkling2MtpHead>,
+    /// Last-token hidden state `[H]` captured before unembed for `MtpDepthProvider`.
+    last_mtp_hidden: std::sync::Mutex<Vec<f32>>,
 }
 
 /// Quantized K8V4 KV entry for a single token's KV heads (used on the 8 full-attention
@@ -2982,6 +2984,7 @@ impl Inkling2Loop {
             capture_placement,
             w13_interleaved_default,
             mtp_head,
+            last_mtp_hidden: std::sync::Mutex::new(Vec::new()),
             router_bias,
             router_bias_dev,
             router_bias_dev1,
@@ -5529,6 +5532,17 @@ impl Inkling2Loop {
             grim_tensor::QuantProvenance::default(),
             self.device.clone(),
         );
+        if self.mtp_head.is_some() {
+            if let Ok(all_h) = n_tensor.to_vec_f32() {
+                if all_h.len() >= hidden {
+                    let start = all_h.len() - hidden;
+                    if let Ok(mut g) = self.last_mtp_hidden.lock() {
+                        g.clear();
+                        g.extend_from_slice(&all_h[start..]);
+                    }
+                }
+            }
+        }
         let logits_dev = self.unembed.forward(&n_tensor)?;
         let full_vocab = logits_dev.shape().dims().last().copied().unwrap_or(self.cfg.vocab_size);
         let (capped_st, _) = rocm0.inkling2_logit_softcap(
@@ -6427,7 +6441,18 @@ impl Inkling2Loop {
                 grim_tensor::QuantProvenance::default(),
                 self.device.clone(),
             );
-            let logits_dev = self.unembed.forward(&n_tensor)?;
+            if self.mtp_head.is_some() {
+            if let Ok(all_h) = n_tensor.to_vec_f32() {
+                if all_h.len() >= hidden {
+                    let start = all_h.len() - hidden;
+                    if let Ok(mut g) = self.last_mtp_hidden.lock() {
+                        g.clear();
+                        g.extend_from_slice(&all_h[start..]);
+                    }
+                }
+            }
+        }
+        let logits_dev = self.unembed.forward(&n_tensor)?;
             let (capped, _) = rocm0.inkling2_logit_softcap(
                 logits_dev.storage().as_ref(),
                 1,
@@ -7237,6 +7262,88 @@ impl Inkling2MtpHead {
             }
         }
         Ok(x)
+    }
+}
+
+impl crate::MtpDepthProvider for Inkling2Loop {
+    fn mtp_depth(&self) -> usize {
+        if self.mtp_head.is_none() {
+            return 0;
+        }
+        std::env::var("GRIM_MTP_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 4)
+    }
+
+    fn predict_mtp_tokens(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+    ) -> Result<Vec<u32>> {
+        let base_logits = self.forward(session, input_ids, positions, &[])?;
+        self.predict_mtp_tokens_after_forward(session, &base_logits)
+    }
+
+    fn predict_mtp_tokens_after_forward(
+        &self,
+        _session: &mut dyn SessionT,
+        base_logits: &Tensor,
+    ) -> Result<Vec<u32>> {
+        let Some(ref mtp) = self.mtp_head else {
+            return Ok(Vec::new());
+        };
+        let depth = self.mtp_depth();
+        if depth == 0 {
+            return Ok(Vec::new());
+        }
+        let mut last_h = self
+            .last_mtp_hidden
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let h = self.cfg.hidden_size;
+        if last_h.len() != h {
+            return Ok(Vec::new());
+        }
+        let base_v = base_logits.to_vec_f32()?;
+        let vocab = base_logits
+            .shape()
+            .dims()
+            .last()
+            .copied()
+            .unwrap_or(self.cfg.unpadded_vocab_size);
+        if vocab == 0 || base_v.len() < vocab {
+            return Ok(Vec::new());
+        }
+        let last_row = &base_v[base_v.len() - vocab..];
+        let mut cur_tok = last_row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+
+        let mut preds = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let emb_t = self.embed.forward(&[cur_tok], 1, h)?;
+            let emb_v = emb_t.to_vec_f32()?;
+            let draft_h = mtp.forward_draft(&[&last_h], &emb_v)?;
+            let logits_v = linear_on_device(&self.device, &self.unembed, &draft_h, 1, h);
+            let next_tok = logits_v
+                .iter()
+                .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
+            preds.push(next_tok);
+            last_h = draft_h;
+            cur_tok = next_tok;
+        }
+        Ok(preds)
     }
 }
 
