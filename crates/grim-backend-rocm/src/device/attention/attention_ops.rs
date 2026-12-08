@@ -3387,6 +3387,52 @@ impl RocmDevice {
         Ok(Box::new(RocmHandle::new(Some(stream))))
     }
 
+    /// Unified grouped MoE GEMV launcher for any dot4 quant kernel
+    /// (`grim_dot4_{iq4nl,q80,q3k,q4k,q5k,q6k}_q81_moe_grouped`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_dot4_quant_q81_moe_grouped(
+        &self,
+        kernel_name: &str,
+        a_q81: &dyn BackendStorage,
+        b_bank: &dyn BackendStorage,
+        expert_ids: &dyn BackendStorage,
+        expert_weights: &dyn BackendStorage,
+        expert_map: &dyn BackendStorage,
+        out_buf: &dyn BackendStorage,
+        k_top: usize,
+        n: usize,
+        k: usize,
+        input_per_expert: bool,
+        scatter_add: bool,
+        s2: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let mut aptr = asr!(self, a_q81)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: a ptr".into()))?;
+        let mut bptr = asr!(self, b_bank)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: b ptr".into()))?;
+        let mut iptr = asr!(self, expert_ids)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: ids ptr".into()))?;
+        let mut wptr = asr!(self, expert_weights)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: wts ptr".into()))?;
+        let mut mptr = asr!(self, expert_map)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: map ptr".into()))?;
+        let mut optr = asr!(self, out_buf)?.device_ptr.ok_or_else(|| Error::Backend("moe_quant: out ptr".into()))?;
+        let mut kt_i = k_top as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut ipe_i = if input_per_expert { 1i32 } else { 0i32 };
+        let mut sa_i = if scatter_add { 1i32 } else { 0i32 };
+        let mut s2_f = s2;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            kernel_name,
+            crate::HipDim3::new(n.div_ceil(4) as u32, k_top as u32, 1),
+            crate::HipDim3::new(32, 1, 1),
+            &mut [
+                arg(&mut aptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
+                arg(&mut mptr), arg(&mut optr),
+                arg(&mut kt_i), arg(&mut n_i), arg(&mut k_i),
+                arg(&mut ipe_i), arg(&mut sa_i), arg(&mut s2_f),
+            ],
+        )?;
+        Ok(Box::new(RocmHandle::new(Some(stream))))
+    }
+
     /// Grouped Q8_0-weight MoE GEMV (`grim_dot4_q80_q81_moe_grouped`) for the
     /// MXFP8-repacked banks: A is the shared q8_1 activation, B is GGML Q8_0.
     #[allow(clippy::too_many_arguments)]

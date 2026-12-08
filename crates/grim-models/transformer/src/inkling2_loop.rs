@@ -1196,15 +1196,45 @@ struct ContiguousIq4nlBank {
     w2_bank: Box<dyn grim_tensor::BackendStorage>,
     /// `[n_exp]` i32 stored as F32 bits: local bank slot index or `-1` if on peer GPU.
     expert_map: Box<dyn grim_tensor::BackendStorage>,
-    /// Weight block layout inside the banks: IQ4_NL (18B blocks) or Q8_0
-    /// (34B blocks, MXFP8-repacked). Selects the grouped kernel at dispatch.
-    layout: BankLayout,
+    /// Weight block layout inside `w13_bank` and `w2_bank`. Selects the grouped
+    /// dot4 kernel at dispatch (supports mixed pairs like Q3_K w13 + IQ4_NL w2).
+    w13_layout: BankLayout,
+    w2_layout: BankLayout,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BankLayout {
     Iq4Nl,
     Q80,
+    Q3K,
+    Q4K,
+    Q5K,
+    Q6K,
+}
+
+impl BankLayout {
+    fn from_storage(s: &grim_tensor::Storage) -> Option<Self> {
+        match s {
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4NL) => Some(Self::Iq4Nl),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q80) => Some(Self::Q80),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q3K) => Some(Self::Q3K),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q4K) => Some(Self::Q4K),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q5K) => Some(Self::Q5K),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q6K) => Some(Self::Q6K),
+            _ => None,
+        }
+    }
+
+    fn kernel_name(self) -> &'static str {
+        match self {
+            Self::Iq4Nl => "grim_dot4_iq4nl_q81_moe_grouped",
+            Self::Q80 => "grim_dot4_q80_q81_moe_grouped",
+            Self::Q3K => "grim_dot4_q3k_q81_moe_grouped",
+            Self::Q4K => "grim_dot4_q4k_q81_moe_grouped",
+            Self::Q5K => "grim_dot4_q5k_q81_moe_grouped",
+            Self::Q6K => "grim_dot4_q6k_q81_moe_grouped",
+        }
+    }
 }
 
 /// Contiguous per-GPU NVFP4 expert bank (`grim_nvfp4_moe_grouped`): packed
@@ -2371,16 +2401,15 @@ impl Inkling2Loop {
                 && !is_mxfp8_two_plane
                 && w13.bytes.len() % cfg.n_routed_experts == 0
                 && w2.bytes.len() % cfg.n_routed_experts == 0;
-            let is_iq4nl_bankable = can_gpu_slice
-                && matches!(
-                    w13.dtype.storage,
-                    grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4NL)
-                )
-                && matches!(
-                    w2.dtype.storage,
-                    grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4NL)
-                )
-                && std::env::var("GRIM_INKLING2_GROUPED_IQ4NL").as_deref() != Ok("0");
+            let grouped_quant_layouts = if can_gpu_slice
+                && std::env::var("GRIM_INKLING2_GROUPED_IQ4NL").as_deref() != Ok("0")
+            {
+                BankLayout::from_storage(&w13.dtype.storage)
+                    .zip(BankLayout::from_storage(&w2.dtype.storage))
+            } else {
+                None
+            };
+            let is_iq4nl_bankable = grouped_quant_layouts.is_some();
             if w13.dtype == grim_tensor::DType::U8 || w13s.bytes.is_empty() {
                 w13_interleaved_default = true;
             }
@@ -2423,7 +2452,8 @@ impl Inkling2Loop {
                         }
                     }
                 }
-                let upload_bank = |ord: usize, w13_b: Vec<u8>, w2_b: Vec<u8>, map: &[i32], layout: BankLayout| -> Option<ContiguousIq4nlBank> {
+                let (l13, l2) = grouped_quant_layouts.unwrap();
+                let upload_bank = |ord: usize, w13_b: Vec<u8>, w2_b: Vec<u8>, map: &[i32]| -> Option<ContiguousIq4nlBank> {
                     use grim_tensor::{CoreTensorOps, MemoryOps};
                     let rocm = grim_backend_rocm::RocmDevice::shared(ord);
                     let w13_st = rocm.from_cpu_bytes(&w13_b, &Shape::new(vec![w13_b.len()]), grim_tensor::DType::U8).ok()?;
@@ -2434,17 +2464,18 @@ impl Inkling2Loop {
                         w13_bank: w13_st,
                         w2_bank: w2_st,
                         expert_map: map_st,
-                        layout,
+                        w13_layout: l13,
+                        w2_layout: l2,
                     })
                 };
                 if g0_cnt > 0 {
                     let ord0 = match device { Device::Rocm(o) => o as usize, _ => 0 };
-                    iq4nl_gpu0 = upload_bank(ord0, g0_w13, g0_w2, &g0_map, BankLayout::Iq4Nl);
+                    iq4nl_gpu0 = upload_bank(ord0, g0_w13, g0_w2, &g0_map);
                     if iq4nl_gpu0.is_none() { all_on_gpu = false; }
                 }
                 if let Some(ord1) = g1_ord {
                     if g1_cnt > 0 {
-                        iq4nl_gpu1 = upload_bank(ord1, g1_w13, g1_w2, &g1_map, BankLayout::Iq4Nl).map(|b| (ord1, b));
+                        iq4nl_gpu1 = upload_bank(ord1, g1_w13, g1_w2, &g1_map).map(|b| (ord1, b));
                         if iq4nl_gpu1.is_none() { all_on_gpu = false; }
                     }
                 }
@@ -2592,7 +2623,8 @@ impl Inkling2Loop {
                         w13_bank: w13_st,
                         w2_bank: w2_st,
                         expert_map: map_st,
-                        layout: BankLayout::Q80,
+                        w13_layout: BankLayout::Q80,
+                        w2_layout: BankLayout::Q80,
                     })
                 };
                 if g0_cnt > 0 {
@@ -4744,7 +4776,8 @@ impl Inkling2Loop {
                                            wts_tok: &dyn grim_tensor::BackendStorage,
                                            out_tok: &dyn grim_tensor::BackendStorage|
                  -> grim_tensor::error::Result<()> {
-                    let grouped = |a_q81: Box<dyn grim_tensor::BackendStorage>,
+                    let grouped = |layout: BankLayout,
+                                   a_q81: Box<dyn grim_tensor::BackendStorage>,
                                    bank: &dyn grim_tensor::BackendStorage,
                                    out: &dyn grim_tensor::BackendStorage,
                                    n: usize,
@@ -4752,32 +4785,22 @@ impl Inkling2Loop {
                                    ipe: bool,
                                    sa: bool|
                      -> grim_tensor::error::Result<()> {
-                        match cb.layout {
-                            BankLayout::Iq4Nl => {
-                                rocm.inkling2_dot4_iq4nl_q81_moe_grouped(
-                                    a_q81.as_ref(), bank, ids_tok, wts_tok,
-                                    cb.expert_map.as_ref(), out, k_top, n, k, ipe, sa, 1.0,
-                                )?;
-                                Ok(())
-                            }
-                            BankLayout::Q80 => {
-                                rocm.inkling2_dot4_q80_q81_moe_grouped(
-                                    a_q81.as_ref(), bank, ids_tok, wts_tok,
-                                    cb.expert_map.as_ref(), out, k_top, n, k, ipe, sa, 1.0,
-                                )?;
-                                Ok(())
-                            }
-                        }
+                        rocm.inkling2_dot4_quant_q81_moe_grouped(
+                            layout.kernel_name(),
+                            a_q81.as_ref(), bank, ids_tok, wts_tok,
+                            cb.expert_map.as_ref(), out, k_top, n, k, ipe, sa, 1.0,
+                        )?;
+                        Ok(())
                     };
                     let x_q81 = rocm.inkling2_quantize_q8_1(x_tok, 1, hidden)?;
                     let gu_dev = rocm.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
-                    grouped(x_q81, cb.w13_bank.as_ref(), gu_dev.as_ref(), 2 * inter, hidden, false, false)?;
+                    grouped(cb.w13_layout, x_q81, cb.w13_bank.as_ref(), gu_dev.as_ref(), 2 * inter, hidden, false, false)?;
                     let (h_dev, _) = rocm.inkling2_moe_swiglu_softcap(
                         gu_dev.as_ref(), k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
                     let h_q81 = rocm.inkling2_quantize_q8_1(h_dev.as_ref(), k_top, inter)?;
-                    grouped(h_q81, cb.w2_bank.as_ref(), out_tok, hidden, inter, true, true)?;
+                    grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_tok, hidden, inter, true, true)?;
                     Ok(())
                 };
                 for s in 0..seq {
