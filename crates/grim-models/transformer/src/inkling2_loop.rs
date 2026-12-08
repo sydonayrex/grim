@@ -5719,12 +5719,23 @@ impl Inkling2Loop {
             }
         }
         let dt = self.embed.weight.dtype();
-        let f32_native = dt.arith == grim_tensor::ArithType::F32
-            && matches!(dt.storage, grim_tensor::Storage::Native);
-        if !f32_native {
-            return Err(grim_core::error::Error::Backend(
-                "inkling2 graph: capture requires an f32 embedding table".into(),
-            ));
+        let embed_capturable = (dt.arith == grim_tensor::ArithType::F32
+            && matches!(dt.storage, grim_tensor::Storage::Native))
+            || matches!(
+                dt.storage,
+                grim_tensor::Storage::KQuant(
+                    grim_tensor::KQuantScheme::Q3K
+                        | grim_tensor::KQuantScheme::Q4K
+                        | grim_tensor::KQuantScheme::Q6K
+                        | grim_tensor::KQuantScheme::IQ3S
+                        | grim_tensor::KQuantScheme::IQ2S
+                )
+            );
+        if !embed_capturable {
+            return Err(grim_core::error::Error::Backend(format!(
+                "inkling2 graph: capture requires an f32 or supported K-quant embedding table, got {:?}",
+                dt
+            )));
         }
         // Host-resident experts cannot be captured: the MoE gather would issue
         // an H2D from pageable host memory inside the capture bracket, which
