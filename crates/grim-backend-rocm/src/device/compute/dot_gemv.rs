@@ -8225,4 +8225,140 @@ impl RocmDevice {
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
     }
+
+    /// Synthesis gate: is the G1 f32-act path enabled? Default OFF until the
+    /// gfx1200/gfx1201 parity + crossover gates land in-tree.
+    pub fn synth_g1_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            matches!(
+                std::env::var("GRIM_SYNTH_G1").as_deref(),
+                Ok("1" | "true" | "on")
+            )
+        })
+    }
+
+    /// G1 f32-act GEMV launcher (Q4_K / IQ4_XS). Unlike the dot4 q8_1 family,
+    /// A is f32 [M,K] (caller pads M to a multiple of 4 with zero rows);
+    /// B packed blocks; C [M,N] f32. Grid: one 256-thread block per 8 rows.
+    /// Returns Err on contract violation (never silent CPU fallback).
+    pub fn launch_synth_g1_gemv(
+        &self,
+        a_f32: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+        kernel_name: &str,
+    ) -> Result<*mut c_void> {
+        if !kernel_name.starts_with("grim_synth_g") {
+            return Err(Error::Backend(format!(
+                "synth_g1: unknown kernel {kernel_name}"
+            )));
+        }
+        let a_ptr = a_f32.device_ptr.ok_or_else(|| {
+            Error::Backend("synth_g1: activation has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("synth_g1: weights have no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("synth_g1: out has no device ptr".into())
+        })?;
+        if k % 256 != 0 || n % 8 != 0 || m % 4 != 0 {
+            return Err(Error::Backend(format!(
+                "synth_g1: contract is k%256==0, n%8==0, m%4==0 (got m={m} n={n} k={k})"
+            )));
+        }
+        let dpp = kernel_name.contains("_dpp");
+        let grid_x = if dpp { n as u32 } else { (n as u32).div_ceil(8) };
+        let grid_dim = HipDim3::new(grid_x, 1, 1);
+        let block_dim = HipDim3::new(256, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        // Kernel signature is (W, A, O, N, K, M) — weights first.
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut bptr),
+                arg(&mut aptr),
+                arg(&mut optr),
+                arg(&mut nn),
+                arg(&mut kk),
+                arg(&mut mm),
+            ],
+        )
+    }
+
+    /// G3 expert-dedup mega launcher (tandem pattern). Runs are built host-side
+    /// by `kernels::synth_g1::group_runs_by_expert`; weight banks are
+    /// [E][I][H/256][144B] / [E][H][I/256][144B] Q4_K. Out is accumulated
+    /// (`+= w * down(...)`) — caller zeroes it first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_synth_g3_expert_dedup(
+        &self,
+        wg: &RocmStorage,
+        wu: &RocmStorage,
+        wd: &RocmStorage,
+        a_f32: &RocmStorage,
+        run_toks: &RocmStorage,
+        run_off: &RocmStorage,
+        run_exp: &RocmStorage,
+        run_w: &RocmStorage,
+        out_storage: &RocmStorage,
+        h: usize,
+        inter: usize,
+        num_experts: usize,
+        n_runs: usize,
+    ) -> Result<*mut c_void> {
+        let ptr = |s: &RocmStorage, w: &str| {
+            s.device_ptr
+                .ok_or_else(|| Error::Backend(format!("synth_g3: {w} has no device ptr")))
+        };
+        let mut p_wg = ptr(wg, "gate weights")?;
+        let mut p_wu = ptr(wu, "up weights")?;
+        let mut p_wd = ptr(wd, "down weights")?;
+        let mut p_a = ptr(a_f32, "activations")?;
+        let mut p_rt = ptr(run_toks, "run_toks")?;
+        let mut p_ro = ptr(run_off, "run_off")?;
+        let mut p_re = ptr(run_exp, "run_exp")?;
+        let mut p_rw = ptr(run_w, "run_w")?;
+        let mut p_out = ptr(out_storage, "out")?;
+        if h % 256 != 0 || inter % 256 != 0 || inter > 2048 {
+            return Err(Error::Backend(format!(
+                "synth_g3: contract h%256==0, inter%256==0, inter<=2048 (got h={h} inter={inter})"
+            )));
+        }
+        let grid_dim = HipDim3::new(n_runs as u32, 1, 1);
+        let block_dim = HipDim3::new(256, 1, 1);
+        let mut hh = h as i32;
+        let mut ii = inter as i32;
+        let mut ee = num_experts as i32;
+        self.launch_compute_kernel(
+            "grim_synth_g3_expert_dedup",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut p_wg),
+                arg(&mut p_wu),
+                arg(&mut p_wd),
+                arg(&mut p_a),
+                arg(&mut p_rt),
+                arg(&mut p_ro),
+                arg(&mut p_re),
+                arg(&mut p_rw),
+                arg(&mut p_out),
+                arg(&mut hh),
+                arg(&mut ii),
+                arg(&mut ee),
+            ],
+        )
+    }
 }
