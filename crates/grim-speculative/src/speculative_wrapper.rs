@@ -1481,19 +1481,10 @@ impl SpeculativeCausalLm {
                     .and_then(|v| v.first().copied())
                     .unwrap_or(0.0) as u32;
                 let mut g = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                eprintln!(
-                    "[plain-step] g_present={} depth={}",
-                    g.is_some(),
-                    std::env::var("GRIM_MTP_DEPTH").unwrap_or_default()
-                );
                 if g.is_some() {
-                    match mtp.forward_m2_graph(&mut g, session, &toks, pos) {
-                        Ok(Some(out)) => {
-                            session.advance_pos(1);
-                            return Ok(out);
-                        }
-                        Ok(None) => eprintln!("[plain-step] graph declined"),
-                        Err(e) => eprintln!("[plain-step] graph err: {e}"),
+                    if let Some(out) = mtp.forward_m2_graph(&mut g, session, &toks, pos)? {
+                        session.advance_pos(1);
+                        return Ok(out);
                     }
                 }
             }
