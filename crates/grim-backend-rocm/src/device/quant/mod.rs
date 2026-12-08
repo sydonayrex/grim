@@ -686,7 +686,14 @@ impl QuantOps for RocmDevice {
                     // out_storage is written by the lane GEMV.
                 } else if q6k_dot4_ok
                     && (is_rdna2 || is_rdna34)
-                    && m == 1
+                    // Verify window (Depth=2/3): the launcher already selects
+                    // rows_r2 at m=2 and rows_r4 at m>=3, but this gate used to
+                    // stop at m==1, stranding m=2..8 on the WMMA fallback
+                    // (measured: Q6K m=2 29 GB/s via WMMA vs the dot4 ladder).
+                    // The LM head stays m==1: its f32act arm is the exact-act
+                    // path and must not run for the wider window.
+                    && (m == 1
+                        || (m <= 8 && crate::device::quant::kquant_dot4_ok_for(n)))
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()
@@ -1142,7 +1149,11 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ2XS_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
-                if self.is_dot4_arch && (m == 1 || m == 2) && !dot_disabled && k % 256 == 0 {
+                // m <= 8: rows_r2/rows_r4 already exist in the launcher ladder
+                // (rows_r4 at m>=4, rows_r2 at m>=2); the old m<=2 gate stranded
+                // the verify window on the scalar grouped fallback (measured
+                // 1-4 GB/s at m=3/4/8 vs 108 GB/s at m=1).
+                if self.is_dot4_arch && m <= 8 && !dot_disabled && k % 256 == 0 {
                     let q81_bytes = (k / 32) * 36 * m;
                     let shape = Shape::new(vec![q81_bytes]);
                     let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
@@ -1298,7 +1309,11 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ3S_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
-                if self.is_dot4_arch && (m == 1 || m == 2) && !dot_disabled && k % 256 == 0 {
+                // m <= 8: the launcher ladder already selects rows_r2 at m>=2
+                // and rows_r4 at m>=4 (compute/dot_gemv.rs:3835-3839); the old
+                // m<=2 gate left m=3/4 on the scalar grouped fallback
+                // (measured 14/7 GB/s vs 140 at m=1).
+                if self.is_dot4_arch && m <= 8 && !dot_disabled && k % 256 == 0 {
                     let q81_bytes = (k / 32) * 36 * m;
                     let shape = Shape::new(vec![q81_bytes]);
                     let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());

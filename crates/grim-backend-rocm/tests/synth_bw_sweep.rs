@@ -150,7 +150,8 @@ fn pack_rows(
             }
             (34, out)
         }
-        "q4k" | "q5k" | "q6k" | "iq4xs" | "iq2xs" | "q2k" | "q3k" => {
+        "q4k" | "q5k" | "q6k" | "iq4xs" | "iq2xs" | "q2k" | "q3k" | "iq3xxs" | "iq3s"
+        | "iq4nl" => {
             let quant: fn(&[f32]) -> grim_tensor::Result<Vec<u8>> = match name {
                 "q4k" => grim_quant::quant_q4k,
                 "q5k" => grim_quant::quant_q5k,
@@ -158,6 +159,13 @@ fn pack_rows(
                 "iq4xs" => grim_quant::quant_iq4xs,
                 "iq2xs" => grim_quant::quant_iq2xs,
                 "q2k" => grim_quant::quant_q2k,
+                "iq3xxs" => grim_quant::quant_iq3xxs,
+                "iq3s" => grim_quant::quant_iq3s,
+                // IQ4_NL is a 32-weight block (18 B) format; quant_iq4nl accepts
+                // any multiple of 32, so feeding it the same 256-weight slice
+                // yields 8 blocks = 144 B per 256 weights, matching the
+                // mmq/requant `blk_per_256 = 144` assumption.
+                "iq4nl" => grim_quant::quant_iq4nl,
                 _ => grim_quant::quant_q3k,
             };
             let mut all = Vec::new();
@@ -182,6 +190,9 @@ fn pack_rows(
         "iq2xs" => Storage::KQuant(KQuantScheme::IQ2XS),
         "q2k" => Storage::KQuant(KQuantScheme::Q2K),
         "q3k" => Storage::KQuant(KQuantScheme::Q3K),
+        "iq3xxs" => Storage::KQuant(KQuantScheme::IQ3XXS),
+        "iq3s" => Storage::KQuant(KQuantScheme::IQ3S),
+        "iq4nl" => Storage::KQuant(KQuantScheme::IQ4NL),
         "q8_0" => Storage::KQuant(KQuantScheme::Q80),
         "q4_0" => Storage::Block(BlockDtype::Q4_0),
         other => panic!("unknown fmt {other}"),
@@ -198,6 +209,9 @@ fn qf_for(name: &str) -> Option<QuantFormat> {
         "iq2xs" => QuantFormat::Iq2Xs,
         "q2k" => QuantFormat::Q2K,
         "q3k" => QuantFormat::Q3K,
+        "iq3xxs" => QuantFormat::Iq3Xxs,
+        "iq3s" => QuantFormat::Iq3S,
+        "iq4nl" => QuantFormat::Iq4Nl,
         "q8_0" => QuantFormat::Q8_0,
         "q4_0" => return None,
         other => panic!("unknown fmt {other}"),
@@ -651,4 +665,143 @@ fn sweep_iq2xs_m256() -> Result<(), String> {
 #[test]
 fn sweep_iq2xs_m512() -> Result<(), String> {
     cell!(iq2xs_m512, "iq2xs", 512)
+}
+
+// ---- Depth=3 cells (MTP verify window of 3 tokens => M=3) ----
+// One per format so a fault isolates to a single cell. M=3 pads to Mp=4.
+#[test]
+fn sweep_q4_0_m3() -> Result<(), String> {
+    cell!(q4_0_m3, "q4_0", 3)
+}
+#[test]
+fn sweep_q8_0_m3() -> Result<(), String> {
+    cell!(q8_0_m3, "q8_0", 3)
+}
+#[test]
+fn sweep_q4k_m3() -> Result<(), String> {
+    cell!(q4k_m3, "q4k", 3)
+}
+#[test]
+fn sweep_q5k_m3() -> Result<(), String> {
+    cell!(q5k_m3, "q5k", 3)
+}
+#[test]
+fn sweep_q6k_m3() -> Result<(), String> {
+    cell!(q6k_m3, "q6k", 3)
+}
+#[test]
+fn sweep_q2k_m3() -> Result<(), String> {
+    cell!(q2k_m3, "q2k", 3)
+}
+#[test]
+fn sweep_q3k_m3() -> Result<(), String> {
+    cell!(q3k_m3, "q3k", 3)
+}
+#[test]
+fn sweep_iq4xs_m3() -> Result<(), String> {
+    cell!(iq4xs_m3, "iq4xs", 3)
+}
+#[test]
+fn sweep_iq2xs_m3() -> Result<(), String> {
+    cell!(iq2xs_m3, "iq2xs", 3)
+}
+
+// ---- IQ3 family + IQ4_NL cells (real 3-bit formats; IQ3_XS is a llama.cpp
+// file-type recipe over IQ3_S/IQ3_XXS blocks, not a distinct block format, so
+// these two cover it) ----
+#[test]
+fn sweep_iq3xxs_m1() -> Result<(), String> {
+    cell!(iq3xxs_m1, "iq3xxs", 1)
+}
+#[test]
+fn sweep_iq3xxs_m2() -> Result<(), String> {
+    cell!(iq3xxs_m2, "iq3xxs", 2)
+}
+#[test]
+fn sweep_iq3xxs_m3() -> Result<(), String> {
+    cell!(iq3xxs_m3, "iq3xxs", 3)
+}
+#[test]
+fn sweep_iq3xxs_m4() -> Result<(), String> {
+    cell!(iq3xxs_m4, "iq3xxs", 4)
+}
+#[test]
+fn sweep_iq3xxs_m8() -> Result<(), String> {
+    cell!(iq3xxs_m8, "iq3xxs", 8)
+}
+#[test]
+fn sweep_iq3xxs_m64() -> Result<(), String> {
+    cell!(iq3xxs_m64, "iq3xxs", 64)
+}
+#[test]
+fn sweep_iq3xxs_m256() -> Result<(), String> {
+    cell!(iq3xxs_m256, "iq3xxs", 256)
+}
+#[test]
+fn sweep_iq3xxs_m512() -> Result<(), String> {
+    cell!(iq3xxs_m512, "iq3xxs", 512)
+}
+#[test]
+fn sweep_iq3s_m1() -> Result<(), String> {
+    cell!(iq3s_m1, "iq3s", 1)
+}
+#[test]
+fn sweep_iq3s_m2() -> Result<(), String> {
+    cell!(iq3s_m2, "iq3s", 2)
+}
+#[test]
+fn sweep_iq3s_m3() -> Result<(), String> {
+    cell!(iq3s_m3, "iq3s", 3)
+}
+#[test]
+fn sweep_iq3s_m4() -> Result<(), String> {
+    cell!(iq3s_m4, "iq3s", 4)
+}
+#[test]
+fn sweep_iq3s_m8() -> Result<(), String> {
+    cell!(iq3s_m8, "iq3s", 8)
+}
+#[test]
+fn sweep_iq3s_m64() -> Result<(), String> {
+    cell!(iq3s_m64, "iq3s", 64)
+}
+#[test]
+fn sweep_iq3s_m256() -> Result<(), String> {
+    cell!(iq3s_m256, "iq3s", 256)
+}
+#[test]
+fn sweep_iq3s_m512() -> Result<(), String> {
+    cell!(iq3s_m512, "iq3s", 512)
+}
+#[test]
+fn sweep_iq4nl_m1() -> Result<(), String> {
+    cell!(iq4nl_m1, "iq4nl", 1)
+}
+#[test]
+fn sweep_iq4nl_m2() -> Result<(), String> {
+    cell!(iq4nl_m2, "iq4nl", 2)
+}
+#[test]
+fn sweep_iq4nl_m3() -> Result<(), String> {
+    cell!(iq4nl_m3, "iq4nl", 3)
+}
+#[test]
+fn sweep_iq4nl_m4() -> Result<(), String> {
+    cell!(iq4nl_m4, "iq4nl", 4)
+}
+#[test]
+fn sweep_iq4nl_m8() -> Result<(), String> {
+    cell!(iq4nl_m8, "iq4nl", 8)
+}
+#[test]
+fn sweep_iq4nl_m64() -> Result<(), String> {
+    cell!(iq4nl_m64, "iq4nl", 64)
+}
+#[test]
+fn sweep_iq4nl_m256() -> Result<(), String> {
+    cell!(iq4nl_m256, "iq4nl", 256)
+}
+#[test]
+fn sweep_iq4nl_m512() -> Result<(), String> {
+    cell!(iq4nl_m512, "iq4nl", 512)
 }
