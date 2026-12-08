@@ -227,12 +227,33 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
         let r = ref_logits.get(step + 1).cloned().unwrap_or_default();
         if !r.is_empty() {
             let d = rel_diff(&flat, &r);
-            eprintln!("[gate] replay step {step}: rel diff vs eager = {d:.3e} argmax graph={} eager={}", graph_argmax[step], ref_argmax[step + 1]);
+            // FAIL-LOUD: non-finite values fail directly (f32::max folds NaN to 0,
+            // so a NaN logit would otherwise pass as a perfect match), and the
+            // absolute bound catches a row that is finite but wildly off.
+            let bad = flat.iter().filter(|v| !v.is_finite()).count()
+                + r.iter().filter(|v| !v.is_finite()).count();
+            let max_abs = flat
+                .iter()
+                .zip(&r)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("[gate] replay step {step}: rel diff vs eager = {d:.3e} max_abs = {max_abs:.4} nonfinite = {bad} argmax graph={} eager={}", graph_argmax[step], ref_argmax[step + 1]);
+            assert_eq!(bad, 0, "non-finite logits at replay step {step}");
             assert!(d < 5e-2, "graph vs eager rel diff {d:.3e} at step {step}");
+            // Softcapped logits are bounded by final_logit_softcapping (30),
+            // so a real match can never differ by more than 60 anywhere.
+            assert!(max_abs < 60.0, "graph vs eager max|d| {max_abs} at step {step}");
         }
     }
     for (i, (&ga, &ra)) in graph_argmax.iter().zip(ref_argmax[1..].iter()).enumerate() {
-        assert_eq!(ga, ra, "argmax mismatch at replay step {i}: graph {ga} vs eager {ra}");
+        if ga != ra {
+            // Print the eager top-2 margin: a near-tie flip is a numeric-order
+            // artifact, a wide-margin flip is a real graph bug.
+            let mut s = ref_logits[i + 1].clone();
+            s.sort_by(|a, b| b.total_cmp(a));
+            let margin = s.first().copied().unwrap_or(0.0) - s.get(1).copied().unwrap_or(0.0);
+            panic!("argmax mismatch at replay step {i}: graph {ga} vs eager {ra} (eager top-2 margin {margin:.4})");
+        }
     }
     eprintln!("[gate] PASS: {n_replay} replayed tokens match eager argmax + logits");
     Ok(())

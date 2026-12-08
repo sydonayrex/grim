@@ -6084,6 +6084,19 @@ impl Inkling2Loop {
     ) -> std::result::Result<(), grim_core::error::Error> {
         use grim_tensor::CoreTensorOps;
         let ord = self.capture_preconditions()?;
+        // Frozen-argument guard (position-dependent log scaling): inside the
+        // capture bracket `ps_dev` is never built, so the tau factor is baked
+        // at 1.0. That is exact only while every replay position stays below
+        // `log_scaling_n_floor` (the factor is 1.0 there by definition). A
+        // graph context past the floor would replay with a wrong tau and no
+        // error. Refuse loudly; eager decode stays available.
+        if kv_cap > self.cfg.log_scaling_n_floor {
+            return Err(grim_core::error::Error::Backend(format!(
+                "inkling2 graph: graph context {kv_cap} exceeds log_scaling_n_floor {} \
+                 (tau is frozen at capture); lower GRIM_KV_CACHE_LEN or run eager",
+                self.cfg.log_scaling_n_floor
+            )));
+        }
         // VRAM precondition: segmented capture allocates one 256 MiB step
         // scratch arena per unique device and every arena must already cover
         // the whole graph context (no compaction mid-replay). Check it here,
@@ -7788,6 +7801,11 @@ pub struct Inkling2MtpHead {
     layers: Vec<Inkling2MtpLayer>,
     /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
     swa_window: usize,
+    /// Device copies of the draft head's RMSNorm weight vectors (uploaded once).
+    norm_dev_cache: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<dyn grim_tensor::BackendStorage>>>,
+    /// GRIM_DRAFT_TRACE=1 op-level host/device trace buffers (empty otherwise).
+    trace_host: std::sync::Mutex<Vec<(String, Vec<f32>)>>,
+    trace_dev: std::sync::Mutex<Vec<(String, Vec<f32>)>>,
     kv_cache: std::sync::Mutex<Inkling2MtpKvCache>,
     /// Taps of the last PREFILL forward (base_pos 0, seq>1). A single-token
     /// step-0 forward overwrites `last_mtp_hiddens` before the first draft
@@ -7873,6 +7891,9 @@ impl Inkling2MtpHead {
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
+            norm_dev_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            trace_host: std::sync::Mutex::new(Vec::new()),
+            trace_dev: std::sync::Mutex::new(Vec::new()),
             kv_cache: std::sync::Mutex::new(Inkling2MtpKvCache {
                 k_ctx: vec![Vec::new(); n_layers],
                 v_ctx: vec![Vec::new(); n_layers],
@@ -7929,6 +7950,441 @@ impl Inkling2MtpHead {
         committed_rows: usize,
         draft_embeds: &[f32],
     ) -> Result<Vec<f32>> {
+        let trace_on = std::env::var("GRIM_DRAFT_TRACE").as_deref() == Ok("1");
+        if trace_on {
+            *self.trace_host.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+            *self.trace_dev.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        }
+        if std::env::var("GRIM_DRAFT_PARITY").as_deref() == Ok("1")
+            && matches!(self.device, Device::Rocm(_))
+        {
+            // Both paths mutate the shared KV cache; run the host path first,
+            // snapshot it, run the device path, and diff the outputs.
+            let host = self.forward_draft_at_host(target_hiddens, base_pos, committed_rows, draft_embeds)?;
+            let kv_snapshot = {
+                let kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+                (kv.cached_len, kv.k_ctx.clone(), kv.v_ctx.clone())
+            };
+            let dev = self.forward_draft_at_device(target_hiddens, base_pos, committed_rows, draft_embeds)?;
+            if trace_on {
+                self.dump_draft_trace();
+            }
+            // FAIL-LOUD: f32::max hides NaN (max(0, NaN)=0) — count non-finite
+            // explicitly or an all-NaN device output reads as perfect parity.
+            let host_bad = host.iter().filter(|v| !v.is_finite()).count();
+            let dev_bad = dev.iter().filter(|v| !v.is_finite()).count();
+            let max_diff = host
+                .iter()
+                .zip(&dev)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            // Relative scale: the device arm's batched GEMMs (BF16-hilo WMMA)
+            // legitimately differ from the host arm's per-call fp32 tile by
+            // ~1e-3 relative on large-magnitude rows, amplified ~10x through
+            // 3 draft layers. Gate on rel diff (with an absolute floor so a
+            // near-zero output can't pass vacuously), not raw max|d|.
+            let host_scale = host.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let rel_diff = max_diff / host_scale.max(1.0);
+            let len_ok = host.len() == dev.len();
+            // Per-row diff: row 0 vs later rows separates a position/KV bug
+            // (all rows wrong) from a block-attention bug (row >= 1 only).
+            let hdim = self.cfg.hidden_size.max(1);
+            let mut row_msg = String::new();
+            if len_ok && host.len() >= hdim {
+                for r in 0..(host.len() / hdim).min(8) {
+                    let d = host[r * hdim..(r + 1) * hdim]
+                        .iter()
+                        .zip(&dev[r * hdim..(r + 1) * hdim])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    row_msg.push_str(&format!(" r{r}={d:.4}"));
+                }
+            }
+            eprintln!(
+                "[draft-parity] len_ok={len_ok} nonfinite host={host_bad} dev={dev_bad} max|host-dev|={max_diff:.5} rel={rel_diff:.6} host_scale={host_scale:.3} rows={} base_pos={base_pos} committed={committed_rows}{row_msg}",
+                host.len() / hdim,
+            );
+            assert!(
+                len_ok && host_bad == 0 && dev_bad == 0 && rel_diff < 2e-2,
+                "[draft-parity] FAIL len_ok={len_ok} host_nonfinite={host_bad} dev_nonfinite={dev_bad} max_diff={max_diff} rel={rel_diff} (tol rel 2e-2)",
+            );
+            {
+                let mut kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+                kv.cached_len = kv_snapshot.0;
+                kv.k_ctx = kv_snapshot.1;
+                kv.v_ctx = kv_snapshot.2;
+            }
+            return Ok(host);
+        }
+        // Device-resident pipeline on ROCm: projections/rmsnorms run on the GPU
+        // with ~3 transfers per layer instead of ~12 sync'd round trips.
+        // OPT-IN (GRIM_DRAFT_DEVICE=1): a numeric divergence vs the host path
+        // is still being hunted — acceptance measured 0.33 vs 0.67 on the host
+        // path, so this is NOT default until parity is proven.
+        if std::env::var("GRIM_DRAFT_DEVICE").as_deref() == Ok("1")
+            && matches!(self.device, Device::Rocm(_))
+        {
+            return self.forward_draft_at_device(target_hiddens, base_pos, committed_rows, draft_embeds);
+        }
+        self.forward_draft_at_host(target_hiddens, base_pos, committed_rows, draft_embeds)
+    }
+
+    fn draft_trace_enabled() -> bool {
+        std::env::var("GRIM_DRAFT_TRACE").as_deref() == Ok("1")
+    }
+
+    /// Record one intermediate for the host arm (`host=true`) or device arm.
+    fn draft_trace_push(&self, host: bool, tag: &str, v: &[f32]) {
+        if !Self::draft_trace_enabled() {
+            return;
+        }
+        let buf = if host { &self.trace_host } else { &self.trace_dev };
+        buf.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((tag.to_string(), v.to_vec()));
+    }
+
+    fn dump_draft_trace(&self) {
+        let h = self.trace_host.lock().unwrap_or_else(|e| e.into_inner());
+        let d = self.trace_dev.lock().unwrap_or_else(|e| e.into_inner());
+        for ((tag, hv), (_, dv)) in h.iter().zip(d.iter()) {
+            let bad = hv.iter().filter(|v| !v.is_finite()).count()
+                + dv.iter().filter(|v| !v.is_finite()).count();
+            let md = hv
+                .iter()
+                .zip(dv.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let hmax = hv.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            eprintln!("[draft-trace] {tag}: max|h-d|={md:.6} host_max={hmax:.4} len={} nonfinite={bad}", hv.len());
+        }
+    }
+
+    /// Upload `[rows, dim]` f32 to the head's device.
+    fn draft_upload(&self, data: &[f32], rows: usize, dim: usize) -> Result<Tensor> {
+        let cpu = grim_backend_cpu::cpu_tensor(data.to_vec(), Shape::new(vec![rows, dim]));
+        grim_nn::modules::move_to_device(&cpu, &self.device)
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))
+    }
+
+    /// Ensure the device copy of a norm weight vector exists (cached by key).
+    fn draft_norm_weight(&self, key: &str, w: &[f32]) -> Result<()> {
+        let mut cache = self.norm_dev_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let needs = match cache.get(key) {
+            Some(a) => a.shape().elem_count() != w.len(),
+            None => true,
+        };
+        if needs {
+            let cpu = grim_backend_cpu::cpu_tensor(w.to_vec(), Shape::new(vec![w.len(), 1]));
+            let t = grim_nn::modules::move_to_device(&cpu, &self.device)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            cache.insert(key.to_string(), t.storage().clone());
+        }
+        Ok(())
+    }
+
+    /// Keep a cached storage alive across a kernel call.
+    fn draft_norm_weight_tensor(&self, key: &str, w: &[f32]) -> Result<Tensor> {
+        let _ = self.draft_norm_weight(key, w)?;
+        let cache = self.norm_dev_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let arc = cache.get(key).expect("cached just now").clone();
+        Ok(Tensor::new(
+            arc,
+            Shape::new(vec![w.len(), 1]),
+            grim_tensor::DType::F32,
+            grim_tensor::QuantProvenance::default(),
+            self.device.clone(),
+        ))
+    }
+
+    fn draft_to_host(&self, t: &Tensor) -> Vec<f32> {
+        if let Device::Rocm(ord) = self.device {
+            grim_backend_rocm::RocmDevice::shared(ord as usize).synchronize();
+        }
+        t.to_vec_f32().unwrap_or_default()
+    }
+
+    /// Device-resident draft trunk: the same math as forward_draft_at_host but
+    /// projections and rmsnorms run on the GPU; per layer only q/k/kc/v are
+    /// downloaded (host rope + attention + KV cache), and residuals add on
+    /// device. ~3 blocking transfers per layer instead of ~12 round trips.
+    fn forward_draft_at_device(
+        &self,
+        target_hiddens: &[&[f32]],
+        base_pos: usize,
+        committed_rows: usize,
+        draft_embeds: &[f32],
+    ) -> Result<Vec<f32>> {
+        let h = self.cfg.hidden_size;
+        let seq = draft_embeds.len() / h;
+        // Only COMMITTED rows may enter the draft ctx KV (rejected draft rows
+        // of a verify batch would pollute the drafter's context). The block
+        // itself starts at base_pos + committed_rows — the true next position.
+        let ctx_seq = committed_rows.max(1).min(
+            target_hiddens
+                .first()
+                .map(|t| t.len() / h)
+                .unwrap_or(0)
+                .max(1),
+        );
+        let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
+        let nh = self.cfg.num_attention_heads;
+        let nkv = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let groups = nh / nkv;
+        let inter = self.cfg.intermediate_size;
+        let scale = (hd as f32).sqrt().recip();
+        let theta = self.cfg.rope_theta;
+
+        let rocm = match &self.device {
+            Device::Rocm(o) => grim_backend_rocm::RocmDevice::shared(*o as usize),
+            _ => unreachable!("device path requires ROCm"),
+        };
+        // GRIM_DRAFT_SYNC=1 diagnostic: force a full device sync after every
+        // op. If parity passes only with syncs, the divergence is an ordering
+        // race, not math. (Trace downloads also sync — keep the two separate.)
+        let sync_on = std::env::var("GRIM_DRAFT_SYNC").as_deref() == Ok("1");
+        let trace_on = Self::draft_trace_enabled();
+
+        let mut kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let kv_row = nkv * hd;
+        if kv.cached_len > base_pos {
+            for l in 0..kv.k_ctx.len() {
+                kv.k_ctx[l].truncate(base_pos * kv_row);
+                kv.v_ctx[l].truncate(base_pos * kv_row);
+            }
+            kv.cached_len = base_pos;
+        }
+        let draft_pos = base_pos + ctx_seq;
+
+        let x_dev = self.draft_upload(draft_embeds, seq, h)?;
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            // ctx mix for this draft layer (host; taps are host f32)
+            let mut ctx = vec![0.0f32; ctx_seq * h];
+            let row_base = li * nt;
+            let row = &self.fuse_weight[row_base..(row_base + nt).min(self.fuse_weight.len())];
+            let max_w = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
+            let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+            for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
+                let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
+                for (d, &v) in ctx.iter_mut().zip(th.iter().take(ctx_seq * h)) {
+                    *d += w * v;
+                }
+            }
+
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.ctx"), &ctx);
+                self.draft_trace_push(false, &format!("L{li}.x_pre"), &self.draft_to_host(&x_dev));
+            }
+            // norms + projections on device (no sync)
+            let w_in = self.draft_norm_weight_tensor(&format!("in{li}"), &layer.input_norm)?;
+            let xn = rocm.inkling2_rmsnorm(
+                x_dev.storage().as_ref(),
+                Some(w_in.storage().as_ref()),
+                seq, h, self.cfg.rms_norm_eps,
+            )?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            let xn_t = self.wrap_box(xn.0, seq, h);
+            let q_dev = layer.q_proj.forward(&xn_t)?;
+            let k_dev = layer.k_proj.forward(&xn_t)?;
+            let v_dev = layer.v_proj.forward(&xn_t)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            let ctx_t = self.draft_upload(&ctx, ctx_seq, h)?;
+            // host path rms_norms the ctx mix with the layer's dflare_norm
+            // before the ctx projections — the device path must too.
+            let w_df = self.draft_norm_weight_tensor(&format!("df{li}"), &layer.dflare_norm)?;
+            let cn = rocm.inkling2_rmsnorm(ctx_t.storage().as_ref(), Some(w_df.storage().as_ref()), ctx_seq, h, self.cfg.rms_norm_eps)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            let cn_t = self.wrap_box(cn.0, ctx_seq, h);
+            let kc_dev = layer.k_proj_ctx.forward(&cn_t)?;
+            let vc_dev = layer.v_proj_ctx.forward(&cn_t)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.xn"), &self.draft_to_host(&xn_t));
+                self.draft_trace_push(false, &format!("L{li}.cn"), &self.draft_to_host(&cn_t));
+                self.draft_trace_push(false, &format!("L{li}.q_raw"), &self.draft_to_host(&q_dev));
+                self.draft_trace_push(false, &format!("L{li}.k_raw"), &self.draft_to_host(&k_dev));
+                self.draft_trace_push(false, &format!("L{li}.kc_raw"), &self.draft_to_host(&kc_dev));
+                self.draft_trace_push(false, &format!("L{li}.v_raw"), &self.draft_to_host(&v_dev));
+                self.draft_trace_push(false, &format!("L{li}.vc_raw"), &self.draft_to_host(&vc_dev));
+            }
+            // per-head RMSNorm: flat [seq*nh, hd] / [seq*nkv, hd] / [ctx_seq*nkv, hd]
+            let w_qn = self.draft_norm_weight_tensor(&format!("qn{li}"), &layer.q_norm)?;
+            let w_kn = self.draft_norm_weight_tensor(&format!("kn{li}"), &layer.k_norm)?;
+            let w_kcn = self.draft_norm_weight_tensor(&format!("kcn{li}"), &layer.k_norm_ctx)?;
+            let qn = rocm.inkling2_rmsnorm(q_dev.storage().as_ref(), Some(w_qn.storage().as_ref()), seq * nh, hd, self.cfg.rms_norm_eps)?;
+            let kn = rocm.inkling2_rmsnorm(k_dev.storage().as_ref(), Some(w_kn.storage().as_ref()), seq * nkv, hd, self.cfg.rms_norm_eps)?;
+            let kcn = rocm.inkling2_rmsnorm(kc_dev.storage().as_ref(), Some(w_kcn.storage().as_ref()), ctx_seq * nkv, hd, self.cfg.rms_norm_eps)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            // packed download for host rope + attention + KV append
+            let mut q = self.draft_to_host(&self.wrap_box(qn.0, seq * nh, hd));
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.q_pre_rope"), &q);
+            }
+            let mut ks = self.draft_to_host(&self.wrap_box(kn.0, seq * nkv, hd));
+            let mut kc_new = self.draft_to_host(&self.wrap_box(kcn.0, ctx_seq * nkv, hd));
+            let vc_h = self.draft_to_host(&vc_dev);
+            let v_self_h = self.draft_to_host(&v_dev);
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.ks_pre_rope"), &ks);
+                self.draft_trace_push(false, &format!("L{li}.kc_pre_rope"), &kc_new);
+                self.draft_trace_push(false, &format!("L{li}.v"), &v_self_h);
+                self.draft_trace_push(false, &format!("L{li}.vc"), &vc_h);
+            }
+            apply_rope_neox_f32(&mut q, seq, nh, hd, draft_pos, theta);
+            apply_rope_neox_f32(&mut ks, seq, nkv, hd, draft_pos, theta);
+            apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.q_rope"), &q);
+                self.draft_trace_push(false, &format!("L{li}.ks_rope"), &ks);
+                self.draft_trace_push(false, &format!("L{li}.kc_rope"), &kc_new);
+            }
+
+            kv.k_ctx[li].extend_from_slice(&kc_new);
+            kv.v_ctx[li].extend_from_slice(&vc_h);
+            let total_ctx = kv.k_ctx[li].len() / kv_row;
+            let kc_all = &kv.k_ctx[li];
+            let vc_all = &kv.v_ctx[li];
+
+            let mut attn = vec![0.0f32; seq * nh * hd];
+            // Mirror the host path: SWA layers (is_swa = {1,0,1}) attend only
+            // the last `swa_window` ctx rows. Omitting this scored the full
+            // history on L0/L2 and is a deterministic divergence at ctx > window.
+            let ctx_t0 = swa_ctx_t0(layer.swa, self.swa_window, total_ctx);
+            for s in 0..seq {
+                for head in 0..nh {
+                    let kv_h = head / groups;
+                    let qh = &q[s * nh * hd + head * hd..s * nh * hd + (head + 1) * hd];
+                    let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + seq);
+                    let mut best = f32::NEG_INFINITY;
+                    for t in ctx_t0..total_ctx {
+                        let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                        let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
+                        if zc > best { best = zc; }
+                        scores.push((true, t, zc));
+                    }
+                    for t in 0..seq {
+                        let kh = &ks[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                        let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
+                        if z > best { best = z; }
+                        scores.push((false, t, z));
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
+                    let inv = 1.0 / exps.iter().sum::<f32>();
+                    for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
+                        let w = e * inv;
+                        let vh = if *is_ctx {
+                            &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                        } else {
+                            &v_self_h[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                        };
+                        for d in 0..hd {
+                            attn[s * nh * hd + head * hd + d] += w * vh[d];
+                        }
+                    }
+                }
+            }
+
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.attn"), &attn);
+                self.draft_trace_push(false, &format!("L{li}.kc_all"), &kv.k_ctx[li]);
+                self.draft_trace_push(false, &format!("L{li}.vc_all"), &kv.v_ctx[li]);
+            }
+            let attn_t = self.draft_upload(&attn, seq, nh * hd)?;
+            let o_dev = layer.o_proj.forward(&attn_t)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.o_raw"), &self.draft_to_host(&o_dev));
+            }
+            rocm.inkling2_add_inplace(x_dev.storage().as_ref(), o_dev.storage().as_ref(), seq * h)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.x_attn"), &self.draft_to_host(&x_dev));
+            }
+
+            let w_pa = self.draft_norm_weight_tensor(&format!("pa{li}"), &layer.post_attn_norm)?;
+            let mn = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_pa.storage().as_ref()), seq, h, self.cfg.rms_norm_eps)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            let mn_t = self.wrap_box(mn.0, seq, h);
+            let gate_dev = layer.gate_proj.forward(&mn_t)?;
+            let up_dev = layer.up_proj.forward(&mn_t)?;
+            let gate_h = self.draft_to_host(&gate_dev);
+            let up_h = self.draft_to_host(&up_dev);
+            let swiglu: Vec<f32> = gate_h
+                .iter()
+                .zip(&up_h)
+                .map(|(&g, &u)| g * sigmoid(g) * u)
+                .collect();
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.mn"), &self.draft_to_host(&mn_t));
+                self.draft_trace_push(false, &format!("L{li}.gate_raw"), &gate_h);
+                self.draft_trace_push(false, &format!("L{li}.up_raw"), &up_h);
+                self.draft_trace_push(false, &format!("L{li}.swiglu"), &swiglu);
+            }
+            let sw_t = self.draft_upload(&swiglu, seq, inter)?;
+            let down_dev = layer.down_proj.forward(&sw_t)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.down_raw"), &self.draft_to_host(&down_dev));
+            }
+            rocm.inkling2_add_inplace(x_dev.storage().as_ref(), down_dev.storage().as_ref(), seq * h)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.x_mlp"), &self.draft_to_host(&x_dev));
+            }
+        }
+        let nw = self.norm.as_ref().expect("draft final norm").clone();
+        let w_fin = self.draft_norm_weight_tensor("final", &nw)?;
+        let fin = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_fin.storage().as_ref()), seq, h, self.cfg.rms_norm_eps)?;
+        // Mirror the host path: record how many ctx rows are now cached so the
+        // next call's truncate-on-rollback (and ensure_ctx_seeded's cold check)
+        // see the same state. Leaving it stale kept cached_len < the vec
+        // lengths forever, so rollbacks silently stopped truncating.
+        kv.cached_len = base_pos + ctx_seq;
+        drop(kv);
+        Ok(self.draft_to_host(&self.wrap_box(fin.0, seq, h)))
+    }
+
+    fn wrap_box(&self, s: Box<dyn grim_tensor::BackendStorage>, rows: usize, dim: usize) -> Tensor {
+        Tensor::new(
+            std::sync::Arc::from(s),
+            Shape::new(vec![rows, dim]),
+            grim_tensor::DType::F32,
+            grim_tensor::QuantProvenance::default(),
+            self.device.clone(),
+        )
+    }
+
+    /// Legacy host path (CPU devices; kept for parity reference).
+    fn forward_draft_at_host(
+        &self,
+        target_hiddens: &[&[f32]],
+        base_pos: usize,
+        committed_rows: usize,
+        draft_embeds: &[f32],
+    ) -> Result<Vec<f32>> {
         let h = self.cfg.hidden_size;
         let seq = draft_embeds.len() / h;
         // Only COMMITTED rows may enter the draft ctx KV (rejected draft rows
@@ -7965,6 +8421,7 @@ impl Inkling2MtpHead {
             kv.cached_len = base_pos;
         }
         let draft_pos = base_pos + ctx_seq; // ctx rows fill [base_pos, base_pos+ctx_seq); block continues here
+        let trace_on = Self::draft_trace_enabled();
 
         for (li, layer) in self.layers.iter().enumerate() {
             let mut ctx = vec![0.0f32; ctx_seq * h];
@@ -7979,6 +8436,10 @@ impl Inkling2MtpHead {
                     *d += w * v;
                 }
             }
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.ctx"), &ctx);
+                self.draft_trace_push(true, &format!("L{li}.x_pre"), &x);
+            }
             let xn = rms_norm(&x, Some(&layer.input_norm), self.cfg.rms_norm_eps, h);
             let cn = rms_norm(&ctx, Some(&layer.dflare_norm), self.cfg.rms_norm_eps, h);
             let q_raw = linear_on_device(&self.device, &layer.q_proj, &xn, seq, h);
@@ -7986,14 +8447,35 @@ impl Inkling2MtpHead {
             let k_ctx_new = linear_on_device(&self.device, &layer.k_proj_ctx, &cn, ctx_seq, h);
             let v_self = linear_on_device(&self.device, &layer.v_proj, &xn, seq, h);
             let v_ctx_new = linear_on_device(&self.device, &layer.v_proj_ctx, &cn, ctx_seq, h);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.xn"), &xn);
+                self.draft_trace_push(true, &format!("L{li}.cn"), &cn);
+                self.draft_trace_push(true, &format!("L{li}.q_raw"), &q_raw);
+                self.draft_trace_push(true, &format!("L{li}.k_raw"), &k_self);
+                self.draft_trace_push(true, &format!("L{li}.kc_raw"), &k_ctx_new);
+                self.draft_trace_push(true, &format!("L{li}.v_raw"), &v_self);
+                self.draft_trace_push(true, &format!("L{li}.vc_raw"), &v_ctx_new);
+            }
 
             let mut q = rms_norm(&q_raw, Some(&layer.q_norm), self.cfg.rms_norm_eps, hd);
             let mut ks = rms_norm(&k_self, Some(&layer.k_norm), self.cfg.rms_norm_eps, hd);
             let mut kc_new = rms_norm(&k_ctx_new, Some(&layer.k_norm_ctx), self.cfg.rms_norm_eps, hd);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.q_pre_rope"), &q);
+                self.draft_trace_push(true, &format!("L{li}.ks_pre_rope"), &ks);
+                self.draft_trace_push(true, &format!("L{li}.kc_pre_rope"), &kc_new);
+                self.draft_trace_push(true, &format!("L{li}.v"), &v_self);
+                self.draft_trace_push(true, &format!("L{li}.vc"), &v_ctx_new);
+            }
 
             apply_rope_neox_f32(&mut q, seq, nh, hd, draft_pos, theta);
             apply_rope_neox_f32(&mut ks, seq, nkv, hd, draft_pos, theta);
             apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.q_rope"), &q);
+                self.draft_trace_push(true, &format!("L{li}.ks_rope"), &ks);
+                self.draft_trace_push(true, &format!("L{li}.kc_rope"), &kc_new);
+            }
 
             kv.k_ctx[li].extend_from_slice(&kc_new);
             kv.v_ctx[li].extend_from_slice(&v_ctx_new);
@@ -8040,9 +8522,20 @@ impl Inkling2MtpHead {
                     }
                 }
             }
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.attn"), &attn);
+                self.draft_trace_push(true, &format!("L{li}.kc_all"), &kv.k_ctx[li]);
+                self.draft_trace_push(true, &format!("L{li}.vc_all"), &kv.v_ctx[li]);
+            }
             let o = linear_on_device(&self.device, &layer.o_proj, &attn, seq, nh * hd);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.o_raw"), &o);
+            }
             for (xi, oi) in x.iter_mut().zip(&o) {
                 *xi += oi;
+            }
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.x_attn"), &x);
             }
 
             let mn = rms_norm(&x, Some(&layer.post_attn_norm), self.cfg.rms_norm_eps, h);
@@ -8053,9 +8546,21 @@ impl Inkling2MtpHead {
                 .zip(&up)
                 .map(|(&g, &u)| g * sigmoid(g) * u)
                 .collect();
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.mn"), &mn);
+                self.draft_trace_push(true, &format!("L{li}.gate_raw"), &gate);
+                self.draft_trace_push(true, &format!("L{li}.up_raw"), &up);
+                self.draft_trace_push(true, &format!("L{li}.swiglu"), &swiglu);
+            }
             let down = linear_on_device(&self.device, &layer.down_proj, &swiglu, seq, inter);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.down_raw"), &down);
+            }
             for (xi, di) in x.iter_mut().zip(&down) {
                 *xi += di;
+            }
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.x_mlp"), &x);
             }
         }
         kv.cached_len = base_pos + ctx_seq;
@@ -8271,6 +8776,65 @@ mod tests {
             "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64}
         }
     }"#;
+
+    /// GPU op-parity: the device rmsnorm kernel vs the host rms_norm on the
+    /// exact groupings the draft head uses (per-h, per-hd). Fails loudly with
+    /// the max diff — run with GRIM_GPU_TEST=1.
+    #[test]
+    fn gpu_rmsnorm_matches_host_oracle() {
+        if std::env::var("GRIM_GPU_TEST").is_err() {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        let device = Device::Rocm(0);
+        let rocm = grim_backend_rocm::RocmDevice::shared(0);
+        let eps = 1e-6f32;
+
+        // deterministic pseudo-random data (LCG), includes large/small magnitudes
+        let mut st = 0x12345678u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32 - 1.0) * (1.0 + (st >> 60) as f32)
+        };
+
+        for (rows, dim, tag) in [(4, 2304, "per-h"), (96, 128, "per-hd-q"), (8, 1024, "per-hd-k")] {
+            let x: Vec<f32> = (0..rows * dim).map(|_| rnd()).collect();
+            let w: Vec<f32> = (0..dim).map(|_| 0.5 + rnd().abs()).collect();
+            let host = rms_norm(&x, Some(&w), eps, dim);
+
+            let x_dev = grim_backend_rocm::RocmStorage::alloc_gpu(
+                &Shape::new(vec![rows, dim]),
+                grim_tensor::DType::F32,
+                &rocm.allocator_handle(),
+                rocm.ordinal(),
+            )
+            .expect("alloc x");
+            rocm.write_f32_into(&x_dev, &x).expect("write x");
+            let w_cpu = grim_backend_cpu::cpu_tensor(w.clone(), Shape::new(vec![dim]));
+            let w_dev = grim_nn::modules::move_to_device(&w_cpu, &device).expect("w to dev");
+
+            let (out, _h) = rocm
+                .inkling2_rmsnorm(&x_dev, Some(w_dev.storage().as_ref()), rows, dim, eps)
+                .expect("rmsnorm");
+            rocm.synchronize();
+            let dev = out.to_cpu_vec_f32().expect("read out");
+            // Non-finite must fail directly: f32::max(0, NaN) = 0 hides a NaN kernel.
+            let bad = dev.iter().filter(|v| !v.is_finite()).count();
+            let max_diff = host
+                .iter()
+                .zip(&dev)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let denom = host.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let rel = max_diff / denom;
+            eprintln!("[rmsnorm-parity] {tag}: max|host-dev|={max_diff:.6} rel={rel:.6} nonfinite={bad}");
+            assert_eq!(bad, 0, "{tag}: device rmsnorm emitted {bad} non-finite values");
+            assert!(
+                max_diff < 1e-3,
+                "{tag}: device rmsnorm diverges from host oracle: max={max_diff}"
+            );
+        }
+    }
 
     #[test]
     fn swa_window_bounds_are_total() {
