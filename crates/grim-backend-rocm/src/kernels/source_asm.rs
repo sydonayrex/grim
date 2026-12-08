@@ -139,6 +139,10 @@ pub fn compute_kernel_source() -> String {
     s.push_str(crate::kernels::compressed_gemm::EMBEDDING_NA16_INT_KERNEL);
     s.push_str(crate::kernels::compressed_gemm::W8A8_GEMM_KERNEL);
     s.push_str(crate::kernels::moe_mega_kernel::MOE_MEGA_KERNEL_SOURCE);
+    // Synthesis G1/G2/G3 (2026-12-08): END-append per the HIPRTC rule — uses
+    // dequant_q4k_element (shared_device_fns, first) and dequant_iq4xs
+    // (iq_gemm, above). Never insert mid-TU.
+    s.push_str(crate::kernels::synth_g1::SYNTH_G1_KERNEL_SOURCE);
     s
 }
 
