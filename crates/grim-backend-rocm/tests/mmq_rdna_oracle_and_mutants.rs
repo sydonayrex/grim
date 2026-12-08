@@ -406,6 +406,25 @@ fn mmq_rdna_128x128_tile_all_formats() -> Result<(), String> {
     Ok(())
 }
 
+/// IQ4_XS at the MMQ cutoff boundary (2026-12-08, gfx1201 measurement).
+///
+/// `mmq_auto_preferred` moved IQ4XS from `32..=64` down to `8..=64` after the
+/// fixed bandwidth sweep measured MMQ beating the default dot4 arm at m=8
+/// (129 vs 57 GB/s, n=16384 k=4096, same session). The all-formats suite
+/// covers m in {1,2,5,33,257} — the exact boundary (m=8) and one below it
+/// (m=7, still routed to the default arm) were never exercised. This test
+/// closes that gap: the engine must match the host oracle at m=8 or the
+/// cutoff change routes verify blocks through a wrong kernel.
+#[test]
+fn mmq_rdna_iq4xs_at_cutoff_boundary() -> Result<(), String> {
+    run_case(MmqFormat::IQ4XS, 7, 64, 256, 0x0B7A7)?;
+    run_case(MmqFormat::IQ4XS, 8, 64, 256, 0x0B7A8)?;
+    // One row past the tile tail (17 = 16 + 1) so a partial-tile store bug
+    // at the new band's lower edge cannot hide behind an aligned m.
+    run_case(MmqFormat::IQ4XS, 17, 64, 256, 0x0B7B1)?;
+    Ok(())
+}
+
 // ===========================================================================
 // Mutation kills: a mutated kernel must FAIL the oracle.
 //

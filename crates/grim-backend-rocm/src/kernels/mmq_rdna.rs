@@ -1517,8 +1517,10 @@ mod tests {
         assert!(!mmq_auto_preferred(MmqFormat::Q3K, 512));
         assert!(mmq_auto_preferred(MmqFormat::IQ3XXS, 64));
         assert!(!mmq_auto_preferred(MmqFormat::IQ3XXS, 8));
+        assert!(!mmq_auto_preferred(MmqFormat::IQ4XS, 7));
+        assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 8));
         assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 64));
-        assert!(!mmq_auto_preferred(MmqFormat::IQ4XS, 128));
+        assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 256));
         assert!(!mmq_auto_preferred(MmqFormat::IQ4NL, 1024));
         assert!(mmq_auto_preferred(MmqFormat::IQ1M, 16));
         assert!(!mmq_auto_preferred(MmqFormat::IQ2XS, 8));
@@ -1795,7 +1797,16 @@ pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
         MmqFormat::IQ3S => m <= 64,
         MmqFormat::IQ3XXS => m >= 32,
         MmqFormat::IQ1S | MmqFormat::IQ1M => m >= 16,
-        MmqFormat::IQ4XS => (32..=64).contains(&m),
+        // IQ4_XS re-measured 2026-12-08 on gfx1201 (n=16384 k=4096, fixed
+        // bandwidth harness, same-session on/off ratios via GRIM_MMQ=all):
+        // default arm 273 GB/s @m=4 vs mmq 56 (default wins 4.9x), but mmq
+        // 129 @m=8 vs 57 (mmq wins 2.24x), 130 @m=64 vs 65 (2.26x), 28 @m=256
+        // vs 19 (1.47x). The old band 32..=64 was measured on the 27B shape and
+        // left the m=8 MTP-verify block on the collapsing default arm. The
+        // lower edge moves to the measured break-even (m=8); the top is
+        // unbounded because the default arm collapses at large m while the
+        // engine holds (m=512 unmeasured — the next thing to re-check).
+        MmqFormat::IQ4XS => m >= 8,
         MmqFormat::IQ4NL => false,
         MmqFormat::Pq2_0 => true,
         // M <= 4 keeps dedicated `grim_dot4_q2_0_q80_gemv`; M > 4 routes to MMQ/panel.
