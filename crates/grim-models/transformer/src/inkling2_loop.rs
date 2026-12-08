@@ -7174,26 +7174,26 @@ struct Inkling2MtpLayer {
     input_norm: Vec<f32>,
     dflare_norm: Vec<f32>,
     post_attn_norm: Vec<f32>,
-    q_proj: Vec<f32>,
-    k_proj: Vec<f32>,
-    k_proj_ctx: Vec<f32>,
-    v_proj: Vec<f32>,
-    v_proj_ctx: Vec<f32>,
-    o_proj: Vec<f32>,
+    q_proj: Linear,
+    k_proj: Linear,
+    k_proj_ctx: Linear,
+    v_proj: Linear,
+    v_proj_ctx: Linear,
+    o_proj: Linear,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     k_norm_ctx: Vec<f32>,
-    gate_proj: Vec<f32>,
-    up_proj: Vec<f32>,
-    down_proj: Vec<f32>,
+    gate_proj: Linear,
+    up_proj: Linear,
+    down_proj: Linear,
 }
 
 struct Inkling2MarkovHead {
     dflare_norm: Vec<f32>,  // [H]
     markov_w1: Vec<f32>,    // [vocab, rank]
-    rnn_proj: Vec<f32>,     // [3*rank, 2*H + 2*rank]
+    rnn_proj: Linear,       // [3*rank, 2*H + 2*rank] GPU-resident
     rnn_bias: Vec<f32>,     // [3*rank]
-    hidden_out: Vec<f32>,   // [H, rank]
+    hidden_out: Linear,     // [H, rank] GPU-resident
     hidden_bias: Vec<f32>,  // [H]
     rank: usize,
     vocab: usize,
@@ -7263,9 +7263,9 @@ impl Inkling2MtpHead {
                 Ok(Inkling2MarkovHead {
                     dflare_norm: load_f32(&mws.scoped("dflare_norm"), "weight", &[h])?,
                     markov_w1: load_f32(&mws.scoped("markov_w1"), "weight", &[vocab, rank])?,
-                    rnn_proj: load_f32(&mws.scoped("rnn_proj"), "weight", &[3 * rank, rnn_in])?,
+                    rnn_proj: Linear::load_shape(&mws.scoped("rnn_proj"), [rnn_in, 3 * rank])?,
                     rnn_bias: load_f32(&mws.scoped("rnn_proj"), "bias", &[3 * rank])?,
-                    hidden_out: load_f32(&mws.scoped("hidden_out"), "weight", &[h, rank])?,
+                    hidden_out: Linear::load_shape(&mws.scoped("hidden_out"), [rank, h])?,
                     hidden_bias: load_f32(&mws.scoped("hidden_out"), "bias", &[h])?,
                     rank,
                     vocab,
@@ -7284,18 +7284,18 @@ impl Inkling2MtpHead {
                 input_norm: load_f32(&lws.scoped("input_layernorm"), "weight", &[h])?,
                 dflare_norm: load_f32(&lws.scoped("dflare_norm"), "weight", &[h])?,
                 post_attn_norm: load_f32(&lws.scoped("post_attention_layernorm"), "weight", &[h])?,
-                q_proj: load_f32(&aws.scoped("q_proj"), "weight", &[q_dim, h])?,
-                k_proj: load_f32(&aws.scoped("k_proj"), "weight", &[kv_dim, h])?,
-                k_proj_ctx: load_f32(&aws.scoped("k_proj_ctx"), "weight", &[kv_dim, h])?,
-                v_proj: load_f32(&aws.scoped("v_proj"), "weight", &[kv_dim, h])?,
-                v_proj_ctx: load_f32(&aws.scoped("v_proj_ctx"), "weight", &[kv_dim, h])?,
-                o_proj: load_f32(&aws.scoped("o_proj"), "weight", &[h, q_dim])?,
+                q_proj: Linear::load_shape(&aws.scoped("q_proj"), [h, q_dim])?,
+                k_proj: Linear::load_shape(&aws.scoped("k_proj"), [h, kv_dim])?,
+                k_proj_ctx: Linear::load_shape(&aws.scoped("k_proj_ctx"), [h, kv_dim])?,
+                v_proj: Linear::load_shape(&aws.scoped("v_proj"), [h, kv_dim])?,
+                v_proj_ctx: Linear::load_shape(&aws.scoped("v_proj_ctx"), [h, kv_dim])?,
+                o_proj: Linear::load_shape(&aws.scoped("o_proj"), [q_dim, h])?,
                 q_norm: load_f32(&aws.scoped("q_norm"), "weight", &[cfg.head_dim])?,
                 k_norm: load_f32(&aws.scoped("k_norm"), "weight", &[cfg.head_dim])?,
                 k_norm_ctx: load_f32(&aws.scoped("k_norm_ctx"), "weight", &[cfg.head_dim])?,
-                gate_proj: load_f32(&mws.scoped("gate_proj"), "weight", &[inter, h])?,
-                up_proj: load_f32(&mws.scoped("up_proj"), "weight", &[inter, h])?,
-                down_proj: load_f32(&mws.scoped("down_proj"), "weight", &[h, inter])?,
+                gate_proj: Linear::load_shape(&mws.scoped("gate_proj"), [h, inter])?,
+                up_proj: Linear::load_shape(&mws.scoped("up_proj"), [h, inter])?,
+                down_proj: Linear::load_shape(&mws.scoped("down_proj"), [inter, h])?,
             });
         }
         let n_layers = layers.len();
@@ -7370,11 +7370,11 @@ impl Inkling2MtpHead {
             }
             let xn = rms_norm(&x, Some(&layer.input_norm), self.cfg.rms_norm_eps, h);
             let cn = rms_norm(&ctx, Some(&layer.dflare_norm), self.cfg.rms_norm_eps, h);
-            let q_raw = linear_device(&self.device, &xn, &layer.q_proj, seq, h, nh * hd);
-            let k_self = linear_device(&self.device, &xn, &layer.k_proj, seq, h, nkv * hd);
-            let k_ctx_new = linear_device(&self.device, &cn, &layer.k_proj_ctx, ctx_seq, h, nkv * hd);
-            let v_self = linear_device(&self.device, &xn, &layer.v_proj, seq, h, nkv * hd);
-            let v_ctx_new = linear_device(&self.device, &cn, &layer.v_proj_ctx, ctx_seq, h, nkv * hd);
+            let q_raw = linear_on_device(&self.device, &layer.q_proj, &xn, seq, h);
+            let k_self = linear_on_device(&self.device, &layer.k_proj, &xn, seq, h);
+            let k_ctx_new = linear_on_device(&self.device, &layer.k_proj_ctx, &cn, ctx_seq, h);
+            let v_self = linear_on_device(&self.device, &layer.v_proj, &xn, seq, h);
+            let v_ctx_new = linear_on_device(&self.device, &layer.v_proj_ctx, &cn, ctx_seq, h);
 
             let mut q = rms_norm(&q_raw, Some(&layer.q_norm), self.cfg.rms_norm_eps, hd);
             let mut ks = rms_norm(&k_self, Some(&layer.k_norm), self.cfg.rms_norm_eps, hd);
@@ -7424,20 +7424,20 @@ impl Inkling2MtpHead {
                     }
                 }
             }
-            let o = linear_device(&self.device, &attn, &layer.o_proj, seq, nh * hd, h);
+            let o = linear_on_device(&self.device, &layer.o_proj, &attn, seq, nh * hd);
             for (xi, oi) in x.iter_mut().zip(&o) {
                 *xi += oi;
             }
 
             let mn = rms_norm(&x, Some(&layer.post_attn_norm), self.cfg.rms_norm_eps, h);
-            let gate = linear_device(&self.device, &mn, &layer.gate_proj, seq, h, inter);
-            let up = linear_device(&self.device, &mn, &layer.up_proj, seq, h, inter);
+            let gate = linear_on_device(&self.device, &layer.gate_proj, &mn, seq, h);
+            let up = linear_on_device(&self.device, &layer.up_proj, &mn, seq, h);
             let swiglu: Vec<f32> = gate
                 .iter()
                 .zip(&up)
                 .map(|(&g, &u)| g * sigmoid(g) * u)
                 .collect();
-            let down = linear_device(&self.device, &swiglu, &layer.down_proj, seq, inter, h);
+            let down = linear_on_device(&self.device, &layer.down_proj, &swiglu, seq, inter);
             for (xi, di) in x.iter_mut().zip(&down) {
                 *xi += di;
             }
@@ -7559,7 +7559,7 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                 inp.extend_from_slice(w1_prev);
                 inp.extend_from_slice(hidden_i);
                 inp.extend_from_slice(&f_rnn);
-                let mut joint = linear_device(&self.device, &inp, &mk.rnn_proj, 1, rnn_in, 3 * rank);
+                let mut joint = linear_on_device(&self.device, &mk.rnn_proj, &inp, 1, rnn_in);
                 for (g, &b) in joint.iter_mut().zip(mk.rnn_bias.iter()) {
                     *g += b;
                 }
@@ -7570,7 +7570,7 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                     state[r_i] = gate * state[r_i] + (1.0 - gate) * cand;
                     markov[r_i] = joint[2 * rank + r_i].tanh();
                 }
-                let delta = linear_device(&self.device, &markov, &mk.hidden_out, 1, rank, h);
+                let delta = linear_on_device(&self.device, &mk.hidden_out, &markov, 1, rank);
                 let mut out_h = vec![0.0f32; h];
                 for d in 0..h {
                     out_h[d] = hidden_i[d] + delta[d] + mk.hidden_bias[d];
