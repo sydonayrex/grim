@@ -5339,6 +5339,25 @@ impl Inkling2Loop {
             Some(s) => s,
             None => fallback_state.insert(Inkling2LoopState::new(total_slots)),
         };
+        // Speculative decoding rollback sync: if pos_v[0] < cached kv_len,
+        // truncate all slot KV arenas back to pos_v[0] so rejected draft
+        // tokens never pollute subsequent forward passes.
+        if let Some(&first_pos) = pos_v.first() {
+            let target_len = first_pos as usize;
+            for slot in state.slots.iter_mut() {
+                if let Some(ref mut arena) = slot.gpu_kv {
+                    if arena.len > target_len {
+                        arena.len = target_len;
+                    }
+                }
+                if slot.pos_cache.len() > target_len {
+                    slot.pos_cache.truncate(target_len);
+                }
+                if slot.k8v4_cache.len() > target_len {
+                    slot.k8v4_cache.truncate(target_len);
+                }
+            }
+        }
         let mut slot_idx = 0usize;
 
         // Capture placement: seed every slot onto its segment device BEFORE
@@ -6676,6 +6695,25 @@ impl CausalLm for Inkling2Loop {
             Some(s) => s,
             None => fallback_state.insert(Inkling2LoopState::new(total_slots)),
         };
+        // Speculative decoding rollback sync: if pos_v[0] < cached kv_len,
+        // truncate all slot KV arenas back to pos_v[0] so rejected draft
+        // tokens never pollute subsequent forward passes.
+        if let Some(&first_pos) = pos_v.first() {
+            let target_len = first_pos as usize;
+            for slot in state.slots.iter_mut() {
+                if let Some(ref mut arena) = slot.gpu_kv {
+                    if arena.len > target_len {
+                        arena.len = target_len;
+                    }
+                }
+                if slot.pos_cache.len() > target_len {
+                    slot.pos_cache.truncate(target_len);
+                }
+                if slot.k8v4_cache.len() > target_len {
+                    slot.k8v4_cache.truncate(target_len);
+                }
+            }
+        }
         let mut slot_idx = 0usize;
 
         // per-position stacks of boundary hidden states: block_states[s] grows at
@@ -7145,12 +7183,25 @@ struct Inkling2MtpLayer {
     down_proj: Vec<f32>,
 }
 
+struct Inkling2MarkovHead {
+    dflare_norm: Vec<f32>,  // [H]
+    markov_w1: Vec<f32>,    // [vocab, rank]
+    rnn_proj: Vec<f32>,     // [3*rank, 2*H + 2*rank]
+    rnn_bias: Vec<f32>,     // [3*rank]
+    hidden_out: Vec<f32>,   // [H, rank]
+    hidden_bias: Vec<f32>,  // [H]
+    rank: usize,
+    vocab: usize,
+}
+
 /// Inkling-2-Mini 3-layer DFlare MTP speculative draft head (`mtp.safetensors`).
 pub struct Inkling2MtpHead {
     pub cfg: Inkling2MtpConfig,
     pub device: Device,
-    fuse_weight: Vec<f32>, // [n_targets, n_targets]
+    fuse_weight: Vec<f32>, // [n_targets, n_targets] (softmax logits per row)
+    mask_embed: Option<Vec<f32>>, // [H]
     norm: Option<Vec<f32>>, // [H] final RMSNorm before unembed
+    markov: Option<Inkling2MarkovHead>,
     layers: Vec<Inkling2MtpLayer>,
 }
 
@@ -7162,8 +7213,34 @@ impl Inkling2MtpHead {
         let inter = cfg.intermediate_size;
         let nt = cfg.target_layer_ids.len().max(1);
         let fuse_weight = load_f32(ws, "fuse_weight", &[nt, nt])?;
+        let mask_embed = if ws.has_tensor("mask_embed") {
+            load_f32(ws, "mask_embed", &[h]).ok()
+        } else {
+            None
+        };
         let norm = if ws.scoped("norm").has_tensor("weight") {
             load_f32(&ws.scoped("norm"), "weight", &[h]).ok()
+        } else {
+            None
+        };
+        let mws = ws.scoped("markov_head");
+        let markov = if mws.scoped("rnn_proj").has_tensor("weight") {
+            let rank = cfg.markov_rank;
+            let rnn_in = 2 * h + 2 * rank;
+            let vocab = 201024usize;
+            (|| -> Result<Inkling2MarkovHead> {
+                Ok(Inkling2MarkovHead {
+                    dflare_norm: load_f32(&mws.scoped("dflare_norm"), "weight", &[h])?,
+                    markov_w1: load_f32(&mws.scoped("markov_w1"), "weight", &[vocab, rank])?,
+                    rnn_proj: load_f32(&mws.scoped("rnn_proj"), "weight", &[3 * rank, rnn_in])?,
+                    rnn_bias: load_f32(&mws.scoped("rnn_proj"), "bias", &[3 * rank])?,
+                    hidden_out: load_f32(&mws.scoped("hidden_out"), "weight", &[h, rank])?,
+                    hidden_bias: load_f32(&mws.scoped("hidden_out"), "bias", &[h])?,
+                    rank,
+                    vocab,
+                })
+            })()
+            .ok()
         } else {
             None
         };
@@ -7194,7 +7271,9 @@ impl Inkling2MtpHead {
             cfg,
             device,
             fuse_weight,
+            mask_embed,
             norm,
+            markov,
             layers,
         })
     }
@@ -7216,14 +7295,18 @@ impl Inkling2MtpHead {
         for (li, layer) in self.layers.iter().enumerate() {
             let mut ctx = vec![0.0f32; seq * h];
             let row_base = li * nt;
+            let row = &self.fuse_weight[row_base..(row_base + nt).min(self.fuse_weight.len())];
+            let max_w = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
+            let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
             for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
-                let w = self
-                    .fuse_weight
-                    .get(row_base + ti)
-                    .copied()
-                    .unwrap_or(1.0 / nt.max(1) as f32);
-                for (dst, &src) in ctx.iter_mut().zip(th.iter()) {
-                    *dst += w * src;
+                let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
+                for s in 0..seq {
+                    let dst = &mut ctx[s * h..(s + 1) * h];
+                    let src = &th[..h.min(th.len())];
+                    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                        *d += w * v;
+                    }
                 }
             }
             let xn = rms_norm(&x, Some(&layer.input_norm), self.cfg.rms_norm_eps, h);
@@ -7326,7 +7409,7 @@ impl crate::MtpDepthProvider for Inkling2Loop {
         if depth == 0 {
             return Ok(Vec::new());
         }
-        let mut taps = self
+        let taps = self
             .last_mtp_hiddens
             .lock()
             .map(|g| g.clone())
@@ -7353,26 +7436,87 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             .map(|(i, _)| i as u32)
             .unwrap_or(0);
 
-        let mut preds = Vec::with_capacity(depth);
-        for _ in 0..depth {
-            let emb_t = self.embed.forward(&[cur_tok], 1, h)?;
-            let emb_raw = emb_t.to_vec_f32()?;
-            let emb_v = rms_norm(&emb_raw, Some(&self.embed_norm), self.cfg.rms_norm_eps, h);
-            let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
-            let draft_h = mtp.forward_draft(&refs, &emb_v)?;
-            let logits_v = linear_on_device(&self.device, &self.unembed, &draft_h, 1, h);
-            let next_tok = logits_v
-                .iter()
-                .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
-            preds.push(next_tok);
-            if let Some(last) = taps.last_mut() {
-                *last = draft_h;
+        let emb_t = self.embed.forward(&[cur_tok], 1, h)?;
+        let emb_raw = emb_t.to_vec_f32()?;
+        let emb_0 = rms_norm(&emb_raw, Some(&self.embed_norm), self.cfg.rms_norm_eps, h);
+        let mut block_embeds = Vec::with_capacity(depth * h);
+        block_embeds.extend_from_slice(&emb_0);
+        for _ in 1..depth {
+            if let Some(ref me) = mtp.mask_embed {
+                block_embeds.extend_from_slice(me);
+            } else {
+                block_embeds.extend_from_slice(&emb_0);
             }
-            cur_tok = next_tok;
+        }
+        let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
+        let draft_hs = mtp.forward_draft(&refs, &block_embeds)?;
+
+        let mut preds = Vec::with_capacity(depth);
+        if let Some(ref mk) = mtp.markov {
+            let nt = mtp.cfg.target_layer_ids.len().min(refs.len());
+            let row_base = 3 * nt;
+            let row = &mtp.fuse_weight[row_base..(row_base + nt).min(mtp.fuse_weight.len())];
+            let max_w = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
+            let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+            let mut ctx_m = vec![0.0f32; h];
+            for (ti, th) in refs.iter().take(nt).enumerate() {
+                let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
+                for (d, &v) in ctx_m.iter_mut().zip(th.iter()) {
+                    *d += w * v;
+                }
+            }
+            let ctx_mn = rms_norm(&ctx_m, Some(&mk.dflare_norm), mtp.cfg.rms_norm_eps, h);
+            let rank = mk.rank;
+            let rnn_in = 2 * h + 2 * rank;
+            let mut h_gru = vec![0.0f32; rank];
+            for k in 0..depth {
+                let xk = &draft_hs[k * h..(k + 1) * h];
+                let tid = (cur_tok as usize).min(mk.vocab - 1);
+                let e_prev = &mk.markov_w1[tid * rank..(tid + 1) * rank];
+                let mut inp = Vec::with_capacity(rnn_in);
+                inp.extend_from_slice(xk);
+                inp.extend_from_slice(&ctx_mn);
+                inp.extend_from_slice(e_prev);
+                inp.extend_from_slice(&h_gru);
+                let mut gates = linear_device(&self.device, &inp, &mk.rnn_proj, 1, rnn_in, 3 * rank);
+                for (g, &b) in gates.iter_mut().zip(mk.rnn_bias.iter()) {
+                    *g += b;
+                }
+                for r_i in 0..rank {
+                    let z = 1.0 / (1.0 + (-gates[r_i]).exp());
+                    let n = gates[2 * rank + r_i].tanh();
+                    h_gru[r_i] = (1.0 - z) * n + z * h_gru[r_i];
+                }
+                let delta = linear_device(&self.device, &h_gru, &mk.hidden_out, 1, rank, h);
+                let mut out_h = vec![0.0f32; h];
+                for d in 0..h {
+                    out_h[d] = xk[d] + delta[d] + mk.hidden_bias[d];
+                }
+                let logits_v = linear_on_device(&self.device, &self.unembed, &out_h, 1, h);
+                let next_tok = logits_v
+                    .iter()
+                    .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(0);
+                preds.push(next_tok);
+                cur_tok = next_tok;
+            }
+        } else {
+            for k in 0..depth {
+                let xk = &draft_hs[k * h..(k + 1) * h];
+                let logits_v = linear_on_device(&self.device, &self.unembed, xk, 1, h);
+                let next_tok = logits_v
+                    .iter()
+                    .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(0);
+                preds.push(next_tok);
+            }
         }
         Ok(preds)
     }
