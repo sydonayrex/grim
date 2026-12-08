@@ -7150,6 +7150,7 @@ pub struct Inkling2MtpHead {
     pub cfg: Inkling2MtpConfig,
     pub device: Device,
     fuse_weight: Vec<f32>, // [n_targets, n_targets]
+    norm: Option<Vec<f32>>, // [H] final RMSNorm before unembed
     layers: Vec<Inkling2MtpLayer>,
 }
 
@@ -7161,6 +7162,11 @@ impl Inkling2MtpHead {
         let inter = cfg.intermediate_size;
         let nt = cfg.target_layer_ids.len().max(1);
         let fuse_weight = load_f32(ws, "fuse_weight", &[nt, nt])?;
+        let norm = if ws.scoped("norm").has_tensor("weight") {
+            load_f32(&ws.scoped("norm"), "weight", &[h]).ok()
+        } else {
+            None
+        };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             let lws = ws.scoped("layers").scoped(&i.to_string());
@@ -7188,6 +7194,7 @@ impl Inkling2MtpHead {
             cfg,
             device,
             fuse_weight,
+            norm,
             layers,
         })
     }
@@ -7198,14 +7205,6 @@ impl Inkling2MtpHead {
         let h = self.cfg.hidden_size;
         let seq = draft_embeds.len() / h;
         let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
-        let mut ctx = vec![0.0f32; seq * h];
-        for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
-            let w = self.fuse_weight.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32);
-            for (dst, &src) in ctx.iter_mut().zip(th.iter()) {
-                *dst += w * src;
-            }
-        }
-
         let nh = self.cfg.num_attention_heads;
         let nkv = self.cfg.num_key_value_heads;
         let hd = self.cfg.head_dim;
@@ -7214,7 +7213,19 @@ impl Inkling2MtpHead {
         let scale = (hd as f32).sqrt().recip();
         let mut x = draft_embeds.to_vec();
 
-        for layer in &self.layers {
+        for (li, layer) in self.layers.iter().enumerate() {
+            let mut ctx = vec![0.0f32; seq * h];
+            let row_base = li * nt;
+            for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
+                let w = self
+                    .fuse_weight
+                    .get(row_base + ti)
+                    .copied()
+                    .unwrap_or(1.0 / nt.max(1) as f32);
+                for (dst, &src) in ctx.iter_mut().zip(th.iter()) {
+                    *dst += w * src;
+                }
+            }
             let xn = rms_norm(&x, Some(&layer.input_norm), self.cfg.rms_norm_eps, h);
             let cn = rms_norm(&ctx, Some(&layer.dflare_norm), self.cfg.rms_norm_eps, h);
             let q_raw = linear_device(&self.device, &xn, &layer.q_proj, seq, h, nh * hd);
@@ -7273,6 +7284,9 @@ impl Inkling2MtpHead {
             for (xi, di) in x.iter_mut().zip(&down) {
                 *xi += di;
             }
+        }
+        if let Some(ref nw) = self.norm {
+            x = rms_norm(&x, Some(nw), self.cfg.rms_norm_eps, h);
         }
         Ok(x)
     }
@@ -7342,7 +7356,8 @@ impl crate::MtpDepthProvider for Inkling2Loop {
         let mut preds = Vec::with_capacity(depth);
         for _ in 0..depth {
             let emb_t = self.embed.forward(&[cur_tok], 1, h)?;
-            let emb_v = emb_t.to_vec_f32()?;
+            let emb_raw = emb_t.to_vec_f32()?;
+            let emb_v = rms_norm(&emb_raw, Some(&self.embed_norm), self.cfg.rms_norm_eps, h);
             let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
             let draft_h = mtp.forward_draft(&refs, &emb_v)?;
             let logits_v = linear_on_device(&self.device, &self.unembed, &draft_h, 1, h);
