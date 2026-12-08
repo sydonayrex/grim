@@ -978,8 +978,16 @@ fn pack_tensors(
         }
     }
 
-    // Strip NVFP4 auxiliary tensors (*_scale, *_amax, *_outer_scale_denominator) whose
-    // parent U8 weight is unpacked to f32 and re-quantized below.
+    // Strip NVFP4/MXFP8 auxiliary tensors (*_scale, *_amax, *_outer_scale_denominator) whose
+    // parent U8 or Fp8 weight is unpacked to f32 and re-quantized below.
+    let is_scaled_fp = |dt: &grim_tensor::DType| -> bool {
+        (matches!(dt.storage, grim_tensor::dtype::Storage::Native)
+            && dt.arith == grim_tensor::dtype::ArithType::U8)
+            || matches!(
+                dt.storage,
+                grim_tensor::dtype::Storage::FloatPack(grim_tensor::dtype::FloatPackScheme::Fp8)
+            )
+    };
     let name_set: std::collections::HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
     let keep_indices: Vec<usize> = names
         .iter()
@@ -989,9 +997,7 @@ fn pack_tensors(
                 if let Some(parent) = n.strip_suffix(suffix) {
                     if name_set.contains(parent) {
                         if let Ok(pm) = provider.meta(parent) {
-                            if matches!(pm.dtype.storage, grim_tensor::dtype::Storage::Native)
-                                && pm.dtype.arith == grim_tensor::dtype::ArithType::U8
-                            {
+                            if is_scaled_fp(&pm.dtype) {
                                 return false;
                             }
                         }
@@ -1026,11 +1032,7 @@ fn pack_tensors(
                 );
             }
             let mut elem_count: usize = raw.shape.iter().product();
-            let nvfp4_unpacked: Option<Vec<f32>> = if matches!(
-                raw.dtype.storage,
-                grim_tensor::dtype::Storage::Native
-            ) && raw.dtype.arith == grim_tensor::dtype::ArithType::U8
-            {
+            let nvfp4_unpacked: Option<Vec<f32>> = if is_scaled_fp(&raw.dtype) {
                 if let Ok(scale_raw) = provider.get(&format!("{name}_scale")) {
                     if raw.bytes.len() == scale_raw.bytes.len() * 32 {
                         // MXFP8: 1 FP8 E4M3 byte per element, 1 E8M0 scale per 32 elements.
@@ -1081,32 +1083,36 @@ fn pack_tensors(
             // names the scheme; the override is authoritative. GreyRaven's true
             // density is 4.75 bpw, which no u8 holds, so it records 4 the same
             // way WhiteCrow records 4 for its true 4.19.
-            let corvid_tag = match &raw.dtype.storage {
-                grim_tensor::dtype::Storage::FloatPack(
-                    grim_tensor::dtype::FloatPackScheme::Fp8Blocked16,
-                ) => Some((
-                    crate::gguf::GgufDType::WhiteRaven,
-                    8u8,
-                )),
-                grim_tensor::dtype::Storage::FloatPack(
-                    grim_tensor::dtype::FloatPackScheme::Fp8,
-                ) => Some((crate::gguf::GgufDType::Raven, 8u8)),
-                grim_tensor::dtype::Storage::W4A4OstQuant(_) => Some((
-                    crate::gguf::GgufDType::WhiteCrow,
-                    4u8,
-                )),
-                grim_tensor::dtype::Storage::Block(
-                    grim_tensor::dtype::BlockDtype::Fp8Sparse24,
-                ) => Some((crate::gguf::GgufDType::GreyRaven, 4u8)),
-                // HW-tiled sources (already kernel-ordered) pass through as
-                // 673: re-encoding through f32 would lose the coupling.
-                grim_tensor::dtype::Storage::Block(
-                    grim_tensor::dtype::BlockDtype::Fp8Sparse24Hw,
-                ) => Some((crate::gguf::GgufDType::GreyRavenHw, 4u8)),
-                grim_tensor::dtype::Storage::Block(
-                    grim_tensor::dtype::BlockDtype::Int8PerChannel,
-                ) => Some((crate::gguf::GgufDType::ForestRaven, 8u8)),
-                _ => None,
+            let corvid_tag = if nvfp4_unpacked.is_some() {
+                None
+            } else {
+                match &raw.dtype.storage {
+                    grim_tensor::dtype::Storage::FloatPack(
+                        grim_tensor::dtype::FloatPackScheme::Fp8Blocked16,
+                    ) => Some((
+                        crate::gguf::GgufDType::WhiteRaven,
+                        8u8,
+                    )),
+                    grim_tensor::dtype::Storage::FloatPack(
+                        grim_tensor::dtype::FloatPackScheme::Fp8,
+                    ) => Some((crate::gguf::GgufDType::Raven, 8u8)),
+                    grim_tensor::dtype::Storage::W4A4OstQuant(_) => Some((
+                        crate::gguf::GgufDType::WhiteCrow,
+                        4u8,
+                    )),
+                    grim_tensor::dtype::Storage::Block(
+                        grim_tensor::dtype::BlockDtype::Fp8Sparse24,
+                    ) => Some((crate::gguf::GgufDType::GreyRaven, 4u8)),
+                    // HW-tiled sources (already kernel-ordered) pass through as
+                    // 673: re-encoding through f32 would lose the coupling.
+                    grim_tensor::dtype::Storage::Block(
+                        grim_tensor::dtype::BlockDtype::Fp8Sparse24Hw,
+                    ) => Some((crate::gguf::GgufDType::GreyRavenHw, 4u8)),
+                    grim_tensor::dtype::Storage::Block(
+                        grim_tensor::dtype::BlockDtype::Int8PerChannel,
+                    ) => Some((crate::gguf::GgufDType::ForestRaven, 8u8)),
+                    _ => None,
+                }
             };
             if let Some((tag, bpw)) = corvid_tag {
                 let entry = crate::format::GrimTensorEntry {
@@ -1459,10 +1465,20 @@ fn pack_tensors(
                     8 => Some((8, 32, crate::gguf::GgufDType::Q8_0)),
                     _ => None,
                 };
-                if let Some((bits, block, gdtype)) = tier {
+                if let Some((mut bits, mut block, mut gdtype)) = tier {
+                    let last_dim = meta.shape.last().copied().unwrap_or(0);
+                    if block == 256 && last_dim % 256 != 0 && last_dim % 32 == 0 {
+                        // Row width is not a multiple of 256 (e.g. 1152 in MoE down-proj):
+                        // 256-element K-quants would straddle row boundaries and corrupt GEMV.
+                        // Fall back to 32-element IQ4_NL (4.5 bpw, native ROCm dot4 kernel).
+                        bits = 4;
+                        block = 32;
+                        gdtype = crate::gguf::GgufDType::IQ4_NL;
+                    }
                     if meta.shape.len() >= 2
                         && meta.shape.iter().all(|d| *d > 0)
-                        && meta.shape.last().copied().unwrap_or(0) >= 64
+                        && last_dim >= 64
+                        && last_dim % block == 0
                         && elem_count % block == 0
                     {
                         let bytes = match gdtype {
@@ -1471,6 +1487,7 @@ fn pack_tensors(
                             crate::gguf::GgufDType::Q4K => grim_quant::quant_q4k(&f32_values),
                             crate::gguf::GgufDType::Q5K => grim_quant::quant_q5k(&f32_values),
                             crate::gguf::GgufDType::Q6K => grim_quant::quant_q6k(&f32_values),
+                            crate::gguf::GgufDType::IQ4_NL => grim_quant::quant_iq4nl(&f32_values),
                             _ => grim_quant::quant_q80(&f32_values),
                         }
                         .map_err(|e| {

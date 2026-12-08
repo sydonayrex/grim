@@ -114,19 +114,18 @@ fn load_run_tokenizer(
     }
     if use_grim {
         let gguf_path = path_obj.with_extension("gguf");
-        if !gguf_path.exists() {
-            return Ok(None);
+        if gguf_path.exists() {
+            let gguf_str = gguf_path.to_str().ok_or_else(|| {
+                grim_core::error::Error::Config(format!(
+                    "sibling GGUF path is not valid UTF-8: {}",
+                    gguf_path.display()
+                ))
+            })?;
+            let provider = grim_format::GgufProvider::open(gguf_str)?;
+            return Ok(Some(provider.tokenizer()?));
         }
-        let gguf_str = gguf_path.to_str().ok_or_else(|| {
-            grim_core::error::Error::Config(format!(
-                "sibling GGUF path is not valid UTF-8: {}",
-                gguf_path.display()
-            ))
-        })?;
-        let provider = grim_format::GgufProvider::open(gguf_str)?;
-        return Ok(Some(provider.tokenizer()?));
     }
-    if use_safetensors {
+    if use_safetensors || use_grim {
         let dir = path_obj.parent().unwrap_or(std::path::Path::new("."));
         let tokenizer_json = dir.join("tokenizer.json");
         if !tokenizer_json.exists() {
