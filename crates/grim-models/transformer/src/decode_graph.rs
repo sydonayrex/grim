@@ -11338,7 +11338,7 @@ fn dev_for_glm4_moe_lite(m: &Glm4MoeLite) -> Result<Arc<Dev>> {
 /// Carve-arena size for one captured decode step (per-op launcher outputs,
 /// pooled block states/messages, hidden states). 256 MiB is ~10x the measured
 /// step churn; carve offsets reset per step so this is a high-water bound.
-const INKLING2_STEP_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+const INKLING2_STEP_SCRATCH_BYTES: usize = 384 * 1024 * 1024;
 
 impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
     fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph> {
