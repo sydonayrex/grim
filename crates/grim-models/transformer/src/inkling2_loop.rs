@@ -489,6 +489,92 @@ fn f32_to_f16_le(v: f32) -> [u8; 2] {
     h.to_le_bytes()
 }
 
+/// Quantize a native F32 `[V, K]` ROCm `Embedding` table to `Q6_K` (210 B / 256 elems, 4.9× smaller).
+/// Frees ~1.47 GiB on `rocm:0` so 100% of Inkling 2 Mini (all 24 layers / 48 passes) fits on GPU0 with DecodeGraph.
+fn quantize_f32_embedding_to_q6_k(emb: &mut Embedding) {
+    use grim_tensor::{ArithType, DType, KQuantScheme, MemoryOps, Shape, Storage, Tensor};
+    let w = &emb.weight;
+    if w.dtype().arith != ArithType::F32 || !matches!(w.dtype().storage, Storage::Native) {
+        return;
+    }
+    let Device::Rocm(ord) = *w.device() else {
+        return;
+    };
+    let dims = w.shape().dims();
+    if dims.len() != 2 || dims[1] == 0 || dims[1] % 256 != 0 {
+        return;
+    }
+    let (v, k) = (dims[0], dims[1]);
+    let Ok(vals) = w.to_vec_f32() else {
+        return;
+    };
+    let n_sb = (v * k) / 256;
+    let mut q6k = vec![0u8; n_sb * 210];
+    for sb in 0..n_sb {
+        let x = &vals[sb * 256..(sb + 1) * 256];
+        let mut sub_amax = [0.0f32; 16];
+        let mut max_sub = 0.0f32;
+        for s in 0..16 {
+            let mut a = 0.0f32;
+            for j in 0..16 {
+                let av = x[s * 16 + j].abs();
+                if av > a {
+                    a = av;
+                }
+            }
+            sub_amax[s] = a;
+            if a > max_sub {
+                max_sub = a;
+            }
+        }
+        let d = if max_sub > 1e-12 { max_sub / (31.0 * 127.0) } else { 0.0 };
+        let dst = &mut q6k[sb * 210..(sb + 1) * 210];
+        let d_f16 = f32_to_f16_le(d);
+        dst[208] = d_f16[0];
+        dst[209] = d_f16[1];
+        let mut q = [32u8; 256];
+        for s in 0..16 {
+            let sc = if d > 0.0 {
+                (sub_amax[s] / (31.0 * d)).round().clamp(1.0, 127.0) as i8
+            } else {
+                0i8
+            };
+            dst[192 + s] = sc as u8;
+            let inv = if d > 0.0 && sc > 0 { 1.0 / (d * sc as f32) } else { 0.0 };
+            for j in 0..16 {
+                q[s * 16 + j] = (x[s * 16 + j] * inv + 32.0).round().clamp(0.0, 63.0) as u8;
+            }
+        }
+        for h in 0..2 {
+            for l in 0..32 {
+                let q1 = q[h * 128 + l];
+                let q2 = q[h * 128 + 32 + l];
+                let q3 = q[h * 128 + 64 + l];
+                let q4 = q[h * 128 + 96 + l];
+                dst[h * 64 + l] = (q1 & 0xF) | ((q3 & 0xF) << 4);
+                dst[h * 64 + 32 + l] = (q2 & 0xF) | ((q4 & 0xF) << 4);
+                dst[128 + h * 32 + l] =
+                    ((q1 >> 4) & 3) | (((q2 >> 4) & 3) << 2) | (((q3 >> 4) & 3) << 4) | (((q4 >> 4) & 3) << 6);
+            }
+        }
+    }
+    let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+    let q6k_dt = DType {
+        arith: ArithType::F32,
+        storage: Storage::KQuant(KQuantScheme::Q6K),
+    };
+    if let Ok(st) = rocm.from_cpu_bytes(&q6k, &Shape::new(vec![v, k]), q6k_dt.clone()) {
+        emb.weight = Tensor::new(
+            std::sync::Arc::from(st),
+            Shape::new(vec![v, k]),
+            q6k_dt,
+            w.provenance().clone(),
+            Device::Rocm(ord),
+        );
+        rocm.empty_cache();
+    }
+}
+
 fn quantize_f32_linear_to_q8_0(lin: &mut Linear) {
     use grim_tensor::{ArithType, DType, KQuantScheme, MemoryOps, Shape, Storage, Tensor};
     let w = lin.weight();
@@ -542,6 +628,9 @@ fn quantize_f32_linear_to_q8_0(lin: &mut Linear) {
             Device::Rocm(ord),
         );
         *lin = Linear::from_tensor(t, None);
+        if n * k >= 32 * 1024 * 1024 {
+            rocm.empty_cache();
+        }
     }
 }
 
@@ -1989,7 +2078,10 @@ impl Inkling2Loop {
         let root = ws.scoped("model").scoped("llm");
         let hidden = cfg.hidden_size;
 
-        let embed = Embedding::load(&root.scoped("embed"), cfg.vocab_size, hidden)?;
+        let mut embed = Embedding::load(&root.scoped("embed"), cfg.vocab_size, hidden)?;
+        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+            quantize_f32_embedding_to_q6_k(&mut embed);
+        }
         let embed_norm = load_f32(&root.scoped("embed_norm"), "weight", &[hidden])?;
         let final_norm = load_f32(&root.scoped("norm"), "weight", &[hidden])?;
         // Keep unembed resident on `ws.device()` (ROCm VRAM) and slice to unpadded_vocab_size at output.
@@ -2144,13 +2236,9 @@ impl Inkling2Loop {
                 let is_loop = cfg.loop_layer_index_start <= i && i < cfg.loop_layer_index_end;
                 let tier = if is_loop && loop_ord != 0 {
                     ExpertPlacementTier::SecondaryGpu(loop_ord)
-                } else if loop_ord == 0
-                    && has_gpu1
-                    && (i < 2 || i >= cfg.num_hidden_layers.saturating_sub(6))
-                {
-                    // Single-segment GPU0 mode: spill 8 non-loop layers (16.7% of passes) to GPU1
-                    // so all 12 loop layers (36 passes) + 4 prelude layers (83.3%) run on 640 GB/s GPU0
-                    // with ~1.5+ GiB headroom for DecodeGraph capture.
+                } else if loop_ord == 0 && has_gpu1 && i >= cfg.num_hidden_layers.saturating_sub(2) {
+                    // Single-segment GPU0 mode with Q6_K embed + Q8_0 dense: spill only the final 2 tail
+                    // layers (4.2% of passes) to GPU1 so 95.8% (46/48 passes, all 12 loop layers) run on GPU0.
                     ExpertPlacementTier::SecondaryGpu(1)
                 } else {
                     ExpertPlacementTier::PrimaryGpu
@@ -2255,7 +2343,7 @@ impl Inkling2Loop {
                     cfg.loop_layer_index_start <= i && i < cfg.loop_layer_index_end;
                 let spill_tail_to_gpu1 = placement_secondary_ord(0) == 0
                     && grim_backend_rocm::vram_info_detailed(1).2 > 0
-                    && (i < 2 || i >= cfg.num_hidden_layers.saturating_sub(6));
+                    && i >= cfg.num_hidden_layers.saturating_sub(2);
                 if !is_loop_layer && !spill_tail_to_gpu1 {
                     for e in 0..cfg.n_routed_experts {
                         expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
