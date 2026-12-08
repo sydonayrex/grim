@@ -3387,6 +3387,47 @@ impl RocmDevice {
         Ok(Box::new(RocmHandle::new(Some(stream))))
     }
 
+    /// Fused SwiGLU+softcap -> Q8_1 quantization (`grim_inkling2_moe_swiglu_softcap_q8_1`).
+    pub fn inkling2_moe_swiglu_softcap_q8_1(
+        &self,
+        gu: &dyn BackendStorage,
+        m: usize,
+        inter: usize,
+        s13: f32,
+        gate_cap: f32,
+        up_cap: f32,
+        interleaved: bool,
+    ) -> Result<Box<dyn BackendStorage>> {
+        let mut gptr = asr!(self, gu)?.device_ptr.ok_or_else(|| Error::Backend("swiglu_q81: gu ptr".into()))?;
+        let n_blks = inter / 32;
+        let q81_bytes = m * n_blks * 36;
+        let out_st = RocmStorage::alloc_gpu(
+            &Shape::new(vec![q81_bytes]),
+            grim_tensor::dtype::DType::U8,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = out_st.device_ptr.ok_or_else(|| Error::Backend("swiglu_q81: out ptr".into()))?;
+        let mut m_i = m as i32;
+        let mut inter_i = inter as i32;
+        let mut s13_f = s13;
+        let mut gc_f = gate_cap;
+        let mut uc_f = up_cap;
+        let mut il_i = if interleaved { 1i32 } else { 0i32 };
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        self.launch_compute_kernel(
+            "grim_inkling2_moe_swiglu_softcap_q8_1",
+            crate::HipDim3::new(n_blks as u32, m as u32, 1),
+            crate::HipDim3::new(32, 1, 1),
+            &mut [
+                arg(&mut gptr), arg(&mut optr),
+                arg(&mut m_i), arg(&mut inter_i),
+                arg(&mut s13_f), arg(&mut gc_f), arg(&mut uc_f), arg(&mut il_i),
+            ],
+        )?;
+        Ok(Box::new(out_st))
+    }
+
     /// Unified grouped MoE GEMV launcher for any dot4 quant kernel
     /// (`grim_dot4_{iq4nl,q80,q3k,q4k,q5k,q6k}_q81_moe_grouped`).
     #[allow(clippy::too_many_arguments)]
@@ -3421,8 +3462,8 @@ impl RocmDevice {
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             kernel_name,
-            crate::HipDim3::new(n.div_ceil(4) as u32, k_top as u32, 1),
-            crate::HipDim3::new(32, 1, 1),
+            crate::HipDim3::new(n.div_ceil(16) as u32, k_top as u32, 1),
+            crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut aptr), arg(&mut bptr), arg(&mut iptr), arg(&mut wptr),
                 arg(&mut mptr), arg(&mut optr),

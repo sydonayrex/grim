@@ -10066,6 +10066,53 @@ extern "C" __global__ void grim_inkling2_moe_swiglu_softcap(
     out_h[tid] = gc * sig * uc;
 }
 
+// Fused SwiGLU+softcap -> Q8_1 quantization (1 wave32 = 1 Q8_1 block of 32 elems).
+// Eliminates intermediate h_dev global write/read + separate quantize_q8_1 launch.
+extern "C" __global__ void __launch_bounds__(32) grim_inkling2_moe_swiglu_softcap_q8_1(
+    const float* __restrict__ gu,
+    unsigned char* __restrict__ out_q81,
+    int m, int inter, float s13, float gate_cap, float up_cap, int interleaved
+) {
+    const int blk = blockIdx.x;
+    const int r = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int n_blks = inter / 32;
+    if (r >= m || blk >= n_blks) return;
+    const int i = blk * 32 + lane;
+    const long long base = (long long)r * (2 * inter);
+    const float g_raw = interleaved ? gu[base + 2 * i] : gu[base + i];
+    const float u_raw = interleaved ? gu[base + 2 * i + 1] : gu[base + inter + i];
+    const float g = g_raw * s13;
+    const float u = u_raw * s13;
+    const float gc = tanhf(g / gate_cap) * gate_cap;
+    const float uc = tanhf(u / up_cap) * up_cap;
+    const float sig = 1.0f / (1.0f + expf(-g));
+    const float val = gc * sig * uc;
+
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, off));
+    }
+    const float d = amax / 127.0f;
+    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    const int q = max(-127, min(127, (int)rintf(val * inv_d)));
+    float sum_v = (float)q * d;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_v += __shfl_xor(sum_v, off);
+    }
+
+    unsigned char* dst = out_q81 + ((long long)r * n_blks + blk) * 36;
+    if (lane == 0) {
+        __half d_h = __float2half(d);
+        __half s_h = __float2half(sum_v);
+        *(unsigned short*)(dst + 0) = *(const unsigned short*)&d_h;
+        *(unsigned short*)(dst + 2) = *(const unsigned short*)&s_h;
+    }
+    ((signed char*)(dst + 4))[lane] = (signed char)q;
+}
+
 // Slice [seq, full_vocab] -> [seq, unpadded_vocab] + softcap(l, cap)
 extern "C" __global__ void grim_inkling2_logit_softcap(
     const float* __restrict__ logits,

@@ -4834,11 +4834,10 @@ impl Inkling2Loop {
                         gu_owned.as_ref()
                     };
                     grouped(cb.w13_layout, x_q81, cb.w13_bank.as_ref(), gu_ref, 2 * inter, hidden, false, false)?;
-                    let (h_dev, _) = rocm.inkling2_moe_swiglu_softcap(
+                    let h_q81 = rocm.inkling2_moe_swiglu_softcap_q8_1(
                         gu_ref, k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
-                    let h_q81 = rocm.inkling2_quantize_q8_1(h_dev.as_ref(), k_top, inter)?;
                     grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_tok, hidden, inter, true, true)?;
                     Ok(())
                 };
