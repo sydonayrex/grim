@@ -229,3 +229,50 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     eprintln!("[mn-gate] PASS: verify graph matches eager on 2 windows (capture + padded replay)");
     Ok(())
 }
+
+/// seq=1 discriminator: is the M=n machinery exact when the window is a
+/// single row? The M=1 driver graph has a green parity gate, so a RED result
+/// here isolates the M=n attach/scalar path from intra-block handling.
+#[test]
+#[ignore]
+fn inkling2_mn_graph_seq1_matches_eager() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let vocab = model.cfg.unpadded_vocab_size;
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let tok = 152717u32;
+    let p1 = prompt.len();
+
+    let mut sess_b = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("B prefill");
+    let eager = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&[tok]), &pos_tensor(p1, 1), &[])
+        .expect("B seq1")
+        .to_vec_f32()
+        .expect("B seq1 logits");
+    drop(sess_b);
+
+    let mut sess_a = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_a, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("A prefill");
+    let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+    sess_a.set_pos(p1);
+    let g = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &[tok], p1 as u32)
+        .map_err(|e| format!("seq1 graph: {e}"))?;
+    check_window("seq1 (captured batch 1)", &first_row(&g, vocab), &eager, vocab)?;
+    eprintln!("[mn-gate] PASS: seq=1 M=n machinery matches eager");
+    Ok(())
+}
