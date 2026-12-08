@@ -448,6 +448,25 @@ fn scaled_log_l2_clip(
 
 /// Quantize a native F32 `[N, K]` ROCm `Linear` weight to `Q8_0` in-place (3.7× less VRAM + BW).
 /// Lossless (<0.001 RMSE) and frees ~3.0 GiB on `rocm:0` for Inkling 2 Mini safetensors.
+/// Fast coalesced `Y [seq, N] = A [seq, K] @ W^T [N, K]` on ROCm using `matmul_into`
+/// (`grim_fp32_gemv_4wave_1row` at 608.7 GB/s for `seq==1`, `wmma12_bf16hilo` for `seq>=8`).
+fn rocm_linear_f32(
+    rocm: &grim_backend_rocm::RocmDevice,
+    a: &dyn grim_tensor::BackendStorage,
+    w_nk: &dyn grim_tensor::BackendStorage,
+    seq: usize,
+    out_dim: usize,
+) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+    let out = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![seq, out_dim]),
+        grim_tensor::DType::F32,
+        &rocm.allocator_handle(),
+        rocm.ordinal(),
+    )?;
+    rocm.matmul_into(a, w_nk, &out)?;
+    Ok(Box::new(out))
+}
+
 fn f32_to_f16_le(v: f32) -> [u8; 2] {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -618,24 +637,10 @@ impl MessageGate {
         let (down_t_dev, forget_t_dev, gain_t_dev) = if let Device::Rocm(ord) = ws.device() {
             use grim_tensor::CoreTensorOps;
             let rocm = grim_backend_rocm::RocmDevice::shared(ord);
-            let mut down_t = vec![0.0f32; 2 * h * rank];
-            for r in 0..rank {
-                for c in 0..2 * h {
-                    down_t[c * rank + r] = down[r * 2 * h + c];
-                }
-            }
-            let mut forget_t = vec![0.0f32; rank * h];
-            let mut gain_t = vec![0.0f32; rank * h];
-            for r in 0..h {
-                for c in 0..rank {
-                    forget_t[c * h + r] = forget[r * rank + c];
-                    gain_t[c * h + r] = gain[r * rank + c];
-                }
-            }
             (
-                rocm.from_cpu(&down_t, &Shape::new(vec![2 * h, rank]), grim_tensor::DType::F32).ok(),
-                rocm.from_cpu(&forget_t, &Shape::new(vec![rank, h]), grim_tensor::DType::F32).ok(),
-                rocm.from_cpu(&gain_t, &Shape::new(vec![rank, h]), grim_tensor::DType::F32).ok(),
+                rocm.from_cpu(&down, &Shape::new(vec![rank, 2 * h]), grim_tensor::DType::F32).ok(),
+                rocm.from_cpu(&forget, &Shape::new(vec![h, rank]), grim_tensor::DType::F32).ok(),
+                rocm.from_cpu(&gain, &Shape::new(vec![h, rank]), grim_tensor::DType::F32).ok(),
             )
         } else {
             (None, None, None)
@@ -666,9 +671,9 @@ impl MessageGate {
         let (hn, _) = rocm.inkling2_rmsnorm(h, None, seq, dim, eps)?;
         let (mn, _) = rocm.inkling2_rmsnorm(m, None, seq, dim, eps)?;
         let (cat, _) = rocm.inkling2_concat_2d(hn.as_ref(), mn.as_ref(), seq, dim)?;
-        let (g, _) = rocm.inkling2_rel_proj(cat.as_ref(), down_w, seq, 2 * dim, rank)?;
-        let (f, _) = rocm.inkling2_rel_proj(g.as_ref(), forget_w, seq, rank, dim)?;
-        let (a, _) = rocm.inkling2_rel_proj(g.as_ref(), gain_w, seq, rank, dim)?;
+        let g = rocm_linear_f32(rocm, cat.as_ref(), down_w, seq, rank)?;
+        let f = rocm_linear_f32(rocm, g.as_ref(), forget_w, seq, dim)?;
+        let a = rocm_linear_f32(rocm, g.as_ref(), gain_w, seq, dim)?;
         let (out, _) = rocm.inkling2_msg_gate_combine(h, m, f.as_ref(), a.as_ref(), seq * dim)?;
         Ok(out)
     }
@@ -992,32 +997,13 @@ impl Inkling2LoopLayer {
             use grim_tensor::CoreTensorOps;
             let rocm = grim_backend_rocm::RocmDevice::shared(ord);
             let k_cp_dev = k_conv_proj.as_ref().and_then(|v| {
-                // Transpose [nkv*K, H] -> [H, nkv*K] for grim_inkling2_rel_proj
                 let rows = nkv * cfg.sconv_kernel_size;
-                let mut t = vec![0.0f32; cfg.hidden_size * rows];
-                for r in 0..rows {
-                    for c in 0..cfg.hidden_size {
-                        t[c * rows + r] = v[r * cfg.hidden_size + c];
-                    }
-                }
-                rocm.from_cpu(&t, &Shape::new(vec![cfg.hidden_size, rows]), grim_tensor::DType::F32).ok()
+                rocm.from_cpu(v, &Shape::new(vec![rows, cfg.hidden_size]), grim_tensor::DType::F32).ok()
             });
             let v_cp_dev = v_conv_proj.as_ref().and_then(|v| {
                 let rows = nkv * cfg.sconv_kernel_size;
-                let mut t = vec![0.0f32; cfg.hidden_size * rows];
-                for r in 0..rows {
-                    for c in 0..cfg.hidden_size {
-                        t[c * rows + r] = v[r * cfg.hidden_size + c];
-                    }
-                }
-                rocm.from_cpu(&t, &Shape::new(vec![cfg.hidden_size, rows]), grim_tensor::DType::F32).ok()
+                rocm.from_cpu(v, &Shape::new(vec![rows, cfg.hidden_size]), grim_tensor::DType::F32).ok()
             });
-            let mut router_w_t = vec![0.0f32; cfg.hidden_size * cfg.n_routed_experts];
-            for e in 0..cfg.n_routed_experts {
-                for c in 0..cfg.hidden_size {
-                    router_w_t[c * cfg.n_routed_experts + e] = router_w[e * cfg.hidden_size + c];
-                }
-            }
             (
                 rocm.from_cpu(&q_scale, &Shape::new(vec![nq, hd]), grim_tensor::DType::F32).ok(),
                 rocm.from_cpu(&rel_scale, &Shape::new(vec![nq, cfg.d_rel]), grim_tensor::DType::F32).ok(),
@@ -1031,7 +1017,7 @@ impl Inkling2LoopLayer {
                 rocm.from_cpu(&q_norm, &Shape::new(vec![cfg.hidden_size]), grim_tensor::DType::F32).ok(),
                 rocm.from_cpu(&k_norm, &Shape::new(vec![cfg.hidden_size]), grim_tensor::DType::F32).ok(),
                 rocm.from_cpu(&mlp_norm, &Shape::new(vec![cfg.hidden_size]), grim_tensor::DType::F32).ok(),
-                rocm.from_cpu(&router_w_t, &Shape::new(vec![cfg.hidden_size, cfg.n_routed_experts]), grim_tensor::DType::F32).ok(),
+                rocm.from_cpu(&router_w, &Shape::new(vec![cfg.n_routed_experts, cfg.hidden_size]), grim_tensor::DType::F32).ok(),
             )
         } else {
             (None, None, None, None, None, None, None, None, None, None, None, None, None)
@@ -2153,10 +2139,19 @@ impl Inkling2Loop {
         // Eager placement is untouched unless this env is set before load.
         if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
             let loop_ord = placement_secondary_ord(0);
+            let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
             for i in 0..cfg.num_hidden_layers {
                 let is_loop = cfg.loop_layer_index_start <= i && i < cfg.loop_layer_index_end;
                 let tier = if is_loop && loop_ord != 0 {
                     ExpertPlacementTier::SecondaryGpu(loop_ord)
+                } else if loop_ord == 0
+                    && has_gpu1
+                    && (i < 2 || i >= cfg.num_hidden_layers.saturating_sub(6))
+                {
+                    // Single-segment GPU0 mode: spill 8 non-loop layers (16.7% of passes) to GPU1
+                    // so all 12 loop layers (36 passes) + 4 prelude layers (83.3%) run on 640 GB/s GPU0
+                    // with ~1.5+ GiB headroom for DecodeGraph capture.
+                    ExpertPlacementTier::SecondaryGpu(1)
                 } else {
                     ExpertPlacementTier::PrimaryGpu
                 };
@@ -2258,7 +2253,10 @@ impl Inkling2Loop {
             if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
                 let is_loop_layer =
                     cfg.loop_layer_index_start <= i && i < cfg.loop_layer_index_end;
-                if !is_loop_layer {
+                let spill_tail_to_gpu1 = placement_secondary_ord(0) == 0
+                    && grim_backend_rocm::vram_info_detailed(1).2 > 0
+                    && (i < 2 || i >= cfg.num_hidden_layers.saturating_sub(6));
+                if !is_loop_layer && !spill_tail_to_gpu1 {
                     for e in 0..cfg.n_routed_experts {
                         expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
                     }
@@ -3404,8 +3402,8 @@ impl Inkling2Loop {
                 let (k_conv, v_conv) = if layer.is_full {
                     let kp_w = layer.k_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_proj_dev".into()))?;
                     let vp_w = layer.v_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_proj_dev".into()))?;
-                    let (k_taps, _) = rocm0.inkling2_rel_proj(k_in_dev.storage().as_ref(), kp_w, seq, layer.hidden, nkv * layer.k)?;
-                    let (v_taps, _) = rocm0.inkling2_rel_proj(v_in_dev.storage().as_ref(), vp_w, seq, layer.hidden, nkv * layer.k)?;
+                    let k_taps = rocm_linear_f32(&rocm0, k_in_dev.storage().as_ref(), kp_w, seq, nkv * layer.k)?;
+                    let v_taps = rocm_linear_f32(&rocm0, v_in_dev.storage().as_ref(), vp_w, seq, nkv * layer.k)?;
                     let (kc, _) = rocm0.inkling2_sconv_dynamic(k_lin.storage().as_ref(), k_taps.as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len)?;
                     let (vc, _) = rocm0.inkling2_sconv_dynamic(v_lin.storage().as_ref(), v_taps.as_ref(), vs_w, v_st, seq, nkv, hd, layer.k, slot.v_sconv_len)?;
                     (kc, vc)
@@ -4230,8 +4228,8 @@ impl Inkling2Loop {
         let (k_conv, v_conv) = if layer.is_full {
             let kp_w = layer.k_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_proj_dev".into()))?;
             let vp_w = layer.v_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_proj_dev".into()))?;
-            let (k_taps, _) = rocm0.inkling2_rel_proj(k_in_dev.storage().as_ref(), kp_w, seq, layer.hidden, nkv * layer.k)?;
-            let (v_taps, _) = rocm0.inkling2_rel_proj(v_in_dev.storage().as_ref(), vp_w, seq, layer.hidden, nkv * layer.k)?;
+            let k_taps = rocm_linear_f32(rocm0, k_in_dev.storage().as_ref(), kp_w, seq, nkv * layer.k)?;
+            let v_taps = rocm_linear_f32(rocm0, v_in_dev.storage().as_ref(), vp_w, seq, nkv * layer.k)?;
             let (kc, _) = rocm0.inkling2_sconv_dynamic(k_lin.storage().as_ref(), k_taps.as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len)?;
             let (vc, _) = rocm0.inkling2_sconv_dynamic(v_lin.storage().as_ref(), v_taps.as_ref(), vs_w, v_st, seq, nkv, hd, layer.k, slot.v_sconv_len)?;
             (kc, vc)
@@ -4534,7 +4532,7 @@ impl Inkling2Loop {
 
         // Router logits [seq, E] -> GPU sigmoid top-k router (zero CPU sort)
         let rw_t = self.layers[layer_idx].router_w_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("router_w_t_dev".into()))?;
-        let (r_logits_dev, _) = rocm0.inkling2_rel_proj(x_dev, rw_t, seq, hidden, n_exp)?;
+        let r_logits_dev = rocm_linear_f32(rocm0, x_dev, rw_t, seq, n_exp)?;
 
         // TML's original model uses mlp.gate.bias as the router score-correction
         // bias. Default ON for selection; GRIM_INKLING2_ROUTER_BIAS=0 opts out.
