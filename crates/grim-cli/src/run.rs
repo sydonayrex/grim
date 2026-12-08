@@ -720,6 +720,11 @@ fn try_graph_decode_step(
     if !graph_retry.should_attempt(step) || !grim_backend_rocm::decode_graph_enabled() {
         return None;
     }
+    // Graph-served MTP (seq=N verify) owns the VRAM budget: the M=1 driver
+    // graph's scratch arena on top of it OOMs the M=n capture.
+    if grim_speculative::inkling2_graph_mtp_active() {
+        return None;
+    }
     if !matches!(device, Device::Rocm(_)) {
         return None;
     }
@@ -2657,11 +2662,28 @@ pub async fn cmd_run(
                         unsafe { Box::from_raw(raw) }
                     })?,
             );
-            let adapter = Arc::new(grim_speculative::MtpProviderAdapter::new(arc_ink.clone()));
-            let mut wrapped = grim_speculative::SpeculativeCausalLm::with_native_mtp(
-                Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)),
-                adapter,
-            );
+            // Graph-served verify when the seq=N decode graph is enabled
+            // (default on; GRIM_DECODE_GRAPH_M2=0 forces the eager verify).
+            let use_graph_verify =
+                !matches!(std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(), Ok("0") | Ok("off"));
+            let (c_lm, adapter): (Box<dyn CausalLm>, Arc<dyn grim_speculative::NativeMtp>) =
+                if use_graph_verify {
+                    let a: Arc<grim_speculative::Inkling2MtpGraphAdapter> =
+                        Arc::new(grim_speculative::Inkling2MtpGraphAdapter::new(arc_ink.clone()));
+                    (
+                        Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)),
+                        a,
+                    )
+                } else {
+                    let a: Arc<grim_speculative::MtpProviderAdapter<grim_models_transformer::Inkling2Loop>> =
+                        Arc::new(grim_speculative::MtpProviderAdapter::new(arc_ink.clone()));
+                    (
+                        Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)),
+                        a,
+                    )
+                };
+            let mut wrapped =
+                grim_speculative::SpeculativeCausalLm::with_native_mtp(c_lm, adapter);
             wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
             Box::new(wrapped) as Box<dyn CausalLm>
         } else if mtp_mode == "on"

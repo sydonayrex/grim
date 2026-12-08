@@ -170,6 +170,24 @@ pub trait DecodeGraphModel: Send + Sync {
             "model does not support m=2 DecodeGraph replay".into(),
         ))
     }
+
+    /// Record an N-token decode step (MTP verify batch: anchor + N-1 drafts)
+    /// into the provided DecodeGraph bracket. The graph must have been created
+    /// with `batch = tokens.len()`.
+    fn forward_capture_mn(&self, graph: &mut DecodeGraph, tokens: &[u32]) -> Result<()> {
+        let _ = (graph, tokens);
+        Err(grim_core::error::Error::Unimplemented(
+            "model does not support m=n DecodeGraph capture".into(),
+        ))
+    }
+
+    /// Replay an instantiated N-token decode graph with the given token ids.
+    fn forward_replay_mn(&self, graph: &mut DecodeGraph, tokens: &[u32]) -> Result<()> {
+        let _ = (graph, tokens);
+        Err(grim_core::error::Error::Unimplemented(
+            "model does not support m=n DecodeGraph replay".into(),
+        ))
+    }
     /// Replay WITHOUT the pre-launch device fence and WITHOUT the trailing
     /// device synchronize (chained-MTP path, `GRIM_MTP_DRAFT_CHAIN=1`).
     /// Contract: the caller has staged every input write on each device's
@@ -11336,9 +11354,18 @@ fn dev_for_glm4_moe_lite(m: &Glm4MoeLite) -> Result<Arc<Dev>> {
 
 
 /// Carve-arena size for one captured decode step (per-op launcher outputs,
-/// pooled block states/messages, hidden states). 256 MiB is ~10x the measured
-/// step churn; carve offsets reset per step so this is a high-water bound.
-const INKLING2_STEP_SCRATCH_BYTES: usize = 384 * 1024 * 1024;
+/// pooled block states/messages, hidden states). Carve offsets reset per step
+/// so this is a high-water bound; 384 MiB covers the widest observed
+/// single-GPU pass. `GRIM_INKLING2_SCRATCH_MB` can lower it (e.g. 256) when
+/// attach-time free VRAM is tight — an undersized arena resurfaces as a
+/// mid-capture hipMalloc (capture error 901), not a silent failure.
+pub(crate) fn inkling2_step_scratch_bytes() -> usize {
+    std::env::var("GRIM_INKLING2_SCRATCH_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb.max(64) * 1024 * 1024)
+        .unwrap_or(384 * 1024 * 1024)
+}
 
 impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
     fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph> {
@@ -11392,7 +11419,7 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         // (launcher outputs, pooled messages, hidden states) carves from here
         // (see grim_backend_rocm::memory::storage capture-scratch hook).
         let scratch = grim_backend_rocm::RocmStorage::alloc_gpu(
-            &grim_tensor::Shape::new(vec![INKLING2_STEP_SCRATCH_BYTES]),
+            &grim_tensor::Shape::new(vec![inkling2_step_scratch_bytes()]),
             grim_tensor::DType::U8,
             &dev.allocator_handle(),
             ord,
@@ -11422,7 +11449,7 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         } {
             let dev_i = grim_backend_rocm::RocmDevice::shared(ord);
             let arena = grim_backend_rocm::RocmStorage::alloc_gpu(
-                &grim_tensor::Shape::new(vec![INKLING2_STEP_SCRATCH_BYTES]),
+                &grim_tensor::Shape::new(vec![inkling2_step_scratch_bytes()]),
                 grim_tensor::DType::U8,
                 &dev_i.allocator_handle(),
                 ord,
@@ -11505,6 +11532,32 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         graph.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))
     }
 
+    fn forward_capture_mn(&self, graph: &mut DecodeGraph, tokens: &[u32]) -> Result<()> {
+        // warmup = !capturing (driver warmups execute; state restored after)
+        self.inkling2_forward_capture_step_n(graph, tokens, !graph.capturing)
+            .map_err(|e| e)
+    }
+
+    fn forward_replay_mn(&self, graph: &mut DecodeGraph, tokens: &[u32]) -> Result<()> {
+        if !graph.is_captured {
+            return Err(grim_core::error::Error::Backend("inkling2 replay: not captured".into()));
+        }
+        let ord = graph
+            .buffers
+            .inkling_step_scratch
+            .as_ref()
+            .map(|st| st.device_ordinal())
+            .unwrap_or(0);
+        grim_backend_rocm::decode_graph_buffers::write_embeddings_to_buffer_batch(
+            &grim_backend_rocm::RocmDevice::shared(ord),
+            &graph.buffers.token_ids_dev,
+            tokens,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        self.inkling2_write_replay_scalars_n(graph, tokens.len().max(1), tokens.len().max(1))?;
+        graph.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))
+    }
+
     /// Session KV/sconv state moves into the model's graph state; capture reads
     /// it without a session handle.
     fn attach_decode_graph_arenas(
@@ -11515,6 +11568,14 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         self.inkling2_attach_graph(session, buffers.max_ctx)
     }
 
+    /// Lazy capture + replay of an N-token MTP verify step. `graph_slot` holds
+    /// the captured graph across calls. On the first call the session's
+    /// post-prefill state is attached (real KV), two executed warmups run
+    /// outside the bracket, then the seq=N walk is captured; every later call
+    /// stages the block tokens + seq-aware scalars and replays. Returns
+    /// `[batch, unpadded_vocab]` logits (softcapped, D2H) and refreshes
+    /// `last_mtp_hiddens` from the graph-captured taps so the DFlare drafter
+    /// can draft from the replayed step.
     /// Restore on capture failure: slots move back into the session.
     fn return_pending_adopted_kv_to_session(
         &self,
@@ -18605,4 +18666,100 @@ pub fn hadamard_inverse_token_embd(x: &grim_tensor::Tensor, hidden: usize) -> Re
         }
         _ => Ok(x.clone()),
     }
+}
+
+impl crate::inkling2_loop::Inkling2Loop {
+    pub fn inkling2_run_mn_graph_step(
+        &self,
+        session: &mut dyn grim_core::session::SessionT,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        tokens: &[u32],
+        pos: u32,
+    ) -> Result<grim_tensor::Tensor> {
+        let seq = tokens.len().max(1);
+        if graph_slot.is_none() {
+            let (free_b, _q, total_b) = grim_backend_rocm::vram_info_detailed(0);
+            let (f1, _q1, t1) = grim_backend_rocm::vram_info_detailed(1);
+            eprintln!(
+                "[inkling2 m=n] pre-alloc VRAM: gpu0 {}/{} MiB free, gpu1 {}/{} MiB free",
+                free_b / (1024 * 1024), total_b / (1024 * 1024),
+                f1 / (1024 * 1024), t1 / (1024 * 1024),
+            );
+            let kv_cap = std::env::var("GRIM_KV_CACHE_LEN")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 64)
+                .unwrap_or(4096);
+            let mut g = self.get_or_create_decode_graph(kv_cap, seq)?;
+            self.inkling2_attach_graph(session, g.buffers.max_ctx)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            // Two executed warmups (kernel modules resolved; ring taps restored
+            // by the walk's snapshot). The appended KV rows at pos..pos+seq are
+            // overwritten identically by the first replay.
+            self.inkling2_forward_capture_step_n(&mut g, tokens, true)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            self.inkling2_forward_capture_step_n(&mut g, tokens, true)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            if g.begin_capture().is_err() {
+                let _ = g.abort_capture();
+                return Err(grim_core::error::Error::Backend("inkling2 m=n: begin_capture failed".into()));
+            }
+            let ok = self
+                .inkling2_forward_capture_step_n(&mut g, tokens, false)
+                .is_ok();
+            let end_ok = g.end_capture().is_ok();
+            if !(ok && end_ok) {
+                let _ = g.abort_capture();
+                return Err(grim_core::error::Error::Backend("inkling2 m=n: capture failed".into()));
+            }
+            g.buffers.current_pos = pos;
+            *graph_slot = Some(Box::new(g));
+        }
+        let g = graph_slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<DecodeGraph>())
+            .ok_or_else(|| grim_core::error::Error::Backend("inkling2 m=n: bad graph slot".into()))?;
+        let captured_batch = g.buffers.head_output.shape().dims().first().copied().unwrap_or(seq);
+        // Shorter real steps (e.g. plain M=1 after the bandit disables drafting)
+        // pad to the captured batch: the captured append always writes
+        // `batch` rows at cache_offset=pos and the causal dist<0 mask keeps
+        // the real rows' attention exact; the next replay overwrites the pad rows.
+        let mut stage_tokens = tokens.to_vec();
+        stage_tokens.resize(captured_batch, *tokens.last().unwrap_or(&0));
+        g.buffers.current_pos = pos;
+        self.inkling2_write_replay_scalars_n(g, captured_batch, seq)?;
+        {
+            let ord = g
+                .buffers
+                .inkling_step_scratch
+                .as_ref()
+                .map(|st| st.device_ordinal())
+                .unwrap_or(0);
+            grim_backend_rocm::decode_graph_buffers::write_embeddings_to_buffer_batch(
+                &grim_backend_rocm::RocmDevice::shared(ord),
+                &g.buffers.token_ids_dev,
+                &stage_tokens,
+            )
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        }
+        g.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+
+        // Logits readout: head_output is [batch, unpadded_vocab] (softcapped);
+        // serve only the real rows.
+        let logits_v = g
+            .buffers
+            .head_output
+            .to_cpu_vec_f32()
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        let vocab = self.cfg.unpadded_vocab_size;
+        let logits_v = logits_v.into_iter().take(seq * vocab).collect::<Vec<f32>>();
+        let logits = grim_backend_cpu::cpu_tensor(
+            logits_v,
+            grim_tensor::Shape::new(vec![seq, vocab]),
+        );
+
+        self.inkling2_publish_mn_taps(pos as usize, seq);
+        Ok(logits)
+    }
+
 }

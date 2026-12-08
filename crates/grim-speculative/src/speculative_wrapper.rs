@@ -1481,10 +1481,19 @@ impl SpeculativeCausalLm {
                     .and_then(|v| v.first().copied())
                     .unwrap_or(0.0) as u32;
                 let mut g = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                eprintln!(
+                    "[plain-step] g_present={} depth={}",
+                    g.is_some(),
+                    std::env::var("GRIM_MTP_DEPTH").unwrap_or_default()
+                );
                 if g.is_some() {
-                    if let Some(out) = mtp.forward_m2_graph(&mut g, session, &toks, pos)? {
-                        session.advance_pos(1);
-                        return Ok(out);
+                    match mtp.forward_m2_graph(&mut g, session, &toks, pos) {
+                        Ok(Some(out)) => {
+                            session.advance_pos(1);
+                            return Ok(out);
+                        }
+                        Ok(None) => eprintln!("[plain-step] graph declined"),
+                        Err(e) => eprintln!("[plain-step] graph err: {e}"),
                     }
                 }
             }
@@ -1551,13 +1560,34 @@ impl SpeculativeCausalLm {
                 );
             }
             // Target-only window: exactly the plain forward, with no stale
-            // pending draft carried into the probe step.
+            // pending draft carried into the probe step. When the m=n graph
+            // already adopted the session state, eager forwards are invalid —
+            // serve the plain step through the graph (padded M=1 replay).
             *self
                 .pending_mtp_draft
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             session.set_last_accepted_tokens(1);
             session.set_emitted_token_ids(Vec::new());
+            {
+                let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                if g_guard.is_some() {
+                    let tok = input_ids
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.last().copied())
+                        .map(|f| f as u32)
+                        .unwrap_or(0);
+                    let pos = positions
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.last().copied())
+                        .unwrap_or(0.0) as u32;
+                    if let Ok(Some(t)) = mtp.forward_m2_graph(&mut g_guard, session, &[tok], pos) {
+                        return Ok(t);
+                    }
+                }
+            }
             return self.target.forward(session, input_ids, positions, adapters);
         }
 
@@ -1565,8 +1595,23 @@ impl SpeculativeCausalLm {
         // and projection-skipped passes take the plain target forward, and prefill immediately
         // seeds `pending_mtp_draft` from the last hidden state so decode step 0 runs on M=2 graph!
         if depth == 0 || context_len != 1 || session.skip_output_projection() {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[mtp-plain] depth={depth} ctx={context_len} skip={} pos={} accepted_last={}",
+                    session.skip_output_projection(),
+                    session.current_pos(),
+                    session.last_accepted_tokens(),
+                );
+            }
             session.set_last_accepted_tokens(1);
-            let out = self.target.forward(session, input_ids, positions, adapters)?;
+            // Decode steps with drafting disabled (chosen_depth == 0) go
+            // through the graph-aware plain step: the m=n graph ADOPTED the
+            // session state, so a bare eager forward would run on empty slots.
+            let out = if context_len == 1 && !session.skip_output_projection() {
+                self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?
+            } else {
+                self.target.forward(session, input_ids, positions, adapters)?
+            };
             let mtp_1pass = mtp_1pass_enabled();
             if mtp_1pass
                 && depth > 0
@@ -1999,6 +2044,33 @@ impl SpeculativeCausalLm {
                     }
                     }
                 } else {
+                    // Graph adopted the session state: every trunk verify must
+                    // go through the graph (padded M=1 replay when use_m2_graph
+                    // is off, e.g. replay-ring flush windows).
+                    let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                    if g_guard.is_some() {
+                        let base_tok = batched_input
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .map(|f| f as u32)
+                            .unwrap_or(0);
+                        let base_p = positions
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as u32;
+                        match mtp.forward_m2_graph(&mut g_guard, session, &[base_tok], base_p) {
+                            Ok(Some(t)) => {
+                                log_verify_path_once(MtpVerifyPath::GraphM1);
+                                session.set_full_output_logits(prev_full);
+                                session.set_last_accepted_tokens(1);
+                                session.advance_pos(1);
+                                return Ok(t);
+                            }
+                            _ => {}
+                        }
+                    }
                     log_verify_path_once(MtpVerifyPath::EagerDraftRows);
                     self.target.forward(session, &batched_input, &batched_positions, adapters)
                 };
