@@ -1805,6 +1805,71 @@ impl Inkling2GpuKvArena {
     }
 }
 
+/// Saved pre-batch ring + batch inputs for zero-recomputation ShortConv rollback
+/// (mirrors Strata's `k_r9700_sconv_rollback_pair`).
+struct SconvRollbackBuf {
+    snap: Box<dyn grim_tensor::BackendStorage>,
+    rec: Box<dyn grim_tensor::BackendStorage>,
+    old_len: usize,
+    rec_seq: usize,
+    dim: usize,
+    hist: usize,
+}
+
+impl SconvRollbackBuf {
+    fn save_into(
+        slot_rb: &mut Option<Self>,
+        rocm: &grim_backend_rocm::RocmDevice,
+        ring: &dyn grim_tensor::BackendStorage,
+        input: &dyn grim_tensor::BackendStorage,
+        old_len: usize,
+        seq: usize,
+        dim: usize,
+        hist: usize,
+    ) -> Result<()> {
+        use grim_tensor::{CoreTensorOps, MemoryOps};
+        let needs_alloc = match slot_rb.as_ref() {
+            Some(rb) => rb.dim != dim || rb.hist != hist || rb.rec_seq < seq,
+            None => true,
+        };
+        if needs_alloc {
+            let cap_seq = seq.max(8);
+            let snap = rocm.zeros(&Shape::new(vec![hist, dim]), grim_tensor::DType::F32)?;
+            let rec = rocm.zeros(&Shape::new(vec![cap_seq, dim]), grim_tensor::DType::F32)?;
+            *slot_rb = Some(Self { snap, rec, old_len, rec_seq: seq, dim, hist });
+        }
+        let rb = slot_rb.as_mut().unwrap();
+        rb.old_len = old_len;
+        rb.rec_seq = seq;
+        rocm.copy_bytes_into(rb.snap.as_ref(), 0, ring, 0, hist * dim * 4)?;
+        rocm.copy_bytes_into(rb.rec.as_ref(), 0, input, 0, seq * dim * 4)?;
+        Ok(())
+    }
+
+    fn restore_at(
+        &self,
+        rocm: &grim_backend_rocm::RocmDevice,
+        ring: &dyn grim_tensor::BackendStorage,
+        keep: usize,
+    ) -> Result<usize> {
+        use grim_tensor::MemoryOps;
+        let keep = keep.min(self.rec_seq);
+        let new_len = (self.old_len + keep).min(self.hist);
+        let row_bytes = self.dim * 4;
+        for lag in 0..new_len {
+            let t = keep as isize - new_len as isize + lag as isize;
+            if t < 0 {
+                let src_row = (self.old_len as isize + t).max(0) as usize;
+                rocm.copy_bytes_into(ring, lag * row_bytes, self.snap.as_ref(), src_row * row_bytes, row_bytes)?;
+            } else {
+                let src_row = (t as usize).min(self.rec_seq.saturating_sub(1));
+                rocm.copy_bytes_into(ring, lag * row_bytes, self.rec.as_ref(), src_row * row_bytes, row_bytes)?;
+            }
+        }
+        Ok(new_len)
+    }
+}
+
 /// Per-(layer, pass) incremental decode state: KV cache (ROCm GPU arena or host fallback) + K-1 short-conv ring buffers.
 #[derive(Default)]
 pub struct Inkling2LoopSlotState {
@@ -1816,6 +1881,10 @@ pub struct Inkling2LoopSlotState {
     v_sconv_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     attn_sconv_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     mlp_sconv_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    k_sconv_rb: Option<SconvRollbackBuf>,
+    v_sconv_rb: Option<SconvRollbackBuf>,
+    attn_sconv_rb: Option<SconvRollbackBuf>,
+    mlp_sconv_rb: Option<SconvRollbackBuf>,
     k_sconv_len: usize,
     v_sconv_len: usize,
     attn_sconv_len: usize,
@@ -1868,6 +1937,9 @@ pub struct Inkling2LoopState {
     slots: Vec<Inkling2LoopSlotState>,
     /// Hidden states captured at MTP `target_layer_ids` (e.g. `[5, 23, 41, 48]`).
     pub captured_mtp_hiddens: std::collections::HashMap<usize, Vec<f32>>,
+    /// Base position and seq len of the last `seq > 1` batched step (for ShortConv rollback).
+    last_batch_base_pos: usize,
+    last_batch_seq: usize,
 }
 
 impl Inkling2LoopState {
@@ -1875,6 +1947,8 @@ impl Inkling2LoopState {
         Self {
             slots: (0..total_slots).map(|_| Inkling2LoopSlotState::default()).collect(),
             captured_mtp_hiddens: std::collections::HashMap::new(),
+            last_batch_base_pos: 0,
+            last_batch_seq: 0,
         }
     }
 }
@@ -4380,6 +4454,10 @@ impl Inkling2Loop {
         let vs_w = layer.v_conv_static_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_static_dev".into()))?;
         let k_st = slot.k_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_sconv_dev".into()))?;
         let v_st = slot.v_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_sconv_dev".into()))?;
+        if seq > 1 && !rocm0.is_capturing() {
+            let _ = SconvRollbackBuf::save_into(&mut slot.k_sconv_rb, rocm0, k_st, k_lin.storage().as_ref(), slot.k_sconv_len, seq, kv_dim, hist);
+            let _ = SconvRollbackBuf::save_into(&mut slot.v_sconv_rb, rocm0, v_st, v_lin.storage().as_ref(), slot.v_sconv_len, seq, kv_dim, hist);
+        }
         let (k_conv, v_conv) = if layer.is_full {
             let kp_w = layer.k_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_proj_dev".into()))?;
             let vp_w = layer.v_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_proj_dev".into()))?;
@@ -5208,6 +5286,9 @@ impl Inkling2Loop {
             slot.attn_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, hdim]), grim_tensor::DType::F32)?);
             slot.attn_sconv_len = 0;
         }
+        if seq > 1 && !rocm0.is_capturing() {
+            let _ = SconvRollbackBuf::save_into(&mut slot.attn_sconv_rb, &rocm0, slot.attn_sconv_dev.as_deref().unwrap(), h_attn.as_ref(), slot.attn_sconv_len, seq, hdim, hist);
+        }
         let (h_conv, _) = rocm0.inkling2_sconv_static(
             h_attn.as_ref(),
             layer.attn_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("attn_sconv_dev".into()))?,
@@ -5276,6 +5357,9 @@ impl Inkling2Loop {
         if slot.mlp_sconv_dev.is_none() {
             slot.mlp_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, hdim]), grim_tensor::DType::F32)?);
             slot.mlp_sconv_len = 0;
+        }
+        if seq > 1 && !rocm0.is_capturing() {
+            let _ = SconvRollbackBuf::save_into(&mut slot.mlp_sconv_rb, &rocm0, slot.mlp_sconv_dev.as_deref().unwrap(), mlp_raw.as_ref(), slot.mlp_sconv_len, seq, hdim, hist);
         }
         let (mlp_out, _) = rocm0.inkling2_sconv_static(
             mlp_raw.as_ref(),
@@ -5349,10 +5433,22 @@ impl Inkling2Loop {
             None => fallback_state.insert(Inkling2LoopState::new(total_slots)),
         };
         // Speculative decoding rollback sync: if pos_v[0] < cached kv_len,
-        // truncate all slot KV arenas back to pos_v[0] so rejected draft
-        // tokens never pollute subsequent forward passes.
+        // truncate all slot KV arenas and restore ShortConv rings back to pos_v[0]
+        // with zero recomputation so rejected draft tokens never pollute state.
         if let Some(&first_pos) = pos_v.first() {
             let target_len = first_pos as usize;
+            let sconv_restore_on = std::env::var("GRIM_SCONV_RESTORE").as_deref() != Ok("0");
+            let sconv_keep = if sconv_restore_on
+                && state.last_batch_seq > 1
+                && target_len > state.last_batch_base_pos
+                && target_len < state.last_batch_base_pos + state.last_batch_seq
+                && target_len >= state.last_batch_base_pos
+                && target_len < state.last_batch_base_pos + state.last_batch_seq
+            {
+                Some(target_len - state.last_batch_base_pos)
+            } else {
+                None
+            };
             for slot in state.slots.iter_mut() {
                 if let Some(ref mut arena) = slot.gpu_kv {
                     if arena.len > target_len {
@@ -5365,6 +5461,27 @@ impl Inkling2Loop {
                 if slot.k8v4_cache.len() > target_len {
                     slot.k8v4_cache.truncate(target_len);
                 }
+                if let Some(keep) = sconv_keep {
+                    let s_dev = grim_backend_rocm::RocmDevice::shared(slot.capture_ord.unwrap_or(0));
+                    if let (Some(rb), Some(ring)) = (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.k_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.v_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.attn_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.mlp_sconv_len = nl; }
+                    }
+                }
+            }
+            if seq > 1 {
+                state.last_batch_base_pos = target_len;
+                state.last_batch_seq = seq;
+            } else {
+                state.last_batch_seq = 0;
             }
         }
         let mut slot_idx = 0usize;
@@ -6710,10 +6827,22 @@ impl CausalLm for Inkling2Loop {
             None => fallback_state.insert(Inkling2LoopState::new(total_slots)),
         };
         // Speculative decoding rollback sync: if pos_v[0] < cached kv_len,
-        // truncate all slot KV arenas back to pos_v[0] so rejected draft
-        // tokens never pollute subsequent forward passes.
+        // truncate all slot KV arenas and restore ShortConv rings back to pos_v[0]
+        // with zero recomputation so rejected draft tokens never pollute state.
         if let Some(&first_pos) = pos_v.first() {
             let target_len = first_pos as usize;
+            let sconv_restore_on = std::env::var("GRIM_SCONV_RESTORE").as_deref() != Ok("0");
+            let sconv_keep = if sconv_restore_on
+                && state.last_batch_seq > 1
+                && target_len > state.last_batch_base_pos
+                && target_len < state.last_batch_base_pos + state.last_batch_seq
+                && target_len >= state.last_batch_base_pos
+                && target_len < state.last_batch_base_pos + state.last_batch_seq
+            {
+                Some(target_len - state.last_batch_base_pos)
+            } else {
+                None
+            };
             for slot in state.slots.iter_mut() {
                 if let Some(ref mut arena) = slot.gpu_kv {
                     if arena.len > target_len {
@@ -6726,6 +6855,27 @@ impl CausalLm for Inkling2Loop {
                 if slot.k8v4_cache.len() > target_len {
                     slot.k8v4_cache.truncate(target_len);
                 }
+                if let Some(keep) = sconv_keep {
+                    let s_dev = grim_backend_rocm::RocmDevice::shared(slot.capture_ord.unwrap_or(0));
+                    if let (Some(rb), Some(ring)) = (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.k_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.v_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.attn_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.mlp_sconv_len = nl; }
+                    }
+                }
+            }
+            if seq > 1 {
+                state.last_batch_base_pos = target_len;
+                state.last_batch_seq = seq;
+            } else {
+                state.last_batch_seq = 0;
             }
         }
         let mut slot_idx = 0usize;
