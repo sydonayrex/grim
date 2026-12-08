@@ -2079,7 +2079,9 @@ impl Inkling2Loop {
         let hidden = cfg.hidden_size;
 
         let mut embed = Embedding::load(&root.scoped("embed"), cfg.vocab_size, hidden)?;
-        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1")
+            && placement_secondary_ord(0) == 0
+        {
             quantize_f32_embedding_to_q6_k(&mut embed);
         }
         let embed_norm = load_f32(&root.scoped("embed_norm"), "weight", &[hidden])?;
