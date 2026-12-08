@@ -949,11 +949,11 @@ impl QuantOps for RocmDevice {
                 // fast kernel. Same defect class as the IQ4XS arm (see its
                 // gate above): exact on grim-quant synthetic bytes, wrong on
                 // llama.cpp importance-matrix quantized bytes.
-                } else if matches!(
+                } else if !matches!(
                     std::env::var("GRIM_Q3K_DOT4").as_deref(),
-                    Ok("1" | "true" | "on")
+                    Ok("0" | "false" | "off")
                 ) && (is_rdna2 || is_rdna34)
-                    && m == 1
+                    && m <= 4
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()
