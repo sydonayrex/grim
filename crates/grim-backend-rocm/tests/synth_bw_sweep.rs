@@ -226,7 +226,22 @@ fn run_cell(
     let w_st = MemoryOps::from_cpu_bytes(dev, packed, &Shape::new(vec![n, k]), wdtype)
         .map_err(|e| format!("{name} weight h2d: {e}"))?;
     let qf = qf_for(name).unwrap_or(QuantFormat::Q8_0);
-    let aw_st = h2d_f32(dev, acts)?;
+    // Production callers pass 2-D [m, k] activations. A 1-D [m*k] buffer makes
+    // `quantized_matmul`'s k-derivation (`a.shape().dims().last()`)
+    // return m*k: at m=1 that equals k by coincidence (all m=1 cells stay
+    // valid), but at m>=2 every downstream kernel reads out of bounds and
+    // page-faults — which first presented as "m=2 is broken in every dispatch
+    // arm". Upload with the real [m, k] shape.
+    let aw_st = MemoryOps::from_cpu_bytes(
+        dev,
+        f32_bytes(acts),
+        &Shape::new(vec![m, k]),
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        },
+    )
+    .map_err(|e| format!("{name} act h2d: {e}"))?;
     let aw = as_rocm(aw_st.as_ref()).unwrap();
     let bw = as_rocm(w_st.as_ref()).unwrap();
     let tf = |ms: f64| 2.0 * (m * n * k) as f64 / (ms * 1e-3) / 1e12;
