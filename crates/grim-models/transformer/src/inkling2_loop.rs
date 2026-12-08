@@ -4837,10 +4837,24 @@ impl Inkling2Loop {
                         gu_dev.as_ref(), k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
+                    // DETERMINISTIC w2 combine (same reason as the K-quant
+                    // path below): non-scatter rows are unweighted, so the
+                    // weighted fixed-order reduce replaces the atomicAdd.
+                    let out_rows = rocm.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
                     rocm.inkling2_nvfp4_moe_grouped(
                         h_dev.as_ref(), cb.w2_bank.as_ref(), ids_tok, wts_tok,
-                        cb.expert_map.as_ref(), cb.slot_scale2.as_ref(), out_tok,
-                        k_top, hidden, inter, true, true, 1.0,
+                        cb.expert_map.as_ref(), cb.slot_scale2.as_ref(), out_rows.as_ref(),
+                        k_top, hidden, inter, true, false, 1.0,
+                    )?;
+                    rocm.launch_moe_rows_reduce_w(
+                        grim_backend_rocm::as_rocm(out_rows.as_ref())
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        grim_backend_rocm::as_rocm(wts_tok)
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        grim_backend_rocm::as_rocm(out_tok)
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        hidden,
+                        k_top,
                     )?;
                     Ok(())
                 };
@@ -4937,7 +4951,25 @@ impl Inkling2Loop {
                         gu_ref, k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
-                    grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_tok, hidden, inter, true, true)?;
+                    // DETERMINISTIC w2 combine. The scatter_add arm atomically
+                    // accumulates the k_top experts into out_tok, so the float
+                    // sum order is the CTA completion order (measured: three
+                    // identical greedy CLI runs emitted three different
+                    // texts). The non-scatter arm writes each expert slot's
+                    // row unweighted into its own row; the weighted
+                    // fixed-order reduce then sums slot 0..k_top in order.
+                    let out_rows = rocm.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
+                    grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_rows.as_ref(), hidden, inter, true, false)?;
+                    rocm.launch_moe_rows_reduce_w(
+                        grim_backend_rocm::as_rocm(out_rows.as_ref())
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        grim_backend_rocm::as_rocm(wts_tok)
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        grim_backend_rocm::as_rocm(out_tok)
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        hidden,
+                        k_top,
+                    )?;
                     Ok(())
                 };
                 for s in 0..seq {
