@@ -916,9 +916,62 @@ fn build_entries_from_source(
     } else if lower.ends_with(".safetensors") || lower.ends_with(".bin") {
         let provider = crate::tprov::SafetensorsProvider::open(input_path)?;
         let mut names: Vec<String> = provider.tensors().keys().cloned().collect();
+        let mtp_path = std::path::Path::new(input_path)
+            .parent()
+            .map(|p| p.join("mtp.safetensors"));
+        let mtp_provider = mtp_path
+            .as_ref()
+            .filter(|p| p.exists() && p.as_path() != std::path::Path::new(input_path))
+            .and_then(|p| p.to_str())
+            .and_then(|s| crate::tprov::SafetensorsProvider::open(s).ok());
+        if let Some(ref mtp) = mtp_provider {
+            let mtp_count = mtp.tensors().len();
+            eprintln!(
+                "[grim convert] Folding sibling mtp.safetensors ({mtp_count} tensors under 'mtp.' prefix)"
+            );
+            for k in mtp.tensors().keys() {
+                names.push(format!("mtp.{k}"));
+            }
+        }
         names.sort();
+
+        struct MtpOverlayProvider<'a> {
+            base: &'a crate::tprov::SafetensorsProvider,
+            mtp: Option<&'a crate::tprov::SafetensorsProvider>,
+        }
+        impl<'a> TensorProvider for MtpOverlayProvider<'a> {
+            fn get(&self, name: &str) -> Result<grim_tensor::RawTensor> {
+                if let (Some(mtp), Some(rest)) = (self.mtp, name.strip_prefix("mtp.")) {
+                    return mtp.get(rest);
+                }
+                self.base.get(name)
+            }
+            fn get_packed(&self, name: &str) -> Result<grim_tensor::RawTensor> {
+                if let (Some(mtp), Some(rest)) = (self.mtp, name.strip_prefix("mtp.")) {
+                    return mtp.get_packed(rest);
+                }
+                self.base.get_packed(name)
+            }
+            fn meta(&self, name: &str) -> Result<grim_tensor::TensorMeta> {
+                if let (Some(mtp), Some(rest)) = (self.mtp, name.strip_prefix("mtp.")) {
+                    return mtp.meta(rest);
+                }
+                self.base.meta(name)
+            }
+            fn tensor_names(&self) -> Vec<String> {
+                let mut v = self.base.tensor_names();
+                if let Some(mtp) = self.mtp {
+                    v.extend(mtp.tensor_names().into_iter().map(|k| format!("mtp.{k}")));
+                }
+                v
+            }
+        }
+        let overlay = MtpOverlayProvider {
+            base: &provider,
+            mtp: mtp_provider.as_ref(),
+        };
         pack_tensors(
-            &provider,
+            &overlay,
             &names,
             target_bpw,
             evopress_bitwidths,

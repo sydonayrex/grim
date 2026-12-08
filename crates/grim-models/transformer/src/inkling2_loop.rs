@@ -1323,6 +1323,8 @@ pub struct Inkling2Loop {
     /// Default gate/up layout for `w13`: `true` (interleaved) for safetensors packed U8 experts,
     /// `false` (concatenated `[gate, up]`) for GGUF `ffn_gate_up_exps`.
     w13_interleaved_default: bool,
+    /// Optional folded 3-layer DFlare MTP speculative draft head (`mtp.*` inside `.grim`).
+    pub mtp_head: Option<Inkling2MtpHead>,
 }
 
 /// Quantized K8V4 KV entry for a single token's KV heads (used on the 8 full-attention
@@ -2919,6 +2921,28 @@ impl Inkling2Loop {
                 })
                 .collect();
         }
+        let mtp_head = if ws.has_tensor("mtp.fuse_weight") {
+            match Inkling2MtpHead::load(
+                device.clone(),
+                &ws.scoped("mtp"),
+                Inkling2MtpConfig::default(),
+            ) {
+                Ok(h) => {
+                    eprintln!(
+                        "[inkling2] Loaded folded 3-layer DFlare MTP head ({} layers) from .grim",
+                        h.cfg.num_hidden_layers
+                    );
+                    Some(h)
+                }
+                Err(e) => {
+                    eprintln!("[inkling2] WARNING: failed to load folded MTP head: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             cfg,
             device,
@@ -2957,6 +2981,7 @@ impl Inkling2Loop {
             capture_scratch: std::sync::Mutex::new(Vec::new()),
             capture_placement,
             w13_interleaved_default,
+            mtp_head,
             router_bias,
             router_bias_dev,
             router_bias_dev1,
