@@ -187,10 +187,19 @@ impl MmqFormat {
         matches!(self, MmqFormat::Q2K)
     }
 
-    /// Whether the engine is the only kernel for this format. `PQ2_0`, `Q2_0`,
-    /// and `GsqRco3p5` have dedicated GEMVs, so for them the measured book decides.
+    /// Whether the engine is the only kernel for this format. Formats with a
+    /// legacy fused GEMV arm in `quantized_matmul` (the K-quants and I-quants)
+    /// return false so `mmq_auto_preferred`'s measured crossover governs;
+    /// `PQ2_0`, `Q2_0`, and `GsqRco3p5` have dedicated GEMVs and the measured
+    /// book decides there too. Only the legacy Block quants (Q4_0..Q5_1) are
+    /// engine-only. 2026-12-06: Q4K claimed engine_only=true, which silently
+    /// bypassed its m>=64 auto cutoff (gfx1201 [17408,5120]: engine 0.456ms vs
+    /// legacy 0.202ms at m=8) — see engine_only_agrees_with_auto_preference.
     pub fn engine_only(self) -> bool {
-        !matches!(self, MmqFormat::Pq2_0 | MmqFormat::Q2_0 | MmqFormat::GsqRco3p5)
+        matches!(
+            self,
+            MmqFormat::Q4_0 | MmqFormat::Q4_1 | MmqFormat::Q5_0 | MmqFormat::Q5_1
+        )
     }
 
     /// Tensor storage this format is carried as.
@@ -1520,6 +1529,64 @@ mod tests {
     }
 
     #[test]
+    fn engine_only_agrees_with_auto_preference() {
+        // engine_only() short-circuits the auto table in try_mmq_rdna: a format
+        // the table routes to the legacy GEMV at some m must NOT claim
+        // engine_only, or the measured cutoff is dead code. Q4K is the witness
+        // (measured 2026-12-06 gfx1201 [17408,5120]: engine 0.456ms vs legacy
+        // fallthrough 0.202ms at m=8, engine wins from m=32; table says m>=64).
+        for fmt in [
+            MmqFormat::Q4K,
+            MmqFormat::Q5K,
+            MmqFormat::Q6K,
+            MmqFormat::Q8_0,
+            MmqFormat::Q2K,
+            MmqFormat::Q3K,
+            MmqFormat::IQ2XS,
+            MmqFormat::IQ3XXS,
+            MmqFormat::IQ4XS,
+            MmqFormat::IQ4NL,
+            MmqFormat::IQ1S,
+            MmqFormat::IQ1M,
+        ] {
+            let has_gemv_window = [1usize, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+                .iter()
+                .any(|&m| !mmq_auto_preferred(fmt, m));
+            assert!(
+                !fmt.engine_only() || !has_gemv_window,
+                "{fmt:?}: engine_only=true bypasses mmq_auto_preferred's GEMV window"
+            );
+        }
+        // Boundary (totality): every format is classified exactly one way.
+        for fmt in [
+            MmqFormat::Q4_0,
+            MmqFormat::Q4_1,
+            MmqFormat::Q5_0,
+            MmqFormat::Q5_1,
+            MmqFormat::Q8_0,
+            MmqFormat::Q2K,
+            MmqFormat::Q3K,
+            MmqFormat::Q4K,
+            MmqFormat::Q5K,
+            MmqFormat::Q6K,
+            MmqFormat::IQ4NL,
+            MmqFormat::IQ4XS,
+            MmqFormat::IQ3S,
+            MmqFormat::IQ3XXS,
+            MmqFormat::IQ2S,
+            MmqFormat::IQ2XS,
+            MmqFormat::IQ2XXS,
+            MmqFormat::IQ1S,
+            MmqFormat::IQ1M,
+            MmqFormat::Q2_0,
+            MmqFormat::GsqRco3p5,
+            MmqFormat::Pq2_0,
+        ] {
+            let _ = fmt.engine_only();
+        }
+    }
+
+    #[test]
     fn m_cut_defaults_and_key_shape_match_the_plan() {
         use crate::quantization::GcnArch;
         assert_eq!(default_m_cut(GcnArch::RDNA2), 8);
@@ -1712,6 +1779,13 @@ pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
         // wins at m=8 (2.8x) and 16 (1.6x), MMQ at 32 (1.2x) and 64 (2.2x).
         // Q6_K: GEMV wins through 16 (2.1-3.7x), is a tie at 32 (1.11x,
         // unstable) and MMQ wins at 64 (1.6x) - so the switch stays at 32.
+        // Q4_K re-measured 2026-12-06 at the 27B shape [17408,5120] (wall
+        // clock, interleaved rounds): legacy dot4/WMMA-IU8 wins at m=8
+        // (0.203 vs 0.456ms) and m=16 (0.350 vs 0.475ms); engine ties at 32
+        // (0.50-0.53 vs 0.50ms) and wins at 64 (1.05-1.18 vs 1.08-1.33ms).
+        // Earlier shapes measured engine wins from 64 only; keep the m>=64
+        // switch (conservative at the m=32 tie) — see the 4096-shape sweep
+        // ratios in the doc comment above for Q6_K/Q8_0.
         MmqFormat::Q6K => m >= 32,
         MmqFormat::IQ2XS => m > 16,
         MmqFormat::IQ2S | MmqFormat::IQ2XXS => true,
