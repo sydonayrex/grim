@@ -1120,13 +1120,11 @@ fn dequant_to_f32(raw: &RawTensor, dtype: &DType) -> Result<Vec<f32>> {
             // ForestRaven: per-row absmax INT8 in the framed blob. Row count
             // from the tensor shape -- a flat element count cannot recover it.
             BlockDtype::Int8PerChannel => {
-                if raw.shape.len() < 2 {
-                    return Err(Error::Unimplemented(format!(
-                        "Int8PerChannel materialization needs [n, k] shape, got {:?}",
-                        raw.shape
-                    )));
-                }
-                let (nn, kk) = (raw.shape[0], raw.shape[1]);
+                let (nn, kk) = match raw.shape.as_slice() {
+                    [] => (1, 1),
+                    [k] => (1, *k),
+                    [rest @ .., k] => (rest.iter().product(), *k),
+                };
                 grim_quant::dequant_forest(&raw.bytes, nn, kk)
                     .map_err(|e| Error::Unimplemented(e.to_string()))
             }
