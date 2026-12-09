@@ -29,10 +29,17 @@ pub fn route_row_host(
 
     let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let denom: f32 = row.iter().map(|l| (l - max_l).exp()).sum::<f32>() + 1e-12;
-    let weights: Vec<f32> = topk
-        .iter()
-        .map(|(_, l)| ((l - max_l).exp() / denom) * routed_scaling_factor)
-        .collect();
+    // `norm_topk_prob`: renormalize the selected probabilities before scaling.
+    let mut weights: Vec<f32> = topk.iter().map(|(_, l)| (l - max_l).exp() / denom).collect();
+    let sum: f32 = weights.iter().sum();
+    let scale = if sum > 0.0 {
+        routed_scaling_factor / sum
+    } else {
+        0.0
+    };
+    for w in &mut weights {
+        *w *= scale;
+    }
     let ids: Vec<usize> = topk.iter().map(|(id, _)| *id).collect();
     (ids, weights)
 }
@@ -268,5 +275,14 @@ pub fn route_topk_flash_next_on_device(
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
+    // The kernel applies the scaling factor; renormalize the top-k weights
+    // (`norm_topk_prob`) while keeping the scaled total, matching the host path.
+    let sum: f32 = weights.iter().sum();
+    let weights = if sum > 0.0 {
+        let scale = routed_scaling_factor / sum;
+        weights.iter().map(|w| w * scale).collect()
+    } else {
+        weights
+    };
     Ok((ids, weights))
 }
