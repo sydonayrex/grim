@@ -504,6 +504,22 @@ impl DraftTree {
     }
 }
 
+/// True iff the accepted path to `leaf` is exactly the BFS rows `0..len`.
+///
+/// KV commit keeps the first `emitted-1` rows, which is only correct when the
+/// accepted path rows are that prefix. `None` (nothing accepted) is the empty
+/// prefix and always true.
+pub fn path_is_bfs_prefix(tree: &DraftTree, leaf: Option<usize>) -> bool {
+    let Some(leaf) = leaf else { return true };
+    if leaf >= tree.nodes.len() {
+        return false;
+    }
+    tree.accepted_path_indices(leaf)
+        .iter()
+        .enumerate()
+        .all(|(expected, &idx)| idx == expected)
+}
+
 /// Phase 3B: Bounded-memory WY pseudo-value tree scan (`O(1)` recurrent state
 /// planes; never mutates `s0` during verification). For every node `u` in a
 /// topological BFS tree, computes the exact GDN output `o[u] = S_u @ q[u]`
