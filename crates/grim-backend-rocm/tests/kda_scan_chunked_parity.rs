@@ -1,31 +1,31 @@
-//! WI-1 (PLAN-qwen35-decode-ttft): the CHUNKED GDN scan (`v4_wy32`) gated
-//! against the same f64 oracle as v2/v3, at the 27B's real KDA geometry.
+//! The CHUNKED GDN scan (`v5_chunk64`) gated against the f64 oracle at the
+//! 27B's real KDA geometry.
 //!
-//! Why a separate binary: the variant is selected from the process
-//! environment (`GRIM_KDA_SCAN_CHUNKED=1`). Setting that per-test inside
-//! `kda_scan_parity.rs` would leak into the v2/v3 gates that share one
-//! dispatch, so this file owns a process where the chunked scan is the
-//! expected variant and every test here wants it.
+//! The variant is chosen from geometry alone (`kda_scan_choice`): head_dim
+//! 128 and seq_len >= 64 select v5_chunk64. `GRIM_KDA_SCAN_CHUNKED` no longer
+//! exists; the only runtime override left is `GRIM_GDN_DEBUG`, whose flags are
+//! cached for the process lifetime (`GdnDebugFlags::get` OnceLock) and so
+//! cannot be toggled per test. The v3 control is therefore a separate
+//! `--ignored` gate that must be launched alone with
+//! `GRIM_GDN_DEBUG=force_v3`.
 //!
-//! What this file covers, in the plan's terms:
-//! — item 1: v4 vs the f64 oracle at **27B geometry** (nv=48, nk=16, d=128),
-//!   with remainder chunks (T % 32 != 0) and `z` on and off;
+//! What this file covers:
+//! — item 1: v5 vs the f64 oracle at **27B geometry** (nv=48, nk=16, d=128),
+//!   with remainder chunks (T % 64 != 0) and `z` on and off;
 //! — item 2: **split invariance** — the same T fed as one chunk and as
 //!   several chunks with the recurrent state threaded through, which is how
-//!   scheduler chunked prefill and the T>=128 switch will actually call it.
+//!   scheduler chunked prefill calls it (including a split that mixes the
+//!   v3 and v5 kernels inside one prompt).
 //!
-//! Deliberately NOT here: the plan's T = 4056 and 32768 oracle points. The
+//! Deliberately NOT here: the T = 4056 and 32768 oracle points. The
 //! reference is O(T x nv x d^2) in f64 (T=32768 is ~2.6e10 multiply-adds and
 //! ~800 MB of `z` alone), so those belong to the bench (`long_ctx_bench.rs`),
 //! not to a gate that has to stay cheap. The long-oracle run at T=2048 is
 //! present as an opt-in `--ignored` test.
 //!
-//! Gated: `GRIM_GPU_TEST=1` + a real ROCm device on gfx1200/1201 (the chunked
-//! scan is arch-gated; on another arch the dispatch correctly falls to v3 and
-//! the "v4 actually ran" assertion below fails loudly rather than passing
-//! while measuring the wrong kernel).
+//! Gated: `GRIM_GPU_TEST=1` + a real ROCm device.
 
-use grim_backend_rocm::device::device_recurrent::kda_scan_choice;
+use grim_backend_rocm::device::device_recurrent::{kda_scan_choice, GdnDebugFlags};
 use grim_backend_rocm::{RecurrentOps, RocmDevice};
 use grim_tensor::CoreTensorOps;
 use grim_tensor::{DType, Shape};
@@ -52,49 +52,22 @@ fn gpu_device() -> Option<Arc<RocmDevice>> {
     )))
 }
 
-/// Serializes environment mutation across the tests in this binary.
-///
-/// The dispatch reads `GRIM_KDA_SCAN_CHUNKED` at every scan call, so a test
-/// that wants v4 and a test that wants the v3 control cannot overlap. Each
-/// test takes this for its whole body; the guard restores the chunked scan on
-/// acquisition so a control run cannot leave the process in v3 for the next
-/// test.
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn chunked_scan_guard() -> std::sync::MutexGuard<'static, ()> {
-    let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the lock above is the only writer, and every reader in this
-    // binary takes it before calling into the dispatch.
-    unsafe {
-        std::env::set_var("GRIM_KDA_SCAN_CHUNKED", "1");
-        std::env::remove_var("GRIM_KDA_SCAN_REG");
-    }
-    guard
-}
-
-/// Flip to the v3 control while holding the lock (used by the control gate).
-fn select_v3_control() {
-    unsafe {
-        std::env::set_var("GRIM_KDA_SCAN_CHUNKED", "0");
-    }
-}
-
-/// Assert the dispatch actually picks v4 for this shape before measuring it.
-/// Without this the gate can pass while silently comparing v3 to the oracle.
-fn assert_v4_selected(dev: &Arc<RocmDevice>, seq_len: usize) {
-    let choice = kda_scan_choice(
-        D,
-        seq_len,
-        NV,
-        dev.gpu_arch(),
-        true,
-        false,
+/// Assert the dispatch actually picks v5 for this shape before measuring it,
+/// and that no `GRIM_GDN_DEBUG` override is active. The override is applied
+/// inside the scan launch, not in `kda_scan_choice`, so checking the selector
+/// alone would not prove which kernel ran.
+fn assert_v5_selected(seq_len: usize) {
+    let dbg = GdnDebugFlags::get();
+    assert!(
+        !dbg.force_v3 && !dbg.force_v2,
+        "GRIM_GDN_DEBUG forces a non-default scan variant; this gate must run unforced"
     );
+    let choice = kda_scan_choice(D, seq_len, NV);
     assert_eq!(
-        choice.variant, "v4_wy32",
-        "the chunked scan must be selected at T={seq_len} on {} (got {}); \
+        choice.variant, "v5_chunk64",
+        "the chunked scan must be selected at T={seq_len} (got {}); \
          measuring it against the oracle otherwise proves nothing",
-        dev.gpu_arch(), choice.variant,
+        choice.variant,
     );
 }
 
@@ -372,7 +345,7 @@ fn reference_step_head(
 }
 
 /// Item 1: the chunked scan must match the f64 oracle at the 27B geometry,
-/// including the T values that are NOT a multiple of the 32-token WY chunk
+/// including the T values that are NOT a multiple of the 64-token chunk
 /// (129, 159, 161), with the output gate on and off.
 ///
 /// The remainder path is the one that matters in production: the long-context
@@ -380,43 +353,41 @@ fn reference_step_head(
 /// remainder chunk feeding a state that decode then seeds from.
 #[test]
 fn chunked_scan_matches_f64_oracle_at_27b_geometry() {
-    let _env = chunked_scan_guard();
     let Some(dev) = gpu_device() else { return };
 
     for &t in &[128usize, 129, 159, 161] {
-        assert_v4_selected(&dev, t);
+        assert_v5_selected(t);
         let inp = make_inputs(t);
         for with_z in [true, false] {
             let mut state = inp.seed.clone();
             let got = run_chunk(&dev, &inp, 0, t, &mut state, with_z);
             let (want, want_state) = oracle(&inp, t, with_z);
 
-            // Assert on NORMS, not on elementwise-relative. v4 stores the
-            // W/Q operands and the state view in F16 — that is the kernel's
-            // design — so an output element whose true value is below ~1e-3
+            // Assert on NORMS, not on elementwise-relative. The WMMA12 v5
+            // path stages the P/W operands in F16 (state and accumulators stay
+            // FP32), so an output element whose true value is below ~1e-3
             // carries ~50% relative error no matter how correct the kernel is.
-            // Measured: one such element sits at 5.029e-1 at every T while the
-            // norm error is 4e-5 and cos is 1.0. The elementwise figure is
-            // printed, not asserted (see the file header).
+            // The elementwise figure is printed, not asserted (see the file
+            // header).
             let out_l2 = rel_l2(&got, &want);
             let out_cos = cosine(&got, &want);
             let elem = worst_rel(&got, &want);
             eprintln!(
-                "[kda-scan-v4] T={t} z={with_z}: out rel_L2 {out_l2:.3e} cos {out_cos:.8} \
+                "[kda-scan-v5] T={t} z={with_z}: out rel_L2 {out_l2:.3e} cos {out_cos:.8} \
                  | elem-worst {elem:.3e} (diagnostic, floors on near-zero elements)"
             );
-            // Measured F16 floor: 4.1e-5 (z on) / 2.7e-4 (z off). The bar is
-            // 1e-3 so the z-off mode has 3.6x headroom; the bar that actually
-            // discriminates a defect is the STATE one below, because the state
-            // is z-independent (mutation test, see the state assertion).
+            // Measured on gfx1201 at this geometry (2026-12-09): out rel_L2
+            // 8.4e-5 (z on) / 1.65e-4 (z off), so the 1e-3 bar has ~6x
+            // headroom. The bar that actually discriminates a defect is the
+            // STATE one below, because the state is z-independent.
             assert!(
                 out_l2 <= 1e-3,
-                "v4_wy32 diverges from the f64 oracle at T={t} (z={with_z}): \
-                 output rel_L2 {out_l2:.3e} > 1e-3 (F16 floor measures 4.1e-5 z-on / 2.7e-4 z-off)."
+                "v5_chunk64 diverges from the f64 oracle at T={t} (z={with_z}): \
+                 output rel_L2 {out_l2:.3e} > 1e-3."
             );
             assert!(
                 out_cos >= 0.99999,
-                "v4_wy32 output direction is wrong at T={t} (z={with_z}): cos {out_cos:.8}"
+                "v5_chunk64 output direction is wrong at T={t} (z={with_z}): cos {out_cos:.8}"
             );
 
             // The carried state is what decode seeds from: gate it separately
@@ -424,17 +395,16 @@ fn chunked_scan_matches_f64_oracle_at_27b_geometry() {
             let state_l2 = rel_l2(&state, &want_state);
             let state_cos = cosine(&state, &want_state);
             eprintln!(
-                "[kda-scan-v4] T={t} z={with_z}: state rel_L2 {state_l2:.3e} cos {state_cos:.8}"
+                "[kda-scan-v5] T={t} z={with_z}: state rel_L2 {state_l2:.3e} cos {state_cos:.8}"
             );
-            // 6e-4 = 2.8x the measured F16 floor (2.15e-4). Calibrated by
-            // MUTATION, not taste: changing `kh_off` from `(h % num_k)*128` to
-            // `(h / num_k)*128` in the kernel moves this to 9.9e-4 (z on AND
-            // off, since the state is z-independent) and must fail.
+            // 6e-4, calibrated on the predecessor gate by mutation (a wrong
+            // key-head pairing moved it to 9.9e-4). Measured v5 state rel_L2
+            // on gfx1201 is ~6e-6, so the bar keeps ~100x headroom while
+            // still failing that mutation class.
             assert!(
                 state_l2 <= 6e-4,
-                "v4_wy32 advanced the state wrongly at T={t} (z={with_z}): \
-                 state rel_L2 {state_l2:.3e} > 6e-4 (F16 view measures 2.15e-4; \
-                 a wrong key-head pairing measures 9.9e-4)"
+                "v5_chunk64 advanced the state wrongly at T={t} (z={with_z}): \
+                 state rel_L2 {state_l2:.3e} > 6e-4"
             );
             assert!(state_cos >= 0.99999, "state cos {state_cos:.8} at T={t}");
         }
@@ -445,37 +415,36 @@ fn chunked_scan_matches_f64_oracle_at_27b_geometry() {
 /// several calls with the state threaded through must agree.
 ///
 /// Tolerance is 2e-3, not 1e-3, and the reason is a real property of the
-/// system, not slack: a split containing a chunk below 128 (`127 + 173`) runs
-/// **v3** for that chunk and **v4** for the rest, so this compares two
-/// kernels' summation orders. The plan's T6 makes that mixing the default
-/// case under chunked prefill, which is exactly why it is gated here.
+/// system, not slack: a split containing a chunk below 64 (`63 + 237`) runs
+/// **v3** for that chunk and **v5** for the rest, so this compares two
+/// kernels' summation orders. Chunked prefill mixes them inside one prompt,
+/// which is exactly why it is gated here.
 #[test]
 fn chunked_scan_is_split_invariant_at_27b_geometry() {
-    let _env = chunked_scan_guard();
     let Some(dev) = gpu_device() else { return };
 
     let total = 300usize;
     let inp = make_inputs(total);
     let (base_out, base_state) = run_split(&dev, &inp, &[total], true);
 
-    for split in [&[100usize, 200][..], &[128, 172][..], &[127, 173][..]] {
+    for split in [&[100usize, 200][..], &[128, 172][..], &[63, 237][..]] {
         let (out, state) = run_split(&dev, &inp, split, true);
         assert_eq!(out.len(), base_out.len());
 
         // Same metric rule as the oracle test: norms, because a split that
-        // mixes v3 (F32) with v4 (F16 operands) floors near-zero elements.
+        // mixes v3 (F32) with v5 (F16 WMMA12 operands) floors near-zero elements.
         let base64: Vec<f64> = base_out.iter().map(|&v| v as f64).collect();
         let state64: Vec<f64> = base_state.iter().map(|&v| v as f64).collect();
         let worst = rel_l2(&out, &base64) as f32;
         let state_worst = rel_l2(&state, &state64) as f32;
         eprintln!(
-            "[kda-scan-v4] split {split:?}: out rel_L2 {worst:.3e}, state rel_L2 {state_worst:.3e}"
+            "[kda-scan-v5] split {split:?}: out rel_L2 {worst:.3e}, state rel_L2 {state_worst:.3e}"
         );
         assert!(
             worst <= 2e-3 && state_worst <= 2e-3,
             "split {split:?} does not agree with one 300-token call: \
              out {worst:.3e}, state {state_worst:.3e} (tolerance 2e-3). Chunked \
-             prefill mixes v3/v4 inside one prompt; if the split changes the \
+             prefill mixes v3/v5 inside one prompt; if the split changes the \
              answer, the state decode seeds from depends on scheduling."
         );
     }
@@ -487,11 +456,10 @@ fn chunked_scan_is_split_invariant_at_27b_geometry() {
 #[test]
 #[ignore = "long: f64 oracle at T=2048 (run with --ignored before flipping the default)"]
 fn chunked_scan_matches_oracle_over_a_long_sequence() {
-    let _env = chunked_scan_guard();
     let Some(dev) = gpu_device() else { return };
 
     let t = 2048usize;
-    assert_v4_selected(&dev, t);
+    assert_v5_selected(t);
     let inp = make_inputs(t);
     let mut state = inp.seed.clone();
     let got = run_chunk(&dev, &inp, 0, t, &mut state, true);
@@ -500,30 +468,32 @@ fn chunked_scan_matches_oracle_over_a_long_sequence() {
     let out_l2 = rel_l2(&got, &want);
     let state_l2 = rel_l2(&state, &want_state);
     eprintln!(
-        "[kda-scan-v4] T={t}: out rel_L2 {out_l2:.3e} cos {:.8} | state rel_L2 {state_l2:.3e}",
+        "[kda-scan-v5] T={t}: out rel_L2 {out_l2:.3e} cos {:.8} | state rel_L2 {state_l2:.3e}",
         cosine(&got, &want)
     );
-    assert!(out_l2 <= 1e-3, "v4 drifts over 2048 tokens: out rel_L2 {out_l2:.3e}");
-    assert!(state_l2 <= 6e-4, "v4 drifts the state over 2048: {state_l2:.3e}");
+    assert!(out_l2 <= 1e-3, "v5 drifts over 2048 tokens: out rel_L2 {out_l2:.3e}");
+    assert!(state_l2 <= 6e-4, "v5 drifts the state over 2048: {state_l2:.3e}");
 }
 
-/// Diagnostic gate that pins the failure to a kernel rather than to the
+/// Diagnostic gate that pins a failure to a kernel rather than to the
 /// harness: the SAME generated inputs and the SAME oracle, but with the
-/// chunked scan off so the dispatch picks `v3_reg128`.
+/// dispatch forced to `v3_reg128`.
 ///
-/// If this passes while the v4 test fails, the disagreement is v4's, not the
-/// generator's or the reference's. That distinction is the whole reason the
-/// v3 gate used T=5 at this geometry: nothing had ever compared either kernel
-/// to the oracle at a real prefill length.
+/// `GRIM_GDN_DEBUG` is read once per process (`GdnDebugFlags::get` caches it
+/// in a `OnceLock`), so this cannot share a process with the v5 gates above.
+/// Run it alone with the override set:
+///
+/// `GRIM_GPU_TEST=1 GRIM_GDN_DEBUG=force_v3 cargo test -p grim-backend-rocm \
+///   --test kda_scan_chunked_parity v3_reference_kernel -- --ignored --nocapture`
 #[test]
+#[ignore = "run alone with GRIM_GDN_DEBUG=force_v3 (flags are process-cached)"]
 fn v3_reference_kernel_matches_oracle_at_the_same_inputs() {
-    let _env = chunked_scan_guard();
     let Some(dev) = gpu_device() else { return };
-    select_v3_control();
+    assert!(
+        GdnDebugFlags::get().force_v3,
+        "launch this gate with GRIM_GDN_DEBUG=force_v3; the flags are cached at first use"
+    );
     let t = 128usize;
-    let choice = kda_scan_choice(D, t, NV, dev.gpu_arch(), false, false);
-    assert_eq!(choice.variant, "v3_reg128", "control must run v3");
-
     let inp = make_inputs(t);
     let mut state = inp.seed.clone();
     let got = run_chunk(&dev, &inp, 0, t, &mut state, true);
@@ -566,8 +536,7 @@ fn cosine(got: &[f32], want: &[f64]) -> f64 {
 /// can be told apart from a structural defect.
 #[test]
 #[ignore = "diagnostic print, no assertions"]
-fn v4_error_localization() {
-    let _env = chunked_scan_guard();
+fn v5_error_localization() {
     let Some(dev) = gpu_device() else { return };
     for t in [128usize, 129, 161, 300] {
         let inp = make_inputs(t);
@@ -575,7 +544,7 @@ fn v4_error_localization() {
         let got = run_chunk(&dev, &inp, 0, t, &mut state, true);
         let (want, want_state) = oracle(&inp, t, true);
         eprintln!(
-            "[v4-norm] T={t}: out rel_L2 {:.3e} cos {:.8} | state rel_L2 {:.3e} cos {:.8} | elem-worst {:.3e}",
+            "[v5-norm] T={t}: out rel_L2 {:.3e} cos {:.8} | state rel_L2 {:.3e} cos {:.8} | elem-worst {:.3e}",
             rel_l2(&got, &want),
             cosine(&got, &want),
             rel_l2(&state, &want_state),
@@ -591,10 +560,9 @@ fn v4_error_localization() {
 /// nothing had made, and the one the MTP losslessness failure turns on.
 ///
 /// At T=2 the scan dispatch takes `v2` (below both the 16-row v3 gate and the
-/// 128-row chunked gate), so "same math, different kernel" is the whole claim.
+/// 64-row chunked gate), so "same math, different kernel" is the whole claim.
 #[test]
 fn scan_two_tokens_agrees_with_one_batched_step() {
-    let _env = chunked_scan_guard();
     let Some(dev) = gpu_device() else { return };
     let t = 2usize;
     let inp = make_inputs(t);
@@ -671,7 +639,6 @@ fn scan_two_tokens_agrees_with_one_batched_step() {
 /// (max |diff| 4.8e-7), which is enough to flip greedy argmaxes.
 #[test]
 fn wi2c_verify_window_is_bitwise_identical_to_sequential_decode() {
-    let _env = chunked_scan_guard();
     let Some(dev) = gpu_device() else { return };
     for t in [2usize, 3, 4] {
         let inp = make_inputs(t);

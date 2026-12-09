@@ -23,7 +23,7 @@ use crate::{HipDim3, RocmHandle, arg, as_rocm, dev_ptr, dtype_f32, linear_launch
 /// the same struct, so they cannot disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdaScanChoice {
-    /// Short id for the ledger: `v4_wy32`, `v3_reg128`, `v2`, `v1`.
+    /// Short id for the ledger: `v5_chunk64`, `v3_reg128`, `v2`, `v1`.
     pub variant: &'static str,
     /// The HIP `__global__` symbol, which is what actually runs. Keep both:
     /// the id is for humans, the symbol is for grep and for the profile.
@@ -2177,16 +2177,16 @@ impl RocmDevice {
 mod scan_variant_tests {
     use super::*;
 
-    /// WI-1: the chunked (v4_wy32) scan is selected by three env knobs plus
-    /// the arch, and the launch used to compute that in an inline if-chain
-    /// that nothing could test without a GPU. The selection is now one pure
-    /// value the observability line and the launch both read, so a ledger row
-    /// that says v4 ran cannot be contradicted by the kernel that ran.
+    /// The chunked (`v5_chunk64`) scan is selected from geometry alone and
+    /// the launch used to compute that in an inline if-chain that nothing
+    /// could test without a GPU. The selection is now one pure value the
+    /// observability line and the launch both read, so a ledger row that says
+    /// v5 ran cannot be contradicted by the kernel that ran.
     ///
-    /// The conditions are the landed contract: v4 needs head_dim == 128 (its
-    /// LDS tiles are sized for it), T >= 128 (below one chunk there is nothing
-    /// to chunk), a gfx1200/1201 target, `GRIM_KDA_SCAN_CHUNKED` on, and
-    /// `GRIM_KDA_SCAN_REG` not explicitly off.
+    /// The conditions are the landed contract: v5 needs head_dim == 128 (its
+    /// tiles are sized for it) and T >= 64 (below one chunk there is nothing
+    /// to chunk). `GRIM_GDN_DEBUG` can still force v2/v3 at launch time, but
+    /// that override lives in the launch, not in this selector.
     #[test]
     fn chunked_scan_v5_chunk64_is_automatic_from_geometry() {
         let pick = |hd, t| kda_scan_choice(hd, t, 48).kernel;
