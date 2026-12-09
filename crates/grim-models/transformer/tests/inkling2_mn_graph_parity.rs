@@ -276,3 +276,70 @@ fn inkling2_mn_graph_seq1_matches_eager() -> std::result::Result<(), Box<dyn std
     eprintln!("[mn-gate] PASS: seq=1 M=n machinery matches eager");
     Ok(())
 }
+
+/// seq=2 discriminator: batch 1 is bit-exact and batch 4 is ~21% off, so the
+/// smallest failing width decides the class:
+/// - seq=2 red at row 0 -> the defect is in intra-block handling itself
+///   (any second row poisons the anchor);
+/// - seq=2 green -> the defect appears at wider tiles (4/8 rows), pointing
+///   at a tile-width-dependent kernel.
+#[test]
+#[ignore]
+fn inkling2_mn_graph_seq2_matches_eager() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let vocab = model.cfg.unpadded_vocab_size;
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w: Vec<u32> = vec![152717, 149917];
+    let p1 = prompt.len();
+
+    // Eager references: multi-row last row, and row 0 as a standalone m=1 call.
+    let mut sess_b = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("B prefill");
+    let eager_last = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w), &pos_tensor(p1, w.len()), &[])
+        .expect("B multi")
+        .to_vec_f32()
+        .expect("B multi logits");
+    drop(sess_b);
+    let mut sess_r = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("R prefill");
+    let eager_row0 = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&w[..1]), &pos_tensor(p1, 1), &[])
+        .expect("R row0")
+        .to_vec_f32()
+        .expect("R row0 logits");
+    drop(sess_r);
+
+    let mut sess_a = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_a, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("A prefill");
+    let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+    sess_a.set_pos(p1);
+    let g = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w, p1 as u32)
+        .map_err(|e| format!("seq2 graph: {e}"))?;
+    let rows = g.to_vec_f32()?;
+    let g_row0 = grim_backend_cpu::cpu_tensor(
+        rows[..vocab].to_vec(),
+        Shape::new(vec![1, vocab]),
+    );
+    // Last row FIRST: it attends the whole block anyway, so it isolates
+    // "graph math is right" from "anchor sees rows it should not".
+    check_window("seq2 last row", &last_row(&g, vocab), &eager_last, vocab)?;
+    check_window("seq2 row0 (anchor)", &g_row0, &eager_row0, vocab)?;
+    eprintln!("[mn-gate] PASS: seq=2 matches eager on both rows");
+    Ok(())
+}
