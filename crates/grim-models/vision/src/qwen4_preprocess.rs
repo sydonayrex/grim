@@ -82,6 +82,148 @@ pub fn image_geometry(
     })
 }
 
+/// 3-axis position ids for a prompt with interleaved vision spans.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MropeIds {
+    /// One `[t, h, w]` position per text token, in order.
+    pub positions: Vec<[u32; 3]>,
+    /// The next free position (HF's `llm_positions.max() + 1`).
+    pub next_pos: usize,
+}
+
+/// Modality per token: 0 text, 1 image, 2 video - what the processor emits as
+/// `mm_token_type_ids`.
+pub fn token_types_from_ids(
+    ids: &[u32],
+    image_token_id: u32,
+    video_token_id: Option<u32>,
+) -> Vec<u8> {
+    ids.iter()
+        .map(|id| {
+            if *id == image_token_id {
+                1
+            } else if Some(*id) == video_token_id {
+                2
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+/// HF `get_rope_index` for a single sequence: text runs advance a shared
+/// counter; each vision span lays out a `(t, h/merge, w/merge)` grid of 3-axis
+/// positions starting at the current counter, which then jumps past the span.
+pub fn mrope_position_ids(
+    token_types: &[u8],
+    image_grids: &[(usize, usize, usize)],
+    video_grids: &[(usize, usize, usize)],
+    spatial_merge: usize,
+    start_pos: usize,
+) -> Result<MropeIds> {
+    if spatial_merge == 0 {
+        return Err(Error::Shape("mrope_position_ids: spatial_merge is 0".into()));
+    }
+    let mut positions = Vec::with_capacity(token_types.len());
+    let mut current = start_pos;
+    let (mut img_i, mut vid_i) = (0usize, 0usize);
+    let mut i = 0usize;
+    while i < token_types.len() {
+        let ty = token_types[i];
+        let mut j = i;
+        while j < token_types.len() && token_types[j] == ty {
+            j += 1;
+        }
+        if ty == 0 {
+            for _ in i..j {
+                positions.push([current as u32; 3]);
+                current += 1;
+            }
+        } else {
+            let grid = if ty == 1 {
+                let g = image_grids.get(img_i).copied().ok_or_else(|| {
+                    Error::Shape("mrope_position_ids: more image spans than grids".into())
+                })?;
+                img_i += 1;
+                g
+            } else {
+                let g = video_grids.get(vid_i).copied().ok_or_else(|| {
+                    Error::Shape("mrope_position_ids: more video spans than grids".into())
+                })?;
+                vid_i += 1;
+                g
+            };
+            let (lt, lh, lw) = (
+                grid.0.max(1),
+                (grid.1 / spatial_merge).max(1),
+                (grid.2 / spatial_merge).max(1),
+            );
+            if j - i != lt * lh * lw {
+                return Err(Error::Shape(format!(
+                    "mrope_position_ids: vision span has {} tokens but the grid needs {}",
+                    j - i,
+                    lt * lh * lw
+                )));
+            }
+            let mut max_pos = current;
+            for ti in 0..lt {
+                for hi in 0..lh {
+                    for wi in 0..lw {
+                        let (tt, hh, ww) = (current + ti, current + hi, current + wi);
+                        max_pos = max_pos.max(tt).max(hh).max(ww);
+                        positions.push([tt as u32, hh as u32, ww as u32]);
+                    }
+                }
+            }
+            current = max_pos + 1;
+        }
+        i = j;
+    }
+    Ok(MropeIds {
+        positions,
+        next_pos: current,
+    })
+}
+
+/// Replaces every `<|image_pad|>` row of `embeds` (`[S, hidden]`) with the next
+/// row of the concatenated image embeddings (HF `masked_scatter`).
+///
+/// `image_embeds` holds one `[n_i * hidden]` block per image, in prompt order;
+/// the total must equal the number of image-token rows exactly.
+pub fn splice_image_rows(
+    embeds: &mut [f32],
+    ids: &[u32],
+    image_token_id: u32,
+    image_embeds: &[Vec<f32>],
+    hidden: usize,
+) -> Result<usize> {
+    let positions: Vec<usize> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| **id == image_token_id)
+        .map(|(i, _)| i)
+        .collect();
+    let source: Vec<f32> = image_embeds.iter().flatten().copied().collect();
+    if source.len() != positions.len() * hidden {
+        return Err(Error::Shape(format!(
+            "splice_image_rows: {} image embedding values for {} image tokens x {hidden} = {}",
+            source.len(),
+            positions.len(),
+            positions.len() * hidden
+        )));
+    }
+    for (n, row) in positions.iter().enumerate() {
+        let dst = row * hidden;
+        if dst + hidden > embeds.len() {
+            return Err(Error::Shape(format!(
+                "splice_image_rows: row {row} past the embedding buffer"
+            )));
+        }
+        embeds[dst..dst + hidden].copy_from_slice(&source[n * hidden..(n + 1) * hidden]);
+    }
+    Ok(positions.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +261,43 @@ mod tests {
         assert!(g.height * g.width <= 16_777_216, "{}x{}", g.height, g.width);
         assert_eq!(g.height % 32, 0);
         assert_eq!(g.width % 32, 0);
+    }
+
+    #[test]
+    fn image_rows_are_spliced_in_prompt_order() {
+        let hidden = 2;
+        let img = 7u32;
+        let ids = [1u32, img, img, 2];
+        let mut embeds = vec![0.0f32; 8];
+        let image = vec![vec![1.0f32, 2.0], vec![3.0, 4.0]];
+        let n = splice_image_rows(&mut embeds, &ids, img, &image, hidden).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(&embeds[0..2], &[0.0, 0.0], "text rows untouched");
+        assert_eq!(&embeds[2..4], &[1.0, 2.0], "first image row at the first placeholder");
+        assert_eq!(&embeds[4..6], &[3.0, 4.0], "second image row next");
+        // A count mismatch is rejected, not padded.
+        let mut short = vec![0.0f32; 8];
+        assert!(splice_image_rows(&mut short, &ids, img, &[vec![1.0, 2.0]], hidden).is_err());
+    }
+
+    #[test]
+    fn mrope_positions_follow_the_reference_layout() {
+        // 2 text tokens, one image grid (t=1, h=4, w=4) merged by 2 -> 2x2 = 4
+        // tokens, then 1 text token.
+        let types = [0u8, 0, 1, 1, 1, 1, 0];
+        let ids = mrope_position_ids(&types, &[(1, 4, 4)], &[], 2, 0).unwrap();
+        assert_eq!(ids.positions[0], [0, 0, 0]);
+        assert_eq!(ids.positions[1], [1, 1, 1]);
+        // Image span starts at 2; h/w indices 2..4, width fastest.
+        assert_eq!(ids.positions[2], [2, 2, 2]);
+        assert_eq!(ids.positions[3], [2, 2, 3]);
+        assert_eq!(ids.positions[4], [2, 3, 2]);
+        assert_eq!(ids.positions[5], [2, 3, 3]);
+        // Text resumes past the grid (max was 3).
+        assert_eq!(ids.positions[6], [4, 4, 4]);
+        assert_eq!(ids.next_pos, 5);
+        // A span whose length disagrees with its grid is rejected.
+        assert!(mrope_position_ids(&types, &[(1, 2, 2)], &[], 2, 0).is_err());
     }
 
     #[test]
