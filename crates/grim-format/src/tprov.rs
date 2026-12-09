@@ -1528,8 +1528,21 @@ impl SplitGgufProvider {
                 let path_str = path.to_str().unwrap_or("");
                 if path_str.ends_with(".gguf") && path_str != primary_path {
                     if let Ok(companion) = GgufProvider::open(path_str) {
-                        let comp_arch = companion.architecture().unwrap_or("");
-                        if comp_arch == primary_arch {
+                        // Split shards may carry only split.* metadata, with no
+                        // general.architecture at all (e.g. a standalone
+                        // n-gram/PLE table shard). Pair by split declaration:
+                        // accept a companion whose architecture is absent or
+                        // matches, and whose split.count agrees when declared.
+                        let arch_ok = match companion.architecture() {
+                            Some(comp_arch) => comp_arch == primary_arch,
+                            None => true,
+                        };
+                        let count_ok = companion
+                            .metadata("split.count")
+                            .and_then(|v| v.as_u32())
+                            .map(|c| c as usize == split_count)
+                            .unwrap_or(true);
+                        if arch_ok && count_ok {
                             if let Some(no_val) =
                                 companion.metadata("split.no").and_then(|v| v.as_u32())
                             {

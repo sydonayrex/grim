@@ -263,6 +263,64 @@ fn two_shard_model_resolves_backbone_and_embedding_tensors() {
 }
 
 #[test]
+fn two_shard_companion_without_architecture_metadata_resolves() {
+    // Real split shards can carry only split.* metadata, with no
+    // general.architecture at all (e.g. a standalone n-gram/PLE table shard).
+    // They still belong to the model and must be paired by split.no.
+    let dir = Scratch::new("two_bare_companion");
+    let main = dir.write(
+        "main.gguf",
+        &meta_split(0, 2, 2),
+        &[SynthTensor::new("blk.0.attn_qkv.weight", &[16, 8])],
+    );
+    dir.write(
+        "ngram.gguf",
+        &[
+            ("split.no".to_string(), GgufValue::Uint32(1)),
+            ("split.count".to_string(), GgufValue::Uint32(2)),
+            ("split.tensors.count".to_string(), GgufValue::Uint32(2)),
+        ],
+        &[SynthTensor::new("per_layer_token_embd.weight", &[64, 8])],
+    );
+
+    let provider =
+        SplitGgufProvider::open(&path_str(&main)).expect("bare companion shard must pair");
+    assert_eq!(provider.shard_count(), 2);
+    assert_eq!(provider.tensor_names().len(), 2);
+    assert!(provider.meta("per_layer_token_embd.weight").is_ok());
+}
+
+#[test]
+fn split_companion_with_a_foreign_architecture_is_excluded() {
+    // A different model's shard in the same directory must never satisfy this
+    // model's split, even when its split index looks plausible.
+    let dir = Scratch::new("two_foreign_companion");
+    let main = dir.write(
+        "main.gguf",
+        &meta_split(0, 2, 1),
+        &[SynthTensor::new("blk.0.attn_qkv.weight", &[16, 8])],
+    );
+    dir.write(
+        "projector.gguf",
+        &[
+            meta_arch("clip"),
+            ("split.no".to_string(), GgufValue::Uint32(1)),
+            ("split.count".to_string(), GgufValue::Uint32(2)),
+            ("split.tensors.count".to_string(), GgufValue::Uint32(1)),
+        ],
+        &[SynthTensor::new("mm.2.weight", &[8, 8])],
+    );
+
+    let err = SplitGgufProvider::open(&path_str(&main))
+        .expect_err("a foreign-architecture shard must not satisfy the split");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("expected 2 shards"),
+        "error should name the shard shortfall, got: {msg}"
+    );
+}
+
+#[test]
 fn two_shard_model_rejects_missing_companion_shard() {
     let dir = Scratch::new("two_missing");
     // Declares 2 shards but the companion was never downloaded.
@@ -429,6 +487,25 @@ fn extra_architecture_matched_sibling_beyond_split_count_is_rejected() {
 }
 
 // ---- Real checkpoint (opt-in) ------------------------------------------
+
+/// The genuine 2-shard Qwen4-35B-A3B pair, when it is on disk. Shard 2 carries
+/// only split.* metadata plus the n-gram/PLE table.
+#[test]
+fn gguf_split_loader_real_qwen4_moe_checkpoint() {
+    let main = "models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+    if !Path::new(main).exists() {
+        eprintln!("skipping: {main} not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(main).expect("real Qwen4 2-shard model must open");
+    assert_eq!(provider.architecture(), Some("qwen4exp"));
+    assert_eq!(provider.shard_count(), 2);
+    assert_eq!(provider.total_expected_tensors(), 912);
+    assert_eq!(provider.tensor_names().len(), 912);
+    assert!(provider.meta("per_layer_token_embd.weight").is_ok());
+    // The vision mmproj next to it must not be merged.
+    assert!(provider.meta("v.blk.0.attn_qkv.weight").is_err());
+}
 
 /// The genuine 2-shard Qwen3.8 pair, when it is on disk.
 #[test]
