@@ -136,3 +136,58 @@ row run as M=1 decode at `BOUNDARY_POS = [254, 255, 256, 257, 510, 511, 512, 513
   a GDN layer in a hybrid model and therefore not U8. It passes with
   `GRIM_KV_ARENA=f32`. Not chased further; the boundary gate above does not
   need the decode graph.
+
+## Integrator run on a stand-in 27B (Qwen3.8) - 2026-12-09
+
+**Not the plan's target checkpoint.** The plan's 27B Qwen3.5 GGUF is not on this
+machine; the closest available model is `/home/nelson/.grim/models/Qwen3.8-27B-Q4_K_M.gguf`.
+Every number below is provisional and NOT comparable to a Qwen3.5 baseline.
+
+### First the harness had to be fixed
+
+`grim bench --mode decode` and `grim parity-soak` loaded the RAW model, not the
+speculative wrapper. With the raw model, MTP on and off produce byte-identical
+output (hash `1d18608e...` both arms): the nextn block alone drives no drafting,
+so a soak there reports 0 divergences VACUOUSLY. Both commands now call one
+`wrap_speculative` helper in `crates/grim-cli/src/bench.rs` that mirrors the
+`run` path (`Qwen35MtpAdapter` + `SpeculativeCausalLm::with_native_mtp`).
+
+### Controlled pair (greedy, 16 tokens, one prompt, both arms `GRIM_KV_ARENA=f32`)
+
+| arm | decode tok/s | output_sha256 |
+|---|---|---|
+| `GRIM_MTP=off` | 9.08 | `1d18608e...` |
+| `GRIM_MTP=on` | 4.69 | `46c39954...` |
+
+Greedy MTP-on output DIFFERS from MTP-off on this model, and MTP is ~2x slower
+here (verify cost wall). `mean_accepted_per_step` = 0.667.
+
+### Soak classification (2 runs x 24 tokens, `--margin-eps 0.05`)
+
+- Default window verify (`graph_m2`): `runs=2 divergences=2 near_tie=0 hard=2`.
+  First divergences at token index 1-2 (kv_len 7-8) with reference top-2
+  margins 2.237 and 0.740 - far above the near-tie epsilon, so this is NOT
+  ~1-ulp row variance; it is a state/rollback-class difference.
+  Acceptance EMA collapsed to 0.094 (below the 0.33 floor) and drafting was
+  disabled for the session.
+- `GRIM_MTP_M1_VERIFY=1` (`graph_m1`): `runs=2 divergences=1 hard=1`, the SAME
+  first position (run 0, token index 2, pos 8, ref token 198, margin 2.237).
+  So the divergence is not only the M-row window kernel.
+
+### Other observed blockers (pre-existing, reproduced here)
+
+- The default Q8_1 KV arena panics in graph capture for this hybrid model
+  (`decode_graph_buffers.rs:1877`, `kv_arena_bits (Some(36))` vs U8). All runs
+  above use `GRIM_KV_ARENA=f32`.
+- Ledger on the MTP-on run (12 steps): `covered_frac_p50 = 0.872` (plan asks
+  >= 0.90), verify 71.1%, commit 20.3%, draft 2.8%, accept ~0%, sync ~0%.
+  The uncovered remainder is consistent with the unwrapped base forward in
+  the no-pending-draft path; a `base_ms` stage would attribute it exactly.
+
+### Verdict on this evidence
+
+Hard divergence reproduced with controlled KV settings, big margins, and it
+survives forcing M=1 verify. Next bisect: compare the wrapper's emitted ids and
+verify rows against a plain eager forward at the first divergent step
+(`GRIM_MTP_DEBUG=1`, `GRIM_MTP_LOGITS_PREFIX`), with the graph paths excluded
+where possible.
