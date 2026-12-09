@@ -1,0 +1,72 @@
+# Decode step ledger - 2026-12-09 (Lane A, Task 7)
+
+Owner: Lane A. Shared with the wrapper owner via
+`docs/mtp_interface_requests.md` ("Lane A request").
+
+## Status
+
+- Harness (ledger math, env gate, recorder, aggregation, report embedding,
+  tests): DONE.
+- Wrapper timing brackets inside `decode_native_mtp`: BLOCKED - the wrapper is
+  frozen for Lane A; the exact call sites are requested in
+  `docs/mtp_interface_requests.md`. Until they land, `DecodeBenchReport.ledger`
+  is `null`.
+- The 27B measurement run: BLOCKED - the 27B Qwen3.5 GGUF is not on this
+  machine, and the `grim-cli` binary does not link in this environment
+  (`undefined symbol: ERR_get_error_all`, pre-existing at the base commit).
+
+## What landed
+
+- `crates/grim-speculative/src/hooks/ledger.rs`: `enabled_from` / `enabled`
+  (`GRIM_DECODE_LEDGER=1`, default off), `sync_ms(&Device)` (0.0 when off or
+  non-GPU), `Recorder` + process-wide `record` / `drain`, `LedgerSummary`
+  (`*_pct`, `covered_frac_p50`, `verify_over_plain`), on top of the Task 0
+  `StepLedger` math (`covered_frac`, `pct`, `stage_ms`).
+- `crates/grim-speculative/tests/step_ledger.rs`: 6 CPU tests (math, zero-wall
+  guard, env gate, recorder, aggregation, CPU sync no-op).
+- `crates/grim-cli/src/bench_decode.rs`: `LedgerReport` (serde mirror) and
+  `DecodeBenchReport.ledger: Option<LedgerReport>` (`#[serde(default)]`, so old
+  baseline JSON still parses); `run_decode_bench` drains the ring once per
+  prompt and aggregates with `LedgerSummary::from_samples`.
+- `crates/grim-cli/tests/bench_decode_report.rs`: ledger round-trip + mirror
+  tests (run via the test binary; see the link note below).
+
+## Go/no-go table (fill when the 27B run exists)
+
+| Stage | % of step | Task it unlocks | Go if | Measured |
+|---|---|---|---|---|
+| verify_ms / plain M=1 step | ratio | Task 8 | ratio > 1.25 | BLOCKED |
+| accept_ms + sync_ms | % | Task 9 | >= 6% | BLOCKED |
+| commit_ms (state snapshot/restore) | % | Deferred D1 | >= 5% | BLOCKED |
+| draft_ms | % | Deferred D6 | >= 12% | BLOCKED |
+
+## Exact command to resume
+
+After the wrapper request lands and the 27B GGUF is on the GPU box:
+
+```bash
+flock /tmp/grim-gpu.lock env GRIM_GPU_TEST=1 GRIM_DECODE_LEDGER=1 GRIM_MTP=on \
+  grim bench --mode decode --model <27B-qwen3.5.gguf> --tokens 256 \
+  --prompt <p1> ... --prompt <p12> \
+  --output benches/baseline/decode_2026-12-09/mtp_on_ledger.json
+# plain M=1 reference for the verify ratio:
+flock /tmp/grim-gpu.lock env GRIM_GPU_TEST=1 GRIM_MTP=off \
+  grim bench --mode decode --model <27B-qwen3.5.gguf> --tokens 256 \
+  --prompt <p1> ... --prompt <p12> \
+  --output benches/baseline/decode_2026-12-09/mtp_off.json
+```
+
+Read each prompt's `ledger` object from the MTP-on JSON:
+
+- verify/plain ratio = `ledger.verify_ms_mean / mtp_off.step_ms_p50`
+- accept+sync % = `ledger.accept_pct + ledger.sync_pct`
+- commit % = `ledger.commit_pct`
+- draft % = `ledger.draft_pct`
+- instrumentation acceptance: `ledger.covered_frac_p50 >= 0.90`.
+
+## Environment notes
+
+`cargo test -p grim-cli --test bench_decode_report` builds the `grim-cli` bin
+first, which fails to link here; the test binary itself compiles and passes
+when executed directly from `target/debug/deps/`. `cargo test -p
+grim-speculative --test step_ledger` runs normally.
