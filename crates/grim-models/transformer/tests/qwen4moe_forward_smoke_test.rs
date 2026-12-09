@@ -199,12 +199,24 @@ fn qwen4moe_image_embedding_splice_changes_the_forward() {
     let Some(mmproj) = Qwen38FlashNext::discover_mmproj(MAIN) else {
         // Distinguish "no mmproj beside the checkpoint" from "discovery
         // regressed": if the file exists, returning None is a failure.
+        // Same predicate discovery uses: a file that really declares
+        // general.type = mmproj. A stray or corrupt file named mmproj-*.gguf
+        // is correctly skipped and must not fail this test.
         let any_mmproj = std::fs::read_dir(Path::new(MAIN).parent().unwrap())
             .unwrap()
+            .filter_map(|e| e.ok())
             .any(|e| {
-                let p = e.unwrap().path();
-                let n = p.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
-                n.ends_with(".gguf") && n.contains("mmproj")
+                let p = e.path();
+                let n = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                n.ends_with(".gguf")
+                    && n.contains("mmproj")
+                    && p.to_str()
+                        .and_then(|p| grim_format::tprov::GgufProvider::open(p).ok())
+                        .map(|prov| {
+                            prov.metadata("general.type").and_then(|v| v.as_str())
+                                == Some("mmproj")
+                        })
+                        .unwrap_or(false)
             });
         assert!(!any_mmproj, "an mmproj GGUF exists but discovery did not find it");
         eprintln!("skipping: no sibling mmproj GGUF");
