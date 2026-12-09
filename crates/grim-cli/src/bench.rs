@@ -36,6 +36,8 @@ pub async fn cmd_bench(
     mode: &str,
     port: u16,
     duration_secs: u64,
+    prompts: &[String],
+    output: Option<&str>,
 ) -> Result<()> {
     if mode == "serve" {
         return cmd_bench_serve(port, concurrency, duration_secs).await;
@@ -100,6 +102,9 @@ pub async fn cmd_bench(
         };
         Box::new(grim_models_transformer::Llama::random(Device::Cpu, cfg))
     };
+    if mode == "decode" {
+        return cmd_bench_decode(&*model, model_path, prompts, tokens, output);
+    }
     let start = std::time::Instant::now();
 
     for _ in 0..concurrency {
@@ -294,6 +299,106 @@ async fn cmd_bench_serve(port: u16, concurrency: usize, duration_secs: u64) -> R
         itl_pct(0.99)
     );
     Ok(())
+}
+
+/// Decode-bench (`--mode decode`): greedy decode per prompt with TTFT, tok/s,
+/// step percentiles, spec-stats rates and the lossless token hash.
+fn cmd_bench_decode(
+    model: &dyn CausalLm,
+    model_path: Option<&str>,
+    prompts: &[String],
+    max_new: usize,
+    output: Option<&str>,
+) -> Result<()> {
+    let tokenizer = match model_path {
+        Some(p) => load_bench_tokenizer(p)?,
+        None => None,
+    };
+    let prompt_ids = if prompts.is_empty() {
+        default_decode_prompts(tokenizer.as_ref())?
+    } else {
+        prompts
+            .iter()
+            .map(|p| parse_prompt_arg(p, tokenizer.as_ref()))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let reports = crate::bench_decode::run_decode_bench(model, &prompt_ids, max_new)?;
+    let json = serde_json::to_string_pretty(&reports)
+        .map_err(|e| Error::Config(format!("decode bench: serialize report: {e}")))?;
+    println!("{json}");
+    if let Some(path) = output {
+        std::fs::write(path, &json)
+            .map_err(|e| Error::Config(format!("decode bench: write '{path}': {e}")))?;
+    }
+    Ok(())
+}
+
+/// Tokenizer for a bench model: the GGUF's own, the sibling `.gguf`'s, or a
+/// sibling `tokenizer.json`. `None` means only token-id prompts are usable.
+fn load_bench_tokenizer(model_path: &str) -> Result<Option<grim_format::GgufTokenizer>> {
+    let path = std::path::Path::new(model_path);
+    if model_path.to_lowercase().ends_with(".gguf") {
+        let provider = grim_format::GgufProvider::open(model_path)?;
+        return Ok(Some(provider.tokenizer()?));
+    }
+    let sibling_gguf = path.with_extension("gguf");
+    if sibling_gguf.exists() {
+        let s = sibling_gguf.to_str().ok_or_else(|| {
+            Error::Config(format!(
+                "tokenizer path is not valid UTF-8: {}",
+                sibling_gguf.display()
+            ))
+        })?;
+        let provider = grim_format::GgufProvider::open(s)?;
+        return Ok(Some(provider.tokenizer()?));
+    }
+    let tj = path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("tokenizer.json");
+    if tj.exists() {
+        let s = std::fs::read_to_string(&tj)
+            .map_err(|e| Error::Config(format!("tokenizer.json: {e}")))?;
+        return Ok(Some(grim_format::GgufTokenizer::from_hf_json(&s)?));
+    }
+    Ok(None)
+}
+
+/// One `--prompt` value: comma-separated token ids (`"1,2,3"`, no tokenizer
+/// needed) or text, tokenized and BOS-prefixed per the checkpoint's contract.
+fn parse_prompt_arg(s: &str, tokenizer: Option<&grim_format::GgufTokenizer>) -> Result<Vec<u32>> {
+    let ids: Option<Vec<u32>> = s.split(',').map(|p| p.trim().parse::<u32>().ok()).collect();
+    if let Some(ids) = ids {
+        if !ids.is_empty() {
+            return Ok(ids);
+        }
+    }
+    let tok = tokenizer.ok_or_else(|| {
+        Error::Config(format!(
+            "decode bench: '--prompt {s}' is text but no tokenizer was found; \
+             pass comma-separated token ids instead"
+        ))
+    })?;
+    let mut ids = tok.encode(s);
+    if tok.add_bos_token {
+        if let Some(bos) = tok.bos_token_id {
+            ids.insert(0, bos);
+        }
+    }
+    Ok(ids)
+}
+
+/// Prompts used when `--prompt` is absent: real serve prompts for a tokenizer,
+/// small id sequences for the random-Llama smoke model.
+fn default_decode_prompts(tokenizer: Option<&grim_format::GgufTokenizer>) -> Result<Vec<Vec<u32>>> {
+    match tokenizer {
+        Some(_) => SERVE_PROMPTS
+            .iter()
+            .take(4)
+            .map(|p| parse_prompt_arg(p, tokenizer))
+            .collect(),
+        None => Ok(vec![vec![1, 2, 3, 4], vec![10, 20, 30]]),
+    }
 }
 
 /// ITL percentile math on canned latencies (unit-testable core of serve mode).
