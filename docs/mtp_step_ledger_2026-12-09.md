@@ -70,3 +70,31 @@ Read each prompt's `ledger` object from the MTP-on JSON:
 first, which fails to link here; the test binary itself compiles and passes
 when executed directly from `target/debug/deps/`. `cargo test -p
 grim-speculative --test step_ledger` runs normally.
+
+## Measured (stand-in model, 2026-12-09) - PROVISIONAL, not the 27B Qwen3.5 baseline
+
+First real run of the ledger, on `/home/nelson/.grim/models/Qwen3.8-27B-Q4_K_M.gguf`
+(the plan's 27B Qwen3.5 GGUF is absent), greedy, 16 tokens, one prompt,
+`GRIM_MTP=on GRIM_DECODE_LEDGER=1 GRIM_KV_ARENA=f32` (the default Q8_1 KV arena
+panics in graph capture - pre-existing). 12 recorded steps:
+
+| Stage | % of summed wall | Value |
+|---|---|---|
+| verify | 70.7% | 175.8 ms mean |
+| commit | 20.7% | |
+| draft | 2.8% | |
+| accept (host verify rows + bookkeeping + extract) | 0.09% | |
+| sync | ~0.001% | |
+| **covered (sum of stages / summed wall)** | **94.3%** | `covered_frac_p50 = 0.873` |
+
+Go/no-go rows, provisional:
+- verify / plain M=1 step: 175.8 ms / 89.1 ms (`step_ms_p50` of the unwrapped
+  MTP-off run) = **1.97 > 1.25** -> Task 8 go (on this model).
+- accept + sync: **0.09% < 6%** -> Task 9 device accept is NOT worth it here.
+- commit: **20.7% >= 5%** -> Deferred D1 (anchor/lazy replay) has a trigger.
+- draft: **2.8% < 12%** -> Deferred D6 not triggered.
+
+Instrumentation acceptance `covered_frac_p50 >= 0.90`: **NOT met (0.873)**.
+The residual is pre-verify step setup (depth tuner, locks, batched-input
+construction), not a verify stage: a `base_ms` stage reads 0.0 on these steps
+(the no-pending-draft base forward never runs) and the host accept is 0.09%.
