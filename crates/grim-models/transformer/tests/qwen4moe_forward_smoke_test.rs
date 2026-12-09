@@ -192,16 +192,11 @@ fn qwen4moe_full_depth_greedy_generates_text() {
 /// with the image token left as an ordinary vocabulary embedding.
 #[test]
 fn qwen4moe_image_embedding_splice_changes_the_forward() {
-    use grim_models_vision::qwen3vl_clip::{Qwen3VlClip, Qwen3VlClipConfig};
-
-    const MMPROJ: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../models/Qwen4MoE/mmproj-Qwen4-35B-A3B-BF16.gguf"
-    );
-    if !Path::new(MAIN).exists() || !Path::new(MMPROJ).exists() {
-        eprintln!("skipping: Qwen4MoE checkpoint or mmproj not present");
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
         return;
     }
+    let mmproj = Qwen38FlashNext::discover_mmproj(MAIN).expect("sibling mmproj GGUF");
     let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
     let lookup = ProviderLookup(&provider);
     let mut cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
@@ -212,19 +207,19 @@ fn qwen4moe_image_embedding_splice_changes_the_forward() {
     let hidden = cfg.hidden_size;
     let tok = provider.tokenizer().expect("tokenizer from GGUF");
 
-    // Real vision tower, real weights.
-    let vp = grim_format::tprov::GgufProvider::open(MMPROJ).expect("open mmproj");
-    let vcfg = Qwen3VlClipConfig::from_provider(&vp).expect("mmproj config");
-    let clip = Qwen3VlClip::load(&vp, vcfg.clone()).expect("mmproj weights");
-    let (ih, iw) = (32usize, 32usize);
-    let pixels: Vec<f32> = (0..vcfg.in_channels * ih * iw)
-        .map(|i| ((i % 11) as f32 - 5.0) * 0.05)
-        .collect();
-    let image_emb = clip.forward_cpu(&pixels, ih, iw).expect("vision forward");
-    assert_eq!(image_emb.len(), hidden, "tower projects into the text width");
-
     let ws = WeightSource::root(&provider, Device::Cpu);
-    let model = Qwen38FlashNext::load(Device::Cpu, &ws, cfg.clone()).expect("real layers must load");
+    let mut model =
+        Qwen38FlashNext::load(Device::Cpu, &ws, cfg.clone()).expect("real layers must load");
+    // Pair the separate mmproj artifact with the text checkpoint.
+    model
+        .attach_vision(mmproj.to_str().unwrap())
+        .expect("attach the vision tower");
+    let tower = model.vision.as_ref().expect("tower attached");
+
+    let (ih, iw) = (32usize, 32usize);
+    let pixels: Vec<f32> = (0..3 * ih * iw).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+    let image_emb = tower.forward_cpu(&pixels, ih, iw).expect("vision forward");
+    assert_eq!(image_emb.len(), hidden, "tower projects into the text width");
 
     let mut ids = tok.encode("Hello");
     ids.push(image_token_id);

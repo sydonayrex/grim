@@ -4214,6 +4214,23 @@ fn load_model_with_providers(
             let eps = qwen38_cfg.rms_norm_eps;
             let n_layers = qwen38_cfg.num_layers;
             let mut m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
+            // Optional vision tower: it lives in a separate mmproj GGUF, so it
+            // is attached only when asked for (`GRIM_MMPROJ=<path>`, or `auto`
+            // for the sibling file).
+            if let Ok(mmproj) = std::env::var("GRIM_MMPROJ") {
+                let mmproj = if mmproj == "auto" {
+                    Qwen38FlashNext::discover_mmproj(path)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .ok_or_else(|| {
+                            Error::Config(
+                                "GRIM_MMPROJ=auto but no sibling mmproj GGUF exists".into(),
+                            )
+                        })?
+                } else {
+                    mmproj
+                };
+                m.attach_vision(&mmproj)?;
+            }
             maybe_attach_qwen38_flash_next_loop_adapter(&mut m)?;
             if grim_nn::mtp_hc_enabled() {
                 let mtp_ws = ws.scoped("mtp");
