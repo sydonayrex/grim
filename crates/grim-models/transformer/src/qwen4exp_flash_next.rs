@@ -504,7 +504,9 @@ impl Qwen38FlashNextConfig {
                 .get_u64_array("qwen4exp.ple.head_vocab_sizes")
                 .unwrap_or_default(),
             ple_heads_per_ngram: heads_per_ngram,
-            ple_eos_token_id: gu("qwen4exp.ple.eos_token_id").unwrap_or(0) as u32,
+            ple_eos_token_id: gu("qwen4exp.ple.eos_token_id")
+                .or_else(|| gu("tokenizer.ggml.eos_token_id"))
+                .unwrap_or(0) as u32,
             ple_image_token_id: gu("qwen4exp.ple.image_token_id").map(|v| v as u32),
             ngram_size: ple_ngram,
             split_ngram_parts: heads_per_ngram * 2,
@@ -2041,7 +2043,7 @@ impl Qwen38FlashNextBlock {
 
             let mut rope_cfg = grim_tensor::RopeConfig::new(cfg.head_dim, cfg.rope_theta);
             rope_cfg.rotary_dim =
-                ((cfg.head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+                ((cfg.head_dim as f32) * cfg.partial_rotary_factor) as usize;
             rope_cfg.interleaved = false;
             let rope = Rope::from_config(rope_cfg);
             let wqkv_q80_fused = crate::shared_attention::build_fused_qkv_q80(&wq, &wk, &wv)
@@ -2593,7 +2595,7 @@ impl Qwen38FlashNextBlock {
                 // Partial rotary at the checkpoint's own base frequency, NeoX
                 // pairing (HF `rotate_half`), not the interleaved GPT-J default.
                 let rotary_dim =
-                    ((*head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+                    ((*head_dim as f32) * cfg.partial_rotary_factor) as usize;
                 let mut rope_cfg = grim_tensor::RopeConfig::new(*head_dim, cfg.rope_theta);
                 rope_cfg.rotary_dim = rotary_dim.min(*head_dim);
                 rope_cfg.interleaved = false;
@@ -2844,9 +2846,11 @@ impl Qwen38FlashNextBlock {
                     // is this chunk, so they are skipped until they take a
                     // history offset.
                     let q_heads = q_rope.to_vec_f32()?;
+                    // The QSA mask has one row, so it is only valid for a
+                    // single query; a multi-row chunk over history is dense.
                     let keep: Vec<f32> = match qsa_keep.as_ref() {
-                        Some((keep, _)) => keep.clone(),
-                        None => vec![0.0; kv_len],
+                        Some((keep, _)) if seq_len == 1 => keep.clone(),
+                        _ => vec![0.0; kv_len],
                     };
                     let out = crate::qwen4exp_qsa::masked_gqa_attention(
                         &q_heads,
@@ -3356,6 +3360,10 @@ pub struct Qwen38PleLayer {
 
 impl Qwen38PleLayer {
     pub fn load(ws: &WeightSource<'_>, cfg: &Qwen38FlashNextConfig, ple_dim: usize) -> Result<Self> {
+        // PLE runs on the host (the n-gram table is host-resident and the
+        // gates are host math), so its weights must be host-resident too:
+        // a CPU activation against a device weight fails in the CPU backend.
+        let ws = ws.with_device(Device::Cpu);
         let hc_dim = cfg.hc_count * cfg.hidden_size;
         // GGUF names first, then the HF safetensors names.
         let key = Linear::load_shape(&ws.scoped("ple_key"), [ple_dim, hc_dim])
@@ -3368,9 +3376,9 @@ impl Qwen38PleLayer {
                     GroupedRmsNorm::load(&ws.scoped(hf), cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps)
                 })
         };
-        let norm_key = norm(ws, "ple_norm_key", "norm_key")?;
-        let norm_query = norm(ws, "ple_norm_query", "norm_query")?;
-        let norm_conv = norm(ws, "ple_norm_conv", "norm_conv")?;
+        let norm_key = norm(&ws, "ple_norm_key", "norm_key")?;
+        let norm_query = norm(&ws, "ple_norm_query", "norm_query")?;
+        let norm_conv = norm(&ws, "ple_norm_conv", "norm_conv")?;
         let conv_weight = ws
             .scoped("ple_conv1d")
             .get([hc_dim, cfg.ple_conv_kernel_size], "weight")
@@ -3438,7 +3446,14 @@ impl Qwen38PleLayer {
                     .sum();
                 let s = dot * inv_sqrt;
                 // sqrt(|gate| clamped) with the sign kept.
-                let gate = s.abs().max(1e-6).sqrt() * s.signum();
+                let sign = if s > 0.0 {
+                    1.0
+                } else if s < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                let gate = s.abs().max(1e-6).sqrt() * sign;
                 let sig = 1.0 / (1.0 + (-gate).exp());
                 for i in 0..self.hidden_size {
                     gated[off + i] = sig * vv[r * self.hidden_size + i];
@@ -3768,6 +3783,9 @@ impl Qwen38FlashNext {
                     } else if st_ws.has_tensor("key_proj.weight") {
                         st_ws
                     } else {
+                        eprintln!(
+                            "[qwen4exp] PLE layer {id} declared in metadata but its tensors are missing; skipping"
+                        );
                         continue;
                     };
                     ple_layers.push((id, Qwen38PleLayer::load(&layer_ws, &cfg, ple_dim)?));
