@@ -1,0 +1,68 @@
+# MTP release gate - 2026-12-09 (Lane G, Task 11)
+
+Branch: `mtp/lane-G-release`, based on `mtp/integration` at `acfefcd9`
+(all lanes A-F merged). Criteria source: `plans/mtp/lane-G-release.md`
+(Task 11). Owner of the flip: the human owner; the plan never flips it.
+
+## Verdict
+
+**NOT READY. 0 PASS / 1 FAIL / 6 BLOCKED. `GRIM_MTP` default stays `off`.**
+
+Per plan Step 2, the failing and blocked rows are written below and work
+stops. `qwen35_mtp_mode` in `crates/grim-models/transformer/src/qwen35.rs`
+still returns `"off"` unless `GRIM_MTP` is set.
+
+## Criteria table
+
+| # | Criterion (plan text) | Pass condition | Verdict | Evidence |
+|---|---|---|---|---|
+| 1 | Task 3 bitwise tests, 8 boundary positions | all PASS | **FAIL** | The strict gate `qwen35_verify_row_bitwise_equals_decode_row` (positions `[254,255,256,257,510,511,512,513]`) is `#[ignore]`d by design: GDN `ssm_out` M=2 projection and the M-row attention kernel are not bit-equal to M=1. Only `..._rowwise_out_proj` passes, with `GRIM_KDA_ROWWISE_OUT_PROJ=1`, and it still fails with f32 KV (`docs/mtp_p2_divergence.md`, Findings 1-2). Bit rule not met. |
+| 2 | Soak, `GRIM_MTP=on` greedy, 500 runs incl. EOS-in-window, rp != 1, 32k ctx, pos 255/256/511/512/1023/1024 | 0 divergences | **BLOCKED** | No 27B Qwen3.5 GGUF on this machine, and the `grim-cli` binary does not link (see Blockers). No soak JSON exists. Exact command: `docs/mtp_p2_divergence.md` "Task 2 soak verdict". Rule of three: 0/500 is needed to bound the true rate <= 0.6% at 95%; the existing 42 clean runs only bound <= 7%. |
+| 3 | Same soak with K8V4 (or Q8) KV on both sides | 0 divergences | **BLOCKED** | Same command plus the KV-format arms; blocked by the same model and link. No artifact. |
+| 4 | Decode tok/s, MTP on vs off, ctx 512/4096/32768, 3 repeats | speedup >= Task 1 baseline S at every ctx; no ctx below 1.0 | **BLOCKED** | Requires the Task 1 baseline JSON, which does not exist (`benches/baseline/decode_2026-12-09/` is absent), plus the 27B model and a linkable CLI. Exact commands: `docs/mtp_p2_divergence.md` "Task 1 baseline capture" and `docs/mtp_step_ledger_2026-12-09.md`. |
+| 5 | TTFT with MTP on vs off | no regression > 2% | **BLOCKED** | Same binary and model requirement as #4; no TTFT artifact. |
+| 6 | Sampled T=0.7 (Task 6) | not slower than MTP off | **BLOCKED** | Exact point-mass verify landed (`94af19a9`) and its CPU oracle tests pass (`point_mass_verify` 6/6), but the T=0.7 speed comparison needs the 27B model and the CLI. No measurement. |
+| 7 | Rollback: each flag off restores Task 1 baseline numbers | verified once | **BLOCKED** | Needs the Task 1 baseline numbers, which do not exist. No artifact. |
+
+Counts: PASS 0, FAIL 1, BLOCKED 6.
+
+## Blockers (verified in this worktree, 2026-12-09)
+
+1. **27B Qwen3.5 checkpoint missing.** `find /drive /home/nelson/.grim /media /mnt -maxdepth 6 -iname "*.gguf"` (also repeated over `/home/nelson /opt /srv /var`) finds only `Qwen3.5-9B-Q4_K_M.gguf` and `Qwen3.8-27B-Q4_K_M.gguf`. Neither is the plan's 27B Qwen3.5 checkpoint; substituting one makes the baseline non-comparable.
+2. **`grim-cli` binary does not link (pre-existing at base, not MTP).**
+   `CARGO_TARGET_DIR=/drive/bigfast/grim/.worktrees/target cargo build -p grim-cli --bin grim-cli`
+   fails with `rust-lld: error: undefined symbol: ERR_get_error_all` referenced from `openssl` `src/error.rs:126`; the link line contains `-L /usr/lib/aws-lc`, whose `libcrypto.so` shadows the system OpenSSL. Consequences: no `grim bench`/`grim parity-soak` process can be run. `cargo test -p grim-cli --lib` links and passes.
+3. **No Task 1 baseline JSON.** `benches/` does not exist in this worktree or the main repo; no `decode_2026-12-09` artifact anywhere under `/drive/bigfast/grim` or `/home/nelson/.grim`.
+
+## Evidence re-checked on the merged tree (`acfefcd9`)
+
+All builds used `CARGO_TARGET_DIR=/drive/bigfast/grim/.worktrees/target`.
+GPU commands ran under `flock /tmp/grim-gpu.lock`.
+
+| Command | Result |
+|---|---|
+| `cargo test -p grim-speculative --no-fail-fast` | All targets green except the pre-existing red `speculative_e2e_integration::test_confidence_scheduler_dynamic_block_length_and_adaptation` (1 failed, 3 passed in that target). Documented as pre-existing at base in `docs/mtp_interface_requests.md` ("Open"). |
+| `cargo test -p grim-cli --lib` | 241 passed, 0 failed. |
+| `cargo test -p grim-engine --lib` | 153 passed, 0 failed, 3 ignored. |
+| `GRIM_GPU_TEST=1 cargo test -p grim-models-transformer --test qwen35_m_row_parity -- --test-threads=1` | 2 passed; 1 failed (`qwen35_m_row_graph_matches_sequential_eager`, pre-existing kv_arena panic at `decode_graph_buffers.rs:1877`, wrong-format guard on a GDN layer); 1 ignored (the strict bitwise gate, criterion 1). |
+| `GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test spec_greedy_accept_parity -- --test-threads=1` | 2 passed (device greedy accept matches host oracle, rules). |
+| `GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test mtp_window_kernel_parity -- --test-threads=1` | 12 passed (incl. `window_shared_rows_bitwise_equal_m1`, `q6k_m_equals_two_bitwise_matches_two_single_rows`). |
+| `GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test flash_decode_same_len_same_bits -- --test-threads=1` | 1 passed. |
+
+These green suites are the correctness evidence the lanes delivered; they do
+not substitute for the end-to-end criteria above, which all need the real 27B
+model.
+
+## Artifact paths
+
+- `docs/mtp_p2_divergence.md` - p2 divergence status, row-invariance findings, exact soak/baseline commands.
+- `docs/mtp_step_ledger_2026-12-09.md` - Task 7 step ledger; 27B measurement BLOCKED.
+- `docs/mtp_interface_requests.md` - seam decisions and the pre-existing-red note.
+- `plans/mtp/lane-G-release.md` - the criteria table above.
+
+## Remaining owner decision
+
+One decision remains: supply the plan's 27B Qwen3.5 GGUF and a linkable
+`grim-cli` on the GPU box (or fix the OpenSSL/aws-lc link), then re-run the
+soak/bench matrix. If every row then passes, the flip is the one-line change
+`"off"` -> `"auto"` in `qwen35_mtp_mode`, committed by the owner.
