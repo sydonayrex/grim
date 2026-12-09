@@ -4204,6 +4204,14 @@ impl Qwen38FlashNext {
             &vcfg.image_std,
         )?;
         let emb = tower.forward_cpu(&pixels, geom.height, geom.width)?;
+        if geom.tokens == 0 || emb.len() != geom.tokens * vcfg.projection_dim {
+            return Err(grim_core::Error::Shape(format!(
+                "Qwen38FlashNext: tower produced {} values for {} tokens x {}",
+                emb.len(),
+                geom.tokens,
+                vcfg.projection_dim
+            )));
+        }
         Ok((emb, geom))
     }
 
