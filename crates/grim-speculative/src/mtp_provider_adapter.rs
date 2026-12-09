@@ -90,7 +90,7 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
         // Stochastic speculation without real q cannot be lossless; decline
         // and let the wrapper use the plain target forward instead.
         if !session.sampling_greedy() {
-            return Ok(DraftBlock {
+            return Ok(DraftBlock { point_mass: false,
                 tokens: Vec::new(),
                 base_logits: empty_logits(),
                 confidence: Vec::new(),
@@ -100,7 +100,7 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
             .inner
             .predict_mtp_tokens_after_forward(session, base_logits)?;
         if tokens.is_empty() {
-            return Ok(DraftBlock {
+            return Ok(DraftBlock { point_mass: false,
                 tokens: Vec::new(),
                 base_logits: empty_logits(),
                 confidence: Vec::new(),
@@ -113,7 +113,7 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
             let vocab = base_logits.shape().dims().last().copied().unwrap_or(1).max(1);
             grim_backend_cpu::cpu_tensor(vec![0.0f32; n * vocab], Shape::new(vec![n, vocab]))
         };
-        Ok(DraftBlock {
+        Ok(DraftBlock { point_mass: false,
             tokens,
             base_logits: draft_logits,
             confidence: vec![1.0; n],

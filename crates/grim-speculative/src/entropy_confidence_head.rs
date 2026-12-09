@@ -74,7 +74,7 @@ mod tests {
         for v in 0..16 {
             logits[16 + v] = 0.0;
         }
-        let block = DraftBlock {
+        let block = DraftBlock { point_mass: false,
             tokens: vec![5, 0],
             base_logits: grim_backend_cpu::cpu_tensor(logits, Shape::new(vec![2, 16])),
             confidence: Vec::new(),
@@ -99,7 +99,7 @@ mod tests {
             logits[8 + i] = i as f32 * 0.5;
             logits[16 + i] = -(i as f32);
         }
-        let block = DraftBlock {
+        let block = DraftBlock { point_mass: false,
             tokens: vec![0, 0, 0],
             base_logits: grim_backend_cpu::cpu_tensor(logits, Shape::new(vec![3, 8])),
             confidence: Vec::new(),

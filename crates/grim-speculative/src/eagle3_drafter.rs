@@ -105,7 +105,7 @@ impl Eagle3Drafter {
             grim_backend_cpu::cpu_tensor(vec![0.0f32; vocab_size], Shape::new(vec![1, vocab_size]))
         });
 
-        Ok(DraftBlock {
+        Ok(DraftBlock { point_mass: false,
             tokens: drafted_tokens,
             base_logits,
             confidence: confidences,
@@ -170,7 +170,7 @@ impl DraftBackbone for Eagle3Drafter {
             confidences.push(margin_conf);
         }
 
-        Ok(DraftBlock {
+        Ok(DraftBlock { point_mass: false,
             tokens: drafted_tokens,
             base_logits: logits,
             confidence: confidences,

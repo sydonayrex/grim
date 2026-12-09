@@ -314,7 +314,7 @@ fn make_block(tokens: Vec<u32>) -> DraftBlock {
         Device::Cpu,
     );
     let confidence = vec![1.0f32; tokens.len()];
-    DraftBlock {
+    DraftBlock { point_mass: false,
         tokens,
         base_logits,
         confidence,
