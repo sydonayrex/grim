@@ -252,7 +252,7 @@ impl Qwen3VlClipConfig {
             )));
         }
 
-        Ok(Self {
+        let cfg = Self {
             image_size,
             patch_size,
             embedding_length,
@@ -268,7 +268,9 @@ impl Qwen3VlClipConfig {
             image_mean,
             image_std,
             deepstack_layers,
-        })
+        };
+        cfg.validate_merge_size()?;
+        Ok(cfg)
     }
 
     /// Build from a HuggingFace `config.json` `vision_config` object, for the
@@ -327,7 +329,7 @@ impl Qwen3VlClipConfig {
             ));
         }
 
-        Ok(Self {
+        let cfg = Self {
             image_size: u("image_size")?,
             patch_size,
             embedding_length,
@@ -350,15 +352,11 @@ impl Qwen3VlClipConfig {
             image_mean: mean,
             image_std: std,
             deepstack_layers,
-        })
+        };
+        cfg.validate_merge_size()?;
+        Ok(cfg)
     }
 
-    /// Reject a checkpoint whose geometry this build cannot execute.
-    ///
-    /// DeepStack is the one structural gap: it changes the projector output
-    /// width to `projection_dim * (1 + n_deepstack)` and injects rows into
-    /// specific text-model layers, so running the plain path would emit rows of
-    /// the wrong count into a sequence sized for the other answer.
     /// The merger and the patch layout fold exactly 2x2 blocks.
     fn validate_merge_size(&self) -> Result<()> {
         if self.spatial_merge_size != 2 {
@@ -370,6 +368,12 @@ impl Qwen3VlClipConfig {
         Ok(())
     }
 
+    /// Reject a checkpoint whose geometry this build cannot execute.
+    ///
+    /// DeepStack is the one structural gap: it changes the projector output
+    /// width to `projection_dim * (1 + n_deepstack)` and injects rows into
+    /// specific text-model layers, so running the plain path would emit rows of
+    /// the wrong count into a sequence sized for the other answer.
     pub fn ensure_supported(&self) -> Result<()> {
         self.validate_merge_size()?;
         if self.has_deepstack() {
@@ -527,8 +531,8 @@ mod tests {
             "clip.vision.spatial_merge_size".into(),
             GgufValue::Uint32(4),
         );
-        let c = cfg_from(&m).expect("geometry parses");
-        let err = c.ensure_supported().expect_err("merge 4 must be refused");
+        // The constructors refuse it, so no config with merge 4 can exist.
+        let err = cfg_from(&m).expect_err("merge 4 must be refused");
         assert!(err.to_string().contains("spatial_merge_size"), "{err}");
     }
 

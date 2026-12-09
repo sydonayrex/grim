@@ -205,19 +205,7 @@ fn qwen4moe_image_embedding_splice_changes_the_forward() {
         let any_mmproj = std::fs::read_dir(Path::new(MAIN).parent().unwrap())
             .unwrap()
             .filter_map(|e| e.ok())
-            .any(|e| {
-                let p = e.path();
-                let n = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-                n.ends_with(".gguf")
-                    && n.contains("mmproj")
-                    && p.to_str()
-                        .and_then(|p| grim_format::tprov::GgufProvider::open(p).ok())
-                        .map(|prov| {
-                            prov.metadata("general.type").and_then(|v| v.as_str())
-                                == Some("mmproj")
-                        })
-                        .unwrap_or(false)
-            });
+            .any(|e| Qwen38FlashNext::is_mmproj_candidate(&e.path()));
         assert!(!any_mmproj, "an mmproj GGUF exists but discovery did not find it");
         eprintln!("skipping: no sibling mmproj GGUF");
         return;
