@@ -208,6 +208,13 @@ impl Qwen4MtpProvider {
         tp: TensorParallelConfig,
         base: std::sync::Arc<crate::qwen4exp_flash_next::Qwen38FlashNext>,
     ) -> Result<Self> {
+        if base.device() != &ws.device() {
+            return Err(Error::Config(format!(
+                "Qwen4 MTP: trunk is on {:?} but the head weights come from {:?}",
+                base.device(),
+                ws.device()
+            )));
+        }
         let head = Qwen4MtpHead::load(ws, cfg, tp)?;
         let tok_embeddings =
             Linear::load_shape(&ws.scoped("token_embd"), [cfg.hidden_size, cfg.vocab_size])?;
@@ -262,10 +269,19 @@ impl CausalLm for Qwen4MtpProvider {
         self.base.forward(session, input_ids, positions, adapters)
     }
     fn has_recurrent_state(&self) -> bool {
-        true
+        self.base.has_recurrent_state()
     }
     fn num_layers_hint(&self) -> Option<usize> {
         self.base.num_layers_hint()
+    }
+    fn prepare_session(&self, session: &mut dyn SessionT) {
+        self.base.prepare_session(session)
+    }
+    fn arch_hyperparams(&self) -> Option<grim_core::hyperparams::ArchHyperparameters> {
+        self.base.arch_hyperparams()
+    }
+    fn hidden_size_hint(&self) -> Option<usize> {
+        self.base.hidden_size_hint()
     }
 }
 
@@ -276,15 +292,12 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
 
     fn predict_mtp_tokens(
         &self,
-        _session: &mut dyn SessionT,
-        _input_ids: &Tensor,
-        _positions: &Tensor,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
     ) -> Result<Vec<u32>> {
-        // This head extends an existing forward; it does not own the trunk.
-        Err(Error::Unimplemented(
-            "Qwen4 MTP drafts after a base forward; use predict_mtp_tokens_after_forward"
-                .into(),
-        ))
+        let base_logits = self.base.forward(session, input_ids, positions, &[])?;
+        self.predict_mtp_tokens_after_forward(session, &base_logits)
     }
 
     fn predict_mtp_tokens_after_forward(

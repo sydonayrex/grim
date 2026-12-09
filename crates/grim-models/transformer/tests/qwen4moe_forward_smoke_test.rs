@@ -378,8 +378,15 @@ fn qwen4moe_mtp_provider_drafts_a_token() {
     let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
     let ws = WeightSource::root(&provider, Device::Cpu);
 
-    // A cheap trunk stand-in: the provider only delegates to it.
-    let base = std::sync::Arc::new(Qwen38FlashNext::random(Device::Cpu, cfg.clone()));
+    // A cheap trunk stand-in: the provider only delegates to it. PLE is
+    // cleared first - `random` would materialize the whole n-gram table in f32.
+    let base = std::sync::Arc::new(Qwen38FlashNext::random(Device::Cpu, {
+        let mut c = cfg.clone();
+        c.ngram_vocab_size = None;
+        c.ngram_dim = None;
+        c
+    }));
+    let _ = base.new_session();
 
     // The draft path is opt-in.
     temp_env::with_var_unset("GRIM_FLASH_MTP", || {
@@ -410,6 +417,8 @@ fn qwen4moe_mtp_provider_drafts_a_token() {
     {
     }
     assert_spec_path(&draft);
+    // Delegation is real, not just a bound: the provider serves a session.
+    let _ = draft.new_session();
     assert_eq!(draft.mtp_depth(), 1);
 
     let mut session = Session::new(Device::Cpu);
