@@ -2662,10 +2662,16 @@ pub async fn cmd_run(
                         unsafe { Box::from_raw(raw) }
                     })?,
             );
-            // Graph-served verify when the seq=N decode graph is enabled
-            // (default on; GRIM_DECODE_GRAPH_M2=0 forces the eager verify).
-            let use_graph_verify =
-                !matches!(std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(), Ok("0") | Ok("off"));
+            // Graph-served verify is OPT-IN (GRIM_DECODE_GRAPH_M2=1): the M=n
+            // graph currently diverges from eager on the anchor row of a
+            // verify window (~21% rel L2, argmax flips at eager margins up to
+            // 1.18; seq=1 bit-exact) and measured no speed win (89.7 vs 89.1
+            // ms/step). See tests/inkling2_mn_graph_parity.rs. It becomes the
+            // default again once that gate is green.
+            let use_graph_verify = matches!(
+                std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(),
+                Ok("1") | Ok("true") | Ok("on")
+            );
             let (c_lm, adapter): (Box<dyn CausalLm>, Arc<dyn grim_speculative::NativeMtp>) =
                 if use_graph_verify {
                     let a: Arc<grim_speculative::Inkling2MtpGraphAdapter> =

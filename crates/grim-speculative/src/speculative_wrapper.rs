@@ -16,10 +16,15 @@ fn mtp_1pass_enabled() -> bool {
 }
 fn decode_graph_m2_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // OPT-IN until the M=n graph parity gate is green: the graph diverges from
+    // eager on the anchor row of a verify window (~21% rel L2, argmax flips at
+    // eager margins up to 1.18; seq=1 is bit-exact) and measured no speed win
+    // (89.7 vs 89.1 ms/step) - see
+    // crates/grim-models/transformer/tests/inkling2_mn_graph_parity.rs.
     *V.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(),
-            Ok("0") | Ok("false") | Ok("off")
+            Ok("1") | Ok("true") | Ok("on")
         )
     })
 }
