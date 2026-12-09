@@ -207,3 +207,33 @@ A large reference margin means a ~1-ulp row difference is not sufficient to
 explain the flip by itself; the most plausible chain is M=2 rows not being
 bit-equal (Findings 1-2 above), compounding through the GDN recurrent state
 across steps. That chain is not proven yet.
+
+### Follow-up discriminators on Swift (same day)
+
+All greedy, `GRIM_KV_ARENA=f32`, same prompt. Plain reference hash `22faa37d...`.
+
+| config | 12-16 tok hash | accepted/step |
+|---|---|---|
+| `GRIM_MTP=on` (default 1-pass) | `8688cb1a` | 0.71 |
+| `GRIM_MTP_M1_VERIFY=1` | `19bd503c` | 0.18 |
+| `GRIM_MTP_1PASS=0` | `8738bb23` | 0.00 |
+| `GRIM_MTP_1PASS=0 GRIM_HYBRID_PREFIX=1` | `8738bb23` | 0.00 |
+
+Readings:
+- Every MTP arm differs from plain. Even the all-reject arm (`1PASS=0`,
+  accepted/step 0.0) differs -> the recover-after-reject path is not
+  state-neutral on this hybrid model. That is Review Focus item 2.
+- `GRIM_KDA_ROWWISE_OUT_PROJ=1` changed nothing (identical divergent tokens),
+  so the GDN `ssm_out` row variance alone is not the driver.
+- `GRIM_HYBRID_PREFIX=1` changed nothing: the KV-row capture does not cover the
+  f32 arena this run needs.
+- Caveat: a 2-run soak with `1PASS=0` reports 0 divergences over 24 tokens while
+  the 12-token bench hash differs. The MTP-on arm also changes device placement
+  (nextn block reserve), so part of the bench hash difference may be placement
+  numerics rather than state corruption. Not resolved.
+- Reject-path state probe (`GRIM_REJECT_DUMP=1`): after the first batched
+  verify the layer KV lives device-side (`k_dev=true`, host len 0) and the
+  session has no `kv_mut()`, so `rollback_to` never runs on reject; the only
+  recovery is `restore_recurrent_state`, whose KV capture is off by default.
+  This is the leading suspect and it is pre-existing engine behavior, not an
+  MTP lane change.
