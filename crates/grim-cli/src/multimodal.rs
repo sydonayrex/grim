@@ -27,10 +27,10 @@ pub enum MultimodalCmd {
 pub enum VisionCmd {
     /// Encode an image into embedding tensors using a Vision Transformer model.
     Encode {
-        /// Path to input image file (PNG, JPEG, WebP).
+        /// Path to input image file (PNG or JPEG).
         #[arg(short, long)]
         image: PathBuf,
-        /// Model name or path (e.g. Qwen2-VL, CogVLM, Gemma-3N).
+        /// Vision tower GGUF, text checkpoint with a sibling mmproj, or catalog name.
         #[arg(short, long)]
         model: String,
     },
@@ -80,20 +80,41 @@ pub fn cmd_multimodal(cmd: MultimodalCmd) -> Result<()> {
                         image.display()
                     )));
                 }
-                // `model` is either a direct path to a vision/mmproj GGUF or a
-                // catalog name that resolves to one.
-                let model_path: PathBuf = if std::path::Path::new(&model).exists() {
-                    PathBuf::from(&model)
+                // `model` may be a vision/mmproj GGUF, a text checkpoint whose
+                // sibling mmproj should be used, or a catalog name resolving to
+                // either.
+                let given = std::path::Path::new(&model);
+                let candidate: PathBuf = if given.is_file() {
+                    given.to_path_buf()
+                } else if given.exists() {
+                    return Err(Error::Config(format!(
+                        "'{model}' is a directory; pass the mmproj/vision GGUF file"
+                    )));
                 } else {
-                    grim_core::catalog::resolve_model_preferring_grim(&model).ok_or_else(
-                        || {
-                            Error::Config(format!(
-                                "vision model '{model}' not found in the catalog and is not a \
-                                 file path. Pass the mmproj/vision GGUF path directly."
-                            ))
-                        },
-                    )?
+                    grim_core::catalog::resolve_model_preferring_grim(&model).ok_or_else(|| {
+                        Error::Config(format!(
+                            "vision model '{model}' is neither an existing file nor in the \
+                             catalog. Pass the mmproj/vision GGUF path directly."
+                        ))
+                    })?
                 };
+                let model_path: PathBuf =
+                    if grim_models_transformer::qwen4exp_flash_next::Qwen38FlashNext::is_mmproj_candidate(&candidate) {
+                        candidate
+                    } else {
+                        // A text checkpoint: pair its sibling mmproj, the same
+                        // way the engine does.
+                        grim_models_transformer::qwen4exp_flash_next::Qwen38FlashNext::discover_mmproj(
+                            candidate.to_str().unwrap_or(""),
+                        )
+                        .ok_or_else(|| {
+                            Error::Config(format!(
+                                "'{}' is not a vision tower and no sibling mmproj GGUF was \
+                                 found; pass the mmproj path directly.",
+                                candidate.display()
+                            ))
+                        })?
+                    };
                 let path_str = model_path.to_str().ok_or_else(|| {
                     Error::Config(format!("model path is not UTF-8: {}", model_path.display()))
                 })?;
