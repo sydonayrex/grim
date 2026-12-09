@@ -378,20 +378,38 @@ fn qwen4moe_mtp_provider_drafts_a_token() {
     let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
     let ws = WeightSource::root(&provider, Device::Cpu);
 
+    // A cheap trunk stand-in: the provider only delegates to it.
+    let base = std::sync::Arc::new(Qwen38FlashNext::random(Device::Cpu, cfg.clone()));
+
     // The draft path is opt-in.
     temp_env::with_var_unset("GRIM_FLASH_MTP", || {
         assert!(
-            Qwen4MtpProvider::maybe_load(&ws, &cfg, TensorParallelConfig::default())
-                .unwrap()
-                .is_none(),
+            Qwen4MtpProvider::maybe_load(
+                &ws,
+                &cfg,
+                TensorParallelConfig::default(),
+                base.clone()
+            )
+            .unwrap()
+            .is_none(),
             "GRIM_FLASH_MTP must gate the draft path"
         );
     });
     let draft = temp_env::with_var("GRIM_FLASH_MTP", Some("1"), || {
-        Qwen4MtpProvider::maybe_load(&ws, &cfg, TensorParallelConfig::default())
+        Qwen4MtpProvider::maybe_load(&ws, &cfg, TensorParallelConfig::default(), base)
     })
     .expect("MTP provider loads")
     .expect("the flag enables the draft path");
+
+    // `MtpProviderAdapter` requires exactly this trait combination.
+    fn assert_spec_path<M>(_m: &M)
+    where
+        M: grim_core::model::CausalLm
+            + grim_models_transformer::native_mtp::MtpDepthProvider
+            + 'static,
+    {
+    }
+    assert_spec_path(&draft);
     assert_eq!(draft.mtp_depth(), 1);
 
     let mut session = Session::new(Device::Cpu);

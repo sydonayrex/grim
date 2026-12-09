@@ -17,6 +17,7 @@
 
 use grim_backend_cpu::cpu_tensor;
 use grim_core::error::{Error, Result};
+use grim_core::model::{AdapterHandle, CausalLm, Model, ModelConfig};
 use grim_core::session::SessionT;
 use grim_nn::{Linear, RmsNorm, TensorParallelConfig, WeightSource};
 use grim_tensor::{Shape, Tensor};
@@ -176,6 +177,9 @@ impl Qwen4MtpHead {
 /// indexed by a dedicated slot after the trunk (`num_layers`), so each draft
 /// step sees the whole draft context.
 pub struct Qwen4MtpProvider {
+    /// The trunk this draft extends. Owning it is what lets the provider
+    /// satisfy `MtpProviderAdapter`'s `CausalLm + MtpDepthProvider` bound.
+    pub base: std::sync::Arc<crate::qwen4exp_flash_next::Qwen38FlashNext>,
     pub head: Qwen4MtpHead,
     pub tok_embeddings: Linear,
     pub lm_head: Linear,
@@ -189,11 +193,12 @@ impl Qwen4MtpProvider {
         ws: &WeightSource<'_>,
         cfg: &Qwen38FlashNextConfig,
         tp: TensorParallelConfig,
+        base: std::sync::Arc<crate::qwen4exp_flash_next::Qwen38FlashNext>,
     ) -> Result<Option<Self>> {
         if !crate::native_mtp::flash_mtp_enabled() {
             return Ok(None);
         }
-        Self::load(ws, cfg, tp).map(Some)
+        Self::load(ws, cfg, tp, base).map(Some)
     }
 
     /// Loads the MTP head plus the embedding and LM head it shares with the trunk.
@@ -201,6 +206,7 @@ impl Qwen4MtpProvider {
         ws: &WeightSource<'_>,
         cfg: &Qwen38FlashNextConfig,
         tp: TensorParallelConfig,
+        base: std::sync::Arc<crate::qwen4exp_flash_next::Qwen38FlashNext>,
     ) -> Result<Self> {
         let head = Qwen4MtpHead::load(ws, cfg, tp)?;
         let tok_embeddings =
@@ -210,6 +216,7 @@ impl Qwen4MtpProvider {
                 Linear::load_shape(&ws.scoped("output"), [cfg.hidden_size, cfg.vocab_size])
             })?;
         Ok(Self {
+            base,
             head,
             tok_embeddings,
             lm_head,
@@ -224,6 +231,42 @@ fn argmax(v: &[f32]) -> usize {
         .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(i, _)| i)
         .unwrap_or(0)
+}
+
+impl Model for Qwen4MtpProvider {
+    fn config(&self) -> &dyn ModelConfig {
+        self.base.config()
+    }
+    fn device(&self) -> &grim_tensor::Device {
+        self.base.device()
+    }
+    fn param_arith(&self) -> grim_tensor::ArithType {
+        self.base.param_arith()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl CausalLm for Qwen4MtpProvider {
+    fn new_session(&self) -> Box<dyn SessionT> {
+        self.base.new_session()
+    }
+    fn forward(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        adapters: &[AdapterHandle],
+    ) -> Result<Tensor> {
+        self.base.forward(session, input_ids, positions, adapters)
+    }
+    fn has_recurrent_state(&self) -> bool {
+        true
+    }
+    fn num_layers_hint(&self) -> Option<usize> {
+        self.base.num_layers_hint()
+    }
 }
 
 impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
