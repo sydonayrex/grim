@@ -2731,9 +2731,11 @@ impl Qwen38FlashNextBlock {
                             if !n.weight.device().is_cpu() {
                                 probe::record_d2h(ProbeStage::Qsa, w.len() * std::mem::size_of::<f32>());
                             }
+                            // Per HEAD, not one scale across all heads:
+                            // HF normalizes each index head separately.
                             crate::qwen4exp_qsa::rms_norm_rows(
                                 &mut q_normed,
-                                qcfg.n_idx_h * idx_dim,
+                                idx_dim,
                                 &w,
                                 cfg.rms_norm_eps,
                             );
@@ -2759,7 +2761,8 @@ impl Qwen38FlashNextBlock {
                         // pooled keys with the same partial-rotary schedule as
                         // attention (`apply_rotary_pos_emb` in the indexer).
                         let rotary_dim =
-                            ((*head_dim as f32) * cfg.partial_rotary_factor) as usize;
+                            (((*head_dim as f32) * cfg.partial_rotary_factor) as usize)
+                                .min(idx_dim);
                         apply_rope_neox_partial(
                             &mut q_normed,
                             positions,
@@ -2769,10 +2772,13 @@ impl Qwen38FlashNextBlock {
                             cfg.rope_theta,
                         );
                         // Pooled keys take the position of their block's first
-                        // token (HF `cos_groups[:, :, 0]`). Single-sequence
-                        // allocation maps block b to cells b*r.., so that is b*r.
+                        // token (HF `cos_groups[:, :, 0]`), which the layout
+                        // records - `b * r` only coincides with it under
+                        // contiguous single-sequence allocation.
                         let blk_pos: Vec<u32> = (0..pooled.len() / idx_dim.max(1))
-                            .map(|b| (b * qcfg.compress_ratio) as u32)
+                            .map(|b| {
+                                layout.blk_pos.get(b).copied().unwrap_or(0) as u32
+                            })
                             .collect();
                         apply_rope_neox_partial(
                             &mut pooled,
@@ -2808,11 +2814,14 @@ impl Qwen38FlashNextBlock {
                                     *sc = f32::NEG_INFINITY;
                                 }
                             }
-                            let block_budget = (cfg.indexer_top_k / r).max(1);
+                            // HF `group_budget = budget // group_size` has no
+                            // floor: a budget under one group selects none.
+                            let block_budget = cfg.indexer_top_k / r;
                             let mut order: Vec<usize> = (0..scores.len()).collect();
-                            // Deterministic ties: higher score, then lower id.
+                            // Ties are common (ReLU clamps negatives to 0) and
+                            // torch.topk resolves them toward the LATER index.
                             order.sort_by(|a, b| {
-                                scores[*b].total_cmp(&scores[*a]).then(a.cmp(b))
+                                scores[*b].total_cmp(&scores[*a]).then(b.cmp(a))
                             });
                             let mut sel: Vec<usize> = Vec::new();
                             for &b in order.iter().take(block_budget) {
@@ -2884,7 +2893,9 @@ impl Qwen38FlashNextBlock {
                 //
                 // So: when a mask exists, the masked path is the path. The
                 // kernel is only eligible for a dense step.
-                let attn_tensor = if let Some(masks) = qsa_masks.as_ref() {
+                let attn_tensor = if let Some(t) = dev_qsa_out {
+                    t
+                } else if let Some(masks) = qsa_masks.as_ref() {
                     // Per-query indexer mask (HF builds one per token): apply
                     // one masked attention row at a time over the K/V history.
                     let q_heads = q_rope.to_vec_f32()?;
