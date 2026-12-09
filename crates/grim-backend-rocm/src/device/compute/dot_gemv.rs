@@ -3348,6 +3348,27 @@ impl RocmDevice {
                 k,
             );
         }
+        // Task 8 MTP window: GRIM_MTP_WINDOW_SHARED selects the fully shared
+        // 4row_u4_multi (one weight read per 4 columns for all m rows) ahead
+        // of the rows_hv ladder. Only bitwise-equal arms are wired here;
+        // tests/mtp_window_kernel_parity.rs::window_shared_rows_bitwise_equal_m1
+        // is the gate. Default off: without the flag this path is unchanged.
+        let window_shared = matches!(
+            std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 2 && m <= 8 && window_shared && k % 256 == 0 && self.gpu_target.starts_with("gfx12")
+        {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_iq4xs_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m >= 8 && rows_hv2 && k % 256 == 0 {
             return self.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(
                 act_q81,
@@ -4549,6 +4570,11 @@ impl RocmDevice {
         // equal to a standalone M=1 call for lossless MTP. rows_r4/rows_r2
         // round differently (measured Q5K max 1.5e-5). Opt into them with
         // GRIM_MTP_WINDOW_MULTI=1.
+        //
+        // Task 8 REJECT: GRIM_MTP_WINDOW_SHARED deliberately does not select
+        // the Q5_K `_multi` kernel. It is not bitwise equal to M=1 (1.5e-5
+        // measured), and the lane rule is to reject such a kernel, never to
+        // ship an "almost equal" variant under the lossless flag.
         let window_multi = matches!(
             std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
             Ok("1" | "true" | "on")
@@ -5404,7 +5430,21 @@ impl RocmDevice {
             std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
             Ok("1" | "true" | "on")
         );
-        if m >= 2 && m <= 8 && window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        // Task 8: GRIM_MTP_WINDOW_SHARED is the lossless arm - it selects the
+        // same weight-shared kernel but only where it is bitwise equal to
+        // M=1 (gated by tests/mtp_window_kernel_parity.rs::
+        // window_shared_rows_bitwise_equal_m1). GRIM_MTP_WINDOW_MULTI stays
+        // the explicit non-bitwise escape hatch.
+        let window_shared = matches!(
+            std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 2
+            && m <= 8
+            && (window_multi || window_shared)
+            && k % 256 == 0
+            && self.gpu_target.starts_with("gfx12")
+        {
             return self.launch_dot4_4row_u4_multi_for_ab(
                 "grim_dot4_q6k_q81_gemv_4row_u4_multi",
                 act_q81,
