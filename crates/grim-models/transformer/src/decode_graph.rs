@@ -18677,6 +18677,10 @@ impl crate::inkling2_loop::Inkling2Loop {
         pos: u32,
     ) -> Result<grim_tensor::Tensor> {
         let seq = tokens.len().max(1);
+        // GRIM_INKLING2_GRAPH_DBG localization state: warmup 1's per-application
+        // hidden states (eager execution of this exact walk), compared against
+        // the replay's below. Empty unless the debug env is set.
+        let mut warm_dbg: Vec<Option<Vec<f32>>> = Vec::new();
         if graph_slot.is_none() {
             let (free_b, _q, total_b) = grim_backend_rocm::vram_info_detailed(0);
             let (f1, _q1, t1) = grim_backend_rocm::vram_info_detailed(1);
@@ -18698,6 +18702,15 @@ impl crate::inkling2_loop::Inkling2Loop {
             // overwritten identically by the first replay.
             self.inkling2_forward_capture_step_n(&mut g, tokens, true)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            // Snapshot warmup 1's dbg banks NOW: warmup 2 and the replay
+            // overwrite the same buffers. Warmup 1 runs eagerly at the same
+            // position as the first replay, so it is the apples-to-apples
+            // reference for the captured walk.
+            if std::env::var_os("GRIM_INKLING2_GRAPH_DBG").is_some() {
+                for o in 0..2 {
+                    warm_dbg.push(self.inkling2_read_dbg(o));
+                }
+            }
             self.inkling2_forward_capture_step_n(&mut g, tokens, true)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
             if let Err(e) = g.begin_capture() {
@@ -18761,6 +18774,52 @@ impl crate::inkling2_loop::Inkling2Loop {
             .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         }
         g.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+
+        // GRIM_INKLING2_GRAPH_DBG: diff warmup 1 (eager) vs replay (graph),
+        // application by application, and name the FIRST divergent slot.
+        if !warm_dbg.is_empty() {
+            let hidden = self.cfg.hidden_size;
+            let rows = captured_batch * hidden;
+            for ord in 0..warm_dbg.len() {
+                let Some(w) = warm_dbg[ord].as_ref() else { continue };
+                let Some(r) = self.inkling2_read_dbg(ord) else { continue };
+                if rows == 0 || w.len() != r.len() {
+                    eprintln!("[mn-dbg] gpu{ord}: bank len {} vs {} - skip", w.len(), r.len());
+                    continue;
+                }
+                let napp = w.len() / rows;
+                let mut first: Option<(usize, usize, f32)> = None;
+                let mut bad_apps = 0usize;
+                for a in 0..napp {
+                    let mut app_bad = false;
+                    for row in 0..captured_batch {
+                        let off = a * rows + row * hidden;
+                        let mut d = 0.0f32;
+                        for i in 0..hidden {
+                            d = d.max((w[off + i] - r[off + i]).abs());
+                        }
+                        if !d.is_finite() {
+                            eprintln!("[mn-dbg] gpu{ord} app {a} row {row}: NON-FINITE diff");
+                            app_bad = true;
+                        } else if d > 1e-3 {
+                            app_bad = true;
+                            if first.is_none() {
+                                first = Some((a, row, d));
+                            }
+                        }
+                    }
+                    if app_bad {
+                        bad_apps += 1;
+                    }
+                }
+                match first {
+                    Some((a, row, d)) => eprintln!(
+                        "[mn-dbg] gpu{ord}: FIRST DIVERGENT app {a} row {row}: max|warmup-replay| = {d:.3e} ({bad_apps}/{napp} apps diverge)"
+                    ),
+                    None => eprintln!("[mn-dbg] gpu{ord}: all {napp} apps match (<=1e-3)"),
+                }
+            }
+        }
 
         // Logits readout: head_output is [batch, unpadded_vocab] (softcapped);
         // serve only the real rows.
