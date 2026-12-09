@@ -109,7 +109,7 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
             return Ok(empty_draft());
         }
         let n = tokens.len();
-        Ok(DraftBlock {
+        Ok(DraftBlock { point_mass: false,
             tokens,
             base_logits: empty_logits(),
             confidence: vec![1.0; n],
@@ -166,7 +166,7 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
 }
 
 fn empty_draft() -> DraftBlock {
-    DraftBlock {
+    DraftBlock { point_mass: false,
         tokens: Vec::new(),
         base_logits: empty_logits(),
         confidence: Vec::new(),
