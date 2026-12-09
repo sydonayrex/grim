@@ -119,6 +119,13 @@ fn m_equals_two_bitwise_matches_two_single_rows() {
     // family the component bisect named (L4 projection jump from a 3e-8
     // input: q8_1 activation quantization is a step function, so any
     // pre-quantization ulp difference can become ~1e-2 in the dot product).
+    // Q3_K: the LM-head format of the Inkling2 .grim (unembed is bpw=3). The
+    // graph tail unembeds m=seq rows while a single-row call is the reference,
+    // so this is the head member of the multi-row bitwise class.
+    let q3k = grim_quant::quant_q3k(&b_f32).expect("q3k");
+    let (a0, _, c_a, _) = run_case(&dev, "q3k", QuantFormat::Q3K, &q3k, &a_row, &b_row, n, k);
+    assert!(bit_equal(&a0, &c_a), "Q3_K m=2 rowA != m=1");
+
     let q8 = grim_quant::quant_q80(&b_f32).expect("q8_0");
     let (a0, _, c_a, _) = run_case(&dev, "q8_0", QuantFormat::Q8_0, &q8, &a_row, &b_row, n, k);
     assert!(bit_equal(&a0, &c_a), "Q8_0 m=2 rowA != m=1");
@@ -575,4 +582,75 @@ fn router_seq_two_row0_matches_seq_one() {
     eprintln!("[router] row0 ids seq=2 {:?} vs seq=1 {:?}", &i2[..k_top], &i1[..k_top]);
     assert_eq!(&i2[..k_top], &i1[..k_top], "router row0 ids differ");
     assert!(bit_equal(&w2[..k_top], &w1), "router row0 weights not bitwise");
+}
+
+/// f32 trunk attention: row 0 of a 2-row window must equal a 1-row call
+/// bitwise when the arena's extra row is a wild outlier. This is the kernel the
+/// component bisect left as the last unverified family for the M=n anchor.
+#[test]
+fn f32_attention_seq_two_row0_matches_seq_one() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (nq, nkv, hd) = (24usize, 8usize, 128usize);
+    let ctx = 20usize;
+    let kv_len = ctx + 2;
+    let d_rel = 16usize;
+    let extent = 1024usize;
+    let mut seed = 0xA77Eu64;
+    let q: Vec<f32> = (0..2 * nq * hd).map(|_| rand_f32(&mut seed)).collect();
+    // Row 20 = "anchor's own KV"; row 21 = outlier so a leak is unmistakable.
+    let mut k: Vec<f32> = (0..(ctx + 1) * nkv * hd).map(|_| rand_f32(&mut seed)).collect();
+    let mut v: Vec<f32> = (0..(ctx + 1) * nkv * hd).map(|_| rand_f32(&mut seed)).collect();
+    k.extend((0..nkv * hd).map(|_| 50.0f32));
+    v.extend((0..nkv * hd).map(|_| 50.0f32));
+    let rel_q: Vec<f32> = (0..2 * nq * d_rel).map(|_| rand_f32(&mut seed)).collect();
+    let rel_proj: Vec<f32> = (0..extent * d_rel).map(|_| rand_f32(&mut seed)).collect();
+    let sinks: Vec<f32> = (0..2 * nq).map(|_| rand_f32(&mut seed)).collect();
+    let f32ty = DType {
+        arith: grim_tensor::ArithType::F32,
+        storage: Storage::Native,
+    };
+    let up = |v: &[f32]| {
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        MemoryOps::from_cpu_bytes(&dev, bytes, &Shape::new(vec![v.len()]), f32ty.clone())
+            .expect("upload")
+    };
+    let q_dev = up(&q);
+    let k_dev = up(&k);
+    let v_dev = up(&v);
+    let rq_dev = up(&rel_q);
+    let rp_dev = up(&rel_proj);
+    let sk_dev = up(&sinks);
+
+    // seq=2: rows 0,1 at positions ctx, ctx+1; arena holds ctx+2 rows.
+    let (o2, h2) = dev
+        .qkv_attention_inkling2_f32(
+            q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
+            Some(rq_dev.as_ref()), Some(rp_dev.as_ref()), Some(sk_dev.as_ref()),
+            nkv, kv_len, ctx as u32, None, d_rel, extent,
+            &Shape::new(vec![2, nq, hd]),
+        )
+        .expect("attn seq=2");
+    h2.synchronize().expect("sync");
+    let o2v = o2.to_cpu_vec_f32().expect("o2");
+
+    // seq=1: same row 0, arena length ctx+1 (the outlier row is simply absent).
+    let (o1, h1) = dev
+        .qkv_attention_inkling2_f32(
+            q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
+            Some(rq_dev.as_ref()), Some(rp_dev.as_ref()), Some(sk_dev.as_ref()),
+            nkv, ctx + 1, ctx as u32, None, d_rel, extent,
+            &Shape::new(vec![1, nq, hd]),
+        )
+        .expect("attn seq=1");
+    h1.synchronize().expect("sync");
+    let o1v = o1.to_cpu_vec_f32().expect("o1");
+
+    let row0 = &o2v[..nq * hd];
+    let md = row0.iter().zip(&o1v).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    eprintln!("[f32attn] row0 seq=2 (arena+outlier) vs seq=1: max|d| = {md:.3e}");
+    assert!(bit_equal(row0, &o1v), "f32 attention row0 not bitwise ({md})");
 }
