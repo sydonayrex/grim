@@ -283,3 +283,60 @@ fn fallback_layer_schedule_follows_the_interval() {
     assert_eq!(cfg.layer_types[3], "full_attention");
     assert_eq!(cfg.layer_types[0], "linear_attention");
 }
+
+// ---- Qwen4-35B-A3B: same architecture family, smaller geometry -------------
+
+/// The Qwen4-35B-A3B checkpoint, when it is on disk. Its header has 41 blocks:
+/// 40 trunk layers plus one MTP block (nextn_predict_layers = 1).
+fn lookup_qwen4_moe() -> Option<GgufLookup> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+    if !path.exists() {
+        return None;
+    }
+    let path = path.to_str().expect("utf-8 path");
+    let provider = grim_format::tprov::GgufProvider::open(path).expect("open checkpoint");
+    Some(GgufLookup(Box::leak(Box::new(provider))))
+}
+
+#[test]
+fn config_from_qwen4_moe_checkpoint_matches_its_header() {
+    let Some(m) = lookup_qwen4_moe() else {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    };
+    let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&m);
+
+    // block_count is 41 because it includes the MTP block; the trunk is 40.
+    assert_eq!(cfg.num_layers, 40, "trunk layers = block_count - nextn");
+    assert_eq!(cfg.nextn_layers, 1, "MTP blocks");
+    assert_eq!(cfg.mtp_layer_index(), Some(40), "MTP block sits after the trunk");
+    assert_eq!(cfg.layer_types.len(), 40, "layer_types covers the trunk only");
+    assert_eq!(cfg.hidden_size, 2048, "embedding_length");
+    assert_eq!(cfg.num_heads, 16, "attention.head_count");
+    assert_eq!(cfg.num_kv_heads, 2, "attention.head_count_kv");
+    assert_eq!(cfg.head_dim, 256, "attention.key_length");
+    assert_eq!(cfg.num_experts, 256, "expert_count");
+    assert_eq!(cfg.num_experts_per_tok, 8, "expert_used_count");
+    assert_eq!(cfg.intermediate_size, 512, "expert_feed_forward_length");
+    assert_eq!(cfg.shared_expert_intermediate_size, Some(512));
+    assert_eq!(cfg.hc_count, 4, "hyper_connection.count");
+    assert_eq!(cfg.hc_lowrank, 256, "hyper_connection.low_rank");
+    assert_eq!(cfg.ssm_d_state, 128);
+    assert_eq!(cfg.ssm_n_group, 16);
+    assert_eq!(cfg.ssm_dt_rank, 32);
+    assert_eq!(cfg.ssm_d_inner, 4096);
+    assert_eq!(cfg.indexer_n_heads, 4);
+    assert_eq!(cfg.indexer_key_length, 128);
+    assert_eq!(cfg.indexer_top_k, 2048);
+    assert_eq!(cfg.ngram_dim, Some(128), "PLE head width");
+    assert_eq!(cfg.ple_layer_ids, vec![1], "0-based PLE layer");
+    assert_eq!(cfg.mrope_section, [11, 11, 10, 0]);
+    assert!(
+        (cfg.partial_rotary_factor - 0.25).abs() < 1e-6,
+        "64 of 256 rotary dims, got {}",
+        cfg.partial_rotary_factor
+    );
+    assert_eq!(cfg.max_seq_len, 1048576, "context_length");
+    assert_eq!(cfg.vocab_size, 248320);
+}
