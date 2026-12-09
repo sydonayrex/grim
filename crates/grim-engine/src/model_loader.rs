@@ -3532,7 +3532,9 @@ fn load_model_with_providers(
             model_arch = ModelArchitecture::SmolLm2;
         }
     }
-    let mut hparams = HyperparameterExtractor::extract(model_arch, &lookup);
+    // Key the metadata by the string this file declares: it is authoritative
+    // for the `{arch}.*` prefix and may differ from the canonical name.
+    let mut hparams = HyperparameterExtractor::extract_declared(arch_str, model_arch, &lookup);
     // Non-YaRN rope scaling folds into an effective theta (see
     // `effective_rope_theta`); YaRN rides `parse_yarn_scaling_gguf` unchanged.
     hparams.rope_theta = effective_rope_theta_gguf(&lookup, hparams.rope_theta, hparams.head_dim);
