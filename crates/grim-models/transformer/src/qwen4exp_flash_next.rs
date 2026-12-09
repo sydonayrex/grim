@@ -1522,19 +1522,14 @@ impl Qwen38MoeBlock {
         for s in 0..seq_len {
             let (topk_ids, weights) = probe::span(ProbeStage::Router, || {
                 let row = &logits_vec[s * num_exp..(s + 1) * num_exp];
-                let mut indexed: Vec<(usize, f32)> = row.iter().cloned().enumerate().collect();
-                indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                let k = self.num_experts_per_tok.min(num_exp);
-                let topk = &indexed[..k];
-
-                let max_l = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let denom: f32 = row.iter().map(|l| (l - max_l).exp()).sum::<f32>() + 1e-12;
-                let weights: Vec<f32> = topk
-                    .iter()
-                    .map(|(_, l)| ((l - max_l).exp() / denom) * self.routed_scaling_factor)
-                    .collect();
-                let ids: Vec<usize> = topk.iter().map(|(id, _)| *id).collect();
-                (ids, weights)
+                // One routing implementation: softmax over all experts, top-k,
+                // renormalize, scale. An inline copy here once skipped the
+                // renormalization, so prefill and decode disagreed.
+                crate::qwen4exp_moe_device::route_row_host(
+                    row,
+                    self.num_experts_per_tok,
+                    self.routed_scaling_factor,
+                )
             });
 
             probe::span(ProbeStage::ExpertStage, || -> Result<()> {
@@ -2170,8 +2165,12 @@ impl Qwen38FlashNextBlock {
         cfg: &Qwen38FlashNextConfig,
         gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
         qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
     ) -> Result<Tensor> {
-        self.forward_with_dev_gdn(x, positions, cfg, gdn_cache, None, None, qsa_keys)
+        self.forward_with_dev_gdn(
+            x, positions, cfg, gdn_cache, None, None, qsa_keys, kv_k, kv_v,
+        )
     }
 
     pub fn forward_with_dev_gdn(
@@ -2183,6 +2182,8 @@ impl Qwen38FlashNextBlock {
         dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
         decode_graph: Option<&mut Option<crate::qwen4exp_decode_graph::FlashDecodeGraphState>>,
         qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
     ) -> Result<Tensor> {
         self.forward_with_dev_gdn_and_loras(
             x,
@@ -2192,6 +2193,8 @@ impl Qwen38FlashNextBlock {
             dev_gdn_cache,
             decode_graph,
             qsa_keys,
+            kv_k,
+            kv_v,
             None,
         )
     }
@@ -2206,6 +2209,8 @@ impl Qwen38FlashNextBlock {
         dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
         decode_graph: Option<&mut Option<crate::qwen4exp_decode_graph::FlashDecodeGraphState>>,
         qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
         pass_loras: Option<&grim_loops::LayerLoraBank>,
     ) -> Result<Tensor> {
         let seq_len = x.shape().dims()[0];
@@ -2635,6 +2640,17 @@ impl Qwen38FlashNextBlock {
                 let q_rope = rope_ext(&q, *num_heads)?;
                 let k_rope = rope_ext(&k, *num_kv_heads)?;
 
+                // K/V history: without it a decode step attends to the current
+                // token alone. Host-resident f32 for now (a device/quantized
+                // cache is a later optimization).
+                let kv_row = (*num_kv_heads * *head_dim).max(1);
+                let k_cur = k_rope.to_vec_f32()?;
+                let v_cur = v.to_vec_f32()?;
+                kv_k.extend_from_slice(&k_cur);
+                kv_v.extend_from_slice(&v_cur);
+                let kv_len = kv_k.len() / kv_row;
+                let has_history = kv_len > seq_len;
+
                 // --- Qwen Sparse Attention indexer (plan 4d) ---
                 //
                 // The indexer runs on the K/V history this layer is about to
@@ -2772,9 +2788,8 @@ impl Qwen38FlashNextBlock {
                         // selection to that length. `k` is [S, n_kv * head_dim]
                         // and is available here, before the host materialization.
                         let sel = crate::qwen4exp_qsa::top_k_cells(&cells, qcfg.select_width(n_kv));
-                        let kv_stride = (*num_kv_heads * *head_dim).max(1);
-                        let k_elems = k.shape().elem_count();
-                        let kv_len = (k_elems / kv_stride).max(1);
+                        // The mask spans the ATTENTION kv cells, which with a
+                        // K/V history is the whole history, not this chunk.
                         let sel = sel.into_iter().filter(|c| *c < kv_len).collect::<Vec<_>>();
                         let mask = crate::qwen4exp_qsa::build_top_k_mask(kv_len, &sel, None)?;
                         Some((mask, sel))
@@ -2822,7 +2837,40 @@ impl Qwen38FlashNextBlock {
                 //
                 // So: when a mask exists, the masked path is the path. The
                 // kernel is only eligible for a dense step.
-                let attn_tensor = if let Some(t) = dev_qsa_out {
+                let attn_tensor = if has_history {
+                    // Decode over the cached history: the single-row mask path
+                    // is the one that accepts kv_len != seq_len. The device
+                    // gather and the fused kernel both assume the K/V they see
+                    // is this chunk, so they are skipped until they take a
+                    // history offset.
+                    let q_heads = q_rope.to_vec_f32()?;
+                    let keep: Vec<f32> = match qsa_keep.as_ref() {
+                        Some((keep, _)) => keep.clone(),
+                        None => vec![0.0; kv_len],
+                    };
+                    let out = crate::qwen4exp_qsa::masked_gqa_attention(
+                        &q_heads,
+                        kv_k,
+                        kv_v,
+                        *num_heads,
+                        *num_kv_heads,
+                        *head_dim,
+                        seq_len,
+                        kv_len,
+                        kv_len.saturating_sub(seq_len),
+                        &keep,
+                    )?;
+                    let host = cpu_tensor(out, out_shape.clone());
+                    if *x.device() == Device::Cpu {
+                        host
+                    } else {
+                        probe::record_h2d(
+                            ProbeStage::Qsa,
+                            host.shape().elem_count() * std::mem::size_of::<f32>(),
+                        );
+                        grim_nn::modules::move_to_device(&host, x.device())?
+                    }
+                } else if let Some(t) = dev_qsa_out {
                     t
                 } else {
                     match dev.qkv_attention(
@@ -3175,11 +3223,12 @@ pub struct Qwen38NgramEmbedding {
 }
 
 impl Qwen38NgramEmbedding {
-    /// Performs N-gram lookup and projection for a sequence of tokens.
-    /// # Contract * `tokens.len() == seq_len`.
-    pub fn lookup(&self, tokens: &[u32]) -> Result<Tensor> {
-        let seq_len = tokens.len();
-        if seq_len == 0 {
+    /// Gathers n-gram rows for the last `seq_len` tokens of `tokens`.
+    ///
+    /// `tokens` may carry cached context before the current chunk (so the
+    /// hash can see the past); rows are returned only for the chunk itself.
+    pub fn lookup(&self, tokens: &[u32], seq_len: usize) -> Result<Tensor> {
+        if seq_len == 0 || tokens.is_empty() {
             return Ok(cpu_tensor(
                 vec![],
                 grim_tensor::Shape::new(vec![0, self.hidden_size]),
@@ -3200,15 +3249,25 @@ impl Qwen38NgramEmbedding {
         let mut gathered_ngram = vec![0.0f32; seq_len * row_dim];
 
         let n_prev = self.addressing.ngram_size - 1;
-        for i in 0..seq_len {
+        // `tokens` may carry cached context before this chunk; rows are only
+        // returned for the last `seq_len` positions.
+        let start = tokens.len().saturating_sub(seq_len);
+        for i in start..tokens.len() {
+            let out_i = i - start;
+            // Context is the PAST (HF `_shift_right_ignore_eos`), oldest first:
+            // prev[0] = t - n_prev ... prev[n_prev-1] = t - 1.
             let prev: Vec<Option<u32>> = (0..n_prev)
-                .map(|j| tokens.get(i + 1 + j).copied())
+                .map(|j| {
+                    i.checked_sub(n_prev - j)
+                        .and_then(|idx| tokens.get(idx))
+                        .copied()
+                })
                 .collect();
             let ctx = self.addressing.context_at(tokens[i], &prev);
             let rows = self.addressing.rows_for_context(&ctx);
             for (h, &row) in rows.iter().enumerate() {
                 let src = row as usize * self.ngram_dim;
-                let dst = i * row_dim + h * self.ngram_dim;
+                let dst = out_i * row_dim + h * self.ngram_dim;
                 if let Some(ref sp) = self.spill {
                     let row_vec = sp.lookup(row)?;
                     let end = dst + self.ngram_dim;
@@ -3431,6 +3490,16 @@ pub struct Qwen38GdnSession {
     pub qsa_keys: Vec<Vec<f32>>,
     /// Dilated short-conv history per PLE layer (`ple_layer_ids`), otherwise empty.
     pub ple_conv: Vec<Vec<f32>>,
+    /// K/V history per layer for full attention, flat `[kv_len, n_kv * head_dim]`.
+    ///
+    /// Without it a decode step attends to the current token alone. Host-resident
+    /// and f32 for now: 10 full-attention layers at 1M tokens is ~40 GB, so a
+    /// device/quantized cache is a later optimization.
+    pub kv_k: Vec<Vec<f32>>,
+    pub kv_v: Vec<Vec<f32>>,
+    /// Last `ngram_size - 1` token ids seen, for PLE hashing across calls
+    /// (EOS-initialized; HF keeps the same history in its conv-state slot 2).
+    pub ngram_ctx: Vec<u32>,
 }
 
 impl Qwen38GdnSession {
@@ -3445,6 +3514,10 @@ impl Qwen38GdnSession {
         }
         if self.ple_conv.len() < layers.len() {
             self.ple_conv.resize(layers.len(), Vec::new());
+        }
+        if self.kv_k.len() < layers.len() {
+            self.kv_k.resize(layers.len(), Vec::new());
+            self.kv_v.resize(layers.len(), Vec::new());
         }
         for (i, layer) in layers.iter().enumerate() {
             if !self.caches[i].ssm_state.is_empty() {
@@ -3478,6 +3551,10 @@ impl Qwen38GdnSession {
         }
         if self.qsa_keys.len() < total {
             self.qsa_keys.resize(total, Vec::new());
+        }
+        if self.kv_k.len() < total {
+            self.kv_k.resize(total, Vec::new());
+            self.kv_v.resize(total, Vec::new());
         }
         for (slot, &phys) in slot_to_physical.iter().enumerate() {
             if !self.caches[slot].ssm_state.is_empty() {
@@ -4050,6 +4127,16 @@ impl grim_loops::LoopableBackbone for Qwen38FlashNext {
                 "qwen38_flash_next: missing qsa_keys slot {cache_slot}"
             ))
         })?;
+        let kv_k = gdn_state.kv_k.get_mut(cache_slot).ok_or_else(|| {
+            grim_core::error::Error::Backend(format!(
+                "qwen38_flash_next: missing kv slot {cache_slot}"
+            ))
+        })?;
+        let kv_v = gdn_state.kv_v.get_mut(cache_slot).ok_or_else(|| {
+            grim_core::error::Error::Backend(format!(
+                "qwen38_flash_next: missing kv slot {cache_slot}"
+            ))
+        })?;
         let out = self.layers[phys_layer].forward_with_dev_gdn_and_loras(
             h,
             positions,
@@ -4058,6 +4145,8 @@ impl grim_loops::LoopableBackbone for Qwen38FlashNext {
             dev_cache,
             None,
             keys,
+            kv_k,
+            kv_v,
             pass_loras,
         )?;
         session.set_model_state(Box::new(gdn_state));
@@ -4132,7 +4221,7 @@ impl CausalLm for Qwen38FlashNext {
             // Legacy narrow path: PLE has no hyper-connection streams to gate,
             // so its n-gram block is added to the input embedding when the
             // widths agree (reference geometry: n_heads * head_dim == hidden).
-            let ngram_h = ngram_emb.lookup(&ids_u32)?;
+            let ngram_h = ngram_emb.lookup(&ids_u32, seq_len)?;
             if ngram_h.shape().dims().last() == Some(&self.cfg.hidden_size) {
                 let ngram_h = grim_nn::modules::move_to_device(&ngram_h, h.device())?;
                 h = grim_nn::modules::add_on_device(&h, &ngram_h)?;
@@ -4156,13 +4245,21 @@ impl CausalLm for Qwen38FlashNext {
             if gdn_state.qsa_keys.len() < self.layers.len() {
                 gdn_state.qsa_keys.resize(self.layers.len(), Vec::new());
             }
+            // PLE hashes the past n-gram_size-1 tokens, so keep them across
+            // calls: a decode step must see the tokens before it.
+            let n_prev = self.cfg.ngram_size.saturating_sub(1);
+            if gdn_state.ngram_ctx.len() != n_prev {
+                gdn_state.ngram_ctx = vec![self.cfg.ple_eos_token_id; n_prev];
+            }
+            let mut ngram_hist = gdn_state.ngram_ctx.clone();
+            ngram_hist.extend_from_slice(&ids_u32);
             for (i, layer) in self.layers.iter().enumerate() {
                 // PLE injects n-gram features into the wide stream before this
                 // layer's attention (HF `Qwen4MoeTextDecoderLayer`).
                 if wide_stream {
                     if let Some((_, ple)) = self.ple_layers.iter().find(|(idx, _)| *idx == i) {
                         if let Some(ngram_emb) = self.ngram_embeddings.as_ref() {
-                            let emb = ngram_emb.lookup(&ids_u32)?;
+                            let emb = ngram_emb.lookup(&ngram_hist, ids_u32.len())?;
                             let ple_out = ple.forward(&h, &emb, &mut gdn_state.ple_conv[i])?;
                             h = grim_nn::modules::add_on_device(&h, &ple_out)?;
                         }
@@ -4174,6 +4271,8 @@ impl CausalLm for Qwen38FlashNext {
                     .expect("ensure() sized one cache per layer");
                 let dev_cache = gdn_state.device_caches.get_mut(i);
                 let keys = gdn_state.qsa_keys.get_mut(i).expect("qsa_keys sized above");
+                let kv_k = gdn_state.kv_k.get_mut(i).expect("kv sized above");
+                let kv_v = gdn_state.kv_v.get_mut(i).expect("kv sized above");
                 h = layer.forward_with_dev_gdn(
                     &h,
                     &pos_u32,
@@ -4182,8 +4281,12 @@ impl CausalLm for Qwen38FlashNext {
                     dev_cache,
                     Some(&mut gdn_state.decode_graph),
                     keys,
+                    kv_k,
+                    kv_v,
                 )?;
             }
+            gdn_state.ngram_ctx =
+                ngram_hist[ngram_hist.len().saturating_sub(n_prev)..].to_vec();
             session.set_model_state(Box::new(gdn_state));
         }
 

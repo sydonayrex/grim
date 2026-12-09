@@ -389,10 +389,6 @@ fn cpu_leg_sparse_forward_is_finite_and_on_the_host() {
 }
 
 #[test]
-#[ignore = "blocked on a full-attention KV cache: without one, decode attends to the \
-            current token only (kv_len == 1), so the QSA mask cannot restrict anything \
-            and sparse == dense by construction. Re-enable when Qwen38Attention::Full \
-            reads a K/V history."]
 fn cpu_leg_sparse_and_dense_differ() {
     // The gate must be observable on any device: forcing dense has to change
     // the numbers, otherwise the indexer mask is not being applied anywhere.
