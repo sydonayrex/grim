@@ -1,0 +1,273 @@
+//! `grim bench --mode decode` - greedy decode benchmark with speculative metrics.
+//!
+//! One report per prompt: TTFT (prefill -> first token), decode tok/s, per-step
+//! wall percentiles and the wrapper's `SpecStats` delta over the run. The token
+//! hash pins losslessness: MTP off vs on must print the same `output_sha256`.
+//!
+//! This module is deliberately self-contained (no `crate::` references to other
+//! binary modules) so `tests/bench_decode_report.rs` can include it by path
+//! without touching the library root. The integration test exercises only part
+//! of it, hence the file-level dead-code allowance.
+#![allow(dead_code)]
+
+use std::time::Instant;
+
+use grim_core::error::{Error, Result};
+use grim_core::model::CausalLm;
+use grim_core::spec_stats::SpecStats;
+use grim_tensor::{CoreTensorOps as _, Device, Shape, Tensor};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Number of draft positions `SpecStats` tracks (matches `[u64; 8]`).
+pub const ACCEPT_POSITIONS: usize = 8;
+
+/// One prompt's decode-bench result. JSON is the baseline artifact format.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DecodeBenchReport {
+    pub model: String,
+    pub mtp_mode: String,
+    pub depth: usize,
+    pub ctx_tokens: usize,
+    pub new_tokens: usize,
+    pub ttft_ms: f64,
+    pub decode_tok_s: f64,
+    pub step_ms_p50: f64,
+    pub step_ms_p95: f64,
+    pub mean_accepted_per_step: Option<f64>,
+    pub accept_rate_at: Vec<f64>,
+    pub output_sha256: String,
+}
+
+impl DecodeBenchReport {
+    /// sha256 hex of the little-endian u32 bytes of the emitted tokens.
+    pub fn hash_tokens(tokens: &[u32]) -> String {
+        let mut hasher = Sha256::new();
+        for t in tokens {
+            hasher.update(t.to_le_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// Canned report for the CPU tests (no model needed).
+    pub fn for_test(tokens: Vec<u32>) -> Self {
+        Self {
+            model: "test".into(),
+            mtp_mode: "off".into(),
+            depth: 0,
+            ctx_tokens: 3,
+            new_tokens: tokens.len(),
+            ttft_ms: 1.0,
+            decode_tok_s: 2.0,
+            step_ms_p50: 1.0,
+            step_ms_p95: 1.0,
+            mean_accepted_per_step: None,
+            accept_rate_at: vec![0.0; ACCEPT_POSITIONS],
+            output_sha256: Self::hash_tokens(&tokens),
+        }
+    }
+}
+
+/// Nearest-rank p50/p95 of the sample set. Empty -> `(0.0, 0.0)`, so a
+/// single-token run never divides by zero or reports NaN.
+pub fn percentiles(mut v: Vec<f64>) -> (f64, f64) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let pick = |p: f64| -> f64 {
+        let idx = (((v.len() as f64) * p) as usize).clamp(1, v.len()) - 1;
+        v[idx]
+    };
+    (pick(0.50), pick(0.95))
+}
+
+/// Argmax over the last `width`-sized row of a flat logits buffer. Ties keep the
+/// first (lowest) index, matching a strict-`>` scan. Empty input -> token 0.
+pub fn argmax_last_row(flat: &[f32], width: usize) -> u32 {
+    if flat.is_empty() || width == 0 {
+        return 0;
+    }
+    let start = flat.len().saturating_sub(width);
+    let row = &flat[start..];
+    let mut best = 0usize;
+    for (i, &v) in row.iter().enumerate() {
+        if v > row[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+fn mtp_mode_label() -> String {
+    std::env::var("GRIM_MTP").unwrap_or_else(|_| "off".into())
+}
+
+fn mtp_depth_label(mode: &str) -> usize {
+    if let Ok(v) = std::env::var("GRIM_MTP_DEPTH") {
+        if let Ok(n) = v.parse() {
+            return n;
+        }
+    }
+    if mode == "off" || mode.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+/// Builds a `[1, len]` f32 token/position tensor the way `run.rs` does: host
+/// storage tagged with the model's device so the backend can stage it.
+fn ids_tensor(ids: &[u32], device: &Device) -> Result<Tensor> {
+    let data: Vec<f32> = ids.iter().map(|&t| t as f32).collect();
+    let shape = Shape::new(vec![1, ids.len()]);
+    let storage = grim_backend_cpu::CpuDevice::new().from_cpu(
+        &data,
+        &shape,
+        grim_tensor::dtype::DType::F32,
+    )?;
+    Ok(Tensor::new(
+        std::sync::Arc::from(storage),
+        shape,
+        grim_tensor::dtype::DType::F32,
+        grim_tensor::dtype::QuantProvenance::default(),
+        device.clone(),
+    ))
+}
+
+/// Step-edge barrier. Reading the logits to host already drains the queue for
+/// every kernel feeding the output; on ROCm also synchronize explicitly so
+/// side-stream work is charged to the step, not to the next one.
+fn sync_step_edge(device: &Device) {
+    #[cfg(feature = "rocm")]
+    if let Device::Rocm(ord) = device {
+        grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+    }
+    let _ = device;
+}
+
+/// Per-prompt `SpecStats` delta. The wrapper's counters are cumulative for the
+/// whole model instance, so each report subtracts the snapshot taken before its
+/// prompt. Returns `(mean_accepted_per_step, accept_rate_at)`.
+fn stats_delta(before: &SpecStats, after: &SpecStats) -> (Option<f64>, Vec<f64>) {
+    let steps = after.steps.saturating_sub(before.steps);
+    let accepted = after.accepted.saturating_sub(before.accepted);
+    let mean = if steps > 0 {
+        Some(accepted as f64 / steps as f64)
+    } else {
+        None
+    };
+    let mut rates = Vec::with_capacity(after.drafted_at.len());
+    for pos in 0..after.drafted_at.len() {
+        let drafted = after.drafted_at[pos].saturating_sub(before.drafted_at[pos]);
+        let accepted = after.accepted_at[pos].saturating_sub(before.accepted_at[pos]);
+        rates.push(if drafted > 0 {
+            accepted as f64 / drafted as f64
+        } else {
+            0.0
+        });
+    }
+    (mean, rates)
+}
+
+/// Greedy decode `max_new` tokens for each prompt and report per-prompt timings
+/// plus the spec-stats delta. `max_new == 0` returns a zero report without
+/// touching the model.
+pub fn run_decode_bench(
+    model: &dyn CausalLm,
+    prompt_ids: &[Vec<u32>],
+    max_new: usize,
+) -> Result<Vec<DecodeBenchReport>> {
+    let mtp_mode = mtp_mode_label();
+    let depth = mtp_depth_label(&mtp_mode);
+    let mut reports = Vec::with_capacity(prompt_ids.len());
+    for prompt in prompt_ids {
+        if prompt.is_empty() {
+            return Err(Error::Config("decode bench: empty prompt".into()));
+        }
+        if max_new == 0 {
+            reports.push(DecodeBenchReport {
+                model: model.config().name().to_string(),
+                mtp_mode: mtp_mode.clone(),
+                depth,
+                ctx_tokens: prompt.len(),
+                new_tokens: 0,
+                ttft_ms: 0.0,
+                decode_tok_s: 0.0,
+                step_ms_p50: 0.0,
+                step_ms_p95: 0.0,
+                mean_accepted_per_step: None,
+                accept_rate_at: Vec::new(),
+                output_sha256: DecodeBenchReport::hash_tokens(&[]),
+            });
+            continue;
+        }
+
+        let stats_before = model.spec_stats().unwrap_or_default();
+        let mut session = model.new_session();
+        session.set_sampling_greedy(true);
+
+        // Prefill: prompt -> logits for the whole prompt, last row = first token.
+        let inp = ids_tensor(prompt, model.device())?;
+        let positions: Vec<u32> = (0..prompt.len() as u32).collect();
+        let pos = ids_tensor(&positions, model.device())?;
+        let t0 = Instant::now();
+        let logits = model.forward(&mut *session, &inp, &pos, &[])?;
+        let flat = logits.to_vec_f32()?; // D2H read = prefill barrier
+        sync_step_edge(model.device());
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let vocab = logits
+            .shape()
+            .dims()
+            .last()
+            .copied()
+            .unwrap_or(flat.len())
+            .max(1);
+        let mut out = vec![argmax_last_row(&flat, vocab)];
+
+        // Decode: one token per forward until max_new tokens exist.
+        let mut step_ms = Vec::with_capacity(max_new.saturating_sub(1));
+        let mut pos_next = prompt.len() as u32;
+        while out.len() < max_new {
+            let tok = *out.last().unwrap();
+            let inp = ids_tensor(&[tok], model.device())?;
+            let pos = ids_tensor(&[pos_next], model.device())?;
+            let t0 = Instant::now();
+            let logits = model.forward(&mut *session, &inp, &pos, &[])?;
+            let flat = logits.to_vec_f32()?; // step-edge barrier
+            sync_step_edge(model.device());
+            step_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            pos_next += 1;
+            out.push(argmax_last_row(&flat, vocab));
+        }
+
+        let stats_after = model.spec_stats().unwrap_or_default();
+        let (mean_accepted_per_step, accept_rate_at) = if model.spec_stats().is_some() {
+            stats_delta(&stats_before, &stats_after)
+        } else {
+            (None, Vec::new())
+        };
+        let step_secs: f64 = step_ms.iter().sum::<f64>() / 1000.0;
+        let decode_tok_s = if step_secs > 0.0 {
+            step_ms.len() as f64 / step_secs
+        } else {
+            0.0
+        };
+        let (step_ms_p50, step_ms_p95) = percentiles(step_ms);
+        reports.push(DecodeBenchReport {
+            model: model.config().name().to_string(),
+            mtp_mode: mtp_mode.clone(),
+            depth,
+            ctx_tokens: prompt.len(),
+            new_tokens: out.len(),
+            ttft_ms,
+            decode_tok_s,
+            step_ms_p50,
+            step_ms_p95,
+            mean_accepted_per_step,
+            accept_rate_at,
+            output_sha256: DecodeBenchReport::hash_tokens(&out),
+        });
+    }
+    Ok(reports)
+}

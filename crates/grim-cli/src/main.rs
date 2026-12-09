@@ -27,6 +27,7 @@ pub mod adapter;
 pub mod arch_plugin;
 pub mod baseline;
 pub mod bench;
+pub mod bench_decode;
 pub mod calibrate_channels;
 pub mod catalog;
 pub mod client;
@@ -431,8 +432,9 @@ enum Commands {
         /// a small random Llama is used for smoke testing.
         #[arg(short, long)]
         model: Option<String>,
-        /// Bench mode: 'local' (default) or 'serve' (load-test a running
-        /// server's /v1/chat/completions endpoint; §WI-E2).
+        /// Bench mode: 'local' (default), 'serve' (load-test a running
+        /// server's /v1/chat/completions endpoint; §WI-E2) or 'decode'
+        /// (greedy decode with spec metrics + token hash).
         #[arg(long, default_value = "local")]
         mode: String,
         /// Server port for serve mode.
@@ -441,6 +443,12 @@ enum Commands {
         /// Duration in seconds for serve mode.
         #[arg(long, default_value_t = 60)]
         duration: u64,
+        /// Decode-bench prompt: text, or comma-separated token ids. Repeatable.
+        #[arg(long)]
+        prompt: Vec<String>,
+        /// Write the decode-bench JSON report here (it is also printed).
+        #[arg(long)]
+        output: Option<String>,
     },
     /// Evaluate model on benchmark datasets (PPL, GSM8k).
     Eval {
@@ -1763,8 +1771,20 @@ async fn main() -> Result<()> {
             mode,
             port,
             duration,
+            prompt,
+            output,
         } => {
-            bench::cmd_bench(tokens, concurrency, model.as_deref(), &mode, port, duration).await?;
+            bench::cmd_bench(
+                tokens,
+                concurrency,
+                model.as_deref(),
+                &mode,
+                port,
+                duration,
+                &prompt,
+                output.as_deref(),
+            )
+            .await?;
         }
         Commands::Eval {
             model,
