@@ -678,14 +678,16 @@ impl QuantOps for RocmDevice {
                     // out_storage is written by the lane GEMV.
                 } else if q6k_dot4_ok
                     && (is_rdna2 || is_rdna34)
-                    // Verify window (Depth=2/3): the launcher already selects
-                    // rows_r2 at m=2 and rows_r4 at m>=3, but this gate used to
-                    // stop at m==1, stranding m=2..8 on the WMMA fallback
-                    // (measured: Q6K m=2 29 GB/s via WMMA vs the dot4 ladder).
-                    // The LM head stays m==1: its f32act arm is the exact-act
-                    // path and must not run for the wider window.
-                    && (m == 1
-                        || (m <= 8 && crate::device::quant::kquant_dot4_ok_for(n)))
+                    // Verify window (m<=8) allowed: the launcher now serves
+                    // m=1..8 with the SAME per-row kernel as m=1 (grid.y=m,
+                    // independent CTAs), which is bitwise identical by
+                    // construction - the property tests/mtp_window_kernel_parity.rs
+                    // requires for lossless MTP. The weight-sharing rows/multi
+                    // arms (which round differently) are opt-in via
+                    // GRIM_MTP_WINDOW_MULTI=1. The LM head keeps its exact
+                    // f32act arm: only the kquant_dot4_ok_for(n) body path is
+                    // widened here.
+                    && (m == 1 || (m <= 8 && crate::device::quant::kquant_dot4_ok_for(n)))
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()

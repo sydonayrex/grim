@@ -4497,6 +4497,27 @@ impl RocmDevice {
                 Ok("0" | "false" | "off")
             )
         });
+        // BITWISE MTP WINDOW (default): m=1..8 all run the m=1 kernel with
+        // grid.y = m (independent per-row CTAs, identical code), because
+        // tests/mtp_window_kernel_parity.rs requires M=2 row A to be bitwise
+        // equal to a standalone M=1 call for lossless MTP. rows_r4/rows_r2
+        // round differently (measured Q5K max 1.5e-5). Opt into them with
+        // GRIM_MTP_WINDOW_MULTI=1.
+        let window_multi = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 1 && m <= 8 && !window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_for_ab(
+                "grim_dot4_q5k_q81_gemv_4row_u4",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m >= 16 && self.gpu_target.starts_with("gfx12") && k % 256 == 0 {
             return self.launch_mmq_wmma_iu8_m16n64_named(
                 "grim_mmq_q5k_q81_wmma_iu8_m16n64",
@@ -5333,7 +5354,11 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        let window_multi = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 2 && m <= 8 && window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             return self.launch_dot4_4row_u4_multi_for_ab(
                 "grim_dot4_q6k_q81_gemv_4row_u4_multi",
                 act_q81,
@@ -5344,7 +5369,15 @@ impl RocmDevice {
                 k,
             );
         }
-        if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        if m >= 1 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            // BITWISE MTP WINDOW (default): run the SAME per-row kernel as m=1
+            // with grid.y = m, so each row is an independent CTA executing the
+            // identical code. tests/mtp_window_kernel_parity.rs requires row A
+            // of an M=2 call to equal a standalone M=1 call BITWISE for
+            // lossless MTP; the weight-sharing multi-row arm rounds
+            // differently (measured Q6K max 5.2e-2 vs m=1). The multi arm
+            // above is reached only with GRIM_MTP_WINDOW_MULTI=1 (faster,
+            // not bitwise).
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_q6k_q81_gemv_4row_u4",
                 act_q81,
@@ -5897,15 +5930,17 @@ impl RocmDevice {
             )
         });
 
-        // RDNA4 (gfx12) 3x BF16 hi+lo emulated FP32 WMMA for M >= 8 (up to 2.33x faster than
-        // fp32_mm_tile on cold DRAM, max_diff=4.53e-6).
-        if m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0 {
-            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
-                return self.launch_fp32_wmma12_bf16hilo_for_ab(act_rocm, weight, out, m, n, k);
-            }
-        }
-        // Dedicated M == 1 4-wave-per-row float4 streaming GEMV (0.172 ms / 608.7 GB/s = 95.1% cold-DRAM peak).
-        if m == 1 && k % 4 == 0 {
+        // BITWISE MTP WINDOW (default): m=1..8 all run the m=1 kernel with
+        // grid.y = m - each row is an independent CTA executing identical
+        // code, so an M=2 row is bitwise equal to a standalone M=1 call
+        // (tests/mtp_window_kernel_parity.rs requires exactly that for
+        // lossless MTP). The wmma12/mm-tile arms below round differently
+        // (measured max_diff 4.53e-6). GRIM_MTP_WINDOW_MULTI=1 restores them.
+        let window_multi = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 1 && m <= 8 && !window_multi && k % 4 == 0 {
             if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
                 return self.launch_fp32_gemv_proto_for_ab(
                     "grim_fp32_gemv_4wave_1row",
@@ -5934,6 +5969,13 @@ impl RocmDevice {
                 "grim_fp32_gemv"
             },
             act,
+        // RDNA4 (gfx12) 3x BF16 hi+lo emulated FP32 WMMA for M >= 8 (up to 2.33x faster than
+        // fp32_mm_tile on cold DRAM, max_diff=4.53e-6).
+        if m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0 {
+            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
+                return self.launch_fp32_wmma12_bf16hilo_for_ab(act_rocm, weight, out, m, n, k);
+            }
+        }
             weight,
             out,
             m,
