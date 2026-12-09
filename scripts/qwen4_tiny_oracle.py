@@ -26,6 +26,7 @@ def main() -> None:
     else:
         n_layers, layer_types = 3, ["linear_attention", "linear_attention", "full_attention"]
     ple_ids = [] if os.environ.get("NO_PLE") or variant == "full" else ([1] if variant == "linear" else [2])
+    qsa = bool(os.environ.get("QSA"))
     cfg = Qwen4MoeTextConfig(
         vocab_size=32,
         hidden_size=16,
@@ -65,9 +66,9 @@ def main() -> None:
         },
         indexer_n_heads=2,
         indexer_kv_heads=1,
-        indexer_head_dim=4 if os.environ.get("FULL_ROT") else 2,
-        indexer_budget=32,
-        indexer_compress_ratio=1 if os.environ.get("IDX_R1") else 2,
+        indexer_head_dim=4 if os.environ.get("FULL_ROT") or os.environ.get("IDX4") or qsa else 2,
+        indexer_budget=2 if qsa else 32,
+        indexer_compress_ratio=2 if qsa else (1 if os.environ.get("IDX_R1") else 2),
         output_gate_type="sigmoid",
         norm_topk_prob=True,
         tie_word_embeddings=False,
@@ -113,6 +114,11 @@ def main() -> None:
         captured["wide"] = args[0].detach()
 
     model.model.hyper_connection_mixer.register_forward_pre_hook(pre_hook)
+    idx_mods = [m for n, m in model.named_modules() if n.endswith("indexer")]
+    if idx_mods:
+        def idx_post(_m, _args, out):
+            captured["topk"] = out.detach()
+        idx_mods[0].register_forward_hook(idx_post)
     attn_mods = [m for n, m in model.named_modules() if n.endswith("self_attn")]
     if attn_mods:
         def attn_pre(_m, args):
@@ -168,6 +174,7 @@ def main() -> None:
             "indexer_head_dim": cfg.indexer_head_dim,
             "indexer_budget": cfg.indexer_budget,
             "indexer_compress_ratio": cfg.indexer_compress_ratio,
+            "qsa_enabled": qsa,
             "norm_topk_prob": cfg.norm_topk_prob,
             "output_gate_type": cfg.output_gate_type,
         },
@@ -181,6 +188,7 @@ def main() -> None:
         "wide_hidden": captured["wide"].flatten().tolist(),
         "attn_in": captured["attn_in"].flatten().tolist() if "attn_in" in captured else [],
         "attn_out": captured["attn_out"].flatten().tolist() if "attn_out" in captured else [],
+        "topk": captured["topk"].tolist() if "topk" in captured else [],
         "tensors": tensors,
     }
     json.dump(payload, sys.stdout)
