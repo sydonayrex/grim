@@ -370,6 +370,8 @@ impl HyperparameterExtractor {
 
         let norm_topk_prob = metadata
             .get_bool(&format!("{arch_name}.expert_weights_norm"))
+            // JSON/HF configs carry a real bool; GGUF carries it as u32.
+            .or_else(|| metadata.get_bool(&format!("{arch_name}.norm_topk_prob")))
             .or_else(|| {
                 metadata
                     .get_u32(&format!("{arch_name}.norm_topk_prob"))
