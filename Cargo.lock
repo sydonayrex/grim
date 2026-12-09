@@ -2630,6 +2630,7 @@ dependencies = [
  "grim-memory",
  "grim-models-mamba",
  "grim-models-transformer",
+ "grim-models-vision",
  "grim-nn",
  "grim-plugin",
  "grim-quant",
