@@ -71,6 +71,8 @@ impl Engine {
         // Task 10.6: attach the GPU rejection-sampling verifier — the
         // wrapper falls back to the CPU loop for non-ROCm targets.
         wrapped.set_gpu_verifier(std::sync::Arc::new(RocmSpeculativeVerifier));
+        // Lane E Task 9: opt-in device-resident greedy accept.
+        install_greedy_verifier(&mut wrapped, &dev);
         let config: Box<dyn ModelConfig> = Box::new(grim_core::config::GenericModelConfig {
             name: id.to_string(),
             modality,
@@ -117,6 +119,8 @@ impl Engine {
         let mut wrapped = SpeculativeCausalLm::with_native_mtp(target, mtp);
         // Task 10.6: GPU rejection-sampling verifier (CPU fallback for non-ROCm).
         wrapped.set_gpu_verifier(std::sync::Arc::new(RocmSpeculativeVerifier));
+        // Lane E Task 9: opt-in device-resident greedy accept.
+        install_greedy_verifier(&mut wrapped, &dev);
         let config: Box<dyn ModelConfig> = Box::new(grim_core::config::GenericModelConfig {
             name: id.to_string(),
             modality,
@@ -332,5 +336,70 @@ impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculat
             accepted_count,
             emitted_tokens,
         })
+    }
+}
+
+// ===== Lane E Task 9: device-resident greedy accept (ROCm) =====
+//
+// Implements `hooks::greedy::GreedyVerifier` with `grim_spec_greedy_accept`:
+// one workgroup per verify row does the argmax and prefix accept on device,
+// and the host waits once (an event behind the async D2H of the result
+// words). Installed only when `GRIM_SPEC_GREEDY_DEVICE` opts in AND the
+// target is RDNA4; otherwise the wrapper's host greedy loop stays in charge.
+
+pub struct RocmGreedyVerifier;
+
+impl grim_speculative::hooks::greedy::GreedyVerifier for RocmGreedyVerifier {
+    fn verify(
+        &self,
+        target_logits: &grim_tensor::Tensor,
+        target_row_offset: usize,
+        vocab: usize,
+        draft: &[u32],
+    ) -> Result<grim_speculative::speculative_wrapper::VerificationOutcome> {
+        let ordinal = match target_logits.device() {
+            grim_tensor::Device::Rocm(o) => *o as usize,
+            other => {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "greedy device verify: non-ROCm target {other:?}"
+                )));
+            }
+        };
+        let dev = grim_backend_rocm::device::roc_device::RocmDevice::shared(ordinal);
+        let storage = grim_backend_rocm::device::util::as_rocm(target_logits.storage().as_ref())?;
+        let (accepted_count, _emitted) =
+            grim_backend_rocm::device::spec_greedy::launch_spec_greedy_accept(
+                &dev,
+                storage,
+                target_row_offset,
+                vocab,
+                draft,
+            )?;
+        Ok(grim_speculative::speculative_wrapper::VerificationOutcome {
+            accepted_count,
+            // The host greedy branch emits no ids (the MTP caller derives the
+            // emitted rows from accepted_count); keep that contract identical.
+            emitted_tokens: Vec::new(),
+        })
+    }
+}
+
+/// Install the device greedy verifier when the opt-in flag is set and the
+/// target device is RDNA4 (the kernel is wave32/gfx12). Default: not
+/// installed, so behavior with flags unset is unchanged.
+fn install_greedy_verifier(wrapped: &mut SpeculativeCausalLm, dev: &grim_tensor::Device) {
+    if !grim_speculative::hooks::greedy::device_greedy_enabled() {
+        return;
+    }
+    let rdna4 = match dev {
+        grim_tensor::Device::Rocm(o) => {
+            grim_backend_rocm::device::roc_device::RocmDevice::shared_if_alive(*o as usize)
+                .map(|d| d.gpu_target_str().starts_with("gfx12"))
+                .unwrap_or(false)
+        }
+        _ => false,
+    };
+    if rdna4 {
+        wrapped.set_greedy_verifier(std::sync::Arc::new(RocmGreedyVerifier));
     }
 }
