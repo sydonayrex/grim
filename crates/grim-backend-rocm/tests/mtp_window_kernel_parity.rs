@@ -654,3 +654,128 @@ fn f32_attention_seq_two_row0_matches_seq_one() {
     eprintln!("[f32attn] row0 seq=2 (arena+outlier) vs seq=1: max|d| = {md:.3e}");
     assert!(bit_equal(row0, &o1v), "f32 attention row0 not bitwise ({md})");
 }
+
+// ── M-window shared weight-read arm (Task 8) ─────────────────────────────────
+
+/// Pack `w` (n rows of k) with grim-quant's own encoder for `qfmt`.
+fn pack_weights(qfmt: QuantFormat, w: &[f32]) -> Vec<u8> {
+    match qfmt {
+        QuantFormat::Q4K => grim_quant::quant_q4k(w).expect("q4k"),
+        QuantFormat::Q5K => grim_quant::quant_q5k(w).expect("q5k"),
+        QuantFormat::Q6K => grim_quant::quant_q6k(w).expect("q6k"),
+        QuantFormat::Iq4Xs => grim_quant::quant_iq4xs(w).expect("iq4xs"),
+        QuantFormat::Iq3S => grim_quant::quant_iq3s(w).expect("iq3s"),
+        other => panic!("no packer wired for {other:?}"),
+    }
+}
+
+/// Run one m-row window call and the same m rows as m separate 1-row calls.
+/// Returns (window rows concatenated, per-row solo results).
+fn run_window_vs_solo(
+    dev: &RocmDevice,
+    qfmt: QuantFormat,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let mut seed = 0x51D0u64;
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let b_bytes = pack_weights(qfmt, &b_f32);
+    let q_dtype = DType {
+        arith: grim_tensor::ArithType::F32,
+        storage: Storage::from(qfmt),
+    };
+    let b_dev = MemoryOps::from_cpu_bytes(dev, &b_bytes, &Shape::new(vec![b_bytes.len()]), q_dtype)
+        .expect("upload weights");
+
+    let acts: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
+
+    let mut solo = Vec::with_capacity(m);
+    for r in 0..m {
+        let a = CoreTensorOps::from_cpu(dev, &acts[r * k..(r + 1) * k], &Shape::new(vec![1, k]), DType::F32)
+            .expect("upload 1-row act");
+        let (c, h) = dev
+            .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+            .expect("m=1 matmul");
+        h.synchronize().expect("sync");
+        solo.push(c.to_cpu_vec_f32().expect("d2h"));
+    }
+
+    let a = CoreTensorOps::from_cpu(dev, &acts, &Shape::new(vec![m, k]), DType::F32)
+        .expect("upload m-row act");
+    let (c, h) = dev
+        .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+        .expect("m-row matmul");
+    h.synchronize().expect("sync");
+    let win = c.to_cpu_vec_f32().expect("d2h");
+    (win, solo)
+}
+
+/// GRIM_MTP_WINDOW_SHARED=1 must serve the M-window with the weight-shared
+/// kernels AND every window row must be bit-equal to the same row as a plain
+/// M=1 decode. Q5_K is deliberately absent: its `_multi` kernel rounds
+/// differently (max 1.5e-5 under GRIM_MTP_WINDOW_MULTI=1), so the shared flag
+/// must never select it.
+#[test]
+fn window_shared_rows_bitwise_equal_m1() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k) = (256usize, 512usize);
+    // (format, kernel entry the shared branch must select)
+    let cases = [
+        (QuantFormat::Q4K, "grim_dot4_q4k_q81_gemv_4row_u4_multi"),
+        (QuantFormat::Q6K, "grim_dot4_q6k_q81_gemv_4row_u4_multi"),
+        (QuantFormat::Iq4Xs, "grim_dot4_iq4xs_q81_gemv_4row_u4_multi"),
+    ];
+    // Read per launch by the dispatch (same as GRIM_MTP_WINDOW_MULTI), so
+    // toggling it here is visible. GPU-test bodies are serialized by the lock.
+    unsafe { std::env::set_var("GRIM_MTP_WINDOW_SHARED", "1") };
+    for (qfmt, entry) in cases {
+        for &m in &[2usize, 3, 4, 8] {
+            // Warm the JIT/function cache so the route counter sees the entry.
+            let _ = run_window_vs_solo(&dev, qfmt, m, n, k);
+            grim_backend_rocm::reset_kernel_route_counters();
+            let (win, solo) = run_window_vs_solo(&dev, qfmt, m, n, k);
+            for r in 0..m {
+                assert!(
+                    bit_equal(&win[r * n..(r + 1) * n], &solo[r]),
+                    "{qfmt:?} m={m} row {r}: shared window row != M=1"
+                );
+            }
+            let routes = grim_backend_rocm::kernel_route_snapshot();
+            assert!(
+                routes.iter().any(|(e, c)| e == entry && *c > 0),
+                "{qfmt:?} m={m}: shared branch did not select {entry}; routes={routes:?}"
+            );
+        }
+    }
+    unsafe { std::env::remove_var("GRIM_MTP_WINDOW_SHARED") };
+}
+
+/// The default m>=2 ladders of the model's dominant dtypes must also be
+/// bit-equal to M=1, or the MTP window is already lossy before any
+/// shared-read work: IQ3_S `rows_r2`/`rows_r4`, IQ4_XS `rows_hv2`/`hv4`/`hv8`.
+/// Not gated by a flag: this is the default path.
+#[test]
+fn default_window_rows_bitwise_matches_m1() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k) = (256usize, 512usize);
+    for qfmt in [QuantFormat::Iq3S, QuantFormat::Iq4Xs] {
+        for &m in &[2usize, 3, 4, 8] {
+            let (win, solo) = run_window_vs_solo(&dev, qfmt, m, n, k);
+            for r in 0..m {
+                assert!(
+                    bit_equal(&win[r * n..(r + 1) * n], &solo[r]),
+                    "{qfmt:?} m={m} row {r}: default rows ladder != M=1"
+                );
+            }
+        }
+    }
+}
