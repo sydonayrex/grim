@@ -4121,10 +4121,17 @@ impl Qwen38FlashNext {
     }
 
     /// Attach a loaded `grim-loops` adapter to this `Qwen38FlashNext` model.
-    /// Sibling `*mmproj*.gguf` next to a text checkpoint, if exactly one shape
-    /// matches. Deterministic: sorted, first match.
+    /// Sibling `*mmproj*.gguf` next to a text checkpoint.
+    ///
+    /// Candidates are sorted and the first one that really declares
+    /// `general.type = mmproj` wins, so a stray file cannot shadow a valid
+    /// tower. Several valid candidates (e.g. BF16 and Q8_0) resolve to the
+    /// first by name - pass `GRIM_MMPROJ=<path>` to choose explicitly.
     pub fn discover_mmproj(text_gguf: &str) -> Option<std::path::PathBuf> {
-        let dir = std::path::Path::new(text_gguf).parent()?;
+        let parent = std::path::Path::new(text_gguf).parent();
+        let dir = parent
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
         let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
             .ok()?
             .filter_map(|entry| {
@@ -4134,7 +4141,14 @@ impl Qwen38FlashNext {
             })
             .collect();
         found.sort();
-        found.into_iter().next()
+        found.into_iter().find(|path| {
+            path.to_str()
+                .and_then(|p| grim_format::tprov::GgufProvider::open(p).ok())
+                .map(|prov| {
+                    prov.metadata("general.type").and_then(|v| v.as_str()) == Some("mmproj")
+                })
+                .unwrap_or(false)
+        })
     }
 
     /// Loads the vision tower from an mmproj GGUF and attaches it.
@@ -4145,9 +4159,52 @@ impl Qwen38FlashNext {
     pub fn attach_vision(&mut self, mmproj_path: &str) -> Result<()> {
         let provider = grim_format::tprov::GgufProvider::open(mmproj_path)?;
         let vcfg = grim_models_vision::qwen3vl_clip::Qwen3VlClipConfig::from_provider(&provider)?;
+        if vcfg.projection_dim != self.cfg.hidden_size {
+            return Err(grim_core::Error::Config(format!(
+                "Qwen38FlashNext: mmproj projects to {} but the text model is {} wide",
+                vcfg.projection_dim, self.cfg.hidden_size
+            )));
+        }
         let tower = grim_models_vision::qwen3vl_clip::Qwen3VlClip::load(&provider, vcfg)?;
         self.vision = Some(tower);
         Ok(())
+    }
+
+    /// Encodes a decoded RGB image with the attached tower into text-space
+    /// rows, returning the rows and the geometry they came from.
+    ///
+    /// `min_pixels`/`max_pixels` are the processor's resize budget (from
+    /// `preprocessor_config.json`; 65536 and 16777216 for this release).
+    pub fn encode_image(
+        &self,
+        rgb: &grim_models_vision::qwen4_preprocess::RgbImage,
+        min_pixels: usize,
+        max_pixels: usize,
+    ) -> Result<(
+        Vec<f32>,
+        grim_models_vision::qwen4_preprocess::Qwen4ImageGeometry,
+    )> {
+        let tower = self.vision.as_ref().ok_or_else(|| {
+            grim_core::Error::Config("Qwen38FlashNext: no vision tower attached".into())
+        })?;
+        let vcfg = &tower.cfg;
+        let geom = grim_models_vision::qwen4_preprocess::image_geometry(
+            rgb.height,
+            rgb.width,
+            vcfg.patch_size,
+            vcfg.spatial_merge_size,
+            min_pixels,
+            max_pixels,
+        )?;
+        let pixels = grim_models_vision::qwen4_preprocess::preprocess_rgb(
+            rgb,
+            geom.height,
+            geom.width,
+            &vcfg.image_mean,
+            &vcfg.image_std,
+        )?;
+        let emb = tower.forward_cpu(&pixels, geom.height, geom.width)?;
+        Ok((emb, geom))
     }
 
     pub fn attach_loop_adapter(&mut self, mut adapter: grim_loops::LoadedLoopAdapter) -> Result<()> {

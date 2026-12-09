@@ -196,7 +196,10 @@ fn qwen4moe_image_embedding_splice_changes_the_forward() {
         eprintln!("skipping: Qwen4MoE checkpoint not present");
         return;
     }
-    let mmproj = Qwen38FlashNext::discover_mmproj(MAIN).expect("sibling mmproj GGUF");
+    let Some(mmproj) = Qwen38FlashNext::discover_mmproj(MAIN) else {
+        eprintln!("skipping: no sibling mmproj GGUF");
+        return;
+    };
     let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
     let lookup = ProviderLookup(&provider);
     let mut cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
@@ -214,11 +217,19 @@ fn qwen4moe_image_embedding_splice_changes_the_forward() {
     model
         .attach_vision(mmproj.to_str().unwrap())
         .expect("attach the vision tower");
-    let tower = model.vision.as_ref().expect("tower attached");
+    assert!(model.vision.is_some(), "tower attached");
 
-    let (ih, iw) = (32usize, 32usize);
-    let pixels: Vec<f32> = (0..3 * ih * iw).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
-    let image_emb = tower.forward_cpu(&pixels, ih, iw).expect("vision forward");
+    // Full chain: decoded RGB -> smart resize -> normalize -> tower -> rows.
+    // A 32x32 image with a 32x32 pixel floor stays one merged token.
+    let rgb = grim_models_vision::qwen4_preprocess::RgbImage {
+        data: (0..32 * 32 * 3).map(|i| (i % 251) as u8).collect(),
+        height: 32,
+        width: 32,
+    };
+    let (image_emb, geom) = model
+        .encode_image(&rgb, 32 * 32, 16_777_216)
+        .expect("encode image");
+    assert_eq!(geom.tokens, 1, "32x32 image is one merged token");
     assert_eq!(image_emb.len(), hidden, "tower projects into the text width");
 
     let mut ids = tok.encode("Hello");
