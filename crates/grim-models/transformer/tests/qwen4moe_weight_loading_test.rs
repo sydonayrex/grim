@@ -89,6 +89,30 @@ fn qwen4moe_loads_real_layers_with_fused_tensor_names() {
 }
 
 #[test]
+fn offloaded_ple_table_reads_rows_from_the_second_split_shard() {
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    }
+    // The table is the only tensor in shard 2. Opening from shard 1's path must
+    // still resolve it (OffloadedPleTable builds its own SplitGgufProvider).
+    let table = grim_nn::OffloadedPleTable::open(MAIN, "per_layer_token_embd.weight", 128)
+        .expect("offloaded table must open across the split");
+    assert_eq!(table.num_rows(), 160_003_584);
+    assert_eq!(table.ngram_dim(), 128);
+    let row = table.get_row_f32(12_345).expect("row read must hit shard 2");
+    assert_eq!(row.len(), 128);
+    assert!(
+        row.iter().any(|v| *v != 0.0),
+        "a real n-gram row must not be all zeros"
+    );
+    assert!(row.iter().all(|v| v.is_finite()));
+    // A second read is served from the row cache and must be identical.
+    let again = table.get_row_f32(12_345).expect("cached row");
+    assert_eq!(row, again);
+}
+
+#[test]
 fn ple_table_resolves_from_the_second_split_shard() {
     if !Path::new(MAIN).exists() {
         eprintln!("skipping: Qwen4MoE checkpoint not present");
