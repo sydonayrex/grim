@@ -105,7 +105,9 @@ impl Eagle3Drafter {
             grim_backend_cpu::cpu_tensor(vec![0.0f32; vocab_size], Shape::new(vec![1, vocab_size]))
         });
 
-        Ok(DraftBlock { point_mass: false,
+        // Argmax rollout: the proposal is a point mass (exact at T>0 via the
+        // point-mass verifier).
+        Ok(DraftBlock { point_mass: true,
             tokens: drafted_tokens,
             base_logits,
             confidence: confidences,
@@ -170,7 +172,8 @@ impl DraftBackbone for Eagle3Drafter {
             confidences.push(margin_conf);
         }
 
-        Ok(DraftBlock { point_mass: false,
+        // Argmax per row: the proposal is a point mass.
+        Ok(DraftBlock { point_mass: true,
             tokens: drafted_tokens,
             base_logits: logits,
             confidence: confidences,
