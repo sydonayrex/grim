@@ -41,7 +41,24 @@ carry the record into Task 2.
 
 ## Task 2 soak verdict (BLOCKED)
 
-See the parity-soak section below once the harness command is final.
+`GRIM_MTP` is read at model load, so the soak is two processes (the harness
+cannot load two MTP modes in one process without changing another lane's file).
+
+Exact commands to run later on the GPU box, with the same corpus used for the
+Task 1 baseline (add `--eos <id>` for the EOS-in-window prompt, `--repeat-penalty
+<rp>` for the penalty case, and a 32k-context `--prompt`):
+
+```bash
+# 1) reference arm
+GRIM_MTP=off grim parity-soak --model <27B-qwen3.5.gguf> --runs 100 --tokens 256 \
+  --prompt <p1> ... --prompt <p12> --write-reference /tmp/ref_soak.jsonl
+# 2) candidate arm (same prompts come from the reference file)
+GRIM_MTP=on grim parity-soak --model <27B-qwen3.5.gguf> --reference /tmp/ref_soak.jsonl \
+  --out soak_divergences.jsonl
+```
+
+Summary line: `runs=... divergences=... near_tie=... hard=...`; each mismatch is
+one JSON line in `soak_divergences.jsonl`.
 
 ## Verdict
 
