@@ -67,7 +67,7 @@ def main() -> None:
         indexer_n_heads=2,
         indexer_kv_heads=1,
         indexer_head_dim=4 if os.environ.get("FULL_ROT") or os.environ.get("IDX4") or qsa else 2,
-        indexer_budget=2 if qsa else 32,
+        indexer_budget=4 if qsa else 32,
         indexer_compress_ratio=2 if qsa else (1 if os.environ.get("IDX_R1") else 2),
         output_gate_type="sigmoid",
         norm_topk_prob=True,
@@ -83,6 +83,10 @@ def main() -> None:
                 prm.normal_(0.0, 0.1)
             if n.endswith("linear_attn.norm.weight"):
                 prm.uniform_(0.5, 1.5)
+            # Indexer norms are zero-initialized (effectively all ones); perturb
+            # them so a weight-application bug is observable.
+            if n.endswith("indexer.q_layernorm.weight") or n.endswith("indexer.k_layernorm.weight"):
+                prm.normal_(0.0, 0.2)
     if os.environ.get("QPROJ_ZERO"):
         with torch.no_grad():
             for n, prm in model.named_parameters():
@@ -107,7 +111,10 @@ def main() -> None:
                 if "input_mix_weight" in n or "block_inject_weight" in n:
                     prm.zero_()
 
-    input_ids = torch.tensor([[5, 9, 3, 17, 1][: int(os.environ.get("SEQ_LEN", "5"))]], dtype=torch.long)
+    input_ids = torch.tensor(
+        [[5, 9, 3, 17, 1, 8, 12, 6, 14, 2][: int(os.environ.get("SEQ_LEN", "5"))]],
+        dtype=torch.long,
+    )
     captured = {}
 
     def pre_hook(_mod, args):
