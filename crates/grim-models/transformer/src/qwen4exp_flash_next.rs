@@ -3476,6 +3476,8 @@ pub struct Qwen38FlashNext {
     pub output: Linear,
     /// Optional retrofitted recurrent-depth loop adapter (`grim-loops`, `hc_count = 4`).
     pub loop_adapter: Option<std::sync::Arc<grim_loops::LoadedLoopAdapter>>,
+    /// Optional vision tower, paired from the separate mmproj GGUF.
+    pub vision: Option<grim_models_vision::qwen3vl_clip::Qwen3VlClip>,
 }
 
 /// Per-layer embedding (PLE) injection at `ple_layer_ids`.
@@ -4020,6 +4022,7 @@ impl Qwen38FlashNext {
             final_mixer,
             output,
             loop_adapter: None,
+            vision: None,
         };
         // Phase 4: Pre-pin hot experts into VRAM if an expert frequency profile is present.
         if let Ok(prof_path) = std::env::var("GRIM_EXPERT_PROFILE") {
@@ -4105,6 +4108,7 @@ impl Qwen38FlashNext {
             final_mixer: None,
             output,
             loop_adapter: None,
+            vision: None,
         }
     }
 
@@ -4117,6 +4121,35 @@ impl Qwen38FlashNext {
     }
 
     /// Attach a loaded `grim-loops` adapter to this `Qwen38FlashNext` model.
+    /// Sibling `*mmproj*.gguf` next to a text checkpoint, if exactly one shape
+    /// matches. Deterministic: sorted, first match.
+    pub fn discover_mmproj(text_gguf: &str) -> Option<std::path::PathBuf> {
+        let dir = std::path::Path::new(text_gguf).parent()?;
+        let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+                (name.ends_with(".gguf") && name.contains("mmproj")).then_some(path)
+            })
+            .collect();
+        found.sort();
+        found.into_iter().next()
+    }
+
+    /// Loads the vision tower from an mmproj GGUF and attaches it.
+    ///
+    /// The tower is a separate artifact (`general.architecture = clip`,
+    /// `general.type = mmproj`); its output is already `hidden_size` wide, so
+    /// [`Self::forward_with_image_embeds`] can splice it directly.
+    pub fn attach_vision(&mut self, mmproj_path: &str) -> Result<()> {
+        let provider = grim_format::tprov::GgufProvider::open(mmproj_path)?;
+        let vcfg = grim_models_vision::qwen3vl_clip::Qwen3VlClipConfig::from_provider(&provider)?;
+        let tower = grim_models_vision::qwen3vl_clip::Qwen3VlClip::load(&provider, vcfg)?;
+        self.vision = Some(tower);
+        Ok(())
+    }
+
     pub fn attach_loop_adapter(&mut self, mut adapter: grim_loops::LoadedLoopAdapter) -> Result<()> {
         adapter.cfg.validate(self.layers.len(), 1)?;
         let layer_devices = vec![self.device.clone(); self.layers.len()];
