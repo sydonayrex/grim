@@ -2682,6 +2682,12 @@ fn qwen35_mtp_mode() -> String {
     // runs only cap the rate at ~7% (95%). The speedup is real (S 1.16-1.31x),
     // so flipping back is one line. `auto` loads nextn only when a valid block
     // is present; `on` requires a loadable nextn block.
+    // Release gate 2026-12-09 (Task 11) did not pass: the strict verify-row
+    // bitwise test is still ignored (GDN ssm_out M=2 projection is not
+    // bit-invariant; docs/mtp_p2_divergence.md), and the 500-run soak and
+    // bench matrix are unmeasured (no 27B Qwen3.5 GGUF on the build box;
+    // grim-cli bin does not link: ERR_get_error_all). The default stays
+    // `off`. See docs/mtp_release_gate_2026-12-09.md.
     std::env::var("GRIM_MTP")
         .unwrap_or_else(|_| "off".to_string())
         .to_ascii_lowercase()
