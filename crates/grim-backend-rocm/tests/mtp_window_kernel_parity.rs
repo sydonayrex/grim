@@ -532,3 +532,47 @@ fn block_attn_seq_two_row0_matches_seq_one() {
     eprintln!("[blockattn] row0 seq=2 vs seq=1: max|d| = {d0:.3e}");
     assert!(bit_equal(&g0, &e0), "block_attn row0 not bitwise ({d0})");
 }
+
+/// Router trunk kernel: row 0 of a 2-row sigmoid-top-k must be bitwise equal
+/// (ids AND weights) to a 1-row call on the same row. The router's top-k is a
+/// discrete choice, so any difference here flips experts outright.
+#[test]
+fn router_seq_two_row0_matches_seq_one() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n_exp, k_top) = (128usize, 8usize);
+    let route_scale = 8.0f32;
+    let mut seed = 0x7070u64;
+    let r: Vec<f32> = (0..2 * n_exp).map(|_| rand_f32(&mut seed)).collect();
+    let bias: Vec<f32> = (0..n_exp).map(|_| rand_f32(&mut seed)).collect();
+    let f32ty = DType {
+        arith: grim_tensor::ArithType::F32,
+        storage: Storage::Native,
+    };
+    let up = |v: &[f32]| {
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        MemoryOps::from_cpu_bytes(&dev, bytes, &Shape::new(vec![v.len()]), f32ty.clone())
+            .expect("upload")
+    };
+    let b = up(&bias);
+    let r2 = up(&r);
+    let (ids2, wts2, h2) = dev
+        .inkling2_sigmoid_topk_router(r2.as_ref(), Some(b.as_ref()), 2, n_exp, k_top, route_scale)
+        .expect("router seq=2");
+    h2.synchronize().expect("sync");
+    let r1 = up(&r[..n_exp]);
+    let (ids1, wts1, h1) = dev
+        .inkling2_sigmoid_topk_router(r1.as_ref(), Some(b.as_ref()), 1, n_exp, k_top, route_scale)
+        .expect("router seq=1");
+    h1.synchronize().expect("sync");
+    let i2 = ids2.to_cpu_vec_u32().expect("ids2");
+    let i1 = ids1.to_cpu_vec_u32().expect("ids1");
+    let w2 = wts2.to_cpu_vec_f32().expect("wts2");
+    let w1 = wts1.to_cpu_vec_f32().expect("wts1");
+    eprintln!("[router] row0 ids seq=2 {:?} vs seq=1 {:?}", &i2[..k_top], &i1[..k_top]);
+    assert_eq!(&i2[..k_top], &i1[..k_top], "router row0 ids differ");
+    assert!(bit_equal(&w2[..k_top], &w1), "router row0 weights not bitwise");
+}
