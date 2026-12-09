@@ -1,0 +1,123 @@
+//! End-to-end forward smoke test on the real Qwen4-35B-A3B checkpoint.
+//!
+//! Loads four real layers (GDN + full attention), the tokenizer from the GGUF,
+//! and the 21.76 GB n-gram/PLE table (offloaded, never materialized), then runs
+//! a short prefill and one decode step. This is the first integration gate that
+//! exercises embedding -> PLE -> HC streams -> GDN/QSA -> MoE -> head on real
+//! weights; it asserts the logits are finite and the greedy token is in range,
+//! not numerical parity (that comes from the HF-reference oracle).
+
+use std::path::Path;
+
+use grim_core::hyperparams::MetadataLookup;
+use grim_core::model::CausalLm;
+use grim_format::tprov::SplitGgufProvider;
+use grim_models_transformer::qwen4exp_flash_next::{Qwen38FlashNext, Qwen38FlashNextConfig};
+use grim_nn::WeightSource;
+use grim_tensor::{Device, Shape};
+
+const MAIN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+);
+
+struct ProviderLookup<'a>(&'a SplitGgufProvider);
+
+impl MetadataLookup for ProviderLookup<'_> {
+    fn get_str(&self, key: &str) -> Option<String> {
+        self.0.metadata(key)?.as_str().map(|s| s.to_string())
+    }
+    fn get_u32(&self, key: &str) -> Option<u32> {
+        self.0.metadata(key)?.as_u32()
+    }
+    fn get_f32(&self, key: &str) -> Option<f32> {
+        self.0.metadata(key)?.as_f32()
+    }
+    fn get_array_len(&self, key: &str) -> Option<usize> {
+        self.0.metadata(key)?.as_array().map(|a| a.len())
+    }
+    fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
+        self.0.metadata(key)?.as_u32_array()
+    }
+    fn get_i32_array(&self, key: &str) -> Option<Vec<i32>> {
+        self.0.metadata(key)?.as_i32_array()
+    }
+    fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        let arr = self.0.metadata(key)?.as_array()?;
+        arr.iter()
+            .map(|v| match v {
+                grim_format::gguf::GgufValue::Uint64(x) => Some(*x),
+                grim_format::gguf::GgufValue::Uint32(x) => Some(*x as u64),
+                _ => None,
+            })
+            .collect()
+    }
+    fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
+        let arr = self.0.metadata(key)?.as_array()?;
+        arr.iter().map(|v| v.as_bool()).collect()
+    }
+}
+
+#[test]
+fn qwen4moe_forward_runs_end_to_end_on_real_layers() {
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let lookup = ProviderLookup(&provider);
+    let mut cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
+    cfg.num_layers = 4;
+
+    let tok = provider.tokenizer().expect("tokenizer from GGUF");
+    let prompt_ids = tok.encode("Hello");
+    assert!(!prompt_ids.is_empty());
+
+    let ws = WeightSource::root(&provider, Device::Cpu);
+    let model = Qwen38FlashNext::load(Device::Cpu, &ws, cfg).expect("real layers must load");
+    let mut session = model.new_session();
+
+    // Prefill the prompt in one pass.
+    let ids = grim_backend_cpu::cpu_tensor(
+        prompt_ids.iter().map(|t| *t as f32).collect(),
+        Shape::new(vec![prompt_ids.len()]),
+    );
+    let pos = grim_backend_cpu::cpu_tensor(
+        (0..prompt_ids.len()).map(|i| i as f32).collect(),
+        Shape::new(vec![prompt_ids.len()]),
+    );
+    let logits = model
+        .forward(session.as_mut(), &ids, &pos, &[])
+        .expect("prefill forward");
+    let vocab = logits.shape().dims()[logits.shape().dims().len() - 1];
+    let vals = logits.to_vec_f32().expect("logits to host");
+    assert!(
+        vals.iter().all(|v| v.is_finite()),
+        "prefill logits must be finite"
+    );
+    assert_eq!(vals.len() % vocab, 0);
+    let last = &vals[vals.len() - vocab..];
+    let argmax = last
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap();
+    assert!(argmax < 248_320, "greedy token {argmax} out of vocab");
+
+    // One decode step continues the recurrent state.
+    let next = argmax as u32;
+    let ids = grim_backend_cpu::cpu_tensor(vec![next as f32], Shape::new(vec![1]));
+    let pos = grim_backend_cpu::cpu_tensor(
+        vec![prompt_ids.len() as f32],
+        Shape::new(vec![1]),
+    );
+    let logits = model
+        .forward(session.as_mut(), &ids, &pos, &[])
+        .expect("decode forward");
+    let vals = logits.to_vec_f32().expect("decode logits to host");
+    assert!(
+        vals.iter().all(|v| v.is_finite()),
+        "decode logits must be finite"
+    );
+}
