@@ -106,3 +106,18 @@ commit/rollback/replay region minus the re-draft portion (clamped at 0).
 Not runnable here: the acceptance `covered_frac_p50 >= 0.90` needs a real 27B
 run; the first owner run must validate it (bracket attribution is unverified
 without a model).
+
+## Open (integrator, 2026-12-09): grim-cli bin link workaround found
+
+The bin links when the final crate is given the system OpenSSL explicitly, with
+no global RUSTFLAGS and therefore no full rebuild:
+
+```bash
+CARGO_TARGET_DIR=<target> cargo rustc -p grim-cli --bin grim-cli -- \
+  -C link-arg=-l:libcrypto.so.4 -C link-arg=-l:libssl.so.4
+```
+
+Reason: `/usr/lib/aws-lc/libcrypto.so` shadows the system OpenSSL for `-lcrypto`;
+appending the real sonames at the end of the link line resolves
+`ERR_get_error_all`. The binary then runs. This is an environment workaround,
+not a repo change - not wired into the build system.
