@@ -95,3 +95,14 @@ are no records and no extra device syncs (`sync_ms` is a 0.0 no-op).
 
 Lane A stops this step here per the interface-request rule.
 
+
+## Answer (integrator): Lane A ledger request ACCEPTED and implemented
+
+Commit on `mtp/integration` after this doc edit: `perf(spec): decode ledger timing brackets in decode_native_mtp`.
+The three verify-return paths (chained, 1-pass block, no-pending-draft) now fill
+`StepLedger` (`verify`/`accept`/`commit`/`draft`) and record `sync_ms` + `wall_ms`
+before returning, only when `GRIM_DECODE_LEDGER=1`. `commit_ms` is the bracketed
+commit/rollback/replay region minus the re-draft portion (clamped at 0).
+Not runnable here: the acceptance `covered_frac_p50 >= 0.90` needs a real 27B
+run; the first owner run must validate it (bracket attribution is unverified
+without a model).
