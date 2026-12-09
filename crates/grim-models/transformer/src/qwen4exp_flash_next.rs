@@ -132,6 +132,52 @@ fn apply_rope_neox_partial(
     }
 }
 
+/// 3-axis (T, H, W) mRoPE over the first `rotary_dim` channels of each head.
+///
+/// HF `Qwen4MoeTextRotaryEmbedding.recomposition_frequencies`: pair `p` takes
+/// its position from axis 0 by default, from axis 1 when it falls on the H
+/// pattern (`p % 3 == 1` within `section[1] * 3`) and from axis 2 on the W
+/// pattern. For text-only input all axes are equal and this is exactly
+/// [`apply_rope_neox_partial`].
+fn apply_mrope_neox_partial(
+    v: &mut [f32],
+    pos3: &[[u32; 3]],
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+    sections: [usize; 3],
+) {
+    let half = rotary_dim / 2;
+    if half == 0 {
+        return;
+    }
+    // Which axis each frequency pair reads.
+    let mut axis = vec![0u8; half];
+    for dim in 1..3 {
+        let length = sections[dim] * 3;
+        let mut idx = dim;
+        while idx < length && idx < half {
+            axis[idx] = dim as u8;
+            idx += 3;
+        }
+    }
+    for (t, p3) in pos3.iter().enumerate() {
+        for h in 0..num_heads {
+            let base = (t * num_heads + h) * head_dim;
+            for i in 0..half {
+                let pos = p3[axis[i] as usize] as f32;
+                let freq = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
+                let (sin, cos) = (pos * freq).sin_cos();
+                let x0 = v[base + i];
+                let x1 = v[base + i + half];
+                v[base + i] = x0 * cos - x1 * sin;
+                v[base + i + half] = x0 * sin + x1 * cos;
+            }
+        }
+    }
+}
+
 // Fused-weight helpers
 
 /// Splits one packed GGUF weight `[out_total, in_dim]` into contiguous row
@@ -2187,7 +2233,7 @@ impl Qwen38FlashNextBlock {
         kv_v: &mut Vec<f32>,
     ) -> Result<Tensor> {
         self.forward_with_dev_gdn(
-            x, positions, cfg, gdn_cache, None, None, qsa_keys, kv_k, kv_v,
+            x, positions, None, cfg, gdn_cache, None, None, qsa_keys, kv_k, kv_v,
         )
     }
 
@@ -2195,6 +2241,7 @@ impl Qwen38FlashNextBlock {
         &self,
         x: &Tensor,
         positions: &[u32],
+        pos3: Option<&[[u32; 3]]>,
         cfg: &Qwen38FlashNextConfig,
         gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
         dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
@@ -2206,6 +2253,7 @@ impl Qwen38FlashNextBlock {
         self.forward_with_dev_gdn_and_loras(
             x,
             positions,
+            pos3,
             cfg,
             gdn_cache,
             dev_gdn_cache,
@@ -2222,6 +2270,7 @@ impl Qwen38FlashNextBlock {
         &self,
         x: &Tensor,
         positions: &[u32],
+        pos3: Option<&[[u32; 3]]>,
         cfg: &Qwen38FlashNextConfig,
         gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
         dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
@@ -2654,14 +2703,25 @@ impl Qwen38FlashNextBlock {
                         }
                         Err(_) => {
                             let mut vec = t.to_vec_f32()?;
-                            apply_rope_neox_partial(
-                                &mut vec,
-                                positions,
-                                heads,
-                                *head_dim,
-                                rope_cfg.rotary_dim,
-                                cfg.rope_theta,
-                            );
+                            match pos3 {
+                                Some(p3) => apply_mrope_neox_partial(
+                                    &mut vec,
+                                    p3,
+                                    heads,
+                                    *head_dim,
+                                    rope_cfg.rotary_dim,
+                                    cfg.rope_theta,
+                                    [cfg.mrope_section[0], cfg.mrope_section[1], cfg.mrope_section[2]],
+                                ),
+                                None => apply_rope_neox_partial(
+                                    &mut vec,
+                                    positions,
+                                    heads,
+                                    *head_dim,
+                                    rope_cfg.rotary_dim,
+                                    cfg.rope_theta,
+                                ),
+                            }
                             Ok(cpu_tensor(vec, t.shape().clone()))
                         }
                     }
@@ -2791,14 +2851,25 @@ impl Qwen38FlashNextBlock {
                         let rotary_dim =
                             (((*head_dim as f32) * cfg.partial_rotary_factor) as usize)
                                 .min(idx_dim);
-                        apply_rope_neox_partial(
-                            &mut q_normed,
-                            positions,
-                            qcfg.n_idx_h,
-                            idx_dim,
-                            rotary_dim,
-                            cfg.rope_theta,
-                        );
+                        match pos3 {
+                            Some(p3) => apply_mrope_neox_partial(
+                                &mut q_normed,
+                                p3,
+                                qcfg.n_idx_h,
+                                idx_dim,
+                                rotary_dim,
+                                cfg.rope_theta,
+                                [cfg.mrope_section[0], cfg.mrope_section[1], cfg.mrope_section[2]],
+                            ),
+                            None => apply_rope_neox_partial(
+                                &mut q_normed,
+                                positions,
+                                qcfg.n_idx_h,
+                                idx_dim,
+                                rotary_dim,
+                                cfg.rope_theta,
+                            ),
+                        }
                         // Pooled keys take the position of their block's first
                         // token (HF `cos_groups[:, :, 0]`). The layout records
                         // the bucket start; a packed/padded input would need
@@ -4227,6 +4298,7 @@ impl grim_loops::LoopableBackbone for Qwen38FlashNext {
         let out = self.layers[phys_layer].forward_with_dev_gdn_and_loras(
             h,
             positions,
+            None,
             &self.cfg,
             cache,
             dev_cache,
@@ -4261,8 +4333,31 @@ impl CausalLm for Qwen38FlashNext {
         positions: &Tensor,
         _adapters: &[AdapterHandle],
     ) -> Result<Tensor> {
+        // Positions may be 1-D `[S]` or 3-axis `[3, S]` (HF packs them as
+        // `[4, B, S]` - a leading copy - then drops the first row). The first
+        // axis is the ordinary sequence position; all axes feed mRoPE.
+        let pos_dims = positions.shape().dims().to_vec();
         let pos_f32 = positions.to_vec_f32()?;
-        let pos_u32: Vec<u32> = pos_f32.into_iter().map(|p| p as u32).collect();
+        let (pos_u32, pos3): (Vec<u32>, Option<Vec<[u32; 3]>>) =
+            if pos_dims.len() == 2 && pos_dims[0] >= 3 {
+                let seq = pos_dims[1];
+                let base = pos_dims[0] - 3;
+                let mut p3 = Vec::with_capacity(seq);
+                for t in 0..seq {
+                    p3.push([
+                        pos_f32[base * seq + t] as u32,
+                        pos_f32[(base + 1) * seq + t] as u32,
+                        pos_f32[(base + 2) * seq + t] as u32,
+                    ]);
+                }
+                let t_axis: Vec<u32> = p3.iter().map(|p| p[0]).collect();
+                (t_axis, Some(p3))
+            } else {
+                (
+                    pos_f32.into_iter().map(|p| p as u32).collect(),
+                    None,
+                )
+            };
 
         let ids_f32 = input_ids.to_vec_f32()?;
         let seq_len = ids_f32.len();
@@ -4373,6 +4468,7 @@ impl CausalLm for Qwen38FlashNext {
                 h = layer.forward_with_dev_gdn(
                     &h,
                     &pos_u32,
+                    pos3.as_deref(),
                     &self.cfg,
                     cache,
                     dev_cache,
@@ -4540,6 +4636,44 @@ mod tests {
                 let want = one[t * hc_dim + c];
                 assert!((got - want).abs() < 1e-4, "row {t} ch {c}: {got} vs {want}");
             }
+        }
+    }
+
+    #[test]
+    fn mrope_matches_1d_when_axes_are_equal() {
+        let (heads, hd, rot) = (2usize, 8usize, 6usize);
+        let theta = 1e7f32;
+        let pos = [3u32, 5];
+        let pos3: Vec<[u32; 3]> = pos.iter().map(|p| [*p, *p, *p]).collect();
+        let orig: Vec<f32> = (0..pos.len() * heads * hd)
+            .map(|i| (i as f32 + 1.0) * 0.1)
+            .collect();
+        let mut a = orig.clone();
+        apply_mrope_neox_partial(&mut a, &pos3, heads, hd, rot, theta, [1, 1, 0]);
+        let mut b = orig.clone();
+        apply_rope_neox_partial(&mut b, &pos, heads, hd, rot, theta);
+        for i in 0..orig.len() {
+            assert!((a[i] - b[i]).abs() < 1e-6, "channel {i}: {} vs {}", a[i], b[i]);
+        }
+    }
+
+    #[test]
+    fn mrope_height_axis_feeds_the_h_section() {
+        // sections [1,1,0] over 3 pairs: pair 0 <- T, pair 1 <- H, pair 2 <- T.
+        let (heads, hd, rot) = (1usize, 6usize, 6usize);
+        let theta = 100.0f32;
+        let p3 = [[5u32, 9, 0]];
+        let orig: Vec<f32> = vec![0.3, 0.7, -0.2, 0.4, 0.1, -0.5];
+        let mut got = orig.clone();
+        apply_mrope_neox_partial(&mut got, &p3, heads, hd, rot, theta, [1, 1, 0]);
+        let axes = [0usize, 1, 0];
+        for i in 0..3 {
+            let pos = p3[0][axes[i]] as f32;
+            let freq = 1.0 / theta.powf((2 * i) as f32 / rot as f32);
+            let (sn, cs) = (pos * freq).sin_cos();
+            let (x0, x1) = (orig[i], orig[i + 3]);
+            assert!((got[i] - (x0 * cs - x1 * sn)).abs() < 1e-5, "pair {i}");
+            assert!((got[i + 3] - (x0 * sn + x1 * cs)).abs() < 1e-5, "pair {i} tail");
         }
     }
 
