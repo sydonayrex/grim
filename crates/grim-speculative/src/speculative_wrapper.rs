@@ -1542,6 +1542,10 @@ impl SpeculativeCausalLm {
         let depth = mtp.mtp_depth();
         let context_len = input_ids.shape().elem_count();
         let step_t0 = std::time::Instant::now();
+        // GRIM_DECODE_LEDGER=1: per-stage step timings for the Task 7 go/no-go
+        // table. Off = default ledger and no extra device syncs.
+        let ledger_on = hooks::ledger::enabled();
+        let mut ledger = hooks::ledger::StepLedger::default();
         // DG-2: consult unified propose-depth authority (`AdaptiveDepthBandit` default,
         // or `SpeculativeDepthPidController` under `GRIM_SPEC_DEPTH_MODE=pid`).
         // When `chosen == 0`, clear `pending_mtp_draft` so no stale draft corrupts
@@ -1742,6 +1746,7 @@ impl SpeculativeCausalLm {
             };
             session.set_full_output_logits(prev_full);
             let t_verify_ms = t_verify0.elapsed().as_secs_f64() * 1000.0;
+            ledger.verify_ms = t_verify_ms;
             let chained_tok = mtp.read_chained_draft_token(&mut g_guard);
             drop(g_guard);
             let draft_tokens = vec![chained_tok];
@@ -1761,6 +1766,7 @@ impl SpeculativeCausalLm {
             } else {
                 0
             };
+            let t_accept0 = std::time::Instant::now();
             let verification = self.verify_accepted_count(
                 &batched_logits,
                 &batched_logits,
@@ -1791,6 +1797,8 @@ impl SpeculativeCausalLm {
             let emitted = accepted_count + 1;
             self.note_step(verify_len, accepted_count, emitted);
             let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
+            ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
+            let t_commit0 = std::time::Instant::now();
             if accepted_count == verify_len {
                 {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
@@ -1829,14 +1837,23 @@ impl SpeculativeCausalLm {
                 let last_abs_pos = (base_pos_rec as usize).saturating_add(accepted_count);
                 let step_input = self.scalar_token_tensor(last_tok);
                 let step_pos = self.scalar_position_tensor(positions, last_abs_pos)?;
+                let t_redraft = std::time::Instant::now();
                 if let Ok(next_draft) = mtp.predict_multi_after_forward(session, &step_input, &step_pos, &emitted_logits) {
                     *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
                 }
+                ledger.draft_ms = t_redraft.elapsed().as_secs_f64() * 1000.0;
             }
+            ledger.commit_ms =
+                (t_commit0.elapsed().as_secs_f64() * 1000.0 - ledger.draft_ms).max(0.0);
             if std::env::var_os("GRIM_MTP_TIMING").is_some() {
                 eprintln!(
                     "[mtp-timing-chained] accepted={accepted_count} verify={t_verify_ms:.2}ms tok={chained_tok}"
                 );
+            }
+            ledger.sync_ms = hooks::ledger::sync_ms(session.device());
+            ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            if ledger_on {
+                hooks::ledger::record(ledger);
             }
             session.set_last_accepted_tokens(emitted);
             return Ok(emitted_logits);
@@ -2120,6 +2137,7 @@ impl SpeculativeCausalLm {
                     }
                 };
                 let t_verify_ms = t_verify0.elapsed().as_secs_f64() * 1000.0;
+                ledger.verify_ms = t_verify_ms;
                 let vocab_size = *batched_logits.shape().dims().last().unwrap_or(&0);
                 let mut rng = session
                     .request_rng()
@@ -2277,6 +2295,8 @@ impl SpeculativeCausalLm {
                     }
                 }
                 let t_accept_ms = t_step0.elapsed().as_secs_f64() * 1000.0;
+                ledger.accept_ms = t_accept_ms;
+                let t_commit0 = std::time::Instant::now();
                 if accepted_count == verify_len {
                     // WI-2: full-accept must publish the last emitted token,
                     // otherwise the next window's base is the bonus/row-0
@@ -2526,10 +2546,18 @@ impl SpeculativeCausalLm {
                     }
                     t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
                 }
+                ledger.draft_ms = t_draft_ms;
+                ledger.commit_ms =
+                    (t_commit0.elapsed().as_secs_f64() * 1000.0 - t_draft_ms).max(0.0);
                 if std::env::var_os("GRIM_MTP_TIMING").is_some() {
                     eprintln!(
                         "[mtp-timing] accepted={accepted_count} verify_after_match={t_verify_ms:.2}ms extract={t_accept_ms:.2}ms rollback={t_rb_ms:.2}ms draft={t_draft_ms:.2}ms"
                     );
+                }
+                ledger.sync_ms = hooks::ledger::sync_ms(session.device());
+                ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                if ledger_on {
+                    hooks::ledger::record(ledger);
                 }
                 session.set_last_accepted_tokens(emitted);
                 return Ok(emitted_logits);
@@ -2599,6 +2627,7 @@ impl SpeculativeCausalLm {
         let t_draft = std::time::Instant::now();
         let mut draft_block =
             mtp.predict_multi_after_forward(session, input_ids, positions, &base_logits_full)?;
+        ledger.draft_ms = t_draft.elapsed().as_secs_f64() * 1000.0;
         *self
             .astum_last_draft_ms
             .lock()
@@ -2659,7 +2688,9 @@ impl SpeculativeCausalLm {
         session.set_full_output_logits(true);
         tr_stage("verify: forward start");
         log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+        let t_ver0 = std::time::Instant::now();
         let verify_forward = self.target.forward(session, &draft_input, &draft_positions, adapters);
+        ledger.verify_ms = t_ver0.elapsed().as_secs_f64() * 1000.0;
         tr_stage("verify: forward done");
         session.set_full_output_logits(prev_full2);
         let verify_logits = match verify_forward {
@@ -2682,6 +2713,7 @@ impl SpeculativeCausalLm {
         // 4. Combine [L0 = base_last; verify rows] so row 0 predicts first emitted token and
         // row 1+i predicts token after draft i (context_len=1 for verification/extraction).
         tr_stage("verify: accept-count start");
+        let t_accept0 = std::time::Instant::now();
         let combined = self.prepend_base_row(&base_last, &verify_logits, vocab_size, verify_len)?;
 
         let mut rng = session
@@ -2714,6 +2746,8 @@ impl SpeculativeCausalLm {
                 &uniforms,
             )?,
         };
+        ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
+        let t_commit0 = std::time::Instant::now();
         let mut accepted_count = verification.accepted_count;
         let mut emitted_tokens = verification.emitted_tokens;
         // Debug/measurement hooks for M2/M3 gate closure.
@@ -2820,6 +2854,12 @@ impl SpeculativeCausalLm {
             }
         }
 
+        ledger.commit_ms = t_commit0.elapsed().as_secs_f64() * 1000.0;
+        ledger.sync_ms = hooks::ledger::sync_ms(session.device());
+        ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+        if ledger_on {
+            hooks::ledger::record(ledger);
+        }
         session.set_last_accepted_tokens(emitted);
         tr_stage("emit: extract start");
         let accepted_logits = self.extract_emitted_logits(&combined, emitted, vocab_size, 1)?;
