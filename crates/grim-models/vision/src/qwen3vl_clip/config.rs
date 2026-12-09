@@ -189,13 +189,7 @@ impl Qwen3VlClipConfig {
                 "clip.vision.spatial_merge_size is 0; refusing to divide by it".into(),
             ));
         }
-        if spatial_merge_size != 2 {
-            // The merger and the patch layout fold exactly 2x2 blocks.
-            return Err(Error::Config(format!(
-                "clip.vision.spatial_merge_size={spatial_merge_size} is not supported; \
-                 this tower folds 2x2 blocks"
-            )));
-        }
+
         if patch_size == 0 {
             return Err(Error::Config(
                 "clip.vision.patch_size is 0; refusing to divide by it".into(),
@@ -365,7 +359,19 @@ impl Qwen3VlClipConfig {
     /// width to `projection_dim * (1 + n_deepstack)` and injects rows into
     /// specific text-model layers, so running the plain path would emit rows of
     /// the wrong count into a sequence sized for the other answer.
+    /// The merger and the patch layout fold exactly 2x2 blocks.
+    fn validate_merge_size(&self) -> Result<()> {
+        if self.spatial_merge_size != 2 {
+            return Err(Error::Config(format!(
+                "clip.vision.spatial_merge_size={} is not supported; this tower folds 2x2 blocks",
+                self.spatial_merge_size
+            )));
+        }
+        Ok(())
+    }
+
     pub fn ensure_supported(&self) -> Result<()> {
+        self.validate_merge_size()?;
         if self.has_deepstack() {
             return Err(Error::Unimplemented(format!(
                 "Qwen3-VL DeepStack is not implemented; this checkpoint declares \
@@ -510,6 +516,19 @@ mod tests {
             GgufValue::Uint32(0),
         );
         let err = cfg_from(&m).expect_err("merge 0 would divide by zero");
+        assert!(err.to_string().contains("spatial_merge_size"), "{err}");
+    }
+
+    #[test]
+    fn merge_size_other_than_two_is_refused() {
+        // The merger folds exactly 2x2 blocks; 4 would regroup silently wrong.
+        let mut m = real_metadata();
+        m.insert(
+            "clip.vision.spatial_merge_size".into(),
+            GgufValue::Uint32(4),
+        );
+        let c = cfg_from(&m).expect("geometry parses");
+        let err = c.ensure_supported().expect_err("merge 4 must be refused");
         assert!(err.to_string().contains("spatial_merge_size"), "{err}");
     }
 
