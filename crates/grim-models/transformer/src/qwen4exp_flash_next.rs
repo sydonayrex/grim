@@ -2772,9 +2772,9 @@ impl Qwen38FlashNextBlock {
                             cfg.rope_theta,
                         );
                         // Pooled keys take the position of their block's first
-                        // token (HF `cos_groups[:, :, 0]`), which the layout
-                        // records - `b * r` only coincides with it under
-                        // contiguous single-sequence allocation.
+                        // token (HF `cos_groups[:, :, 0]`). The layout records
+                        // the bucket start; a packed/padded input would need
+                        // the first member cell's real position instead.
                         let blk_pos: Vec<u32> = (0..pooled.len() / idx_dim.max(1))
                             .map(|b| {
                                 layout.blk_pos.get(b).copied().unwrap_or(0) as u32
@@ -2818,10 +2818,12 @@ impl Qwen38FlashNextBlock {
                             // floor: a budget under one group selects none.
                             let block_budget = cfg.indexer_top_k / r;
                             let mut order: Vec<usize> = (0..scores.len()).collect();
-                            // Ties are common (ReLU clamps negatives to 0) and
-                            // torch.topk resolves them toward the LATER index.
+                            // Ties are common (ReLU clamps negatives to 0).
+                            // `torch.topk`'s tie order is arbitrary, so mirror
+                            // HF's DETERMINISTIC path: a stable descending
+                            // sort, i.e. earlier block id first on ties.
                             order.sort_by(|a, b| {
-                                scores[*b].total_cmp(&scores[*a]).then(b.cmp(a))
+                                scores[*b].total_cmp(&scores[*a]).then(a.cmp(b))
                             });
                             let mut sel: Vec<usize> = Vec::new();
                             for &b in order.iter().take(block_budget) {
@@ -2953,8 +2955,6 @@ impl Qwen38FlashNextBlock {
                         );
                         grim_nn::modules::move_to_device(&host, x.device())?
                     }
-                } else if let Some(t) = dev_qsa_out {
-                    t
                 } else {
                     match dev.qkv_attention(
                         q_rope.storage().as_ref(),
