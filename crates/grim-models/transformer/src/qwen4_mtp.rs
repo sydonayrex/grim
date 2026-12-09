@@ -131,4 +131,39 @@ impl Qwen4MtpHead {
         }
         Ok(cpu_tensor(out, Shape::new(vec![rows, hc * h])))
     }
+
+    /// Runs one draft step: fuse, decode through the MTP layer, then split the
+    /// dual outputs with the `hc_head` mixer.
+    ///
+    /// Returns `(sample, multi)`: `sample` `[T, H]` goes to the LM head and
+    /// `multi` `[T, hc*H]` (the pre-mixer stream) feeds the next draft step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_step(
+        &self,
+        token_embedding: &Tensor,
+        wide_hidden: &Tensor,
+        positions: &[u32],
+        cfg: &Qwen38FlashNextConfig,
+        gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
+        qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
+    ) -> Result<(Tensor, Tensor)> {
+        let x = self.fuse(token_embedding, wide_hidden)?;
+        let multi = self.layer.forward_with_dev_gdn(
+            &x,
+            positions,
+            None,
+            cfg,
+            gdn_cache,
+            None,
+            None,
+            qsa_keys,
+            kv_k,
+            kv_v,
+        )?;
+        // The head mixer has no inject: `combine_and_mix` is the mixed stream.
+        let sample = self.mixer.prepare(&multi, cfg)?.1;
+        Ok((sample, multi))
+    }
 }
