@@ -306,6 +306,8 @@ fn tiny_config(fx: &serde_json::Value) -> Qwen38FlashNextConfig {
         num_experts_per_tok: g("num_experts_per_tok"),
         shared_expert_intermediate_size: Some(g("shared_expert_intermediate_size")),
         routed_scaling_factor: 1.0,
+        output_gate_type: c["output_gate_type"].as_str().unwrap_or("sigmoid").to_string(),
+        norm_topk_prob: c["norm_topk_prob"].as_bool().unwrap_or(true),
         layer_types,
         linear_key_head_dim: g("linear_key_head_dim"),
         linear_num_key_heads: g("linear_num_key_heads"),
@@ -412,6 +414,15 @@ fn tiny_hf_oracle_gdn_only_matches_within_recurrence_tolerance() {
 #[test]
 fn tiny_hf_oracle_with_qsa_selection_matches() {
     run_oracle("qwen4_tiny_oracle_qsa.json", 1e-5, 1e-5);
+}
+
+/// Non-default GDN gate (`silu`) and MoE routing (`norm_topk_prob=false`):
+/// regenerated with `GATE_SILU=1 NO_TOPK_RENORM=1 python3
+/// scripts/qwen4_tiny_oracle.py`. A mis-plumbed knob is off by far more
+/// than this tolerance.
+#[test]
+fn tiny_hf_oracle_honours_gate_and_renorm_config() {
+    run_oracle("qwen4_tiny_oracle_gate_variant.json", 1e-4, 1e-4);
 }
 
 /// The 3-layer model (GDN + PLE + full attention).
