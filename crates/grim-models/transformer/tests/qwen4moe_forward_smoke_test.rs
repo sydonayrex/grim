@@ -329,4 +329,33 @@ fn qwen4moe_mtp_head_loads_and_fuses() {
         &[3, cfg.hc_count * cfg.hidden_size]
     );
     assert!(fused.to_vec_f32().unwrap().iter().all(|v| v.is_finite()));
+
+    // One full draft step: fuse -> blk.40 layer -> hc_head mixer split.
+    let mut gdn_cache = grim_models_transformer::qwen4exp_gdn::Qwen38GdnCache::default();
+    let mut qsa_keys = Vec::new();
+    let mut kv_k = Vec::new();
+    let mut kv_v = Vec::new();
+    let pos: Vec<u32> = (0..3).collect();
+    let (sample, multi) = head
+        .draft_step(
+            &embed,
+            &wide,
+            &pos,
+            &cfg,
+            &mut gdn_cache,
+            &mut qsa_keys,
+            &mut kv_k,
+            &mut kv_v,
+        )
+        .expect("draft step");
+    assert_eq!(sample.shape().dims(), &[3, cfg.hidden_size]);
+    assert_eq!(
+        multi.shape().dims(),
+        &[3, cfg.hc_count * cfg.hidden_size]
+    );
+    assert!(sample
+        .to_vec_f32()
+        .unwrap()
+        .iter()
+        .all(|v| v.is_finite()));
 }
