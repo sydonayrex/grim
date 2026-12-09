@@ -6,6 +6,7 @@ pub mod glimmer;
 pub mod vit;
 
 pub mod qwen3vl_clip;
+pub mod qwen4_preprocess;
 
 pub use bert::{Bert, BertConfig};
 pub use configs::*;
