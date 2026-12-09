@@ -4135,7 +4135,14 @@ impl Qwen38FlashNext {
         let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
             .ok()?
             .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("gguf"))
+            // Case-insensitive, matching the predicate below: a `.GGUF`
+            // mmproj must not be skipped here and found by the test guard.
+            .filter(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("gguf"))
+                    .unwrap_or(false)
+            })
             .collect();
         found.sort();
         found.into_iter().find(|p| Self::is_mmproj_candidate(p))

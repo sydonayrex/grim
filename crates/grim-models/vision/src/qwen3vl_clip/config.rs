@@ -348,7 +348,9 @@ impl Qwen3VlClipConfig {
                 .map(|s| s.starts_with("gelu"))
                 .unwrap_or(true),
             in_channels,
-            merge_area: merge * merge,
+            // Saturating: an absurd HF merge size must reach the validation
+            // below as an error, not overflow before it.
+            merge_area: merge.saturating_mul(merge),
             image_mean: mean,
             image_std: std,
             deepstack_layers,
