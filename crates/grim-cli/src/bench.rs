@@ -44,6 +44,7 @@ pub async fn cmd_bench(
     }
     let (model, device_label) = load_bench_model(model_path)?;
     if mode == "decode" {
+        let model = wrap_speculative(model);
         return cmd_bench_decode(&*model, model_path, prompts, tokens, output);
     }
     let start = std::time::Instant::now();
@@ -106,6 +107,37 @@ pub async fn cmd_bench(
 
 /// Shared model loading for the bench-family commands: probe the best device,
 /// then load the requested checkpoint (or a tiny random Llama for smoke tests).
+/// Wrap a loaded model in the speculative wrapper when `GRIM_MTP=auto|on` and
+/// the model carries nextn heads, mirroring what the `run` path does.
+///
+/// Measurement commands must go through this: with the raw model, MTP on and
+/// off produce identical output (the nextn block alone drives no drafting), so
+/// a bench or soak would be vacuously green.
+fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
+    let mtp_mode = std::env::var("GRIM_MTP")
+        .unwrap_or_else(|_| "off".to_string())
+        .to_ascii_lowercase();
+    let wants_mtp = matches!(mtp_mode.as_str(), "auto" | "on");
+    let qwen_has_mtp = model
+        .as_any()
+        .downcast_ref::<grim_models_transformer::Qwen35>()
+        .map(|q| q.mtp_depth() > 0)
+        .unwrap_or(false);
+    if wants_mtp && qwen_has_mtp {
+        let arc_model: std::sync::Arc<dyn CausalLm> = std::sync::Arc::from(model);
+        let adapter =
+            std::sync::Arc::new(grim_speculative::Qwen35MtpAdapter::new(arc_model.clone()));
+        let mut wrapped = grim_speculative::SpeculativeCausalLm::with_native_mtp(
+            Box::new(grim_speculative::Qwen35MtpAdapter::new(arc_model)),
+            adapter,
+        );
+        wrapped.set_gpu_verifier(std::sync::Arc::new(grim_engine::RocmSpeculativeVerifier));
+        Box::new(wrapped)
+    } else {
+        model
+    }
+}
+
 fn load_bench_model(model_path: Option<&str>) -> Result<(Box<dyn CausalLm>, String)> {
     // SPEED: auto-probe GPU first (rocm → cuda → metal → vulkan), CPU as the
     // fallback — same precedence as `grim run`. This was hardcoded `Device::Cpu`,
@@ -449,6 +481,7 @@ pub fn cmd_parity_soak(args: ParitySoakArgs<'_>) -> Result<()> {
         ));
     }
     let (model, _device_label) = load_bench_model(args.model_path)?;
+    let model = wrap_speculative(model);
     let tokenizer = match args.model_path {
         Some(p) => load_bench_tokenizer(p)?,
         None => None,
