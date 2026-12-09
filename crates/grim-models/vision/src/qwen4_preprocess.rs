@@ -320,8 +320,9 @@ mod tests {
         // A buffer that is not [tokens, hidden] is rejected too.
         let mut bad = vec![0.0f32; 7];
         assert!(splice_image_rows(&mut bad, &ids, img, &image, hidden).is_err());
-        let mut zero_hidden = vec![0.0f32; 8];
-        assert!(splice_image_rows(&mut zero_hidden, &ids, img, &image, 0).is_err());
+        // hidden == 0 with an empty everything else: without the guard this
+        // would return Ok(1) (one image token, zero-width rows).
+        assert!(splice_image_rows(&mut [], &[img], img, &[], 0).is_err());
     }
 
     #[test]
