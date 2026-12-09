@@ -4565,6 +4565,46 @@ impl Inkling2Loop {
         if !appended {
             return Err(grim_tensor::error::Error::Backend("gpu_kv append failed".into()));
         }
+        // Arena-row probe (GRIM_INKLING2_SUB_DUMP): dump the last seq+2 K/V rows
+        // right after the append so a multi-row run can be compared against a
+        // single-row one row by row. Answers "did row r overwrite row r'" vs
+        // "does attention read the wrong row" directly.
+        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|_| !rocm0.is_capturing() && arena.is_f32)
+        {
+            use grim_tensor::MemoryOps;
+            rocm0.synchronize();
+            let row_elems = arena.nkv * arena.hd;
+            let row_b = row_elems * 4;
+            let keep = (seq + 2).min(arena.len);
+            let start = arena.len - keep;
+            let shape = Shape::new(vec![keep * row_elems]);
+            if let (Ok(tk), Ok(tv)) = (
+                rocm0.zeros(&shape, grim_tensor::DType::F32),
+                rocm0.zeros(&shape, grim_tensor::DType::F32),
+            ) {
+                let kk = rocm0
+                    .copy_bytes_into(tk.as_ref(), 0, arena.k_buf.as_ref(), start * row_b, keep * row_b)
+                    .and_then(|_| {
+                        rocm0.copy_bytes_into(tv.as_ref(), 0, arena.v_buf.as_ref(), start * row_b, keep * row_b)
+                    });
+                if kk.is_ok() {
+                    let mut out: Vec<u8> = Vec::with_capacity(keep * row_b * 2);
+                    for t in [&tk, &tv] {
+                        if let Ok(v) = t.to_cpu_vec_f32() {
+                            out.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+                        }
+                    }
+                    let p0 = positions.first().copied().unwrap_or(0);
+                    let _ = std::fs::write(
+                        dir.join(format!("l{layer_idx}_arenaKV_pos{p0}_start{start}_n{keep}.f32")),
+                        out,
+                    );
+                }
+            }
+        }
         grim_backend_rocm::trace_capture_state("attn: before wq", rocm0.active_stream());
         let q_dev = layer.wq.forward(q_in_dev)?;
         grim_backend_rocm::trace_capture_state("attn: before wr", rocm0.active_stream());
