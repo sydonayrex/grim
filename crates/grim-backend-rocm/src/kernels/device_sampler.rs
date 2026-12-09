@@ -223,6 +223,64 @@ extern "C" __global__ void grim_sample_logits_stochastic(
         out_token[0] = (s_idx[0] >= 0) ? (unsigned int)s_idx[0] : 0u;
     }
 }
+
+// ── Lane E Task 9: device-resident greedy accept ─────────────────────────
+// Grid: (k, 1, 1) - one workgroup (one wave on RDNA4) per verify row.
+// The row rule is the host `penalized_argmax_row` at repeat_penalty == 1.0:
+// a strict `>` scan from index 0 with best = -inf, so ties pick the LOWEST
+// index and NaN never wins (it behaves as -inf).
+// out[0] = accepted prefix len, out[1] = workgroup completion counter
+// (zero between launches; the last workgroup resets it), out[2 + i] = row i
+// argmax, afterwards rewritten to the emitted ids (accepted drafts followed
+// by the correcting argmax on reject). One launch, no host round trip.
+#ifndef GRIM_SPEC_GREEDY_INF
+#define GRIM_SPEC_GREEDY_INF (__builtin_huge_valf())
+#endif
+
+extern "C" __global__ void grim_spec_greedy_accept(
+    const float* __restrict__ logits,   // [k, vocab], first verify row at offset 0
+    const int* __restrict__ draft,      // [k]
+    int* __restrict__ out,              // [k + 2]
+    int k,
+    int vocab
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (row >= k) return;
+
+    const float* r = logits + (unsigned long long)row * (unsigned long long)vocab;
+    const float neg_inf = -GRIM_SPEC_GREEDY_INF;
+
+    float best = neg_inf;
+    int best_idx = 0;
+    for (int v = tid; v < vocab; v += (int)blockDim.x) {
+        const float x = r[v];
+        const float key = (x == x) ? x : neg_inf;  // NaN -> -inf
+        if (key > best) { best = key; best_idx = v; }
+    }
+    // Wave reduction: strict compare, tie -> lower index. `warpSize` keeps
+    // the source correct under wave64, though the launcher gates to gfx12.
+    for (int off = (int)(warpSize >> 1); off > 0; off >>= 1) {
+        const float ob = __shfl_down(best, off, warpSize);
+        const int obi = __shfl_down(best_idx, off, warpSize);
+        if (ob > best || (ob == best && obi < best_idx)) { best = ob; best_idx = obi; }
+    }
+    if (tid == 0) {
+        out[2 + row] = best_idx;
+        __threadfence();
+        const int done = atomicAdd(&out[1], 1);
+        if (done == k - 1) {
+            // Every row argmax is visible: each workgroup fenced before its
+            // atomic, and this one saw all k increments. Longest matching
+            // draft prefix wins, exactly like the host loop.
+            int acc = 0;
+            while (acc < k && out[2 + acc] == draft[acc]) ++acc;
+            for (int i = 0; i < acc; ++i) out[2 + i] = draft[i];
+            out[0] = acc;
+            out[1] = 0;  // reset for the next launch
+        }
+    }
+}
 "#;
 
 /// B1 (PLAN-reduce-d2h-h2d): device-side repeat-penalty pre-pass.

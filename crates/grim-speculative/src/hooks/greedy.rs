@@ -18,3 +18,12 @@ pub trait GreedyVerifier: Send + Sync {
         draft: &[u32],
     ) -> Result<VerificationOutcome>;
 }
+
+/// `GRIM_SPEC_GREEDY_DEVICE` opt-in. Default OFF: unset (or `0`/`false`/`off`)
+/// keeps the wrapper's host accept loop, one-line rollback.
+pub fn device_greedy_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_SPEC_GREEDY_DEVICE").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
+}
