@@ -129,3 +129,30 @@ fn ple_table_resolves_from_the_second_split_shard() {
         "table is [rows, head width]"
     );
 }
+
+#[test]
+fn qwen4_tokenizer_matches_hf_on_a_corpus() {
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    }
+    // Expected ids from the HF `tokenizers` graph in
+    // models/Qwen4MoE/tokenizer-compat/tokenizer.json (add_special_tokens=False).
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let tok = provider.tokenizer().expect("tokenizer from GGUF");
+    let cases: &[(&str, &[u32])] = &[
+        ("Hello", &[9419]),
+        ("The capital of France is", &[760, 6511, 314, 9338, 369]),
+        (
+            "def main():\n    return 1\n",
+            &[727, 1822, 4406, 198, 262, 460, 220, 16, 198],
+        ),
+        ("naïve café", &[3267, 36328, 571, 50203]),
+        ("日本語のテキスト", &[247359, 15303, 210342]),
+        ("  spaced   words ", &[220, 61674, 256, 4105, 220]),
+        ("don't stop", &[14572, 914, 2842]),
+    ];
+    for (text, want) in cases {
+        assert_eq!(&tok.encode(text)[..], *want, "tokenization of {text:?}");
+    }
+}
