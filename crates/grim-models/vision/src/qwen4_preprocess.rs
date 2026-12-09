@@ -38,13 +38,15 @@ pub fn smart_resize(
             "smart_resize: degenerate input height={height} width={width} factor={factor}"
         )));
     }
-    if height.max(width) / height.min(width) > 200 {
+    // Mirrors HF exactly: float aspect test, unclamped rounding feeding the
+    // branch choice, and the `factor` floor only in the downscale branch.
+    if height.max(width) as f64 / height.min(width) as f64 > 200.0 {
         return Err(Error::Shape(format!(
             "smart_resize: absolute aspect ratio must be under 200, got {height}x{width}"
         )));
     }
-    let mut h_bar = ((height as f64 / factor as f64).round_ties_even() as usize).max(1) * factor;
-    let mut w_bar = ((width as f64 / factor as f64).round_ties_even() as usize).max(1) * factor;
+    let mut h_bar = (height as f64 / factor as f64).round_ties_even() as usize * factor;
+    let mut w_bar = (width as f64 / factor as f64).round_ties_even() as usize * factor;
 
     let hw = height as f64 * width as f64;
     if h_bar * w_bar > max_pixels {
@@ -53,8 +55,8 @@ pub fn smart_resize(
         w_bar = ((width as f64 / beta / factor as f64).floor() as usize).max(1) * factor;
     } else if h_bar * w_bar < min_pixels {
         let beta = (min_pixels as f64 / hw).sqrt();
-        h_bar = ((height as f64 * beta / factor as f64).ceil() as usize).max(1) * factor;
-        w_bar = ((width as f64 * beta / factor as f64).ceil() as usize).max(1) * factor;
+        h_bar = (height as f64 * beta / factor as f64).ceil() as usize * factor;
+        w_bar = (width as f64 * beta / factor as f64).ceil() as usize * factor;
     }
     Ok((h_bar, w_bar))
 }
@@ -263,6 +265,14 @@ mod tests {
     }
 
     #[test]
+    fn slivers_use_the_unclamped_round_for_the_branch_choice() {
+        // 15x2729: round(15/32) = 0, so the reference sees 0 pixels, enters the
+        // upscale branch and lands on (32, 3456). Clamping to 32 first would
+        // instead treat it as already inside the budget.
+        assert_eq!(smart_resize(15, 2729, 32, 65536, 16_777_216).unwrap(), (32, 3456));
+    }
+
+    #[test]
     fn tiny_images_are_scaled_up_to_the_pixel_floor() {
         // 10x10 is far below min_pixels=65536, so it grows to at least that.
         let g = image_geometry(10, 10, 16, 2, 65536, 16_777_216).unwrap();
@@ -285,8 +295,11 @@ mod tests {
         // 720/32 = 22.5: Python round() is half-to-even -> 22 (704), not 23.
         let g = image_geometry(720, 1280, 16, 2, 65536, 16_777_216).unwrap();
         assert_eq!((g.height, g.width), (704, 1280));
-        // The reference rejects absurd aspect ratios.
+        // The reference rejects absurd aspect ratios (float division: 26330/131
+        // is 200.99, over the limit, while integer division says 200).
         assert!(smart_resize(8, 4000, 32, 1, usize::MAX).is_err());
+        assert!(smart_resize(26330, 131, 32, 1, usize::MAX).is_err());
+        assert!(smart_resize(200, 1, 32, 1, usize::MAX).is_ok());
     }
 
     #[test]
@@ -304,6 +317,11 @@ mod tests {
         // A count mismatch is rejected, not padded.
         let mut short = vec![0.0f32; 8];
         assert!(splice_image_rows(&mut short, &ids, img, &[vec![1.0, 2.0]], hidden).is_err());
+        // A buffer that is not [tokens, hidden] is rejected too.
+        let mut bad = vec![0.0f32; 7];
+        assert!(splice_image_rows(&mut bad, &ids, img, &image, hidden).is_err());
+        let mut zero_hidden = vec![0.0f32; 8];
+        assert!(splice_image_rows(&mut zero_hidden, &ids, img, &image, 0).is_err());
     }
 
     #[test]

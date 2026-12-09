@@ -582,9 +582,11 @@ impl Qwen38FlashNextConfig {
             value_head_dim: val_len,
             indexer_n_heads: gu("qwen4exp.attention.indexer.head_count").unwrap_or(4),
             indexer_key_length: gu("qwen4exp.attention.indexer.key_length").unwrap_or(128),
+            // Kept at full block count: the MTP block is a real block with
+            // its own ratio, and `qsa_geometry` indexes by block.
             attention_compress_ratios: m
                 .get_u32_array("qwen4exp.attention.compress_ratios")
-                .map(|v| v.into_iter().take(num_layers).map(|x| x as usize).collect())
+                .map(|v| v.into_iter().map(|x| x as usize).collect())
                 .unwrap_or_default(),
         }
     }
