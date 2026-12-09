@@ -5940,7 +5940,12 @@ impl RocmDevice {
             std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
             Ok("1" | "true" | "on")
         );
-        if m >= 1 && m <= 8 && !window_multi && k % 4 == 0 {
+        // m=1 ALWAYS keeps the dedicated 4-wave streaming GEMV (608 GB/s hot
+        // path), whatever the window policy: the bitwise requirement is only
+        // about M=2..8 vs 2x M=1. For m=2..8 the same kernel with grid.y=m is
+        // bitwise by construction; GRIM_MTP_WINDOW_MULTI=1 trades that for the
+        // faster multi-row arms.
+        if m >= 1 && m <= 8 && (m == 1 || !window_multi) && k % 4 == 0 {
             if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
                 return self.launch_fp32_gemv_proto_for_ab(
                     "grim_fp32_gemv_4wave_1row",
