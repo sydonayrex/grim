@@ -596,10 +596,166 @@ impl ModelConfig for Qwen38FlashNextConfig {
 
 // Hyper-Connection Mixer (Residual Stream Routing)
 
+/// Reads a column range that is contiguous within each row of a
+/// `[rows, total_cols]` tensor, on device when the backend supports it.
+fn narrow_cols_tensor(
+    x: &Tensor,
+    total_cols: usize,
+    start: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<Tensor> {
+    let shape = Shape::new(vec![rows, cols]);
+    let dev = grim_nn::modules::pick_device_for_tensor(x);
+    if let Ok((st, _)) = dev.narrow_cols(x.storage().as_ref(), total_cols, start, rows, cols, &shape)
+    {
+        return Ok(Tensor::new(
+            std::sync::Arc::from(st),
+            shape,
+            x.dtype(),
+            x.provenance().clone(),
+            x.device().clone(),
+        ));
+    }
+    // Host fallback: the CPU backend leaves `narrow_cols` unimplemented.
+    let v = x.to_vec_f32()?;
+    let mut out = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        let off = r * total_cols + start;
+        out.extend_from_slice(&v[off..off + cols]);
+    }
+    let t = cpu_tensor(out, shape);
+    Ok(grim_nn::modules::move_to_device(&t, x.device())?)
+}
+
+/// Expands a `[rows, hidden]` activation to `[rows, count * hidden]` by
+/// repeating it stream-major, matching HF `.repeat(1, 1, hc_count)`.
+fn tile_streams(x: &Tensor, count: usize) -> Result<Tensor> {
+    if count <= 1 {
+        return Ok(x.clone());
+    }
+    let dims = x.shape().dims();
+    let hidden = *dims.last().ok_or_else(|| {
+        grim_core::error::Error::Shape("tile_streams: rank-0 input".into())
+    })?;
+    let rows = x.shape().elem_count() / hidden;
+    let out_shape = Shape::new(vec![rows, hidden * count]);
+    let dev = grim_nn::modules::pick_device_for_tensor(x);
+    if let Ok(mut dst) = dev.alloc_storage(&out_shape, x.dtype().clone()) {
+        let mut ok = true;
+        for g in 0..count {
+            if dev
+                .write_cols(dst.as_mut(), hidden * count, g * hidden, x.storage().as_ref(), rows, hidden)
+                .is_err()
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Ok(Tensor::new(
+                std::sync::Arc::from(dst),
+                out_shape,
+                x.dtype().clone(),
+                x.provenance().clone(),
+                x.device().clone(),
+            ));
+        }
+    }
+    // Host fallback for backends without `write_cols`.
+    let v = x.to_vec_f32()?;
+    let mut out = Vec::with_capacity(rows * hidden * count);
+    for r in 0..rows {
+        let row = &v[r * hidden..(r + 1) * hidden];
+        for _ in 0..count {
+            out.extend_from_slice(row);
+        }
+    }
+    let t = cpu_tensor(out, out_shape);
+    Ok(grim_nn::modules::move_to_device(&t, x.device())?)
+}
+
+/// RMSNorm applied independently to each stream of a token-major
+/// `[rows, groups * group_size]` tensor, with a per-element gamma.
+///
+/// The Qwen4 hyper-connection norms normalize each residual stream over its
+/// own `hidden_size` slice (HF `Qwen4MoeTextRMSNorm(..., group_size=hidden)`),
+/// then scale by the full `[groups * group_size]` weight. A plain `RmsNorm`
+/// over the whole row would mix the streams.
+#[derive(Clone)]
+pub struct GroupedRmsNorm {
+    /// One `[group_size]` gamma per stream.
+    groups: Vec<RmsNorm>,
+    group_size: usize,
+}
+
+impl GroupedRmsNorm {
+    pub fn load(ws: &WeightSource<'_>, groups: usize, group_size: usize, eps: f32) -> Result<Self> {
+        let weight = ws.get([groups * group_size], "weight")?;
+        Self::from_weight(&weight, groups, group_size, eps)
+    }
+
+    pub fn from_weight(
+        weight: &Tensor,
+        groups: usize,
+        group_size: usize,
+        eps: f32,
+    ) -> Result<Self> {
+        let flat = weight.to_vec_f32()?;
+        if flat.len() != groups * group_size {
+            return Err(grim_core::error::Error::Shape(format!(
+                "GroupedRmsNorm: weight has {} elements, expected {}",
+                flat.len(),
+                groups * group_size
+            )));
+        }
+        let device = weight.device().clone();
+        let mut gs = Vec::with_capacity(groups);
+        for g in 0..groups {
+            let w = cpu_tensor(
+                flat[g * group_size..(g + 1) * group_size].to_vec(),
+                Shape::new(vec![group_size]),
+            );
+            let w = if device != Device::Cpu {
+                grim_nn::modules::move_to_device(&w, &device)?
+            } else {
+                w
+            };
+            gs.push(RmsNorm { weight: w, eps });
+        }
+        Ok(Self {
+            groups: gs,
+            group_size,
+        })
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let dims = x.shape().dims();
+        let total = *dims.last().ok_or_else(|| {
+            grim_core::error::Error::Shape("GroupedRmsNorm: rank-0 input".into())
+        })?;
+        if total != self.groups.len() * self.group_size {
+            return Err(grim_core::error::Error::Shape(format!(
+                "GroupedRmsNorm: input width {total}, expected {}",
+                self.groups.len() * self.group_size
+            )));
+        }
+        let rows = x.shape().elem_count() / total;
+        let mut parts = Vec::with_capacity(self.groups.len());
+        for (g, norm) in self.groups.iter().enumerate() {
+            let xg = narrow_cols_tensor(x, total, g * self.group_size, rows, self.group_size)?;
+            parts.push(norm.forward(&xg)?);
+        }
+        Ok(grim_nn::modules::concat_2d_slices_horizontal_on_device(
+            &parts.iter().collect::<Vec<_>>(),
+        )?)
+    }
+}
+
 /// Hyper-Connection Mixer performing low-rank multi-branch residual projection.
 #[derive(Clone)]
 pub struct Qwen38HyperConnection {
-    pub hc_norm: RmsNorm,
+    pub hc_norm: GroupedRmsNorm,
     pub input_mix_down: Linear,
     pub input_mix_up: Linear,
     pub block_inject: Option<Linear>,
@@ -609,24 +765,26 @@ impl Qwen38HyperConnection {
     pub fn load(
         ws: &WeightSource<'_>,
         hidden_size: usize,
+        hc_count: usize,
         hc_lowrank: usize,
         eps: f32,
     ) -> Result<Self> {
-        let hc_norm = RmsNorm::load(&ws.scoped("hc_norm"), hidden_size, eps)
-            .or_else(|_| RmsNorm::load(&ws.scoped("norm"), hidden_size, eps))?;
+        let hc_dim = hidden_size * hc_count;
+        let hc_norm = GroupedRmsNorm::load(&ws.scoped("hc_norm"), hc_count, hidden_size, eps)
+            .or_else(|_| GroupedRmsNorm::load(&ws.scoped("norm"), hc_count, hidden_size, eps))?;
         let input_mix_down = Linear::load_shape(
             &ws.scoped("input_mix_weight_down"),
-            [hidden_size, hc_lowrank],
+            [hc_dim, hc_lowrank],
         )
-        .or_else(|_| Linear::load_shape(&ws.scoped("down"), [hidden_size, hc_lowrank]))?;
+        .or_else(|_| Linear::load_shape(&ws.scoped("down"), [hc_dim, hc_lowrank]))?;
         let input_mix_up =
-            Linear::load_shape(&ws.scoped("input_mix_weight_up"), [hc_lowrank, hidden_size])
-                .or_else(|_| Linear::load_shape(&ws.scoped("up"), [hc_lowrank, hidden_size]))?;
+            Linear::load_shape(&ws.scoped("input_mix_weight_up"), [hc_lowrank, hc_dim])
+                .or_else(|_| Linear::load_shape(&ws.scoped("up"), [hc_lowrank, hc_dim]))?;
         let block_inject = Linear::load_shape(
             &ws.scoped("block_inject_weight"),
-            [hidden_size, hidden_size],
+            [hc_dim, hc_count],
         )
-        .or_else(|_| Linear::load_shape(&ws.scoped("inject"), [hidden_size, 4]))
+        .or_else(|_| Linear::load_shape(&ws.scoped("inject"), [hc_dim, hc_count]))
         .ok();
 
         Ok(Self {
@@ -637,18 +795,21 @@ impl Qwen38HyperConnection {
         })
     }
 
-    pub fn random(hidden_size: usize, hc_lowrank: usize, eps: f32) -> Self {
-        let hc_norm = RmsNorm {
-            weight: cpu_tensor(vec![1.0f32; hidden_size], Shape::new(vec![hidden_size])),
-            eps,
-        };
+    pub fn random(hidden_size: usize, hc_count: usize, hc_lowrank: usize, eps: f32) -> Self {
+        let hc_dim = hidden_size * hc_count;
+        let ones = cpu_tensor(
+            vec![1.0f32; hc_dim],
+            Shape::new(vec![hc_dim]),
+        );
+        let hc_norm = GroupedRmsNorm::from_weight(&ones, hc_count, hidden_size, eps)
+            .expect("ones weight has the right length");
         let down_w = cpu_tensor(
-            vec![0.01f32; hc_lowrank * hidden_size],
-            Shape::new(vec![hc_lowrank, hidden_size]),
+            vec![0.01f32; hc_lowrank * hc_dim],
+            Shape::new(vec![hc_lowrank, hc_dim]),
         );
         let up_w = cpu_tensor(
-            vec![0.01f32; hidden_size * hc_lowrank],
-            Shape::new(vec![hidden_size, hc_lowrank]),
+            vec![0.01f32; hc_dim * hc_lowrank],
+            Shape::new(vec![hc_dim, hc_lowrank]),
         );
         Self {
             hc_norm,
@@ -1541,7 +1702,12 @@ impl Qwen38FlashNextBlock {
 
         // HC Attn
         let hc_attn = if ws.has_tensor("hc_attn_norm.weight") {
-            let norm = RmsNorm::load(&ws.scoped("hc_attn_norm"), hc_dim, cfg.rms_norm_eps)?;
+            let norm = GroupedRmsNorm::load(
+                &ws.scoped("hc_attn_norm"),
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )?;
             let (down, inject) = if ws.has_tensor("hc_attn_down_inject.weight") {
                 let mut parts = split_rows_into_linears(
                     &ws.scoped("hc_attn_down_inject"),
@@ -1568,17 +1734,28 @@ impl Qwen38FlashNextBlock {
             Qwen38HyperConnection::load(
                 &ws.scoped("hc_attn"),
                 cfg.hidden_size,
+                cfg.hc_count,
                 hc_lowrank,
                 cfg.rms_norm_eps,
             )
             .unwrap_or_else(|_| {
-                Qwen38HyperConnection::random(cfg.hidden_size, hc_lowrank, cfg.rms_norm_eps)
+                Qwen38HyperConnection::random(
+                    cfg.hidden_size,
+                    cfg.hc_count,
+                    hc_lowrank,
+                    cfg.rms_norm_eps,
+                )
             })
         };
 
         // HC FFN
         let hc_ffn = if ws.has_tensor("hc_ffn_norm.weight") {
-            let norm = RmsNorm::load(&ws.scoped("hc_ffn_norm"), hc_dim, cfg.rms_norm_eps)?;
+            let norm = GroupedRmsNorm::load(
+                &ws.scoped("hc_ffn_norm"),
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )?;
             let (down, inject) = if ws.has_tensor("hc_ffn_down_inject.weight") {
                 let mut parts = split_rows_into_linears(
                     &ws.scoped("hc_ffn_down_inject"),
@@ -1605,11 +1782,17 @@ impl Qwen38FlashNextBlock {
             Qwen38HyperConnection::load(
                 &ws.scoped("hc_ffn"),
                 cfg.hidden_size,
+                cfg.hc_count,
                 hc_lowrank,
                 cfg.rms_norm_eps,
             )
             .unwrap_or_else(|_| {
-                Qwen38HyperConnection::random(cfg.hidden_size, hc_lowrank, cfg.rms_norm_eps)
+                Qwen38HyperConnection::random(
+                    cfg.hidden_size,
+                    cfg.hc_count,
+                    hc_lowrank,
+                    cfg.rms_norm_eps,
+                )
             })
         };
 
@@ -3024,6 +3207,9 @@ pub struct Qwen38FlashNext {
     pub ngram_embeddings: Option<Qwen38NgramEmbedding>,
     pub layers: Vec<Qwen38FlashNextBlock>,
     pub norm: RmsNorm,
+    /// Final hyper-connection mixer (`output_hc_{norm,down,up}`): narrows the
+    /// `hc_count` residual streams back to `hidden_size` before the LM head.
+    pub final_mixer: Option<Qwen38HyperConnection>,
     pub output: Linear,
     /// Optional retrofitted recurrent-depth loop adapter (`grim-loops`, `hc_count = 4`).
     pub loop_adapter: Option<std::sync::Arc<grim_loops::LoadedLoopAdapter>>,
@@ -3365,6 +3551,34 @@ impl Qwen38FlashNext {
                     cfg.rms_norm_eps,
                 )
             })?;
+        let hc_dim = cfg.hc_count * cfg.hidden_size;
+        let final_mixer = (|| -> Result<Qwen38HyperConnection> {
+            let hc_norm = GroupedRmsNorm::load(
+                &root.scoped("output_hc_norm"),
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )
+            .or_else(|_| {
+                GroupedRmsNorm::load(
+                    &root.scoped("hyper_connection_mixer").scoped("hc_norm"),
+                    cfg.hc_count,
+                    cfg.hidden_size,
+                    cfg.rms_norm_eps,
+                )
+            })?;
+            let down =
+                Linear::load_shape(&root.scoped("output_hc_down"), [hc_dim, cfg.hc_lowrank])?;
+            let up =
+                Linear::load_shape(&root.scoped("output_hc_up"), [cfg.hc_lowrank, hc_dim])?;
+            Ok(Qwen38HyperConnection {
+                hc_norm,
+                input_mix_down: down,
+                input_mix_up: up,
+                block_inject: None,
+            })
+        })()
+        .ok();
         let output = Linear::load_shape(&ws.scoped("lm_head"), [cfg.hidden_size, cfg.vocab_size])
             .or_else(|_| {
                 Linear::load_shape(&root.scoped("output"), [cfg.hidden_size, cfg.vocab_size])
@@ -3378,6 +3592,7 @@ impl Qwen38FlashNext {
             ngram_embeddings,
             layers,
             norm,
+            final_mixer,
             output,
             loop_adapter: None,
         };
@@ -3470,6 +3685,7 @@ impl Qwen38FlashNext {
             ngram_embeddings,
             layers: vec![],
             norm,
+            final_mixer: None,
             output,
             loop_adapter: None,
         }
@@ -3740,6 +3956,14 @@ impl CausalLm for Qwen38FlashNext {
             )
         };
 
+        // Hyper-connections carry `hc_count` parallel residual streams for the
+        // whole trunk (HF tiles the embedding and narrows again at the final
+        // mixer). Without the mixer there is nothing to narrow with, so the
+        // legacy single-stream path stays available.
+        if self.final_mixer.is_some() && self.cfg.hc_count > 1 {
+            h = tile_streams(&h, self.cfg.hc_count)?;
+        }
+
         // Per-session GDN state. Created on first use and reused thereafter, so
         // the recurrence accumulates across decode steps within a request and
         // starts clean for the next one.
@@ -3786,7 +4010,10 @@ impl CausalLm for Qwen38FlashNext {
         }
 
         session.set_last_wide_hidden_state(h.clone());
-        let normed = self.norm.forward(&h)?;
+        let normed = match &self.final_mixer {
+            Some(mixer) => mixer.prepare(&h, &self.cfg)?.1,
+            None => self.norm.forward(&h)?,
+        };
         self.project_lm_head(session, &normed)
     }
 }
@@ -3794,6 +4021,180 @@ impl CausalLm for Qwen38FlashNext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyper_connection_prepare_inject_matches_the_reference() {
+        // HF `Qwen4MoeTextGatedResidual` plus the residual write in
+        // `Qwen4MoeTextDecoderLayer`:
+        //   mix    = mean(sigmoid(up(silu(down(norm(x)) / hc))) * norm(x))
+        //   inject = 2 * sigmoid(inject(norm(x)) / hc)
+        //   out    = x + block_out * inject
+        let (rows, hc, hidden, r) = (2usize, 2usize, 4usize, 3usize);
+        let hc_dim = hc * hidden;
+        let norm_w: Vec<f32> = (0..hc_dim).map(|i| 0.5 + 0.1 * i as f32).collect();
+        let down_w: Vec<f32> = (0..r * hc_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+        let up_w: Vec<f32> = (0..hc_dim * r).map(|i| ((i % 5) as f32 - 2.0) * 0.07).collect();
+        let inj_w: Vec<f32> = (0..hc * hc_dim).map(|i| ((i % 3) as f32 - 1.0) * 0.1).collect();
+        let x_vals: Vec<f32> = (0..rows * hc_dim)
+            .map(|i| ((i * 13 % 17) as f32 - 8.0) * 0.1)
+            .collect();
+
+        let hcmod = Qwen38HyperConnection {
+            hc_norm: GroupedRmsNorm::from_weight(
+                &cpu_tensor(norm_w.clone(), Shape::new(vec![hc_dim])),
+                hc,
+                hidden,
+                1e-6,
+            )
+            .unwrap(),
+            input_mix_down: Linear::from_tensor(
+                cpu_tensor(down_w.clone(), Shape::new(vec![r, hc_dim])),
+                None,
+            ),
+            input_mix_up: Linear::from_tensor(
+                cpu_tensor(up_w.clone(), Shape::new(vec![hc_dim, r])),
+                None,
+            ),
+            block_inject: Some(Linear::from_tensor(
+                cpu_tensor(inj_w.clone(), Shape::new(vec![hc, hc_dim])),
+                None,
+            )),
+        };
+        let cfg = Qwen38FlashNextConfig {
+            hidden_size: hidden,
+            hc_count: hc,
+            hc_lowrank: r,
+            ..Default::default()
+        };
+        let x = cpu_tensor(x_vals.clone(), Shape::new(vec![rows, hc_dim]));
+        let (x_norm, branch) = hcmod.prepare(&x, &cfg).unwrap();
+        let xn = x_norm.to_vec_f32().unwrap();
+        let br = branch.to_vec_f32().unwrap();
+
+        // Reference grouped norm.
+        let mut xn_ref = vec![0.0f32; rows * hc_dim];
+        for row in 0..rows {
+            for g in 0..hc {
+                let base = row * hc_dim + g * hidden;
+                let src = &x_vals[base..base + hidden];
+                let rms = (src.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + 1e-6).sqrt();
+                for j in 0..hidden {
+                    xn_ref[base + j] = src[j] / rms * norm_w[g * hidden + j];
+                }
+            }
+        }
+        let max_diff = xn
+            .iter()
+            .zip(xn_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "grouped norm diff {max_diff}");
+
+        // Reference mix: down/hc -> silu -> up -> sigmoid -> mean over streams.
+        let mut h_mix = vec![0.0f32; rows * r];
+        for row in 0..rows {
+            for o in 0..r {
+                let mut acc = 0.0;
+                for i in 0..hc_dim {
+                    acc += down_w[o * hc_dim + i] * xn_ref[row * hc_dim + i];
+                }
+                let v = acc / hc as f32;
+                h_mix[row * r + o] = v / (1.0 + (-v).exp());
+            }
+        }
+        let mut mix_ref = vec![0.0f32; rows * hc_dim];
+        for row in 0..rows {
+            for o in 0..hc_dim {
+                let mut acc = 0.0;
+                for i in 0..r {
+                    acc += up_w[o * r + i] * h_mix[row * r + i];
+                }
+                mix_ref[row * hc_dim + o] = 1.0 / (1.0 + (-acc).exp());
+            }
+        }
+        for row in 0..rows {
+            for j in 0..hidden {
+                let mut acc = 0.0;
+                for g in 0..hc {
+                    acc += mix_ref[row * hc_dim + g * hidden + j] * xn_ref[row * hc_dim + g * hidden + j];
+                }
+                let want = acc / hc as f32;
+                assert!(
+                    (br[row * hidden + j] - want).abs() < 1e-5,
+                    "branch[{row},{j}]: {} vs {want}",
+                    br[row * hidden + j]
+                );
+            }
+        }
+
+        // Reference inject.
+        let bo_vals: Vec<f32> = (0..rows * hidden).map(|i| i as f32 * 0.01 - 0.2).collect();
+        let block_out = cpu_tensor(bo_vals.clone(), Shape::new(vec![rows, hidden]));
+        let out = hcmod
+            .inject(&x, &x_norm, &block_out, &cfg)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        for row in 0..rows {
+            for g in 0..hc {
+                let mut acc = 0.0;
+                for i in 0..hc_dim {
+                    acc += inj_w[g * hc_dim + i] * xn_ref[row * hc_dim + i];
+                }
+                let w = 2.0 / (1.0 + (-(acc / hc as f32)).exp());
+                for j in 0..hidden {
+                    let want = x_vals[row * hc_dim + g * hidden + j]
+                        + bo_vals[row * hidden + j] * w;
+                    let got = out[row * hc_dim + g * hidden + j];
+                    assert!((got - want).abs() < 1e-5, "inject[{row},{g},{j}]: {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_rms_norm_normalizes_each_stream_independently() {
+        // HF `Qwen4MoeTextRMSNorm(group_size=hidden)`: the RMS is taken per
+        // stream, then gamma applies per element. The GGUF converter folds
+        // `(1 + weight)` into the stored gamma, so it is applied directly.
+        let (groups, hidden) = (2usize, 4usize);
+        let x_vals = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let x = cpu_tensor(x_vals.to_vec(), Shape::new(vec![1, 8]));
+        let w = cpu_tensor(vec![1.0f32; 8], Shape::new(vec![8]));
+        let norm = GroupedRmsNorm::from_weight(&w, groups, hidden, 1e-6).unwrap();
+        let out = norm.forward(&x).unwrap().to_vec_f32().unwrap();
+
+        let rms = |v: &[f32]| (v.iter().map(|a| a * a).sum::<f32>() / v.len() as f32).sqrt();
+        for g in 0..groups {
+            let src = &x_vals[g * hidden..(g + 1) * hidden];
+            let r = rms(src);
+            for j in 0..hidden {
+                let want = src[j] / r;
+                assert!(
+                    (out[g * hidden + j] - want).abs() < 1e-4,
+                    "group {g} elem {j}: got {} want {want}",
+                    out[g * hidden + j]
+                );
+            }
+        }
+        // A whole-row RMSNorm would scale both groups by one factor; the
+        // second group's normalized values must not be 10x the first's.
+        assert!((out[4] - 10.0 / rms(&x_vals[4..])).abs() < 1e-4);
+        assert!((out[0] - 1.0 / rms(&x_vals[0..4])).abs() < 1e-4);
+    }
+
+    #[test]
+    fn grouped_rms_norm_applies_the_per_element_gamma() {
+        let x = cpu_tensor(vec![1.0f32, 2.0, 3.0, 4.0], Shape::new(vec![1, 4]));
+        let w = cpu_tensor(vec![2.0f32, 0.5, 1.0, 1.5], Shape::new(vec![4]));
+        let norm = GroupedRmsNorm::from_weight(&w, 1, 4, 1e-6).unwrap();
+        let out = norm.forward(&x).unwrap().to_vec_f32().unwrap();
+        let r = (30.0f32 / 4.0).sqrt();
+        for j in 0..4 {
+            let want = (j + 1) as f32 / r * w.to_vec_f32().unwrap()[j];
+            assert!((out[j] - want).abs() < 1e-4, "elem {j}: {} vs {want}", out[j]);
+        }
+    }
 
     #[test]
     fn test_qwen4exp_flash_next_config_defaults() {
@@ -4147,7 +4548,8 @@ mod tests {
             &ws.scoped("model")
                 .scoped("language_model")
                 .scoped("hyper_connection_mixer"),
-            hidden_size,
+            hidden_size / 4,
+            4,
             hc_lowrank,
             1e-6,
         );
