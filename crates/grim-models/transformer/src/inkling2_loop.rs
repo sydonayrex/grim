@@ -3400,7 +3400,16 @@ impl Inkling2Loop {
             .get(layer)
             .map(|b| b.experts.iter().any(|e| e.is_none()))
             .unwrap_or(true);
-        if any_unbanked {
+        // Bake-off arm 1 (GRIM_MOE_BATCH_ROW_EXACT=1): serve every row through
+        // the SAME per-token `moe` path plain decode uses, so an M-row window is
+        // bitwise equal to M single-row steps by construction. Costs the
+        // weight sharing across rows (each row re-reads its experts); the
+        // default arm 2 keeps the sharing and is not bitwise.
+        let row_exact = matches!(
+            std::env::var("GRIM_MOE_BATCH_ROW_EXACT").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if any_unbanked || row_exact {
             let mut out = vec![0.0f32; seq * hidden];
             for s in 0..seq {
                 let mo = self.moe(layer, &x_all[s * hidden..(s + 1) * hidden]);
