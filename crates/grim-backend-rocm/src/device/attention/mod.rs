@@ -69,6 +69,67 @@ mod attention_dispatch_selection_tests {
     }
 
     #[test]
+    fn deterministic_flag_ignores_autotune_cache() {
+        use grim_tensor::{CoreTensorOps, DType};
+        let Some(dev) = gpu_device() else { return };
+        // Seed the autotune cache with a split count that is NOT the static
+        // heuristic for kv_len=777 (777/256 = 3). Key params are distinct from
+        // the heuristic test's (8, 64) so this entry cannot disturb it.
+        let arch: &'static str = Box::leak(dev.gpu_target_str().to_string().into_boxed_str());
+        let key = crate::autotune::KernelKey {
+            kernel: "grim_flash_decode",
+            gpu_arch: arch,
+            m: 5,
+            n: 32,
+            k: crate::device::attention::bucket_kv_len(777),
+        };
+        let cfg = crate::autotune::AutotuneConfig {
+            block_dim: 256,
+            tile_kv: 7,
+            grid_stride: 1,
+            cycles_per_invocation: 0,
+            spec_gamma: 4,
+            spec_acceptance_threshold: 0.6,
+            spec_alpha: 0.0,
+            split_k: 0,
+        };
+        dev.autotuner
+            .lock()
+            .expect("autotuner lock")
+            .record(key, cfg)
+            .expect("seed autotune cache");
+        let mk = || -> Box<dyn BackendStorage> {
+            CoreTensorOps::from_cpu(&dev, &[0.0f32], &Shape::new(vec![1]), DType::F32)
+                .expect("from_cpu")
+        };
+        let (qb, kb, vb, ob) = (mk(), mk(), mk(), mk());
+        let q = as_rocm(qb.as_ref()).expect("rocm storage");
+        let k = as_rocm(kb.as_ref()).expect("rocm storage");
+        let v = as_rocm(vb.as_ref()).expect("rocm storage");
+        let o = as_rocm(ob.as_ref()).expect("rocm storage");
+        // SAFETY: no other test in this binary reads GRIM_ATTN_DETERMINISTIC.
+        unsafe { std::env::set_var("GRIM_ATTN_DETERMINISTIC", "1") };
+        let split = dev.flash_decode_split_count(q, k, v, o, 5, 8, 32, 777);
+        unsafe { std::env::remove_var("GRIM_ATTN_DETERMINISTIC") };
+        assert_eq!(
+            split, 3,
+            "GRIM_ATTN_DETERMINISTIC must return the static heuristic, not the cached 7"
+        );
+    }
+
+    #[test]
+    fn mtp_mode_forces_deterministic_split() {
+        use crate::device::attention::attn_deterministic_from;
+        assert!(!attn_deterministic_from(None, None));
+        assert!(!attn_deterministic_from(Some("0"), Some("off")));
+        assert!(attn_deterministic_from(Some("1"), None));
+        assert!(attn_deterministic_from(Some("true"), None));
+        assert!(attn_deterministic_from(None, Some("auto")));
+        assert!(attn_deterministic_from(None, Some("on")));
+        assert!(attn_deterministic_from(Some("0"), Some("on")));
+    }
+
+    #[test]
     fn autotune_attention_block_dim_gated_off() {
         let Some(dev) = gpu_device() else { return };
         let key = crate::autotune::KernelKey {

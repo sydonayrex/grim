@@ -10,6 +10,47 @@ pub(crate) fn bucket_kv_len(kv: usize) -> usize {
     kv.clamp(1, 1 << 16).next_power_of_two().min(1 << 16)
 }
 
+/// Pure core of [`attn_deterministic`]: `GRIM_ATTN_DETERMINISTIC=1` (or
+/// `true`) pins the split count, and so does an enabled MTP mode
+/// (`GRIM_MTP` set to anything but `off`, matching `qwen35_mtp_mode`).
+pub(crate) fn attn_deterministic_from(explicit: Option<&str>, mtp: Option<&str>) -> bool {
+    let explicit_on = explicit
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mtp_on = mtp
+        .map(|v| !v.eq_ignore_ascii_case("off"))
+        .unwrap_or(false);
+    explicit_on || mtp_on
+}
+
+/// Whether FlashDecoding must use the static split heuristic.
+///
+/// The autotune cache is keyed by a KV bucket, not the exact KV length, so a
+/// split recorded at one length can be served at another. Inside an MTP
+/// verify window the same row must be bit-equal to plain M=1 decode at the
+/// same position, which requires the split count (and therefore the merge
+/// reduction order) to be a pure function of the KV length.
+///
+/// Cached for the process: this is on the per-layer decode path. Tests bypass
+/// the cache so flipping the env var cannot depend on test order.
+fn attn_deterministic() -> bool {
+    fn from_env() -> bool {
+        attn_deterministic_from(
+            std::env::var("GRIM_ATTN_DETERMINISTIC").ok().as_deref(),
+            std::env::var("GRIM_MTP").ok().as_deref(),
+        )
+    }
+    #[cfg(test)]
+    {
+        from_env()
+    }
+    #[cfg(not(test))]
+    {
+        static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FLAG.get_or_init(from_env)
+    }
+}
+
 use grim_tensor::Shape;
 use grim_tensor::error::{Error, Result};
 
@@ -402,6 +443,12 @@ impl RocmDevice {
         kv_seq_len: usize,
     ) -> usize {
         let heuristic = (kv_seq_len / 256).clamp(2, 64);
+        // Deterministic under MTP: no autotune lookup, no autotune record -
+        // the split count must depend on the KV length alone (see
+        // `attn_deterministic`).
+        if attn_deterministic() {
+            return heuristic;
+        }
         let arch_leak: &'static str = self.intern_str(&self.gpu_target);
         let key = crate::autotune::KernelKey {
             kernel: "grim_flash_decode",
