@@ -124,11 +124,11 @@ impl NativeMtp for Qwen35MtpAdapter {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         }
 
-        // Sampling-mode speculation is not lossless yet: the draft token is
-        // `argmax` (a deterministic proposal) while the verify applies the
-        // `min(1, p/q)` rejection rule, whose guarantee assumes the draft was
-        // SAMPLED from q. Decode plainly until a sampled proposal exists.
-        if !session.sampling_greedy() {
+        // Sampled-mode speculation: the draft is `argmax` (a deterministic
+        // proposal), so verification must use the exact point-mass rule. That
+        // path is gated by GRIM_MTP_SAMPLED (default off); until it is on,
+        // decode plainly.
+        if !session.sampling_greedy() && !mtp_sampled_enabled() {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         }
 
@@ -226,7 +226,8 @@ impl NativeMtp for Qwen35MtpAdapter {
             grim_backend_cpu::cpu_tensor(flat, shape)
         };
 
-        Ok(DraftBlock { point_mass: false,
+        // Argmax nextn proposal: deterministic, i.e. a point mass.
+        Ok(DraftBlock { point_mass: true,
             confidence: vec![1.0; tokens.len()],
             tokens,
             base_logits,
@@ -428,6 +429,15 @@ impl NativeMtp for Qwen35MtpAdapter {
         let Some(nextn) = qwen.nextn.as_ref() else { return };
         qwen.drain_chained_draft(nextn)
     }
+}
+
+/// Sampled (T>0) MTP is enabled by `GRIM_MTP_SAMPLED=1` (default OFF).
+/// Verification for these deterministic proposals is the exact point-mass rule.
+fn mtp_sampled_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MTP_SAMPLED").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
 }
 
 fn empty_block(device: &Device) -> DraftBlock {

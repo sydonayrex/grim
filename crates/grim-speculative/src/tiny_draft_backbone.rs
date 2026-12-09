@@ -127,7 +127,9 @@ impl DraftBackbone for TinyDraftBackbone {
         let shape = Shape::new(vec![block_len, vocab]);
         let base_logits = grim_backend_cpu::cpu_tensor(logits, shape);
 
-        Ok(DraftBlock { point_mass: false,
+        // Argmax per position: the proposal is a point mass, so exact
+        // point-mass verification applies at T>0.
+        Ok(DraftBlock { point_mass: true,
             tokens,
             base_logits,
             confidence: conf,
