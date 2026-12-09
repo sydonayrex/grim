@@ -16,7 +16,8 @@
 //! (no inject); `blk.<n>` holds the decoder layer itself.
 
 use grim_backend_cpu::cpu_tensor;
-use grim_core::error::Result;
+use grim_core::error::{Error, Result};
+use grim_core::session::SessionT;
 use grim_nn::{Linear, RmsNorm, TensorParallelConfig, WeightSource};
 use grim_tensor::{Shape, Tensor};
 
@@ -165,5 +166,151 @@ impl Qwen4MtpHead {
         // The head mixer has no inject: `combine_and_mix` is the mixed stream.
         let sample = self.mixer.prepare(&multi, cfg)?.1;
         Ok((sample, multi))
+    }
+}
+
+/// `MtpDepthProvider` adapter over [`Qwen4MtpHead`] for the speculative path.
+///
+/// The draft layer keeps its own K/V history and QSA keys in the session,
+/// indexed by a dedicated slot after the trunk (`num_layers`), so each draft
+/// step sees the whole draft context.
+pub struct Qwen4MtpProvider {
+    pub head: Qwen4MtpHead,
+    pub tok_embeddings: Linear,
+    pub lm_head: Linear,
+    pub cfg: Qwen38FlashNextConfig,
+}
+
+impl Qwen4MtpProvider {
+    /// Loads only when `GRIM_FLASH_MTP` is truthy, so the draft path stays
+    /// opt-in.
+    pub fn maybe_load(
+        ws: &WeightSource<'_>,
+        cfg: &Qwen38FlashNextConfig,
+        tp: TensorParallelConfig,
+    ) -> Result<Option<Self>> {
+        if !crate::native_mtp::flash_mtp_enabled() {
+            return Ok(None);
+        }
+        Self::load(ws, cfg, tp).map(Some)
+    }
+
+    /// Loads the MTP head plus the embedding and LM head it shares with the trunk.
+    pub fn load(
+        ws: &WeightSource<'_>,
+        cfg: &Qwen38FlashNextConfig,
+        tp: TensorParallelConfig,
+    ) -> Result<Self> {
+        let head = Qwen4MtpHead::load(ws, cfg, tp)?;
+        let tok_embeddings =
+            Linear::load_shape(&ws.scoped("token_embd"), [cfg.hidden_size, cfg.vocab_size])?;
+        let lm_head = Linear::load_shape(&ws.scoped("lm_head"), [cfg.hidden_size, cfg.vocab_size])
+            .or_else(|_| {
+                Linear::load_shape(&ws.scoped("output"), [cfg.hidden_size, cfg.vocab_size])
+            })?;
+        Ok(Self {
+            head,
+            tok_embeddings,
+            lm_head,
+            cfg: cfg.clone(),
+        })
+    }
+}
+
+fn argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
+    fn mtp_depth(&self) -> usize {
+        self.cfg.nextn_layers
+    }
+
+    fn predict_mtp_tokens(
+        &self,
+        _session: &mut dyn SessionT,
+        _input_ids: &Tensor,
+        _positions: &Tensor,
+    ) -> Result<Vec<u32>> {
+        // This head extends an existing forward; it does not own the trunk.
+        Err(Error::Unimplemented(
+            "Qwen4 MTP drafts after a base forward; use predict_mtp_tokens_after_forward"
+                .into(),
+        ))
+    }
+
+    fn predict_mtp_tokens_after_forward(
+        &self,
+        session: &mut dyn SessionT,
+        base_logits: &Tensor,
+    ) -> Result<Vec<u32>> {
+        let logits = base_logits.to_vec_f32()?;
+        let vocab = self.cfg.vocab_size;
+        if logits.len() < vocab {
+            return Err(Error::Session(format!(
+                "MTP draft: base logits hold {} values, need {vocab}",
+                logits.len()
+            )));
+        }
+        let next_id = argmax(&logits[logits.len() - vocab..]) as u32;
+
+        let wide = session
+            .get_last_wide_hidden_state()
+            .ok_or_else(|| Error::Session("MTP draft: no wide hidden state; run the base forward first".into()))?;
+        let hc_dim = self.cfg.hc_count * self.cfg.hidden_size;
+        let rows = wide.shape().elem_count() / hc_dim.max(1);
+        let wide_last = if rows > 1 {
+            let v = wide.to_vec_f32()?;
+            cpu_tensor(
+                v[(rows - 1) * hc_dim..].to_vec(),
+                Shape::new(vec![1, hc_dim]),
+            )
+        } else {
+            wide
+        };
+
+        let mut state: crate::qwen4exp_flash_next::Qwen38GdnSession = match session
+            .model_state_mut()
+            .and_then(|s| s.downcast_mut())
+        {
+            Some(s) => std::mem::take(s),
+            None => Default::default(),
+        };
+        // Dedicated draft slot after the trunk layers.
+        let slot = self.cfg.num_layers;
+        if state.kv_k.len() <= slot {
+            state.kv_k.resize(slot + 1, Vec::new());
+            state.kv_v.resize(slot + 1, Vec::new());
+            state.qsa_keys.resize(slot + 1, Vec::new());
+            state.caches.resize(slot + 1, Default::default());
+        }
+        let kv_row = (self.cfg.num_kv_heads * self.cfg.head_dim).max(1);
+        let pos = (state.kv_k[slot].len() / kv_row) as u32;
+
+        let embed = grim_nn::modules::embedding_gather_on_device(
+            &self.tok_embeddings.weight,
+            &[next_id],
+            1,
+            self.cfg.hidden_size,
+        )?;
+        let draft = self.head.draft_step(
+            &embed,
+            &wide_last,
+            &[pos],
+            &self.cfg,
+            &mut state.caches[slot],
+            &mut state.qsa_keys[slot],
+            &mut state.kv_k[slot],
+            &mut state.kv_v[slot],
+        );
+        session.set_model_state(Box::new(state));
+        let (sample, _multi) = draft?;
+
+        let logits = self.lm_head.forward(&sample)?.to_vec_f32()?;
+        Ok(vec![argmax(&logits[logits.len() - vocab..]) as u32])
     }
 }

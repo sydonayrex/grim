@@ -359,3 +359,62 @@ fn qwen4moe_mtp_head_loads_and_fuses() {
         .iter()
         .all(|v| v.is_finite()));
 }
+
+/// The MTP draft runs through the `MtpDepthProvider` adapter and keeps its
+/// own K/V history in a dedicated session slot.
+#[test]
+fn qwen4moe_mtp_provider_drafts_a_token() {
+    use grim_core::session::{Session, SessionT};
+    use grim_models_transformer::native_mtp::MtpDepthProvider;
+    use grim_models_transformer::qwen4_mtp::Qwen4MtpProvider;
+    use grim_nn::TensorParallelConfig;
+
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let lookup = ProviderLookup(&provider);
+    let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
+    let ws = WeightSource::root(&provider, Device::Cpu);
+
+    // The draft path is opt-in.
+    temp_env::with_var_unset("GRIM_FLASH_MTP", || {
+        assert!(
+            Qwen4MtpProvider::maybe_load(&ws, &cfg, TensorParallelConfig::default())
+                .unwrap()
+                .is_none(),
+            "GRIM_FLASH_MTP must gate the draft path"
+        );
+    });
+    let draft = temp_env::with_var("GRIM_FLASH_MTP", Some("1"), || {
+        Qwen4MtpProvider::maybe_load(&ws, &cfg, TensorParallelConfig::default())
+    })
+    .expect("MTP provider loads")
+    .expect("the flag enables the draft path");
+    assert_eq!(draft.mtp_depth(), 1);
+
+    let mut session = Session::new(Device::Cpu);
+    let wide = grim_backend_cpu::cpu_tensor(
+        vec![0.05f32; cfg.hc_count * cfg.hidden_size],
+        Shape::new(vec![1, cfg.hc_count * cfg.hidden_size]),
+    );
+    session.set_last_wide_hidden_state(wide);
+    let base = grim_backend_cpu::cpu_tensor(
+        vec![0.0f32; cfg.vocab_size],
+        Shape::new(vec![cfg.vocab_size]),
+    );
+    let tok = draft
+        .predict_mtp_tokens_after_forward(&mut session, &base)
+        .expect("draft step");
+    assert_eq!(tok.len(), 1);
+    assert!((tok[0] as usize) < cfg.vocab_size);
+
+    // The draft layer's K/V history lives in the slot after the trunk.
+    let state = session.model_state_mut().expect("draft state stored");
+    let st = state
+        .downcast_mut::<grim_models_transformer::qwen4exp_flash_next::Qwen38GdnSession>()
+        .expect("Qwen4 session state");
+    assert_eq!(st.kv_k.len(), cfg.num_layers + 1);
+    assert!(!st.kv_k[cfg.num_layers].is_empty(), "draft KV history advanced");
+}
