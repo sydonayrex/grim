@@ -2944,6 +2944,7 @@ dependencies = [
  "grim-format",
  "grim-nn",
  "grim-tensor",
+ "image",
  "miniz_oxide 0.8.9",
  "serde_json",
  "thiserror 1.0.69",
@@ -3453,6 +3454,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
