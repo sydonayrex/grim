@@ -71,9 +71,21 @@ pub fn find_nth_prime_after(start: u64, count: usize) -> u64 {
 }
 
 /// Per-head table widths: the n-th prime after `ngram_vocab_size_base - 1`.
-pub fn head_vocab_sizes(ngram_vocab_size_base: u64, n_heads: usize) -> Vec<u64> {
+///
+/// `ple_layer_index` ordinals the heads across PLE layers, as HF does
+/// (`global_head_idx = ple_layer_index * n_heads + head_idx`).
+pub fn head_vocab_sizes(
+    ngram_vocab_size_base: u64,
+    n_heads: usize,
+    ple_layer_index: usize,
+) -> Vec<u64> {
     (0..n_heads)
-        .map(|i| find_nth_prime_after(ngram_vocab_size_base.saturating_sub(1), i + 1))
+        .map(|i| {
+            find_nth_prime_after(
+                ngram_vocab_size_base.saturating_sub(1),
+                ple_layer_index * n_heads + i + 1,
+            )
+        })
         .collect()
 }
 
@@ -129,7 +141,7 @@ mod tests {
         // 160003086 and the table is PADDED to a 512 multiple = 160003584 rows
         // (`make_ngram_vocab_size_divisible_by`), which is the tensor's width
         // in the GGUF.
-        let sizes = head_vocab_sizes(10_000_000, 16);
+        let sizes = head_vocab_sizes(10_000_000, 16, 0);
         assert_eq!(sizes[0], 10_000_019);
         assert_eq!(sizes[1], 10_000_079);
         assert_eq!(sizes.iter().sum::<u64>(), 160_003_086);
@@ -139,7 +151,7 @@ mod tests {
         assert_eq!(offs[1], sizes[0]);
 
         // Qwen3.8-Flash-Next: base 20M, 16 heads; 320001446 padded to 320001536.
-        let old = head_vocab_sizes(20_000_000, 16);
+        let old = head_vocab_sizes(20_000_000, 16, 0);
         assert_eq!(old[0], 20_000_003);
         assert_eq!(old[1], 20_000_023);
         assert_eq!(old.iter().sum::<u64>(), 320_001_446);

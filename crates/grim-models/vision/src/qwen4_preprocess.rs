@@ -38,8 +38,13 @@ pub fn smart_resize(
             "smart_resize: degenerate input height={height} width={width} factor={factor}"
         )));
     }
-    let mut h_bar = ((height as f64 / factor as f64).round() as usize).max(1) * factor;
-    let mut w_bar = ((width as f64 / factor as f64).round() as usize).max(1) * factor;
+    if height.max(width) / height.min(width) > 200 {
+        return Err(Error::Shape(format!(
+            "smart_resize: absolute aspect ratio must be under 200, got {height}x{width}"
+        )));
+    }
+    let mut h_bar = ((height as f64 / factor as f64).round_ties_even() as usize).max(1) * factor;
+    let mut w_bar = ((width as f64 / factor as f64).round_ties_even() as usize).max(1) * factor;
 
     let hw = height as f64 * width as f64;
     if h_bar * w_bar > max_pixels {
@@ -114,6 +119,10 @@ pub fn token_types_from_ids(
 /// HF `get_rope_index` for a single sequence: text runs advance a shared
 /// counter; each vision span lays out a `(t, h/merge, w/merge)` grid of 3-axis
 /// positions starting at the current counter, which then jumps past the span.
+///
+/// Contract for video: the reference pre-splits a video into one span per
+/// frame (`video_grid_thw[:, 0] = 1`), so callers pass per-frame grids with
+/// `t = 1`; a `t > 1` grid is laid out as a single span instead.
 pub fn mrope_position_ids(
     token_types: &[u8],
     image_grids: &[(usize, usize, usize)],
@@ -197,6 +206,13 @@ pub fn splice_image_rows(
     image_embeds: &[Vec<f32>],
     hidden: usize,
 ) -> Result<usize> {
+    if hidden == 0 || embeds.len() != ids.len() * hidden {
+        return Err(Error::Shape(format!(
+            "splice_image_rows: embeds hold {} values, expected {} tokens x {hidden}",
+            embeds.len(),
+            ids.len()
+        )));
+    }
     let positions: Vec<usize> = ids
         .iter()
         .enumerate()
@@ -257,10 +273,20 @@ mod tests {
 
     #[test]
     fn huge_images_are_scaled_down_to_the_pixel_ceiling() {
-        let g = image_geometry(4000, 3000, 16, 2, 65536, 16_777_216).unwrap();
-        assert!(g.height * g.width <= 16_777_216, "{}x{}", g.height, g.width);
-        assert_eq!(g.height % 32, 0);
-        assert_eq!(g.width % 32, 0);
+        // 8000x6000 = 48M pixels, over the 16.7M ceiling: the downscale branch
+        // runs and lands on exactly the reference dimensions.
+        let g = image_geometry(8000, 6000, 16, 2, 65536, 16_777_216).unwrap();
+        assert_eq!((g.height, g.width), (4704, 3520));
+        assert!(g.height * g.width <= 16_777_216);
+    }
+
+    #[test]
+    fn half_even_rounding_matches_the_reference() {
+        // 720/32 = 22.5: Python round() is half-to-even -> 22 (704), not 23.
+        let g = image_geometry(720, 1280, 16, 2, 65536, 16_777_216).unwrap();
+        assert_eq!((g.height, g.width), (704, 1280));
+        // The reference rejects absurd aspect ratios.
+        assert!(smart_resize(8, 4000, 32, 1, usize::MAX).is_err());
     }
 
     #[test]
