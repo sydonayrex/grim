@@ -40,3 +40,58 @@ Append-only notes between lanes. Task 0 owner answers here.
   `speculative_e2e_integration::test_confidence_scheduler_dynamic_block_length_and_adaptation`
   fails at `0c7db879` without any MTP changes. Not a seam regression; do not
   attribute it to a lane.
+
+## Lane A request: `GRIM_DECODE_LEDGER=1` timing brackets in `decode_native_mtp`
+
+Lane A owns `hooks/ledger.rs` and the report side; `speculative_wrapper.rs` is
+frozen for this lane, so the brackets below need the wrapper owner. Nothing in
+the seam signature changes: the wrapper only fills a `StepLedger` from timers it
+already takes and calls `hooks::ledger::record`.
+
+Already available in `hooks/ledger.rs` (Lane A, committed): `enabled()`,
+`sync_ms(&Device)` (returns 0.0 when off or non-GPU), `StepLedger`, `record`,
+`drain`, `LedgerSummary::from_samples` (fills the Task 7 go/no-go table).
+`crates/grim-cli/src/bench_decode.rs` drains the ring per prompt into
+`DecodeBenchReport.ledger`, so once the wrapper records, the report has data.
+
+Proposed minimal diff (anchors: `speculative_wrapper.rs` at `73ef2dcb`):
+
+1. Entry, beside `let step_t0 = Instant::now();` (~1544):
+   ```rust
+   let ledger_on = hooks::ledger::enabled();
+   let mut ledger = hooks::ledger::StepLedger::default();
+   ```
+2. Chained verify path (~1704-1843):
+   - `ledger.verify_ms = t_verify_ms;` (~1744)
+   - bracket the host accept (verification + emitted-logits extraction,
+     ~1745-1793): `let t_accept0 = Instant::now(); ... ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;`
+   - bracket the commit/publish/rollback/re-draft block (~1794-1835):
+     `ledger.commit_ms = ...` (the re-draft `predict_multi_after_forward` at
+     ~1832 goes to `ledger.draft_ms` instead)
+   - before `return Ok(emitted_logits);` (~1842):
+     ```rust
+     ledger.sync_ms = hooks::ledger::sync_ms(session.device());
+     ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+     if ledger_on { hooks::ledger::record(ledger); }
+     ```
+3. 1-pass block verify path (~1853-2536):
+   - `ledger.verify_ms = t_verify_ms;` (~2122)
+   - `ledger.accept_ms = t_accept_ms;` (~2279) plus a bracket around
+     `verify_dispatch` (~2140-2163) if the pre-extract accept cost matters
+   - `ledger.commit_ms = t_rb_ms;` (~2474) plus a bracket around the
+     commit/rollback sections (~2280-2535) that `t_rb_ms` does not cover
+   - `ledger.draft_ms = t_draft_ms;` (~2323 / ~2484 / ~2527)
+   - sync/wall/record before the return at ~2535 (same 5 lines as above).
+4. No-pending-draft path (~2541-2827):
+   - draft: `ledger.draft_ms = t_draft.elapsed()...` (~2599-2605)
+   - verify: bracket the verify forward (~2640-2680)
+   - accept: bracket `prepend_base_row` + verify_dispatch (~2685-2727)
+   - commit: bracket the commit/rollback/replay section (~2729-2821)
+   - sync/wall/record before the final `Ok(accepted_logits)` (~2827).
+
+Acceptance: with `GRIM_DECODE_LEDGER=1` a 27B run yields
+`covered_frac_p50 >= 0.90` (else a stage is missing); with the flag unset there
+are no records and no extra device syncs (`sync_ms` is a 0.0 no-op).
+
+Lane A stops this step here per the interface-request rule.
+
