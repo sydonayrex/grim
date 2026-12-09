@@ -156,7 +156,11 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
         eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
         return Ok(());
     }
-    unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    // Default f32 arena (capture requires it when the arena moves), but let a
+    // caller override to bisect which attention path carries a defect.
+    if std::env::var("GRIM_KV_ARENA").is_err() {
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    }
     unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
@@ -242,7 +246,11 @@ fn inkling2_mn_graph_seq1_matches_eager() -> std::result::Result<(), Box<dyn std
         eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
         return Ok(());
     }
-    unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    // Default f32 arena (capture requires it when the arena moves), but let a
+    // caller override to bisect which attention path carries a defect.
+    if std::env::var("GRIM_KV_ARENA").is_err() {
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    }
     unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
@@ -292,7 +300,11 @@ fn inkling2_mn_graph_seq2_matches_eager() -> std::result::Result<(), Box<dyn std
         eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
         return Ok(());
     }
-    unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    // Default f32 arena (capture requires it when the arena moves), but let a
+    // caller override to bisect which attention path carries a defect.
+    if std::env::var("GRIM_KV_ARENA").is_err() {
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    }
     unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
@@ -302,7 +314,14 @@ fn inkling2_mn_graph_seq2_matches_eager() -> std::result::Result<(), Box<dyn std
         371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
         151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
     ];
-    let w: Vec<u32> = vec![152717, 149917];
+    // Mask-leak probe: MN_OUTLIER=1 replaces the SECOND row with a token whose
+    // K/V is far from the first's. Row 0's outputs must not move if the anchor
+    // masks block rows correctly; a large move means the anchor attends row 1.
+    let w: Vec<u32> = if std::env::var("MN_OUTLIER").as_deref() == Ok("1") {
+        vec![152717, 13]
+    } else {
+        vec![152717, 149917]
+    };
     let p1 = prompt.len();
 
     // Eager references: multi-row last row, and row 0 as a standalone m=1 call.
@@ -322,6 +341,12 @@ fn inkling2_mn_graph_seq2_matches_eager() -> std::result::Result<(), Box<dyn std
         .to_vec_f32()
         .expect("R row0 logits");
     drop(sess_r);
+
+    // Probe runs (arena-row dumps) only need the eager references.
+    if std::env::var("MN_EAGER_ONLY").as_deref() == Ok("1") {
+        eprintln!("[mn-gate] MN_EAGER_ONLY=1: skipping the graph phase");
+        return Ok(());
+    }
 
     let mut sess_a = CausalLm::new_session(&model);
     let _ = CausalLm::forward(&model, &mut *sess_a, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
