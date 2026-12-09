@@ -538,7 +538,7 @@ impl AttentionOps for RocmDevice {
 
         // ─── allocate output + launch ────────────────────────────────────
         let launch = config.hip_launch_params();
-        let storage =
+        let mut storage =
             RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
         let out_ptr = dev_ptr(&storage)?;
         let q_ptr = dev_ptr(q_s)?;
@@ -792,7 +792,10 @@ impl AttentionOps for RocmDevice {
 
         if kv_is_f16
             && seq_len >= 1
-            && seq_len <= 3
+            // The splitk kernel holds MAX_Q_PER_WAVE=3 slots per wave (12 rows
+            // per CTA) and grid.z tiles the query rows (ceil(n_q/12) CTAs), so
+            // seq_len up to 4 (n_q=24) is covered across at most two CTAs.
+            && seq_len <= 8
             && kv_seq_len >= 64
             && !matches!(
                 std::env::var("GRIM_F16_ATTN_SPLITK").as_deref(),
@@ -821,6 +824,49 @@ impl AttentionOps for RocmDevice {
             return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
         }
 
+        // f32 KV arenas: the query-tiled 16-row WMMA kernel exists in f32 form
+        // (`grim_qkv_attention_wmma`, 64-thread launch) with a complete launch
+        // helper, but had NO launch site - so f32 K/V always fell to the scalar
+        // kernel below, which re-reads the whole causal KV range per query
+        // (O(seq^2) traffic; measured 47 ms at M=256, 187 ms at M=512).
+        // It supports window/max/sum in its own signature but not softcap or
+        // alibi, so this arm is limited to the plain causal case.
+        if !kv_is_f16
+            && seq_len >= 16
+            && window.is_none()
+            && out_max.is_none()
+            && out_sum.is_none()
+            && softcap <= 0.0
+            && has_alibi == 0
+            && config.head_dim > 0
+            && config.head_dim <= 256
+            && config.head_dim % 16 == 0
+            && config.num_kv_heads > 0
+            && config.num_heads % config.num_kv_heads == 0
+            && !matches!(
+                std::env::var("GRIM_ATTN_WMMA_F32").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+        {
+            crate::kernels::qkv_attention::launch_qkv_attention_wmma(
+                self,
+                q,
+                k,
+                v,
+                &mut storage,
+                None,
+                None,
+                config.num_heads as u32,
+                config.num_kv_heads as u32,
+                config.head_dim as u32,
+                seq_len as u32,
+                kv_seq_len as u32,
+                cache_offset,
+                window_lo_i,
+            )?;
+            return Ok((Box::new(storage), Box::new(RocmHandle::new(None))));
+        }
+
         // f16 KV arenas (GRIM_F16_KV) take the f16kv scalar variant: identical
         // math and signature, K/V rows read as fp16. f32 keeps the original.
         // (Tiled above already split on the same condition; flash_decode is
@@ -837,7 +883,7 @@ impl AttentionOps for RocmDevice {
             gpu_arch: arch_leak,
             m: config.num_heads,
             n: config.head_dim,
-            k: kv_seq_len.clamp(1, 1 << 16),
+            k: crate::device::attention::flash_decode::bucket_kv_len(kv_seq_len),
         };
         let mut tuned_block_dim: Option<u32> = None;
         if let Ok(tuner) = self.autotuner.lock() {
@@ -2403,7 +2449,9 @@ impl RocmDevice {
         }
 
         let q81_gqa_splitk_ok = seq_len >= 1
-            && seq_len <= 2
+            // grid.z tiles the query rows (ceil(n_q/12) CTAs), so seq_len=3 is
+            // covered without raising MAX_Q_PER_WAVE.
+            && seq_len <= 3
             && kv_seq_len >= 64
             && head_dim == 256
             && num_kv_heads > 0

@@ -327,8 +327,21 @@ impl RocmDevice {
             }
         }
 
-        // 3. Prepare activation A in F16
-        let a_f16_storage = if Self::is_fp16_activation(a_storage) {
+        // Prefill A conversion is fused when the WMMA f16-A kernel runs: the
+        // f32-A variant rounds to f16 on the LDS store with the same RNE
+        // rounding grim_cvt_f32_f16 would apply, so the separate pass only
+        // buys DRAM traffic. The rocBLAS fallback still needs real f16 A.
+        // `GRIM_PREFILL_CVT_FUSION=0` restores the pre-conversion for the A/B.
+        let use_wmma =
+            matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201") && k % 16 == 0 && n % 16 == 0;
+        let cvt_fused = use_wmma
+            && !matches!(
+                std::env::var("GRIM_PREFILL_CVT_FUSION").as_deref(),
+                Ok("0") | Ok("false") | Ok("off")
+            );
+
+        // 3. Prepare activation A in F16 (skipped when the WMMA kernel reads f32 A)
+        let a_f16_storage = if Self::is_fp16_activation(a_storage) || cvt_fused {
             None
         } else {
             let a_elems = m * k;
@@ -364,12 +377,10 @@ impl RocmDevice {
                 .ok_or_else(|| Error::Backend("cvt A: dst ptr".into()))?;
             let mut n_i = a_elems as i32;
             let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-            // Kept standalone: no quantizer produced this tensor on this path.
-            // The Q8_1 quantizer runs on the dot4 arms (m <= 63 decode, or a
-            // type with no f16 prefill arm); this conversion feeds the m >= 64
-            // f16 prefill GEMM. They are mutually exclusive branches of the
-            // same dispatch, so there is no in-register activation to mirror
-            // here. A fusion that cannot be expressed is not a fusion.
+            // Reached only when the WMMA f16-A kernel cannot run (rocBLAS
+            // fallback needs a real f16 A operand) or the fusion is disabled.
+            // The WMMA path skips this pass entirely: grim_wmma_f32_tn reads
+            // f32 A and rounds on the LDS store.
             self.launch_compute_kernel(
                 "grim_cvt_f32_f16",
                 HipDim3::new(1024, 1, 1),
@@ -386,10 +397,10 @@ impl RocmDevice {
             None => a_storage,
         };
 
-        // 4. Dispatch mixed-precision GEMM (A: F16, B: F16 -> C/D: F32).
+        // 4. Dispatch mixed-precision GEMM (A: F16 or F32, B: F16 -> C/D: F32).
         // On RDNA4 (gfx1200/gfx1201), ROCm 10.1 rocBLAS/hipBLASLt with atomics_not_allowed
         // falls back to scalar MT64x32x8 FMA (~4.5 TFLOP/s); use our tiled RDNA4 WMMA kernel.
-        if matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201") && k % 16 == 0 && n % 16 == 0 {
+        if use_wmma {
             self.launch_wmma_f16_tn_128x128x32(a_act, w_f16, out_storage, m, n, k)?;
         } else {
             self.launch_rocblas_gemm_f16_f32(a_act, w_f16, out_storage, m, n, k)?;
@@ -469,8 +480,16 @@ impl RocmDevice {
         let mut kk = k as i32;
         let grid_dim = HipDim3::new(n.div_ceil(128) as u32, m.div_ceil(128) as u32, 1);
         let block_dim = HipDim3::new(256, 1, 1);
+        // A f32 activation is rounded to f16 on the LDS store by the f32-A
+        // variant (same rounding, same WMMA order), so a caller holding f32 A
+        // needs no separate grim_cvt_f32_f16 pass.
+        let kname = if Self::is_fp16_activation(a_storage) {
+            "grim_wmma_f16_tn_128x128x32"
+        } else {
+            "grim_wmma_f32_tn_128x128x32"
+        };
         self.launch_compute_kernel(
-            "grim_wmma_f16_tn_128x128x32",
+            kname,
             grid_dim,
             block_dim,
             &mut [
@@ -3697,10 +3716,15 @@ impl RocmDevice {
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
                     }
                     KQuantScheme::Q6K => {
-                        !matches!(
+                        let head_q81 = matches!(
+                            std::env::var("GRIM_Q6K_HEAD_Q81").as_deref(),
+                            Ok("1" | "true" | "on")
+                        );
+                        (!matches!(
                             std::env::var("GRIM_Q6K_DOT4").as_deref(),
                             Ok("0" | "false" | "off")
-                        ) && crate::device::quant::kquant_dot4_ok_for(n)
+                        ) && crate::device::quant::kquant_dot4_ok_for(n))
+                            || (head_q81 && m == 1 && k % 256 == 0)
                     }
                     KQuantScheme::IQ4XS => {
                         let xs_disabled = dot_disabled
@@ -4273,10 +4297,15 @@ impl RocmDevice {
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
                     }
                     KQuantScheme::Q6K => {
-                        !matches!(
+                        let head_q81 = matches!(
+                            std::env::var("GRIM_Q6K_HEAD_Q81").as_deref(),
+                            Ok("1" | "true" | "on")
+                        );
+                        (!matches!(
                             std::env::var("GRIM_Q6K_DOT4").as_deref(),
                             Ok("0" | "false" | "off")
-                        ) && crate::device::quant::kquant_dot4_ok_for(n)
+                        ) && crate::device::quant::kquant_dot4_ok_for(n))
+                            || (head_q81 && m == 1 && k % 256 == 0)
                     }
                     KQuantScheme::IQ4XS => {
                         let dot_disabled = matches!(
@@ -4318,7 +4347,26 @@ impl RocmDevice {
                             if crate::device::quant::kquant_dot4_ok_for(n) {
                                 self.launch_dot4_q6k_q81_gemv(act_q81, w, out, m, n, k)?
                             } else {
-                                self.launch_dot4_q6k_f32act_gemv_for_ab(a_s, w, out, m, n, k)?
+                                // LM head: A/B the existing WMMA fused-dequant
+                                // kernel against the scalar-float f32act GEMV
+                                // (2026-12-08). Same switch at both head sites
+                                // (here and device/quant/mod.rs) so capture and
+                                // eager cannot disagree.
+                                let head_wmma = matches!(
+                                    std::env::var("GRIM_Q6K_HEAD_WMMA").as_deref(),
+                                    Ok("1" | "true" | "on")
+                                );
+                                let head_q81 = matches!(
+                                    std::env::var("GRIM_Q6K_HEAD_Q81").as_deref(),
+                                    Ok("1" | "true" | "on")
+                                );
+                                if head_q81 && m == 1 && k % 256 == 0 {
+                                    self.launch_dot4_q6k_q81_gemv(act_q81, w, out, m, n, k)?
+                                } else if head_wmma && m == 1 && n % 64 == 0 && k % 64 == 0 {
+                                    self.launch_wmma_fused_dequant_q6k(a_s, w, out, m, n, k)?
+                                } else {
+                                    self.launch_dot4_q6k_f32act_gemv_for_ab(a_s, w, out, m, n, k)?
+                                }
                             }
                         } else {
                             self.launch_fused_dequant_gemm_q6k(a_s, w, out, m, n, k)?
@@ -4933,6 +4981,9 @@ pub(crate) fn u4_lane_converter_for(scheme: grim_tensor::KQuantScheme) -> Result
         | KQuantScheme::Q3K
         | KQuantScheme::IQ3S
         | KQuantScheme::Q2K
+        | KQuantScheme::IQ4XS
+        | KQuantScheme::IQ3XXS
+        | KQuantScheme::IQ2XS
         | KQuantScheme::IQ4NL => Ok(U4LaneConverter::WHITECROW),
         other => Err(Error::Backend(format!(
             "u4_lane_converter_for: no u4-lane encoder serves {other:?}"
@@ -4958,6 +5009,9 @@ fn dequant_kquant_slice(
         KQuantScheme::Q3K => grim_quant::dequant_q3k(packed, num_weights),
         KQuantScheme::IQ3S => grim_quant::dequant_iq3s(packed, num_weights),
         KQuantScheme::Q2K => grim_quant::dequant_q2k(packed, num_weights),
+        KQuantScheme::IQ4XS => grim_quant::dequant_iq4xs(packed, num_weights),
+        KQuantScheme::IQ3XXS => grim_quant::dequant_iq3xxs(packed, num_weights),
+        KQuantScheme::IQ2XS => grim_quant::dequant_iq2xs(packed, num_weights),
         KQuantScheme::IQ4NL => grim_quant::dequant_iq4nl(packed, num_weights),
         other => Err(Error::Backend(format!(
             "dequant_kquant_slice: no dequant for {other:?}"
@@ -5067,6 +5121,9 @@ impl RocmDevice {
             grim_tensor::KQuantScheme::Q3K | grim_tensor::KQuantScheme::IQ3S => 110,
             grim_tensor::KQuantScheme::Q2K => 84,
             grim_tensor::KQuantScheme::IQ4NL => 144,
+            grim_tensor::KQuantScheme::IQ4XS => 136,
+            grim_tensor::KQuantScheme::IQ3XXS => 98,
+            grim_tensor::KQuantScheme::IQ2XS => 74,
             _ => 0,
         };
         if blk_per_256 > 0 && k % 256 == 0 {
@@ -5172,6 +5229,11 @@ impl RocmDevice {
             grim_tensor::KQuantScheme::Q2K => (84, 256),
             // IQ4_NL: 18 B per 32 weights => 8 blocks x 18 B per 256.
             grim_tensor::KQuantScheme::IQ4NL => (144, 256),
+            // IQ4_XS: 256-weight super-block of 136 B.
+            grim_tensor::KQuantScheme::IQ4XS => (136, 256),
+            // IQ3_XXS: 98 B / 256; IQ2_XS: 74 B / 256.
+            grim_tensor::KQuantScheme::IQ3XXS => (98, 256),
+            grim_tensor::KQuantScheme::IQ2XS => (74, 256),
             _ => {
                 return Err(Error::Backend(format!(
                     "requant_kquant_to_whitecrow: unsupported scheme {scheme:?}"
@@ -5664,4 +5726,127 @@ pub fn rho_microbench_for_test(dev: &RocmDevice, iters: i32) -> Result<(f64, f64
     eprintln!("[rho] gfx I8 WMMA: {tc8_tflops:.1} TFLOP/s (f16 {tc_tflops:.1})");
 
     Ok((cc_tflops, tc_tflops))
+}
+
+#[cfg(test)]
+mod cvt_fusion_tests {
+    use super::*;
+    use grim_tensor::CoreTensorOps;
+
+    /// The fused-conversion TN GEMM must produce the same bits as the
+    /// pre-converted path: `grim_cvt_f32_f16` rounds A once, and the f32-A
+    /// fill rounds it once at the LDS store - same RNE rounding, same WMMA
+    /// sequence, same accumulation order. Any drift here is a kernel bug,
+    /// not reduction-order noise.
+    ///
+    /// Non-vacuity: a third GEMM on a perturbed A must differ from the first,
+    /// so "both outputs are zero" cannot pass this gate.
+    #[test]
+    fn tn_f32_a_matches_cvt_then_f16_a() {
+        if !crate::gpu_test_enabled() {
+            return;
+        }
+        let _lock = crate::device::util::gpu_test_lock();
+        let Ok(dev) = crate::RocmDevice::try_new(0) else {
+            eprintln!("[SKIP] device 0 unavailable");
+            return;
+        };
+        let f16ty = DType {
+            arith: ArithType::F16,
+            storage: DTypeStorage::Native,
+        };
+        // (m, n, k): multiples of the tile, ragged m/n tails, K a multiple of
+        // BK, and K % BK != 0 (the scalar tail path).
+        for (m, n, k) in [
+            (64usize, 128usize, 256usize),
+            (130, 136, 288),
+            (257, 128, 512),
+            (65, 128, 272),
+        ] {
+            let a_host: Vec<f32> = (0..m * k)
+                .map(|i| ((i as f32) * 0.0173).sin() * 3.5 + ((i % 13) as f32) * 0.05)
+                .collect();
+            let b_host: Vec<f32> = (0..n * k)
+                .map(|i| ((i as f32) * 0.0071).cos() * 2.0)
+                .collect();
+            let a2_host: Vec<f32> = a_host.iter().map(|v| v * 1.5 + 0.25).collect();
+
+            let a_box = dev
+                .from_cpu(&a_host, &Shape::new(vec![m, k]), DType::F32)
+                .expect("a f32");
+            let a = a_box.as_any().downcast_ref::<RocmStorage>().expect("RocmStorage");
+            let a2_box = dev
+                .from_cpu(&a2_host, &Shape::new(vec![m, k]), DType::F32)
+                .expect("a2 f32");
+            let a2 = a2_box.as_any().downcast_ref::<RocmStorage>().expect("RocmStorage");
+            let b_box = dev
+                .from_cpu(&b_host, &Shape::new(vec![n, k]), f16ty.clone())
+                .expect("b f16");
+            let b = b_box.as_any().downcast_ref::<RocmStorage>().expect("RocmStorage");
+            let a16 = RocmStorage::alloc_gpu(
+                &Shape::new(vec![m * k]),
+                f16ty.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )
+            .expect("a16 alloc");
+            let out_f32_box = dev.zeros(&Shape::new(vec![m * n]), DType::F32).expect("out f32");
+            let out_f32 = out_f32_box
+                .as_any()
+                .downcast_ref::<RocmStorage>()
+                .expect("RocmStorage");
+            let out_cvt_box = dev.zeros(&Shape::new(vec![m * n]), DType::F32).expect("out cvt");
+            let out_cvt = out_cvt_box
+                .as_any()
+                .downcast_ref::<RocmStorage>()
+                .expect("RocmStorage");
+            let out_mut_box = dev.zeros(&Shape::new(vec![m * n]), DType::F32).expect("out mut");
+            let out_mut = out_mut_box
+                .as_any()
+                .downcast_ref::<RocmStorage>()
+                .expect("RocmStorage");
+
+            // The exact pre-conversion the production path used to run.
+            let mut sptr = a.device_ptr.expect("a ptr");
+            let mut dptr = a16.device_ptr.expect("a16 ptr");
+            let mut n_i = (m * k) as i32;
+            dev.launch_compute_kernel(
+                "grim_cvt_f32_f16",
+                HipDim3::new(1024, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut [arg(&mut sptr), arg(&mut dptr), arg(&mut n_i)],
+            )
+            .expect("cvt launch");
+
+            dev.launch_wmma_f16_tn_128x128x32(a, b, out_f32, m, n, k)
+                .expect("fused f32-A launch");
+            dev.launch_wmma_f16_tn_128x128x32(&a16, b, out_cvt, m, n, k)
+                .expect("pre-converted f16-A launch");
+            dev.launch_wmma_f16_tn_128x128x32(a2, b, out_mut, m, n, k)
+                .expect("perturbed launch");
+            dev.synchronize();
+
+            let g_f32 = out_f32.to_cpu_vec_f32().expect("fused readback");
+            let g_cvt = out_cvt.to_cpu_vec_f32().expect("cvt readback");
+            let g_mut = out_mut.to_cpu_vec_f32().expect("perturbed readback");
+            let mut nonzero = 0usize;
+            for i in 0..m * n {
+                assert_eq!(
+                    g_f32[i].to_bits(),
+                    g_cvt[i].to_bits(),
+                    "m={m} n={n} k={k} elem {i}: fused {} vs cvt {}",
+                    g_f32[i],
+                    g_cvt[i]
+                );
+                if g_f32[i] != 0.0 {
+                    nonzero += 1;
+                }
+            }
+            assert!(nonzero > 0, "m={m} n={n} k={k}: output is all zeros");
+            assert!(
+                (0..m * n).any(|i| g_mut[i].to_bits() != g_f32[i].to_bits()),
+                "m={m} n={n} k={k}: perturbed A produced an identical output"
+            );
+        }
+    }
 }
