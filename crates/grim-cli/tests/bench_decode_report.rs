@@ -72,6 +72,56 @@ fn argmax_picks_first_max_of_last_row() {
     assert_eq!(bench_decode::argmax_last_row(&[], 3), 0);
 }
 
+#[test]
+fn report_embeds_ledger_summary_and_old_json_still_parses() {
+    let mut r = DecodeBenchReport::for_test(vec![1, 2, 3]);
+    assert_eq!(r.ledger, None);
+    r.ledger = Some(bench_decode::LedgerReport {
+        steps: 2,
+        wall_ms_mean: 22.25,
+        verify_ms_mean: 17.0,
+        covered_frac_p50: 30.0 / 30.5,
+        draft_pct: 1.0,
+        verify_pct: 2.0,
+        accept_pct: 3.0,
+        commit_pct: 4.0,
+        sync_pct: 5.0,
+    });
+    let j = serde_json::to_string(&r).unwrap();
+    let back: DecodeBenchReport = serde_json::from_str(&j).unwrap();
+    assert_eq!(back, r);
+    // Task-1-era JSON without the field still parses (serde default).
+    let mut obj = serde_json::to_value(&r)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    obj.remove("ledger");
+    let back: DecodeBenchReport = serde_json::from_value(serde_json::Value::Object(obj)).unwrap();
+    assert_eq!(back.ledger, None);
+}
+
+#[test]
+fn ledger_report_mirrors_summary() {
+    use grim_speculative::hooks::ledger::LedgerSummary;
+    let s = LedgerSummary {
+        steps: 3,
+        wall_ms_mean: 10.0,
+        verify_ms_mean: 6.0,
+        covered_frac_p50: 0.95,
+        draft_pct: 10.0,
+        verify_pct: 60.0,
+        accept_pct: 15.0,
+        commit_pct: 5.0,
+        sync_pct: 5.0,
+    };
+    let r = bench_decode::LedgerReport::from_summary(&s);
+    assert_eq!(r.steps, 3);
+    assert_eq!(r.verify_ms_mean, 6.0);
+    assert_eq!(r.verify_pct, 60.0);
+    assert_eq!(r.sync_pct, 5.0);
+}
+
 /// End-to-end on CPU: the tiny random Llama from `bench.rs` runs the real
 /// prefill + greedy decode loop and produces deterministic, well-formed
 /// reports. No GPU, no GGUF.

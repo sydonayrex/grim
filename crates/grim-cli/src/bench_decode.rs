@@ -22,6 +22,37 @@ use sha2::{Digest, Sha256};
 /// Number of draft positions `SpecStats` tracks (matches `[u64; 8]`).
 pub const ACCEPT_POSITIONS: usize = 8;
 
+/// Serializable mirror of `grim_speculative::hooks::ledger::LedgerSummary`
+/// (grim-speculative stays serde-free for these types).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+pub struct LedgerReport {
+    pub steps: usize,
+    pub wall_ms_mean: f64,
+    pub verify_ms_mean: f64,
+    pub covered_frac_p50: f64,
+    pub draft_pct: f64,
+    pub verify_pct: f64,
+    pub accept_pct: f64,
+    pub commit_pct: f64,
+    pub sync_pct: f64,
+}
+
+impl LedgerReport {
+    pub fn from_summary(s: &grim_speculative::hooks::ledger::LedgerSummary) -> Self {
+        Self {
+            steps: s.steps,
+            wall_ms_mean: s.wall_ms_mean,
+            verify_ms_mean: s.verify_ms_mean,
+            covered_frac_p50: s.covered_frac_p50,
+            draft_pct: s.draft_pct,
+            verify_pct: s.verify_pct,
+            accept_pct: s.accept_pct,
+            commit_pct: s.commit_pct,
+            sync_pct: s.sync_pct,
+        }
+    }
+}
+
 /// One prompt's decode-bench result. JSON is the baseline artifact format.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DecodeBenchReport {
@@ -37,6 +68,11 @@ pub struct DecodeBenchReport {
     pub mean_accepted_per_step: Option<f64>,
     pub accept_rate_at: Vec<f64>,
     pub output_sha256: String,
+    /// Per-step ledger aggregate; present only when `GRIM_DECODE_LEDGER=1`
+    /// recorded steps (needs the wrapper call sites from
+    /// `docs/mtp_interface_requests.md`). Absent in older baseline JSON too.
+    #[serde(default)]
+    pub ledger: Option<LedgerReport>,
 }
 
 impl DecodeBenchReport {
@@ -64,6 +100,7 @@ impl DecodeBenchReport {
             mean_accepted_per_step: None,
             accept_rate_at: vec![0.0; ACCEPT_POSITIONS],
             output_sha256: Self::hash_tokens(&tokens),
+            ledger: None,
         }
     }
 }
@@ -199,9 +236,13 @@ pub fn run_decode_bench(
                 mean_accepted_per_step: None,
                 accept_rate_at: Vec::new(),
                 output_sha256: DecodeBenchReport::hash_tokens(&[]),
+                ledger: None,
             });
             continue;
         }
+        // Drop any steps recorded before this call so the delta below is this
+        // prompt's work only.
+        let _ = grim_speculative::hooks::ledger::drain();
 
         let stats_before = model.spec_stats().unwrap_or_default();
         let mut session = model.new_session();
@@ -254,6 +295,10 @@ pub fn run_decode_bench(
             0.0
         };
         let (step_ms_p50, step_ms_p95) = percentiles(step_ms);
+        let ledger = grim_speculative::hooks::ledger::LedgerSummary::from_samples(
+            &grim_speculative::hooks::ledger::drain(),
+        )
+        .map(|s| LedgerReport::from_summary(&s));
         reports.push(DecodeBenchReport {
             model: model.config().name().to_string(),
             mtp_mode: mtp_mode.clone(),
@@ -267,6 +312,7 @@ pub fn run_decode_bench(
             mean_accepted_per_step,
             accept_rate_at,
             output_sha256: DecodeBenchReport::hash_tokens(&out),
+            ledger,
         });
     }
     Ok(reports)
