@@ -115,6 +115,14 @@ fn m_equals_two_bitwise_matches_two_single_rows() {
     let (a0, _, c_a, _) = run_case(&dev, "q5k", QuantFormat::Q5K, &q5k, &a_row, &b_row, n, k);
     assert!(bit_equal(&a0, &c_a), "Q5K m=2 rowA != m=1");
 
+    // Q8_0: the dense-projection format of the Inkling2 trunk, and the next
+    // family the component bisect named (L4 projection jump from a 3e-8
+    // input: q8_1 activation quantization is a step function, so any
+    // pre-quantization ulp difference can become ~1e-2 in the dot product).
+    let q8 = grim_quant::quant_q80(&b_f32).expect("q8_0");
+    let (a0, _, c_a, _) = run_case(&dev, "q8_0", QuantFormat::Q8_0, &q8, &a_row, &b_row, n, k);
+    assert!(bit_equal(&a0, &c_a), "Q8_0 m=2 rowA != m=1");
+
     // IQ4XS m=1 (dot4-q81) vs per-row dequant ORACLE, at several k. Isolates
     // kernel brokenness from act quantization: if m=1 matches the oracle
     // computed with the QUANTIZED act, the dot4 kernel is fine and the act
@@ -399,4 +407,128 @@ fn conv1d_causal_seq_two_matches_two_single_steps() {
 
 fn a_tok_dev(dev: &RocmDevice, row: &[f32]) -> Box<dyn grim_tensor::BackendStorage> {
     CoreTensorOps::from_cpu(dev, row, &Shape::new(vec![1, row.len()]), DType::F32).expect("tok")
+}
+
+/// Short-conv trunk kernel: a 2-row call must equal two 1-row calls bitwise
+/// (outputs AND the updated ring state). This is the sconv member of the
+/// verify-window family: q8_1 quantization downstream turns any 1-ulp
+/// difference into ~1e-2, so the window needs every kernel bitwise.
+#[test]
+fn sconv_static_seq_two_matches_two_single_steps() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let dim = 64usize;
+    let k = 4usize;
+    let hist = k - 1;
+    let mut seed = 0x5C0Fu64;
+    let x: Vec<f32> = (0..2 * dim).map(|_| rand_f32(&mut seed)).collect();
+    let w: Vec<f32> = (0..k * dim).map(|_| rand_f32(&mut seed)).collect();
+    let state0: Vec<f32> = (0..hist * dim).map(|_| rand_f32(&mut seed)).collect();
+
+    let f32ty = DType {
+        arith: grim_tensor::ArithType::F32,
+        storage: Storage::Native,
+    };
+    let up = |v: &[f32]| {
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        MemoryOps::from_cpu_bytes(&dev, bytes, &Shape::new(vec![v.len()]), f32ty.clone())
+            .expect("upload")
+    };
+    let x_dev = up(&x);
+    let w_dev = up(&w);
+
+    // One 2-row call.
+    let st2 = up(&state0);
+    let (out2, h2) = dev
+        .inkling2_sconv_static(x_dev.as_ref(), w_dev.as_ref(), st2.as_ref(), 2, dim, k, hist)
+        .expect("sconv seq=2");
+    h2.synchronize().expect("sync");
+    let o2 = out2.to_cpu_vec_f32().expect("out2 d2h");
+    let s2 = st2.to_cpu_vec_f32().expect("state2 d2h");
+
+    // Two 1-row calls from the same initial state.
+    let st1 = up(&state0);
+    let row0 = up(&x[..dim]);
+    let row1 = up(&x[dim..]);
+    let (o1a, h1a) = dev
+        .inkling2_sconv_static(row0.as_ref(), w_dev.as_ref(), st1.as_ref(), 1, dim, k, hist)
+        .expect("sconv row0");
+    h1a.synchronize().expect("sync");
+    let (o1b, h1b) = dev
+        .inkling2_sconv_static(row1.as_ref(), w_dev.as_ref(), st1.as_ref(), 1, dim, k, hist)
+        .expect("sconv row1");
+    h1b.synchronize().expect("sync");
+    let a = o1a.to_cpu_vec_f32().expect("o1a d2h");
+    let b = o1b.to_cpu_vec_f32().expect("o1b d2h");
+    let s1 = st1.to_cpu_vec_f32().expect("state1 d2h");
+
+    let md = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let d_row0 = md(&o2[..dim], &a);
+    let d_row1 = md(&o2[dim..], &b);
+    let d_state = md(&s2, &s1);
+    eprintln!("[sconv] seq=2 vs 2x seq=1: row0={d_row0:.3e} row1={d_row1:.3e} state={d_state:.3e}");
+    assert!(bit_equal(&o2[..dim], &a), "sconv row0 not bitwise ({d_row0})");
+    assert!(bit_equal(&o2[dim..], &b), "sconv row1 not bitwise ({d_row1})");
+    assert!(bit_equal(&s2, &s1), "sconv ring state not bitwise ({d_state})");
+}
+
+/// Block-attention (attention-residual pooling) trunk kernel: row 0 of a
+/// 2-row call must equal a 1-row call on the same row-0 states bitwise.
+#[test]
+fn block_attn_seq_two_row0_matches_seq_one() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n_blocks, nq, dim) = (3usize, 2usize, 64usize);
+    let eps = 1e-6f32;
+    let mut seed = 0xB10Cu64;
+    let states2: Vec<f32> = (0..n_blocks * 2 * dim).map(|_| rand_f32(&mut seed)).collect();
+    let cur2: Vec<f32> = (0..2 * dim).map(|_| rand_f32(&mut seed)).collect();
+    let queries: Vec<f32> = (0..nq * dim).map(|_| rand_f32(&mut seed)).collect();
+
+    let f32ty = DType {
+        arith: grim_tensor::ArithType::F32,
+        storage: Storage::Native,
+    };
+    let up = |v: &[f32]| {
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        MemoryOps::from_cpu_bytes(&dev, bytes, &Shape::new(vec![v.len()]), f32ty.clone())
+            .expect("upload")
+    };
+    let st2 = up(&states2);
+    let cu2 = up(&cur2);
+    let q = up(&queries);
+    let (out2, h2) = dev
+        .inkling2_block_attn(Some(st2.as_ref()), cu2.as_ref(), q.as_ref(), n_blocks, nq, 2, dim, eps)
+        .expect("block_attn seq=2");
+    h2.synchronize().expect("sync");
+    let o2 = out2.to_cpu_vec_f32().expect("out2 d2h");
+
+    // Row-0 view of the same data, as a 1-row call.
+    let states1: Vec<f32> = (0..n_blocks).flat_map(|b| states2[b * 2 * dim..b * 2 * dim + dim].to_vec()).collect();
+    let st1 = up(&states1);
+    let cu1 = up(&cur2[..dim]);
+    let (out1, h1) = dev
+        .inkling2_block_attn(Some(st1.as_ref()), cu1.as_ref(), q.as_ref(), n_blocks, nq, 1, dim, eps)
+        .expect("block_attn seq=1");
+    h1.synchronize().expect("sync");
+    let o1 = out1.to_cpu_vec_f32().expect("out1 d2h");
+
+    // Output layout is [nq, seq, dim] (kernel: out + (q*seq + s)*dim), so
+    // row 0 of query q lives at (q*2 + 0)*dim in the 2-row call and q*dim in
+    // the 1-row call.
+    let md = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let row0 = |o: &[f32], seq: usize| -> Vec<f32> {
+        (0..nq).flat_map(|q| o[(q * seq) * dim..(q * seq + 1) * dim].to_vec()).collect()
+    };
+    let g0 = row0(&o2, 2);
+    let e0 = row0(&o1, 1);
+    let d0 = md(&g0, &e0);
+    eprintln!("[blockattn] row0 seq=2 vs seq=1: max|d| = {d0:.3e}");
+    assert!(bit_equal(&g0, &e0), "block_attn row0 not bitwise ({d0})");
 }
