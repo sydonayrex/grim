@@ -3,6 +3,13 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+/// Bucket a KV length to the next power of two (max 65536) for autotune keys.
+/// Keys built from the raw length miss on every decode token, so the tuner
+/// re-sweeps and rewrites its cache on each step.
+pub(crate) fn bucket_kv_len(kv: usize) -> usize {
+    kv.clamp(1, 1 << 16).next_power_of_two().min(1 << 16)
+}
+
 use grim_tensor::Shape;
 use grim_tensor::error::{Error, Result};
 
@@ -401,13 +408,17 @@ impl RocmDevice {
             gpu_arch: arch_leak,
             m: num_heads,
             n: head_dim,
-            k: kv_seq_len.clamp(1, 1 << 16),
+            k: bucket_kv_len(kv_seq_len),
         };
-        let Ok(mut tuner) = self.autotuner.lock() else {
-            return heuristic;
+        // Lookup under the lock only: the benchmark below must not hold it,
+        // or every other attention call on this device blocks for the whole
+        // sweep (it used to keep the guard until the record at the end).
+        let cached = match self.autotuner.lock() {
+            Ok(tuner) => tuner.lookup(key).map(|cfg| cfg.tile_kv.max(1) as usize),
+            Err(_) => return heuristic,
         };
-        if let Some(cfg) = tuner.lookup(key) {
-            return cfg.tile_kv.max(1) as usize;
+        if let Some(v) = cached {
+            return v;
         }
         let tune_enabled = std::env::var("GRIM_ATTENTION_AUTOTUNE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -429,6 +440,9 @@ impl RocmDevice {
         for &splits in &candidates {
             let mut best_ms = f64::INFINITY;
             for iter in 0..4 {
+                // ONE launch per iteration: the old body launched twice (an
+                // untimed launch before the timer), doubling tuning cost.
+                let t = std::time::Instant::now();
                 if let Err(e) = self.launch_flash_decode(
                     q_s,
                     k_s,
@@ -446,25 +460,6 @@ impl RocmDevice {
                     best_ms = f64::INFINITY;
                     break;
                 }
-                if iter == 0 {
-                    continue; // warmup
-                }
-                let t = std::time::Instant::now();
-                if let Err(e) = self.launch_flash_decode(
-                    q_s,
-                    k_s,
-                    v_s,
-                    out,
-                    num_heads,
-                    num_kv_heads,
-                    head_dim,
-                    kv_seq_len,
-                    splits,
-                ) {
-                    let _ = e;
-                    best_ms = f64::INFINITY;
-                    break;
-                }
                 let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
                 let stream = self.active_stream();
                 if unsafe { hipStreamSynchronize(stream) } != hipSuccess {
@@ -472,6 +467,9 @@ impl RocmDevice {
                     break;
                 }
                 let ms = t.elapsed().as_secs_f64() * 1e3;
+                if iter == 0 {
+                    continue; // warmup
+                }
                 best_ms = best_ms.min(ms);
             }
             if best_ms < best.1 {
@@ -489,7 +487,10 @@ impl RocmDevice {
                 spec_alpha: 0.0,
                 split_k: 0,
             };
-            let _ = tuner.record(key, cfg);
+            // Record under a short-lived lock, then persist outside it.
+            if let Ok(mut tuner) = self.autotuner.lock() {
+                let _ = tuner.record(key, cfg);
+            }
             let _ = self.save_autotune_cache(std::path::Path::new(&format!(
                 ".autotune_cache/{}.json",
                 self.gpu_target

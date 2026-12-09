@@ -744,14 +744,94 @@ impl QuantOps for RocmDevice {
                         // Q8_1 quantization error allowed). Falls back to the
                         // exact fused-dequant leg (~4.9 GB/s) when dot4 can't
                         // run (m > 1, k % 256 != 0, etc.).
-                        self.launch_dot4_q6k_f32act_gemv_for_ab(
-                            a_storage,
-                            b_storage,
-                            &out_storage,
-                            m,
-                            n,
-                            k,
-                        )?;
+                        //
+                        // A/B (2026-12-08): the m=1 head is the #1 kernel by
+                        // total GPU time in both real-model profiles (2648 us
+                        // on the 9B, 3283 us on the MTP probe). The m=2 head
+                        // already uses grim_wmma_fused_dequant_q6k (807 us), so
+                        // this gate tests the same WMMA kernel at m=1.
+                        let head_wmma = matches!(
+                            std::env::var("GRIM_Q6K_HEAD_WMMA").as_deref(),
+                            Ok("1" | "true" | "on")
+                        );
+                        // A/B (2026-12-08): the exact-f32 head is 767 GFLOP/s
+                        // (~7% of the card's fp32 peak), so the <=100 us bar is
+                        // unreachable in fp32 (2 GFLOP at 100 us = 20 TFLOPS >
+                        // fp32 peak). The int8 dot4 (q81) arm is the only
+                        // existing kernel with the throughput; test it here
+                        // with the same token-parity check before any default
+                        // change (the head errors matter because the output IS
+                        // the token).
+                        let head_q81 = matches!(
+                            std::env::var("GRIM_Q6K_HEAD_Q81").as_deref(),
+                            Ok("1" | "true" | "on")
+                        );
+                        if head_wmma && m == 1 && n % 64 == 0 && k % 64 == 0 {
+                            self.launch_wmma_fused_dequant_q6k(
+                                a_storage,
+                                b_storage,
+                                &out_storage,
+                                m,
+                                n,
+                                k,
+                            )?;
+                        } else if head_q81 && m == 1 && k % 256 == 0 {
+                            let q81_bytes = (k / 32) * 36 * m;
+                            let shape = Shape::new(vec![q81_bytes]);
+                            let mut buf_guard =
+                                self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
+                            let need_alloc = match buf_guard.as_ref() {
+                                Some(s) => s.bytes < q81_bytes,
+                                None => true,
+                            };
+                            if need_alloc {
+                                *buf_guard = Some(RocmStorage::alloc_gpu(
+                                    &shape,
+                                    DType {
+                                        arith: ArithType::U8,
+                                        storage: DTypeStorage::Native,
+                                    },
+                                    &self.allocator,
+                                    self.ordinal,
+                                )?);
+                            }
+                            let a_prequant = a_storage.dtype().arith == ArithType::U8;
+                            if a_prequant {
+                                drop(buf_guard);
+                                self.launch_dot4_q6k_q81_gemv(
+                                    a_storage,
+                                    b_storage,
+                                    &out_storage,
+                                    m,
+                                    n,
+                                    k,
+                                )?;
+                            } else {
+                                let act_q81 = buf_guard.as_ref().ok_or_else(|| {
+                                    Error::Backend("quant buf_guard is None".into())
+                                })?;
+                                let q_stream =
+                                    self.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
+                                fence_act_quant(self, q_stream);
+                                self.launch_dot4_q6k_q81_gemv(
+                                    act_q81,
+                                    b_storage,
+                                    &out_storage,
+                                    m,
+                                    n,
+                                    k,
+                                )?;
+                            }
+                        } else {
+                            self.launch_dot4_q6k_f32act_gemv_for_ab(
+                                a_storage,
+                                b_storage,
+                                &out_storage,
+                                m,
+                                n,
+                                k,
+                            )?;
+                        }
                     }
                 } else if is_rdna34 && m >= 33 && n % 128 == 0 && k % 256 == 0 {
                     self.launch_wmma_big64x128_q6k(a_storage, b_storage, &out_storage, m, n, k)?;
@@ -1135,11 +1215,27 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ2XS_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
+                // u4-lane route (opt-in via GRIM_DECODE_W4A4): converter serves
+                // IQ2XS; V_DOT8 lane GEMV is the fastest M=1 arm measured.
+                // Lossy requant, so A/B only.
+                let lane_served = self
+                    .try_u4_lane_decode(
+                        a_storage,
+                        b_storage,
+                        &out_storage,
+                        m,
+                        n,
+                        k,
+                        grim_tensor::dtype::KQuantScheme::IQ2XS,
+                    )?
+                    .is_some();
+                if lane_served {
+                    // out_storage is written by the lane GEMV.
                 // m <= 8: rows_r2/rows_r4 already exist in the launcher ladder
                 // (rows_r4 at m>=4, rows_r2 at m>=2); the old m<=2 gate stranded
                 // the verify window on the scalar grouped fallback (measured
                 // 1-4 GB/s at m=3/4/8 vs 108 GB/s at m=1).
-                if self.is_dot4_arch && m <= 8 && !dot_disabled && k % 256 == 0 {
+                } else if self.is_dot4_arch && m <= 8 && !dot_disabled && k % 256 == 0 {
                     let q81_bytes = (k / 32) * 36 * m;
                     let shape = Shape::new(vec![q81_bytes]);
                     let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
@@ -1243,7 +1339,23 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ3XXS_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
-                if self.is_dot4_arch && m <= 63 && !dot_disabled && k % 256 == 0 {
+                // u4-lane route (opt-in via GRIM_DECODE_W4A4): converter serves
+                // IQ3XXS; V_DOT8 lane GEMV is the fastest M=1 arm measured.
+                // Lossy requant, so A/B only.
+                let lane_served = self
+                    .try_u4_lane_decode(
+                        a_storage,
+                        b_storage,
+                        &out_storage,
+                        m,
+                        n,
+                        k,
+                        grim_tensor::dtype::KQuantScheme::IQ3XXS,
+                    )?
+                    .is_some();
+                if lane_served {
+                    // out_storage is written by the lane GEMV.
+                } else if self.is_dot4_arch && m <= 63 && !dot_disabled && k % 256 == 0 {
                     let q81_bytes = (k / 32) * 36 * m;
                     let shape = Shape::new(vec![q81_bytes]);
                     let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
@@ -1295,11 +1407,35 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ3S_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
+                // NOTE (2026-12-08): a fused f32-activation IQ3_S GEMV
+                // (grim_dot4_iq3s_f32act_gemv, gate GRIM_IQ3S_F32ACT) was built
+                // to remove the quantize_q8_1 launch, and MEASURED SLOWER:
+                // 108 GB/s vs 143 for v2_lds at M=1. The 4 B/weight activation
+                // read plus the scalar float dot cost more than the saved
+                // launch, so the gate is not wired.
+                // u4-lane route (opt-in via GRIM_DECODE_W4A4): the converter
+                // already supports IQ3S, and the V_DOT8 lane GEMV is the fastest
+                // M=1 kernel measured (485 GB/s vs ~140 for dot4). The requant
+                // is lossy (IQ3 ~3.44 bpw -> 4-bit lanes), so this is an A/B
+                // arm, not a default.
+                let lane_served = self
+                    .try_u4_lane_decode(
+                        a_storage,
+                        b_storage,
+                        &out_storage,
+                        m,
+                        n,
+                        k,
+                        grim_tensor::dtype::KQuantScheme::IQ3S,
+                    )?
+                    .is_some();
+                if lane_served {
+                    // out_storage is written by the lane GEMV.
                 // m <= 8: the launcher ladder already selects rows_r2 at m>=2
                 // and rows_r4 at m>=4 (compute/dot_gemv.rs:3835-3839); the old
                 // m<=2 gate left m=3/4 on the scalar grouped fallback
                 // (measured 14/7 GB/s vs 140 at m=1).
-                if self.is_dot4_arch && m <= 8 && !dot_disabled && k % 256 == 0 {
+                } else if self.is_dot4_arch && m <= 8 && !dot_disabled && k % 256 == 0 {
                     let q81_bytes = (k / 32) * 36 * m;
                     let shape = Shape::new(vec![q81_bytes]);
                     let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
@@ -1355,7 +1491,23 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ4NL_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
-                if self.is_dot4_arch && m <= 63 && !dot_disabled && k % 32 == 0 {
+                // u4-lane route (opt-in via GRIM_DECODE_W4A4): converter
+                // supports IQ4NL; V_DOT8 lane GEMV is the fastest M=1 arm
+                // measured. Lossy requant, so A/B only.
+                let lane_served = self
+                    .try_u4_lane_decode(
+                        a_storage,
+                        b_storage,
+                        &out_storage,
+                        m,
+                        n,
+                        k,
+                        grim_tensor::dtype::KQuantScheme::IQ4NL,
+                    )?
+                    .is_some();
+                if lane_served {
+                    // out_storage is written by the lane GEMV.
+                } else if self.is_dot4_arch && m <= 63 && !dot_disabled && k % 32 == 0 {
                     let q81_bytes = (k / 32) * 36 * m;
                     let shape = Shape::new(vec![q81_bytes]);
                     let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
@@ -1437,7 +1589,23 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ4XS_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
-                if iq4xs_dot4
+                // u4-lane route (opt-in via GRIM_DECODE_W4A4): converter now
+                // serves IQ4XS (dequant_iq4xs); V_DOT8 lane GEMV is the fastest
+                // M=1 arm measured. Lossy requant, so A/B only.
+                let lane_served = self
+                    .try_u4_lane_decode(
+                        a_storage,
+                        b_storage,
+                        &out_storage,
+                        m,
+                        n,
+                        k,
+                        grim_tensor::dtype::KQuantScheme::IQ4XS,
+                    )?
+                    .is_some();
+                if lane_served {
+                    // out_storage is written by the lane GEMV.
+                } else if iq4xs_dot4
                     && (is_rdna2 || self.is_rdna34)
                     && m <= 63
                     && !dot_disabled
@@ -3042,18 +3210,22 @@ impl QuantOps for RocmDevice {
 /// buffer before the quantize kernel's writes land. Record an event on the
 /// quantize stream and make the compute stream wait on it.
 fn fence_act_quant(dev: &RocmDevice, quantize_stream: *mut c_void) {
-    use crate::device::handles::{
-        hipEventCreate, hipEventDestroy, hipEventRecord, hipStreamWaitEvent, hipSuccess,
-    };
-    use std::ptr::null_mut;
+    use crate::device::handles::hipStreamWaitEvent;
+    let _ = quantize_stream;
+    // Under capture both launches share the capture stream, so ordering is
+    // implicit and the cached event is not recorded - do nothing.
+    if dev.is_capturing() {
+        return;
+    }
     let _dev_guard = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
-    unsafe {
-        let mut ev: *mut c_void = null_mut();
-        if hipEventCreate(&mut ev) == hipSuccess {
-            if hipEventRecord(ev, quantize_stream) == hipSuccess {
-                let _ = hipStreamWaitEvent(dev.active_stream(), ev, 0);
-            }
-            let _ = hipEventDestroy(ev);
+    // Reuse the per-device event that launch_quantize_q8_1 already recorded on
+    // the quantize stream. The previous body created, recorded, waited on and
+    // destroyed a FRESH event on every call - two driver calls per attention
+    // launch for an edge the cached event already expresses.
+    let ev = dev.q81_quant_event();
+    if !ev.is_null() {
+        unsafe {
+            let _ = hipStreamWaitEvent(dev.active_stream(), ev, 0);
         }
     }
 }

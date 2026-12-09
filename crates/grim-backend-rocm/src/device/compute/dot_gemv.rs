@@ -121,7 +121,7 @@ impl RocmDevice {
     /// P1-1: lazily-created, per-device event used to order the
     /// quantize_q8_1 producer against its dot4 GEMV consumer. Reused across
     /// launches (hipEventRecord re-arms a recorded event).
-    fn q81_quant_event(&self) -> *mut c_void {
+    pub(crate) fn q81_quant_event(&self) -> *mut c_void {
         let mut guard = self.q81_event.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             // `hipEventCreate` allocates on the CALLING THREAD's current device,
@@ -3901,6 +3901,52 @@ impl RocmDevice {
         }
     }
 
+    /// IQ3_S x f32-activation GEMV (`grim_dot4_iq3s_f32act_gemv`): removes the
+    /// separate `grim_quantize_q8_1` launch by reading the activation as f32.
+    /// MEASURED SLOWER than v2_lds (108 vs 143 GB/s at M=1), so no dispatch
+    /// wires it; kept as the recorded A/B arm.
+    #[allow(dead_code)]
+    pub(crate) fn launch_dot4_iq3s_f32act_gemv(
+        &self,
+        a_f32: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = a_f32
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3s f32act: a has no device ptr".into()))?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3s f32act: b has no device ptr".into()))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3s f32act: out has no device ptr".into()))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(4), m as u32, 1);
+        let block_dim = HipDim3::new(32, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            "grim_dot4_iq3s_f32act_gemv",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
     fn launch_dot4_iq3s_q81_gemv_with(
         &self,
         act_q81: &RocmStorage,
@@ -5855,7 +5901,15 @@ impl RocmDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_q6k_f32act_gemv: out has no device ptr".into()))?;
         let grid_x = (n as u32).div_ceil(4);
-        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        // BITWISE MTP WINDOW (default): the LM head is the token, so its M=2..8
+        // rows must equal standalone M=1 calls bitwise (the multi arm rounds
+        // differently - it pre-scales the sub-block scales). The multi arm is
+        // opt-in: it saves ~5.5 ms/step at M=3..5 but is not bitwise.
+        let window_multi = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 2 && m <= 8 && window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             let grid_dim = HipDim3::new(grid_x, 1, 1);
             let block_dim = HipDim3::new(128, 1, 1);
             let (mut aptr, mut bptr, mut optr) = (a_ptr, b_ptr, out_ptr);
@@ -5874,12 +5928,38 @@ impl RocmDevice {
                 ],
             );
         }
-        let (kernel_name, grid_y) = if m >= 3 {
+        // m=1 (the LM-head hot case): v2 stages one column at a time to cut
+        // live VGPRs. Bit-identical math, so the default can flip once the A/B
+        // shows a win.
+        let v2 = matches!(
+            std::env::var("GRIM_Q6K_F32ACT_V2").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        let (kernel_name, grid_y) = if m <= 8 && !window_multi {
+            // BITWISE window: the base kernel is row-independent
+            // (row = blockIdx.y), so grid.y = m reproduces each row exactly as
+            // a standalone M=1 call. The _r2/_r4 variants round differently.
+            (
+                if v2 {
+                    "grim_dot4_q6k_f32act_gemv_v2"
+                } else {
+                    "grim_dot4_q6k_f32act_gemv"
+                },
+                m as u32,
+            )
+        } else if m >= 3 {
             ("grim_dot4_q6k_f32act_gemv_r4", (m as u32).div_ceil(4))
         } else if m == 2 {
             ("grim_dot4_q6k_f32act_gemv_r2", (m as u32).div_ceil(2))
         } else {
-            ("grim_dot4_q6k_f32act_gemv", m as u32)
+            (
+                if v2 {
+                    "grim_dot4_q6k_f32act_gemv_v2"
+                } else {
+                    "grim_dot4_q6k_f32act_gemv"
+                },
+                m as u32,
+            )
         };
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
         let block_dim = HipDim3::new(32, 1, 1);
@@ -5960,6 +6040,13 @@ impl RocmDevice {
                 );
             }
         }
+        // RDNA4 (gfx12) 3x BF16 hi+lo emulated FP32 WMMA for M >= 8 (up to 2.33x faster than
+        // fp32_mm_tile on cold DRAM, max_diff=4.53e-6).
+        if m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0 {
+            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
+                return self.launch_fp32_wmma12_bf16hilo_for_ab(act_rocm, weight, out, m, n, k);
+            }
+        }
         // 2D MM-Tile with 256-thread CTA + float4 vectorization for M in 2..8 (or non-gfx12)
         if tile && k % 4 == 0 {
             if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
@@ -5974,13 +6061,6 @@ impl RocmDevice {
                 "grim_fp32_gemv"
             },
             act,
-        // RDNA4 (gfx12) 3x BF16 hi+lo emulated FP32 WMMA for M >= 8 (up to 2.33x faster than
-        // fp32_mm_tile on cold DRAM, max_diff=4.53e-6).
-        if m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0 {
-            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
-                return self.launch_fp32_wmma12_bf16hilo_for_ab(act_rocm, weight, out, m, n, k);
-            }
-        }
             weight,
             out,
             m,
