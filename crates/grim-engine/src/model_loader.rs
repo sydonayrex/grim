@@ -595,6 +595,9 @@ impl<'a> SafetensorsLookup<'a> {
             "qwen4exp.attention.indexer.head_count" => get("indexer_n_heads"),
             "qwen4exp.attention.indexer.key_length" => get("indexer_head_dim"),
             "qwen4exp.output_gate_type" => get("output_gate_type"),
+            "qwen4exp.ple.eos_token_id" => get("eos_token_id"),
+            "qwen4exp.ple.image_token_id" => get("image_token_id"),
+            "qwen4exp.full_attention_interval" => get("full_attention_interval"),
             "qwen4exp.nextn_predict_layers" => get("mtp_num_hidden_layers")
                 .or_else(|| v.get("mtp").and_then(|m| m.get("num_hidden_layers"))),
             "qwen4exp.norm_topk_prob" => get("norm_topk_prob"),
@@ -656,6 +659,14 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
                 .unwrap_or(0);
             return u32::try_from(n + mtp).ok();
         }
+        if key == "qwen4exp.embedding_length_per_layer_input" {
+            // HF stores only the gathered PLE width; the per-head table width
+            // is ple_embed_dim / ngram_heads.
+            let n_heads = (text.get("ngram_size")?.as_u64()? as usize - 1)
+                * text.get("heads_per_ngram")?.as_u64()? as usize;
+            let ple_dim = text.get("ple_embed_dim")?.as_u64()?;
+            return u32::try_from(ple_dim / n_heads as u64).ok();
+        }
         if key == "qwen4exp.ssm.inner_size" {
             // GGUF states the GDN value width directly; HF only gives the head
             // count and the per-head width.
@@ -696,24 +707,66 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
         self.resolve(key)?.as_array().map(|a| a.len())
     }
     fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
-        let a = self.resolve(key)?.as_array()?;
-        let v: Vec<u32> = a
-            .iter()
-            .map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
-            .collect::<Option<_>>()?;
+        if key == "qwen4exp.attention.compress_ratios" {
+            // HF has one ratio for the indexer; GGUF lists it per block, 0 on
+            // the recurrent layers.
+            let text = self.0.get("text_config").unwrap_or(self.0);
+            let r = text.get("indexer_compress_ratio")?.as_u64()? as u32;
+            let kinds = text.get("layer_types")?.as_array()?;
+            return Some(
+                kinds
+                    .iter()
+                    .map(|x| if x.as_str() == Some("full_attention") { r } else { 0 })
+                    .collect(),
+            );
+        }
         if key == "qwen4exp.ple.layers" {
             // HF `ple_layer_ids` is 1-BASED; GGUF `ple.layers` is 0-based.
-            return Some(v.into_iter().map(|x| x.saturating_sub(1)).collect());
+            let text = self.0.get("text_config").unwrap_or(self.0);
+            if let Some(a) = text.get("ple_layer_ids").and_then(|x| x.as_array()) {
+                return a
+                    .iter()
+                    .map(|x| x.as_u64().map(|n| n.saturating_sub(1) as u32))
+                    .collect::<Option<_>>();
+            }
         }
-        Some(v)
+        let a = self.resolve(key)?.as_array()?;
+        a.iter()
+            .map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect()
     }
     fn get_i32_array(&self, key: &str) -> Option<Vec<i32>> {
         let a = self.resolve(key)?.as_array()?;
         a.iter().map(|x| x.as_i64().map(|n| n as i32)).collect()
     }
     fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
-        let a = self.resolve(key)?.as_array()?;
-        a.iter().map(|x| x.as_u64()).collect()
+        use grim_models_transformer::qwen4_ngram_constants as ng;
+        let text = self.0.get("text_config").unwrap_or(self.0);
+        let g = |k: &str| text.get(k).or_else(|| self.0.get(k));
+        match key {
+            "qwen4exp.ple.head_offsets" | "qwen4exp.ple.head_vocab_sizes" => {
+                let ngram_size = g("ngram_size")?.as_u64()? as usize;
+                let per = g("heads_per_ngram")?.as_u64()? as usize;
+                let sizes =
+                    ng::head_vocab_sizes(g("ngram_vocab_size_base")?.as_u64()?, (ngram_size - 1) * per);
+                Some(if key.ends_with("offsets") {
+                    ng::head_offsets(&sizes)
+                } else {
+                    sizes
+                })
+            }
+            "qwen4exp.ple.layer_multipliers" => Some(ng::build_layer_multipliers(
+                g("vocab_size")?.as_u64()? as usize,
+                g("ngram_size")?.as_u64()? as usize,
+                // PLE layers are indexed per PLE layer; this checkpoint has one.
+                0,
+                g("seed").and_then(|s| s.as_u64()).unwrap_or(1234),
+            )),
+            _ => {
+                let a = self.resolve(key)?.as_array()?;
+                a.iter().map(|x| x.as_u64()).collect()
+            }
+        }
     }
     fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
         if key == "qwen4exp.attention.recurrent_layers" {
@@ -7527,6 +7580,33 @@ mod qwen4_config_json_tests {
         assert_eq!(cfg.vocab_size, 248_320);
         assert_eq!(cfg.output_gate_type, "sigmoid");
         assert!(cfg.norm_topk_prob);
-        assert_eq!(cfg.ngram_vocab_size, None, "HF derives PLE constants at runtime");
+        // PLE table geometry is DERIVED here the way HF derives it, and must
+        // equal what the GGUF stores in metadata (cross-checked in
+        // `qwen4_ngram_constants`' tests against the shipped files).
+        assert_eq!(cfg.ngram_dim, Some(128), "per-head table width");
+        assert_eq!(cfg.ngram_vocab_size, Some(160_003_086));
+        assert_eq!(
+            cfg.ple_layer_multipliers,
+            vec![23703573157769, 20109073645365, 8052911324071]
+        );
+        assert_eq!(cfg.ple_eos_token_id, 248_044);
+        assert_eq!(cfg.ple_image_token_id, Some(248_056));
+        assert_eq!(cfg.attention_compress_ratios.len(), 40);
+        assert_eq!(cfg.attention_compress_ratios[3], 4);
+        assert_eq!(cfg.attention_compress_ratios[0], 0);
+    }
+
+    /// A JSON `false` must reach the config: `norm_topk_prob` is a real bool in
+    /// HF configs (as `true`/`false`), not a u32.
+    #[test]
+    fn norm_topk_prob_false_from_json_is_honoured() {
+        let v: serde_json::Value = serde_json::json!({
+            "text_config": { "hidden_size": 8, "norm_topk_prob": false },
+        });
+        let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&SafetensorsLookup(&v));
+        assert!(!cfg.norm_topk_prob);
+        assert!(!SafetensorsLookup(&v)
+            .get_bool("qwen4exp.norm_topk_prob")
+            .unwrap());
     }
 }
