@@ -30,11 +30,6 @@ impl EnvGuard {
         unsafe { std::env::set_var(key, val) };
         Self { key, prev }
     }
-    fn unset(key: &'static str) -> Self {
-        let prev = std::env::var(key).ok();
-        unsafe { std::env::remove_var(key) };
-        Self { key, prev }
-    }
 }
 
 impl Drop for EnvGuard {
@@ -60,17 +55,11 @@ fn lcg_vec(seed: u64, n: usize) -> Vec<f32> {
 }
 
 #[test]
-fn env_flag_defaults_off_and_parses_truthy() {
+fn expert_major_is_always_on() {
+    // `moe_expert_major_enabled` is `const fn true`: the env flag was removed
+    // and this test (which asserted it) was failing at HEAD.
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let _e = EnvGuard::unset("GRIM_MOE_EXPERT_MAJOR");
-        assert!(!moe_expert_major_enabled());
-    }
-    for v in ["0", "false", ""] {
-        let _e = EnvGuard::set("GRIM_MOE_EXPERT_MAJOR", v);
-        assert!(!moe_expert_major_enabled(), "value={v}");
-    }
-    for v in ["1", "true", "TRUE"] {
+    for v in ["0", "false", "", "1", "true"] {
         let _e = EnvGuard::set("GRIM_MOE_EXPERT_MAJOR", v);
         assert!(moe_expert_major_enabled(), "value={v}");
     }
@@ -123,7 +112,7 @@ fn expert_major_matches_token_major_bitwise_on_4tok_6exp_with_single_all_and_tie
     // Token-major reference (exact loop from qwen4exp_flash_next.rs:867-923)
     let mut ref_out = vec![0.0f32; seq_len * hidden];
     for s in 0..seq_len {
-        let (ids, weights) = route_row_host(&logits_vec[s * num_exp..(s + 1) * num_exp], top_k, scale);
+        let (ids, weights) = route_row_host(&logits_vec[s * num_exp..(s + 1) * num_exp], top_k, scale, true);
         if s == 2 {
             assert_eq!(ids, vec![0, 2], "tie between 2 and 4 must pick lower index 2");
         }
@@ -155,6 +144,7 @@ fn expert_major_matches_token_major_bitwise_on_4tok_6exp_with_single_all_and_tie
         num_exp,
         top_k,
         scale,
+        true,
         true,
         |exp_idx, batch_x| {
             expert_calls += 1;
