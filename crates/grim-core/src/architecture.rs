@@ -212,7 +212,7 @@ impl ModelArchitecture {
             "qwen35" | "qwen3.5" | "qwen3_5" => Self::Qwen35,
             "qwen35moe" | "qwen3_5_moe" | "qwen3_5_moe_text" => Self::Qwen35Moe,
             "qwen38flashnext" | "qwen3_8_flash_next" | "qwen3.8-flash-next" | "qwen4_exp"
-            | "qwen4exp" => Self::Qwen38FlashNext,
+            | "qwen4exp" | "qwen4_moe" | "qwen4_moe_text" => Self::Qwen38FlashNext,
             "phi" | "phi2" | "phi-2" => Self::Phi2,
             "phi3" | "phi-3" | "phishort" => Self::Phi3,
             "phimoe" => Self::PhiMoe,
@@ -386,7 +386,10 @@ impl ModelArchitecture {
             Self::Qwen3VlMoe => "qwen3vlmoe",
             Self::Qwen35 => "qwen35",
             Self::Qwen35Moe => "qwen35moe",
-            Self::Qwen38FlashNext => "qwen3_8_flash_next",
+            // Must equal the GGUF metadata prefix: the hyperparameter
+            // extractor builds every key as `{arch_name}.<key>`, and the
+            // checkpoints declare `general.architecture = qwen4exp`.
+            Self::Qwen38FlashNext => "qwen4exp",
             Self::Phi2 => "phi2",
             Self::Phi3 => "phi3",
             Self::PhiMoe => "phimoe",
@@ -1949,6 +1952,15 @@ mod tests {
         );
         assert_eq!(
             ModelArchitecture::from_str("qwen3.8-flash-next"),
+            ModelArchitecture::Qwen38FlashNext
+        );
+        // The Qwen4-35B-A3B release's HF config uses the qwen4_moe model type.
+        assert_eq!(
+            ModelArchitecture::from_str("qwen4_moe"),
+            ModelArchitecture::Qwen38FlashNext
+        );
+        assert_eq!(
+            ModelArchitecture::from_str("qwen4_moe_text"),
             ModelArchitecture::Qwen38FlashNext
         );
     }

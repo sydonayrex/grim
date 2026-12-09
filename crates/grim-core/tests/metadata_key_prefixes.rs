@@ -75,3 +75,37 @@ fn the_extractor_reads_the_kda_geometry_keys() {
         );
     }
 }
+
+/// The Qwen4 checkpoints declare `general.architecture = qwen4exp`, so the
+/// architecture's canonical name must be exactly that string - the extractor
+/// builds every key as `{arch_name}.<key>`.
+#[test]
+fn the_qwen4exp_prefix_is_the_gguf_architecture_string() {
+    use grim_core::architecture::ModelArchitecture;
+    use grim_core::hyperparams::{HyperparameterExtractor, MetadataLookup};
+
+    struct OneKey;
+    impl MetadataLookup for OneKey {
+        fn get_str(&self, _key: &str) -> Option<String> {
+            None
+        }
+        fn get_u32(&self, key: &str) -> Option<u32> {
+            (key == "qwen4exp.ssm.time_step_rank").then_some(32)
+        }
+        fn get_f32(&self, _key: &str) -> Option<f32> {
+            None
+        }
+    }
+
+    assert_eq!(
+        ModelArchitecture::Qwen38FlashNext.as_str(),
+        "qwen4exp",
+        "canonical name must equal the GGUF metadata prefix"
+    );
+    let h = HyperparameterExtractor::extract(ModelArchitecture::Qwen38FlashNext, &OneKey);
+    assert_eq!(
+        h.ssm_dt_rank,
+        Some(32),
+        "a qwen4exp.* key must be read through the architecture's canonical name"
+    );
+}
