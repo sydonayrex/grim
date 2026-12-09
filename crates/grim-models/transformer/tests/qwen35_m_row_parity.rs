@@ -2,10 +2,235 @@
 //! against M sequential batch=1 eager forwards from identical post-prefill state.
 
 use grim_core::model::{AdapterHandle, CausalLm};
+use grim_core::session::SessionT;
 use grim_models_transformer::qwen35::Qwen35;
 use grim_nn::WeightSource;
 
 include!("common/qwen35_synth.rs");
+
+/// KV-length boundaries where the FlashDecoding split heuristic
+/// (`kv_len / 256`, clamped) and the autotune KV bucket (`next_power_of_two`)
+/// flip. A verify-window row that crosses one of these must still be
+/// bit-equal to the same row run as a plain M=1 decode: the split-kernel
+/// reduction order is the only thing that changes across the boundary, and
+/// it must not change the bits.
+pub const BOUNDARY_POS: [usize; 8] = [254, 255, 256, 257, 510, 511, 512, 513];
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// Advance a fresh session to `pos` with one prefill chunk. Both sides of the
+/// bitwise comparison start from this identical state, so whatever reduction
+/// order the prefill kernels use cancels out.
+fn prefill_to(
+    model: &Qwen35,
+    dev: &RocmDevice,
+    device: &Device,
+    sess: &mut dyn SessionT,
+    pos: usize,
+) {
+    let toks: Vec<f32> = (0..pos).map(|i| ((i * 7 + 3) % VOCAB) as f32).collect();
+    let poss: Vec<f32> = (0..pos).map(|i| i as f32).collect();
+    let ids = dev_tensor(dev, device, &toks);
+    let ps = dev_tensor(dev, device, &poss);
+    let _ = CausalLm::forward(model, sess, &ids, &ps, &[] as &[AdapterHandle])
+        .expect("prefill chunk");
+}
+
+/// Run `m` tokens once as a single verify-window forward and once as `m`
+/// sequential M=1 decode steps, from the same prefilled state. Returns
+/// `(window_rows, sequential_rows)`.
+fn run_window_and_sequential(
+    model: &Qwen35,
+    dev: &RocmDevice,
+    device: &Device,
+    pos: usize,
+    m: usize,
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let vocab = model.cfg.vocab_size;
+    let step_toks: Vec<u32> = (0..m)
+        .map(|i| ((pos * 13 + i * 5 + 1) % vocab) as u32)
+        .collect();
+
+    // Window side: one m-row forward. full_output_logits is required because
+    // the default slices prefill logits to the last row.
+    let mut win_sess = model.new_session();
+    prefill_to(model, dev, device, win_sess.as_mut(), pos);
+    win_sess.set_full_output_logits(true);
+    let ids: Vec<f32> = step_toks.iter().map(|&t| t as f32).collect();
+    let poss: Vec<f32> = (0..m).map(|i| (pos + i) as f32).collect();
+    let ids = dev_tensor(dev, device, &ids);
+    let ps = dev_tensor(dev, device, &poss);
+    let win_flat = CausalLm::forward(model, win_sess.as_mut(), &ids, &ps, &[] as &[AdapterHandle])
+        .expect("window forward")
+        .to_vec_f32()
+        .expect("window readback");
+    assert_eq!(win_flat.len(), m * vocab, "window must return all rows");
+    let win_rows: Vec<Vec<f32>> = (0..m)
+        .map(|r| win_flat[r * vocab..(r + 1) * vocab].to_vec())
+        .collect();
+
+    // Sequential side: the same tokens, one M=1 decode step each.
+    let mut seq_sess = model.new_session();
+    prefill_to(model, dev, device, seq_sess.as_mut(), pos);
+    let mut seq_rows = Vec::with_capacity(m);
+    for (i, &tok) in step_toks.iter().enumerate() {
+        let ids = dev_tensor(dev, device, &[tok as f32]);
+        let ps = dev_tensor(dev, device, &[(pos + i) as f32]);
+        let out = CausalLm::forward(model, seq_sess.as_mut(), &ids, &ps, &[] as &[AdapterHandle])
+            .expect("sequential step")
+            .to_vec_f32()
+            .expect("sequential readback");
+        seq_rows.push(out);
+    }
+    (win_rows, seq_rows)
+}
+
+fn load_boundary_model(device: &Device) -> Qwen35 {
+    let provider = synth_weights_hybrid(4, 2);
+    let ws = WeightSource::root(&provider, device.clone());
+    let mut cfg = tiny_cfg();
+    cfg.num_layers = 4;
+    cfg.full_attention_interval = 2;
+    // Boundary positions go up to 513; keep the KV ring from wrapping inside
+    // a window.
+    cfg.max_seq_len = 640;
+    Qwen35::load(device.clone(), &ws, cfg).expect("load tiny hybrid qwen35")
+}
+
+fn boundary_failures(model: &Qwen35, dev: &RocmDevice, device: &Device) -> Vec<String> {
+    let mut failures = Vec::new();
+    // Bisect aid: `GRIM_ROW_BITWISE_POS=254` restricts the sweep to one
+    // boundary position, so per-layer dump files keyed by absolute position
+    // (GRIM_LAYERS_DUMP_DIR / GRIM_STATE_HASH_DIR) cannot be overwritten by
+    // the next position's run.
+    let only_pos: Option<usize> = std::env::var("GRIM_ROW_BITWISE_POS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    for &pos in BOUNDARY_POS
+        .iter()
+        .filter(|&&p| only_pos.map_or(true, |o| o == p))
+    {
+        let (win_rows, seq_rows) = run_window_and_sequential(model, dev, device, pos, 2);
+        for r in 0..2 {
+            let (w, s) = (&win_rows[r], &seq_rows[r]);
+            if bits(w) != bits(s) {
+                let ndiff = w.iter().zip(s).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                let max_abs = w
+                    .iter()
+                    .zip(s)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                failures.push(format!(
+                    "pos {pos} row {r}: ndiff={ndiff}/{} max_abs={max_abs:.6e}",
+                    w.len()
+                ));
+                eprintln!(
+                    "[row-bitwise] pos {pos} row {r}: ndiff={ndiff} max_abs={max_abs:.6e}"
+                );
+            }
+        }
+    }
+    failures
+}
+
+/// Strict gate: every row of a 2-row verify window must be bit-equal to the
+/// same row run as a plain M=1 decode step, at every KV boundary position.
+///
+/// IGNORED until the M-row projection is bit-invariant: the first diverging op
+/// is the GDN `ssm_out` linear (M=2 GEMM vs M=1 GEMV, ~1 ulp); see
+/// `docs/mtp_p2_divergence.md`. Runs green with
+/// `GRIM_KDA_ROWWISE_OUT_PROJ=1` (covered by the rowwise test below). Un-ignore
+/// when the row fix lands.
+#[test]
+#[ignore = "GDN ssm_out M=2 projection is not bit-invariant; see docs/mtp_p2_divergence.md"]
+fn qwen35_verify_row_bitwise_equals_decode_row() {
+    let Some((device, dev)) = gpu_device() else {
+        eprintln!("skipping: GPU test gate off");
+        return;
+    };
+    let model = load_boundary_model(&device);
+    let failures = boundary_failures(&model, dev.as_ref(), &device);
+    assert!(
+        failures.is_empty(),
+        "verify-window rows differ from M=1 decode rows:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The same gate with the GDN output projection on its row-wise (M=1 kernel)
+/// path. This is the bit-exact configuration the strict gate above must reach,
+/// so it stays enabled as the regression guard for the row fix.
+#[test]
+fn qwen35_verify_row_bitwise_equals_decode_row_rowwise_out_proj() {
+    let Some((device, dev)) = gpu_device() else {
+        eprintln!("skipping: GPU test gate off");
+        return;
+    };
+    let model = load_boundary_model(&device);
+    // SAFETY: read only by seq_len==2 eager forwards; this binary's other
+    // boundary test is the ignored strict gate above.
+    unsafe { std::env::set_var("GRIM_KDA_ROWWISE_OUT_PROJ", "1") };
+    let failures = boundary_failures(&model, dev.as_ref(), &device);
+    unsafe { std::env::remove_var("GRIM_KDA_ROWWISE_OUT_PROJ") };
+    assert!(
+        failures.is_empty(),
+        "verify-window rows differ from M=1 decode rows even with the row-wise \
+         ssm_out projection:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A rejected draft must leave no residue: after a window `[base, wrong_draft]`
+/// is rolled back, decoding `base` and the next token must be bit-equal to a
+/// plain session that never saw the draft. Catches a GDN/conv/KV state update
+/// that the rollback does not undo.
+#[test]
+fn qwen35_reject_then_continue_matches_plain() {
+    let Some((device, dev)) = gpu_device() else {
+        eprintln!("skipping: GPU test gate off");
+        return;
+    };
+    let model = load_boundary_model(&device);
+    let pos = 256usize; // window crosses the split-heuristic boundary
+    let base_tok = (pos * 13 + 1) as u32 % model.cfg.vocab_size as u32;
+    let draft_tok = (pos * 13 + 6) as u32 % model.cfg.vocab_size as u32;
+    let next_tok = (pos * 13 + 11) as u32 % model.cfg.vocab_size as u32;
+    let step = |sess: &mut dyn SessionT, tok: u32, at: usize| -> Vec<f32> {
+        let ids = dev_tensor(dev.as_ref(), &device, &[tok as f32]);
+        let ps = dev_tensor(dev.as_ref(), &device, &[at as f32]);
+        CausalLm::forward(&model, sess, &ids, &ps, &[] as &[AdapterHandle])
+            .expect("decode step")
+            .to_vec_f32()
+            .expect("decode readback")
+    };
+
+    // Plain reference: base, then next.
+    let mut plain = model.new_session();
+    prefill_to(&model, dev.as_ref(), &device, plain.as_mut(), pos);
+    let plain_base = step(plain.as_mut(), base_tok, pos);
+    let plain_next = step(plain.as_mut(), next_tok, pos + 1);
+
+    // Reject arm: run the window, roll it back, replay base, then next.
+    let mut rej = model.new_session();
+    prefill_to(&model, dev.as_ref(), &device, rej.as_mut(), pos);
+    let snap = rej
+        .snapshot_recurrent_state()
+        .expect("snapshot")
+        .expect("snapshot state");
+    rej.set_full_output_logits(true);
+    let ids = dev_tensor(dev.as_ref(), &device, &[base_tok as f32, draft_tok as f32]);
+    let ps = dev_tensor(dev.as_ref(), &device, &[pos as f32, (pos + 1) as f32]);
+    let _ = CausalLm::forward(&model, rej.as_mut(), &ids, &ps, &[] as &[AdapterHandle])
+        .expect("window forward");
+    rej.restore_recurrent_state(snap).expect("restore snapshot");
+    let rej_base = step(rej.as_mut(), base_tok, pos);
+    let rej_next = step(rej.as_mut(), next_tok, pos + 1);
+
+    assert_eq!(bits(&plain_base), bits(&rej_base), "base row after reject");
+    assert_eq!(bits(&plain_next), bits(&rej_next), "next row after reject");
+}
 
 #[test]
 fn qwen35_m_row_graph_matches_sequential_eager() {
