@@ -121,3 +121,65 @@ fn qwen4moe_forward_runs_end_to_end_on_real_layers() {
         "decode logits must be finite"
     );
 }
+
+/// Full-depth greedy generation on the real checkpoint. Slow on CPU, so
+/// ignored by default; run with `--ignored --nocapture` to read the sample.
+#[test]
+#[ignore = "full 40-layer CPU generation takes minutes"]
+fn qwen4moe_full_depth_greedy_generates_text() {
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let lookup = ProviderLookup(&provider);
+    let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
+    let tok = provider.tokenizer().expect("tokenizer from GGUF");
+    let ws = WeightSource::root(&provider, Device::Cpu);
+    let model = Qwen38FlashNext::load(Device::Cpu, &ws, cfg).expect("full model must load");
+    let mut session = model.new_session();
+
+    let prompt = "The capital of France is";
+    let mut ids: Vec<u32> = tok.encode(prompt);
+    let mut out_ids: Vec<u32> = Vec::new();
+    let mut logits = model
+        .forward(
+            session.as_mut(),
+            &grim_backend_cpu::cpu_tensor(
+                ids.iter().map(|t| *t as f32).collect(),
+                Shape::new(vec![ids.len()]),
+            ),
+            &grim_backend_cpu::cpu_tensor(
+                (0..ids.len()).map(|i| i as f32).collect(),
+                Shape::new(vec![ids.len()]),
+            ),
+            &[],
+        )
+        .expect("prefill");
+    let vocab = logits.shape().dims()[logits.shape().dims().len() - 1];
+    for step in 0..12 {
+        let v = logits.to_vec_f32().expect("logits");
+        let last = &v[v.len() - vocab..];
+        let next = last
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        out_ids.push(next);
+        ids.push(next);
+        let pos = ids.len() - 1;
+        logits = model
+            .forward(
+                session.as_mut(),
+                &grim_backend_cpu::cpu_tensor(vec![next as f32], Shape::new(vec![1])),
+                &grim_backend_cpu::cpu_tensor(vec![pos as f32], Shape::new(vec![1])),
+                &[],
+            )
+            .expect("decode");
+        eprintln!("[gen {step}] id={next} text={:?}", tok.decode(&out_ids));
+    }
+    let text = tok.decode(&out_ids);
+    eprintln!("[full-depth generation] {prompt} -> {text:?}");
+    assert!(!text.trim().is_empty(), "generation produced no text");
+}
