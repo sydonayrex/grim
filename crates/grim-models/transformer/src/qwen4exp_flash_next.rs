@@ -4134,21 +4134,28 @@ impl Qwen38FlashNext {
             .unwrap_or(std::path::Path::new("."));
         let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
             .ok()?
-            .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-                (name.ends_with(".gguf") && name.contains("mmproj")).then_some(path)
-            })
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("gguf"))
             .collect();
         found.sort();
-        found.into_iter().find(|path| {
-            path.to_str()
-                .and_then(|p| grim_format::tprov::GgufProvider::open(p).ok())
-                .map(|prov| {
-                    prov.metadata("general.type").and_then(|v| v.as_str()) == Some("mmproj")
-                })
-                .unwrap_or(false)
-        })
+        found.into_iter().find(|p| Self::is_mmproj_candidate(p))
+    }
+
+    /// True when `path` is a GGUF that really declares `general.type = mmproj`.
+    ///
+    /// Shared by discovery and its tests so the predicate cannot drift.
+    pub fn is_mmproj_candidate(path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let name = name.to_ascii_lowercase();
+        if !name.ends_with(".gguf") || !name.contains("mmproj") {
+            return false;
+        }
+        path.to_str()
+            .and_then(|p| grim_format::tprov::GgufProvider::open(p).ok())
+            .map(|prov| prov.metadata("general.type").and_then(|v| v.as_str()) == Some("mmproj"))
+            .unwrap_or(false)
     }
 
     /// Loads the vision tower from an mmproj GGUF and attaches it.
