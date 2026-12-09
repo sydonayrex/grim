@@ -405,6 +405,10 @@ fn tiny_hf_oracle_gdn_only_matches_within_recurrence_tolerance() {
 
 /// Full-attention tiny model with the QSA indexer actually selecting a
 /// subset: exercises indexer RoPE and the per-query mask.
+///
+/// Regenerate with `LAYERS=full QSA=1 SEQ_LEN=10 python3
+/// scripts/qwen4_tiny_oracle.py` (the reference runs its deterministic
+/// top-k path, so ties resolve reproducibly).
 #[test]
 fn tiny_hf_oracle_with_qsa_selection_matches() {
     run_oracle("qwen4_tiny_oracle_qsa.json", 1e-5, 1e-5);

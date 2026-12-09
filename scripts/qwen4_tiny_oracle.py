@@ -12,12 +12,20 @@ import os
 import sys
 
 import torch
+import transformers.models.qwen4_moe.modeling_qwen4_moe as qwen4_ref
 from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
 from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
 
 
 def main() -> None:
     torch.manual_seed(0)
+    # torch.topk's tie order is arbitrary across builds. Force the reference's
+    # own deterministic path (stable descending sort, earlier index first) so
+    # the fixture is reproducible and matches grim's selection.
+    _orig_select = qwen4_ref.select_topk_indices
+    qwen4_ref.select_topk_indices = lambda scores, budget, deterministic=False: _orig_select(
+        scores, budget, deterministic=True
+    )
     variant = os.environ.get("LAYERS", "")
     if variant == "linear":
         n_layers, layer_types = 1, ["linear_attention"]
