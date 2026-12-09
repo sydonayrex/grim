@@ -77,8 +77,8 @@ def main() -> None:
         indexer_head_dim=4 if os.environ.get("FULL_ROT") or os.environ.get("IDX4") or qsa else 2,
         indexer_budget=4 if qsa else 32,
         indexer_compress_ratio=2 if qsa else (1 if os.environ.get("IDX_R1") else 2),
-        output_gate_type="sigmoid",
-        norm_topk_prob=True,
+        output_gate_type="silu" if os.environ.get("GATE_SILU") else "sigmoid",
+        norm_topk_prob=not os.environ.get("NO_TOPK_RENORM"),
         tie_word_embeddings=False,
     )
     model = Qwen4MoeForCausalLM(cfg)

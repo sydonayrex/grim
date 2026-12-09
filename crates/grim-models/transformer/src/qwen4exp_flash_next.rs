@@ -259,6 +259,10 @@ pub struct Qwen38FlashNextConfig {
     pub num_experts_per_tok: usize,
     pub shared_expert_intermediate_size: Option<usize>,
     pub routed_scaling_factor: f32,
+    /// Activation of the GDN output gate: `sigmoid` (Qwen4) or `silu`.
+    pub output_gate_type: String,
+    /// Whether MoE top-k weights are renormalized to sum to 1.
+    pub norm_topk_prob: bool,
     pub layer_types: Vec<String>,
     pub linear_key_head_dim: usize,
     pub linear_num_key_heads: usize,
@@ -484,6 +488,10 @@ impl Qwen38FlashNextConfig {
                 .get_f32("qwen4exp.expert_weights_scale")
                 .or_else(|| m.get_f32("qwen4exp.routed_scaling_factor"))
                 .unwrap_or(1.0),
+            output_gate_type: m
+                .get_str("qwen4exp.output_gate_type")
+                .unwrap_or_else(|| "sigmoid".to_string()),
+            norm_topk_prob: m.get_bool("qwen4exp.norm_topk_prob").unwrap_or(true),
             layer_types,
             linear_key_head_dim,
             linear_num_key_heads,
@@ -575,6 +583,8 @@ impl Default for Qwen38FlashNextConfig {
             num_experts_per_tok: 10,
             shared_expert_intermediate_size: Some(640),
             routed_scaling_factor: 2.5,
+            output_gate_type: "sigmoid".to_string(),
+            norm_topk_prob: true,
             layer_types: (0..48)
                 .map(|i| {
                     if i % 4 == 3 {
@@ -1032,6 +1042,7 @@ struct Qwen38MoeBlock {
     shared_expert: Option<Qwen38SharedExpert>,
     num_experts_per_tok: usize,
     routed_scaling_factor: f32,
+    norm_topk_prob: bool,
     _charon_cache: crate::shared_moe::CharonCache,
     /// Host-tiered expert staging cache: expert weights are materialized on
     /// CPU (SSD/mmap-backed packed GGUF pages) and the active experts are
@@ -1156,6 +1167,7 @@ impl Qwen38MoeBlock {
             shared_expert,
             num_experts_per_tok: cfg.num_experts_per_tok,
             routed_scaling_factor: cfg.routed_scaling_factor,
+            norm_topk_prob: cfg.norm_topk_prob,
             _charon_cache: crate::shared_moe::CharonCache::new(),
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(
@@ -1341,6 +1353,7 @@ impl Qwen38MoeBlock {
                         num_exp,
                         self.num_experts_per_tok,
                         self.routed_scaling_factor,
+                        self.norm_topk_prob,
                     ) {
                         Ok(res) => return Ok(res),
                         Err(err) => {
@@ -1357,6 +1370,7 @@ impl Qwen38MoeBlock {
                     &logits_vec[0..num_exp],
                     self.num_experts_per_tok,
                     self.routed_scaling_factor,
+                    self.norm_topk_prob,
                 ))
             })?;
 
@@ -1497,6 +1511,7 @@ impl Qwen38MoeBlock {
                 num_exp,
                 self.num_experts_per_tok,
                 self.routed_scaling_factor,
+                self.norm_topk_prob,
                 self.shared_expert.is_some(),
                 |exp_idx, batch_x| self.forward_expert(exp_idx, batch_x),
                 |all_x| self.forward_shared(all_x, pass_loras),
@@ -1531,6 +1546,7 @@ impl Qwen38MoeBlock {
                     row,
                     self.num_experts_per_tok,
                     self.routed_scaling_factor,
+                    self.norm_topk_prob,
                 )
             });
 
@@ -2249,6 +2265,9 @@ impl Qwen38FlashNextBlock {
                 if !branch_attn.device().is_cpu()
                     && seq_len == 1
                     && pairing == crate::qwen4exp_gdn::KdaHeadPairing::Interleaved
+                    // The device readout applies a sigmoid gate; `silu` takes
+                    // the host path until the kernel grows the variant.
+                    && cfg.output_gate_type != "silu"
                     && crate::qwen4exp_gdn_device::gdn_device_enabled()
                 {
                     if let Some(slot) = dev_gdn_cache {
@@ -2503,10 +2522,19 @@ impl Qwen38FlashNextBlock {
                 if !gate.device().is_cpu() {
                     probe::record_d2h(ProbeStage::Gdn, gate_host.len() * std::mem::size_of::<f32>());
                 }
+                // `output_gate_type`: sigmoid (Qwen4) or silu.
+                let use_silu = cfg.output_gate_type == "silu";
                 let gated: Vec<f32> = gdn_out
                     .iter()
                     .zip(gate_host.iter())
-                    .map(|(g, s)| g / (1.0 + (-s).exp()))
+                    .map(|(g, s)| {
+                        let act = if use_silu {
+                            s / (1.0 + (-s).exp())
+                        } else {
+                            1.0 / (1.0 + (-s).exp())
+                        };
+                        g * act
+                    })
                     .collect();
                 let gated_t = if branch_attn.device().is_cpu() {
                     cpu_tensor(gated, grim_tensor::Shape::new(vec![seq_len, value_dim]))
@@ -5201,6 +5229,7 @@ mod moe_d2d_parity_tests {
             shared_expert: None,
             num_experts_per_tok: 2,
             routed_scaling_factor: 1.0,
+            norm_topk_prob: true,
             _charon_cache: crate::shared_moe::CharonCache::new(),
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(
