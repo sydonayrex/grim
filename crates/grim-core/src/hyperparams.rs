@@ -209,10 +209,21 @@ impl HyperparameterExtractor {
         arch: ModelArchitecture,
         metadata: &M,
     ) -> ArchHyperparameters {
+        Self::extract_declared(arch.as_str(), arch, metadata)
+    }
+
+    /// Like [`Self::extract`], but keyed by the architecture string the
+    /// checkpoint actually declares (`general.architecture`), which is not
+    /// always the canonical name - e.g. `qwen4exp` vs `qwen3_8_flash_next`.
+    pub fn extract_declared<M: MetadataLookup>(
+        declared: &str,
+        arch: ModelArchitecture,
+        metadata: &M,
+    ) -> ArchHyperparameters {
         // SmolLM2 is exported by llama.cpp under `general.architecture = "llama"` and carries `llama.*` hyperparameter keys.
         // Use those as the lookup prefix.
         let is_smollm2 = arch == ModelArchitecture::SmolLm2;
-        let arch_name = if is_smollm2 { "llama" } else { arch.as_str() };
+        let arch_name = if is_smollm2 { "llama" } else { declared };
 
         // Vocabulary resolution order, most authoritative first:
         //  1. `{arch}.vocab_size` - what llama.cpp computed for this architecture.

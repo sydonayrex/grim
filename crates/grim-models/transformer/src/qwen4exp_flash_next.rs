@@ -98,6 +98,40 @@ pub fn argmax_last_row_on_device(logits: &Tensor) -> Result<u32> {
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// NeoX half-split RoPE over the first `rotary_dim` channels of each head,
+/// leaving the tail untouched.
+///
+/// Qwen4 uses partial rotary (`rope.dimension_count / head_dim`, 64/256) with
+/// the frequency denominator equal to the ROTARY width, matching HF
+/// `compute_default_rope_parameters` (`dim = head_dim * partial_rotary_factor`).
+fn apply_rope_neox_partial(
+    v: &mut [f32],
+    positions: &[u32],
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+) {
+    let half = rotary_dim / 2;
+    if half == 0 {
+        return;
+    }
+    for (t, &pos_raw) in positions.iter().enumerate() {
+        let pos = pos_raw as f32;
+        for h in 0..num_heads {
+            let base = (t * num_heads + h) * head_dim;
+            for i in 0..half {
+                let freq = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
+                let (sin, cos) = (pos * freq).sin_cos();
+                let x0 = v[base + i];
+                let x1 = v[base + i + half];
+                v[base + i] = x0 * cos - x1 * sin;
+                v[base + i + half] = x0 * sin + x1 * cos;
+            }
+        }
+    }
+}
+
 // Fused-weight helpers
 
 /// Splits one packed GGUF weight `[out_total, in_dim]` into contiguous row
@@ -129,6 +163,16 @@ fn split_rows_into_linears(
         )));
     }
     let stride = raw.bytes.len() / out_total;
+    // A row must be exactly one quantization row: if `in_dim` were not a
+    // multiple of the block size (or the format packed several rows per
+    // block), the per-row byte count would not match.
+    let row_bytes = raw.dtype.expected_bytes(in_dim);
+    if row_bytes == 0 || stride != row_bytes {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: per-row stride {stride} does not match one {:?} row of {in_dim} elements ({row_bytes} bytes)",
+            raw.dtype
+        )));
+    }
     let mut out = Vec::with_capacity(row_counts.len());
     let mut start = 0;
     for &n in row_counts {
@@ -169,6 +213,13 @@ fn gather_rows_into_linear(
         )));
     }
     let stride = raw.bytes.len() / out_total;
+    let row_bytes = raw.dtype.expected_bytes(in_dim);
+    if row_bytes == 0 || stride != row_bytes {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: per-row stride {stride} does not match one {:?} row of {in_dim} elements ({row_bytes} bytes)",
+            raw.dtype
+        )));
+    }
     let mut bytes = Vec::with_capacity(rows.len() * stride);
     for &r in rows {
         if r >= out_total {
@@ -1993,7 +2044,11 @@ impl Qwen38FlashNextBlock {
             let indexer_k_norm =
                 RmsNorm::load(&ws.scoped("indexer.k_norm"), idx_k_dim, cfg.rms_norm_eps).ok();
 
-            let rope = Rope::new(cfg.head_dim, cfg.rope_theta);
+            let mut rope_cfg = grim_tensor::RopeConfig::new(cfg.head_dim, cfg.rope_theta);
+            rope_cfg.rotary_dim =
+                ((cfg.head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+            rope_cfg.interleaved = false;
+            let rope = Rope::from_config(rope_cfg);
             let wqkv_q80_fused = crate::shared_attention::build_fused_qkv_q80(&wq, &wk, &wv)
                 .map(std::sync::Arc::new);
 
@@ -2530,7 +2585,13 @@ impl Qwen38FlashNextBlock {
                 }
 
                 let dev = grim_nn::modules::pick_device_for_storage_device(x.device());
-                let rope_cfg = grim_tensor::RopeConfig::new(*head_dim, 10000.0);
+                // Partial rotary at the checkpoint's own base frequency, NeoX
+                // pairing (HF `rotate_half`), not the interleaved GPT-J default.
+                let rotary_dim =
+                    ((*head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+                let mut rope_cfg = grim_tensor::RopeConfig::new(*head_dim, cfg.rope_theta);
+                rope_cfg.rotary_dim = rotary_dim.min(*head_dim);
+                rope_cfg.interleaved = false;
                 let rope_ext = |t: &Tensor, heads: usize| -> Result<Tensor> {
                     let mut pos_ext = Vec::with_capacity(seq_len * heads);
                     for &pos in positions {
@@ -2558,8 +2619,13 @@ impl Qwen38FlashNextBlock {
                         }
                         Err(_) => {
                             let mut vec = t.to_vec_f32()?;
-                            crate::qwen35::apply_rope_neox(
-                                &mut vec, positions, heads, *head_dim, 10000.0,
+                            apply_rope_neox_partial(
+                                &mut vec,
+                                positions,
+                                heads,
+                                *head_dim,
+                                rope_cfg.rotary_dim,
+                                cfg.rope_theta,
                             );
                             Ok(cpu_tensor(vec, t.shape().clone()))
                         }
@@ -4021,6 +4087,41 @@ impl CausalLm for Qwen38FlashNext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_rope_rotates_only_the_rotary_slice_with_its_own_denominator() {
+        // Qwen4: 64 of 256 channels rotate, inv_freq denominator = 64.
+        let (heads, hd, rot) = (1usize, 8usize, 4usize);
+        let theta = 10_000_000.0f32;
+        let pos = [3u32];
+        let orig: Vec<f32> = (0..hd).map(|i| (i as f32 + 1.0) * 0.3).collect();
+        let mut got = orig.clone();
+        apply_rope_neox_partial(&mut got, &pos, heads, hd, rot, theta);
+
+        // Tail untouched.
+        for i in rot..hd {
+            assert_eq!(got[i], orig[i], "channel {i} is outside the rotary slice");
+        }
+        // Rotary slice: half-split pairs with denominator `rot`.
+        let half = rot / 2;
+        for i in 0..half {
+            let freq = 1.0 / theta.powf((2 * i) as f32 / rot as f32);
+            let (s, c) = (pos[0] as f32 * freq).sin_cos();
+            let x0 = orig[i];
+            let x1 = orig[i + half];
+            assert!((got[i] - (x0 * c - x1 * s)).abs() < 1e-5);
+            assert!((got[i + half] - (x0 * s + x1 * c)).abs() < 1e-5);
+        }
+
+        // With rotary_dim == head_dim it must equal the established NeoX helper.
+        let mut a = orig.clone();
+        apply_rope_neox_partial(&mut a, &pos, heads, hd, hd, theta);
+        let mut b = orig.clone();
+        crate::qwen35::apply_rope_neox(&mut b, &pos, heads, hd, theta);
+        for i in 0..hd {
+            assert!((a[i] - b[i]).abs() < 1e-5, "channel {i}: {} vs {}", a[i], b[i]);
+        }
+    }
 
     #[test]
     fn hyper_connection_prepare_inject_matches_the_reference() {

@@ -604,13 +604,23 @@ pub fn gated_delta_net_forward(
             // the executable reference applies it, so it is part of the
             // definition of y in this codebase.
             let q_slice: Vec<f32> = q_n.iter().map(|v| v * read_scale).collect();
+            // HF `RMSNormGated(head_v_dim)`: RMS over the value channels of
+            // THIS head, then gamma; the output gate is applied by the caller.
+            let dst = t * out_width + h * head_dim;
+            let mut sumsq = 0.0f32;
             for i in 0..head_dim {
                 let row = &cache.ssm_state[st_off + i * head_dim..st_off + (i + 1) * head_dim];
                 let acc: f32 = q_slice.iter().zip(row.iter()).map(|(qq, ss)| qq * ss).sum();
+                if dst + i < out_branch.len() {
+                    out_branch[dst + i] = acc;
+                }
+                sumsq += acc * acc;
+            }
+            let rms = (sumsq / head_dim as f32 + eps).sqrt();
+            for i in 0..head_dim {
                 let w = norm.get(i).copied().unwrap_or(1.0);
-                let idx = t * out_width + h * head_dim + i;
-                if idx < out_branch.len() {
-                    out_branch[idx] = acc * w;
+                if dst + i < out_branch.len() {
+                    out_branch[dst + i] = out_branch[dst + i] / rms * w;
                 }
             }
         }
@@ -688,6 +698,54 @@ mod tests {
             "large x -> x, not inf"
         );
         assert!(softplus(-1000.0).is_finite(), "large negative must not NaN");
+    }
+
+    #[test]
+    fn output_is_rms_normalized_per_head_before_gamma() {
+        // HF `RMSNormGated(head_v_dim)`: the delta-rule readout is RMS
+        // normalized per head, THEN scaled by gamma. With gamma = 1 the
+        // per-head output RMS is ~1 whatever the state magnitude.
+        let (n_k, n_v, hd) = (1usize, 1usize, 4usize);
+        let conv: Vec<f32> = (0..(2 * n_k * hd + n_v * hd))
+            .map(|i| 0.1 * (i as f32 + 1.0))
+            .collect();
+        let alpha = vec![0.5f32];
+        let beta = vec![0.8f32];
+        let a = vec![0.1f32];
+        let dt = vec![0.0f32];
+        let norm = vec![1.0f32; hd];
+        let mut cache = Qwen38GdnCache::default();
+        let mut out = vec![0.0f32; hd];
+        gated_delta_net_forward(
+            &params_from(&conv, &alpha, &beta, &a, &dt, &norm, n_k),
+            &mut cache,
+            &mut out,
+        )
+        .unwrap();
+        let mean_sq: f32 = out.iter().map(|v| v * v).sum::<f32>() / hd as f32;
+        assert!(
+            (mean_sq - 1.0).abs() < 1e-3,
+            "per-head RMS after the norm must be 1, got {mean_sq}"
+        );
+
+        // Gamma scales the normalized output elementwise.
+        let norm2 = vec![2.0f32, 1.0, 0.5, 4.0];
+        let mut cache2 = Qwen38GdnCache::default();
+        let mut out2 = vec![0.0f32; hd];
+        gated_delta_net_forward(
+            &params_from(&conv, &alpha, &beta, &a, &dt, &norm2, n_k),
+            &mut cache2,
+            &mut out2,
+        )
+        .unwrap();
+        for i in 0..hd {
+            assert!(
+                (out2[i] - out[i] * norm2[i]).abs() < 1e-5,
+                "gamma[{i}] not applied: {} vs {}",
+                out2[i],
+                out[i] * norm2[i]
+            );
+        }
     }
 
     #[test]
@@ -1106,10 +1164,14 @@ mod tests {
         // Every one of those factors is load-bearing: drop the L2 norm and the
         // query becomes [1,0] still but the state is unaffected; drop the
         // 1/sqrt(d_k) read scale and this is 1.5 instead.
+        //
+        // The readout is then RMS-normalized per head before gamma
+        // (HF `RMSNormGated`): acc = [1.5/sqrt(2), 0],
+        // rms = sqrt(mean(acc^2)) = 0.75, so out[0] = 1.0607 / 0.75 = sqrt(2).
         assert!(
-            (out[0] - 1.5 / 2.0f32.sqrt()).abs() < 1e-3,
+            (out[0] - 2.0f32.sqrt()).abs() < 1e-3,
             "a=0 must zero the gate regardless of alpha; with q/k L2-normalized \
-             the answer is 1.5, not the 4.5 an unnormalized q would give, got {out:?}"
+             and the per-head RMS readout the answer is sqrt(2) = 1.4142, got {out:?}"
         );
         assert!((out[1]).abs() < 1e-5, "second state row stays zero");
     }
