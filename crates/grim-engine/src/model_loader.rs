@@ -662,8 +662,11 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
         if key == "qwen4exp.embedding_length_per_layer_input" {
             // HF stores only the gathered PLE width; the per-head table width
             // is ple_embed_dim / ngram_heads.
-            let n_heads = (text.get("ngram_size")?.as_u64()? as usize - 1)
+            let n_heads = (text.get("ngram_size")?.as_u64()?.max(1) as usize - 1)
                 * text.get("heads_per_ngram")?.as_u64()? as usize;
+            if n_heads == 0 {
+                return None;
+            }
             let ple_dim = text.get("ple_embed_dim")?.as_u64()?;
             return u32::try_from(ple_dim / n_heads as u64).ok();
         }
@@ -713,12 +716,23 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
             let text = self.0.get("text_config").unwrap_or(self.0);
             let r = text.get("indexer_compress_ratio")?.as_u64()? as u32;
             let kinds = text.get("layer_types")?.as_array()?;
-            return Some(
-                kinds
-                    .iter()
-                    .map(|x| if x.as_str() == Some("full_attention") { r } else { 0 })
-                    .collect(),
-            );
+            let mut out: Vec<u32> = kinds
+                .iter()
+                .map(|x| if x.as_str() == Some("full_attention") { r } else { 0 })
+                .collect();
+            // GGUF lists every block, MTP included; HF keeps MTP layer kinds
+            // under `mtp.layer_types`.
+            if let Some(mtp) = text
+                .get("mtp")
+                .and_then(|m| m.get("layer_types"))
+                .and_then(|x| x.as_array())
+            {
+                out.extend(
+                    mtp.iter()
+                        .map(|x| if x.as_str() == Some("full_attention") { r } else { 0 }),
+                );
+            }
+            return Some(out);
         }
         if key == "qwen4exp.ple.layers" {
             // HF `ple_layer_ids` is 1-BASED; GGUF `ple.layers` is 0-based.
@@ -745,10 +759,17 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
         let g = |k: &str| text.get(k).or_else(|| self.0.get(k));
         match key {
             "qwen4exp.ple.head_offsets" | "qwen4exp.ple.head_vocab_sizes" => {
-                let ngram_size = g("ngram_size")?.as_u64()? as usize;
+                let ngram_size = g("ngram_size")?.as_u64()?.max(1) as usize;
                 let per = g("heads_per_ngram")?.as_u64()? as usize;
-                let sizes =
-                    ng::head_vocab_sizes(g("ngram_vocab_size_base")?.as_u64()?, (ngram_size - 1) * per);
+                if per == 0 {
+                    return None;
+                }
+                // Shipped checkpoints have a single PLE layer (ordinal 0).
+                let sizes = ng::head_vocab_sizes(
+                    g("ngram_vocab_size_base")?.as_u64()?,
+                    (ngram_size - 1) * per,
+                    0,
+                );
                 Some(if key.ends_with("offsets") {
                     ng::head_offsets(&sizes)
                 } else {
@@ -7539,9 +7560,9 @@ mod qwen4_config_json_tests {
     use super::*;
 
     /// The Qwen4-35B-A3B `config.json` must drive the same geometry the GGUF
-    /// header does. PLE hash constants are NOT in the HF config (they are
-    /// derived at runtime by HF from the seed), so the table geometry stays
-    /// `None` on this path - documented gap, not a silent default.
+    /// header does. PLE hash constants are not stored in the JSON; they are
+    /// derived here exactly as HF derives them, so the table geometry is
+    /// populated and must equal the GGUF's stored values.
     #[test]
     fn qwen4_moe_config_json_populates_the_model_config() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
