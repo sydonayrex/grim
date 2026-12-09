@@ -279,3 +279,54 @@ fn qwen4moe_image_embedding_splice_changes_the_forward() {
         "the spliced image row must change the forward (max diff {max_diff})"
     );
 }
+
+/// The MTP draft head loads from the real `blk.40` + `nextn.*` tensors.
+///
+/// Reference: vLLM `qwen4_exp/amd/mtp.py`; the fusion is
+/// `e = fc_embedding(enorm(embed))`, `hn = fc_hidden(hnorm(wide))`,
+/// `x = e + hn` per stream.
+#[test]
+fn qwen4moe_mtp_head_loads_and_fuses() {
+    use grim_models_transformer::qwen4_mtp::Qwen4MtpHead;
+    use grim_nn::TensorParallelConfig;
+
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let lookup = ProviderLookup(&provider);
+    let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
+    assert_eq!(cfg.mtp_layer_index(), Some(40));
+
+    let ws = WeightSource::root(&provider, Device::Cpu);
+    let head = Qwen4MtpHead::load(&ws, &cfg, TensorParallelConfig::default())
+        .expect("MTP head loads from blk.40 + nextn.*");
+    assert_eq!(head.hc_count, cfg.hc_count);
+    assert_eq!(head.hidden_size, cfg.hidden_size);
+
+    // Fusion runs and lands one hidden-wide row per HC stream.
+    let tok_emb = grim_nn::Linear::load_shape(
+        &ws.scoped("token_embd"),
+        [cfg.hidden_size, cfg.vocab_size],
+    )
+    .expect("token embedding");
+    let ids = [5u32, 9, 3];
+    let embed = grim_nn::modules::embedding_gather_on_device(
+        &tok_emb.weight,
+        &ids,
+        ids.len(),
+        cfg.hidden_size,
+    )
+    .expect("embedding gather");
+    let wide = grim_backend_cpu::cpu_tensor(
+        vec![0.1f32; 3 * cfg.hc_count * cfg.hidden_size],
+        Shape::new(vec![3, cfg.hc_count * cfg.hidden_size]),
+    );
+    let fused = head.fuse(&embed, &wide).expect("fusion");
+    assert_eq!(
+        fused.shape().dims(),
+        &[3, cfg.hc_count * cfg.hidden_size]
+    );
+    assert!(fused.to_vec_f32().unwrap().iter().all(|v| v.is_finite()));
+}
