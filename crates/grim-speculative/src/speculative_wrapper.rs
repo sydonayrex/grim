@@ -2156,6 +2156,7 @@ impl SpeculativeCausalLm {
                 } else {
                     0
                 };
+                let t_accept0 = std::time::Instant::now();
                 let verification = match hooks::verify::verify_dispatch(&draft_block, greedy) {
                     hooks::verify::VerifyRoute::Existing => self.verify_accepted_count(
                         &batched_logits,
@@ -2295,7 +2296,9 @@ impl SpeculativeCausalLm {
                     }
                 }
                 let t_accept_ms = t_step0.elapsed().as_secs_f64() * 1000.0;
-                ledger.accept_ms = t_accept_ms;
+                // The accept stage is the whole host-side accept: verify rows,
+                // bookkeeping and the emitted-row extraction just above.
+                ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
                 let t_commit0 = std::time::Instant::now();
                 if accepted_count == verify_len {
                     // WI-2: full-accept must publish the last emitted token,
@@ -2574,7 +2577,9 @@ impl SpeculativeCausalLm {
         // subsequent 1-pass verify steps run at batch=2 (and rejections roll back in-place).
         let prev_full_logits = session.full_output_logits();
         session.set_full_output_logits(false);
+        let t_base0 = std::time::Instant::now();
         let base_logits_full = self.target.forward(session, input_ids, positions, adapters)?;
+        ledger.base_ms = t_base0.elapsed().as_secs_f64() * 1000.0;
         session.set_full_output_logits(prev_full_logits);
 
         let kv_len_after_base = session.kv_mut().map(|kv| kv.len());
