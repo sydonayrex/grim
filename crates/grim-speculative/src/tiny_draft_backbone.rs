@@ -127,7 +127,7 @@ impl DraftBackbone for TinyDraftBackbone {
         let shape = Shape::new(vec![block_len, vocab]);
         let base_logits = grim_backend_cpu::cpu_tensor(logits, shape);
 
-        Ok(DraftBlock {
+        Ok(DraftBlock { point_mass: false,
             tokens,
             base_logits,
             confidence: conf,

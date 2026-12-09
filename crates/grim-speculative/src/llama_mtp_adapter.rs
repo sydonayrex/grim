@@ -85,7 +85,7 @@ impl NativeMtp for LlamaMtpAdapter {
         // so decline to draft in stochastic mode (the wrapper then runs the
         // plain target forward). Greedy verification does not need q.
         if !session.sampling_greedy() {
-            return Ok(DraftBlock {
+            return Ok(DraftBlock { point_mass: false,
                 tokens: vec![],
                 base_logits: empty_logits(),
                 confidence: vec![],
@@ -94,7 +94,7 @@ impl NativeMtp for LlamaMtpAdapter {
         let tokens = self.inner.predict_mtp_tokens_after_forward(session, base_logits)?;
 
         if tokens.is_empty() {
-            return Ok(DraftBlock {
+            return Ok(DraftBlock { point_mass: false,
                 tokens: vec![],
                 base_logits: empty_logits(),
                 confidence: vec![],
@@ -116,7 +116,7 @@ impl NativeMtp for LlamaMtpAdapter {
         let shape = grim_tensor::Shape::new(vec![tokens.len(), vocab_size]);
         let draft_logits = grim_backend_cpu::cpu_tensor(flat, shape);
 
-        Ok(DraftBlock {
+        Ok(DraftBlock { point_mass: false,
             tokens,
             base_logits: draft_logits,
             confidence: vec![1.0; self.mtp_depth()],

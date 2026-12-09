@@ -11,6 +11,15 @@ pub enum DraftSource {
     Suffix,
 }
 
+/// Per-step verify cost model used by draft-source arbitration (Task 10).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VerifyCost {
+    /// Fixed cost of one verify step, in milliseconds.
+    pub base_ms: f64,
+    /// Extra cost per verified draft row, in milliseconds.
+    pub per_row_ms: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Ema {
     value: f64,
