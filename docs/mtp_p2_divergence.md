@@ -237,3 +237,24 @@ Readings:
   recovery is `restore_recurrent_state`, whose KV capture is off by default.
   This is the leading suspect and it is pre-existing engine behavior, not an
   MTP lane change.
+
+### Correction (same day): the all-reject arm is NOT divergent
+
+The earlier reading "even the all-reject arm differs" was invalid: it compared a
+12-token MTP run hash against a 16-token plain run hash. At equal length
+(12 tokens, Swift, greedy, f32 KV, plain = `8738bb23`):
+
+| arm | hash | accepted/step |
+|---|---|---|
+| `GRIM_MTP=on` (1-pass batched verify) | `31820eef` | 0.73 |
+| `GRIM_MTP=on GRIM_MTP_1PASS=0` | `8738bb23` MATCH | 0.00 |
+| `GRIM_MTP=on GRIM_MTP_M1_VERIFY=1` | `8738bb23` MATCH | n/a |
+| `GRIM_MTP=on GRIM_HYBRID_PREFIX=1` | `25967e7a` | 0.36 |
+
+So the divergence is specific to the 1-pass batched verify path; the
+non-batched path and the M=1 verify path are token-exact on this model.
+Within the 1-pass path the 8-token debug trace (all steps rejected) already
+shows row0 argmax 264 where the plain model has 279 (margin 1.63), i.e. the
+1-pass reject recovery is not state-neutral. `GRIM_HYBRID_PREFIX=1` changes
+the numbers but does not restore parity. Lesson: only compare equal-length
+streams.
