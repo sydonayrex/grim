@@ -66,3 +66,15 @@ One decision remains: supply the plan's 27B Qwen3.5 GGUF and a linkable
 `grim-cli` on the GPU box (or fix the OpenSSL/aws-lc link), then re-run the
 soak/bench matrix. If every row then passes, the flip is the one-line change
 `"off"` -> `"auto"` in `qwen35_mtp_mode`, committed by the owner.
+
+## Post-gate provisional evidence (integrator, stand-in model - no criterion changes)
+
+After this gate was written, the pipeline was exercised on
+`Qwen3.8-27B-Q4_K_M` (NOT the plan's 27B Qwen3.5): the CLI bin was made linkable
+locally, the bench/soak were fixed to run through the speculative wrapper, and
+a controlled greedy pair showed DIVERGING output (2/2 soak runs Hard, large
+margins, surviving `GRIM_MTP_M1_VERIFY=1`, acceptance EMA collapsed to 0.094).
+Details in `docs/mtp_p2_divergence.md` ("Integrator run on a stand-in 27B").
+The ledger measured `covered_frac_p50 = 0.873`, verify/plain = 1.97,
+accept+sync = 0.09%, commit = 20.7%, draft = 2.8% (`docs/mtp_step_ledger_2026-12-09.md`).
+None of this turns a BLOCKED row into a PASS: the verdict stays **no flip**.
