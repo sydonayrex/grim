@@ -689,6 +689,9 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
     fn get_f32(&self, key: &str) -> Option<f32> {
         self.resolve(key)?.as_f64().map(|f| f as f32)
     }
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        self.resolve(key)?.as_bool()
+    }
     fn get_array_len(&self, key: &str) -> Option<usize> {
         self.resolve(key)?.as_array().map(|a| a.len())
     }
