@@ -125,6 +125,22 @@ fn spec_tree_enabled() -> bool {
     })
 }
 
+/// Draw `n` verify uniforms from the session request RNG, ADVANCING it.
+///
+/// Drawing from a clone of the RNG (the pre-fix behavior) makes every decode
+/// step reuse the same uniform sequence, which biases sampled acceptance away
+/// from the exact target marginal. Falls back to a fixed seed when the session
+/// carries no request RNG.
+fn draw_verify_uniforms(session: &mut dyn SessionT, n: usize) -> Vec<f32> {
+    match session.request_rng_mut() {
+        Some(rng) => (0..n).map(|_| rng.next_f32()).collect(),
+        None => {
+            let mut rng = grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15);
+            (0..n).map(|_| rng.next_f32()).collect()
+        }
+    }
+}
+
 use grim_core::error::{Error, Result};
 use grim_core::model::AdapterHandle;
 use grim_core::session::SessionT;
@@ -790,7 +806,6 @@ impl SpeculativeCausalLm {
         draft_tokens: &[u32],
         verify_len: usize,
         uniforms: &[f32],
-        _rng: &mut grim_core::rng::SimpleRng,
         greedy: bool,
         rp: f32,
         session: &dyn grim_core::session::SessionT,
@@ -1226,12 +1241,8 @@ impl SpeculativeCausalLm {
                 // Task 10.6: draw verify_len+1 uniforms up front so the GPU
                 // rejection sampler can run without a vocab-sized D2H copy;
                 // the CPU fallback loop consumes the same clone lazily.
-                let mut rng = session
-                    .request_rng()
-                    .cloned()
-                    .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
-                let uniforms: Vec<f32> =
-                    (0..=verify_len).map(|_| rng.next_f32()).collect();
+                // The draw advances the request RNG (see draw_verify_uniforms).
+                let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
 
                 let context_len = input_ids.shape().elem_count();
                 let verification = self.verify_accepted_count(
@@ -1242,7 +1253,6 @@ impl SpeculativeCausalLm {
                     &scored.tokens[..verify_len],
                     verify_len,
                     &uniforms,
-                    &mut rng,
                     session.sampling_greedy(),
                 session.repeat_penalty(),
                 &*session,
@@ -1751,11 +1761,7 @@ impl SpeculativeCausalLm {
             drop(g_guard);
             let draft_tokens = vec![chained_tok];
             let vocab_size = *batched_logits.shape().dims().last().unwrap_or(&0);
-            let mut rng = session
-                .request_rng()
-                .cloned()
-                .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
-            let uniforms: Vec<f32> = (0..=verify_len).map(|_| rng.next_f32()).collect();
+            let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
             let greedy = session.sampling_greedy();
             let row0_argmax = if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 grim_models_transformer::Qwen35::argmax_last_logits(
@@ -1775,7 +1781,6 @@ impl SpeculativeCausalLm {
                 &draft_tokens,
                 verify_len,
                 &uniforms,
-                &mut rng,
                 greedy,
             session.repeat_penalty(),
             &*session,
@@ -2139,11 +2144,7 @@ impl SpeculativeCausalLm {
                 let t_verify_ms = t_verify0.elapsed().as_secs_f64() * 1000.0;
                 ledger.verify_ms = t_verify_ms;
                 let vocab_size = *batched_logits.shape().dims().last().unwrap_or(&0);
-                let mut rng = session
-                    .request_rng()
-                    .cloned()
-                    .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
-                let uniforms: Vec<f32> = (0..=verify_len).map(|_| rng.next_f32()).collect();
+                let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
                 let greedy = session.sampling_greedy();
                 let row0_argmax = if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     grim_models_transformer::Qwen35::argmax_logits_row(
@@ -2164,7 +2165,6 @@ impl SpeculativeCausalLm {
                         &draft_block.tokens[..verify_len],
                         verify_len,
                         &uniforms,
-                        &mut rng,
                         greedy,
                         session.repeat_penalty(),
                         &*session,
@@ -2716,11 +2716,7 @@ impl SpeculativeCausalLm {
         let t_accept0 = std::time::Instant::now();
         let combined = self.prepend_base_row(&base_last, &verify_logits, vocab_size, verify_len)?;
 
-        let mut rng = session
-            .request_rng()
-            .cloned()
-            .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
-        let uniforms: Vec<f32> = (0..=verify_len).map(|_| rng.next_f32()).collect();
+        let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
         let greedy = session.sampling_greedy();
         let verification = match hooks::verify::verify_dispatch(&draft_block, greedy) {
             hooks::verify::VerifyRoute::Existing => self.verify_accepted_count(
@@ -2731,7 +2727,6 @@ impl SpeculativeCausalLm {
                 &draft_block.tokens[..verify_len],
                 verify_len,
                 &uniforms,
-                &mut rng,
                 greedy,
                 session.repeat_penalty(),
                 &*session,
@@ -3690,7 +3685,6 @@ mod tests {
                 }
             }
             let uniforms: Vec<f32> = (0..2).map(|_| rng.next_f32()).collect();
-            let mut clone = rng.clone();
             let outcome = wrapper
                 .verify_accepted_count(
                     &target,
@@ -3700,7 +3694,6 @@ mod tests {
                     &[draft_tok],
                     1,
                     &uniforms,
-                    &mut clone,
                     false,
                     1.0,
                     &Inner::new(grim_tensor::Device::Cpu),
@@ -3728,7 +3721,6 @@ mod tests {
         let target = stacked_rows(&[logits_from_probs(&p), logits_from_probs(&p)]);
         let draft = logits_from_probs(&q);
         let wrapper = tiny_wrapper();
-        let mut rng = grim_core::rng::SimpleRng::new(42);
         let accepted = wrapper
             .verify_accepted_count(
                 &target,
@@ -3738,7 +3730,6 @@ mod tests {
                 &[3],
                 1,
                 &[0.0, 0.999],
-                &mut rng,
                 false,
                 1.0,
                 &Inner::new(grim_tensor::Device::Cpu),
@@ -3759,7 +3750,6 @@ mod tests {
                 &[3],
                 1,
                 &[0.999, 0.0],
-                &mut rng,
                 false,
                 1.0,
                 &Inner::new(grim_tensor::Device::Cpu),
@@ -3769,6 +3759,27 @@ mod tests {
         assert_eq!(rejected.accepted_count, 0);
         assert_eq!(rejected.emitted_tokens.len(), 1);
         assert_eq!(rejected.emitted_tokens[0], 0);
+    }
+
+    #[test]
+    fn verify_uniforms_advance_the_session_rng() {
+        // A seeded request reproduces, but each draw must advance the RNG:
+        // repeated uniforms across steps bias sampled acceptance.
+        let mut a = Inner::new(grim_tensor::Device::Cpu);
+        a.request_rng = Some(grim_core::rng::SimpleRng::new(7));
+        let first = draw_verify_uniforms(&mut a, 4);
+        let second = draw_verify_uniforms(&mut a, 4);
+        assert_ne!(first, second, "each step must advance the request RNG");
+        // Same seed, same sequence.
+        let mut b = Inner::new(grim_tensor::Device::Cpu);
+        b.request_rng = Some(grim_core::rng::SimpleRng::new(7));
+        assert_eq!(draw_verify_uniforms(&mut b, 4), first);
+        // No request RNG: fixed fallback, still deterministic.
+        let mut c = Inner::new(grim_tensor::Device::Cpu);
+        assert_eq!(
+            draw_verify_uniforms(&mut c, 4),
+            draw_verify_uniforms(&mut c, 4)
+        );
     }
 
     #[test]
