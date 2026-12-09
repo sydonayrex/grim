@@ -131,23 +131,6 @@ pub fn capture_or_replay_gdn_step(
         }
     };
 
-    // Pre-materialize tiled norm weight outside capture so zero D2H happens inside graph.
-    let val_dim = n_v_heads * head_dim;
-    let out_shape = Shape::new(vec![1, val_dim]);
-    if cache.norm_tiled.is_none() {
-        let nw = ssm_norm_w.to_vec_f32()?;
-        let mut tiled = Vec::with_capacity(val_dim);
-        for _ in 0..n_v_heads {
-            for d in 0..head_dim {
-                tiled.push(nw.get(d).copied().unwrap_or(1.0));
-            }
-        }
-        cache.norm_tiled = Some(grim_nn::modules::move_to_device(
-            &cpu_tensor(tiled, out_shape.clone()),
-            qkv.device(),
-        )?);
-    }
-
     // D2D stage inputs into fixed-address graph buffers.
     let dev = grim_nn::modules::pick_device_for_tensor(qkv);
     dev.copy_slice_range(

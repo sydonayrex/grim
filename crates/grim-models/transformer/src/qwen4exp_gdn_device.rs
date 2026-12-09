@@ -27,7 +27,6 @@ pub struct Qwen38GdnDeviceCache {
     pub ssm_state: Tensor,
     pub(crate) conv_out_buf: Tensor,
     pub(crate) acc_buf: Tensor,
-    pub(crate) norm_tiled: Option<Tensor>,
 }
 
 impl Qwen38GdnDeviceCache {
@@ -68,7 +67,6 @@ impl Qwen38GdnDeviceCache {
             ssm_state,
             conv_out_buf,
             acc_buf,
-            norm_tiled: None,
         })
     }
 
@@ -111,7 +109,6 @@ impl Qwen38GdnDeviceCache {
             ssm_state,
             conv_out_buf,
             acc_buf,
-            norm_tiled: None,
         })
     }
 }

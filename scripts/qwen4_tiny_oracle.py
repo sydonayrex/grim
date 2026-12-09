@@ -74,6 +74,14 @@ def main() -> None:
     )
     model = Qwen4MoeForCausalLM(cfg)
     model.eval()
+    with torch.no_grad():
+        # HF zero-inits the PLE short conv and ones-inits the GDN gated norm, so
+        # a default fixture cannot catch errors in either. Make both non-trivial.
+        for n, prm in model.named_parameters():
+            if n.endswith("ple.conv1d.weight"):
+                prm.normal_(0.0, 0.1)
+            if n.endswith("linear_attn.norm.weight"):
+                prm.uniform_(0.5, 1.5)
     if os.environ.get("QPROJ_ZERO"):
         with torch.no_grad():
             for n, prm in model.named_parameters():

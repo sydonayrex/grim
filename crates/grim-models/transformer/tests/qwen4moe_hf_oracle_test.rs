@@ -381,14 +381,23 @@ fn tiny_hf_oracle_full_attention_is_exact() {
     run_oracle("qwen4_tiny_oracle_full_attn.json", 1e-5, 1e-5);
 }
 
+/// GDN-only tiny model (one linear-attention layer with PLE).
+///
+/// The recurrence accumulates float error, so this is a drift bound: it must
+/// stay far below structural-bug magnitude while the recurrence remains f32.
+#[test]
+fn tiny_hf_oracle_gdn_only_matches_within_recurrence_tolerance() {
+    run_oracle("qwen4_tiny_oracle_gdn.json", 2e-3, 5e-3);
+}
+
 /// The 3-layer model (GDN + PLE + full attention).
 ///
 /// Tolerances are calibrated, not aspirational: the full-attention-only
-/// variant matches exactly (wide 0.0, logits 7e-9), the GDN-only variant
-/// accumulates 5.7e-4 across the recurrence, and this model lands at
-/// wide 1.17e-3 / logits 4.0e-3. The residual is the GDN recurrence's float
-/// accumulation order, tracked as an open item - a structural bug lands
-/// orders of magnitude above these bounds.
+/// variant matches to float rounding, the GDN-only variant accumulates error
+/// across the recurrence, and this model compounds both. The residual is the
+/// GDN recurrence's float accumulation order, tracked as an open item - a
+/// structural bug lands orders of magnitude above these bounds. The measured
+/// per-variant numbers are printed by each run (`[hf-oracle]` lines).
 #[test]
 fn tiny_hf_oracle_with_gdn_matches_within_recurrence_tolerance() {
     run_oracle("qwen4_tiny_oracle.json", 2e-3, 5e-3);
@@ -440,7 +449,6 @@ fn run_oracle(name: &str, wide_tol: f32, logit_tol: f32) {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         eprintln!("[hf-oracle] max |wide hidden diff| = {wide_diff}");
-        eprintln!("[dump] wide_got={wide_got:?}");
         // Tolerance is calibrated, not aspirational: the full-attention-only
         // variant matches exactly (wide 0.0, logits 7e-9), the GDN-only variant
         // accumulates 5.7e-4 across the recurrence, and the 3-layer model lands
