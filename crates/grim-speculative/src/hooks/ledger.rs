@@ -3,6 +3,7 @@
 /// One timed stage of a decode step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    Base,
     Draft,
     Verify,
     Accept,
@@ -13,6 +14,7 @@ pub enum Stage {
 /// Wall time of one decode step split by stage, in milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StepLedger {
+    pub base_ms: f64,
     pub draft_ms: f64,
     pub verify_ms: f64,
     pub accept_ms: f64,
@@ -24,6 +26,7 @@ pub struct StepLedger {
 impl StepLedger {
     pub fn stage_ms(&self, stage: Stage) -> f64 {
         match stage {
+            Stage::Base => self.base_ms,
             Stage::Draft => self.draft_ms,
             Stage::Verify => self.verify_ms,
             Stage::Accept => self.accept_ms,
@@ -32,13 +35,18 @@ impl StepLedger {
         }
     }
 
-    /// Fraction of the step wall time the five stages explain. Below ~0.9 a
+    /// Fraction of the step wall time the stages explain. Below ~0.9 a
     /// stage is missing from the instrumentation.
     pub fn covered_frac(&self) -> f64 {
         if self.wall_ms <= 0.0 {
             return 0.0;
         }
-        (self.draft_ms + self.verify_ms + self.accept_ms + self.commit_ms + self.sync_ms)
+        (self.base_ms
+            + self.draft_ms
+            + self.verify_ms
+            + self.accept_ms
+            + self.commit_ms
+            + self.sync_ms)
             / self.wall_ms
     }
 
@@ -119,6 +127,7 @@ pub struct LedgerSummary {
     pub verify_ms_mean: f64,
     /// Nearest-rank p50 of per-step `covered_frac`.
     pub covered_frac_p50: f64,
+    pub base_pct: f64,
     pub draft_pct: f64,
     pub verify_pct: f64,
     pub accept_pct: f64,
@@ -147,6 +156,7 @@ impl LedgerSummary {
             wall_ms_mean: wall / n,
             verify_ms_mean: sum(|l| l.verify_ms) / n,
             covered_frac_p50: covered[idx],
+            base_pct: pct(sum(|l| l.base_ms)),
             draft_pct: pct(sum(|l| l.draft_ms)),
             verify_pct: pct(sum(|l| l.verify_ms)),
             accept_pct: pct(sum(|l| l.accept_ms)),

@@ -9,6 +9,7 @@ use grim_speculative::hooks::ledger::{self, LedgerSummary, Recorder, Stage, Step
 
 fn sample() -> StepLedger {
     StepLedger {
+        base_ms: 0.0,
         draft_ms: 3.0,
         verify_ms: 24.0,
         accept_ms: 1.5,
@@ -63,6 +64,7 @@ fn summary_aggregates_stage_percentages() {
     let samples = vec![
         sample(),
         StepLedger {
+            base_ms: 0.0,
             draft_ms: 1.0,
             verify_ms: 10.0,
             accept_ms: 1.0,
