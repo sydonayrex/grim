@@ -189,6 +189,13 @@ impl Qwen3VlClipConfig {
                 "clip.vision.spatial_merge_size is 0; refusing to divide by it".into(),
             ));
         }
+        if spatial_merge_size != 2 {
+            // The merger and the patch layout fold exactly 2x2 blocks.
+            return Err(Error::Config(format!(
+                "clip.vision.spatial_merge_size={spatial_merge_size} is not supported; \
+                 this tower folds 2x2 blocks"
+            )));
+        }
         if patch_size == 0 {
             return Err(Error::Config(
                 "clip.vision.patch_size is 0; refusing to divide by it".into(),
