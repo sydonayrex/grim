@@ -29,8 +29,10 @@ use crate::qwen4exp_flash_next::{
 pub struct Qwen4MtpHead {
     /// `nextn.enorm` - pre-fusion norm of the token embedding.
     pub enorm: RmsNorm,
-    /// `nextn.hnorm` - grouped pre-fusion norm of the HC streams.
-    pub hnorm: GroupedRmsNorm,
+    /// `nextn.hnorm` - pre-fusion RMSNorm over the whole flattened stream
+    /// (vLLM `GemmRMSNorm(hidden_size * hc_count)`); the head mixer's norm is
+    /// the grouped one.
+    pub hnorm: RmsNorm,
     /// First half of `nextn.eh_proj` (input dim): embedding -> hidden.
     pub fc_embedding: Linear,
     /// Second half of `nextn.eh_proj`: each HC stream -> hidden.
@@ -57,8 +59,7 @@ impl Qwen4MtpHead {
         let nextn = mtp_ws.scoped("nextn");
 
         let enorm = RmsNorm::load(&nextn.scoped("enorm"), h, cfg.rms_norm_eps)?;
-        let hnorm =
-            GroupedRmsNorm::load(&nextn.scoped("hnorm"), hc, h, cfg.rms_norm_eps)?;
+        let hnorm = RmsNorm::load(&nextn.scoped("hnorm"), hc_dim, cfg.rms_norm_eps)?;
 
         // eh_proj is quantized, and splitting the INPUT dimension cuts inside
         // a row, so it cannot stay packed: dequantize once (32 MB at H=2048)
@@ -273,6 +274,13 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             wide
         };
 
+        let embed = grim_nn::modules::embedding_gather_on_device(
+            &self.tok_embeddings.weight,
+            &[next_id],
+            1,
+            self.cfg.hidden_size,
+        )?;
+
         let mut state: crate::qwen4exp_flash_next::Qwen38GdnSession = match session
             .model_state_mut()
             .and_then(|s| s.downcast_mut())
@@ -291,12 +299,6 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
         let kv_row = (self.cfg.num_kv_heads * self.cfg.head_dim).max(1);
         let pos = (state.kv_k[slot].len() / kv_row) as u32;
 
-        let embed = grim_nn::modules::embedding_gather_on_device(
-            &self.tok_embeddings.weight,
-            &[next_id],
-            1,
-            self.cfg.hidden_size,
-        )?;
         let draft = self.head.draft_step(
             &embed,
             &wide_last,
