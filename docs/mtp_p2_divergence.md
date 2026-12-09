@@ -191,3 +191,19 @@ survives forcing M=1 verify. Next bisect: compare the wrapper's emitted ids and
 verify rows against a plain eager forward at the first divergent step
 (`GRIM_MTP_DEBUG=1`, `GRIM_MTP_LOGITS_PREFIX`), with the graph paths excluded
 where possible.
+
+### Second checkpoint (Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp), 2026-12-09
+
+Same harness, `GRIM_KV_ARENA=f32`, greedy, one prompt:
+
+- controlled pair, 16 tokens: MTP off 8.68 tok/s hash `22faa37d...`;
+  MTP on 4.22 tok/s hash `8688cb1a...` (accepted/step 0.714). Tokens differ.
+- soak, 2 runs x 24 tokens: `runs=2 divergences=2 near_tie=0 hard=2`,
+  first divergences at token index 3 / 1 (kv_len 9 / 6), reference margins
+  1.632 / 0.257, accepted_last 1 / 2.
+
+Two different 27B MTP checkpoints (Q4_K_M and IQ3_XXS) both classify Hard.
+A large reference margin means a ~1-ulp row difference is not sufficient to
+explain the flip by itself; the most plausible chain is M=2 rows not being
+bit-equal (Findings 1-2 above), compounding through the GDN recurrent state
+across steps. That chain is not proven yet.
