@@ -98,6 +98,96 @@ pub fn argmax_last_row_on_device(logits: &Tensor) -> Result<u32> {
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+// Fused-weight helpers
+
+/// Splits one packed GGUF weight `[out_total, in_dim]` into contiguous row
+/// groups and returns each as a `Linear`.
+///
+/// The Qwen4 checkpoints fuse projections grim keeps separate
+/// (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`). Slicing the packed
+/// bytes along the output dimension avoids a host f32 round-trip: every row
+/// holds `in_dim` elements and `in_dim` is a multiple of each quant block
+/// size, so row boundaries are block boundaries.
+fn split_rows_into_linears(
+    ws: &WeightSource<'_>,
+    name: &str,
+    row_counts: &[usize],
+    in_dim: usize,
+) -> Result<Vec<Linear>> {
+    let raw = ws.get_raw_packed(name)?;
+    let out_total: usize = row_counts.iter().sum();
+    if raw.shape.len() != 2 || raw.shape[0] != out_total || raw.shape[1] != in_dim {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: expected packed shape [{out_total}, {in_dim}], got {:?}",
+            raw.shape
+        )));
+    }
+    if raw.bytes.len() % out_total != 0 {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: {} packed bytes are not divisible into {out_total} rows",
+            raw.bytes.len()
+        )));
+    }
+    let stride = raw.bytes.len() / out_total;
+    let mut out = Vec::with_capacity(row_counts.len());
+    let mut start = 0;
+    for &n in row_counts {
+        let rt = grim_tensor::provider::RawTensor {
+            bytes: raw.bytes[start * stride..(start + n) * stride].to_vec(),
+            shape: vec![n, in_dim],
+            dtype: raw.dtype.clone(),
+            provenance: raw.provenance.clone(),
+        };
+        let t = ws.materialize_raw_on_device(rt, Shape::new(vec![n, in_dim]), &ws.device())?;
+        out.push(Linear::from_tensor(t, None));
+        start += n;
+    }
+    Ok(out)
+}
+
+/// Gathers an explicit set of output rows from a packed weight into one
+/// `Linear`, preserving the stored dtype. Used for interleaved layouts such as
+/// the full-attention `q_proj`, which stores `[q_head | gate_head]` per head.
+fn gather_rows_into_linear(
+    ws: &WeightSource<'_>,
+    name: &str,
+    rows: &[usize],
+    in_dim: usize,
+) -> Result<Linear> {
+    let raw = ws.get_raw_packed(name)?;
+    if raw.shape.len() != 2 || raw.shape[1] != in_dim {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: expected packed shape [out, {in_dim}], got {:?}",
+            raw.shape
+        )));
+    }
+    let out_total = raw.shape[0];
+    if raw.bytes.len() % out_total != 0 {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: {} packed bytes are not divisible into {out_total} rows",
+            raw.bytes.len()
+        )));
+    }
+    let stride = raw.bytes.len() / out_total;
+    let mut bytes = Vec::with_capacity(rows.len() * stride);
+    for &r in rows {
+        if r >= out_total {
+            return Err(grim_core::error::Error::Config(format!(
+                "{name}: row {r} out of range ({out_total})"
+            )));
+        }
+        bytes.extend_from_slice(&raw.bytes[r * stride..(r + 1) * stride]);
+    }
+    let rt = grim_tensor::provider::RawTensor {
+        bytes,
+        shape: vec![rows.len(), in_dim],
+        dtype: raw.dtype.clone(),
+        provenance: raw.provenance.clone(),
+    };
+    let t = ws.materialize_raw_on_device(rt, Shape::new(vec![rows.len(), in_dim]), &ws.device())?;
+    Ok(Linear::from_tensor(t, None))
+}
+
 // Config
 
 /// Configuration for Qwen3.8-Flash-Next architecture (matching HuggingFace `qwen4_exp_text`).
@@ -108,7 +198,11 @@ pub struct Qwen38FlashNextConfig {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    /// Trunk layers only. `block_count` in the header may also include MTP
+    /// blocks, which are counted separately in `nextn_layers`.
     pub num_layers: usize,
+    /// MTP/nextn blocks appended after the trunk (`nextn_predict_layers`).
+    pub nextn_layers: usize,
     pub intermediate_size: usize,
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
@@ -225,9 +319,15 @@ impl Qwen38FlashNextConfig {
             1
         };
 
+        // `block_count` may include MTP/nextn blocks (blk.<n>.nextn.*). They are
+        // heads, not trunk layers: the forward loop must stop before them.
+        let block_count = gu("qwen4exp.block_count").unwrap_or(48);
+        let nextn_layers = gu("qwen4exp.nextn_predict_layers").unwrap_or(0);
+        let num_layers = block_count.saturating_sub(nextn_layers);
+
         // `attention.recurrent_layers[i] == true` means Gated DeltaNet at layer i.
         // Derive layer_types from it; fall back to the interval schedule.
-        let layer_types: Vec<String> = match m
+        let mut layer_types: Vec<String> = match m
             .get_bool_array("qwen4exp.attention.recurrent_layers")
             .filter(|v| !v.is_empty())
         {
@@ -243,8 +343,7 @@ impl Qwen38FlashNextConfig {
                 .collect(),
             None => {
                 let interval = gu("qwen4exp.full_attention_interval").unwrap_or(4).max(1);
-                let layers = gu("qwen4exp.block_count").unwrap_or(48);
-                (0..layers)
+                (0..block_count)
                     .map(|i| {
                         if (i + 1) % interval == 0 {
                             "full_attention".to_string()
@@ -255,6 +354,7 @@ impl Qwen38FlashNextConfig {
                     .collect()
             }
         };
+        layer_types.truncate(num_layers);
 
         // mrope section layout, e.g. [11, 11, 10, 0]. The trailing 0 is
         // significant: it is the unrotated tail of `rope.dimension_count`.
@@ -323,7 +423,8 @@ impl Qwen38FlashNextConfig {
             num_heads: gu("qwen4exp.attention.head_count").unwrap_or(24),
             num_kv_heads: gu("qwen4exp.attention.head_count_kv").unwrap_or(2),
             head_dim,
-            num_layers: gu("qwen4exp.block_count").unwrap_or(48),
+            num_layers,
+            nextn_layers,
             intermediate_size: gu("qwen4exp.expert_feed_forward_length").unwrap_or(640),
             num_experts: gu("qwen4exp.expert_count").unwrap_or(512),
             num_experts_per_tok: gu("qwen4exp.expert_used_count").unwrap_or(10),
@@ -376,7 +477,7 @@ impl Qwen38FlashNextConfig {
             indexer_key_length: gu("qwen4exp.attention.indexer.key_length").unwrap_or(128),
             attention_compress_ratios: m
                 .get_u32_array("qwen4exp.attention.compress_ratios")
-                .map(|v| v.into_iter().map(|x| x as usize).collect())
+                .map(|v| v.into_iter().take(num_layers).map(|x| x as usize).collect())
                 .unwrap_or_default(),
         }
     }
@@ -399,6 +500,11 @@ impl Qwen38FlashNextConfig {
             self.ple_image_token_id,
         )
     }
+
+    /// Index of the first MTP/nextn block, which sits after the trunk.
+    pub fn mtp_layer_index(&self) -> Option<usize> {
+        (self.nextn_layers > 0).then_some(self.num_layers)
+    }
 }
 
 impl Default for Qwen38FlashNextConfig {
@@ -410,6 +516,7 @@ impl Default for Qwen38FlashNextConfig {
             num_kv_heads: 2,
             head_dim: 256,
             num_layers: 48,
+            nextn_layers: 0,
             intermediate_size: 640,
             num_experts: 512,
             num_experts_per_tok: 10,
@@ -785,8 +892,29 @@ impl Qwen38MoeBlock {
             let shared_dim = cfg
                 .shared_expert_intermediate_size
                 .unwrap_or(cfg.intermediate_size);
-            let gate_inp =
-                Linear::load_shape(&ws.scoped("ffn_gate_inp_shexp"), [cfg.hidden_size, 1])?;
+            // The gate is a [hidden] vector in the Qwen4 checkpoints and a
+            // [hidden, 1] matrix in older ones; both are the same projection.
+            let gate_inp = match Linear::load_shape(
+                &ws.scoped("ffn_gate_inp_shexp"),
+                [cfg.hidden_size, 1],
+            ) {
+                Ok(l) => l,
+                Err(_) => {
+                    let raw = ws.scoped("ffn_gate_inp_shexp").get_raw_packed("weight")?;
+                    let rt = grim_tensor::provider::RawTensor {
+                        bytes: raw.bytes,
+                        shape: vec![1, cfg.hidden_size],
+                        dtype: raw.dtype,
+                        provenance: raw.provenance,
+                    };
+                    let t = ws.materialize_raw_on_device(
+                        rt,
+                        Shape::new(vec![1, cfg.hidden_size]),
+                        &ws.device(),
+                    )?;
+                    Linear::from_tensor(t, None)
+                }
+            };
             let gate_proj =
                 Linear::load_shape(&ws.scoped("ffn_gate_shexp"), [cfg.hidden_size, shared_dim])?;
             let up_proj =
@@ -1290,6 +1418,8 @@ pub enum Qwen38Attention {
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
+        /// Output gate split out of a fused `[q_head | gate_head]` `attn_q`.
+        wq_gate: Option<Linear>,
         wqkv_q80_fused: Option<std::sync::Arc<grim_backend_rocm::FusedQkvWeights>>,
     },
 }
@@ -1412,10 +1542,22 @@ impl Qwen38FlashNextBlock {
         // HC Attn
         let hc_attn = if ws.has_tensor("hc_attn_norm.weight") {
             let norm = RmsNorm::load(&ws.scoped("hc_attn_norm"), hc_dim, cfg.rms_norm_eps)?;
-            let down = Linear::load_shape(&ws.scoped("hc_attn_down"), [hc_dim, hc_lowrank])?;
+            let (down, inject) = if ws.has_tensor("hc_attn_down_inject.weight") {
+                let mut parts = split_rows_into_linears(
+                    &ws.scoped("hc_attn_down_inject"),
+                    "weight",
+                    &[hc_lowrank, cfg.hc_count],
+                    hc_dim,
+                )?;
+                let inject = parts.pop();
+                (parts.pop().expect("down is the first fused slice"), inject)
+            } else {
+                (
+                    Linear::load_shape(&ws.scoped("hc_attn_down"), [hc_dim, hc_lowrank])?,
+                    Linear::load_shape(&ws.scoped("hc_attn_inject"), [hc_dim, cfg.hc_count]).ok(),
+                )
+            };
             let up = Linear::load_shape(&ws.scoped("hc_attn_up"), [hc_lowrank, hc_dim])?;
-            let inject =
-                Linear::load_shape(&ws.scoped("hc_attn_inject"), [hc_dim, cfg.hc_count]).ok();
             Qwen38HyperConnection {
                 hc_norm: norm,
                 input_mix_down: down,
@@ -1437,10 +1579,22 @@ impl Qwen38FlashNextBlock {
         // HC FFN
         let hc_ffn = if ws.has_tensor("hc_ffn_norm.weight") {
             let norm = RmsNorm::load(&ws.scoped("hc_ffn_norm"), hc_dim, cfg.rms_norm_eps)?;
-            let down = Linear::load_shape(&ws.scoped("hc_ffn_down"), [hc_dim, hc_lowrank])?;
+            let (down, inject) = if ws.has_tensor("hc_ffn_down_inject.weight") {
+                let mut parts = split_rows_into_linears(
+                    &ws.scoped("hc_ffn_down_inject"),
+                    "weight",
+                    &[hc_lowrank, cfg.hc_count],
+                    hc_dim,
+                )?;
+                let inject = parts.pop();
+                (parts.pop().expect("down is the first fused slice"), inject)
+            } else {
+                (
+                    Linear::load_shape(&ws.scoped("hc_ffn_down"), [hc_dim, hc_lowrank])?,
+                    Linear::load_shape(&ws.scoped("hc_ffn_inject"), [hc_dim, cfg.hc_count]).ok(),
+                )
+            };
             let up = Linear::load_shape(&ws.scoped("hc_ffn_up"), [hc_lowrank, hc_dim])?;
-            let inject =
-                Linear::load_shape(&ws.scoped("hc_ffn_inject"), [hc_dim, cfg.hc_count]).ok();
             Qwen38HyperConnection {
                 hc_norm: norm,
                 input_mix_down: down,
@@ -1485,14 +1639,27 @@ impl Qwen38FlashNextBlock {
             eps: cfg.rms_norm_eps,
         });
 
-        let attn = if ws.has_tensor("attn_qkv.weight") {
+        let attn = if ws.has_tensor("attn_qkv.weight") || ws.has_tensor("attn_qkv_gate.weight") {
             let key_dim = cfg.linear_key_head_dim * cfg.linear_num_key_heads;
             let value_dim = cfg.linear_value_head_dim * cfg.linear_num_value_heads;
             let conv_dim = key_dim * 2 + value_dim;
 
-            let attn_qkv = Linear::load_shape(&ws.scoped("attn_qkv"), [cfg.hidden_size, conv_dim])?;
-            let attn_gate =
-                Linear::load_shape(&ws.scoped("attn_gate"), [cfg.hidden_size, value_dim])?;
+            // `attn_qkv_gate` fuses `[qkv | gate]` along the output dimension.
+            let (attn_qkv, attn_gate) = if ws.has_tensor("attn_qkv_gate.weight") {
+                let mut parts = split_rows_into_linears(
+                    &ws.scoped("attn_qkv_gate"),
+                    "weight",
+                    &[conv_dim, value_dim],
+                    cfg.hidden_size,
+                )?;
+                let gate = parts.pop().expect("gate is the second fused slice");
+                (parts.pop().expect("qkv is the first fused slice"), gate)
+            } else {
+                (
+                    Linear::load_shape(&ws.scoped("attn_qkv"), [cfg.hidden_size, conv_dim])?,
+                    Linear::load_shape(&ws.scoped("attn_gate"), [cfg.hidden_size, value_dim])?,
+                )
+            };
             let ssm_conv1d = Linear::load_shape(
                 &ws.scoped("ssm_conv1d"),
                 [cfg.linear_conv_kernel_dim, conv_dim],
@@ -1532,10 +1699,23 @@ impl Qwen38FlashNextBlock {
             // ssm_alpha / ssm_beta are [hidden, time_step_rank], NOT [hidden, value_heads].
             // These coincide at 48 for the released checkpoint but are separate
             // quantities; sizing by head count silently mis-loads other geometry.
-            let ssm_beta =
-                Linear::load_shape(&ws.scoped("ssm_beta"), [cfg.hidden_size, cfg.ssm_dt_rank])?;
-            let ssm_alpha =
-                Linear::load_shape(&ws.scoped("ssm_alpha"), [cfg.hidden_size, cfg.ssm_dt_rank])?;
+            // `ssm_beta_alpha` fuses both; the tensor name gives the packing
+            // order (beta first).
+            let (ssm_beta, ssm_alpha) = if ws.has_tensor("ssm_beta_alpha.weight") {
+                let mut parts = split_rows_into_linears(
+                    &ws.scoped("ssm_beta_alpha"),
+                    "weight",
+                    &[cfg.ssm_dt_rank, cfg.ssm_dt_rank],
+                    cfg.hidden_size,
+                )?;
+                let alpha = parts.pop().expect("alpha is the second fused slice");
+                (parts.pop().expect("beta is the first fused slice"), alpha)
+            } else {
+                (
+                    Linear::load_shape(&ws.scoped("ssm_beta"), [cfg.hidden_size, cfg.ssm_dt_rank])?,
+                    Linear::load_shape(&ws.scoped("ssm_alpha"), [cfg.hidden_size, cfg.ssm_dt_rank])?,
+                )
+            };
             // ssm_norm is [ssm_d_state], the GDN head width, and the
             // recurrence applies it per state channel of that width. It is not
             // [linear_value_head_dim]: the released checkpoint happens to have
@@ -1565,9 +1745,41 @@ impl Qwen38FlashNextBlock {
             let kv_dim = cfg.num_kv_heads * cfg.head_dim;
 
             let attn_ws = ws.scoped("self_attn");
-            let wq = Linear::load_shape(&ws.scoped("attn_q"), [cfg.hidden_size, q_dim]).or_else(
-                |_| Linear::load_shape(&attn_ws.scoped("q_proj"), [cfg.hidden_size, q_dim]),
-            )?;
+            // `attn_q` may store `[q_head | gate_head]` interleaved per head
+            // (Qwen4 checkpoints); split it into the query projection and the
+            // output gate that multiplies the attention result.
+            let (wq, wq_gate) =
+                match Linear::load_shape(&ws.scoped("attn_q"), [cfg.hidden_size, q_dim]) {
+                    Ok(w) => (w, None),
+                    Err(_) => match Linear::load_shape(
+                        &attn_ws.scoped("q_proj"),
+                        [cfg.hidden_size, q_dim],
+                    ) {
+                        Ok(w) => (w, None),
+                        Err(_) => {
+                            let hd = cfg.head_dim;
+                            let q_rows: Vec<usize> = (0..cfg.num_heads)
+                                .flat_map(|h| (h * 2 * hd)..(h * 2 * hd + hd))
+                                .collect();
+                            let g_rows: Vec<usize> = (0..cfg.num_heads)
+                                .flat_map(|h| ((h * 2 + 1) * hd)..((h + 1) * 2 * hd))
+                                .collect();
+                            let q = gather_rows_into_linear(
+                                &ws,
+                                "attn_q.weight",
+                                &q_rows,
+                                cfg.hidden_size,
+                            )?;
+                            let g = gather_rows_into_linear(
+                                &ws,
+                                "attn_q.weight",
+                                &g_rows,
+                                cfg.hidden_size,
+                            )?;
+                            (q, Some(g))
+                        }
+                    },
+                };
             let wk = Linear::load_shape(&ws.scoped("attn_k"), [cfg.hidden_size, kv_dim]).or_else(
                 |_| Linear::load_shape(&attn_ws.scoped("k_proj"), [cfg.hidden_size, kv_dim]),
             )?;
@@ -1617,6 +1829,7 @@ impl Qwen38FlashNextBlock {
                 num_heads: cfg.num_heads,
                 num_kv_heads: cfg.num_kv_heads,
                 head_dim: cfg.head_dim,
+                wq_gate,
                 wqkv_q80_fused,
             }
         };
@@ -2082,6 +2295,7 @@ impl Qwen38FlashNextBlock {
                 num_heads,
                 num_kv_heads,
                 head_dim,
+                wq_gate,
                 wqkv_q80_fused,
             } => {
                 probe::span(ProbeStage::Qsa, || -> Result<Tensor> {
@@ -2449,6 +2663,26 @@ impl Qwen38FlashNextBlock {
                         }
                     }
                 }
+                };
+                // A fused `attn_q` carries a per-element output gate.
+                let attn_tensor = match wq_gate {
+                    Some(g) => {
+                        let gate = grim_nn::modules::sigmoid_on_device(&g.forward(&branch_attn)?)?;
+                        let dev = grim_nn::modules::pick_device_for_tensor(&attn_tensor);
+                        let (prod, _) = dev.mul(
+                            &**attn_tensor.storage(),
+                            &**gate.storage(),
+                            attn_tensor.shape(),
+                        )?;
+                        Tensor::new(
+                            std::sync::Arc::from(prod),
+                            attn_tensor.shape().clone(),
+                            attn_tensor.dtype(),
+                            attn_tensor.provenance().clone(),
+                            attn_tensor.device().clone(),
+                        )
+                    }
+                    None => attn_tensor,
                 };
                 apply_flash_loop_lora_if(
                     pass_loras,
