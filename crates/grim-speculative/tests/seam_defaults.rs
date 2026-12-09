@@ -135,17 +135,25 @@ fn tree_uniforms_matches_legacy_sequence() {
     session.request_rng = Some(SimpleRng::new(123456789));
     let got = hooks::tree::tree_uniforms(&mut session, 8);
 
-    // Golden from the pre-seam inline closure in `decode_tree`: the RNG is
-    // CLONED for every draw, so xorshift64 is evaluated once and repeated.
-    let legacy = 0.0071611404_f32;
-    assert_eq!(legacy.to_bits(), 0x3bea_a800, "golden must hold the exact legacy bits");
-    assert_eq!(got, vec![legacy; 8]);
+    // Lane C fixed the clone-per-draw bug: one advancing RNG. The golden is
+    // the xorshift64 sequence from seed 123456789 (the first value equals the
+    // old repeated value; the rest advance instead of repeating).
+    let golden: [u32; 8] = [
+        0x3bea_a800, 0x3f4a_377b, 0x3e2f_3634, 0x3dd4_8f40, 0x3f59_5a48, 0x3ee8_06ee,
+        0x3ec0_16c2, 0x3ea8_1568,
+    ];
+    assert_eq!(golden[0], 0x3bea_a800, "first draw is the legacy value");
+    let got_bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(got_bits, golden);
+    // The session RNG advances: the next draw continues, it does not repeat.
+    let next = hooks::tree::tree_uniforms(&mut session, 1);
+    assert_ne!(next[0].to_bits(), got_bits[0]);
 
-    // A session without a request RNG falls back to the fixed seed, also cloned.
+    // A session without a request RNG uses one advancing fixed-seed RNG.
     let mut bare = Inner::new(Device::Cpu);
     let fallback = hooks::tree::tree_uniforms(&mut bare, 2);
     assert_eq!(fallback.len(), 2);
-    assert_eq!(fallback[0], fallback[1]);
+    assert_ne!(fallback[0], fallback[1]);
 }
 
 #[test]
