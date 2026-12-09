@@ -1,0 +1,107 @@
+//! Qwen4-35B-A3B loads from its real split GGUF.
+//!
+//! The checkpoint uses the fused tensor names (`attn_qkv_gate`,
+//! `ssm_beta_alpha`, `hc_*_down_inject`, a per-head interleaved `[q|gate]`
+//! `attn_q`) and stores the n-gram/PLE table in the second split shard. This
+//! loads a few real layers - layer 3 is a full-attention layer, layer 0 a GDN
+//! one - so both mixer shapes are exercised against real weights.
+
+use std::path::Path;
+
+use grim_core::hyperparams::MetadataLookup;
+use grim_format::tprov::SplitGgufProvider;
+use grim_models_transformer::qwen4exp_flash_next::{Qwen38FlashNext, Qwen38FlashNextConfig};
+use grim_nn::WeightSource;
+use grim_tensor::provider::TensorProvider;
+use grim_tensor::Device;
+
+const MAIN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+);
+
+struct ProviderLookup<'a>(&'a SplitGgufProvider);
+
+impl MetadataLookup for ProviderLookup<'_> {
+    fn get_str(&self, key: &str) -> Option<String> {
+        self.0.metadata(key)?.as_str().map(|s| s.to_string())
+    }
+    fn get_u32(&self, key: &str) -> Option<u32> {
+        self.0.metadata(key)?.as_u32()
+    }
+    fn get_f32(&self, key: &str) -> Option<f32> {
+        self.0.metadata(key)?.as_f32()
+    }
+    fn get_array_len(&self, key: &str) -> Option<usize> {
+        self.0.metadata(key)?.as_array().map(|a| a.len())
+    }
+    fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
+        self.0.metadata(key)?.as_u32_array()
+    }
+    fn get_i32_array(&self, key: &str) -> Option<Vec<i32>> {
+        self.0.metadata(key)?.as_i32_array()
+    }
+    fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        // PLE hash multipliers are ~2e13, past u32: read the raw GGUF values.
+        let arr = self.0.metadata(key)?.as_array()?;
+        arr.iter()
+            .map(|v| match v {
+                grim_format::gguf::GgufValue::Uint64(x) => Some(*x),
+                grim_format::gguf::GgufValue::Uint32(x) => Some(*x as u64),
+                _ => None,
+            })
+            .collect()
+    }
+    fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
+        let arr = self.0.metadata(key)?.as_array()?;
+        arr.iter().map(|v| v.as_bool()).collect()
+    }
+}
+
+fn real_config() -> Option<Qwen38FlashNextConfig> {
+    if !Path::new(MAIN).exists() {
+        return None;
+    }
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let lookup = ProviderLookup(&provider);
+    Some(Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup))
+}
+
+#[test]
+fn qwen4moe_loads_real_layers_with_fused_tensor_names() {
+    let Some(mut cfg) = real_config() else {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    };
+    // Layers 0..4 include the GDN layer 0 and the full-attention layer 3.
+    cfg.num_layers = 4;
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let ws = WeightSource::root(&provider, Device::Cpu);
+    let model = Qwen38FlashNext::load(Device::Cpu, &ws, cfg);
+    if let Err(e) = &model {
+        eprintln!("load error: {e}");
+    }
+    assert!(
+        model.is_ok(),
+        "Model must load without missing tensor errors: {:?}",
+        model.err()
+    );
+}
+
+#[test]
+fn ple_table_resolves_from_the_second_split_shard() {
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    // The table is the only tensor of shard 2; the split provider must see it.
+    let meta = provider
+        .meta("per_layer_token_embd.weight")
+        .expect("PLE table must resolve across splits");
+    assert_eq!(
+        meta.shape,
+        vec![160_003_584, 128],
+        "table is [rows, head width]"
+    );
+}
