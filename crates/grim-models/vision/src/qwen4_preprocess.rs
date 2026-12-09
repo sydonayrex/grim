@@ -89,6 +89,76 @@ pub fn image_geometry(
     })
 }
 
+/// A decoded RGB image, row-major `[height, width, 3]` bytes.
+#[derive(Debug, Clone)]
+pub struct RgbImage {
+    pub data: Vec<u8>,
+    pub height: usize,
+    pub width: usize,
+}
+
+/// Decodes an image file to RGB8.
+pub fn load_rgb_image(path: &std::path::Path) -> Result<RgbImage> {
+    let img = image::open(path)
+        .map_err(|e| Error::Shape(format!("image {}: {e}", path.display())))?
+        .to_rgb8();
+    let (width, height) = img.dimensions();
+    Ok(RgbImage {
+        data: img.into_raw(),
+        height: height as usize,
+        width: width as usize,
+    })
+}
+
+/// Resizes to `(height, width)` and normalizes into planar `[3, height, width]`
+/// f32, the layout [`Qwen3VlClip::forward_cpu`] expects.
+///
+/// The resize is Catmull-Rom (cubic); HF's torchvision path uses PIL bicubic
+/// with antialiasing, so the two can differ by a filter's worth on strong
+/// edges. Decode/resize aside, the normalization is exact.
+pub fn preprocess_rgb(
+    img: &RgbImage,
+    height: usize,
+    width: usize,
+    mean: &[f32],
+    std: &[f32],
+) -> Result<Vec<f32>> {
+    if mean.len() != 3 || std.len() != 3 || std.iter().any(|s| *s == 0.0) {
+        return Err(Error::Shape(
+            "preprocess_rgb: mean/std must be 3 non-zero entries".into(),
+        ));
+    }
+    if height == 0 || width == 0 {
+        return Err(Error::Shape("preprocess_rgb: zero target size".into()));
+    }
+    let src = image::RgbImage::from_raw(img.width as u32, img.height as u32, img.data.clone())
+        .ok_or_else(|| {
+            Error::Shape(format!(
+                "preprocess_rgb: {} bytes do not match {}x{} RGB",
+                img.data.len(),
+                img.width,
+                img.height
+            ))
+        })?;
+    let resized = image::imageops::resize(
+        &src,
+        width as u32,
+        height as u32,
+        image::imageops::FilterType::CatmullRom,
+    );
+    let plane = height * width;
+    let mut out = vec![0.0f32; 3 * plane];
+    for y in 0..height {
+        for x in 0..width {
+            let px = resized.get_pixel(x as u32, y as u32);
+            for c in 0..3 {
+                out[c * plane + y * width + x] = (px[c] as f32 / 255.0 - mean[c]) / std[c];
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// 3-axis position ids for a prompt with interleaved vision spans.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MropeIds {
@@ -343,6 +413,49 @@ mod tests {
         assert_eq!(ids.next_pos, 5);
         // A span whose length disagrees with its grid is rejected.
         assert!(mrope_position_ids(&types, &[(1, 2, 2)], &[], 2, 0).is_err());
+    }
+
+    #[test]
+    fn preprocess_normalizes_into_planar_layout() {
+        // Constant colour: resampling cannot change it, so every value must be
+        // exactly the normalized source, in [channel][y][x] order.
+        let img = RgbImage {
+            data: vec![255, 0, 128].repeat(4),
+            height: 2,
+            width: 2,
+        };
+        let out = preprocess_rgb(&img, 3, 5, &[0.5, 0.5, 0.5], &[0.5, 0.5, 0.5]).unwrap();
+        let plane = 3 * 5;
+        assert_eq!(out.len(), 3 * plane);
+        let want = [(1.0 - 0.5) / 0.5, (0.0 - 0.5) / 0.5, (128.0 / 255.0 - 0.5) / 0.5];
+        for c in 0..3 {
+            for i in 0..plane {
+                assert!(
+                    (out[c * plane + i] - want[c]).abs() < 1e-6,
+                    "channel {c} elem {i}: {} vs {}",
+                    out[c * plane + i],
+                    want[c]
+                );
+            }
+        }
+        // Degenerate arguments are rejected.
+        assert!(preprocess_rgb(&img, 3, 5, &[0.5], &[0.5]).is_err());
+        assert!(preprocess_rgb(&img, 3, 5, &[0.5; 3], &[0.0; 3]).is_err());
+        assert!(preprocess_rgb(&img, 0, 5, &[0.5; 3], &[0.5; 3]).is_err());
+    }
+
+    #[test]
+    fn image_files_round_trip_through_decode() {
+        let dir = std::env::temp_dir().join(format!("grim_img_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("probe.png");
+        let src = image::RgbImage::from_raw(2, 2, vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
+            .unwrap();
+        src.save(&path).unwrap();
+        let got = load_rgb_image(&path).unwrap();
+        assert_eq!((got.height, got.width), (2, 2));
+        assert_eq!(got.data, src.into_raw());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
