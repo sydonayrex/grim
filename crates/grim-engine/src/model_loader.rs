@@ -552,13 +552,19 @@ impl<'a> SafetensorsLookup<'a> {
     /// `num_attention_heads`, and GGUF's flat `ssm.inner_size` is
     /// `linear_num_value_heads * linear_key_head_dim`.
     fn resolve(&self, key: &str) -> Option<&'a serde_json::Value> {
-        let v = self.0;
+        // Qwen4 nests the language-model fields under `text_config`.
+        let v = self.0.get("text_config").unwrap_or(self.0);
         // Try the dotted path verbatim first, so a config that mirrors GGUF
         // naming works with no mapping at all.
         if let Some(found) = v.pointer(&format!("/{}", key.replace('.', "/"))) {
             return Some(found);
         }
-        let get = |p: &str| v.get(p);
+        let get = |p: &str| v.get(p).or_else(|| self.0.get(p));
+        let rope = |k: &str| {
+            v.get("rope_parameters")
+                .and_then(|r| r.get(k))
+                .or_else(|| v.get(k))
+        };
         match key {
             "qwen4exp.block_count" => get("num_hidden_layers"),
             "qwen4exp.embedding_length" => get("hidden_size"),
@@ -577,24 +583,42 @@ impl<'a> SafetensorsLookup<'a> {
             "qwen4exp.ssm.state_size" => get("linear_key_head_dim"),
             "qwen4exp.ssm.time_step_rank" => get("linear_num_value_heads"),
             // `ssm.inner_size` is a product in GGUF; derived in `get_u32`.
-            "qwen4exp.hyper_connection.count" => get("num_hyper_connections"),
-            "qwen4exp.hyper_connection.low_rank" => get("hyper_connection_lowrank"),
-            "qwen4exp.attention.indexer.top_k" => get("indexer_top_k"),
+            "qwen4exp.hyper_connection.count" => {
+                get("hc_count").or_else(|| get("num_hyper_connections"))
+            }
+            "qwen4exp.hyper_connection.low_rank" => {
+                get("hc_lowrank").or_else(|| get("hyper_connection_lowrank"))
+            }
+            "qwen4exp.attention.indexer.top_k" => {
+                get("indexer_budget").or_else(|| get("indexer_top_k"))
+            }
+            "qwen4exp.attention.indexer.head_count" => get("indexer_n_heads"),
+            "qwen4exp.attention.indexer.key_length" => get("indexer_head_dim"),
+            "qwen4exp.output_gate_type" => get("output_gate_type"),
+            "qwen4exp.nextn_predict_layers" => get("mtp_num_hidden_layers")
+                .or_else(|| v.get("mtp").and_then(|m| m.get("num_hidden_layers"))),
+            "qwen4exp.norm_topk_prob" => get("norm_topk_prob"),
             // `rope.dimension_count` is a fraction times head_dim in HF;
             // derived in `get_u32`.
-            "qwen4exp.rope.freq_base" => get("rope_theta"),
+            "qwen4exp.rope.freq_base" => get("rope_theta").or_else(|| rope("rope_theta")),
             "qwen4exp.attention.layer_norm_rms_epsilon" => get("rms_norm_eps"),
             "qwen4exp.context_length" => get("max_position_embeddings"),
             "qwen4exp.vocab_size" => get("vocab_size"),
             "qwen4exp.embedding_length_per_layer_input" => get("embedding_length_per_layer_input"),
-            "qwen4exp.ple.layers" => get("ple_layers"),
-            "qwen4exp.ple.ngram_size" => get("ple_ngram_size"),
-            "qwen4exp.ple.conv_kernel" => get("ple_conv_kernel"),
-            "qwen4exp.ple.heads_per_ngram" => get("ple_heads_per_ngram"),
+            "qwen4exp.ple.layers" => get("ple_layer_ids").or_else(|| get("ple_layers")),
+            "qwen4exp.ple.ngram_size" => get("ngram_size").or_else(|| get("ple_ngram_size")),
+            "qwen4exp.ple.conv_kernel" => {
+                get("ple_conv_kernel_size").or_else(|| get("ple_conv_kernel"))
+            }
+            "qwen4exp.ple.heads_per_ngram" => {
+                get("heads_per_ngram").or_else(|| get("ple_heads_per_ngram"))
+            }
             "qwen4exp.ple.head_offsets" => get("ple_head_offsets"),
             "qwen4exp.ple.head_vocab_sizes" => get("ple_head_vocab_sizes"),
             "qwen4exp.ple.layer_multipliers" => get("ple_layer_multipliers"),
-            "qwen4exp.rope.dimension_sections" => get("mrope_section"),
+            "qwen4exp.rope.dimension_sections" => {
+                get("mrope_section").or_else(|| rope("mrope_section"))
+            }
             "qwen4exp.expert_weights_scale" => get("routed_scaling_factor"),
             _ => {
                 // For a key with >3 segments, try progressively flatter joins
@@ -620,17 +644,33 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
         self.resolve(key)?.as_str().map(|s| s.to_string())
     }
     fn get_u32(&self, key: &str) -> Option<u32> {
+        let text = self.0.get("text_config").unwrap_or(self.0);
+        if key == "qwen4exp.block_count" {
+            // GGUF `block_count` includes the MTP block(s); HF
+            // `num_hidden_layers` is the trunk only.
+            let n = text.get("num_hidden_layers")?.as_u64()?;
+            let mtp = text
+                .get("mtp_num_hidden_layers")
+                .or_else(|| text.get("mtp").and_then(|m| m.get("num_hidden_layers")))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            return u32::try_from(n + mtp).ok();
+        }
         if key == "qwen4exp.ssm.inner_size" {
             // GGUF states the GDN value width directly; HF only gives the head
             // count and the per-head width.
-            let n = self.0.get("linear_num_value_heads")?.as_u64()?;
-            let d = self.0.get("linear_key_head_dim")?.as_u64()?;
+            let n = text.get("linear_num_value_heads")?.as_u64()?;
+            let d = text.get("linear_key_head_dim")?.as_u64()?;
             return u32::try_from(n * d).ok();
         }
-        if key == "qwen4exp.rope.dimension_count" && self.0.get("rope.dimension_count").is_none() {
+        if key == "qwen4exp.rope.dimension_count" && text.get("rope.dimension_count").is_none() {
             // HF gives the rotary *fraction*; GGUF gives the absolute count.
-            let f = self.0.get("partial_rotary_factor")?.as_f64()?;
-            let hd = self.0.get("head_dim")?.as_f64()?;
+            let f = text
+                .get("rope_parameters")
+                .and_then(|r| r.get("partial_rotary_factor"))
+                .or_else(|| text.get("partial_rotary_factor"))?
+                .as_f64()?;
+            let hd = text.get("head_dim")?.as_f64()?;
             return Some((f * hd) as u32);
         }
         let v = self.resolve(key)?;
@@ -654,9 +694,15 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
     }
     fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
         let a = self.resolve(key)?.as_array()?;
-        a.iter()
+        let v: Vec<u32> = a
+            .iter()
             .map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
-            .collect()
+            .collect::<Option<_>>()?;
+        if key == "qwen4exp.ple.layers" {
+            // HF `ple_layer_ids` is 1-BASED; GGUF `ple.layers` is 0-based.
+            return Some(v.into_iter().map(|x| x.saturating_sub(1)).collect());
+        }
+        Some(v)
     }
     fn get_i32_array(&self, key: &str) -> Option<Vec<i32>> {
         let a = self.resolve(key)?.as_array()?;
@@ -670,7 +716,11 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
         if key == "qwen4exp.attention.recurrent_layers" {
             // HF declares layer *kinds*, not a bool mask: a layer is recurrent
             // (Gated DeltaNet) when it is not full attention.
-            let arr = self.0.get("linear_layer_types")?.as_array()?;
+            let text = self.0.get("text_config").unwrap_or(self.0);
+            let arr = text
+                .get("layer_types")
+                .or_else(|| text.get("linear_layer_types"))?
+                .as_array()?;
             return Some(
                 arr.iter()
                     .map(|x| x.as_str() == Some("linear_attention"))
@@ -7425,5 +7475,55 @@ mod tests {
             ModelSupportTier::classify("bitnet", "model.gguf").0,
             ModelSupportTier::Experimental
         );
+    }
+}
+
+#[cfg(test)]
+mod qwen4_config_json_tests {
+    use super::*;
+
+    /// The Qwen4-35B-A3B `config.json` must drive the same geometry the GGUF
+    /// header does. PLE hash constants are NOT in the HF config (they are
+    /// derived at runtime by HF from the seed), so the table geometry stays
+    /// `None` on this path - documented gap, not a silent default.
+    #[test]
+    fn qwen4_moe_config_json_populates_the_model_config() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/Qwen4MoE/config.json");
+        if !path.exists() {
+            eprintln!("skipping: {} not present", path.display());
+            return;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&SafetensorsLookup(&v));
+        assert_eq!(cfg.num_layers, 40, "block_count minus MTP");
+        assert_eq!(cfg.nextn_layers, 1);
+        assert_eq!(cfg.hidden_size, 2048);
+        assert_eq!(cfg.num_heads, 16);
+        assert_eq!(cfg.num_kv_heads, 2);
+        assert_eq!(cfg.head_dim, 256);
+        assert_eq!(cfg.num_experts, 256);
+        assert_eq!(cfg.num_experts_per_tok, 8);
+        assert_eq!(cfg.intermediate_size, 512);
+        assert_eq!(cfg.shared_expert_intermediate_size, Some(512));
+        assert_eq!(cfg.hc_count, 4);
+        assert_eq!(cfg.hc_lowrank, 256);
+        assert_eq!(cfg.ssm_d_state, 128);
+        assert_eq!(cfg.ssm_n_group, 16);
+        assert_eq!(cfg.ssm_dt_rank, 32);
+        assert_eq!(cfg.ssm_d_inner, 4096);
+        assert_eq!(cfg.indexer_n_heads, 4);
+        assert_eq!(cfg.indexer_key_length, 128);
+        assert_eq!(cfg.indexer_top_k, 2048);
+        assert_eq!(cfg.ple_layer_ids, vec![1], "HF is 1-based, GGUF 0-based");
+        assert_eq!(cfg.ngram_size, 3);
+        assert_eq!(cfg.mrope_section, [11, 11, 10, 0]);
+        assert!((cfg.partial_rotary_factor - 0.25).abs() < 1e-6);
+        assert_eq!(cfg.max_seq_len, 1_048_576);
+        assert_eq!(cfg.vocab_size, 248_320);
+        assert_eq!(cfg.output_gate_type, "sigmoid");
+        assert!(cfg.norm_topk_prob);
+        assert_eq!(cfg.ngram_vocab_size, None, "HF derives PLE constants at runtime");
     }
 }

@@ -4322,6 +4322,16 @@ impl CausalLm for Qwen38FlashNext {
         // borrow checker cannot hold a `&mut dyn Any` across the layer loop
         // while also borrowing `self`.
         if let Some(adapter) = self.loop_adapter.as_ref() {
+            // The loop runner calls `run_layer` per physical layer, which has
+            // no token ids - PLE (a per-layer n-gram injection) cannot run
+            // there. Fail loudly instead of silently skipping it.
+            if !self.ple_layers.is_empty() {
+                return Err(grim_core::error::Error::Config(
+                    "Qwen38FlashNext: PLE is not applied under a loop adapter; \
+                     detach the adapter or use a checkpoint without PLE"
+                        .into(),
+                ));
+            }
             h = grim_loops::LoopRunner::run_trunk(self, adapter, h, &pos_u32, session, None)?;
         } else {
             let mut gdn_state = match session.model_state_mut().and_then(|s| s.downcast_mut()) {
