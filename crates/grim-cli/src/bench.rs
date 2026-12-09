@@ -36,10 +36,77 @@ pub async fn cmd_bench(
     mode: &str,
     port: u16,
     duration_secs: u64,
+    prompts: &[String],
+    output: Option<&str>,
 ) -> Result<()> {
     if mode == "serve" {
         return cmd_bench_serve(port, concurrency, duration_secs).await;
     }
+    let (model, device_label) = load_bench_model(model_path)?;
+    if mode == "decode" {
+        return cmd_bench_decode(&*model, model_path, prompts, tokens, output);
+    }
+    let start = std::time::Instant::now();
+
+    for _ in 0..concurrency {
+        // P1-3.6: Llama `forward` expects a 1-D `[seq_len]` input_ids tensor (token IDs as f32, cast to u32 internally) and a matching positions tensor.
+        // The original bench passed a flat `[tokens]` tensor for both, which worked for `run` but.
+        let input_data: Vec<f32> = (0..tokens).map(|t| (t % 512) as f32).collect();
+        let inp =
+            grim_backend_cpu::cpu_tensor(input_data, grim_tensor::Shape::new(vec![1, tokens]));
+        // Separate positions tensor — values 0..seq_len, shape [1, tokens].
+        let pos_data: Vec<f32> = (0..tokens).map(|t| t as f32).collect();
+        let pos = grim_backend_cpu::cpu_tensor(pos_data, grim_tensor::Shape::new(vec![1, tokens]));
+        let mut sess = model.new_session();
+        let _ = model.forward(&mut *sess, &inp, &pos, &[])?;
+    }
+
+    let elapsed = start.elapsed();
+    println!(
+        "[grim] bench: {} tokens x {} concurrency in {:?}",
+        tokens, concurrency, elapsed
+    );
+
+    // HW-2: emit 3-class WitnessReport JSON when GRIM_WITNESS_OUT is configured.
+    if let Ok(witness_path) = std::env::var("GRIM_WITNESS_OUT") {
+        if !witness_path.is_empty() {
+            let secs = elapsed.as_secs_f64().max(1e-9);
+            let tok_s = (tokens * concurrency) as f64 / secs;
+            let (med, ci_lo, ci_hi) =
+                grim_backend_tests::witness::paired_bootstrap_median_ci(&[tok_s], 200, 42);
+            let report = grim_backend_tests::witness::WitnessReport {
+                witness_id: format!("bench-{device_label}-{tokens}x{concurrency}"),
+                numerical: grim_backend_tests::witness::NumericalEvidence {
+                    verdict: grim_backend_tests::logprob_diag::DivergenceVerdict::Identical,
+                    tokens_compared: tokens * concurrency,
+                },
+                compiler: grim_backend_tests::witness::CompilerEvidence {
+                    backend: device_label.clone(),
+                    isa_or_arch: std::env::consts::ARCH.to_string(),
+                    flags: std::env::vars()
+                        .filter(|(k, _)| k.starts_with("GRIM_"))
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect(),
+                },
+                physical: grim_backend_tests::witness::PhysicalEvidence {
+                    median_ratio: med,
+                    ci95_lo: ci_lo,
+                    ci95_hi: ci_hi,
+                    samples: concurrency.max(1),
+                },
+            };
+            let json = serde_json::to_string_pretty(&report)
+                .map_err(|e| Error::Config(format!("serialize witness: {e}")))?;
+            std::fs::write(&witness_path, json)
+                .map_err(|e| Error::Config(format!("write witness '{witness_path}': {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+/// Shared model loading for the bench-family commands: probe the best device,
+/// then load the requested checkpoint (or a tiny random Llama for smoke tests).
+fn load_bench_model(model_path: Option<&str>) -> Result<(Box<dyn CausalLm>, String)> {
     // SPEED: auto-probe GPU first (rocm → cuda → metal → vulkan), CPU as the
     // fallback — same precedence as `grim run`. This was hardcoded `Device::Cpu`,
     // which made `grim bench` a CPU-only benchmark even on GPU boxes.
@@ -100,62 +167,7 @@ pub async fn cmd_bench(
         };
         Box::new(grim_models_transformer::Llama::random(Device::Cpu, cfg))
     };
-    let start = std::time::Instant::now();
-
-    for _ in 0..concurrency {
-        // P1-3.6: Llama `forward` expects a 1-D `[seq_len]` input_ids tensor (token IDs as f32, cast to u32 internally) and a matching positions tensor.
-        // The original bench passed a flat `[tokens]` tensor for both, which worked for `run` but.
-        let input_data: Vec<f32> = (0..tokens).map(|t| (t % 512) as f32).collect();
-        let inp =
-            grim_backend_cpu::cpu_tensor(input_data, grim_tensor::Shape::new(vec![1, tokens]));
-        // Separate positions tensor — values 0..seq_len, shape [1, tokens].
-        let pos_data: Vec<f32> = (0..tokens).map(|t| t as f32).collect();
-        let pos = grim_backend_cpu::cpu_tensor(pos_data, grim_tensor::Shape::new(vec![1, tokens]));
-        let mut sess = model.new_session();
-        let _ = model.forward(&mut *sess, &inp, &pos, &[])?;
-    }
-
-    let elapsed = start.elapsed();
-    println!(
-        "[grim] bench: {} tokens x {} concurrency in {:?}",
-        tokens, concurrency, elapsed
-    );
-
-    // HW-2: emit 3-class WitnessReport JSON when GRIM_WITNESS_OUT is configured.
-    if let Ok(witness_path) = std::env::var("GRIM_WITNESS_OUT") {
-        if !witness_path.is_empty() {
-            let secs = elapsed.as_secs_f64().max(1e-9);
-            let tok_s = (tokens * concurrency) as f64 / secs;
-            let (med, ci_lo, ci_hi) =
-                grim_backend_tests::witness::paired_bootstrap_median_ci(&[tok_s], 200, 42);
-            let report = grim_backend_tests::witness::WitnessReport {
-                witness_id: format!("bench-{device_label}-{tokens}x{concurrency}"),
-                numerical: grim_backend_tests::witness::NumericalEvidence {
-                    verdict: grim_backend_tests::logprob_diag::DivergenceVerdict::Identical,
-                    tokens_compared: tokens * concurrency,
-                },
-                compiler: grim_backend_tests::witness::CompilerEvidence {
-                    backend: device_label.clone(),
-                    isa_or_arch: std::env::consts::ARCH.to_string(),
-                    flags: std::env::vars()
-                        .filter(|(k, _)| k.starts_with("GRIM_"))
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect(),
-                },
-                physical: grim_backend_tests::witness::PhysicalEvidence {
-                    median_ratio: med,
-                    ci95_lo: ci_lo,
-                    ci95_hi: ci_hi,
-                    samples: concurrency.max(1),
-                },
-            };
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|e| Error::Config(format!("serialize witness: {e}")))?;
-            std::fs::write(&witness_path, json)
-                .map_err(|e| Error::Config(format!("write witness '{witness_path}': {e}")))?;
-        }
-    }
-    Ok(())
+    Ok((model, device_label))
 }
 
 /// WI-E2 serving mode: drive concurrent `/v1/chat/completions` load against a running server, measure per-request wall time and inter-token latency percentiles.
@@ -293,6 +305,208 @@ async fn cmd_bench_serve(port: u16, concurrency: usize, duration_secs: u64) -> R
         itl_pct(0.95),
         itl_pct(0.99)
     );
+    Ok(())
+}
+
+/// Decode-bench (`--mode decode`): greedy decode per prompt with TTFT, tok/s,
+/// step percentiles, spec-stats rates and the lossless token hash.
+fn cmd_bench_decode(
+    model: &dyn CausalLm,
+    model_path: Option<&str>,
+    prompts: &[String],
+    max_new: usize,
+    output: Option<&str>,
+) -> Result<()> {
+    let tokenizer = match model_path {
+        Some(p) => load_bench_tokenizer(p)?,
+        None => None,
+    };
+    let prompt_ids = if prompts.is_empty() {
+        default_decode_prompts(tokenizer.as_ref())?
+    } else {
+        prompts
+            .iter()
+            .map(|p| parse_prompt_arg(p, tokenizer.as_ref()))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let reports = crate::bench_decode::run_decode_bench(model, &prompt_ids, max_new)?;
+    let json = serde_json::to_string_pretty(&reports)
+        .map_err(|e| Error::Config(format!("decode bench: serialize report: {e}")))?;
+    println!("{json}");
+    if let Some(path) = output {
+        std::fs::write(path, &json)
+            .map_err(|e| Error::Config(format!("decode bench: write '{path}': {e}")))?;
+    }
+    Ok(())
+}
+
+/// Tokenizer for a bench model: the GGUF's own, the sibling `.gguf`'s, or a
+/// sibling `tokenizer.json`. `None` means only token-id prompts are usable.
+fn load_bench_tokenizer(model_path: &str) -> Result<Option<grim_format::GgufTokenizer>> {
+    let path = std::path::Path::new(model_path);
+    if model_path.to_lowercase().ends_with(".gguf") {
+        let provider = grim_format::GgufProvider::open(model_path)?;
+        return Ok(Some(provider.tokenizer()?));
+    }
+    let sibling_gguf = path.with_extension("gguf");
+    if sibling_gguf.exists() {
+        let s = sibling_gguf.to_str().ok_or_else(|| {
+            Error::Config(format!(
+                "tokenizer path is not valid UTF-8: {}",
+                sibling_gguf.display()
+            ))
+        })?;
+        let provider = grim_format::GgufProvider::open(s)?;
+        return Ok(Some(provider.tokenizer()?));
+    }
+    let tj = path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("tokenizer.json");
+    if tj.exists() {
+        let s = std::fs::read_to_string(&tj)
+            .map_err(|e| Error::Config(format!("tokenizer.json: {e}")))?;
+        return Ok(Some(grim_format::GgufTokenizer::from_hf_json(&s)?));
+    }
+    Ok(None)
+}
+
+/// One `--prompt` value: comma-separated token ids (`"1,2,3"`, no tokenizer
+/// needed) or text, tokenized and BOS-prefixed per the checkpoint's contract.
+fn parse_prompt_arg(s: &str, tokenizer: Option<&grim_format::GgufTokenizer>) -> Result<Vec<u32>> {
+    let ids: Option<Vec<u32>> = s.split(',').map(|p| p.trim().parse::<u32>().ok()).collect();
+    if let Some(ids) = ids {
+        if !ids.is_empty() {
+            return Ok(ids);
+        }
+    }
+    let tok = tokenizer.ok_or_else(|| {
+        Error::Config(format!(
+            "decode bench: '--prompt {s}' is text but no tokenizer was found; \
+             pass comma-separated token ids instead"
+        ))
+    })?;
+    let mut ids = tok.encode(s);
+    if tok.add_bos_token {
+        if let Some(bos) = tok.bos_token_id {
+            ids.insert(0, bos);
+        }
+    }
+    Ok(ids)
+}
+
+/// Prompts used when `--prompt` is absent: real serve prompts for a tokenizer,
+/// a boundary-crossing id sequence for the random-Llama smoke model.
+fn default_decode_prompts(tokenizer: Option<&grim_format::GgufTokenizer>) -> Result<Vec<Vec<u32>>> {
+    match tokenizer {
+        Some(_) => SERVE_PROMPTS
+            .iter()
+            .take(4)
+            .map(|p| parse_prompt_arg(p, tokenizer))
+            .collect(),
+        None => Ok(vec![vec![1, 2, 3, 4], vec![10, 20, 30]]),
+    }
+}
+
+/// Default soak corpus: the 254-token prompt starts decode at pos 254, so the
+/// default 256 new tokens cross the 255/256 KV boundary. Longer boundary
+/// prompts (511/512, 1023/1024), a 32k-context prompt, an EOS-in-window prompt
+/// and a repeat-penalty config are passed explicitly by the operator.
+fn default_soak_prompts(tokenizer: Option<&grim_format::GgufTokenizer>) -> Result<Vec<Vec<u32>>> {
+    match tokenizer {
+        Some(_) => SERVE_PROMPTS
+            .iter()
+            .take(4)
+            .map(|p| parse_prompt_arg(p, tokenizer))
+            .collect(),
+        None => Ok(vec![(0..254u32).map(|i| 1 + i % 100).collect()]),
+    }
+}
+
+/// Arguments for `grim parity-soak` (kept out of `cmd_parity_soak` so the
+/// dispatch stays readable).
+pub struct ParitySoakArgs<'a> {
+    pub model_path: Option<&'a str>,
+    pub runs: usize,
+    pub tokens: usize,
+    pub prompts: &'a [String],
+    pub margin_eps: f32,
+    pub eos: Option<u32>,
+    pub repeat_penalty: Option<f32>,
+    pub out: &'a str,
+    pub reference: Option<&'a str>,
+    pub write_reference: Option<&'a str>,
+}
+
+/// Greedy lossless soak. `--write-reference` records the plain arm (run with
+/// `GRIM_MTP=off`); `--reference` replays it against this arm (run with
+/// `GRIM_MTP=on`). Neither runs both arms on this one model instance, which is
+/// only meaningful for non-speculative models.
+pub fn cmd_parity_soak(args: ParitySoakArgs<'_>) -> Result<()> {
+    if args.reference.is_some() && args.write_reference.is_some() {
+        return Err(Error::Config(
+            "parity soak: --reference and --write-reference are mutually exclusive".into(),
+        ));
+    }
+    let (model, _device_label) = load_bench_model(args.model_path)?;
+    let tokenizer = match args.model_path {
+        Some(p) => load_bench_tokenizer(p)?,
+        None => None,
+    };
+    let prompts = if args.prompts.is_empty() {
+        default_soak_prompts(tokenizer.as_ref())?
+    } else {
+        args.prompts
+            .iter()
+            .map(|p| parse_prompt_arg(p, tokenizer.as_ref()))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let cfg = crate::parity_soak::SoakConfig {
+        max_new: args.tokens,
+        margin_eps: args.margin_eps,
+        stop_at_eos: args.eos,
+        repeat_penalty: args.repeat_penalty,
+    };
+
+    if let Some(path) = args.write_reference {
+        let refs = crate::parity_soak::collect_references(&*model, &prompts, args.runs, &cfg)?;
+        crate::parity_soak::write_references(path, &refs)?;
+        println!(
+            "{}",
+            crate::parity_soak::SoakSummary {
+                runs: refs.len(),
+                ..Default::default()
+            }
+            .line()
+        );
+        println!(
+            "[parity-soak] wrote {} reference runs to {path}",
+            refs.len()
+        );
+        return Ok(());
+    }
+
+    let mut out = std::io::BufWriter::new(
+        std::fs::File::create(args.out)
+            .map_err(|e| Error::Config(format!("parity soak: create '{}': {e}", args.out)))?,
+    );
+    let summary = match args.reference {
+        Some(path) => {
+            let refs = crate::parity_soak::read_references(path)?;
+            crate::parity_soak::compare_references(&*model, &refs, &cfg, &mut out)?
+        }
+        None => {
+            eprintln!(
+                "[parity-soak] no --reference: running both arms on this one model instance \
+                 (smoke only; for a real MTP soak first run --write-reference with GRIM_MTP=off)"
+            );
+            crate::parity_soak::run_parity_soak(&*model, &*model, &prompts, &cfg, &mut out)?
+        }
+    };
+    use std::io::Write as _;
+    out.flush()
+        .map_err(|e| Error::Config(format!("parity soak: flush '{}': {e}", args.out)))?;
+    println!("{}", summary.line());
     Ok(())
 }
 
