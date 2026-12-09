@@ -7866,7 +7866,9 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q5k_q81_gemv_4row_u4
             dot = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q[5], dot, false);
             dot = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q[6], dot, false);
             dot = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q[7], dot, false);
-            sum[r] += d_a * d_sc * (float)dot - s_a * dmin_m;
+            // Same expression tree as the m=1 kernel (inline products,
+            // not pre-rounded temps) so M=2 rows are bitwise equal.
+            sum[r] += d_a * (d_b * (float)sc_i) * (float)dot - s_a * (dmin_b * (float)m_i);
         }
     }
     for (int r = 0; r < M; ++r) {
@@ -7984,8 +7986,11 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_gemv_4row_u4
         const unsigned char* qh_p = b_sb + 128 + half * 32;
         const signed char*   sc_p = (const signed char*)(b_sb + 192);
         const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 208));
-        const float sc0 = d_b * (float)sc_p[sc_base];
-        const float sc1 = d_b * (float)sc_p[sc_base + 1];
+        // RAW sub-block scales; d_b is folded in the accumulation below in
+        // the exact expression tree of the m=1 kernel. Pre-scaling rounds
+        // once earlier and breaks bitwise M=2-vs-2xM=1 parity.
+        const float sc0 = (float)sc_p[sc_base];
+        const float sc1 = (float)sc_p[sc_base + 1];
 
         int q0[4], q1[4];
         #pragma unroll
@@ -8020,7 +8025,7 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_gemv_4row_u4
             dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q1[1], dot1, false);
             dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q1[2], dot1, false);
             dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q1[3], dot1, false);
-            sum[r] += d_a * (sc0 * (float)dot0 + sc1 * (float)dot1);
+            sum[r] += d_a * d_b * (sc0 * (float)dot0 + sc1 * (float)dot1);
         }
     }
     for (int r = 0; r < M; ++r) {
