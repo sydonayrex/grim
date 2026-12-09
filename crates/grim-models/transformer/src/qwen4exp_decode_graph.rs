@@ -223,15 +223,14 @@ pub fn capture_or_replay_gdn_step(
             eps * head_dim as f32,
         )?;
 
-        let norm_tiled = cache
-            .norm_tiled
-            .as_ref()
-            .ok_or_else(|| Error::Backend("norm_tiled missing".into()))?;
         let out_r = as_rocm(&state.out_buf, "out_buf")?;
-        rocm.mul_into(
+        // HF `RMSNormGated`: per-head RMS, then gamma, then the sigmoid gate.
+        rocm.rms_norm_into(
             cache.acc_buf.storage().as_ref(),
-            norm_tiled.storage().as_ref(),
+            ssm_norm_w.storage().as_ref(),
+            eps,
             out_r,
+            &Shape::new(vec![n_v_heads, head_dim]),
         )?;
         rocm.sigmoid_mul_into(state.gate_in.storage().as_ref(), out_r)?;
         rocm.end_graph_capture_force(&key)?;

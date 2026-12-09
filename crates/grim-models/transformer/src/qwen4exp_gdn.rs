@@ -446,7 +446,8 @@ pub fn gated_delta_net_wy_chunk16_forward(
                 let t = chunk_start + tc;
                 let qt = &q_chunk[tc * head_dim..(tc + 1) * head_dim];
                 let exp_gt = g_cum[tc].exp();
-                for j in 0..head_dim {
+                let mut acc_row = vec![0.0f32; head_dim];
+                for (j, slot) in acc_row.iter_mut().enumerate() {
                     let s0_row = &state_h[j * head_dim..(j + 1) * head_dim];
                     let mut acc: f32 =
                         exp_gt * s0_row.iter().zip(qt.iter()).map(|(s, q)| s * q).sum::<f32>();
@@ -455,10 +456,13 @@ pub fn gated_delta_net_wy_chunk16_forward(
                         let kq: f32 = ks.iter().zip(qt.iter()).map(|(k, q)| k * q).sum();
                         acc += (g_cum[tc] - g_cum[sc]).exp() * u_tilde[sc * head_dim + j] * kq;
                     }
-                    let w_norm = norm.get(j).copied().unwrap_or(1.0);
-                    let idx = t * out_width + h * head_dim + j;
-                    if idx < out_branch.len() {
-                        out_branch[idx] = acc * w_norm;
+                    *slot = acc;
+                }
+                rms_norm_gated_in_place(&mut acc_row, norm, eps);
+                let base = t * out_width + h * head_dim;
+                for (j, val) in acc_row.iter().enumerate() {
+                    if base + j < out_branch.len() {
+                        out_branch[base + j] = *val;
                     }
                 }
             }
@@ -607,26 +611,35 @@ pub fn gated_delta_net_forward(
             // HF `RMSNormGated(head_v_dim)`: RMS over the value channels of
             // THIS head, then gamma; the output gate is applied by the caller.
             let dst = t * out_width + h * head_dim;
-            let mut sumsq = 0.0f32;
+            let mut acc_row = vec![0.0f32; head_dim];
             for i in 0..head_dim {
                 let row = &cache.ssm_state[st_off + i * head_dim..st_off + (i + 1) * head_dim];
-                let acc: f32 = q_slice.iter().zip(row.iter()).map(|(qq, ss)| qq * ss).sum();
-                if dst + i < out_branch.len() {
-                    out_branch[dst + i] = acc;
-                }
-                sumsq += acc * acc;
+                acc_row[i] = q_slice.iter().zip(row.iter()).map(|(qq, ss)| qq * ss).sum();
             }
-            let rms = (sumsq / head_dim as f32 + eps).sqrt();
-            for i in 0..head_dim {
-                let w = norm.get(i).copied().unwrap_or(1.0);
+            rms_norm_gated_in_place(&mut acc_row, norm, eps);
+            for (i, val) in acc_row.iter().enumerate() {
                 if dst + i < out_branch.len() {
-                    out_branch[dst + i] = out_branch[dst + i] / rms * w;
+                    out_branch[dst + i] = *val;
                 }
             }
         }
     }
     cache.pos += seq_len;
     Ok(())
+}
+
+/// HF `RMSNormGated(head_v_dim)`: RMS over one head's value channels, then
+/// the gamma. The output gate is applied by the caller.
+pub(crate) fn rms_norm_gated_in_place(acc: &mut [f32], gamma: &[f32], eps: f32) {
+    let n = acc.len();
+    if n == 0 {
+        return;
+    }
+    let sumsq: f32 = acc.iter().map(|v| v * v).sum();
+    let rms = (sumsq / n as f32 + eps).sqrt();
+    for (i, v) in acc.iter_mut().enumerate() {
+        *v = *v / rms * gamma.get(i).copied().unwrap_or(1.0);
+    }
 }
 
 /// `1/sqrt(S_k)`, the read-out scale upstream applies to the query.
