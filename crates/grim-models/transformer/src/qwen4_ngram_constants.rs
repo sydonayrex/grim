@@ -159,6 +159,15 @@ mod tests {
     }
 
     #[test]
+    fn head_ordinals_shift_with_the_ple_layer() {
+        // HF indexes heads globally: layer 1 starts at head n_heads.
+        let a = head_vocab_sizes(10_000_000, 16, 0);
+        let b = head_vocab_sizes(10_000_000, 16, 1);
+        assert_eq!(b[0], find_nth_prime_after(9_999_999, 17));
+        assert_ne!(a[0], b[0]);
+    }
+
+    #[test]
     fn primes_are_correct_at_the_edges() {
         assert!(!is_prime(0));
         assert!(!is_prime(1));

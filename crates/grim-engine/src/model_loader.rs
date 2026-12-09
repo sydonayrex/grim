@@ -7612,9 +7612,14 @@ mod qwen4_config_json_tests {
         );
         assert_eq!(cfg.ple_eos_token_id, 248_044);
         assert_eq!(cfg.ple_image_token_id, Some(248_056));
-        assert_eq!(cfg.attention_compress_ratios.len(), 40);
+        // 40 trunk blocks + the MTP block, matching the GGUF array.
+        assert_eq!(cfg.attention_compress_ratios.len(), 41);
         assert_eq!(cfg.attention_compress_ratios[3], 4);
         assert_eq!(cfg.attention_compress_ratios[0], 0);
+        assert_eq!(
+            cfg.attention_compress_ratios[40], 4,
+            "the MTP block is full attention"
+        );
     }
 
     /// A JSON `false` must reach the config: `norm_topk_prob` is a real bool in
