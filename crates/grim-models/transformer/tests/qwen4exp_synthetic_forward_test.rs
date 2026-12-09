@@ -383,6 +383,22 @@ fn decode_once(
     out.to_vec_f32().expect("logits")
 }
 
+/// One decode step at an explicit position.
+fn decode_at(
+    model: &Qwen38FlashNext,
+    session: &mut dyn grim_core::session::SessionT,
+    tok: u32,
+    pos: u32,
+) -> Vec<f32> {
+    let ids = grim_backend_cpu::cpu_tensor(vec![tok as f32], Shape::new(vec![1]));
+    let p = grim_backend_cpu::cpu_tensor(vec![pos as f32], Shape::new(vec![1]));
+    model
+        .forward(session, &ids, &p, &[])
+        .expect("forward must succeed")
+        .to_vec_f32()
+        .expect("logits")
+}
+
 #[test]
 fn synthetic_checkpoint_loads_and_a_forward_finishes() {
     let mut cfg = synth_cfg(3);
@@ -584,3 +600,48 @@ fn prefill_does_not_apply_the_single_token_mask() {
         );
     }
 }
+
+#[test]
+fn incremental_decode_matches_a_single_prefill() {
+    // The K/V history must make stepwise decode equal to one causal pass over
+    // the same tokens (same prefix, same result on the last row). Checked at
+    // every prefix length so a divergence is attributed to the step where it
+    // first appears, not just to the full sequence.
+    let cfg = synth_cfg(3);
+    let model = build_model(&cfg);
+    let toks = [3u32, 7, 11, 5];
+
+    let mut s1 = model.new_session();
+    for (t, tok) in toks.iter().enumerate() {
+        let step_vals = decode_at(&model, s1.as_mut(), *tok, t as u32);
+
+        let mut s2 = model.new_session();
+        let ids = grim_backend_cpu::cpu_tensor(
+            toks[..=t].iter().map(|x| *x as f32).collect(),
+            Shape::new(vec![t + 1]),
+        );
+        let pos = grim_backend_cpu::cpu_tensor(
+            (0..=t).map(|p| p as f32).collect(),
+            Shape::new(vec![t + 1]),
+        );
+        let full = model
+            .forward(s2.as_mut(), &ids, &pos, &[])
+            .expect("prefill forward")
+            .to_vec_f32()
+            .expect("logits");
+        let vocab = cfg.vocab_size;
+        let last_row = &full[full.len() - vocab..];
+
+        let max_diff = step_vals
+            .iter()
+            .zip(last_row.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-3,
+            "prefix len {}: stepwise decode vs one prefill max logit diff {max_diff}",
+            t + 1
+        );
+    }
+}
+
