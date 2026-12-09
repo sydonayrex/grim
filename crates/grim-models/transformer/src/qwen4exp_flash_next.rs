@@ -2674,7 +2674,7 @@ impl Qwen38FlashNextBlock {
                 } else {
                     None
                 };
-                let qsa_keep: Option<(Vec<f32>, Vec<usize>)> = match qsa_geom {
+                let qsa_masks: Option<Vec<(Vec<f32>, Vec<usize>)>> = match qsa_geom {
                     Some(qcfg) => {
                         // Raw indexer keys for the NEW tokens are cached
                         // unpooled and un-normed; pooling, norm and rotation
@@ -2755,56 +2755,101 @@ impl Qwen38FlashNextBlock {
                                 cfg.rms_norm_eps,
                             );
                         }
-                        // Score, expand, select. One query row: the last token
-                        // of this step decides which history cells stay visible.
-                        let q_pos = positions.last().copied().unwrap_or(0);
-                        // Eq. (15): a block is scored only once all r of its
-                        // tokens are observed, and Eq. (16) makes the tail
-                        // always visible. Upstream folds both into a bias added
-                        // to the scores before top-k; without it a query
-                        // attends to future blocks and the tail can be dropped.
-                        let bias = layout.block_bias(q_pos, qcfg.compress_ratio, &|_| true);
-                        let mut scores = crate::qwen4exp_qsa::indexer_block_scores(
-                            &pooled,
-                            &q_normed[q_normed.len() - qcfg.n_idx_h * idx_dim..],
-                            layout.n_bid,
+                        // Indexer RoPE: HF rotates the indexer query and the
+                        // pooled keys with the same partial-rotary schedule as
+                        // attention (`apply_rotary_pos_emb` in the indexer).
+                        let rotary_dim =
+                            ((*head_dim as f32) * cfg.partial_rotary_factor) as usize;
+                        apply_rope_neox_partial(
+                            &mut q_normed,
+                            positions,
                             qcfg.n_idx_h,
                             idx_dim,
-                            1,
-                        )?;
-                        for (b, s) in scores.iter_mut().enumerate() {
-                            *s += bias.get(b).copied().unwrap_or(0.0);
-                        }
-                        // Cell -> block comes from the ALLOCATION, not from
-                        // `cell / r`. Unpooled cells land at -inf and so are
-                        // never selected, which also covers the first token of
-                        // a sequence, where no complete block exists yet.
-                        let cells = crate::qwen4exp_qsa::expand_allocated_block_scores(
-                            &scores,
-                            &layout.blk_of,
-                            1,
+                            rotary_dim,
+                            cfg.rope_theta,
                         );
-                        // The indexer scores its own key history, whose length
-                        // is not necessarily the attention K/V length. The mask
-                        // must span the ATTENTION kv cells, so clamp the
-                        // selection to that length. `k` is [S, n_kv * head_dim]
-                        // and is available here, before the host materialization.
-                        let sel = crate::qwen4exp_qsa::top_k_cells(&cells, qcfg.select_width(n_kv));
-                        // The mask spans the ATTENTION kv cells, which with a
-                        // K/V history is the whole history, not this chunk.
-                        let sel = sel.into_iter().filter(|c| *c < kv_len).collect::<Vec<_>>();
-                        let mask = crate::qwen4exp_qsa::build_top_k_mask(kv_len, &sel, None)?;
-                        Some((mask, sel))
+                        // Pooled keys take the position of their block's first
+                        // token (HF `cos_groups[:, :, 0]`). Single-sequence
+                        // allocation maps block b to cells b*r.., so that is b*r.
+                        let blk_pos: Vec<u32> = (0..pooled.len() / idx_dim.max(1))
+                            .map(|b| (b * qcfg.compress_ratio) as u32)
+                            .collect();
+                        apply_rope_neox_partial(
+                            &mut pooled,
+                            &blk_pos,
+                            1,
+                            idx_dim,
+                            rotary_dim,
+                            cfg.rope_theta,
+                        );
+                        // Score, expand and select PER QUERY ROW: HF builds one
+                        // mask per token (`build_attention_mask_from_topk`).
+                        let mut row_masks = Vec::with_capacity(seq_len);
+                        for row in 0..seq_len {
+                            let q_pos = positions.get(row).copied().unwrap_or(0);
+                            let r = qcfg.compress_ratio.max(1);
+                            let row_q = &q_normed
+                                [row * qcfg.n_idx_h * idx_dim..(row + 1) * qcfg.n_idx_h * idx_dim];
+                            let mut scores = crate::qwen4exp_qsa::indexer_block_scores(
+                                &pooled,
+                                row_q,
+                                layout.n_bid,
+                                qcfg.n_idx_h,
+                                idx_dim,
+                                1,
+                            )?;
+                            // HF `select_compression_indices`: only COMPLETE
+                            // groups are candidates for the top-k; the
+                            // unfinished group's tokens up to this query are
+                            // appended outside the budget.
+                            let complete = (q_pos as usize + 1) / r;
+                            for (b, sc) in scores.iter_mut().enumerate() {
+                                if b >= complete {
+                                    *sc = f32::NEG_INFINITY;
+                                }
+                            }
+                            let block_budget = (cfg.indexer_top_k / r).max(1);
+                            let mut order: Vec<usize> = (0..scores.len()).collect();
+                            // Deterministic ties: higher score, then lower id.
+                            order.sort_by(|a, b| {
+                                scores[*b].total_cmp(&scores[*a]).then(a.cmp(b))
+                            });
+                            let mut sel: Vec<usize> = Vec::new();
+                            for &b in order.iter().take(block_budget) {
+                                if !scores[b].is_finite() {
+                                    continue;
+                                }
+                                for (cell, &blk) in layout.blk_of.iter().enumerate() {
+                                    if blk == b as i32 {
+                                        sel.push(cell);
+                                    }
+                                }
+                            }
+                            for cell in complete * r..=q_pos as usize {
+                                if cell < n_kv {
+                                    sel.push(cell);
+                                }
+                            }
+                            sel.sort_unstable();
+                            sel.dedup();
+                            let sel =
+                                sel.into_iter().filter(|c| *c < kv_len).collect::<Vec<_>>();
+                            let mask =
+                                crate::qwen4exp_qsa::build_top_k_mask(kv_len, &sel, None)?;
+                            row_masks.push((mask, sel));
+                        }
+                        Some(row_masks)
                     }
                     None => None,
                 };
 
                 let out_shape = Shape::new(vec![seq_len, *num_heads * *head_dim]);
                 let dev_qsa_out: Option<Tensor> = if seq_len == 1
+                    && !has_history
                     && !x.device().is_cpu()
                     && qsa_device_gather_enabled()
                 {
-                    if let Some((_, sel)) = qsa_keep.as_ref() {
+                    if let Some((_, sel)) = qsa_masks.as_ref().and_then(|m| m.first()) {
                         if !sel.is_empty() {
                             match qsa_device_gather_attention(
                                 &q_rope,
@@ -2839,19 +2884,42 @@ impl Qwen38FlashNextBlock {
                 //
                 // So: when a mask exists, the masked path is the path. The
                 // kernel is only eligible for a dense step.
-                let attn_tensor = if has_history {
-                    // Decode over the cached history: the single-row mask path
-                    // is the one that accepts kv_len != seq_len. The device
-                    // gather and the fused kernel both assume the K/V they see
-                    // is this chunk, so they are skipped until they take a
-                    // history offset.
+                let attn_tensor = if let Some(masks) = qsa_masks.as_ref() {
+                    // Per-query indexer mask (HF builds one per token): apply
+                    // one masked attention row at a time over the K/V history.
                     let q_heads = q_rope.to_vec_f32()?;
-                    // The QSA mask has one row, so it is only valid for a
-                    // single query; a multi-row chunk over history is dense.
-                    let keep: Vec<f32> = match qsa_keep.as_ref() {
-                        Some((keep, _)) if seq_len == 1 => keep.clone(),
-                        _ => vec![0.0; kv_len],
-                    };
+                    let q_dim = *num_heads * *head_dim;
+                    let mut out = Vec::with_capacity(seq_len * q_dim);
+                    for (row, (keep, _)) in masks.iter().enumerate() {
+                        out.extend(crate::qwen4exp_qsa::masked_gqa_attention(
+                            &q_heads[row * q_dim..(row + 1) * q_dim],
+                            kv_k,
+                            kv_v,
+                            *num_heads,
+                            *num_kv_heads,
+                            *head_dim,
+                            1,
+                            kv_len,
+                            kv_len.saturating_sub(seq_len) + row,
+                            keep,
+                        )?);
+                    }
+                    let out = out;
+                    let host = cpu_tensor(out, out_shape.clone());
+                    if *x.device() == Device::Cpu {
+                        host
+                    } else {
+                        probe::record_h2d(
+                            ProbeStage::Qsa,
+                            host.shape().elem_count() * std::mem::size_of::<f32>(),
+                        );
+                        grim_nn::modules::move_to_device(&host, x.device())?
+                    }
+                } else if has_history {
+                    // No indexer mask, but the history still has to be
+                    // attended: dense with causality.
+                    let q_heads = q_rope.to_vec_f32()?;
+                    let keep = vec![0.0f32; kv_len];
                     let out = crate::qwen4exp_qsa::masked_gqa_attention(
                         &q_heads,
                         kv_k,
@@ -2889,7 +2957,7 @@ impl Qwen38FlashNextBlock {
                         None,
                         None,
                     ) {
-                        Ok((s, _h)) if qsa_keep.is_none() => Tensor::new(
+                        Ok((s, _h)) => Tensor::new(
                             std::sync::Arc::from(s),
                             out_shape.clone(),
                             grim_tensor::DType::F32,
@@ -2907,45 +2975,8 @@ impl Qwen38FlashNextBlock {
                                 probe::record_d2h(ProbeStage::Qsa, k_heads.len() * std::mem::size_of::<f32>());
                                 probe::record_d2h(ProbeStage::Qsa, v_heads.len() * std::mem::size_of::<f32>());
                             }
-                            match qsa_keep.as_ref() {
-                                // Sparse: restrict the softmax to the cells the
-                                // indexer selected. Only valid when this step's K/V
-                                // history IS the cells the mask was built over,
-                                // which holds for a single-token decode.
-                                Some((keep, _)) if seq_len == 1 => {
-                                let kv_len = keep.len();
-                                let out = crate::qwen4exp_qsa::masked_gqa_attention(
-                                    &q_heads,
-                                    &k_heads,
-                                    &v_heads,
-                                    *num_heads,
-                                    *num_kv_heads,
-                                    *head_dim,
-                                    seq_len,
-                                    kv_len,
-                                    kv_len.saturating_sub(seq_len),
-                                    keep,
-                                )?;
-                                // The indexer and the masked softmax are host
-                                // reference code, so their result arrives on the
-                                // CPU. Land it on the tensor's own device or
-                                // every later op in the block silently mixes
-                                // devices.
-                                let host = cpu_tensor(out, out_shape.clone());
-                                if *x.device() == Device::Cpu {
-                                    host
-                                } else {
-                                    probe::record_h2d(ProbeStage::Qsa, host.shape().elem_count() * std::mem::size_of::<f32>());
-                                    grim_nn::modules::move_to_device(&host, x.device())?
-                                }
-                            }
-                            // Prefill with a multi-token step cannot apply a
-                            // single-row mask, so fall back to dense. The
-                            // indexer is a decode-time accelerator; upstream
-                            // scores per token and masks per token, which needs
-                            // the full [n_kv, n_tps] mask this path does not
-                            // build.
-                            _ => {
+                            // Dense fallback: no indexer mask for this step.
+                            {
                                 if *x.device() != Device::Cpu {
                                     probe::record_h2d(ProbeStage::Qsa, out_shape.elem_count() * std::mem::size_of::<f32>());
                                 }
@@ -2961,7 +2992,6 @@ impl Qwen38FlashNextBlock {
                                     x.device(),
                                 )?
                             }
-                        }
                     }
                 }
                 };

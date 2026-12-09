@@ -267,6 +267,18 @@ fn tiny_config(fx: &serde_json::Value) -> Qwen38FlashNextConfig {
         );
     }
     let mrope = c["mrope_section"].as_array().unwrap();
+    let qsa_enabled = c["qsa_enabled"].as_bool().unwrap_or(false);
+    let compress_ratio = c["indexer_compress_ratio"].as_u64().unwrap() as usize;
+    let compress_ratios: Vec<usize> = layer_types
+        .iter()
+        .map(|t| {
+            if qsa_enabled && t == "full_attention" {
+                compress_ratio
+            } else {
+                0
+            }
+        })
+        .collect();
     let ple_ids: Vec<usize> = c["ple_layer_ids"]
         .as_array()
         .unwrap()
@@ -333,9 +345,10 @@ fn tiny_config(fx: &serde_json::Value) -> Qwen38FlashNextConfig {
         value_head_dim: head_dim,
         indexer_n_heads: g("indexer_n_heads"),
         indexer_key_length: g("indexer_head_dim"),
-        // Dense full attention in the oracle: the indexer selects everything at
-        // this length, so a zero ratio makes grim and HF agree by construction.
-        attention_compress_ratios: vec![0; g("num_hidden_layers")],
+        // With `qsa_enabled` the fixture's budget is small enough that the
+        // indexer really restricts the selection; otherwise a zero ratio
+        // matches HF's effectively-dense mask at this length.
+        attention_compress_ratios: compress_ratios,
     }
 }
 
@@ -388,6 +401,13 @@ fn tiny_hf_oracle_full_attention_is_exact() {
 #[test]
 fn tiny_hf_oracle_gdn_only_matches_within_recurrence_tolerance() {
     run_oracle("qwen4_tiny_oracle_gdn.json", 2e-3, 5e-3);
+}
+
+/// Full-attention tiny model with the QSA indexer actually selecting a
+/// subset: exercises indexer RoPE and the per-query mask.
+#[test]
+fn tiny_hf_oracle_with_qsa_selection_matches() {
+    run_oracle("qwen4_tiny_oracle_qsa.json", 1e-5, 1e-5);
 }
 
 /// The 3-layer model (GDN + PLE + full attention).
