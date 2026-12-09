@@ -445,6 +445,38 @@ mod tests {
     }
 
     #[test]
+    fn resize_is_not_transposed() {
+        // Source varies only along WIDTH; after resizing to a non-square target
+        // the output must still vary only along x - a transposed resize (h/w
+        // swapped) would vary along y instead.
+        let (h, w) = (2usize, 4usize);
+        let data: Vec<u8> = (0..h * w)
+            .flat_map(|i| {
+                let x = i % w;
+                [x as u8 * 60, 0, 0]
+            })
+            .collect();
+        let img = RgbImage {
+            data,
+            height: h,
+            width: w,
+        };
+        let (th, tw) = (5usize, 3usize);
+        let out = preprocess_rgb(&img, th, tw, &[0.5; 3], &[0.5; 3]).unwrap();
+        for x in 0..tw {
+            let v0 = out[x];
+            for y in 1..th {
+                assert!(
+                    (out[y * tw + x] - v0).abs() < 1e-6,
+                    "row {y} differs at x={x}: {} vs {v0}",
+                    out[y * tw + x]
+                );
+            }
+        }
+        assert!(out[0] < out[tw - 1], "must vary along x");
+    }
+
+    #[test]
     fn image_files_round_trip_through_decode() {
         let dir = std::env::temp_dir().join(format!("grim_img_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
