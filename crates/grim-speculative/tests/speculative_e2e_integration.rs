@@ -67,6 +67,7 @@ fn test_confidence_scheduler_dynamic_block_length_and_adaptation() {
         tokens: vec![101, 102, 103, 104, 105],
         base_logits: cpu_tensor(vec![0.0f32; 5 * 100], Shape::new(vec![5, 100])),
         confidence: vec![0.95, 0.90, 0.85, 0.70, 0.40],
+        point_mass: false,
     };
 
     // 1. Idle GPU utilization (0.0) -> high verify length

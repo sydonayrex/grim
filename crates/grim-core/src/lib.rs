@@ -15,6 +15,7 @@ pub mod paths;
 pub mod rng;
 pub mod sampler;
 pub mod session;
+pub mod spec_stats;
 pub mod telemetry;
 
 pub use architecture::{ModelArchitecture, TensorNamingRegistry, TensorRole};
@@ -43,4 +44,5 @@ pub use model::{
 pub use paths::{grim_config_dir, grim_log_dir, grim_models_dir, grim_plugins_dir, home_dir};
 pub use sampler::Sampler;
 pub use session::{DeterminismMode, GraphBuilder, Session};
+pub use spec_stats::SpecStats;
 pub use telemetry::{FallbackEvent, FallbackReason, emit_fallback, fallback_enabled};

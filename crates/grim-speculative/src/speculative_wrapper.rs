@@ -136,6 +136,7 @@ use crate::confidence_head::ConfidenceHead;
 use crate::confidence_scheduler::{ConfidenceScheduler, SpeculationConfig, ThroughputProfile};
 use crate::depth_tuner::{DepthController, SpeculativeDepthPidController};
 use crate::draft_backbone::{DraftBackbone, DraftBlock};
+use crate::hooks;
 use crate::markov_head::MarkovHead;
 
 /// Which MTP verify path actually ran (PLAN-qwen35-decode-ttft WI-0b item 3).
@@ -272,6 +273,11 @@ pub struct SpeculativeCausalLm {
     graph_m1: std::sync::Arc<Mutex<Option<grim_backend_rocm::FullDecodeGraph>>>,
     /// Optional adaptive `may_verify` gate (`GRIM_SPEC_MAY_VERIFY=1`, default OFF).
     may_verify: Option<Mutex<crate::may_verify::MayVerifyGate>>,
+    /// Cumulative speculative counters, reported through `CausalLm::spec_stats`.
+    spec_stats: Mutex<grim_core::spec_stats::SpecStats>,
+    /// Optional device greedy verifier (`GRIM_SPEC_GREEDY_DEVICE`, Lane E);
+    /// `None` keeps the host accept path.
+    greedy_verifier: Option<Arc<dyn crate::hooks::greedy::GreedyVerifier>>,
 }
 
 /// Result of one lossless verification pass.
@@ -412,6 +418,8 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            spec_stats: Mutex::new(Default::default()),
+            greedy_verifier: None,
         }
     }
 
@@ -466,6 +474,8 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            spec_stats: Mutex::new(Default::default()),
+            greedy_verifier: None,
         }
     }
 
@@ -497,6 +507,8 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            spec_stats: Mutex::new(Default::default()),
+            greedy_verifier: None,
         }
     }
 
@@ -567,6 +579,17 @@ impl SpeculativeCausalLm {
     /// backend-agnostic. `None` (default) keeps the CPU verify loop.
     pub fn set_gpu_verifier(&mut self, verifier: Arc<dyn SpeculativeVerifier>) {
         self.gpu_verifier = Some(verifier);
+    }
+
+    /// Attach a device greedy verifier (Lane E). `None` keeps the host path.
+    pub fn set_greedy_verifier(&mut self, verifier: Arc<dyn crate::hooks::greedy::GreedyVerifier>) {
+        self.greedy_verifier = Some(verifier);
+    }
+
+    /// Fold one completed speculative step into the reported counters.
+    fn note_step(&self, drafted: usize, accepted: usize, emitted: usize) {
+        let mut s = self.spec_stats.lock().unwrap_or_else(|e| e.into_inner());
+        hooks::stats::on_step(&mut s, drafted, accepted, emitted);
     }
 
     /// Re-rank a drafted block into the highest-mass path of a CAST-style
@@ -840,6 +863,16 @@ impl SpeculativeCausalLm {
                     accepted_count: accepted,
                     emitted_tokens: Vec::new(),
                 });
+            }
+            // Device-resident greedy accept (Lane E): one kernel, one host wait.
+            // `None` (default) keeps the host loop below.
+            if let Some(gv) = self.greedy_verifier.as_ref() {
+                return gv.verify(
+                    target_logits,
+                    base_row,
+                    vocab_size,
+                    &draft_tokens[..verify_len.min(draft_tokens.len())],
+                );
             }
             // Reuse ONE device scratch row across the verify loop: the per-row
             // path in `argmax_logits_row` allocates a fresh [1, vocab] storage
@@ -1279,6 +1312,7 @@ impl SpeculativeCausalLm {
                 // row. The KV commit above already kept exactly that prefix;
                 // rolling it back here would desync the token stream.
                 let emitted = accepted_count + 1;
+                self.note_step(verify_len, accepted_count, emitted);
                 session.set_emitted_token_ids(verification.emitted_tokens);
                 if context_len == 0 {
                     return Err(Error::Session(
@@ -1401,15 +1435,7 @@ impl SpeculativeCausalLm {
         }
         let base_row = &t_flat[..t_vocab];
         let greedy = session.sampling_greedy();
-        let uniforms: Vec<f32> = (0..=tree.nodes.len())
-            .map(|_| {
-                session
-                    .request_rng()
-                    .cloned()
-                    .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15))
-                    .next_f32()
-            })
-            .collect();
+        let uniforms: Vec<f32> = hooks::tree::tree_uniforms(session, tree.nodes.len() + 1);
         let verification = if greedy {
             crate::draft_tree::verify_tree_greedy(
                 &tree,
@@ -1429,11 +1455,13 @@ impl SpeculativeCausalLm {
         };
         session.set_emitted_token_ids(verification.emitted_tokens.clone());
         session.set_last_accepted_tokens(verification.emitted_tokens.len().max(1));
-        if let Some(kv) = session.kv_mut() {
-            kv.tentative_append(tree.nodes.len())?;
-            kv.commit(verification.emitted_tokens.len().saturating_sub(1))?;
-        }
+        hooks::tree::commit_tree(session, &tree, &verification)?;
         session.advance_pos(verification.emitted_tokens.len().max(1));
+        self.note_step(
+            tree.nodes.len(),
+            verification.emitted_tokens.len().saturating_sub(1),
+            verification.emitted_tokens.len().max(1),
+        );
         if let Some(&last) = verification.emitted_tokens.last() {
             session.set_last_sampled_token(Some(last));
         }
@@ -1652,7 +1680,14 @@ impl SpeculativeCausalLm {
         // missing MTP draft. It has no draft-head logits, so it is greedy-only.
         let mut suffix_cost_ms = 0.0f64;
         let mut used_suffix = false;
-        if pending_draft.is_none() && session.sampling_greedy() {
+        if matches!(
+            hooks::source::pick(
+                pending_draft.is_some(),
+                session.sampling_greedy(),
+                &Default::default(),
+            ),
+            crate::draft_policy::DraftSource::Suffix
+        ) {
             if let Some((block, cost_ms)) =
                 self.astrum_suffix_draft_for_step(input_ids, context_len, depth.max(1))
             {
@@ -1754,6 +1789,7 @@ impl SpeculativeCausalLm {
             }
             self.record_native_outcome(session, accepted_count, verify_len, context_len, false, 0.0);
             let emitted = accepted_count + 1;
+            self.note_step(verify_len, accepted_count, emitted);
             let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
             if accepted_count == verify_len {
                 {
@@ -2101,20 +2137,30 @@ impl SpeculativeCausalLm {
                 } else {
                     0
                 };
-                let verification = self.verify_accepted_count(
-                    &batched_logits,
-                    &draft_block.base_logits,
-                    0,
-                    vocab_size,
-                    &draft_block.tokens[..verify_len],
-                    verify_len,
-                    &uniforms,
-                    &mut rng,
-                    greedy,
-                session.repeat_penalty(),
-                &*session,
-                input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
-                )?;
+                let verification = match hooks::verify::verify_dispatch(&draft_block, greedy) {
+                    hooks::verify::VerifyRoute::Existing => self.verify_accepted_count(
+                        &batched_logits,
+                        &draft_block.base_logits,
+                        0,
+                        vocab_size,
+                        &draft_block.tokens[..verify_len],
+                        verify_len,
+                        &uniforms,
+                        &mut rng,
+                        greedy,
+                        session.repeat_penalty(),
+                        &*session,
+                        input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
+                    )?,
+                    hooks::verify::VerifyRoute::PointMass => hooks::verify::point_mass_path(
+                        &batched_logits,
+                        0,
+                        vocab_size,
+                        &draft_block.tokens[..verify_len],
+                        verify_len,
+                        &uniforms,
+                    )?,
+                };
                 let accepted_count = verification.accepted_count;
                 if std::env::var_os("GRIM_M1_DEBUG").is_some() && Self::m1_verify_enabled() {
                     eprintln!(
@@ -2201,6 +2247,7 @@ impl SpeculativeCausalLm {
                     suffix_cost_ms,
                 );
                 let emitted = accepted_count + 1;
+                self.note_step(verify_len, accepted_count, emitted);
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     eprintln!(
                         "[mtp-debug-1pass] depth={} drafted={} accepted={} emitted={} greedy={}",
@@ -2643,20 +2690,30 @@ impl SpeculativeCausalLm {
             .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
         let uniforms: Vec<f32> = (0..=verify_len).map(|_| rng.next_f32()).collect();
         let greedy = session.sampling_greedy();
-        let verification = self.verify_accepted_count(
-            &combined,
-            &draft_block.base_logits,
-            0, // combined row 0 is the base row
-            vocab_size,
-            &draft_block.tokens[..verify_len],
-            verify_len,
-            &uniforms,
-            &mut rng,
-            greedy,
-        session.repeat_penalty(),
-        &*session,
-        input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
-        )?;
+        let verification = match hooks::verify::verify_dispatch(&draft_block, greedy) {
+            hooks::verify::VerifyRoute::Existing => self.verify_accepted_count(
+                &combined,
+                &draft_block.base_logits,
+                0, // combined row 0 is the base row
+                vocab_size,
+                &draft_block.tokens[..verify_len],
+                verify_len,
+                &uniforms,
+                &mut rng,
+                greedy,
+                session.repeat_penalty(),
+                &*session,
+                input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
+            )?,
+            hooks::verify::VerifyRoute::PointMass => hooks::verify::point_mass_path(
+                &combined,
+                0,
+                vocab_size,
+                &draft_block.tokens[..verify_len],
+                verify_len,
+                &uniforms,
+            )?,
+        };
         let mut accepted_count = verification.accepted_count;
         let mut emitted_tokens = verification.emitted_tokens;
         // Debug/measurement hooks for M2/M3 gate closure.
@@ -2692,6 +2749,7 @@ impl SpeculativeCausalLm {
         self.record_native_outcome(session, accepted_count, verify_len, context_len, false, 0.0);
 
         let emitted = accepted_count + 1;
+        self.note_step(verify_len, accepted_count, emitted);
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             eprintln!(
                 "[mtp-debug] depth={} drafted={} accepted={} emitted={} greedy={} recurrent={} replay={}",
@@ -2905,6 +2963,10 @@ impl CausalLm for SpeculativeCausalLm {
 
     fn has_recurrent_state(&self) -> bool {
         self.target.has_recurrent_state()
+    }
+
+    fn spec_stats(&self) -> Option<grim_core::spec_stats::SpecStats> {
+        Some(*self.spec_stats.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn prepare_session(&self, session: &mut dyn SessionT) {
@@ -3348,7 +3410,7 @@ mod tests {
             for row in 0..block_len {
                 logits[row * vocab + 7] = 10.0; // one-hot on the drafted token
             }
-            Ok(DraftBlock {
+            Ok(DraftBlock { point_mass: false,
                 tokens: vec![7u32; block_len],
                 base_logits: grim_backend_cpu::cpu_tensor(
                     logits,
@@ -3441,7 +3503,7 @@ mod tests {
             _context: &Tensor,
             _block_len: usize,
         ) -> Result<crate::draft_backbone::DraftBlock> {
-            Ok(crate::draft_backbone::DraftBlock {
+            Ok(crate::draft_backbone::DraftBlock { point_mass: false,
                 tokens: Vec::new(),
                 base_logits: grim_backend_cpu::cpu_tensor(
                     vec![0.0f32; self.vocab],
@@ -3674,7 +3736,7 @@ mod tests {
         // Position 0 favours token 0, position 1 favours token 1; the
         // best-scoring path is [0, 1], not the placeholder draft [2, 2].
         let logits = [3.0f32, 0.0, 0.0, 0.0, 3.0, 0.0];
-        let mut block = DraftBlock {
+        let mut block = DraftBlock { point_mass: false,
             tokens: vec![2, 2],
             base_logits: grim_backend_cpu::cpu_tensor(logits.to_vec(), Shape::new(vec![2, 3])),
             confidence: vec![],
@@ -3683,7 +3745,7 @@ mod tests {
         assert_eq!(block.tokens, vec![0, 1]);
         assert_eq!(block.confidence.len(), 2);
 
-        let mut untouched = DraftBlock {
+        let mut untouched = DraftBlock { point_mass: false,
             tokens: vec![2, 2],
             base_logits: grim_backend_cpu::cpu_tensor(logits.to_vec(), Shape::new(vec![2, 3])),
             confidence: vec![],

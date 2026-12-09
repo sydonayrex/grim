@@ -19,6 +19,7 @@ pub mod native_mtp;
 pub mod draft_policy;
 pub mod replay_state;
 pub mod draft_tree;
+pub mod hooks;
 pub mod speculative_wrapper;
 pub mod suffix_drafter;
 

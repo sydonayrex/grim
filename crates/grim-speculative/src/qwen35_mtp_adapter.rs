@@ -199,7 +199,7 @@ impl NativeMtp for Qwen35MtpAdapter {
         }
 
         if tokens.is_empty() {
-            return Ok(DraftBlock {
+            return Ok(DraftBlock { point_mass: false,
                 tokens: vec![],
                 base_logits: empty_block(grim_core::Model::device(qwen)).base_logits,
                 confidence: vec![],
@@ -226,7 +226,7 @@ impl NativeMtp for Qwen35MtpAdapter {
             grim_backend_cpu::cpu_tensor(flat, shape)
         };
 
-        Ok(DraftBlock {
+        Ok(DraftBlock { point_mass: false,
             confidence: vec![1.0; tokens.len()],
             tokens,
             base_logits,
@@ -436,7 +436,7 @@ fn empty_block(device: &Device) -> DraftBlock {
         Shape::new(vec![1, 1]),
         DType::F32,
     )) as std::sync::Arc<dyn grim_tensor::BackendStorage>;
-    DraftBlock {
+    DraftBlock { point_mass: false,
         tokens: vec![],
         base_logits: Tensor::new(
             storage,
