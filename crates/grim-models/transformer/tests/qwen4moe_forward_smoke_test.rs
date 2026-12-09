@@ -183,3 +183,83 @@ fn qwen4moe_full_depth_greedy_generates_text() {
     eprintln!("[full-depth generation] {prompt} -> {text:?}");
     assert!(!text.trim().is_empty(), "generation produced no text");
 }
+
+/// The vision tower's real output spliced into the real text model.
+///
+/// This is the vision-to-text seam: a 32x32 image encoded by the mmproj tower
+/// becomes one 2048-wide row, which replaces the `<|image_pad|>` token in the
+/// text embeddings. The forward must run and must differ from the same prompt
+/// with the image token left as an ordinary vocabulary embedding.
+#[test]
+fn qwen4moe_image_embedding_splice_changes_the_forward() {
+    use grim_models_vision::qwen3vl_clip::{Qwen3VlClip, Qwen3VlClipConfig};
+
+    const MMPROJ: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../models/Qwen4MoE/mmproj-Qwen4-35B-A3B-BF16.gguf"
+    );
+    if !Path::new(MAIN).exists() || !Path::new(MMPROJ).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint or mmproj not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let lookup = ProviderLookup(&provider);
+    let mut cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
+    cfg.num_layers = 4;
+    let image_token_id = cfg
+        .ple_image_token_id
+        .expect("checkpoint declares an image token id");
+    let hidden = cfg.hidden_size;
+    let tok = provider.tokenizer().expect("tokenizer from GGUF");
+
+    // Real vision tower, real weights.
+    let vp = grim_format::tprov::GgufProvider::open(MMPROJ).expect("open mmproj");
+    let vcfg = Qwen3VlClipConfig::from_provider(&vp).expect("mmproj config");
+    let clip = Qwen3VlClip::load(&vp, vcfg.clone()).expect("mmproj weights");
+    let (ih, iw) = (32usize, 32usize);
+    let pixels: Vec<f32> = (0..vcfg.in_channels * ih * iw)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.05)
+        .collect();
+    let image_emb = clip.forward_cpu(&pixels, ih, iw).expect("vision forward");
+    assert_eq!(image_emb.len(), hidden, "tower projects into the text width");
+
+    let ws = WeightSource::root(&provider, Device::Cpu);
+    let model = Qwen38FlashNext::load(Device::Cpu, &ws, cfg.clone()).expect("real layers must load");
+
+    let mut ids = tok.encode("Hello");
+    ids.push(image_token_id);
+    ids.extend(tok.encode(" world"));
+    let ids_t = grim_backend_cpu::cpu_tensor(
+        ids.iter().map(|t| *t as f32).collect(),
+        Shape::new(vec![ids.len()]),
+    );
+    let pos_t = grim_backend_cpu::cpu_tensor(
+        (0..ids.len()).map(|i| i as f32).collect(),
+        Shape::new(vec![ids.len()]),
+    );
+
+    let mut s_img = model.new_session();
+    let with_img = model
+        .forward_with_image_embeds(s_img.as_mut(), &ids_t, &pos_t, &[], &[image_emb])
+        .expect("spliced forward")
+        .to_vec_f32()
+        .expect("logits");
+
+    let mut s_txt = model.new_session();
+    let without = model
+        .forward(s_txt.as_mut(), &ids_t, &pos_t, &[])
+        .expect("plain forward")
+        .to_vec_f32()
+        .expect("logits");
+
+    assert!(with_img.iter().all(|v| v.is_finite()));
+    let max_diff = with_img
+        .iter()
+        .zip(without.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-4,
+        "the spliced image row must change the forward (max diff {max_diff})"
+    );
+}

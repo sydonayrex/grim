@@ -4331,7 +4331,37 @@ impl CausalLm for Qwen38FlashNext {
         session: &mut dyn SessionT,
         input_ids: &Tensor,
         positions: &Tensor,
+        adapters: &[AdapterHandle],
+    ) -> Result<Tensor> {
+        self.forward_inner(session, input_ids, positions, adapters, None)
+    }
+}
+
+impl Qwen38FlashNext {
+    /// Forward with pre-encoded image embeddings spliced at the
+    /// `<|image_pad|>` rows.
+    ///
+    /// The vision tower lives in a separate mmproj file, so the engine encodes
+    /// the image and hands the text-space rows here; `image_embeds` is one
+    /// `[n_i * hidden]` block per image, in prompt order.
+    pub fn forward_with_image_embeds(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        adapters: &[AdapterHandle],
+        image_embeds: &[Vec<f32>],
+    ) -> Result<Tensor> {
+        self.forward_inner(session, input_ids, positions, adapters, Some(image_embeds))
+    }
+
+    fn forward_inner(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
         _adapters: &[AdapterHandle],
+        image_embeds: Option<&[Vec<f32>]>,
     ) -> Result<Tensor> {
         // Positions may be 1-D `[S]` or 3-axis `[3, S]` (HF packs them as
         // `[4, B, S]` - a leading copy - then drops the first row). The first
@@ -4391,6 +4421,39 @@ impl CausalLm for Qwen38FlashNext {
                 grim_tensor::Shape::new(vec![seq_len, self.cfg.hidden_size]),
             )
         };
+
+        // Replace every <|image_pad|> row with the vision tower's embeddings
+        // (HF `masked_scatter`) before the stream is widened.
+        if let Some(imgs) = image_embeds {
+            let image_token_id = self.cfg.ple_image_token_id.ok_or_else(|| {
+                grim_core::error::Error::Config(
+                    "Qwen38FlashNext: image embeddings given but the checkpoint declares no \
+                     image token id"
+                        .into(),
+                )
+            })?;
+            let hidden = self.cfg.hidden_size;
+            let mut vals = h.to_vec_f32()?;
+            let spliced = grim_models_vision::qwen4_preprocess::splice_image_rows(
+                &mut vals,
+                &ids_u32,
+                image_token_id,
+                imgs,
+                hidden,
+            )?;
+            if spliced == 0 {
+                return Err(grim_core::error::Error::Config(
+                    "Qwen38FlashNext: image embeddings given but the prompt has no image tokens"
+                        .into(),
+                ));
+            }
+            let spliced_t = cpu_tensor(vals, Shape::new(vec![seq_len, hidden]));
+            h = if self.device == Device::Cpu {
+                spliced_t
+            } else {
+                grim_nn::modules::move_to_device(&spliced_t, &self.device)?
+            };
+        }
 
         // Hyper-connections carry `hc_count` parallel residual streams for the
         // whole trunk (HF tiles the embedding and narrows again at the final
