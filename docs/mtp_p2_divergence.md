@@ -258,3 +258,26 @@ shows row0 argmax 264 where the plain model has 279 (margin 1.63), i.e. the
 1-pass reject recovery is not state-neutral. `GRIM_HYBRID_PREFIX=1` changes
 the numbers but does not restore parity. Lesson: only compare equal-length
 streams.
+
+### The plan's target family: Qwen3.5-27B-MTP (unsloth/Qwen3.5-27B-MTP-GGUF Q4_K_M), 2026-12-09
+
+The official Qwen3.5-27B GGUF has no nextn tensors; the MTP variant is a separate
+checkpoint, downloaded as `/home/nelson/.grim/models/Qwen3.5-27B-MTP-Q4_K_M.gguf`
+(17.1 GB). It loads with `blk.64` nextn (depth 1).
+
+Greedy, `GRIM_KV_ARENA=f32`, one prompt, 12-24 tokens:
+- controlled pair: MTP off 9.09 tok/s hash `4c38ee36...`; MTP on 3.94 tok/s
+  (accepted/step 0.36). Streams differ.
+- soak: `runs=2 divergences=2 near_tie=0 hard=2`; first divergences at token
+  index 3 / 1 (kv_len 8 / 7), reference margins 2.312 / 0.766.
+
+So the HARD divergence reproduces on the plan's target checkpoint family, with
+the same signature as the Qwen3.8 checkpoints (first verified steps, large
+reference margins). The 1-pass M=2 verify path is the locus (see the correction
+above); Lane B was resumed to root-cause the mask/row-length defect.
+
+Ledger on this checkpoint (11 steps, MTP on, ledger on): `covered_frac_p50 =
+0.9005` (acceptance >= 0.90 MET), verify 64.7%, commit 26.5%, draft 3.0%,
+accept 0.088%, sync ~0. Provisional go/no-go: verify/plain ~1.46 > 1.25
+(Task 8 go), accept+sync < 6% (Task 9 no-go), commit >= 5% (D1 trigger),
+draft < 12% (D6 no trigger).
