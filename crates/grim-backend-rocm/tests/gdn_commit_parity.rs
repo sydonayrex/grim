@@ -36,11 +36,6 @@ fn read(dev: &RocmDevice, s: &dyn grim_tensor::BackendStorage) -> Vec<f32> {
         .collect()
 }
 
-// IGNORED 2026-12-10: measured max|scan-commit| = 3.725e-9 (state genuinely
-// changes by 2.4e-2). The scan and the commit kernel have different arithmetic
-// shapes/unroll, so bitwise parity needs unified expressions first. The plan's
-// bit rule forbids shipping "almost equal", so this stays ignored until then.
-#[ignore = "commit replay is 3.7e-9 off the scan state; bitwise needs unified arithmetic"]
 #[test]
 fn scan_rows_replayed_by_commit_reproduce_the_scan_state_bitwise() {
     let _lock = take_gpu_test_lock_logged();
