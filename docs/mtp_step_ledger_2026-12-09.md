@@ -281,3 +281,18 @@ gap needs GDN scan / M-row compute work, which the plan itself defers (D5).
 
 This is why the kernel-copy thread stops here: a Q6_K/Q5_K 2-row copy would
 have to beat the parity failures AND would still leave MTP at ~0.6x plain.
+
+## Step-window kernel default: measured, no win, stays opt-in
+
+One-launch-per-window (`kda_step_window`, bitwise identical to the per-token
+loop; gate `kda_scan_chunked_parity::wi2c_verify_window_is_bitwise_identical_to_sequential_decode`
+PASS) was tried as the default for the 2-row MTP geometry:
+
+| arm | decode tok/s | TTFT ms |
+|---|---|---|
+| step-window ON | 4.859 | 1213.8 |
+| step-window OFF | 4.851 | 1220.3 |
+
+0.15% apart - inside the documented +-20% run noise. No evidence for a default
+change, so it remains opt-in behind GRIM_KDA_STEP_WINDOW. The launch-overhead
+rationale does not show up at this scale.
