@@ -78,24 +78,25 @@ struct Case {
 /// Dense 2-D GEMV weights of Xing4.0-29B-A4B (per-layer shapes x layer count).
 /// Shapes are (k, n): dims in the GGUF are [k, n] (ne0 = k).
 fn cases() -> Vec<Case> {
+    // 27B Qwen3.5 dense 2-D GEMV weights (Qwen3.5-27B-MTP-Q4_K_M), enumerated
+    // from the GGUF: shape = (k, n), multiplicity = layer count. Q4_K is 71% of
+    // the GEMV bytes, Q6_K 28%, Q5_K (ssm_out) 6.5%.
     vec![
-        Case { label: "attn_q_a", qfmt: QuantFormat::Iq3S, k: 3584, n: 768, multiplicity: 41 },
-        Case { label: "attn_q_b", qfmt: QuantFormat::Iq3S, k: 768, n: 6144, multiplicity: 41 },
-        Case { label: "attn_output", qfmt: QuantFormat::Q4K, k: 4096, n: 3584, multiplicity: 41 },
-        Case { label: "ffn_gate_shexp", qfmt: QuantFormat::Iq3S, k: 3584, n: 1024, multiplicity: 41 },
-        Case { label: "ffn_down_shexp", qfmt: QuantFormat::Iq3S, k: 1024, n: 3584, multiplicity: 41 },
-        Case { label: "ffn_down_dense", qfmt: QuantFormat::Q4K, k: 9216, n: 3584, multiplicity: 2 },
-        Case { label: "ffn_gate_dense", qfmt: QuantFormat::Iq3S, k: 3584, n: 9216, multiplicity: 2 },
-        Case { label: "lm_head", qfmt: QuantFormat::Q6K, k: 3584, n: 131072, multiplicity: 1 },
-        Case { label: "nextn_head", qfmt: QuantFormat::Iq3S, k: 3584, n: 131072, multiplicity: 2 },
-        Case { label: "nextn_eh_proj", qfmt: QuantFormat::Iq3S, k: 7168, n: 3584, multiplicity: 1 },
-        // k % 256 != 0 -> the window kernels never apply (grid.y=m fallback).
-        // Benched for information, excluded from the coverage summary below.
-        Case { label: "attn_kv_a_mqa(k%256!=0)", qfmt: QuantFormat::Iq3S, k: 576, n: 3584, multiplicity: 0 },
+        Case { label: "ffn_gate", qfmt: QuantFormat::Q4K, k: 5120, n: 17408, multiplicity: 65 },
+        Case { label: "ffn_up", qfmt: QuantFormat::Q4K, k: 5120, n: 17408, multiplicity: 65 },
+        Case { label: "ffn_down", qfmt: QuantFormat::Q6K, k: 17408, n: 5120, multiplicity: 33 },
+        Case { label: "ffn_down", qfmt: QuantFormat::Q4K, k: 17408, n: 5120, multiplicity: 32 },
+        Case { label: "lm_head", qfmt: QuantFormat::Q6K, k: 5120, n: 248320, multiplicity: 1 },
+        Case { label: "ssm_out", qfmt: QuantFormat::Q5K, k: 6144, n: 5120, multiplicity: 48 },
+        Case { label: "attn_qkv", qfmt: QuantFormat::Q6K, k: 5120, n: 10240, multiplicity: 24 },
+        Case { label: "attn_qkv", qfmt: QuantFormat::Q4K, k: 5120, n: 10240, multiplicity: 24 },
+        Case { label: "attn_gate", qfmt: QuantFormat::Q4K, k: 5120, n: 6144, multiplicity: 48 },
+        Case { label: "attn_q", qfmt: QuantFormat::Q4K, k: 5120, n: 12288, multiplicity: 17 },
+        Case { label: "attn_output", qfmt: QuantFormat::Q4K, k: 6144, n: 5120, multiplicity: 17 },
+        Case { label: "attn_k", qfmt: QuantFormat::Q4K, k: 5120, n: 1024, multiplicity: 17 },
+        Case { label: "attn_v", qfmt: QuantFormat::Q6K, k: 5120, n: 1024, multiplicity: 9 },
         // Synthetic body shapes (multiplicity 0, not in the coverage sum):
-        // this model has no dense 2-D Q6_K or IQ4_XS GEMV, but the
-        // GRIM_MTP_WINDOW_SHARED branch targets exactly these, so the bench
-        // must be able to show its effect. Replace with real 27B shapes.
+        // keep the shared branch observable for formats the 27B lacks.
         Case { label: "q6k_body(synthetic)", qfmt: QuantFormat::Q6K, k: 3584, n: 3584, multiplicity: 0 },
         Case { label: "iq4xs_body(synthetic)", qfmt: QuantFormat::Iq4Xs, k: 3584, n: 3584, multiplicity: 0 },
     ]
