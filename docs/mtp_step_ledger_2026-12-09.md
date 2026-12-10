@@ -241,3 +241,15 @@ change. Q6_K ffn_down (1.455 -> 1.095) already shows what sharing buys.
 
 Not done in this session: the 2-row specialization is a new kernel with
 bitwise parity requirements (mtp_window_kernel_parity), not a dispatch edit.
+
+## Q6_K head arm: measured, not bitwise-fixable by a 2-row copy
+
+Head shape 248320x5120 Q6_K, m=1..8:
+- per-row window (default): m=2 = 3290 us = ~2x m1 (bitwise).
+- `GRIM_MTP_WINDOW_MULTI=1` (existing shared arm): m=2 = 1665 us (ratio 1.007),
+  m=8 = 4520 us (2.73) - but it is NOT bitwise (pre-scales the sub-block
+  scales).
+A bitwise 2-row specialization was written and twice failed parity
+(max|d| = 2.441e-4, even row 0) with no speed gain, and was reverted. So the
+head's remaining waste can only be bought with the non-bitwise arm; a bitwise
+shared head needs a different kernel design, not a copy of the m=1 kernel.
