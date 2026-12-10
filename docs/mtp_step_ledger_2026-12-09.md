@@ -391,3 +391,23 @@ where MTP's 2x loss comes from. The step budget measured across different
 binaries during this long session does not reconcile (ledger verify 176 ms vs
 87-126 ms of layer time here), so a fresh session with ONE binary should
 re-measure the full step split before any redesign is funded.
+
+## CORRECTION: decode_tok_s counted forward passes, not tokens
+
+`bench_decode` computed `decode_tok_s = forwards / step_secs`. For plain decode
+1 forward = 1 token, so it coincided; for MTP one forward emits
+`last_accepted_tokens` tokens, so every MTP speed row in this ledger was
+UNDER-reported (e.g. 0.55x instead of ~1.0x). Fixed to
+`generated_tokens / step_secs` (`tokens_per_sec`, unit-tested in the bin
+harness).
+
+Same binary (b4a78859 + this fix), 64 tokens, greedy, f32 KV:
+
+| arm | tok/s | TTFT ms |
+|---|---|---|
+| plain | 13.72 | 966 |
+| MTP + plane | 13.68 | 1230 |
+
+So MTP is at PARITY with plain decode (0.997x), not 2x slower - and TTFT is
+still +27%. Every earlier MTP speed row (S3.5, S3.9, the 0.52-0.70x range)
+must be re-run with the corrected metric.
