@@ -6182,6 +6182,13 @@ fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
     match std::env::var(&key).as_deref() {
         Ok("0" | "false" | "off") => false,
         Ok("1" | "true" | "on") => true,
+        // The 2-row window is the MTP verify path, and its contract is bitwise
+        // row equality with M=1 decode (bit rule, plan Task 11 criterion 1).
+        // The batched ssm_out projection sums in a different order (1-2 ulp)
+        // and flips greedy tokens at near ties; the per-row GEMV reproduces the
+        // M=1 bits. Exact by default for out_proj only; the other ops stay
+        // behind the master switch until they have the same proof.
+        _ if op == "out_proj" => true,
         _ => master,
     }
 }
