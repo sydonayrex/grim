@@ -143,7 +143,7 @@ stays off.
 | S3.5 | Speed, ctx 512 (6-token prompt), Qwen3.5-27B-MTP | `grim bench --mode decode --tokens 12` | MTP off 9.16 tok/s; MTP on + plane 5.17 tok/s -> **0.56x, FAIL** (criterion 4 requires no ctx below 1.0) |
 | S3.6 | Speed, ctx 4096 (4096-token prompt) | same command | MTP off: TTFT 36.8 s, 10.55 tok/s, hash `9da9bff6`. MTP on + plane: **BLOCKED - VRAM OOM** (`hipMalloc failed: 2`, GRIM_ROCM_MANAGED_FALLBACK=deny). Not retried: the owner's OOM rule. |
 | S3.7 | TTFT, ctx 512 (512-token prompt), MTP off vs on + plane | `grim bench --mode decode --tokens 8` | MTP off TTFT 3293.7 ms / 6.90 tok/s; MTP on 3659.0 ms / 3.58 tok/s -> **TTFT +11.1%, FAIL** (criterion 5 allows <= 2%) |## Current verdict (2026-12-10, after Stage 3 rows)
-
+| S3.8 | Sampled T=0.7 arm (new `--temperature` on parity-soak) | `GRIM_MTP_SAMPLED=1 GRIM_SPEC_COMMIT_PLANE=1 grim parity-soak --temperature 0.7 --reference ref_t07_run00.jsonl` | **INFORMATIONAL - not a parity row**: run 00 diverges 1/1 as expected, because the plain arm samples on the host with a fixed seed while the wrapper samples from its own RNG stream. No tok/s is reported by the soak, so criterion 6 (speed at T=0.7) is still UNJUDGED; the bench needs the same `--temperature` knob to measure it. |
 | # | Criterion | Verdict |
 |---|---|---|
 | 1 | Task 3 bitwise row gate | **FAIL** (strict test ignored: GDN ssm_out M=2; attention rows proven equal at the kernel level) |

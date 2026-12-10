@@ -141,6 +141,12 @@ pub struct SoakConfig {
     pub margin_eps: f32,
     pub stop_at_eos: Option<u32>,
     pub repeat_penalty: Option<f32>,
+    /// Sampling temperature. `None`/0 keeps greedy (the parity arms). A
+    /// positive value runs the model non-greedy: the plain arm samples on the
+    /// host from softmax(row/T) with a fixed seed, and the wrapper arm samples
+    /// internally (it needs GRIM_MTP_SAMPLED=1 to draft). Sampled arms are
+    /// INFORMATIONAL for parity - the two arms consume different RNG streams.
+    pub temperature: Option<f32>,
 }
 
 impl Default for SoakConfig {
@@ -150,6 +156,7 @@ impl Default for SoakConfig {
             margin_eps: 0.05,
             stop_at_eos: None,
             repeat_penalty: None,
+            temperature: None,
         }
     }
 }
@@ -222,7 +229,25 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
         return Ok(Trace::default());
     }
     let mut session = model.new_session();
-    session.set_sampling_greedy(true);
+    let sampled = matches!(cfg.temperature, Some(t) if t > 0.0);
+    session.set_sampling_greedy(!sampled);
+    // Host sampler for the plain arm (the wrapper samples internally).
+    let mut host_rng = grim_core::rng::SimpleRng::new(0x5EED_5A11);
+    let sample = |row: &[f32], rng: &mut grim_core::rng::SimpleRng| -> u32 {
+        let t = cfg.temperature.unwrap_or(1.0);
+        let mx = row.iter().cloned().fold(f32::MIN, f32::max);
+        let exps: Vec<f32> = row.iter().map(|x| ((x - mx) / t).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let u = rng.next_f32() * sum;
+        let mut cum = 0.0f32;
+        for (i, &e) in exps.iter().enumerate() {
+            cum += e;
+            if cum >= u {
+                return i as u32;
+            }
+        }
+        (exps.len().saturating_sub(1)) as u32
+    };
     if let Some(rp) = cfg.repeat_penalty {
         session.set_repeat_penalty(rp);
     }
@@ -246,7 +271,7 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
     if host_penalty {
         apply_repeat_penalty(&mut row, &history, cfg.repeat_penalty.unwrap());
     }
-    let tok = argmax(&row);
+    let tok = if sampled { sample(&row, &mut host_rng) } else { argmax(&row) };
     trace.margins.push(top2_margin(&row));
     trace.tokens.push(tok);
     trace.accepted_at_token.push(0);
@@ -289,7 +314,13 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
             if host_penalty {
                 apply_repeat_penalty(&mut row, &history, cfg.repeat_penalty.unwrap());
             }
-            let tok = if emitted.is_empty() { argmax(&row) } else { emitted[j] };
+            let tok = if !emitted.is_empty() {
+                emitted[j]
+            } else if sampled {
+                sample(&row, &mut host_rng)
+            } else {
+                argmax(&row)
+            };
             trace.margins.push(top2_margin(&row));
             trace.tokens.push(tok);
             trace.accepted_at_token.push(accepted);
