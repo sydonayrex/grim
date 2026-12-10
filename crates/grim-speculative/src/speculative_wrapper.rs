@@ -2004,8 +2004,29 @@ impl SpeculativeCausalLm {
                     .model_state()
                     .and_then(|s| s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>())
                     .is_some();
-                let commit_plane =
-                    hooks::commit_plane_enabled() && recurrent && !use_m2_graph && plane_state;
+                // The row-wise arms run each row separately and never record
+                // the per-row window inputs the plane's commit kernels read,
+                // so they keep the snapshot path.
+                let rowwise_gdn = [
+                    "GRIM_MTP_ROWWISE_BLOCK",
+                    "GRIM_KDA_STEP_WINDOW",
+                    "GRIM_KDA_ROWWISE_SCAN",
+                    "GRIM_KDA_ROWWISE_CONV",
+                    "GRIM_KDA_ROWWISE_ALPHA",
+                    "GRIM_KDA_ROWWISE_HEAD",
+                ]
+                .iter()
+                .any(|k| {
+                    matches!(
+                        std::env::var(k).as_deref(),
+                        Ok("1" | "true" | "on")
+                    )
+                });
+                let commit_plane = hooks::commit_plane_enabled()
+                    && recurrent
+                    && !use_m2_graph
+                    && plane_state
+                    && !rowwise_gdn;
                 let t_snap0 = std::time::Instant::now();
                 let pre_batch_snapshot = if recurrent && !use_m2_graph && !commit_plane {
                     session.snapshot_recurrent_state()?
