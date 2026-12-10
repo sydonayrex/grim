@@ -281,3 +281,58 @@ Ledger on this checkpoint (11 steps, MTP on, ledger on): `covered_frac_p50 =
 accept 0.088%, sync ~0. Provisional go/no-go: verify/plain ~1.46 > 1.25
 (Task 8 go), accept+sync < 6% (Task 9 no-go), commit >= 5% (D1 trigger),
 draft < 12% (D6 no trigger).
+
+## Lane B follow-up: M=2 verify row 0 (27B lead)
+
+Claim under test: row 0 of the M=2 batched verify differs MATERIALLY from the
+M=1 row at the same KV length (27B: `[verify-row]` row 0 argmax 264 vs plain
+279, top-2 margin 1.63), suspecting the causal mask, a per-row KV off-by-one,
+or row 0 reading row 1's slot.
+
+### Kernel-level result: mask is correct (bitwise)
+
+`attention/mod.rs::arena_attention_row_tests::dev_batch_attention_m2_rows_match_m1_launches`
+launches `launch_qkv_attention_dev_batch` (the kernel the M=2 graph verify
+uses for f32 KV) with `seq_len=2, steps=2, batch=1, past=300` and compares each
+row bitwise against a separate `seq_len=1, steps=1` launch at the same KV
+length:
+
+- row 0 (kv_len 301): ndiff=0/256
+- row 1 (kv_len 302): ndiff=0/256
+
+So the mask `abs_i = kv_seq_len - seq_len + i`, the per-row KV bound and the
+slot indexing are exact for the M=2 launch; row 0 does not read row 1's slot.
+
+### Model-level result (tiny hybrid, graph replay)
+
+`qwen35_m_row_parity.rs::qwen35_graph_m2_verify_row0_matches_m1_row0`
+(`GRIM_KV_ARENA=f32`, pos=300) runs the M=2 graph verify and the M=1 graph
+replays from the same prefilled state: both rows have the same argmax and
+differ only by 1 ulp (max_abs 3.7e-9 / 4.7e-9), i.e. the GDN `ssm_out`
+reduction order of Finding 1, not a mask error.
+
+### 27B observations (`GRIM_MTP=on GRIM_MTP_DEBUG=1 GRIM_KV_ARENA=f32`,
+`path=graph_m2`)
+
+- After each accepted 2-token window, `[nextn-trace] bonus_pos` advances
+  9, 11, 13, 15, 17 ... while `[window] base_pos` (session mirror) stays at 9
+  and the nextn `cache_pos` stays at 9 (pos_log_len does grow: 9, 10, 11 ...).
+- `[reject-dump] session before rollback: pos=` advances 8, 9, 10, 11, 12,
+  15, 16 ... i.e. the session mirror moves by 1 per step, not by
+  `1 + accepted`, and `cache[3].pos` can lag it by one.
+- Therefore the position used to compare "row 0" against a plain run is not
+  obviously the same position; the 264-vs-279 comparison needs a position
+  alignment that the mirror does not provide.
+- The M=1-verify arm in this environment fails early with
+  `m1 kv seed: session error: eager_kv_seed_sources: KV arenas not ROCm-resident`,
+  so the two arms could not be diffed locally.
+
+### Conclusion
+
+The material row-0 difference is NOT in the M-row arena attention kernel (two
+bitwise proofs above). The remaining suspects are position bookkeeping around
+the MTP graph path (session mirror, nextn cache_pos) in
+`speculative_wrapper.rs`, `decode_graph.rs` and the nextn draft path, which Lane B does
+not own. What remains red in Lane B's files: the strict bitwise gate
+(GDN `ssm_out`, Finding 1), the f32-KV eager-window ulp difference
+(Finding 2) and the pre-existing Q8_1 graph-buffer panic.
