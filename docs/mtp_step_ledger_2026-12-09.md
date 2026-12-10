@@ -253,3 +253,14 @@ A bitwise 2-row specialization was written and twice failed parity
 (max|d| = 2.441e-4, even row 0) with no speed gain, and was reverted. So the
 head's remaining waste can only be bought with the non-bitwise arm; a bitwise
 shared head needs a different kernel design, not a copy of the m=1 kernel.
+
+## Q5_K (ssm_out) window arm: assessment
+
+`dot_gemv.rs:4597`: at m=1..8 the Q5_K GEMV runs the bitwise per-row window
+(`grim_dot4_q5k_q81_gemv_4row_u4`, grid.y = m) -> measured m2/m1 = 1.75. The
+shared `_multi` arm exists but is NOT bitwise (1.5e-5, documented at 4590-4592)
+and the lane rule rejects it under a lossless flag. The only bitwise route is a
+2-row specialization of the M=1 kernel - the same duplication pattern that
+failed parity for Q6_K (2.441e-4) and was reverted. Not attempted again in this
+session; the head and ssm_out arms both need a different bitwise shared-read
+kernel design, not a copy.
