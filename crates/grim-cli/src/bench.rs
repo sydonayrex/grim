@@ -200,6 +200,33 @@ fn load_bench_model(model_path: Option<&str>) -> Result<(Box<dyn CausalLm>, Stri
         };
         Box::new(grim_models_transformer::Llama::random(Device::Cpu, cfg))
     };
+    // Run one throwaway 2-row step at load: the first real 2-row window
+    // otherwise pays its JIT/autotune inside TTFT (entry-name prewarm does not
+    // share the window's JIT key - measured). Both arms pay it, so the MTP
+    // TTFT comparison stays fair.
+    {
+        use grim_tensor::CoreTensorOps as _;
+        let mut warm = model.new_session();
+        let dev = model.device().clone();
+        let cpu = grim_backend_cpu::CpuDevice::new();
+        if let (Ok(ids_s), Ok(pos_s)) = (
+            cpu.from_cpu(&[1.0f32, 2.0], &grim_tensor::Shape::new(vec![1, 2]), grim_tensor::dtype::DType::F32),
+            cpu.from_cpu(&[0.0f32, 1.0], &grim_tensor::Shape::new(vec![1, 2]), grim_tensor::dtype::DType::F32),
+        ) {
+            let mk = |s: Box<dyn grim_tensor::backend::BackendStorage>, shape: Vec<usize>| {
+                grim_tensor::Tensor::new(
+                    std::sync::Arc::from(s),
+                    grim_tensor::Shape::new(shape),
+                    grim_tensor::dtype::DType::F32,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    dev.clone(),
+                )
+            };
+            let ids = mk(ids_s, vec![1, 2]);
+            let pos = mk(pos_s, vec![1, 2]);
+            let _ = model.forward(&mut *warm, &ids, &pos, &[]);
+        }
+    }
     Ok((model, device_label))
 }
 
