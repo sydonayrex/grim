@@ -242,6 +242,19 @@ pub struct Qwen35LayerCache {
     /// Speculative mirror of `conv_state_dev`; see `ssm_state_spec`.
     #[doc(hidden)]
     pub conv_state_spec: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// Per-row window rows emitted by the eager scan for the commit plane
+    /// (`GRIM_SPEC_COMMIT_PLANE=1`): normalised k `[t, num_k, hd]`, silu(v)
+    /// `[t, num_v, hd]`, decay `[t, num_v]`, beta `[t, num_v]`. They let
+    /// `grim_gdn_commit_ssm_n` advance the anchor by exactly the accepted
+    /// rows instead of re-running the window.
+    #[doc(hidden)]
+    pub nk_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    #[doc(hidden)]
+    pub v_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    #[doc(hidden)]
+    pub decay_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    #[doc(hidden)]
+    pub beta_win: Option<Box<dyn grim_tensor::BackendStorage>>,
 }
 
 // `BackendStorage` doesn't implement Debug — hand-roll one that prints the
@@ -288,6 +301,10 @@ impl Clone for Qwen35LayerCache {
             bridge_kv: None,
             ssm_state_spec: None,
             conv_state_spec: None,
+            nk_win: None,
+            v_win: None,
+            decay_win: None,
+            beta_win: None,
         }
     }
 }
@@ -324,6 +341,10 @@ impl Qwen35LayerCache {
             bridge_kv: None,
             ssm_state_spec: None,
             conv_state_spec: None,
+            nk_win: None,
+            v_win: None,
+            decay_win: None,
+            beta_win: None,
         }
     }
 
@@ -6769,6 +6790,58 @@ fn gated_delta_net_forward_d2d(
         // intermittent GPU page fault on dev1 (caught by the semantic gate).
         let mut keep_storage: Vec<Box<dyn grim_tensor::backend::BackendStorage>> = Vec::new();
         let mut keep_handles: Vec<Box<dyn grim_tensor::backend::ComputeHandle>> = Vec::new();
+        // Commit-plane rows (GRIM_SPEC_COMMIT_PLANE=1): the scan also emits the
+        // per-row inputs grim_gdn_commit_ssm_n needs, so a partially accepted
+        // window can advance the anchor by exactly its accepted rows instead
+        // of re-running the window.
+        let commit_plane = matches!(
+            std::env::var("GRIM_SPEC_COMMIT_PLANE").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        let acc_row_box = if commit_plane {
+            Some(dev.alloc_storage(&Shape::new(vec![n_val_heads * head_dim]), DType::F32)?)
+        } else {
+            None
+        };
+        let out_row_box = if commit_plane {
+            Some(dev.alloc_storage(&Shape::new(vec![1, value_dim]), DType::F32)?)
+        } else {
+            None
+        };
+        let acc_row = match acc_row_box.as_ref() {
+            Some(b) => Some(grim_backend_rocm::device::util::as_rocm(&**b)?),
+            None => None,
+        };
+        let out_row = match out_row_box.as_ref() {
+            Some(b) => Some(grim_backend_rocm::device::util::as_rocm(&**b)?),
+            None => None,
+        };
+        if commit_plane {
+            let nk_elems = seq_len * n_key_heads * head_dim;
+            let v_elems = seq_len * n_val_heads * head_dim;
+            let g_elems = seq_len * n_val_heads;
+            let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, n: usize| {
+                c.as_ref().map(|s| s.shape().elem_count() >= n).unwrap_or(false)
+            };
+            if !fits(&cache.nk_win, nk_elems) {
+                cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
+            }
+            if !fits(&cache.v_win, v_elems) {
+                cache.v_win = Some(dev.alloc_storage(&Shape::new(vec![v_elems]), DType::F32)?);
+            }
+            if !fits(&cache.decay_win, g_elems) {
+                cache.decay_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+            if !fits(&cache.beta_win, g_elems) {
+                cache.beta_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+        }
+        let rocm_dev = commit_plane.then(|| {
+            grim_backend_rocm::RocmDevice::shared(match x_normed.device() {
+                Device::Rocm(ordinal) => *ordinal,
+                _ => 0,
+            })
+        });
         for t in 0..seq_len {
             let (c_t, h_c) = dev.narrow_rows(
                 conv_out.as_ref(),
@@ -6798,23 +6871,62 @@ fn gated_delta_net_forward_d2d(
                 value_dim,
                 &Shape::new(vec![1, value_dim]),
             )?;
-            let (br, h_br) = dev.kda_gated_delta_rule_batched(
-                c_t.as_ref(),
-                a_t.as_ref(),
-                b_t.as_ref(),
-                dt_bias_d.as_ref(),
-                ssm_a_d.as_ref(),
-                ssm_norm_d.as_ref(),
-                Some(z_t.as_ref()),
-                ssm_state.as_ref(),
-                n_val_heads,
-                n_key_heads,
-                head_dim,
-                eps,
-                &Shape::new(vec![1, value_dim]),
-            )?;
-            dev.copy_slice_range(out_storage.as_ref(), t * value_dim, br.as_ref(), 0, value_dim)?;
-            keep_storage.push(br);
+            let (br, h_br) = if let (Some(acc_row), Some(out_row)) = (acc_row, out_row) {
+                let win = grim_backend_rocm::device::device_recurrent::KdaWindowRows {
+                    nk: cache.nk_win.as_ref().expect("nk_win").as_ref(),
+                    v: cache.v_win.as_ref().expect("v_win").as_ref(),
+                    decay: cache.decay_win.as_ref().expect("decay_win").as_ref(),
+                    beta: cache.beta_win.as_ref().expect("beta_win").as_ref(),
+                    row: t,
+                };
+                rocm_dev
+                    .as_ref()
+                    .expect("commit plane has a rocm device")
+                    .kda_gated_delta_rule_batched_into_win(
+                    c_t.as_ref(),
+                    a_t.as_ref(),
+                    b_t.as_ref(),
+                    dt_bias_d.as_ref(),
+                    ssm_a_d.as_ref(),
+                    ssm_norm_d.as_ref(),
+                    Some(z_t.as_ref()),
+                    ssm_state.as_ref(),
+                    acc_row,
+                    out_row,
+                    n_val_heads,
+                    n_key_heads,
+                    head_dim,
+                    eps,
+                    Some(win),
+                )?;
+                (None, Box::new(grim_backend_rocm::RocmHandle::new(None))
+                    as Box<dyn grim_tensor::backend::ComputeHandle>)
+            } else {
+                let (br, h_br) = dev.kda_gated_delta_rule_batched(
+                    c_t.as_ref(),
+                    a_t.as_ref(),
+                    b_t.as_ref(),
+                    dt_bias_d.as_ref(),
+                    ssm_a_d.as_ref(),
+                    ssm_norm_d.as_ref(),
+                    Some(z_t.as_ref()),
+                    ssm_state.as_ref(),
+                    n_val_heads,
+                    n_key_heads,
+                    head_dim,
+                    eps,
+                    &Shape::new(vec![1, value_dim]),
+                )?;
+                (Some(br), h_br)
+            };
+            let src: &dyn grim_tensor::backend::BackendStorage = match &br {
+                Some(b) => b.as_ref(),
+                None => out_row.expect("out_row with commit plane"),
+            };
+            dev.copy_slice_range(out_storage.as_ref(), t * value_dim, src, 0, value_dim)?;
+            if let Some(br) = br {
+                keep_storage.push(br);
+            }
             keep_storage.push(c_t);
             keep_storage.push(a_t);
             keep_storage.push(b_t);

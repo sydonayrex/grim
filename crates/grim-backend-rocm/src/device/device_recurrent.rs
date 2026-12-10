@@ -1086,6 +1086,9 @@ pub struct KdaWindowRows<'a> {
     pub v: &'a dyn BackendStorage,
     pub decay: &'a dyn BackendStorage,
     pub beta: &'a dyn BackendStorage,
+    /// First window row to write (the launcher offsets by its own batch index
+    /// on top of this, so a per-token call passes the token's row).
+    pub row: usize,
 }
 
 impl RocmDevice {
@@ -1798,10 +1801,10 @@ impl RocmDevice {
             let mut cm_ptr = cm_base + (t * conv_channels * 4) as u64;
             let (mut nk_ptr, mut v_ptr, mut dec_ptr, mut bet_ptr) = match win.as_ref() {
                 Some(w) => (
-                    dev_ptr(as_rocm(w.nk)?)? + (t * num_key_heads * head_dim * 4) as u64,
-                    dev_ptr(as_rocm(w.v)?)? + (t * num_value_heads * head_dim * 4) as u64,
-                    dev_ptr(as_rocm(w.decay)?)? + (t * num_value_heads * 4) as u64,
-                    dev_ptr(as_rocm(w.beta)?)? + (t * num_value_heads * 4) as u64,
+                    dev_ptr(as_rocm(w.nk)?)? + ((t + w.row) * num_key_heads * head_dim * 4) as u64,
+                    dev_ptr(as_rocm(w.v)?)? + ((t + w.row) * num_value_heads * head_dim * 4) as u64,
+                    dev_ptr(as_rocm(w.decay)?)? + ((t + w.row) * num_value_heads * 4) as u64,
+                    dev_ptr(as_rocm(w.beta)?)? + ((t + w.row) * num_value_heads * 4) as u64,
                 ),
                 None => (0u64, 0u64, 0u64, 0u64),
             };
