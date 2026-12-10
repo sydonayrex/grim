@@ -155,6 +155,17 @@ fn mtp_depth_label(mode: &str) -> usize {
     }
 }
 
+/// Prefill chunk size for this harness: `GRIM_PREFILL_CHUNK_SIZE`, else 4096.
+/// The module is included by path in a test, so it does not depend on `run`'s
+/// VRAM-aware chooser; a long-prompt run passes the env explicitly.
+fn prefill_chunk() -> usize {
+    std::env::var("GRIM_PREFILL_CHUNK_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.max(16))
+        .unwrap_or(4096)
+}
+
 /// Builds a `[1, len]` f32 token/position tensor the way `run.rs` does: host
 /// storage tagged with the model's device so the backend can stage it.
 fn ids_tensor(ids: &[u32], device: &Device) -> Result<Tensor> {
@@ -281,11 +292,11 @@ pub fn run_decode_bench(
         };
 
         // Prefill: prompt -> logits for the whole prompt, last row = first token.
-        // Chunked like `run` (same VRAM-aware chunk size) so a long prompt does
-        // not OOM on prefill intermediates: one 32k chunk asked for an 806 MB
-        // workspace that 16 GB cards do not have spare.
+        // Chunked so a long prompt does not OOM on prefill intermediates (one
+        // 32k chunk asked for an 806 MB workspace the 16 GB cards do not have
+        // spare). Self-contained on purpose: tests include this module by path.
         let t0 = Instant::now();
-        let chunk = crate::run::compute_auto_chunk_size(prompt.len(), max_new);
+        let chunk = prefill_chunk();
         let logits = if prompt.len() > chunk {
             let mut final_out = None;
             let mut start = 0usize;

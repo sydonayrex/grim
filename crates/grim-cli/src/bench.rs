@@ -282,6 +282,31 @@ fn load_bench_model(model_path: Option<&str>) -> Result<(Box<dyn CausalLm>, Stri
             let ids = mk(ids_s, vec![1, 2]);
             let pos = mk(pos_s, vec![1, 2]);
             let _ = model.forward(&mut *warm, &ids, &pos, &[]);
+            // Same 257-row shape the MTP backfill warmup uses. It is the first
+            // prompt-sized prefill shape, and its JIT/autotune otherwise lands
+            // inside TTFT (measured ~350 ms at ctx 505). Warming it for BOTH
+            // arms keeps the MTP-on/off TTFT comparison fair.
+            let cap: usize = std::env::var("GRIM_MTP_NEXTN_BACKFILL_ROWS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256);
+            let rows = cap + 1;
+            if let (Ok(ids_s), Ok(pos_s)) = (
+                cpu.from_cpu(
+                    &vec![1.0f32; rows],
+                    &grim_tensor::Shape::new(vec![1, rows]),
+                    grim_tensor::dtype::DType::F32,
+                ),
+                cpu.from_cpu(
+                    &(0..rows).map(|i| i as f32).collect::<Vec<f32>>(),
+                    &grim_tensor::Shape::new(vec![1, rows]),
+                    grim_tensor::dtype::DType::F32,
+                ),
+            ) {
+                let ids = mk(ids_s, vec![1, rows]);
+                let pos = mk(pos_s, vec![1, rows]);
+                let _ = model.forward(&mut *warm, &ids, &pos, &[]);
+            }
         }
     }
     Ok((model, device_label))
