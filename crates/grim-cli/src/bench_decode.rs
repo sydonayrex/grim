@@ -268,7 +268,8 @@ pub fn run_decode_bench(
             .max(1);
         let mut out = vec![argmax_last_row(&flat, vocab)];
 
-        // Decode: one token per forward until max_new tokens exist.
+        // Decode: consume the full emitted stream (the speculative path emits
+        // accepted+1 tokens per forward) until max_new tokens exist.
         let mut step_ms = Vec::with_capacity(max_new.saturating_sub(1));
         let mut pos_next = prompt.len() as u32;
         while out.len() < max_new {
@@ -280,9 +281,28 @@ pub fn run_decode_bench(
             let flat = logits.to_vec_f32()?; // step-edge barrier
             sync_step_edge(model.device());
             step_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            pos_next += 1;
-            out.push(argmax_last_row(&flat, vocab));
+            // The speculative wrapper emits accepted+1 tokens per forward.
+            // Greedy leaves emitted_token_ids empty on purpose: the caller
+            // consumes `last_accepted_tokens` argmax rows from the logits.
+            let emitted = session.emitted_token_ids().to_vec();
+            let n_new = if emitted.is_empty() {
+                session.last_accepted_tokens().max(1)
+            } else {
+                emitted.len()
+            };
+            let rows = if vocab > 0 { flat.len() / vocab } else { 1 };
+            for j in 0..n_new {
+                let row = if j < rows {
+                    &flat[j * vocab..(j + 1) * vocab]
+                } else {
+                    &flat[flat.len().saturating_sub(vocab)..]
+                };
+                let tok = emitted.get(j).copied().unwrap_or_else(|| argmax_last_row(row, vocab));
+                out.push(tok);
+            }
+            pos_next += n_new as u32;
         }
+        out.truncate(max_new);
 
         let stats_after = model.spec_stats().unwrap_or_default();
         let (mean_accepted_per_step, accept_rate_at) = if model.spec_stats().is_some() {
