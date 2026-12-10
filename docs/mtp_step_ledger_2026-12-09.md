@@ -486,3 +486,11 @@ The seed's nextn step has a ~2 ms weight-read bound (0.29 GB block + head at
 m=1), so 50 ms is 25x that - it needs its own profile before any fix.
 Skipping the seed would trade throughput for TTFT (it buys ~0.9 accepted
 tokens/step), which is an owner call, not a unilateral one.
+
+## Seed path warmed: TTFT 458 -> 419 ms
+
+The prefill seed draft was 51 ms on first use vs 10 ms steady. Root cause of the
+earlier failed warmups: the warm session was not greedy, so
+predict_multi_after_forward bailed immediately (0.01 ms measured). With
+set_sampling_greedy(true) on the warmup session the seed drops to 10.15 ms and
+TTFT to 419.4 ms (plain 349.2 -> MTP +20%, was +32% and originally +264 ms).
