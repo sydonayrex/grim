@@ -265,14 +265,18 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
         let logits = model.forward(&mut *session, &inp, &pos, &[])?;
         let flat = logits.to_vec_f32()?;
         // The speculative path emits MORE THAN ONE token per forward
-        // (accepted drafts + bonus). Consume all of them exactly like the
-        // engine; keeping only one argmax per forward shifts the stream and
-        // manufactures divergences.
+        // (accepted drafts + bonus). Greedy leaves emitted_token_ids empty on
+        // purpose: consume `last_accepted_tokens` argmax rows from the logits.
+        // Keeping only one argmax per forward shifts the stream.
         let emitted = session.emitted_token_ids().to_vec();
         let accepted = session.last_accepted_tokens();
         let kv_len = session.current_pos();
         let rows = if vocab > 0 { flat.len() / vocab } else { 0 };
-        let n_new = emitted.len().max(1);
+        let n_new = if emitted.is_empty() {
+            accepted.max(1)
+        } else {
+            emitted.len()
+        };
         for j in 0..n_new {
             if trace.tokens.len() >= cfg.max_new {
                 break;
