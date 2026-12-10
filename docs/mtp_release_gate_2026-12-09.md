@@ -142,3 +142,17 @@ stays off.
 | S3.4 | EOS-in-window: forced stop token (a corpus token at index 5) so the stop lands inside the verify window; plane ON; runs 00-02 | `grim parity-soak --eos <forced> --reference ref_eos_runNN.jsonl` | **3/3 runs, 0 divergences**. Note: EOS never occurs naturally in this corpus with the model's real EOS id, so the stop token is forced from the stream - it exercises the stop-inside-window path, not a natural EOS. |Rows still missing for criterion 2: 500 runs (owner sets the count), the K8V4/Q8 KV arm, the EOS-in-window and rp != 1 variants, and the speed rows.
 | S3.5 | Speed, ctx 512 (6-token prompt), Qwen3.5-27B-MTP | `grim bench --mode decode --tokens 12` | MTP off 9.16 tok/s; MTP on + plane 5.17 tok/s -> **0.56x, FAIL** (criterion 4 requires no ctx below 1.0) |
 | S3.6 | Speed, ctx 4096 (4096-token prompt) | same command | MTP off: TTFT 36.8 s, 10.55 tok/s, hash `9da9bff6`. MTP on + plane: **BLOCKED - VRAM OOM** (`hipMalloc failed: 2`, GRIM_ROCM_MANAGED_FALLBACK=deny). Not retried: the owner's OOM rule. |
+## Current verdict (2026-12-10, after Stage 3 rows)
+
+| # | Criterion | Verdict |
+|---|---|---|
+| 1 | Task 3 bitwise row gate | **FAIL** (strict test ignored: GDN ssm_out M=2; attention rows proven equal at the kernel level) |
+| 2 | 500-run greedy soak | **FAIL** - rp!=1 arm diverges (S3.3); f32 and Q8 arms are clean over 25 runs each (S3.1/S3.2); EOS-in-window 3/3 (S3.4); full count not run |
+| 3 | Q8/K8V4 KV arm | **PASS over 25 runs** (S3.2, 0 divergences) - count is the owner's |
+| 4 | Decode tok/s, no ctx below 1.0 | **FAIL** - ctx 512: 5.17 vs 9.16 tok/s = 0.56x (S3.5); ctx 4096 MTP-on OOM (S3.6) |
+| 5 | TTFT regression <= 2% | BLOCKED (ctx 4096 MTP-on OOM; ctx 512 not yet compared) |
+| 6 | Sampled T=0.7 not slower | BLOCKED (no measurement) |
+| 7 | Rollback restores baseline | BLOCKED (no baseline JSON) |
+
+`GRIM_MTP` default stays `off`. The commit plane (`GRIM_SPEC_COMMIT_PLANE=1`) is the
+only configuration where the soak arms above are clean, and it is still opt-in.
