@@ -601,3 +601,20 @@ position i with the token at i+1, at rope position i, and predicts token i+2. Un
 convention `bonus_pos = positions.last()` (grim's `predict_multi_after_forward`) is the
 correct form, so the suspect is `enqueue_chained_draft`'s `+1`, not the 1-pass re-draft.
 The comparison is docs/mtp_bookkeeping_comparison_2026-12-09.md.
+
+### S3.3 diagnosed: a row-variance flip, plus a real rp delegation bug found and fixed
+
+First divergent step of the rp=1.1 arm (run 00): fed=248068 at pos 15; the
+wrapper's window row argmax is 271 while the plain M=1 row argmax is 198
+(top-2 margin 1.23). The history is identical across arms, so the penalty is
+not the cause: the M=2 row itself differs from the M=1 row (the quantified row
+variance, mean 0.19 / max ~1.15).
+
+Along the way, a REAL bug: `Qwen35Session` did not delegate
+`repeat_penalty`/`set_repeat_penalty` to `inner`, so it inherited the trait's
+no-op default - every caller that set a repeat penalty on a Qwen35 session
+(the soak, `--repeat-penalty`) had it silently ignored by the wrapper's
+penalty-aware accept branch (which was therefore dead code). Fixed by adding
+the two delegations (qwen35.rs, SessionT impl). With the fix the branch runs
+(`[penalty-engaged]`, emitted penalty-adjusted rows), and the S3.3 flip is
+unchanged - it is the row-variance class, not the penalty.
