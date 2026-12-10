@@ -129,13 +129,17 @@ fn spec_tree_enabled() -> bool {
 ///
 /// Drawing from a clone of the RNG (the pre-fix behavior) makes every decode
 /// step reuse the same uniform sequence, which biases sampled acceptance away
-/// from the exact target marginal. Falls back to a fixed seed when the session
-/// carries no request RNG.
+/// from the exact target marginal. Without a request RNG the stream is derived
+/// from the current position: a fixed seed returned the same sequence
+/// (u[0] = 0.86) on every step, so sampled acceptance collapsed to 0.
 fn draw_verify_uniforms(session: &mut dyn SessionT, n: usize) -> Vec<f32> {
     match session.request_rng_mut() {
         Some(rng) => (0..n).map(|_| rng.next_f32()).collect(),
         None => {
-            let mut rng = grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15);
+            let mut rng = grim_core::rng::SimpleRng::new(
+                0x9E37_79B9_7F4A_7C15
+                    ^ (session.current_pos() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            );
             (0..n).map(|_| rng.next_f32()).collect()
         }
     }
@@ -1666,11 +1670,13 @@ impl SpeculativeCausalLm {
             // Decode steps with drafting disabled (chosen_depth == 0) go
             // through the graph-aware plain step: the m=n graph ADOPTED the
             // session state, so a bare eager forward would run on empty slots.
+            let t_pf0 = std::time::Instant::now();
             let out = if context_len == 1 && !session.skip_output_projection() {
                 self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?
             } else {
                 self.target.forward(session, input_ids, positions, adapters)?
             };
+            let t_pf_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
             let mtp_1pass = mtp_1pass_enabled();
             if mtp_1pass
                 && depth > 0
@@ -1694,8 +1700,9 @@ impl SpeculativeCausalLm {
                 }
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     eprintln!(
-                        "[mtp-seed] prefill seed draft {:.2}ms",
-                        t_draft.elapsed().as_secs_f64() * 1000.0
+                        "[mtp-seed] prefill seed draft {:.2}ms (target prefill {:.2}ms)",
+                        t_draft.elapsed().as_secs_f64() * 1000.0,
+                        t_pf_ms
                     );
                 }
             }
@@ -1941,16 +1948,31 @@ impl SpeculativeCausalLm {
                         mtp.append_replay_record(&mut g_guard, tok, base + 1 + i as u32)?;
                     }
                 }
-                let pre_batch_snapshot = if recurrent && !use_m2_graph {
+                // Commit plane (GRID_SPEC_COMMIT_PLANE=1): the window writes a
+                // mirror of the ssm/conv state, so a partial accept can advance
+                // the anchor by exactly its accepted rows with the device commit
+                // kernels instead of re-running the window.
+                //
+                // When the plane is armed it replaces the recurrent snapshot on
+                // the success path, and the snapshot costs 17 ms/step (fresh
+                // device buffers per layer per step) versus 0.12 ms for the
+                // plane's mirror copies. So the snapshot is taken only when the
+                // plane cannot run; if an armed plane then commits nothing the
+                // step fails loud instead of rolling back to nothing.
+                let plane_state = session
+                    .model_state()
+                    .and_then(|s| s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>())
+                    .is_some();
+                let commit_plane =
+                    hooks::commit_plane_enabled() && recurrent && !use_m2_graph && plane_state;
+                let t_snap0 = std::time::Instant::now();
+                let pre_batch_snapshot = if recurrent && !use_m2_graph && !commit_plane {
                     session.snapshot_recurrent_state()?
                 } else {
                     None
                 };
-                // Commit plane (GRIM_SPEC_COMMIT_PLANE=1): the window writes a
-                // mirror of the ssm/conv state, so a partial accept can advance
-                // the anchor by exactly its accepted rows with the device commit
-                // kernels instead of re-running the window.
-                let commit_plane = hooks::commit_plane_enabled() && recurrent && !use_m2_graph;
+                let t_snap_ms = t_snap0.elapsed().as_secs_f64() * 1000.0;
+                let t_plane0 = std::time::Instant::now();
                 if commit_plane {
                     if let Some(caches) = session.model_state_mut().and_then(|s| {
                         s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
@@ -1960,6 +1982,7 @@ impl SpeculativeCausalLm {
                         }
                     }
                 }
+                let t_plane_ms = t_plane0.elapsed().as_secs_f64() * 1000.0;
                 if let Some(kv) = session.kv_mut() {
                     kv.tentative_append(verify_len)?;
                 }
@@ -1968,6 +1991,7 @@ impl SpeculativeCausalLm {
                 let prev_full = session.full_output_logits();
                 session.set_full_output_logits(true);
                 let t_verify0 = std::time::Instant::now();
+                let t_setup_ms = t_verify0.duration_since(step_t0).as_secs_f64() * 1000.0;
                 let batched_res = if verify_len >= 1 {
                     let base_tok = input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32;
                     let base_pos = session.current_pos() as u32;
@@ -2268,6 +2292,13 @@ impl SpeculativeCausalLm {
                         }
                     }
                 }
+                // The next draft must condition on the token just emitted. In
+                // sampled mode the adapter reads `last_sampled_token` as its
+                // bonus token, and it was stale (the previous step's sample)
+                // because the wrapper only sets it after `forward` returns.
+                if let Some(&last) = verification.emitted_tokens.last() {
+                    session.set_last_sampled_token(Some(last));
+                }
                 session.set_emitted_token_ids(verification.emitted_tokens);
                 if let Some(gate_mtx) = &self.may_verify {
                     gate_mtx
@@ -2503,6 +2534,15 @@ impl SpeculativeCausalLm {
                         t_rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
                         t_draft_ms = 0.0;
                     } else {
+                    if commit_plane {
+                        // The plane was armed (so no snapshot was taken) but
+                        // committed nothing: rolling back is impossible, and
+                        // continuing would silently decode from dirty state.
+                        return Err(Error::Session(
+                            "commit plane armed but no layer committed; cannot roll back the verify window"
+                                .into(),
+                        ));
+                    }
                     if let Some(base_kv_len) = kv_len_before {
                         if let Some(kv) = session.kv_mut() {
                             if kv.len() != base_kv_len {
@@ -2712,7 +2752,7 @@ impl SpeculativeCausalLm {
                     (t_commit0.elapsed().as_secs_f64() * 1000.0 - t_draft_ms).max(0.0);
                 if std::env::var_os("GRIM_MTP_TIMING").is_some() {
                     eprintln!(
-                        "[mtp-timing] accepted={accepted_count} verify_after_match={t_verify_ms:.2}ms extract={t_accept_ms:.2}ms rollback={t_rb_ms:.2}ms draft={t_draft_ms:.2}ms"
+                        "[mtp-timing] accepted={accepted_count} setup={t_setup_ms:.2}ms (snap={t_snap_ms:.2} plane_begin={t_plane_ms:.2}) verify={t_verify_ms:.2}ms extract={t_accept_ms:.2}ms rollback={t_rb_ms:.2}ms draft={t_draft_ms:.2}ms wall={:.2}ms", step_t0.elapsed().as_secs_f64()*1000.0
                     );
                 }
                 ledger.sync_ms = hooks::ledger::sync_ms(session.device());

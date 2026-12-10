@@ -99,6 +99,21 @@ pub fn point_mass_path(
         })
         .collect();
     let draft = &draft_tokens[..verify_len.min(draft_tokens.len())];
+    if std::env::var_os("GRIM_MTP_DEBUG").is_some() && !draft.is_empty() {
+        let row = &p_rows[0];
+        let (am, ap) = row.iter().enumerate().fold(
+            (0usize, f32::NEG_INFINITY),
+            |(bi, bv), (j, &x)| if x > bv { (j, x) } else { (bi, bv) },
+        );
+        eprintln!(
+            "[pm] draft={} p_d={:.5} u={:.4} row0_argmax={} p_argmax={:.4}",
+            draft[0],
+            row.get(draft[0] as usize).copied().unwrap_or(-1.0),
+            uniforms.first().copied().unwrap_or(-1.0),
+            am,
+            ap
+        );
+    }
     let (accepted_count, emitted_tokens) = point_mass_verify(&p_rows, draft, uniforms);
     Ok(VerificationOutcome {
         accepted_count,
