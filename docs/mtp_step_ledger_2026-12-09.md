@@ -111,3 +111,23 @@ Qwen3.5-27B-MTP, greedy, f32 KV, 12 tokens, one prompt:
 So the exact window costs ~3% and is token-exact on this prompt (a 5-run varied
 soak with the same flag still found 3/5 Hard earlier, so it is not universal -
 wrapper bookkeeping remains). Speed claims must quote both arms.
+
+## Stage 2.1 spike (plan): can the eager 1-pass window feed the commit kernels?
+
+**No, not directly.** `DecodeGraph::commit_graph_spec_window_n`
+(`decode_graph.rs:6264-6317`) needs per-row `qkv_win`, `nk_win` (normalised k),
+`v_win`, `decay_win`, `beta_win`. Those are graph buffers; the eager scan
+(`kda_gated_delta_rule_batched_into`, `device_recurrent.rs:1699`) takes
+conv_out/alpha/beta/state and computes nk/v/decay internally - it exposes none
+of them. So wiring the existing commit kernels needs the scan extended to write
+per-row window inputs (kernel work), and the graph path that already has them
+is the divergent path.
+
+**Alternative the spike surfaces (cheaper, exact by construction):** run the
+window against SPECULATIVE state buffers instead of live state. Copy live
+ssm/conv -> spec (D2D, few MB), point the layer caches at spec for the window,
+then publish spec -> live on accept (one D2D) and discard on reject (nothing to
+restore). This removes the reject-path restore+replay entirely, needs no new
+kernel (the scan already writes whatever `state` pointer it is given), and
+rejected rows never touch live state. It is the radiance/basalt invariant in
+its simplest form.
