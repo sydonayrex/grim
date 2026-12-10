@@ -447,6 +447,11 @@ enum Commands {
         /// Decode-bench prompt: text, or comma-separated token ids. Repeatable.
         #[arg(long)]
         prompt: Vec<String>,
+        /// Sampling temperature for the decode bench. Omit/0 = greedy. With a
+        /// positive value the arm is sampled (set GRIM_MTP_SAMPLED=1 so the
+        /// wrapper drafts); it reports tok/s for criterion 6.
+        #[arg(long)]
+        temperature: Option<f32>,
         /// Write the decode-bench JSON report here (it is also printed).
         #[arg(long)]
         output: Option<String>,
@@ -1816,6 +1821,7 @@ async fn main() -> Result<()> {
             port,
             duration,
             prompt,
+            temperature,
             output,
         } => {
             bench::cmd_bench(
@@ -1826,6 +1832,7 @@ async fn main() -> Result<()> {
                 port,
                 duration,
                 &prompt,
+                temperature,
                 output.as_deref(),
             )
             .await?;
