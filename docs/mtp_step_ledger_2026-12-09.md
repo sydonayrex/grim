@@ -376,3 +376,18 @@ attention path is (16 full-attention layers, ~4.7 ms each, at a ~10-token KV).
 Lane B proved the M-row attention kernel is bitwise row-equal, so the cost is
 not a numerical defect - it is the attention path's own per-layer cost.
 Any funded redesign should start there, not in the GDN scan.
+
+## 2-row window profile at ctx 512 (same probe)
+
+| window | total layers | gdn | attn | p2p |
+|---|---|---|---|---|
+| short ctx (~10 KV) | 87 ms | 11 ms | 76 ms | 0.9 ms |
+| ctx 512 | 126 ms | 11 ms | 112 ms | 3.1 ms |
+
+Attention grows with KV length (76 -> 112 ms) and is 86-89% of the window
+forward; GDN is flat at 11 ms. Since the KV read is shared across rows, the
+2-row window's attention is close to a 1-row forward's - so the window is not
+where MTP's 2x loss comes from. The step budget measured across different
+binaries during this long session does not reconcile (ledger verify 176 ms vs
+87-126 ms of layer time here), so a fresh session with ONE binary should
+re-measure the full step split before any redesign is funded.
