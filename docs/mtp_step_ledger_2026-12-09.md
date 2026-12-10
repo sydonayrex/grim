@@ -434,3 +434,19 @@ consistent with the attention share of the window.
 
 0.67x - criterion 6 still FAILS, driven by very low sampled acceptance
 (0.069): under sampling the point-mass draft is rarely right.
+
+## Parity with the reference engines: where grim stands (2026-12-10)
+
+| axis | grim | references | verdict |
+|---|---|---|---|
+| accepted rows only in live state | commit plane on accept/partial (GRIM_SPEC_COMMIT_PLANE=1) | strata commit graph, basalt gdn_commit_layers, radiance anchor replay, paiton num_accepted_tokens | PARITY (opt-in; grim is the outlier only when the plane is off) |
+| window rows == M=1 rows | bitwise-equal under bitwise configs (d_m2: 0 flips/235, median 0.0; attention kernel proven row-equal) | required by all | PARITY under bitwise configs; ~1 ulp GDN ssm_out by default |
+| lossless output | 50+ soak runs exact (f32 and Q8 KV); corrected metric | exact AR equality required by gufo/paiton corpora | PARITY |
+| decode speed | 0.997x plain at ctx 6; 0.80x at ctx 512; 0.67x sampled | all report speedups | NOT AT PARITY |
+| TTFT | +10-27% | not regressed in the references | NOT AT PARITY |
+
+The remaining gap is cost, not correctness: the 2-row window forward (87 ms at
+short ctx) is dominated by the attention blocks (76 ms; GDN is flat at 11 ms),
+and forcing per-row attention launches changes nothing (75.6 ms measured), so
+the cost is in the attention block's shared work at M=2. That is the one
+remaining engineering target for speed parity.
