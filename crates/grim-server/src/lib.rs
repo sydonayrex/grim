@@ -4404,6 +4404,9 @@ pub async fn serve(
         .or_else(|| load_tls_config_from_file("C:\\Program Files\\Grim\\grim.toml"));
 
     if let Some(cfg) = tls_config {
+        // rustls is built with the ring provider (no aws-lc in this build), so
+        // install it as the process default before any TLS config is created.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let rustls_config =
             axum_server::tls_rustls::RustlsConfig::from_pem_file(&cfg.cert_path, &cfg.key_path)
                 .await
