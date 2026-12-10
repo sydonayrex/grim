@@ -121,3 +121,15 @@ Reason: `/usr/lib/aws-lc/libcrypto.so` shadows the system OpenSSL for `-lcrypto`
 appending the real sonames at the end of the link line resolves
 `ERR_get_error_all`. The binary then runs. This is an environment workaround,
 not a repo change - not wired into the build system.
+
+## Correction (integrator): the bin link workaround is not sufficient at runtime
+
+`cargo rustc ... -C link-arg=-l:libcrypto.so.4 -C link-arg=-l:libssl.so.4`
+makes the bin LINK, but the resulting binary references symbols from two
+libcrypto providers that share the SONAME `libcrypto.so` (system OpenSSL 4 and
+aws-lc, whose dev symlink in /usr/lib/aws-lc shadows it). At runtime the loader
+can fail with `undefined symbol: ECDSA_SIG_get0_r, version AWS_LC_1.0` from
+`libcrypto-awslc.so.1`, and it is intermittent across invocations (some runs
+start fine, others die before loading the model). A proper fix is
+environment-level: stop the aws-lc install from shadowing OpenSSL, or build
+with one crypto provider. Until then, CLI runs are not reliable.
