@@ -498,6 +498,7 @@ impl RecurrentOps for RocmDevice {
         let mut hd_i = head_dim as i32;
         let mut eps_f = eps;
 
+        let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) = (0u64, 0u64, 0u64, 0u64);
         let (grid, block) = linear_launch(num_value_heads * head_dim);
         self.launch_compute_kernel(
             "grim_kda_gated_delta_rule_batched",
@@ -515,6 +516,11 @@ impl RecurrentOps for RocmDevice {
                 arg(&mut nk_i),
                 arg(&mut hd_i),
                 arg(&mut eps_f),
+                // Optional commit-plane rows: not recorded on this path.
+                arg(&mut null_p1),
+                arg(&mut null_p2),
+                arg(&mut null_p3),
+                arg(&mut null_p4),
             ],
         )?;
 
@@ -2154,6 +2160,8 @@ impl RocmDevice {
                     ],
                 )?;
             } else {
+                let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) =
+                    (0u64, 0u64, 0u64, 0u64);
                 self.launch_compute_kernel(
                     "grim_kda_gated_delta_rule_batched",
                     kda_grid,
@@ -2170,6 +2178,11 @@ impl RocmDevice {
                         arg(&mut nk_i),
                         arg(&mut hd_i),
                         arg(&mut eps_f),
+                        // Optional commit-plane rows: not recorded here.
+                        arg(&mut null_p1),
+                        arg(&mut null_p2),
+                        arg(&mut null_p3),
+                        arg(&mut null_p4),
                     ],
                 )?;
 
