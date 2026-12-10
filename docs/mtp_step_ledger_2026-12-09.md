@@ -352,3 +352,12 @@ fall below ~220 ms for a 2-token step to win. That is the verify redesign
 (funding decision recorded as 'do not fund now'), not a drafter problem.
 Drafter levers (draft vocab - no file exists in the tree, W4, second MTP block)
 are therefore not the next spend.
+
+## Bounding the owner's target
+
+90-110 tok/s with MTP means 22-27 ms per 2-token step (2 / 0.022 s = 90,
+2 / 0.027 s = 74; ~22 ms for 90). A single plain token already takes 110 ms on this box,
+so the 90-110 target needs the underlying decode itself to become ~5-10x
+faster - it is a general decode-performance goal, not an MTP-bookkeeping goal.
+No MTP configuration measured here (best 4.86 tok/s) is within an order of
+magnitude of it.
