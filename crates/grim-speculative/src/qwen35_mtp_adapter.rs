@@ -28,6 +28,23 @@ impl Qwen35MtpAdapter {
         }
     }
 
+/// The nextn cell's rope position for the next draft: the last position the
+/// trunk has committed.
+///
+/// vLLM convention (as documented in strata's MTP layer): cell i pairs the
+/// trunk residual at position i with the token at i+1, at rope position i,
+/// and predicts i+2. After a window ending at `p` the bonus token is at
+/// `p+1`, so the next cell is i = p = `positions.last()`. Every draft entry
+/// point must use THIS function: the chained path used to add 1 while the
+/// 1-pass path did not.
+fn nextn_bonus_pos(positions: &Tensor) -> u32 {
+    positions
+        .to_vec_f32()
+        .ok()
+        .and_then(|v| v.last().copied())
+        .unwrap_or(0.0) as u32
+}
+
     fn qwen(&self) -> Result<&Qwen35> {
         self.inner
             .as_any()
@@ -138,8 +155,7 @@ impl NativeMtp for Qwen35MtpAdapter {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         };
 
-        let pos_vec = positions.to_vec_f32().unwrap_or_default();
-        let bonus_pos = pos_vec.last().copied().unwrap_or(0.0) as u32;
+        let bonus_pos = Self::nextn_bonus_pos(positions);
         // nextn predicts tok_{t+2} conditioned on (embed(tok_{t+1}), h_t), where tok_{t+1}
         // is the token sampled from `base_logits` (or argmax(base_logits) in greedy mode).
         let vocab_size = qwen.cfg.vocab_size;
@@ -377,8 +393,7 @@ impl NativeMtp for Qwen35MtpAdapter {
             return Ok(false);
         };
         // Same position contract as predict_multi_after_forward.
-        let pos_vec = positions.to_vec_f32().unwrap_or_default();
-        let bonus_pos = pos_vec.last().copied().unwrap_or(0.0) as u32;
+        let bonus_pos = Self::nextn_bonus_pos(positions);
         let mut cache_guard = nextn.cache.lock().unwrap_or_else(|e| e.into_inner());
         let (ref mut cache_opt, ref mut pos_log) = *cache_guard;
         let cache = cache_opt
@@ -387,7 +402,6 @@ impl NativeMtp for Qwen35MtpAdapter {
             std::env::var("GRIM_MTP_NEXTN_KV_PERSIST").as_deref(),
             Ok("0") | Ok("false") | Ok("off")
         );
-        let bonus_pos = bonus_pos.saturating_add(1);
         if !persist_kv || bonus_pos == 0 {
             cache.current_pos = 0;
             pos_log.clear();
@@ -456,5 +470,25 @@ fn empty_block(device: &Device) -> DraftBlock {
             device.clone(),
         ),
         confidence: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos_t(v: &[f32]) -> Tensor {
+        grim_backend_cpu::cpu_tensor(v.to_vec(), Shape::new(vec![v.len()]))
+    }
+
+    /// Both draft entry points call this one helper, so they cannot disagree;
+    /// this pins its semantics: the cell index is the last committed position.
+    #[test]
+    fn nextn_bonus_pos_is_the_last_position() {
+        // A verify window [base@p, draft@p+1]: the next cell is i = p+1.
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[8.0, 9.0])), 9);
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[42.0])), 42);
+        // Degenerate input falls back to 0 instead of panicking.
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[])), 0);
     }
 }
