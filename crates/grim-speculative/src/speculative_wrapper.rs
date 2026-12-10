@@ -1919,6 +1919,20 @@ impl SpeculativeCausalLm {
                 } else {
                     None
                 };
+                // Commit plane (GRIM_SPEC_COMMIT_PLANE=1): the window writes a
+                // mirror of the ssm/conv state, so a partial accept can advance
+                // the anchor by exactly its accepted rows with the device commit
+                // kernels instead of re-running the window.
+                let commit_plane = hooks::commit_plane_enabled() && recurrent && !use_m2_graph;
+                if commit_plane {
+                    if let Some(caches) = session.model_state_mut().and_then(|s| {
+                        s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                    }) {
+                        for c in caches.iter_mut() {
+                            c.begin_spec_state()?;
+                        }
+                    }
+                }
                 if let Some(kv) = session.kv_mut() {
                     kv.tentative_append(verify_len)?;
                 }
@@ -2312,6 +2326,15 @@ impl SpeculativeCausalLm {
                 ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
                 let t_commit0 = std::time::Instant::now();
                 if accepted_count == verify_len {
+                    if commit_plane {
+                        if let Some(caches) = session.model_state_mut().and_then(|s| {
+                            s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                        }) {
+                            for c in caches.iter_mut() {
+                                c.end_spec_state(true);
+                            }
+                        }
+                    }
                     // WI-2: full-accept must publish the last emitted token,
                     // otherwise the next window's base is the bonus/row-0
                     // token instead of the accepted draft.
@@ -2357,6 +2380,102 @@ impl SpeculativeCausalLm {
                     t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
                 } else if recurrent {
                     let t_r0 = std::time::Instant::now();
+                    let mut plane_done = false;
+                    if commit_plane {
+                        // Discard the window mirror (live stays the pre-batch
+                        // anchor), then apply exactly base + accepted rows.
+                        let base_p = positions
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as usize;
+                        let win_rows = verify_len + 1;
+                        let mut n_committed = 0usize;
+                        if let Some(caches) = session.model_state_mut().and_then(|s| {
+                            s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                        }) {
+                            for c in caches.iter_mut() {
+                                c.end_spec_state(false);
+                            }
+                            for c in caches.iter() {
+                                let (Some(ssm), Some(conv)) =
+                                    (c.ssm_state_dev.as_ref(), c.conv_state_dev.as_ref())
+                                else {
+                                    continue;
+                                };
+                                let (Some(nkb), Some(vb), Some(db), Some(bb), Some(qb)) = (
+                                    c.nk_win.as_ref(),
+                                    c.v_win.as_ref(),
+                                    c.decay_win.as_ref(),
+                                    c.beta_win.as_ref(),
+                                    c.qkv_win.as_ref(),
+                                ) else {
+                                    continue;
+                                };
+                                let sd = ssm.shape().dims();
+                                let (n_v, hd) = (sd[0], sd[1]);
+                                if hd == 0 {
+                                    continue;
+                                }
+                                let n_k = nkb.shape().elem_count() / (win_rows * hd);
+                                let channels = qb.shape().elem_count() / win_rows;
+                                if channels == 0 {
+                                    continue;
+                                }
+                                let km1 = conv.shape().elem_count() / channels;
+                                let dev = grim_backend_rocm::RocmDevice::shared(
+                                    ssm.device_ordinal() as usize,
+                                );
+                                dev.gdn_commit_ssm_n(
+                                    ssm.as_ref(),
+                                    nkb.as_ref(),
+                                    vb.as_ref(),
+                                    db.as_ref(),
+                                    bb.as_ref(),
+                                    n_v,
+                                    n_k,
+                                    accepted_count + 1,
+                                )?;
+                                dev.gdn_commit_conv_n(
+                                    conv.as_ref(),
+                                    qb.as_ref(),
+                                    channels,
+                                    km1,
+                                    accepted_count + 1,
+                                )?;
+                                n_committed += 1;
+                            }
+                            if n_committed > 0 {
+                                // Every layer's KV cursor, not just the GDN
+                                // ones: attention layers must not keep the
+                                // rejected window rows.
+                                for c in caches.iter_mut() {
+                                    c.current_pos = base_p + 1 + accepted_count;
+                                }
+                            }
+                        }
+                        if n_committed > 0 {
+                            session.set_pos(base_p + 1 + accepted_count);
+                            if let Some(kv) = session.kv_mut() {
+                                let want = base_p + 1 + accepted_count;
+                                if kv.len() != want {
+                                    let _ = kv.rollback_to(want);
+                                }
+                            }
+                            plane_done = true;
+                            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                                eprintln!(
+                                    "[commit-plane] layers={n_committed} rows={} pos={}",
+                                    accepted_count + 1,
+                                    base_p + 1 + accepted_count
+                                );
+                            }
+                        }
+                    }
+                    if plane_done {
+                        t_rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
+                        t_draft_ms = 0.0;
+                    } else {
                     if let Some(base_kv_len) = kv_len_before {
                         if let Some(kv) = session.kv_mut() {
                             if kv.len() != base_kv_len {
@@ -2516,6 +2635,7 @@ impl SpeculativeCausalLm {
                         *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
                     }
                     t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
+                    }
                 } else {
                     if let Some(kv) = session.kv_mut() {
                         kv.commit(accepted_count)?;
