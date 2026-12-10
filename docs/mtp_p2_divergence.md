@@ -336,3 +336,22 @@ the MTP graph path (session mirror, nextn cache_pos) in
 not own. What remains red in Lane B's files: the strict bitwise gate
 (GDN `ssm_out`, Finding 1), the f32-KV eager-window ulp difference
 (Finding 2) and the pre-existing Q8_1 graph-buffer panic.
+
+### Confirmed on Qwen3.5-27B-MTP: session position mirror freezes after accepts
+
+`GRIM_MTP_DEBUG=1 GRIM_REJECT_DUMP=1`, 8 tokens, greedy, f32 KV, 1-pass path.
+`[window] base_pos` is `session.current_pos()` at the verify call.
+
+Observed sequence (one line per step):
+- rejects only: base_pos 6 -> 7 -> 8 (advances by 1 per rejected step)
+- then accepted=1 steps: base_pos stays 8 for four consecutive windows while
+  `[nextn-trace] bonus_pos` advances 10 -> 11 -> 12 -> 13 and `cache_pos`
+  8 -> 9 -> 10 -> 11
+
+So after an accepted window the session position mirror does not advance by
+`1 + accepted`, while the nextn draft positions do. The model still produces
+coherent tokens because per-layer caches are driven by the explicit positions
+tensor, but everything the wrapper reads from `session.current_pos()` (window
+base position, reject bookkeeping) drifts. `Qwen35::forward` ends with
+`session.advance_pos(seq_len)`, so something restores the position after the
+batched verify; finding that call is the next probe. Not fixed.
