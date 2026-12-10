@@ -2083,7 +2083,8 @@ impl SpeculativeCausalLm {
                             log_verify_path_once(MtpVerifyPath::GraphM1);
                             Ok(t)
                         }
-                    } else {
+                    } else if self.replay_ring.is_some() {
+                    // Only the replay ring needs graph-served state here.
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                     match mtp.forward_m2_graph(&mut g_guard, session, &batch_toks, base_pos) {
                         Ok(Some(t)) => {
@@ -2096,6 +2097,16 @@ impl SpeculativeCausalLm {
                         }
                         Err(e) => Err(e),
                     }
+                    } else {
+                    // The M=2 graph replay is OPT-IN (GRIM_DECODE_GRAPH_M2,
+                    // which sets use_m2_graph): its verify rows are not
+                    // bit-equal to the M=1 decode rows and it silently flips
+                    // greedy tokens. Measured on Qwen3.5-27B-MTP with the
+                    // corrected soak harness: graph replay = 2/2 runs HARD
+                    // divergences, eager = 0 divergences (same accepts).
+                    // See docs/mtp_p2_divergence.md.
+                    log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+                    self.target.forward(session, &batched_input, &batched_positions, adapters)
                     }
                 } else {
                     // Graph adopted the session state: every trunk verify must
