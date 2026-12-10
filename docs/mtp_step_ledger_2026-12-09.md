@@ -341,3 +341,14 @@ Am-1 trunk-frontier guard, covered by its unit test. Acceptance is now a draft
 QUALITY limit (one nextn block, argmax proposal), not a position-convention
 bug; raising it needs a better drafter (draft vocab / W4 / depth) rather than
 a convention fix.
+
+## Upper bound: acceptance work cannot flip criterion 4
+
+At depth 1 a verify step emits at most 2 tokens. With the best measured step
+(~250 ms, plane ON): 2 / 0.250 s = **8.0 tok/s**, below plain decode's 9.16.
+At depth 2 (measured ~590 ms for 2.2 accepted): 3 / 0.590 = 5.1 tok/s.
+So even acceptance 1.0 loses at depth 1; the LM-head/scan cost per step has to
+fall below ~220 ms for a 2-token step to win. That is the verify redesign
+(funding decision recorded as 'do not fund now'), not a drafter problem.
+Drafter levers (draft vocab - no file exists in the tree, W4, second MTP block)
+are therefore not the next spend.
