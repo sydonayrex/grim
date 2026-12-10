@@ -483,3 +483,25 @@ IDENTICAL stream, even though the same switch makes the model-level M=2 window
 bit-exact in `window_decode_parity`. So the remaining divergence is not the
 M-row GDN math; it is state/bookkeeping in the wrapper around the verify
 (KV/position/recurrent commit), still open.
+
+### ROOT CAUSE CONFIRMED: the M=2 graph replay, not the eager verify
+
+With the corrected harness (consume `last_accepted_tokens` rows) on
+Qwen3.5-27B-MTP, greedy, f32 KV, the same two-run soak gives:
+
+| verify path | soak result | accepted/step |
+|---|---|---|
+| M=2 graph replay (`mtp.forward_m2_graph`) | 2/2 runs HARD divergences | 0.36 |
+| eager M=2 forward (`target.forward([base, draft])`) | **0 divergences** | 0.57 (0.71 with GRIM_KDA_STEP_WINDOW=1) |
+
+So the p2 divergence is the lazily-captured M=2 graph replay, whose rows are
+not bit-equal to M=1 (the pre-existing "M=n graph RED seq>1" defect). The
+eager window is lossless on this checkpoint while genuinely accepting drafts.
+
+Fix (committed): the graph attempt in the non-opt-in branch is gone; eager is
+used unless `GRIM_DECODE_GRAPH_M2` opts in (`use_m2_graph`) or the replay ring
+is active. This matches the documented "OPT-IN until the M=n graph parity gate
+is green".
+
+Still open: the 500-run soak matrix, K8V4 arm, and the bench-speed rows for the
+release gate (GRIM_MTP stays off until they pass).
