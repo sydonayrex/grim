@@ -144,14 +144,14 @@ stays off.
 | S3.6 | Speed, ctx 4096 (4096-token prompt) | same command | MTP off: TTFT 36.8 s, 10.55 tok/s, hash `9da9bff6`. MTP on + plane: **BLOCKED - VRAM OOM** (`hipMalloc failed: 2`, GRIM_ROCM_MANAGED_FALLBACK=deny). Not retried: the owner's OOM rule. |
 | S3.7 | TTFT, ctx 512 (512-token prompt), MTP off vs on + plane | `grim bench --mode decode --tokens 8` | MTP off TTFT 3293.7 ms / 6.90 tok/s; MTP on 3659.0 ms / 3.58 tok/s -> **TTFT +11.1%, FAIL** (criterion 5 allows <= 2%) |## Current verdict (2026-12-10, after Stage 3 rows)
 | S3.8 | Sampled T=0.7 arm (new `--temperature` on parity-soak) | `GRIM_MTP_SAMPLED=1 GRIM_SPEC_COMMIT_PLANE=1 grim parity-soak --temperature 0.7 --reference ref_t07_run00.jsonl` | **INFORMATIONAL - not a parity row**: run 00 diverges 1/1 as expected, because the plain arm samples on the host with a fixed seed while the wrapper samples from its own RNG stream. No tok/s is reported by the soak, so criterion 6 (speed at T=0.7) is still UNJUDGED; the bench needs the same `--temperature` knob to measure it. |
-| # | Criterion | Verdict |
+| S3.9 | Sampled T=0.7 speed (bench `--temperature 0.7`), MTP off vs on + plane + GRIM_MTP_SAMPLED=1, ctx 6, 12 tokens | `grim bench --mode decode --temperature 0.7` | MTP off **9.41 tok/s**; MTP on **6.59 tok/s** (accepted/step 0.0) -> **0.70x, FAIL** (criterion 6: not slower than MTP off) || # | Criterion | Verdict |
 |---|---|---|
 | 1 | Task 3 bitwise row gate | **FAIL** (strict test ignored: GDN ssm_out M=2; attention rows proven equal at the kernel level) |
 | 2 | 500-run greedy soak | **FAIL** - rp!=1 arm diverges (S3.3); f32 and Q8 arms are clean over 25 runs each (S3.1/S3.2); EOS-in-window 3/3 (S3.4); full count not run |
 | 3 | Q8/K8V4 KV arm | **PASS over 25 runs** (S3.2, 0 divergences) - count is the owner's |
 | 4 | Decode tok/s, no ctx below 1.0 | **FAIL** - ctx 512: 5.17 vs 9.16 tok/s = 0.56x (S3.5); ctx 4096 MTP-on OOM (S3.6) |
 | 5 | TTFT regression <= 2% | **FAIL** - ctx 512: 3293.7 -> 3659.0 ms = +11.1% (S3.7); ctx 4096 MTP-on OOM |
-| 6 | Sampled T=0.7 not slower | BLOCKED (no measurement) |
+| 6 | Sampled T=0.7 not slower | **FAIL** - 6.59 vs 9.41 tok/s = 0.70x (S3.9) |
 | 7 | Rollback restores baseline | BLOCKED (no baseline JSON) |
 
 `GRIM_MTP` default stays `off`. The commit plane (`GRIM_SPEC_COMMIT_PLANE=1`) is the
