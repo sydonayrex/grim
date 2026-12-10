@@ -327,18 +327,17 @@ impl RocmDevice {
             }
         }
 
-        // Prefill A conversion is fused when the WMMA f16-A kernel runs: the
-        // f32-A variant rounds to f16 on the LDS store with the same RNE
-        // rounding grim_cvt_f32_f16 would apply, so the separate pass only
-        // buys DRAM traffic. The rocBLAS fallback still needs real f16 A.
-        // `GRIM_PREFILL_CVT_FUSION=0` restores the pre-conversion for the A/B.
+        // Prefill A conversion must always run before the WMMA kernel: only
+        // `grim_wmma_f16_tn_128x128x32` exists. There is no f32-A WMMA variant
+        // (the launcher used to name `grim_wmma_f32_tn_128x128x32`, which is
+        // defined nowhere), so the "round on the LDS store" fusion was never
+        // available and the launch failed with hipModuleGetFunction 500.
+        // Converting first applies the same RNE rounding the fused store
+        // would have, so the result is unchanged, just one extra pass.
+        // `GRIM_PREFILL_CVT_FUSION` no longer has an effect on this path.
         let use_wmma =
             matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201") && k % 16 == 0 && n % 16 == 0;
-        let cvt_fused = use_wmma
-            && !matches!(
-                std::env::var("GRIM_PREFILL_CVT_FUSION").as_deref(),
-                Ok("0") | Ok("false") | Ok("off")
-            );
+        let cvt_fused = false;
 
         // 3. Prepare activation A in F16 (skipped when the WMMA kernel reads f32 A)
         let a_f16_storage = if Self::is_fp16_activation(a_storage) || cvt_fused {
@@ -377,10 +376,7 @@ impl RocmDevice {
                 .ok_or_else(|| Error::Backend("cvt A: dst ptr".into()))?;
             let mut n_i = a_elems as i32;
             let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-            // Reached only when the WMMA f16-A kernel cannot run (rocBLAS
-            // fallback needs a real f16 A operand) or the fusion is disabled.
-            // The WMMA path skips this pass entirely: grim_wmma_f32_tn reads
-            // f32 A and rounds on the LDS store.
+            // The WMMA path needs real f16 A: only the f16-A kernel exists.
             self.launch_compute_kernel(
                 "grim_cvt_f32_f16",
                 HipDim3::new(1024, 1, 1),
@@ -483,10 +479,15 @@ impl RocmDevice {
         // A f32 activation is rounded to f16 on the LDS store by the f32-A
         // variant (same rounding, same WMMA order), so a caller holding f32 A
         // needs no separate grim_cvt_f32_f16 pass.
+        // Only the f16-A kernel exists: a f32 A must be converted by the
+        // caller (see launch_iq_prefill_dequant_rocblas_f16).
         let kname = if Self::is_fp16_activation(a_storage) {
             "grim_wmma_f16_tn_128x128x32"
         } else {
-            "grim_wmma_f32_tn_128x128x32"
+            return Err(Error::Backend(
+                "launch_wmma_f16_tn_128x128x32: f32 A unsupported (no grim_wmma_f32_tn kernel); convert A to f16 first"
+                    .into(),
+            ));
         };
         self.launch_compute_kernel(
             kname,
