@@ -3601,6 +3601,11 @@ impl SessionT for Qwen35Session {
     fn device(&self) -> &Device { self.inner.device() }
     fn current_pos(&self) -> usize { self.inner.current_pos() }
     fn advance_pos(&mut self, by: usize) { self.inner.advance_pos(by) }
+    // The trait default is a no-op; the MTP window rewinds the position after a
+    // rejected draft (`set_pos(base + 1 + accepted)`), so silently ignoring it
+    // leaves the trunk one row ahead and the next forward writes KV at the
+    // wrong index (hard greedy divergence at the first reject).
+    fn set_pos(&mut self, pos: usize) { self.inner.set_pos(pos) }
     fn has_kv(&self) -> bool { self.inner.has_kv() }
     fn append_kv(&mut self, k: &Tensor, v: &Tensor) -> Result<()> { self.inner.append_kv(k, v) }
     fn append_kv_layer(&mut self, layer: usize, k: &Tensor, v: &Tensor) -> Result<()> {
@@ -10809,6 +10814,22 @@ fn bound_kv_arena(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SessionT::set_pos` has a default NO-OP body. The MTP window rewinds the
+    /// trunk after a rejected draft with `set_pos(base + 1 + accepted)`, so a
+    /// session that does not forward it silently keeps the window-end position:
+    /// the next forward writes KV one row ahead and greedy output flips at the
+    /// first reject (measured: hard divergence at token 22, margin 7.6).
+    /// Mutation: delete the `set_pos` override -> current_pos stays 5 -> RED.
+    #[test]
+    fn qwen35_session_set_pos_reaches_the_inner_session() {
+        use grim_core::session::{Inner, SessionT};
+        let inner = Inner::new(Device::Cpu);
+        let mut s = Qwen35Session::new(inner, Vec::new());
+        s.advance_pos(5);
+        s.set_pos(2);
+        assert_eq!(s.current_pos(), 2, "set_pos must not be the trait no-op");
+    }
 
     /// WI-0a: the fused Q4_K gate+up path is decode-only, and nothing said so.
     ///
