@@ -328,3 +328,16 @@ effort on ACCEPTANCE (draft quality multiplies tokens/step directly and is far
 cheaper than a scan redesign), and revisit the verify redesign only if a
 structural scan change lands. A full redesign is a multi-week kernel project
 with an uncertain payoff while plain decode keeps improving.
+
+## Acceptance measurement (current default config)
+
+Qwen3.5-27B-MTP, greedy, f32 KV, plane ON, 12 tokens:
+`mean_accepted_per_step = 0.833`, `decode_tok_s = 4.857`, TTFT 1221 ms,
+hash = plain `4c38ee36`.
+
+The nextn bonus-position convention is aligned: both draft entry points call
+`nextn_bonus_pos` (= `positions.last()`, the vLLM cell convention) with the
+Am-1 trunk-frontier guard, covered by its unit test. Acceptance is now a draft
+QUALITY limit (one nextn block, argmax proposal), not a position-convention
+bug; raising it needs a better drafter (draft vocab / W4 / depth) rather than
+a convention fix.
