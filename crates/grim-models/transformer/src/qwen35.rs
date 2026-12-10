@@ -6750,8 +6750,9 @@ fn gated_delta_net_forward_d2d(
         // WI-2c dispatch: one launch of the decode kernel's own cores, looped
         // token-serially inside the kernel. Bitwise identical to the per-token
         // loop below (gate: `kda_scan_chunked_parity::wi2c_*`), without the
-        // ~78 us launch per extra verify row. Opt-in for now; default keeps the
-        // existing step loop until the model-level lossless gate is re-run.
+        // ~78 us launch per extra verify row. Measured 2026-12-10 at the MTP
+        // geometry: ON 4.859 tok/s / TTFT 1214 ms vs OFF 4.851 / 1220 ms - no
+        // win beyond noise, so it stays opt-in (GRIM_KDA_STEP_WINDOW).
         let use_step_window = rowwise_op_enabled("scan", seq_len) && head_dim <= 1024;
         if use_step_window {
             let out_shape = Shape::new(vec![seq_len, value_dim]);
