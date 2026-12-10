@@ -312,3 +312,19 @@ weight reads (the GEMV m-ratio predicted rows 3-4 at ~1.02x). This closes the
 "more rows" lever: at T=2 the recurrence math is already optimal (a tree/chunked
 form would compute a 128x128 product instead of two rank-1 updates), and adding
 rows costs more than they yield.
+
+## Decision: do not fund a full verify redesign now
+
+Break-even math from the measurements (Qwen3.5-27B-MTP, plain 9.16 tok/s =
+110 ms/step): at depth 1 a verify step can emit at most 2 tokens, so MTP wins
+only if the step costs < 220 ms. Best measured step with the plane is ~250 ms
+at accepted 0.83 (4.86 tok/s = 0.53x). Every measured configuration is
+0.52-0.70x, depth 2 is worse (3.73 tok/s at accepted 1.2), and the extra row's
+cost is sequential GDN/attention compute, not weight reads.
+
+Recommendation: keep the landed correctness work (commit plane: 50+ soak runs
+exact across f32/Q8 KV; rp delegation fix; Q4_K 2-row kernel), spend the next
+effort on ACCEPTANCE (draft quality multiplies tokens/step directly and is far
+cheaper than a scan redesign), and revisit the verify redesign only if a
+structural scan change lands. A full redesign is a multi-week kernel project
+with an uncertain payoff while plain decode keeps improving.
