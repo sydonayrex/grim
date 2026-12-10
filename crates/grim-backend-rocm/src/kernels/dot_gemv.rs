@@ -17169,4 +17169,114 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_moe_grouped(
         }
     }
 }
+
+// 2-row specialization of grim_dot4_q4k_q81_gemv_4row_u4_multi for the MTP
+// verify geometry: the same single weight read per super-block, but two
+// accumulators instead of eight (register pressure, not a different
+// algorithm). The per-row arithmetic and the shfl reduction order are the
+// multi kernel's, so each row is bitwise equal to a standalone m=1 call.
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_q4k_q81_gemv_2row_u4(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_q4k,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int wave   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int col    = blockIdx.x * 4 + wave;
+    if (col >= N) return;
+
+    const int n_sb   = K / 256;
+    const long long a_stride = (long long)(K / 32) * 36;
+    const unsigned char* b_col = B_q4k + (long long)col * n_sb * 144;
+
+    const int sb_g   = lane >> 3;
+    const int sb_idx = lane & 7;
+    const int ch     = sb_idx >> 1;
+    const int hi     = sb_idx & 1;
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int sb = sb_g; sb < n_sb; sb += 4) {
+        const unsigned char* b_sb = b_col + (long long)sb * 144;
+        const float d_b    = fp16_to_float_device(*(const unsigned short*)(b_sb + 0));
+        const float dmin_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 2));
+        const unsigned char* sc_ptr = b_sb + 4;
+        const unsigned char* qs_ptr = b_sb + 16;
+
+        int sc_i, m_i;
+        if (sb_idx < 4) {
+            sc_i = sc_ptr[sb_idx] & 63;
+            m_i  = sc_ptr[sb_idx + 4] & 63;
+        } else {
+            sc_i = (sc_ptr[sb_idx + 4] & 0x0F) | ((sc_ptr[sb_idx - 4] >> 6) << 4);
+            m_i  = (sc_ptr[sb_idx + 4] >> 4)   | ((sc_ptr[sb_idx]     >> 6) << 4);
+        }
+        const float d_sc   = d_b * (float)sc_i;
+        const float dmin_m = dmin_b * (float)m_i;
+
+        const unsigned char* b_qs = qs_ptr + ch * 32;
+        const uint4 w_lo = *(const uint4*)(b_qs);
+        const uint4 w_hi = *(const uint4*)(b_qs + 16);
+        int q[8];
+        if (hi == 0) {
+            q[0] = (int)(w_lo.x & 0x0F0F0F0Fu); q[1] = (int)(w_lo.y & 0x0F0F0F0Fu);
+            q[2] = (int)(w_lo.z & 0x0F0F0F0Fu); q[3] = (int)(w_lo.w & 0x0F0F0F0Fu);
+            q[4] = (int)(w_hi.x & 0x0F0F0F0Fu); q[5] = (int)(w_hi.y & 0x0F0F0F0Fu);
+            q[6] = (int)(w_hi.z & 0x0F0F0F0Fu); q[7] = (int)(w_hi.w & 0x0F0F0F0Fu);
+        } else {
+            q[0] = (int)((w_lo.x >> 4) & 0x0F0F0F0Fu); q[1] = (int)((w_lo.y >> 4) & 0x0F0F0F0Fu);
+            q[2] = (int)((w_lo.z >> 4) & 0x0F0F0F0Fu); q[3] = (int)((w_lo.w >> 4) & 0x0F0F0F0Fu);
+            q[4] = (int)((w_hi.x >> 4) & 0x0F0F0F0Fu); q[5] = (int)((w_hi.y >> 4) & 0x0F0F0F0Fu);
+            q[6] = (int)((w_hi.z >> 4) & 0x0F0F0F0Fu); q[7] = (int)((w_hi.w >> 4) & 0x0F0F0F0Fu);
+        }
+
+        const long long blk_off = (long long)(sb * 8 + sb_idx) * 36;
+        {
+            const unsigned char* a_blk = A_q81 + blk_off;
+            const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+            const float s_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 2));
+            const uint4 a_lo = *(const uint4*)(a_blk + 4);
+            const uint4 a_hi = *(const uint4*)(a_blk + 20);
+            int dot = 0;
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, q[0], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, q[1], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, q[2], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.w, true, q[3], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, q[4], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q[5], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q[6], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q[7], dot, false);
+            sum0 += d_a * d_sc * (float)dot - s_a * dmin_m;
+        }
+        {
+            const unsigned char* a_blk = A_q81 + a_stride + blk_off;
+            const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+            const float s_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 2));
+            const uint4 a_lo = *(const uint4*)(a_blk + 4);
+            const uint4 a_hi = *(const uint4*)(a_blk + 20);
+            int dot = 0;
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, q[0], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, q[1], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, q[2], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.w, true, q[3], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, q[4], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q[5], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q[6], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q[7], dot, false);
+            sum1 += d_a * d_sc * (float)dot - s_a * dmin_m;
+        }
+    }
+    {
+        float s = sum0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0) C[col] = s;
+    }
+    {
+        float s = sum1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0) C[(long long)N + col] = s;
+    }
+}
 "#;

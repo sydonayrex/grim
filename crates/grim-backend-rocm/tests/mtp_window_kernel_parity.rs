@@ -318,6 +318,27 @@ fn q6k_m_equals_two_bitwise_matches_two_single_rows() {
     assert!(bit_equal(&a0, &c_a), "Q6K m=2 rowA != m=1");
 }
 
+/// Q4_K at m=2 must be bitwise per row, also through the 2-row specialization
+/// (`grim_dot4_q4k_q81_gemv_2row_u4`).
+#[test]
+fn q4k_m_equals_two_bitwise_matches_two_single_rows() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let n = 256usize;
+    let k = 512usize;
+    let mut seed = 0x4242u64;
+    let a_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
+    let b_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let q4k = grim_quant::quant_q4k(&b_f32).expect("q4k");
+    let (a0, b0, c_a, c_b) = run_case(&dev, "q4k", QuantFormat::Q4K, &q4k, &a_row, &b_row, n, k);
+    assert!(bit_equal(&a0, &c_a), "Q4K m=2 rowA != m=1");
+    assert!(bit_equal(&b0, &c_b), "Q4K m=2 rowB != m=1");
+}
+
 /// The LM head (n >= 65536) must enter the same bitwise per-row window at
 /// m=2 as the body does. Regression for the dispatch gate that used to send
 /// m>1 head rows to the 16-row WMMA tile (measured 9.8-10x an m=1 head at the
