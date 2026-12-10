@@ -2751,8 +2751,11 @@ impl Qwen35Nextn {
         } else {
             grim_nn::modules::move_to_device(embed_shifted, target_device)?
         };
+        let t_bf0 = std::time::Instant::now();
         let e = self.enorm.forward(&embed_shifted)?;
+        let t_e = t_bf0.elapsed().as_secs_f64() * 1000.0;
         let h = self.hnorm.forward(h_shifted)?;
+        let t_h = t_bf0.elapsed().as_secs_f64() * 1000.0;
         let e = if e.device() == target_device {
             e
         } else {
@@ -2765,7 +2768,17 @@ impl Qwen35Nextn {
         };
         let x_in = grim_nn::modules::concat_2d_horizontal_on_device(&e, &h)?;
         let x = self.eh_proj.forward(&x_in)?;
+        let t_x = t_bf0.elapsed().as_secs_f64() * 1000.0;
         let _ = self.block.forward(&x, positions, cache)?;
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[backfill] rows={} enorm={t_e:.2}ms +hnorm={:.2} +eh_proj={:.2} +block={:.2}",
+                positions.len(),
+                t_h - t_e,
+                t_x - t_h,
+                t_bf0.elapsed().as_secs_f64() * 1000.0 - t_x
+            );
+        }
         Ok(())
     }
 }
@@ -5214,10 +5227,20 @@ impl CausalLm for Qwen35 {
                         Ok("0" | "false" | "off")
                     );
                     if backfill_on && ids.len() == rows && positions_vec.len() == rows {
-                        let n_shift = rows - 1;
+                        // Bounded backfill (GRIM_MTP_NEXTN_BACKFILL_ROWS, default
+                        // 256): the nextn's own KV only needs recent context,
+                        // and a full-prompt backfill is a whole nextn layer over
+                        // every prompt row - 67 ms at 505 tokens, i.e. 3% of
+                        // TTFT, and it grows with the prompt.
+                        let cap: usize = std::env::var("GRIM_MTP_NEXTN_BACKFILL_ROWS")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(256);
+                        let n_shift = (rows - 1).min(cap.max(1));
+                        let first_shift = rows - 1 - n_shift;
                         let shift_shape = grim_tensor::Shape::new(vec![n_shift, hidden]);
                         let (h_shift_storage, _h_handle) =
-                            dev.narrow_rows(h.storage().as_ref(), 0, n_shift, hidden, &shift_shape)?;
+                            dev.narrow_rows(h.storage().as_ref(), first_shift, n_shift, hidden, &shift_shape)?;
                         let h_shift = grim_tensor::Tensor::new(
                             std::sync::Arc::from(h_shift_storage),
                             shift_shape,
@@ -5226,7 +5249,7 @@ impl CausalLm for Qwen35 {
                             h.device().clone(),
                         );
                         let mut embed_shift =
-                            self.tok_embeddings.forward(&ids[1..rows], n_shift, hidden)?;
+                            self.tok_embeddings.forward(&ids[first_shift + 1..rows], n_shift, hidden)?;
                         if std::env::var_os("GRIM_EAGER_INVERSE").as_deref()
                             != Some(std::ffi::OsStr::new("0"))
                         {
@@ -5239,7 +5262,7 @@ impl CausalLm for Qwen35 {
                                 }
                             }
                         }
-                        let pos_shift = &positions_vec[1..rows];
+                        let pos_shift = &positions_vec[first_shift + 1..rows];
                         let mut cache_guard =
                             nextn.cache.lock().unwrap_or_else(|e| e.into_inner());
                         let (ref mut cache_opt, ref mut pos_log) = *cache_guard;

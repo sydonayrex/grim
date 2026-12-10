@@ -162,6 +162,32 @@ fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
                 for _ in 0..2 {
                     let _ = wrapped.forward(&mut *warm, &ids, &pos, &[]);
                 }
+                // Warm the nextn PREFILL BACKFILL shape too: the first real
+                // prefill pays a shape-cold eh_proj GEMM (20 ms) plus a cold
+                // nextn-block pass (28 ms) inside TTFT. The backfill is capped
+                // at GRIM_MTP_NEXTN_BACKFILL_ROWS (default 256), so a prompt of
+                // cap+1 rows warms exactly the shape every longer prompt uses.
+                let cap: usize = std::env::var("GRIM_MTP_NEXTN_BACKFILL_ROWS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(256);
+                let rows = cap + 1;
+                if let (Ok(ids_s), Ok(pos_s)) = (
+                    cpu.from_cpu(
+                        &vec![1.0f32; rows],
+                        &grim_tensor::Shape::new(vec![1, rows]),
+                        grim_tensor::dtype::DType::F32,
+                    ),
+                    cpu.from_cpu(
+                        &(0..rows).map(|i| i as f32).collect::<Vec<f32>>(),
+                        &grim_tensor::Shape::new(vec![1, rows]),
+                        grim_tensor::dtype::DType::F32,
+                    ),
+                ) {
+                    let ids = mk(ids_s, vec![1, rows]);
+                    let pos = mk(pos_s, vec![1, rows]);
+                    let _ = wrapped.forward(&mut *warm, &ids, &pos, &[]);
+                }
             }
         }
         Box::new(wrapped)
