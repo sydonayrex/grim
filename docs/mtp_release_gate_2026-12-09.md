@@ -78,3 +78,32 @@ Details in `docs/mtp_p2_divergence.md` ("Integrator run on a stand-in 27B").
 The ledger measured `covered_frac_p50 = 0.873`, verify/plain = 1.97,
 accept+sync = 0.09%, commit = 20.7%, draft = 2.8% (`docs/mtp_step_ledger_2026-12-09.md`).
 None of this turns a BLOCKED row into a PASS: the verdict stays **no flip**.
+
+## Update (integrator): the 27B Qwen3.5 checkpoint was provided; matrix rerun
+
+The official Qwen3.5-27B GGUF has no nextn tensors; the MTP variant
+(`unsloth/Qwen3.5-27B-MTP-GGUF`, Q4_K_M) was downloaded to
+`/home/nelson/.grim/models/Qwen3.5-27B-MTP-Q4_K_M.gguf` and loads with depth 1.
+The grim-cli bin was made to link locally with
+`cargo rustc ... -C link-arg=-l:libcrypto.so.4 -C link-arg=-l:libssl.so.4`.
+
+Rerun (greedy, `GRIM_KV_ARENA=f32`; the default Q8_1 arena still panics in graph
+capture - pre-existing):
+- Criterion 2 (soak): **FAIL** - 2/2 runs HARD divergences on Qwen3.5-27B-MTP
+  (and on Qwen3.8-27B and Swift), first at token 1-3, reference margins 0.77-2.31.
+  MTP on is also ~2x slower than MTP off (3.94 vs 9.09 tok/s).
+- Criterion 3 (KV arm): BLOCKED - the default KV arena panics on the wrapped path.
+- Criterion 4/5 (tok/s, TTFT): only a single-prompt probe measured (no 12-prompt
+  corpus baseline); speedup is NEGATIVE on this box, so the "no ctx below 1.0"
+  rule already fails.
+- Criterion 6 (sampled): BLOCKED (no measured T=0.7 run).
+- Criterion 7: BLOCKED (no baseline).
+- Criterion 1: still FAIL (strict bitwise gate ignored).
+
+Localisation (docs/mtp_p2_divergence.md): only the 1-pass batched M=2 verify path
+diverges; M=1 verify and the non-batched path are token-exact. Lane B proved the
+arena-attention M=2 rows bitwise equal to M=1 and traced a nextn/session
+position-mirror mismatch (bonus_pos advances, nextn cache_pos frozen). Root
+cause not yet fixed.
+
+Verdict unchanged: **no flip**. GRIM_MTP stays `off`.
