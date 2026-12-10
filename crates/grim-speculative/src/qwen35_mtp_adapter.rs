@@ -299,8 +299,12 @@ impl NativeMtp for Qwen35MtpAdapter {
             grim_backend_cpu::cpu_tensor(flat, shape)
         };
 
-        // Argmax nextn proposal: deterministic, i.e. a point mass.
-        Ok(DraftBlock { point_mass: true,
+        // The proposal TOKEN is the nextn argmax, but the nextn also gave a full
+        // distribution q (in `base_logits`). Under sampling the exact rule is
+        // min(1, p/q) with a p-q residual, so mark the block point-mass only in
+        // greedy mode (where q is irrelevant and the delta rule is exact);
+        // treating q as a delta rejected every sampled draft.
+        Ok(DraftBlock { point_mass: session.sampling_greedy(),
             confidence: vec![1.0; tokens.len()],
             tokens,
             base_logits,
