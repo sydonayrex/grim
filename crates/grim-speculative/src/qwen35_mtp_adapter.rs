@@ -30,6 +30,10 @@ impl Qwen35MtpAdapter {
 
 /// The last row of a `[..., hidden]` hidden-state tensor, collapsed to a single
 /// row. No-op when there is only one row.
+///
+/// On a device tensor the row is a VIEW, not a copy: the host path pulled the
+/// whole hidden state over PCIe (10 MB at 512 ctx, 640 MB at 32k) on every
+/// draft, which made the first-token seed cost grow with the context.
 fn last_hidden_row(h: &Tensor) -> Result<Tensor> {
     let dims = h.shape().dims().to_vec();
     let width = dims.last().copied().unwrap_or(0);
@@ -37,13 +41,31 @@ fn last_hidden_row(h: &Tensor) -> Result<Tensor> {
     if width == 0 || total <= width {
         return Ok(h.clone());
     }
-    let vals = h.to_vec_f32()?;
-    let last = vals[vals.len() - width..].to_vec();
     let mut nd = dims;
     let upto = nd.len().saturating_sub(1);
     for d in nd.iter_mut().take(upto) {
         *d = 1;
     }
+    if let Device::Rocm(ord) = h.device() {
+        use grim_tensor::backend::ElementwiseOps as _;
+        let dev_b = grim_backend_rocm::RocmDevice::shared(*ord);
+        let (row, _shape) = dev_b.narrow_rows(
+            h.storage().as_ref(),
+            total / width - 1,
+            1,
+            width,
+            &Shape::new(vec![1, width]),
+        )?;
+        return Ok(Tensor::new(
+            row.into(),
+            Shape::new(nd),
+            DType::F32,
+            h.provenance().clone(),
+            h.device().clone(),
+        ));
+    }
+    let vals = h.to_vec_f32()?;
+    let last = vals[vals.len() - width..].to_vec();
     Ok(grim_backend_cpu::cpu_tensor(last, Shape::new(nd)))
 }
 
@@ -191,11 +213,12 @@ impl NativeMtp for Qwen35MtpAdapter {
 
         let bonus_pos = Self::nextn_bonus_pos(positions, session.current_pos())?;
         // nextn predicts tok_{t+2} conditioned on (embed(tok_{t+1}), h_t), where tok_{t+1}
-        // is the token sampled from `base_logits` (or argmax(base_logits) in greedy mode).
+        // is the token the trunk predicts for the next position. Greedy and sampled
+        // arms both use argmax(base_logits): the sampled arm used `last_sampled_token`
+        // (the token at position t, one behind) and its drafts were near-zero
+        // probability under the target (measured p_d 1e-4 vs 0.2-0.7 argmax).
         let vocab_size = qwen.cfg.vocab_size;
-        let bonus_token = if let Some(sampled) = session.last_sampled_token().filter(|_| !session.sampling_greedy()) {
-            sampled
-        } else if vocab_size > 0 {
+        let bonus_token = if vocab_size > 0 {
             grim_models_transformer::Qwen35::argmax_last_logits(base_logits, vocab_size)
                 .unwrap_or_else(|_| {
                     let input_vec = input_ids.to_vec_f32().unwrap_or_default();
