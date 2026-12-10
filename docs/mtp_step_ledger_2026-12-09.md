@@ -424,3 +424,13 @@ must be re-run with the corrected metric.
 Criterion 4 ("no ctx below 1.0") still fails at ctx 512 (0.80x), but the earlier
 0.52-0.70x range was a metric artifact. MTP loses more as context grows,
 consistent with the attention share of the window.
+
+### Corrected sampled row (T=0.7, 64 tokens)
+
+| arm | tok/s | accepted/step |
+|---|---|---|
+| plain | 13.81 | - |
+| MTP + sampled + plane | 9.19 | 0.069 |
+
+0.67x - criterion 6 still FAILS, driven by very low sampled acceptance
+(0.069): under sampling the point-mass draft is rarely right.
