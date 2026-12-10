@@ -150,7 +150,7 @@ stays off.
 | 2 | 500-run greedy soak | **FAIL** - rp!=1 arm diverges (S3.3); f32 and Q8 arms are clean over 25 runs each (S3.1/S3.2); EOS-in-window 3/3 (S3.4); full count not run |
 | 3 | Q8/K8V4 KV arm | **PASS over 25 runs** (S3.2, 0 divergences) - count is the owner's |
 | 4 | Decode tok/s, no ctx below 1.0 | **FAIL** - CORRECTED metric (tokens, not forwards): ctx 6 13.68 vs 13.72 = 0.997x; ctx 512 10.43 vs 12.97 = 0.80x; ctx 4096 MTP-on OOM |
-| 5 | TTFT regression <= 2% | **FAIL** - ctx 512: 3293.7 -> 3659.0 ms = +11.1% (S3.7); ctx 4096 MTP-on OOM |
+| 5 | TTFT regression <= 2% | **FAIL** - after the load-time window warmup: MTP 461 vs plain 349 ms = +32% at ctx 6 (was +264 ms / 1230 ms absolute). ctx 512 not re-run since the warmup. |
 | 6 | Sampled T=0.7 not slower | **FAIL** - 6.59 vs 9.41 tok/s = 0.70x (S3.9) |
 | 7 | Rollback restores baseline | **PASS** (S3.10) |
 
