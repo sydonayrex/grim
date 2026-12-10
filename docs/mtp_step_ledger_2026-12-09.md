@@ -165,3 +165,28 @@ Wiring analysis before landing it in the wrapper:
 - final path (mirror fully sound): commit is already 5.1%.
 So the wrapper wiring was not landed: its measurable payoff on sound paths is
 ~0. The cache API stays as the foundation for the scan-output extension.
+
+## Stage 2.2b-2.4 DONE: commit plane wired and measured (GRIM_SPEC_COMMIT_PLANE=1)
+
+Qwen3.5-27B-MTP, greedy, f32 KV, 12 tokens, one prompt:
+
+| | plane OFF | plane ON |
+|---|---|---|
+| decode tok/s | 4.20 | **5.17** |
+| commit % | 20.7-26.5 | **8.5** |
+| verify % | 70.7 | 74.5 |
+| accept % | 0.09 | 4.2 |
+| output hash | `cba3b5f7` (differs from plain) | `4c38ee36` = PLAIN |
+
+Single-run soak A/B (each a separate job): run01/run02/run03 = 0 divergences
+with the plane (run01 diverged as a near-tie without it).
+
+Two bugs found while wiring, both fixed:
+- the original `kda_gated_delta_rule_batched` launch sites passed 11 args to the
+  extended 15-arg kernel -> SIGSEGV inside hipModuleLaunchKernel (all four
+  launch sites now pass the optional nulls);
+- the KV cursor reset only covered GDN layers, leaving attention layers at the
+  window's end -> earlier divergence at token 6 (now all layers are reset).
+
+Remaining: the plane is gated OFF by default; the release-gate matrix
+(500-run soak, K8V4 arm, speed rows) is still the owner's bar.

@@ -220,6 +220,7 @@ impl RocmDevice {
         let mut nk = num_k as i32;
         let mut hd = head_dim as i32;
         let mut eps_v = eps;
+        let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) = (0u64, 0u64, 0u64, 0u64);
 
         let block_x = 256u32;
         let grid_x = ((total as u32) + block_x - 1) / block_x;
@@ -239,6 +240,10 @@ impl RocmDevice {
                 arg(&mut nk),
                 arg(&mut hd),
                 arg(&mut eps_v),
+                arg(&mut null_p1),
+                arg(&mut null_p2),
+                arg(&mut null_p3),
+                arg(&mut null_p4),
             ],
         )?;
         Ok(())
