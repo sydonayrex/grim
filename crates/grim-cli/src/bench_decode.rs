@@ -216,6 +216,7 @@ pub fn run_decode_bench(
     model: &dyn CausalLm,
     prompt_ids: &[Vec<u32>],
     max_new: usize,
+    temperature: Option<f32>,
 ) -> Result<Vec<DecodeBenchReport>> {
     let mtp_mode = mtp_mode_label();
     let depth = mtp_depth_label(&mtp_mode);
@@ -248,7 +249,25 @@ pub fn run_decode_bench(
 
         let stats_before = model.spec_stats().unwrap_or_default();
         let mut session = model.new_session();
-        session.set_sampling_greedy(true);
+        let sampled = matches!(temperature, Some(t) if t > 0.0);
+        session.set_sampling_greedy(!sampled);
+        // Host sampler for the plain arm (the wrapper samples internally).
+        let mut host_rng = grim_core::rng::SimpleRng::new(0x5EED_5A12);
+        let sample = |row: &[f32], rng: &mut grim_core::rng::SimpleRng| -> u32 {
+            let t = temperature.unwrap_or(1.0);
+            let mx = row.iter().cloned().fold(f32::MIN, f32::max);
+            let exps: Vec<f32> = row.iter().map(|x| ((x - mx) / t).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            let u = rng.next_f32() * sum;
+            let mut cum = 0.0f32;
+            for (i, &e) in exps.iter().enumerate() {
+                cum += e;
+                if cum >= u {
+                    return i as u32;
+                }
+            }
+            (exps.len().saturating_sub(1)) as u32
+        };
 
         // Prefill: prompt -> logits for the whole prompt, last row = first token.
         let inp = ids_tensor(prompt, model.device())?;
@@ -297,7 +316,11 @@ pub fn run_decode_bench(
                 } else {
                     &flat[flat.len().saturating_sub(vocab)..]
                 };
-                let tok = emitted.get(j).copied().unwrap_or_else(|| argmax_last_row(row, vocab));
+                let tok = match emitted.get(j).copied() {
+                    Some(t) => t,
+                    None if sampled => sample(row, &mut host_rng),
+                    None => argmax_last_row(row, vocab),
+                };
                 out.push(tok);
             }
             pos_next += n_new as u32;
