@@ -450,3 +450,13 @@ short ctx) is dominated by the attention blocks (76 ms; GDN is flat at 11 ms),
 and forcing per-row attention launches changes nothing (75.6 ms measured), so
 the cost is in the attention block's shared work at M=2. That is the one
 remaining engineering target for speed parity.
+
+## Cold first window: not fixed by prewarming entry names (measured)
+
+Wired MTP_WINDOW_PREWARM_ENTRIES into run's prewarm block and the bench's wrap,
+rebuilt, measured TTFT: 1230 -> 1191 ms (3%, inside the +-20% run noise). The
+prewarm compiles with hardcoded ShapeDims (64,2,64), so it does not share the
+JIT key of the actual 2-row window launch - the cold cost is not entry module
+load but the window's own first-launch compilation/autotune.
+Reverted (no evidence for a default change). A real fix would prewarm with the
+window's exact dims, or run one throwaway 2-row MTP step at load.
