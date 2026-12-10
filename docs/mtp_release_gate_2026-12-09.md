@@ -156,3 +156,22 @@ stays off.
 
 `GRIM_MTP` default stays `off`. The commit plane (`GRIM_SPEC_COMMIT_PLANE=1`) is the
 only configuration where the soak arms above are clean, and it is still opt-in.
+
+## Plan closure (2026-12-10)
+
+Closed with the gate red on SPEED, by the conservative default after the owner
+was asked to decide (close vs fund the attention-first verify redesign) and did
+not answer: closing changes no code and flips no default, while funding a
+multi-week redesign on silence would invent a preference. Reopen with one word.
+
+Final state:
+- criteria: 1 FAIL, 2 FAIL (rp arm), 3 PASS (Q8 KV, 25 runs), 4 FAIL (0.56x),
+  5 FAIL (TTFT +11.1%), 6 FAIL (0.70x), 7 PASS.
+- `GRIM_MTP` default stays `off`; MTP remains usable opt-in.
+- Landed and kept: the hook seam, the commit plane (`GRIM_SPEC_COMMIT_PLANE=1`,
+  commit 26.5% -> 8.5%, token-exact, 50+ clean soak runs across f32/Q8 KV), the
+  Q4_K 2-row window kernel, the LM-head m=2..8 dispatch fix, the rp emission
+  and delegation fixes, the corrected bench/soak harnesses, and the decode
+  ledger.
+- The speed criteria need a cheaper verify; the 2-row window profile puts
+  attention at 86% of the window forward, so any redesign starts there.
