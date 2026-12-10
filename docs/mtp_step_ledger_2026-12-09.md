@@ -264,3 +264,20 @@ and the lane rule rejects it under a lossless flag. The only bitwise route is a
 failed parity for Q6_K (2.441e-4) and was reverted. Not attempted again in this
 session; the head and ssm_out arms both need a different bitwise shared-read
 kernel design, not a copy.
+
+## Design-space check: shared-read GEMV is not the lever for criteria 4/5/6
+
+Effective bandwidth of the M=2 verify step: the dense 2-D GEMV weights are
+15.08 GiB (`mtp-gonogo-27b`) and the measured verify is 160-176 ms ->
+~85-95 GB/s, while the m=1 head alone sustains ~630 GB/s on the same card.
+The window is therefore NOT weight-read-bound; it is compute-bound (GDN scan /
+attention over 2 rows), and the extra row costs ~75 ms of compute on top of a
+~110 ms plain step.
+
+Consequence: even a perfect bitwise shared-read kernel for the head or ssm_out
+(1 GiB each) could not flip criteria 4/5/6 - the Q4_K 2-row work landed because
+it was local and bitwise-verifiable, not because it moves the wall. The speed
+gap needs GDN scan / M-row compute work, which the plan itself defers (D5).
+
+This is why the kernel-copy thread stops here: a Q6_K/Q5_K 2-row copy would
+have to beat the parity failures AND would still leave MTP at ~0.6x plain.
