@@ -1685,6 +1685,12 @@ impl SpeculativeCausalLm {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(first_draft);
                 }
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!(
+                        "[mtp-seed] prefill seed draft {:.2}ms",
+                        t_draft.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
             }
             return Ok(out);
         }
