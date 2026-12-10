@@ -131,3 +131,11 @@ sample). Over the default multi-prompt corpus the eager path gives
 `runs=25 divergences=17 near_tie=2 hard=15`. The graph-replay fix is still
 correct (it was strictly worse), but it does not close criterion 2. GRIM_MTP
 stays off.
+
+## Stage 3 rows
+
+| # | Row | Command | Result |
+|---|---|---|---|
+| S3.1 | 25-run greedy soak, commit plane ON, Qwen3.5-27B-MTP, f32 KV, default multi-prompt corpus, one run per process | `GRIM_SPEC_COMMIT_PLANE=1 grim parity-soak --reference ref_runs/runNN.jsonl` x25 | **25/25 runs, 0 divergences** (baseline without the plane: 25 runs, 17 divergences / 15 Hard) |
+
+Rows still missing for criterion 2: 500 runs (owner sets the count), the K8V4/Q8 KV arm, the EOS-in-window and rp != 1 variants, and the speed rows.
