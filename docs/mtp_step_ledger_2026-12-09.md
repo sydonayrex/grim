@@ -98,3 +98,16 @@ Instrumentation acceptance `covered_frac_p50 >= 0.90`: **NOT met (0.873)**.
 The residual is pre-verify step setup (depth tuner, locks, batched-input
 construction), not a verify stage: a `base_ms` stage reads 0.0 on these steps
 (the no-pending-draft base forward never runs) and the host accept is 0.09%.
+
+## Stage 1.3 (plan): exact-window reference arm
+
+Qwen3.5-27B-MTP, greedy, f32 KV, 12 tokens, one prompt:
+
+| arm | decode tok/s | accepted/step | output_sha256 |
+|---|---|---|---|
+| `GRIM_MTP=on` (default window) | 4.20 | 0.36 | `cba3b5f7` (differs from plain) |
+| `GRIM_MTP=on GRIM_MTP_ROWWISE_BLOCK=1` (each window row = literal M=1 pass) | 4.07 | 0.71 | `4c38ee36` = plain |
+
+So the exact window costs ~3% and is token-exact on this prompt (a 5-run varied
+soak with the same flag still found 3/5 Hard earlier, so it is not universal -
+wrapper bookkeeping remains). Speed claims must quote both arms.
