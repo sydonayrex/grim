@@ -211,3 +211,20 @@ uses prefix weights h_i = S_i/(S_i + 1 - p_i) and weighted residuals; deriving
 that from memory produced an unproven sampler, which was reverted rather than
 shipped. Next step: implement Sun et al. Algorithm 2 from the paper itself and
 gate it on the same 200k-draw marginal test as point_mass_verify.
+
+## Stage 3: window GEMV go/no-go on the REAL 27B GEMV shapes (2026-12-10)
+
+The 27B checkpoint is now on the machine, so `mtp_window_gemv_bench`'s case table
+is the 27B's own dense 2-D GEMV weights (15.08 GiB; Q4_K 10.6, Q6_K 4.2, Q5_K 1.0).
+
+| arm | byte-weighted m2/m1 | bytes <= 1.15 |
+|---|---|---|
+| current | **1.375** | **5.2%** |
+| shared (`GRIM_MTP_WINDOW_SHARED=1`) | **1.306** | **20.4%** |
+
+The plan's stop rule (ratio <= 1.15 on >= 80% of bytes) is NOT met on the real
+model - the stand-in's 48% did not hold - so shared-read work is needed. Per
+shape: the shared kernel fixes Q6_K ffn_down (1.455 -> 1.095) and attn_qkv Q6K
+(1.379 -> 1.160), while the Q4_K majority (~1.29 over 10.6 GiB), the Q6_K head
+(1.99) and ssm_out Q5K (1.75) are unchanged. Top targets by wasted bytes:
+Q4_K multi-row (≈3 GiB/window), the head, ssm_out.
