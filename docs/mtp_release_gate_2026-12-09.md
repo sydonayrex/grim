@@ -107,3 +107,12 @@ position-mirror mismatch (bonus_pos advances, nextn cache_pos frozen). Root
 cause not yet fixed.
 
 Verdict unchanged: **no flip**. GRIM_MTP stays `off`.
+
+## Update 2 (integrator): p2 root cause found and fixed; gate still not green
+
+The greedy divergence was the M=2 graph replay, not the eager verify:
+corrected-harness soak on Qwen3.5-27B-MTP gives 2/2 HARD on the graph replay
+and 0 divergences on the eager M=2 forward (with 0.57-0.71 accepted/step).
+The wrapper now uses the graph only when `GRIM_DECODE_GRAPH_M2` opts in (or the
+replay ring needs it). Criterion 2 still needs the 500-run matrix, the K8V4
+arm and the speed rows before any flip; GRIM_MTP stays off.
