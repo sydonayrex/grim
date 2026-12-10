@@ -83,7 +83,7 @@ fn qwen4_lm_head_projection_bench() {
     let head_bytes = head.weight.shape().elem_count();
 
     let mut rows = vec![];
-    for m in [1usize, 8, 64] {
+    for m in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64] {
         let x_host: Vec<f32> = (0..m * hidden).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
         let x = grim_nn::modules::move_to_device(
             &grim_backend_cpu::cpu_tensor(x_host, Shape::new(vec![m, hidden])),
