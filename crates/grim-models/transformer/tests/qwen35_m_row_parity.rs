@@ -138,13 +138,10 @@ fn boundary_failures(model: &Qwen35, dev: &RocmDevice, device: &Device) -> Vec<S
 /// Strict gate: every row of a 2-row verify window must be bit-equal to the
 /// same row run as a plain M=1 decode step, at every KV boundary position.
 ///
-/// IGNORED until the M-row projection is bit-invariant: the first diverging op
-/// is the GDN `ssm_out` linear (M=2 GEMM vs M=1 GEMV, ~1 ulp); see
-/// `docs/mtp_p2_divergence.md`. Runs green with
-/// `GRIM_KDA_ROWWISE_OUT_PROJ=1` (covered by the rowwise test below). Un-ignore
-/// when the row fix lands.
+/// The first diverging op was the GDN `ssm_out` linear (M=2 GEMM vs M=1 GEMV,
+/// ~1 ulp); see `docs/mtp_p2_divergence.md`. The window now defaults that
+/// projection to its row-wise (M=1 kernel) path, so this gate is live.
 #[test]
-#[ignore = "GDN ssm_out M=2 projection is not bit-invariant; see docs/mtp_p2_divergence.md"]
 fn qwen35_verify_row_bitwise_equals_decode_row() {
     let Some((device, dev)) = gpu_device() else {
         eprintln!("skipping: GPU test gate off");
