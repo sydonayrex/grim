@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 use std::io::Write;
+use crate::run::ids_tensor;
 
 use grim_core::error::{Error, Result};
 use grim_core::model::CausalLm;
@@ -180,23 +181,6 @@ impl SoakSummary {
     }
 }
 
-fn ids_tensor(ids: &[u32], device: &grim_tensor::Device) -> Result<grim_tensor::Tensor> {
-    use grim_tensor::CoreTensorOps as _;
-    let data: Vec<f32> = ids.iter().map(|&t| t as f32).collect();
-    let shape = grim_tensor::Shape::new(vec![1, ids.len()]);
-    let storage = grim_backend_cpu::CpuDevice::new().from_cpu(
-        &data,
-        &shape,
-        grim_tensor::dtype::DType::F32,
-    )?;
-    Ok(grim_tensor::Tensor::new(
-        std::sync::Arc::from(storage),
-        shape,
-        grim_tensor::dtype::DType::F32,
-        grim_tensor::dtype::QuantProvenance::default(),
-        device.clone(),
-    ))
-}
 
 fn last_row(flat: &[f32], width: usize) -> &[f32] {
     if width == 0 || flat.is_empty() {
@@ -255,10 +239,9 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
     let mut history: Vec<u32> = Vec::new();
     let mut trace = Trace::default();
 
-    let positions: Vec<u32> = (0..prompt.len() as u32).collect();
-    let inp = ids_tensor(prompt, model.device())?;
-    let pos = ids_tensor(&positions, model.device())?;
-    let logits = model.forward(&mut *session, &inp, &pos, &[])?;
+    // Chunked like `run`: a 32k prompt in one forward asked for an 806 MB
+    // attention workspace the 16 GB cards do not have spare.
+    let logits = crate::run::prefill_chunked(model, &mut *session, prompt, cfg.max_new)?;
     let flat = logits.to_vec_f32()?;
     let vocab = logits
         .shape()

@@ -570,6 +570,63 @@ pub(crate) fn compute_auto_chunk_size(prompt_len: usize, _max_tokens: usize) -> 
     4096
 }
 
+/// Builds a `[1, len]` f32 token/position tensor the way `run.rs` does: host
+/// storage tagged with the model's device so the backend can stage it.
+pub(crate) fn ids_tensor(ids: &[u32], device: &grim_tensor::Device) -> Result<grim_tensor::Tensor> {
+    let data: Vec<f32> = ids.iter().map(|&t| t as f32).collect();
+    let shape = grim_tensor::Shape::new(vec![1, ids.len()]);
+    let storage = grim_backend_cpu::CpuDevice::new().from_cpu(
+        &data,
+        &shape,
+        grim_tensor::dtype::DType::F32,
+    )?;
+    Ok(grim_tensor::Tensor::new(
+        std::sync::Arc::from(storage),
+        shape,
+        grim_tensor::dtype::DType::F32,
+        grim_tensor::dtype::QuantProvenance::default(),
+        device.clone(),
+    ))
+}
+
+/// Prefill `prompt` through `model` in VRAM-aware chunks (the same chunk size
+/// the `run` command uses), returning the logits of the last chunk.
+///
+/// One 32k chunk asked for an 806 MB attention workspace that 16 GB cards do
+/// not have spare; chunking bounds the workspace while keeping the logits of
+/// the final chunk (only the last chunk needs the output projection).
+pub(crate) fn prefill_chunked(
+    model: &dyn CausalLm,
+    session: &mut dyn SessionT,
+    prompt: &[u32],
+    max_new: usize,
+) -> Result<grim_tensor::Tensor> {
+    let chunk = compute_auto_chunk_size(prompt.len(), max_new);
+    if prompt.len() <= chunk {
+        let positions: Vec<u32> = (0..prompt.len() as u32).collect();
+        let inp = ids_tensor(prompt, model.device())?;
+        let pos = ids_tensor(&positions, model.device())?;
+        return model.forward(session, &inp, &pos, &[]);
+    }
+    let mut final_out = None;
+    let mut start = 0usize;
+    while start < prompt.len() {
+        let end = (start + chunk).min(prompt.len());
+        let is_last = end == prompt.len();
+        session.set_skip_output_projection(!is_last);
+        let sub: Vec<u32> = prompt[start..end].to_vec();
+        let sub_pos: Vec<u32> = (start..end).map(|i| i as u32).collect();
+        let inp = ids_tensor(&sub, model.device())?;
+        let pos = ids_tensor(&sub_pos, model.device())?;
+        let out = model.forward(session, &inp, &pos, &[])?;
+        if is_last {
+            final_out = Some(out);
+        }
+        start = end;
+    }
+    final_out.ok_or_else(|| grim_core::error::Error::Config("empty prefill".into()))
+}
+
 /// Resolve a `&dyn DecodeGraphModel` from a model reference, unwrapping `SpeculativeCausalLm`
 /// when operating under single-token `Strategy::Plain`. Fails closed (`None`) if wrapped under
 /// multi-token strategies (e.g. DSpark) during decode steps to prevent KV state / token offset corruption.
