@@ -255,6 +255,9 @@ pub struct Qwen35LayerCache {
     pub decay_win: Option<Box<dyn grim_tensor::BackendStorage>>,
     #[doc(hidden)]
     pub beta_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// The window's fused qkv rows `[t, conv_dim]`, the conv commit's input.
+    #[doc(hidden)]
+    pub qkv_win: Option<Box<dyn grim_tensor::BackendStorage>>,
 }
 
 // `BackendStorage` doesn't implement Debug — hand-roll one that prints the
@@ -305,6 +308,7 @@ impl Clone for Qwen35LayerCache {
             v_win: None,
             decay_win: None,
             beta_win: None,
+            qkv_win: None,
         }
     }
 }
@@ -345,6 +349,7 @@ impl Qwen35LayerCache {
             v_win: None,
             decay_win: None,
             beta_win: None,
+            qkv_win: None,
         }
     }
 
@@ -6834,6 +6839,13 @@ fn gated_delta_net_forward_d2d(
             }
             if !fits(&cache.beta_win, g_elems) {
                 cache.beta_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+            let qkv_elems = seq_len * conv_dim;
+            if !fits(&cache.qkv_win, qkv_elems) {
+                cache.qkv_win = Some(dev.alloc_storage(&Shape::new(vec![qkv_elems]), DType::F32)?);
+            }
+            if let Some(buf) = cache.qkv_win.as_ref() {
+                dev.copy_slice_range(buf.as_ref(), 0, qkv.storage().as_ref(), 0, qkv_elems)?;
             }
         }
         let rocm_dev = commit_plane.then(|| {
