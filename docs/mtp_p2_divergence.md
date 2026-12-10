@@ -425,3 +425,41 @@ the integration sources:
 Correction: the position-mirror experiment produced the SAME hash as the
 default (`cba3b5f7`), so it was a no-op, not a partial fix. The frozen mirror
 does not influence the computed rows in this run.
+
+### Layer-10 per-op bisect (Swift 27B MTP, GRIM_KDA_STEP_PROBE=1, GRIM_KDA_PROBE_LAYER=10)
+
+M=2 window row 0 vs the M=1 step at the same position/state:
+
+| op (layer 10) | max abs | rel |
+|---|---|---|
+| conv_x | 0 | 0 |
+| conv_raw | 0 | 0 |
+| z | 0 | 0 |
+| ssm_pre (state) | 0 | 0 |
+| alpha | 7.6e-6 | 1.1e-6 |
+| beta | 6.1e-6 | 2.6e-6 |
+| branch (scan out) | 1.5e-7 | 3.8e-7 |
+
+So the conv is bit-exact and the FIRST divergent op in the GDN block is the
+alpha/beta projection (M=2 GEMM reduction vs M=1 GEMV), exactly what the code
+comment at the alpha/beta site says. `ssm_post`/`ring_post` are not row-0
+comparable (the window processed two rows).
+
+With `GRIM_KDA_STEP_WINDOW=1` (master rowwise switch) the same probe reports
+conv_raw/alpha/beta/z/branch ALL bit-identical, and `window_decode_parity`
+itself reports row0 and row1 max logit diff exactly 0.0 - the GDN block's M=2
+window is bit-exact to two M=1 steps under rowwise.
+
+But the wrapper MTP-on token stream STILL differs from plain decode with
+rowwise on (Qwen3.5-27B-MTP, 12 tokens: `cba3b5f7` vs plain `4c38ee36`,
+accepted/step 0.36). So after the GDN kernels are exonerated, the remaining
+divergence is in the wrapper's verify/commit bookkeeping, not the model math.
+
+### Invalid run to ignore (shell quoting)
+
+An earlier loop run appeared to show `GRIM_MTP=on GRIM_KDA_STEP_WINDOW=1`
+matching plain decode (hash `4c38ee36`, 9.15 tok/s). That run was invalid:
+zsh does not word-split unquoted `$CFG`, so `env` received one assignment
+`GRIM_MTP=on GRIM_KDA_STEP_WINDOW=1`; `mean_accepted_per_step` was null because
+the bench's wrapper gate saw an unrecognized mtp mode and did not wrap the
+model at all. Never report from unquoted variable expansion in zsh.
