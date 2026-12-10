@@ -4379,8 +4379,23 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            // m=2 gets its own specialization: same single weight read and the
+            // same per-row math, but two accumulators instead of eight. The
+            // GRIM_MTP_WINDOW_SHARED arm keeps its pinned `_multi` route (its
+            // gate asserts the kernel name).
+            // Live env read: the parity tests toggle this flag per test, so a
+            // OnceLock latch would make the route depend on test order.
+            let window_shared = matches!(
+                std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+            let kname = if m == 2 && !window_shared {
+                "grim_dot4_q4k_q81_gemv_2row_u4"
+            } else {
+                "grim_dot4_q4k_q81_gemv_4row_u4_multi"
+            };
             return self.launch_dot4_4row_u4_multi_for_ab(
-                "grim_dot4_q4k_q81_gemv_4row_u4_multi",
+                kname,
                 act_q81,
                 b_storage,
                 out_storage,
