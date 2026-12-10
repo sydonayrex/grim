@@ -686,12 +686,15 @@ impl QuantOps for RocmDevice {
                     // arms (which round differently) are opt-in via
                     // GRIM_MTP_WINDOW_MULTI=1.
                     //
-                    // The LM HEAD is included in the window: its m=2..8 rows
-                    // took the generic dequant-GEMM and were 8x slower than
-                    // m=64 (measured 2026-12-09 on Qwen4: m=2..16 flat ~6.9 ms,
-                    // m=24..32 ~13 ms, m=48..64 2.3 ms). The head keeps its
-                    // exact f32-activation arm, one independent CTA per row.
-                    && m <= 8
+                    // The LM HEAD is included in the window (m=2..5): its
+                    // rows took the generic dequant-GEMM and were slower than
+                    // m=64 (measured 2026-12-09 on the Qwen4 Q6_K head). The
+                    // head keeps its exact f32-activation arm, one independent
+                    // CTA per row. m=6..8 goes to the 64x128 big tile instead:
+                    // measured against this exact path it agrees to 8.2e-5 on
+                    // the logits with 0/8 top-1 flips (qwen4moe_lmhead_bench),
+                    // and it is 3.6x faster than the per-row window there.
+                    && m <= 5
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()
@@ -837,7 +840,7 @@ impl QuantOps for RocmDevice {
                             )?;
                         }
                     }
-                } else if is_rdna34 && m >= 9 && n % 128 == 0 && k % 256 == 0 {
+                } else if is_rdna34 && m >= 6 && n % 128 == 0 && k % 256 == 0 {
                     // m>=9, not m>=33: the kernel bounds-checks rows, and the
                     // smaller WMMA tile it displaced measured 13 ms at m=24..32
                     // vs 2.5 ms here (Qwen4 head, 2026-12-09).
