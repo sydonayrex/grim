@@ -408,3 +408,20 @@ tiny-model bisect (ssm_out first). So the first divergent op is inside the GDN
 block: the M=2 GDN path reassociates against M=1 by ~1e-5 relative, and the
 recurrent state compounds it. Making the M-row GDN kernels reproduce the M=1
 accumulation order is the remaining bit-rule work; it is not a one-line bug.
+
+### Re-verified after discovering shared-target-dir binary clobbering
+
+Sharing one CARGO_TARGET_DIR across worktrees let stale binaries run as fresh
+(an integration run executed a base-check binary). All workspace crate
+artifacts were cleaned (`cargo clean -p ...`) and everything re-verified from
+the integration sources:
+- grim-speculative: green except the pre-existing e2e red.
+- grim-engine lib 153/153, grim-cli lib 241/241.
+- GPU gates: mtp_window_kernel_parity 12/12, flash_decode_same_len_same_bits
+  1/1, spec_greedy_accept_parity 2/2.
+- Qwen3.5-27B-MTP controlled pair (fresh CLI): off `4c38ee36` 9.35 tok/s,
+  on `cba3b5f7` 4.10 tok/s (accepted 0.364). Same conclusion.
+
+Correction: the position-mirror experiment produced the SAME hash as the
+default (`cba3b5f7`), so it was a no-op, not a partial fix. The frozen mirror
+does not influence the computed rows in this run.
