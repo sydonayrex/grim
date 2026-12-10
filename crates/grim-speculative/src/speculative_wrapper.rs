@@ -874,9 +874,23 @@ impl SpeculativeCausalLm {
                     draft_tokens,
                     rp,
                 )?;
+                // The caller samples from the returned logits rows, so the rows
+                // the penalty changed must be emitted explicitly: the accepted
+                // drafts, plus the penalty-adjusted argmax of the bonus row.
+                // Without this the emitted stream is a RAW argmax while the
+                // accept used the PENALISED one (S3.3 divergence).
+                let mut emitted_tokens: Vec<u32> = draft_tokens[..accepted].to_vec();
+                let bonus_row = base_row + accepted;
+                let history =
+                    verify_row_history(session.generated_history(), base_tok, draft_tokens, accepted);
+                if let Some(row) = host
+                    .get(bonus_row * vocab_size..(bonus_row + 1) * vocab_size)
+                {
+                    emitted_tokens.push(penalized_argmax_row(row, rp, &history) as u32);
+                }
                 return Ok(VerificationOutcome {
                     accepted_count: accepted,
-                    emitted_tokens: Vec::new(),
+                    emitted_tokens,
                 });
             }
             // Device-resident greedy accept (Lane E): one kernel, one host wait.
