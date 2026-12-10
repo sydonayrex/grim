@@ -711,3 +711,109 @@ fn qwen35_m_row_graph_matches_sequential_eager() {
         );
     }
 }
+
+/// Row 0 of a batched M=2 graph verify must equal row 0 of an M=1 graph replay
+/// at the same position: the base token's logits answer the same question in
+/// both arms. This is the tiny-model repro for the 27B p2 divergence
+/// (M=2 1-pass verify argmax 264 vs plain 279).
+///
+/// Run with `--test-threads=1`: it sets GRIM_KV_ARENA=f32 (the default Q8_1
+/// arena trips a pre-existing debug assert at graph-buffer allocation) for the
+/// duration of the test only.
+#[test]
+fn qwen35_graph_m2_verify_row0_matches_m1_row0() {
+    struct EnvGuard(&'static str);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: see the test doc: single-threaded test binary.
+            unsafe { std::env::remove_var(self.0) }
+        }
+    }
+    let Some((device, dev)) = gpu_device() else {
+        eprintln!("skipping: GPU test gate off");
+        return;
+    };
+    // SAFETY: see the test doc.
+    unsafe {
+        std::env::set_var("GRIM_KV_ARENA", "f32");
+        std::env::set_var("GRIM_DECODE_GRAPH_M2", "1");
+    }
+    let _guard = EnvGuard("GRIM_KV_ARENA");
+
+    let provider = synth_weights_hybrid(4, 2);
+    let ws = WeightSource::root(&provider, device.clone());
+    let mut cfg = tiny_cfg();
+    cfg.num_layers = 4;
+    cfg.full_attention_interval = 2;
+    cfg.max_seq_len = 640;
+    let vocab = cfg.vocab_size;
+    let model = Qwen35::load(device.clone(), &ws, cfg).expect("load tiny hybrid qwen35");
+
+    let pos = 300usize;
+    let t0 = ((pos * 13 + 1) % vocab) as u32;
+    let t1 = ((pos * 13 + 6) % vocab) as u32;
+    let argmax = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+
+    // Window arm: one batched M=2 verify step.
+    let mut win_sess = model.new_session();
+    prefill_to(&model, dev.as_ref(), &device, win_sess.as_mut(), pos);
+    let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+    let win = model
+        .run_m2_graph_step(&mut slot, win_sess.as_mut(), &[t0, t1], pos as u32)
+        .expect("window graph step")
+        .expect("window tensor")
+        .to_vec_f32()
+        .expect("window readback");
+    drop(slot);
+
+    // M=1 arm: the same two tokens, one graph replay each.
+    let mut m1_sess = model.new_session();
+    prefill_to(&model, dev.as_ref(), &device, m1_sess.as_mut(), pos);
+    let mut slot1: Option<Box<dyn std::any::Any + Send>> = None;
+    let r0 = model
+        .run_m2_graph_step(&mut slot1, m1_sess.as_mut(), &[t0], pos as u32)
+        .expect("m1 graph step0")
+        .expect("m1 tensor0")
+        .to_vec_f32()
+        .expect("m1 readback0");
+    let r1 = model
+        .run_m2_graph_step(&mut slot1, m1_sess.as_mut(), &[t1], pos as u32 + 1)
+        .expect("m1 graph step1")
+        .expect("m1 tensor1")
+        .to_vec_f32()
+        .expect("m1 readback1");
+
+    assert_eq!(win.len(), 2 * vocab, "M=2 verify must return both rows");
+    for r in 0..2 {
+        let w = &win[r * vocab..(r + 1) * vocab];
+        let s = if r == 0 { &r0 } else { &r1 };
+        let ndiff = w.iter().zip(s).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let max_abs = w
+            .iter()
+            .zip(s)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[graph-row] row {r}: ndiff={ndiff}/{vocab} max_abs={max_abs:.6e} argmax M2={} M1={}",
+            argmax(w),
+            argmax(s)
+        );
+        // The base row must answer the same question in both arms: an argmax
+        // flip here is the material p2 divergence (27B: 264 vs 279 at margin
+        // 1.63). A 1-ulp reduction-order difference (max_abs ~1e-9, the GDN
+        // ssm_out projection) is not material and is covered by the strict
+        // bitwise gate `qwen35_verify_row_bitwise_equals_decode_row`.
+        assert_eq!(
+            argmax(w),
+            argmax(s),
+            "row {r} argmax differs between M=2 verify and M=1 decode"
+        );
+        assert!(max_abs < 1e-6, "row {r} differs materially: max_abs={max_abs:.6e}");
+    }
+}
