@@ -3285,14 +3285,37 @@ extern "C" __global__ void grim_gdn_commit_ssm_n(
         const float vv = v_win[((long long)t * num_v + h) * 128 + j];
         const float dec = decay_win[(long long)t * num_v + h];
         const float b = beta_win[(long long)t * num_v + h];
+        // 4-WIDE UNROLL, SAME ORDER as kda_delta_rule_batched_dev: the scan and
+        // this commit must round identically or the replayed state drifts by
+        // ulps (measured 3.7e-9 with the old loop shapes).
         float pred = 0.0f;
-        #pragma unroll 8
-        for (int i = 0; i < 128; ++i) {
+        int i = 0;
+        for (; i + 3 < 128; i += 4) {
+            const float s0 = dec * s_reg[i];
+            const float s1 = dec * s_reg[i + 1];
+            const float s2 = dec * s_reg[i + 2];
+            const float s3 = dec * s_reg[i + 3];
+            pred += nk_t[i] * s0;
+            pred += nk_t[i + 1] * s1;
+            pred += nk_t[i + 2] * s2;
+            pred += nk_t[i + 3] * s3;
+        }
+        for (; i < 128; ++i) {
             pred += nk_t[i] * (dec * s_reg[i]);
         }
         const float delta = b * (vv - pred);
-        #pragma unroll 8
-        for (int i = 0; i < 128; ++i) {
+        i = 0;
+        for (; i + 3 < 128; i += 4) {
+            const float s0 = dec * s_reg[i] + nk_t[i] * delta;
+            const float s1 = dec * s_reg[i + 1] + nk_t[i + 1] * delta;
+            const float s2 = dec * s_reg[i + 2] + nk_t[i + 2] * delta;
+            const float s3 = dec * s_reg[i + 3] + nk_t[i + 3] * delta;
+            s_reg[i] = s0;
+            s_reg[i + 1] = s1;
+            s_reg[i + 2] = s2;
+            s_reg[i + 3] = s3;
+        }
+        for (; i < 128; ++i) {
             s_reg[i] = dec * s_reg[i] + nk_t[i] * delta;
         }
     }
