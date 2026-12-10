@@ -678,16 +678,20 @@ impl QuantOps for RocmDevice {
                     // out_storage is written by the lane GEMV.
                 } else if q6k_dot4_ok
                     && (is_rdna2 || is_rdna34)
-                    // Verify window (m<=8) allowed: the launcher now serves
+                    // Verify window (m<=8) allowed: the launcher serves
                     // m=1..8 with the SAME per-row kernel as m=1 (grid.y=m,
                     // independent CTAs), which is bitwise identical by
                     // construction - the property tests/mtp_window_kernel_parity.rs
                     // requires for lossless MTP. The weight-sharing rows/multi
                     // arms (which round differently) are opt-in via
-                    // GRIM_MTP_WINDOW_MULTI=1. The LM head keeps its exact
-                    // f32act arm: only the kquant_dot4_ok_for(n) body path is
-                    // widened here.
-                    && (m == 1 || (m <= 8 && crate::device::quant::kquant_dot4_ok_for(n)))
+                    // GRIM_MTP_WINDOW_MULTI=1.
+                    //
+                    // The LM HEAD is included in the window: its m=2..8 rows
+                    // took the generic dequant-GEMM and were 8x slower than
+                    // m=64 (measured 2026-12-09 on Qwen4: m=2..16 flat ~6.9 ms,
+                    // m=24..32 ~13 ms, m=48..64 2.3 ms). The head keeps its
+                    // exact f32-activation arm, one independent CTA per row.
+                    && m <= 8
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()
@@ -833,7 +837,10 @@ impl QuantOps for RocmDevice {
                             )?;
                         }
                     }
-                } else if is_rdna34 && m >= 33 && n % 128 == 0 && k % 256 == 0 {
+                } else if is_rdna34 && m >= 9 && n % 128 == 0 && k % 256 == 0 {
+                    // m>=9, not m>=33: the kernel bounds-checks rows, and the
+                    // smaller WMMA tile it displaced measured 13 ms at m=24..32
+                    // vs 2.5 ms here (Qwen4 head, 2026-12-09).
                     self.launch_wmma_big64x128_q6k(a_storage, b_storage, &out_storage, m, n, k)?;
                 } else if is_rdna34 && m >= 128 && n % 64 == 0 && k % 256 == 0 {
                     self.launch_wmma_big128_q6k(a_storage, b_storage, &out_storage, m, n, k)?;
