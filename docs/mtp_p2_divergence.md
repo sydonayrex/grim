@@ -385,3 +385,26 @@ Consequence: "row0(M=2) == row0(M=1) token-exactly on the 27B" cannot be
 proven on this box until that WMMA variant is fixed (separate kernel-infra
 issue), and Qwen3.5-27B-MTP (17.1 GB) does not fit one 16 GB card anyway.
 The tiny-model row gate (`qwen35_m_row_parity`) remains the working proof.
+
+### WMMA kernel-load failure fixed; first divergent layer named
+
+`launch_wmma_f16_tn_128x128x32` selected `grim_wmma_f32_tn_128x128x32` for a f32
+A, but that kernel is defined nowhere in the tree - the JIT module has no such
+symbol, hence `hipModuleGetFunction failed: 500`. The f16-A variant exists. Fix:
+always run `grim_cvt_f32_f16` on A before the WMMA launch (same RNE rounding the
+phantom fused store would have done), and make the launcher return an error for
+f32 A instead of naming a nonexistent kernel. With that, the previously blocked
+27B probes run.
+
+`window_decode_parity` on Swift-1.5-Qwen3.8-27B (same-state M=2 window vs two
+M=1 steps, per-layer residual dumps):
+- row0 top1 agrees, max logit diff 1.60e-1; row1 top1 agrees, max 1.73e-1.
+- Per-layer residual comparison at the shared last position: layers 0-9 are
+  BIT-IDENTICAL; layer 10 is the first divergence (rel 1.08e-5), growing
+  monotonically (layer 20: 1.5e-3, layer 54: 1.0e-2).
+
+Layer 10 is a GDN/recurrent block (interval 4), consistent with Lane B's
+tiny-model bisect (ssm_out first). So the first divergent op is inside the GDN
+block: the M=2 GDN path reassociates against M=1 by ~1e-5 relative, and the
+recurrent state compounds it. Making the M-row GDN kernels reproduce the M=1
+accumulation order is the remaining bit-rule work; it is not a one-line bug.
