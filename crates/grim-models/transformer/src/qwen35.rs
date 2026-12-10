@@ -3638,6 +3638,8 @@ impl SessionT for Qwen35Session {
     fn set_full_output_logits(&mut self, full: bool) { self.inner.set_full_output_logits(full) }
     fn sampling_greedy(&self) -> bool { self.inner.sampling_greedy() }
     fn set_sampling_greedy(&mut self, greedy: bool) { self.inner.set_sampling_greedy(greedy) }
+    fn repeat_penalty(&self) -> f32 { self.inner.repeat_penalty() }
+    fn set_repeat_penalty(&mut self, rp: f32) { self.inner.set_repeat_penalty(rp) }
     fn last_sampled_token(&self) -> Option<u32> { self.inner.last_sampled_token() }
     fn set_last_sampled_token(&mut self, tok: Option<u32>) { self.inner.set_last_sampled_token(tok) }
 
