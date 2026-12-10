@@ -447,6 +447,10 @@ enum Commands {
         /// Decode-bench prompt: text, or comma-separated token ids. Repeatable.
         #[arg(long)]
         prompt: Vec<String>,
+        /// Read a decode-bench prompt from a UTF-8 text file (repeatable;
+        /// appended after --prompt). Long prompts exceed the exec arg limit.
+        #[arg(long)]
+        prompt_file: Vec<std::path::PathBuf>,
         /// Sampling temperature for the decode bench. Omit/0 = greedy. With a
         /// positive value the arm is sampled (set GRIM_MTP_SAMPLED=1 so the
         /// wrapper drafts); it reports tok/s for criterion 6.
@@ -473,6 +477,10 @@ enum Commands {
         /// Prompt: text, or comma-separated token ids. Repeatable.
         #[arg(long)]
         prompt: Vec<String>,
+        /// Read a soak prompt from a UTF-8 text file (repeatable; appended
+        /// after --prompt). Long prompts exceed the exec arg limit.
+        #[arg(long)]
+        prompt_file: Vec<std::path::PathBuf>,
         /// NearTie/Hard threshold on the reference top-2 margin.
         #[arg(long, default_value_t = 0.05)]
         margin_eps: f32,
@@ -1821,9 +1829,19 @@ async fn main() -> Result<()> {
             port,
             duration,
             prompt,
+            prompt_file,
             temperature,
             output,
         } => {
+            let mut prompt = prompt;
+            for path in &prompt_file {
+                prompt.push(std::fs::read_to_string(path).map_err(|e| {
+                    grim_core::error::Error::Config(format!(
+                        "failed to read --prompt-file {}: {e}",
+                        path.display()
+                    ))
+                })?);
+            }
             bench::cmd_bench(
                 tokens,
                 concurrency,
@@ -1842,6 +1860,7 @@ async fn main() -> Result<()> {
             runs,
             tokens,
             prompt,
+            prompt_file,
             margin_eps,
             eos,
             repeat_penalty,
@@ -1850,6 +1869,15 @@ async fn main() -> Result<()> {
             reference,
             write_reference,
         } => {
+            let mut prompt = prompt;
+            for path in &prompt_file {
+                prompt.push(std::fs::read_to_string(path).map_err(|e| {
+                    grim_core::error::Error::Config(format!(
+                        "failed to read --prompt-file {}: {e}",
+                        path.display()
+                    ))
+                })?);
+            }
             bench::cmd_parity_soak(bench::ParitySoakArgs {
                 model_path: model.as_deref(),
                 runs,

@@ -281,12 +281,43 @@ pub fn run_decode_bench(
         };
 
         // Prefill: prompt -> logits for the whole prompt, last row = first token.
-        let inp = ids_tensor(prompt, model.device())?;
-        let positions: Vec<u32> = (0..prompt.len() as u32).collect();
-        let pos = ids_tensor(&positions, model.device())?;
+        // Chunked like `run` (same VRAM-aware chunk size) so a long prompt does
+        // not OOM on prefill intermediates: one 32k chunk asked for an 806 MB
+        // workspace that 16 GB cards do not have spare.
         let t0 = Instant::now();
-        let logits = model.forward(&mut *session, &inp, &pos, &[])?;
+        let chunk = crate::run::compute_auto_chunk_size(prompt.len(), max_new);
+        let logits = if prompt.len() > chunk {
+            let mut final_out = None;
+            let mut start = 0usize;
+            while start < prompt.len() {
+                let end = (start + chunk).min(prompt.len());
+                let is_last = end == prompt.len();
+                session.set_skip_output_projection(!is_last);
+                let sub: Vec<u32> = prompt[start..end].to_vec();
+                let sub_pos: Vec<u32> = (start..end).map(|i| i as u32).collect();
+                let inp = ids_tensor(&sub, model.device())?;
+                let pos = ids_tensor(&sub_pos, model.device())?;
+                let out = model.forward(&mut *session, &inp, &pos, &[])?;
+                if is_last {
+                    final_out = Some(out);
+                }
+                start = end;
+            }
+            final_out.expect("at least one chunk was processed")
+        } else {
+            let inp = ids_tensor(prompt, model.device())?;
+            let positions: Vec<u32> = (0..prompt.len() as u32).collect();
+            let pos = ids_tensor(&positions, model.device())?;
+            model.forward(&mut *session, &inp, &pos, &[])?
+        };
+        let t_fwd = t0.elapsed().as_secs_f64() * 1000.0;
         let flat = logits.to_vec_f32()?; // D2H read = prefill barrier
+        if std::env::var_os("GRIM_MTP_TIMING").is_some() {
+            eprintln!(
+                "[ttft-split] forward_call={t_fwd:.2}ms d2h_wait={:.2}ms",
+                t0.elapsed().as_secs_f64() * 1000.0 - t_fwd
+            );
+        }
         sync_step_edge(model.device());
         let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let vocab = logits
