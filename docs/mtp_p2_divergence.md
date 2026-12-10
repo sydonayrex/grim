@@ -520,3 +520,21 @@ First examples: token index 7/17/4, positions 24-32, reference margins
 12 tokens) but NOT the only cause: the eager verify still flips tokens at
 longer contexts. The root cause remains open; the "confirmed" claim above is
 retracted.
+
+### Strongest rowwise variant still diverges: the wrapper bookkeeping is the remaining fault
+
+5-run slice of the corpus reference on Qwen3.5-27B-MTP, greedy, f32 KV:
+
+| config | divergences |
+|---|---|
+| eager M=2 verify | 17/25 runs |
+| + GRIM_KDA_STEP_WINDOW=1 (rowwise all ops) | 15/25 |
+| + GRIM_MTP_ROWWISE_BLOCK=1 (each window row as a literal M=1 block pass) | 3/5 |
+
+Even running each window row as a separate M=1 block pass does not make the
+wrapper's token stream match plain decode, while the same-state model probe is
+bit-exact. So the remaining fault is in the wrapper's step bookkeeping
+(state/commit/position/draft-position around verify), not in the model kernels.
+Also fixed along the way: rustls now uses the ring provider, so aws-lc is out
+of the dependency graph and the CLI links and runs normally
+(crates/grim-server Cargo.toml, commit c31b695d).
