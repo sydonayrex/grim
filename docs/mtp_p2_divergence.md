@@ -355,3 +355,12 @@ tensor, but everything the wrapper reads from `session.current_pos()` (window
 base position, reject bookkeeping) drifts. `Qwen35::forward` ends with
 `session.advance_pos(seq_len)`, so something restores the position after the
 batched verify; finding that call is the next probe. Not fixed.
+
+### Negative result: advancing the position mirror does not fix it
+
+Experiment (not committed, reverted): in the eager 1-pass accept branch, after
+the re-draft, `session.advance_pos(1 + accepted_count)`. The 12-token
+Qwen3.5-27B-MTP greedy hash became `cba3b5f7` - still different from the plain
+reference `4c38ee36` (same accepted/step 0.364). So the frozen position mirror
+is a real symptom but not sufficient by itself; something else in the 1-pass
+verify path is still not state-neutral. Root cause remains open.
