@@ -21,7 +21,7 @@ still returns `"off"` unless `GRIM_MTP` is set.
 | 3 | Same soak with K8V4 (or Q8) KV on both sides | 0 divergences | **BLOCKED** | Same command plus the KV-format arms; blocked by the same model and link. No artifact. |
 | 4 | Decode tok/s, MTP on vs off, ctx 512/4096/32768, 3 repeats | speedup >= Task 1 baseline S at every ctx; no ctx below 1.0 | **BLOCKED** | Requires the Task 1 baseline JSON, which does not exist (`benches/baseline/decode_2026-12-09/` is absent), plus the 27B model and a linkable CLI. Exact commands: `docs/mtp_p2_divergence.md` "Task 1 baseline capture" and `docs/mtp_step_ledger_2026-12-09.md`. |
 | 5 | TTFT with MTP on vs off | no regression > 2% | **BLOCKED** | Same binary and model requirement as #4; no TTFT artifact. |
-| 6 | Sampled T=0.7 (Task 6) | not slower than MTP off | **FAIL** (S3.9: 0.70x) | Exact point-mass verify landed (`94af19a9`) and its CPU oracle tests pass (`point_mass_verify` 6/6), but the T=0.7 speed comparison needs the 27B model and the CLI. No measurement. |
+| 6 | Sampled T=0.7 (Task 6) | not slower than MTP off | **FAIL** - corrected metric: 9.19 vs 13.81 tok/s = 0.67x (accepted/step 0.069) | Exact point-mass verify landed (`94af19a9`) and its CPU oracle tests pass (`point_mass_verify` 6/6), but the T=0.7 speed comparison needs the 27B model and the CLI. No measurement. |
 | 7 | Rollback: each flag off restores Task 1 baseline numbers | verified once | **PASS** (S3.10: identical hash, 4.20 vs 4.22 tok/s) | Needs the Task 1 baseline numbers, which do not exist. No artifact. |
 
 Counts: PASS 0, FAIL 1, BLOCKED 6.
