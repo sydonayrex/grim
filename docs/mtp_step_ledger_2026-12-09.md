@@ -131,3 +131,20 @@ restore). This removes the reject-path restore+replay entirely, needs no new
 kernel (the scan already writes whatever `state` pointer it is given), and
 rejected rows never touch live state. It is the radiance/basalt invariant in
 its simplest form.
+
+## Non-batched path ledger (GRIM_MTP_1PASS=0), Qwen3.5-27B-MTP, 12 tokens
+
+| stage | % |
+|---|---|
+| covered_frac_p50 | **0.921** (>= 0.90: acceptance MET) |
+| base | 51.3 |
+| verify | 28.5 |
+| accept | 2.3 |
+| commit | 5.1 |
+| draft | 6.1 |
+| sync | 0.1 |
+
+5.21 tok/s, hash = plain `4c38ee36`, accepted/step 0.0 (no drafts accepted in
+this run, so the accept/commit work is not exercised). The structural takeaway:
+when the base row runs separately, commit drops from 20-26% to ~5% and the
+base itself becomes half the step. Not a losslessness result (0 accepts).
