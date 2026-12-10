@@ -142,7 +142,7 @@ stays off.
 | S3.4 | EOS-in-window: forced stop token (a corpus token at index 5) so the stop lands inside the verify window; plane ON; runs 00-02 | `grim parity-soak --eos <forced> --reference ref_eos_runNN.jsonl` | **3/3 runs, 0 divergences**. Note: EOS never occurs naturally in this corpus with the model's real EOS id, so the stop token is forced from the stream - it exercises the stop-inside-window path, not a natural EOS. |Rows still missing for criterion 2: 500 runs (owner sets the count), the K8V4/Q8 KV arm, the EOS-in-window and rp != 1 variants, and the speed rows.
 | S3.5 | Speed, ctx 512 (6-token prompt), Qwen3.5-27B-MTP | `grim bench --mode decode --tokens 12` | MTP off 9.16 tok/s; MTP on + plane 5.17 tok/s -> **0.56x, FAIL** (criterion 4 requires no ctx below 1.0) |
 | S3.6 | Speed, ctx 4096 (4096-token prompt) | same command | MTP off: TTFT 36.8 s, 10.55 tok/s, hash `9da9bff6`. MTP on + plane: **BLOCKED - VRAM OOM** (`hipMalloc failed: 2`, GRIM_ROCM_MANAGED_FALLBACK=deny). Not retried: the owner's OOM rule. |
-## Current verdict (2026-12-10, after Stage 3 rows)
+| S3.7 | TTFT, ctx 512 (512-token prompt), MTP off vs on + plane | `grim bench --mode decode --tokens 8` | MTP off TTFT 3293.7 ms / 6.90 tok/s; MTP on 3659.0 ms / 3.58 tok/s -> **TTFT +11.1%, FAIL** (criterion 5 allows <= 2%) |## Current verdict (2026-12-10, after Stage 3 rows)
 
 | # | Criterion | Verdict |
 |---|---|---|
