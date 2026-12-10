@@ -538,3 +538,58 @@ bit-exact. So the remaining fault is in the wrapper's step bookkeeping
 Also fixed along the way: rustls now uses the ring provider, so aws-lc is out
 of the dependency graph and the CLI links and runs normally
 (crates/grim-server Cargo.toml, commit c31b695d).
+
+## Audit: SpeculativeCausalLm MTP step state machine (2026-12-09)
+
+Scope: `decode_one`, `decode_tree`, `decode_native_mtp` and its helpers
+(`speculative_wrapper.rs`), checked against the invariants
+I1 state after k accepts == plain decode of base+drafts[0..k];
+I2 pos == kv len == committed tokens; I3 next base = last emitted at
+base+1+k; I4 rejected rows leave no trace; I5 next draft conditioned at the
+bonus position; I6 emitted rows match emitted tokens.
+
+### Findings
+
+1. HIGH - inconsistent bonus position for the next draft.
+   `qwen35_mtp_adapter.rs::predict_multi_after_forward` sets
+   `bonus_pos = positions.last()` (line ~142), while `enqueue_chained_draft`
+   sets `bonus_pos = positions.last() + 1` (line ~390). After a window
+   `[base@p, draft@p+1]` the bonus token sits at p+2, so the +1 form is right
+   and the re-draft in the 1-pass path is one position low (violates I5).
+   Effect measured: low acceptance (0.36-0.57) and a poisoned nextn pos_log.
+   This does not by itself change emitted tokens.
+
+2. HIGH - the wrapper stream still diverges when each window row is a
+   literal M=1 block pass (`GRIM_MTP_ROWWISE_BLOCK=1`: 3/5 runs), while the
+   same-state model window is bit-exact (d_m2: 0 flips, median 0.0). The fault
+   is therefore in the wrapper's spec bookkeeping (accept, extract, commit,
+   pending-draft lifecycle), not in the model kernels.
+
+3. MED - no wrapper-level stream test exists. The gates cover model rows
+   (`qwen35_m_row_parity`), pure verifier math (`point_mass_verify`) and
+   ledger math (`step_ledger`), but nothing asserts that the wrapper's
+   MTP-on token stream equals plain decode on a controlled model. This is the
+   missing regression gate (mtp-tuning skill: prove continuation after
+   publication, not just immediate logits).
+
+4. MED - `session.current_pos()` mirror can freeze after accepted windows.
+   Measured on the graph path: base_pos stayed 8 while nextn bonus_pos advanced
+   10-13. The eager path is kept right by `Qwen35::forward`'s
+   `advance_pos(seq_len)`, but the graph path advances only under
+   `use_m2_graph`.
+
+5. MED - device KV rollback on reject is a no-op in the 27B runs: the KV
+   lives in per-layer caches, so `session.kv_mut()` is None and
+   `rollback_to` never runs. Recovery depends on `restore_recurrent_state`,
+   whose KV-row capture is off by default (GRIM_HYBRID_PREFIX). The post-restore
+   base re-forward overwrites the stale rows, so this may be benign - unproven.
+
+6. LOW - the replay-ring path requires graph-served verify; the eager default
+   keeps the graph only when `replay_ring.is_some()`.
+
+### Recommended next slice
+
+Write the wrapper-level stream gate on the synthetic Qwen35
+(`tests/common/qwen35_synth.rs` + `Qwen35MtpAdapter` + `SpeculativeCausalLm`):
+many short prompts, greedy, assert MTP-on stream == MTP-off stream; then fix
+finding 1 and re-run. That reproduces the 27B failure on a fast, cheap model.
