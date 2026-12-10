@@ -1066,7 +1066,9 @@ impl Qwen35Block {
             return Ok(Tensor::new(out.into(), Shape::new(vec![2, hidden]), DType::F32,
                 x.provenance().clone(), x.device().clone()));
         }
-        let ttft_detail = seq_len == 27
+        // seq_len == 2 is the MTP verify window: the same split there shows
+        // what a 2-row step spends (attention block vs FFN).
+        let ttft_detail = (seq_len == 27 || seq_len == 2)
             && matches!(self.layer_idx, 0 | 1 | 3 | 40 | 43)
             && std::env::var("GRIM_TTFT_DETAIL").as_deref() == Ok("1");
         let sync_if = |on: bool, dev: &Device| {
