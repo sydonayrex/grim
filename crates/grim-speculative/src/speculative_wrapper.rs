@@ -1550,6 +1550,7 @@ impl SpeculativeCausalLm {
                         // leaving a stale verify count here duplicates a token
                         // (measured: 2 pushed from a 1-row tensor).
                         session.set_last_accepted_tokens(1);
+                        Self::publish_penalized_emit(session, &out)?;
                         return Ok(out);
                     }
                 }
@@ -1557,7 +1558,47 @@ impl SpeculativeCausalLm {
         }
         let out = self.target.forward(session, input_ids, positions, adapters)?;
         session.set_last_accepted_tokens(1);
+        Self::publish_penalized_emit(session, &out)?;
         Ok(out)
+    }
+
+    /// Apply the sampler's repeat penalty to the row a plain step will emit.
+    ///
+    /// The harness skips its host penalty whenever the model reports spec
+    /// stats, i.e. for every step this wrapper serves - including the steps it
+    /// serves as plain forwards (the depth authority's d=0 probe, the base row
+    /// before a draft). Those returned raw trunk logits, so with rp != 1 the
+    /// emitted argmax ignored the penalty and diverged from a plain decode on
+    /// the first such step (measured: token 2, ref 198 vs 271).
+    ///
+    /// The history is the session's generated stream, the same set the plain
+    /// sampler sees (the fed base token is already in it).
+    fn publish_penalized_emit(session: &mut dyn SessionT, logits: &Tensor) -> Result<()> {
+        let rp = session.repeat_penalty();
+        // Greedy only, like the wrapper's existing penalised accept branch: a
+        // sampled step must sample, not take an argmax.
+        if rp <= 1.0 || !session.sampling_greedy() {
+            return Ok(());
+        }
+        let vocab = *logits.shape().dims().last().unwrap_or(&0);
+        if vocab == 0 {
+            return Ok(());
+        }
+        let flat = logits.to_vec_f32()?;
+        if flat.len() < vocab {
+            return Ok(());
+        }
+        let row = &flat[flat.len() - vocab..];
+        let pick = penalized_argmax_row(row, rp, session.generated_history());
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[penalize-emit] rp={rp} hist={:?} raw_argmax={} pick={pick}",
+                session.generated_history(),
+                penalized_argmax_row(row, 1.0, session.generated_history()),
+            );
+        }
+        session.set_emitted_token_ids(vec![pick as u32]);
+        Ok(())
     }
 
     fn decode_native_mtp(
@@ -1948,7 +1989,7 @@ impl SpeculativeCausalLm {
                         mtp.append_replay_record(&mut g_guard, tok, base + 1 + i as u32)?;
                     }
                 }
-                // Commit plane (GRID_SPEC_COMMIT_PLANE=1): the window writes a
+                // Commit plane (GRIM_SPEC_COMMIT_PLANE=1): the window writes a
                 // mirror of the ssm/conv state, so a partial accept can advance
                 // the anchor by exactly its accepted rows with the device commit
                 // kernels instead of re-running the window.
@@ -2213,6 +2254,17 @@ impl SpeculativeCausalLm {
                         }
                         if let Some(snap) = pre_batch_snapshot {
                             let _ = session.restore_recurrent_state(snap);
+                        } else if commit_plane {
+                            // No snapshot exists when the plane is armed: the
+                            // mirror still holds the pre-window state, so swap
+                            // it back rather than leaving the window's writes.
+                            if let Some(caches) = session.model_state_mut().and_then(|s| {
+                                s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                            }) {
+                                for c in caches.iter_mut() {
+                                    c.end_spec_state(false);
+                                }
+                            }
                         }
                         return Err(e);
                     }
@@ -2514,18 +2566,21 @@ impl SpeculativeCausalLm {
                         }
                         if n_committed > 0 {
                             session.set_pos(base_p + 1 + accepted_count);
+                            let kv_before = session.kv_mut().map(|kv| kv.len());
+                            let mut kv_rc = None;
                             if let Some(kv) = session.kv_mut() {
                                 let want = base_p + 1 + accepted_count;
                                 if kv.len() != want {
-                                    let _ = kv.rollback_to(want);
+                                    kv_rc = Some(kv.rollback_to(want).is_ok());
                                 }
                             }
                             plane_done = true;
                             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                                 eprintln!(
-                                    "[commit-plane] layers={n_committed} rows={} pos={}",
+                                    "[commit-plane] layers={n_committed} rows={} pos={} kv_before={kv_before:?} rollback_ok={kv_rc:?} kv_after={:?}",
                                     accepted_count + 1,
-                                    base_p + 1 + accepted_count
+                                    base_p + 1 + accepted_count,
+                                    session.kv_mut().map(|kv| kv.len()),
                                 );
                             }
                         }
@@ -2775,6 +2830,14 @@ impl SpeculativeCausalLm {
         // subsequent 1-pass verify steps run at batch=2 (and rejections roll back in-place).
         let prev_full_logits = session.full_output_logits();
         session.set_full_output_logits(false);
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[base-in] session_pos={} kv_len={:?} positions={:?}",
+                session.current_pos(),
+                session.kv_cache().map(|k| k.len()),
+                positions.to_vec_f32().ok(),
+            );
+        }
         let t_base0 = std::time::Instant::now();
         let base_logits_full = self.target.forward(session, input_ids, positions, adapters)?;
         ledger.base_ms = t_base0.elapsed().as_secs_f64() * 1000.0;
@@ -2842,10 +2905,12 @@ impl SpeculativeCausalLm {
         if verify_len > 0 && mtp_1pass {
             *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(draft_block);
             session.set_last_accepted_tokens(1);
-            return Ok(grim_backend_cpu::cpu_tensor(
+            let out = grim_backend_cpu::cpu_tensor(
                 base_last,
                 grim_tensor::Shape::new(vec![1, vocab_size]),
-            ));
+            );
+            Self::publish_penalized_emit(session, &out)?;
+            return Ok(out);
         }
 
         // Helper: emit only the base row. Recurrent case must restore to post-base snapshot so
@@ -2863,10 +2928,12 @@ impl SpeculativeCausalLm {
                 session.set_last_hidden_state(h);
             }
             session.set_last_accepted_tokens(1);
-            return Ok(grim_backend_cpu::cpu_tensor(
+            let out = grim_backend_cpu::cpu_tensor(
                 base_last,
                 grim_tensor::Shape::new(vec![1, vocab_size]),
-            ));
+            );
+            Self::publish_penalized_emit(session, &out)?;
+            return Ok(out);
         }
 
         // 3. Tentative append draft slots and verify ONLY draft tokens (never the base token).
@@ -4175,6 +4242,28 @@ mod tests {
             pos += n_new as u32;
         }
         toks
+    }
+
+    /// A plain step served by the wrapper must emit the PENALISED argmax: the
+    /// harness skips its host penalty for any model with spec stats. Raw
+    /// winner is token 3 (10.0) but token 3 is in history; rp=2.0 puts it at
+    /// 5.0, below token 7 (9.5). Mutation: drop the penalty -> emits 3 -> RED.
+    #[test]
+    fn plain_step_penalizes_its_emitted_row() {
+        let mut s = Inner::new(grim_tensor::Device::Cpu);
+        s.set_sampling_greedy(true);
+        s.set_repeat_penalty(2.0);
+        s.push_generated(3);
+        let mut row = vec![0.0f32; 16];
+        row[3] = 10.0;
+        row[7] = 9.5;
+        let t = grim_backend_cpu::cpu_tensor(row, Shape::new(vec![1, 16]));
+        SpeculativeCausalLm::publish_penalized_emit(&mut s, &t).unwrap();
+        assert_eq!(s.emitted_token_ids(), &[7]);
+        // rp = 1 leaves the raw winner alone (and publishes nothing).
+        s.set_repeat_penalty(1.0);
+        SpeculativeCausalLm::publish_penalized_emit(&mut s, &t).unwrap();
+        assert_eq!(s.emitted_token_ids(), &[7], "no new emission at rp=1");
     }
 
     #[test]
