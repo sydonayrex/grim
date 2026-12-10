@@ -28,6 +28,25 @@ impl Qwen35MtpAdapter {
         }
     }
 
+/// The last row of a `[..., hidden]` hidden-state tensor, collapsed to a single
+/// row. No-op when there is only one row.
+fn last_hidden_row(h: &Tensor) -> Result<Tensor> {
+    let dims = h.shape().dims().to_vec();
+    let width = dims.last().copied().unwrap_or(0);
+    let total = h.shape().elem_count();
+    if width == 0 || total <= width {
+        return Ok(h.clone());
+    }
+    let vals = h.to_vec_f32()?;
+    let last = vals[vals.len() - width..].to_vec();
+    let mut nd = dims;
+    let upto = nd.len().saturating_sub(1);
+    for d in nd.iter_mut().take(upto) {
+        *d = 1;
+    }
+    Ok(grim_backend_cpu::cpu_tensor(last, Shape::new(nd)))
+}
+
 /// The nextn cell's rope position for the next draft: the last position the
 /// trunk has committed.
 ///
@@ -164,6 +183,11 @@ impl NativeMtp for Qwen35MtpAdapter {
         let Some(h_prev) = session.get_last_hidden_state() else {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         };
+        // Only the cell at `positions.last()` is drafted, so keep just the last
+        // hidden row. After a prefill the hidden carries every prompt row, and
+        // running the nextn block + the 248K head over all of them was 50 ms of
+        // first-token work (25x this step's weight-read bound).
+        let h_prev = Self::last_hidden_row(&h_prev)?;
 
         let bonus_pos = Self::nextn_bonus_pos(positions, session.current_pos())?;
         // nextn predicts tok_{t+2} conditioned on (embed(tok_{t+1}), h_t), where tok_{t+1}
