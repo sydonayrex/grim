@@ -618,3 +618,13 @@ penalty-aware accept branch (which was therefore dead code). Fixed by adding
 the two delegations (qwen35.rs, SessionT impl). With the fix the branch runs
 (`[penalty-engaged]`, emitted penalty-adjusted rows), and the S3.3 flip is
 unchanged - it is the row-variance class, not the penalty.
+
+### rp arm with the exact window: the Am-1 guard fires
+
+`GRIM_MTP=on GRIM_SPEC_COMMIT_PLANE=1 GRIM_MTP_ROWWISE_BLOCK=1` on the rp=1.1
+reference errors with `nextn position 58 is ahead of the trunk frontier 51`
+(the Am-1 guard in nextn_bonus_pos). So in that combination the draft claims a
+position 7 tokens ahead of what the trunk has committed - a real desync, not a
+margin flip. This also re-reads the earlier block-rowwise soak result (3/5
+Hard) as the same class of desync rather than row variance alone.
+The guard is deliberately NOT suppressed. The rp arm stays FAIL.
