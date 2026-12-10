@@ -116,3 +116,10 @@ and 0 divergences on the eager M=2 forward (with 0.57-0.71 accepted/step).
 The wrapper now uses the graph only when `GRIM_DECODE_GRAPH_M2` opts in (or the
 replay ring needs it). Criterion 2 still needs the 500-run matrix, the K8V4
 arm and the speed rows before any flip; GRIM_MTP stays off.
+
+## Update 3: 25-run soak on the fixed eager path
+
+Owner-capped soak (25 runs x 24 tokens, greedy, f32 KV, Qwen3.5-27B-MTP,
+MTP off reference vs MTP on): **runs=25 divergences=0 near_tie=0 hard=0**.
+This is not the plan's 500-run criterion (0/25 only bounds the true rate at
+~11% at 95%), but it is clean on the lossless path. GRIM_MTP stays off.
