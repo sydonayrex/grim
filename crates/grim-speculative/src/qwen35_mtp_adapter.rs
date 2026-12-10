@@ -37,12 +37,22 @@ impl Qwen35MtpAdapter {
 /// `p+1`, so the next cell is i = p = `positions.last()`. Every draft entry
 /// point must use THIS function: the chained path used to add 1 while the
 /// 1-pass path did not.
-fn nextn_bonus_pos(positions: &Tensor) -> u32 {
-    positions
+fn nextn_bonus_pos(positions: &Tensor, trunk_pos: usize) -> Result<u32> {
+    let pos = positions
         .to_vec_f32()
         .ok()
         .and_then(|v| v.last().copied())
-        .unwrap_or(0.0) as u32
+        .unwrap_or(0.0) as u32;
+    // Draft-trails-trunk invariant (gufo review, Am-1): the nextn cell consumes
+    // token i+1 with the trunk hidden of position i, so it may never be AHEAD
+    // of what the trunk has committed. A position past the frontier reads
+    // hidden/KV rows that do not exist yet.
+    if pos as usize > trunk_pos {
+        return Err(Error::Session(format!(
+            "nextn position {pos} is ahead of the trunk frontier {trunk_pos}"
+        )));
+    }
+    Ok(pos)
 }
 
     fn qwen(&self) -> Result<&Qwen35> {
@@ -155,7 +165,7 @@ impl NativeMtp for Qwen35MtpAdapter {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         };
 
-        let bonus_pos = Self::nextn_bonus_pos(positions);
+        let bonus_pos = Self::nextn_bonus_pos(positions, session.current_pos())?;
         // nextn predicts tok_{t+2} conditioned on (embed(tok_{t+1}), h_t), where tok_{t+1}
         // is the token sampled from `base_logits` (or argmax(base_logits) in greedy mode).
         let vocab_size = qwen.cfg.vocab_size;
@@ -393,7 +403,7 @@ impl NativeMtp for Qwen35MtpAdapter {
             return Ok(false);
         };
         // Same position contract as predict_multi_after_forward.
-        let bonus_pos = Self::nextn_bonus_pos(positions);
+        let bonus_pos = Self::nextn_bonus_pos(positions, session.current_pos())?;
         let mut cache_guard = nextn.cache.lock().unwrap_or_else(|e| e.into_inner());
         let (ref mut cache_opt, ref mut pos_log) = *cache_guard;
         let cache = cache_opt
@@ -486,9 +496,11 @@ mod tests {
     #[test]
     fn nextn_bonus_pos_is_the_last_position() {
         // A verify window [base@p, draft@p+1]: the next cell is i = p+1.
-        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[8.0, 9.0])), 9);
-        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[42.0])), 42);
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[8.0, 9.0]), 9).unwrap(), 9);
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[42.0]), 42).unwrap(), 42);
         // Degenerate input falls back to 0 instead of panicking.
-        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[])), 0);
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[]), 0).unwrap(), 0);
+        // A draft ahead of the trunk frontier is rejected (Am-1).
+        assert!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[8.0, 9.0]), 8).is_err());
     }
 }
