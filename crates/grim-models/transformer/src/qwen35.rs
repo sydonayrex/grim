@@ -232,6 +232,16 @@ pub struct Qwen35LayerCache {
     /// be held at once). `None` unless the bridge is active.
     #[doc(hidden)]
     pub bridge_kv: Option<(Tensor, Tensor)>,
+    /// Speculative mirror of `ssm_state_dev` for a verify window
+    /// (`GRIM_SPEC_COMMIT_PLANE=1`). `begin_spec_state` copies live -> mirror
+    /// and points the window at the mirror, so rejected rows never touch live
+    /// state; `end_spec_state(true)` keeps the mirror (full accept) and
+    /// `end_spec_state(false)` swaps the untouched live state back.
+    #[doc(hidden)]
+    pub ssm_state_spec: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// Speculative mirror of `conv_state_dev`; see `ssm_state_spec`.
+    #[doc(hidden)]
+    pub conv_state_spec: Option<Box<dyn grim_tensor::BackendStorage>>,
 }
 
 // `BackendStorage` doesn't implement Debug — hand-roll one that prints the
@@ -251,6 +261,7 @@ impl std::fmt::Debug for Qwen35LayerCache {
             .field("k_pages", &self.k_pages.is_some())
             .field("conv_state_dev", &self.conv_state_dev.is_some())
             .field("ssm_state_dev", &self.ssm_state_dev.is_some())
+            .field("ssm_state_spec", &self.ssm_state_spec.is_some())
             .finish()
     }
 }
@@ -275,6 +286,8 @@ impl Clone for Qwen35LayerCache {
             conv_state_dev: None,
             ssm_state_dev: None,
             bridge_kv: None,
+            ssm_state_spec: None,
+            conv_state_spec: None,
         }
     }
 }
@@ -309,6 +322,60 @@ impl Qwen35LayerCache {
             conv_state_dev: None,
             ssm_state_dev: None,
             bridge_kv: None,
+            ssm_state_spec: None,
+            conv_state_spec: None,
+        }
+    }
+
+    /// Allocate the speculative ssm/conv mirrors on first use, with the same
+    /// shape and dtype as the live device buffers. No-op when the live state is
+    /// host-only (nothing to mirror).
+    fn ensure_spec_state(&mut self) -> Result<()> {
+        if let (None, Some(live)) = (self.ssm_state_spec.as_ref(), self.ssm_state_dev.as_ref()) {
+            let dev = grim_backend_rocm::RocmDevice::shared(live.device_ordinal() as usize);
+            self.ssm_state_spec =
+                Some(MemoryOps::alloc_storage(dev.as_ref(), &live.shape(), live.dtype())?);
+        }
+        if let (None, Some(live)) = (self.conv_state_spec.as_ref(), self.conv_state_dev.as_ref()) {
+            let dev = grim_backend_rocm::RocmDevice::shared(live.device_ordinal() as usize);
+            self.conv_state_spec =
+                Some(MemoryOps::alloc_storage(dev.as_ref(), &live.shape(), live.dtype())?);
+        }
+        Ok(())
+    }
+
+    /// Copy one device buffer into another (D2D on the compute stream).
+    fn copy_dev_state(
+        src: &Option<Box<dyn grim_tensor::BackendStorage>>,
+        dst: &Option<Box<dyn grim_tensor::BackendStorage>>,
+    ) -> Result<()> {
+        if let (Some(s), Some(d)) = (src.as_ref(), dst.as_ref()) {
+            let dev = grim_backend_rocm::RocmDevice::shared(s.device_ordinal() as usize);
+            dev.copy_slice_range(d.as_ref(), 0, s.as_ref(), 0, s.shape().elem_count())?;
+        }
+        Ok(())
+    }
+
+    /// Start a verify window in speculative state: copy the live device
+    /// ssm/conv state into its mirror and point the forward at the mirror, so
+    /// rows the window writes never touch live state. Finish the window with
+    /// `end_spec_state(accepted == verify_len)`.
+    pub fn begin_spec_state(&mut self) -> Result<()> {
+        self.ensure_spec_state()?;
+        Self::copy_dev_state(&self.ssm_state_dev, &self.ssm_state_spec)?;
+        Self::copy_dev_state(&self.conv_state_dev, &self.conv_state_spec)?;
+        std::mem::swap(&mut self.ssm_state_dev, &mut self.ssm_state_spec);
+        std::mem::swap(&mut self.conv_state_dev, &mut self.conv_state_spec);
+        Ok(())
+    }
+
+    /// End a speculative window. `keep = true` (full accept) leaves the
+    /// mirror's rows live. `keep = false` swaps the untouched pre-window state
+    /// back, so a rejected window leaves no trace in the live state.
+    pub fn end_spec_state(&mut self, keep: bool) {
+        if !keep {
+            std::mem::swap(&mut self.ssm_state_dev, &mut self.ssm_state_spec);
+            std::mem::swap(&mut self.conv_state_dev, &mut self.conv_state_spec);
         }
     }
 }
