@@ -296,3 +296,19 @@ PASS) was tried as the default for the 2-row MTP geometry:
 0.15% apart - inside the documented +-20% run noise. No evidence for a default
 change, so it remains opt-in behind GRIM_KDA_STEP_WINDOW. The launch-overhead
 rationale does not show up at this scale.
+
+## M-row economics at depth 2: more rows do not pay
+
+Qwen3.5-27B-MTP, greedy, f32 KV, plane ON, 12 tokens:
+
+| depth | accepted/step | decode tok/s | TTFT ms | hash |
+|---|---|---|---|---|
+| 1 | 0.83 | 4.86 | 1214 | plain |
+| 2 (GRIM_MTP_DEPTH=2) | 1.20 | **3.73** | 1233 | plain |
+
+The third verify row raised acceptance by 0.37 but lowered tok/s by 23%: the
+marginal row's cost is dominated by the sequential GDN/attention work, not the
+weight reads (the GEMV m-ratio predicted rows 3-4 at ~1.02x). This closes the
+"more rows" lever: at T=2 the recurrence math is already optimal (a tree/chunked
+form would compute a 128x128 product instead of two rank-1 updates), and adding
+rows costs more than they yield.
