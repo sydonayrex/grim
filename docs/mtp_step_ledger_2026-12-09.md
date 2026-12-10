@@ -148,3 +148,20 @@ its simplest form.
 this run, so the accept/commit work is not exercised). The structural takeaway:
 when the base row runs separately, commit drops from 20-26% to ~5% and the
 base itself becomes half the step. Not a losslessness result (0 accepts).
+
+## Stage 2.2 (plan): spec-state mirrors - implemented at the cache, payoff analysis
+
+Implemented and gated (`mtp-stage-2.2a`): `Qwen35LayerCache::{ssm,conv}_state_spec`
+plus `begin_spec_state` / `end_spec_state(keep)`; GPU gate
+`qwen35_spec_state_swap` proves a discarded window is invisible and an accepted
+one publishes its rows.
+
+Wiring analysis before landing it in the wrapper:
+- 1-pass path (commit 20-26%): the base row is computed INSIDE the window, so a
+  rejected window needs post-base state that no buffer holds. The mirror saves
+  only the snapshot memcpy, not the base re-forward + accepted-prefix replay.
+  Closing it needs `grim_gdn_commit_{conv,ssm}_n` (graph-coupled: needs
+  nk/v/decay/beta) or a scan that emits those rows.
+- final path (mirror fully sound): commit is already 5.1%.
+So the wrapper wiring was not landed: its measurable payoff on sound paths is
+~0. The cache API stays as the foundation for the scan-output extension.
