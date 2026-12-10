@@ -628,3 +628,36 @@ position 7 tokens ahead of what the trunk has committed - a real desync, not a
 margin flip. This also re-reads the earlier block-rowwise soak result (3/5
 Hard) as the same class of desync rather than row variance alone.
 The guard is deliberately NOT suppressed. The rp arm stays FAIL.
+
+## 2026-12-10 session: the first-reject HARD divergence was `set_pos` being a no-op
+
+Reproduced on Qwen3.5-27B-MTP (ctx 505, default Q8_1 KV, plane ON): a HARD
+divergence at token 22, reference margin 7.64, identical with the plane off and
+with `GRIM_MTP_ROWWISE_BLOCK=1`. Not numerics - bookkeeping.
+
+Root cause: `SessionT::set_pos` has a default NO-OP body (`session.rs:48-50`).
+`Qwen35Session` forwarded `current_pos`/`advance_pos` but never `set_pos`, so
+the wrapper's post-reject rewind `set_pos(base + 1 + accepted)` was silently
+dropped. The trunk stayed at the window end, the next forward wrote KV one row
+ahead, and the stream flipped at the first reject. (Same family as the
+`repeat_penalty` delegation bug above - the wrapper only works if every
+delegation it relies on is real.)
+
+Second bug found while localizing it: `plain_step_after_draft_disable` (the
+depth authority's d=0 step) emitted ONE logits row but left the previous
+verify count in `last_accepted_tokens`, so the caller consumed two rows from a
+one-row tensor and duplicated a token. Both fixed, both with mutation-proven
+regression tests.
+
+### After the fixes: what remains is row numerics only
+
+- 8-run default-corpus soak (default window): 1 divergence, run 5, token 6,
+  margin 0.079 - the M=2 row-variance class (the strict bitwise window is clean
+  at all 8 boundary positions now that `out_proj` defaults to the row-wise M=1
+  kernel).
+- Same 8 runs with `GRIM_MTP_ROWWISE_BLOCK=1`: 0 divergences.
+- The speed rows must be re-read on the DEFAULT KV: the 2026-12-09 rows used
+  `GRIM_KV_ARENA=f32` only because graph capture panicked on Q8_1, but the
+  eager path does not capture. On the default Q8_1 arena the f32-only row
+  variance disappears: ctx 505 output hash equals plain exactly and MTP runs
+  1.14x (median of 3) instead of 0.86x.
