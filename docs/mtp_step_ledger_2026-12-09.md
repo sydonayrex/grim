@@ -361,3 +361,18 @@ so the 90-110 target needs the underlying decode itself to become ~5-10x
 faster - it is a general decode-performance goal, not an MTP-bookkeeping goal.
 No MTP configuration measured here (best 4.86 tok/s) is within an order of
 magnitude of it.
+
+## Where the 2-row window time actually goes: attention, not GDN
+
+`GRIM_TTFT_PROFILE=1`, Qwen3.5-27B-MTP, plane ON. Steady-state seq_len=2 windows
+(the first window is cold):
+
+| window forward | total layers | gdn | attn | p2p |
+|---|---|---|---|---|
+| steady | 87-88 ms | 11 ms (13%) | **76 ms (86%)** | 0.9 ms |
+
+This redirects the verify redesign: the M-row recurrence is NOT the wall; the
+attention path is (16 full-attention layers, ~4.7 ms each, at a ~10-token KV).
+Lane B proved the M-row attention kernel is bitwise row-equal, so the cost is
+not a numerical defect - it is the attention path's own per-layer cost.
+Any funded redesign should start there, not in the GDN scan.
