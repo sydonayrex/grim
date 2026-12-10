@@ -4378,7 +4378,14 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        // Explicit GRIM_MTP_WINDOW_MULTI=0 forces the bitwise per-row window
+        // for Q4_K too, so the exact-window arm can be measured per kernel
+        // class instead of only via GRIM_MTP_ROWWISE_BLOCK.
+        let force_perrow = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("0" | "false" | "off")
+        );
+        if !force_perrow && m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             // m=2 gets its own specialization: same single weight read and the
             // same per-row math, but two accumulators instead of eight. The
             // GRIM_MTP_WINDOW_SHARED arm keeps its pinned `_multi` route (its
