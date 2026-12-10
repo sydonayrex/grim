@@ -130,6 +130,53 @@ fn qwen4_lm_head_projection_bench() {
             "[lm-head] M={m:<3} {ms:8.3} ms  {gflops:7.2} GFLOP/s  (weight elems {head_bytes})"
         );
     }
+    // Exactness A/B at the window edge: batched rows vs the per-row m=1 path.
+    {
+        let m = 8usize;
+        let x_host: Vec<f32> = (0..m * hidden).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+        let x = grim_nn::modules::move_to_device(
+            &grim_backend_cpu::cpu_tensor(x_host.clone(), Shape::new(vec![m, hidden])),
+            &device,
+        )
+        .unwrap();
+        let batched = head.forward(&x).unwrap().to_vec_f32().unwrap();
+        let mut per_row = Vec::with_capacity(m * vocab);
+        for r in 0..m {
+            let xr = grim_nn::modules::move_to_device(
+                &grim_backend_cpu::cpu_tensor(
+                    x_host[r * hidden..(r + 1) * hidden].to_vec(),
+                    Shape::new(vec![1, hidden]),
+                ),
+                &device,
+            )
+            .unwrap();
+            per_row.extend(head.forward(&xr).unwrap().to_vec_f32().unwrap());
+        }
+        let max_diff = batched
+            .iter()
+            .zip(per_row.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let mut top1_mismatch = 0;
+        for r in 0..m {
+            let a = &batched[r * vocab..(r + 1) * vocab];
+            let b = &per_row[r * vocab..(r + 1) * vocab];
+            let ta = a.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+            let tb = b.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+            if ta != tb {
+                top1_mismatch += 1;
+            }
+        }
+        eprintln!(
+            "[lm-head] m=8 batched vs per-row exact: max |logit diff| = {max_diff:.6e}, top-1 mismatches = {top1_mismatch}/{m}"
+        );
+        // Parity gate: the m=6..8 rows share the big tile with m>=9, which is
+        // not bitwise with m=1. Measured agreement must stay tight and the
+        // token must not flip.
+        assert!(max_diff < 1e-3, "m=8 batched differs from exact: {max_diff}");
+        assert_eq!(top1_mismatch, 0, "a batched row flipped its top-1 token");
+    }
+
     // The head must still be a real projection, not a stub.
     let x = grim_nn::modules::move_to_device(
         &grim_backend_cpu::cpu_tensor(vec![0.01f32; hidden], Shape::new(vec![1, hidden])),
