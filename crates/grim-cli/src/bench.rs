@@ -465,6 +465,7 @@ pub struct ParitySoakArgs<'a> {
     pub margin_eps: f32,
     pub eos: Option<u32>,
     pub repeat_penalty: Option<f32>,
+    pub temperature: Option<f32>,
     pub out: &'a str,
     pub reference: Option<&'a str>,
     pub write_reference: Option<&'a str>,
@@ -499,6 +500,7 @@ pub fn cmd_parity_soak(args: ParitySoakArgs<'_>) -> Result<()> {
         margin_eps: args.margin_eps,
         stop_at_eos: args.eos,
         repeat_penalty: args.repeat_penalty,
+        temperature: args.temperature,
     };
 
     if let Some(path) = args.write_reference {
