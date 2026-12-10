@@ -118,7 +118,7 @@ fn scan_rows_replayed_by_commit_reproduce_the_scan_state_bitwise() {
         NUM_K,
         HD,
         1e-6,
-        Some(KdaWindowRows { nk: &*nk, v: &*vv, decay: &*dec, beta: &*bw }),
+        Some(KdaWindowRows { nk: &*nk, v: &*vv, decay: &*dec, beta: &*bw, row: 0 }),
     )
     .expect("scan with window rows");
 
