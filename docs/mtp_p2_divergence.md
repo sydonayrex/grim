@@ -463,3 +463,23 @@ zsh does not word-split unquoted `$CFG`, so `env` received one assignment
 `GRIM_MTP=on GRIM_KDA_STEP_WINDOW=1`; `mean_accepted_per_step` was null because
 the bench's wrapper gate saw an unrecognized mtp mode and did not wrap the
 model at all. Never report from unquoted variable expansion in zsh.
+
+### Harness correction: the soak must consume the emitted stream
+
+`greedy_trace` (and the bench loop) pushed only ONE argmax per forward, but the
+speculative wrapper emits `accepted+1` tokens per forward. The compared stream
+was therefore not the model's stream (it dropped accepted drafts and advanced
+`pos_next` by 1 instead of `n_new`). `greedy_trace` now consumes
+`session.emitted_token_ids()` (all of them), feeds the last emitted token back,
+advances `pos_next` by `n_new`, and pushes each emitted token into the history -
+exactly like the engine. `cargo test -p grim-cli --lib` 241/241.
+
+With the corrected harness on Qwen3.5-27B-MTP the soak still reports
+`runs=2 divergences=2 hard=2` at the same positions, and the records now show
+the real shape: the first accepted window accepted a draft (`accepted_last=1`)
+whose row argmax differed from the plain model's token at that position
+(ref 248068 with margin 0.77, mtp 8556). `GRIM_KDA_STEP_WINDOW=1` produces the
+IDENTICAL stream, even though the same switch makes the model-level M=2 window
+bit-exact in `window_decode_parity`. So the remaining divergence is not the
+M-row GDN math; it is state/bookkeeping in the wrapper around the verify
+(KV/position/recurrent commit), still open.

@@ -264,21 +264,41 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
         let pos = ids_tensor(&[pos_next], model.device())?;
         let logits = model.forward(&mut *session, &inp, &pos, &[])?;
         let flat = logits.to_vec_f32()?;
-        pos_next += 1;
-        let mut row = last_row(&flat, vocab).to_vec();
-        if host_penalty {
-            apply_repeat_penalty(&mut row, &history, cfg.repeat_penalty.unwrap());
+        // The speculative path emits MORE THAN ONE token per forward
+        // (accepted drafts + bonus). Consume all of them exactly like the
+        // engine; keeping only one argmax per forward shifts the stream and
+        // manufactures divergences.
+        let emitted = session.emitted_token_ids().to_vec();
+        let accepted = session.last_accepted_tokens();
+        let kv_len = session.current_pos();
+        let rows = if vocab > 0 { flat.len() / vocab } else { 0 };
+        let n_new = emitted.len().max(1);
+        for j in 0..n_new {
+            if trace.tokens.len() >= cfg.max_new {
+                break;
+            }
+            let mut row = if j < rows {
+                flat[j * vocab..(j + 1) * vocab].to_vec()
+            } else {
+                last_row(&flat, vocab).to_vec()
+            };
+            if host_penalty {
+                apply_repeat_penalty(&mut row, &history, cfg.repeat_penalty.unwrap());
+            }
+            let tok = if emitted.is_empty() { argmax(&row) } else { emitted[j] };
+            trace.margins.push(top2_margin(&row));
+            trace.tokens.push(tok);
+            trace.accepted_at_token.push(accepted);
+            trace.kv_len_at_token.push(kv_len);
+            session.push_generated(tok);
+            history.push(tok);
+            if Some(tok) == cfg.stop_at_eos {
+                return Ok(trace);
+            }
         }
-        let tok = argmax(&row);
-        trace.margins.push(top2_margin(&row));
-        trace.tokens.push(tok);
-        trace.accepted_at_token.push(session.last_accepted_tokens());
-        trace.kv_len_at_token.push(session.current_pos());
-        session.push_generated(tok);
-        history.push(tok);
-        if Some(tok) == cfg.stop_at_eos {
-            break;
-        }
+        // The forward consumed `n_new` tokens: the next base token is the
+        // last emitted one, at position base + n_new.
+        pos_next += n_new as u32;
     }
     Ok(trace)
 }
