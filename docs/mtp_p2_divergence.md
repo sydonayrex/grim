@@ -364,3 +364,24 @@ Qwen3.5-27B-MTP greedy hash became `cba3b5f7` - still different from the plain
 reference `4c38ee36` (same accepted/step 0.364). So the frozen position mirror
 is a real symptom but not sufficient by itself; something else in the 1-pass
 verify path is still not state-neutral. Root cause remains open.
+
+### 27B row-level bisect blocked by a pre-existing WMMA kernel-load failure
+
+Attempted the same-state teacher-forced probe
+(`crates/grim-models/transformer/tests/d_m2_teacher_forced.rs`, release build,
+`GRIM_PROBE_MODEL=Swift-1.5-Qwen3.8-27B-...-mtp.gguf`, `GRIM_GPU_TEST=1`,
+under the GPU lock). It fails at prefill:
+
+`hipModuleGetFunction failed: 500 for entry="grim_wmma_f32_tn_128x128x32"`
+(tu_gfx1201, block 32x32, 1024 threads, 65536 LDS)
+
+Reproduced with a fresh `GRIM_HSACO_CACHE_DIR`, so it is not a corrupt cache
+entry: that WMMA block-size variant does not load on gfx1201. This matches the
+pre-existing `wmma_routing block sizes` red noted by Lane D (fails at base
+too). Short 6-token prefills happen to route to a working variant, which is why
+the soak/bench runs above work.
+
+Consequence: "row0(M=2) == row0(M=1) token-exactly on the 27B" cannot be
+proven on this box until that WMMA variant is fixed (separate kernel-infra
+issue), and Qwen3.5-27B-MTP (17.1 GB) does not fit one 16 GB card anyway.
+The tiny-model row gate (`qwen35_m_row_parity`) remains the working proof.
