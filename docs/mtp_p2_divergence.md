@@ -505,3 +505,18 @@ is green".
 
 Still open: the 500-run soak matrix, K8V4 arm, and the bench-speed rows for the
 release gate (GRIM_MTP stays off until they pass).
+
+### Correction: the eager path is NOT lossless on a varied corpus
+
+The earlier "0 divergences eager" soak used ONE prompt repeated 25 times -
+greedy decode is deterministic, so that was one distinct sample, not 25.
+Re-running 25 runs over the default multi-prompt soak corpus (greedy, f32 KV,
+Qwen3.5-27B-MTP, eager verify):
+
+`runs=25 divergences=17 near_tie=2 hard=15`
+
+First examples: token index 7/17/4, positions 24-32, reference margins
+0.77/4.56/1.73, accepted_last=2. So the M=2 graph replay is worse (2/2 Hard at
+12 tokens) but NOT the only cause: the eager verify still flips tokens at
+longer contexts. The root cause remains open; the "confirmed" claim above is
+retracted.
