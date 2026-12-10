@@ -478,6 +478,12 @@ enum Commands {
         /// verify penalty path).
         #[arg(long)]
         repeat_penalty: Option<f32>,
+        /// Sampling temperature. Omit/0 = greedy (the parity arms). A positive
+        /// value makes the arm sampled: INFORMATIONAL for parity (the arms
+        /// consume different RNG streams); set GRIM_MTP_SAMPLED=1 so the
+        /// wrapper drafts under sampling.
+        #[arg(long)]
+        temperature: Option<f32>,
         /// Divergence JSONL output.
         #[arg(long, default_value = "soak_divergences.jsonl")]
         out: String,
@@ -1832,6 +1838,7 @@ async fn main() -> Result<()> {
             margin_eps,
             eos,
             repeat_penalty,
+            temperature,
             out,
             reference,
             write_reference,
@@ -1844,6 +1851,7 @@ async fn main() -> Result<()> {
                 margin_eps,
                 eos,
                 repeat_penalty,
+                temperature,
                 out: &out,
                 reference: reference.as_deref(),
                 write_reference: write_reference.as_deref(),
