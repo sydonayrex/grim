@@ -190,3 +190,13 @@ Two bugs found while wiring, both fixed:
 
 Remaining: the plane is gated OFF by default; the release-gate matrix
 (500-run soak, K8V4 arm, speed rows) is still the owner's bar.
+
+## Am-2 evaluation: deferred rollback (gufo) vs grim's mirror
+
+Gufo postpones the recurrent-state restore (`gdn_pending_`) into the next decode
+kernel and materializes on demand. In grim, after the commit-plane wiring
+(`mtp-stage-2.4`) there is nothing left to defer: the anchor restore on reject
+is a host-side POINTER SWAP (`end_spec_state(false)`), not a device copy, and the
+accepted rows are applied by `grim_gdn_commit_{ssm,conv}_n`. The only device
+copy is live -> mirror at window start (a few MB), which the deferred scheme
+cannot remove either. Verdict: idea subsumed; no code change.
