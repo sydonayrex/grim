@@ -475,3 +475,14 @@ The cold window was ~370 ms of the first forward (layer 0 alone 109.6 ms on
 its first launch, 1.2 ms steady). Entry-name prewarm did nothing; a real 2-row
 step with the window's own dims does. Remaining TTFT delta: MTP +32% vs plain
 (criterion 5 still FAIL, but the absolute regression is 111 ms, not 264 ms).
+
+## First-token MTP work timed
+
+`GRIM_MTP_DEBUG=1` on the 27B (12 tokens, plane ON, warm binary):
+`[mtp-seed] prefill seed draft 50.62ms`. TTFT 458 ms vs plain 349 ms
+(+111 ms): seed ~51 ms, first verify vs plain first step ~60 ms.
+
+The seed's nextn step has a ~2 ms weight-read bound (0.29 GB block + head at
+m=1), so 50 ms is 25x that - it needs its own profile before any fix.
+Skipping the seed would trade throughput for TTFT (it buys ~0.9 accepted
+tokens/step), which is an owner call, not a unilateral one.
