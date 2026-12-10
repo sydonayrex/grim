@@ -323,7 +323,7 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
             };
             if std::env::var_os("SOAK_DEBUG").is_some() {
                 eprintln!(
-                    "[soak] fed={last} pos={} n_new={n_new} emitted={emitted:?} push={tok} rp={}",
+                    "[soak] fed={last} pos={} n_new={n_new} rows={rows} accepted={accepted} emitted={emitted:?} push={tok} rp={}",
                     pos_next.saturating_sub(n_new as u32),
                     session.repeat_penalty()
                 );

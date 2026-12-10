@@ -1541,12 +1541,19 @@ impl SpeculativeCausalLm {
                 if g.is_some() {
                     if let Some(out) = mtp.forward_m2_graph(&mut g, session, &toks, pos)? {
                         session.advance_pos(1);
+                        // A plain step emits exactly one row. The caller consumes
+                        // `last_accepted_tokens` rows from the returned logits, so
+                        // leaving a stale verify count here duplicates a token
+                        // (measured: 2 pushed from a 1-row tensor).
+                        session.set_last_accepted_tokens(1);
                         return Ok(out);
                     }
                 }
             }
         }
-        self.target.forward(session, input_ids, positions, adapters)
+        let out = self.target.forward(session, input_ids, positions, adapters)?;
+        session.set_last_accepted_tokens(1);
+        Ok(out)
     }
 
     fn decode_native_mtp(
@@ -4143,5 +4150,59 @@ mod tests {
             let got = decode_stream(&wrapper, 16);
             assert_eq!(got, want, "offset {offset}: wrapper stream != plain stream");
         }
+    }
+
+    /// The depth authority may choose 0 mid-run (adaptive bandit). That step is
+    /// a PLAIN forward: it emits one row and must publish 1, not the previous
+    /// verify count. Measured on the 27B: a stale count made the caller consume
+    /// two rows from a one-row tensor, duplicating a token (hard divergence).
+    /// Mutation: drop the `set_last_accepted_tokens(1)` in
+    /// `plain_step_after_draft_disable` -> the last assert reads 2 -> RED.
+    #[test]
+    fn depth_zero_plain_step_publishes_one_emitted_row() {
+        use crate::{AdaptiveDepthBandit, AdaptiveDepthConfig};
+        let cfg = gate_cfg();
+        let mtp: Arc<dyn crate::native_mtp::NativeMtp> = Arc::new(PosModel::new(cfg.clone(), 0));
+        let wrapper = SpeculativeCausalLm::with_native_mtp(Box::new(PosModel::new(cfg, 0)), mtp);
+        let mut session = wrapper.new_session();
+        session.set_sampling_greedy(true);
+        // Pin the authority to depth 1 for the first two steps (no exploration).
+        {
+            let mut ctrl = wrapper.depth_tuner.lock().unwrap_or_else(|e| e.into_inner());
+            *ctrl = DepthController::Adaptive(AdaptiveDepthBandit::new(AdaptiveDepthConfig {
+                min_depth: 1,
+                explore_interval: 0,
+                ..AdaptiveDepthConfig::default()
+            }));
+        }
+        // Step 1: base forward, seeds the draft. Step 2: full-accept window
+        // (2 rows, accepted 1) so the verify count is 2 going into step 3.
+        // The mock target is (tok + pos) % vocab and drafts its row-0 argmax:
+        // feeding 0 at pos 1 makes row 0 predict 1, which is the seeded draft.
+        wrapper.forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[0.0]), &[]).expect("step 1");
+        let out = wrapper.forward(&mut *session, &flat_t(&[0.0]), &flat_t(&[1.0]), &[]).expect("step 2");
+        assert_eq!(out.shape().dims()[0], 2, "verify step emits two rows");
+        assert_eq!(session.last_accepted_tokens(), 2, "verify step emits two rows");
+        // Force the authority to choose depth 0 for the next step.
+        {
+            let mut ctrl = wrapper.depth_tuner.lock().unwrap_or_else(|e| e.into_inner());
+            *ctrl = DepthController::Adaptive(AdaptiveDepthBandit::new(AdaptiveDepthConfig {
+                window: 8,
+                explore_interval: 0,
+                hysteresis: 0.0,
+                ..AdaptiveDepthConfig::default()
+            }));
+            for _ in 0..8 {
+                ctrl.record(1, 0, 14.0);
+            }
+            assert_eq!(ctrl.choose(1), 0, "sustained rejection must choose depth 0");
+        }
+        let out = wrapper.forward(&mut *session, &flat_t(&[3.0]), &flat_t(&[2.0]), &[]).expect("step 3");
+        assert_eq!(out.shape().dims()[0], 1, "a plain step returns one row");
+        assert_eq!(
+            session.last_accepted_tokens(),
+            1,
+            "plain step must publish ONE emitted row, not the stale verify count"
+        );
     }
 }
