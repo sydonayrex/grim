@@ -321,6 +321,13 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
             } else {
                 argmax(&row)
             };
+            if std::env::var_os("SOAK_DEBUG").is_some() {
+                eprintln!(
+                    "[soak] fed={last} pos={} n_new={n_new} emitted={emitted:?} push={tok} rp={}",
+                    pos_next.saturating_sub(n_new as u32),
+                    session.repeat_penalty()
+                );
+            }
             trace.margins.push(top2_margin(&row));
             trace.tokens.push(tok);
             trace.accepted_at_token.push(accepted);
