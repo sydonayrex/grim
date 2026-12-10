@@ -3820,4 +3820,188 @@ mod tests {
         assert!(!SpeculativeCausalLm::apply_tree_ranking(&mut untouched, 2, false));
         assert_eq!(untouched.tokens, vec![2, 2]);
     }
+
+    // ── Stage 0.1: wrapper-level stream gate ─────────────────────────────────
+    //
+    // The wrapper must emit exactly the plain-decode token stream no matter what
+    // the draft does (accepted or rejected). The mock target's row j argmax is
+    // `(tok_j + pos_j) % vocab`, so a wrong token OR position shows up as a
+    // different stream; the mock MTP drafts the perfect token (offset 0) or a
+    // deliberately wrong one (offset 3).
+
+    const GATE_VOCAB: usize = 8;
+    const GATE_HIDDEN: usize = 16;
+
+    fn gate_cfg() -> grim_models_transformer::LlamaConfig {
+        grim_models_transformer::LlamaConfig {
+            vocab_size: GATE_VOCAB,
+            hidden_size: GATE_HIDDEN,
+            num_heads: 2,
+            num_kv_heads: 2,
+            head_dim: 8,
+            intermediate_size: 32,
+            num_layers: 1,
+            rope_theta: 10000.0,
+            max_seq_len: 256,
+            rms_norm_eps: 1e-5,
+            partial_rotary_factor: 1.0,
+            yarn: None,
+            ..Default::default()
+        }
+    }
+
+    fn flat_t(vals: &[f32]) -> Tensor {
+        grim_backend_cpu::cpu_tensor(vals.to_vec(), Shape::new(vec![vals.len()]))
+    }
+
+    fn argmax_row(row: &[f32]) -> u32 {
+        let mut best = 0usize;
+        for (i, &v) in row.iter().enumerate() {
+            if v > row[best] {
+                best = i;
+            }
+        }
+        best as u32
+    }
+
+    /// Deterministic target: row j's argmax is `(tok_j + pos_j) % vocab`.
+    /// Doubles as the mock MTP (it drafts the argmax of the base row, plus
+    /// `draft_offset`).
+    struct PosModel {
+        cfg: grim_models_transformer::LlamaConfig,
+        device: Device,
+        draft_offset: usize,
+    }
+
+    impl PosModel {
+        fn new(cfg: grim_models_transformer::LlamaConfig, draft_offset: usize) -> Self {
+            Self { cfg, device: Device::Cpu, draft_offset }
+        }
+    }
+
+    impl Model for PosModel {
+        fn config(&self) -> &dyn ModelConfig {
+            &self.cfg
+        }
+        fn device(&self) -> &Device {
+            &self.device
+        }
+        fn param_arith(&self) -> ArithType {
+            ArithType::F32
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl CausalLm for PosModel {
+        fn new_session(&self) -> Box<dyn SessionT> {
+            Box::new(Inner::new(self.device.clone()))
+        }
+        fn forward(
+            &self,
+            session: &mut dyn SessionT,
+            input_ids: &Tensor,
+            positions: &Tensor,
+            _adapters: &[AdapterHandle],
+        ) -> Result<Tensor> {
+            let toks = input_ids.to_vec_f32()?;
+            let pos = positions.to_vec_f32()?;
+            let v = self.cfg.vocab_size;
+            let mut rows = vec![0.0f32; toks.len() * v];
+            for j in 0..toks.len() {
+                let next = ((toks[j] as usize) + (pos.get(j).copied().unwrap_or(0.0) as usize)) % v;
+                rows[j * v + next] = 1.0;
+            }
+            session.set_last_hidden_state(grim_backend_cpu::cpu_tensor(
+                vec![0.5f32; toks.len() * self.cfg.hidden_size],
+                Shape::new(vec![1, toks.len(), self.cfg.hidden_size]),
+            ));
+            // Same position contract as Qwen35::forward: the mirror advances
+            // by the number of processed tokens, after the rows are computed.
+            session.advance_pos(toks.len());
+            Ok(grim_backend_cpu::cpu_tensor(rows, Shape::new(vec![toks.len(), v])))
+        }
+    }
+
+    impl crate::native_mtp::NativeMtp for PosModel {
+        fn as_causal_lm(&self) -> &dyn CausalLm {
+            self
+        }
+        fn mtp_depth(&self) -> usize {
+            1
+        }
+        fn predict_multi(
+            &self,
+            _session: &mut dyn SessionT,
+            _input_ids: &Tensor,
+            _positions: &Tensor,
+        ) -> Result<DraftBlock> {
+            Err(Error::Unimplemented("mock mtp: predict_multi".into()))
+        }
+        fn predict_multi_after_forward(
+            &self,
+            _session: &mut dyn SessionT,
+            _input_ids: &Tensor,
+            _positions: &Tensor,
+            base_logits: &Tensor,
+        ) -> Result<DraftBlock> {
+            let v = self.cfg.vocab_size;
+            let flat = base_logits.to_vec_f32()?;
+            let last = &flat[flat.len().saturating_sub(v)..];
+            let tok = ((argmax_row(last) as usize + self.draft_offset) % v) as u32;
+            Ok(DraftBlock {
+                tokens: vec![tok],
+                base_logits: grim_backend_cpu::cpu_tensor(vec![0.0; v], Shape::new(vec![1, v])),
+                confidence: vec![1.0],
+                point_mass: true,
+            })
+        }
+    }
+
+    /// Greedy decode `n` tokens, consuming `last_accepted_tokens` logits rows
+    /// per forward (the wrapper's emission contract).
+    fn decode_stream(model: &dyn CausalLm, n: usize) -> Vec<u32> {
+        let mut session = model.new_session();
+        session.set_sampling_greedy(true);
+        let mut toks = vec![1u32];
+        let mut pos = 0u32;
+        while toks.len() < n {
+            let t = *toks.last().unwrap();
+            let out = model
+                .forward(&mut *session, &flat_t(&[t as f32]), &flat_t(&[pos as f32]), &[])
+                .expect("forward");
+            let flat = out.to_vec_f32().expect("read");
+            let rows = flat.len() / GATE_VOCAB;
+            let n_new = session.last_accepted_tokens().max(1);
+            for j in 0..n_new {
+                if toks.len() >= n {
+                    break;
+                }
+                let row = if j < rows {
+                    &flat[j * GATE_VOCAB..(j + 1) * GATE_VOCAB]
+                } else {
+                    &flat[flat.len() - GATE_VOCAB..]
+                };
+                toks.push(argmax_row(row));
+            }
+            pos += n_new as u32;
+        }
+        toks
+    }
+
+    #[test]
+    fn mtp_stream_equals_plain_stream_for_good_and_bad_drafts() {
+        for offset in [0usize, 3] {
+            let cfg = gate_cfg();
+            let plain = PosModel::new(cfg.clone(), 0);
+            let want = decode_stream(&plain, 16);
+            let mtp: Arc<dyn crate::native_mtp::NativeMtp> =
+                Arc::new(PosModel::new(cfg.clone(), offset));
+            let wrapper =
+                SpeculativeCausalLm::with_native_mtp(Box::new(PosModel::new(cfg, offset)), mtp);
+            let got = decode_stream(&wrapper, 16);
+            assert_eq!(got, want, "offset {offset}: wrapper stream != plain stream");
+        }
+    }
 }
