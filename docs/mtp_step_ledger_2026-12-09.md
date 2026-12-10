@@ -200,3 +200,14 @@ is a host-side POINTER SWAP (`end_spec_state(false)`), not a device copy, and th
 accepted rows are applied by `grim_gdn_commit_{ssm,conv}_n`. The only device
 copy is live -> mirror at window start (a few MB), which the deferred scheme
 cannot remove either. Verdict: idea subsumed; no code change.
+
+## Am-3 deferred: block verification needs the paper's Algorithm 2
+
+Attempted an exact joint block verifier. The direct construction (cumulative
+segments of residual mass and accepted prefix, one uniform) is exact only for a
+point-mass draft (already covered by `point_mass_verify`): for a general q the
+per-draw weights do not telescope to the target marginal. The published scheme
+uses prefix weights h_i = S_i/(S_i + 1 - p_i) and weighted residuals; deriving
+that from memory produced an unproven sampler, which was reverted rather than
+shipped. Next step: implement Sun et al. Algorithm 2 from the paper itself and
+gate it on the same 200k-draw marginal test as point_mass_verify.
