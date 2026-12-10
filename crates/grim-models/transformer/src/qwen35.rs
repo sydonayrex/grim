@@ -3643,6 +3643,13 @@ impl SessionT for Qwen35Session {
     fn set_model_state(&mut self, state: Box<dyn std::any::Any + Send>) { self.inner.set_model_state(state) }
     fn request_rng(&self) -> Option<&grim_core::rng::SimpleRng> { self.inner.request_rng() }
     fn request_rng_mut(&mut self) -> Option<&mut grim_core::rng::SimpleRng> { self.inner.request_rng_mut() }
+    // The speculative wrapper reads this stream to apply the sampler's repeat
+    // penalty on the rows it serves; the trait defaults are a no-op/empty, so
+    // without the delegation the wrapper's penalty history was always empty and
+    // the penalty silently did nothing there (measured: rp=1.1 arm, token 2).
+    fn generated_history(&self) -> &[u32] { self.inner.generated_history() }
+    fn push_generated(&mut self, tok: u32) { self.inner.push_generated(tok) }
+    fn clear_generated_history(&mut self) { self.inner.clear_generated_history() }
     fn live_gpu_utilization(&self) -> f32 { self.inner.live_gpu_utilization() }
     fn batch_pressure(&self) -> usize { self.inner.batch_pressure() }
     fn last_accepted_tokens(&self) -> usize { self.inner.last_accepted_tokens() }
@@ -10859,6 +10866,22 @@ mod tests {
         s.advance_pos(5);
         s.set_pos(2);
         assert_eq!(s.current_pos(), 2, "set_pos must not be the trait no-op");
+    }
+
+    /// The speculative wrapper applies the repeat penalty from this stream.
+    /// Trait defaults are empty/no-op, so a missing delegation makes the
+    /// wrapper's penalty a silent no-op (rp=1.1 soak diverged at token 2).
+    /// Mutation: delete the delegations -> history stays empty -> RED.
+    #[test]
+    fn qwen35_session_forwards_generated_history() {
+        use grim_core::session::{Inner, SessionT};
+        let inner = Inner::new(Device::Cpu);
+        let mut s = Qwen35Session::new(inner, Vec::new());
+        s.push_generated(7);
+        s.push_generated(9);
+        assert_eq!(s.generated_history(), &[7, 9]);
+        s.clear_generated_history();
+        assert!(s.generated_history().is_empty());
     }
 
     /// WI-0a: the fused Q4_K gate+up path is decode-only, and nothing said so.
