@@ -661,3 +661,24 @@ regression tests.
   eager path does not capture. On the default Q8_1 arena the f32-only row
   variance disappears: ctx 505 output hash equals plain exactly and MTP runs
   1.14x (median of 3) instead of 0.86x.
+
+## 2026-12-10 (later): repeat-penalty history was empty; Q8_1 row variance remains
+
+`Qwen35Session` also failed to forward `push_generated`/`generated_history`
+(trait defaults: no-op/empty), so the wrapper's repeat-penalty history was
+always empty. With rp=1.1 the wrapper's penalty was a silent no-op while the
+plain arm applied it: 25/25 runs diverged at token 2 (ref 198 vs 271). After
+the delegation fix the rp arm is 6/25, all the same near-tie class as below.
+
+The remaining rp flips and the 123 near-tie flips in the 500-run Q8_1 soak
+share one signature and one set of exclusions (all measured on
+Qwen3.5-27B-MTP, 24 tokens):
+- literal M=1 rows (`GRIM_MTP_ROWWISE_BLOCK=1`): 0 divergences;
+- row-wise GDN scan/conv/alpha/head/out_proj: still flips;
+- per-row quant GEMV incl. Q4_K (`GRIM_MTP_WINDOW_MULTI=0`): still flips;
+- deterministic attention split count: still flips;
+- **K8V4 KV: 0 divergences over 100 runs** (the same prompts included).
+So the residual is in the Q8_1 M-row attention kernel's row handling - the
+one op in the window with no exact per-row switch. It is a near-tie class
+(reference margin < 0.05 in every Q8_1 record), not a state bug: 0 HARD
+divergences over 500 runs.
