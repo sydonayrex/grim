@@ -228,3 +228,16 @@ shape: the shared kernel fixes Q6_K ffn_down (1.455 -> 1.095) and attn_qkv Q6K
 (1.379 -> 1.160), while the Q4_K majority (~1.29 over 10.6 GiB), the Q6_K head
 (1.99) and ssm_out Q5K (1.75) are unchanged. Top targets by wasted bytes:
 Q4_K multi-row (≈3 GiB/window), the head, ssm_out.
+
+### Q4_K target refined: the multi kernel is already the only arm
+
+`dot_gemv.rs:4381-4391`: for m=2..8, k%256==0, gfx12, Q4_K dispatches
+UNCONDITIONALLY to `grim_dot4_q4k_q81_gemv_4row_u4_multi` (kernel at
+`kernels/dot_gemv.rs:7704`). `GRIM_MTP_WINDOW_SHARED` has no Q4_K branch, which
+is why the bench's shared arm matched the current one on Q4_K within noise.
+So the 1.29 is that kernel's own m=2 cost: the next gain is real kernel
+optimization (a 2-row specialization of the 4-row wave layout), not a wiring
+change. Q6_K ffn_down (1.455 -> 1.095) already shows what sharing buys.
+
+Not done in this session: the 2-row specialization is a new kernel with
+bitwise parity requirements (mtp_window_kernel_parity), not a dispatch edit.
