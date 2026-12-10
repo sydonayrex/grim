@@ -59,3 +59,24 @@ Differences that follow:
 - Run the verify window in speculative slots so rejected rows never touch live state (plan
   north star; grim today relies on restore).
 - Carry explicit per-row positions in the commit (strata) rather than a session mirror.
+
+## paiton-vllm-plugin (added on request)
+
+`_vendor/qwen38/compat/overlays/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`
+(vLLM's GDN spec-decode path, 2083 lines):
+
+- Requests carry state slots (`spec_state_indices_tensor`); tokens are split into
+  spec and non-spec groups (`spec_token_indx` / `non_spec_token_indx`,
+  `spec_query_start_loc`).
+- The conv-state update is called with `num_accepted_tokens` and the spec query
+  start locations (line ~1454-1467), and the SSM recurrent update gets
+  `initial_state=ssm_state, ssm_state_indices=spec_state_indices_tensor,
+  num_accepted_tokens=num_accepted_tokens` (lines ~1575-1582, repeated for the
+  fused/decode variants at ~1837/~1876).
+- Meaning: the state kernels apply exactly the accepted rows to the live state.
+  Rejected rows are never applied; there is nothing to roll back.
+
+So the invariant holds for all four references (strata commit graph, basalt
+gdn_commit_layers, radiance anchor replay, paiton/vLLM num_accepted_tokens):
+accepted rows only, applied at the state update itself. grim is the outlier:
+its window writes all rows into live state and recovers by snapshot+replay.
