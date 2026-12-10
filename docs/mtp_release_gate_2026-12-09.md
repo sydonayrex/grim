@@ -150,7 +150,7 @@ stays off.
 | 2 | 500-run greedy soak | **FAIL** - rp!=1 arm diverges (S3.3); f32 and Q8 arms are clean over 25 runs each (S3.1/S3.2); EOS-in-window 3/3 (S3.4); full count not run |
 | 3 | Q8/K8V4 KV arm | **PASS over 25 runs** (S3.2, 0 divergences) - count is the owner's |
 | 4 | Decode tok/s, no ctx below 1.0 | **FAIL** - ctx 512: 5.17 vs 9.16 tok/s = 0.56x (S3.5); ctx 4096 MTP-on OOM (S3.6) |
-| 5 | TTFT regression <= 2% | BLOCKED (ctx 4096 MTP-on OOM; ctx 512 not yet compared) |
+| 5 | TTFT regression <= 2% | **FAIL** - ctx 512: 3293.7 -> 3659.0 ms = +11.1% (S3.7); ctx 4096 MTP-on OOM |
 | 6 | Sampled T=0.7 not slower | BLOCKED (no measurement) |
 | 7 | Rollback restores baseline | BLOCKED (no baseline JSON) |
 
