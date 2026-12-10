@@ -460,3 +460,18 @@ JIT key of the actual 2-row window launch - the cold cost is not entry module
 load but the window's own first-launch compilation/autotune.
 Reverted (no evidence for a default change). A real fix would prewarm with the
 window's exact dims, or run one throwaway 2-row MTP step at load.
+
+## Cold first window fixed by a real 2-row warmup at load
+
+`grim bench` never warmed the 2-row window (run/serve already run a [1,2]
+forward after wrapping). Adding one throwaway 2-row forward at model load:
+
+| arm | TTFT before | TTFT after | decode@12tok after |
+|---|---|---|---|
+| MTP + plane | 1230 ms | **461 ms** | 9.51 tok/s |
+| plain | 968 ms | **349 ms** | 10.32 tok/s |
+
+The cold window was ~370 ms of the first forward (layer 0 alone 109.6 ms on
+its first launch, 1.2 ms steady). Entry-name prewarm did nothing; a real 2-row
+step with the window's own dims does. Remaining TTFT delta: MTP +32% vs plain
+(criterion 5 still FAIL, but the absolute regression is 111 ms, not 264 ms).
