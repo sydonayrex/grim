@@ -30,7 +30,10 @@ serde_json = "1"
 tokio = { version = "1", features = ["net", "rt", "time", "macros", "signal"] }
 tokio-util = { version = "0.7" }
 futures = "0.3"
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+# ring provider instead of aws-lc: a local inference server has no reason to
+# pull a second libcrypto (it shadowed system OpenSSL and broke CLI linking).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = "0.12"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
