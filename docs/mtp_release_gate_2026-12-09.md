@@ -149,7 +149,7 @@ stays off.
 | S3.11 | 25-run commit-plane soak RE-RUN after the Q4_K 2-row kernel (`mtp-q4k-2row`), one run per process | `GRIM_SPEC_COMMIT_PLANE=1 grim parity-soak --reference ref_runs/runNN.jsonl` x25 | **25/25 runs, 0 divergences** (matches S3.1; the kernel is bitwise so no change expected, now verified end-to-end) || 1 | Task 3 bitwise row gate | **FAIL** (strict test ignored: GDN ssm_out M=2; attention rows proven equal at the kernel level) |
 | 2 | 500-run greedy soak | **FAIL** - rp!=1 arm diverges (S3.3); f32 and Q8 arms are clean over 25 runs each (S3.1/S3.2); EOS-in-window 3/3 (S3.4); full count not run |
 | 3 | Q8/K8V4 KV arm | **PASS over 25 runs** (S3.2, 0 divergences) - count is the owner's |
-| 4 | Decode tok/s, no ctx below 1.0 | **FAIL** - ctx 512: 5.17 vs 9.16 tok/s = 0.56x (S3.5); ctx 4096 MTP-on OOM (S3.6) |
+| 4 | Decode tok/s, no ctx below 1.0 | **FAIL** - CORRECTED metric (tokens, not forwards): ctx 6 13.68 vs 13.72 = 0.997x; ctx 512 10.43 vs 12.97 = 0.80x; ctx 4096 MTP-on OOM |
 | 5 | TTFT regression <= 2% | **FAIL** - ctx 512: 3293.7 -> 3659.0 ms = +11.1% (S3.7); ctx 4096 MTP-on OOM |
 | 6 | Sampled T=0.7 not slower | **FAIL** - 6.59 vs 9.41 tok/s = 0.70x (S3.9) |
 | 7 | Rollback restores baseline | **PASS** (S3.10) |
