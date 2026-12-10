@@ -37,6 +37,7 @@ pub async fn cmd_bench(
     port: u16,
     duration_secs: u64,
     prompts: &[String],
+    temperature: Option<f32>,
     output: Option<&str>,
 ) -> Result<()> {
     if mode == "serve" {
@@ -45,7 +46,7 @@ pub async fn cmd_bench(
     let (model, device_label) = load_bench_model(model_path)?;
     if mode == "decode" {
         let model = wrap_speculative(model);
-        return cmd_bench_decode(&*model, model_path, prompts, tokens, output);
+        return cmd_bench_decode(&*model, model_path, prompts, tokens, temperature, output);
     }
     let start = std::time::Instant::now();
 
@@ -347,6 +348,7 @@ fn cmd_bench_decode(
     model_path: Option<&str>,
     prompts: &[String],
     max_new: usize,
+    temperature: Option<f32>,
     output: Option<&str>,
 ) -> Result<()> {
     let tokenizer = match model_path {
@@ -361,7 +363,7 @@ fn cmd_bench_decode(
             .map(|p| parse_prompt_arg(p, tokenizer.as_ref()))
             .collect::<Result<Vec<_>>>()?
     };
-    let reports = crate::bench_decode::run_decode_bench(model, &prompt_ids, max_new)?;
+    let reports = crate::bench_decode::run_decode_bench(model, &prompt_ids, max_new, temperature)?;
     let json = serde_json::to_string_pretty(&reports)
         .map_err(|e| Error::Config(format!("decode bench: serialize report: {e}")))?;
     println!("{json}");
