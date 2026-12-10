@@ -411,3 +411,16 @@ Same binary (b4a78859 + this fix), 64 tokens, greedy, f32 KV:
 So MTP is at PARITY with plain decode (0.997x), not 2x slower - and TTFT is
 still +27%. Every earlier MTP speed row (S3.5, S3.9, the 0.52-0.70x range)
 must be re-run with the corrected metric.
+
+### Corrected speed rows (same binary + metric fix)
+
+64 tokens each, greedy, f32 KV:
+
+| ctx | plain tok/s | MTP+plane tok/s | ratio | TTFT plain -> MTP |
+|---|---|---|---|---|
+| 6 | 13.72 | 13.68 | 0.997 | 966 -> 1230 ms |
+| 512 | 12.97 | 10.43 | 0.80 | 3286 -> 3615 ms |
+
+Criterion 4 ("no ctx below 1.0") still fails at ctx 512 (0.80x), but the earlier
+0.52-0.70x range was a metric artifact. MTP loses more as context grows,
+consistent with the attention share of the window.
