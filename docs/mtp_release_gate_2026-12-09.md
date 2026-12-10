@@ -123,3 +123,11 @@ Owner-capped soak (25 runs x 24 tokens, greedy, f32 KV, Qwen3.5-27B-MTP,
 MTP off reference vs MTP on): **runs=25 divergences=0 near_tie=0 hard=0**.
 This is not the plan's 500-run criterion (0/25 only bounds the true rate at
 ~11% at 95%), but it is clean on the lossless path. GRIM_MTP stays off.
+
+## Update 4 (correction): varied-corpus soak is NOT clean
+
+The 25-run clean soak above used a single prompt repeated (deterministic = one
+sample). Over the default multi-prompt corpus the eager path gives
+`runs=25 divergences=17 near_tie=2 hard=15`. The graph-replay fix is still
+correct (it was strictly worse), but it does not close criterion 2. GRIM_MTP
+stays off.
