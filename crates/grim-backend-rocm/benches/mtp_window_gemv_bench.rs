@@ -247,3 +247,70 @@ fn mtp_window_gemv_ratios() {
     );
     eprintln!("[summary arm={arm}] covered GEMV bytes = {covered_bytes} ({:.2} GiB)", covered_bytes as f64 / (1u64 << 30) as f64);
 }
+
+/// The real 27B LM head (Q6_K, n=248320, k=5120) at m=1,2,4,8: which eager
+/// dispatch arm runs and what it costs. The head IS the answer token, so its
+/// errors are not diluted over layers; the gate keeps n >= 65536 out of the
+/// dot4 block at m > 1, so m=2..8 land on the 16-row WMMA tile while m=1 runs
+/// the f32act GEMV. This bench decides whether that routing needs changing
+/// (plan Stage 1.1).
+#[test]
+fn lm_head_27b_m_sweep() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU (GRIM_GPU_TEST=1)");
+        return;
+    };
+    let arm = arm_name();
+    eprintln!("[arm] {arm} (gpu_target={})", dev.gpu_target_str());
+    let mut seed = 0x5EED_0002u64;
+    let (k, n, qfmt) = (5120usize, 248320usize, QuantFormat::Q6K);
+
+    // Weight: 64 real rows packed once, repeated to n rows.
+    let tile_rows = 64usize;
+    let w: Vec<f32> = (0..tile_rows * k).map(|_| rand_f32(&mut seed) * 0.1).collect();
+    let tile = pack(qfmt, &w);
+    let row_bytes = tile.len() / tile_rows;
+    let mut b = Vec::with_capacity(row_bytes * n);
+    for _ in 0..n / tile_rows {
+        b.extend_from_slice(&tile);
+    }
+    b.extend_from_slice(&tile[..row_bytes * (n % tile_rows)]);
+    let q_dtype = DType { arith: ArithType::F32, storage: Storage::from(qfmt) };
+    let b_dev = MemoryOps::from_cpu_bytes(&dev, &b, &Shape::new(vec![b.len()]), q_dtype)
+        .expect("upload head");
+
+    let a_rows: Vec<f32> = (0..8 * k).map(|_| rand_f32(&mut seed)).collect();
+    let mut t1 = f64::INFINITY;
+    let mut results = Vec::new();
+    for m in [1usize, 2, 4, 8] {
+        let a = CoreTensorOps::from_cpu(&dev, &a_rows[..m * k], &Shape::new(vec![m, k]), DType::F32)
+            .expect("a");
+        // Warmup (also fills the Q8_1/f16 act caches for this m).
+        let (o, h) = dev
+            .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+            .expect("warmup");
+        h.synchronize().expect("sync");
+        drop(o);
+        dev.synchronize();
+        let t_once = time_calls(&dev, b_dev.as_ref(), a.as_ref(), qfmt, m, n, 1);
+        let reps = ((0.03 / t_once.max(1e-9)) as usize)
+            .clamp(3, 200)
+            .min((128e6 / (n * 4) as f64) as usize);
+        let mut t = f64::INFINITY;
+        for _ in 0..3 {
+            t = t.min(time_calls(&dev, b_dev.as_ref(), a.as_ref(), qfmt, m, n, reps));
+        }
+        if m == 1 {
+            t1 = t;
+        }
+        results.push((m, t));
+    }
+    for (m, t) in results {
+        eprintln!(
+            "[head27b] {arm} m={m} {:>9.1}us ratio_vs_m1={:.3}",
+            t * 1e6,
+            t / t1
+        );
+    }
+}

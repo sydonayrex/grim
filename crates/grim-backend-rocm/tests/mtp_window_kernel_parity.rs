@@ -318,6 +318,32 @@ fn q6k_m_equals_two_bitwise_matches_two_single_rows() {
     assert!(bit_equal(&a0, &c_a), "Q6K m=2 rowA != m=1");
 }
 
+/// The LM head (n >= 65536) must enter the same bitwise per-row window at
+/// m=2 as the body does. Regression for the dispatch gate that used to send
+/// m>1 head rows to the 16-row WMMA tile (measured 9.8-10x an m=1 head at the
+/// 27B head shape, benches/mtp_window_gemv_bench.rs::lm_head_27b_m_sweep).
+#[test]
+fn q6k_head_m_equals_two_bitwise_matches_two_single_rows() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    // n = 65536 is the smallest LM-head width (kquant_dot4_ok_for is n < 65536);
+    // k = 5120 is the 27B head's inner dim.
+    let n = 65536usize;
+    let k = 5120usize;
+    let mut seed = 0x678Au64;
+    let a_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
+    let b_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let q6k = grim_quant::quant_q6k(&b_f32).expect("q6k");
+    let (a0, b0, c_a, c_b) =
+        run_case(&dev, "q6k_head", QuantFormat::Q6K, &q6k, &a_row, &b_row, n, k);
+    assert!(bit_equal(&a0, &c_a), "Q6K head m=2 rowA != m=1");
+    assert!(bit_equal(&b0, &c_b), "Q6K head m=2 rowB != m=1");
+}
+
 #[test]
 fn f32_matmul_batch_two_bitwise_matches_batch_one() {
     let _lock = take_gpu_test_lock_logged();
