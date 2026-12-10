@@ -209,6 +209,17 @@ fn stats_delta(before: &SpecStats, after: &SpecStats) -> (Option<f64>, Vec<f64>)
     (mean, rates)
 }
 
+/// TOKENS per second, not forwards per second: a speculative forward emits
+/// `last_accepted_tokens` tokens, so counting forwards under-reports MTP
+/// (1 forward = 1 token only for plain decode).
+pub fn tokens_per_sec(generated: usize, step_secs: f64) -> f64 {
+    if step_secs > 0.0 {
+        generated as f64 / step_secs
+    } else {
+        0.0
+    }
+}
+
 /// Greedy decode `max_new` tokens for each prompt and report per-prompt timings
 /// plus the spec-stats delta. `max_new == 0` returns a zero report without
 /// touching the model.
@@ -334,11 +345,7 @@ pub fn run_decode_bench(
             (None, Vec::new())
         };
         let step_secs: f64 = step_ms.iter().sum::<f64>() / 1000.0;
-        let decode_tok_s = if step_secs > 0.0 {
-            step_ms.len() as f64 / step_secs
-        } else {
-            0.0
-        };
+        let decode_tok_s = tokens_per_sec(out.len().saturating_sub(1), step_secs);
         let (step_ms_p50, step_ms_p95) = percentiles(step_ms);
         let ledger = grim_speculative::hooks::ledger::LedgerSummary::from_samples(
             &grim_speculative::hooks::ledger::drain(),
@@ -361,4 +368,19 @@ pub fn run_decode_bench(
         });
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tok_rate_tests {
+    use super::tokens_per_sec;
+
+    /// A forward that emits two tokens must report twice the forward rate.
+    #[test]
+    fn token_rate_counts_tokens_not_forwards() {
+        // 10 forwards in 1 s, 2 tokens each = 20 tokens/s (not 10).
+        assert!((tokens_per_sec(20, 1.0) - 20.0).abs() < 1e-12);
+        // Plain decode: 1 token per forward.
+        assert!((tokens_per_sec(10, 1.0) - 10.0).abs() < 1e-12);
+        assert_eq!(tokens_per_sec(5, 0.0), 0.0);
+    }
 }
