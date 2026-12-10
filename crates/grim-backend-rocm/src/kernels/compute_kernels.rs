@@ -2531,7 +2531,12 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
     const float* dt_bias, const float* ssm_a,
     float* S, float* acc,
     int idx, int num_v, int num_k, int head_dim, float eps,
-    float* S_out = nullptr
+    float* S_out = nullptr,
+    // Optional per-row window rows for the off-graph commit plane
+    // (grim_gdn_commit_ssm_n): normalised k [num_k, head_dim], raw silu(v)
+    // [num_v, head_dim], decay [num_v], beta [num_v]. Null = not recorded.
+    float* nk_out = nullptr, float* v_out = nullptr,
+    float* decay_out = nullptr, float* beta_out = nullptr
 ) {
     int h = idx / head_dim;
     int j = idx - h * head_dim;
@@ -2550,6 +2555,9 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
     float gate = kda_softplus_dev(alpha[h] + dt_bias[h]) * ssm_a[h];
     float beta_val = 1.0f / (1.0f + expf(-beta[h]));
     float decay = expf(gate);
+    if (decay_out && j == 0) decay_out[h] = decay;
+    if (beta_out && j == 0) beta_out[h] = beta_val;
+    if (v_out) v_out[h * head_dim + j] = kda_silu_dev(v_raw[j]);
 
     // build_gdn_l2_norm on both k and q, per head.
     //
@@ -2635,6 +2643,12 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
         const float nq1 = (qden > 0.0f) ? q1 / qden : q1;
         const float nq2 = (qden > 0.0f) ? q2 / qden : q2;
         const float nq3 = (qden > 0.0f) ? q3 / qden : q3;
+        if (nk_out && j == 0 && h < num_k) {
+            nk_out[h * head_dim + i] = nk0;
+            nk_out[h * head_dim + i + 1] = nk1;
+            nk_out[h * head_dim + i + 2] = nk2;
+            nk_out[h * head_dim + i + 3] = nk3;
+        }
         const float s0 = decay * s_row[i] + nk0 * delta;
         const float s1 = decay * s_row[i + 1] + nk1 * delta;
         const float s2 = decay * s_row[i + 2] + nk2 * delta;
@@ -2652,6 +2666,7 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
         float kk = (kden > 0.0f) ? kda_silu_dev(k_raw[i]) / kden : kda_silu_dev(k_raw[i]);
         float qq = (qden > 0.0f) ? kda_silu_dev(q_raw[i]) / qden : kda_silu_dev(q_raw[i]);
         float s = decay * s_row[i] + kk * delta;
+        if (nk_out && j == 0 && h < num_k) nk_out[h * head_dim + i] = kk;
         s_row_out[i] = s;
         a += qq * s;
     }
@@ -2667,13 +2682,14 @@ extern "C" __global__ void grim_kda_gated_delta_rule_batched(
     const float* conv_out, const float* alpha, const float* beta,
     const float* dt_bias, const float* ssm_a,
     float* S, float* acc,
-    int num_v, int num_k, int head_dim, float eps
+    int num_v, int num_k, int head_dim, float eps,
+    float* nk_out, float* v_out, float* decay_out, float* beta_out
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= num_v * head_dim) return;
     kda_delta_rule_batched_dev(
         conv_out, alpha, beta, dt_bias, ssm_a, S, acc,
-        idx, num_v, num_k, head_dim, eps
+        idx, num_v, num_k, head_dim, eps, nullptr, nk_out, v_out, decay_out, beta_out
     );
 }
 
