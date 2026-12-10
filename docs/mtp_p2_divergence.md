@@ -593,3 +593,11 @@ Write the wrapper-level stream gate on the synthetic Qwen35
 (`tests/common/qwen35_synth.rs` + `Qwen35MtpAdapter` + `SpeculativeCausalLm`):
 many short prompts, greedy, assert MTP-on stream == MTP-off stream; then fix
 finding 1 and re-run. That reproduces the 27B failure on a fast, cheap model.
+
+### Audit finding 1 refinement (after the strata/basalt/radiance comparison)
+
+strata documents the vLLM nextn-cell convention: cell i pairs the trunk residual at
+position i with the token at i+1, at rope position i, and predicts token i+2. Under that
+convention `bonus_pos = positions.last()` (grim's `predict_multi_after_forward`) is the
+correct form, so the suspect is `enqueue_chained_draft`'s `+1`, not the 1-pass re-draft.
+The comparison is docs/mtp_bookkeeping_comparison_2026-12-09.md.
