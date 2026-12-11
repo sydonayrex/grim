@@ -2535,10 +2535,15 @@ impl SpeculativeCausalLm {
                             for c in caches.iter_mut() {
                                 c.end_spec_state(false);
                             }
-                            for c in caches.iter() {
+                            let mut skip_logged = false;
+                            for (li, c) in caches.iter().enumerate() {
                                 let (Some(ssm), Some(conv)) =
                                     (c.ssm_state_dev.as_ref(), c.conv_state_dev.as_ref())
                                 else {
+                                    if !skip_logged && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                                        eprintln!("[plane-skip] layer={li} ssm={} conv={}", c.ssm_state_dev.is_some(), c.conv_state_dev.is_some());
+                                        skip_logged = true;
+                                    }
                                     continue;
                                 };
                                 let (Some(nkb), Some(vb), Some(db), Some(bb), Some(qb)) = (
@@ -2548,6 +2553,10 @@ impl SpeculativeCausalLm {
                                     c.beta_win.as_ref(),
                                     c.qkv_win.as_ref(),
                                 ) else {
+                                    if !skip_logged && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                                        eprintln!("[plane-skip] layer={li} nk={} v={} decay={} beta={} qkv={}", c.nk_win.is_some(), c.v_win.is_some(), c.decay_win.is_some(), c.beta_win.is_some(), c.qkv_win.is_some());
+                                        skip_logged = true;
+                                    }
                                     continue;
                                 };
                                 let sd = ssm.shape().dims();
