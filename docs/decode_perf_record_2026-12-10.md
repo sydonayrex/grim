@@ -30,3 +30,36 @@ than depth 1 (the ledger: 3.73 vs 4.86 tok/s) because the third verify row costs
 sequential GDN/attention work, and the Q8_1 M-row attention residual keeps the
 2-row window on per-row attention launches. That is the documented verify cost
 wall (`docs/mtp_step_ledger_2026-12-09.md`), not a regression in plain decode.
+
+## Correction: >30 tok/s WAS reached (prior session, verified)
+
+The owner was right. Session "Qwen3.8-27B MTP Performance Optimization Review"
+(2026-11-20, `sess_9e142a53`) records, on `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp`:
+
+- persistent nextn KV cache: decode 29.7 -> **30.7-30.9 tok/s**
+  (33.63 -> 32.36-32.52 ms/tok, acceptance 44.1% -> 49.0%)
+- kernel fusions (dual RMSNorm+Q8_1, silu_mul_quant, KDA norm+gate, split-2D):
+  **30.4-30.8 tok/s**
+- snapshot table: MTP depth 1, M=2, 20-token prompt: TTFT 956 ms,
+  **29.3-29.6 tok/s**, 33.82-34.19 ms/tok
+- a later session's note: depth 2 at 3.9k = **32.3 tok/s**
+
+## Today vs that record (same run path, same box)
+
+| | prior (Nov) | today |
+|---|---|---|
+| model | Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp | Qwen3.5-27B-MTP-Q4_K_M |
+| tok/s | 29.3-30.9 (32.3 at D2) | **17.4-17.9** |
+| ms/step | ~50 | **94** |
+| tok/step | 1.49 | 1.63-1.68 |
+
+Controls run today: ctx is not the variable (short prompt 17.9 vs 4k 17.4),
+and today's row-wise defaults are not either (`GRIM_KDA_ROWWISE_ATTN=0
+GRIM_KDA_ROWWISE_OUT_PROJ=0` = 17.3 tok/s, identical).
+
+So the verify step costs ~1.9x what it did in November for the same
+2-row window. Part is the checkpoint (Q4_K_M ~4.5 bpw vs IQ3_S ~3.5 bpw,
+~1.3x weight bytes); the rest is a real per-step regression that has to be
+bisected across the commits since 2026-11-20 (graph path, verify kernels,
+wrapper bookkeeping). That bisect is the next task, not something this
+record can conclude.
