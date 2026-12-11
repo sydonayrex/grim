@@ -6331,9 +6331,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q4k_q81_gemv_rows_r2(
                 if (r1_valid) pos1 = grim_sdot4(a4_1[w], (int)nib, pos1);
             }
             if (sb_valid) {
-                facc0[j] += d * (float)sc * ((float)pos0 * d_a0) - dmin * (float)m * sum_a0;
+                facc0[j] += d_a0 * (d * (float)sc) * (float)pos0 - sum_a0 * (dmin * (float)m);
                 if (r1_valid) {
-                    facc1[j] += d * (float)sc * ((float)pos1 * d_a1) - dmin * (float)m * sum_a1;
+                    facc1[j] += d_a1 * (d * (float)sc) * (float)pos1 - sum_a1 * (dmin * (float)m);
                 }
             }
         }
@@ -6489,10 +6489,10 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q4k_q81_gemv_rows_r4(
                 if (r3_valid) pos3 = grim_sdot4(a4_3[w], (int)nib, pos3);
             }
             if (sb_valid) {
-                facc0[j] += d * (float)sc * ((float)pos0 * d_a0) - dmin * (float)m * sum_a0;
-                if (r1_valid) facc1[j] += d * (float)sc * ((float)pos1 * d_a1) - dmin * (float)m * sum_a1;
-                if (r2_valid) facc2[j] += d * (float)sc * ((float)pos2 * d_a2) - dmin * (float)m * sum_a2;
-                if (r3_valid) facc3[j] += d * (float)sc * ((float)pos3 * d_a3) - dmin * (float)m * sum_a3;
+                facc0[j] += d_a0 * (d * (float)sc) * (float)pos0 - sum_a0 * (dmin * (float)m);
+                if (r1_valid) facc1[j] += d_a1 * (d * (float)sc) * (float)pos1 - sum_a1 * (dmin * (float)m);
+                if (r2_valid) facc2[j] += d_a2 * (d * (float)sc) * (float)pos2 - sum_a2 * (dmin * (float)m);
+                if (r3_valid) facc3[j] += d_a3 * (d * (float)sc) * (float)pos3 - sum_a3 * (dmin * (float)m);
             }
         }
     }
@@ -9014,9 +9014,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q5k_q81_gemv_rows_r2(
                 if (r1_valid) pos1 = grim_sdot4(a4_1[w], qval, pos1);
             }
             if (sb_valid) {
-                facc0[j] += d * (float)sc * ((float)pos0 * d_a0) - dmin * (float)m * sum_a0;
+                facc0[j] += d_a0 * (d * (float)sc) * (float)pos0 - sum_a0 * (dmin * (float)m);
                 if (r1_valid) {
-                    facc1[j] += d * (float)sc * ((float)pos1 * d_a1) - dmin * (float)m * sum_a1;
+                    facc1[j] += d_a1 * (d * (float)sc) * (float)pos1 - sum_a1 * (dmin * (float)m);
                 }
             }
         }
@@ -9184,10 +9184,10 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q5k_q81_gemv_rows_r4(
                 if (r3_valid) pos3 = grim_sdot4(a4_3[w], qval, pos3);
             }
             if (sb_valid) {
-                facc0[j] += d * (float)sc * ((float)pos0 * d_a0) - dmin * (float)m * sum_a0;
-                if (r1_valid) facc1[j] += d * (float)sc * ((float)pos1 * d_a1) - dmin * (float)m * sum_a1;
-                if (r2_valid) facc2[j] += d * (float)sc * ((float)pos2 * d_a2) - dmin * (float)m * sum_a2;
-                if (r3_valid) facc3[j] += d * (float)sc * ((float)pos3 * d_a3) - dmin * (float)m * sum_a3;
+                facc0[j] += d_a0 * (d * (float)sc) * (float)pos0 - sum_a0 * (dmin * (float)m);
+                if (r1_valid) facc1[j] += d_a1 * (d * (float)sc) * (float)pos1 - sum_a1 * (dmin * (float)m);
+                if (r2_valid) facc2[j] += d_a2 * (d * (float)sc) * (float)pos2 - sum_a2 * (dmin * (float)m);
+                if (r3_valid) facc3[j] += d_a3 * (d * (float)sc) * (float)pos3 - sum_a3 * (dmin * (float)m);
             }
         }
     }
