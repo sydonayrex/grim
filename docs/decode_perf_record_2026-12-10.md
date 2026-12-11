@@ -153,3 +153,17 @@ Measured: 105.63 ms/step, acceptance 0.69, 12.25 tok/s - worse than the default
 not record the commit-plane rows). The three-stage pipeline's launches and the
 different rounding cost more than the second rank-1 update. Reverted; the guard
 stays at seq_len >= 64 for prefill.
+
+## Depth 2 with a confidence gate (2026-12-11) - no gain, and an m=3 wiring gap found
+
+With GRIM_MTP_DRAFT_ITERS=2 the window is m=3. Attempts to make it pay:
+- GRIM_MTP_MIN_CONF=0.5/0.8 (only keep the second draft when it is confident):
+  the run at m=3 FAILS with "commit plane armed but no layer committed" - the
+  m=3 window does not record the commit plane's rows (n_committed = 0), a real
+  m>=3 wiring gap.
+- With GRIM_SPEC_COMMIT_PLANE=0 (so m=3 runs) and min_conf 0.8 at split 60,4:
+  108.79 ms/step, acceptance 0.83, 12.69 tok/s - worse than depth 1's 16.29.
+
+So depth 2 does not pay even with a confidence gate, and the commit plane is
+m=2-only today. Fixing the plane at m=3 is the prerequisite for any future
+depth-2 work.
