@@ -682,3 +682,11 @@ So the residual is in the Q8_1 M-row attention kernel's row handling - the
 one op in the window with no exact per-row switch. It is a near-tie class
 (reference margin < 0.05 in every Q8_1 record), not a state bug: 0 HARD
 divergences over 500 runs.
+
+## 2026-12-10: MTP now defaults the KV arena to K8V4
+
+Because the Q8_1 M-row residual is the last open class and K8V4 is exact over
+the plan's 500-run soak, `kv_arena_format_qwen` returns K8V4 when MTP is
+enabled and no KV format was chosen explicitly (see
+`mtp_kv_arena_default`). An explicit `GRIM_KV_ARENA` / `GRIM_KV_DTYPE` /
+`GRIM_F16_KV` still wins, and plain decode keeps Q8_1.
