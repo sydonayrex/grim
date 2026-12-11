@@ -123,3 +123,22 @@ acceptance 0.83 -> 0.80, and the 8-run K8V4 soak gives 1 HARD divergence
 (run 5, margin 0.074). Under the owner rule (speed first, gate quality) the
 0.5 ms does not justify a quality-gate failure, so the bitwise serial default
 stays and the collective kernel stays opt-in.
+
+## Why "resident state tile" cannot fix the GDN second row (analysis, 2026-12-11)
+
+The delta-rule state is 3.1 MB/layer. Keeping it resident across the 2-token
+window saves at most one global read + one write = 6.2 MB/layer; at rocm:1's
+~300 GB/s that is ~20 us/layer, ~1 ms over 48 layers. The measured second-row
+GDN cost is ~0.33 ms/layer (16 ms). So the resident-state redesign has a ~1 ms
+ceiling - it is NOT the lever.
+
+What the 16 ms actually is: per token the kernel runs a full
+pred -> delta -> update pass over the row (two dependent 128-element loops per
+thread), and the second token depends on the first's state - sequential
+serialization, not memory traffic.
+
+The promising form instead is the CHUNKED delta rule at T=2 (grim already has
+grim_gdn_chunk64_fwd for prefill): a 2x2 triangular solve computes both rows
+against one state pass (read once, write once) with different-but-exact
+rounding. Next concrete step: allow the chunked kernel at T=2 in the verify
+window and gate it (bitwise not required; soak is the quality gate).
