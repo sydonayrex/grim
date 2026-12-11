@@ -12,8 +12,8 @@ use grim_backend_rocm::RocmDevice;
 use grim_tensor::backend::MemoryOps as _;
 use grim_tensor::{CoreTensorOps, DType, Shape};
 
-const NUM_V: usize = 4;
-const NUM_K: usize = 2;
+const NUM_V: usize = 48;
+const NUM_K: usize = 16;
 const HD: usize = 128;
 
 fn rand_f32(seed: &mut u64) -> f32 {
@@ -82,16 +82,16 @@ fn scan_rows_replayed_by_commit_reproduce_the_scan_state_bitwise() {
     let acc = grim_backend_rocm::device::util::as_rocm(&*acc_b).expect("acc rocm");
     let out = grim_backend_rocm::device::util::as_rocm(&*out_b).expect("out rocm");
     let nk = dev
-        .alloc_storage(&Shape::new(vec![NUM_K * HD]), DType::F32)
+        .alloc_storage(&Shape::new(vec![2 * NUM_K * HD]), DType::F32)
         .expect("alloc nk");
     let vv = dev
-        .alloc_storage(&Shape::new(vec![NUM_V * HD]), DType::F32)
+        .alloc_storage(&Shape::new(vec![2 * NUM_V * HD]), DType::F32)
         .expect("alloc v");
     let dec = dev
-        .alloc_storage(&Shape::new(vec![NUM_V]), DType::F32)
+        .alloc_storage(&Shape::new(vec![2 * NUM_V]), DType::F32)
         .expect("alloc decay");
     let bw = dev
-        .alloc_storage(&Shape::new(vec![NUM_V]), DType::F32)
+        .alloc_storage(&Shape::new(vec![2 * NUM_V]), DType::F32)
         .expect("alloc beta");
 
     let conv_out_t = up(&dev, &conv_out);
@@ -103,6 +103,7 @@ fn scan_rows_replayed_by_commit_reproduce_the_scan_state_bitwise() {
     let z_t = up(&dev, &z);
 
     // 1. The eager batched scan, emitting its per-row window rows.
+    for _t in 0..2 {
     dev.kda_gated_delta_rule_batched_into_win(
         conv_out_t.as_ref(),
         alpha_t.as_ref(),
@@ -118,12 +119,13 @@ fn scan_rows_replayed_by_commit_reproduce_the_scan_state_bitwise() {
         NUM_K,
         HD,
         1e-6,
-        Some(KdaWindowRows { nk: &*nk, v: &*vv, decay: &*dec, beta: &*bw, row: 0 }),
+        Some(KdaWindowRows { nk: &*nk, v: &*vv, decay: &*dec, beta: &*bw, row: _t }),
     )
     .expect("scan with window rows");
+    }
 
     // 2. The commit kernel replaying exactly those rows on the same pre-state.
-    dev.gdn_commit_ssm_n(&*s_commit, &*nk, &*vv, &*dec, &*bw, NUM_V, NUM_K, 1)
+    dev.gdn_commit_ssm_n(&*s_commit, &*nk, &*vv, &*dec, &*bw, NUM_V, NUM_K, 2)
         .expect("commit replay");
     dev.synchronize();
 
