@@ -320,6 +320,70 @@ fn q6k_m_equals_two_bitwise_matches_two_single_rows() {
 
 /// Q4_K at m=2 must be bitwise per row, also through the 2-row specialization
 /// (`grim_dot4_q4k_q81_gemv_2row_u4`).
+/// Run `m` rows solo and as one window, print/return per-row bitwise equality.
+fn run_case_m(
+    dev: &RocmDevice,
+    label: &str,
+    qfmt: QuantFormat,
+    b_bytes: &[u8],
+    acts: &[Vec<f32>],
+    n: usize,
+    k: usize,
+) -> Vec<bool> {
+    let q_dtype = DType { arith: ArithType::F32, storage: Storage::from(qfmt) };
+    let b_dev = MemoryOps::from_cpu_bytes(dev, b_bytes, &Shape::new(vec![b_bytes.len()]), q_dtype)
+        .expect("upload weights");
+    let mut solo = Vec::new();
+    for row in acts {
+        let a_dev = CoreTensorOps::from_cpu(dev, row, &Shape::new(vec![1, k]), DType::F32)
+            .expect("upload act");
+        let (c, h) = dev
+            .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+            .expect("m=1");
+        h.synchronize().expect("sync");
+        solo.push(c.to_cpu_vec_f32().expect("d2h"));
+    }
+    let flat: Vec<f32> = acts.iter().flat_map(|r| r.iter().copied()).collect();
+    let m = acts.len();
+    let a_dev = CoreTensorOps::from_cpu(dev, &flat, &Shape::new(vec![m, k]), DType::F32)
+        .expect("upload m");
+    let (c, h) = dev
+        .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+        .expect("m-row");
+    h.synchronize().expect("sync");
+    let win = c.to_cpu_vec_f32().expect("d2h");
+    let mut eq = Vec::new();
+    for r in 0..m {
+        let same = bit_equal(&win[r * n..(r + 1) * n], &solo[r]);
+        let d = win[r * n..(r + 1) * n]
+            .iter()
+            .zip(&solo[r])
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        eprintln!("[{label}] m={m} row {r}: bitwise={same} (max {d:.3e})");
+        eq.push(same);
+    }
+    eq
+}
+
+#[test]
+fn q4k_rows_r4_bitwise_matches_four_single_rows() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k) = (256usize, 512usize);
+    let mut seed = 0x4243u64;
+    let acts: Vec<Vec<f32>> = (0..4).map(|_| (0..k).map(|_| rand_f32(&mut seed)).collect()).collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let q4k = grim_quant::quant_q4k(&b_f32).expect("q4k");
+    unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
+    let eq = run_case_m(&dev, "q4k_rows_r4", QuantFormat::Q4K, &q4k, &acts, n, k);
+    unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
+    assert!(eq.iter().all(|&e| e), "Q4_K rows_r4 m=4 rows not bitwise: {eq:?}");
+}
+
 #[test]
 fn q4k_m_equals_two_bitwise_matches_two_single_rows() {
     let _lock = take_gpu_test_lock_logged();
