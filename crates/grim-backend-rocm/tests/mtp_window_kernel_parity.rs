@@ -975,6 +975,123 @@ fn head_argmax_chain_matches_host_argmax() {
     }
 }
 
+/// Stage 1/2 of the screened head:
+/// - the exact rerank of a candidate is BITWISE the m=1 GEMV's value for that
+///   (row, token) (same lane mapping and expression);
+/// - the qh-plane proxy's top-1 recall against the exact argmax is measured
+///   and printed (it is a screen, never an emitted logit).
+#[test]
+fn head_proxy_and_exact_rerank() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k, m) = (4096usize, 5120usize, 3usize);
+    let mut seed = 0x9876u64;
+    let w: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
+    let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
+    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let a_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        &Shape::new(vec![m, k]),
+        f32_dt(),
+    )
+    .expect("act");
+    let a_q81_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * (k / 32) * 36], &Shape::new(vec![m, k]), u8_dt())
+        .expect("q81");
+    let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
+    let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize");
+    let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt()).expect("w");
+    let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
+    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
+        .expect("rows");
+    let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
+    let px_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
+        .expect("rows");
+    let px_st = grim_backend_rocm::as_rocm(&*px_t).unwrap();
+    let read = |st: &grim_backend_rocm::RocmStorage| -> Vec<f32> {
+        st.copy_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    // Exact rows: the per-row form through the real Q8_1 entry.
+    unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", "rowwise") };
+    dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y_st, m, n, k).expect("exact");
+    dev.synchronize();
+    unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
+    let rows = read(y_st);
+    // Proxy rows.
+    dev.launch_dot4_4row_u4_multi_for_ab("grim_q6k_head_proxy", a_st, w_st, px_st, m, n, k)
+        .expect("proxy");
+    dev.synchronize();
+    let proxy = read(px_st);
+
+    let argmax = |row: &[f32]| -> usize {
+        let mut bi = 0usize;
+        let mut bv = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > bv {
+                bv = v;
+                bi = i;
+            }
+        }
+        bi
+    };
+    let mut hits = 0usize;
+    for r in 0..m {
+        let er = &rows[r * n..(r + 1) * n];
+        let pr = &proxy[r * n..(r + 1) * n];
+        if argmax(er) == argmax(pr) {
+            hits += 1;
+        }
+    }
+    eprintln!("[proxy] top-1 recall {hits}/{m}");
+
+    // Exact rerank: candidates = the exact argmax plus two random tokens per
+    // row. Every reranked value must be bitwise the exact row's value.
+    let mut toks: Vec<u32> = Vec::new();
+    for r in 0..m {
+        toks.push(argmax(&rows[r * n..(r + 1) * n]) as u32);
+        toks.push(((r * 7919 + 13) % n) as u32);
+        toks.push(((r * 104729 + 7) % n) as u32);
+    }
+    let n_cand = 3usize;
+    let tok_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &toks.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>(),
+        &Shape::new(vec![m, n_cand]),
+        u8_dt(),
+    )
+    .expect("tok");
+    let tok_st = grim_backend_rocm::as_rocm(&*tok_t).unwrap();
+    let val_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n_cand * 4], &Shape::new(vec![m, n_cand]), f32_dt())
+        .expect("vals");
+    let val_st = grim_backend_rocm::as_rocm(&*val_t).unwrap();
+    dev.launch_q6k_rerank_candidates_for_ab(a_st, w_st, tok_st, val_st, m, n, k, n_cand)
+        .expect("rerank");
+    dev.synchronize();
+    let vals = read(val_st);
+    for r in 0..m {
+        for c in 0..n_cand {
+            let tok = toks[r * n_cand + c] as usize;
+            let want = rows[r * n + tok];
+            let got = vals[r * n_cand + c];
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "row {r} cand {c} (token {tok}): rerank {got} != exact {want}"
+            );
+        }
+    }
+}
+
 /// The default m>=2 ladders of the model's dominant dtypes must also be
 /// bit-equal to M=1, or the MTP window is already lossy before any
 /// shared-read work: IQ3_S `rows_r2`/`rows_r4`, IQ4_XS `rows_hv2`/`hv4`/`hv8`.

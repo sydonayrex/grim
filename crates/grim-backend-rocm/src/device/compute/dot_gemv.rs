@@ -6151,6 +6151,47 @@ impl RocmDevice {
         )
     }
 
+    /// Exact rescoring of a candidate list. `cand_tok` is `[m, n_cand]` u32
+    /// and `cand_val` `[m, n_cand]` f32 (in: ids, out: exact values). Each
+    /// (row, candidate) runs one warp with the m=1 kernel's lane mapping and
+    /// expression, so a reranked value is bitwise the m=1 GEMV's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q6k_rerank_candidates_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        weight: &RocmStorage,
+        cand_tok: &RocmStorage,
+        cand_val: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+        n_cand: usize,
+    ) -> Result<()> {
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend("rerank: act_q81 has no ptr".into()))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend("rerank: w has no ptr".into()))?;
+        let t_ptr = cand_tok.device_ptr.ok_or_else(|| Error::Backend("rerank: cand_tok has no ptr".into()))?;
+        let v_ptr = cand_val.device_ptr.ok_or_else(|| Error::Backend("rerank: cand_val has no ptr".into()))?;
+        let (mut ap, mut wp, mut tp, mut vp) = (a_ptr, w_ptr, t_ptr, v_ptr);
+        let (mut mm, mut nn, mut kk, mut nc) =
+            (m as i32, n as i32, k as i32, n_cand as i32);
+        self.launch_compute_kernel(
+            "grim_q6k_rerank_candidates",
+            HipDim3::new((m * n_cand) as u32, 1, 1),
+            HipDim3::new(32, 1, 1),
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut tp),
+                arg(&mut vp),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+                arg(&mut nc),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Q6_K shared-read head plus the fused candidate merge (the head
     /// emission chain). `cand` is `[m, ceil(n/4)]` float2 scratch,
     /// `best_val`/`best_tok` are `[m]`; after the call `best_tok` holds each
