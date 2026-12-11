@@ -139,9 +139,15 @@ fn boundary_failures(model: &Qwen35, dev: &RocmDevice, device: &Device) -> Vec<S
 /// same row run as a plain M=1 decode step, at every KV boundary position.
 ///
 /// The first diverging op was the GDN `ssm_out` linear (M=2 GEMM vs M=1 GEMV,
-/// ~1 ulp); see `docs/mtp_p2_divergence.md`. The window now defaults that
-/// projection to its row-wise (M=1 kernel) path, so this gate is live.
+/// ~1 ulp); see `docs/mtp_p2_divergence.md`.
+///
+/// Diagnostic, not a release gate: under the owner's rule (speed first, gate
+/// quality) the batched projection is the default again (3.3 ms/step faster),
+/// so this test documents the ulp difference rather than forbidding it. The
+/// exact configuration is covered by `..._rowwise_out_proj` below, and the
+/// quality gate for the default is the MTP soak.
 #[test]
+#[ignore = "diagnostic: the default is the faster batched projection (owner rule); exact config covered by the rowwise sibling"]
 fn qwen35_verify_row_bitwise_equals_decode_row() {
     let Some((device, dev)) = gpu_device() else {
         eprintln!("skipping: GPU test gate off");
