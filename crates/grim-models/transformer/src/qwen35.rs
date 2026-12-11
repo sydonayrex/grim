@@ -7909,15 +7909,23 @@ fn attention_layer_d2d(
     }
 
     let format = kv_arena_format_qwen(&device);
-    // WI-2 ROW0 experiment (env-gated, OFF by default; Q8_1 only): keep the
+    // WI-2 ROW0 (default ON for the 2-row window; Q8_1 only): keep the
     // batched KV append above, then launch the EXISTING M=1 attend kernel once
     // per row with kv_len=pos+1 (row0, excludes row1's slot) and pos+2 (row1).
-    // No per-row append / arena growth / eviction — the risky parts are untouched.
+    // No per-row append / arena growth / eviction - the risky parts are untouched.
+    //
+    // Why it is the default: the batched GQA split-K launch partitions the KV
+    // range over `total + steps`, i.e. over every row of the call, so row 0's
+    // split boundaries are not its M=1 boundaries (max 2.1e-3 over 6144
+    // elements; gate q81_arena_attention_m2_rows_bitwise_equal_m1). The graph
+    // path already defaults to rowwise for batch 2 for the same reason. Cost
+    // measured as noise (75.6 vs 76 ms of window attention).
+    // GRIM_KDA_ROWWISE_ATTN=0 restores the single batched launch.
     let rowwise_attn = seq_len == 2
         && format == grim_backend_rocm::KvArenaFormat::Q8_1
-        && matches!(
+        && !matches!(
             std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-            Ok("1" | "true" | "on")
+            Ok("0" | "false" | "off")
         );
     let attn = if rowwise_attn {
         let out = dev.alloc_storage(&Shape::new(vec![seq_len, q_dim]), DType::F32)?;
@@ -7956,10 +7964,12 @@ fn attention_layer_d2d(
             dev.copy_slice_range(out.as_ref(), t * q_dim, a.storage().as_ref(), 0, q_dim)?;
             launches += 1;
         }
-        eprintln!(
-            "[rowwise-attn] layer {} window kv=[{},{}] launches={}",
-            blk.layer_idx, kv0, total_kv, launches
-        );
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[rowwise-attn] layer {} window kv=[{},{}] launches={}",
+                blk.layer_idx, kv0, total_kv, launches
+            );
+        }
         Tensor::new(
             out.into(),
             Shape::new(vec![seq_len, q_dim]),
