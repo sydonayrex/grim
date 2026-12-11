@@ -7206,8 +7206,9 @@ fn gated_delta_net_forward_d2d(
         )?;
         if probe {
             eprintln!(
-                "[state-hash] layer={} ssm_before={:016x?} ssm_after={:016x?} conv_before={:016x?} conv_after={:016x?}",
+                "[state-hash] layer={} pos={} ssm_before={:016x?} ssm_after={:016x?} conv_before={:016x?} conv_after={:016x?}",
                 blk.layer_idx,
+                cache.current_pos,
                 probe_before,
                 probe_state_hash(ssm_state.as_ref()),
                 probe_conv_before,

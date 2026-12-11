@@ -2599,6 +2599,7 @@ impl SpeculativeCausalLm {
                             }
                             if std::env::var_os("GRIM_STATE_HASH").is_some() {
                                 if let Some(c0) = caches.first() {
+                                    let pos = c0.current_pos;
                                     let hs = c0.ssm_state_dev.as_deref().and_then(
                                         grim_models_transformer::qwen35::probe_state_hash,
                                     );
@@ -2606,7 +2607,7 @@ impl SpeculativeCausalLm {
                                         grim_models_transformer::qwen35::probe_state_hash,
                                     );
                                     eprintln!(
-                                        "[commit-hash] accepted={accepted_count} ssm={hs:016x?} conv={hc:016x?}"
+                                        "[commit-hash] accepted={accepted_count} pos={pos} ssm={hs:016x?} conv={hc:016x?}"
                                     );
                                 }
                             }
