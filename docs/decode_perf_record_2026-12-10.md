@@ -98,3 +98,18 @@ and `rocm-smi --setperflevel high` needs sudo (password prompt, unavailable here
 Under load the driver should boost, but nothing in userspace can pin it - so the
 earlier audit's "untuned clocks" finding cannot be acted on from a normal user
 shell and is recorded, not fixed.
+
+## Per-op attribution inside the M=2 branch (2026-12-11)
+
+Instrumented at ctx 505 via the TTFT-detail marks (committed):
+
+| component | M=1 | M=2 | verdict |
+|---|---|---|---|
+| output projection | 0.07-0.14 ms | 0.07-0.13 ms | M-invariant |
+| MLP | - | 0.80-1.03x | free (shared GEMV) |
+| GDN chain (conv + scan + norm/gate), rocm:0 | 0.41 ms | 0.59 ms | 1.44x |
+| GDN chain, rocm:1 | 0.38 ms | **0.71 ms** | **1.87x** |
+
+So the worst op is the GDN chain's second row on the slower card. Its redesign target is
+keeping the delta-rule state tile resident across the two tokens (one read, two updates,
+one write) instead of a full state pass per token - a kernel project, not a switch.
