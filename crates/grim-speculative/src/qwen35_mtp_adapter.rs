@@ -167,7 +167,7 @@ impl NativeMtp for Qwen35MtpAdapter {
         positions: &Tensor,
     ) -> Result<DraftBlock> {
         let qwen = self.qwen()?;
-        let depth = qwen.mtp_depth();
+        let depth = qwen.mtp_iter_cap();
         if depth == 0 {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         }
@@ -187,7 +187,7 @@ impl NativeMtp for Qwen35MtpAdapter {
         base_logits: &Tensor,
     ) -> Result<DraftBlock> {
         let qwen = self.qwen()?;
-        let depth = qwen.mtp_depth();
+        let depth = qwen.mtp_iter_cap();
         if depth == 0 {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         }
