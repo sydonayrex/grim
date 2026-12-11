@@ -3947,6 +3947,23 @@ impl Qwen35 {
     ///
     /// Returns `(draft_tokens, step_logits)` in draft order. `step_logits[i]` is the
     /// logits tensor `[1, vocab]` for draft token `i`.
+    /// How many draft iterations this checkpoint serves. Normally the nextn
+    /// block count, but one block can be iterated (each step consumes the
+    /// previous step's token and block hidden); `GRIM_MTP_DRAFT_ITERS` raises
+    /// the cap for the depth-2 experiment on a single-block checkpoint, at
+    /// lower per-token acceptance.
+    pub fn mtp_iter_cap(&self) -> usize {
+        let d = self.mtp_depth();
+        if d == 0 {
+            return 0;
+        }
+        let env: usize = std::env::var("GRIM_MTP_DRAFT_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        d.max(env)
+    }
+
     pub fn predict_nextn_draft(
         &self,
         bonus_token: u32,
@@ -3954,7 +3971,7 @@ impl Qwen35 {
         bonus_pos: u32,
         depth: usize,
     ) -> Result<(Vec<u32>, Vec<Tensor>)> {
-        let depth = depth.min(self.mtp_depth());
+        let depth = depth.min(self.mtp_iter_cap());
         if depth == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
