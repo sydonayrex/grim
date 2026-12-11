@@ -1939,6 +1939,12 @@ impl Qwen35Block {
             // the conv and recurrent state in VRAM across tokens; it declines
             // (without touching state) for prefill or any missing weight, in
             // which case the host reference runs instead.
+            let t_gdn0 = if ttft_detail {
+                sync_if(true, &device);
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let on_device = gated_delta_net_forward_d2d(
                 self,
                 cache,
@@ -1947,6 +1953,15 @@ impl Qwen35Block {
                 branch_width,
                 pass_loras,
             )?;
+            if let Some(tg) = t_gdn0 {
+                sync_if(true, &device);
+                eprintln!(
+                    "[ttft-mark] layer={} gdn_chain={:.2}ms on_device={}",
+                    self.layer_idx,
+                    tg.elapsed().as_secs_f64() * 1000.0,
+                    on_device.is_some()
+                );
+            }
             match on_device {
                 Some(t) => branch_dev = Some(t),
                 None => {
