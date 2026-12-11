@@ -1163,7 +1163,10 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ2XXS_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
-                if self.is_dot4_arch && (m == 1 || m == 2) && !dot_disabled && k % 256 == 0 {
+                // m <= 8: the dot4 ladder covers the MTP verify window
+                // (m=3/4) and small batches with rows_r2 (m=2) / rows_r4
+                // (m=3..8); above it the WMMA/scalar fallback wins.
+                if self.is_dot4_arch && m <= 8 && !dot_disabled && k % 256 == 0 {
                     let q81_bytes = (k / 32) * 36 * m;
                     let shape = Shape::new(vec![q81_bytes]);
                     let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
@@ -1287,7 +1290,10 @@ impl QuantOps for RocmDevice {
                     std::env::var("GRIM_IQ2S_DOT4").as_deref(),
                     Ok("0" | "false" | "off")
                 );
-                if self.is_dot4_arch && (m == 1 || m == 2) && !dot_disabled && k % 256 == 0 {
+                // m <= 8: the dot4 ladder covers the MTP verify window
+                // (m=3/4) and small batches with rows_r2 (m=2) / rows_r4
+                // (m=3..8); above it the WMMA/scalar fallback wins.
+                if self.is_dot4_arch && m <= 8 && !dot_disabled && k % 256 == 0 {
                     let q81_bytes = (k / 32) * 36 * m;
                     let shape = Shape::new(vec![q81_bytes]);
                     let mut buf_guard = self.act_q81_buf.write().unwrap_or_else(|e| e.into_inner());
