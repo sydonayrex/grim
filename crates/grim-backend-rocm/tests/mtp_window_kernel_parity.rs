@@ -16,7 +16,7 @@
 
 use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_backend_rocm::RocmDevice;
-use grim_tensor::{CoreTensorOps, DType, MemoryOps, QuantFormat, QuantOps, RecurrentOps, Shape, Storage};
+use grim_tensor::{ArithType, CoreTensorOps, DType, MemoryOps, QuantFormat, QuantOps, RecurrentOps, Shape, Storage};
 
 fn gpu_device() -> Option<RocmDevice> {
     if !grim_backend_rocm::gpu_test_enabled() {
@@ -800,6 +800,74 @@ fn window_shared_rows_bitwise_equal_m1() {
         }
     }
     unsafe { std::env::remove_var("GRIM_MTP_WINDOW_SHARED") };
+}
+
+/// The lm head is the shape where sharing decides 2x (m2/m1 = 1.99
+/// measured). This drives the REAL Q8_1 dispatch entry at n=65536, k=5120,
+/// m=2 in both forms and requires the rows to be bitwise equal:
+/// `quantized_matmul` with f32 activations routes to the f32act kernel, so it
+/// cannot attest this path.
+#[test]
+fn window_shared_head_q81_rows_bitwise_equal_m1() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k, m) = (65536usize, 5120usize, 2usize);
+    let mut seed = 0x678Au64;
+    let w: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
+    let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
+
+    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let a_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        &Shape::new(vec![m, k]),
+        f32_dt(),
+    )
+    .expect("upload act");
+    let a_q81_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * (k / 32) * 36],
+        &Shape::new(vec![m, k]),
+        u8_dt(),
+    )
+    .expect("alloc q81");
+    let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
+    let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize act");
+
+    let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt())
+        .expect("upload w");
+    let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
+    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
+        .expect("alloc y");
+    let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
+
+    let run = |path: &str, y: &grim_backend_rocm::RocmStorage| -> Vec<f32> {
+        unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", path) };
+        dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y, m, n, k).expect("gemv");
+        dev.synchronize();
+        unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
+        y.copy_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    // Warm JIT on the per-row form, then measure both forms.
+    let _ = run("rowwise", y_st);
+    let rowwise = run("rowwise", y_st);
+    let shared = run("shared", y_st);
+    for r in 0..m {
+        assert!(
+            bit_equal(&rowwise[r * n..(r + 1) * n], &shared[r * n..(r + 1) * n]),
+            "Q6K head m=2 row {r}: shared form != per-row form"
+        );
+    }
 }
 
 /// The default m>=2 ladders of the model's dominant dtypes must also be
