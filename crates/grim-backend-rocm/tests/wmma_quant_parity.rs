@@ -799,21 +799,29 @@ fn wmma_big_q4k_large_m_parity_and_route() {
         let big128 = grim_backend_rocm::rocm_kernel_route_counter("grim_wmma_big128_q4k");
         let big64x128 = grim_backend_rocm::rocm_kernel_route_counter("grim_wmma_big64x128_q4k");
         let small = grim_backend_rocm::rocm_kernel_route_counter("grim_wmma_fused_dequant_q4k");
+        let tn = grim_backend_rocm::rocm_kernel_route_counter("grim_wmma_f32_tn_128x128x32");
         eprintln!(
-            "[big-q4k] m={m} big={big} big128={big128} big64x128={big64x128} small16={small}"
+            "[big-q4k] m={m} big={big} big128={big128} big64x128={big64x128} small16={small} tn128={tn}"
         );
-        // The 64x128 tile (12.89 ms vs 128x64's 19.88 at m=4056 n=4096 k=4096)
-        // owns every m >= 64 whose n is a multiple of 128 — the test's n=1024
-        // qualifies — because halving the A-side passes beats everything else
-        // now that the fill is the limiter.
-        assert!(
-            big64x128 > 0,
-            "m={m}: the 64x128 tile must serve large-M prefill at n%128==0"
+        // Route policy for n=1024, k=4096 on RDNA4 (device/quant/mod.rs):
+        //   * m in 64..=112 -> the 64x128 fused-dequant tile;
+        //   * m >= 64 otherwise -> prefill dequant to f16 + the 128x128x32 TN
+        //     WMMA GEMM (the A f32 is rounded on the LDS store, no cvt pass).
+        // One WMMA GEMM kernel serves the shape, and it is the one the policy
+        // names; a different tile appearing means the dispatch order changed.
+        let (expect_name, expect) = if (64..=112).contains(&m) {
+            ("grim_wmma_big64x128_q4k", big64x128)
+        } else {
+            ("grim_wmma_f32_tn_128x128x32", tn)
+        };
+        assert_eq!(
+            expect, 1,
+            "m={m}: the policy names {expect_name} for this shape, but its counter is {expect}"
         );
         assert_eq!(
-            big + big128 + big64x128 + small,
+            big + big128 + big64x128 + small + tn,
             1,
-            "m={m}: exactly one WMMA tile kernel must serve this shape"
+            "m={m}: exactly one WMMA GEMM kernel must serve this shape"
         );
     }
 }
