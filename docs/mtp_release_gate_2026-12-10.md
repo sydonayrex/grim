@@ -43,6 +43,15 @@ decode is 1.055x.
 | Nextn prefill backfill capped (256 rows) and its shape warmed at load | The backfill ran a whole nextn layer over every prompt row inside TTFT (67 ms at 505 tokens) plus shape-cold JIT | TTFT 2418 -> 1967 ms at ctx 505 |
 | Row-wise GDN arms keep the snapshot; Q4_K honours `GRIM_MTP_WINDOW_MULTI=0` | Those arms never record the window inputs the plane reads | bisect tooling |
 
+## Head form (added after the first gate pass, see the kernel path doc)
+
+The Q6_K lm head now defaults to the shared-read form (bitwise-attested), so a
+verify window reads the 1.04 GB head once instead of once per row: m=2
+3290 -> 1663 us at the real head shape (ratio 1.990 -> 1.007), m=4 3.972 ->
+1.033, m=8 7.933 -> 1.593. The head emission chain additionally returns
+per-row argmax ids without a vocabulary-wide D2H. Design and survey:
+`docs/mtp_head_kernel_paths_2026-12-10.md`.
+
 ## Criteria table
 
 | # | Criterion | Pass condition | Verdict | Evidence |
