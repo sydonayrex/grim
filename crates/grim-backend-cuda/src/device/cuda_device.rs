@@ -17,14 +17,16 @@ use crate::autotune::{CudaAutotuner, CudaTileConfig, GemmOp};
 use crate::caps::CudaCaps;
 use crate::device::cublas::CublasHandle;
 use crate::device::handles::{
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT,
-    CUBLAS_STATUS_SUCCESS, CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction,
-    cublasCreate_v2, cudaDeviceGetAttribute, cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice,
+    CUBLAS_STATUS_SUCCESS, CUfunction, CUstream, CudaHandle, cuFuncSetAttribute, cuLaunchKernel,
+    cuModuleGetFunction, cublasCreate_v2, cublasDestroy_v2, cublasSetStream, cudaDeviceGetAttribute,
+    cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice, cudaStreamCreate, cudaStreamDestroy,
     cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
 /// Lazily-initialized pool of one `CudaDevice` per ordinal, so every caller - in particular `to_cpu_vec_f32` on quantized
@@ -32,15 +34,42 @@ use crate::memory::storage::CudaStorage;
 static DEVICE_POOL: LazyLock<Mutex<HashMap<usize, CudaDevice>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Owns a device `CUstream` shared by every clone of a pooled `CudaDevice`.
+/// The stream is destroyed exactly once, when the last `CudaDevice` clone
+/// holding this `Arc` is dropped.
+#[derive(Debug)]
+pub(crate) struct OwnedStream(pub(crate) CUstream);
+
+// SAFETY: a `CUstream` is an opaque handle to driver-owned state; the CUDA
+// driver serializes work submitted to it from multiple threads.
+unsafe impl Send for OwnedStream {}
+unsafe impl Sync for OwnedStream {}
+
+impl Drop for OwnedStream {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `cudaStreamCreate` and is destroyed
+            // exactly once here, after all work on it has been ordered by the
+            // blocking-stream semantics.
+            unsafe {
+                let _ = cudaStreamDestroy(self.0);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CudaDevice {
     pub(crate) ordinal: usize,
     pub caps: CudaCaps,
     pub autotuner: CudaAutotuner,
     pub(crate) cublas_handle: Arc<Mutex<Option<CublasHandle>>>,
+    /// The owned stream every kernel launch, cuBLAS call and captured copy on
+    /// this device is issued on. Shared across clones of the pooled device.
+    pub(crate) stream: Arc<OwnedStream>,
 }
 
-// SAFETY: `CudaDevice` contains `usize`, `CudaCaps`, `CudaAutotuner` (Mutex-guarded HashMap), and `Arc<Mutex<Option<CublasHandle>>>`.
+// SAFETY: `CudaDevice` contains `usize`, `CudaCaps`, `CudaAutotuner` (Mutex-guarded HashMap), `Arc<Mutex<Option<CublasHandle>>>` and `Arc<OwnedStream>`.
 // All fields are `Send + Sync` by construction; the CUDA driver serializes concurrent use.
 unsafe impl Send for CudaDevice {}
 unsafe impl Sync for CudaDevice {}
@@ -59,10 +88,26 @@ impl CudaDevice {
                 "cudaSetDevice failed for device {ordinal} (code {set_res})"
             )));
         }
+        // One blocking (default-flag) stream per pooled device: blocking-stream
+        // semantics keep ordering correct with legacy-default-stream work such
+        // as synchronous cudaMemcpy calls elsewhere in the crate.
+        let mut raw_stream: CUstream = std::ptr::null_mut();
+        let stream_res = unsafe { cudaStreamCreate(&mut raw_stream) };
+        if stream_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "cudaStreamCreate failed for device {ordinal} (code {stream_res})"
+            )));
+        }
+        let stream = Arc::new(OwnedStream(raw_stream));
         let mut handle_ptr: *mut c_void = std::ptr::null_mut();
         let cublas_handle = unsafe {
             if cublasCreate_v2(&mut handle_ptr) == CUBLAS_STATUS_SUCCESS {
-                Some(CublasHandle(handle_ptr))
+                if cublasSetStream(handle_ptr, stream.0) == CUBLAS_STATUS_SUCCESS {
+                    Some(CublasHandle(handle_ptr))
+                } else {
+                    let _ = cublasDestroy_v2(handle_ptr);
+                    None
+                }
             } else {
                 None
             }
@@ -135,6 +180,7 @@ impl CudaDevice {
             caps,
             autotuner,
             cublas_handle: Arc::new(Mutex::new(cublas_handle)),
+            stream,
         };
         pool.insert(ordinal, dev.clone());
         Ok(dev)
@@ -215,6 +261,16 @@ impl CudaDevice {
         }
         let res = unsafe { cublasCreate_v2(&mut handle_ptr) };
         if res == CUBLAS_STATUS_SUCCESS {
+            // Serialize cuBLAS work (GEMM, backward-dx) on the device stream.
+            let set_res = unsafe { cublasSetStream(handle_ptr, self.stream()) };
+            if set_res != CUBLAS_STATUS_SUCCESS {
+                unsafe {
+                    let _ = cublasDestroy_v2(handle_ptr);
+                }
+                return Err(Error::Backend(format!(
+                    "cublasSetStream failed with status {set_res}"
+                )));
+            }
             *handle = Some(CublasHandle(handle_ptr));
             Ok(handle_ptr)
         } else {
@@ -228,6 +284,12 @@ impl CudaDevice {
     /// Returns the device ordinal.
     pub fn ordinal(&self) -> usize {
         self.ordinal
+    }
+
+    /// Returns the owned stream every launch, cuBLAS call and captured copy on
+    /// this device is issued on.
+    pub(crate) fn stream(&self) -> CUstream {
+        self.stream.0
     }
 
     /// Rejects non-F32 input early; all kernels are float* and would silently miscompute on F16/BF16.
@@ -249,31 +311,62 @@ impl CudaDevice {
             .map(|p| p as *mut c_void)
     }
 
-    /// Launches a 1-D grid kernel from KERNELS_SOURCE with signature (ptr*, int n).
-    /// Args are *mut c_void slots in declaration order; grid = ceil(n/256), block = (256,1,1).
-    pub(crate) fn launch_rank1_kernel(
-        &self,
-        kernel_name: &str,
-        args: &mut [*mut c_void],
-        n: usize,
-    ) -> Result<Box<dyn ComputeHandle>> {
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+    /// Opts a kernel into more than the 48 KB default dynamic shared memory.
+    /// Exercised by `test_cuda_dynamic_shared_memory_over_48k`; LDS-heavy
+    /// kernels (selective scan) use it once ported.
+    #[allow(dead_code)]
+    pub(crate) fn set_max_dynamic_shared_mem(&self, func: CUfunction, bytes: usize) -> Result<()> {
+        // SAFETY: `func` was resolved from a loaded module; the attribute is a byte count.
+        unsafe {
+            let res = cuFuncSetAttribute(
+                func,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes as i32,
+            );
+            if res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuFuncSetAttribute(max dynamic shared memory = {bytes}) failed: {res}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves a registered kernel to a loaded-function handle, compiling the
+    /// source unit that owns it on first use.
+    pub(crate) fn resolve_kernel(&self, kid: KernelId) -> Result<CUfunction> {
+        let module = compile_and_load_kernel(kid.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         // SAFETY: `cuModuleGetFunction` resolves a PTX kernel name to a callable function handle within the loaded module.
         // `func` is initialized to null and checked on error; the module was loaded for this.
         unsafe {
-            let func_name = std::ffi::CString::new(kernel_name)
-                .map_err(|e| Error::Backend(format!("invalid kernel name {kernel_name:?}: {e}")))?;
+            let func_name = std::ffi::CString::new(kid.name())
+                .map_err(|e| Error::Backend(format!("invalid kernel name {:?}: {e}", kid.name())))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
-            if res != 0 {
+            if res != 0 || func.is_null() {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction({kernel_name}) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    kid.name()
                 )));
             }
+        }
+        Ok(func)
+    }
 
-            let block_size: usize = 256;
-            let grid_size = (n + block_size - 1) / block_size;
-
+    /// Launches a 1-D grid kernel from the registry with signature (ptr*, int n).
+    /// Args are *mut c_void slots in declaration order; grid = ceil(n/256), block = (256,1,1).
+    pub(crate) fn launch_rank1_kernel(
+        &self,
+        kid: KernelId,
+        args: &mut [*mut c_void],
+        n: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let func = self.resolve_kernel(kid)?;
+        let block_size: usize = 256;
+        let grid_size = (n + block_size - 1) / block_size;
+        // SAFETY: `func` was resolved from a loaded module, `args` holds one pointer per kernel parameter
+        // in declaration order, and the grid covers `n` elements.
+        unsafe {
             let launch_res = cuLaunchKernel(
                 func,
                 grid_size as u32,
@@ -283,13 +376,14 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel({kernel_name}) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    kid.name()
                 )));
             }
         }

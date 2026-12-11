@@ -8,10 +8,12 @@ use grim_tensor::{BackendStorage, CollectiveOps, GraphCaptureOps, MemoryOps, Sha
 
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
-    cuLaunchKernel, cuModuleGetFunction, cudaMemcpy, cudaMemcpyDeviceToDevice,
-    cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice, cudaMemcpyPeer, cudaSetDevice, cudaSuccess,
+    cuLaunchKernel, cuModuleGetFunction, cudaMemcpy, cudaMemcpyAsync, cudaMemcpyDeviceToDevice,
+    cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice, cudaMemcpyPeer, cudaSetDevice,
+    cudaStreamSynchronize, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
 impl CudaDevice {
@@ -46,14 +48,18 @@ impl CudaDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend("spec_sample: accepted_lens has no device ptr".into()))?;
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(
+            KernelId::SPECULATIVE_REJECTION_SAMPLE.source(),
+            self.ordinal,
+        )?;
         let mut kernel: *mut c_void = std::ptr::null_mut();
-        let name = std::ffi::CString::new("grim_speculative_rejection_sample").unwrap();
+        let name = std::ffi::CString::new(KernelId::SPECULATIVE_REJECTION_SAMPLE.name()).unwrap();
         unsafe {
             let res = cuModuleGetFunction(&mut kernel, module, name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction failed for grim_speculative_rejection_sample: {res}"
+                    "cuModuleGetFunction failed for {}: {res}",
+                    KernelId::SPECULATIVE_REJECTION_SAMPLE.name()
                 )));
             }
 
@@ -88,13 +94,14 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel failed for grim_speculative_rejection_sample: {res}"
+                    "cuLaunchKernel failed for {}: {res}",
+                    KernelId::SPECULATIVE_REJECTION_SAMPLE.name()
                 )));
             }
         }
@@ -111,6 +118,10 @@ impl CudaDevice {
         dst_ptr: *mut c_void,
         bytes: usize,
     ) -> Result<()> {
+        // Kept synchronous on purpose: this route copies between arbitrary
+        // ordinals, which need not include the device owning `self.stream()`,
+        // so the stream cannot be assumed to belong to the active device.
+        // Legacy-default-stream ordering keeps these copies correct.
         if src_ordinal == dst_ordinal {
             unsafe {
                 let res = cudaMemcpy(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice);
@@ -193,22 +204,181 @@ impl MemoryOps for CudaDevice {
             Error::Backend("from_cpu_bytes: device_ptr is null after raw byte alloc".into())
         })? as *mut c_void;
 
+        // Issue the H2D copy on the device stream so it is ordered with the
+        // kernel chain and legal inside a stream capture region; the host
+        // slice must outlive the copy, so wait for the stream before returning.
         let res = unsafe {
-            cudaMemcpy(
+            cudaMemcpyAsync(
                 dev_ptr,
                 data.as_ptr() as *const c_void,
                 data.len(),
                 cudaMemcpyHostToDevice,
+                self.stream(),
             )
         };
         if res != cudaSuccess {
             return Err(Error::Backend(format!(
-                "cudaMemcpy from_cpu_bytes failed: {}",
+                "cudaMemcpyAsync from_cpu_bytes failed: {}",
                 res
+            )));
+        }
+        let sync_res = unsafe { cudaStreamSynchronize(self.stream()) };
+        if sync_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "cudaStreamSynchronize from_cpu_bytes failed: {}",
+                sync_res
             )));
         }
 
         Ok(Box::new(storage))
+    }
+
+    fn alloc_storage(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>> {
+        CudaStorage::alloc_gpu(shape, dtype, self.ordinal)
+            .map(|s| Box::new(s) as Box<dyn BackendStorage>)
+    }
+
+    fn copy_slice_into(
+        &self,
+        dst: &dyn BackendStorage,
+        src: &dyn BackendStorage,
+        dst_elem_offset: usize,
+        count: usize,
+    ) -> Result<()> {
+        self.copy_slice_range(dst, dst_elem_offset, src, 0, count)
+    }
+
+    fn copy_bytes_into(
+        &self,
+        dst: &dyn BackendStorage,
+        dst_byte_offset: usize,
+        src: &dyn BackendStorage,
+        src_byte_offset: usize,
+        count: usize,
+    ) -> Result<()> {
+        let dst_ptr = dst
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("copy_bytes_into: dst lacks a device pointer".into()))?;
+        let src_ptr = src
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("copy_bytes_into: src lacks a device pointer".into()))?;
+        if dst.device_ordinal() != src.device_ordinal() {
+            return Err(Error::Backend(format!(
+                "copy_bytes_into: cross-device D2D (dst ordinal {}, src ordinal {})",
+                dst.device_ordinal(),
+                src.device_ordinal()
+            )));
+        }
+        let dst_storage = dst
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("copy_bytes_into: dst is not CudaStorage".into()))?;
+        let src_storage = src
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("copy_bytes_into: src is not CudaStorage".into()))?;
+        let dst_len = dst_storage.bytes();
+        let src_len = src_storage.bytes();
+        if dst_byte_offset + count > dst_len {
+            return Err(Error::Shape(format!(
+                "copy_bytes_into: dst overflow (offset={dst_byte_offset} + count={count} > {dst_len})"
+            )));
+        }
+        if src_byte_offset + count > src_len {
+            return Err(Error::Shape(format!(
+                "copy_bytes_into: src overflow (offset={src_byte_offset} + count={count} > {src_len})"
+            )));
+        }
+        // Stream-ordered D2D copy: legal inside a capture region, then wait so
+        // the caller observes the copy as complete on return.
+        let res = unsafe {
+            cudaMemcpyAsync(
+                (dst_ptr as *mut c_void).add(dst_byte_offset),
+                (src_ptr as *const c_void).add(src_byte_offset),
+                count,
+                cudaMemcpyDeviceToDevice,
+                self.stream(),
+            )
+        };
+        if res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "copy_bytes_into: cudaMemcpyAsync D2D failed: {res}"
+            )));
+        }
+        let sync_res = unsafe { cudaStreamSynchronize(self.stream()) };
+        if sync_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "copy_bytes_into: cudaStreamSynchronize failed: {sync_res}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn copy_slice_range(
+        &self,
+        dst: &dyn BackendStorage,
+        dst_elem_offset: usize,
+        src: &dyn BackendStorage,
+        src_elem_offset: usize,
+        count: usize,
+    ) -> Result<()> {
+        let dst_ptr = dst
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("copy_slice_range: dst lacks a device pointer".into()))?;
+        let src_ptr = src
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("copy_slice_range: src lacks a device pointer".into()))?;
+        if dst.device_ordinal() != src.device_ordinal() {
+            return Err(Error::Backend(format!(
+                "copy_slice_range: cross-device D2D (dst ordinal {}, src ordinal {})",
+                dst.device_ordinal(),
+                src.device_ordinal()
+            )));
+        }
+        if dst_elem_offset + count > dst.shape().elem_count() {
+            return Err(Error::Shape(format!(
+                "copy_slice_range: dst overflow (offset={dst_elem_offset} + count={count} > {})",
+                dst.shape().elem_count()
+            )));
+        }
+        if src_elem_offset + count > src.shape().elem_count() {
+            return Err(Error::Shape(format!(
+                "copy_slice_range: src overflow (offset={src_elem_offset} + count={count} > {})",
+                src.shape().elem_count()
+            )));
+        }
+        // Element width follows the storage dtype: U8 KV pages are 1 byte,
+        // f16 arenas 2 bytes - a hardcoded f32 width would overrun both.
+        let elem_size = match dst.dtype().arith {
+            ArithType::U8 => 1usize,
+            ArithType::F16 | ArithType::BF16 => 2usize,
+            ArithType::I64 => 8usize,
+            _ => 4usize,
+        };
+        let bytes = count * elem_size;
+        // Stream-ordered D2D copy: legal inside a capture region, then wait so
+        // the caller observes the copy as complete on return.
+        let res = unsafe {
+            cudaMemcpyAsync(
+                (dst_ptr as *mut c_void).add(dst_elem_offset * elem_size),
+                (src_ptr as *const c_void).add(src_elem_offset * elem_size),
+                bytes,
+                cudaMemcpyDeviceToDevice,
+                self.stream(),
+            )
+        };
+        if res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "copy_slice_range: cudaMemcpyAsync D2D failed: {res}"
+            )));
+        }
+        let sync_res = unsafe { cudaStreamSynchronize(self.stream()) };
+        if sync_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "copy_slice_range: cudaStreamSynchronize failed: {sync_res}"
+            )));
+        }
+        Ok(())
     }
 }
 

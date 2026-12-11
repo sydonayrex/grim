@@ -5,7 +5,7 @@ mod tests {
     use super::*;
     use crate::device::cuda_device::CudaDevice;
     use grim_tensor::dtype::DType;
-    use grim_tensor::{CoreTensorOps, ElementwiseOps, Shape};
+    use grim_tensor::{CoreTensorOps, ElementwiseOps, FusionOps, MemoryOps, OptimizerOps, Shape};
 
     #[test]
     fn test_cuda_device_probe() {
@@ -83,8 +83,78 @@ mod tests {
         handle.synchronize().unwrap();
 
         let res = out_storage.to_cpu_vec_f32().unwrap();
-        // [1 2; 3 4] @ [5 6; 7 8] = [19 22; 43 50]
-        assert_eq!(res, vec![19.0, 22.0, 43.0, 50.0]);
+        // Contract (see grim-backend-cpu): b is the natural weight (N, K), so
+        // [1 2; 3 4] @ [5 6; 7 8]^T = [17 23; 39 53].
+        assert_eq!(res, vec![17.0, 23.0, 39.0, 53.0]);
+    }
+
+    /// The device owns a real stream, and a short op chain issued on it
+    /// (from_cpu -> add -> to_cpu_vec_f32) produces correct results
+    /// synchronously.
+    #[test]
+    fn test_cuda_op_chain_under_device_stream() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        assert!(
+            !dev.stream().is_null(),
+            "CudaDevice must own a CUDA stream"
+        );
+
+        let shape = Shape::new(vec![4]);
+        let a = dev
+            .from_cpu(&[1.0f32, 2.0, 3.0, 4.0], &shape, DType::F32)
+            .unwrap();
+        let b = dev
+            .from_cpu(&[0.25f32, 0.25, 0.25, 0.25], &shape, DType::F32)
+            .unwrap();
+
+        let (sum, h) = dev.add(a.as_ref(), b.as_ref(), &shape).unwrap();
+        h.synchronize().unwrap();
+
+        assert_eq!(sum.to_cpu_vec_f32().unwrap(), vec![1.25, 2.25, 3.25, 4.25]);
+    }
+
+    /// cuBLAS GEMM is issued on the device stream and still matches the CPU
+    /// reference for a non-square shape.
+    #[test]
+    fn test_cuda_cublas_matmul_under_stream_matches_cpu() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        assert!(
+            !dev.stream().is_null(),
+            "CudaDevice must own a CUDA stream"
+        );
+
+        let (m, n, k) = (3usize, 2usize, 4usize);
+        let a_data: Vec<f32> = (0..m * k).map(|i| (i as f32) * 0.5 - 1.0).collect();
+        let b_data: Vec<f32> = (0..n * k).map(|i| 1.0 + (i as f32) * 0.25).collect();
+        let a = dev
+            .from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32)
+            .unwrap();
+        let b = dev
+            .from_cpu(&b_data, &Shape::new(vec![n, k]), DType::F32)
+            .unwrap();
+
+        let (out, handle) = dev
+            .matmul(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n]))
+            .unwrap();
+        handle.synchronize().unwrap();
+        let got = out.to_cpu_vec_f32().unwrap();
+
+        // CPU reference: C = A @ B^T (b is the natural (N, K) weight).
+        let mut expected = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0f32;
+                for kk in 0..k {
+                    acc += a_data[i * k + kk] * b_data[j * k + kk];
+                }
+                expected[i * n + j] = acc;
+            }
+        }
+        assert_close("cublas matmul under stream", &got, &expected, 1e-4);
     }
 
     #[test]
@@ -238,5 +308,490 @@ mod tests {
         assert!((res[0] - expected_0).abs() < 1e-4);
         assert!((res[1] - expected_1).abs() < 1e-4);
         assert!((res[2] - expected_2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_cuda_memory_ops_roundtrip() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+
+        // alloc_storage: exact shape and byte length, uninitialized content.
+        let shape = Shape::new(vec![2, 3]);
+        let alloc = dev.alloc_storage(&shape, DType::F32).unwrap();
+        assert_eq!(alloc.shape().dims(), &[2, 3]);
+        assert_eq!(alloc.shape().elem_count() * 4, 2 * 3 * 4);
+
+        // copy_slice_range: copy 2 elements from src[1..3] into dst[4..6].
+        let src_data = vec![10.0f32, 11.0, 12.0, 13.0];
+        let dst_data = vec![0.0f32; 8];
+        let src = dev.from_cpu(&src_data, &Shape::new(vec![4]), DType::F32).unwrap();
+        let dst = dev.from_cpu(&dst_data, &Shape::new(vec![8]), DType::F32).unwrap();
+        dev.copy_slice_range(dst.as_ref(), 4, src.as_ref(), 1, 2).unwrap();
+        assert_eq!(
+            dst.to_cpu_vec_f32().unwrap(),
+            vec![0.0, 0.0, 0.0, 0.0, 11.0, 12.0, 0.0, 0.0]
+        );
+
+        // copy_slice_into: same, from the start of the source.
+        dev.copy_slice_into(dst.as_ref(), src.as_ref(), 0, 2).unwrap();
+        assert_eq!(
+            dst.to_cpu_vec_f32().unwrap(),
+            vec![10.0, 11.0, 0.0, 0.0, 11.0, 12.0, 0.0, 0.0]
+        );
+
+        // copy_bytes_into: raw packed bytes, dtype-independent.
+        let packed = vec![1u8, 2, 3, 4, 5, 6];
+        let arena_shape = Shape::new(vec![6]);
+        let packed_src = dev
+            .from_cpu_bytes(&packed, &arena_shape, DType {
+                arith: grim_tensor::dtype::ArithType::U8,
+                storage: grim_tensor::dtype::Storage::Native,
+            })
+            .unwrap();
+        let arena = dev
+            .from_cpu_bytes(&vec![0u8; 6], &arena_shape, DType {
+                arith: grim_tensor::dtype::ArithType::U8,
+                storage: grim_tensor::dtype::Storage::Native,
+            })
+            .unwrap();
+        dev.copy_bytes_into(arena.as_ref(), 2, packed_src.as_ref(), 1, 3).unwrap();
+        let arena_host = arena
+            .as_any()
+            .downcast_ref::<crate::memory::storage::CudaStorage>()
+            .unwrap()
+            .copy_to_host_raw_bytes()
+            .unwrap();
+        assert_eq!(arena_host, vec![0, 0, 2, 3, 4, 0]);
+
+        // Out-of-range copies are errors, never silent clamps.
+        assert!(dev.copy_slice_range(dst.as_ref(), 7, src.as_ref(), 0, 2).is_err());
+        assert!(dev.copy_bytes_into(arena.as_ref(), 5, packed_src.as_ref(), 0, 2).is_err());
+    }
+
+    #[test]
+    fn test_cuda_narrow_write_ops() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let x_data = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let x = dev.from_cpu(&x_data, &Shape::new(vec![2, 3]), DType::F32).unwrap();
+
+        let (rows_out, h) = dev
+            .narrow_rows(x.as_ref(), 1, 1, 3, &Shape::new(vec![1, 3]))
+            .unwrap();
+        h.synchronize().unwrap();
+        assert_eq!(rows_out.to_cpu_vec_f32().unwrap(), vec![4.0, 5.0, 6.0]);
+
+        let (cols_out, h) = dev
+            .narrow_cols(x.as_ref(), 3, 1, 2, 2, &Shape::new(vec![2, 2]))
+            .unwrap();
+        h.synchronize().unwrap();
+        assert_eq!(cols_out.to_cpu_vec_f32().unwrap(), vec![2.0, 3.0, 5.0, 6.0]);
+
+        let dst_data = vec![0.0f32; 12];
+        let mut dst = dev
+            .from_cpu(&dst_data, &Shape::new(vec![4, 3]), DType::F32)
+            .unwrap();
+        let src = dev
+            .from_cpu(&vec![7.0f32, 8.0, 9.0], &Shape::new(vec![1, 3]), DType::F32)
+            .unwrap();
+        dev.write_rows(dst.as_mut(), 2, src.as_ref(), 1, 3).unwrap();
+        assert_eq!(
+            dst.to_cpu_vec_f32().unwrap(),
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0, 8.0, 9.0, 0.0, 0.0, 0.0]
+        );
+
+        let src2 = dev
+            .from_cpu(&vec![1.5f32, 2.5], &Shape::new(vec![2, 1]), DType::F32)
+            .unwrap();
+        let mut dst2 = dev
+            .from_cpu(&vec![0.0f32; 8], &Shape::new(vec![2, 4]), DType::F32)
+            .unwrap();
+        dev.write_cols(dst2.as_mut(), 4, 1, src2.as_ref(), 2, 1).unwrap();
+        assert_eq!(
+            dst2.to_cpu_vec_f32().unwrap(),
+            vec![0.0, 1.5, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0]
+        );
+    }
+
+    /// A launch may opt into more than the 48 KB default dynamic shared memory
+    /// via cuFuncSetAttribute; this exercises the opt-in with a 64 KB kernel.
+    #[test]
+    fn test_cuda_dynamic_shared_memory_over_48k() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        const SRC: &str = r#"
+extern "C" __global__ void grim_lds_probe(float* out) {
+    extern __shared__ float s[];
+    int t = threadIdx.x;
+    s[t] = (float)t;
+    __syncthreads();
+    out[t] = s[(blockDim.x - 1) - t];
+}
+"#;
+        let module = crate::device::jit_cache::compile_and_load_kernel(SRC, dev.ordinal).unwrap();
+        let name = std::ffi::CString::new("grim_lds_probe").unwrap();
+        let mut func: crate::device::handles::CUfunction = std::ptr::null_mut();
+        let res = unsafe {
+            crate::device::handles::cuModuleGetFunction(&mut func, module, name.as_ptr())
+        };
+        assert_eq!(res, 0, "cuModuleGetFunction(grim_lds_probe) failed: {res}");
+
+        const LDS_BYTES: usize = 64 * 1024; // > 48 KB static cap
+        dev.set_max_dynamic_shared_mem(func, LDS_BYTES).unwrap();
+
+        let n = 256usize;
+        let out = dev.zeros(&Shape::new(vec![n]), DType::F32).unwrap();
+        let out_storage = out
+            .as_any()
+            .downcast_ref::<crate::memory::storage::CudaStorage>()
+            .unwrap();
+        let mut out_ptr = out_storage.device_ptr.unwrap() as *mut std::ffi::c_void;
+        let mut args = [&mut out_ptr as *mut *mut std::ffi::c_void as *mut std::ffi::c_void];
+        let res = unsafe {
+            crate::device::handles::cuLaunchKernel(
+                func,
+                1, 1, 1,
+                n as u32, 1, 1,
+                LDS_BYTES as u32,
+                dev.stream(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(res, 0, "cuLaunchKernel with 64 KB LDS failed: {res}");
+        unsafe { crate::device::handles::cudaDeviceSynchronize() };
+
+        let host = out.to_cpu_vec_f32().unwrap();
+        for t in 0..n {
+            assert_eq!(host[t], (n - 1 - t) as f32, "LDS roundtrip mismatch at {t}");
+        }
+    }
+
+    /// Deterministic pseudo-random f32 values in [-1, 1) for parity tests.
+    fn pseudo_random(seed: u64, n: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+            })
+            .collect()
+    }
+
+    fn assert_close(label: &str, actual: &[f32], expected: &[f32], tol: f32) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - e).abs() <= tol,
+                "{label}[{i}]: got {a}, want {e} (|diff| = {} > {tol})",
+                (a - e).abs()
+            );
+        }
+    }
+
+    /// `row_scale` multiplies each row of `[rows, cols]` by its `scale[r]`.
+    #[test]
+    fn test_cuda_row_scale_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (rows, cols) = (3usize, 5usize);
+        let x_data = pseudo_random(0x1234, rows * cols);
+        let scale_data = pseudo_random(0x5678, rows);
+        let x = dev
+            .from_cpu(&x_data, &Shape::new(vec![rows, cols]), DType::F32)
+            .unwrap();
+        let scale = dev
+            .from_cpu(&scale_data, &Shape::new(vec![rows]), DType::F32)
+            .unwrap();
+
+        let out_shape = Shape::new(vec![rows, cols]);
+        let (out, h) = dev
+            .row_scale(x.as_ref(), scale.as_ref(), rows, cols, &out_shape)
+            .unwrap();
+        h.synchronize().unwrap();
+
+        let got = out.to_cpu_vec_f32().unwrap();
+        let mut want = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                want[r * cols + c] = x_data[r * cols + c] * scale_data[r];
+            }
+        }
+        assert_close("row_scale", &got, &want, 1e-6);
+    }
+
+    /// `add_scalar` is out = x + s.
+    #[test]
+    fn test_cuda_add_scalar_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let n = 17usize;
+        let scalar = 1.25f32;
+        let x_data = pseudo_random(0xABCD, n);
+        let shape = Shape::new(vec![n]);
+        let x = dev.from_cpu(&x_data, &shape, DType::F32).unwrap();
+
+        let (out, h) = dev.add_scalar(x.as_ref(), scalar, &shape).unwrap();
+        h.synchronize().unwrap();
+
+        let got = out.to_cpu_vec_f32().unwrap();
+        let want: Vec<f32> = x_data.iter().map(|v| v + scalar).collect();
+        assert_close("add_scalar", &got, &want, 1e-6);
+    }
+
+    /// `sub_scalar` is out = x - s (composed as add(-s)).
+    #[test]
+    fn test_cuda_sub_scalar_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let n = 17usize;
+        let scalar = 0.75f32;
+        let x_data = pseudo_random(0xBEEF, n);
+        let shape = Shape::new(vec![n]);
+        let x = dev.from_cpu(&x_data, &shape, DType::F32).unwrap();
+
+        let (out, h) = dev.sub_scalar(x.as_ref(), scalar, &shape).unwrap();
+        h.synchronize().unwrap();
+
+        let got = out.to_cpu_vec_f32().unwrap();
+        let want: Vec<f32> = x_data.iter().map(|v| v - scalar).collect();
+        assert_close("sub_scalar", &got, &want, 1e-6);
+    }
+
+    /// `broadcast_bias` replicates a `[out_dim]` row into `[batch, out_dim]`.
+    #[test]
+    fn test_cuda_broadcast_bias_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (batch, out_dim) = (3usize, 4usize);
+        let bias_data = vec![0.1f32, -0.2, 0.3, 0.4];
+        let bias = dev
+            .from_cpu(&bias_data, &Shape::new(vec![out_dim]), DType::F32)
+            .unwrap();
+
+        let out_shape = Shape::new(vec![batch, out_dim]);
+        let (out, h) = dev
+            .broadcast_bias(bias.as_ref(), batch, out_dim, &out_shape)
+            .unwrap();
+        h.synchronize().unwrap();
+
+        let got = out.to_cpu_vec_f32().unwrap();
+        let mut want = Vec::with_capacity(batch * out_dim);
+        for _ in 0..batch {
+            want.extend_from_slice(&bias_data);
+        }
+        assert_close("broadcast_bias", &got, &want, 1e-6);
+    }
+
+    /// `scale_bias_epilogue` applies out = out * a_scale[i] * b_scale[j] + bias[j]
+    /// in place, and skips every optional term when it is None.
+    #[test]
+    fn test_cuda_scale_bias_epilogue_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (batch, out_dim) = (4usize, 5usize);
+        let gemm_out = pseudo_random(0x5EED, batch * out_dim);
+        let a_scale = pseudo_random(0xA1, batch);
+        let b_scale = pseudo_random(0xB2, out_dim);
+        let bias = pseudo_random(0xC3, out_dim);
+
+        let out_shape = Shape::new(vec![batch, out_dim]);
+        let out_storage = dev.from_cpu(&gemm_out, &out_shape, DType::F32).unwrap();
+        let a_storage = dev
+            .from_cpu(&a_scale, &Shape::new(vec![batch]), DType::F32)
+            .unwrap();
+        let b_storage = dev
+            .from_cpu(&b_scale, &Shape::new(vec![out_dim]), DType::F32)
+            .unwrap();
+        let bias_storage = dev
+            .from_cpu(&bias, &Shape::new(vec![out_dim]), DType::F32)
+            .unwrap();
+
+        // Independent CPU reference, same term order as the kernel contract.
+        let mut want = gemm_out.clone();
+        for i in 0..batch {
+            for j in 0..out_dim {
+                let idx = i * out_dim + j;
+                want[idx] = gemm_out[idx] * a_scale[i] * b_scale[j] + bias[j];
+            }
+        }
+
+        let h = dev
+            .scale_bias_epilogue(
+                out_storage.as_ref(),
+                Some(a_storage.as_ref()),
+                Some(b_storage.as_ref()),
+                Some(bias_storage.as_ref()),
+                batch,
+                out_dim,
+            )
+            .unwrap();
+        h.synchronize().unwrap();
+        let got = out_storage.to_cpu_vec_f32().unwrap();
+        assert_close("scale_bias_epilogue(all)", &got, &want, 1e-5);
+
+        // All-optional terms absent: NULL kernel args must leave the buffer as-is.
+        let h = dev
+            .scale_bias_epilogue(out_storage.as_ref(), None, None, None, batch, out_dim)
+            .unwrap();
+        h.synchronize().unwrap();
+        let got_none = out_storage.to_cpu_vec_f32().unwrap();
+        assert_close("scale_bias_epilogue(none)", &got_none, &want, 1e-5);
+    }
+
+    /// Fused AdamW: p -= lr * (m_hat / (sqrt(v_hat) + eps) + wd * p), with
+    /// m and v updated in place before the parameter step.
+    #[test]
+    fn test_cuda_fused_adamw_step_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let n = 16usize;
+        let shape = Shape::new(vec![n]);
+        let p_data = pseudo_random(0x11, n);
+        let g_data = pseudo_random(0x22, n);
+        let m_data = pseudo_random(0x33, n);
+        let v_data: Vec<f32> = pseudo_random(0x44, n).iter().map(|v| v.abs() + 0.1).collect();
+
+        let (lr, beta1, beta2, eps, wd, bc1, bc2) =
+            (1e-2f32, 0.9f32, 0.999f32, 1e-8f32, 1e-2f32, 0.1f32, 0.001f32);
+
+        let p = dev.from_cpu(&p_data, &shape, DType::F32).unwrap();
+        let g = dev.from_cpu(&g_data, &shape, DType::F32).unwrap();
+        let m = dev.from_cpu(&m_data, &shape, DType::F32).unwrap();
+        let v = dev.from_cpu(&v_data, &shape, DType::F32).unwrap();
+
+        let h = dev
+            .fused_adamw_step(
+                p.as_ref(), g.as_ref(), m.as_ref(), v.as_ref(),
+                lr, beta1, beta2, eps, wd, bc1, bc2, n,
+            )
+            .unwrap();
+        h.synchronize().unwrap();
+
+        // Independent f64 CPU reference.
+        let mut want_p = Vec::with_capacity(n);
+        let mut want_m = Vec::with_capacity(n);
+        let mut want_v = Vec::with_capacity(n);
+        for i in 0..n {
+            let grad = g_data[i] as f64;
+            let m_new = beta1 as f64 * m_data[i] as f64 + (1.0 - beta1 as f64) * grad;
+            let v_new = beta2 as f64 * v_data[i] as f64 + (1.0 - beta2 as f64) * grad * grad;
+            let m_hat = m_new / bc1 as f64;
+            let v_hat = v_new / bc2 as f64;
+            let p_new = p_data[i] as f64
+                - lr as f64 * ((m_hat / (v_hat.sqrt() + eps as f64)) + wd as f64 * p_data[i] as f64);
+            want_p.push(p_new as f32);
+            want_m.push(m_new as f32);
+            want_v.push(v_new as f32);
+        }
+
+        assert_close("adamw p", &p.to_cpu_vec_f32().unwrap(), &want_p, 1e-5);
+        assert_close("adamw m", &m.to_cpu_vec_f32().unwrap(), &want_m, 1e-6);
+        assert_close("adamw v", &v.to_cpu_vec_f32().unwrap(), &want_v, 1e-6);
+    }
+
+    /// Fused Lion: sign(momentum update) step with a second-moment EMA update.
+    #[test]
+    fn test_cuda_fused_lion_step_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let n = 16usize;
+        let shape = Shape::new(vec![n]);
+        let p_data = pseudo_random(0x55, n);
+        let g_data = pseudo_random(0x66, n);
+        let exp_data = pseudo_random(0x77, n);
+
+        let (lr, beta1, beta2, wd) = (1e-2f32, 0.9f32, 0.99f32, 1e-2f32);
+
+        let p = dev.from_cpu(&p_data, &shape, DType::F32).unwrap();
+        let g = dev.from_cpu(&g_data, &shape, DType::F32).unwrap();
+        let exp_avg = dev.from_cpu(&exp_data, &shape, DType::F32).unwrap();
+
+        let h = dev
+            .fused_lion_step(p.as_ref(), g.as_ref(), exp_avg.as_ref(), lr, beta1, beta2, wd, n)
+            .unwrap();
+        h.synchronize().unwrap();
+
+        let mut want_p = Vec::with_capacity(n);
+        let mut want_exp = Vec::with_capacity(n);
+        for i in 0..n {
+            let grad = g_data[i] as f64;
+            let exp = exp_data[i] as f64;
+            let update = beta1 as f64 * exp + (1.0 - beta1 as f64) * grad;
+            let sign = if update > 0.0 { 1.0 } else if update < 0.0 { -1.0 } else { 0.0 };
+            let exp_new = beta2 as f64 * exp + (1.0 - beta2 as f64) * grad;
+            let p_new = p_data[i] as f64 - lr as f64 * (sign + wd as f64 * p_data[i] as f64);
+            want_p.push(p_new as f32);
+            want_exp.push(exp_new as f32);
+        }
+
+        assert_close("lion p", &p.to_cpu_vec_f32().unwrap(), &want_p, 1e-5);
+        assert_close("lion exp_avg", &exp_avg.to_cpu_vec_f32().unwrap(), &want_exp, 1e-6);
+    }
+
+    /// Fused M-Adam: AdamW step whose update is damped by
+    /// 1 / (1 + gamma * |g| / (sqrt(v_hat) + eps)).
+    #[test]
+    fn test_cuda_fused_madam_step_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let n = 16usize;
+        let shape = Shape::new(vec![n]);
+        let p_data = pseudo_random(0x88, n);
+        let g_data = pseudo_random(0x99, n);
+        let m_data = pseudo_random(0xAA, n);
+        let v_data: Vec<f32> = pseudo_random(0xBB, n).iter().map(|v| v.abs() + 0.1).collect();
+
+        let (lr, beta1, beta2, eps, gamma, wd, bc1, bc2) = (
+            1e-2f32, 0.9f32, 0.999f32, 1e-8f32, 0.5f32, 1e-2f32, 0.1f32, 0.001f32,
+        );
+
+        let p = dev.from_cpu(&p_data, &shape, DType::F32).unwrap();
+        let g = dev.from_cpu(&g_data, &shape, DType::F32).unwrap();
+        let m = dev.from_cpu(&m_data, &shape, DType::F32).unwrap();
+        let v = dev.from_cpu(&v_data, &shape, DType::F32).unwrap();
+
+        let h = dev
+            .fused_madam_step(
+                p.as_ref(), g.as_ref(), m.as_ref(), v.as_ref(),
+                lr, beta1, beta2, eps, gamma, wd, bc1, bc2, n,
+            )
+            .unwrap();
+        h.synchronize().unwrap();
+
+        let mut want_p = Vec::with_capacity(n);
+        let mut want_m = Vec::with_capacity(n);
+        let mut want_v = Vec::with_capacity(n);
+        for i in 0..n {
+            let grad = g_data[i] as f64;
+            let m_new = beta1 as f64 * m_data[i] as f64 + (1.0 - beta1 as f64) * grad;
+            let v_new = beta2 as f64 * v_data[i] as f64 + (1.0 - beta2 as f64) * grad * grad;
+            let m_hat = m_new / bc1 as f64;
+            let v_hat = v_new / bc2 as f64;
+            let denom = v_hat.sqrt() + eps as f64;
+            let mult = 1.0 / (1.0 + gamma as f64 * (grad.abs() / denom));
+            let p_new = p_data[i] as f64
+                - lr as f64 * ((m_hat / denom) * mult + wd as f64 * p_data[i] as f64);
+            want_p.push(p_new as f32);
+            want_m.push(m_new as f32);
+            want_v.push(v_new as f32);
+        }
+
+        assert_close("madam p", &p.to_cpu_vec_f32().unwrap(), &want_p, 1e-5);
+        assert_close("madam m", &m.to_cpu_vec_f32().unwrap(), &want_m, 1e-6);
+        assert_close("madam v", &v.to_cpu_vec_f32().unwrap(), &want_v, 1e-6);
     }
 }

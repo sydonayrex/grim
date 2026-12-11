@@ -14,6 +14,7 @@ use crate::device::handles::{
     cudaMalloc, cudaMemcpy, cudaMemcpyHostToDevice, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
 impl CudaDevice {
@@ -159,16 +160,17 @@ impl CudaDevice {
             &mut has_alibi_val as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QKV_ATTENTION.source(), self.ordinal)?;
 
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_qkv_attention")
+            let func_name = std::ffi::CString::new(KernelId::QKV_ATTENTION.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_qkv_attention) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::QKV_ATTENTION.name()
                 )));
             }
             let launch_res = cuLaunchKernel(
@@ -180,13 +182,14 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_qkv_attention) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::QKV_ATTENTION.name()
                 )));
             }
         }
@@ -325,15 +328,16 @@ impl AttentionOps for CudaDevice {
             &mut window_lo_val as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QKV_ATTENTION_PAGED.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_qkv_attention_paged")
+            let func_name = std::ffi::CString::new(KernelId::QKV_ATTENTION_PAGED.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_qkv_attention_paged) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::QKV_ATTENTION_PAGED.name()
                 )));
             }
             let launch_res = cuLaunchKernel(
@@ -345,13 +349,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_qkv_attention_paged) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::QKV_ATTENTION_PAGED.name()
                 )));
             }
         }
@@ -496,7 +501,7 @@ impl AttentionOps for CudaDevice {
                 * rotary_half
                     .max(if copy_len > 0 { copy_len } else { 0 })
                     .max(1);
-            let handle = self.launch_rank1_kernel("grim_rope_yarn", &mut args, total)?;
+            let handle = self.launch_rank1_kernel(KernelId::ROPE_YARN, &mut args, total)?;
 
             unsafe {
                 let _ = cudaDeviceSynchronize();
@@ -555,7 +560,7 @@ impl AttentionOps for CudaDevice {
         ];
 
         let total_pairs = num_tokens * num_heads * (head_dim / 2);
-        let handle = self.launch_rank1_kernel("grim_rope", &mut args, total_pairs)?;
+        let handle = self.launch_rank1_kernel(KernelId::ROPE, &mut args, total_pairs)?;
 
         unsafe {
             let _ = cudaDeviceSynchronize();
@@ -701,15 +706,16 @@ impl AttentionOps for CudaDevice {
             &mut sm_scale_val as *mut f32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::SAGE_ATTENTION.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_sage_attention")
+            let func_name = std::ffi::CString::new(KernelId::SAGE_ATTENTION.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_sage_attention) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::SAGE_ATTENTION.name()
                 )));
             }
             let block_size = 256u32;
@@ -723,13 +729,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_sage_attention) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::SAGE_ATTENTION.name()
                 )));
             }
         }
@@ -826,15 +833,16 @@ impl AttentionOps for CudaDevice {
             &mut has_alibi_val as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QKV_ATTENTION.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_qkv_attention")
+            let func_name = std::ffi::CString::new(KernelId::QKV_ATTENTION.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_qkv_attention) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::QKV_ATTENTION.name()
                 )));
             }
             let launch_res = cuLaunchKernel(
@@ -846,13 +854,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_qkv_attention) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::QKV_ATTENTION.name()
                 )));
             }
         }
@@ -952,15 +961,16 @@ impl AttentionOps for CudaDevice {
             &mut quant_format_i as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::KV_DEQUANT_ATTENTION.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_kv_dequant_attention")
+            let func_name = std::ffi::CString::new(KernelId::KV_DEQUANT_ATTENTION.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_kv_dequant_attention) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::KV_DEQUANT_ATTENTION.name()
                 )));
             }
             let total_queries = (seq_len * num_heads) as u32;
@@ -973,13 +983,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_kv_dequant_attention) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::KV_DEQUANT_ATTENTION.name()
                 )));
             }
         }
@@ -1070,15 +1081,16 @@ impl AttentionOps for CudaDevice {
             &mut w_stride as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::MLA_ABSORBED_DECODE.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_mla_absorbed_decode")
+            let func_name = std::ffi::CString::new(KernelId::MLA_ABSORBED_DECODE.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_mla_absorbed_decode) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::MLA_ABSORBED_DECODE.name()
                 )));
             }
             let shared_bytes = (256 * std::mem::size_of::<f32>()) as u32;
@@ -1091,13 +1103,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 shared_bytes,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_mla_absorbed_decode) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::MLA_ABSORBED_DECODE.name()
                 )));
             }
         }
@@ -1189,15 +1202,16 @@ impl AttentionOps for CudaDevice {
         let block_size = 256u32;
         let grid_size = (total + block_size - 1) / block_size;
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::MLA_Q_KV_NORM_SPLIT.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_mla_q_kv_norm_split")
+            let func_name = std::ffi::CString::new(KernelId::MLA_Q_KV_NORM_SPLIT.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_mla_q_kv_norm_split) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::MLA_Q_KV_NORM_SPLIT.name()
                 )));
             }
             let launch_res = cuLaunchKernel(
@@ -1209,13 +1223,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_mla_q_kv_norm_split) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::MLA_Q_KV_NORM_SPLIT.name()
                 )));
             }
         }
