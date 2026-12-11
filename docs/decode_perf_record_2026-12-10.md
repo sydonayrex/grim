@@ -197,3 +197,15 @@ plane-off path is slower than depth 1 (16.29). The plane is now restricted to
 `verify_len == 1` (m=2) so the wider window keeps the correct snapshot path.
 Fixing the 3-row commit is the lead: it is worth 24.2 vs 16.29 tok/s if it can
 be made exact.
+
+### Lead for the 3-row commit bug
+
+The commit loop derives the conv geometry from the BUFFER size, not the window:
+`channels = qb.elem_count() / win_rows` and `n_k = nkb.elem_count() / (win_rows*hd)`.
+The win buffers are allocated on FIRST USE with `fits()` = `elem_count >= need`, so
+the 505-row prefill (or a 257-row warmup) sizes them far larger than a 3-row window;
+at win_rows=3 the derived `channels`/`n_k` then do not equal `conv_dim`/`num_k`.
+At m=2 the same derivation happens to stay exact only if the buffers were sized by
+an m=2 forward first. First check for the fix: derive both from `seq_len` and the
+model geometry (conv_dim, num_k, head_dim) instead of from the buffers, or slice
+the win views to exactly `seq_len` rows before the commit.
