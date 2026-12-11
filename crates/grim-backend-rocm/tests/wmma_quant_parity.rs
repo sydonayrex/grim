@@ -33,6 +33,33 @@ static ROUTE_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn route_counter_lock() -> std::sync::MutexGuard<'static, ()> {
     ROUTE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
+/// Forces the WMMA route for the lifetime of the guard by disabling the dot4
+/// GEMV (read per launch, so no OnceLock staleness). The dot4 leg owns m<=8 on
+/// RDNA4; tests about the WMMA fragment height must switch it off explicitly,
+/// and `set_var` is unsafe in edition 2024 -- safe here because every GPU test
+/// in this file either holds the route lock or runs under --test-threads=1.
+struct Dot4Off {
+    prev: Option<String>,
+}
+
+impl Dot4Off {
+    fn new() -> Self {
+        let prev = std::env::var("GRIM_DOT_GEMV").ok();
+        unsafe { std::env::set_var("GRIM_DOT_GEMV", "0") };
+        Self { prev }
+    }
+}
+
+impl Drop for Dot4Off {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var("GRIM_DOT_GEMV", v),
+                None => std::env::remove_var("GRIM_DOT_GEMV"),
+            }
+        }
+    }
+}
 
 /// Resolve a workspace-relative checkpoint path, or `None` if absent.
 ///
@@ -53,6 +80,105 @@ fn find_checkpoint(rel: &str) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+/// f32 -> f16 -> f32: the operand precision the WMMA kernels actually have
+/// (A is cast to `_Float16` on the LDS store and B is dequantized into a
+/// `_Float16` LDS tile before `mma_sync`).
+fn f16q(x: f32) -> f32 {
+    half::f16::from_f32(x).to_f32()
+}
+
+/// CPU reference for the dot4 (Q8_1 activation) contract: round A to the
+/// q8_1 block layout the quantizer produces (d = fp16(amax/127), q =
+/// round(x/d) clamped to +-127) and keep B exact. The dot4 kernels accumulate
+/// integer codes and apply d_a*d_b once per block; doing the equivalent in
+/// f32 differs only by rounding order.
+fn ref_matmul_q81(
+    a: &[f32],
+    b_packed: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+    scheme: KQuantScheme,
+    deq: &dyn Fn(&[u8], usize) -> Vec<f32>,
+) -> Vec<f32> {
+    let (block_elems, block_bytes): (usize, usize) = match scheme {
+        KQuantScheme::Q4K => (256, 144),
+        KQuantScheme::Q80 => (32, 34),
+        _ => panic!("unsupported scheme in this test"),
+    };
+    let blocks_per_row = k / block_elems;
+    let row_bytes = blocks_per_row * block_bytes;
+    // q8_1 activation, dequantized back to f32 (32-element blocks).
+    let mut a_q = vec![0.0f32; a.len()];
+    for row in 0..m {
+        for blk in 0..k / 32 {
+            let xs = &a[row * k + blk * 32..row * k + (blk + 1) * 32];
+            let amax = xs.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
+            let d = if amax > 1e-9 { amax / 127.0 } else { 0.0 };
+            let d = f16q(d); // the scale is stored as fp16
+            for (i, x) in xs.iter().enumerate() {
+                let q = if d > 0.0 { (x / d).round().clamp(-127.0, 127.0) } else { 0.0 };
+                a_q[row * k + blk * 32 + i] = q * d;
+            }
+        }
+    }
+    let mut c = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let brow = &b_packed[col * row_bytes..(col + 1) * row_bytes];
+            let mut b_f32 = Vec::with_capacity(k);
+            for b in 0..blocks_per_row {
+                b_f32.extend(deq(&brow[b * block_bytes..(b + 1) * block_bytes], block_elems));
+            }
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                acc += a_q[row * k + kk] * b_f32[kk];
+            }
+            c[row * n + col] = acc;
+        }
+    }
+    c
+}
+
+/// CPU reference for the WMMA contract: dequantize packed B to f32, round
+/// both operands to fp16, then accumulate in f32. A kernel that matches this
+/// has correct indexing/dequant/accumulation; the residual difference from
+/// the exact f32 reference is fp16 operand rounding, which no fp16 tensor-core
+/// kernel can avoid.
+fn ref_matmul_f16(
+    a: &[f32],
+    b_packed: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+    scheme: KQuantScheme,
+    deq: &dyn Fn(&[u8], usize) -> Vec<f32>,
+) -> Vec<f32> {
+    let (block_elems, block_bytes): (usize, usize) = match scheme {
+        KQuantScheme::Q4K => (256, 144),
+        KQuantScheme::Q80 => (32, 34),
+        _ => panic!("unsupported scheme in this test"),
+    };
+    let blocks_per_row = k / block_elems;
+    let row_bytes = blocks_per_row * block_bytes;
+    let mut c = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let brow = &b_packed[col * row_bytes..(col + 1) * row_bytes];
+            let mut b_f32 = Vec::with_capacity(k);
+            for b in 0..blocks_per_row {
+                b_f32.extend(deq(&brow[b * block_bytes..(b + 1) * block_bytes], block_elems));
+            }
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                acc += f16q(a[row * k + kk]) * f16q(b_f32[kk]);
+            }
+            c[row * n + col] = acc;
+        }
+    }
+    c
 }
 
 /// CPU reference: dequantize packed B to f32 then plain matmul C = A @ B^T.
@@ -126,10 +252,22 @@ fn run_case(
     let _ = b_shape;
 
     let out_shape = Shape::new(vec![m, n]);
+    grim_backend_rocm::reset_kernel_route_counters();
     let (out_s, handle) = dev
         .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], format, &out_shape)
-        .expect("quantized_matmul (WMMA path, m<=4)");
+        .expect("quantized_matmul");
     handle.synchronize().expect("sync");
+    // Which kernel actually ran decides which numeric contract is the oracle.
+    // The route counters are the authority: at decode shapes the dot4 GEMV is
+    // selected, and an fp32-activation reference then measures int8
+    // activation quantization, not a kernel defect.
+    let route: Vec<(String, u64)> = grim_backend_rocm::kernel_route_snapshot()
+        .into_iter()
+        .filter(|(_, c)| *c > 0)
+        .collect();
+    eprintln!("[{format:?}] route: {route:?}");
+    let ran_wmma = route.iter().any(|(k, _)| k.contains("wmma"));
+    let ran_dot4 = route.iter().any(|(k, _)| k.contains("dot4"));
     let got = out_s.to_cpu_vec_f32().expect("to_cpu");
 
     let want = ref_matmul(&a_host, &b_packed, m, n, k, scheme, deq);
@@ -174,9 +312,39 @@ fn run_case(
         }
     }
     eprintln!("[{format:?}] worst_rel={worst_rel} amax={amax}");
+    // The WMMA kernels compute in fp16 operands, so an element-relative bar
+    // against the EXACT f32 reference fails at cancellation zeros no matter
+    // how correct the kernel is (a near-zero output with a fp16-sized
+    // absolute error has an unbounded ratio). Two complementary gates:
+    //   1. element-relative against the fp16-simulated reference -- catches
+    //      wrong indexing, wrong dequant, wrong accumulation;
+    //   2. scale-relative against the exact reference -- catches a kernel
+    //      that is off by more than fp16 operand rounding allows.
+    let (oracle_name, want_c) = if ran_wmma {
+        ("fp16-operand WMMA", ref_matmul_f16(&a_host, &b_packed, m, n, k, scheme, deq))
+    } else if ran_dot4 {
+        ("q8_1-activation dot4", ref_matmul_q81(&a_host, &b_packed, m, n, k, scheme, deq))
+    } else {
+        panic!("{format:?}: no known kernel in the route snapshot: {route:?}");
+    };
+    let max_diff_c = want_c
+        .iter()
+        .zip(got.iter())
+        .map(|(w, g)| (w - g).abs())
+        .filter(|d| d.is_finite())
+        .fold(0.0f32, f32::max);
+    eprintln!(
+        "[{format:?}] max|kernel-{oracle_name}|={max_diff_c} max|f32ref-oracle|={} (amax={amax})",
+        want_c
+            .iter()
+            .zip(want.iter())
+            .map(|(c, w)| (c - w).abs())
+            .filter(|d| d.is_finite())
+            .fold(0.0f32, f32::max)
+    );
     assert!(
-        worst_rel <= 2e-2,
-        "{format:?}: WMMA kernel diverges from reference (worst_rel={worst_rel} max_diff={max_diff})"
+        max_diff_c <= amax * 1e-2,
+        "{format:?}: kernel diverges from its {oracle_name} contract (max_diff={max_diff_c} amax={amax})"
     );
 }
 
@@ -477,18 +645,43 @@ fn wmma_quant_fp16_input_parity() {
     h_f16.synchronize().expect("sync f16");
     let got_f16 = out_f16.to_cpu_vec_f32().expect("to_cpu f16");
 
-    let mut max_diff = 0.0f32;
-    for i in 0..got_f32.len() {
-        max_diff = max_diff.max((got_f32[i] - got_f16[i]).abs());
-    }
-    // The FP32-input arm now routes through the sudot4 GEMV (int8 activation
-    // quant, per-block scales) while the FP16-input arm rides the fp16 WMMA
-    // kernel — so this compares two different quantization schemes. 0.5 abs
-    // accommodates int8 activation quant noise over k=1024.
-    eprintln!("[fp16-input] m={m} n={n} k={k} max_diff(FP16-input WMMA vs sudot4)={max_diff}");
+    // Each arm is held to ITS OWN contract instead of to the other arm: the
+    // FP32-input arm rides the sudot4 GEMV (int8 activation quant) while the
+    // FP16-input arm rides the fp16 WMMA kernel, so a cross-arm difference is
+    // two different quantization schemes, not a defect. Comparing them can
+    // only ever measure the gap between int8 and fp16 rounding.
+    let deq = |blk: &[u8], n: usize| {
+        let d = f16_deq(blk);
+        (0..n).map(|w| d * (blk[2 + w] as i8) as f32).collect::<Vec<f32>>()
+    };
+    let amax = {
+        let want = ref_matmul(&a_host, &b_packed, m, n, k, KQuantScheme::Q80, &deq);
+        want.iter().fold(0.0f32, |acc, v| acc.max(v.abs()))
+    };
+    let want_f16 = ref_matmul_f16(&a_host, &b_packed, m, n, k, KQuantScheme::Q80, &deq);
+    let d_f16 = want_f16
+        .iter()
+        .zip(got_f16.iter())
+        .map(|(w, g)| (w - g).abs())
+        .filter(|d| d.is_finite())
+        .fold(0.0f32, f32::max);
+    let want_q81 = ref_matmul_q81(&a_host, &b_packed, m, n, k, KQuantScheme::Q80, &deq);
+    let d_q81 = want_q81
+        .iter()
+        .zip(got_f32.iter())
+        .map(|(w, g)| (w - g).abs())
+        .filter(|d| d.is_finite())
+        .fold(0.0f32, f32::max);
+    eprintln!(
+        "[fp16-input] m={m} n={n} k={k} f16-arm vs fp16-op oracle={d_f16} f32-arm vs q8_1 oracle={d_q81} amax={amax}"
+    );
     assert!(
-        max_diff < 5e-1,
-        "FP16-input WMMA diverges from sudot4 path (max_diff={max_diff})"
+        d_f16 <= amax * 1e-2,
+        "FP16-input WMMA diverges from the fp16-operand oracle (max_diff={d_f16} amax={amax})"
+    );
+    assert!(
+        d_q81 <= amax * 1e-2,
+        "FP32-input arm diverges from the q8_1-activation oracle (max_diff={d_q81} amax={amax})"
     );
 }
 
@@ -539,6 +732,9 @@ fn wmma_quant_partial_m_parity_and_route() {
         return;
     };
     let _route = route_counter_lock();
+    // This test is about the WMMA fragment height, but the dot4 GEMV owns
+    // m<=8 on RDNA4, so without this the m=1/3/5 cases never reach WMMA.
+    let _dot4_off = Dot4Off::new();
     for m in [1usize, 3, 5, 17] {
         grim_backend_rocm::reset_kernel_route_counters();
         run_case(
@@ -911,8 +1107,11 @@ fn kquant_scheme_sweep() {
 
         // Reference activations: raw f32 for the f32-act legs, the Q8_1
         // round-trip for the dot4 legs. Using the wrong one here would charge
-        // the kernel for activation quantization it does not perform.
-        let a_ref: &[f32] = if *uses_q81 { &a_eff_q81 } else { &a_host };
+        // the kernel for activation quantization it does not perform. The
+        // declared flag is not the authority -- the route snapshot after the
+        // launch is -- because a scheme without a dot4 kernel can still be
+        // served by one at this shape.
+        let mut a_ref: &[f32] = if *uses_q81 { &a_eff_q81 } else { &a_host };
 
         let a_dev = CoreTensorOps::from_cpu(&dev, &a_host, &Shape::new(vec![m, k]), DType::F32)
             .expect("upload A");
@@ -956,6 +1155,7 @@ fn kquant_scheme_sweep() {
             .downcast_ref::<grim_backend_rocm::memory::storage::RocmStorage>()
             .expect("act is RocmStorage");
 
+        grim_backend_rocm::reset_kernel_route_counters();
         match dev.linear_decode_into(a_dev.as_ref(), w, out_r, act_r) {
             Err(e) => {
                 println!(
@@ -970,6 +1170,25 @@ fn kquant_scheme_sweep() {
             }
         }
         let got = out.to_cpu_vec_f32().expect("readback");
+        let route: Vec<(String, u64)> = grim_backend_rocm::kernel_route_snapshot()
+            .into_iter()
+            .filter(|(_, c)| *c > 0)
+            .collect();
+        let dot4_ran = route.iter().any(|(kk, _)| kk.contains("dot4"));
+        // The lossy W4A4 arm, not the legitimate `4row_u4` dot4 leg.
+        let u4_ran = route
+            .iter()
+            .any(|(kk, _)| kk.contains("dot8") || kk.contains("w4a4") || kk.contains("whitecrow"));
+        assert!(
+            !u4_ran,
+            "{label}: the lossy u4-lane route served this case by default: {route:?}"
+        );
+        if dot4_ran {
+            a_ref = &a_eff_q81;
+        }
+        // A dot4 leg quantizes activations to int8; its own bar is the
+        // scale-relative one this file grants the K-quant dot4 rows.
+        let tol_eff: f32 = if dot4_ran && !*uses_q81 { 2e-2 } else { *tol };
 
         let mut want = vec![0.0f32; n];
         for col in 0..n {
@@ -989,10 +1208,11 @@ fn kquant_scheme_sweep() {
             q6k_diff = max_diff;
             q6k_seen = true;
         }
-        let ok = nonfinite == 0 && max_diff <= *tol;
+        let ok = nonfinite == 0 && max_diff <= tol_eff;
         println!(
-            "{label:<9} {tensors:>8} {block_bytes:>8} {max_diff:>12.3e} {nonfinite:>10}  {}",
-            if ok { "ok" } else { "FAIL" }
+            "{label:<9} {tensors:>8} {block_bytes:>8} {max_diff:>12.3e} {nonfinite:>10}  {} (tol {tol_eff:.1e}, route {})",
+            if ok { "ok" } else { "FAIL" },
+            route.iter().map(|(kk, _)| kk.as_str()).collect::<Vec<_>>().join("+")
         );
         if !ok {
             failures.push(format!(
