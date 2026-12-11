@@ -70,3 +70,14 @@ Byte-weighted m2/m1 over the 15.08 GiB of dense GEMV weights: **1.290**
 ffn_gate/up Q4K 1.248-1.254, ssm_out Q5K 1.805. m=1 bandwidth: lm_head
 ~630 GB/s (roofline), everything else 160-310 GB/s (per-launch floor
 dominates at decode widths).
+
+## Q5_K `ssm_out` bakeoff - closed (2026-12-11)
+
+The corrected rows_r2 (float tail = the m=1 tree) is bitwise-gated for Q5_K
+(n=256/512, m=2, `window_shared_rows...` sibling run under
+`GRIM_MTP_WINDOW_MULTI=1`) and is now the m=2 default for Q5_K: measured
+1.062 vs 1.805 on ssm_out (25.2 vs 39.1 us), and the 8-run K8V4 soak with it
+as default is 0 divergences. The `_multi` Q5_K arm is re-confirmed NOT bitwise
+(row 0 differs), so it stays excluded. This closes the Q5_K todo and the
+"ported radiance-style reduction ordering" item - the ordering port IS the
+float-tail fix.
