@@ -1963,7 +1963,14 @@ impl RocmDevice {
             be_p = dev_ptr(as_rocm(w.beta)?)?;
         }
         self.launch_compute_kernel(
-            "grim_kda_step_window",
+            if matches!(
+                std::env::var("GRIM_KDA_STEP_WINDOW_COLLECTIVE").as_deref(),
+                Ok("1" | "true" | "on")
+            ) {
+                "grim_kda_step_window_v2"
+            } else {
+                "grim_kda_step_window"
+            },
             HipDim3::new(num_value_heads as u32, 1, 1),
             HipDim3::new(head_dim as u32, 1, 1),
             &mut [
