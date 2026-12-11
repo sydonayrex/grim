@@ -6212,13 +6212,12 @@ fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
     match std::env::var(&key).as_deref() {
         Ok("0" | "false" | "off") => false,
         Ok("1" | "true" | "on") => true,
-        // The 2-row window is the MTP verify path, and its contract is bitwise
-        // row equality with M=1 decode (bit rule, plan Task 11 criterion 1).
-        // The batched ssm_out projection sums in a different order (1-2 ulp)
-        // and flips greedy tokens at near ties; the per-row GEMV reproduces the
-        // M=1 bits. Exact by default for out_proj only; the other ops stay
-        // behind the master switch until they have the same proof.
-        _ if op == "out_proj" => true,
+        // Owner rule (2026-12-10): speed first, gate quality. The per-row
+        // out_proj reproduces the M=1 bits but measured 3.3 ms/step slower
+        // (95.2 vs 98.5 at ctx 505), so it is opt-in again via
+        // GRIM_KDA_ROWWISE_OUT_PROJ=1; the batched form's quality gate is the
+        // MTP soak (near-tie flips only, 0 hard, recorded in
+        // docs/mtp_release_gate_2026-12-10.md).
         _ => master,
     }
 }
