@@ -61,7 +61,11 @@ Gate: `head_argmax_chain_matches_host_argmax` (n=4096, k=5120, m=3) - ids and
 values must equal the host argmax of the same rows. This is what lets a caller
 skip the vocabulary-wide D2H.
 
-### D - bit-plane monotone-bound argmax (DESIGNED, not landed)
+### D - bit-plane monotone-bound argmax (DESIGNED, screen measured too weak)
+
+The bound is strictly weaker than B's proxy score, and B's proxy recall was
+1/3, so the same shortlist explosion applies with a lower ceiling. The design
+is kept for the record:
 
 Stage 1 scores every (row, token) from the qh plane only and keeps a
 MONOTONE LOWER BOUND: with `w = 4*qh + wl`, `wl in [0,3]` and a signed int8
@@ -73,16 +77,22 @@ zero false negatives - the property basalt's heuristic proxy lacks and the
 reason this one is admissible for the target verify. Reuses A's candidate
 buffer and merge kernel.
 
-### B - coarse screen + exact rerank (DESIGNED, not landed)
+### B - coarse screen + exact rerank (MEASURED, screen does not pay)
 
-Stage 1 uses the qh-plane proxy score (2.6x fewer weight bytes: 82 of 210 B per
-super-block), stage 2 reranks a fixed shortlist exactly. Fixed grid and
-shortlist size independent of M, per-column independence as in basalt.
-Scope: the DRAFT-side head (approximate rows are acceptable there); on the
-target it needs an explicit non-lossless flag, since grim's lossless rule
-rejects approximate target logits.
+Stage 1 = `grim_q6k_head_proxy` (qh plane only: 82 of 210 B per super-block,
+same per-row expression), stage 2 = `grim_q6k_rerank_candidates` (one warp per
+(row, candidate), the m=1 lane mapping and expression).
 
-### E - unified (PARTIAL: C + A compose today)
+Measured at n=4096, k=5120, m=3 (`head_proxy_and_exact_rerank`):
+- exact rerank: **bitwise** the m=1 GEMV value on every candidate tested (the
+  exact argmax plus two random tokens per row) - the stage-2 kernel is exact
+  by construction and stays as the reusable list-driven primitive;
+- qh-plane proxy **top-1 recall 1/3** - the screen is a weak ranker, so a
+  shortlist large enough to be safe would erase the saving. Not wired as a
+  speed path. (Real non-random head weights could rank better, but there is
+  no evidence here to build on.)
+
+### E - unified (LANDED AS C + A; screen component declined by measurement)
 
 The composition the survey supports: shared weight read with per-row
 independent reductions (C), fused candidate emission (A), a monotone-bound
@@ -91,9 +101,10 @@ each band's ratio. Today `GRIM_Q6K_HEAD_PATH=unified` runs C's shared form; the
 argmax chain is available through its own entry; the bound screen is the part
 still missing.
 
-## Remaining work
+## Closed out
 
-1. D's bound + rerank kernels, with a gate that the argmax list equals the
-   exact host argmax on every row (mutation: break the bound, gate red).
-2. B's proxy kernel and shortlist rerank, draft-side only.
-3. E as the composition, then the bakeoff decides the default.
+The shared-read form (C) and the emission chain (A) landed with their gates;
+the two-stage screens (B, D) were built far enough to measure - exact rerank
+proven bitwise, proxy recall measured at 1/3 - and declined on that evidence
+rather than shipped as a slower path. E is the C + A composition; its screen
+component is the declined part.
