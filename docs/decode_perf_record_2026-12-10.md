@@ -113,3 +113,13 @@ Instrumented at ctx 505 via the TTFT-detail marks (committed):
 So the worst op is the GDN chain's second row on the slower card. Its redesign target is
 keeping the delta-rule state tile resident across the two tokens (one read, two updates,
 one write) instead of a full state pass per token - a kernel project, not a switch.
+
+## Collective norm+gate variant (2026-12-11) - measured, not adopted
+
+`grim_kda_step_window_v2` (GRIM_KDA_STEP_WINDOW_COLLECTIVE=1) replaces the
+single-thread-per-head norm+gate with a collective reduction across the head's
+threads. Measured at ctx 505: step 95.23 -> 94.70 ms (0.5 ms, ~0.5%) with
+acceptance 0.83 -> 0.80, and the 8-run K8V4 soak gives 1 HARD divergence
+(run 5, margin 0.074). Under the owner rule (speed first, gate quality) the
+0.5 ms does not justify a quality-gate failure, so the bitwise serial default
+stays and the collective kernel stays opt-in.
