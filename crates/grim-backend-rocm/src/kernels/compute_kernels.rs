@@ -4724,7 +4724,12 @@ extern "C" __global__ void grim_kda_step_window(
     float* __restrict__ S,
     float* __restrict__ acc,
     float* __restrict__ out_seq,
-    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z
+    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z,
+    // Optional per-row commit-plane rows (null = not recorded).
+    float* __restrict__ nk_win,
+    float* __restrict__ v_win,
+    float* __restrict__ decay_win,
+    float* __restrict__ beta_win
 )
 {
     const int h = blockIdx.x;
@@ -4740,7 +4745,12 @@ extern "C" __global__ void grim_kda_step_window(
             alpha_seq + (long long)t * num_v,
             beta_seq + (long long)t * num_v,
             dt_bias, ssm_a, S, acc,
-            idx, num_v, num_k, head_dim, eps);
+            idx, num_v, num_k, head_dim, eps,
+            nullptr,
+            nk_win ? nk_win + (long long)t * num_k * head_dim : nullptr,
+            v_win ? v_win + (long long)t * num_v * head_dim : nullptr,
+            decay_win ? decay_win + (long long)t * num_v : nullptr,
+            beta_win ? beta_win + (long long)t * num_v : nullptr);
         __syncthreads();
         if (j == 0) {
             kda_head_norm_gate_dev(
