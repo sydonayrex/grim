@@ -2053,6 +2053,15 @@ impl Qwen35Block {
             crate::decode_graph::hadamard_transform_tensor(&branch_tensor, self.layer_idx, "ssm_out")
                 .unwrap_or_else(|_| branch_tensor.clone())
         };
+        // Per-op split for the M=2 branch: time the ssm_out/attn output
+        // projection so the detail line separates pre-projection work
+        // (projections, conv, scan, norm+gate) from the projection itself.
+        let t_proj0 = if ttft_detail {
+            sync_if(true, &device);
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let proj_out = if let Some(ref wo) = self.wo {
             let base = linear_forward_verify(wo, &branch_tensor, seq_len, self.hidden_size)?;
             apply_loop_lora_if(
@@ -2082,6 +2091,17 @@ impl Qwen35Block {
         } else {
             branch_tensor
         };
+
+        if let Some(tp) = t_proj0 {
+            sync_if(true, &device);
+            let proj_ms = tp.elapsed().as_secs_f64() * 1000.0;
+            let at_ms = t_blk0.unwrap().elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[ttft-mark] layer={} proj={proj_ms:.2}ms at={at_ms:.2}ms pre={:.2}ms",
+                self.layer_idx,
+                at_ms - proj_ms
+            );
+        }
 
         // KDA-STEP-PROBE: proj_out dump (after ssm_out/ssm_out projection).
         if kda_probe_layer0 {
