@@ -63,3 +63,27 @@ So the verify step costs ~1.9x what it did in November for the same
 bisected across the commits since 2026-11-20 (graph path, verify kernels,
 wrapper bookkeeping). That bisect is the next task, not something this
 record can conclude.
+
+## Layer-split sweep (2026-12-11, ctx 505, 64 tokens, current binary)
+
+The auto planner puts 32/32 (equal layers). Time-weighted, the fast card should carry
+far more: the sweep is monotone up to the VRAM edge.
+
+| split (rocm:0, rocm:1) | tok/s | ms/step |
+|---|---|---|
+| 32,32 (auto) | 16.12 | 98.4 |
+| 36,28 | 16.39 | 96.8 |
+| 40,24 | 16.63 | 94.8 |
+| 44,20 | 16.99 | 92.8 |
+| 48,16 | 17.40 | 90.7 |
+| 52,12 | 17.80 | 88.5 |
+| 56,8 | 18.23 | 86.3 |
+| **60,4** | **18.77** | **83.9** |
+| 62,2 | OOM (10 MB denied on rocm:0) | - |
+| 64,0 | OOM (1.04 GB denied) | - |
+
+So the auto 32/32 split leaves ~16% on the table at short context. It is NOT changed
+as the default: at 60/4 the fast card has no VRAM left, and a long context (32k KV
+arena on the 15 attention layers there) would OOM. `GRIM_SPLIT_LAYERS=56,8` is the
+measured recommendation for short-context runs; the planner needs a context-aware
+time model before this can be a default.
