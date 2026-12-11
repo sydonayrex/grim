@@ -4392,12 +4392,17 @@ impl RocmDevice {
         // 0.72-0.90x an m=1 call - two independent dot chains per lane hide
         // the GEMV latency - versus 1.24 for the 2-row specialization.
         // GRIM_Q4K_WINDOW_ROWS=0 restores the old window at m=2.
+        let window_shared = matches!(
+            std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+            Ok("1" | "true" | "on")
+        );
         let prefer_rows = match std::env::var("GRIM_Q4K_WINDOW_ROWS").as_deref() {
             Ok("0" | "false" | "off") => false,
             // Bakeoff arm: the whole rows family (rows_r2 at m=2, rows_r4 above).
             Ok("1" | "true" | "on") => true,
-            // Default: only the gated m=2 rows_r2 form.
-            _ => m == 2,
+            // Default: only the gated m=2 rows_r2 form, and only when no
+            // legacy window flag explicitly asks for another entry.
+            _ => m == 2 && !window_shared,
         };
         if !force_perrow && !prefer_rows && m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
@@ -4409,10 +4414,6 @@ impl RocmDevice {
             // gate asserts the kernel name).
             // Live env read: the parity tests toggle this flag per test, so a
             // OnceLock latch would make the route depend on test order.
-            let window_shared = matches!(
-                std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
-                Ok("1" | "true" | "on")
-            );
             let kname = if m == 2 && !window_shared {
                 "grim_dot4_q4k_q81_gemv_2row_u4"
             } else {
