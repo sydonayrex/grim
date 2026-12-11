@@ -1615,7 +1615,14 @@ impl SpeculativeCausalLm {
                     .into(),
             ));
         }
-        let depth = mtp.mtp_depth();
+        // One nextn block can be iterated twice (GRIM_MTP_DRAFT_ITERS=2):
+        // the verify window then covers base + 2 drafts (m=3, rows_r4).
+        let depth = mtp.mtp_depth().max(
+            std::env::var("GRIM_MTP_DRAFT_ITERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        );
         let context_len = input_ids.shape().elem_count();
         let step_t0 = std::time::Instant::now();
         // GRIM_DECODE_LEDGER=1: per-stage step timings for the Task 7 go/no-go
