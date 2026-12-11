@@ -1915,6 +1915,38 @@ pub trait RecurrentOps {
         ))
     }
 
+    /// `kda_gated_delta_rule_scan` with optional per-row commit-plane rows
+    /// (normalised k, silu(v), decay, beta). The default forwards to the plain
+    /// scan and ignores the rows.
+    #[allow(clippy::too_many_arguments)]
+    fn kda_gated_delta_rule_scan_win(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        seq_len: usize,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        out_shape: &Shape,
+        nk_win: Option<&dyn BackendStorage>,
+        v_win: Option<&dyn BackendStorage>,
+        decay_win: Option<&dyn BackendStorage>,
+        beta_win: Option<&dyn BackendStorage>,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let _ = (nk_win, v_win, decay_win, beta_win);
+        self.kda_gated_delta_rule_scan(
+            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state,
+            seq_len, num_value_heads, num_key_heads, head_dim, eps, out_shape,
+        )
+    }
+
     /// Mamba selective scan (Phase 2 - mambo5.md Item 11).
     /// Computes the recurrent hidden-state update `h_t = a * h_{t-1} + x_t * b_t` in.
     fn selective_scan(
