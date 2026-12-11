@@ -1895,6 +1895,34 @@ impl RocmDevice {
         head_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        self.kda_step_window_into_win(
+            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state, acc_scratch, out,
+            batch, num_value_heads, num_key_heads, head_dim, eps, None,
+        )
+    }
+
+    /// `kda_step_window_into` with the optional per-row commit-plane rows
+    /// (normalised k, silu(v), decay, beta) recorded into `win`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kda_step_window_into_win(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        acc_scratch: &dyn BackendStorage,
+        out: &dyn BackendStorage,
+        batch: usize,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        win: Option<crate::device::device_recurrent::KdaWindowRows<'_>>,
+    ) -> Result<()> {
         let cm_s = as_rocm(conv_out)?;
         let al_s = as_rocm(alpha)?;
         let be_s = as_rocm(beta)?;
@@ -1927,6 +1955,13 @@ impl RocmDevice {
         let mut eps_f = eps;
         let mut has_z_i = i32::from(z_s.is_some());
 
+        let (mut nk_p, mut v_p, mut dw_p, mut be_p) = (0u64, 0u64, 0u64, 0u64);
+        if let Some(w) = win.as_ref() {
+            nk_p = dev_ptr(as_rocm(w.nk)?)?;
+            v_p = dev_ptr(as_rocm(w.v)?)?;
+            dw_p = dev_ptr(as_rocm(w.decay)?)?;
+            be_p = dev_ptr(as_rocm(w.beta)?)?;
+        }
         self.launch_compute_kernel(
             "grim_kda_step_window",
             HipDim3::new(num_value_heads as u32, 1, 1),
@@ -1948,6 +1983,10 @@ impl RocmDevice {
                 arg(&mut hd_i),
                 arg(&mut eps_f),
                 arg(&mut has_z_i),
+                arg(&mut nk_p),
+                arg(&mut v_p),
+                arg(&mut dw_p),
+                arg(&mut be_p),
             ],
         )?;
         Ok(())
