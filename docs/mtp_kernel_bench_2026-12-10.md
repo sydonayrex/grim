@@ -50,3 +50,23 @@ The big shape moves 15.2x the bytes for 8.0x the time: the fixed per-launch cost
 
 IQ4XS 71.9 us (154.9 GB/s), iq3xxs 81.4 (98.6), iq3s 82.3 (109.4), Q80 96.2,
 Q4K 107.9, Q2K 115.4, Q3K 129.8, Q5K 148.2, Q6K 154.1.
+
+## Q5_K `ssm_out` (the largest remaining window waste)
+
+- m=1 21.7 us, m=2 39.1 us -> ratio **1.805** on the default per-row window.
+- The shared `_multi` arm exists but is NOT bitwise: the parity gate at
+  n=256, k=512, m=2 shows row 0 differs from an M=1 call (measured again
+  2026-12-10 with `GRIM_MTP_WINDOW_MULTI=1`). Its expression tree already
+  matches the m=1 kernel, so the difference is elsewhere (weight unpack or
+  super-block partition) - open.
+- The Q4_K `rows_r2` route (`GRIM_Q4K_WINDOW_ROWS=1`) measures 0.90 on ffn
+  but changes tokens on 3/12 corpus runs, so it is not admitted either.
+
+## Bandwidth summary (27B real shapes, default arms)
+
+Byte-weighted m2/m1 over the 15.08 GiB of dense GEMV weights: **1.290**
+(shared arm 1.304); 24.8% of bytes at ratio <= 1.15. Per shape: lm_head Q6K
+1.007 (after the shared head), ffn_down Q6K 1.089, attn_qkv Q6K 1.161,
+ffn_gate/up Q4K 1.248-1.254, ssm_out Q5K 1.805. m=1 bandwidth: lm_head
+~630 GB/s (roofline), everything else 160-310 GB/s (per-launch floor
+dominates at decode widths).
