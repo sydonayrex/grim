@@ -142,3 +142,14 @@ grim_gdn_chunk64_fwd for prefill): a 2x2 triangular solve computes both rows
 against one state pass (read once, write once) with different-but-exact
 rounding. Next concrete step: allow the chunked kernel at T=2 in the verify
 window and gate it (bitwise not required; soak is the quality gate).
+
+## Chunked delta rule at T=2 (2026-12-11) - implemented, measured, declined
+
+Wired the 2-row window to `kda_gated_delta_rule_scan` (v5_chunk64, guard lowered to
+admit T=2) so the window runs one chunk with a 2x2 solve against one state pass:
+`[kda-scan] variant=v5_chunk64 kernel=grim_gdn_chunk64_fwd T=2` confirmed it ran.
+Measured: 105.63 ms/step, acceptance 0.69, 12.25 tok/s - worse than the default
+95.2 ms / 16.29 tok/s (and it pays the 17 ms snapshot, since the chunked stages do
+not record the commit-plane rows). The three-stage pipeline's launches and the
+different rounding cost more than the second rank-1 update. Reverted; the guard
+stays at seq_len >= 64 for prefill.
