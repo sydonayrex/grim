@@ -92,3 +92,9 @@ Verified 2026-12-11 at ctx 4096 (4099-token prompt): `GRIM_SPLIT_LAYERS=56,8` an
 `60,4` both OOM; only the auto split runs (12.44 tok/s, 142.6 ms/step). So the
 sweep's optimum is a short-context setting only, and the auto planner stays the
 default until it gets a context-aware time model.
+
+Clock lever (2026-12-11): both cards sit at `power_dpm_force_performance_level=auto`
+and `rocm-smi --setperflevel high` needs sudo (password prompt, unavailable here).
+Under load the driver should boost, but nothing in userspace can pin it - so the
+earlier audit's "untuned clocks" finding cannot be acted on from a normal user
+shell and is recorded, not fixed.
