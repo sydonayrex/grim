@@ -30,6 +30,7 @@ grim-backend-metal = { workspace = true, optional = true }
 grim-speculative = { workspace = true }
 grim-plugin = { workspace = true }
 grim-format = { workspace = true }
+grim-models-vision = { workspace = true }
     grim-quant = { workspace = true }
     grim-kvquant = { workspace = true }
     grim-nn = { workspace = true }

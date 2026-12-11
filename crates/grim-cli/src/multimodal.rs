@@ -27,10 +27,10 @@ pub enum MultimodalCmd {
 pub enum VisionCmd {
     /// Encode an image into embedding tensors using a Vision Transformer model.
     Encode {
-        /// Path to input image file (PNG, JPEG, WebP).
+        /// Path to input image file (PNG or JPEG).
         #[arg(short, long)]
         image: PathBuf,
-        /// Model name or path (e.g. Qwen2-VL, CogVLM, Gemma-3N).
+        /// Vision tower GGUF, text checkpoint with a sibling mmproj, or catalog name.
         #[arg(short, long)]
         model: String,
     },
@@ -80,23 +80,95 @@ pub fn cmd_multimodal(cmd: MultimodalCmd) -> Result<()> {
                         image.display()
                     )));
                 }
-                let resolved = grim_core::catalog::resolve_model_preferring_grim(&model)
-                    .ok_or_else(|| {
+                // `model` may be a vision/mmproj GGUF, a text checkpoint whose
+                // sibling mmproj should be used, or a catalog name resolving to
+                // either.
+                let given = std::path::Path::new(&model);
+                let candidate: PathBuf = if given.is_file() {
+                    given.to_path_buf()
+                } else if given.exists() {
+                    return Err(Error::Config(format!(
+                        "'{model}' is a directory; pass the mmproj/vision GGUF file"
+                    )));
+                } else {
+                    grim_core::catalog::resolve_model_preferring_grim(&model).ok_or_else(|| {
                         Error::Config(format!(
-                            "vision model '{model}' not found in the catalog. The ViT/glimmer \
-                             encoders load from GGUF checkpoints via WeightSource::root; no \
-                             vision checkpoint with that name is installed. Pull one (e.g. a \
-                             CLIP/ViT GGUF) and retry."
+                            "vision model '{model}' is neither an existing file nor in the \
+                             catalog. Pass the mmproj/vision GGUF path directly."
                         ))
-                    })?;
-                Err(Error::Config(format!(
-                    "vision encoder pipeline is not wired in this build: model '{model}' \
-                     resolved to '{}' but no ViT/glimmer forward is reachable from the CLI. \
-                     The encoder structs (grim-models-vision Vit::load + encode_image) are \
-                     real; wiring them to catalog checkpoints lands with the first vision \
-                     model release.",
-                    resolved.display()
-                )))
+                    })?
+                };
+                let model_path: PathBuf =
+                    if grim_models_transformer::qwen4exp_flash_next::Qwen38FlashNext::is_mmproj_candidate(&candidate) {
+                        candidate
+                    } else {
+                        // A text checkpoint: pair its sibling mmproj, the same
+                        // way the engine does.
+                        grim_models_transformer::qwen4exp_flash_next::Qwen38FlashNext::discover_mmproj(
+                            candidate.to_str().unwrap_or(""),
+                        )
+                        .ok_or_else(|| {
+                            Error::Config(format!(
+                                "'{}' is not a vision tower and no sibling mmproj GGUF was \
+                                 found; pass the mmproj path directly.",
+                                candidate.display()
+                            ))
+                        })?
+                    };
+                let path_str = model_path.to_str().ok_or_else(|| {
+                    Error::Config(format!("model path is not UTF-8: {}", model_path.display()))
+                })?;
+                let provider = grim_format::tprov::GgufProvider::open(path_str).map_err(|e| {
+                    Error::Config(format!("cannot open vision checkpoint '{path_str}': {e}"))
+                })?;
+                let cfg = grim_models_vision::qwen3vl_clip::Qwen3VlClipConfig::from_provider(
+                    &provider,
+                )
+                .map_err(|e| {
+                    Error::Config(format!("'{path_str}' is not a supported vision tower: {e}"))
+                })?;
+                let clip = grim_models_vision::qwen3vl_clip::Qwen3VlClip::load(&provider, cfg.clone())
+                    .map_err(|e| Error::Config(format!("cannot load vision weights: {e}")))?;
+
+                let rgb = grim_models_vision::qwen4_preprocess::load_rgb_image(&image)
+                    .map_err(|e| Error::Config(format!("cannot decode image: {e}")))?;
+                // The processor's resize budget (preprocessor_config.json).
+                let geom = grim_models_vision::qwen4_preprocess::image_geometry(
+                    rgb.height,
+                    rgb.width,
+                    cfg.patch_size,
+                    cfg.spatial_merge_size,
+                    65536,
+                    16_777_216,
+                )
+                .map_err(|e| Error::Config(format!("image geometry: {e}")))?;
+                let pixels = grim_models_vision::qwen4_preprocess::preprocess_rgb(
+                    &rgb,
+                    geom.height,
+                    geom.width,
+                    &cfg.image_mean,
+                    &cfg.image_std,
+                )
+                .map_err(|e| Error::Config(format!("image preprocessing: {e}")))?;
+                let emb = clip
+                    .forward_cpu(&pixels, geom.height, geom.width)
+                    .map_err(|e| Error::Config(format!("vision forward: {e}")))?;
+
+                println!(
+                    "Resized     : {}x{} ({} patches, {} merged tokens)",
+                    geom.height, geom.width, geom.patches, geom.tokens
+                );
+                println!(
+                    "Embedding   : {} values ({} tokens x {} dims)",
+                    emb.len(),
+                    geom.tokens,
+                    cfg.projection_dim
+                );
+                let n = emb.len().max(1) as f32;
+                let mean: f32 = emb.iter().sum::<f32>() / n;
+                let rms: f32 = (emb.iter().map(|v| v * v).sum::<f32>() / n).sqrt();
+                println!("Stats       : mean {mean:.6} rms {rms:.6}");
+                Ok(())
             }
         },
         MultimodalCmd::Audio { cmd } => match cmd {

@@ -1,0 +1,181 @@
+//! Verify dispatch seam: choose the verification arm for a drafted block,
+//! and the exact point-mass verify used by deterministic drafters.
+
+use grim_core::error::{Error, Result};
+use grim_tensor::Tensor;
+
+use crate::draft_backbone::DraftBlock;
+use crate::speculative_wrapper::VerificationOutcome;
+
+/// Which verifier serves a drafted block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyRoute {
+    /// The existing chain verify (`SpeculativeCausalLm::verify_accepted_count`).
+    Existing,
+    /// Exact point-mass verification for deterministic drafters (Lane C).
+    PointMass,
+}
+
+/// Pick the verify arm for `block`.
+///
+/// A deterministic (point-mass) proposer is verified exactly on the sampled
+/// path; greedy verification is already exact and keeps the existing arm.
+pub fn verify_dispatch(block: &DraftBlock, greedy: bool) -> VerifyRoute {
+    if block.point_mass && !greedy {
+        VerifyRoute::PointMass
+    } else {
+        VerifyRoute::Existing
+    }
+}
+
+/// Exact verification for a deterministic draft (`q = delta_d`).
+///
+/// `p_rows` has one target probability row per draft position plus the bonus
+/// row (`draft.len() + 1` rows). For each draft `d`:
+/// - accept with probability `p(d)` (uses `uniforms[i]` for row `i`);
+/// - on reject, draw once from `p` with `d` removed and renormalised (uses
+///   `uniforms[k]`, `k = draft.len()`) and stop;
+/// - if every draft is accepted, draw the bonus token from the last row
+///   (also `uniforms[k]`).
+///
+/// Returns `(accepted_count, emitted_tokens)` where `emitted_tokens` is the
+/// accepted drafts followed by exactly one correction/bonus token.
+pub fn point_mass_verify(
+    p_rows: &[Vec<f32>],
+    draft: &[u32],
+    uniforms: &[f32],
+) -> (usize, Vec<u32>) {
+    let k = draft.len();
+    let final_u = uniforms.get(k).copied().unwrap_or(0.5);
+    let mut emitted: Vec<u32> = Vec::with_capacity(k + 1);
+    for (i, &tok) in draft.iter().enumerate() {
+        let Some(p) = p_rows.get(i) else {
+            return (i, emitted);
+        };
+        let d = tok as usize;
+        let p_d = p.get(d).copied().unwrap_or(0.0).max(0.0);
+        let u = uniforms.get(i).copied().unwrap_or(1.0);
+        if u <= p_d {
+            emitted.push(tok);
+            continue;
+        }
+        emitted.push(sample_cdf(&residual_excluding(p, d), final_u));
+        return (i, emitted);
+    }
+    if let Some(bonus_row) = p_rows.get(k) {
+        emitted.push(sample_cdf(bonus_row, final_u));
+    }
+    (k, emitted)
+}
+
+/// Point-mass verify over a `[rows, vocab]` logits tensor.
+///
+/// `target_logits` is row-major `[rows, vocab]`; row `target_row_offset + i`
+/// scores draft position `i`, and row `target_row_offset + verify_len` is the
+/// bonus row.
+pub fn point_mass_path(
+    target_logits: &Tensor,
+    target_row_offset: usize,
+    vocab_size: usize,
+    draft_tokens: &[u32],
+    verify_len: usize,
+    uniforms: &[f32],
+) -> Result<VerificationOutcome> {
+    if vocab_size == 0 {
+        return Err(Error::Shape("point-mass verify: zero vocab".into()));
+    }
+    let flat = target_logits.to_vec_f32()?;
+    let rows_needed = target_row_offset + verify_len + 1;
+    if flat.len() < rows_needed * vocab_size {
+        return Err(Error::Shape(format!(
+            "point-mass verify: {} logits < {rows_needed} rows x {vocab_size}",
+            flat.len()
+        )));
+    }
+    let p_rows: Vec<Vec<f32>> = (0..=verify_len)
+        .map(|i| {
+            let start = (target_row_offset + i) * vocab_size;
+            softmax_row(&flat[start..start + vocab_size])
+        })
+        .collect();
+    let draft = &draft_tokens[..verify_len.min(draft_tokens.len())];
+    if std::env::var_os("GRIM_MTP_DEBUG").is_some() && !draft.is_empty() {
+        let row = &p_rows[0];
+        let (am, ap) = row.iter().enumerate().fold(
+            (0usize, f32::NEG_INFINITY),
+            |(bi, bv), (j, &x)| if x > bv { (j, x) } else { (bi, bv) },
+        );
+        eprintln!(
+            "[pm] draft={} p_d={:.5} u={:.4} row0_argmax={} p_argmax={:.4}",
+            draft[0],
+            row.get(draft[0] as usize).copied().unwrap_or(-1.0),
+            uniforms.first().copied().unwrap_or(-1.0),
+            am,
+            ap
+        );
+    }
+    let (accepted_count, emitted_tokens) = point_mass_verify(&p_rows, draft, uniforms);
+    Ok(VerificationOutcome {
+        accepted_count,
+        emitted_tokens,
+    })
+}
+
+/// Target probabilities with the draft token removed, renormalised.
+fn residual_excluding(p: &[f32], exclude: usize) -> Vec<f32> {
+    let total: f32 = p
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != exclude)
+        .map(|(_, &v)| v.max(0.0))
+        .sum();
+    if total <= 0.0 {
+        // Degenerate (all mass on the draft): keep a usable distribution.
+        let mut r = vec![0.0f32; p.len()];
+        if let Some(slot) = r.get_mut(exclude) {
+            *slot = 1.0;
+        }
+        return r;
+    }
+    p.iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if i == exclude {
+                0.0
+            } else {
+                v.max(0.0) / total
+            }
+        })
+        .collect()
+}
+
+/// Inverse-CDF draw: `u in [0, 1)` over an (unnormalised, non-negative) row.
+fn sample_cdf(p: &[f32], u: f32) -> u32 {
+    let mut cum = 0.0f32;
+    let mut last_positive = 0usize;
+    for (v, &pv) in p.iter().enumerate() {
+        let pv = pv.max(0.0);
+        if pv > 0.0 {
+            last_positive = v;
+        }
+        cum += pv;
+        if cum > u {
+            return v as u32;
+        }
+    }
+    last_positive as u32
+}
+
+fn softmax_row(row: &[f32]) -> Vec<f32> {
+    if row.is_empty() {
+        return Vec::new();
+    }
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = row.iter().map(|&v| (v - max).exp()).collect();
+    let sum: f32 = exps.iter().sum();
+    if sum.is_finite() && sum > 0.0 {
+        exps.into_iter().map(|v| v / sum).collect()
+    } else {
+        vec![1.0 / row.len() as f32; row.len()]
+    }
+}

@@ -474,7 +474,10 @@ impl DType {
                 KQuantScheme::Q6K => (elem_count.div_ceil(256)) * 210,
                 KQuantScheme::Q2K => (elem_count.div_ceil(256)) * 84,
                 KQuantScheme::Q3K => (elem_count.div_ceil(256)) * 110,
-                KQuantScheme::IQ4NL | KQuantScheme::IQ4XS => (elem_count.div_ceil(32)) * 18,
+                KQuantScheme::IQ4NL => (elem_count.div_ceil(32)) * 18,
+                // IQ4_XS is a 256-weight super-block: 136 B (d 2 + scales_h 2
+                // + scales_l 4 + qs 128), NOT IQ4_NL's 18 B per 32.
+                KQuantScheme::IQ4XS => (elem_count.div_ceil(256)) * 136,
                 KQuantScheme::IQ3XXS => (elem_count.div_ceil(256)) * 98,
                 KQuantScheme::IQ3S => (elem_count.div_ceil(256)) * 110,
                 KQuantScheme::IQ2XXS => (elem_count.div_ceil(256)) * 66,

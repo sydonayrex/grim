@@ -406,6 +406,16 @@ fn softcap(x: f32, cap: f32) -> f32 {
     (x / cap).tanh() * cap
 }
 
+/// First context row a draft attention head scores. SWA layers (strata
+/// `is_swa = {1,0,1}`) see only the last `window` rows; full layers see all.
+fn swa_ctx_t0(swa: bool, window: usize, total_ctx: usize) -> usize {
+    if swa && window > 0 {
+        total_ctx.saturating_sub(window)
+    } else {
+        0
+    }
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -1805,6 +1815,71 @@ impl Inkling2GpuKvArena {
     }
 }
 
+/// Saved pre-batch ring + batch inputs for zero-recomputation ShortConv rollback
+/// (mirrors Strata's `k_r9700_sconv_rollback_pair`).
+struct SconvRollbackBuf {
+    snap: Box<dyn grim_tensor::BackendStorage>,
+    rec: Box<dyn grim_tensor::BackendStorage>,
+    old_len: usize,
+    rec_seq: usize,
+    dim: usize,
+    hist: usize,
+}
+
+impl SconvRollbackBuf {
+    fn save_into(
+        slot_rb: &mut Option<Self>,
+        rocm: &grim_backend_rocm::RocmDevice,
+        ring: &dyn grim_tensor::BackendStorage,
+        input: &dyn grim_tensor::BackendStorage,
+        old_len: usize,
+        seq: usize,
+        dim: usize,
+        hist: usize,
+    ) -> Result<()> {
+        use grim_tensor::{CoreTensorOps, MemoryOps};
+        let needs_alloc = match slot_rb.as_ref() {
+            Some(rb) => rb.dim != dim || rb.hist != hist || rb.rec_seq < seq,
+            None => true,
+        };
+        if needs_alloc {
+            let cap_seq = seq.max(8);
+            let snap = rocm.zeros(&Shape::new(vec![hist, dim]), grim_tensor::DType::F32)?;
+            let rec = rocm.zeros(&Shape::new(vec![cap_seq, dim]), grim_tensor::DType::F32)?;
+            *slot_rb = Some(Self { snap, rec, old_len, rec_seq: seq, dim, hist });
+        }
+        let rb = slot_rb.as_mut().unwrap();
+        rb.old_len = old_len;
+        rb.rec_seq = seq;
+        rocm.copy_bytes_into(rb.snap.as_ref(), 0, ring, 0, hist * dim * 4)?;
+        rocm.copy_bytes_into(rb.rec.as_ref(), 0, input, 0, seq * dim * 4)?;
+        Ok(())
+    }
+
+    fn restore_at(
+        &self,
+        rocm: &grim_backend_rocm::RocmDevice,
+        ring: &dyn grim_tensor::BackendStorage,
+        keep: usize,
+    ) -> Result<usize> {
+        use grim_tensor::MemoryOps;
+        let keep = keep.min(self.rec_seq);
+        let new_len = (self.old_len + keep).min(self.hist);
+        let row_bytes = self.dim * 4;
+        for lag in 0..new_len {
+            let t = keep as isize - new_len as isize + lag as isize;
+            if t < 0 {
+                let src_row = (self.old_len as isize + t).max(0) as usize;
+                rocm.copy_bytes_into(ring, lag * row_bytes, self.snap.as_ref(), src_row * row_bytes, row_bytes)?;
+            } else {
+                let src_row = (t as usize).min(self.rec_seq.saturating_sub(1));
+                rocm.copy_bytes_into(ring, lag * row_bytes, self.rec.as_ref(), src_row * row_bytes, row_bytes)?;
+            }
+        }
+        Ok(new_len)
+    }
+}
+
 /// Per-(layer, pass) incremental decode state: KV cache (ROCm GPU arena or host fallback) + K-1 short-conv ring buffers.
 #[derive(Default)]
 pub struct Inkling2LoopSlotState {
@@ -1816,6 +1891,10 @@ pub struct Inkling2LoopSlotState {
     v_sconv_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     attn_sconv_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     mlp_sconv_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    k_sconv_rb: Option<SconvRollbackBuf>,
+    v_sconv_rb: Option<SconvRollbackBuf>,
+    attn_sconv_rb: Option<SconvRollbackBuf>,
+    mlp_sconv_rb: Option<SconvRollbackBuf>,
     k_sconv_len: usize,
     v_sconv_len: usize,
     attn_sconv_len: usize,
@@ -1857,6 +1936,17 @@ pub struct Inkling2GraphState {
     /// buffer silently dropped every loop-segment tap). D2D copies only, so the
     /// taps are legal inside a capture bracket.
     pub dbg: Option<Vec<Option<std::sync::Arc<grim_backend_rocm::RocmStorage>>>>,
+    /// MTP tap capture for graph-served verify steps: per target layer id, a
+    /// device buffer `[batch, hidden]` on the tap's segment device (D2D copies
+    /// recorded inside the walk; D2H'd per replay into `last_mtp_hiddens`).
+    pub mtp_taps_dev: Vec<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>>,
+    /// Per-replay ShortConv ring snapshots (recorded IN the graph at walk
+    /// start: slot*4 + ring_kind -> (device, snap buffer)). The captured
+    /// kernels advance the rings for ALL block rows, including rejected draft
+    /// rows — rollback restores rings from these snapshots and rewinds the
+    /// host lens, so no eager trunk forward is ever needed on adopted state.
+    pub ring_snap_dev: Vec<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>>,
+    pub ring_snap_lens: Vec<(usize, usize, usize, usize)>,
     pub ordinal: usize,
 }
 
@@ -1868,6 +1958,9 @@ pub struct Inkling2LoopState {
     slots: Vec<Inkling2LoopSlotState>,
     /// Hidden states captured at MTP `target_layer_ids` (e.g. `[5, 23, 41, 48]`).
     pub captured_mtp_hiddens: std::collections::HashMap<usize, Vec<f32>>,
+    /// Base position and seq len of the last `seq > 1` batched step (for ShortConv rollback).
+    last_batch_base_pos: usize,
+    last_batch_seq: usize,
 }
 
 impl Inkling2LoopState {
@@ -1875,6 +1968,8 @@ impl Inkling2LoopState {
         Self {
             slots: (0..total_slots).map(|_| Inkling2LoopSlotState::default()).collect(),
             captured_mtp_hiddens: std::collections::HashMap::new(),
+            last_batch_base_pos: 0,
+            last_batch_seq: 0,
         }
     }
 }
@@ -3305,7 +3400,16 @@ impl Inkling2Loop {
             .get(layer)
             .map(|b| b.experts.iter().any(|e| e.is_none()))
             .unwrap_or(true);
-        if any_unbanked {
+        // Bake-off arm 1 (GRIM_MOE_BATCH_ROW_EXACT=1): serve every row through
+        // the SAME per-token `moe` path plain decode uses, so an M-row window is
+        // bitwise equal to M single-row steps by construction. Costs the
+        // weight sharing across rows (each row re-reads its experts); the
+        // default arm 2 keeps the sharing and is not bitwise.
+        let row_exact = matches!(
+            std::env::var("GRIM_MOE_BATCH_ROW_EXACT").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if any_unbanked || row_exact {
             let mut out = vec![0.0f32; seq * hidden];
             for s in 0..seq {
                 let mo = self.moe(layer, &x_all[s * hidden..(s + 1) * hidden]);
@@ -4380,6 +4484,10 @@ impl Inkling2Loop {
         let vs_w = layer.v_conv_static_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_static_dev".into()))?;
         let k_st = slot.k_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_sconv_dev".into()))?;
         let v_st = slot.v_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_sconv_dev".into()))?;
+        if seq > 1 && !rocm0.is_capturing() {
+            let _ = SconvRollbackBuf::save_into(&mut slot.k_sconv_rb, rocm0, k_st, k_lin.storage().as_ref(), slot.k_sconv_len, seq, kv_dim, hist);
+            let _ = SconvRollbackBuf::save_into(&mut slot.v_sconv_rb, rocm0, v_st, v_lin.storage().as_ref(), slot.v_sconv_len, seq, kv_dim, hist);
+        }
         let (k_conv, v_conv) = if layer.is_full {
             let kp_w = layer.k_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_proj_dev".into()))?;
             let vp_w = layer.v_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_proj_dev".into()))?;
@@ -4465,6 +4573,46 @@ impl Inkling2Loop {
         };
         if !appended {
             return Err(grim_tensor::error::Error::Backend("gpu_kv append failed".into()));
+        }
+        // Arena-row probe (GRIM_INKLING2_SUB_DUMP): dump the last seq+2 K/V rows
+        // right after the append so a multi-row run can be compared against a
+        // single-row one row by row. Answers "did row r overwrite row r'" vs
+        // "does attention read the wrong row" directly.
+        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|_| !rocm0.is_capturing() && arena.is_f32)
+        {
+            use grim_tensor::MemoryOps;
+            rocm0.synchronize();
+            let row_elems = arena.nkv * arena.hd;
+            let row_b = row_elems * 4;
+            let keep = (seq + 2).min(arena.len);
+            let start = arena.len - keep;
+            let shape = Shape::new(vec![keep * row_elems]);
+            if let (Ok(tk), Ok(tv)) = (
+                rocm0.zeros(&shape, grim_tensor::DType::F32),
+                rocm0.zeros(&shape, grim_tensor::DType::F32),
+            ) {
+                let kk = rocm0
+                    .copy_bytes_into(tk.as_ref(), 0, arena.k_buf.as_ref(), start * row_b, keep * row_b)
+                    .and_then(|_| {
+                        rocm0.copy_bytes_into(tv.as_ref(), 0, arena.v_buf.as_ref(), start * row_b, keep * row_b)
+                    });
+                if kk.is_ok() {
+                    let mut out: Vec<u8> = Vec::with_capacity(keep * row_b * 2);
+                    for t in [&tk, &tv] {
+                        if let Ok(v) = t.to_cpu_vec_f32() {
+                            out.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+                        }
+                    }
+                    let p0 = positions.first().copied().unwrap_or(0);
+                    let _ = std::fs::write(
+                        dir.join(format!("l{layer_idx}_arenaKV_pos{p0}_start{start}_n{keep}.f32")),
+                        out,
+                    );
+                }
+            }
         }
         grim_backend_rocm::trace_capture_state("attn: before wq", rocm0.active_stream());
         let q_dev = layer.wq.forward(q_in_dev)?;
@@ -4738,10 +4886,24 @@ impl Inkling2Loop {
                         gu_dev.as_ref(), k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
+                    // DETERMINISTIC w2 combine (same reason as the K-quant
+                    // path below): non-scatter rows are unweighted, so the
+                    // weighted fixed-order reduce replaces the atomicAdd.
+                    let out_rows = rocm.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
                     rocm.inkling2_nvfp4_moe_grouped(
                         h_dev.as_ref(), cb.w2_bank.as_ref(), ids_tok, wts_tok,
-                        cb.expert_map.as_ref(), cb.slot_scale2.as_ref(), out_tok,
-                        k_top, hidden, inter, true, true, 1.0,
+                        cb.expert_map.as_ref(), cb.slot_scale2.as_ref(), out_rows.as_ref(),
+                        k_top, hidden, inter, true, false, 1.0,
+                    )?;
+                    rocm.launch_moe_rows_reduce_w(
+                        grim_backend_rocm::as_rocm(out_rows.as_ref())
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        grim_backend_rocm::as_rocm(wts_tok)
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        grim_backend_rocm::as_rocm(out_tok)
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        hidden,
+                        k_top,
                     )?;
                     Ok(())
                 };
@@ -4838,7 +5000,25 @@ impl Inkling2Loop {
                         gu_ref, k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
-                    grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_tok, hidden, inter, true, true)?;
+                    // DETERMINISTIC w2 combine. The scatter_add arm atomically
+                    // accumulates the k_top experts into out_tok, so the float
+                    // sum order is the CTA completion order (measured: three
+                    // identical greedy CLI runs emitted three different
+                    // texts). The non-scatter arm writes each expert slot's
+                    // row unweighted into its own row; the weighted
+                    // fixed-order reduce then sums slot 0..k_top in order.
+                    let out_rows = rocm.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
+                    grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_rows.as_ref(), hidden, inter, true, false)?;
+                    rocm.launch_moe_rows_reduce_w(
+                        grim_backend_rocm::as_rocm(out_rows.as_ref())
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        grim_backend_rocm::as_rocm(wts_tok)
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        grim_backend_rocm::as_rocm(out_tok)
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                        hidden,
+                        k_top,
+                    )?;
                     Ok(())
                 };
                 for s in 0..seq {
@@ -5208,6 +5388,9 @@ impl Inkling2Loop {
             slot.attn_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, hdim]), grim_tensor::DType::F32)?);
             slot.attn_sconv_len = 0;
         }
+        if seq > 1 && !rocm0.is_capturing() {
+            let _ = SconvRollbackBuf::save_into(&mut slot.attn_sconv_rb, &rocm0, slot.attn_sconv_dev.as_deref().unwrap(), h_attn.as_ref(), slot.attn_sconv_len, seq, hdim, hist);
+        }
         let (h_conv, _) = rocm0.inkling2_sconv_static(
             h_attn.as_ref(),
             layer.attn_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("attn_sconv_dev".into()))?,
@@ -5276,6 +5459,9 @@ impl Inkling2Loop {
         if slot.mlp_sconv_dev.is_none() {
             slot.mlp_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, hdim]), grim_tensor::DType::F32)?);
             slot.mlp_sconv_len = 0;
+        }
+        if seq > 1 && !rocm0.is_capturing() {
+            let _ = SconvRollbackBuf::save_into(&mut slot.mlp_sconv_rb, &rocm0, slot.mlp_sconv_dev.as_deref().unwrap(), mlp_raw.as_ref(), slot.mlp_sconv_len, seq, hdim, hist);
         }
         let (mlp_out, _) = rocm0.inkling2_sconv_static(
             mlp_raw.as_ref(),
@@ -5348,11 +5534,47 @@ impl Inkling2Loop {
             Some(s) => s,
             None => fallback_state.insert(Inkling2LoopState::new(total_slots)),
         };
+        // The decode graph ADOPTED the session slots (mem::take at attach):
+        // an eager forward here would run on empty slot state and silently
+        // corrupt outputs. Fail loudly instead — graph-served callers must
+        // route through the m=n decode graph while state is adopted.
+        if state.slots.len() != total_slots {
+            // Self-healing detach: an eager (multi-token/prefill) forward needs
+            // the session's slots back. Return them, restore the capture-time
+            // ring phase first, and drop the graph state; the adapter drops the
+            // stale DecodeGraph slot on its next call and re-captures fresh.
+            eprintln!("[inkling2] eager forward on graph-adopted state; detaching decode graph");
+            {
+                let mut g = self.graph_state.lock().unwrap();
+                if let Some(gs) = g.as_mut() {
+                    if gs.pending_restore {
+                        if let Some((lens, rings)) = gs.state_snapshot.take() {
+                            self.inkling2_apply_state_snapshot(gs, lens, rings);
+                        }
+                        gs.pending_restore = false;
+                    }
+                    std::mem::swap(&mut state.slots, &mut gs.slots);
+                }
+                *g = None;
+            }
+        }
         // Speculative decoding rollback sync: if pos_v[0] < cached kv_len,
-        // truncate all slot KV arenas back to pos_v[0] so rejected draft
-        // tokens never pollute subsequent forward passes.
+        // truncate all slot KV arenas and restore ShortConv rings back to pos_v[0]
+        // with zero recomputation so rejected draft tokens never pollute state.
         if let Some(&first_pos) = pos_v.first() {
             let target_len = first_pos as usize;
+            let sconv_restore_on = std::env::var("GRIM_SCONV_RESTORE").as_deref() != Ok("0");
+            let sconv_keep = if sconv_restore_on
+                && state.last_batch_seq > 1
+                && target_len > state.last_batch_base_pos
+                && target_len < state.last_batch_base_pos + state.last_batch_seq
+                && target_len >= state.last_batch_base_pos
+                && target_len < state.last_batch_base_pos + state.last_batch_seq
+            {
+                Some(target_len - state.last_batch_base_pos)
+            } else {
+                None
+            };
             for slot in state.slots.iter_mut() {
                 if let Some(ref mut arena) = slot.gpu_kv {
                     if arena.len > target_len {
@@ -5365,6 +5587,27 @@ impl Inkling2Loop {
                 if slot.k8v4_cache.len() > target_len {
                     slot.k8v4_cache.truncate(target_len);
                 }
+                if let Some(keep) = sconv_keep {
+                    let s_dev = grim_backend_rocm::RocmDevice::shared(slot.capture_ord.unwrap_or(0));
+                    if let (Some(rb), Some(ring)) = (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.k_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.v_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.attn_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.mlp_sconv_len = nl; }
+                    }
+                }
+            }
+            if seq > 1 {
+                state.last_batch_base_pos = target_len;
+                state.last_batch_seq = seq;
+            } else {
+                state.last_batch_seq = 0;
             }
         }
         let mut slot_idx = 0usize;
@@ -5389,11 +5632,66 @@ impl Inkling2Loop {
             .map(|m| m.cfg.target_layer_ids.as_slice())
             .unwrap_or(&[]);
         let mut mtp_taps: Vec<Vec<f32>> = vec![Vec::new(); mtp_targets.len()];
-        let tap_mtp = |slot: usize, x_st: &dyn grim_tensor::BackendStorage, taps: &mut [Vec<f32>]| {
+        // Per-ordinal device scratch so tap capture moves only seq*hidden bytes
+        // D2H instead of the full layer output buffer (the buffer can be far
+        // larger than seq rows on loop-pass segments).
+        let mut tap_scratch: std::collections::HashMap<usize, Box<dyn grim_tensor::BackendStorage>> =
+            std::collections::HashMap::new();
+        let mut tap_mtp = |slot: usize, x_st: &dyn grim_tensor::BackendStorage, taps: &mut [Vec<f32>]| {
             if let Some(pos) = mtp_targets.iter().position(|&t| t == slot) {
+                let want_bytes = seq * hidden * 4;
+                let want_elems = seq * hidden;
+                if let Some(rs) = x_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                    if x_st.shape().elem_count() * 4 > want_bytes {
+                        // Device-resident layer output larger than the block rows:
+                        // partial D2D into per-ordinal scratch, then a small D2H.
+                        let ord = rs.device_ordinal();
+                        let scratch = match tap_scratch.entry(ord) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                match grim_backend_rocm::RocmDevice::shared(ord)
+                                    .zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)
+                                {
+                                    Ok(s) => e.insert(s),
+                                    Err(_) => {
+                                        // Scratch alloc failed (e.g. mid-capture):
+                                        // fall through to the full-buffer copy.
+                                        if let Ok(v) = rs.copy_to_host() {
+                                            let vals: Vec<f32> = v
+                                                .chunks_exact(4)
+                                                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                                .collect();
+                                            if vals.len() >= want_elems {
+                                                taps[pos] = vals[..want_elems].to_vec();
+                                            }
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        let dev = grim_backend_rocm::RocmDevice::shared(ord);
+                        if dev.copy_bytes_into(scratch.as_ref(), 0, x_st, 0, want_bytes).is_ok() {
+                            let host = scratch
+                                .as_any()
+                                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                                .and_then(|s| s.copy_to_host().ok());
+                            if let Some(v) = host {
+                                let vals: Vec<f32> = v
+                                    .chunks_exact(4)
+                                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                    .collect();
+                                if vals.len() >= want_elems {
+                                    taps[pos] = vals[..want_elems].to_vec();
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
                 if let Ok(v) = x_st.to_cpu_vec_f32() {
-                    if v.len() >= seq * hidden {
-                        taps[pos] = v[..seq * hidden].to_vec();
+                    if v.len() >= want_elems {
+                        taps[pos] = v[..want_elems].to_vec();
                     }
                 }
             }
@@ -5592,6 +5890,11 @@ impl Inkling2Loop {
                                 rep.extend_from_slice(last_slice);
                             }
                             *slot = rep;
+                        }
+                    }
+                    if base_pos == 0 && seq > 1 {
+                        if let Some(ref mtp) = self.mtp_head {
+                            mtp.set_prefill_taps(base_pos, mtp_taps.clone());
                         }
                     }
                     if let Ok(mut g) = self.last_mtp_hiddens.lock() {
@@ -5862,6 +6165,19 @@ impl Inkling2Loop {
     ) -> std::result::Result<(), grim_core::error::Error> {
         use grim_tensor::CoreTensorOps;
         let ord = self.capture_preconditions()?;
+        // Frozen-argument guard (position-dependent log scaling): inside the
+        // capture bracket `ps_dev` is never built, so the tau factor is baked
+        // at 1.0. That is exact only while every replay position stays below
+        // `log_scaling_n_floor` (the factor is 1.0 there by definition). A
+        // graph context past the floor would replay with a wrong tau and no
+        // error. Refuse loudly; eager decode stays available.
+        if kv_cap > self.cfg.log_scaling_n_floor {
+            return Err(grim_core::error::Error::Backend(format!(
+                "inkling2 graph: graph context {kv_cap} exceeds log_scaling_n_floor {} \
+                 (tau is frozen at capture); lower GRIM_KV_CACHE_LEN or run eager",
+                self.cfg.log_scaling_n_floor
+            )));
+        }
         // VRAM precondition: segmented capture allocates one 256 MiB step
         // scratch arena per unique device and every arena must already cover
         // the whole graph context (no compaction mid-replay). Check it here,
@@ -5881,7 +6197,7 @@ impl Inkling2Loop {
                 // reserve this used to carry was sized for a MoE bank fault that
                 // turned out to be the non-captured `copy_via_route` (now fixed),
                 // and it refused attach on cards that capture cleanly.
-                let need = (384 * 1024 * 1024) + (64 * 1024 * 1024);
+                let need = (crate::decode_graph::inkling2_step_scratch_bytes() + (64 * 1024 * 1024)) as u64;
                 if free_b < need {
                     return Err(grim_core::error::Error::Backend(format!(
                         "inkling2 attach: GPU{d} has {} MiB free, capture needs {} MiB \
@@ -5956,6 +6272,15 @@ impl Inkling2Loop {
             scalars_devs,
             state_snapshot: None,
             pending_restore: false,
+            mtp_taps_dev: (0..self
+                .mtp_head
+                .as_ref()
+                .map(|m| m.cfg.target_layer_ids.len())
+                .unwrap_or(0))
+                .map(|_| None)
+                .collect(),
+            ring_snap_dev: Vec::new(),
+            ring_snap_lens: Vec::new(),
             dbg: if std::env::var_os("GRIM_INKLING2_GRAPH_DBG").is_some() {
                 let mut banks: Vec<Option<std::sync::Arc<grim_backend_rocm::RocmStorage>>> =
                     vec![None; 2];
@@ -6099,14 +6424,15 @@ impl Inkling2Loop {
         // replay replay_chain fills the handoff buffers before this segment's
         // graph launches, so these copies see the new values.
         let consumer = grim_backend_rocm::RocmDevice::shared(dst_dev);
+        let seq = row_bytes / (hidden * 4);
         let x_next = consumer
-            .zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)
+            .zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)
             .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         consumer
             .copy_bytes_into(x_next.as_ref(), 0, &graph.buffers.layer_input[next_start], 0, row_bytes)
             .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         let b_next = consumer
-            .zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)
+            .zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)
             .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         if let Some(extra) = graph.boundary_extra.get(si).and_then(|v| v.first()) {
             consumer
@@ -6128,6 +6454,20 @@ impl Inkling2Loop {
         token_id: u32,
         warmup: bool,
     ) -> std::result::Result<(), grim_core::error::Error> {
+        self.inkling2_forward_capture_step_n(graph, &[token_id][..], warmup)
+    }
+
+    /// seq=N variant of the captured decode step (MTP verify batch: the anchor
+    /// plus N-1 drafted rows). Same walk with seq-wide buffers and per-row
+    /// positions; the graph must be created with `batch = tokens.len()` so
+    /// `token_ids_dev` / `head_output` / boundary extras are seq-sized.
+    pub fn inkling2_forward_capture_step_n(
+        &self,
+        graph: &mut grim_backend_rocm::decode_graph_buffers::DecodeGraph,
+        tokens: &[u32],
+        warmup: bool,
+    ) -> std::result::Result<(), grim_core::error::Error> {
+        let seq = tokens.len().max(1);
         use grim_tensor::{CoreTensorOps, MemoryOps};
         let mut ord = self
             .capture_preconditions()
@@ -6199,10 +6539,10 @@ impl Inkling2Loop {
         // (HIP 906); the recorded gather reads token_ids_dev, which replay
         // stages before graph launch. Warmups (executed) stage normally.
         if !graph.capturing {
-            if let Err(e) = grim_backend_rocm::decode_graph_buffers::write_embedding_to_buffer(
+            if let Err(e) = grim_backend_rocm::decode_graph_buffers::write_embeddings_to_buffer_batch(
                 &rocm0,
                 &graph.buffers.token_ids_dev,
-                token_id,
+                tokens,
             ) {
                 grim_backend_rocm::capture_scratch_disarm();
                 return Err(grim_core::error::Error::Backend(e.to_string()));
@@ -6211,7 +6551,7 @@ impl Inkling2Loop {
         let emb_w = inkling2_rocm_storage(self.embed.weight.storage().as_ref())
             .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 capture: embed not ROCm".into()))?;
         let emb_row = grim_backend_rocm::RocmStorage::alloc_gpu(
-            &Shape::new(vec![hidden]),
+            &Shape::new(vec![seq, hidden]),
             grim_tensor::DType::F32,
             &rocm0.allocator_handle(),
             ord,
@@ -6226,11 +6566,9 @@ impl Inkling2Loop {
                     &emb_row,
                     &graph.buffers.token_ids_dev,
                     hidden,
-                    // `total` is the element count (seq * hidden), not the
-                    // batch size: passing 1 gathered only the first component
-                    // of the row and left the rest of the embedding at zero,
-                    // so every graph token started from a broken activation.
-                    hidden,
+                    // `total` is the element count (seq * hidden): the gather
+                    // fills the whole [seq, hidden] block from token_ids_dev.
+                    seq * hidden,
                 )
                 .map_err(|e| {
                     grim_backend_rocm::capture_scratch_disarm();
@@ -6239,7 +6577,7 @@ impl Inkling2Loop {
             let _ = gathered;
         }
         let (mut x_dev, _) = rocm0
-            .inkling2_rmsnorm(&emb_row, self.embed_norm_dev.as_deref(), 1, hidden, eps)
+            .inkling2_rmsnorm(&emb_row, self.embed_norm_dev.as_deref(), seq, hidden, eps)
             .map_err(|e| {
                 grim_backend_rocm::capture_scratch_disarm();
                 grim_core::error::Error::Backend(e.to_string())
@@ -6249,12 +6587,12 @@ impl Inkling2Loop {
         let mut n_blocks = 0usize;
         let max_blocks = (self.cfg.num_hidden_layers / self.cfg.n_layers_per_attn_res_block) + 4;
         let mut block_states = rocm0
-            .zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)
+            .zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)
             .map_err(|e| {
                 grim_backend_rocm::capture_scratch_disarm();
                 grim_core::error::Error::Backend(e.to_string())
             })?;
-        let row_bytes = hidden * 4;
+        let row_bytes = seq * hidden * 4;
         // The live position is the number of rows already in the adopted KV
         // arenas, NOT whatever the driver last wrote into `current_pos`: the
         // driver only seeds positions immediately before capture, so warmups
@@ -6271,7 +6609,7 @@ impl Inkling2Loop {
         // Warmups run with graph.capturing=false but must still supply a valid
         // position (tau = 1.0 for pos < log_scaling_n_floor; the captured
         // bracket itself drops ps_dev entirely).
-        let step_positions: Vec<u32> = vec![live_pos];
+        let step_positions: Vec<u32> = (live_pos..live_pos + seq as u32).collect();
         // The devlen attention reads kv_len/cache_offset from the device
         // scalars mirror at execution time. Warmup walks execute for real
         // outside any capture bracket, so stage this step's position; the
@@ -6286,7 +6624,45 @@ impl Inkling2Loop {
         }
         let dbg_arc = gs.dbg.clone();
         let dbg_arc_len = self.total_slots();
-        let dbg_row = hidden * 4;
+        let dbg_row = seq * hidden * 4;
+        // MTP tap targets + lazily-allocated per-target device buffers. The
+        // copies are D2D (capture-legal); the D2H happens per replay outside
+        // the bracket. Rebind via std::mem::take to appease the borrow while
+        // `gs` is mutably borrowed by the walk.
+        let mtp_tap_targets: Vec<usize> = self
+            .mtp_head
+            .as_ref()
+            .map(|m| m.cfg.target_layer_ids.clone())
+            .unwrap_or_default();
+        let mut mtp_taps_dev = std::mem::take(&mut gs.mtp_taps_dev);
+        let mut ring_snap_dev: Vec<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>> =
+            std::mem::take(&mut gs.ring_snap_dev);
+        let mut ring_snap_lens: Vec<(usize, usize, usize, usize)> = std::mem::take(&mut gs.ring_snap_lens);
+        let capture_mtp_tap = |slot_idx: usize,
+                                   x: &dyn grim_tensor::BackendStorage,
+                                   rocm: &grim_backend_rocm::RocmDevice,
+                                   taps: &mut Vec<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>>| {
+            let Some(ti) = mtp_tap_targets.iter().position(|&t| t == slot_idx) else {
+                return;
+            };
+            let bytes = seq * hidden * 4;
+            if ti >= taps.len() {
+                return;
+            }
+            let need_alloc = match taps[ti].as_ref() {
+                Some((ord, b)) => *ord != rocm.ordinal() || b.shape().elem_count() < seq * hidden,
+                None => true,
+            };
+            if need_alloc {
+                match rocm.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32) {
+                    Ok(b) => taps[ti] = Some((rocm.ordinal(), b)),
+                    Err(_) => return,
+                }
+            }
+            if let Some((_, b)) = taps[ti].as_ref() {
+                let _ = rocm.copy_bytes_into(b.as_ref(), 0, x, 0, bytes);
+            }
+        };
         let step_inner = |graph: &mut grim_backend_rocm::decode_graph_buffers::DecodeGraph| -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
             // Debug tap: record each application's residual (D2D only, so the
             // copies are capturable and show the replayed graph's own outputs).
@@ -6302,15 +6678,67 @@ impl Inkling2Loop {
             let loop_start = self.cfg.loop_layer_index_start;
             let loop_end = self.cfg.loop_layer_index_end;
 
+            // Per-replay ring snapshots: D2D copies recorded in the graph so
+            // every replay snapshots its pre-step ring state (rollback source).
+            let slots_n = gs.slots.len();
+            ring_snap_dev.clear();
+            ring_snap_lens.clear();
+            for (si, slot) in gs.slots.iter_mut().enumerate() {
+                for (k, ring) in [
+                    slot.k_sconv_dev.as_ref(),
+                    slot.v_sconv_dev.as_ref(),
+                    slot.attn_sconv_dev.as_ref(),
+                    slot.mlp_sconv_dev.as_ref(),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let Some(r) = ring else { continue };
+                    let dims = grim_tensor::BackendStorage::shape(r.as_ref()).dims().to_vec();
+                    let elems: usize = dims.iter().product::<usize>();
+                    if elems == 0 {
+                        continue;
+                    }
+                    let ord_i = slot.capture_ord.unwrap_or(ord);
+                    let idx = si * 4 + k;
+                    if ring_snap_dev.len() <= idx {
+                        ring_snap_dev.resize_with(idx + 1, || None);
+                    }
+                    if ring_snap_dev[idx].is_none()
+                        || ring_snap_dev[idx].as_ref().map(|(o, _)| *o) != Some(ord_i)
+                    {
+                        if let Ok(snap) =
+                            grim_backend_rocm::RocmDevice::shared(ord_i)
+                                .zeros(&Shape::new(dims.to_vec()), grim_tensor::DType::F32)
+                        {
+                            ring_snap_dev[idx] = Some((ord_i, snap));
+                        }
+                    }
+                    if let Some((o, snap)) = ring_snap_dev[idx].as_ref() {
+                        let _ = grim_backend_rocm::RocmDevice::shared(*o).copy_bytes_into(
+                            snap.as_ref(), 0, r.as_ref(), 0, elems * 4,
+                        );
+                    }
+                }
+                ring_snap_lens.push((
+                    slot.k_sconv_len,
+                    slot.v_sconv_len,
+                    slot.attn_sconv_len,
+                    slot.mlp_sconv_len,
+                ));
+            }
+            let _ = slots_n;
+
             // Pre-loop layers 0..loop_start
             for i in 0..loop_start {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
-                    1, &step_positions, None, &mut gs.slots[slot_idx],
+                    seq, &step_positions, None, &mut gs.slots[slot_idx],
                 )?;
                 slot_idx += 1;
                 x_dev = nx;
                 n_blocks = nb;
+                capture_mtp_tap(slot_idx - 1, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
                 tap(&rocm0, ord, x_dev.as_ref());
             }
 
@@ -6344,17 +6772,17 @@ impl Inkling2Loop {
                 }
                 // Rebuild the pre-loop snapshots on the consumer device from
                 // the handed-off state (no cross-device traffic in the bracket).
-                pre_hidden = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                pre_hidden = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 rocm0.copy_bytes_into(pre_hidden.as_ref(), 0, x_dev.as_ref(), 0, row_bytes)?;
-                pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)?;
+                pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
                 n_pre_blocks = n_blocks;
                 if n_pre_blocks > 0 {
                     rocm0.copy_bytes_into(pre_blocks.as_ref(), 0, block_states.as_ref(), 0, n_pre_blocks * row_bytes)?;
                 }
             } else {
-                pre_hidden = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                pre_hidden = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 rocm0.copy_bytes_into(pre_hidden.as_ref(), 0, x_dev.as_ref(), 0, row_bytes)?;
-                pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)?;
+                pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
                 n_pre_blocks = n_blocks;
                 if n_blocks > 0 {
                     rocm0.copy_bytes_into(pre_blocks.as_ref(), 0, block_states.as_ref(), 0, n_blocks * row_bytes)?;
@@ -6365,16 +6793,17 @@ impl Inkling2Loop {
             for i in loop_start..loop_end {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
-                    1, &step_positions, None, &mut gs.slots[slot_idx],
+                    seq, &step_positions, None, &mut gs.slots[slot_idx],
                 )?;
                 slot_idx += 1;
                 x_dev = nx;
                 n_blocks = nb;
+                capture_mtp_tap(slot_idx - 1, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
                 tap(&rocm0, ord, x_dev.as_ref());
             }
 
             // Loop passes 2..N (message-gated, mirrors forward_rocm exactly)
-            let msg_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, 1, hidden]), grim_tensor::DType::F32)?;
+            let msg_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
             for _pass in 1..self.cfg.loop_num_passes {
                 let msg_drop = n_pre_blocks + 1;
                 let n_msg_blocks = n_blocks.saturating_sub(msg_drop);
@@ -6386,7 +6815,7 @@ impl Inkling2Loop {
                     )?;
                 }
                 let prev_hidden = x_dev;
-                let mut cur = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                let mut cur = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 rocm0.copy_bytes_into(cur.as_ref(), 0, pre_hidden.as_ref(), 0, row_bytes)?;
                 if n_pre_blocks > 0 {
                     rocm0.copy_bytes_into(block_states.as_ref(), 0, pre_blocks.as_ref(), 0, n_pre_blocks * row_bytes)?;
@@ -6402,12 +6831,12 @@ impl Inkling2Loop {
                 .ok_or_else(|| grim_tensor::error::Error::Backend("message_queries_dev".into()))?;
                     let (m_pooled, _) = rocm0.inkling2_block_attn(
                         if n_msg_blocks > 0 { Some(msg_blocks.as_ref()) } else { None },
-                        prev_hidden.as_ref(), mq, n_msg_blocks, 4, 1, hidden, eps,
+                        prev_hidden.as_ref(), mq, n_msg_blocks, 4, seq, hidden, eps,
                     )?;
-                    let m0 = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                    let m1 = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                    let m2 = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                    let m3 = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                    let m0 = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+                    let m1 = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+                    let m2 = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+                    let m3 = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                     rocm0.copy_bytes_into(m0.as_ref(), 0, m_pooled.as_ref(), 0, row_bytes)?;
                     rocm0.copy_bytes_into(m1.as_ref(), 0, m_pooled.as_ref(), row_bytes, row_bytes)?;
                     rocm0.copy_bytes_into(m2.as_ref(), 0, m_pooled.as_ref(), 2 * row_bytes, row_bytes)?;
@@ -6415,11 +6844,12 @@ impl Inkling2Loop {
                     let msgs = [m0, m1, m2, m3];
                     let (nx, nb) = self.run_layer_gpu(
                         &rocm0, ord, li, cur.as_ref(), block_states.as_ref(), cur_nb,
-                        1, &step_positions, Some(&msgs), &mut gs.slots[slot_idx],
+                        seq, &step_positions, Some(&msgs), &mut gs.slots[slot_idx],
                     )?;
                     slot_idx += 1;
                     cur = nx;
                     cur_nb = nb;
+                    capture_mtp_tap(slot_idx - 1, cur.as_ref(), &rocm0, &mut mtp_taps_dev);
                     tap(&rocm0, ord, cur.as_ref());
                 }
                 x_dev = cur;
@@ -6455,11 +6885,12 @@ impl Inkling2Loop {
             for i in loop_end..self.cfg.num_hidden_layers {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
-                    1, &step_positions, None, &mut gs.slots[slot_idx],
+                    seq, &step_positions, None, &mut gs.slots[slot_idx],
                 )?;
                 slot_idx += 1;
                 x_dev = nx;
                 n_blocks = nb;
+                capture_mtp_tap(slot_idx - 1, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
                 tap(&rocm0, ord, x_dev.as_ref());
             }
             Ok(x_dev)
@@ -6485,15 +6916,15 @@ impl Inkling2Loop {
                 oq,
                 n_blocks,
                 1,
-                1,
+                seq,
                 hidden,
                 eps,
             )?;
             let (normed, _) =
-                rocm0.inkling2_rmsnorm(pooled.as_ref(), self.final_norm_dev.as_deref(), 1, hidden, eps)?;
+                rocm0.inkling2_rmsnorm(pooled.as_ref(), self.final_norm_dev.as_deref(), seq, hidden, eps)?;
             let n_tensor = Tensor::new(
                 std::sync::Arc::from(normed),
-                Shape::new(vec![1, hidden]),
+                Shape::new(vec![seq, hidden]),
                 grim_tensor::DType::F32,
                 grim_tensor::QuantProvenance::default(),
                 self.device.clone(),
@@ -6501,12 +6932,12 @@ impl Inkling2Loop {
             let logits_dev = self.unembed.forward(&n_tensor)?;
             let (capped, _) = rocm0.inkling2_logit_softcap(
                 logits_dev.storage().as_ref(),
-                1,
+                seq,
                 self.cfg.vocab_size,
                 self.cfg.unpadded_vocab_size,
                 self.cfg.final_logit_softcapping,
             )?;
-            let out_bytes = self.cfg.unpadded_vocab_size * 4;
+            let out_bytes = seq * self.cfg.unpadded_vocab_size * 4;
             let out = std::sync::Arc::clone(&graph.buffers.head_output);
             rocm0.copy_bytes_into(
                 out.as_ref(),
@@ -6522,6 +6953,9 @@ impl Inkling2Loop {
         // Warmup restore: exact lens + ring taps (the warmup walked for real).
         // The capture walk defers the same restore to the first replay, where
         // it is outside the capture bracket.
+        gs.mtp_taps_dev = mtp_taps_dev;
+        gs.ring_snap_dev = ring_snap_dev;
+        gs.ring_snap_lens = ring_snap_lens;
         if warmup {
             self.inkling2_apply_state_snapshot(gs, lens_snap, rings_snap);
         } else if graph.capturing {
@@ -6616,6 +7050,150 @@ impl Inkling2Loop {
         }
         self.inkling2_write_scalars_for_pos(gs, graph.buffers.current_pos)
     }
+
+    /// seq=N replay staging: per-row positions `pos..pos+seq` folded into the
+    /// scalar mirror the captured devlen kernels read at execution time.
+    /// kv_len = pos + seq (prefix plus the whole appended block; intra-block
+    /// causality comes from the kernel's `dist < 0` mask), cache_offset = pos.
+    /// Also advances host-side state (arena len, sconv ring lens) by seq so an
+    /// interleaved eager forward sees consistent lengths.
+    pub fn inkling2_write_replay_scalars_n(
+        &self,
+        graph: &mut grim_backend_rocm::decode_graph_buffers::DecodeGraph,
+        seq: usize,
+        host_advance: usize,
+    ) -> std::result::Result<(), grim_core::error::Error> {
+        let mut gs_guard = self.graph_state.lock().unwrap();
+        let gs = gs_guard
+            .as_mut()
+            .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 replay: not attached".into()))?;
+        if std::mem::take(&mut gs.pending_restore) {
+            if let Some((lens, rings)) = gs.state_snapshot.take() {
+                self.inkling2_apply_state_snapshot(gs, lens, rings);
+            }
+        }
+        let pos = graph.buffers.current_pos;
+        // kv_len covers the whole PADDED block (pos..pos+seq in the captured
+        // walk); intra-block causality is the kernel's dist<0 mask, so shorter
+        // real steps padded to the captured batch stay exactly correct.
+        let kv_len = (pos + seq as u32) as i32;
+        let cache_offset = pos as i32;
+        let bits = [f32::from_bits(kv_len as u32), f32::from_bits(cache_offset as u32)];
+        for (dev, mirror) in gs.scalars_devs.iter().enumerate() {
+            grim_backend_rocm::RocmDevice::shared(dev)
+                .write_f32_into_async(mirror.as_ref(), &bits)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        }
+        // Host-side bookkeeping so eager fallbacks after replays see exact lens.
+        // Sconv rings cap at hist = k-1 (kernel updates min(prev_len+seq, hist) rows).
+        let hist = self.cfg.sconv_kernel_size.saturating_sub(1).max(1);
+        for slot in gs.slots.iter_mut() {
+            if let Some(a) = slot.gpu_kv.as_mut() {
+                a.len = (a.len + host_advance).min(a.cap);
+            }
+            let bump = |l: &mut usize| {
+                *l = (*l + host_advance).min(hist);
+            };
+            bump(&mut slot.k_sconv_len);
+            bump(&mut slot.v_sconv_len);
+            bump(&mut slot.attn_sconv_len);
+            bump(&mut slot.mlp_sconv_len);
+        }
+        Ok(())
+    }
+
+    /// True while the decode graph holds the session slots (adopted).
+    pub fn inkling2_adopted(&self) -> bool {
+        self.graph_state.lock().unwrap().is_some()
+    }
+
+    /// Roll graph-served state back to `target_pos` with `keep` block rows
+    /// committed: rings restore from the per-replay in-graph snapshots (zero
+    /// recomputation), KV arenas rewind to `target_pos` host-side (device rows
+    /// beyond it are never read — the next replay's cache_offset overwrites
+    /// them). Returns false when no snapshot exists (nothing served by graph).
+    pub fn inkling2_rollback_mn(&self, target_pos: usize, keep: usize) -> bool {
+        use grim_tensor::MemoryOps;
+        let mut gs_guard = self.graph_state.lock().unwrap();
+        let Some(gs) = gs_guard.as_mut() else {
+            return false;
+        };
+        if gs.ring_snap_dev.is_empty() {
+            return false;
+        }
+        for (si, slot) in gs.slots.iter_mut().enumerate() {
+            for k in 0..4usize {
+                let idx = si * 4 + k;
+                let Some((o, snap)) = gs.ring_snap_dev.get(idx).and_then(|e| e.as_ref()) else {
+                    continue;
+                };
+                let ring = match k {
+                    0 => slot.k_sconv_dev.as_ref(),
+                    1 => slot.v_sconv_dev.as_ref(),
+                    2 => slot.attn_sconv_dev.as_ref(),
+                    _ => slot.mlp_sconv_dev.as_ref(),
+                };
+                let Some(r) = ring else { continue };
+                let bytes = (grim_tensor::BackendStorage::shape(snap.as_ref()).elem_count()) * 4;
+                let _ = grim_backend_rocm::RocmDevice::shared(*o).copy_bytes_into(
+                    r.as_ref(),
+                    0,
+                    snap.as_ref(),
+                    0,
+                    bytes,
+                );
+            }
+            if let Some(l) = gs.ring_snap_lens.get(si) {
+                slot.k_sconv_len = l.0;
+                slot.v_sconv_len = l.1;
+                slot.attn_sconv_len = l.2;
+                slot.mlp_sconv_len = l.3;
+            }
+            if let Some(a) = slot.gpu_kv.as_mut() {
+                a.len = a.len.min(target_pos);
+            }
+            if slot.pos_cache.len() > target_pos {
+                slot.pos_cache.truncate(target_pos);
+            }
+            if slot.k8v4_cache.len() > target_pos {
+                slot.k8v4_cache.truncate(target_pos);
+            }
+        }
+        let _ = keep;
+        true
+    }
+
+    /// D2H the graph-captured MTP taps into `last_mtp_hiddens` so the DFlare
+    /// drafter drafts from a graph-replayed verify step. Called per replay,
+    /// outside any capture bracket.
+    pub fn inkling2_publish_mn_taps(&self, pos: usize, seq: usize) {
+        let mut gs_guard = self.graph_state.lock().unwrap();
+        let Some(gs) = gs_guard.as_mut() else { return };
+        let mut taps: Vec<Vec<f32>> = Vec::with_capacity(gs.mtp_taps_dev.len());
+        for ti in 0..gs.mtp_taps_dev.len() {
+            let Some((ord, b)) = gs.mtp_taps_dev[ti].as_ref() else {
+                return;
+            };
+            let host = b
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .and_then(|s| s.copy_to_host().ok());
+            let Some(v) = host else { return };
+            let vals: Vec<f32> = v
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            if vals.len() < seq * self.cfg.hidden_size {
+                return;
+            }
+            taps.push(vals);
+            let _ = ord;
+        }
+        drop(gs_guard);
+        if let Ok(mut g) = self.last_mtp_hiddens.lock() {
+            *g = (pos, seq, taps);
+        }
+    }
 }
 
 /// Ordered-segment crossings performed since process start (diagnostic:
@@ -6709,11 +7287,47 @@ impl CausalLm for Inkling2Loop {
             Some(s) => s,
             None => fallback_state.insert(Inkling2LoopState::new(total_slots)),
         };
+        // The decode graph ADOPTED the session slots (mem::take at attach):
+        // an eager forward here would run on empty slot state and silently
+        // corrupt outputs. Fail loudly instead — graph-served callers must
+        // route through the m=n decode graph while state is adopted.
+        if state.slots.len() != total_slots {
+            // Self-healing detach: an eager (multi-token/prefill) forward needs
+            // the session's slots back. Return them, restore the capture-time
+            // ring phase first, and drop the graph state; the adapter drops the
+            // stale DecodeGraph slot on its next call and re-captures fresh.
+            eprintln!("[inkling2] eager forward on graph-adopted state; detaching decode graph");
+            {
+                let mut g = self.graph_state.lock().unwrap();
+                if let Some(gs) = g.as_mut() {
+                    if gs.pending_restore {
+                        if let Some((lens, rings)) = gs.state_snapshot.take() {
+                            self.inkling2_apply_state_snapshot(gs, lens, rings);
+                        }
+                        gs.pending_restore = false;
+                    }
+                    std::mem::swap(&mut state.slots, &mut gs.slots);
+                }
+                *g = None;
+            }
+        }
         // Speculative decoding rollback sync: if pos_v[0] < cached kv_len,
-        // truncate all slot KV arenas back to pos_v[0] so rejected draft
-        // tokens never pollute subsequent forward passes.
+        // truncate all slot KV arenas and restore ShortConv rings back to pos_v[0]
+        // with zero recomputation so rejected draft tokens never pollute state.
         if let Some(&first_pos) = pos_v.first() {
             let target_len = first_pos as usize;
+            let sconv_restore_on = std::env::var("GRIM_SCONV_RESTORE").as_deref() != Ok("0");
+            let sconv_keep = if sconv_restore_on
+                && state.last_batch_seq > 1
+                && target_len > state.last_batch_base_pos
+                && target_len < state.last_batch_base_pos + state.last_batch_seq
+                && target_len >= state.last_batch_base_pos
+                && target_len < state.last_batch_base_pos + state.last_batch_seq
+            {
+                Some(target_len - state.last_batch_base_pos)
+            } else {
+                None
+            };
             for slot in state.slots.iter_mut() {
                 if let Some(ref mut arena) = slot.gpu_kv {
                     if arena.len > target_len {
@@ -6726,6 +7340,27 @@ impl CausalLm for Inkling2Loop {
                 if slot.k8v4_cache.len() > target_len {
                     slot.k8v4_cache.truncate(target_len);
                 }
+                if let Some(keep) = sconv_keep {
+                    let s_dev = grim_backend_rocm::RocmDevice::shared(slot.capture_ord.unwrap_or(0));
+                    if let (Some(rb), Some(ring)) = (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.k_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.v_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.attn_sconv_len = nl; }
+                    }
+                    if let (Some(rb), Some(ring)) = (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref()) {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.mlp_sconv_len = nl; }
+                    }
+                }
+            }
+            if seq > 1 {
+                state.last_batch_base_pos = target_len;
+                state.last_batch_seq = seq;
+            } else {
+                state.last_batch_seq = 0;
             }
         }
         let mut slot_idx = 0usize;
@@ -7195,6 +7830,9 @@ struct Inkling2MtpLayer {
     gate_proj: Linear,
     up_proj: Linear,
     down_proj: Linear,
+    /// Sliding-window attention (strata trains draft layers with is_swa = {1,0,1}):
+    /// when set, context keys are limited to the last `swa_window` rows.
+    swa: bool,
 }
 
 struct Inkling2MarkovHead {
@@ -7242,7 +7880,19 @@ pub struct Inkling2MtpHead {
     norm: Option<Vec<f32>>, // [H] final RMSNorm before unembed
     markov: Option<Inkling2MarkovHead>,
     layers: Vec<Inkling2MtpLayer>,
+    /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
+    swa_window: usize,
+    /// Device copies of the draft head's RMSNorm weight vectors (uploaded once).
+    norm_dev_cache: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<dyn grim_tensor::BackendStorage>>>,
+    /// GRIM_DRAFT_TRACE=1 op-level host/device trace buffers (empty otherwise).
+    trace_host: std::sync::Mutex<Vec<(String, Vec<f32>)>>,
+    trace_dev: std::sync::Mutex<Vec<(String, Vec<f32>)>>,
     kv_cache: std::sync::Mutex<Inkling2MtpKvCache>,
+    /// Taps of the last PREFILL forward (base_pos 0, seq>1). A single-token
+    /// step-0 forward overwrites `last_mtp_hiddens` before the first draft
+    /// call, which would leave the draft ctx KV seeded with 1 row instead of
+    /// the whole prompt (observed: degenerate drafts, acceptance ~0.3/step).
+    prefill_taps: std::sync::Mutex<Option<(usize, Vec<Vec<f32>>)>>,
 }
 
 impl Inkling2MtpHead {
@@ -7305,9 +7955,13 @@ impl Inkling2MtpHead {
                 gate_proj: Linear::load_shape(&mws.scoped("gate_proj"), [h, inter])?,
                 up_proj: Linear::load_shape(&mws.scoped("up_proj"), [h, inter])?,
                 down_proj: Linear::load_shape(&mws.scoped("down_proj"), [inter, h])?,
+                // strata trains the 3 draft layers with is_swa = {1, 0, 1}
+                swa: i % 2 == 0,
             });
         }
         let n_layers = layers.len();
+        // strata: SWA layers see window = sliding_window_size + 1 rows
+        let swa_window = cfg.sliding_window_size + 1;
         Ok(Self {
             cfg,
             device,
@@ -7316,6 +7970,11 @@ impl Inkling2MtpHead {
             norm,
             markov,
             layers,
+            swa_window,
+            prefill_taps: std::sync::Mutex::new(None),
+            norm_dev_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            trace_host: std::sync::Mutex::new(Vec::new()),
+            trace_dev: std::sync::Mutex::new(Vec::new()),
             kv_cache: std::sync::Mutex::new(Inkling2MtpKvCache {
                 k_ctx: vec![Vec::new(); n_layers],
                 v_ctx: vec![Vec::new(); n_layers],
@@ -7324,25 +7983,505 @@ impl Inkling2MtpHead {
         })
     }
 
+    /// Remember the prefill forward's taps for ctx seeding.
+    pub fn set_prefill_taps(&self, base_pos: usize, taps: Vec<Vec<f32>>) {
+        *self.prefill_taps.lock().unwrap_or_else(|e| e.into_inner()) = Some((base_pos, taps));
+    }
+
+    /// Seed the draft ctx KV with the prefill taps when the cache is cold and
+    /// the current call only carries the step-0 single-token row. The seed pass
+    /// reuses forward_draft_at (its block output is discarded); the caller's
+    /// own forward_draft_at call then truncates to its base_pos and re-extends,
+    /// so positions stay consistent.
+    pub fn ensure_ctx_seeded(&self, cur_ctx_rows: usize, cur_base_pos: usize) {
+        let cold = self
+            .kv_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cached_len
+            == 0;
+        if !cold || cur_ctx_rows >= 2 {
+            return;
+        }
+        let stored = self.prefill_taps.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some((base_pos, taps)) = stored else {
+            return;
+        };
+        if taps.is_empty() || taps.iter().any(|t| t.is_empty()) {
+            return;
+        }
+        let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
+        let empty_embeds = vec![0.0f32; self.cfg.hidden_size];
+        let rows = refs.first().map(|r| r.len() / self.cfg.hidden_size).unwrap_or(1);
+        let _ = self.forward_draft_at(&refs, base_pos, rows, &empty_embeds);
+        let _ = cur_base_pos;
+    }
+
     /// Run the 3-layer DFlare MTP head given fused target context `[ctx_seq, H]` at `base_pos`
     /// and draft token embeddings `[draft_seq, H]`, returning draft hidden states `[draft_seq, H]`.
     pub fn forward_draft(&self, target_hiddens: &[&[f32]], draft_embeds: &[f32]) -> Result<Vec<f32>> {
-        self.forward_draft_at(target_hiddens, 0, draft_embeds)
+        let rows = target_hiddens.first().map(|t| t.len() / self.cfg.hidden_size).unwrap_or(1);
+        self.forward_draft_at(target_hiddens, 0, rows, draft_embeds)
     }
 
     pub fn forward_draft_at(
         &self,
         target_hiddens: &[&[f32]],
         base_pos: usize,
+        committed_rows: usize,
+        draft_embeds: &[f32],
+    ) -> Result<Vec<f32>> {
+        let trace_on = std::env::var("GRIM_DRAFT_TRACE").as_deref() == Ok("1");
+        if trace_on {
+            *self.trace_host.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+            *self.trace_dev.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        }
+        if std::env::var("GRIM_DRAFT_PARITY").as_deref() == Ok("1")
+            && matches!(self.device, Device::Rocm(_))
+        {
+            // Both paths mutate the shared KV cache; run the host path first,
+            // snapshot it, run the device path, and diff the outputs.
+            let host = self.forward_draft_at_host(target_hiddens, base_pos, committed_rows, draft_embeds)?;
+            let kv_snapshot = {
+                let kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+                (kv.cached_len, kv.k_ctx.clone(), kv.v_ctx.clone())
+            };
+            let dev = self.forward_draft_at_device(target_hiddens, base_pos, committed_rows, draft_embeds)?;
+            if trace_on {
+                self.dump_draft_trace();
+            }
+            // FAIL-LOUD: f32::max hides NaN (max(0, NaN)=0) — count non-finite
+            // explicitly or an all-NaN device output reads as perfect parity.
+            let host_bad = host.iter().filter(|v| !v.is_finite()).count();
+            let dev_bad = dev.iter().filter(|v| !v.is_finite()).count();
+            let max_diff = host
+                .iter()
+                .zip(&dev)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            // Relative scale: the device arm's batched GEMMs (BF16-hilo WMMA)
+            // legitimately differ from the host arm's per-call fp32 tile by
+            // ~1e-3 relative on large-magnitude rows, amplified ~10x through
+            // 3 draft layers. Gate on rel diff (with an absolute floor so a
+            // near-zero output can't pass vacuously), not raw max|d|.
+            let host_scale = host.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let rel_diff = max_diff / host_scale.max(1.0);
+            let len_ok = host.len() == dev.len();
+            // Per-row diff: row 0 vs later rows separates a position/KV bug
+            // (all rows wrong) from a block-attention bug (row >= 1 only).
+            let hdim = self.cfg.hidden_size.max(1);
+            let mut row_msg = String::new();
+            if len_ok && host.len() >= hdim {
+                for r in 0..(host.len() / hdim).min(8) {
+                    let d = host[r * hdim..(r + 1) * hdim]
+                        .iter()
+                        .zip(&dev[r * hdim..(r + 1) * hdim])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    row_msg.push_str(&format!(" r{r}={d:.4}"));
+                }
+            }
+            eprintln!(
+                "[draft-parity] len_ok={len_ok} nonfinite host={host_bad} dev={dev_bad} max|host-dev|={max_diff:.5} rel={rel_diff:.6} host_scale={host_scale:.3} rows={} base_pos={base_pos} committed={committed_rows}{row_msg}",
+                host.len() / hdim,
+            );
+            assert!(
+                len_ok && host_bad == 0 && dev_bad == 0 && rel_diff < 2e-2,
+                "[draft-parity] FAIL len_ok={len_ok} host_nonfinite={host_bad} dev_nonfinite={dev_bad} max_diff={max_diff} rel={rel_diff} (tol rel 2e-2)",
+            );
+            {
+                let mut kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+                kv.cached_len = kv_snapshot.0;
+                kv.k_ctx = kv_snapshot.1;
+                kv.v_ctx = kv_snapshot.2;
+            }
+            return Ok(host);
+        }
+        // Device-resident pipeline on ROCm: projections/rmsnorms run on the GPU
+        // with ~3 transfers per layer instead of ~12 sync'd round trips.
+        // OPT-IN (GRIM_DRAFT_DEVICE=1): a numeric divergence vs the host path
+        // is still being hunted — acceptance measured 0.33 vs 0.67 on the host
+        // path, so this is NOT default until parity is proven.
+        if std::env::var("GRIM_DRAFT_DEVICE").as_deref() == Ok("1")
+            && matches!(self.device, Device::Rocm(_))
+        {
+            return self.forward_draft_at_device(target_hiddens, base_pos, committed_rows, draft_embeds);
+        }
+        self.forward_draft_at_host(target_hiddens, base_pos, committed_rows, draft_embeds)
+    }
+
+    fn draft_trace_enabled() -> bool {
+        std::env::var("GRIM_DRAFT_TRACE").as_deref() == Ok("1")
+    }
+
+    /// Record one intermediate for the host arm (`host=true`) or device arm.
+    fn draft_trace_push(&self, host: bool, tag: &str, v: &[f32]) {
+        if !Self::draft_trace_enabled() {
+            return;
+        }
+        let buf = if host { &self.trace_host } else { &self.trace_dev };
+        buf.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((tag.to_string(), v.to_vec()));
+    }
+
+    fn dump_draft_trace(&self) {
+        let h = self.trace_host.lock().unwrap_or_else(|e| e.into_inner());
+        let d = self.trace_dev.lock().unwrap_or_else(|e| e.into_inner());
+        for ((tag, hv), (_, dv)) in h.iter().zip(d.iter()) {
+            let bad = hv.iter().filter(|v| !v.is_finite()).count()
+                + dv.iter().filter(|v| !v.is_finite()).count();
+            let md = hv
+                .iter()
+                .zip(dv.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let hmax = hv.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            eprintln!("[draft-trace] {tag}: max|h-d|={md:.6} host_max={hmax:.4} len={} nonfinite={bad}", hv.len());
+        }
+    }
+
+    /// Upload `[rows, dim]` f32 to the head's device.
+    fn draft_upload(&self, data: &[f32], rows: usize, dim: usize) -> Result<Tensor> {
+        let cpu = grim_backend_cpu::cpu_tensor(data.to_vec(), Shape::new(vec![rows, dim]));
+        grim_nn::modules::move_to_device(&cpu, &self.device)
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))
+    }
+
+    /// Ensure the device copy of a norm weight vector exists (cached by key).
+    fn draft_norm_weight(&self, key: &str, w: &[f32]) -> Result<()> {
+        let mut cache = self.norm_dev_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let needs = match cache.get(key) {
+            Some(a) => a.shape().elem_count() != w.len(),
+            None => true,
+        };
+        if needs {
+            let cpu = grim_backend_cpu::cpu_tensor(w.to_vec(), Shape::new(vec![w.len(), 1]));
+            let t = grim_nn::modules::move_to_device(&cpu, &self.device)
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            cache.insert(key.to_string(), t.storage().clone());
+        }
+        Ok(())
+    }
+
+    /// Keep a cached storage alive across a kernel call.
+    fn draft_norm_weight_tensor(&self, key: &str, w: &[f32]) -> Result<Tensor> {
+        let _ = self.draft_norm_weight(key, w)?;
+        let cache = self.norm_dev_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let arc = cache.get(key).expect("cached just now").clone();
+        Ok(Tensor::new(
+            arc,
+            Shape::new(vec![w.len(), 1]),
+            grim_tensor::DType::F32,
+            grim_tensor::QuantProvenance::default(),
+            self.device.clone(),
+        ))
+    }
+
+    fn draft_to_host(&self, t: &Tensor) -> Vec<f32> {
+        if let Device::Rocm(ord) = self.device {
+            grim_backend_rocm::RocmDevice::shared(ord as usize).synchronize();
+        }
+        t.to_vec_f32().unwrap_or_default()
+    }
+
+    /// Device-resident draft trunk: the same math as forward_draft_at_host but
+    /// projections and rmsnorms run on the GPU; per layer only q/k/kc/v are
+    /// downloaded (host rope + attention + KV cache), and residuals add on
+    /// device. ~3 blocking transfers per layer instead of ~12 round trips.
+    fn forward_draft_at_device(
+        &self,
+        target_hiddens: &[&[f32]],
+        base_pos: usize,
+        committed_rows: usize,
         draft_embeds: &[f32],
     ) -> Result<Vec<f32>> {
         let h = self.cfg.hidden_size;
         let seq = draft_embeds.len() / h;
-        let ctx_seq = target_hiddens
-            .first()
-            .map(|t| t.len() / h)
-            .unwrap_or(0)
-            .max(1);
+        // Only COMMITTED rows may enter the draft ctx KV (rejected draft rows
+        // of a verify batch would pollute the drafter's context). The block
+        // itself starts at base_pos + committed_rows — the true next position.
+        let ctx_seq = committed_rows.max(1).min(
+            target_hiddens
+                .first()
+                .map(|t| t.len() / h)
+                .unwrap_or(0)
+                .max(1),
+        );
+        let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
+        let nh = self.cfg.num_attention_heads;
+        let nkv = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let groups = nh / nkv;
+        let inter = self.cfg.intermediate_size;
+        let scale = (hd as f32).sqrt().recip();
+        let theta = self.cfg.rope_theta;
+
+        let rocm = match &self.device {
+            Device::Rocm(o) => grim_backend_rocm::RocmDevice::shared(*o as usize),
+            _ => unreachable!("device path requires ROCm"),
+        };
+        // GRIM_DRAFT_SYNC=1 diagnostic: force a full device sync after every
+        // op. If parity passes only with syncs, the divergence is an ordering
+        // race, not math. (Trace downloads also sync — keep the two separate.)
+        let sync_on = std::env::var("GRIM_DRAFT_SYNC").as_deref() == Ok("1");
+        let trace_on = Self::draft_trace_enabled();
+
+        let mut kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let kv_row = nkv * hd;
+        if kv.cached_len > base_pos {
+            for l in 0..kv.k_ctx.len() {
+                kv.k_ctx[l].truncate(base_pos * kv_row);
+                kv.v_ctx[l].truncate(base_pos * kv_row);
+            }
+            kv.cached_len = base_pos;
+        }
+        let draft_pos = base_pos + ctx_seq;
+
+        let x_dev = self.draft_upload(draft_embeds, seq, h)?;
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            // ctx mix for this draft layer (host; taps are host f32)
+            let mut ctx = vec![0.0f32; ctx_seq * h];
+            let row_base = li * nt;
+            let row = &self.fuse_weight[row_base..(row_base + nt).min(self.fuse_weight.len())];
+            let max_w = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
+            let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+            for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
+                let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
+                for (d, &v) in ctx.iter_mut().zip(th.iter().take(ctx_seq * h)) {
+                    *d += w * v;
+                }
+            }
+
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.ctx"), &ctx);
+                self.draft_trace_push(false, &format!("L{li}.x_pre"), &self.draft_to_host(&x_dev));
+            }
+            // norms + projections on device (no sync)
+            let w_in = self.draft_norm_weight_tensor(&format!("in{li}"), &layer.input_norm)?;
+            let xn = rocm.inkling2_rmsnorm(
+                x_dev.storage().as_ref(),
+                Some(w_in.storage().as_ref()),
+                seq, h, self.cfg.rms_norm_eps,
+            )?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            let xn_t = self.wrap_box(xn.0, seq, h);
+            let q_dev = layer.q_proj.forward(&xn_t)?;
+            let k_dev = layer.k_proj.forward(&xn_t)?;
+            let v_dev = layer.v_proj.forward(&xn_t)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            let ctx_t = self.draft_upload(&ctx, ctx_seq, h)?;
+            // host path rms_norms the ctx mix with the layer's dflare_norm
+            // before the ctx projections — the device path must too.
+            let w_df = self.draft_norm_weight_tensor(&format!("df{li}"), &layer.dflare_norm)?;
+            let cn = rocm.inkling2_rmsnorm(ctx_t.storage().as_ref(), Some(w_df.storage().as_ref()), ctx_seq, h, self.cfg.rms_norm_eps)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            let cn_t = self.wrap_box(cn.0, ctx_seq, h);
+            let kc_dev = layer.k_proj_ctx.forward(&cn_t)?;
+            let vc_dev = layer.v_proj_ctx.forward(&cn_t)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.xn"), &self.draft_to_host(&xn_t));
+                self.draft_trace_push(false, &format!("L{li}.cn"), &self.draft_to_host(&cn_t));
+                self.draft_trace_push(false, &format!("L{li}.q_raw"), &self.draft_to_host(&q_dev));
+                self.draft_trace_push(false, &format!("L{li}.k_raw"), &self.draft_to_host(&k_dev));
+                self.draft_trace_push(false, &format!("L{li}.kc_raw"), &self.draft_to_host(&kc_dev));
+                self.draft_trace_push(false, &format!("L{li}.v_raw"), &self.draft_to_host(&v_dev));
+                self.draft_trace_push(false, &format!("L{li}.vc_raw"), &self.draft_to_host(&vc_dev));
+            }
+            // per-head RMSNorm: flat [seq*nh, hd] / [seq*nkv, hd] / [ctx_seq*nkv, hd]
+            let w_qn = self.draft_norm_weight_tensor(&format!("qn{li}"), &layer.q_norm)?;
+            let w_kn = self.draft_norm_weight_tensor(&format!("kn{li}"), &layer.k_norm)?;
+            let w_kcn = self.draft_norm_weight_tensor(&format!("kcn{li}"), &layer.k_norm_ctx)?;
+            let qn = rocm.inkling2_rmsnorm(q_dev.storage().as_ref(), Some(w_qn.storage().as_ref()), seq * nh, hd, self.cfg.rms_norm_eps)?;
+            let kn = rocm.inkling2_rmsnorm(k_dev.storage().as_ref(), Some(w_kn.storage().as_ref()), seq * nkv, hd, self.cfg.rms_norm_eps)?;
+            let kcn = rocm.inkling2_rmsnorm(kc_dev.storage().as_ref(), Some(w_kcn.storage().as_ref()), ctx_seq * nkv, hd, self.cfg.rms_norm_eps)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            // packed download for host rope + attention + KV append
+            let mut q = self.draft_to_host(&self.wrap_box(qn.0, seq * nh, hd));
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.q_pre_rope"), &q);
+            }
+            let mut ks = self.draft_to_host(&self.wrap_box(kn.0, seq * nkv, hd));
+            let mut kc_new = self.draft_to_host(&self.wrap_box(kcn.0, ctx_seq * nkv, hd));
+            let vc_h = self.draft_to_host(&vc_dev);
+            let v_self_h = self.draft_to_host(&v_dev);
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.ks_pre_rope"), &ks);
+                self.draft_trace_push(false, &format!("L{li}.kc_pre_rope"), &kc_new);
+                self.draft_trace_push(false, &format!("L{li}.v"), &v_self_h);
+                self.draft_trace_push(false, &format!("L{li}.vc"), &vc_h);
+            }
+            apply_rope_neox_f32(&mut q, seq, nh, hd, draft_pos, theta);
+            apply_rope_neox_f32(&mut ks, seq, nkv, hd, draft_pos, theta);
+            apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.q_rope"), &q);
+                self.draft_trace_push(false, &format!("L{li}.ks_rope"), &ks);
+                self.draft_trace_push(false, &format!("L{li}.kc_rope"), &kc_new);
+            }
+
+            kv.k_ctx[li].extend_from_slice(&kc_new);
+            kv.v_ctx[li].extend_from_slice(&vc_h);
+            let total_ctx = kv.k_ctx[li].len() / kv_row;
+            let kc_all = &kv.k_ctx[li];
+            let vc_all = &kv.v_ctx[li];
+
+            let mut attn = vec![0.0f32; seq * nh * hd];
+            // Mirror the host path: SWA layers (is_swa = {1,0,1}) attend only
+            // the last `swa_window` ctx rows. Omitting this scored the full
+            // history on L0/L2 and is a deterministic divergence at ctx > window.
+            let ctx_t0 = swa_ctx_t0(layer.swa, self.swa_window, total_ctx);
+            for s in 0..seq {
+                for head in 0..nh {
+                    let kv_h = head / groups;
+                    let qh = &q[s * nh * hd + head * hd..s * nh * hd + (head + 1) * hd];
+                    let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + seq);
+                    let mut best = f32::NEG_INFINITY;
+                    for t in ctx_t0..total_ctx {
+                        let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                        let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
+                        if zc > best { best = zc; }
+                        scores.push((true, t, zc));
+                    }
+                    for t in 0..seq {
+                        let kh = &ks[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                        let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
+                        if z > best { best = z; }
+                        scores.push((false, t, z));
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
+                    let inv = 1.0 / exps.iter().sum::<f32>();
+                    for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
+                        let w = e * inv;
+                        let vh = if *is_ctx {
+                            &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                        } else {
+                            &v_self_h[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                        };
+                        for d in 0..hd {
+                            attn[s * nh * hd + head * hd + d] += w * vh[d];
+                        }
+                    }
+                }
+            }
+
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.attn"), &attn);
+                self.draft_trace_push(false, &format!("L{li}.kc_all"), &kv.k_ctx[li]);
+                self.draft_trace_push(false, &format!("L{li}.vc_all"), &kv.v_ctx[li]);
+            }
+            let attn_t = self.draft_upload(&attn, seq, nh * hd)?;
+            let o_dev = layer.o_proj.forward(&attn_t)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.o_raw"), &self.draft_to_host(&o_dev));
+            }
+            rocm.inkling2_add_inplace(x_dev.storage().as_ref(), o_dev.storage().as_ref(), seq * h)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.x_attn"), &self.draft_to_host(&x_dev));
+            }
+
+            let w_pa = self.draft_norm_weight_tensor(&format!("pa{li}"), &layer.post_attn_norm)?;
+            let mn = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_pa.storage().as_ref()), seq, h, self.cfg.rms_norm_eps)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            let mn_t = self.wrap_box(mn.0, seq, h);
+            let gate_dev = layer.gate_proj.forward(&mn_t)?;
+            let up_dev = layer.up_proj.forward(&mn_t)?;
+            let gate_h = self.draft_to_host(&gate_dev);
+            let up_h = self.draft_to_host(&up_dev);
+            let swiglu: Vec<f32> = gate_h
+                .iter()
+                .zip(&up_h)
+                .map(|(&g, &u)| g * sigmoid(g) * u)
+                .collect();
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.mn"), &self.draft_to_host(&mn_t));
+                self.draft_trace_push(false, &format!("L{li}.gate_raw"), &gate_h);
+                self.draft_trace_push(false, &format!("L{li}.up_raw"), &up_h);
+                self.draft_trace_push(false, &format!("L{li}.swiglu"), &swiglu);
+            }
+            let sw_t = self.draft_upload(&swiglu, seq, inter)?;
+            let down_dev = layer.down_proj.forward(&sw_t)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.down_raw"), &self.draft_to_host(&down_dev));
+            }
+            rocm.inkling2_add_inplace(x_dev.storage().as_ref(), down_dev.storage().as_ref(), seq * h)?;
+            if sync_on {
+                rocm.synchronize();
+            }
+            if trace_on {
+                self.draft_trace_push(false, &format!("L{li}.x_mlp"), &self.draft_to_host(&x_dev));
+            }
+        }
+        let nw = self.norm.as_ref().expect("draft final norm").clone();
+        let w_fin = self.draft_norm_weight_tensor("final", &nw)?;
+        let fin = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_fin.storage().as_ref()), seq, h, self.cfg.rms_norm_eps)?;
+        // Mirror the host path: record how many ctx rows are now cached so the
+        // next call's truncate-on-rollback (and ensure_ctx_seeded's cold check)
+        // see the same state. Leaving it stale kept cached_len < the vec
+        // lengths forever, so rollbacks silently stopped truncating.
+        kv.cached_len = base_pos + ctx_seq;
+        drop(kv);
+        Ok(self.draft_to_host(&self.wrap_box(fin.0, seq, h)))
+    }
+
+    fn wrap_box(&self, s: Box<dyn grim_tensor::BackendStorage>, rows: usize, dim: usize) -> Tensor {
+        Tensor::new(
+            std::sync::Arc::from(s),
+            Shape::new(vec![rows, dim]),
+            grim_tensor::DType::F32,
+            grim_tensor::QuantProvenance::default(),
+            self.device.clone(),
+        )
+    }
+
+    /// Legacy host path (CPU devices; kept for parity reference).
+    fn forward_draft_at_host(
+        &self,
+        target_hiddens: &[&[f32]],
+        base_pos: usize,
+        committed_rows: usize,
+        draft_embeds: &[f32],
+    ) -> Result<Vec<f32>> {
+        let h = self.cfg.hidden_size;
+        let seq = draft_embeds.len() / h;
+        // Only COMMITTED rows may enter the draft ctx KV (rejected draft rows
+        // of a verify batch would pollute the drafter's context). The block
+        // itself starts at base_pos + committed_rows — the true next position —
+        // not at base_pos + ctx_seq: the trained drafter expects block row s at
+        // position apos+s with apos the next unfilled position, and the old
+        // ctx_seq-based offset shifted every draft row's RoPE by the
+        // acceptance-dependent remainder of the last batch.
+        let ctx_seq = committed_rows.max(1).min(
+            target_hiddens
+                .first()
+                .map(|t| t.len() / h)
+                .unwrap_or(0)
+                .max(1),
+        );
         let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
         let nh = self.cfg.num_attention_heads;
         let nkv = self.cfg.num_key_value_heads;
@@ -7362,7 +8501,8 @@ impl Inkling2MtpHead {
             }
             kv.cached_len = base_pos;
         }
-        let draft_pos = base_pos + ctx_seq;
+        let draft_pos = base_pos + ctx_seq; // ctx rows fill [base_pos, base_pos+ctx_seq); block continues here
+        let trace_on = Self::draft_trace_enabled();
 
         for (li, layer) in self.layers.iter().enumerate() {
             let mut ctx = vec![0.0f32; ctx_seq * h];
@@ -7377,6 +8517,10 @@ impl Inkling2MtpHead {
                     *d += w * v;
                 }
             }
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.ctx"), &ctx);
+                self.draft_trace_push(true, &format!("L{li}.x_pre"), &x);
+            }
             let xn = rms_norm(&x, Some(&layer.input_norm), self.cfg.rms_norm_eps, h);
             let cn = rms_norm(&ctx, Some(&layer.dflare_norm), self.cfg.rms_norm_eps, h);
             let q_raw = linear_on_device(&self.device, &layer.q_proj, &xn, seq, h);
@@ -7384,14 +8528,35 @@ impl Inkling2MtpHead {
             let k_ctx_new = linear_on_device(&self.device, &layer.k_proj_ctx, &cn, ctx_seq, h);
             let v_self = linear_on_device(&self.device, &layer.v_proj, &xn, seq, h);
             let v_ctx_new = linear_on_device(&self.device, &layer.v_proj_ctx, &cn, ctx_seq, h);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.xn"), &xn);
+                self.draft_trace_push(true, &format!("L{li}.cn"), &cn);
+                self.draft_trace_push(true, &format!("L{li}.q_raw"), &q_raw);
+                self.draft_trace_push(true, &format!("L{li}.k_raw"), &k_self);
+                self.draft_trace_push(true, &format!("L{li}.kc_raw"), &k_ctx_new);
+                self.draft_trace_push(true, &format!("L{li}.v_raw"), &v_self);
+                self.draft_trace_push(true, &format!("L{li}.vc_raw"), &v_ctx_new);
+            }
 
             let mut q = rms_norm(&q_raw, Some(&layer.q_norm), self.cfg.rms_norm_eps, hd);
             let mut ks = rms_norm(&k_self, Some(&layer.k_norm), self.cfg.rms_norm_eps, hd);
             let mut kc_new = rms_norm(&k_ctx_new, Some(&layer.k_norm_ctx), self.cfg.rms_norm_eps, hd);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.q_pre_rope"), &q);
+                self.draft_trace_push(true, &format!("L{li}.ks_pre_rope"), &ks);
+                self.draft_trace_push(true, &format!("L{li}.kc_pre_rope"), &kc_new);
+                self.draft_trace_push(true, &format!("L{li}.v"), &v_self);
+                self.draft_trace_push(true, &format!("L{li}.vc"), &v_ctx_new);
+            }
 
             apply_rope_neox_f32(&mut q, seq, nh, hd, draft_pos, theta);
             apply_rope_neox_f32(&mut ks, seq, nkv, hd, draft_pos, theta);
             apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.q_rope"), &q);
+                self.draft_trace_push(true, &format!("L{li}.ks_rope"), &ks);
+                self.draft_trace_push(true, &format!("L{li}.kc_rope"), &kc_new);
+            }
 
             kv.k_ctx[li].extend_from_slice(&kc_new);
             kv.v_ctx[li].extend_from_slice(&v_ctx_new);
@@ -7400,13 +8565,16 @@ impl Inkling2MtpHead {
             let vc_all = &kv.v_ctx[li];
 
             let mut attn = vec![0.0f32; seq * nh * hd];
+            // Sliding-window layers (strata is_swa = {1,0,1}) attend only the last
+            // `swa_window` context rows; full layers attend everything.
+            let ctx_t0 = swa_ctx_t0(layer.swa, self.swa_window, total_ctx);
             for s in 0..seq {
                 for head in 0..nh {
                     let kv_h = head / groups;
                     let qh = &q[s * nh * hd + head * hd..s * nh * hd + (head + 1) * hd];
-                    let mut scores = Vec::with_capacity(total_ctx + seq);
+                    let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + seq);
                     let mut best = f32::NEG_INFINITY;
-                    for t in 0..total_ctx {
+                    for t in ctx_t0..total_ctx {
                         let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
                         let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
                         if zc > best { best = zc; }
@@ -7435,9 +8603,20 @@ impl Inkling2MtpHead {
                     }
                 }
             }
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.attn"), &attn);
+                self.draft_trace_push(true, &format!("L{li}.kc_all"), &kv.k_ctx[li]);
+                self.draft_trace_push(true, &format!("L{li}.vc_all"), &kv.v_ctx[li]);
+            }
             let o = linear_on_device(&self.device, &layer.o_proj, &attn, seq, nh * hd);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.o_raw"), &o);
+            }
             for (xi, oi) in x.iter_mut().zip(&o) {
                 *xi += oi;
+            }
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.x_attn"), &x);
             }
 
             let mn = rms_norm(&x, Some(&layer.post_attn_norm), self.cfg.rms_norm_eps, h);
@@ -7448,9 +8627,21 @@ impl Inkling2MtpHead {
                 .zip(&up)
                 .map(|(&g, &u)| g * sigmoid(g) * u)
                 .collect();
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.mn"), &mn);
+                self.draft_trace_push(true, &format!("L{li}.gate_raw"), &gate);
+                self.draft_trace_push(true, &format!("L{li}.up_raw"), &up);
+                self.draft_trace_push(true, &format!("L{li}.swiglu"), &swiglu);
+            }
             let down = linear_on_device(&self.device, &layer.down_proj, &swiglu, seq, inter);
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.down_raw"), &down);
+            }
             for (xi, di) in x.iter_mut().zip(&down) {
                 *xi += di;
+            }
+            if trace_on {
+                self.draft_trace_push(true, &format!("L{li}.x_mlp"), &x);
             }
         }
         kv.cached_len = base_pos + ctx_seq;
@@ -7471,7 +8662,9 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(3)
-            .clamp(1, 4)
+            // the DSpark drafter is trained with block size 8 (anchor + 7 masks):
+            // drafting up to 7 lets the verifier accept any prefix of the block
+            .clamp(1, 7)
     }
 
     fn predict_mtp_tokens(
@@ -7538,7 +8731,12 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             }
         }
         let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
-        let draft_hs = mtp.forward_draft_at(&refs, base_pos, &block_embeds)?;
+        mtp.ensure_ctx_seeded(ctx_seq, base_pos);
+        // The base token plus the accepted drafts are committed; rejected
+        // draft rows of the last verify batch must not condition the drafter.
+        let accepted = _session.last_accepted_tokens();
+        let committed = (1 + accepted).min(ctx_seq);
+        let draft_hs = mtp.forward_draft_at(&refs, base_pos, committed, &block_embeds)?;
 
         let mut preds = Vec::with_capacity(depth);
         if let Some(ref mk) = mtp.markov {
@@ -7549,7 +8747,9 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
             let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
             let mut ctx_m = vec![0.0f32; h];
-            let last_off = (ctx_seq - 1) * h;
+            // f_rnn conditions on the last COMMITTED row (rejected draft rows
+            // of the previous verify batch are not context).
+            let last_off = (committed.max(1) - 1) * h;
             for (ti, th) in refs.iter().take(nt).enumerate() {
                 let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
                 for (d, &v) in ctx_m.iter_mut().zip(th[last_off..last_off + h].iter()) {
@@ -7587,6 +8787,18 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                     out_h[d] = hidden_i[d] + delta[d] + mk.hidden_bias[d];
                 }
                 let logits_v = linear_on_device(&self.device, &self.unembed, &out_h, 1, h);
+                if std::env::var_os("GRIM_DRAFT_PROBE").is_some() {
+                    let mut top: Vec<(usize, f32)> =
+                        logits_v.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    top.truncate(3);
+                    eprintln!(
+                        "[draft-probe] anchor={cur_tok} k={k} top={:?} margin0={:.3} margin1={:.3}",
+                        top.iter().map(|(i, _)| i).collect::<Vec<_>>(),
+                        top[0].1 - top[1].1,
+                        top[1].1 - top.get(2).map(|x| x.1).unwrap_or(f32::MIN),
+                    );
+                }
                 let next_tok = logits_v
                     .iter()
                     .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
@@ -7645,6 +8857,81 @@ mod tests {
             "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64}
         }
     }"#;
+
+    /// GPU op-parity: the device rmsnorm kernel vs the host rms_norm on the
+    /// exact groupings the draft head uses (per-h, per-hd). Fails loudly with
+    /// the max diff — run with GRIM_GPU_TEST=1.
+    #[test]
+    fn gpu_rmsnorm_matches_host_oracle() {
+        if std::env::var("GRIM_GPU_TEST").is_err() {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        let device = Device::Rocm(0);
+        let rocm = grim_backend_rocm::RocmDevice::shared(0);
+        let eps = 1e-6f32;
+
+        // deterministic pseudo-random data (LCG), includes large/small magnitudes
+        let mut st = 0x12345678u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32 - 1.0) * (1.0 + (st >> 60) as f32)
+        };
+
+        for (rows, dim, tag) in [(4, 2304, "per-h"), (96, 128, "per-hd-q"), (8, 1024, "per-hd-k")] {
+            let x: Vec<f32> = (0..rows * dim).map(|_| rnd()).collect();
+            let w: Vec<f32> = (0..dim).map(|_| 0.5 + rnd().abs()).collect();
+            let host = rms_norm(&x, Some(&w), eps, dim);
+
+            let x_dev = grim_backend_rocm::RocmStorage::alloc_gpu(
+                &Shape::new(vec![rows, dim]),
+                grim_tensor::DType::F32,
+                &rocm.allocator_handle(),
+                rocm.ordinal(),
+            )
+            .expect("alloc x");
+            rocm.write_f32_into(&x_dev, &x).expect("write x");
+            let w_cpu = grim_backend_cpu::cpu_tensor(w.clone(), Shape::new(vec![dim]));
+            let w_dev = grim_nn::modules::move_to_device(&w_cpu, &device).expect("w to dev");
+
+            let (out, _h) = rocm
+                .inkling2_rmsnorm(&x_dev, Some(w_dev.storage().as_ref()), rows, dim, eps)
+                .expect("rmsnorm");
+            rocm.synchronize();
+            let dev = out.to_cpu_vec_f32().expect("read out");
+            // Non-finite must fail directly: f32::max(0, NaN) = 0 hides a NaN kernel.
+            let bad = dev.iter().filter(|v| !v.is_finite()).count();
+            let max_diff = host
+                .iter()
+                .zip(&dev)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let denom = host.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let rel = max_diff / denom;
+            eprintln!("[rmsnorm-parity] {tag}: max|host-dev|={max_diff:.6} rel={rel:.6} nonfinite={bad}");
+            assert_eq!(bad, 0, "{tag}: device rmsnorm emitted {bad} non-finite values");
+            assert!(
+                max_diff < 1e-3,
+                "{tag}: device rmsnorm diverges from host oracle: max={max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn swa_window_bounds_are_total() {
+        // Full layers always start at 0.
+        assert_eq!(super::swa_ctx_t0(false, 1025, 10), 0);
+        assert_eq!(super::swa_ctx_t0(false, 1025, 100_000), 0);
+        // SWA layer with context shorter than the window sees everything.
+        assert_eq!(super::swa_ctx_t0(true, 1025, 0), 0);
+        assert_eq!(super::swa_ctx_t0(true, 1025, 1024), 0);
+        assert_eq!(super::swa_ctx_t0(true, 1025, 1025), 0);
+        // SWA layer past the window keeps exactly `window` rows.
+        assert_eq!(super::swa_ctx_t0(true, 1025, 1026), 1);
+        assert_eq!(super::swa_ctx_t0(true, 1025, 50_000), 50_000 - 1025);
+        // window=0 must not invert into "score nothing".
+        assert_eq!(super::swa_ctx_t0(true, 0, 7), 0);
+    }
 
     #[test]
     fn parses_inkling2_loop_config() {

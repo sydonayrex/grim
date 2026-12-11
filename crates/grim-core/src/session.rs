@@ -45,6 +45,9 @@ pub trait SessionT: Send {
     fn device(&self) -> &Device;
     fn current_pos(&self) -> usize;
     fn advance_pos(&mut self, by: usize);
+    fn set_pos(&mut self, pos: usize) {
+        let _ = pos;
+    }
     fn has_kv(&self) -> bool;
     fn append_kv(&mut self, _k: &Tensor, _v: &Tensor) -> Result<()>;
     /// Append K/V for one transformer layer into the session's paged store.
@@ -365,6 +368,9 @@ impl SessionT for Inner {
     }
     fn advance_pos(&mut self, by: usize) {
         self.current_pos += by;
+    }
+    fn set_pos(&mut self, pos: usize) {
+        self.current_pos = pos;
     }
     fn has_kv(&self) -> bool {
         self.kv.is_some()

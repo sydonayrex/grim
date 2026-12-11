@@ -189,6 +189,7 @@ impl Qwen3VlClipConfig {
                 "clip.vision.spatial_merge_size is 0; refusing to divide by it".into(),
             ));
         }
+
         if patch_size == 0 {
             return Err(Error::Config(
                 "clip.vision.patch_size is 0; refusing to divide by it".into(),
@@ -251,7 +252,7 @@ impl Qwen3VlClipConfig {
             )));
         }
 
-        Ok(Self {
+        let cfg = Self {
             image_size,
             patch_size,
             embedding_length,
@@ -267,7 +268,9 @@ impl Qwen3VlClipConfig {
             image_mean,
             image_std,
             deepstack_layers,
-        })
+        };
+        cfg.validate_merge_size()?;
+        Ok(cfg)
     }
 
     /// Build from a HuggingFace `config.json` `vision_config` object, for the
@@ -326,7 +329,7 @@ impl Qwen3VlClipConfig {
             ));
         }
 
-        Ok(Self {
+        let cfg = Self {
             image_size: u("image_size")?,
             patch_size,
             embedding_length,
@@ -345,11 +348,26 @@ impl Qwen3VlClipConfig {
                 .map(|s| s.starts_with("gelu"))
                 .unwrap_or(true),
             in_channels,
-            merge_area: merge * merge,
+            // Saturating: an absurd HF merge size must reach the validation
+            // below as an error, not overflow before it.
+            merge_area: merge.saturating_mul(merge),
             image_mean: mean,
             image_std: std,
             deepstack_layers,
-        })
+        };
+        cfg.validate_merge_size()?;
+        Ok(cfg)
+    }
+
+    /// The merger and the patch layout fold exactly 2x2 blocks.
+    fn validate_merge_size(&self) -> Result<()> {
+        if self.spatial_merge_size != 2 {
+            return Err(Error::Config(format!(
+                "clip.vision.spatial_merge_size={} is not supported; this tower folds 2x2 blocks",
+                self.spatial_merge_size
+            )));
+        }
+        Ok(())
     }
 
     /// Reject a checkpoint whose geometry this build cannot execute.
@@ -359,6 +377,7 @@ impl Qwen3VlClipConfig {
     /// specific text-model layers, so running the plain path would emit rows of
     /// the wrong count into a sequence sized for the other answer.
     pub fn ensure_supported(&self) -> Result<()> {
+        self.validate_merge_size()?;
         if self.has_deepstack() {
             return Err(Error::Unimplemented(format!(
                 "Qwen3-VL DeepStack is not implemented; this checkpoint declares \
@@ -503,6 +522,19 @@ mod tests {
             GgufValue::Uint32(0),
         );
         let err = cfg_from(&m).expect_err("merge 0 would divide by zero");
+        assert!(err.to_string().contains("spatial_merge_size"), "{err}");
+    }
+
+    #[test]
+    fn merge_size_other_than_two_is_refused() {
+        // The merger folds exactly 2x2 blocks; 4 would regroup silently wrong.
+        let mut m = real_metadata();
+        m.insert(
+            "clip.vision.spatial_merge_size".into(),
+            GgufValue::Uint32(4),
+        );
+        // The constructors refuse it, so no config with merge 4 can exist.
+        let err = cfg_from(&m).expect_err("merge 4 must be refused");
         assert!(err.to_string().contains("spatial_merge_size"), "{err}");
     }
 

@@ -35,6 +35,8 @@ pub mod roc_device;
 pub mod rocblas;
 pub mod routing;
 pub mod scythe_route;
+/// Lane E Task 9: device-resident greedy accept launcher.
+pub mod spec_greedy;
 pub mod util;
 
 /// Integration-test shims for the GPTQ fused dequant-GEMM path.

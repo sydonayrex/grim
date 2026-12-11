@@ -13,14 +13,15 @@ pub const fn moe_expert_major_enabled() -> bool {
     true
 }
 
-/// Host routing oracle matching `Qwen38MoeBlock::forward`:
-/// global max-subtracted softmax over all experts, stable descending sort
-/// (ties -> lower expert index), no top-k renormalization, scaled by
-/// `routed_scaling_factor`.
+/// Host routing matching `Qwen38MoeBlock::forward` and HF `TopKRouter`:
+/// global max-subtracted softmax over all experts, top-k, optional
+/// renormalization of the selected weights (`norm_topk_prob`), then scaled by
+/// `routed_scaling_factor`. Ties resolve to the lower expert index.
 pub fn route_row_host(
     row: &[f32],
     top_k: usize,
     routed_scaling_factor: f32,
+    norm_topk: bool,
 ) -> (Vec<usize>, Vec<f32>) {
     let mut indexed: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
     indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -29,10 +30,19 @@ pub fn route_row_host(
 
     let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let denom: f32 = row.iter().map(|l| (l - max_l).exp()).sum::<f32>() + 1e-12;
-    let weights: Vec<f32> = topk
-        .iter()
-        .map(|(_, l)| ((l - max_l).exp() / denom) * routed_scaling_factor)
-        .collect();
+    // `norm_topk_prob`: renormalize the selected probabilities before scaling.
+    let mut weights: Vec<f32> = topk.iter().map(|(_, l)| (l - max_l).exp() / denom).collect();
+    let sum: f32 = weights.iter().sum();
+    let scale = if !norm_topk {
+        routed_scaling_factor
+    } else if sum > 0.0 {
+        routed_scaling_factor / sum
+    } else {
+        0.0
+    };
+    for w in &mut weights {
+        *w *= scale;
+    }
     let ids: Vec<usize> = topk.iter().map(|(id, _)| *id).collect();
     (ids, weights)
 }
@@ -54,6 +64,7 @@ pub fn expert_major_prefill<F, G>(
     num_exp: usize,
     top_k: usize,
     routed_scaling_factor: f32,
+    norm_topk: bool,
     has_shared: bool,
     mut run_expert: F,
     mut run_shared: G,
@@ -72,6 +83,7 @@ where
                 &logits_vec[s * num_exp..(s + 1) * num_exp],
                 k,
                 routed_scaling_factor,
+                norm_topk,
             )
         });
         for (slot, &exp_id) in ids.iter().enumerate() {
@@ -172,6 +184,7 @@ pub fn route_topk_flash_next_on_device(
     num_experts: usize,
     top_k: usize,
     routed_scaling_factor: f32,
+    norm_topk: bool,
 ) -> Result<(Vec<usize>, Vec<f32>)> {
     let ordinal = router_logits.device().ordinal().ok_or_else(|| {
         grim_core::error::Error::Backend("route_topk_flash_next_on_device: non-GPU tensor".into())
@@ -268,5 +281,14 @@ pub fn route_topk_flash_next_on_device(
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
+    // The kernel applies the scaling factor; renormalize the top-k weights
+    // (`norm_topk_prob`) while keeping the scaled total, matching the host path.
+    let sum: f32 = weights.iter().sum();
+    let weights = if norm_topk && sum > 0.0 {
+        let scale = routed_scaling_factor / sum;
+        weights.iter().map(|w| w * scale).collect()
+    } else {
+        weights
+    };
     Ok((ids, weights))
 }

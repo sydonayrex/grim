@@ -24,11 +24,6 @@ impl EnvGuard {
         unsafe { std::env::set_var(key, val) };
         Self { key, prev }
     }
-    fn unset(key: &'static str) -> Self {
-        let prev = std::env::var(key).ok();
-        unsafe { std::env::remove_var(key) };
-        Self { key, prev }
-    }
 }
 
 impl Drop for EnvGuard {
@@ -43,20 +38,39 @@ impl Drop for EnvGuard {
 }
 
 #[test]
-fn env_flag_defaults_off_and_parses_truthy() {
+fn device_router_is_always_on() {
+    // `moe_device_router_enabled` is `const fn true`: the device router is
+    // unconditional and the old env flag no longer exists (this test asserted
+    // the removed flag and was failing at HEAD).
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let _e = EnvGuard::unset("GRIM_MOE_DEVICE_ROUTER");
-        assert!(!moe_device_router_enabled());
-    }
-    for v in ["0", "false", ""] {
-        let _e = EnvGuard::set("GRIM_MOE_DEVICE_ROUTER", v);
-        assert!(!moe_device_router_enabled(), "value={v}");
-    }
-    for v in ["1", "true", "TRUE"] {
+    for v in ["0", "false", "", "1", "true"] {
         let _e = EnvGuard::set("GRIM_MOE_DEVICE_ROUTER", v);
         assert!(moe_device_router_enabled(), "value={v}");
     }
+}
+
+#[test]
+fn route_weights_are_renormalized_over_the_top_k() {
+    // Reference (`Qwen4MoeTextTopKRouter`, norm_topk_prob=true): softmax over
+    // all experts, top-k, then divide by the top-k sum before scaling.
+    let row = [1.0f32, 2.0, 0.5, -1.0];
+    let (ids, w) = route_row_host(&row, 2, 1.0, true);
+    assert_eq!(ids, vec![1, 0], "top-2 experts in descending order");
+    let z: f32 = row.iter().map(|x| x.exp()).sum();
+    let p1 = 2.0f32.exp() / z;
+    let p0 = 1.0f32.exp() / z;
+    let s = p1 + p0;
+    assert!((w[0] - p1 / s).abs() < 1e-6, "w[0]={} want {}", w[0], p1 / s);
+    assert!((w[1] - p0 / s).abs() < 1e-6, "w[1]={} want {}", w[1], p0 / s);
+    assert!(
+        (w.iter().sum::<f32>() - 1.0).abs() < 1e-6,
+        "top-k weights must sum to 1 before scaling, got {}",
+        w.iter().sum::<f32>()
+    );
+
+    // Scaling multiplies the renormalized weights.
+    let (_, w_scaled) = route_row_host(&row, 2, 2.5, true);
+    assert!((w_scaled.iter().sum::<f32>() - 2.5).abs() < 1e-6);
 }
 
 #[ignore = "ROCm Card 1 device MoE router 512-expert tie/uniform parity & A/B"]
@@ -78,11 +92,11 @@ fn bench_moe_device_router_gpu_card1() -> GrimResult<()> {
     let row_uniform = vec![0.75f32; num_experts];
 
     for (label, row) in [("ties", &row_ties), ("uniform", &row_uniform)] {
-        let (host_ids, host_w) = route_row_host(row, top_k, scale);
+        let (host_ids, host_w) = route_row_host(row, top_k, scale, true);
         let logits_cpu = cpu_tensor(row.clone(), Shape::new(vec![1, num_experts]));
         let logits_dev = grim_nn::modules::move_to_device(&logits_cpu, &dev)?;
         let (dev_ids, dev_w) =
-            route_topk_flash_next_on_device(&logits_dev, num_experts, top_k, scale)?;
+            route_topk_flash_next_on_device(&logits_dev, num_experts, top_k, scale, true)?;
         assert_eq!(dev_ids, host_ids, "{label}: expert IDs mismatch");
         let max_diff = dev_w
             .iter()
@@ -106,7 +120,7 @@ fn bench_moe_device_router_gpu_card1() -> GrimResult<()> {
         let t0 = Instant::now();
         for _ in 0..48 {
             let v = logits_dev.to_vec_f32()?;
-            let _ = route_row_host(&v, top_k, scale);
+            let _ = route_row_host(&v, top_k, scale, true);
         }
         host_runs.push(t0.elapsed().as_secs_f64() * 1e3);
     }
@@ -115,7 +129,7 @@ fn bench_moe_device_router_gpu_card1() -> GrimResult<()> {
     for _ in 0..3 {
         let t0 = Instant::now();
         for _ in 0..48 {
-            let _ = route_topk_flash_next_on_device(&logits_dev, num_experts, top_k, scale)?;
+            let _ = route_topk_flash_next_on_device(&logits_dev, num_experts, top_k, scale, true)?;
         }
         dev_runs.push(t0.elapsed().as_secs_f64() * 1e3);
     }

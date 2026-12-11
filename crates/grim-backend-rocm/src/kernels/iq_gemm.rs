@@ -3514,6 +3514,24 @@ extern "C" __global__ void grim_moe_fused_dispatch_kq_native(
     }
 }
 
+// Weighted fixed-order reduction of per-expert rows into one token output.
+// The grouped MoE kernels' non-scatter branch writes UNWEIGHTED rows
+// (C[k_idx*N + col] = facc[j]); this applies the expert weight and sums in
+// slot order 0..nrows. Replaces the atomicAdd scatter, whose float order was
+// the CTA completion order (measured: identical greedy runs emitted
+// different tokens).
+extern "C" __global__ void grim_moe_rows_reduce_w(
+    const float* __restrict__ rows, const float* __restrict__ wts,
+    float* __restrict__ out, int hidden, int nrows)
+{
+    const int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= hidden) return;
+    float acc = 0.0f;
+    for (int r = 0; r < nrows; ++r)
+        acc += wts[r] * rows[(long long)r * hidden + h];
+    out[h] = acc;
+}
+
 "#;
 
 #[cfg(test)]

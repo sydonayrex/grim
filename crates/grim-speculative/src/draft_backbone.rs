@@ -36,6 +36,9 @@ pub struct DraftBlock {
     pub base_logits: Tensor,
     /// Per-position acceptance probability estimate (one per token slot).
     pub confidence: Vec<f32>,
+    /// True when the proposer is deterministic (argmax / point mass): the
+    /// proposal distribution is a delta and exact verification can use it.
+    pub point_mass: bool,
 }
 
 impl DraftBlock {

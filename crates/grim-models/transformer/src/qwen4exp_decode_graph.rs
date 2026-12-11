@@ -131,23 +131,6 @@ pub fn capture_or_replay_gdn_step(
         }
     };
 
-    // Pre-materialize tiled norm weight outside capture so zero D2H happens inside graph.
-    let val_dim = n_v_heads * head_dim;
-    let out_shape = Shape::new(vec![1, val_dim]);
-    if cache.norm_tiled.is_none() {
-        let nw = ssm_norm_w.to_vec_f32()?;
-        let mut tiled = Vec::with_capacity(val_dim);
-        for _ in 0..n_v_heads {
-            for d in 0..head_dim {
-                tiled.push(nw.get(d).copied().unwrap_or(1.0));
-            }
-        }
-        cache.norm_tiled = Some(grim_nn::modules::move_to_device(
-            &cpu_tensor(tiled, out_shape.clone()),
-            qkv.device(),
-        )?);
-    }
-
     // D2D stage inputs into fixed-address graph buffers.
     let dev = grim_nn::modules::pick_device_for_tensor(qkv);
     dev.copy_slice_range(
@@ -223,15 +206,14 @@ pub fn capture_or_replay_gdn_step(
             eps * head_dim as f32,
         )?;
 
-        let norm_tiled = cache
-            .norm_tiled
-            .as_ref()
-            .ok_or_else(|| Error::Backend("norm_tiled missing".into()))?;
         let out_r = as_rocm(&state.out_buf, "out_buf")?;
-        rocm.mul_into(
+        // HF `RMSNormGated`: per-head RMS, then gamma, then the sigmoid gate.
+        rocm.rms_norm_into(
             cache.acc_buf.storage().as_ref(),
-            norm_tiled.storage().as_ref(),
+            ssm_norm_w.storage().as_ref(),
+            eps,
             out_r,
+            &Shape::new(vec![n_v_heads, head_dim]),
         )?;
         rocm.sigmoid_mul_into(state.gate_in.storage().as_ref(), out_r)?;
         rocm.end_graph_capture_force(&key)?;

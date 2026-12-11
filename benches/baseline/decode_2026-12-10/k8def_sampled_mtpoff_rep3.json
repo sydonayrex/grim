@@ -1,0 +1,17 @@
+[
+  {
+    "model": "qwen35",
+    "mtp_mode": "off",
+    "depth": 0,
+    "ctx_tokens": 9,
+    "new_tokens": 64,
+    "ttft_ms": 368.93145599999997,
+    "decode_tok_s": 14.953340582255544,
+    "step_ms_p50": 60.710967,
+    "step_ms_p95": 69.536921,
+    "mean_accepted_per_step": null,
+    "accept_rate_at": [],
+    "output_sha256": "2bdd537f1f9f8bbe6c5c405518ff04d618e0d103e780602f2d58bd5c689767ef",
+    "ledger": null
+  }
+]
