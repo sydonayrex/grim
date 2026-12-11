@@ -180,3 +180,20 @@ Economics of fixing it: with the plane off, depth 2 measures 108.8 ms/step
 (12.69 tok/s). The plane would recover ~17 ms -> ~92 ms -> ~17 tok/s, i.e. at
 best parity with depth 1 (16.29). So the fix is recorded as a prerequisite for
 any future depth-2 work, but it cannot reach the 35 tok/s target either.
+
+## m=3 plane rows recorded - fast but WRONG (2026-12-11)
+
+Threaded the commit-plane rows through the scan entry (`kda_gated_delta_rule_scan_win`
++ v2 kernel row writes + model-side buffer allocation) so the 3-row window could
+commit. Result:
+- with the plane: 97.8 ms/step, acceptance 1.95/2, **24.2 tok/s** - but the 8-run
+  K8V4 soak is **6/8 HARD** (first at token 2-3, margin up to 14.5). The
+  committed state at 3 rows is wrong.
+- without the plane (snapshot path): 119.6 ms/step, acceptance 1.17/2,
+  **11.8 tok/s**, and the soak is **0/8 clean**.
+
+So the m=3 drafting is correct, the plane's 3-row commit is not, and the
+plane-off path is slower than depth 1 (16.29). The plane is now restricted to
+`verify_len == 1` (m=2) so the wider window keeps the correct snapshot path.
+Fixing the 3-row commit is the lead: it is worth 24.2 vs 16.29 tok/s if it can
+be made exact.

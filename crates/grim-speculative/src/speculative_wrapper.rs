@@ -2029,11 +2029,15 @@ impl SpeculativeCausalLm {
                         Ok("1" | "true" | "on")
                     )
                 });
+                // m=2 only: at 3 rows the plane's committed state is wrong
+                // (8-run K8V4 soak: 6/8 HARD with the plane, 0/8 without), so
+                // the wider window keeps the snapshot path.
                 let commit_plane = hooks::commit_plane_enabled()
                     && recurrent
                     && !use_m2_graph
                     && plane_state
-                    && !rowwise_gdn;
+                    && !rowwise_gdn
+                    && verify_len == 1;
                 let t_snap0 = std::time::Instant::now();
                 let pre_batch_snapshot = if recurrent && !use_m2_graph && !commit_plane {
                     session.snapshot_recurrent_state()?
