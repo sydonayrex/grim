@@ -2632,7 +2632,7 @@ impl RocmDevice {
         }
 
         let stream = self.launch_compute_kernel(
-            "grim_qkv_attention_k8v4_decode",
+            "grim_qkv_attention_k8v4_decode_v2",
             crate::HipDim3::new(num_heads as u32, seq_len as u32, 1),
             crate::HipDim3::new(head_dim as u32, 1, 1),
             &mut [
