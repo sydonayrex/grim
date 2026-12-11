@@ -6800,9 +6800,12 @@ fn gated_delta_net_forward_d2d(
         // Own switch so the fused window can be measured without turning on
         // every rowwise GDN op (GRIM_KDA_STEP_WINDOW is the master for those
         // AND for this); GRIM_KDA_STEP_WINDOW still enables it.
-        let step_window_fused = matches!(
+        // Default on: bitwise identical to the per-token loop
+        // (kda_scan_chunked_parity::wi2c_verify_window_is_bitwise_identical_to_sequential_decode)
+        // and 4.9 ms/step faster at ctx 505. GRIM_KDA_STEP_WINDOW_FUSED=0 opts out.
+        let step_window_fused = !matches!(
             std::env::var("GRIM_KDA_STEP_WINDOW_FUSED").as_deref(),
-            Ok("1" | "true" | "on")
+            Ok("0" | "false" | "off")
         );
         let use_step_window =
             (step_window_fused || rowwise_op_enabled("scan", seq_len)) && head_dim <= 1024;
@@ -6817,7 +6820,45 @@ fn gated_delta_net_forward_d2d(
             if std::env::var_os("GRIM_TRACE_LAYERS").is_some() {
                 eprintln!("[kda-step-window] layer {} seq_len {} -> one-launch decode-order window", blk.layer_idx, seq_len);
             }
-            rocm_dev.kda_step_window_into(
+            // Same commit-plane rows as the per-token path, so the fused
+            // window composes with the commit plane (it used to bypass it).
+            let fused_win = if grim_core::env_config::commit_plane_enabled() {
+                let nk_elems = seq_len * n_key_heads * head_dim;
+                let v_elems = seq_len * n_val_heads * head_dim;
+                let g_elems = seq_len * n_val_heads;
+                let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, k: usize| {
+                    c.as_ref().map(|s| s.shape().elem_count() >= k).unwrap_or(false)
+                };
+                if !fits(&cache.nk_win, nk_elems) {
+                    cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
+                }
+                if !fits(&cache.v_win, v_elems) {
+                    cache.v_win = Some(dev.alloc_storage(&Shape::new(vec![v_elems]), DType::F32)?);
+                }
+                if !fits(&cache.decay_win, g_elems) {
+                    cache.decay_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+                }
+                if !fits(&cache.beta_win, g_elems) {
+                    cache.beta_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+                }
+                let qkv_elems = seq_len * conv_dim;
+                if !fits(&cache.qkv_win, qkv_elems) {
+                    cache.qkv_win = Some(dev.alloc_storage(&Shape::new(vec![qkv_elems]), DType::F32)?);
+                }
+                if let Some(buf) = cache.qkv_win.as_ref() {
+                    dev.copy_slice_range(buf.as_ref(), 0, qkv.storage().as_ref(), 0, qkv_elems)?;
+                }
+                Some(grim_backend_rocm::device::device_recurrent::KdaWindowRows {
+                    nk: cache.nk_win.as_ref().expect("nk_win").as_ref(),
+                    v: cache.v_win.as_ref().expect("v_win").as_ref(),
+                    decay: cache.decay_win.as_ref().expect("decay_win").as_ref(),
+                    beta: cache.beta_win.as_ref().expect("beta_win").as_ref(),
+                    row: 0,
+                })
+            } else {
+                None
+            };
+            rocm_dev.kda_step_window_into_win(
                 conv_out.as_ref(),
                 alpha.storage().as_ref(),
                 beta.storage().as_ref(),
@@ -6833,6 +6874,7 @@ fn gated_delta_net_forward_d2d(
                 n_key_heads,
                 head_dim,
                 eps,
+                fused_win,
             )?;
             let handle = Box::new(grim_backend_rocm::RocmHandle::new(Some(rocm_dev.active_stream())))
                 as Box<dyn grim_tensor::backend::ComputeHandle>;
