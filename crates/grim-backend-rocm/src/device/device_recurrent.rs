@@ -23,7 +23,7 @@ use crate::{HipDim3, RocmHandle, arg, as_rocm, dev_ptr, dtype_f32, linear_launch
 /// the same struct, so they cannot disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdaScanChoice {
-    /// Short id for the ledger: `v4_wy32`, `v3_reg128`, `v2`, `v1`.
+    /// Short id for the ledger: `v5_chunk64`, `v3_reg128`, `v2`, `v1`.
     pub variant: &'static str,
     /// The HIP `__global__` symbol, which is what actually runs. Keep both:
     /// the id is for humans, the symbol is for grep and for the profile.
@@ -498,6 +498,7 @@ impl RecurrentOps for RocmDevice {
         let mut hd_i = head_dim as i32;
         let mut eps_f = eps;
 
+        let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) = (0u64, 0u64, 0u64, 0u64);
         let (grid, block) = linear_launch(num_value_heads * head_dim);
         self.launch_compute_kernel(
             "grim_kda_gated_delta_rule_batched",
@@ -515,6 +516,11 @@ impl RecurrentOps for RocmDevice {
                 arg(&mut nk_i),
                 arg(&mut hd_i),
                 arg(&mut eps_f),
+                // Optional commit-plane rows: not recorded on this path.
+                arg(&mut null_p1),
+                arg(&mut null_p2),
+                arg(&mut null_p3),
+                arg(&mut null_p4),
             ],
         )?;
 
@@ -1077,6 +1083,18 @@ impl RecurrentOps for RocmDevice {
             Box::new(RocmHandle::new(Some(self.active_stream()))),
         ))
     }
+}
+
+/// Per-row window rows the eager batched scan can emit for the commit plane
+/// (`grim_gdn_commit_ssm_n`): normalised k, raw silu(v), decay and beta.
+pub struct KdaWindowRows<'a> {
+    pub nk: &'a dyn BackendStorage,
+    pub v: &'a dyn BackendStorage,
+    pub decay: &'a dyn BackendStorage,
+    pub beta: &'a dyn BackendStorage,
+    /// First window row to write (the launcher offsets by its own batch index
+    /// on top of this, so a per-token call passes the token's row).
+    pub row: usize,
 }
 
 impl RocmDevice {
@@ -1713,6 +1731,35 @@ impl RocmDevice {
         head_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        self.kda_gated_delta_rule_batched_into_win(
+            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state, acc_scratch, out,
+            num_value_heads, num_key_heads, head_dim, eps, None,
+        )
+    }
+
+    /// [`Self::kda_gated_delta_rule_batched_into`] with optional per-row window
+    /// rows written for the off-graph commit plane: normalised k
+    /// `[batch, num_k, head_dim]`, raw silu(v) `[batch, num_v, head_dim]`,
+    /// decay `[batch, num_v]` and beta `[batch, num_v]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kda_gated_delta_rule_batched_into_win(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        acc_scratch: &RocmStorage,
+        out: &RocmStorage,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        win: Option<KdaWindowRows<'_>>,
+    ) -> Result<()> {
         let cm_s = as_rocm(conv_out)?;
         let al_s = as_rocm(alpha)?;
         let be_s = as_rocm(beta)?;
@@ -1758,6 +1805,15 @@ impl RocmDevice {
 
         for t in 0..batch {
             let mut cm_ptr = cm_base + (t * conv_channels * 4) as u64;
+            let (mut nk_ptr, mut v_ptr, mut dec_ptr, mut bet_ptr) = match win.as_ref() {
+                Some(w) => (
+                    dev_ptr(as_rocm(w.nk)?)? + ((t + w.row) * num_key_heads * head_dim * 4) as u64,
+                    dev_ptr(as_rocm(w.v)?)? + ((t + w.row) * num_value_heads * head_dim * 4) as u64,
+                    dev_ptr(as_rocm(w.decay)?)? + ((t + w.row) * num_value_heads * 4) as u64,
+                    dev_ptr(as_rocm(w.beta)?)? + ((t + w.row) * num_value_heads * 4) as u64,
+                ),
+                None => (0u64, 0u64, 0u64, 0u64),
+            };
             let mut al_ptr = al_base + (t * num_value_heads * 4) as u64;
             let mut be_ptr = be_base + (t * num_value_heads * 4) as u64;
             self.launch_compute_kernel(
@@ -1776,6 +1832,10 @@ impl RocmDevice {
                     arg(&mut nk_i),
                     arg(&mut hd_i),
                     arg(&mut eps_f),
+                    arg(&mut nk_ptr),
+                    arg(&mut v_ptr),
+                    arg(&mut dec_ptr),
+                    arg(&mut bet_ptr),
                 ],
             )?;
 
@@ -2100,6 +2160,8 @@ impl RocmDevice {
                     ],
                 )?;
             } else {
+                let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) =
+                    (0u64, 0u64, 0u64, 0u64);
                 self.launch_compute_kernel(
                     "grim_kda_gated_delta_rule_batched",
                     kda_grid,
@@ -2116,6 +2178,11 @@ impl RocmDevice {
                         arg(&mut nk_i),
                         arg(&mut hd_i),
                         arg(&mut eps_f),
+                        // Optional commit-plane rows: not recorded here.
+                        arg(&mut null_p1),
+                        arg(&mut null_p2),
+                        arg(&mut null_p3),
+                        arg(&mut null_p4),
                     ],
                 )?;
 
@@ -2177,16 +2244,16 @@ impl RocmDevice {
 mod scan_variant_tests {
     use super::*;
 
-    /// WI-1: the chunked (v4_wy32) scan is selected by three env knobs plus
-    /// the arch, and the launch used to compute that in an inline if-chain
-    /// that nothing could test without a GPU. The selection is now one pure
-    /// value the observability line and the launch both read, so a ledger row
-    /// that says v4 ran cannot be contradicted by the kernel that ran.
+    /// The chunked (`v5_chunk64`) scan is selected from geometry alone and
+    /// the launch used to compute that in an inline if-chain that nothing
+    /// could test without a GPU. The selection is now one pure value the
+    /// observability line and the launch both read, so a ledger row that says
+    /// v5 ran cannot be contradicted by the kernel that ran.
     ///
-    /// The conditions are the landed contract: v4 needs head_dim == 128 (its
-    /// LDS tiles are sized for it), T >= 128 (below one chunk there is nothing
-    /// to chunk), a gfx1200/1201 target, `GRIM_KDA_SCAN_CHUNKED` on, and
-    /// `GRIM_KDA_SCAN_REG` not explicitly off.
+    /// The conditions are the landed contract: v5 needs head_dim == 128 (its
+    /// tiles are sized for it) and T >= 64 (below one chunk there is nothing
+    /// to chunk). `GRIM_GDN_DEBUG` can still force v2/v3 at launch time, but
+    /// that override lives in the launch, not in this selector.
     #[test]
     fn chunked_scan_v5_chunk64_is_automatic_from_geometry() {
         let pick = |hd, t| kda_scan_choice(hd, t, 48).kernel;

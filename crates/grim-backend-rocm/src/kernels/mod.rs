@@ -72,6 +72,9 @@ pub mod scrub_jay;
 pub mod scythe_persistent;
 pub mod silu_mul_quant;
 pub mod speculative_sampler;
+/// Synthesis G1/G2/G3 (2026-12-08 bakeoff): 8-row no-LDS GEMV, DPP reduce,
+/// expert-dedup mega. Env-gated (`GRIM_SYNTH_G1`), appended at END of TU.
+pub mod synth_g1;
 /// Plan Phase M task M4: the persistent task ring — the host-side plan, staged
 /// descriptor array, and ONE-launch submit for `op::GEMM` nodes. Device side is
 /// `scythe_persistent::grim_scythe_persistent_dispatch`'s staged prologue.

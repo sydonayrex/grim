@@ -98,6 +98,193 @@ pub fn argmax_last_row_on_device(logits: &Tensor) -> Result<u32> {
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// NeoX half-split RoPE over the first `rotary_dim` channels of each head,
+/// leaving the tail untouched.
+///
+/// Qwen4 uses partial rotary (`rope.dimension_count / head_dim`, 64/256) with
+/// the frequency denominator equal to the ROTARY width, matching HF
+/// `compute_default_rope_parameters` (`dim = head_dim * partial_rotary_factor`).
+fn apply_rope_neox_partial(
+    v: &mut [f32],
+    positions: &[u32],
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+) {
+    let half = rotary_dim / 2;
+    if half == 0 {
+        return;
+    }
+    for (t, &pos_raw) in positions.iter().enumerate() {
+        let pos = pos_raw as f32;
+        for h in 0..num_heads {
+            let base = (t * num_heads + h) * head_dim;
+            for i in 0..half {
+                let freq = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
+                let (sin, cos) = (pos * freq).sin_cos();
+                let x0 = v[base + i];
+                let x1 = v[base + i + half];
+                v[base + i] = x0 * cos - x1 * sin;
+                v[base + i + half] = x0 * sin + x1 * cos;
+            }
+        }
+    }
+}
+
+/// 3-axis (T, H, W) mRoPE over the first `rotary_dim` channels of each head.
+///
+/// HF `Qwen4MoeTextRotaryEmbedding.recomposition_frequencies`: pair `p` takes
+/// its position from axis 0 by default, from axis 1 when it falls on the H
+/// pattern (`p % 3 == 1` within `section[1] * 3`) and from axis 2 on the W
+/// pattern. For text-only input all axes are equal and this is exactly
+/// [`apply_rope_neox_partial`].
+fn apply_mrope_neox_partial(
+    v: &mut [f32],
+    pos3: &[[u32; 3]],
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+    sections: [usize; 3],
+) {
+    let half = rotary_dim / 2;
+    if half == 0 {
+        return;
+    }
+    // Which axis each frequency pair reads.
+    let mut axis = vec![0u8; half];
+    for dim in 1..3 {
+        let length = sections[dim] * 3;
+        let mut idx = dim;
+        while idx < length && idx < half {
+            axis[idx] = dim as u8;
+            idx += 3;
+        }
+    }
+    for (t, p3) in pos3.iter().enumerate() {
+        for h in 0..num_heads {
+            let base = (t * num_heads + h) * head_dim;
+            for i in 0..half {
+                let pos = p3[axis[i] as usize] as f32;
+                let freq = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
+                let (sin, cos) = (pos * freq).sin_cos();
+                let x0 = v[base + i];
+                let x1 = v[base + i + half];
+                v[base + i] = x0 * cos - x1 * sin;
+                v[base + i + half] = x0 * sin + x1 * cos;
+            }
+        }
+    }
+}
+
+// Fused-weight helpers
+
+/// Splits one packed GGUF weight `[out_total, in_dim]` into contiguous row
+/// groups and returns each as a `Linear`.
+///
+/// The Qwen4 checkpoints fuse projections grim keeps separate
+/// (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`). Slicing the packed
+/// bytes along the output dimension avoids a host f32 round-trip: every row
+/// holds `in_dim` elements and `in_dim` is a multiple of each quant block
+/// size, so row boundaries are block boundaries.
+fn split_rows_into_linears(
+    ws: &WeightSource<'_>,
+    name: &str,
+    row_counts: &[usize],
+    in_dim: usize,
+) -> Result<Vec<Linear>> {
+    let raw = ws.get_raw_packed(name)?;
+    let out_total: usize = row_counts.iter().sum();
+    if raw.shape.len() != 2 || raw.shape[0] != out_total || raw.shape[1] != in_dim {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: expected packed shape [{out_total}, {in_dim}], got {:?}",
+            raw.shape
+        )));
+    }
+    if raw.bytes.len() % out_total != 0 {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: {} packed bytes are not divisible into {out_total} rows",
+            raw.bytes.len()
+        )));
+    }
+    let stride = raw.bytes.len() / out_total;
+    // A row must be exactly one quantization row: if `in_dim` were not a
+    // multiple of the block size (or the format packed several rows per
+    // block), the per-row byte count would not match.
+    let row_bytes = raw.dtype.expected_bytes(in_dim);
+    if row_bytes == 0 || stride != row_bytes {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: per-row stride {stride} does not match one {:?} row of {in_dim} elements ({row_bytes} bytes)",
+            raw.dtype
+        )));
+    }
+    let mut out = Vec::with_capacity(row_counts.len());
+    let mut start = 0;
+    for &n in row_counts {
+        let rt = grim_tensor::provider::RawTensor {
+            bytes: raw.bytes[start * stride..(start + n) * stride].to_vec(),
+            shape: vec![n, in_dim],
+            dtype: raw.dtype.clone(),
+            provenance: raw.provenance.clone(),
+        };
+        let t = ws.materialize_raw_on_device(rt, Shape::new(vec![n, in_dim]), &ws.device())?;
+        out.push(Linear::from_tensor(t, None));
+        start += n;
+    }
+    Ok(out)
+}
+
+/// Gathers an explicit set of output rows from a packed weight into one
+/// `Linear`, preserving the stored dtype. Used for interleaved layouts such as
+/// the full-attention `q_proj`, which stores `[q_head | gate_head]` per head.
+fn gather_rows_into_linear(
+    ws: &WeightSource<'_>,
+    name: &str,
+    rows: &[usize],
+    in_dim: usize,
+) -> Result<Linear> {
+    let raw = ws.get_raw_packed(name)?;
+    if raw.shape.len() != 2 || raw.shape[1] != in_dim {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: expected packed shape [out, {in_dim}], got {:?}",
+            raw.shape
+        )));
+    }
+    let out_total = raw.shape[0];
+    if raw.bytes.len() % out_total != 0 {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: {} packed bytes are not divisible into {out_total} rows",
+            raw.bytes.len()
+        )));
+    }
+    let stride = raw.bytes.len() / out_total;
+    let row_bytes = raw.dtype.expected_bytes(in_dim);
+    if row_bytes == 0 || stride != row_bytes {
+        return Err(grim_core::error::Error::Config(format!(
+            "{name}: per-row stride {stride} does not match one {:?} row of {in_dim} elements ({row_bytes} bytes)",
+            raw.dtype
+        )));
+    }
+    let mut bytes = Vec::with_capacity(rows.len() * stride);
+    for &r in rows {
+        if r >= out_total {
+            return Err(grim_core::error::Error::Config(format!(
+                "{name}: row {r} out of range ({out_total})"
+            )));
+        }
+        bytes.extend_from_slice(&raw.bytes[r * stride..(r + 1) * stride]);
+    }
+    let rt = grim_tensor::provider::RawTensor {
+        bytes,
+        shape: vec![rows.len(), in_dim],
+        dtype: raw.dtype.clone(),
+        provenance: raw.provenance.clone(),
+    };
+    let t = ws.materialize_raw_on_device(rt, Shape::new(vec![rows.len(), in_dim]), &ws.device())?;
+    Ok(Linear::from_tensor(t, None))
+}
+
 // Config
 
 /// Configuration for Qwen3.8-Flash-Next architecture (matching HuggingFace `qwen4_exp_text`).
@@ -108,12 +295,20 @@ pub struct Qwen38FlashNextConfig {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    /// Trunk layers only. `block_count` in the header may also include MTP
+    /// blocks, which are counted separately in `nextn_layers`.
     pub num_layers: usize,
+    /// MTP/nextn blocks appended after the trunk (`nextn_predict_layers`).
+    pub nextn_layers: usize,
     pub intermediate_size: usize,
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
     pub shared_expert_intermediate_size: Option<usize>,
     pub routed_scaling_factor: f32,
+    /// Activation of the GDN output gate: `sigmoid` (Qwen4) or `silu`.
+    pub output_gate_type: String,
+    /// Whether MoE top-k weights are renormalized to sum to 1.
+    pub norm_topk_prob: bool,
     pub layer_types: Vec<String>,
     pub linear_key_head_dim: usize,
     pub linear_num_key_heads: usize,
@@ -225,9 +420,15 @@ impl Qwen38FlashNextConfig {
             1
         };
 
+        // `block_count` may include MTP/nextn blocks (blk.<n>.nextn.*). They are
+        // heads, not trunk layers: the forward loop must stop before them.
+        let block_count = gu("qwen4exp.block_count").unwrap_or(48);
+        let nextn_layers = gu("qwen4exp.nextn_predict_layers").unwrap_or(0);
+        let num_layers = block_count.saturating_sub(nextn_layers);
+
         // `attention.recurrent_layers[i] == true` means Gated DeltaNet at layer i.
         // Derive layer_types from it; fall back to the interval schedule.
-        let layer_types: Vec<String> = match m
+        let mut layer_types: Vec<String> = match m
             .get_bool_array("qwen4exp.attention.recurrent_layers")
             .filter(|v| !v.is_empty())
         {
@@ -243,8 +444,7 @@ impl Qwen38FlashNextConfig {
                 .collect(),
             None => {
                 let interval = gu("qwen4exp.full_attention_interval").unwrap_or(4).max(1);
-                let layers = gu("qwen4exp.block_count").unwrap_or(48);
-                (0..layers)
+                (0..block_count)
                     .map(|i| {
                         if (i + 1) % interval == 0 {
                             "full_attention".to_string()
@@ -255,6 +455,7 @@ impl Qwen38FlashNextConfig {
                     .collect()
             }
         };
+        layer_types.truncate(num_layers);
 
         // mrope section layout, e.g. [11, 11, 10, 0]. The trailing 0 is
         // significant: it is the unrotated tail of `rope.dimension_count`.
@@ -323,7 +524,8 @@ impl Qwen38FlashNextConfig {
             num_heads: gu("qwen4exp.attention.head_count").unwrap_or(24),
             num_kv_heads: gu("qwen4exp.attention.head_count_kv").unwrap_or(2),
             head_dim,
-            num_layers: gu("qwen4exp.block_count").unwrap_or(48),
+            num_layers,
+            nextn_layers,
             intermediate_size: gu("qwen4exp.expert_feed_forward_length").unwrap_or(640),
             num_experts: gu("qwen4exp.expert_count").unwrap_or(512),
             num_experts_per_tok: gu("qwen4exp.expert_used_count").unwrap_or(10),
@@ -332,6 +534,10 @@ impl Qwen38FlashNextConfig {
                 .get_f32("qwen4exp.expert_weights_scale")
                 .or_else(|| m.get_f32("qwen4exp.routed_scaling_factor"))
                 .unwrap_or(1.0),
+            output_gate_type: m
+                .get_str("qwen4exp.output_gate_type")
+                .unwrap_or_else(|| "sigmoid".to_string()),
+            norm_topk_prob: m.get_bool("qwen4exp.norm_topk_prob").unwrap_or(true),
             layer_types,
             linear_key_head_dim,
             linear_num_key_heads,
@@ -352,7 +558,9 @@ impl Qwen38FlashNextConfig {
                 .get_u64_array("qwen4exp.ple.head_vocab_sizes")
                 .unwrap_or_default(),
             ple_heads_per_ngram: heads_per_ngram,
-            ple_eos_token_id: gu("qwen4exp.ple.eos_token_id").unwrap_or(0) as u32,
+            ple_eos_token_id: gu("qwen4exp.ple.eos_token_id")
+                .or_else(|| gu("tokenizer.ggml.eos_token_id"))
+                .unwrap_or(0) as u32,
             ple_image_token_id: gu("qwen4exp.ple.image_token_id").map(|v| v as u32),
             ngram_size: ple_ngram,
             split_ngram_parts: heads_per_ngram * 2,
@@ -374,6 +582,8 @@ impl Qwen38FlashNextConfig {
             value_head_dim: val_len,
             indexer_n_heads: gu("qwen4exp.attention.indexer.head_count").unwrap_or(4),
             indexer_key_length: gu("qwen4exp.attention.indexer.key_length").unwrap_or(128),
+            // Kept at full block count: the MTP block is a real block with
+            // its own ratio, and `qsa_geometry` indexes by block.
             attention_compress_ratios: m
                 .get_u32_array("qwen4exp.attention.compress_ratios")
                 .map(|v| v.into_iter().map(|x| x as usize).collect())
@@ -399,6 +609,11 @@ impl Qwen38FlashNextConfig {
             self.ple_image_token_id,
         )
     }
+
+    /// Index of the first MTP/nextn block, which sits after the trunk.
+    pub fn mtp_layer_index(&self) -> Option<usize> {
+        (self.nextn_layers > 0).then_some(self.num_layers)
+    }
 }
 
 impl Default for Qwen38FlashNextConfig {
@@ -410,11 +625,14 @@ impl Default for Qwen38FlashNextConfig {
             num_kv_heads: 2,
             head_dim: 256,
             num_layers: 48,
+            nextn_layers: 0,
             intermediate_size: 640,
             num_experts: 512,
             num_experts_per_tok: 10,
             shared_expert_intermediate_size: Some(640),
             routed_scaling_factor: 2.5,
+            output_gate_type: "sigmoid".to_string(),
+            norm_topk_prob: true,
             layer_types: (0..48)
                 .map(|i| {
                     if i % 4 == 3 {
@@ -489,10 +707,166 @@ impl ModelConfig for Qwen38FlashNextConfig {
 
 // Hyper-Connection Mixer (Residual Stream Routing)
 
+/// Reads a column range that is contiguous within each row of a
+/// `[rows, total_cols]` tensor, on device when the backend supports it.
+fn narrow_cols_tensor(
+    x: &Tensor,
+    total_cols: usize,
+    start: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<Tensor> {
+    let shape = Shape::new(vec![rows, cols]);
+    let dev = grim_nn::modules::pick_device_for_tensor(x);
+    if let Ok((st, _)) = dev.narrow_cols(x.storage().as_ref(), total_cols, start, rows, cols, &shape)
+    {
+        return Ok(Tensor::new(
+            std::sync::Arc::from(st),
+            shape,
+            x.dtype(),
+            x.provenance().clone(),
+            x.device().clone(),
+        ));
+    }
+    // Host fallback: the CPU backend leaves `narrow_cols` unimplemented.
+    let v = x.to_vec_f32()?;
+    let mut out = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        let off = r * total_cols + start;
+        out.extend_from_slice(&v[off..off + cols]);
+    }
+    let t = cpu_tensor(out, shape);
+    Ok(grim_nn::modules::move_to_device(&t, x.device())?)
+}
+
+/// Expands a `[rows, hidden]` activation to `[rows, count * hidden]` by
+/// repeating it stream-major, matching HF `.repeat(1, 1, hc_count)`.
+fn tile_streams(x: &Tensor, count: usize) -> Result<Tensor> {
+    if count <= 1 {
+        return Ok(x.clone());
+    }
+    let dims = x.shape().dims();
+    let hidden = *dims.last().ok_or_else(|| {
+        grim_core::error::Error::Shape("tile_streams: rank-0 input".into())
+    })?;
+    let rows = x.shape().elem_count() / hidden;
+    let out_shape = Shape::new(vec![rows, hidden * count]);
+    let dev = grim_nn::modules::pick_device_for_tensor(x);
+    if let Ok(mut dst) = dev.alloc_storage(&out_shape, x.dtype().clone()) {
+        let mut ok = true;
+        for g in 0..count {
+            if dev
+                .write_cols(dst.as_mut(), hidden * count, g * hidden, x.storage().as_ref(), rows, hidden)
+                .is_err()
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Ok(Tensor::new(
+                std::sync::Arc::from(dst),
+                out_shape,
+                x.dtype().clone(),
+                x.provenance().clone(),
+                x.device().clone(),
+            ));
+        }
+    }
+    // Host fallback for backends without `write_cols`.
+    let v = x.to_vec_f32()?;
+    let mut out = Vec::with_capacity(rows * hidden * count);
+    for r in 0..rows {
+        let row = &v[r * hidden..(r + 1) * hidden];
+        for _ in 0..count {
+            out.extend_from_slice(row);
+        }
+    }
+    let t = cpu_tensor(out, out_shape);
+    Ok(grim_nn::modules::move_to_device(&t, x.device())?)
+}
+
+/// RMSNorm applied independently to each stream of a token-major
+/// `[rows, groups * group_size]` tensor, with a per-element gamma.
+///
+/// The Qwen4 hyper-connection norms normalize each residual stream over its
+/// own `hidden_size` slice (HF `Qwen4MoeTextRMSNorm(..., group_size=hidden)`),
+/// then scale by the full `[groups * group_size]` weight. A plain `RmsNorm`
+/// over the whole row would mix the streams.
+#[derive(Clone)]
+pub struct GroupedRmsNorm {
+    /// One `[group_size]` gamma per stream.
+    groups: Vec<RmsNorm>,
+    group_size: usize,
+}
+
+impl GroupedRmsNorm {
+    pub fn load(ws: &WeightSource<'_>, groups: usize, group_size: usize, eps: f32) -> Result<Self> {
+        let weight = ws.get([groups * group_size], "weight")?;
+        Self::from_weight(&weight, groups, group_size, eps)
+    }
+
+    pub fn from_weight(
+        weight: &Tensor,
+        groups: usize,
+        group_size: usize,
+        eps: f32,
+    ) -> Result<Self> {
+        let flat = weight.to_vec_f32()?;
+        if flat.len() != groups * group_size {
+            return Err(grim_core::error::Error::Shape(format!(
+                "GroupedRmsNorm: weight has {} elements, expected {}",
+                flat.len(),
+                groups * group_size
+            )));
+        }
+        let device = weight.device().clone();
+        let mut gs = Vec::with_capacity(groups);
+        for g in 0..groups {
+            let w = cpu_tensor(
+                flat[g * group_size..(g + 1) * group_size].to_vec(),
+                Shape::new(vec![group_size]),
+            );
+            let w = if device != Device::Cpu {
+                grim_nn::modules::move_to_device(&w, &device)?
+            } else {
+                w
+            };
+            gs.push(RmsNorm { weight: w, eps });
+        }
+        Ok(Self {
+            groups: gs,
+            group_size,
+        })
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let dims = x.shape().dims();
+        let total = *dims.last().ok_or_else(|| {
+            grim_core::error::Error::Shape("GroupedRmsNorm: rank-0 input".into())
+        })?;
+        if total != self.groups.len() * self.group_size {
+            return Err(grim_core::error::Error::Shape(format!(
+                "GroupedRmsNorm: input width {total}, expected {}",
+                self.groups.len() * self.group_size
+            )));
+        }
+        let rows = x.shape().elem_count() / total;
+        let mut parts = Vec::with_capacity(self.groups.len());
+        for (g, norm) in self.groups.iter().enumerate() {
+            let xg = narrow_cols_tensor(x, total, g * self.group_size, rows, self.group_size)?;
+            parts.push(norm.forward(&xg)?);
+        }
+        Ok(grim_nn::modules::concat_2d_slices_horizontal_on_device(
+            &parts.iter().collect::<Vec<_>>(),
+        )?)
+    }
+}
+
 /// Hyper-Connection Mixer performing low-rank multi-branch residual projection.
 #[derive(Clone)]
 pub struct Qwen38HyperConnection {
-    pub hc_norm: RmsNorm,
+    pub hc_norm: GroupedRmsNorm,
     pub input_mix_down: Linear,
     pub input_mix_up: Linear,
     pub block_inject: Option<Linear>,
@@ -502,24 +876,26 @@ impl Qwen38HyperConnection {
     pub fn load(
         ws: &WeightSource<'_>,
         hidden_size: usize,
+        hc_count: usize,
         hc_lowrank: usize,
         eps: f32,
     ) -> Result<Self> {
-        let hc_norm = RmsNorm::load(&ws.scoped("hc_norm"), hidden_size, eps)
-            .or_else(|_| RmsNorm::load(&ws.scoped("norm"), hidden_size, eps))?;
+        let hc_dim = hidden_size * hc_count;
+        let hc_norm = GroupedRmsNorm::load(&ws.scoped("hc_norm"), hc_count, hidden_size, eps)
+            .or_else(|_| GroupedRmsNorm::load(&ws.scoped("norm"), hc_count, hidden_size, eps))?;
         let input_mix_down = Linear::load_shape(
             &ws.scoped("input_mix_weight_down"),
-            [hidden_size, hc_lowrank],
+            [hc_dim, hc_lowrank],
         )
-        .or_else(|_| Linear::load_shape(&ws.scoped("down"), [hidden_size, hc_lowrank]))?;
+        .or_else(|_| Linear::load_shape(&ws.scoped("down"), [hc_dim, hc_lowrank]))?;
         let input_mix_up =
-            Linear::load_shape(&ws.scoped("input_mix_weight_up"), [hc_lowrank, hidden_size])
-                .or_else(|_| Linear::load_shape(&ws.scoped("up"), [hc_lowrank, hidden_size]))?;
+            Linear::load_shape(&ws.scoped("input_mix_weight_up"), [hc_lowrank, hc_dim])
+                .or_else(|_| Linear::load_shape(&ws.scoped("up"), [hc_lowrank, hc_dim]))?;
         let block_inject = Linear::load_shape(
             &ws.scoped("block_inject_weight"),
-            [hidden_size, hidden_size],
+            [hc_dim, hc_count],
         )
-        .or_else(|_| Linear::load_shape(&ws.scoped("inject"), [hidden_size, 4]))
+        .or_else(|_| Linear::load_shape(&ws.scoped("inject"), [hc_dim, hc_count]))
         .ok();
 
         Ok(Self {
@@ -530,18 +906,21 @@ impl Qwen38HyperConnection {
         })
     }
 
-    pub fn random(hidden_size: usize, hc_lowrank: usize, eps: f32) -> Self {
-        let hc_norm = RmsNorm {
-            weight: cpu_tensor(vec![1.0f32; hidden_size], Shape::new(vec![hidden_size])),
-            eps,
-        };
+    pub fn random(hidden_size: usize, hc_count: usize, hc_lowrank: usize, eps: f32) -> Self {
+        let hc_dim = hidden_size * hc_count;
+        let ones = cpu_tensor(
+            vec![1.0f32; hc_dim],
+            Shape::new(vec![hc_dim]),
+        );
+        let hc_norm = GroupedRmsNorm::from_weight(&ones, hc_count, hidden_size, eps)
+            .expect("ones weight has the right length");
         let down_w = cpu_tensor(
-            vec![0.01f32; hc_lowrank * hidden_size],
-            Shape::new(vec![hc_lowrank, hidden_size]),
+            vec![0.01f32; hc_lowrank * hc_dim],
+            Shape::new(vec![hc_lowrank, hc_dim]),
         );
         let up_w = cpu_tensor(
-            vec![0.01f32; hidden_size * hc_lowrank],
-            Shape::new(vec![hidden_size, hc_lowrank]),
+            vec![0.01f32; hc_dim * hc_lowrank],
+            Shape::new(vec![hc_dim, hc_lowrank]),
         );
         Self {
             hc_norm,
@@ -711,6 +1090,7 @@ struct Qwen38MoeBlock {
     shared_expert: Option<Qwen38SharedExpert>,
     num_experts_per_tok: usize,
     routed_scaling_factor: f32,
+    norm_topk_prob: bool,
     _charon_cache: crate::shared_moe::CharonCache,
     /// Host-tiered expert staging cache: expert weights are materialized on
     /// CPU (SSD/mmap-backed packed GGUF pages) and the active experts are
@@ -785,8 +1165,29 @@ impl Qwen38MoeBlock {
             let shared_dim = cfg
                 .shared_expert_intermediate_size
                 .unwrap_or(cfg.intermediate_size);
-            let gate_inp =
-                Linear::load_shape(&ws.scoped("ffn_gate_inp_shexp"), [cfg.hidden_size, 1])?;
+            // The gate is a [hidden] vector in the Qwen4 checkpoints and a
+            // [hidden, 1] matrix in older ones; both are the same projection.
+            let gate_inp = match Linear::load_shape(
+                &ws.scoped("ffn_gate_inp_shexp"),
+                [cfg.hidden_size, 1],
+            ) {
+                Ok(l) => l,
+                Err(_) => {
+                    let raw = ws.scoped("ffn_gate_inp_shexp").get_raw_packed("weight")?;
+                    let rt = grim_tensor::provider::RawTensor {
+                        bytes: raw.bytes,
+                        shape: vec![1, cfg.hidden_size],
+                        dtype: raw.dtype,
+                        provenance: raw.provenance,
+                    };
+                    let t = ws.materialize_raw_on_device(
+                        rt,
+                        Shape::new(vec![1, cfg.hidden_size]),
+                        &ws.device(),
+                    )?;
+                    Linear::from_tensor(t, None)
+                }
+            };
             let gate_proj =
                 Linear::load_shape(&ws.scoped("ffn_gate_shexp"), [cfg.hidden_size, shared_dim])?;
             let up_proj =
@@ -814,6 +1215,7 @@ impl Qwen38MoeBlock {
             shared_expert,
             num_experts_per_tok: cfg.num_experts_per_tok,
             routed_scaling_factor: cfg.routed_scaling_factor,
+            norm_topk_prob: cfg.norm_topk_prob,
             _charon_cache: crate::shared_moe::CharonCache::new(),
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(
@@ -999,6 +1401,7 @@ impl Qwen38MoeBlock {
                         num_exp,
                         self.num_experts_per_tok,
                         self.routed_scaling_factor,
+                        self.norm_topk_prob,
                     ) {
                         Ok(res) => return Ok(res),
                         Err(err) => {
@@ -1015,6 +1418,7 @@ impl Qwen38MoeBlock {
                     &logits_vec[0..num_exp],
                     self.num_experts_per_tok,
                     self.routed_scaling_factor,
+                    self.norm_topk_prob,
                 ))
             })?;
 
@@ -1155,6 +1559,7 @@ impl Qwen38MoeBlock {
                 num_exp,
                 self.num_experts_per_tok,
                 self.routed_scaling_factor,
+                self.norm_topk_prob,
                 self.shared_expert.is_some(),
                 |exp_idx, batch_x| self.forward_expert(exp_idx, batch_x),
                 |all_x| self.forward_shared(all_x, pass_loras),
@@ -1182,19 +1587,15 @@ impl Qwen38MoeBlock {
         for s in 0..seq_len {
             let (topk_ids, weights) = probe::span(ProbeStage::Router, || {
                 let row = &logits_vec[s * num_exp..(s + 1) * num_exp];
-                let mut indexed: Vec<(usize, f32)> = row.iter().cloned().enumerate().collect();
-                indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                let k = self.num_experts_per_tok.min(num_exp);
-                let topk = &indexed[..k];
-
-                let max_l = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let denom: f32 = row.iter().map(|l| (l - max_l).exp()).sum::<f32>() + 1e-12;
-                let weights: Vec<f32> = topk
-                    .iter()
-                    .map(|(_, l)| ((l - max_l).exp() / denom) * self.routed_scaling_factor)
-                    .collect();
-                let ids: Vec<usize> = topk.iter().map(|(id, _)| *id).collect();
-                (ids, weights)
+                // One routing implementation: softmax over all experts, top-k,
+                // renormalize, scale. An inline copy here once skipped the
+                // renormalization, so prefill and decode disagreed.
+                crate::qwen4exp_moe_device::route_row_host(
+                    row,
+                    self.num_experts_per_tok,
+                    self.routed_scaling_factor,
+                    self.norm_topk_prob,
+                )
             });
 
             probe::span(ProbeStage::ExpertStage, || -> Result<()> {
@@ -1290,6 +1691,8 @@ pub enum Qwen38Attention {
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
+        /// Output gate split out of a fused `[q_head | gate_head]` `attn_q`.
+        wq_gate: Option<Linear>,
         wqkv_q80_fused: Option<std::sync::Arc<grim_backend_rocm::FusedQkvWeights>>,
     },
 }
@@ -1411,11 +1814,28 @@ impl Qwen38FlashNextBlock {
 
         // HC Attn
         let hc_attn = if ws.has_tensor("hc_attn_norm.weight") {
-            let norm = RmsNorm::load(&ws.scoped("hc_attn_norm"), hc_dim, cfg.rms_norm_eps)?;
-            let down = Linear::load_shape(&ws.scoped("hc_attn_down"), [hc_dim, hc_lowrank])?;
+            let norm = GroupedRmsNorm::load(
+                &ws.scoped("hc_attn_norm"),
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )?;
+            let (down, inject) = if ws.has_tensor("hc_attn_down_inject.weight") {
+                let mut parts = split_rows_into_linears(
+                    &ws.scoped("hc_attn_down_inject"),
+                    "weight",
+                    &[hc_lowrank, cfg.hc_count],
+                    hc_dim,
+                )?;
+                let inject = parts.pop();
+                (parts.pop().expect("down is the first fused slice"), inject)
+            } else {
+                (
+                    Linear::load_shape(&ws.scoped("hc_attn_down"), [hc_dim, hc_lowrank])?,
+                    Linear::load_shape(&ws.scoped("hc_attn_inject"), [hc_dim, cfg.hc_count]).ok(),
+                )
+            };
             let up = Linear::load_shape(&ws.scoped("hc_attn_up"), [hc_lowrank, hc_dim])?;
-            let inject =
-                Linear::load_shape(&ws.scoped("hc_attn_inject"), [hc_dim, cfg.hc_count]).ok();
             Qwen38HyperConnection {
                 hc_norm: norm,
                 input_mix_down: down,
@@ -1426,21 +1846,44 @@ impl Qwen38FlashNextBlock {
             Qwen38HyperConnection::load(
                 &ws.scoped("hc_attn"),
                 cfg.hidden_size,
+                cfg.hc_count,
                 hc_lowrank,
                 cfg.rms_norm_eps,
             )
             .unwrap_or_else(|_| {
-                Qwen38HyperConnection::random(cfg.hidden_size, hc_lowrank, cfg.rms_norm_eps)
+                Qwen38HyperConnection::random(
+                    cfg.hidden_size,
+                    cfg.hc_count,
+                    hc_lowrank,
+                    cfg.rms_norm_eps,
+                )
             })
         };
 
         // HC FFN
         let hc_ffn = if ws.has_tensor("hc_ffn_norm.weight") {
-            let norm = RmsNorm::load(&ws.scoped("hc_ffn_norm"), hc_dim, cfg.rms_norm_eps)?;
-            let down = Linear::load_shape(&ws.scoped("hc_ffn_down"), [hc_dim, hc_lowrank])?;
+            let norm = GroupedRmsNorm::load(
+                &ws.scoped("hc_ffn_norm"),
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )?;
+            let (down, inject) = if ws.has_tensor("hc_ffn_down_inject.weight") {
+                let mut parts = split_rows_into_linears(
+                    &ws.scoped("hc_ffn_down_inject"),
+                    "weight",
+                    &[hc_lowrank, cfg.hc_count],
+                    hc_dim,
+                )?;
+                let inject = parts.pop();
+                (parts.pop().expect("down is the first fused slice"), inject)
+            } else {
+                (
+                    Linear::load_shape(&ws.scoped("hc_ffn_down"), [hc_dim, hc_lowrank])?,
+                    Linear::load_shape(&ws.scoped("hc_ffn_inject"), [hc_dim, cfg.hc_count]).ok(),
+                )
+            };
             let up = Linear::load_shape(&ws.scoped("hc_ffn_up"), [hc_lowrank, hc_dim])?;
-            let inject =
-                Linear::load_shape(&ws.scoped("hc_ffn_inject"), [hc_dim, cfg.hc_count]).ok();
             Qwen38HyperConnection {
                 hc_norm: norm,
                 input_mix_down: down,
@@ -1451,11 +1894,17 @@ impl Qwen38FlashNextBlock {
             Qwen38HyperConnection::load(
                 &ws.scoped("hc_ffn"),
                 cfg.hidden_size,
+                cfg.hc_count,
                 hc_lowrank,
                 cfg.rms_norm_eps,
             )
             .unwrap_or_else(|_| {
-                Qwen38HyperConnection::random(cfg.hidden_size, hc_lowrank, cfg.rms_norm_eps)
+                Qwen38HyperConnection::random(
+                    cfg.hidden_size,
+                    cfg.hc_count,
+                    hc_lowrank,
+                    cfg.rms_norm_eps,
+                )
             })
         };
 
@@ -1485,14 +1934,27 @@ impl Qwen38FlashNextBlock {
             eps: cfg.rms_norm_eps,
         });
 
-        let attn = if ws.has_tensor("attn_qkv.weight") {
+        let attn = if ws.has_tensor("attn_qkv.weight") || ws.has_tensor("attn_qkv_gate.weight") {
             let key_dim = cfg.linear_key_head_dim * cfg.linear_num_key_heads;
             let value_dim = cfg.linear_value_head_dim * cfg.linear_num_value_heads;
             let conv_dim = key_dim * 2 + value_dim;
 
-            let attn_qkv = Linear::load_shape(&ws.scoped("attn_qkv"), [cfg.hidden_size, conv_dim])?;
-            let attn_gate =
-                Linear::load_shape(&ws.scoped("attn_gate"), [cfg.hidden_size, value_dim])?;
+            // `attn_qkv_gate` fuses `[qkv | gate]` along the output dimension.
+            let (attn_qkv, attn_gate) = if ws.has_tensor("attn_qkv_gate.weight") {
+                let mut parts = split_rows_into_linears(
+                    &ws.scoped("attn_qkv_gate"),
+                    "weight",
+                    &[conv_dim, value_dim],
+                    cfg.hidden_size,
+                )?;
+                let gate = parts.pop().expect("gate is the second fused slice");
+                (parts.pop().expect("qkv is the first fused slice"), gate)
+            } else {
+                (
+                    Linear::load_shape(&ws.scoped("attn_qkv"), [cfg.hidden_size, conv_dim])?,
+                    Linear::load_shape(&ws.scoped("attn_gate"), [cfg.hidden_size, value_dim])?,
+                )
+            };
             let ssm_conv1d = Linear::load_shape(
                 &ws.scoped("ssm_conv1d"),
                 [cfg.linear_conv_kernel_dim, conv_dim],
@@ -1532,10 +1994,23 @@ impl Qwen38FlashNextBlock {
             // ssm_alpha / ssm_beta are [hidden, time_step_rank], NOT [hidden, value_heads].
             // These coincide at 48 for the released checkpoint but are separate
             // quantities; sizing by head count silently mis-loads other geometry.
-            let ssm_beta =
-                Linear::load_shape(&ws.scoped("ssm_beta"), [cfg.hidden_size, cfg.ssm_dt_rank])?;
-            let ssm_alpha =
-                Linear::load_shape(&ws.scoped("ssm_alpha"), [cfg.hidden_size, cfg.ssm_dt_rank])?;
+            // `ssm_beta_alpha` fuses both; the tensor name gives the packing
+            // order (beta first).
+            let (ssm_beta, ssm_alpha) = if ws.has_tensor("ssm_beta_alpha.weight") {
+                let mut parts = split_rows_into_linears(
+                    &ws.scoped("ssm_beta_alpha"),
+                    "weight",
+                    &[cfg.ssm_dt_rank, cfg.ssm_dt_rank],
+                    cfg.hidden_size,
+                )?;
+                let alpha = parts.pop().expect("alpha is the second fused slice");
+                (parts.pop().expect("beta is the first fused slice"), alpha)
+            } else {
+                (
+                    Linear::load_shape(&ws.scoped("ssm_beta"), [cfg.hidden_size, cfg.ssm_dt_rank])?,
+                    Linear::load_shape(&ws.scoped("ssm_alpha"), [cfg.hidden_size, cfg.ssm_dt_rank])?,
+                )
+            };
             // ssm_norm is [ssm_d_state], the GDN head width, and the
             // recurrence applies it per state channel of that width. It is not
             // [linear_value_head_dim]: the released checkpoint happens to have
@@ -1565,9 +2040,41 @@ impl Qwen38FlashNextBlock {
             let kv_dim = cfg.num_kv_heads * cfg.head_dim;
 
             let attn_ws = ws.scoped("self_attn");
-            let wq = Linear::load_shape(&ws.scoped("attn_q"), [cfg.hidden_size, q_dim]).or_else(
-                |_| Linear::load_shape(&attn_ws.scoped("q_proj"), [cfg.hidden_size, q_dim]),
-            )?;
+            // `attn_q` may store `[q_head | gate_head]` interleaved per head
+            // (Qwen4 checkpoints); split it into the query projection and the
+            // output gate that multiplies the attention result.
+            let (wq, wq_gate) =
+                match Linear::load_shape(&ws.scoped("attn_q"), [cfg.hidden_size, q_dim]) {
+                    Ok(w) => (w, None),
+                    Err(_) => match Linear::load_shape(
+                        &attn_ws.scoped("q_proj"),
+                        [cfg.hidden_size, q_dim],
+                    ) {
+                        Ok(w) => (w, None),
+                        Err(_) => {
+                            let hd = cfg.head_dim;
+                            let q_rows: Vec<usize> = (0..cfg.num_heads)
+                                .flat_map(|h| (h * 2 * hd)..(h * 2 * hd + hd))
+                                .collect();
+                            let g_rows: Vec<usize> = (0..cfg.num_heads)
+                                .flat_map(|h| ((h * 2 + 1) * hd)..((h + 1) * 2 * hd))
+                                .collect();
+                            let q = gather_rows_into_linear(
+                                &ws,
+                                "attn_q.weight",
+                                &q_rows,
+                                cfg.hidden_size,
+                            )?;
+                            let g = gather_rows_into_linear(
+                                &ws,
+                                "attn_q.weight",
+                                &g_rows,
+                                cfg.hidden_size,
+                            )?;
+                            (q, Some(g))
+                        }
+                    },
+                };
             let wk = Linear::load_shape(&ws.scoped("attn_k"), [cfg.hidden_size, kv_dim]).or_else(
                 |_| Linear::load_shape(&attn_ws.scoped("k_proj"), [cfg.hidden_size, kv_dim]),
             )?;
@@ -1598,7 +2105,11 @@ impl Qwen38FlashNextBlock {
             let indexer_k_norm =
                 RmsNorm::load(&ws.scoped("indexer.k_norm"), idx_k_dim, cfg.rms_norm_eps).ok();
 
-            let rope = Rope::new(cfg.head_dim, cfg.rope_theta);
+            let mut rope_cfg = grim_tensor::RopeConfig::new(cfg.head_dim, cfg.rope_theta);
+            rope_cfg.rotary_dim =
+                ((cfg.head_dim as f32) * cfg.partial_rotary_factor) as usize;
+            rope_cfg.interleaved = false;
+            let rope = Rope::from_config(rope_cfg);
             let wqkv_q80_fused = crate::shared_attention::build_fused_qkv_q80(&wq, &wk, &wv)
                 .map(std::sync::Arc::new);
 
@@ -1617,6 +2128,7 @@ impl Qwen38FlashNextBlock {
                 num_heads: cfg.num_heads,
                 num_kv_heads: cfg.num_kv_heads,
                 head_dim: cfg.head_dim,
+                wq_gate,
                 wqkv_q80_fused,
             }
         };
@@ -1719,28 +2231,38 @@ impl Qwen38FlashNextBlock {
         cfg: &Qwen38FlashNextConfig,
         gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
         qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
     ) -> Result<Tensor> {
-        self.forward_with_dev_gdn(x, positions, cfg, gdn_cache, None, None, qsa_keys)
+        self.forward_with_dev_gdn(
+            x, positions, None, cfg, gdn_cache, None, None, qsa_keys, kv_k, kv_v,
+        )
     }
 
     pub fn forward_with_dev_gdn(
         &self,
         x: &Tensor,
         positions: &[u32],
+        pos3: Option<&[[u32; 3]]>,
         cfg: &Qwen38FlashNextConfig,
         gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
         dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
         decode_graph: Option<&mut Option<crate::qwen4exp_decode_graph::FlashDecodeGraphState>>,
         qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
     ) -> Result<Tensor> {
         self.forward_with_dev_gdn_and_loras(
             x,
             positions,
+            pos3,
             cfg,
             gdn_cache,
             dev_gdn_cache,
             decode_graph,
             qsa_keys,
+            kv_k,
+            kv_v,
             None,
         )
     }
@@ -1750,11 +2272,14 @@ impl Qwen38FlashNextBlock {
         &self,
         x: &Tensor,
         positions: &[u32],
+        pos3: Option<&[[u32; 3]]>,
         cfg: &Qwen38FlashNextConfig,
         gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
         dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
         decode_graph: Option<&mut Option<crate::qwen4exp_decode_graph::FlashDecodeGraphState>>,
         qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
         pass_loras: Option<&grim_loops::LayerLoraBank>,
     ) -> Result<Tensor> {
         let seq_len = x.shape().dims()[0];
@@ -1791,6 +2316,9 @@ impl Qwen38FlashNextBlock {
                 if !branch_attn.device().is_cpu()
                     && seq_len == 1
                     && pairing == crate::qwen4exp_gdn::KdaHeadPairing::Interleaved
+                    // The device readout applies a sigmoid gate; `silu` takes
+                    // the host path until the kernel grows the variant.
+                    && cfg.output_gate_type != "silu"
                     && crate::qwen4exp_gdn_device::gdn_device_enabled()
                 {
                     if let Some(slot) = dev_gdn_cache {
@@ -2045,10 +2573,19 @@ impl Qwen38FlashNextBlock {
                 if !gate.device().is_cpu() {
                     probe::record_d2h(ProbeStage::Gdn, gate_host.len() * std::mem::size_of::<f32>());
                 }
+                // `output_gate_type`: sigmoid (Qwen4) or silu.
+                let use_silu = cfg.output_gate_type == "silu";
                 let gated: Vec<f32> = gdn_out
                     .iter()
                     .zip(gate_host.iter())
-                    .map(|(g, s)| g / (1.0 + (-s).exp()))
+                    .map(|(g, s)| {
+                        let act = if use_silu {
+                            s / (1.0 + (-s).exp())
+                        } else {
+                            1.0 / (1.0 + (-s).exp())
+                        };
+                        g * act
+                    })
                     .collect();
                 let gated_t = if branch_attn.device().is_cpu() {
                     cpu_tensor(gated, grim_tensor::Shape::new(vec![seq_len, value_dim]))
@@ -2082,6 +2619,7 @@ impl Qwen38FlashNextBlock {
                 num_heads,
                 num_kv_heads,
                 head_dim,
+                wq_gate,
                 wqkv_q80_fused,
             } => {
                 probe::span(ProbeStage::Qsa, || -> Result<Tensor> {
@@ -2133,7 +2671,13 @@ impl Qwen38FlashNextBlock {
                 }
 
                 let dev = grim_nn::modules::pick_device_for_storage_device(x.device());
-                let rope_cfg = grim_tensor::RopeConfig::new(*head_dim, 10000.0);
+                // Partial rotary at the checkpoint's own base frequency, NeoX
+                // pairing (HF `rotate_half`), not the interleaved GPT-J default.
+                let rotary_dim =
+                    ((*head_dim as f32) * cfg.partial_rotary_factor) as usize;
+                let mut rope_cfg = grim_tensor::RopeConfig::new(*head_dim, cfg.rope_theta);
+                rope_cfg.rotary_dim = rotary_dim.min(*head_dim);
+                rope_cfg.interleaved = false;
                 let rope_ext = |t: &Tensor, heads: usize| -> Result<Tensor> {
                     let mut pos_ext = Vec::with_capacity(seq_len * heads);
                     for &pos in positions {
@@ -2161,9 +2705,25 @@ impl Qwen38FlashNextBlock {
                         }
                         Err(_) => {
                             let mut vec = t.to_vec_f32()?;
-                            crate::qwen35::apply_rope_neox(
-                                &mut vec, positions, heads, *head_dim, 10000.0,
-                            );
+                            match pos3 {
+                                Some(p3) => apply_mrope_neox_partial(
+                                    &mut vec,
+                                    p3,
+                                    heads,
+                                    *head_dim,
+                                    rope_cfg.rotary_dim,
+                                    cfg.rope_theta,
+                                    [cfg.mrope_section[0], cfg.mrope_section[1], cfg.mrope_section[2]],
+                                ),
+                                None => apply_rope_neox_partial(
+                                    &mut vec,
+                                    positions,
+                                    heads,
+                                    *head_dim,
+                                    rope_cfg.rotary_dim,
+                                    cfg.rope_theta,
+                                ),
+                            }
                             Ok(cpu_tensor(vec, t.shape().clone()))
                         }
                     }
@@ -2171,6 +2731,17 @@ impl Qwen38FlashNextBlock {
 
                 let q_rope = rope_ext(&q, *num_heads)?;
                 let k_rope = rope_ext(&k, *num_kv_heads)?;
+
+                // K/V history: without it a decode step attends to the current
+                // token alone. Host-resident f32 for now (a device/quantized
+                // cache is a later optimization).
+                let kv_row = (*num_kv_heads * *head_dim).max(1);
+                let k_cur = k_rope.to_vec_f32()?;
+                let v_cur = v.to_vec_f32()?;
+                kv_k.extend_from_slice(&k_cur);
+                kv_v.extend_from_slice(&v_cur);
+                let kv_len = kv_k.len() / kv_row;
+                let has_history = kv_len > seq_len;
 
                 // --- Qwen Sparse Attention indexer (plan 4d) ---
                 //
@@ -2193,7 +2764,7 @@ impl Qwen38FlashNextBlock {
                 } else {
                     None
                 };
-                let qsa_keep: Option<(Vec<f32>, Vec<usize>)> = match qsa_geom {
+                let qsa_masks: Option<Vec<(Vec<f32>, Vec<usize>)>> = match qsa_geom {
                     Some(qcfg) => {
                         // Raw indexer keys for the NEW tokens are cached
                         // unpooled and un-normed; pooling, norm and rotation
@@ -2250,9 +2821,11 @@ impl Qwen38FlashNextBlock {
                             if !n.weight.device().is_cpu() {
                                 probe::record_d2h(ProbeStage::Qsa, w.len() * std::mem::size_of::<f32>());
                             }
+                            // Per HEAD, not one scale across all heads:
+                            // HF normalizes each index head separately.
                             crate::qwen4exp_qsa::rms_norm_rows(
                                 &mut q_normed,
-                                qcfg.n_idx_h * idx_dim,
+                                idx_dim,
                                 &w,
                                 cfg.rms_norm_eps,
                             );
@@ -2274,57 +2847,121 @@ impl Qwen38FlashNextBlock {
                                 cfg.rms_norm_eps,
                             );
                         }
-                        // Score, expand, select. One query row: the last token
-                        // of this step decides which history cells stay visible.
-                        let q_pos = positions.last().copied().unwrap_or(0);
-                        // Eq. (15): a block is scored only once all r of its
-                        // tokens are observed, and Eq. (16) makes the tail
-                        // always visible. Upstream folds both into a bias added
-                        // to the scores before top-k; without it a query
-                        // attends to future blocks and the tail can be dropped.
-                        let bias = layout.block_bias(q_pos, qcfg.compress_ratio, &|_| true);
-                        let mut scores = crate::qwen4exp_qsa::indexer_block_scores(
-                            &pooled,
-                            &q_normed[q_normed.len() - qcfg.n_idx_h * idx_dim..],
-                            layout.n_bid,
-                            qcfg.n_idx_h,
-                            idx_dim,
-                            1,
-                        )?;
-                        for (b, s) in scores.iter_mut().enumerate() {
-                            *s += bias.get(b).copied().unwrap_or(0.0);
+                        // Indexer RoPE: HF rotates the indexer query and the
+                        // pooled keys with the same partial-rotary schedule as
+                        // attention (`apply_rotary_pos_emb` in the indexer).
+                        let rotary_dim =
+                            (((*head_dim as f32) * cfg.partial_rotary_factor) as usize)
+                                .min(idx_dim);
+                        match pos3 {
+                            Some(p3) => apply_mrope_neox_partial(
+                                &mut q_normed,
+                                p3,
+                                qcfg.n_idx_h,
+                                idx_dim,
+                                rotary_dim,
+                                cfg.rope_theta,
+                                [cfg.mrope_section[0], cfg.mrope_section[1], cfg.mrope_section[2]],
+                            ),
+                            None => apply_rope_neox_partial(
+                                &mut q_normed,
+                                positions,
+                                qcfg.n_idx_h,
+                                idx_dim,
+                                rotary_dim,
+                                cfg.rope_theta,
+                            ),
                         }
-                        // Cell -> block comes from the ALLOCATION, not from
-                        // `cell / r`. Unpooled cells land at -inf and so are
-                        // never selected, which also covers the first token of
-                        // a sequence, where no complete block exists yet.
-                        let cells = crate::qwen4exp_qsa::expand_allocated_block_scores(
-                            &scores,
-                            &layout.blk_of,
+                        // Pooled keys take the position of their block's first
+                        // token (HF `cos_groups[:, :, 0]`). The layout records
+                        // the bucket start; a packed/padded input would need
+                        // the first member cell's real position instead.
+                        let blk_pos: Vec<u32> = (0..pooled.len() / idx_dim.max(1))
+                            .map(|b| {
+                                layout.blk_pos.get(b).copied().unwrap_or(0) as u32
+                            })
+                            .collect();
+                        apply_rope_neox_partial(
+                            &mut pooled,
+                            &blk_pos,
                             1,
+                            idx_dim,
+                            rotary_dim,
+                            cfg.rope_theta,
                         );
-                        // The indexer scores its own key history, whose length
-                        // is not necessarily the attention K/V length. The mask
-                        // must span the ATTENTION kv cells, so clamp the
-                        // selection to that length. `k` is [S, n_kv * head_dim]
-                        // and is available here, before the host materialization.
-                        let sel = crate::qwen4exp_qsa::top_k_cells(&cells, qcfg.select_width(n_kv));
-                        let kv_stride = (*num_kv_heads * *head_dim).max(1);
-                        let k_elems = k.shape().elem_count();
-                        let kv_len = (k_elems / kv_stride).max(1);
-                        let sel = sel.into_iter().filter(|c| *c < kv_len).collect::<Vec<_>>();
-                        let mask = crate::qwen4exp_qsa::build_top_k_mask(kv_len, &sel, None)?;
-                        Some((mask, sel))
+                        // Score, expand and select PER QUERY ROW: HF builds one
+                        // mask per token (`build_attention_mask_from_topk`).
+                        let mut row_masks = Vec::with_capacity(seq_len);
+                        for row in 0..seq_len {
+                            let q_pos = positions.get(row).copied().unwrap_or(0);
+                            let r = qcfg.compress_ratio.max(1);
+                            let row_q = &q_normed
+                                [row * qcfg.n_idx_h * idx_dim..(row + 1) * qcfg.n_idx_h * idx_dim];
+                            let mut scores = crate::qwen4exp_qsa::indexer_block_scores(
+                                &pooled,
+                                row_q,
+                                layout.n_bid,
+                                qcfg.n_idx_h,
+                                idx_dim,
+                                1,
+                            )?;
+                            // HF `select_compression_indices`: only COMPLETE
+                            // groups are candidates for the top-k; the
+                            // unfinished group's tokens up to this query are
+                            // appended outside the budget.
+                            let complete = (q_pos as usize + 1) / r;
+                            for (b, sc) in scores.iter_mut().enumerate() {
+                                if b >= complete {
+                                    *sc = f32::NEG_INFINITY;
+                                }
+                            }
+                            // HF `group_budget = budget // group_size` has no
+                            // floor: a budget under one group selects none.
+                            let block_budget = cfg.indexer_top_k / r;
+                            let mut order: Vec<usize> = (0..scores.len()).collect();
+                            // Ties are common (ReLU clamps negatives to 0).
+                            // `torch.topk`'s tie order is arbitrary, so mirror
+                            // HF's DETERMINISTIC path: a stable descending
+                            // sort, i.e. earlier block id first on ties.
+                            order.sort_by(|a, b| {
+                                scores[*b].total_cmp(&scores[*a]).then(a.cmp(b))
+                            });
+                            let mut sel: Vec<usize> = Vec::new();
+                            for &b in order.iter().take(block_budget) {
+                                if !scores[b].is_finite() {
+                                    continue;
+                                }
+                                for (cell, &blk) in layout.blk_of.iter().enumerate() {
+                                    if blk == b as i32 {
+                                        sel.push(cell);
+                                    }
+                                }
+                            }
+                            for cell in complete * r..=q_pos as usize {
+                                if cell < n_kv {
+                                    sel.push(cell);
+                                }
+                            }
+                            sel.sort_unstable();
+                            sel.dedup();
+                            let sel =
+                                sel.into_iter().filter(|c| *c < kv_len).collect::<Vec<_>>();
+                            let mask =
+                                crate::qwen4exp_qsa::build_top_k_mask(kv_len, &sel, None)?;
+                            row_masks.push((mask, sel));
+                        }
+                        Some(row_masks)
                     }
                     None => None,
                 };
 
                 let out_shape = Shape::new(vec![seq_len, *num_heads * *head_dim]);
                 let dev_qsa_out: Option<Tensor> = if seq_len == 1
+                    && !has_history
                     && !x.device().is_cpu()
                     && qsa_device_gather_enabled()
                 {
-                    if let Some((_, sel)) = qsa_keep.as_ref() {
+                    if let Some((_, sel)) = qsa_masks.as_ref().and_then(|m| m.first()) {
                         if !sel.is_empty() {
                             match qsa_device_gather_attention(
                                 &q_rope,
@@ -2361,6 +2998,64 @@ impl Qwen38FlashNextBlock {
                 // kernel is only eligible for a dense step.
                 let attn_tensor = if let Some(t) = dev_qsa_out {
                     t
+                } else if let Some(masks) = qsa_masks.as_ref() {
+                    // Per-query indexer mask (HF builds one per token): apply
+                    // one masked attention row at a time over the K/V history.
+                    let q_heads = q_rope.to_vec_f32()?;
+                    let q_dim = *num_heads * *head_dim;
+                    let mut out = Vec::with_capacity(seq_len * q_dim);
+                    for (row, (keep, _)) in masks.iter().enumerate() {
+                        out.extend(crate::qwen4exp_qsa::masked_gqa_attention(
+                            &q_heads[row * q_dim..(row + 1) * q_dim],
+                            kv_k,
+                            kv_v,
+                            *num_heads,
+                            *num_kv_heads,
+                            *head_dim,
+                            1,
+                            kv_len,
+                            kv_len.saturating_sub(seq_len) + row,
+                            keep,
+                        )?);
+                    }
+                    let out = out;
+                    let host = cpu_tensor(out, out_shape.clone());
+                    if *x.device() == Device::Cpu {
+                        host
+                    } else {
+                        probe::record_h2d(
+                            ProbeStage::Qsa,
+                            host.shape().elem_count() * std::mem::size_of::<f32>(),
+                        );
+                        grim_nn::modules::move_to_device(&host, x.device())?
+                    }
+                } else if has_history {
+                    // No indexer mask, but the history still has to be
+                    // attended: dense with causality.
+                    let q_heads = q_rope.to_vec_f32()?;
+                    let keep = vec![0.0f32; kv_len];
+                    let out = crate::qwen4exp_qsa::masked_gqa_attention(
+                        &q_heads,
+                        kv_k,
+                        kv_v,
+                        *num_heads,
+                        *num_kv_heads,
+                        *head_dim,
+                        seq_len,
+                        kv_len,
+                        kv_len.saturating_sub(seq_len),
+                        &keep,
+                    )?;
+                    let host = cpu_tensor(out, out_shape.clone());
+                    if *x.device() == Device::Cpu {
+                        host
+                    } else {
+                        probe::record_h2d(
+                            ProbeStage::Qsa,
+                            host.shape().elem_count() * std::mem::size_of::<f32>(),
+                        );
+                        grim_nn::modules::move_to_device(&host, x.device())?
+                    }
                 } else {
                     match dev.qkv_attention(
                         q_rope.storage().as_ref(),
@@ -2374,7 +3069,7 @@ impl Qwen38FlashNextBlock {
                         None,
                         None,
                     ) {
-                        Ok((s, _h)) if qsa_keep.is_none() => Tensor::new(
+                        Ok((s, _h)) => Tensor::new(
                             std::sync::Arc::from(s),
                             out_shape.clone(),
                             grim_tensor::DType::F32,
@@ -2392,45 +3087,8 @@ impl Qwen38FlashNextBlock {
                                 probe::record_d2h(ProbeStage::Qsa, k_heads.len() * std::mem::size_of::<f32>());
                                 probe::record_d2h(ProbeStage::Qsa, v_heads.len() * std::mem::size_of::<f32>());
                             }
-                            match qsa_keep.as_ref() {
-                                // Sparse: restrict the softmax to the cells the
-                                // indexer selected. Only valid when this step's K/V
-                                // history IS the cells the mask was built over,
-                                // which holds for a single-token decode.
-                                Some((keep, _)) if seq_len == 1 => {
-                                let kv_len = keep.len();
-                                let out = crate::qwen4exp_qsa::masked_gqa_attention(
-                                    &q_heads,
-                                    &k_heads,
-                                    &v_heads,
-                                    *num_heads,
-                                    *num_kv_heads,
-                                    *head_dim,
-                                    seq_len,
-                                    kv_len,
-                                    kv_len.saturating_sub(seq_len),
-                                    keep,
-                                )?;
-                                // The indexer and the masked softmax are host
-                                // reference code, so their result arrives on the
-                                // CPU. Land it on the tensor's own device or
-                                // every later op in the block silently mixes
-                                // devices.
-                                let host = cpu_tensor(out, out_shape.clone());
-                                if *x.device() == Device::Cpu {
-                                    host
-                                } else {
-                                    probe::record_h2d(ProbeStage::Qsa, host.shape().elem_count() * std::mem::size_of::<f32>());
-                                    grim_nn::modules::move_to_device(&host, x.device())?
-                                }
-                            }
-                            // Prefill with a multi-token step cannot apply a
-                            // single-row mask, so fall back to dense. The
-                            // indexer is a decode-time accelerator; upstream
-                            // scores per token and masks per token, which needs
-                            // the full [n_kv, n_tps] mask this path does not
-                            // build.
-                            _ => {
+                            // Dense fallback: no indexer mask for this step.
+                            {
                                 if *x.device() != Device::Cpu {
                                     probe::record_h2d(ProbeStage::Qsa, out_shape.elem_count() * std::mem::size_of::<f32>());
                                 }
@@ -2446,9 +3104,28 @@ impl Qwen38FlashNextBlock {
                                     x.device(),
                                 )?
                             }
-                        }
                     }
                 }
+                };
+                // A fused `attn_q` carries a per-element output gate.
+                let attn_tensor = match wq_gate {
+                    Some(g) => {
+                        let gate = grim_nn::modules::sigmoid_on_device(&g.forward(&branch_attn)?)?;
+                        let dev = grim_nn::modules::pick_device_for_tensor(&attn_tensor);
+                        let (prod, _) = dev.mul(
+                            &**attn_tensor.storage(),
+                            &**gate.storage(),
+                            attn_tensor.shape(),
+                        )?;
+                        Tensor::new(
+                            std::sync::Arc::from(prod),
+                            attn_tensor.shape().clone(),
+                            attn_tensor.dtype(),
+                            attn_tensor.provenance().clone(),
+                            attn_tensor.device().clone(),
+                        )
+                    }
+                    None => attn_tensor,
                 };
                 apply_flash_loop_lora_if(
                     pass_loras,
@@ -2682,10 +3359,6 @@ pub struct Qwen38NgramEmbedding {
     /// Both container formats expose the table row-major, so the gather's
     /// `row * ngram_dim` indexing is correct for either.
     pub table: Tensor,
-    /// Optional linear projection from `ple_gathered_dim` to `hidden_size`.
-    /// `None` when `ple_gathered_dim == hidden_size` and checkpoint has no `key_proj`/`ngram_proj`
-    /// (matching upstream Flash-Next where `16 * 160 == 2560` is used directly).
-    pub proj: Option<Linear>,
     /// Deterministic coprime polynomial modular addressing generator.
     pub addressing: Qwen38NgramAddressing,
     /// Optional tiered lookup: resident table + NVMe spill for the huge PLE
@@ -2696,11 +3369,12 @@ pub struct Qwen38NgramEmbedding {
 }
 
 impl Qwen38NgramEmbedding {
-    /// Performs N-gram lookup and projection for a sequence of tokens.
-    /// # Contract * `tokens.len() == seq_len`.
-    pub fn lookup_and_project(&self, tokens: &[u32]) -> Result<Tensor> {
-        let seq_len = tokens.len();
-        if seq_len == 0 {
+    /// Gathers n-gram rows for the last `seq_len` tokens of `tokens`.
+    ///
+    /// `tokens` may carry cached context before the current chunk (so the
+    /// hash can see the past); rows are returned only for the chunk itself.
+    pub fn lookup(&self, tokens: &[u32], seq_len: usize) -> Result<Tensor> {
+        if seq_len == 0 || tokens.is_empty() {
             return Ok(cpu_tensor(
                 vec![],
                 grim_tensor::Shape::new(vec![0, self.hidden_size]),
@@ -2721,15 +3395,25 @@ impl Qwen38NgramEmbedding {
         let mut gathered_ngram = vec![0.0f32; seq_len * row_dim];
 
         let n_prev = self.addressing.ngram_size - 1;
-        for i in 0..seq_len {
+        // `tokens` may carry cached context before this chunk; rows are only
+        // returned for the last `seq_len` positions.
+        let start = tokens.len().saturating_sub(seq_len);
+        for i in start..tokens.len() {
+            let out_i = i - start;
+            // Context is the PAST (HF `_shift_right_ignore_eos`), oldest first:
+            // prev[0] = t - n_prev ... prev[n_prev-1] = t - 1.
             let prev: Vec<Option<u32>> = (0..n_prev)
-                .map(|j| tokens.get(i + 1 + j).copied())
+                .map(|j| {
+                    i.checked_sub(n_prev - j)
+                        .and_then(|idx| tokens.get(idx))
+                        .copied()
+                })
                 .collect();
             let ctx = self.addressing.context_at(tokens[i], &prev);
             let rows = self.addressing.rows_for_context(&ctx);
             for (h, &row) in rows.iter().enumerate() {
                 let src = row as usize * self.ngram_dim;
-                let dst = i * row_dim + h * self.ngram_dim;
+                let dst = out_i * row_dim + h * self.ngram_dim;
                 if let Some(ref sp) = self.spill {
                     let row_vec = sp.lookup(row)?;
                     let end = dst + self.ngram_dim;
@@ -2751,18 +3435,12 @@ impl Qwen38NgramEmbedding {
             }
         }
 
-        // The gathered block is n_heads * ngram_dim wide, so the tensor shape
-        // must say so. Declaring ngram_dim here while the buffer is
-        // n_heads * ngram_dim long is a size mismatch, and the projection is
-        // sized [ngram_dim, hidden] to match the reference's ple_head_dim.
-        let ngram_tensor = cpu_tensor(
+        // The gathered block is `n_heads * ngram_dim` wide, which IS the PLE
+        // embed width; the per-layer PLE module owns every projection from it.
+        Ok(cpu_tensor(
             gathered_ngram,
             grim_tensor::Shape::new(vec![seq_len, row_dim]),
-        );
-        match &self.proj {
-            Some(p) => Ok(p.forward(&ngram_tensor)?),
-            None => Ok(ngram_tensor),
-        }
+        ))
     }
 }
 
@@ -2788,11 +3466,167 @@ pub struct Qwen38FlashNext {
     pub device: Device,
     pub tok_embeddings: Linear,
     pub ngram_embeddings: Option<Qwen38NgramEmbedding>,
+    /// PLE injection modules keyed by layer index (`ple_layer_ids`).
+    pub ple_layers: Vec<(usize, Qwen38PleLayer)>,
     pub layers: Vec<Qwen38FlashNextBlock>,
     pub norm: RmsNorm,
+    /// Final hyper-connection mixer (`output_hc_{norm,down,up}`): narrows the
+    /// `hc_count` residual streams back to `hidden_size` before the LM head.
+    pub final_mixer: Option<Qwen38HyperConnection>,
     pub output: Linear,
     /// Optional retrofitted recurrent-depth loop adapter (`grim-loops`, `hc_count = 4`).
     pub loop_adapter: Option<std::sync::Arc<grim_loops::LoadedLoopAdapter>>,
+    /// Optional vision tower, paired from the separate mmproj GGUF.
+    pub vision: Option<grim_models_vision::qwen3vl_clip::Qwen3VlClip>,
+}
+
+/// Per-layer embedding (PLE) injection at `ple_layer_ids`.
+///
+/// Hashed n-gram features are projected to a shared value and one key per
+/// hyper-connection stream; the normalized stream activations gate the value,
+/// then a dilated depthwise short conv adds local lexical context. The result
+/// is added to the wide residual stream before that layer's attention.
+///
+/// Faithful to HF `Qwen4MoeTextPLELayer` (`modeling_qwen4_moe.py:912-991`).
+pub struct Qwen38PleLayer {
+    key: Linear,
+    value: Linear,
+    norm_key: GroupedRmsNorm,
+    norm_query: GroupedRmsNorm,
+    norm_conv: GroupedRmsNorm,
+    conv_kernel: usize,
+    conv_dilation: usize,
+    /// Depthwise taps, row-major `[hc * hidden, kernel]`.
+    conv_weight: Vec<f32>,
+    hidden_size: usize,
+    hc_count: usize,
+}
+
+impl Qwen38PleLayer {
+    pub fn load(ws: &WeightSource<'_>, cfg: &Qwen38FlashNextConfig, ple_dim: usize) -> Result<Self> {
+        // PLE runs on the host (the n-gram table is host-resident and the
+        // gates are host math), so its weights must be host-resident too:
+        // a CPU activation against a device weight fails in the CPU backend.
+        let ws = ws.with_device(Device::Cpu);
+        let hc_dim = cfg.hc_count * cfg.hidden_size;
+        // GGUF names first, then the HF safetensors names.
+        let key = Linear::load_shape(&ws.scoped("ple_key"), [ple_dim, hc_dim])
+            .or_else(|_| Linear::load_shape(&ws.scoped("key_proj"), [ple_dim, hc_dim]))?;
+        let value = Linear::load_shape(&ws.scoped("ple_value"), [ple_dim, cfg.hidden_size])
+            .or_else(|_| Linear::load_shape(&ws.scoped("value_proj"), [ple_dim, cfg.hidden_size]))?;
+        let norm = |ws: &WeightSource<'_>, gguf: &str, hf: &str| {
+            GroupedRmsNorm::load(&ws.scoped(gguf), cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps)
+                .or_else(|_| {
+                    GroupedRmsNorm::load(&ws.scoped(hf), cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps)
+                })
+        };
+        let norm_key = norm(&ws, "ple_norm_key", "norm_key")?;
+        let norm_query = norm(&ws, "ple_norm_query", "norm_query")?;
+        let norm_conv = norm(&ws, "ple_norm_conv", "norm_conv")?;
+        let conv_weight = ws
+            .scoped("ple_conv1d")
+            .get([hc_dim, cfg.ple_conv_kernel_size], "weight")
+            .or_else(|_| {
+                ws.scoped("conv1d")
+                    .get([hc_dim, cfg.ple_conv_kernel_size], "weight")
+            })?
+            .to_vec_f32()?;
+        Ok(Self {
+            key,
+            value,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv_kernel: cfg.ple_conv_kernel_size,
+            conv_dilation: cfg.ngram_size.max(1),
+            conv_weight,
+            hidden_size: cfg.hidden_size,
+            hc_count: cfg.hc_count,
+        })
+    }
+
+    /// Rows of history the dilated short conv keeps between calls.
+    pub fn conv_state_len(&self) -> usize {
+        (self.conv_kernel - 1) * self.conv_dilation * self.hc_count * self.hidden_size
+    }
+
+    /// Injects this layer's n-gram features into `hidden` (`[rows, hc*hidden]`).
+    ///
+    /// `emb` is the gathered n-gram table rows `[rows, ple_dim]` and
+    /// `conv_state` is the `[conv_kernel-1, hc*hidden]` history carried across
+    /// calls (zero-initialized on the first call).
+    pub fn forward(
+        &self,
+        hidden: &Tensor,
+        emb: &Tensor,
+        conv_state: &mut Vec<f32>,
+    ) -> Result<Tensor> {
+        let hc_dim = self.hc_count * self.hidden_size;
+        let rows = hidden.shape().elem_count() / hc_dim;
+        let hist_rows = (self.conv_kernel - 1) * self.conv_dilation;
+        if conv_state.len() != hist_rows * hc_dim {
+            conv_state.resize(hist_rows * hc_dim, 0.0);
+        }
+
+        let key = self.norm_key.forward(&self.key.forward(emb)?)?;
+        let value = self.value.forward(emb)?;
+        let hidden_cpu = if hidden.device().is_cpu() {
+            hidden.clone()
+        } else {
+            cpu_tensor(hidden.to_vec_f32()?, hidden.shape().clone())
+        };
+        let query = self.norm_query.forward(&hidden_cpu)?;
+
+        let kv = key.to_vec_f32()?;
+        let qv = query.to_vec_f32()?;
+        let vv = value.to_vec_f32()?;
+        let inv_sqrt = 1.0 / (self.hidden_size as f32).sqrt();
+        let mut gated = vec![0.0f32; rows * hc_dim];
+        for r in 0..rows {
+            for g in 0..self.hc_count {
+                let off = r * hc_dim + g * self.hidden_size;
+                let dot: f32 = (0..self.hidden_size)
+                    .map(|i| kv[off + i] * qv[off + i])
+                    .sum();
+                let s = dot * inv_sqrt;
+                // sqrt(|gate| clamped) with the sign kept.
+                let sign = if s > 0.0 {
+                    1.0
+                } else if s < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                let gate = s.abs().max(1e-6).sqrt() * sign;
+                let sig = 1.0 / (1.0 + (-gate).exp());
+                for i in 0..self.hidden_size {
+                    gated[off + i] = sig * vv[r * self.hidden_size + i];
+                }
+            }
+        }
+
+        let gated_t = cpu_tensor(gated.clone(), Shape::new(vec![rows, hc_dim]));
+        let conv_in = self.norm_conv.forward(&gated_t)?.to_vec_f32()?;
+        let mut conv_out = vec![0.0f32; rows * hc_dim];
+        let mut window = std::mem::take(conv_state);
+        for t in 0..rows {
+            window.extend_from_slice(&conv_in[t * hc_dim..(t + 1) * hc_dim]);
+            for c in 0..hc_dim {
+                let mut acc = 0.0f32;
+                for j in 0..self.conv_kernel {
+                    acc += self.conv_weight[c * self.conv_kernel + j]
+                        * window[(j * self.conv_dilation) * hc_dim + c];
+                }
+                conv_out[t * hc_dim + c] = acc / (1.0 + (-acc).exp());
+            }
+            window.drain(0..hc_dim);
+        }
+        *conv_state = window;
+
+        let out: Vec<f32> = gated.iter().zip(conv_out.iter()).map(|(a, b)| a + b).collect();
+        let out_cpu = cpu_tensor(out, Shape::new(vec![rows, hc_dim]));
+        Ok(grim_nn::modules::move_to_device(&out_cpu, hidden.device())?)
+    }
 }
 
 /// Per-session Gated DeltaNet state, one [`Qwen38GdnCache`] per layer.
@@ -2813,6 +3647,18 @@ pub struct Qwen38GdnSession {
     /// pooling, then the norm and the rotation, to the pooled result. Caching a
     /// normed or rotated key would not commute with the mean.
     pub qsa_keys: Vec<Vec<f32>>,
+    /// Dilated short-conv history per PLE layer (`ple_layer_ids`), otherwise empty.
+    pub ple_conv: Vec<Vec<f32>>,
+    /// K/V history per layer for full attention, flat `[kv_len, n_kv * head_dim]`.
+    ///
+    /// Without it a decode step attends to the current token alone. Host-resident
+    /// and f32 for now: 10 full-attention layers at 1M tokens is ~40 GB, so a
+    /// device/quantized cache is a later optimization.
+    pub kv_k: Vec<Vec<f32>>,
+    pub kv_v: Vec<Vec<f32>>,
+    /// Last `ngram_size - 1` token ids seen, for PLE hashing across calls
+    /// (EOS-initialized; HF keeps the same history in its conv-state slot 2).
+    pub ngram_ctx: Vec<u32>,
 }
 
 impl Qwen38GdnSession {
@@ -2824,6 +3670,13 @@ impl Qwen38GdnSession {
         }
         if self.device_caches.len() < layers.len() {
             self.device_caches.resize(layers.len(), None);
+        }
+        if self.ple_conv.len() < layers.len() {
+            self.ple_conv.resize(layers.len(), Vec::new());
+        }
+        if self.kv_k.len() < layers.len() {
+            self.kv_k.resize(layers.len(), Vec::new());
+            self.kv_v.resize(layers.len(), Vec::new());
         }
         for (i, layer) in layers.iter().enumerate() {
             if !self.caches[i].ssm_state.is_empty() {
@@ -2857,6 +3710,10 @@ impl Qwen38GdnSession {
         }
         if self.qsa_keys.len() < total {
             self.qsa_keys.resize(total, Vec::new());
+        }
+        if self.kv_k.len() < total {
+            self.kv_k.resize(total, Vec::new());
+            self.kv_v.resize(total, Vec::new());
         }
         for (slot, &phys) in slot_to_physical.iter().enumerate() {
             if !self.caches[slot].ssm_state.is_empty() {
@@ -2943,13 +3800,8 @@ impl Qwen38FlashNext {
         let ngram_embeddings =
             if let (Some(ngram_vocab), Some(ngram_dim)) = (cfg.ngram_vocab_size, cfg.ngram_dim) {
                 // The gather yields `ple_n_heads` rows per token, each
-                // `ple_head_dim` (= ngram_dim) wide, so the projected block is
-                // n_heads * ngram_dim wide. For the released geometry that is
-                // 16 * 160 = 2560 = hidden_size, and the reference applies no
-                // projection at all (`reshape_2d(emb, ple_head_dim * n_heads,
-                // n_tokens)`). Declaring the projection at ngram_dim is a size
-                // mismatch against that gather.
-                let ple_gathered_dim = cfg.ple_addressing()?.n_heads() * ngram_dim;
+                // `ple_head_dim` (= ngram_dim) wide, so the block is
+                // n_heads * ngram_dim wide - the PLE embed width.
                 // The row count is PADDED past the largest head range, so it
                 // comes from the tensor's own metadata and not from the config.
                 let padded_rows = root
@@ -3044,44 +3896,12 @@ impl Qwen38FlashNext {
                         }
                     };
 
-                    let proj = match Linear::load_shape(
-                        &root
-                            .with_device(Device::Cpu)
-                            .scoped("layers")
-                            .scoped("1")
-                            .scoped("ple")
-                            .scoped("key_proj"),
-                        [ple_gathered_dim, cfg.hidden_size],
-                    )
-                    .or_else(|_| {
-                        Linear::load_shape(
-                            &root.with_device(Device::Cpu).scoped("ngram_proj"),
-                            [ple_gathered_dim, cfg.hidden_size],
-                        )
-                    })
-                    .or_else(|_| {
-                        Linear::load_shape(
-                            &root.with_device(Device::Cpu).scoped("ple_ngram_proj"),
-                            [ple_gathered_dim, cfg.hidden_size],
-                        )
-                    }) {
-                        Ok(p) => Some(p),
-                        Err(_) if ple_gathered_dim == cfg.hidden_size => None,
-                        Err(e) => {
-                            return Err(grim_core::Error::Config(format!(
-                                "Qwen38FlashNext: checkpoint config specifies PLE projection, \
-                             but 'key_proj'/'ngram_proj' were not found in weights: {e}"
-                            )));
-                        }
-                    };
-
                     let addressing = cfg.ple_addressing()?;
                     Some(Qwen38NgramEmbedding {
                         ngram_vocab_size: ngram_vocab,
                         ngram_dim,
                         hidden_size: cfg.hidden_size,
                         table,
-                        proj,
                         addressing,
                         spill,
                         offloaded_ple,
@@ -3090,6 +3910,32 @@ impl Qwen38FlashNext {
             } else {
                 None
             };
+
+        // PLE modules: per-layer n-gram injection with its own dilated short conv.
+        let mut ple_layers: Vec<(usize, Qwen38PleLayer)> = Vec::new();
+        if !cfg.ple_layer_ids.is_empty() {
+            if let Some(ngram_dim) = cfg.ngram_dim {
+                let ple_dim = cfg.ple_addressing()?.n_heads() * ngram_dim;
+                for &id in &cfg.ple_layer_ids {
+                    let gguf_ws = root.scoped("blk").scoped(&id.to_string());
+                    let st_ws = root
+                        .scoped("layers")
+                        .scoped(&id.to_string())
+                        .scoped("ple");
+                    let layer_ws = if gguf_ws.has_tensor("ple_key.weight") {
+                        gguf_ws
+                    } else if st_ws.has_tensor("key_proj.weight") {
+                        st_ws
+                    } else {
+                        eprintln!(
+                            "[qwen4exp] PLE layer {id} declared in metadata but its tensors are missing; skipping"
+                        );
+                        continue;
+                    };
+                    ple_layers.push((id, Qwen38PleLayer::load(&layer_ws, &cfg, ple_dim)?));
+                }
+            }
+        }
 
         let num_layers_to_load = cfg.num_layers;
         let mut layers = Vec::with_capacity(num_layers_to_load);
@@ -3131,6 +3977,34 @@ impl Qwen38FlashNext {
                     cfg.rms_norm_eps,
                 )
             })?;
+        let hc_dim = cfg.hc_count * cfg.hidden_size;
+        let final_mixer = (|| -> Result<Qwen38HyperConnection> {
+            let hc_norm = GroupedRmsNorm::load(
+                &root.scoped("output_hc_norm"),
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )
+            .or_else(|_| {
+                GroupedRmsNorm::load(
+                    &root.scoped("hyper_connection_mixer").scoped("hc_norm"),
+                    cfg.hc_count,
+                    cfg.hidden_size,
+                    cfg.rms_norm_eps,
+                )
+            })?;
+            let down =
+                Linear::load_shape(&root.scoped("output_hc_down"), [hc_dim, cfg.hc_lowrank])?;
+            let up =
+                Linear::load_shape(&root.scoped("output_hc_up"), [cfg.hc_lowrank, hc_dim])?;
+            Ok(Qwen38HyperConnection {
+                hc_norm,
+                input_mix_down: down,
+                input_mix_up: up,
+                block_inject: None,
+            })
+        })()
+        .ok();
         let output = Linear::load_shape(&ws.scoped("lm_head"), [cfg.hidden_size, cfg.vocab_size])
             .or_else(|_| {
                 Linear::load_shape(&root.scoped("output"), [cfg.hidden_size, cfg.vocab_size])
@@ -3142,10 +4016,13 @@ impl Qwen38FlashNext {
             device,
             tok_embeddings,
             ngram_embeddings,
+            ple_layers,
             layers,
             norm,
+            final_mixer,
             output,
             loop_adapter: None,
+            vision: None,
         };
         // Phase 4: Pre-pin hot experts into VRAM if an expert frequency profile is present.
         if let Ok(prof_path) = std::env::var("GRIM_EXPERT_PROFILE") {
@@ -3187,14 +4064,6 @@ impl Qwen38FlashNext {
                 vec![0.01f32; ngram_vocab * ngram_dim],
                 grim_tensor::Shape::new(vec![ngram_vocab, ngram_dim]),
             );
-            let ple_gathered_dim = cfg.ple_addressing().expect("default PLE").n_heads() * ngram_dim;
-            let proj = Linear::from_tensor(
-                cpu_tensor(
-                    vec![0.01f32; cfg.hidden_size * ple_gathered_dim],
-                    grim_tensor::Shape::new(vec![cfg.hidden_size, ple_gathered_dim]),
-                ),
-                None,
-            );
             // `random` returns Self, so it cannot propagate a metadata
             // error. Use the default (well-formed) addressing; the real
             // constants arrive through `load_tp`, which does propagate.
@@ -3206,7 +4075,6 @@ impl Qwen38FlashNext {
                 ngram_dim,
                 hidden_size: cfg.hidden_size,
                 table,
-                proj: Some(proj),
                 addressing,
                 spill: None,
                 offloaded_ple: None,
@@ -3234,10 +4102,13 @@ impl Qwen38FlashNext {
             device,
             tok_embeddings,
             ngram_embeddings,
+            ple_layers: Vec::new(),
             layers: vec![],
             norm,
+            final_mixer: None,
             output,
             loop_adapter: None,
+            vision: None,
         }
     }
 
@@ -3250,6 +4121,114 @@ impl Qwen38FlashNext {
     }
 
     /// Attach a loaded `grim-loops` adapter to this `Qwen38FlashNext` model.
+    /// Sibling `*mmproj*.gguf` next to a text checkpoint.
+    ///
+    /// Candidates are sorted and the first one that really declares
+    /// `general.type = mmproj` wins, so a stray file cannot shadow a valid
+    /// tower. Several valid candidates (e.g. BF16 and Q8_0) resolve to the
+    /// first by name - pass `GRIM_MMPROJ=<path>` to choose explicitly.
+    pub fn discover_mmproj(text_gguf: &str) -> Option<std::path::PathBuf> {
+        let parent = std::path::Path::new(text_gguf).parent();
+        let dir = parent
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            // Case-insensitive, matching the predicate below: a `.GGUF`
+            // mmproj must not be skipped here and found by the test guard.
+            .filter(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("gguf"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        found.sort();
+        found.into_iter().find(|p| Self::is_mmproj_candidate(p))
+    }
+
+    /// True when `path` is a GGUF that really declares `general.type = mmproj`.
+    ///
+    /// Shared by discovery and its tests so the predicate cannot drift.
+    pub fn is_mmproj_candidate(path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let name = name.to_ascii_lowercase();
+        if !name.ends_with(".gguf") || !name.contains("mmproj") {
+            return false;
+        }
+        path.to_str()
+            .and_then(|p| grim_format::tprov::GgufProvider::open(p).ok())
+            .map(|prov| prov.metadata("general.type").and_then(|v| v.as_str()) == Some("mmproj"))
+            .unwrap_or(false)
+    }
+
+    /// Loads the vision tower from an mmproj GGUF and attaches it.
+    ///
+    /// The tower is a separate artifact (`general.architecture = clip`,
+    /// `general.type = mmproj`); its output is already `hidden_size` wide, so
+    /// [`Self::forward_with_image_embeds`] can splice it directly.
+    pub fn attach_vision(&mut self, mmproj_path: &str) -> Result<()> {
+        let provider = grim_format::tprov::GgufProvider::open(mmproj_path)?;
+        let vcfg = grim_models_vision::qwen3vl_clip::Qwen3VlClipConfig::from_provider(&provider)?;
+        if vcfg.projection_dim != self.cfg.hidden_size {
+            return Err(grim_core::Error::Config(format!(
+                "Qwen38FlashNext: mmproj projects to {} but the text model is {} wide",
+                vcfg.projection_dim, self.cfg.hidden_size
+            )));
+        }
+        let tower = grim_models_vision::qwen3vl_clip::Qwen3VlClip::load(&provider, vcfg)?;
+        self.vision = Some(tower);
+        Ok(())
+    }
+
+    /// Encodes a decoded RGB image with the attached tower into text-space
+    /// rows, returning the rows and the geometry they came from.
+    ///
+    /// `min_pixels`/`max_pixels` are the processor's resize budget (from
+    /// `preprocessor_config.json`; 65536 and 16777216 for this release).
+    pub fn encode_image(
+        &self,
+        rgb: &grim_models_vision::qwen4_preprocess::RgbImage,
+        min_pixels: usize,
+        max_pixels: usize,
+    ) -> Result<(
+        Vec<f32>,
+        grim_models_vision::qwen4_preprocess::Qwen4ImageGeometry,
+    )> {
+        let tower = self.vision.as_ref().ok_or_else(|| {
+            grim_core::Error::Config("Qwen38FlashNext: no vision tower attached".into())
+        })?;
+        let vcfg = &tower.cfg;
+        let geom = grim_models_vision::qwen4_preprocess::image_geometry(
+            rgb.height,
+            rgb.width,
+            vcfg.patch_size,
+            vcfg.spatial_merge_size,
+            min_pixels,
+            max_pixels,
+        )?;
+        let pixels = grim_models_vision::qwen4_preprocess::preprocess_rgb(
+            rgb,
+            geom.height,
+            geom.width,
+            &vcfg.image_mean,
+            &vcfg.image_std,
+        )?;
+        let emb = tower.forward_cpu(&pixels, geom.height, geom.width)?;
+        if geom.tokens == 0 || emb.len() != geom.tokens * vcfg.projection_dim {
+            return Err(grim_core::Error::Shape(format!(
+                "Qwen38FlashNext: tower produced {} values for {} tokens x {}",
+                emb.len(),
+                geom.tokens,
+                vcfg.projection_dim
+            )));
+        }
+        Ok((emb, geom))
+    }
+
     pub fn attach_loop_adapter(&mut self, mut adapter: grim_loops::LoadedLoopAdapter) -> Result<()> {
         adapter.cfg.validate(self.layers.len(), 1)?;
         let layer_devices = vec![self.device.clone(); self.layers.len()];
@@ -3420,14 +4399,27 @@ impl grim_loops::LoopableBackbone for Qwen38FlashNext {
                 "qwen38_flash_next: missing qsa_keys slot {cache_slot}"
             ))
         })?;
+        let kv_k = gdn_state.kv_k.get_mut(cache_slot).ok_or_else(|| {
+            grim_core::error::Error::Backend(format!(
+                "qwen38_flash_next: missing kv slot {cache_slot}"
+            ))
+        })?;
+        let kv_v = gdn_state.kv_v.get_mut(cache_slot).ok_or_else(|| {
+            grim_core::error::Error::Backend(format!(
+                "qwen38_flash_next: missing kv slot {cache_slot}"
+            ))
+        })?;
         let out = self.layers[phys_layer].forward_with_dev_gdn_and_loras(
             h,
             positions,
+            None,
             &self.cfg,
             cache,
             dev_cache,
             None,
             keys,
+            kv_k,
+            kv_v,
             pass_loras,
         )?;
         session.set_model_state(Box::new(gdn_state));
@@ -3453,28 +4445,75 @@ impl CausalLm for Qwen38FlashNext {
         session: &mut dyn SessionT,
         input_ids: &Tensor,
         positions: &Tensor,
-        _adapters: &[AdapterHandle],
+        adapters: &[AdapterHandle],
     ) -> Result<Tensor> {
+        self.forward_inner(session, input_ids, positions, adapters, None)
+    }
+}
+
+impl Qwen38FlashNext {
+    /// Forward with pre-encoded image embeddings spliced at the
+    /// `<|image_pad|>` rows.
+    ///
+    /// The vision tower lives in a separate mmproj file, so the engine encodes
+    /// the image and hands the text-space rows here; `image_embeds` is one
+    /// `[n_i * hidden]` block per image, in prompt order.
+    pub fn forward_with_image_embeds(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        adapters: &[AdapterHandle],
+        image_embeds: &[Vec<f32>],
+    ) -> Result<Tensor> {
+        self.forward_inner(session, input_ids, positions, adapters, Some(image_embeds))
+    }
+
+    fn forward_inner(
+        &self,
+        session: &mut dyn SessionT,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        _adapters: &[AdapterHandle],
+        image_embeds: Option<&[Vec<f32>]>,
+    ) -> Result<Tensor> {
+        // Positions may be 1-D `[S]` or 3-axis `[3, S]` (HF packs them as
+        // `[4, B, S]` - a leading copy - then drops the first row). The first
+        // axis is the ordinary sequence position; all axes feed mRoPE.
+        let pos_dims = positions.shape().dims().to_vec();
         let pos_f32 = positions.to_vec_f32()?;
-        let pos_u32: Vec<u32> = pos_f32.into_iter().map(|p| p as u32).collect();
+        let (pos_u32, pos3): (Vec<u32>, Option<Vec<[u32; 3]>>) =
+            if pos_dims.len() == 2 && pos_dims[0] >= 3 {
+                let seq = pos_dims[1];
+                let base = pos_dims[0] - 3;
+                let mut p3 = Vec::with_capacity(seq);
+                for t in 0..seq {
+                    p3.push([
+                        pos_f32[base * seq + t] as u32,
+                        pos_f32[(base + 1) * seq + t] as u32,
+                        pos_f32[(base + 2) * seq + t] as u32,
+                    ]);
+                }
+                let t_axis: Vec<u32> = p3.iter().map(|p| p[0]).collect();
+                (t_axis, Some(p3))
+            } else {
+                (
+                    pos_f32.into_iter().map(|p| p as u32).collect(),
+                    None,
+                )
+            };
 
         let ids_f32 = input_ids.to_vec_f32()?;
         let seq_len = ids_f32.len();
         let ids_u32: Vec<u32> = ids_f32.iter().map(|&v| v as u32).collect();
 
         let mut h = if self.device != Device::Cpu {
-            let mut h_dev = grim_nn::modules::embedding_gather_on_device(
+            grim_nn::modules::embedding_gather_on_device(
                 &self.tok_embeddings.weight,
                 &ids_u32,
                 seq_len,
                 self.cfg.hidden_size,
-            )?;
-            if let Some(ref ngram_emb) = self.ngram_embeddings {
-                let ngram_h = ngram_emb.lookup_and_project(&ids_u32)?;
-                let ngram_h_dev = grim_nn::modules::move_to_device(&ngram_h, &self.device)?;
-                h_dev = grim_nn::modules::add_on_device(&h_dev, &ngram_h_dev)?;
-            }
-            h_dev
+            )?
         } else {
             let embed_w = self.tok_embeddings.weight.to_vec_f32()?;
             let mut h_vec = vec![0.0f32; seq_len * self.cfg.hidden_size];
@@ -3491,20 +4530,62 @@ impl CausalLm for Qwen38FlashNext {
                 }
             }
 
-            // Auxiliary Position-aware / Prompt-Lookup N-gram Embedding (PLE) fusion
-            if let Some(ref ngram_emb) = self.ngram_embeddings {
-                let ngram_h = ngram_emb.lookup_and_project(&ids_u32)?;
-                let ng_vec = ngram_h.to_vec_f32()?;
-                for i in 0..h_vec.len().min(ng_vec.len()) {
-                    h_vec[i] += ng_vec[i];
-                }
-            }
-
             cpu_tensor(
                 h_vec,
                 grim_tensor::Shape::new(vec![seq_len, self.cfg.hidden_size]),
             )
         };
+
+        // Replace every <|image_pad|> row with the vision tower's embeddings
+        // (HF `masked_scatter`) before the stream is widened.
+        if let Some(imgs) = image_embeds {
+            let image_token_id = self.cfg.ple_image_token_id.ok_or_else(|| {
+                grim_core::error::Error::Config(
+                    "Qwen38FlashNext: image embeddings given but the checkpoint declares no \
+                     image token id"
+                        .into(),
+                )
+            })?;
+            let hidden = self.cfg.hidden_size;
+            let mut vals = h.to_vec_f32()?;
+            let spliced = grim_models_vision::qwen4_preprocess::splice_image_rows(
+                &mut vals,
+                &ids_u32,
+                image_token_id,
+                imgs,
+                hidden,
+            )?;
+            if spliced == 0 {
+                return Err(grim_core::error::Error::Config(
+                    "Qwen38FlashNext: image embeddings given but the prompt has no image tokens"
+                        .into(),
+                ));
+            }
+            let spliced_t = cpu_tensor(vals, Shape::new(vec![seq_len, hidden]));
+            h = if self.device == Device::Cpu {
+                spliced_t
+            } else {
+                grim_nn::modules::move_to_device(&spliced_t, &self.device)?
+            };
+        }
+
+        // Hyper-connections carry `hc_count` parallel residual streams for the
+        // whole trunk (HF tiles the embedding and narrows again at the final
+        // mixer). Without the mixer there is nothing to narrow with, so the
+        // legacy single-stream path stays available.
+        let wide_stream = self.final_mixer.is_some() && self.cfg.hc_count > 1;
+        if wide_stream {
+            h = tile_streams(&h, self.cfg.hc_count)?;
+        } else if let Some(ngram_emb) = self.ngram_embeddings.as_ref() {
+            // Legacy narrow path: PLE has no hyper-connection streams to gate,
+            // so its n-gram block is added to the input embedding when the
+            // widths agree (reference geometry: n_heads * head_dim == hidden).
+            let ngram_h = ngram_emb.lookup(&ids_u32, seq_len)?;
+            if ngram_h.shape().dims().last() == Some(&self.cfg.hidden_size) {
+                let ngram_h = grim_nn::modules::move_to_device(&ngram_h, h.device())?;
+                h = grim_nn::modules::add_on_device(&h, &ngram_h)?;
+            }
+        }
 
         // Per-session GDN state. Created on first use and reused thereafter, so
         // the recurrence accumulates across decode steps within a request and
@@ -3513,6 +4594,16 @@ impl CausalLm for Qwen38FlashNext {
         // borrow checker cannot hold a `&mut dyn Any` across the layer loop
         // while also borrowing `self`.
         if let Some(adapter) = self.loop_adapter.as_ref() {
+            // The loop runner calls `run_layer` per physical layer, which has
+            // no token ids - PLE (a per-layer n-gram injection) cannot run
+            // there. Fail loudly instead of silently skipping it.
+            if !self.ple_layers.is_empty() {
+                return Err(grim_core::error::Error::Config(
+                    "Qwen38FlashNext: PLE is not applied under a loop adapter; \
+                     detach the adapter or use a checkpoint without PLE"
+                        .into(),
+                ));
+            }
             h = grim_loops::LoopRunner::run_trunk(self, adapter, h, &pos_u32, session, None)?;
         } else {
             let mut gdn_state = match session.model_state_mut().and_then(|s| s.downcast_mut()) {
@@ -3523,23 +4614,49 @@ impl CausalLm for Qwen38FlashNext {
             if gdn_state.qsa_keys.len() < self.layers.len() {
                 gdn_state.qsa_keys.resize(self.layers.len(), Vec::new());
             }
+            // PLE hashes the past n-gram_size-1 tokens, so keep them across
+            // calls: a decode step must see the tokens before it.
+            let n_prev = self.cfg.ngram_size.saturating_sub(1);
+            if gdn_state.ngram_ctx.len() != n_prev {
+                gdn_state.ngram_ctx = vec![self.cfg.ple_eos_token_id; n_prev];
+            }
+            let mut ngram_hist = gdn_state.ngram_ctx.clone();
+            ngram_hist.extend_from_slice(&ids_u32);
             for (i, layer) in self.layers.iter().enumerate() {
+                // PLE injects n-gram features into the wide stream before this
+                // layer's attention (HF `Qwen4MoeTextDecoderLayer`).
+                if wide_stream {
+                    if let Some((_, ple)) = self.ple_layers.iter().find(|(idx, _)| *idx == i) {
+                        if let Some(ngram_emb) = self.ngram_embeddings.as_ref() {
+                            let emb = ngram_emb.lookup(&ngram_hist, ids_u32.len())?;
+                            let ple_out = ple.forward(&h, &emb, &mut gdn_state.ple_conv[i])?;
+                            h = grim_nn::modules::add_on_device(&h, &ple_out)?;
+                        }
+                    }
+                }
                 let cache = gdn_state
                     .caches
                     .get_mut(i)
                     .expect("ensure() sized one cache per layer");
                 let dev_cache = gdn_state.device_caches.get_mut(i);
                 let keys = gdn_state.qsa_keys.get_mut(i).expect("qsa_keys sized above");
+                let kv_k = gdn_state.kv_k.get_mut(i).expect("kv sized above");
+                let kv_v = gdn_state.kv_v.get_mut(i).expect("kv sized above");
                 h = layer.forward_with_dev_gdn(
                     &h,
                     &pos_u32,
+                    pos3.as_deref(),
                     &self.cfg,
                     cache,
                     dev_cache,
                     Some(&mut gdn_state.decode_graph),
                     keys,
+                    kv_k,
+                    kv_v,
                 )?;
             }
+            gdn_state.ngram_ctx =
+                ngram_hist[ngram_hist.len().saturating_sub(n_prev)..].to_vec();
             session.set_model_state(Box::new(gdn_state));
         }
 
@@ -3552,7 +4669,10 @@ impl CausalLm for Qwen38FlashNext {
         }
 
         session.set_last_wide_hidden_state(h.clone());
-        let normed = self.norm.forward(&h)?;
+        let normed = match &self.final_mixer {
+            Some(mixer) => mixer.prepare(&h, &self.cfg)?.1,
+            None => self.norm.forward(&h)?,
+        };
         self.project_lm_head(session, &normed)
     }
 }
@@ -3560,6 +4680,388 @@ impl CausalLm for Qwen38FlashNext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ple_layer_matches_the_reference_formula_for_one_row() {
+        // HF `Qwen4MoeTextPLELayer` on a minimal case, computed independently:
+        //   key = norm_key(key_proj(emb)), value = value_proj(emb),
+        //   query = norm_query(hidden),
+        //   gate = sqrt(|key.query| / sqrt(hidden)) * sign,
+        //   out = sigmoid(gate) * value + silu(conv(norm_conv(...))).
+        let (hidden, hc, ple_dim) = (2usize, 1usize, 2usize);
+        let eye = vec![1.0f32, 0.0, 0.0, 1.0];
+        let ones = vec![1.0f32; hidden * hc];
+        let conv_w = vec![1.0f32, 2.0, 1.0, 2.0]; // [channel, tap]: tap0 = 1, tap1 = 2
+        let ple = Qwen38PleLayer {
+            key: Linear::from_tensor(cpu_tensor(eye.clone(), Shape::new(vec![hidden, ple_dim])), None),
+            value: Linear::from_tensor(cpu_tensor(eye.clone(), Shape::new(vec![hidden, ple_dim])), None),
+            norm_key: GroupedRmsNorm::from_weight(
+                &cpu_tensor(ones.clone(), Shape::new(vec![hidden * hc])),
+                hc,
+                hidden,
+                1e-6,
+            )
+            .unwrap(),
+            norm_query: GroupedRmsNorm::from_weight(
+                &cpu_tensor(ones.clone(), Shape::new(vec![hidden * hc])),
+                hc,
+                hidden,
+                1e-6,
+            )
+            .unwrap(),
+            norm_conv: GroupedRmsNorm::from_weight(
+                &cpu_tensor(ones.clone(), Shape::new(vec![hidden * hc])),
+                hc,
+                hidden,
+                1e-6,
+            )
+            .unwrap(),
+            conv_kernel: 2,
+            conv_dilation: 1,
+            conv_weight: conv_w,
+            hidden_size: hidden,
+            hc_count: hc,
+        };
+
+        let h = cpu_tensor(vec![1.0f32, 2.0], Shape::new(vec![1, hidden]));
+        let emb = cpu_tensor(vec![3.0f32, 4.0], Shape::new(vec![1, ple_dim]));
+        let mut state: Vec<f32> = Vec::new();
+        let out = ple
+            .forward(&h, &emb, &mut state)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+
+        // Reference, one row, one stream.
+        let rms = |v: &[f32]| (v.iter().map(|a| a * a).sum::<f32>() / v.len() as f32 + 1e-6).sqrt();
+        let key = [3.0f32, 4.0];
+        let query = [1.0f32, 2.0];
+        let key_n: Vec<f32> = key.iter().map(|v| v / rms(&key)).collect();
+        let query_n: Vec<f32> = query.iter().map(|v| v / rms(&query)).collect();
+        let dot: f32 = key_n.iter().zip(query_n.iter()).map(|(a, b)| a * b).sum();
+        let s = dot / (hidden as f32).sqrt();
+        let gate = s.abs().max(1e-6).sqrt() * s.signum();
+        let sig = 1.0 / (1.0 + (-gate).exp());
+        let gated: Vec<f32> = key.iter().map(|v| sig * v).collect();
+        let g_rms = rms(&gated);
+        let conv_in: Vec<f32> = gated.iter().map(|v| v / g_rms).collect();
+        for c in 0..hidden {
+            let acc = 1.0 * 0.0 + 2.0 * conv_in[c]; // zero state, taps [1, 2]
+            let silu = acc / (1.0 + (-acc).exp());
+            let want = gated[c] + silu;
+            assert!((out[c] - want).abs() < 1e-5, "out[{c}] = {} want {want}", out[c]);
+        }
+    }
+
+    #[test]
+    fn ple_conv_state_makes_two_calls_equal_one() {
+        // The dilated short conv is the only stateful part of PLE: 2 rows then
+        // 2 more rows must equal a single 4-row call.
+        let (hidden, hc, ple_dim) = (4usize, 2usize, 4usize);
+        let hc_dim = hidden * hc;
+        let mk = |vals: Vec<f32>, d: usize| cpu_tensor(vals, Shape::new(vec![d / 4, 4]));
+        let w = |n: usize| (0..n).map(|i| ((i % 5) as f32 - 2.0) * 0.1).collect::<Vec<_>>();
+        let ple = Qwen38PleLayer {
+            key: Linear::from_tensor(mk(w(hc_dim * ple_dim), hc_dim * ple_dim), None),
+            value: Linear::from_tensor(mk(w(hidden * ple_dim), hidden * ple_dim), None),
+            norm_key: GroupedRmsNorm::from_weight(
+                &cpu_tensor(w(hc_dim), Shape::new(vec![hc_dim])),
+                hc,
+                hidden,
+                1e-6,
+            )
+            .unwrap(),
+            norm_query: GroupedRmsNorm::from_weight(
+                &cpu_tensor(w(hc_dim), Shape::new(vec![hc_dim])),
+                hc,
+                hidden,
+                1e-6,
+            )
+            .unwrap(),
+            norm_conv: GroupedRmsNorm::from_weight(
+                &cpu_tensor(w(hc_dim), Shape::new(vec![hc_dim])),
+                hc,
+                hidden,
+                1e-6,
+            )
+            .unwrap(),
+            conv_kernel: 4,
+            conv_dilation: 3,
+            conv_weight: w(hc_dim * 4),
+            hidden_size: hidden,
+            hc_count: hc,
+        };
+        let h_vals: Vec<f32> = (0..4 * hc_dim).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.1).collect();
+        let e_vals: Vec<f32> = (0..4 * ple_dim).map(|i| ((i * 5 % 7) as f32 - 3.0) * 0.2).collect();
+        let h_all = cpu_tensor(h_vals.clone(), Shape::new(vec![4, hc_dim]));
+        let e_all = cpu_tensor(e_vals.clone(), Shape::new(vec![4, ple_dim]));
+
+        let mut one_state: Vec<f32> = Vec::new();
+        let one = ple.forward(&h_all, &e_all, &mut one_state).unwrap().to_vec_f32().unwrap();
+
+        let mut two_state: Vec<f32> = Vec::new();
+        let h1 = cpu_tensor(h_vals[..2 * hc_dim].to_vec(), Shape::new(vec![2, hc_dim]));
+        let e1 = cpu_tensor(e_vals[..2 * ple_dim].to_vec(), Shape::new(vec![2, ple_dim]));
+        let first = ple.forward(&h1, &e1, &mut two_state).unwrap().to_vec_f32().unwrap();
+        let h2 = cpu_tensor(h_vals[2 * hc_dim..].to_vec(), Shape::new(vec![2, hc_dim]));
+        let e2 = cpu_tensor(e_vals[2 * ple_dim..].to_vec(), Shape::new(vec![2, ple_dim]));
+        let second = ple.forward(&h2, &e2, &mut two_state).unwrap().to_vec_f32().unwrap();
+
+        for t in 0..4 {
+            for c in 0..hc_dim {
+                let got = if t < 2 { first[t * hc_dim + c] } else { second[(t - 2) * hc_dim + c] };
+                let want = one[t * hc_dim + c];
+                assert!((got - want).abs() < 1e-4, "row {t} ch {c}: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn mrope_matches_1d_when_axes_are_equal() {
+        let (heads, hd, rot) = (2usize, 8usize, 6usize);
+        let theta = 1e7f32;
+        let pos = [3u32, 5];
+        let pos3: Vec<[u32; 3]> = pos.iter().map(|p| [*p, *p, *p]).collect();
+        let orig: Vec<f32> = (0..pos.len() * heads * hd)
+            .map(|i| (i as f32 + 1.0) * 0.1)
+            .collect();
+        let mut a = orig.clone();
+        apply_mrope_neox_partial(&mut a, &pos3, heads, hd, rot, theta, [1, 1, 0]);
+        let mut b = orig.clone();
+        apply_rope_neox_partial(&mut b, &pos, heads, hd, rot, theta);
+        for i in 0..orig.len() {
+            assert!((a[i] - b[i]).abs() < 1e-6, "channel {i}: {} vs {}", a[i], b[i]);
+        }
+    }
+
+    #[test]
+    fn mrope_height_axis_feeds_the_h_section() {
+        // sections [1,1,0] over 3 pairs: pair 0 <- T, pair 1 <- H, pair 2 <- T.
+        let (heads, hd, rot) = (1usize, 6usize, 6usize);
+        let theta = 100.0f32;
+        let p3 = [[5u32, 9, 0]];
+        let orig: Vec<f32> = vec![0.3, 0.7, -0.2, 0.4, 0.1, -0.5];
+        let mut got = orig.clone();
+        apply_mrope_neox_partial(&mut got, &p3, heads, hd, rot, theta, [1, 1, 0]);
+        let axes = [0usize, 1, 0];
+        for i in 0..3 {
+            let pos = p3[0][axes[i]] as f32;
+            let freq = 1.0 / theta.powf((2 * i) as f32 / rot as f32);
+            let (sn, cs) = (pos * freq).sin_cos();
+            let (x0, x1) = (orig[i], orig[i + 3]);
+            assert!((got[i] - (x0 * cs - x1 * sn)).abs() < 1e-5, "pair {i}");
+            assert!((got[i + 3] - (x0 * sn + x1 * cs)).abs() < 1e-5, "pair {i} tail");
+        }
+    }
+
+    #[test]
+    fn partial_rope_rotates_only_the_rotary_slice_with_its_own_denominator() {
+        // Qwen4: 64 of 256 channels rotate, inv_freq denominator = 64.
+        let (heads, hd, rot) = (1usize, 8usize, 4usize);
+        let theta = 10_000_000.0f32;
+        let pos = [3u32];
+        let orig: Vec<f32> = (0..hd).map(|i| (i as f32 + 1.0) * 0.3).collect();
+        let mut got = orig.clone();
+        apply_rope_neox_partial(&mut got, &pos, heads, hd, rot, theta);
+
+        // Tail untouched.
+        for i in rot..hd {
+            assert_eq!(got[i], orig[i], "channel {i} is outside the rotary slice");
+        }
+        // Rotary slice: half-split pairs with denominator `rot`.
+        let half = rot / 2;
+        for i in 0..half {
+            let freq = 1.0 / theta.powf((2 * i) as f32 / rot as f32);
+            let (s, c) = (pos[0] as f32 * freq).sin_cos();
+            let x0 = orig[i];
+            let x1 = orig[i + half];
+            assert!((got[i] - (x0 * c - x1 * s)).abs() < 1e-5);
+            assert!((got[i + half] - (x0 * s + x1 * c)).abs() < 1e-5);
+        }
+
+        // With rotary_dim == head_dim it must equal the established NeoX helper.
+        let mut a = orig.clone();
+        apply_rope_neox_partial(&mut a, &pos, heads, hd, hd, theta);
+        let mut b = orig.clone();
+        crate::qwen35::apply_rope_neox(&mut b, &pos, heads, hd, theta);
+        for i in 0..hd {
+            assert!((a[i] - b[i]).abs() < 1e-5, "channel {i}: {} vs {}", a[i], b[i]);
+        }
+    }
+
+    #[test]
+    fn hyper_connection_prepare_inject_matches_the_reference() {
+        // HF `Qwen4MoeTextGatedResidual` plus the residual write in
+        // `Qwen4MoeTextDecoderLayer`:
+        //   mix    = mean(sigmoid(up(silu(down(norm(x)) / hc))) * norm(x))
+        //   inject = 2 * sigmoid(inject(norm(x)) / hc)
+        //   out    = x + block_out * inject
+        let (rows, hc, hidden, r) = (2usize, 2usize, 4usize, 3usize);
+        let hc_dim = hc * hidden;
+        let norm_w: Vec<f32> = (0..hc_dim).map(|i| 0.5 + 0.1 * i as f32).collect();
+        let down_w: Vec<f32> = (0..r * hc_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+        let up_w: Vec<f32> = (0..hc_dim * r).map(|i| ((i % 5) as f32 - 2.0) * 0.07).collect();
+        let inj_w: Vec<f32> = (0..hc * hc_dim).map(|i| ((i % 3) as f32 - 1.0) * 0.1).collect();
+        let x_vals: Vec<f32> = (0..rows * hc_dim)
+            .map(|i| ((i * 13 % 17) as f32 - 8.0) * 0.1)
+            .collect();
+
+        let hcmod = Qwen38HyperConnection {
+            hc_norm: GroupedRmsNorm::from_weight(
+                &cpu_tensor(norm_w.clone(), Shape::new(vec![hc_dim])),
+                hc,
+                hidden,
+                1e-6,
+            )
+            .unwrap(),
+            input_mix_down: Linear::from_tensor(
+                cpu_tensor(down_w.clone(), Shape::new(vec![r, hc_dim])),
+                None,
+            ),
+            input_mix_up: Linear::from_tensor(
+                cpu_tensor(up_w.clone(), Shape::new(vec![hc_dim, r])),
+                None,
+            ),
+            block_inject: Some(Linear::from_tensor(
+                cpu_tensor(inj_w.clone(), Shape::new(vec![hc, hc_dim])),
+                None,
+            )),
+        };
+        let cfg = Qwen38FlashNextConfig {
+            hidden_size: hidden,
+            hc_count: hc,
+            hc_lowrank: r,
+            ..Default::default()
+        };
+        let x = cpu_tensor(x_vals.clone(), Shape::new(vec![rows, hc_dim]));
+        let (x_norm, branch) = hcmod.prepare(&x, &cfg).unwrap();
+        let xn = x_norm.to_vec_f32().unwrap();
+        let br = branch.to_vec_f32().unwrap();
+
+        // Reference grouped norm.
+        let mut xn_ref = vec![0.0f32; rows * hc_dim];
+        for row in 0..rows {
+            for g in 0..hc {
+                let base = row * hc_dim + g * hidden;
+                let src = &x_vals[base..base + hidden];
+                let rms = (src.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + 1e-6).sqrt();
+                for j in 0..hidden {
+                    xn_ref[base + j] = src[j] / rms * norm_w[g * hidden + j];
+                }
+            }
+        }
+        let max_diff = xn
+            .iter()
+            .zip(xn_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "grouped norm diff {max_diff}");
+
+        // Reference mix: down/hc -> silu -> up -> sigmoid -> mean over streams.
+        let mut h_mix = vec![0.0f32; rows * r];
+        for row in 0..rows {
+            for o in 0..r {
+                let mut acc = 0.0;
+                for i in 0..hc_dim {
+                    acc += down_w[o * hc_dim + i] * xn_ref[row * hc_dim + i];
+                }
+                let v = acc / hc as f32;
+                h_mix[row * r + o] = v / (1.0 + (-v).exp());
+            }
+        }
+        let mut mix_ref = vec![0.0f32; rows * hc_dim];
+        for row in 0..rows {
+            for o in 0..hc_dim {
+                let mut acc = 0.0;
+                for i in 0..r {
+                    acc += up_w[o * r + i] * h_mix[row * r + i];
+                }
+                mix_ref[row * hc_dim + o] = 1.0 / (1.0 + (-acc).exp());
+            }
+        }
+        for row in 0..rows {
+            for j in 0..hidden {
+                let mut acc = 0.0;
+                for g in 0..hc {
+                    acc += mix_ref[row * hc_dim + g * hidden + j] * xn_ref[row * hc_dim + g * hidden + j];
+                }
+                let want = acc / hc as f32;
+                assert!(
+                    (br[row * hidden + j] - want).abs() < 1e-5,
+                    "branch[{row},{j}]: {} vs {want}",
+                    br[row * hidden + j]
+                );
+            }
+        }
+
+        // Reference inject.
+        let bo_vals: Vec<f32> = (0..rows * hidden).map(|i| i as f32 * 0.01 - 0.2).collect();
+        let block_out = cpu_tensor(bo_vals.clone(), Shape::new(vec![rows, hidden]));
+        let out = hcmod
+            .inject(&x, &x_norm, &block_out, &cfg)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        for row in 0..rows {
+            for g in 0..hc {
+                let mut acc = 0.0;
+                for i in 0..hc_dim {
+                    acc += inj_w[g * hc_dim + i] * xn_ref[row * hc_dim + i];
+                }
+                let w = 2.0 / (1.0 + (-(acc / hc as f32)).exp());
+                for j in 0..hidden {
+                    let want = x_vals[row * hc_dim + g * hidden + j]
+                        + bo_vals[row * hidden + j] * w;
+                    let got = out[row * hc_dim + g * hidden + j];
+                    assert!((got - want).abs() < 1e-5, "inject[{row},{g},{j}]: {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_rms_norm_normalizes_each_stream_independently() {
+        // HF `Qwen4MoeTextRMSNorm(group_size=hidden)`: the RMS is taken per
+        // stream, then gamma applies per element. The GGUF converter folds
+        // `(1 + weight)` into the stored gamma, so it is applied directly.
+        let (groups, hidden) = (2usize, 4usize);
+        let x_vals = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let x = cpu_tensor(x_vals.to_vec(), Shape::new(vec![1, 8]));
+        let w = cpu_tensor(vec![1.0f32; 8], Shape::new(vec![8]));
+        let norm = GroupedRmsNorm::from_weight(&w, groups, hidden, 1e-6).unwrap();
+        let out = norm.forward(&x).unwrap().to_vec_f32().unwrap();
+
+        let rms = |v: &[f32]| (v.iter().map(|a| a * a).sum::<f32>() / v.len() as f32).sqrt();
+        for g in 0..groups {
+            let src = &x_vals[g * hidden..(g + 1) * hidden];
+            let r = rms(src);
+            for j in 0..hidden {
+                let want = src[j] / r;
+                assert!(
+                    (out[g * hidden + j] - want).abs() < 1e-4,
+                    "group {g} elem {j}: got {} want {want}",
+                    out[g * hidden + j]
+                );
+            }
+        }
+        // A whole-row RMSNorm would scale both groups by one factor; the
+        // second group's normalized values must not be 10x the first's.
+        assert!((out[4] - 10.0 / rms(&x_vals[4..])).abs() < 1e-4);
+        assert!((out[0] - 1.0 / rms(&x_vals[0..4])).abs() < 1e-4);
+    }
+
+    #[test]
+    fn grouped_rms_norm_applies_the_per_element_gamma() {
+        let x = cpu_tensor(vec![1.0f32, 2.0, 3.0, 4.0], Shape::new(vec![1, 4]));
+        let w = cpu_tensor(vec![2.0f32, 0.5, 1.0, 1.5], Shape::new(vec![4]));
+        let norm = GroupedRmsNorm::from_weight(&w, 1, 4, 1e-6).unwrap();
+        let out = norm.forward(&x).unwrap().to_vec_f32().unwrap();
+        let r = (30.0f32 / 4.0).sqrt();
+        for j in 0..4 {
+            let want = (j + 1) as f32 / r * w.to_vec_f32().unwrap()[j];
+            assert!((out[j] - want).abs() < 1e-4, "elem {j}: {} vs {want}", out[j]);
+        }
+    }
 
     #[test]
     fn test_qwen4exp_flash_next_config_defaults() {
@@ -3600,7 +5102,7 @@ mod tests {
         cfg.vocab_size = 32;
         cfg.hidden_size = 16;
         cfg.ngram_vocab_size = Some(100);
-        cfg.ngram_dim = Some(8);
+        cfg.ngram_dim = Some(1); // 16 heads * 1 = hidden, the legacy narrow layout
         cfg.num_layers = 0; // Test embeddings and norm directly
 
         let model = Qwen38FlashNext::random(Device::Cpu, cfg);
@@ -3731,6 +5233,21 @@ mod tests {
             "model.norm.weight".into(),
             raw_f32_tensor(1.0, vec![cfg.hidden_size]),
         );
+        // Final hyper-connection mixer: its presence selects the wide
+        // residual-stream path, which is the architecture the checkpoint uses.
+        let hc_dim = cfg.hc_count * cfg.hidden_size;
+        tensors.insert(
+            "output_hc_norm.weight".into(),
+            raw_f32_tensor(1.0, vec![hc_dim]),
+        );
+        tensors.insert(
+            "output_hc_down.weight".into(),
+            raw_f32_tensor(0.05, vec![cfg.hc_lowrank, hc_dim]),
+        );
+        tensors.insert(
+            "output_hc_up.weight".into(),
+            raw_f32_tensor(0.05, vec![hc_dim, cfg.hc_lowrank]),
+        );
 
         // PLE N-gram embedding table (matching HuggingFace / vLLM naming)
         tensors.insert(
@@ -3739,8 +5256,28 @@ mod tests {
         );
         tensors.insert(
             "model.layers.1.ple.key_proj.weight".into(),
-            // The PLE projection consumes n_heads * ple_head_dim, not ple_head_dim.
+            // HF PLELayer: key_proj = Linear(ple_embed_dim -> hc * hidden).
+            raw_f32_tensor(
+                0.05,
+                vec![cfg.hc_count * cfg.hidden_size, ple_gathered_dim],
+            ),
+        );
+        tensors.insert(
+            "model.layers.1.ple.value_proj.weight".into(),
             raw_f32_tensor(0.05, vec![cfg.hidden_size, ple_gathered_dim]),
+        );
+        for name in ["norm_key", "norm_query", "norm_conv"] {
+            tensors.insert(
+                format!("model.layers.1.ple.{name}.weight"),
+                raw_f32_tensor(1.0, vec![cfg.hc_count * cfg.hidden_size]),
+            );
+        }
+        tensors.insert(
+            "model.layers.1.ple.conv1d.weight".into(),
+            raw_f32_tensor(
+                0.1,
+                vec![cfg.hc_count * cfg.hidden_size, cfg.ple_conv_kernel_size],
+            ),
         );
 
         // Layer 0 Attention & MoE weights
@@ -3913,7 +5450,8 @@ mod tests {
             &ws.scoped("model")
                 .scoped("language_model")
                 .scoped("hyper_connection_mixer"),
-            hidden_size,
+            hidden_size / 4,
+            4,
             hc_lowrank,
             1e-6,
         );
@@ -4012,6 +5550,7 @@ mod moe_d2d_parity_tests {
             shared_expert: None,
             num_experts_per_tok: 2,
             routed_scaling_factor: 1.0,
+            norm_topk_prob: true,
             _charon_cache: crate::shared_moe::CharonCache::new(),
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(

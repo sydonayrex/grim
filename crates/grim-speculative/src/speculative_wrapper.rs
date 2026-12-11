@@ -16,10 +16,15 @@ fn mtp_1pass_enabled() -> bool {
 }
 fn decode_graph_m2_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // OPT-IN until the M=n graph parity gate is green: the graph diverges from
+    // eager on the anchor row of a verify window (~21% rel L2, argmax flips at
+    // eager margins up to 1.18; seq=1 is bit-exact) and measured no speed win
+    // (89.7 vs 89.1 ms/step) - see
+    // crates/grim-models/transformer/tests/inkling2_mn_graph_parity.rs.
     *V.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(),
-            Ok("0") | Ok("false") | Ok("off")
+            Ok("1") | Ok("true") | Ok("on")
         )
     })
 }
@@ -120,6 +125,26 @@ fn spec_tree_enabled() -> bool {
     })
 }
 
+/// Draw `n` verify uniforms from the session request RNG, ADVANCING it.
+///
+/// Drawing from a clone of the RNG (the pre-fix behavior) makes every decode
+/// step reuse the same uniform sequence, which biases sampled acceptance away
+/// from the exact target marginal. Without a request RNG the stream is derived
+/// from the current position: a fixed seed returned the same sequence
+/// (u[0] = 0.86) on every step, so sampled acceptance collapsed to 0.
+fn draw_verify_uniforms(session: &mut dyn SessionT, n: usize) -> Vec<f32> {
+    match session.request_rng_mut() {
+        Some(rng) => (0..n).map(|_| rng.next_f32()).collect(),
+        None => {
+            let mut rng = grim_core::rng::SimpleRng::new(
+                0x9E37_79B9_7F4A_7C15
+                    ^ (session.current_pos() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            );
+            (0..n).map(|_| rng.next_f32()).collect()
+        }
+    }
+}
+
 use grim_core::error::{Error, Result};
 use grim_core::model::AdapterHandle;
 use grim_core::session::SessionT;
@@ -131,6 +156,7 @@ use crate::confidence_head::ConfidenceHead;
 use crate::confidence_scheduler::{ConfidenceScheduler, SpeculationConfig, ThroughputProfile};
 use crate::depth_tuner::{DepthController, SpeculativeDepthPidController};
 use crate::draft_backbone::{DraftBackbone, DraftBlock};
+use crate::hooks;
 use crate::markov_head::MarkovHead;
 
 /// Which MTP verify path actually ran (PLAN-qwen35-decode-ttft WI-0b item 3).
@@ -267,6 +293,11 @@ pub struct SpeculativeCausalLm {
     graph_m1: std::sync::Arc<Mutex<Option<grim_backend_rocm::FullDecodeGraph>>>,
     /// Optional adaptive `may_verify` gate (`GRIM_SPEC_MAY_VERIFY=1`, default OFF).
     may_verify: Option<Mutex<crate::may_verify::MayVerifyGate>>,
+    /// Cumulative speculative counters, reported through `CausalLm::spec_stats`.
+    spec_stats: Mutex<grim_core::spec_stats::SpecStats>,
+    /// Optional device greedy verifier (`GRIM_SPEC_GREEDY_DEVICE`, Lane E);
+    /// `None` keeps the host accept path.
+    greedy_verifier: Option<Arc<dyn crate::hooks::greedy::GreedyVerifier>>,
 }
 
 /// Result of one lossless verification pass.
@@ -407,6 +438,8 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            spec_stats: Mutex::new(Default::default()),
+            greedy_verifier: None,
         }
     }
 
@@ -461,6 +494,8 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            spec_stats: Mutex::new(Default::default()),
+            greedy_verifier: None,
         }
     }
 
@@ -492,6 +527,8 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            spec_stats: Mutex::new(Default::default()),
+            greedy_verifier: None,
         }
     }
 
@@ -562,6 +599,17 @@ impl SpeculativeCausalLm {
     /// backend-agnostic. `None` (default) keeps the CPU verify loop.
     pub fn set_gpu_verifier(&mut self, verifier: Arc<dyn SpeculativeVerifier>) {
         self.gpu_verifier = Some(verifier);
+    }
+
+    /// Attach a device greedy verifier (Lane E). `None` keeps the host path.
+    pub fn set_greedy_verifier(&mut self, verifier: Arc<dyn crate::hooks::greedy::GreedyVerifier>) {
+        self.greedy_verifier = Some(verifier);
+    }
+
+    /// Fold one completed speculative step into the reported counters.
+    fn note_step(&self, drafted: usize, accepted: usize, emitted: usize) {
+        let mut s = self.spec_stats.lock().unwrap_or_else(|e| e.into_inner());
+        hooks::stats::on_step(&mut s, drafted, accepted, emitted);
     }
 
     /// Re-rank a drafted block into the highest-mass path of a CAST-style
@@ -762,7 +810,6 @@ impl SpeculativeCausalLm {
         draft_tokens: &[u32],
         verify_len: usize,
         uniforms: &[f32],
-        _rng: &mut grim_core::rng::SimpleRng,
         greedy: bool,
         rp: f32,
         session: &dyn grim_core::session::SessionT,
@@ -831,10 +878,34 @@ impl SpeculativeCausalLm {
                     draft_tokens,
                     rp,
                 )?;
+                // The caller samples from the returned logits rows, so the rows
+                // the penalty changed must be emitted explicitly: the accepted
+                // drafts, plus the penalty-adjusted argmax of the bonus row.
+                // Without this the emitted stream is a RAW argmax while the
+                // accept used the PENALISED one (S3.3 divergence).
+                let mut emitted_tokens: Vec<u32> = draft_tokens[..accepted].to_vec();
+                let bonus_row = base_row + accepted;
+                let history =
+                    verify_row_history(session.generated_history(), base_tok, draft_tokens, accepted);
+                if let Some(row) = host
+                    .get(bonus_row * vocab_size..(bonus_row + 1) * vocab_size)
+                {
+                    emitted_tokens.push(penalized_argmax_row(row, rp, &history) as u32);
+                }
                 return Ok(VerificationOutcome {
                     accepted_count: accepted,
-                    emitted_tokens: Vec::new(),
+                    emitted_tokens,
                 });
+            }
+            // Device-resident greedy accept (Lane E): one kernel, one host wait.
+            // `None` (default) keeps the host loop below.
+            if let Some(gv) = self.greedy_verifier.as_ref() {
+                return gv.verify(
+                    target_logits,
+                    base_row,
+                    vocab_size,
+                    &draft_tokens[..verify_len.min(draft_tokens.len())],
+                );
             }
             // Reuse ONE device scratch row across the verify loop: the per-row
             // path in `argmax_logits_row` allocates a fresh [1, vocab] storage
@@ -1188,12 +1259,8 @@ impl SpeculativeCausalLm {
                 // Task 10.6: draw verify_len+1 uniforms up front so the GPU
                 // rejection sampler can run without a vocab-sized D2H copy;
                 // the CPU fallback loop consumes the same clone lazily.
-                let mut rng = session
-                    .request_rng()
-                    .cloned()
-                    .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
-                let uniforms: Vec<f32> =
-                    (0..=verify_len).map(|_| rng.next_f32()).collect();
+                // The draw advances the request RNG (see draw_verify_uniforms).
+                let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
 
                 let context_len = input_ids.shape().elem_count();
                 let verification = self.verify_accepted_count(
@@ -1204,7 +1271,6 @@ impl SpeculativeCausalLm {
                     &scored.tokens[..verify_len],
                     verify_len,
                     &uniforms,
-                    &mut rng,
                     session.sampling_greedy(),
                 session.repeat_penalty(),
                 &*session,
@@ -1274,6 +1340,7 @@ impl SpeculativeCausalLm {
                 // row. The KV commit above already kept exactly that prefix;
                 // rolling it back here would desync the token stream.
                 let emitted = accepted_count + 1;
+                self.note_step(verify_len, accepted_count, emitted);
                 session.set_emitted_token_ids(verification.emitted_tokens);
                 if context_len == 0 {
                     return Err(Error::Session(
@@ -1396,15 +1463,7 @@ impl SpeculativeCausalLm {
         }
         let base_row = &t_flat[..t_vocab];
         let greedy = session.sampling_greedy();
-        let uniforms: Vec<f32> = (0..=tree.nodes.len())
-            .map(|_| {
-                session
-                    .request_rng()
-                    .cloned()
-                    .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15))
-                    .next_f32()
-            })
-            .collect();
+        let uniforms: Vec<f32> = hooks::tree::tree_uniforms(session, tree.nodes.len() + 1);
         let verification = if greedy {
             crate::draft_tree::verify_tree_greedy(
                 &tree,
@@ -1424,11 +1483,13 @@ impl SpeculativeCausalLm {
         };
         session.set_emitted_token_ids(verification.emitted_tokens.clone());
         session.set_last_accepted_tokens(verification.emitted_tokens.len().max(1));
-        if let Some(kv) = session.kv_mut() {
-            kv.tentative_append(tree.nodes.len())?;
-            kv.commit(verification.emitted_tokens.len().saturating_sub(1))?;
-        }
+        hooks::tree::commit_tree(session, &tree, &verification)?;
         session.advance_pos(verification.emitted_tokens.len().max(1));
+        self.note_step(
+            tree.nodes.len(),
+            verification.emitted_tokens.len().saturating_sub(1),
+            verification.emitted_tokens.len().max(1),
+        );
         if let Some(&last) = verification.emitted_tokens.last() {
             session.set_last_sampled_token(Some(last));
         }
@@ -1484,12 +1545,60 @@ impl SpeculativeCausalLm {
                 if g.is_some() {
                     if let Some(out) = mtp.forward_m2_graph(&mut g, session, &toks, pos)? {
                         session.advance_pos(1);
+                        // A plain step emits exactly one row. The caller consumes
+                        // `last_accepted_tokens` rows from the returned logits, so
+                        // leaving a stale verify count here duplicates a token
+                        // (measured: 2 pushed from a 1-row tensor).
+                        session.set_last_accepted_tokens(1);
+                        Self::publish_penalized_emit(session, &out)?;
                         return Ok(out);
                     }
                 }
             }
         }
-        self.target.forward(session, input_ids, positions, adapters)
+        let out = self.target.forward(session, input_ids, positions, adapters)?;
+        session.set_last_accepted_tokens(1);
+        Self::publish_penalized_emit(session, &out)?;
+        Ok(out)
+    }
+
+    /// Apply the sampler's repeat penalty to the row a plain step will emit.
+    ///
+    /// The harness skips its host penalty whenever the model reports spec
+    /// stats, i.e. for every step this wrapper serves - including the steps it
+    /// serves as plain forwards (the depth authority's d=0 probe, the base row
+    /// before a draft). Those returned raw trunk logits, so with rp != 1 the
+    /// emitted argmax ignored the penalty and diverged from a plain decode on
+    /// the first such step (measured: token 2, ref 198 vs 271).
+    ///
+    /// The history is the session's generated stream, the same set the plain
+    /// sampler sees (the fed base token is already in it).
+    fn publish_penalized_emit(session: &mut dyn SessionT, logits: &Tensor) -> Result<()> {
+        let rp = session.repeat_penalty();
+        // Greedy only, like the wrapper's existing penalised accept branch: a
+        // sampled step must sample, not take an argmax.
+        if rp <= 1.0 || !session.sampling_greedy() {
+            return Ok(());
+        }
+        let vocab = *logits.shape().dims().last().unwrap_or(&0);
+        if vocab == 0 {
+            return Ok(());
+        }
+        let flat = logits.to_vec_f32()?;
+        if flat.len() < vocab {
+            return Ok(());
+        }
+        let row = &flat[flat.len() - vocab..];
+        let pick = penalized_argmax_row(row, rp, session.generated_history());
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[penalize-emit] rp={rp} hist={:?} raw_argmax={} pick={pick}",
+                session.generated_history(),
+                penalized_argmax_row(row, 1.0, session.generated_history()),
+            );
+        }
+        session.set_emitted_token_ids(vec![pick as u32]);
+        Ok(())
     }
 
     fn decode_native_mtp(
@@ -1509,6 +1618,10 @@ impl SpeculativeCausalLm {
         let depth = mtp.mtp_depth();
         let context_len = input_ids.shape().elem_count();
         let step_t0 = std::time::Instant::now();
+        // GRIM_DECODE_LEDGER=1: per-stage step timings for the Task 7 go/no-go
+        // table. Off = default ledger and no extra device syncs.
+        let ledger_on = hooks::ledger::enabled();
+        let mut ledger = hooks::ledger::StepLedger::default();
         // DG-2: consult unified propose-depth authority (`AdaptiveDepthBandit` default,
         // or `SpeculativeDepthPidController` under `GRIM_SPEC_DEPTH_MODE=pid`).
         // When `chosen == 0`, clear `pending_mtp_draft` so no stale draft corrupts
@@ -1551,13 +1664,34 @@ impl SpeculativeCausalLm {
                 );
             }
             // Target-only window: exactly the plain forward, with no stale
-            // pending draft carried into the probe step.
+            // pending draft carried into the probe step. When the m=n graph
+            // already adopted the session state, eager forwards are invalid —
+            // serve the plain step through the graph (padded M=1 replay).
             *self
                 .pending_mtp_draft
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             session.set_last_accepted_tokens(1);
             session.set_emitted_token_ids(Vec::new());
+            {
+                let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                if g_guard.is_some() {
+                    let tok = input_ids
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.last().copied())
+                        .map(|f| f as u32)
+                        .unwrap_or(0);
+                    let pos = positions
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.last().copied())
+                        .unwrap_or(0.0) as u32;
+                    if let Ok(Some(t)) = mtp.forward_m2_graph(&mut g_guard, session, &[tok], pos) {
+                        return Ok(t);
+                    }
+                }
+            }
             return self.target.forward(session, input_ids, positions, adapters);
         }
 
@@ -1565,8 +1699,25 @@ impl SpeculativeCausalLm {
         // and projection-skipped passes take the plain target forward, and prefill immediately
         // seeds `pending_mtp_draft` from the last hidden state so decode step 0 runs on M=2 graph!
         if depth == 0 || context_len != 1 || session.skip_output_projection() {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[mtp-plain] depth={depth} ctx={context_len} skip={} pos={} accepted_last={}",
+                    session.skip_output_projection(),
+                    session.current_pos(),
+                    session.last_accepted_tokens(),
+                );
+            }
             session.set_last_accepted_tokens(1);
-            let out = self.target.forward(session, input_ids, positions, adapters)?;
+            // Decode steps with drafting disabled (chosen_depth == 0) go
+            // through the graph-aware plain step: the m=n graph ADOPTED the
+            // session state, so a bare eager forward would run on empty slots.
+            let t_pf0 = std::time::Instant::now();
+            let out = if context_len == 1 && !session.skip_output_projection() {
+                self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?
+            } else {
+                self.target.forward(session, input_ids, positions, adapters)?
+            };
+            let t_pf_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
             let mtp_1pass = mtp_1pass_enabled();
             if mtp_1pass
                 && depth > 0
@@ -1587,6 +1738,13 @@ impl SpeculativeCausalLm {
                         .pending_mtp_draft
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(first_draft);
+                }
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!(
+                        "[mtp-seed] prefill seed draft {:.2}ms (target prefill {:.2}ms)",
+                        t_draft.elapsed().as_secs_f64() * 1000.0,
+                        t_pf_ms
+                    );
                 }
             }
             return Ok(out);
@@ -1611,7 +1769,14 @@ impl SpeculativeCausalLm {
         // missing MTP draft. It has no draft-head logits, so it is greedy-only.
         let mut suffix_cost_ms = 0.0f64;
         let mut used_suffix = false;
-        if pending_draft.is_none() && session.sampling_greedy() {
+        if matches!(
+            hooks::source::pick(
+                pending_draft.is_some(),
+                session.sampling_greedy(),
+                &Default::default(),
+            ),
+            crate::draft_policy::DraftSource::Suffix
+        ) {
             if let Some((block, cost_ms)) =
                 self.astrum_suffix_draft_for_step(input_ids, context_len, depth.max(1))
             {
@@ -1666,15 +1831,12 @@ impl SpeculativeCausalLm {
             };
             session.set_full_output_logits(prev_full);
             let t_verify_ms = t_verify0.elapsed().as_secs_f64() * 1000.0;
+            ledger.verify_ms = t_verify_ms;
             let chained_tok = mtp.read_chained_draft_token(&mut g_guard);
             drop(g_guard);
             let draft_tokens = vec![chained_tok];
             let vocab_size = *batched_logits.shape().dims().last().unwrap_or(&0);
-            let mut rng = session
-                .request_rng()
-                .cloned()
-                .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
-            let uniforms: Vec<f32> = (0..=verify_len).map(|_| rng.next_f32()).collect();
+            let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
             let greedy = session.sampling_greedy();
             let row0_argmax = if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 grim_models_transformer::Qwen35::argmax_last_logits(
@@ -1685,6 +1847,7 @@ impl SpeculativeCausalLm {
             } else {
                 0
             };
+            let t_accept0 = std::time::Instant::now();
             let verification = self.verify_accepted_count(
                 &batched_logits,
                 &batched_logits,
@@ -1693,7 +1856,6 @@ impl SpeculativeCausalLm {
                 &draft_tokens,
                 verify_len,
                 &uniforms,
-                &mut rng,
                 greedy,
             session.repeat_penalty(),
             &*session,
@@ -1713,7 +1875,10 @@ impl SpeculativeCausalLm {
             }
             self.record_native_outcome(session, accepted_count, verify_len, context_len, false, 0.0);
             let emitted = accepted_count + 1;
+            self.note_step(verify_len, accepted_count, emitted);
             let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
+            ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
+            let t_commit0 = std::time::Instant::now();
             if accepted_count == verify_len {
                 {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
@@ -1752,14 +1917,23 @@ impl SpeculativeCausalLm {
                 let last_abs_pos = (base_pos_rec as usize).saturating_add(accepted_count);
                 let step_input = self.scalar_token_tensor(last_tok);
                 let step_pos = self.scalar_position_tensor(positions, last_abs_pos)?;
+                let t_redraft = std::time::Instant::now();
                 if let Ok(next_draft) = mtp.predict_multi_after_forward(session, &step_input, &step_pos, &emitted_logits) {
                     *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
                 }
+                ledger.draft_ms = t_redraft.elapsed().as_secs_f64() * 1000.0;
             }
+            ledger.commit_ms =
+                (t_commit0.elapsed().as_secs_f64() * 1000.0 - ledger.draft_ms).max(0.0);
             if std::env::var_os("GRIM_MTP_TIMING").is_some() {
                 eprintln!(
                     "[mtp-timing-chained] accepted={accepted_count} verify={t_verify_ms:.2}ms tok={chained_tok}"
                 );
+            }
+            ledger.sync_ms = hooks::ledger::sync_ms(session.device());
+            ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            if ledger_on {
+                hooks::ledger::record(ledger);
             }
             session.set_last_accepted_tokens(emitted);
             return Ok(emitted_logits);
@@ -1815,11 +1989,62 @@ impl SpeculativeCausalLm {
                         mtp.append_replay_record(&mut g_guard, tok, base + 1 + i as u32)?;
                     }
                 }
-                let pre_batch_snapshot = if recurrent && !use_m2_graph {
+                // Commit plane (GRIM_SPEC_COMMIT_PLANE=1): the window writes a
+                // mirror of the ssm/conv state, so a partial accept can advance
+                // the anchor by exactly its accepted rows with the device commit
+                // kernels instead of re-running the window.
+                //
+                // When the plane is armed it replaces the recurrent snapshot on
+                // the success path, and the snapshot costs 17 ms/step (fresh
+                // device buffers per layer per step) versus 0.12 ms for the
+                // plane's mirror copies. So the snapshot is taken only when the
+                // plane cannot run; if an armed plane then commits nothing the
+                // step fails loud instead of rolling back to nothing.
+                let plane_state = session
+                    .model_state()
+                    .and_then(|s| s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>())
+                    .is_some();
+                // The row-wise arms run each row separately and never record
+                // the per-row window inputs the plane's commit kernels read,
+                // so they keep the snapshot path.
+                let rowwise_gdn = [
+                    "GRIM_MTP_ROWWISE_BLOCK",
+                    "GRIM_KDA_STEP_WINDOW",
+                    "GRIM_KDA_ROWWISE_SCAN",
+                    "GRIM_KDA_ROWWISE_CONV",
+                    "GRIM_KDA_ROWWISE_ALPHA",
+                    "GRIM_KDA_ROWWISE_HEAD",
+                ]
+                .iter()
+                .any(|k| {
+                    matches!(
+                        std::env::var(k).as_deref(),
+                        Ok("1" | "true" | "on")
+                    )
+                });
+                let commit_plane = hooks::commit_plane_enabled()
+                    && recurrent
+                    && !use_m2_graph
+                    && plane_state
+                    && !rowwise_gdn;
+                let t_snap0 = std::time::Instant::now();
+                let pre_batch_snapshot = if recurrent && !use_m2_graph && !commit_plane {
                     session.snapshot_recurrent_state()?
                 } else {
                     None
                 };
+                let t_snap_ms = t_snap0.elapsed().as_secs_f64() * 1000.0;
+                let t_plane0 = std::time::Instant::now();
+                if commit_plane {
+                    if let Some(caches) = session.model_state_mut().and_then(|s| {
+                        s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                    }) {
+                        for c in caches.iter_mut() {
+                            c.begin_spec_state()?;
+                        }
+                    }
+                }
+                let t_plane_ms = t_plane0.elapsed().as_secs_f64() * 1000.0;
                 if let Some(kv) = session.kv_mut() {
                     kv.tentative_append(verify_len)?;
                 }
@@ -1828,6 +2053,7 @@ impl SpeculativeCausalLm {
                 let prev_full = session.full_output_logits();
                 session.set_full_output_logits(true);
                 let t_verify0 = std::time::Instant::now();
+                let t_setup_ms = t_verify0.duration_since(step_t0).as_secs_f64() * 1000.0;
                 let batched_res = if verify_len >= 1 {
                     let base_tok = input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32;
                     let base_pos = session.current_pos() as u32;
@@ -1984,7 +2210,8 @@ impl SpeculativeCausalLm {
                             log_verify_path_once(MtpVerifyPath::GraphM1);
                             Ok(t)
                         }
-                    } else {
+                    } else if self.replay_ring.is_some() {
+                    // Only the replay ring needs graph-served state here.
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                     match mtp.forward_m2_graph(&mut g_guard, session, &batch_toks, base_pos) {
                         Ok(Some(t)) => {
@@ -1997,8 +2224,45 @@ impl SpeculativeCausalLm {
                         }
                         Err(e) => Err(e),
                     }
+                    } else {
+                    // The M=2 graph replay is OPT-IN (GRIM_DECODE_GRAPH_M2,
+                    // which sets use_m2_graph): its verify rows are not
+                    // bit-equal to the M=1 decode rows and it silently flips
+                    // greedy tokens. Measured on Qwen3.5-27B-MTP with the
+                    // corrected soak harness: graph replay = 2/2 runs HARD
+                    // divergences, eager = 0 divergences (same accepts).
+                    // See docs/mtp_p2_divergence.md.
+                    log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+                    self.target.forward(session, &batched_input, &batched_positions, adapters)
                     }
                 } else {
+                    // Graph adopted the session state: every trunk verify must
+                    // go through the graph (padded M=1 replay when use_m2_graph
+                    // is off, e.g. replay-ring flush windows).
+                    let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                    if g_guard.is_some() {
+                        let base_tok = batched_input
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .map(|f| f as u32)
+                            .unwrap_or(0);
+                        let base_p = positions
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as u32;
+                        match mtp.forward_m2_graph(&mut g_guard, session, &[base_tok], base_p) {
+                            Ok(Some(t)) => {
+                                log_verify_path_once(MtpVerifyPath::GraphM1);
+                                session.set_full_output_logits(prev_full);
+                                session.set_last_accepted_tokens(1);
+                                session.advance_pos(1);
+                                return Ok(t);
+                            }
+                            _ => {}
+                        }
+                    }
                     log_verify_path_once(MtpVerifyPath::EagerDraftRows);
                     self.target.forward(session, &batched_input, &batched_positions, adapters)
                 };
@@ -2011,17 +2275,25 @@ impl SpeculativeCausalLm {
                         }
                         if let Some(snap) = pre_batch_snapshot {
                             let _ = session.restore_recurrent_state(snap);
+                        } else if commit_plane {
+                            // No snapshot exists when the plane is armed: the
+                            // mirror still holds the pre-window state, so swap
+                            // it back rather than leaving the window's writes.
+                            if let Some(caches) = session.model_state_mut().and_then(|s| {
+                                s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                            }) {
+                                for c in caches.iter_mut() {
+                                    c.end_spec_state(false);
+                                }
+                            }
                         }
                         return Err(e);
                     }
                 };
                 let t_verify_ms = t_verify0.elapsed().as_secs_f64() * 1000.0;
+                ledger.verify_ms = t_verify_ms;
                 let vocab_size = *batched_logits.shape().dims().last().unwrap_or(&0);
-                let mut rng = session
-                    .request_rng()
-                    .cloned()
-                    .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
-                let uniforms: Vec<f32> = (0..=verify_len).map(|_| rng.next_f32()).collect();
+                let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
                 let greedy = session.sampling_greedy();
                 let row0_argmax = if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     grim_models_transformer::Qwen35::argmax_logits_row(
@@ -2033,20 +2305,30 @@ impl SpeculativeCausalLm {
                 } else {
                     0
                 };
-                let verification = self.verify_accepted_count(
-                    &batched_logits,
-                    &draft_block.base_logits,
-                    0,
-                    vocab_size,
-                    &draft_block.tokens[..verify_len],
-                    verify_len,
-                    &uniforms,
-                    &mut rng,
-                    greedy,
-                session.repeat_penalty(),
-                &*session,
-                input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
-                )?;
+                let t_accept0 = std::time::Instant::now();
+                let verification = match hooks::verify::verify_dispatch(&draft_block, greedy) {
+                    hooks::verify::VerifyRoute::Existing => self.verify_accepted_count(
+                        &batched_logits,
+                        &draft_block.base_logits,
+                        0,
+                        vocab_size,
+                        &draft_block.tokens[..verify_len],
+                        verify_len,
+                        &uniforms,
+                        greedy,
+                        session.repeat_penalty(),
+                        &*session,
+                        input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
+                    )?,
+                    hooks::verify::VerifyRoute::PointMass => hooks::verify::point_mass_path(
+                        &batched_logits,
+                        0,
+                        vocab_size,
+                        &draft_block.tokens[..verify_len],
+                        verify_len,
+                        &uniforms,
+                    )?,
+                };
                 let accepted_count = verification.accepted_count;
                 if std::env::var_os("GRIM_M1_DEBUG").is_some() && Self::m1_verify_enabled() {
                     eprintln!(
@@ -2082,6 +2364,13 @@ impl SpeculativeCausalLm {
                             }
                         }
                     }
+                }
+                // The next draft must condition on the token just emitted. In
+                // sampled mode the adapter reads `last_sampled_token` as its
+                // bonus token, and it was stale (the previous step's sample)
+                // because the wrapper only sets it after `forward` returns.
+                if let Some(&last) = verification.emitted_tokens.last() {
+                    session.set_last_sampled_token(Some(last));
                 }
                 session.set_emitted_token_ids(verification.emitted_tokens);
                 if let Some(gate_mtx) = &self.may_verify {
@@ -2133,6 +2422,7 @@ impl SpeculativeCausalLm {
                     suffix_cost_ms,
                 );
                 let emitted = accepted_count + 1;
+                self.note_step(verify_len, accepted_count, emitted);
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     eprintln!(
                         "[mtp-debug-1pass] depth={} drafted={} accepted={} emitted={} greedy={}",
@@ -2141,7 +2431,7 @@ impl SpeculativeCausalLm {
                 }
                 let t_step0 = std::time::Instant::now();
                 let mut t_rb_ms = 0.0f64;
-                let mut t_draft_ms = 0.0f64;
+                let t_draft_ms: f64;
                 let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
@@ -2162,7 +2452,20 @@ impl SpeculativeCausalLm {
                     }
                 }
                 let t_accept_ms = t_step0.elapsed().as_secs_f64() * 1000.0;
+                // The accept stage is the whole host-side accept: verify rows,
+                // bookkeeping and the emitted-row extraction just above.
+                ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
+                let t_commit0 = std::time::Instant::now();
                 if accepted_count == verify_len {
+                    if commit_plane {
+                        if let Some(caches) = session.model_state_mut().and_then(|s| {
+                            s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                        }) {
+                            for c in caches.iter_mut() {
+                                c.end_spec_state(true);
+                            }
+                        }
+                    }
                     // WI-2: full-accept must publish the last emitted token,
                     // otherwise the next window's base is the bonus/row-0
                     // token instead of the accepted draft.
@@ -2208,6 +2511,114 @@ impl SpeculativeCausalLm {
                     t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
                 } else if recurrent {
                     let t_r0 = std::time::Instant::now();
+                    let mut plane_done = false;
+                    if commit_plane {
+                        // Discard the window mirror (live stays the pre-batch
+                        // anchor), then apply exactly base + accepted rows.
+                        let base_p = positions
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as usize;
+                        let win_rows = verify_len + 1;
+                        let mut n_committed = 0usize;
+                        if let Some(caches) = session.model_state_mut().and_then(|s| {
+                            s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                        }) {
+                            for c in caches.iter_mut() {
+                                c.end_spec_state(false);
+                            }
+                            for c in caches.iter() {
+                                let (Some(ssm), Some(conv)) =
+                                    (c.ssm_state_dev.as_ref(), c.conv_state_dev.as_ref())
+                                else {
+                                    continue;
+                                };
+                                let (Some(nkb), Some(vb), Some(db), Some(bb), Some(qb)) = (
+                                    c.nk_win.as_ref(),
+                                    c.v_win.as_ref(),
+                                    c.decay_win.as_ref(),
+                                    c.beta_win.as_ref(),
+                                    c.qkv_win.as_ref(),
+                                ) else {
+                                    continue;
+                                };
+                                let sd = ssm.shape().dims();
+                                let (n_v, hd) = (sd[0], sd[1]);
+                                if hd == 0 {
+                                    continue;
+                                }
+                                let n_k = nkb.shape().elem_count() / (win_rows * hd);
+                                let channels = qb.shape().elem_count() / win_rows;
+                                if channels == 0 {
+                                    continue;
+                                }
+                                let km1 = conv.shape().elem_count() / channels;
+                                let dev = grim_backend_rocm::RocmDevice::shared(
+                                    ssm.device_ordinal() as usize,
+                                );
+                                dev.gdn_commit_ssm_n(
+                                    ssm.as_ref(),
+                                    nkb.as_ref(),
+                                    vb.as_ref(),
+                                    db.as_ref(),
+                                    bb.as_ref(),
+                                    n_v,
+                                    n_k,
+                                    accepted_count + 1,
+                                )?;
+                                dev.gdn_commit_conv_n(
+                                    conv.as_ref(),
+                                    qb.as_ref(),
+                                    channels,
+                                    km1,
+                                    accepted_count + 1,
+                                )?;
+                                n_committed += 1;
+                            }
+                            if n_committed > 0 {
+                                // Every layer's KV cursor, not just the GDN
+                                // ones: attention layers must not keep the
+                                // rejected window rows.
+                                for c in caches.iter_mut() {
+                                    c.current_pos = base_p + 1 + accepted_count;
+                                }
+                            }
+                        }
+                        if n_committed > 0 {
+                            session.set_pos(base_p + 1 + accepted_count);
+                            let kv_before = session.kv_mut().map(|kv| kv.len());
+                            let mut kv_rc = None;
+                            if let Some(kv) = session.kv_mut() {
+                                let want = base_p + 1 + accepted_count;
+                                if kv.len() != want {
+                                    kv_rc = Some(kv.rollback_to(want).is_ok());
+                                }
+                            }
+                            plane_done = true;
+                            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                                eprintln!(
+                                    "[commit-plane] layers={n_committed} rows={} pos={} kv_before={kv_before:?} rollback_ok={kv_rc:?} kv_after={:?}",
+                                    accepted_count + 1,
+                                    base_p + 1 + accepted_count,
+                                    session.kv_mut().map(|kv| kv.len()),
+                                );
+                            }
+                        }
+                    }
+                    if plane_done {
+                        t_rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
+                        t_draft_ms = 0.0;
+                    } else {
+                    if commit_plane {
+                        // The plane was armed (so no snapshot was taken) but
+                        // committed nothing: rolling back is impossible, and
+                        // continuing would silently decode from dirty state.
+                        return Err(Error::Session(
+                            "commit plane armed but no layer committed; cannot roll back the verify window"
+                                .into(),
+                        ));
+                    }
                     if let Some(base_kv_len) = kv_len_before {
                         if let Some(kv) = session.kv_mut() {
                             if kv.len() != base_kv_len {
@@ -2367,13 +2778,63 @@ impl SpeculativeCausalLm {
                         *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
                     }
                     t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
-                } else if let Some(kv) = session.kv_mut() {
-                    kv.commit(accepted_count)?;
+                    }
+                } else {
+                    if let Some(kv) = session.kv_mut() {
+                        kv.commit(accepted_count)?;
+                    }
+                    // Base position = first row of the verify block (the anchor token's
+                    // position); `positions.last()` is the last DRAFT row, not the base.
+                    let base_last_pos = positions
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0.0) as usize;
+                    // Roll back session logical position so rejected draft tokens do not
+                    // advance `current_pos` past `base_pos + 1 + accepted_count`.
+                    session.set_pos(base_last_pos.saturating_add(1 + accepted_count));
+                    // Immediately re-draft from the accepted suffix so non-recurrent
+                    // MTP models (e.g. Inkling2Loop DFlare) stay in 1-pass batched
+                    // verify instead of dropping to a wasted M=1 base step.
+                    let t_d0 = std::time::Instant::now();
+                    let last_tok = if accepted_count > 0 {
+                        draft_block.tokens[accepted_count - 1]
+                    } else {
+                        input_ids
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as u32
+                    };
+                    let last_abs_pos = base_last_pos.saturating_add(accepted_count);
+                    if let Ok(last_pos_t) = self.scalar_position_tensor(positions, last_abs_pos) {
+                        let last_in_t = self.scalar_token_tensor(last_tok);
+                        if let Ok(next_draft) = mtp.predict_multi_after_forward(
+                            session,
+                            &last_in_t,
+                            &last_pos_t,
+                            &emitted_logits,
+                        ) {
+                            *self
+                                .pending_mtp_draft
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
+                        }
+                    }
+                    t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
                 }
+                ledger.draft_ms = t_draft_ms;
+                ledger.commit_ms =
+                    (t_commit0.elapsed().as_secs_f64() * 1000.0 - t_draft_ms).max(0.0);
                 if std::env::var_os("GRIM_MTP_TIMING").is_some() {
                     eprintln!(
-                        "[mtp-timing] accepted={accepted_count} verify_after_match={t_verify_ms:.2}ms extract={t_accept_ms:.2}ms rollback={t_rb_ms:.2}ms draft={t_draft_ms:.2}ms"
+                        "[mtp-timing] accepted={accepted_count} setup={t_setup_ms:.2}ms (snap={t_snap_ms:.2} plane_begin={t_plane_ms:.2}) verify={t_verify_ms:.2}ms extract={t_accept_ms:.2}ms rollback={t_rb_ms:.2}ms draft={t_draft_ms:.2}ms wall={:.2}ms", step_t0.elapsed().as_secs_f64()*1000.0
                     );
+                }
+                ledger.sync_ms = hooks::ledger::sync_ms(session.device());
+                ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                if ledger_on {
+                    hooks::ledger::record(ledger);
                 }
                 session.set_last_accepted_tokens(emitted);
                 return Ok(emitted_logits);
@@ -2390,7 +2851,17 @@ impl SpeculativeCausalLm {
         // subsequent 1-pass verify steps run at batch=2 (and rejections roll back in-place).
         let prev_full_logits = session.full_output_logits();
         session.set_full_output_logits(false);
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[base-in] session_pos={} kv_len={:?} positions={:?}",
+                session.current_pos(),
+                session.kv_cache().map(|k| k.len()),
+                positions.to_vec_f32().ok(),
+            );
+        }
+        let t_base0 = std::time::Instant::now();
         let base_logits_full = self.target.forward(session, input_ids, positions, adapters)?;
+        ledger.base_ms = t_base0.elapsed().as_secs_f64() * 1000.0;
         session.set_full_output_logits(prev_full_logits);
 
         let kv_len_after_base = session.kv_mut().map(|kv| kv.len());
@@ -2443,6 +2914,7 @@ impl SpeculativeCausalLm {
         let t_draft = std::time::Instant::now();
         let mut draft_block =
             mtp.predict_multi_after_forward(session, input_ids, positions, &base_logits_full)?;
+        ledger.draft_ms = t_draft.elapsed().as_secs_f64() * 1000.0;
         *self
             .astum_last_draft_ms
             .lock()
@@ -2454,10 +2926,12 @@ impl SpeculativeCausalLm {
         if verify_len > 0 && mtp_1pass {
             *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(draft_block);
             session.set_last_accepted_tokens(1);
-            return Ok(grim_backend_cpu::cpu_tensor(
+            let out = grim_backend_cpu::cpu_tensor(
                 base_last,
                 grim_tensor::Shape::new(vec![1, vocab_size]),
-            ));
+            );
+            Self::publish_penalized_emit(session, &out)?;
+            return Ok(out);
         }
 
         // Helper: emit only the base row. Recurrent case must restore to post-base snapshot so
@@ -2475,10 +2949,12 @@ impl SpeculativeCausalLm {
                 session.set_last_hidden_state(h);
             }
             session.set_last_accepted_tokens(1);
-            return Ok(grim_backend_cpu::cpu_tensor(
+            let out = grim_backend_cpu::cpu_tensor(
                 base_last,
                 grim_tensor::Shape::new(vec![1, vocab_size]),
-            ));
+            );
+            Self::publish_penalized_emit(session, &out)?;
+            return Ok(out);
         }
 
         // 3. Tentative append draft slots and verify ONLY draft tokens (never the base token).
@@ -2503,7 +2979,9 @@ impl SpeculativeCausalLm {
         session.set_full_output_logits(true);
         tr_stage("verify: forward start");
         log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+        let t_ver0 = std::time::Instant::now();
         let verify_forward = self.target.forward(session, &draft_input, &draft_positions, adapters);
+        ledger.verify_ms = t_ver0.elapsed().as_secs_f64() * 1000.0;
         tr_stage("verify: forward done");
         session.set_full_output_logits(prev_full2);
         let verify_logits = match verify_forward {
@@ -2526,28 +3004,36 @@ impl SpeculativeCausalLm {
         // 4. Combine [L0 = base_last; verify rows] so row 0 predicts first emitted token and
         // row 1+i predicts token after draft i (context_len=1 for verification/extraction).
         tr_stage("verify: accept-count start");
+        let t_accept0 = std::time::Instant::now();
         let combined = self.prepend_base_row(&base_last, &verify_logits, vocab_size, verify_len)?;
 
-        let mut rng = session
-            .request_rng()
-            .cloned()
-            .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
-        let uniforms: Vec<f32> = (0..=verify_len).map(|_| rng.next_f32()).collect();
+        let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
         let greedy = session.sampling_greedy();
-        let verification = self.verify_accepted_count(
-            &combined,
-            &draft_block.base_logits,
-            0, // combined row 0 is the base row
-            vocab_size,
-            &draft_block.tokens[..verify_len],
-            verify_len,
-            &uniforms,
-            &mut rng,
-            greedy,
-        session.repeat_penalty(),
-        &*session,
-        input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
-        )?;
+        let verification = match hooks::verify::verify_dispatch(&draft_block, greedy) {
+            hooks::verify::VerifyRoute::Existing => self.verify_accepted_count(
+                &combined,
+                &draft_block.base_logits,
+                0, // combined row 0 is the base row
+                vocab_size,
+                &draft_block.tokens[..verify_len],
+                verify_len,
+                &uniforms,
+                greedy,
+                session.repeat_penalty(),
+                &*session,
+                input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
+            )?,
+            hooks::verify::VerifyRoute::PointMass => hooks::verify::point_mass_path(
+                &combined,
+                0,
+                vocab_size,
+                &draft_block.tokens[..verify_len],
+                verify_len,
+                &uniforms,
+            )?,
+        };
+        ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
+        let t_commit0 = std::time::Instant::now();
         let mut accepted_count = verification.accepted_count;
         let mut emitted_tokens = verification.emitted_tokens;
         // Debug/measurement hooks for M2/M3 gate closure.
@@ -2583,6 +3069,7 @@ impl SpeculativeCausalLm {
         self.record_native_outcome(session, accepted_count, verify_len, context_len, false, 0.0);
 
         let emitted = accepted_count + 1;
+        self.note_step(verify_len, accepted_count, emitted);
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             eprintln!(
                 "[mtp-debug] depth={} drafted={} accepted={} emitted={} greedy={} recurrent={} replay={}",
@@ -2653,6 +3140,12 @@ impl SpeculativeCausalLm {
             }
         }
 
+        ledger.commit_ms = t_commit0.elapsed().as_secs_f64() * 1000.0;
+        ledger.sync_ms = hooks::ledger::sync_ms(session.device());
+        ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+        if ledger_on {
+            hooks::ledger::record(ledger);
+        }
         session.set_last_accepted_tokens(emitted);
         tr_stage("emit: extract start");
         let accepted_logits = self.extract_emitted_logits(&combined, emitted, vocab_size, 1)?;
@@ -2796,6 +3289,10 @@ impl CausalLm for SpeculativeCausalLm {
 
     fn has_recurrent_state(&self) -> bool {
         self.target.has_recurrent_state()
+    }
+
+    fn spec_stats(&self) -> Option<grim_core::spec_stats::SpecStats> {
+        Some(*self.spec_stats.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn prepare_session(&self, session: &mut dyn SessionT) {
@@ -3239,7 +3736,7 @@ mod tests {
             for row in 0..block_len {
                 logits[row * vocab + 7] = 10.0; // one-hot on the drafted token
             }
-            Ok(DraftBlock {
+            Ok(DraftBlock { point_mass: false,
                 tokens: vec![7u32; block_len],
                 base_logits: grim_backend_cpu::cpu_tensor(
                     logits,
@@ -3332,7 +3829,7 @@ mod tests {
             _context: &Tensor,
             _block_len: usize,
         ) -> Result<crate::draft_backbone::DraftBlock> {
-            Ok(crate::draft_backbone::DraftBlock {
+            Ok(crate::draft_backbone::DraftBlock { point_mass: false,
                 tokens: Vec::new(),
                 base_logits: grim_backend_cpu::cpu_tensor(
                     vec![0.0f32; self.vocab],
@@ -3479,7 +3976,6 @@ mod tests {
                 }
             }
             let uniforms: Vec<f32> = (0..2).map(|_| rng.next_f32()).collect();
-            let mut clone = rng.clone();
             let outcome = wrapper
                 .verify_accepted_count(
                     &target,
@@ -3489,7 +3985,6 @@ mod tests {
                     &[draft_tok],
                     1,
                     &uniforms,
-                    &mut clone,
                     false,
                     1.0,
                     &Inner::new(grim_tensor::Device::Cpu),
@@ -3517,7 +4012,6 @@ mod tests {
         let target = stacked_rows(&[logits_from_probs(&p), logits_from_probs(&p)]);
         let draft = logits_from_probs(&q);
         let wrapper = tiny_wrapper();
-        let mut rng = grim_core::rng::SimpleRng::new(42);
         let accepted = wrapper
             .verify_accepted_count(
                 &target,
@@ -3527,7 +4021,6 @@ mod tests {
                 &[3],
                 1,
                 &[0.0, 0.999],
-                &mut rng,
                 false,
                 1.0,
                 &Inner::new(grim_tensor::Device::Cpu),
@@ -3548,7 +4041,6 @@ mod tests {
                 &[3],
                 1,
                 &[0.999, 0.0],
-                &mut rng,
                 false,
                 1.0,
                 &Inner::new(grim_tensor::Device::Cpu),
@@ -3561,11 +4053,32 @@ mod tests {
     }
 
     #[test]
+    fn verify_uniforms_advance_the_session_rng() {
+        // A seeded request reproduces, but each draw must advance the RNG:
+        // repeated uniforms across steps bias sampled acceptance.
+        let mut a = Inner::new(grim_tensor::Device::Cpu);
+        a.request_rng = Some(grim_core::rng::SimpleRng::new(7));
+        let first = draw_verify_uniforms(&mut a, 4);
+        let second = draw_verify_uniforms(&mut a, 4);
+        assert_ne!(first, second, "each step must advance the request RNG");
+        // Same seed, same sequence.
+        let mut b = Inner::new(grim_tensor::Device::Cpu);
+        b.request_rng = Some(grim_core::rng::SimpleRng::new(7));
+        assert_eq!(draw_verify_uniforms(&mut b, 4), first);
+        // No request RNG: fixed fallback, still deterministic.
+        let mut c = Inner::new(grim_tensor::Device::Cpu);
+        assert_eq!(
+            draw_verify_uniforms(&mut c, 4),
+            draw_verify_uniforms(&mut c, 4)
+        );
+    }
+
+    #[test]
     fn tree_ranking_selects_highest_mass_path() {
         // Position 0 favours token 0, position 1 favours token 1; the
         // best-scoring path is [0, 1], not the placeholder draft [2, 2].
         let logits = [3.0f32, 0.0, 0.0, 0.0, 3.0, 0.0];
-        let mut block = DraftBlock {
+        let mut block = DraftBlock { point_mass: false,
             tokens: vec![2, 2],
             base_logits: grim_backend_cpu::cpu_tensor(logits.to_vec(), Shape::new(vec![2, 3])),
             confidence: vec![],
@@ -3574,12 +4087,272 @@ mod tests {
         assert_eq!(block.tokens, vec![0, 1]);
         assert_eq!(block.confidence.len(), 2);
 
-        let mut untouched = DraftBlock {
+        let mut untouched = DraftBlock { point_mass: false,
             tokens: vec![2, 2],
             base_logits: grim_backend_cpu::cpu_tensor(logits.to_vec(), Shape::new(vec![2, 3])),
             confidence: vec![],
         };
         assert!(!SpeculativeCausalLm::apply_tree_ranking(&mut untouched, 2, false));
         assert_eq!(untouched.tokens, vec![2, 2]);
+    }
+
+    // ── Stage 0.1: wrapper-level stream gate ─────────────────────────────────
+    //
+    // The wrapper must emit exactly the plain-decode token stream no matter what
+    // the draft does (accepted or rejected). The mock target's row j argmax is
+    // `(tok_j + pos_j) % vocab`, so a wrong token OR position shows up as a
+    // different stream; the mock MTP drafts the perfect token (offset 0) or a
+    // deliberately wrong one (offset 3).
+
+    const GATE_VOCAB: usize = 8;
+    const GATE_HIDDEN: usize = 16;
+
+    fn gate_cfg() -> grim_models_transformer::LlamaConfig {
+        grim_models_transformer::LlamaConfig {
+            vocab_size: GATE_VOCAB,
+            hidden_size: GATE_HIDDEN,
+            num_heads: 2,
+            num_kv_heads: 2,
+            head_dim: 8,
+            intermediate_size: 32,
+            num_layers: 1,
+            rope_theta: 10000.0,
+            max_seq_len: 256,
+            rms_norm_eps: 1e-5,
+            partial_rotary_factor: 1.0,
+            yarn: None,
+            ..Default::default()
+        }
+    }
+
+    fn flat_t(vals: &[f32]) -> Tensor {
+        grim_backend_cpu::cpu_tensor(vals.to_vec(), Shape::new(vec![vals.len()]))
+    }
+
+    fn argmax_row(row: &[f32]) -> u32 {
+        let mut best = 0usize;
+        for (i, &v) in row.iter().enumerate() {
+            if v > row[best] {
+                best = i;
+            }
+        }
+        best as u32
+    }
+
+    /// Deterministic target: row j's argmax is `(tok_j + pos_j) % vocab`.
+    /// Doubles as the mock MTP (it drafts the argmax of the base row, plus
+    /// `draft_offset`).
+    struct PosModel {
+        cfg: grim_models_transformer::LlamaConfig,
+        device: Device,
+        draft_offset: usize,
+    }
+
+    impl PosModel {
+        fn new(cfg: grim_models_transformer::LlamaConfig, draft_offset: usize) -> Self {
+            Self { cfg, device: Device::Cpu, draft_offset }
+        }
+    }
+
+    impl Model for PosModel {
+        fn config(&self) -> &dyn ModelConfig {
+            &self.cfg
+        }
+        fn device(&self) -> &Device {
+            &self.device
+        }
+        fn param_arith(&self) -> ArithType {
+            ArithType::F32
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl CausalLm for PosModel {
+        fn new_session(&self) -> Box<dyn SessionT> {
+            Box::new(Inner::new(self.device.clone()))
+        }
+        fn forward(
+            &self,
+            session: &mut dyn SessionT,
+            input_ids: &Tensor,
+            positions: &Tensor,
+            _adapters: &[AdapterHandle],
+        ) -> Result<Tensor> {
+            let toks = input_ids.to_vec_f32()?;
+            let pos = positions.to_vec_f32()?;
+            let v = self.cfg.vocab_size;
+            let mut rows = vec![0.0f32; toks.len() * v];
+            for j in 0..toks.len() {
+                let next = ((toks[j] as usize) + (pos.get(j).copied().unwrap_or(0.0) as usize)) % v;
+                rows[j * v + next] = 1.0;
+            }
+            session.set_last_hidden_state(grim_backend_cpu::cpu_tensor(
+                vec![0.5f32; toks.len() * self.cfg.hidden_size],
+                Shape::new(vec![1, toks.len(), self.cfg.hidden_size]),
+            ));
+            // Same position contract as Qwen35::forward: the mirror advances
+            // by the number of processed tokens, after the rows are computed.
+            session.advance_pos(toks.len());
+            Ok(grim_backend_cpu::cpu_tensor(rows, Shape::new(vec![toks.len(), v])))
+        }
+    }
+
+    impl crate::native_mtp::NativeMtp for PosModel {
+        fn as_causal_lm(&self) -> &dyn CausalLm {
+            self
+        }
+        fn mtp_depth(&self) -> usize {
+            1
+        }
+        fn predict_multi(
+            &self,
+            _session: &mut dyn SessionT,
+            _input_ids: &Tensor,
+            _positions: &Tensor,
+        ) -> Result<DraftBlock> {
+            Err(Error::Unimplemented("mock mtp: predict_multi".into()))
+        }
+        fn predict_multi_after_forward(
+            &self,
+            _session: &mut dyn SessionT,
+            _input_ids: &Tensor,
+            _positions: &Tensor,
+            base_logits: &Tensor,
+        ) -> Result<DraftBlock> {
+            let v = self.cfg.vocab_size;
+            let flat = base_logits.to_vec_f32()?;
+            let last = &flat[flat.len().saturating_sub(v)..];
+            let tok = ((argmax_row(last) as usize + self.draft_offset) % v) as u32;
+            Ok(DraftBlock {
+                tokens: vec![tok],
+                base_logits: grim_backend_cpu::cpu_tensor(vec![0.0; v], Shape::new(vec![1, v])),
+                confidence: vec![1.0],
+                point_mass: true,
+            })
+        }
+    }
+
+    /// Greedy decode `n` tokens, consuming `last_accepted_tokens` logits rows
+    /// per forward (the wrapper's emission contract).
+    fn decode_stream(model: &dyn CausalLm, n: usize) -> Vec<u32> {
+        let mut session = model.new_session();
+        session.set_sampling_greedy(true);
+        let mut toks = vec![1u32];
+        let mut pos = 0u32;
+        while toks.len() < n {
+            let t = *toks.last().unwrap();
+            let out = model
+                .forward(&mut *session, &flat_t(&[t as f32]), &flat_t(&[pos as f32]), &[])
+                .expect("forward");
+            let flat = out.to_vec_f32().expect("read");
+            let rows = flat.len() / GATE_VOCAB;
+            let n_new = session.last_accepted_tokens().max(1);
+            for j in 0..n_new {
+                if toks.len() >= n {
+                    break;
+                }
+                let row = if j < rows {
+                    &flat[j * GATE_VOCAB..(j + 1) * GATE_VOCAB]
+                } else {
+                    &flat[flat.len() - GATE_VOCAB..]
+                };
+                toks.push(argmax_row(row));
+            }
+            pos += n_new as u32;
+        }
+        toks
+    }
+
+    /// A plain step served by the wrapper must emit the PENALISED argmax: the
+    /// harness skips its host penalty for any model with spec stats. Raw
+    /// winner is token 3 (10.0) but token 3 is in history; rp=2.0 puts it at
+    /// 5.0, below token 7 (9.5). Mutation: drop the penalty -> emits 3 -> RED.
+    #[test]
+    fn plain_step_penalizes_its_emitted_row() {
+        let mut s = Inner::new(grim_tensor::Device::Cpu);
+        s.set_sampling_greedy(true);
+        s.set_repeat_penalty(2.0);
+        s.push_generated(3);
+        let mut row = vec![0.0f32; 16];
+        row[3] = 10.0;
+        row[7] = 9.5;
+        let t = grim_backend_cpu::cpu_tensor(row, Shape::new(vec![1, 16]));
+        SpeculativeCausalLm::publish_penalized_emit(&mut s, &t).unwrap();
+        assert_eq!(s.emitted_token_ids(), &[7]);
+        // rp = 1 leaves the raw winner alone (and publishes nothing).
+        s.set_repeat_penalty(1.0);
+        SpeculativeCausalLm::publish_penalized_emit(&mut s, &t).unwrap();
+        assert_eq!(s.emitted_token_ids(), &[7], "no new emission at rp=1");
+    }
+
+    #[test]
+    fn mtp_stream_equals_plain_stream_for_good_and_bad_drafts() {
+        for offset in [0usize, 3] {
+            let cfg = gate_cfg();
+            let plain = PosModel::new(cfg.clone(), 0);
+            let want = decode_stream(&plain, 16);
+            let mtp: Arc<dyn crate::native_mtp::NativeMtp> =
+                Arc::new(PosModel::new(cfg.clone(), offset));
+            let wrapper =
+                SpeculativeCausalLm::with_native_mtp(Box::new(PosModel::new(cfg, offset)), mtp);
+            let got = decode_stream(&wrapper, 16);
+            assert_eq!(got, want, "offset {offset}: wrapper stream != plain stream");
+        }
+    }
+
+    /// The depth authority may choose 0 mid-run (adaptive bandit). That step is
+    /// a PLAIN forward: it emits one row and must publish 1, not the previous
+    /// verify count. Measured on the 27B: a stale count made the caller consume
+    /// two rows from a one-row tensor, duplicating a token (hard divergence).
+    /// Mutation: drop the `set_last_accepted_tokens(1)` in
+    /// `plain_step_after_draft_disable` -> the last assert reads 2 -> RED.
+    #[test]
+    fn depth_zero_plain_step_publishes_one_emitted_row() {
+        use crate::{AdaptiveDepthBandit, AdaptiveDepthConfig};
+        let cfg = gate_cfg();
+        let mtp: Arc<dyn crate::native_mtp::NativeMtp> = Arc::new(PosModel::new(cfg.clone(), 0));
+        let wrapper = SpeculativeCausalLm::with_native_mtp(Box::new(PosModel::new(cfg, 0)), mtp);
+        let mut session = wrapper.new_session();
+        session.set_sampling_greedy(true);
+        // Pin the authority to depth 1 for the first two steps (no exploration).
+        {
+            let mut ctrl = wrapper.depth_tuner.lock().unwrap_or_else(|e| e.into_inner());
+            *ctrl = DepthController::Adaptive(AdaptiveDepthBandit::new(AdaptiveDepthConfig {
+                min_depth: 1,
+                explore_interval: 0,
+                ..AdaptiveDepthConfig::default()
+            }));
+        }
+        // Step 1: base forward, seeds the draft. Step 2: full-accept window
+        // (2 rows, accepted 1) so the verify count is 2 going into step 3.
+        // The mock target is (tok + pos) % vocab and drafts its row-0 argmax:
+        // feeding 0 at pos 1 makes row 0 predict 1, which is the seeded draft.
+        wrapper.forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[0.0]), &[]).expect("step 1");
+        let out = wrapper.forward(&mut *session, &flat_t(&[0.0]), &flat_t(&[1.0]), &[]).expect("step 2");
+        assert_eq!(out.shape().dims()[0], 2, "verify step emits two rows");
+        assert_eq!(session.last_accepted_tokens(), 2, "verify step emits two rows");
+        // Force the authority to choose depth 0 for the next step.
+        {
+            let mut ctrl = wrapper.depth_tuner.lock().unwrap_or_else(|e| e.into_inner());
+            *ctrl = DepthController::Adaptive(AdaptiveDepthBandit::new(AdaptiveDepthConfig {
+                window: 8,
+                explore_interval: 0,
+                hysteresis: 0.0,
+                ..AdaptiveDepthConfig::default()
+            }));
+            for _ in 0..8 {
+                ctrl.record(1, 0, 14.0);
+            }
+            assert_eq!(ctrl.choose(1), 0, "sustained rejection must choose depth 0");
+        }
+        let out = wrapper.forward(&mut *session, &flat_t(&[3.0]), &flat_t(&[2.0]), &[]).expect("step 3");
+        assert_eq!(out.shape().dims()[0], 1, "a plain step returns one row");
+        assert_eq!(
+            session.last_accepted_tokens(),
+            1,
+            "plain step must publish ONE emitted row, not the stale verify count"
+        );
     }
 }

@@ -154,6 +154,58 @@ fn split_qkv(qkv: &[f32], rows: usize, e: usize) -> (Vec<f32>, Vec<f32>, Vec<f32
     (q, k, v)
 }
 
+/// Resamples the learned `[grid, grid, e]` position table to a `px x py` grid
+/// with bilinear align-corners interpolation, in the flat `[e, px, py]`
+/// channel-major layout (`buf[c*px*py + x*py + y]`).
+///
+/// At `px == py == grid` the interpolation is the identity (`fy = y, ty = 0`),
+/// so no separate short-circuit is needed - the one the reference has was
+/// silently wrong here (it copied `grid` of `grid * grid` rows).
+fn resample_position_rows(
+    position_embd: &[f32],
+    e: usize,
+    grid: usize,
+    px: usize,
+    py: usize,
+) -> Vec<f32> {
+    let mut buf = vec![0.0f32; e * px * py];
+    // The reference short-circuits when the grid matches, but its bilinear path
+    // is exact there (fy = y, ty = 0), so one path serves both. The old
+    // short-circuit copied only `grid` of `grid * grid` rows.
+    // Bilinear with align-corners (clip.cpp:325-329): corner sample positions
+    // map to source indices 0 and grid-1 exactly.
+    for y in 0..py {
+                let fy = if py == 1 {
+                    0.0
+                } else {
+                    y as f32 * (grid - 1) as f32 / (py - 1) as f32
+                };
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(grid - 1);
+                let ty = fy - y0 as f32;
+                for x in 0..px {
+                    let fx = if px == 1 {
+                        0.0
+                    } else {
+                        x as f32 * (grid - 1) as f32 / (px - 1) as f32
+                    };
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(grid - 1);
+                    let tx = fx - x0 as f32;
+                    for c in 0..e {
+                        let v00 = position_embd[(y0 * grid + x0) * e + c];
+                        let v01 = position_embd[(y0 * grid + x1) * e + c];
+                        let v10 = position_embd[(y1 * grid + x0) * e + c];
+                        let v11 = position_embd[(y1 * grid + x1) * e + c];
+                        let top = v00 + (v01 - v00) * tx;
+                        let bot = v10 + (v11 - v10) * tx;
+                        buf[c * px * py + x * py + y] = top + (bot - top) * ty;
+                    }
+                }
+            }
+    buf
+}
+
 impl Qwen3VlClip {
     /// Encode an already-normalised image into `projection_dim`-wide embeddings.
     ///
@@ -341,53 +393,11 @@ impl Qwen3VlClip {
     /// Returns the same flat `[px*py, e]` layout as [`spatial_merge`].
     fn position_rows(&self, px: usize, py: usize) -> Vec<f32> {
         let e = self.cfg.embedding_length;
-        let grid = self.position_grid;
-        let mut buf = vec![0.0f32; e * px * py];
-
-        if px == grid && py == grid {
-            // `resize_position_embeddings` returns the table unchanged when the
-            // image grid already matches (clip.cpp:321-323). Still passed through
-            // the merge chain, because the reference adds the MERGED layout.
-            for r in 0..grid {
-                for c in 0..e {
-                    buf[c * grid * grid + r] = self.position_embd[r * e + c];
-                }
-            }
-        } else {
-            // Otherwise bilinear with align-corners (clip.cpp:325-329): corner
-            // sample positions map to source indices 0 and grid-1 exactly.
-            for y in 0..py {
-                let fy = if py == 1 {
-                    0.0
-                } else {
-                    y as f32 * (grid - 1) as f32 / (py - 1) as f32
-                };
-                let y0 = fy.floor() as usize;
-                let y1 = (y0 + 1).min(grid - 1);
-                let ty = fy - y0 as f32;
-                for x in 0..px {
-                    let fx = if px == 1 {
-                        0.0
-                    } else {
-                        x as f32 * (grid - 1) as f32 / (px - 1) as f32
-                    };
-                    let x0 = fx.floor() as usize;
-                    let x1 = (x0 + 1).min(grid - 1);
-                    let tx = fx - x0 as f32;
-                    for c in 0..e {
-                        let v00 = self.position_embd[(y0 * grid + x0) * e + c];
-                        let v01 = self.position_embd[(y0 * grid + x1) * e + c];
-                        let v10 = self.position_embd[(y1 * grid + x0) * e + c];
-                        let v11 = self.position_embd[(y1 * grid + x1) * e + c];
-                        let top = v00 + (v01 - v00) * tx;
-                        let bot = v10 + (v11 - v10) * tx;
-                        buf[c * px * py + x * py + y] = top + (bot - top) * ty;
-                    }
-                }
-            }
-        }
+        let buf = resample_position_rows(&self.position_embd, e, self.position_grid, px, py);
         spatial_merge(&buf, e, px, py)
     }
+
+
 
     /// Vision M-RoPE over the per-token position ids.
     ///
@@ -537,4 +547,41 @@ fn spatial_merge(buf: &[f32], e: usize, px: usize, py: usize) -> Vec<f32> {
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod position_resample_tests {
+    use super::*;
+
+    #[test]
+    fn native_grid_resamples_to_the_table_exactly() {
+        // At px == py == grid the bilinear path must be the identity: this is
+        // the case the removed short-circuit corrupted (it copied only `grid`
+        // of `grid * grid` rows).
+        let (e, grid) = (3usize, 8usize);
+        let table: Vec<f32> = (0..grid * grid * e).map(|i| i as f32 * 0.01).collect();
+        let got = resample_position_rows(&table, e, grid, grid, grid);
+        assert_eq!(got.len(), e * grid * grid);
+        for c in 0..e {
+            for y in 0..grid {
+                for x in 0..grid {
+                    // channel-major output: [c, x, y]
+                    let g = got[c * grid * grid + x * grid + y];
+                    let w = table[(y * grid + x) * e + c];
+                    assert!((g - w).abs() < 1e-5, "c={c} y={y} x={x}: {g} vs {w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn downscaling_reads_every_source_row() {
+        // A 2x downsample must read the far rows, not just row 0.
+        let (e, grid) = (1usize, 4usize);
+        let table: Vec<f32> = (0..grid * grid).map(|i| i as f32).collect();
+        let got = resample_position_rows(&table, e, grid, 2, 2);
+        assert_eq!(got.len(), 4);
+        assert!((got[0] - 0.0).abs() < 1e-6);
+        assert!((got[3] - 15.0).abs() < 1e-6, "bottom-right corner: {}", got[3]);
+    }
 }

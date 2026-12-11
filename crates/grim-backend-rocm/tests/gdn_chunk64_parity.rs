@@ -1,10 +1,17 @@
-//! Phase 0 live GPU0 parity test: `v5_chunk64` (`grim_gdn_chunk64_*`) vs `v3_reg128`.
+//! Live GPU0 parity test: `v5_chunk64` (`grim_gdn_chunk64_*`) vs an independent
+//! FP32 sequential CPU reference.
 //!
 //! Verifies:
 //! 1. `hiprtc` compiles all three `grim_gdn_chunk64_*` kernels cleanly on RDNA (`<= 64 KiB` LDS).
-//! 2. `v5_chunk64` matches `v3_reg128` within `1e-4` max abs diff on both output `out` and
-//!    final recurrent state `S` across exact-multiple (`64, 128, 192`) and non-multiple (`513`)
-//!    sequence lengths at real Qwen3.8-27B geometry (`nv=48, nk=16, head_dim=128`).
+//! 2. `v5_chunk64` matches the sequential reference within `2e-3` on output `out` and
+//!    `1e-4` on the final recurrent state `S` across exact-multiple (`64, 128, 192`) and
+//!    non-multiple (`513`) sequence lengths at real Qwen3.8-27B geometry
+//!    (`nv=48, nk=16, head_dim=128`).
+//!
+//! A v5-vs-v3 comparison cannot run inside one process: the v3 override is
+//! `GRIM_GDN_DEBUG`, cached in a `OnceLock` at first use. The v3 control lives in
+//! `kda_scan_chunked_parity.rs` as an ignored gate launched with
+//! `GRIM_GDN_DEBUG=force_v3`.
 
 use grim_backend_rocm::{RocmDevice, RocmStorage};
 use grim_tensor::{CoreTensorOps, DType, MemoryOps, RecurrentOps, Shape};
@@ -133,7 +140,7 @@ fn cpu_gdn_reference(
 }
 
 #[test]
-fn gdn_chunk64_matches_v3_reg128_on_gpu0() {
+fn gdn_chunk64_matches_sequential_oracle_on_gpu0() {
     let dev = RocmDevice::shared(0);
     let nv = 48usize;
     let nk = 16usize;
@@ -181,9 +188,6 @@ fn gdn_chunk64_matches_v3_reg128_on_gpu0() {
             .from_cpu(&z_h, &Shape::new(vec![seq_len, val_dim]), DType::F32)
             .unwrap();
         let s_v5 = dev
-            .from_cpu(&s0_h, &Shape::new(vec![nv, hd, hd]), DType::F32)
-            .unwrap();
-        let s_v3 = dev
             .from_cpu(&s0_h, &Shape::new(vec![nv, hd, hd]), DType::F32)
             .unwrap();
 
@@ -242,7 +246,6 @@ fn gdn_chunk64_matches_v3_reg128_on_gpu0() {
             s_diff < 1e-4,
             "seq_len={seq_len}: state_max_diff={s_diff} >= 1e-4"
         );
-        let _ = s_v3;
     }
 }
 

@@ -13,11 +13,13 @@ pub mod qwen35_mtp_adapter;
 pub mod mamba_speculative;
 pub mod markov_head;
 pub mod may_verify;
+mod inkling2_mtp_adapter;
 pub mod mtp_provider_adapter;
 pub mod native_mtp;
 pub mod draft_policy;
 pub mod replay_state;
 pub mod draft_tree;
+pub mod hooks;
 pub mod speculative_wrapper;
 pub mod suffix_drafter;
 
@@ -35,6 +37,7 @@ pub use depth_tuner::{
 };
 pub use draft_policy::{draft_policy_enabled, DraftPolicy, DraftSource};
 pub use may_verify::{spec_may_verify_enabled, FallbackConfig, MayVerifyGate, SpecFallback};
+pub use inkling2_mtp_adapter::{inkling2_graph_mtp_active, Inkling2MtpGraphAdapter};
 pub use mtp_provider_adapter::MtpProviderAdapter;
 pub use distill::{compress_distill_report, train_speculative_draft};
 pub use draft_backbone::{DraftBackbone, DraftBlock};

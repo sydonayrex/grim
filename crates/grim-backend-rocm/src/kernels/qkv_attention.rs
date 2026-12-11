@@ -791,6 +791,10 @@ void grim_qkv_attention_q81kv_v2_coop(
     const int row_stride = num_kv_heads * num_blocks * blk_stride;
 
     for (int j = lo + j_start; j < lo + j_end; ++j) {
+        // Bounds guard: abs_i has no lower clamp, so when kv_seq_len < seq_len
+        // (or window/lo math goes negative) the split range can produce j
+        // outside the arena. Skipping is correct: such rows are fully masked.
+        if (j < 0 || j >= kv_seq_len) continue;
         float lane_contrib = 0.0f;
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -4924,6 +4928,10 @@ extern "C" __global__ void grim_qkv_attention_dev_q81(
     const long long slot_base = (long long)slot * arena_slot_stride;
 
     for (int j = lo + j_start; j < lo + j_end; ++j) {
+        // Bounds guard: abs_i has no lower clamp, so when kv_seq_len < seq_len
+        // (or window/lo math goes negative) the split range can produce j
+        // outside the arena. Skipping is correct: such rows are fully masked.
+        if (j < 0 || j >= kv_seq_len) continue;
         float lane_contrib = 0.0f;
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -5021,6 +5029,35 @@ extern "C" __global__ void grim_qkv_attention_dev_q81(
     }
 }
 
+// Dequantize a Q8_1 KV arena row into f16 [kv_seq_len, num_kv_heads, head_dim]
+// so the query-tiled attention (which reads f16 K/V) can serve long-context
+// Q8_1 KV without re-reading the arena once per query. Same 36-byte block
+// layout as the GEMV: half d, half s, 32 int8 codes; the value is d * code.
+extern "C" __global__ void __launch_bounds__(256) grim_q81_kv_dequant_f16(
+    const unsigned char* __restrict__ src,
+    __half* __restrict__ dst,
+    int num_kv_heads,
+    int head_dim,
+    int kv_seq_len,
+    int slot,
+    int arena_slot_stride)
+{
+    const int h = blockIdx.x % num_kv_heads;
+    const int j = blockIdx.x / num_kv_heads;
+    if (j >= kv_seq_len) return;
+    const int idx = threadIdx.x;
+    if (idx >= head_dim) return;
+    const int num_blocks = head_dim >> 5;
+    const int row_stride = num_kv_heads * num_blocks * 36;
+    const unsigned char* blk = src + (long long)slot * arena_slot_stride
+        + (long long)j * row_stride
+        + ((long long)h * num_blocks + (idx >> 5)) * 36;
+    __half d;
+    __builtin_memcpy(&d, blk, sizeof(d));
+    const signed char c = ((const signed char*)(blk + 4))[idx & 31];
+    dst[((long long)j * num_kv_heads + h) * head_dim + idx] = __float2half(__half2float(d) * (float)c);
+}
+
 extern "C" __global__ void grim_qkv_attention_dev_q81_splitk(
     const float* __restrict__ q,
     const unsigned char* __restrict__ k_tensor,
@@ -5093,6 +5130,10 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_splitk(
     const int row_stride = num_kv_heads * num_blocks * blk_stride;
 
     for (int j = lo + j_start; j < lo + j_end; ++j) {
+        // Bounds guard: abs_i has no lower clamp, so when kv_seq_len < seq_len
+        // (or window/lo math goes negative) the split range can produce j
+        // outside the arena. Skipping is correct: such rows are fully masked.
+        if (j < 0 || j >= kv_seq_len) continue;
         float lane_contrib = 0.0f;
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -5252,7 +5293,7 @@ extern "C" __global__ void grim_qkv_attention_dev_f16_gqa_splitk(
 ) {
     constexpr int HD = 256;
     constexpr int JT = 4;
-    constexpr int MAX_Q_PER_WAVE = 3; // exact for q_per_kv=6, seq_len<=2 (12/4=3) -> 48 VGPRs, zero spill
+    constexpr int MAX_Q_PER_WAVE = 3; // exact for q_per_kv=6, seq_len<=2 (12/4=3) -> 48 VGPRs, zero spill; raising to 5 regressed M=1/M=2 (measured 2026-12-08)
 
     const int split_id = blockIdx.x;
     const int kv_head = blockIdx.y;
@@ -5279,7 +5320,7 @@ extern "C" __global__ void grim_qkv_attention_dev_f16_gqa_splitk(
     int q_hi[MAX_Q_PER_WAVE];
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = wave + m * 4;
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         rmax[m] = -1e30f;
         rsum[m] = 0.0f;
         if (qi < n_q) {
@@ -5349,7 +5390,7 @@ extern "C" __global__ void grim_qkv_attention_dev_f16_gqa_splitk(
     // Write partials in grim_qkv_attention_splitk_combine layout
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = wave + m * 4;
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         if (qi >= n_q) continue;
         const int qr = qi / q_per_kv;
         const int h = kv_head * q_per_kv + (qi % q_per_kv);
@@ -5388,7 +5429,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
     constexpr int HD = 256;
     constexpr int HEAD_BYTES = 288; // (256 / 32) * 36
     constexpr int JT = 4;
-    constexpr int MAX_Q_PER_WAVE = 3; // exact for q_per_kv=6, seq_len<=2 (12/4=3) -> 48 VGPRs, zero spill
+    constexpr int MAX_Q_PER_WAVE = 3; // exact for q_per_kv=6, seq_len<=2 (12/4=3) -> 48 VGPRs, zero spill; raising to 5 regressed M=1/M=2 (measured 2026-12-08)
 
     const int split_id = blockIdx.x;
     const int kv_head = blockIdx.y;
@@ -5414,7 +5455,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
     int q_hi[MAX_Q_PER_WAVE];
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = wave + m * 4;
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         rmax[m] = -1e30f;
         rsum[m] = 0.0f;
         if (qi < n_q) {
@@ -5490,7 +5531,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
 
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = wave + m * 4;
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         if (qi >= n_q) continue;
         const int qr = qi / q_per_kv;
         const int h = kv_head * q_per_kv + (qi % q_per_kv);
@@ -8462,7 +8503,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
 
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = wave + m * 4;
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         rmax[m] = -1e30f;
         rsum[m] = 0.0f;
         #pragma unroll
@@ -8595,7 +8636,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
 
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = wave + m * 4;
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         if (qi >= n_q) continue;
         const int qr = qi / q_per_kv;
         const int h = kv_head * q_per_kv + (qi % q_per_kv);
@@ -8860,7 +8901,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
 
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = wave + m * 4;
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         rmax[m] = -1e30f;
         rsum[m] = 0.0f;
         #pragma unroll
@@ -8998,7 +9039,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
 
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = wave + m * 4;
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         if (qi >= n_q) continue;
         const int qr = qi / q_per_kv;
         const int h = kv_head * q_per_kv + (qi % q_per_kv);
@@ -12927,7 +12968,7 @@ pub fn launch_qkv_attention_dev_batch(
         )
     });
     if k_f16 && seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && f16_splitk_enabled {
-        const SPLIT_K: usize = 8;
+        const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
@@ -13158,7 +13199,7 @@ pub fn launch_qkv_attention_dev_batch_i8(
         )
     });
     if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
-        const SPLIT_K: usize = 8;
+        const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
@@ -13394,7 +13435,7 @@ pub fn launch_qkv_attention_dev_batch_i4(
         )
     });
     if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
-        const SPLIT_K: usize = 8;
+        const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
@@ -13885,6 +13926,54 @@ pub fn launch_qkv_attention_dev_batch_k8v4(
     )
 }
 
+/// Dequantize a Q8_1 KV arena slot into f16 [kv_seq_len, num_kv_heads, head_dim]
+/// for the query-tiled attention. Mirrors `grim_q81_kv_dequant_f16`.
+fn q81_arena_dequant_f16(
+    dev: &crate::RocmDevice,
+    arena: &crate::memory::storage::RocmStorage,
+    num_kv_heads: usize,
+    head_dim: usize,
+    kv_seq_len: usize,
+    slot: usize,
+    arena_slot_stride: usize,
+) -> Result<crate::memory::storage::RocmStorage, crate::Error> {
+    let out = crate::memory::storage::RocmStorage::alloc_gpu(
+        &grim_tensor::Shape::new(vec![kv_seq_len, num_kv_heads, head_dim]),
+        grim_tensor::DType {
+            arith: grim_tensor::dtype::ArithType::F16,
+            storage: grim_tensor::dtype::Storage::Native,
+        },
+        &dev.allocator,
+        dev.ordinal,
+    )?;
+    let mut sptr = arena
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("q81 dequant: arena has no ptr".into()))?;
+    let mut dptr = out
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("q81 dequant: out has no ptr".into()))?;
+    let mut nkv = num_kv_heads as i32;
+    let mut hd = head_dim as i32;
+    let mut kv = kv_seq_len as i32;
+    let mut sl = slot as i32;
+    let mut ass = arena_slot_stride as i32;
+    dev.launch_compute_kernel(
+        "grim_q81_kv_dequant_f16",
+        crate::HipDim3::new((kv_seq_len * num_kv_heads) as u32, 1, 1),
+        crate::HipDim3::new(256, 1, 1),
+        &mut [
+            arg(&mut sptr),
+            arg(&mut dptr),
+            arg(&mut nkv),
+            arg(&mut hd),
+            arg(&mut kv),
+            arg(&mut sl),
+            arg(&mut ass),
+        ],
+    )?;
+    Ok(out)
+}
+
 pub fn launch_qkv_attention_dev_batch_q81(
     dev: &crate::RocmDevice,
     q: &dyn BackendStorage,
@@ -14012,12 +14101,89 @@ pub fn launch_qkv_attention_dev_batch_q81(
             Ok("0" | "false" | "off")
         )
     });
-    if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
+    // Opt-in (GRIM_Q81_TILED): long-context Q8_1 KV through dequant-once + the
+    // query-tiled WMMA attention. Q8_1 has no tiled kernel, so the plain kernel
+    // re-reads the whole KV range per query (measured 135-829 ms at M=64..512,
+    // 32k KV, vs F16 7-37 ms on the same tiled kernel). The WMMA kernel ignores
+    // out_max/out_sum, hence the gate stays opt-in until callers are audited.
+    let q81_tiled = matches!(
+        std::env::var("GRIM_Q81_TILED").as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    if q81_tiled
+        && seq_len >= 64
+        && batch <= 1
+        && fuse_o == 0
+        && softcap <= 0.0
+        && has_alibi == 0
+        && window_lo <= 0
+        && head_dim == 256
+    {
+        // The launcher gets kv only on the device (total_dev); read the 4-byte
+        // scalar back once so the f32 scratch can be sized.
+        let mut kv_host: i32 = 0;
+        let rc = unsafe {
+            crate::hipMemcpy(
+                &mut kv_host as *mut i32 as *mut std::ffi::c_void,
+                tot_ptr as *const std::ffi::c_void,
+                4,
+                crate::HipMemcpyKind::DeviceToHost,
+            )
+        };
+        if rc == 0 && kv_host > 0 {
+            let kv = kv_host as usize;
+            let k_f16 = q81_arena_dequant_f16(
+                dev, kq, num_kv_heads as usize, head_dim as usize, kv, 0, arena_slot_stride,
+            )?;
+            let v_f16 = q81_arena_dequant_f16(
+                dev, vq, num_kv_heads as usize, head_dim as usize, kv, 0, arena_slot_stride,
+            )?;
+            let mut q_p = q_ptr;
+            let mut k_p = k_f16
+                .device_ptr
+                .ok_or_else(|| crate::Error::Backend("q81 tiled: k_f16 ptr".into()))?;
+            let mut v_p = v_f16
+                .device_ptr
+                .ok_or_else(|| crate::Error::Backend("q81 tiled: v_f16 ptr".into()))?;
+            let mut o_p = o_ptr;
+            let mut nh2 = num_heads as i32;
+            let mut nkv2 = num_kv_heads as i32;
+            let mut hd2 = head_dim as i32;
+            let mut sl2 = seq_len as i32;
+            let mut ksl2 = kv as i32;
+            let mut co2 = kv.saturating_sub(seq_len as usize) as i32;
+            let q_per_kv = (num_heads / num_kv_heads.max(1)) as u32;
+            let mut isd2 = inv_sqrt_d;
+            let stream = dev.launch_compute_kernel(
+                // The same f16 WMMA kernel the native f16 arm uses at M>=64.
+                "grim_qkv_attention_wmma_f16_v4_bc64",
+                crate::HipDim3::new((seq_len as usize).div_ceil(16) as u32, num_kv_heads, 1),
+                crate::HipDim3::new(q_per_kv * 32, 1, 1),
+                &mut [
+                    arg(&mut q_p),
+                    arg(&mut k_p),
+                    arg(&mut v_p),
+                    arg(&mut o_p),
+                    arg(&mut nh2),
+                    arg(&mut nkv2),
+                    arg(&mut hd2),
+                    arg(&mut sl2),
+                    arg(&mut ksl2),
+                    arg(&mut co2),
+                    arg(&mut isd2),
+                ],
+            )?;
+            return Ok(stream);
+        }
+    }
+    if seq_len >= 1 && seq_len <= 8 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
         let gqa_ok = head_dim == 256
             && num_kv_heads > 0
             && num_heads % num_kv_heads == 0
             && (num_heads / num_kv_heads) <= 6
-            && seq_len <= 2
+            // grid.z tiles the query rows (MAX_Q_PER_WAVE=3 x 4 waves = 12 per
+            // CTA); seq_len<=4 (n_q<=24) is covered across at most two CTAs.
+            && seq_len <= 8
             && window_lo <= 0
             && softcap <= 0.0
             && has_alibi == 0
@@ -14034,7 +14200,12 @@ pub fn launch_qkv_attention_dev_batch_q81(
         if gqa_ok {
             dev.launch_compute_kernel(
                 "grim_qkv_attention_dev_q81_gqa_splitk",
-                crate::HipDim3::new(split_k as u32, nkv as u32, 1),
+                crate::HipDim3::new(
+                    split_k as u32,
+                    nkv as u32,
+                    (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(4 * 3))
+                        .max(1) as u32,
+                ),
                 crate::HipDim3::new(128, 1, 1),
                 &mut [
                     arg(&mut q_ptr),
@@ -14286,7 +14457,7 @@ pub fn launch_qkv_attention_dev_batch_whitecrow(
         )
     });
     if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
-        const SPLIT_K: usize = 8;
+        const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
@@ -15763,13 +15934,19 @@ static SPLITK_SCRATCH_POOL: std::sync::OnceLock<
 static SPLITK_CAPTURE_SKIP_WARNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Bytes of split-KV scratch deliberately retained (never freed) because a
+/// captured graph may still reference the old pointers. Visibility only -
+/// printed under `GRIM_ALLOC_TRACE`; nothing is changed by it.
+static SPLITK_SCRATCH_RETAINED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn get_or_alloc_splitk_scratch(
     dev: &crate::RocmDevice,
     num_heads: u32,
     head_dim: u32,
 ) -> Result<Option<(u64, u64, u64)>, crate::Error> {
     const SPLIT_K: usize = 64;
-    let alloc_h = 3usize * (num_heads as usize);
+    let alloc_h = 8usize * (num_heads as usize); // rows: max seq_len covered by the splitk gates
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
     let alloc_dev = |bytes: usize| -> Result<u64, crate::Error> {
@@ -15804,20 +15981,39 @@ fn get_or_alloc_splitk_scratch(
     let pm_new = alloc_dev(need_ms_bytes)?;
     let ps_new = alloc_dev(need_ms_bytes)?;
     // Do not hipFree old pointers: a previously captured graph may still reference them.
+    if let Some(&(_, _, _, old_cap)) = guard.get(&dev_idx) {
+        let hd = (head_dim as usize).max(1);
+        let leaked = old_cap + 2 * (old_cap / hd); // out + max + sum
+        let total = SPLITK_SCRATCH_RETAINED
+            .fetch_add(leaked as u64, std::sync::atomic::Ordering::Relaxed)
+            as u64
+            + leaked as u64;
+        if std::env::var_os("GRIM_ALLOC_TRACE").is_some() {
+            eprintln!(
+                "[splitk-scratch] retained {:.1} MB total (kept old {:.1} MB for captured graphs)",
+                total as f64 / 1048576.0,
+                leaked as f64 / 1048576.0
+            );
+        }
+    }
     guard.insert(dev_idx, (po_new, pm_new, ps_new, need_out_bytes));
     Ok(Some((po_new, pm_new, ps_new)))
 }
 
-/// Pre-allocate per-device split-KV scratch (`SPLIT_K=8`, `max_seq=3`) before
-/// HIP stream capture so `grim_qkv_attention_dev_{f16,q81}_splitk` never falls
-/// back to serial inside a captured decode graph.
+/// Pre-allocate per-device split-KV scratch (`SPLIT_K=64`, matching the largest
+/// launcher) before HIP stream capture so `grim_qkv_attention_dev_{f16,q81}_splitk`
+/// never falls back to serial inside a captured decode graph.
 pub fn prewarm_splitk_scratch_ordinal(
     dev_idx: usize,
     num_heads: u32,
     head_dim: u32,
 ) -> Result<(), crate::Error> {
-    const SPLIT_K: usize = 8;
-    let alloc_h = 3usize * (num_heads as usize);
+    // Must be at least the largest SPLIT_K any split-KV launcher uses, or
+    // `get_or_alloc_splitk_scratch` (sized 64) finds the prewarmed scratch too
+    // small and split-K silently falls back to serial inside capture. This was
+    // 8 while the eager Q8_1 launcher used 64.
+    const SPLIT_K: usize = 64;
+    let alloc_h = 8usize * (num_heads as usize); // rows: max seq_len covered by the splitk gates
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
     let map = SPLITK_SCRATCH_POOL
@@ -15869,20 +16065,23 @@ pub fn launch_qkv_attention_eager_f16_splitk(
     alibi_ptr: u64,
     has_alibi: i32,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
-    const SPLIT_K: usize = 8;
+    const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
     let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) =
         get_or_alloc_splitk_scratch(dev, num_heads as u32, head_dim as u32)?
     else {
         return Err(crate::Error::Backend("eager splitk skipped during capture".into()));
     };
     static TOT_DEV_POOL: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<usize, u64>>,
+        std::sync::Mutex<std::collections::HashMap<(usize, u64), u64>>,
     > = std::sync::OnceLock::new();
     let mut tot_ptr = {
         let map = TOT_DEV_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = map.lock().unwrap();
         let dev_idx = dev.ordinal();
-        if let Some(&p) = guard.get(&dev_idx) {
+        // Per (device, stream): see the sibling Q8_1 pool comment - a per-device
+        // slot races concurrent callers' H2D against each other's kernels.
+        let skey = (dev_idx, dev.active_stream() as u64);
+        if let Some(&p) = guard.get(&skey) {
             p
         } else {
             let _g = crate::device::util::DeviceGuard::set(dev_idx as i32);
@@ -15892,7 +16091,7 @@ pub fn launch_qkv_attention_eager_f16_splitk(
                 return Err(crate::Error::Backend(format!("eager splitk tot hipMalloc failed: {rc}")));
             }
             let p = ptr as u64;
-            guard.insert(dev_idx, p);
+            guard.insert(skey, p);
             p
         }
     };
@@ -15932,7 +16131,7 @@ pub fn launch_qkv_attention_eager_f16_splitk(
         && num_heads % num_kv_heads == 0
         && (num_heads / num_kv_heads) <= 6
         && seq_len >= 1
-        && seq_len <= 2
+        && seq_len <= 8
         && window_lo <= 0
         && softcap <= 0.0
         && has_alibi == 0
@@ -15945,9 +16144,14 @@ pub fn launch_qkv_attention_eager_f16_splitk(
     let total_h = (seq_len as usize) * (num_heads as usize);
     let mut total_h_i = total_h as i32;
     if gqa_ok {
+        // grid.z tiles the query rows: each CTA still holds MAX_Q_PER_WAVE=3
+        // slots (4 waves -> 12 rows), and ceil(n_q/12) CTAs cover seq_len>2
+        // without raising register pressure (raising it regressed M=1/M=2).
+        let q_tiles = (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(4 * 3))
+            .max(1) as u32;
         dev.launch_compute_kernel(
             "grim_qkv_attention_dev_f16_gqa_splitk",
-            crate::HipDim3::new(split_k as u32, nkv as u32, 1),
+            crate::HipDim3::new(split_k as u32, nkv as u32, q_tiles),
             crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut q_p),
@@ -16023,6 +16227,13 @@ pub fn launch_qkv_attention_eager_q81_gqa_splitk(
     kv_seq_len: i32,
     inv_sqrt_d: f32,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
+    // grim_qkv_attention_dev_q81_gqa_splitk hardcodes HD = 256; the batch
+    // launcher validates this but the eager one relied on its caller.
+    if head_dim != 256 {
+        return Err(crate::Error::Backend(format!(
+            "eager q81 splitk: head_dim must be 256 (kernel HD=256), got {head_dim}"
+        )));
+    }
     const SPLIT_K: usize = 64;
     let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) =
         get_or_alloc_splitk_scratch(dev, num_heads as u32, head_dim as u32)?
@@ -16032,14 +16243,18 @@ pub fn launch_qkv_attention_eager_q81_gqa_splitk(
         ));
     };
     static Q81_TOT_DEV_POOL: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<usize, u64>>,
+        std::sync::Mutex<std::collections::HashMap<(usize, u64), u64>>,
     > = std::sync::OnceLock::new();
     let mut tot_ptr = {
         let map = Q81_TOT_DEV_POOL
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = map.lock().unwrap();
         let dev_idx = dev.ordinal();
-        if let Some(&p) = guard.get(&dev_idx) {
+        // Key by (device, stream): a per-device slot is shared by every caller,
+        // so a second thread's H2D can land between the first's copy and its
+        // kernel. Same stream is ordered; different streams need their own.
+        let skey = (dev_idx, dev.active_stream() as u64);
+        if let Some(&p) = guard.get(&skey) {
             p
         } else {
             let _g = crate::device::util::DeviceGuard::set(dev_idx as i32);
@@ -16051,7 +16266,7 @@ pub fn launch_qkv_attention_eager_q81_gqa_splitk(
                 )));
             }
             let p = ptr as u64;
-            guard.insert(dev_idx, p);
+            guard.insert(skey, p);
             p
         }
     };
@@ -16088,7 +16303,14 @@ pub fn launch_qkv_attention_eager_q81_gqa_splitk(
     let mut total_h_i = total_h as i32;
     dev.launch_compute_kernel(
         "grim_qkv_attention_dev_q81_gqa_splitk",
-        crate::HipDim3::new(SPLIT_K as u32, nkv as u32, 1),
+        crate::HipDim3::new(
+            SPLIT_K as u32,
+            nkv as u32,
+            // grid.z tiles the query rows: MAX_Q_PER_WAVE=3 x 4 waves = 12 rows
+            // per CTA, so ceil(n_q/12) CTAs cover seq_len>2 without raising
+            // register pressure (raising it regressed M=1/M=2).
+            (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(4 * 3)).max(1) as u32,
+        ),
         crate::HipDim3::new(128, 1, 1),
         &mut [
             arg(&mut q_p), arg(&mut k_p), arg(&mut v_p),

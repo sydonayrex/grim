@@ -121,7 +121,7 @@ impl RocmDevice {
     /// P1-1: lazily-created, per-device event used to order the
     /// quantize_q8_1 producer against its dot4 GEMV consumer. Reused across
     /// launches (hipEventRecord re-arms a recorded event).
-    fn q81_quant_event(&self) -> *mut c_void {
+    pub(crate) fn q81_quant_event(&self) -> *mut c_void {
         let mut guard = self.q81_event.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             // `hipEventCreate` allocates on the CALLING THREAD's current device,
@@ -3348,6 +3348,27 @@ impl RocmDevice {
                 k,
             );
         }
+        // Task 8 MTP window: GRIM_MTP_WINDOW_SHARED selects the fully shared
+        // 4row_u4_multi (one weight read per 4 columns for all m rows) ahead
+        // of the rows_hv ladder. Only bitwise-equal arms are wired here;
+        // tests/mtp_window_kernel_parity.rs::window_shared_rows_bitwise_equal_m1
+        // is the gate. Default off: without the flag this path is unchanged.
+        let window_shared = matches!(
+            std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 2 && m <= 8 && window_shared && k % 256 == 0 && self.gpu_target.starts_with("gfx12")
+        {
+            return self.launch_dot4_4row_u4_multi_for_ab(
+                "grim_dot4_iq4xs_q81_gemv_4row_u4_multi",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m >= 8 && rows_hv2 && k % 256 == 0 {
             return self.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(
                 act_q81,
@@ -3901,6 +3922,52 @@ impl RocmDevice {
         }
     }
 
+    /// IQ3_S x f32-activation GEMV (`grim_dot4_iq3s_f32act_gemv`): removes the
+    /// separate `grim_quantize_q8_1` launch by reading the activation as f32.
+    /// MEASURED SLOWER than v2_lds (108 vs 143 GB/s at M=1), so no dispatch
+    /// wires it; kept as the recorded A/B arm.
+    #[allow(dead_code)]
+    pub(crate) fn launch_dot4_iq3s_f32act_gemv(
+        &self,
+        a_f32: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = a_f32
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3s f32act: a has no device ptr".into()))?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3s f32act: b has no device ptr".into()))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3s f32act: out has no device ptr".into()))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(4), m as u32, 1);
+        let block_dim = HipDim3::new(32, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            "grim_dot4_iq3s_f32act_gemv",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
     fn launch_dot4_iq3s_q81_gemv_with(
         &self,
         act_q81: &RocmStorage,
@@ -4311,9 +4378,31 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        // Explicit GRIM_MTP_WINDOW_MULTI=0 forces the bitwise per-row window
+        // for Q4_K too, so the exact-window arm can be measured per kernel
+        // class instead of only via GRIM_MTP_ROWWISE_BLOCK.
+        let force_perrow = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("0" | "false" | "off")
+        );
+        if !force_perrow && m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            // m=2 gets its own specialization: same single weight read and the
+            // same per-row math, but two accumulators instead of eight. The
+            // GRIM_MTP_WINDOW_SHARED arm keeps its pinned `_multi` route (its
+            // gate asserts the kernel name).
+            // Live env read: the parity tests toggle this flag per test, so a
+            // OnceLock latch would make the route depend on test order.
+            let window_shared = matches!(
+                std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+            let kname = if m == 2 && !window_shared {
+                "grim_dot4_q4k_q81_gemv_2row_u4"
+            } else {
+                "grim_dot4_q4k_q81_gemv_4row_u4_multi"
+            };
             return self.launch_dot4_4row_u4_multi_for_ab(
-                "grim_dot4_q4k_q81_gemv_4row_u4_multi",
+                kname,
                 act_q81,
                 b_storage,
                 out_storage,
@@ -4497,6 +4586,32 @@ impl RocmDevice {
                 Ok("0" | "false" | "off")
             )
         });
+        // BITWISE MTP WINDOW (default): m=1..8 all run the m=1 kernel with
+        // grid.y = m (independent per-row CTAs, identical code), because
+        // tests/mtp_window_kernel_parity.rs requires M=2 row A to be bitwise
+        // equal to a standalone M=1 call for lossless MTP. rows_r4/rows_r2
+        // round differently (measured Q5K max 1.5e-5). Opt into them with
+        // GRIM_MTP_WINDOW_MULTI=1.
+        //
+        // Task 8 REJECT: GRIM_MTP_WINDOW_SHARED deliberately does not select
+        // the Q5_K `_multi` kernel. It is not bitwise equal to M=1 (1.5e-5
+        // measured), and the lane rule is to reject such a kernel, never to
+        // ship an "almost equal" variant under the lossless flag.
+        let window_multi = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 1 && m <= 8 && !window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            return self.launch_dot4_4row_u4_for_ab(
+                "grim_dot4_q5k_q81_gemv_4row_u4",
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         if m >= 16 && self.gpu_target.starts_with("gfx12") && k % 256 == 0 {
             return self.launch_mmq_wmma_iu8_m16n64_named(
                 "grim_mmq_q5k_q81_wmma_iu8_m16n64",
@@ -5333,7 +5448,25 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        let window_multi = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        // Task 8: GRIM_MTP_WINDOW_SHARED is the lossless arm - it selects the
+        // same weight-shared kernel but only where it is bitwise equal to
+        // M=1 (gated by tests/mtp_window_kernel_parity.rs::
+        // window_shared_rows_bitwise_equal_m1). GRIM_MTP_WINDOW_MULTI stays
+        // the explicit non-bitwise escape hatch.
+        let window_shared = matches!(
+            std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 2
+            && m <= 8
+            && (window_multi || window_shared)
+            && k % 256 == 0
+            && self.gpu_target.starts_with("gfx12")
+        {
             return self.launch_dot4_4row_u4_multi_for_ab(
                 "grim_dot4_q6k_q81_gemv_4row_u4_multi",
                 act_q81,
@@ -5344,7 +5477,15 @@ impl RocmDevice {
                 k,
             );
         }
-        if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        if m >= 1 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            // BITWISE MTP WINDOW (default): run the SAME per-row kernel as m=1
+            // with grid.y = m, so each row is an independent CTA executing the
+            // identical code. tests/mtp_window_kernel_parity.rs requires row A
+            // of an M=2 call to equal a standalone M=1 call BITWISE for
+            // lossless MTP; the weight-sharing multi-row arm rounds
+            // differently (measured Q6K max 5.2e-2 vs m=1). The multi arm
+            // above is reached only with GRIM_MTP_WINDOW_MULTI=1 (faster,
+            // not bitwise).
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_q6k_q81_gemv_4row_u4",
                 act_q81,
@@ -5822,7 +5963,15 @@ impl RocmDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_q6k_f32act_gemv: out has no device ptr".into()))?;
         let grid_x = (n as u32).div_ceil(4);
-        if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        // BITWISE MTP WINDOW (default): the LM head is the token, so its M=2..8
+        // rows must equal standalone M=1 calls bitwise (the multi arm rounds
+        // differently - it pre-scales the sub-block scales). The multi arm is
+        // opt-in: it saves ~5.5 ms/step at M=3..5 but is not bitwise.
+        let window_multi = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if m >= 2 && m <= 8 && window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             let grid_dim = HipDim3::new(grid_x, 1, 1);
             let block_dim = HipDim3::new(128, 1, 1);
             let (mut aptr, mut bptr, mut optr) = (a_ptr, b_ptr, out_ptr);
@@ -5841,12 +5990,38 @@ impl RocmDevice {
                 ],
             );
         }
-        let (kernel_name, grid_y) = if m >= 3 {
+        // m=1 (the LM-head hot case): v2 stages one column at a time to cut
+        // live VGPRs. Bit-identical math, so the default can flip once the A/B
+        // shows a win.
+        let v2 = matches!(
+            std::env::var("GRIM_Q6K_F32ACT_V2").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        let (kernel_name, grid_y) = if m <= 8 && !window_multi {
+            // BITWISE window: the base kernel is row-independent
+            // (row = blockIdx.y), so grid.y = m reproduces each row exactly as
+            // a standalone M=1 call. The _r2/_r4 variants round differently.
+            (
+                if v2 {
+                    "grim_dot4_q6k_f32act_gemv_v2"
+                } else {
+                    "grim_dot4_q6k_f32act_gemv"
+                },
+                m as u32,
+            )
+        } else if m >= 3 {
             ("grim_dot4_q6k_f32act_gemv_r4", (m as u32).div_ceil(4))
         } else if m == 2 {
             ("grim_dot4_q6k_f32act_gemv_r2", (m as u32).div_ceil(2))
         } else {
-            ("grim_dot4_q6k_f32act_gemv", m as u32)
+            (
+                if v2 {
+                    "grim_dot4_q6k_f32act_gemv_v2"
+                } else {
+                    "grim_dot4_q6k_f32act_gemv"
+                },
+                m as u32,
+            )
         };
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
         let block_dim = HipDim3::new(32, 1, 1);
@@ -5897,15 +6072,22 @@ impl RocmDevice {
             )
         });
 
-        // RDNA4 (gfx12) 3x BF16 hi+lo emulated FP32 WMMA for M >= 8 (up to 2.33x faster than
-        // fp32_mm_tile on cold DRAM, max_diff=4.53e-6).
-        if m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0 {
-            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
-                return self.launch_fp32_wmma12_bf16hilo_for_ab(act_rocm, weight, out, m, n, k);
-            }
-        }
-        // Dedicated M == 1 4-wave-per-row float4 streaming GEMV (0.172 ms / 608.7 GB/s = 95.1% cold-DRAM peak).
-        if m == 1 && k % 4 == 0 {
+        // BITWISE MTP WINDOW (default): m=1..8 all run the m=1 kernel with
+        // grid.y = m - each row is an independent CTA executing identical
+        // code, so an M=2 row is bitwise equal to a standalone M=1 call
+        // (tests/mtp_window_kernel_parity.rs requires exactly that for
+        // lossless MTP). The wmma12/mm-tile arms below round differently
+        // (measured max_diff 4.53e-6). GRIM_MTP_WINDOW_MULTI=1 restores them.
+        let window_multi = matches!(
+            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        // m=1 ALWAYS keeps the dedicated 4-wave streaming GEMV (608 GB/s hot
+        // path), whatever the window policy: the bitwise requirement is only
+        // about M=2..8 vs 2x M=1. For m=2..8 the same kernel with grid.y=m is
+        // bitwise by construction; GRIM_MTP_WINDOW_MULTI=1 trades that for the
+        // faster multi-row arms.
+        if m >= 1 && m <= 8 && (m == 1 || !window_multi) && k % 4 == 0 {
             if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
                 return self.launch_fp32_gemv_proto_for_ab(
                     "grim_fp32_gemv_4wave_1row",
@@ -5918,6 +6100,13 @@ impl RocmDevice {
                     n,
                     k,
                 );
+            }
+        }
+        // RDNA4 (gfx12) 3x BF16 hi+lo emulated FP32 WMMA for M >= 8 (up to 2.33x faster than
+        // fp32_mm_tile on cold DRAM, max_diff=4.53e-6).
+        if m >= 8 && self.gpu_target.starts_with("gfx12") && k % 16 == 0 {
+            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
+                return self.launch_fp32_wmma12_bf16hilo_for_ab(act_rocm, weight, out, m, n, k);
             }
         }
         // 2D MM-Tile with 256-thread CTA + float4 vectorization for M in 2..8 (or non-gfx12)
@@ -8405,5 +8594,141 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+    }
+
+    /// Synthesis gate: is the G1 f32-act path enabled? Default OFF until the
+    /// gfx1200/gfx1201 parity + crossover gates land in-tree.
+    pub fn synth_g1_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            matches!(
+                std::env::var("GRIM_SYNTH_G1").as_deref(),
+                Ok("1" | "true" | "on")
+            )
+        })
+    }
+
+    /// G1 f32-act GEMV launcher (Q4_K / IQ4_XS). Unlike the dot4 q8_1 family,
+    /// A is f32 [M,K] (caller pads M to a multiple of 4 with zero rows);
+    /// B packed blocks; C [M,N] f32. Grid: one 256-thread block per 8 rows.
+    /// Returns Err on contract violation (never silent CPU fallback).
+    pub fn launch_synth_g1_gemv(
+        &self,
+        a_f32: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+        kernel_name: &str,
+    ) -> Result<*mut c_void> {
+        if !kernel_name.starts_with("grim_synth_g") {
+            return Err(Error::Backend(format!(
+                "synth_g1: unknown kernel {kernel_name}"
+            )));
+        }
+        let a_ptr = a_f32.device_ptr.ok_or_else(|| {
+            Error::Backend("synth_g1: activation has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("synth_g1: weights have no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("synth_g1: out has no device ptr".into())
+        })?;
+        if k % 256 != 0 || n % 8 != 0 || m % 4 != 0 {
+            return Err(Error::Backend(format!(
+                "synth_g1: contract is k%256==0, n%8==0, m%4==0 (got m={m} n={n} k={k})"
+            )));
+        }
+        let dpp = kernel_name.contains("_dpp");
+        let grid_x = if dpp { n as u32 } else { (n as u32).div_ceil(8) };
+        let grid_dim = HipDim3::new(grid_x, 1, 1);
+        let block_dim = HipDim3::new(256, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        // Kernel signature is (W, A, O, N, K, M) — weights first.
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut bptr),
+                arg(&mut aptr),
+                arg(&mut optr),
+                arg(&mut nn),
+                arg(&mut kk),
+                arg(&mut mm),
+            ],
+        )
+    }
+
+    /// G3 expert-dedup mega launcher (tandem pattern). Runs are built host-side
+    /// by `kernels::synth_g1::group_runs_by_expert`; weight banks are
+    /// [E][I][H/256][144B] / [E][H][I/256][144B] Q4_K. Out is accumulated
+    /// (`+= w * down(...)`) — caller zeroes it first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_synth_g3_expert_dedup(
+        &self,
+        wg: &RocmStorage,
+        wu: &RocmStorage,
+        wd: &RocmStorage,
+        a_f32: &RocmStorage,
+        run_toks: &RocmStorage,
+        run_off: &RocmStorage,
+        run_exp: &RocmStorage,
+        run_w: &RocmStorage,
+        out_storage: &RocmStorage,
+        h: usize,
+        inter: usize,
+        num_experts: usize,
+        n_runs: usize,
+    ) -> Result<*mut c_void> {
+        let ptr = |s: &RocmStorage, w: &str| {
+            s.device_ptr
+                .ok_or_else(|| Error::Backend(format!("synth_g3: {w} has no device ptr")))
+        };
+        let mut p_wg = ptr(wg, "gate weights")?;
+        let mut p_wu = ptr(wu, "up weights")?;
+        let mut p_wd = ptr(wd, "down weights")?;
+        let mut p_a = ptr(a_f32, "activations")?;
+        let mut p_rt = ptr(run_toks, "run_toks")?;
+        let mut p_ro = ptr(run_off, "run_off")?;
+        let mut p_re = ptr(run_exp, "run_exp")?;
+        let mut p_rw = ptr(run_w, "run_w")?;
+        let mut p_out = ptr(out_storage, "out")?;
+        if h % 256 != 0 || inter % 256 != 0 || inter > 2048 {
+            return Err(Error::Backend(format!(
+                "synth_g3: contract h%256==0, inter%256==0, inter<=2048 (got h={h} inter={inter})"
+            )));
+        }
+        let grid_dim = HipDim3::new(n_runs as u32, 1, 1);
+        let block_dim = HipDim3::new(256, 1, 1);
+        let mut hh = h as i32;
+        let mut ii = inter as i32;
+        let mut ee = num_experts as i32;
+        self.launch_compute_kernel(
+            "grim_synth_g3_expert_dedup",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut p_wg),
+                arg(&mut p_wu),
+                arg(&mut p_wd),
+                arg(&mut p_a),
+                arg(&mut p_rt),
+                arg(&mut p_ro),
+                arg(&mut p_re),
+                arg(&mut p_rw),
+                arg(&mut p_out),
+                arg(&mut hh),
+                arg(&mut ii),
+                arg(&mut ee),
+            ],
+        )
     }
 }

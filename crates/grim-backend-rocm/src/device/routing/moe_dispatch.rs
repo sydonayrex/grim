@@ -2184,6 +2184,68 @@ impl RocmDevice {
         Ok(stream)
     }
 
+    /// Weighted fixed-order reduction of per-expert rows `[rows, hidden]`
+    /// into one token output: `out[h] = sum_r wts[r] * rows[r][h]`.
+    /// The grouped MoE kernels' non-scatter branch writes UNWEIGHTED rows, so
+    /// this is the exact deterministic replacement for the `atomicAdd`
+    /// scatter combine (`grim_moe_rows_reduce_w`, kernels/iq_gemm.rs).
+    pub fn launch_moe_rows_reduce_w(
+        &self,
+        rows: &RocmStorage,
+        wts: &RocmStorage,
+        out: &RocmStorage,
+        hidden: usize,
+        nrows: usize,
+    ) -> Result<()> {
+        let mut rp = rows
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe_rows_reduce_w: rows has no ptr".into()))?;
+        let mut wp = wts
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe_rows_reduce_w: wts has no ptr".into()))?;
+        let mut op = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe_rows_reduce_w: out has no ptr".into()))?;
+        let mut hi = hidden as i32;
+        let mut nr = nrows as i32;
+        self.launch_compute_kernel(
+            "grim_moe_rows_reduce_w",
+            HipDim3::new(hidden.div_ceil(256) as u32, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [arg(&mut rp), arg(&mut wp), arg(&mut op), arg(&mut hi), arg(&mut nr)],
+        )?;
+        Ok(())
+    }
+
+    /// Fixed-order reduction of per-expert rows `[rows, hidden]` into one
+    /// token output. The deterministic half of the grouped-MoE combine: a
+    /// kernel that writes each expert slot's weighted row to its own row
+    /// (no `atomicAdd`) is followed by this, which sums slot 0..rows in
+    /// index order. Same kernel the native KQ dispatch uses
+    /// (`grim_moe_pairs_reduce`, kernels/iq_gemm.rs).
+    pub fn launch_moe_pairs_reduce(
+        &self,
+        pair_out: &RocmStorage,
+        out: &RocmStorage,
+        hidden: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let mut po = pair_out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe_pairs_reduce: pair_out has no ptr".into()))?;
+        let mut op = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe_pairs_reduce: out has no ptr".into()))?;
+        let mut hi = hidden as i32;
+        let mut np = rows as i32;
+        self.launch_compute_kernel(
+            "grim_moe_pairs_reduce",
+            HipDim3::new(hidden.div_ceil(256) as u32, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [arg(&mut po), arg(&mut op), arg(&mut hi), arg(&mut np)],
+        )?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

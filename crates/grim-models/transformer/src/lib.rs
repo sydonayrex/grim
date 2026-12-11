@@ -220,6 +220,8 @@ pub mod qwen4exp_baseline_probe;
 pub mod qwen4exp_decode_graph;
 pub mod qwen4exp_gdn_device;
 pub mod qwen4exp_moe_device;
+pub mod qwen4_mtp;
+pub mod qwen4_ngram_constants;
 pub mod qwen4exp_flash_next;
 pub mod qwen4exp_gdn;
 pub mod qwen4exp_qsa;

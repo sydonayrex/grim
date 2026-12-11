@@ -802,10 +802,14 @@ impl RocmDevice {
         let stream = if capturing {
             self.active_stream()
         } else {
+            // No pooled stream (e.g. the no-stream fallback device built for a
+            // hidden ordinal) -> use the active/default stream. A null stream is
+            // HIP's legacy default stream and is legal for a copy, so this must
+            // not be a hard error outside capture.
             self.get_stream_from_pool(0)
-                .ok_or_else(|| Error::Backend("copy_via_route: no stream available in pool".into()))?
+                .unwrap_or_else(|| self.active_stream())
         };
-        if stream.is_null() {
+        if stream.is_null() && capturing {
             return Err(Error::Backend(
                 "copy_via_route: no capture stream for a captured copy".into(),
             ));
@@ -925,7 +929,17 @@ impl RocmDevice {
     ) -> Self {
         let xnack_enabled = xnack_val == 1;
 
-        let gpu_target = detect_gpu_arch(ordinal as i32);
+        // A hidden ordinal (e.g. HIP_VISIBLE_DEVICES pinned to one GPU, or a
+        // phantom device past the real GPUs) has no device to query, so
+        // `detect_gpu_arch` falls back to gfx900 and every HIPRTC compile for
+        // it fails ("unknown type name ..." for gfx12-only types). This device
+        // has no stream and executes on the current context, so target the
+        // real visible device's arch instead.
+        let gpu_target = if Self::probe_one(ordinal).unwrap_or(false) {
+            detect_gpu_arch(ordinal as i32)
+        } else {
+            detect_gpu_arch(0)
+        };
         let wavefront_size = if let Ok(s) = std::env::var("GRIM_WAVEFRONT_SIZE") {
             if s == "64" {
                 WavefrontSize::W64

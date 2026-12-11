@@ -28,6 +28,74 @@ impl Qwen35MtpAdapter {
         }
     }
 
+/// The last row of a `[..., hidden]` hidden-state tensor, collapsed to a single
+/// row. No-op when there is only one row.
+///
+/// On a device tensor the row is a VIEW, not a copy: the host path pulled the
+/// whole hidden state over PCIe (10 MB at 512 ctx, 640 MB at 32k) on every
+/// draft, which made the first-token seed cost grow with the context.
+fn last_hidden_row(h: &Tensor) -> Result<Tensor> {
+    let dims = h.shape().dims().to_vec();
+    let width = dims.last().copied().unwrap_or(0);
+    let total = h.shape().elem_count();
+    if width == 0 || total <= width {
+        return Ok(h.clone());
+    }
+    let mut nd = dims;
+    let upto = nd.len().saturating_sub(1);
+    for d in nd.iter_mut().take(upto) {
+        *d = 1;
+    }
+    if let Device::Rocm(ord) = h.device() {
+        use grim_tensor::backend::ElementwiseOps as _;
+        let dev_b = grim_backend_rocm::RocmDevice::shared(*ord);
+        let (row, _shape) = dev_b.narrow_rows(
+            h.storage().as_ref(),
+            total / width - 1,
+            1,
+            width,
+            &Shape::new(vec![1, width]),
+        )?;
+        return Ok(Tensor::new(
+            row.into(),
+            Shape::new(nd),
+            DType::F32,
+            h.provenance().clone(),
+            h.device().clone(),
+        ));
+    }
+    let vals = h.to_vec_f32()?;
+    let last = vals[vals.len() - width..].to_vec();
+    Ok(grim_backend_cpu::cpu_tensor(last, Shape::new(nd)))
+}
+
+/// The nextn cell's rope position for the next draft: the last position the
+/// trunk has committed.
+///
+/// vLLM convention (as documented in strata's MTP layer): cell i pairs the
+/// trunk residual at position i with the token at i+1, at rope position i,
+/// and predicts i+2. After a window ending at `p` the bonus token is at
+/// `p+1`, so the next cell is i = p = `positions.last()`. Every draft entry
+/// point must use THIS function: the chained path used to add 1 while the
+/// 1-pass path did not.
+fn nextn_bonus_pos(positions: &Tensor, trunk_pos: usize) -> Result<u32> {
+    let pos = positions
+        .to_vec_f32()
+        .ok()
+        .and_then(|v| v.last().copied())
+        .unwrap_or(0.0) as u32;
+    // Draft-trails-trunk invariant (gufo review, Am-1): the nextn cell consumes
+    // token i+1 with the trunk hidden of position i, so it may never be AHEAD
+    // of what the trunk has committed. A position past the frontier reads
+    // hidden/KV rows that do not exist yet.
+    if pos as usize > trunk_pos {
+        return Err(Error::Session(format!(
+            "nextn position {pos} is ahead of the trunk frontier {trunk_pos}"
+        )));
+    }
+    Ok(pos)
+}
+
     fn qwen(&self) -> Result<&Qwen35> {
         self.inner
             .as_any()
@@ -124,11 +192,11 @@ impl NativeMtp for Qwen35MtpAdapter {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         }
 
-        // Sampling-mode speculation is not lossless yet: the draft token is
-        // `argmax` (a deterministic proposal) while the verify applies the
-        // `min(1, p/q)` rejection rule, whose guarantee assumes the draft was
-        // SAMPLED from q. Decode plainly until a sampled proposal exists.
-        if !session.sampling_greedy() {
+        // Sampled-mode speculation: the draft is `argmax` (a deterministic
+        // proposal), so verification must use the exact point-mass rule. That
+        // path is gated by GRIM_MTP_SAMPLED (default off); until it is on,
+        // decode plainly.
+        if !session.sampling_greedy() && !mtp_sampled_enabled() {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         }
 
@@ -137,15 +205,20 @@ impl NativeMtp for Qwen35MtpAdapter {
         let Some(h_prev) = session.get_last_hidden_state() else {
             return Ok(empty_block(grim_core::Model::device(qwen)));
         };
+        // Only the cell at `positions.last()` is drafted, so keep just the last
+        // hidden row. After a prefill the hidden carries every prompt row, and
+        // running the nextn block + the 248K head over all of them was 50 ms of
+        // first-token work (25x this step's weight-read bound).
+        let h_prev = Self::last_hidden_row(&h_prev)?;
 
-        let pos_vec = positions.to_vec_f32().unwrap_or_default();
-        let bonus_pos = pos_vec.last().copied().unwrap_or(0.0) as u32;
+        let bonus_pos = Self::nextn_bonus_pos(positions, session.current_pos())?;
         // nextn predicts tok_{t+2} conditioned on (embed(tok_{t+1}), h_t), where tok_{t+1}
-        // is the token sampled from `base_logits` (or argmax(base_logits) in greedy mode).
+        // is the token the trunk predicts for the next position. Greedy and sampled
+        // arms both use argmax(base_logits): the sampled arm used `last_sampled_token`
+        // (the token at position t, one behind) and its drafts were near-zero
+        // probability under the target (measured p_d 1e-4 vs 0.2-0.7 argmax).
         let vocab_size = qwen.cfg.vocab_size;
-        let bonus_token = if let Some(sampled) = session.last_sampled_token().filter(|_| !session.sampling_greedy()) {
-            sampled
-        } else if vocab_size > 0 {
+        let bonus_token = if vocab_size > 0 {
             grim_models_transformer::Qwen35::argmax_last_logits(base_logits, vocab_size)
                 .unwrap_or_else(|_| {
                     let input_vec = input_ids.to_vec_f32().unwrap_or_default();
@@ -199,7 +272,7 @@ impl NativeMtp for Qwen35MtpAdapter {
         }
 
         if tokens.is_empty() {
-            return Ok(DraftBlock {
+            return Ok(DraftBlock { point_mass: false,
                 tokens: vec![],
                 base_logits: empty_block(grim_core::Model::device(qwen)).base_logits,
                 confidence: vec![],
@@ -226,7 +299,12 @@ impl NativeMtp for Qwen35MtpAdapter {
             grim_backend_cpu::cpu_tensor(flat, shape)
         };
 
-        Ok(DraftBlock {
+        // The proposal TOKEN is the nextn argmax, but the nextn also gave a full
+        // distribution q (in `base_logits`). Under sampling the exact rule is
+        // min(1, p/q) with a p-q residual, so mark the block point-mass only in
+        // greedy mode (where q is irrelevant and the delta rule is exact);
+        // treating q as a delta rejected every sampled draft.
+        Ok(DraftBlock { point_mass: session.sampling_greedy(),
             confidence: vec![1.0; tokens.len()],
             tokens,
             base_logits,
@@ -376,8 +454,7 @@ impl NativeMtp for Qwen35MtpAdapter {
             return Ok(false);
         };
         // Same position contract as predict_multi_after_forward.
-        let pos_vec = positions.to_vec_f32().unwrap_or_default();
-        let bonus_pos = pos_vec.last().copied().unwrap_or(0.0) as u32;
+        let bonus_pos = Self::nextn_bonus_pos(positions, session.current_pos())?;
         let mut cache_guard = nextn.cache.lock().unwrap_or_else(|e| e.into_inner());
         let (ref mut cache_opt, ref mut pos_log) = *cache_guard;
         let cache = cache_opt
@@ -386,7 +463,6 @@ impl NativeMtp for Qwen35MtpAdapter {
             std::env::var("GRIM_MTP_NEXTN_KV_PERSIST").as_deref(),
             Ok("0") | Ok("false") | Ok("off")
         );
-        let bonus_pos = bonus_pos.saturating_add(1);
         if !persist_kv || bonus_pos == 0 {
             cache.current_pos = 0;
             pos_log.clear();
@@ -430,13 +506,22 @@ impl NativeMtp for Qwen35MtpAdapter {
     }
 }
 
+/// Sampled (T>0) MTP is enabled by `GRIM_MTP_SAMPLED=1` (default OFF).
+/// Verification for these deterministic proposals is the exact point-mass rule.
+fn mtp_sampled_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MTP_SAMPLED").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
+}
+
 fn empty_block(device: &Device) -> DraftBlock {
     let storage = std::sync::Arc::new(grim_backend_cpu::CpuStorage::new(
         vec![0.0f32],
         Shape::new(vec![1, 1]),
         DType::F32,
     )) as std::sync::Arc<dyn grim_tensor::BackendStorage>;
-    DraftBlock {
+    DraftBlock { point_mass: false,
         tokens: vec![],
         base_logits: Tensor::new(
             storage,
@@ -446,5 +531,27 @@ fn empty_block(device: &Device) -> DraftBlock {
             device.clone(),
         ),
         confidence: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos_t(v: &[f32]) -> Tensor {
+        grim_backend_cpu::cpu_tensor(v.to_vec(), Shape::new(vec![v.len()]))
+    }
+
+    /// Both draft entry points call this one helper, so they cannot disagree;
+    /// this pins its semantics: the cell index is the last committed position.
+    #[test]
+    fn nextn_bonus_pos_is_the_last_position() {
+        // A verify window [base@p, draft@p+1]: the next cell is i = p+1.
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[8.0, 9.0]), 9).unwrap(), 9);
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[42.0]), 42).unwrap(), 42);
+        // Degenerate input falls back to 0 instead of panicking.
+        assert_eq!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[]), 0).unwrap(), 0);
+        // A draft ahead of the trunk frontier is rejected (Am-1).
+        assert!(Qwen35MtpAdapter::nextn_bonus_pos(&pos_t(&[8.0, 9.0]), 8).is_err());
     }
 }

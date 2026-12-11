@@ -27,7 +27,6 @@ pub struct Qwen38GdnDeviceCache {
     pub ssm_state: Tensor,
     pub(crate) conv_out_buf: Tensor,
     pub(crate) acc_buf: Tensor,
-    pub(crate) norm_tiled: Option<Tensor>,
 }
 
 impl Qwen38GdnDeviceCache {
@@ -68,7 +67,6 @@ impl Qwen38GdnDeviceCache {
             ssm_state,
             conv_out_buf,
             acc_buf,
-            norm_tiled: None,
         })
     }
 
@@ -111,7 +109,6 @@ impl Qwen38GdnDeviceCache {
             ssm_state,
             conv_out_buf,
             acc_buf,
-            norm_tiled: None,
         })
     }
 }
@@ -184,32 +181,31 @@ pub fn gdn_decode_step_on_device(
 
     let val_dim = n_v_heads * head_dim;
     let out_shape = Shape::new(vec![1, val_dim]);
-    if cache.norm_tiled.is_none() {
-        let nw = ssm_norm_w.to_vec_f32()?;
-        let mut tiled = Vec::with_capacity(val_dim);
-        for _ in 0..n_v_heads {
-            for d in 0..head_dim {
-                tiled.push(nw.get(d).copied().unwrap_or(1.0));
-            }
-        }
-        cache.norm_tiled = Some(grim_nn::modules::move_to_device(
-            &cpu_tensor(tiled, out_shape.clone()),
-            qkv.device(),
-        )?);
-    }
-    let norm_tiled = cache
-        .norm_tiled
-        .as_ref()
-        .ok_or_else(|| Error::Backend("norm_tiled missing".into()))?;
+    // HF `RMSNormGated`: per-head RMS over the value channels, then gamma,
+    // then the sigmoid output gate.
+    let acc2d = Tensor::new(
+        cache.acc_buf.storage().clone(),
+        Shape::new(vec![n_v_heads, head_dim]),
+        DType::F32,
+        QuantProvenance::default(),
+        qkv.device().clone(),
+    );
+    let norm = grim_nn::RmsNorm {
+        weight: ssm_norm_w.clone(),
+        eps,
+    };
+    let normed = norm.forward(&acc2d)?;
+    let normed_flat = Tensor::new(
+        normed.storage().clone(),
+        out_shape.clone(),
+        DType::F32,
+        QuantProvenance::default(),
+        qkv.device().clone(),
+    );
 
     let gate_sig = grim_nn::modules::sigmoid_on_device(gate)?;
-    let (acc_normed, _) = dev.mul(
-        cache.acc_buf.storage().as_ref(),
-        norm_tiled.storage().as_ref(),
-        &out_shape,
-    )?;
     let (gated_st, _) = dev.mul(
-        acc_normed.as_ref(),
+        normed_flat.storage().as_ref(),
         gate_sig.storage().as_ref(),
         &out_shape,
     )?;

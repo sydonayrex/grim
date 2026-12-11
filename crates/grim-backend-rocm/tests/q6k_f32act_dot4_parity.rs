@@ -129,6 +129,29 @@ fn q6k_f32act_parity(k: usize, n: usize) -> Result<(), String> {
         "Q6_K f32act GEMV disagrees with the dequant oracle by {worst:.3e} on {}",
         dev.gpu_target_str()
     );
+
+    // v2 (one column staged at a time) is NOT bit-identical to the base: the
+    // per-column expression order is the same, but the compiler contracts a
+    // different subset of the mul-adds into FMA under the two register
+    // allocations. Measured k=4096 n=129 disagreed in the last bits, so this
+    // gate is a tight relative tolerance, not a bitwise equality - and v2 is
+    // gated OFF by default (it measured 1.00x, see the speed test).
+    unsafe { std::env::set_var("GRIM_Q6K_F32ACT_V2", "1") };
+    dev.launch_dot4_q6k_f32act_gemv_for_ab(a_r, b_r, o_r, 1, n, k)
+        .map_err(|e| format!("launch v2: {e}"))?;
+    dev.synchronize();
+    unsafe { std::env::remove_var("GRIM_Q6K_F32ACT_V2") };
+    let got_v2 = f32_vec(&out_st)?;
+    let mut worst_v2 = 0.0f32;
+    for col in 0..n {
+        let d = (got[col] - got_v2[col]).abs() / got[col].abs().max(1e-3);
+        worst_v2 = worst_v2.max(d);
+    }
+    assert!(
+        worst_v2 <= 1e-5,
+        "v2 disagrees with the base f32act kernel by {worst_v2:.3e} (k={k} n={n})"
+    );
+    println!("q6k f32act k={k:<6} n={n:<6} v2 within 1e-5 of base (worst {worst_v2:.2e})");
     Ok(())
 }
 
@@ -247,6 +270,23 @@ fn q6k_f32act_speed_ab_head() -> Result<(), String> {
     assert!(
         max_abs_diff <= 0.1,
         "f32act and exact disagree by {max_abs_diff:.3e}"
+    );
+
+    // v2 (one column staged at a time) timing. The base arm's output was read
+    // above, so reusing its buffer here is safe.
+    unsafe { std::env::set_var("GRIM_Q6K_F32ACT_V2", "1") };
+    dev.launch_dot4_q6k_f32act_gemv_for_ab(a_r, b_r, o_f32act, 1, n, k)
+        .unwrap();
+    dev.synchronize();
+    let t_v2 = time_it(&dev, || {
+        dev.launch_dot4_q6k_f32act_gemv_for_ab(a_r, b_r, o_f32act, 1, n, k)
+            .unwrap();
+    });
+    unsafe { std::env::remove_var("GRIM_Q6K_F32ACT_V2") };
+    println!(
+        "q6k f32act v2 n={n} k={k}: {t_v2:.3} ms ({:.1} GB/s)  vs base {t_f32act:.3} ms  speedup {:.2}x",
+        bytes / t_v2 / 1e6,
+        t_f32act / t_v2
     );
     Ok(())
 }

@@ -415,6 +415,167 @@ pub fn dequant_q4_1(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+/// Dequantize legacy GGUF Q5_0 (type 6): 22-byte blocks of
+/// `[f16 d][u32 qh][u8 qs[16]]`, one block per 32 weights,
+/// `w = (q - 16) * d` with `q = nib | (qh_bit << 4)`.
+///
+/// Nibble packing is Q4_0's: byte `j` carries element `j` in its LOW nibble
+/// and element `j + 16` in its HIGH nibble. `qh` bit `j` is the 5th bit of
+/// element `j`, bit `j + 16` of element `j + 16` (llama.cpp
+/// `dequantize_row_q5_0`, `ggml-quants.c`).
+pub fn dequant_q5_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
+    let blocks = n.div_ceil(32);
+    if bytes.len() < blocks * 22 {
+        return Err(Error::Backend(format!(
+            "dequant_q5_0: need {} bytes for {n} weights, got {}",
+            blocks * 22,
+            bytes.len()
+        )));
+    }
+    let mut out = vec![0.0f32; n];
+    for b in 0..blocks {
+        let blk = &bytes[b * 22..b * 22 + 22];
+        let d = f16_to_f32(blk[0], blk[1]);
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let base = b * 32;
+        for j in 0..16 {
+            let q = blk[6 + j];
+            let q0 = (q & 0x0F) as u32 | (((qh >> j) & 1) << 4);
+            let q1 = (q >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4);
+            if base + j < n {
+                out[base + j] = (q0 as f32 - 16.0) * d;
+            }
+            if base + j + 16 < n {
+                out[base + j + 16] = (q1 as f32 - 16.0) * d;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Dequantize legacy GGUF Q5_1 (type 7): 24-byte blocks of
+/// `[f16 d][f16 m][u32 qh][u8 qs[16]]`, one block per 32 weights,
+/// `w = q * d + m`. Same 5-bit reconstruction as [`dequant_q5_0`].
+pub fn dequant_q5_1(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
+    let blocks = n.div_ceil(32);
+    if bytes.len() < blocks * 24 {
+        return Err(Error::Backend(format!(
+            "dequant_q5_1: need {} bytes for {n} weights, got {}",
+            blocks * 24,
+            bytes.len()
+        )));
+    }
+    let mut out = vec![0.0f32; n];
+    for b in 0..blocks {
+        let blk = &bytes[b * 24..b * 24 + 24];
+        let d = f16_to_f32(blk[0], blk[1]);
+        let m = f16_to_f32(blk[2], blk[3]);
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let base = b * 32;
+        for j in 0..16 {
+            let q = blk[8 + j];
+            let q0 = (q & 0x0F) as u32 | (((qh >> j) & 1) << 4);
+            let q1 = (q >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4);
+            if base + j < n {
+                out[base + j] = q0 as f32 * d + m;
+            }
+            if base + j + 16 < n {
+                out[base + j + 16] = q1 as f32 * d + m;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Quantize f32 weights to legacy GGUF Q5_0 bytes (22 B per 32), the inverse
+/// of [`dequant_q5_0`]. `out` must hold `values.len().div_ceil(32) * 22` bytes.
+///
+/// Mirrors the reference encoder: `d = max / -16` where `max` is the signed
+/// value of largest magnitude, then `round(x/d)` clamped to `[-16, 15]` and
+/// stored biased by 16.
+pub fn quantize_q5_0(values: &[f32], out: &mut [u8]) -> Result<()> {
+    let blocks = values.len().div_ceil(32);
+    if out.len() < blocks * 22 {
+        return Err(Error::Backend(format!(
+            "quantize_q5_0: need {} bytes for {} weights, got {}",
+            blocks * 22,
+            values.len(),
+            out.len()
+        )));
+    }
+    for b in 0..blocks {
+        let src = &values[b * 32..(b * 32 + 32).min(values.len())];
+        let mut amax = 0.0f32;
+        let mut max = 0.0f32;
+        for &v in src {
+            if v.abs() > amax {
+                amax = v.abs();
+                max = v;
+            }
+        }
+        let d = max / -16.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out[b * 22..b * 22 + 2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+        let mut qh: u32 = 0;
+        for j in 0..16 {
+            let v0 = src.get(j).copied().unwrap_or(0.0) * id;
+            let v1 = src.get(j + 16).copied().unwrap_or(0.0) * id;
+            // round-half-away-from-zero then bias, clamped to the 5-bit range
+            let xi0 = (v0.round() as i32 + 16).clamp(0, 31) as u32;
+            let xi1 = (v1.round() as i32 + 16).clamp(0, 31) as u32;
+            out[b * 22 + 6 + j] = ((xi0 & 0x0F) | ((xi1 & 0x0F) << 4)) as u8;
+            qh |= ((xi0 >> 4) & 1) << j;
+            qh |= ((xi1 >> 4) & 1) << (j + 16);
+        }
+        out[b * 22 + 2..b * 22 + 6].copy_from_slice(&qh.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Quantize f32 weights to legacy GGUF Q5_1 bytes (24 B per 32), the inverse
+/// of [`dequant_q5_1`]: `d = (max - min) / 31`, `m = min`, codes
+/// `round((x - m) / d)` in `0..31`. `out` must hold
+/// `values.len().div_ceil(32) * 24` bytes.
+pub fn quantize_q5_1(values: &[f32], out: &mut [u8]) -> Result<()> {
+    let blocks = values.len().div_ceil(32);
+    if out.len() < blocks * 24 {
+        return Err(Error::Backend(format!(
+            "quantize_q5_1: need {} bytes for {} weights, got {}",
+            blocks * 24,
+            values.len(),
+            out.len()
+        )));
+    }
+    for b in 0..blocks {
+        let src = &values[b * 32..(b * 32 + 32).min(values.len())];
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        for &v in src {
+            min = min.min(v);
+            max = max.max(v);
+        }
+        if !min.is_finite() || !max.is_finite() {
+            min = 0.0;
+            max = 0.0;
+        }
+        let d = (max - min) / 31.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out[b * 24..b * 24 + 2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+        out[b * 24 + 2..b * 24 + 4].copy_from_slice(&f32_to_f16(min).to_le_bytes());
+        let mut qh: u32 = 0;
+        for j in 0..16 {
+            let v0 = (src.get(j).copied().unwrap_or(0.0) - min) * id;
+            let v1 = (src.get(j + 16).copied().unwrap_or(0.0) - min) * id;
+            let xi0 = v0.round().clamp(0.0, 31.0) as u32;
+            let xi1 = v1.round().clamp(0.0, 31.0) as u32;
+            out[b * 24 + 8 + j] = ((xi0 & 0x0F) | ((xi1 & 0x0F) << 4)) as u8;
+            qh |= ((xi0 >> 4) & 1) << j;
+            qh |= ((xi1 >> 4) & 1) << (j + 16);
+        }
+        out[b * 24 + 4..b * 24 + 8].copy_from_slice(&qh.to_le_bytes());
+    }
+    Ok(())
+}
 /// Repack legacy Q4_0 into the GreyCrow u4 group-32 layout, **bit-exactly**.
 ///
 /// Q4_0 already stores what GreyCrow decodes: a per-32 f16 scale and nibbles
@@ -6283,6 +6444,78 @@ mod tests {
             let expect = (i as f32 % 16.0 - 8.0) * 0.5;
             assert_eq!(v, expect, "elem {i}");
         }
+    }
+
+    #[test]
+    fn dequant_q5_0_reconstructs_fifth_bit_from_qh() {
+        // One block, scale 0.25. Low nibbles 0..15, high nibbles 0..15, and qh
+        // set on odd bits only: element j's 5th bit is bit j, element j+16's is
+        // bit j+16.
+        let mut blk = Vec::new();
+        blk.extend_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+        let qh: u32 = (0..16).map(|j| (j & 1) << j).sum::<u32>()
+            | (0..16).map(|j| ((j + 1) & 1) << (j + 16)).sum::<u32>();
+        blk.extend_from_slice(&qh.to_le_bytes());
+        for j in 0..16u8 {
+            blk.push(j | ((15 - j) << 4));
+        }
+        assert_eq!(blk.len(), 22);
+        let out = dequant_q5_0(&blk, 32).unwrap();
+        for j in 0..16usize {
+            let q0 = (j as u32 & 0xF) | (((qh >> j) & 1) << 4);
+            let q1 = ((15 - j) as u32) | (((qh >> (j + 16)) & 1) << 4);
+            assert_eq!(out[j], (q0 as f32 - 16.0) * 0.25, "lo elem {j}");
+            assert_eq!(out[j + 16], (q1 as f32 - 16.0) * 0.25, "hi elem {j}");
+        }
+    }
+
+    #[test]
+    fn dequant_q5_1_applies_scale_and_minimum() {
+        let mut blk = Vec::new();
+        blk.extend_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+        blk.extend_from_slice(&f32_to_f16_bits(-1.0).to_le_bytes());
+        blk.extend_from_slice(&0u32.to_le_bytes());
+        for j in 0..16u8 {
+            blk.push(j | (((15 - j) as u8) << 4));
+        }
+        assert_eq!(blk.len(), 24);
+        let out = dequant_q5_1(&blk, 32).unwrap();
+        for j in 0..16usize {
+            assert_eq!(out[j], j as f32 * 0.5 - 1.0, "lo elem {j}");
+            assert_eq!(out[j + 16], (15 - j) as f32 * 0.5 - 1.0, "hi elem {j}");
+        }
+    }
+
+    #[test]
+    fn quantize_q5_0_round_trips_within_block_step() {
+        let values: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.37).sin() * 3.0).collect();
+        let mut packed = vec![0u8; 2 * 22];
+        quantize_q5_0(&values, &mut packed).unwrap();
+        let back = dequant_q5_0(&packed, values.len()).unwrap();
+        // 5-bit block quantization: error bounded by half a step of each
+        // block's scale (here <= 3.0/16).
+        for (i, (a, b)) in values.iter().zip(back.iter()).enumerate() {
+            assert!((a - b).abs() <= 3.0 / 16.0 + 1e-4, "elem {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn quantize_q5_1_round_trips_within_block_step() {
+        let values: Vec<f32> = (0..64).map(|i| (i as f32 - 30.0) * 0.21).collect();
+        let mut packed = vec![0u8; 2 * 24];
+        quantize_q5_1(&values, &mut packed).unwrap();
+        let back = dequant_q5_1(&packed, values.len()).unwrap();
+        let span = values.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+            - values.iter().cloned().fold(f32::INFINITY, f32::min);
+        for (i, (a, b)) in values.iter().zip(back.iter()).enumerate() {
+            assert!((a - b).abs() <= span / 31.0 / 2.0 + 1e-3, "elem {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn dequant_q5_0_rejects_short_buffers() {
+        assert!(dequant_q5_0(&[0u8; 21], 32).is_err());
+        assert!(dequant_q5_1(&[0u8; 23], 32).is_err());
     }
 
     #[test]
