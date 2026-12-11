@@ -167,3 +167,16 @@ With GRIM_MTP_DRAFT_ITERS=2 the window is m=3. Attempts to make it pay:
 So depth 2 does not pay even with a confidence gate, and the commit plane is
 m=2-only today. Fixing the plane at m=3 is the prerequisite for any future
 depth-2 work.
+
+### m=3 commit plane: located (2026-12-11)
+
+`[plane-skip] layer=0 nk=false v=false decay=false beta=false qkv=false` and
+`GRIM_TRACE_LAYERS` shows ZERO `kda-step-window` lines at seq_len 3: the 3-row
+trunk GDN is served by the older scan entry (`kda_gated_delta_rule_scan`,
+`[kda-scan] variant=v2 T=3`), which never records the plane's window rows. That
+is why the plane commits nothing at m=3.
+
+Economics of fixing it: with the plane off, depth 2 measures 108.8 ms/step
+(12.69 tok/s). The plane would recover ~17 ms -> ~92 ms -> ~17 tok/s, i.e. at
+best parity with depth 1 (16.29). So the fix is recorded as a prerequisite for
+any future depth-2 work, but it cannot reach the 35 tok/s target either.
