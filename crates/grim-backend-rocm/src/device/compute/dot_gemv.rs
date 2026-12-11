@@ -6151,6 +6151,61 @@ impl RocmDevice {
         )
     }
 
+    /// Q6_K shared-read head plus the fused candidate merge (the head
+    /// emission chain). `cand` is `[m, ceil(n/4)]` float2 scratch,
+    /// `best_val`/`best_tok` are `[m]`; after the call `best_tok` holds each
+    /// row's argmax token id (ties keep the lower id) and `best_val` its value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q6k_head_argmax_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        cand: &RocmStorage,
+        best_val: &RocmStorage,
+        best_tok: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let n_blocks = n.div_ceil(4);
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend("head argmax: act_q81 has no ptr".into()))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend("head argmax: w has no ptr".into()))?;
+        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend("head argmax: out has no ptr".into()))?;
+        let c_ptr = cand.device_ptr.ok_or_else(|| Error::Backend("head argmax: cand has no ptr".into()))?;
+        let v_ptr = best_val.device_ptr.ok_or_else(|| Error::Backend("head argmax: best_val has no ptr".into()))?;
+        let t_ptr = best_tok.device_ptr.ok_or_else(|| Error::Backend("head argmax: best_tok has no ptr".into()))?;
+        {
+            let (mut ap, mut wp, mut op, mut cp) = (a_ptr, w_ptr, o_ptr, c_ptr);
+            let (mut mm, mut nn, mut kk, mut nb) =
+                (m as i32, n as i32, k as i32, n_blocks as i32);
+            self.launch_compute_kernel(
+                "grim_q6k_head_shared_argmax",
+                HipDim3::new(n_blocks as u32, 1, 1),
+                HipDim3::new(128, 1, 1),
+                &mut [
+                    arg(&mut ap),
+                    arg(&mut wp),
+                    arg(&mut op),
+                    arg(&mut cp),
+                    arg(&mut mm),
+                    arg(&mut nn),
+                    arg(&mut kk),
+                    arg(&mut nb),
+                ],
+            )?;
+        }
+        let (mut cp, mut vp, mut tp) = (c_ptr, v_ptr, t_ptr);
+        let mut nb = n_blocks as i32;
+        self.launch_compute_kernel(
+            "grim_head_argmax_merge",
+            HipDim3::new(m as u32, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [arg(&mut cp), arg(&mut vp), arg(&mut tp), arg(&mut nb)],
+        )?;
+        Ok(())
+    }
+
     pub fn launch_dot4_4row_u4_for_ab(
         &self,
         kernel_name: &str,

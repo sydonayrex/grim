@@ -870,6 +870,111 @@ fn window_shared_head_q81_rows_bitwise_equal_m1() {
     }
 }
 
+/// The head emission chain (shared GEMV + fused candidate merge) must return
+/// exactly the host argmax of the same rows - ids AND values - so a caller can
+/// skip the vocabulary-wide D2H. Ties keep the lower id on both sides.
+#[test]
+fn head_argmax_chain_matches_host_argmax() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k, m) = (4096usize, 5120usize, 3usize);
+    let mut seed = 0x1234u64;
+    let w: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
+    let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
+
+    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let a_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        &Shape::new(vec![m, k]),
+        f32_dt(),
+    )
+    .expect("upload act");
+    let a_q81_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * (k / 32) * 36],
+        &Shape::new(vec![m, k]),
+        u8_dt(),
+    )
+    .expect("alloc q81");
+    let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
+    let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize act");
+
+    let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt())
+        .expect("upload w");
+    let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
+    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
+        .expect("alloc y");
+    let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
+    let n_blocks = n.div_ceil(4);
+    let cand_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * n_blocks * 8],
+        &Shape::new(vec![m, n_blocks]),
+        u8_dt(),
+    )
+    .expect("alloc cand");
+    let cand_st = grim_backend_rocm::as_rocm(&*cand_t).unwrap();
+    let bval_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * 4], &Shape::new(vec![m]), f32_dt())
+        .expect("alloc bval");
+    let bval_st = grim_backend_rocm::as_rocm(&*bval_t).unwrap();
+    let btok_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * 4], &Shape::new(vec![m]), u8_dt())
+        .expect("alloc btok");
+    let btok_st = grim_backend_rocm::as_rocm(&*btok_t).unwrap();
+
+    // Reference rows: the per-row form through the same Q8_1 entry.
+    unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", "rowwise") };
+    dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y_st, m, n, k).expect("rowwise gemv");
+    dev.synchronize();
+    unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
+    let rows: Vec<f32> = y_st
+        .copy_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    dev.launch_q6k_head_argmax_for_ab(a_st, w_st, y_st, cand_st, bval_st, btok_st, m, n, k)
+        .expect("head argmax chain");
+    dev.synchronize();
+    let toks: Vec<u32> = btok_st
+        .copy_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let vals: Vec<f32> = bval_st
+        .copy_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    for r in 0..m {
+        let row = &rows[r * n..(r + 1) * n];
+        let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+        for (i, &v) in row.iter().enumerate() {
+            if v > bv {
+                bv = v;
+                bi = i;
+            }
+        }
+        assert_eq!(toks[r] as usize, bi, "row {r}: chain argmax != host argmax");
+        assert_eq!(
+            vals[r].to_bits(),
+            bv.to_bits(),
+            "row {r}: chain value {} != host {}",
+            vals[r],
+            bv
+        );
+    }
+}
+
 /// The default m>=2 ladders of the model's dominant dtypes must also be
 /// bit-equal to M=1, or the MTP window is already lossy before any
 /// shared-read work: IQ3_S `rows_r2`/`rows_r4`, IQ4_XS `rows_hv2`/`hv4`/`hv8`.
