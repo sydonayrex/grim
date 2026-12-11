@@ -83,3 +83,18 @@ possible if it is not computing the same rows; the parity gate confirms it.
 The diagnostic route stays (`GRIM_Q4K_WINDOW_ROWS=1`) but can never be a
 default. Q5_K `ssm_out` bakeoff and the ported radiance-style ordering are
 still open.
+
+## Admission rule update (owner decision, 2026-12-10)
+
+Asked to choose, the owner set the rule to **speed first, gate quality**: admit a kernel
+when it is argmax-equal on the eval corpus and does not measurably hurt quality; bitwise is
+a nice-to-have, not a requirement. Earlier "zero tolerated divergences" language in the MTP
+plan docs is an agent-authored rule, not the owner's criterion.
+
+Re-judged under the new rule:
+- Q4_K `rows_r2` (m2/m1 0.90 on ffn, 0.71 on attn_qkv): **still not admitted** - 12-run
+  corpus soak gives 3 near-tie token changes (margins 0.044-0.046), 0 hard, i.e. it is not
+  argmax-equal on the eval corpus (3/12), while the current K8V4 default is 0/500. It stays
+  a diagnostic route until a perplexity/KL measurement shows the flips are harmless.
+- Bitwise gates are kept where they already exist (they are cheap), and any exactness
+  claim will name the rule it was measured under.
