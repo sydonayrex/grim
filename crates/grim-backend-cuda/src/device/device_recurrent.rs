@@ -10,6 +10,7 @@ use grim_tensor::{BackendStorage, CoreTensorOps, RecurrentOps, Shape};
 
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::CudaHandle;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
 impl RecurrentOps for CudaDevice {
@@ -250,7 +251,8 @@ impl RecurrentOps for CudaDevice {
             &mut k_size as *mut i32 as *mut c_void,
         ];
 
-        let handle = self.launch_rank1_kernel("grim_short_conv1d_causal_step", &mut args, total)?;
+        let handle =
+            self.launch_rank1_kernel(KernelId::SHORT_CONV1D_CAUSAL_STEP, &mut args, total)?;
         Ok((Box::new(out), handle))
     }
 
@@ -323,7 +325,8 @@ impl RecurrentOps for CudaDevice {
             &mut dv_i as *mut i32 as *mut c_void,
         ];
 
-        let handle = self.launch_rank1_kernel("grim_kda_gated_delta_rule_step", &mut args, d_v)?;
+        let handle =
+            self.launch_rank1_kernel(KernelId::KDA_GATED_DELTA_RULE_STEP, &mut args, d_v)?;
         Ok((Box::new(out), handle))
     }
 }

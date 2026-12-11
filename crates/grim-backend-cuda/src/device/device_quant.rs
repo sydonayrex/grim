@@ -16,6 +16,7 @@ use crate::device::handles::{
     cuModuleGetFunction, cublasSgemm_v2, cudaMemcpy, cudaMemcpyDeviceToHost,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::{
     CudaStorage, cuda_dequant_quantized_storage, read_length_prefixed, stage_packed_bytes,
 };
@@ -34,15 +35,15 @@ impl CudaDevice {
         k: usize,
         b_data_offset: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QUANTIZED_MATMUL_Q8_0.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_quantized_matmul_q8_0")
+            let func_name = std::ffi::CString::new(KernelId::QUANTIZED_MATMUL_Q8_0.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_quantized_matmul_q8_0) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}", KernelId::QUANTIZED_MATMUL_Q8_0.name()
                 )));
             }
 
@@ -79,13 +80,13 @@ impl CudaDevice {
                 BLOCK_Y,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_quantized_matmul_q8_0) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}", KernelId::QUANTIZED_MATMUL_Q8_0.name()
                 )));
             }
         }
@@ -98,21 +99,21 @@ impl CudaDevice {
     /// Used by the Q5_K/Q6_K/IQ4/IQ3/IQ2 family.
     fn launch_dequant_generic(
         &self,
-        kernel_name: &str,
+        kid: KernelId,
         packed_ptr: *const c_void,
         out_ptr: *mut c_void,
         n_blocks: usize,
         weights_per_block: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(kid.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new(kernel_name)
-                .map_err(|e| Error::Backend(format!("invalid kernel name {kernel_name:?}: {e}")))?;
+            let func_name = std::ffi::CString::new(kid.name())
+                .map_err(|e| Error::Backend(format!("invalid kernel name {:?}: {e}", kid.name())))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction({kernel_name}) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}", kid.name()
                 )));
             }
 
@@ -142,13 +143,13 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel({kernel_name}) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}", kid.name()
                 )));
             }
         }
@@ -174,15 +175,15 @@ impl CudaDevice {
                 self.caps.compute_major, self.caps.compute_minor
             )));
         }
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::DEQUANT_FP8.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_dequant_fp8")
+            let func_name = std::ffi::CString::new(KernelId::DEQUANT_FP8.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_dequant_fp8) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}", KernelId::DEQUANT_FP8.name()
                 )));
             }
             let mut packed = packed_ptr;
@@ -204,13 +205,13 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_dequant_fp8) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}", KernelId::DEQUANT_FP8.name()
                 )));
             }
         }
@@ -229,7 +230,7 @@ impl CudaDevice {
         n_values: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
         self.launch_dequant_mxfp_kernel(
-            "grim_dequant_mxfp4",
+            KernelId::DEQUANT_MXFP4,
             codes_ptr,
             exps_ptr,
             out_ptr,
@@ -247,7 +248,7 @@ impl CudaDevice {
         n_values: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
         self.launch_dequant_mxfp_kernel(
-            "grim_dequant_mxfp8",
+            KernelId::DEQUANT_MXFP8,
             codes_ptr,
             exps_ptr,
             out_ptr,
@@ -257,21 +258,21 @@ impl CudaDevice {
 
     fn launch_dequant_mxfp_kernel(
         &self,
-        kernel_name: &str,
+        kid: KernelId,
         codes_ptr: *const c_void,
         exps_ptr: *const c_void,
         out_ptr: *mut c_void,
         n_values: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(kid.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new(kernel_name)
+            let func_name = std::ffi::CString::new(kid.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction({kernel_name}) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}", kid.name()
                 )));
             }
             let mut codes = codes_ptr;
@@ -295,13 +296,13 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel({kernel_name}) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}", kid.name()
                 )));
             }
         }
@@ -316,26 +317,26 @@ impl CudaDevice {
         let elem_count = packed.shape.elem_count();
         let packed_ptr = Self::dev_ptr_or_err("dequantize_on_device", packed)? as *const c_void;
 
-        let (kernel, block_bytes, weights_per_block): (&str, usize, usize) = match &packed
+        let (kernel, block_bytes, weights_per_block): (KernelId, usize, usize) = match &packed
             .dtype
             .storage
         {
             DTypeStorage::KQuant(scheme) => match scheme {
-                KQuantScheme::Q4K => ("grim_dequant_q4k", 144, 256),
-                KQuantScheme::Q80 => ("grim_dequant_q8_0", 34, 32),
-                KQuantScheme::Q5K => ("grim_dequant_q5k", 176, 256),
-                KQuantScheme::Q6K => ("grim_dequant_q6k", 210, 256),
+                KQuantScheme::Q4K => (KernelId::DEQUANT_Q4K, 144, 256),
+                KQuantScheme::Q80 => (KernelId::DEQUANT_Q8_0, 34, 32),
+                KQuantScheme::Q5K => (KernelId::DEQUANT_Q5K, 176, 256),
+                KQuantScheme::Q6K => (KernelId::DEQUANT_Q6K, 210, 256),
                 // IQ4_NL: QK4_NL = 32 weights in 18 bytes. This said 144/256
                 // (Q4_K's geometry) while the kernel used 170/256 and the
                 // CPU decoder used 18/32 -- three different answers for one
                 // format inside one crate.
-                KQuantScheme::IQ4NL => ("grim_dequant_iq4nl", 18, 32),
-                KQuantScheme::IQ4XS => ("grim_dequant_iq4xs", 136, 256),
-                KQuantScheme::IQ3XXS => ("grim_dequant_iq3xxs", 96, 256),
-                KQuantScheme::IQ3S => ("grim_dequant_iq3s", 110, 256),
-                KQuantScheme::IQ2XXS => ("grim_dequant_iq2xxs", 66, 256),
-                KQuantScheme::IQ2XS => ("grim_dequant_iq2xs", 74, 256),
-                KQuantScheme::IQ2S => ("grim_dequant_iq2s", 82, 256),
+                KQuantScheme::IQ4NL => (KernelId::DEQUANT_IQ4NL, 18, 32),
+                KQuantScheme::IQ4XS => (KernelId::DEQUANT_IQ4XS, 136, 256),
+                KQuantScheme::IQ3XXS => (KernelId::DEQUANT_IQ3XXS, 98, 256),
+                KQuantScheme::IQ3S => (KernelId::DEQUANT_IQ3S, 110, 256),
+                KQuantScheme::IQ2XXS => (KernelId::DEQUANT_IQ2XXS, 66, 256),
+                KQuantScheme::IQ2XS => (KernelId::DEQUANT_IQ2XS, 74, 256),
+                KQuantScheme::IQ2S => (KernelId::DEQUANT_IQ2S, 82, 256),
                 // Q2_0 (tag 42) and Prism GSQRCO (tag 81) have no CUDA kernel; they are
                 // dequantized on the host by cuda_dequant_quantized_storage instead.
                 KQuantScheme::Q2_0 | KQuantScheme::GsqRco3p5 => {
@@ -435,8 +436,8 @@ impl CudaDevice {
         let n_blocks = elem_count.div_ceil(weights_per_block);
         if packed.bytes < n_blocks * block_bytes {
             return Err(Error::Backend(format!(
-                "dequantize_on_device({kernel}): packed buffer too short ({} < {}*{})",
-                packed.bytes, n_blocks, block_bytes
+                "dequantize_on_device({}): packed buffer too short ({} < {}*{})",
+                kernel.name(), packed.bytes, n_blocks, block_bytes
             )));
         }
         let out = CudaStorage::alloc_gpu(&packed.shape, DType::F32, self.ordinal)?;
@@ -523,15 +524,15 @@ impl CudaDevice {
         out_ptr: *mut c_void,
         n_blocks: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QUANT_Q8_0.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_quant_q8_0")
+            let func_name = std::ffi::CString::new(KernelId::QUANT_Q8_0.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_quant_q8_0) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}", KernelId::QUANT_Q8_0.name()
                 )));
             }
 
@@ -555,13 +556,13 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_quant_q8_0) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}", KernelId::QUANT_Q8_0.name()
                 )));
             }
         }
@@ -578,15 +579,15 @@ impl CudaDevice {
         out_ptr: *mut c_void,
         n_weights: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QUANT_FP8.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_quant_fp8")
+            let func_name = std::ffi::CString::new(KernelId::QUANT_FP8.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_quant_fp8) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}", KernelId::QUANT_FP8.name()
                 )));
             }
 
@@ -610,13 +611,13 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_quant_fp8) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}", KernelId::QUANT_FP8.name()
                 )));
             }
         }
@@ -629,7 +630,7 @@ impl CudaDevice {
     /// per output element. Grid/block match `launch_quantized_matmul_q8_0`.
     fn launch_fused_quant_gemm(
         &self,
-        kernel_name: &str,
+        kid: KernelId,
         a_ptr: *const c_void,
         b_ptr: *const c_void,
         out_ptr: *mut c_void,
@@ -637,15 +638,15 @@ impl CudaDevice {
         n: usize,
         k: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(kid.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new(kernel_name)
+            let func_name = std::ffi::CString::new(kid.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction({kernel_name}) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}", kid.name()
                 )));
             }
 
@@ -678,13 +679,13 @@ impl CudaDevice {
                 BLOCK_Y,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel({kernel_name}) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}", kid.name()
                 )));
             }
         }
@@ -702,7 +703,59 @@ impl CudaDevice {
         n: usize,
         k: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        self.launch_fused_quant_gemm("grim_nvfp4_gemm", a_ptr, b_ptr, out_ptr, m, n, k)
+        self.launch_fused_quant_gemm(KernelId::NVFP4_GEMM, a_ptr, b_ptr, out_ptr, m, n, k)
+    }
+
+    /// Launches an FP4 GEMM for `b_s`, first converting a length-prefixed
+    /// weight blob to the interleaved sub-block layout the kernels read.
+    ///
+    /// The kernels (`grim_nvfp4_gemm` / `grim_nutcracker_gemm`) expect, per
+    /// column, `K/16` consecutive 9-byte sub-blocks: one scale byte followed
+    /// by eight packed E2M1 code bytes. Packed weights in this backend are
+    /// instead framed the way the W8A8 kernels parse them:
+    /// `[u64 scale_len][scale bytes][code bytes]`, column-major codes. Handing
+    /// that framed blob straight to the kernel made it read the length prefix
+    /// as the first scale, so every weight decoded to a denormal and the GEMM
+    /// returned ~0. A blob already in the interleaved layout (the native
+    /// on-disk FP4 packing) is passed through unchanged.
+    fn launch_fp4_gemm(
+        &self,
+        native_kid: KernelId,
+        a_ptr: *const c_void,
+        b_s: &CudaStorage,
+        out_ptr: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let b_ptr = Self::dev_ptr_or_err("quantized_matmul(fp4) b", b_s)?;
+        let blocks_per_col = k.div_ceil(16);
+        if b_s.bytes() == n * blocks_per_col * 9 {
+            // Native interleaved packing: the storage tag picks the scale
+            // decode (E4M3 for NVFP4, E8M0 + selector for Nutcracker).
+            return if native_kid == KernelId::NVFP4_GEMM {
+                self.launch_nvfp4_gemm(a_ptr, b_ptr, out_ptr, m, n, k)
+            } else {
+                self.launch_nutcracker_gemm(a_ptr, b_ptr, out_ptr, m, n, k)
+            };
+        }
+
+        let raw = stage_packed_bytes(b_s)?;
+        let unpacked = unpack_fp4_weight_blob(&raw, k, n)?;
+        let tmp = CudaStorage::copy_from_host_raw_bytes(
+            &unpacked,
+            &Shape::new(vec![unpacked.len()]),
+            b_s.dtype(),
+            self.ordinal,
+        )?;
+        let tmp_ptr = Self::dev_ptr_or_err("quantized_matmul(fp4) unpacked b", &tmp)?;
+        // The length-prefixed framing carries an E4M3 scale section, i.e. true
+        // NVFP4 scales; the Nutcracker kernel's E8M0/selector decode would
+        // misread them, so the NVFP4 kernel is the correct decode here.
+        let handle = self.launch_nvfp4_gemm(a_ptr, tmp_ptr, out_ptr, m, n, k)?;
+        // `tmp` is freed at scope end; cudaFree synchronizes with the kernel
+        // queued on the null stream, so the launch has completed by then.
+        Ok(handle)
     }
 
     pub(crate) fn launch_nutcracker_gemm(
@@ -714,7 +767,7 @@ impl CudaDevice {
         n: usize,
         k: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        self.launch_fused_quant_gemm("grim_nutcracker_gemm", a_ptr, b_ptr, out_ptr, m, n, k)
+        self.launch_fused_quant_gemm(KernelId::NUTCRACKER_GEMM, a_ptr, b_ptr, out_ptr, m, n, k)
     }
 
     pub(crate) fn launch_w8a8_fp8_gemm(
@@ -726,7 +779,7 @@ impl CudaDevice {
         n: usize,
         k: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        self.launch_fused_quant_gemm("grim_w8a8_fp8_dequant_gemm", a_ptr, b_ptr, out_ptr, m, n, k)
+        self.launch_fused_quant_gemm(KernelId::W8A8_FP8_DEQUANT_GEMM, a_ptr, b_ptr, out_ptr, m, n, k)
     }
 
     pub(crate) fn launch_w8a8_int8_gemm(
@@ -739,7 +792,7 @@ impl CudaDevice {
         k: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
         self.launch_fused_quant_gemm(
-            "grim_w8a8_int8_dequant_gemm",
+            KernelId::W8A8_INT8_DEQUANT_GEMM,
             a_ptr,
             b_ptr,
             out_ptr,
@@ -1077,16 +1130,16 @@ impl QuantOps for CudaDevice {
 
         // ── GPU fast path: fused K-quant and IQ-quant GEMM kernels ─────────
         let fused_kernel_name = match format {
-            grim_tensor::QuantFormat::Q4K => Some("grim_fused_dequant_gemm_q4k"),
-            grim_tensor::QuantFormat::Q5K => Some("grim_fused_dequant_gemm_q5k"),
-            grim_tensor::QuantFormat::Q6K => Some("grim_fused_dequant_gemm_q6k"),
-            grim_tensor::QuantFormat::Iq4Nl => Some("grim_fused_dequant_gemm_iq4nl"),
-            grim_tensor::QuantFormat::Iq4Xs => Some("grim_fused_dequant_gemm_iq4xs"),
-            grim_tensor::QuantFormat::Iq3Xxs => Some("grim_fused_dequant_gemm_iq3xxs"),
-            grim_tensor::QuantFormat::Iq3S => Some("grim_fused_dequant_gemm_iq3s"),
-            grim_tensor::QuantFormat::Iq2Xxs => Some("grim_fused_dequant_gemm_iq2xxs"),
-            grim_tensor::QuantFormat::Iq2Xs => Some("grim_fused_dequant_gemm_iq2xs"),
-            grim_tensor::QuantFormat::Iq2S => Some("grim_fused_dequant_gemm_iq2s"),
+            grim_tensor::QuantFormat::Q4K => Some(KernelId::FUSED_DEQUANT_GEMM_Q4K),
+            grim_tensor::QuantFormat::Q5K => Some(KernelId::FUSED_DEQUANT_GEMM_Q5K),
+            grim_tensor::QuantFormat::Q6K => Some(KernelId::FUSED_DEQUANT_GEMM_Q6K),
+            grim_tensor::QuantFormat::Iq4Nl => Some(KernelId::FUSED_DEQUANT_GEMM_IQ4NL),
+            grim_tensor::QuantFormat::Iq4Xs => Some(KernelId::FUSED_DEQUANT_GEMM_IQ4XS),
+            grim_tensor::QuantFormat::Iq3Xxs => Some(KernelId::FUSED_DEQUANT_GEMM_IQ3XXS),
+            grim_tensor::QuantFormat::Iq3S => Some(KernelId::FUSED_DEQUANT_GEMM_IQ3S),
+            grim_tensor::QuantFormat::Iq2Xxs => Some(KernelId::FUSED_DEQUANT_GEMM_IQ2XXS),
+            grim_tensor::QuantFormat::Iq2Xs => Some(KernelId::FUSED_DEQUANT_GEMM_IQ2XS),
+            grim_tensor::QuantFormat::Iq2S => Some(KernelId::FUSED_DEQUANT_GEMM_IQ2S),
             _ => None,
         };
 
@@ -1116,18 +1169,32 @@ impl QuantOps for CudaDevice {
                 Storage::FloatPack(FloatPackScheme::NvFp4) => {
                     let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
                     let a_ptr = Self::dev_ptr_or_err("quantized_matmul(nvfp4) a", a_s)?;
-                    let b_ptr = Self::dev_ptr_or_err("quantized_matmul(nvfp4) b", b_s)?;
                     let out_ptr =
                         Self::dev_ptr_or_err("quantized_matmul(nvfp4) out", &out_storage)?;
-                    let handle = self.launch_nvfp4_gemm(a_ptr, b_ptr, out_ptr, m, n, k)?;
+                    let handle = self.launch_fp4_gemm(
+                        KernelId::NVFP4_GEMM,
+                        a_ptr,
+                        b_s,
+                        out_ptr,
+                        m,
+                        n,
+                        k,
+                    )?;
                     return Ok((Box::new(out_storage), handle));
                 }
                 Storage::FloatPack(FloatPackScheme::NutFp4) => {
                     let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
                     let a_ptr = Self::dev_ptr_or_err("quantized_matfp4) a", a_s)?;
-                    let b_ptr = Self::dev_ptr_or_err("quantized_matfp4) b", b_s)?;
                     let out_ptr = Self::dev_ptr_or_err("quantized_matfp4) out", &out_storage)?;
-                    let handle = self.launch_nutcracker_gemm(a_ptr, b_ptr, out_ptr, m, n, k)?;
+                    let handle = self.launch_fp4_gemm(
+                        KernelId::NUTCRACKER_GEMM,
+                        a_ptr,
+                        b_s,
+                        out_ptr,
+                        m,
+                        n,
+                        k,
+                    )?;
                     return Ok((Box::new(out_storage), handle));
                 }
                 Storage::CompressedTensorsW8A8Fp8 => {
@@ -1163,15 +1230,15 @@ impl QuantOps for CudaDevice {
                         _ => 8,
                     };
                     let module =
-                        compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+                        compile_and_load_kernel(KernelId::GPTQ_DEQUANT_GEMM.source(), self.ordinal)?;
                     let mut func: CUfunction = std::ptr::null_mut();
                     unsafe {
-                        let func_name = std::ffi::CString::new("grim_gptq_dequant_gemm")
+                        let func_name = std::ffi::CString::new(KernelId::GPTQ_DEQUANT_GEMM.name())
                             .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
                         let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
                         if res != 0 {
                             return Err(Error::Backend(format!(
-                                "cuModuleGetFunction(grim_gptq_dequant_gemm) failed: {res}"
+                                "cuModuleGetFunction({}) failed: {res}", KernelId::GPTQ_DEQUANT_GEMM.name()
                             )));
                         }
                         let mut a_arg = a_ptr as *const c_void;
@@ -1215,13 +1282,13 @@ impl QuantOps for CudaDevice {
                             1,
                             1,
                             0,
-                            std::ptr::null_mut(),
+                            self.stream(),
                             args.as_mut_ptr() as *mut *mut c_void,
                             std::ptr::null_mut(),
                         );
                         if launch_res != 0 {
                             return Err(Error::Backend(format!(
-                                "cuLaunchKernel(grim_gptq_dequant_gemm) failed: {launch_res}"
+                                "cuLaunchKernel({}) failed: {launch_res}", KernelId::GPTQ_DEQUANT_GEMM.name()
                             )));
                         }
                     }
@@ -1627,14 +1694,14 @@ impl QuantOps for CudaDevice {
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let kernel_name = match format {
-            grim_tensor::QuantFormat::Q8_0 => "grim_fused_quant_gemm_q8_0_packed",
-            grim_tensor::QuantFormat::Q4K => "grim_fused_quant_gemm_q4_k",
-            grim_tensor::QuantFormat::Q5K => "grim_fused_quant_gemm_q5_k",
-            grim_tensor::QuantFormat::Q6K => "grim_fused_quant_gemm_q6_k",
-            grim_tensor::QuantFormat::Iq4Nl => "grim_fused_quant_gemm_iq4nl",
-            grim_tensor::QuantFormat::Iq4Xs => "grim_fused_quant_gemm_iq4xs",
-            grim_tensor::QuantFormat::Fp4 => "grim_fused_quant_gemm_mxfp4",
-            grim_tensor::QuantFormat::Fp4Block16 => "grim_fused_quant_gemm_nutcracker",
+            grim_tensor::QuantFormat::Q8_0 => KernelId::FUSED_QUANT_GEMM_Q8_0_PACKED,
+            grim_tensor::QuantFormat::Q4K => KernelId::FUSED_QUANT_GEMM_Q4_K,
+            grim_tensor::QuantFormat::Q5K => KernelId::FUSED_QUANT_GEMM_Q5_K,
+            grim_tensor::QuantFormat::Q6K => KernelId::FUSED_QUANT_GEMM_Q6_K,
+            grim_tensor::QuantFormat::Iq4Nl => KernelId::FUSED_QUANT_GEMM_IQ4NL,
+            grim_tensor::QuantFormat::Iq4Xs => KernelId::FUSED_QUANT_GEMM_IQ4XS,
+            grim_tensor::QuantFormat::Fp4 => KernelId::FUSED_QUANT_GEMM_MXFP4,
+            grim_tensor::QuantFormat::Fp4Block16 => KernelId::FUSED_QUANT_GEMM_NUTCRACKER,
             grim_tensor::QuantFormat::Fp8 => {
                 // T1 caps gate: without native FP8 (compute < 8.9), don't select the fp8 shader.
                 if !self
@@ -1645,7 +1712,7 @@ impl QuantOps for CudaDevice {
                         "fused_quant_gemm: FP8 not supported on this device".into(),
                     ));
                 }
-                "grim_fused_quant_gemm_fp8"
+                KernelId::FUSED_QUANT_GEMM_FP8
             }
             other => {
                 return Err(Error::Unimplemented(format!(
@@ -1720,6 +1787,63 @@ impl QuantOps for CudaDevice {
         let handle = self.launch_fused_quant_gemm(kernel_name, a_ptr, b_ptr, out_ptr, m, n, k)?;
         Ok((Box::new(out), handle))
     }
+}
+
+/// Unpacks a length-prefixed FP4 weight blob
+/// (`[u64 scale_len][E4M3 scale bytes][E2M1 code bytes]`) into the
+/// interleaved `[scale][8 code bytes]` sub-block layout the FP4 GEMM kernels
+/// read. `k` is the contraction length, `n` the number of weight columns.
+fn unpack_fp4_weight_blob(raw: &[u8], k: usize, n: usize) -> Result<Vec<u8>> {
+    let blocks_per_col = k.div_ceil(16);
+    let codes_per_col = k.div_ceil(2);
+    let out_len = n * blocks_per_col * 9;
+
+    if raw.len() < 8 {
+        return Err(Error::Backend(format!(
+            "FP4 weight blob too short for a length prefix: {} bytes",
+            raw.len()
+        )));
+    }
+    let scale_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    let framed_end = scale_len
+        .checked_add(codes_per_col * n)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| {
+            Error::Backend(format!("FP4 weight blob framing overflows: scale_len {scale_len}"))
+        })?;
+    if raw.len() < framed_end {
+        return Err(Error::Backend(format!(
+            "FP4 weight blob framing does not fit: {} bytes, scale_len {scale_len}, k {k}, n {n}",
+            raw.len()
+        )));
+    }
+    let scales = &raw[8..8 + scale_len];
+    let codes = &raw[8 + scale_len..framed_end];
+
+    // One scale per (column, sub-block) when the section is full-sized;
+    // otherwise a single per-sub-block scale shared by every column.
+    let per_column_scales = scale_len >= n * blocks_per_col;
+    if !per_column_scales && scale_len < blocks_per_col {
+        return Err(Error::Backend(format!(
+            "FP4 weight blob has {scale_len} scale bytes, need {blocks_per_col} (shared) \
+             or {} (per column)",
+            n * blocks_per_col
+        )));
+    }
+
+    let mut out = vec![0u8; out_len];
+    for col in 0..n {
+        for b in 0..blocks_per_col {
+            let dst = (col * blocks_per_col + b) * 9;
+            let scale_idx = if per_column_scales { col * blocks_per_col + b } else { b };
+            out[dst] = scales[scale_idx];
+            // The final sub-block is partial when k is not a multiple of 16.
+            let code_bytes = (k - b * 16).min(16).div_ceil(2);
+            let src = col * codes_per_col + b * 8;
+            out[dst + 1..dst + 1 + code_bytes].copy_from_slice(&codes[src..src + code_bytes]);
+        }
+    }
+    Ok(out)
 }
 
 impl grim_format::convert::GpuDequant for CudaDevice {

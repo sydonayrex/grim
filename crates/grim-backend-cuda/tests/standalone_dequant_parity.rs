@@ -228,11 +228,12 @@ fn mxfp8_kernel_matches_cpu_oracle() {
 fn run_iq(
     name: &str,
     block_bytes: usize,
+    weights_per_block: usize,
     cpu: &dyn Fn(&[u8], usize) -> Result<Vec<f32>, QuantError>,
 ) {
     let Some(d) = dev() else { return };
-    let n_blocks = 2usize;
-    let n_weights = n_blocks * 256;
+    let n_weights = 1024usize;
+    let n_blocks = n_weights.div_ceil(weights_per_block);
     let mut bytes = Vec::with_capacity(n_blocks * block_bytes);
     for i in 0..(n_blocks * block_bytes) {
         bytes.push((i * 7 % 256) as u8);
@@ -272,11 +273,11 @@ fn run_iq(
 
 #[test]
 fn iq_kernels_run_and_report_deviation() {
-    run_iq("iq2xxs", 66, &|b, n| dequant_iq2xxs(b, n));
-    run_iq("iq2xs", 74, &|b, n| dequant_iq2xs(b, n));
-    run_iq("iq2s", 82, &|b, n| dequant_iq2s(b, n));
-    run_iq("iq3xxs", 96, &|b, n| dequant_iq3xxs(b, n));
-    run_iq("iq3s", 110, &|b, n| dequant_iq3s(b, n));
-    run_iq("iq4nl", 18, &|b, n| dequant_iq4nl(b, n));
-    run_iq("iq4xs", 136, &|b, n| dequant_iq4xs(b, n));
+    run_iq("iq2xxs", 66, 256, &|b, n| dequant_iq2xxs(b, n));
+    run_iq("iq2xs", 74, 256, &|b, n| dequant_iq2xs(b, n));
+    run_iq("iq2s", 82, 256, &|b, n| dequant_iq2s(b, n));
+    run_iq("iq3xxs", 98, 256, &|b, n| dequant_iq3xxs(b, n));
+    run_iq("iq3s", 110, 256, &|b, n| dequant_iq3s(b, n));
+    run_iq("iq4nl", 18, 32, &|b, n| dequant_iq4nl(b, n));
+    run_iq("iq4xs", 136, 256, &|b, n| dequant_iq4xs(b, n));
 }

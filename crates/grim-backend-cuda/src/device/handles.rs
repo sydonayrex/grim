@@ -37,11 +37,20 @@ pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
 pub const CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT: i32 = 23;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
+/// `CUfunction_attribute` value for the dynamic shared-memory opt-in.
+pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 
 unsafe extern "C" {
     pub fn cudaMalloc(devPtr: *mut *mut c_void, size: usize) -> i32;
     pub fn cudaFree(devPtr: *mut c_void) -> i32;
     pub fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: i32) -> i32;
+    pub fn cudaMemcpyAsync(
+        dst: *mut c_void,
+        src: *const c_void,
+        count: usize,
+        kind: i32,
+        stream: CUstream,
+    ) -> i32;
     pub fn cudaMemcpyPeer(
         dst: *mut c_void,
         dstDevice: i32,
@@ -58,6 +67,10 @@ unsafe extern "C" {
 
     pub fn cublasCreate_v2(handle: *mut *mut c_void) -> i32;
     pub fn cublasDestroy_v2(handle: *mut c_void) -> i32;
+    /// cuBLAS 13 exports only the versioned symbol; the unversioned name is a
+    /// header macro, so the Rust name stays `cublasSetStream`.
+    #[link_name = "cublasSetStream_v2"]
+    pub fn cublasSetStream(handle: *mut c_void, streamId: CUstream) -> i32;
     pub fn cublasSgemm_v2(
         handle: *mut c_void,
         transa: i32,
@@ -78,6 +91,7 @@ unsafe extern "C" {
     pub fn cuInit(flags: u32) -> i32;
     pub fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> i32;
     pub fn cuModuleGetFunction(hfunc: *mut CUfunction, hmod: CUmodule, name: *const i8) -> i32;
+    pub fn cuFuncSetAttribute(func: CUfunction, attrib: i32, value: i32) -> i32;
     pub fn cuLaunchKernel(
         f: CUfunction,
         gridDimX: u32,

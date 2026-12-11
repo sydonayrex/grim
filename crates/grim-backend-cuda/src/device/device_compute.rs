@@ -7,18 +7,19 @@ use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{
-    AutogradOps, BackendStorage, CoreTensorOps, ElementwiseOps, FusionOps, OptimizerOps,
-    SamplingOps, Shape,
+    AutogradOps, BackendStorage, CoreTensorOps, ElementwiseOps, FusionOps, MemoryOps,
+    OptimizerOps, SamplingOps, Shape,
 };
 
 use crate::autotune::GemmOp;
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
     CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS, CUfunction, CudaHandle, cuLaunchKernel,
-    cuModuleGetFunction, cublasSgemm_v2, cudaDeviceSynchronize, cudaFree, cudaMalloc, cudaMemcpy,
-    cudaMemcpyHostToDevice, cudaSetDevice, cudaSuccess,
+    cuModuleGetFunction, cublasSetStream, cublasSgemm_v2, cudaDeviceSynchronize, cudaFree,
+    cudaMalloc, cudaMemcpy, cudaMemcpyHostToDevice, cudaSetDevice, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
 impl CudaDevice {
@@ -84,6 +85,17 @@ impl CudaDevice {
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
 
+        // Issue the GEMM on the device-owned stream rather than the legacy
+        // default stream; the handle lock is held across the call.
+        unsafe {
+            let set_status = cublasSetStream(handle, self.stream());
+            if set_status != CUBLAS_STATUS_SUCCESS {
+                return Err(Error::Backend(format!(
+                    "cublasSetStream failed with status {set_status}"
+                )));
+            }
+        }
+
         let a_ptr = a_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("matmul: A storage has no valid device pointer".into()))?
@@ -99,21 +111,23 @@ impl CudaDevice {
         unsafe {
             // SPEED-ROC-16: C = A @ B^T, B stored (N, K). transB=T transposes B's
             // (N, K) layout to (K, N) for the multiply; lda=K, ldb=K, ldc=M.
+            // cuBLAS is column-major: this computes C^T = B * A^T, i.e. the
+            // row-major C = A @ B^T for b stored as (N, K).
             let status = cublasSgemm_v2(
                 handle,
-                CUBLAS_OP_N,
                 CUBLAS_OP_T,
-                m as i32,
+                CUBLAS_OP_N,
                 n as i32,
+                m as i32,
                 k as i32,
                 &alpha,
-                a_ptr as *const f32,
-                k as i32,
                 b_ptr as *const f32,
+                k as i32,
+                a_ptr as *const f32,
                 k as i32,
                 &beta,
                 out_ptr as *mut f32,
-                m as i32,
+                n as i32,
             );
             if status != CUBLAS_STATUS_SUCCESS {
                 return Err(Error::Backend(format!(
@@ -221,7 +235,7 @@ impl CudaDevice {
             &mut eps_val as *mut f32 as *mut c_void,
             &mut total_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_add_rms_norm", &mut args, total)?;
+        let handle = self.launch_rank1_kernel(KernelId::ADD_RMS_NORM, &mut args, total)?;
         Ok((Box::new(y_storage), Box::new(norm_storage), handle))
     }
 }
@@ -297,7 +311,7 @@ impl CoreTensorOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_add", &mut args, n)?;
+        let handle = self.launch_rank1_kernel(KernelId::ADD, &mut args, n)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -331,7 +345,7 @@ impl CoreTensorOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_mul", &mut args, n)?;
+        let handle = self.launch_rank1_kernel(KernelId::MUL, &mut args, n)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -365,7 +379,7 @@ impl CoreTensorOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_silu_mul", &mut args, n)?;
+        let handle = self.launch_rank1_kernel(KernelId::SILU_MUL, &mut args, n)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -405,7 +419,7 @@ impl CoreTensorOps for CudaDevice {
             &mut eps_val as *mut f32 as *mut c_void,
             &mut total_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_rms_norm", &mut args, total)?;
+        let handle = self.launch_rank1_kernel(KernelId::RMS_NORM, &mut args, total)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -434,7 +448,7 @@ impl CoreTensorOps for CudaDevice {
             &mut last_dim_i as *mut i32 as *mut c_void,
             &mut total_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_softmax", &mut args, total)?;
+        let handle = self.launch_rank1_kernel(KernelId::SOFTMAX, &mut args, total)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -480,10 +494,10 @@ impl CoreTensorOps for CudaDevice {
 
         // Embedding takes dev_indices_ptr and uses num_indices * embedding_dim threads,
         // so it can't use launch_rank1_kernel directly.
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::EMBEDDING.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_embedding")
+            let func_name = std::ffi::CString::new(KernelId::EMBEDDING.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
@@ -518,7 +532,7 @@ impl CoreTensorOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
@@ -561,6 +575,56 @@ impl CoreTensorOps for CudaDevice {
 }
 
 impl ElementwiseOps for CudaDevice {
+    fn row_scale(
+        &self,
+        x: &dyn BackendStorage,
+        scale: &dyn BackendStorage,
+        rows: usize,
+        cols: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_storage = x
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("row_scale x is not CudaStorage".into()))?;
+        let s_storage = scale
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("row_scale scale is not CudaStorage".into()))?;
+        Self::ensure_f32_input("row_scale x", x_storage)?;
+        Self::ensure_f32_input("row_scale scale", s_storage)?;
+        if x_storage.shape.elem_count() != rows * cols {
+            return Err(Error::Shape(format!(
+                "row_scale: x holds {} elements, expected {rows}x{cols}",
+                x_storage.shape.elem_count()
+            )));
+        }
+        if s_storage.shape.elem_count() < rows {
+            return Err(Error::Shape(format!(
+                "row_scale: scale holds {} elements, expected {rows}",
+                s_storage.shape.elem_count()
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let total = rows * cols;
+
+        let mut x_ptr = Self::dev_ptr_or_err("row_scale x", x_storage)?;
+        let mut s_ptr = Self::dev_ptr_or_err("row_scale scale", s_storage)?;
+        let mut out_ptr = Self::dev_ptr_or_err("row_scale out", &out_storage)?;
+        let mut rows_i = rows as i32;
+        let mut cols_i = cols as i32;
+        let mut args = [
+            &mut x_ptr as *mut *mut c_void as *mut c_void,
+            &mut s_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut rows_i as *mut i32 as *mut c_void,
+            &mut cols_i as *mut i32 as *mut c_void,
+        ];
+        let handle = self.launch_rank1_kernel(KernelId::ROW_SCALE, &mut args, total)?;
+        Ok((Box::new(out_storage), handle))
+    }
+
     fn mul_scalar(
         &self,
         x: &dyn BackendStorage,
@@ -584,8 +648,45 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_mul_scalar", &mut args, n)?;
+        let handle = self.launch_rank1_kernel(KernelId::MUL_SCALAR, &mut args, n)?;
         Ok((Box::new(out_storage), handle))
+    }
+
+    fn add_scalar(
+        &self,
+        x: &dyn BackendStorage,
+        scalar: f32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_storage = x
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("add_scalar x is not CudaStorage".into()))?;
+        Self::ensure_f32_input("add_scalar x", x_storage)?;
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let n = out_shape.elem_count();
+
+        let mut x_ptr = Self::dev_ptr_or_err("add_scalar x", x_storage)?;
+        let mut out_ptr = Self::dev_ptr_or_err("add_scalar out", &out_storage)?;
+        let mut s_val = scalar;
+        let mut n_i = n as i32;
+        let mut args = [
+            &mut x_ptr as *mut *mut c_void as *mut c_void,
+            &mut s_val as *mut f32 as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+        ];
+        let handle = self.launch_rank1_kernel(KernelId::ADD_SCALAR, &mut args, n)?;
+        Ok((Box::new(out_storage), handle))
+    }
+
+    fn sub_scalar(
+        &self,
+        x: &dyn BackendStorage,
+        scalar: f32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.add_scalar(x, -scalar, out_shape)
     }
 
     fn sqrt(
@@ -608,7 +709,7 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_sqrt", &mut args, n)?;
+        let handle = self.launch_rank1_kernel(KernelId::SQRT, &mut args, n)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -632,7 +733,7 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_recip", &mut args, n)?;
+        let handle = self.launch_rank1_kernel(KernelId::RECIP, &mut args, n)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -663,7 +764,7 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel("grim_sub", &mut args, n)?;
+        let handle = self.launch_rank1_kernel(KernelId::SUB, &mut args, n)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -691,9 +792,115 @@ impl ElementwiseOps for CudaDevice {
             .map(|(idx, _)| idx as u32)
             .ok_or_else(|| Error::Backend("argmax: empty tensor".into()))
     }
+
+    fn narrow_rows(
+        &self,
+        x: &dyn BackendStorage,
+        start_row: usize,
+        rows: usize,
+        cols: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let out = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        for r in 0..rows {
+            self.copy_slice_range(&out, r * cols, x, (start_row + r) * cols, cols)?;
+        }
+        Ok((
+            Box::new(out),
+            Box::new(CudaHandle {
+                completed: Arc::new(Mutex::new(false)),
+            }),
+        ))
+    }
+
+    fn narrow_cols(
+        &self,
+        x: &dyn BackendStorage,
+        total_cols: usize,
+        start_col: usize,
+        rows: usize,
+        cols: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let out = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        for r in 0..rows {
+            self.copy_slice_range(&out, r * cols, x, r * total_cols + start_col, cols)?;
+        }
+        Ok((
+            Box::new(out),
+            Box::new(CudaHandle {
+                completed: Arc::new(Mutex::new(false)),
+            }),
+        ))
+    }
+
+    fn write_cols(
+        &self,
+        dst: &mut dyn BackendStorage,
+        total_cols: usize,
+        start_col: usize,
+        src: &dyn BackendStorage,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        for r in 0..rows {
+            self.copy_slice_range(dst, r * total_cols + start_col, src, r * cols, cols)?;
+        }
+        Ok(Box::new(CudaHandle {
+            completed: Arc::new(Mutex::new(false)),
+        }))
+    }
+
+    fn write_rows(
+        &self,
+        dst: &mut dyn BackendStorage,
+        start_row: usize,
+        src: &dyn BackendStorage,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        for r in 0..rows {
+            self.copy_slice_range(dst, (start_row + r) * cols, src, r * cols, cols)?;
+        }
+        Ok(Box::new(CudaHandle {
+            completed: Arc::new(Mutex::new(false)),
+        }))
+    }
 }
 
-impl SamplingOps for CudaDevice {}
+impl SamplingOps for CudaDevice {
+    fn speculative_rejection_sample(
+        &self,
+        target_probs: &dyn BackendStorage,
+        draft_probs: &dyn BackendStorage,
+        draft_tokens: &dyn BackendStorage,
+        uniform_rands: &dyn BackendStorage,
+        accepted_tokens: &dyn BackendStorage,
+        accepted_lens: &dyn BackendStorage,
+        batch_size: usize,
+        num_draft_tokens: usize,
+        vocab_size: usize,
+    ) -> Result<()> {
+        fn as_cuda<'a>(label: &str, s: &'a dyn BackendStorage) -> Result<&'a CudaStorage> {
+            s.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
+                Error::Backend(format!(
+                    "speculative_rejection_sample: {label} is not CudaStorage"
+                ))
+            })
+        }
+        self.launch_speculative_rejection_sample(
+            as_cuda("target_probs", target_probs)?,
+            as_cuda("draft_probs", draft_probs)?,
+            as_cuda("draft_tokens", draft_tokens)?,
+            as_cuda("uniform_rands", uniform_rands)?,
+            as_cuda("accepted_tokens", accepted_tokens)?,
+            as_cuda("accepted_lens", accepted_lens)?,
+            batch_size,
+            num_draft_tokens,
+            vocab_size,
+        )
+    }
+}
 
 impl FusionOps for CudaDevice {
     /// Override the trait default with the real fused `grim_add_rms_norm` PTX kernel.
@@ -710,6 +917,97 @@ impl FusionOps for CudaDevice {
         Box<dyn ComputeHandle>,
     )> {
         CudaDevice::fused_add_rms_norm(self, x, residual, weight, eps, out_shape)
+    }
+
+    fn broadcast_bias(
+        &self,
+        bias: &dyn BackendStorage,
+        batch: usize,
+        out_dim: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let b_storage = bias
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("broadcast_bias bias is not CudaStorage".into()))?;
+        Self::ensure_f32_input("broadcast_bias bias", b_storage)?;
+        if b_storage.shape.elem_count() < out_dim {
+            return Err(Error::Shape(format!(
+                "broadcast_bias: bias holds {} elements, expected {out_dim}",
+                b_storage.shape.elem_count()
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let total = batch * out_dim;
+
+        let mut b_ptr = Self::dev_ptr_or_err("broadcast_bias bias", b_storage)?;
+        let mut out_ptr = Self::dev_ptr_or_err("broadcast_bias out", &out_storage)?;
+        let mut batch_i = batch as i32;
+        let mut out_dim_i = out_dim as i32;
+        let mut args = [
+            &mut b_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut batch_i as *mut i32 as *mut c_void,
+            &mut out_dim_i as *mut i32 as *mut c_void,
+        ];
+        let handle = self.launch_rank1_kernel(KernelId::BROADCAST_BIAS, &mut args, total)?;
+        Ok((Box::new(out_storage), handle))
+    }
+
+    fn scale_bias_epilogue(
+        &self,
+        out: &dyn BackendStorage,
+        a_scale: Option<&dyn BackendStorage>,
+        b_scale: Option<&dyn BackendStorage>,
+        bias: Option<&dyn BackendStorage>,
+        batch: usize,
+        out_dim: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let o_storage = out
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("scale_bias_epilogue out is not CudaStorage".into()))?;
+        Self::ensure_f32_input("scale_bias_epilogue out", o_storage)?;
+        if o_storage.shape.elem_count() < batch * out_dim {
+            return Err(Error::Shape(format!(
+                "scale_bias_epilogue: out holds {} elements, expected {}",
+                o_storage.shape.elem_count(),
+                batch * out_dim
+            )));
+        }
+
+        // Optional operands become NULL kernel arguments, which the kernel
+        // skips; the borrows live until after the launch.
+        let optional_ptr = |label: &str,
+                                s: Option<&dyn BackendStorage>|
+         -> Result<*mut c_void> {
+            match s {
+                Some(s) => {
+                    let storage = s.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
+                        Error::Backend(format!("scale_bias_epilogue {label} is not CudaStorage"))
+                    })?;
+                    Self::ensure_f32_input(&format!("scale_bias_epilogue {label}"), storage)?;
+                    Self::dev_ptr_or_err(&format!("scale_bias_epilogue {label}"), storage)
+                }
+                None => Ok(std::ptr::null_mut()),
+            }
+        };
+        let mut a_p = optional_ptr("a_scale", a_scale)?;
+        let mut b_p = optional_ptr("b_scale", b_scale)?;
+        let mut bias_p = optional_ptr("bias", bias)?;
+        let mut out_ptr = Self::dev_ptr_or_err("scale_bias_epilogue out", o_storage)?;
+        let mut batch_i = batch as i32;
+        let mut out_dim_i = out_dim as i32;
+        let mut args = [
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut a_p as *mut *mut c_void as *mut c_void,
+            &mut b_p as *mut *mut c_void as *mut c_void,
+            &mut bias_p as *mut *mut c_void as *mut c_void,
+            &mut batch_i as *mut i32 as *mut c_void,
+            &mut out_dim_i as *mut i32 as *mut c_void,
+        ];
+        self.launch_rank1_kernel(KernelId::SCALE_BIAS_EPILOGUE, &mut args, batch * out_dim)
     }
 }
 
@@ -762,9 +1060,9 @@ impl AutogradOps for CudaDevice {
         let mut df_ptr = Self::dev_ptr_or_err("silu_mul_backward df", &df_storage)?;
         let mut de_ptr = Self::dev_ptr_or_err("silu_mul_backward de", &de_storage)?;
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::SILU_MUL_BACKWARD.source(), self.ordinal)?;
         let mut f: CUfunction = std::ptr::null_mut();
-        let func_name = std::ffi::CString::new("grim_silu_mul_backward")
+        let func_name = std::ffi::CString::new(KernelId::SILU_MUL_BACKWARD.name())
             .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
         let res = unsafe {
             cuModuleGetFunction(
@@ -775,7 +1073,8 @@ impl AutogradOps for CudaDevice {
         };
         if res != 0 || f.is_null() {
             return Err(Error::Backend(format!(
-                "cuModuleGetFunction(grim_silu_mul_backward) failed: {res}"
+                "cuModuleGetFunction({}) failed: {res}",
+                KernelId::SILU_MUL_BACKWARD.name()
             )));
         }
 
@@ -789,9 +1088,156 @@ impl AutogradOps for CudaDevice {
             &mut n_i as *mut i32 as *mut c_void,
         ];
 
-        let handle = self.launch_rank1_kernel("silu_mul_backward", &mut args, n)?;
+        let handle = self.launch_rank1_kernel(KernelId::SILU_MUL_BACKWARD, &mut args, n)?;
         Ok((Box::new(df_storage), Box::new(de_storage), handle))
     }
 }
 
-impl OptimizerOps for CudaDevice {}
+impl OptimizerOps for CudaDevice {
+    fn fused_adamw_step(
+        &self,
+        p: &dyn BackendStorage,
+        g: &dyn BackendStorage,
+        m: &dyn BackendStorage,
+        v: &dyn BackendStorage,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        bc1: f32,
+        bc2: f32,
+        total: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let p_storage = as_f32_cuda("fused_adamw_step p", p)?;
+        let g_storage = as_f32_cuda("fused_adamw_step g", g)?;
+        let m_storage = as_f32_cuda("fused_adamw_step m", m)?;
+        let v_storage = as_f32_cuda("fused_adamw_step v", v)?;
+
+        let mut p_ptr = Self::dev_ptr_or_err("fused_adamw_step p", p_storage)?;
+        let mut g_ptr = Self::dev_ptr_or_err("fused_adamw_step g", g_storage)?;
+        let mut m_ptr = Self::dev_ptr_or_err("fused_adamw_step m", m_storage)?;
+        let mut v_ptr = Self::dev_ptr_or_err("fused_adamw_step v", v_storage)?;
+        let mut lr_val = lr;
+        let mut beta1_val = beta1;
+        let mut beta2_val = beta2;
+        let mut eps_val = eps;
+        let mut wd_val = weight_decay;
+        let mut bc1_val = bc1;
+        let mut bc2_val = bc2;
+        let mut n_i = total as i32;
+        let mut args = [
+            &mut p_ptr as *mut *mut c_void as *mut c_void,
+            &mut g_ptr as *mut *mut c_void as *mut c_void,
+            &mut m_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut lr_val as *mut f32 as *mut c_void,
+            &mut beta1_val as *mut f32 as *mut c_void,
+            &mut beta2_val as *mut f32 as *mut c_void,
+            &mut eps_val as *mut f32 as *mut c_void,
+            &mut wd_val as *mut f32 as *mut c_void,
+            &mut bc1_val as *mut f32 as *mut c_void,
+            &mut bc2_val as *mut f32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+        ];
+        self.launch_rank1_kernel(KernelId::FUSED_ADAMW_STEP, &mut args, total)
+    }
+
+    fn fused_lion_step(
+        &self,
+        p: &dyn BackendStorage,
+        g: &dyn BackendStorage,
+        exp_avg: &dyn BackendStorage,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        weight_decay: f32,
+        total: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let p_storage = as_f32_cuda("fused_lion_step p", p)?;
+        let g_storage = as_f32_cuda("fused_lion_step g", g)?;
+        let exp_storage = as_f32_cuda("fused_lion_step exp_avg", exp_avg)?;
+
+        let mut p_ptr = Self::dev_ptr_or_err("fused_lion_step p", p_storage)?;
+        let mut g_ptr = Self::dev_ptr_or_err("fused_lion_step g", g_storage)?;
+        let mut exp_ptr = Self::dev_ptr_or_err("fused_lion_step exp_avg", exp_storage)?;
+        let mut lr_val = lr;
+        let mut beta1_val = beta1;
+        let mut beta2_val = beta2;
+        let mut wd_val = weight_decay;
+        let mut n_i = total as i32;
+        let mut args = [
+            &mut p_ptr as *mut *mut c_void as *mut c_void,
+            &mut g_ptr as *mut *mut c_void as *mut c_void,
+            &mut exp_ptr as *mut *mut c_void as *mut c_void,
+            &mut lr_val as *mut f32 as *mut c_void,
+            &mut beta1_val as *mut f32 as *mut c_void,
+            &mut beta2_val as *mut f32 as *mut c_void,
+            &mut wd_val as *mut f32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+        ];
+        self.launch_rank1_kernel(KernelId::FUSED_LION_STEP, &mut args, total)
+    }
+
+    fn fused_madam_step(
+        &self,
+        p: &dyn BackendStorage,
+        g: &dyn BackendStorage,
+        m: &dyn BackendStorage,
+        v: &dyn BackendStorage,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        gamma: f32,
+        weight_decay: f32,
+        bc1: f32,
+        bc2: f32,
+        total: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let p_storage = as_f32_cuda("fused_madam_step p", p)?;
+        let g_storage = as_f32_cuda("fused_madam_step g", g)?;
+        let m_storage = as_f32_cuda("fused_madam_step m", m)?;
+        let v_storage = as_f32_cuda("fused_madam_step v", v)?;
+
+        let mut p_ptr = Self::dev_ptr_or_err("fused_madam_step p", p_storage)?;
+        let mut g_ptr = Self::dev_ptr_or_err("fused_madam_step g", g_storage)?;
+        let mut m_ptr = Self::dev_ptr_or_err("fused_madam_step m", m_storage)?;
+        let mut v_ptr = Self::dev_ptr_or_err("fused_madam_step v", v_storage)?;
+        let mut lr_val = lr;
+        let mut beta1_val = beta1;
+        let mut beta2_val = beta2;
+        let mut eps_val = eps;
+        let mut gamma_val = gamma;
+        let mut wd_val = weight_decay;
+        let mut bc1_val = bc1;
+        let mut bc2_val = bc2;
+        let mut n_i = total as i32;
+        let mut args = [
+            &mut p_ptr as *mut *mut c_void as *mut c_void,
+            &mut g_ptr as *mut *mut c_void as *mut c_void,
+            &mut m_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut lr_val as *mut f32 as *mut c_void,
+            &mut beta1_val as *mut f32 as *mut c_void,
+            &mut beta2_val as *mut f32 as *mut c_void,
+            &mut eps_val as *mut f32 as *mut c_void,
+            &mut gamma_val as *mut f32 as *mut c_void,
+            &mut wd_val as *mut f32 as *mut c_void,
+            &mut bc1_val as *mut f32 as *mut c_void,
+            &mut bc2_val as *mut f32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+        ];
+        self.launch_rank1_kernel(KernelId::FUSED_MADAM_STEP, &mut args, total)
+    }
+}
+
+/// Downcasts a backend storage to CUDA and rejects non-F32 early.
+fn as_f32_cuda<'a>(label: &str, s: &'a dyn BackendStorage) -> Result<&'a CudaStorage> {
+    let storage = s
+        .as_any()
+        .downcast_ref::<CudaStorage>()
+        .ok_or_else(|| Error::Backend(format!("{label} is not CudaStorage")))?;
+    CudaDevice::ensure_f32_input(label, storage)?;
+    Ok(storage)
+}
