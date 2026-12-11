@@ -6878,7 +6878,9 @@ fn gated_delta_net_forward_d2d(
                 let v_elems = seq_len * n_val_heads * head_dim;
                 let g_elems = seq_len * n_val_heads;
                 let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, k: usize| {
-                    c.as_ref().map(|s| s.shape().elem_count() >= k).unwrap_or(false)
+                    // EXACT, not >=: the commit loop derives channels/n_k from elem_count,
+                    // so a leftover larger buffer (a prefill-sized one) corrupts the commit.
+                    c.as_ref().map(|s| s.shape().elem_count() == k).unwrap_or(false)
                 };
                 if !fits(&cache.nk_win, nk_elems) {
                     cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
@@ -6972,7 +6974,9 @@ fn gated_delta_net_forward_d2d(
             let v_elems = seq_len * n_val_heads * head_dim;
             let g_elems = seq_len * n_val_heads;
             let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, n: usize| {
-                c.as_ref().map(|s| s.shape().elem_count() >= n).unwrap_or(false)
+                // EXACT, not >=: the commit loop derives channels/n_k from elem_count,
+                // so a leftover larger buffer (a prefill-sized one) corrupts the commit.
+                c.as_ref().map(|s| s.shape().elem_count() == n).unwrap_or(false)
             };
             if !fits(&cache.nk_win, nk_elems) {
                 cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
@@ -7129,7 +7133,9 @@ fn gated_delta_net_forward_d2d(
             let v_elems = seq_len * n_val_heads * head_dim;
             let g_elems = seq_len * n_val_heads;
             let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, n: usize| {
-                c.as_ref().map(|s| s.shape().elem_count() >= n).unwrap_or(false)
+                // EXACT, not >=: the commit loop derives channels/n_k from elem_count,
+                // so a leftover larger buffer (a prefill-sized one) corrupts the commit.
+                c.as_ref().map(|s| s.shape().elem_count() == n).unwrap_or(false)
             };
             if !fits(&cache.nk_win, nk_elems) {
                 cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
