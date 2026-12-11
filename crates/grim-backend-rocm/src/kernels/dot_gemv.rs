@@ -17279,4 +17279,153 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q4k_q81_gemv_2row_u4
         if (lane == 0) C[(long long)N + col] = s;
     }
 }
+
+// ---- Head emission chain (Path A of docs/mtp_head_kernel_paths_2026-12-10.md) ----
+// Shared-read Q6_K head with a fused per-(row, CTA) candidate. Same per-row
+// arithmetic as grim_dot4_q6k_q81_gemv_4row_u4_multi - each row keeps its own
+// accumulator and reduction - and additionally the CTA's best (value, token)
+// per row goes to CAND[r * n_blocks + blockIdx.x]. grim_head_argmax_merge
+// reduces those, so a greedy verify can get token ids without a
+// vocabulary-wide D2H. Ties keep the LOWER token id.
+extern "C" __global__ void __launch_bounds__(128) grim_q6k_head_shared_argmax(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_q6k,
+    float* __restrict__ C,
+    float2* __restrict__ CAND,
+    int M, int N, int K, int n_blocks)
+{
+    const int wave   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int col    = blockIdx.x * 4 + wave;
+    // Inactive waves (N not a multiple of 4) duplicate the last column so the
+    // CTA max staging below is always defined; they never write C.
+    const int ccol   = (col < N) ? col : (N - 1);
+
+    const int n_sb   = K / 256;
+    const long long a_stride = (long long)(K / 32) * 36;
+    const unsigned char* b_col = B_q6k + (long long)ccol * n_sb * 210;
+
+    const int sb_g     = lane >> 3;
+    const int sb_idx   = lane & 7;
+    const int half     = sb_idx >> 2;
+    const int quad     = sb_idx & 3;
+    const int ql_off   = half * 64 + ((quad & 1) ? 32 : 0);
+    const int hi_nib   = (quad >= 2) ? 1 : 0;
+    const int qh_shift = quad * 2;
+    const int sc_base  = half * 8 + quad * 2;
+
+    float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int sb = sb_g; sb < n_sb; sb += 4) {
+        const unsigned char* b_sb = b_col + (long long)sb * 210;
+        const unsigned char* ql_p = b_sb + ql_off;
+        const unsigned char* qh_p = b_sb + 128 + half * 32;
+        const signed char*   sc_p = (const signed char*)(b_sb + 192);
+        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 208));
+        const float sc0 = (float)sc_p[sc_base];
+        const float sc1 = (float)sc_p[sc_base + 1];
+
+        int q0[4], q1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned char* p0 = ql_p + i * 4;
+            const unsigned char* p1 = ql_p + 16 + i * 4;
+            const unsigned char* h0 = qh_p + i * 4;
+            const unsigned char* h1 = qh_p + 16 + i * 4;
+            unsigned int ql0 = (unsigned int)p0[0] | ((unsigned int)p0[1] << 8) | ((unsigned int)p0[2] << 16) | ((unsigned int)p0[3] << 24);
+            unsigned int ql1 = (unsigned int)p1[0] | ((unsigned int)p1[1] << 8) | ((unsigned int)p1[2] << 16) | ((unsigned int)p1[3] << 24);
+            unsigned int qh0 = (unsigned int)h0[0] | ((unsigned int)h0[1] << 8) | ((unsigned int)h0[2] << 16) | ((unsigned int)h0[3] << 24);
+            unsigned int qh1 = (unsigned int)h1[0] | ((unsigned int)h1[1] << 8) | ((unsigned int)h1[2] << 16) | ((unsigned int)h1[3] << 24);
+            unsigned int u6_0 = (hi_nib ? ((ql0 >> 4) & 0x0F0F0F0Fu) : (ql0 & 0x0F0F0F0Fu)) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+            unsigned int u6_1 = (hi_nib ? ((ql1 >> 4) & 0x0F0F0F0Fu) : (ql1 & 0x0F0F0F0Fu)) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+            q0[i] = (int)(((u6_0 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            q1[i] = (int)(((u6_1 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+
+        const long long blk_off = (long long)(sb * 8 + sb_idx) * 36;
+        for (int r = 0; r < M; ++r) {
+            const unsigned char* a_blk = A_q81 + (long long)r * a_stride + blk_off;
+            const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+            const uint4 a_lo = *(const uint4*)(a_blk + 4);
+            const uint4 a_hi = *(const uint4*)(a_blk + 20);
+            int dot0 = 0;
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, q0[0], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, q0[1], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, q0[2], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.w, true, q0[3], dot0, false);
+            int dot1 = 0;
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, q1[0], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q1[1], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q1[2], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q1[3], dot1, false);
+            sum[r] += d_a * d_b * (sc0 * (float)dot0 + sc1 * (float)dot1);
+        }
+    }
+    __shared__ float s_val[8][4];
+    __shared__ int   s_tok[8][4];
+    for (int r = 0; r < M; ++r) {
+        float s = sum[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0) {
+            if (col < N) C[(long long)r * N + col] = s;
+            s_val[r][wave] = s;
+            s_tok[r][wave] = ccol;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int r = 0; r < M; ++r) {
+            float bv = s_val[r][0];
+            int bt = s_tok[r][0];
+            for (int w = 1; w < 4; ++w) {
+                float v = s_val[r][w];
+                int t = s_tok[r][w];
+                if (v > bv || (v == bv && t < bt)) { bv = v; bt = t; }
+            }
+            CAND[(long long)r * n_blocks + blockIdx.x] = make_float2(bv, (float)bt);
+        }
+    }
+}
+
+// Reduce the per-CTA candidates of grim_q6k_head_shared_argmax to one
+// (value, token) per row. One block per row, 256 threads. Ties keep the LOWER
+// token id, matching the host argmax.
+extern "C" __global__ void __launch_bounds__(256) grim_head_argmax_merge(
+    const float2* __restrict__ CAND,
+    float* __restrict__ BEST_VAL,
+    unsigned int* __restrict__ BEST_TOK,
+    int n_blocks)
+{
+    const int r = blockIdx.x;
+    const float2* row = CAND + (long long)r * n_blocks;
+    float best = -1e30f;
+    unsigned int bt = 0xFFFFFFFFu;
+    for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) {
+        float2 c = row[i];
+        unsigned int t = (unsigned int)c.y;
+        if (c.x > best || (c.x == best && t < bt)) { best = c.x; bt = t; }
+    }
+    int lane = threadIdx.x & 31;
+    int w = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor(best, off);
+        unsigned int ot = __shfl_xor(bt, off);
+        if (ov > best || (ov == best && ot < bt)) { best = ov; bt = ot; }
+    }
+    __shared__ float sv[8];
+    __shared__ unsigned int st[8];
+    if (lane == 0) { sv[w] = best; st[w] = bt; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float b = sv[0];
+        unsigned int t = st[0];
+        for (int i = 1; i < 8; ++i) {
+            if (sv[i] > b || (sv[i] == b && st[i] < t)) { b = sv[i]; t = st[i]; }
+        }
+        BEST_VAL[r] = b;
+        BEST_TOK[r] = t;
+    }
+}
+
 "#;
