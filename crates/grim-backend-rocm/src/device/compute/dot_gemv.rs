@@ -4489,6 +4489,9 @@ impl RocmDevice {
             );
         }
         if m >= 2 && rows_r2 {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!("[q4k-rows] rows_r2 m={m} n={n}");
+            }
             return self.launch_dot4_q4k_q81_gemv_rows_r2_for_ab(
                 act_q81,
                 b_storage,
@@ -4616,7 +4619,16 @@ impl RocmDevice {
             std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
             Ok("1" | "true" | "on")
         );
-        if m >= 1 && m <= 8 && !window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        // m=2 prefers rows_r2: its float tail now matches the m=1 tree, the
+        // parity gate proves the rows bitwise, and it measures 1.062 vs 1.805
+        // on ssm_out (window summary 0.950 with the rows family).
+        // GRIM_Q5K_WINDOW_ROWS=0 restores the per-row window at m=2.
+        let prefer_rows = m == 2
+            && !matches!(
+                std::env::var("GRIM_Q5K_WINDOW_ROWS").as_deref(),
+                Ok("0" | "false" | "off")
+            );
+        if m >= 1 && m <= 8 && !window_multi && !prefer_rows && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_q5k_q81_gemv_4row_u4",
                 act_q81,
