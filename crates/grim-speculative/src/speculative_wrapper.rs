@@ -2037,7 +2037,8 @@ impl SpeculativeCausalLm {
                     && !use_m2_graph
                     && plane_state
                     && !rowwise_gdn
-                    && verify_len == 1;
+                    && (verify_len == 1
+                        || std::env::var_os("GRIM_PLANE_M3_EXPERIMENT").is_some());
                 let t_snap0 = std::time::Instant::now();
                 let pre_batch_snapshot = if recurrent && !use_m2_graph && !commit_plane {
                     session.snapshot_recurrent_state()?
