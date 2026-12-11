@@ -690,3 +690,27 @@ the plan's 500-run soak, `kv_arena_format_qwen` returns K8V4 when MTP is
 enabled and no KV format was chosen explicitly (see
 `mtp_kv_arena_default`). An explicit `GRIM_KV_ARENA` / `GRIM_KV_DTYPE` /
 `GRIM_F16_KV` still wins, and plain decode keeps Q8_1.
+
+## 2026-12-10: Q8_1 arena attention - row 0 of an M=2 launch is not its M=1 launch
+
+Kernel-level gate `q81_arena_attention_m2_rows_bitwise_equal_m1`
+(`crates/grim-backend-rocm/tests/q81_kv_arena_parity.rs`, 24 heads / 4 kv /
+hd 256, kv_len 300): row 0 of a `steps=2` launch differs from a `steps=1`
+launch at the same absolute position in **6144/6144** elements (max 2.1e-3).
+
+Cause: the GQA shared split-K kernel (`grim_qkv_attention_dev_q81_gqa_splitk`)
+partitions the KV range over `total = *total_dev + steps` - every row of the
+call - so row 0's split boundaries are a function of `base + 2`, not
+`base + 1`. Each row masks with its own `q_hi`, so the values are causal but
+the partial-softmax triples fed to the combine come from different ranges.
+Row `M-1` is the only row that matches M=1.
+
+Fix: the eager 2-row Q8_1 window now defaults to one M=1 attention launch
+per row (`GRIM_KDA_ROWWISE_ATTN`, default ON, `=0` restores the batched
+launch) - the graph path already defaulted to rowwise for batch 2 for the
+same reason. Cost measured as noise.
+
+Still open: the near-tie flips in the 500-run Q8_1 soak are all at kv_len
+< 64 (pos 26/38/41), below the split-K gate, so they are a SECOND source
+in the plain per-row kernel path that this fix does not reach. Under the
+K8V4 MTP default the 500-run soak is clean.

@@ -358,3 +358,93 @@ fn fp16_to_f32_host(bits: u16) -> f32 {
     }
     f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
 }
+/// M-row row parity for the Q8_1 arena attention: row `r` of a
+/// `steps=2` launch must be BITWISE equal to a `steps=1` launch at the same
+/// absolute position. The GQA split-K kernel partitions the KV range over
+/// `total + steps`, i.e. over every row of the call, so row 0 of an M=2 call
+/// can get different split boundaries than its M=1 self.
+#[test]
+#[ignore = "needs a ROCm device; run with GRIM_GPU_TEST=1"]
+fn q81_arena_attention_m2_rows_bitwise_equal_m1() -> TestResult {
+    let dev = match gpu_device() {
+        Some(d) => d,
+        None => return Ok(()),
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+
+    let (nh, nkv, hd) = (24_usize, 4_usize, 256_usize);
+    let rows = 300_usize;
+    let stride = nkv * hd;
+    let slot_stride = rows * stride;
+    let mut rng = Lcg(0xA2B3);
+    let mut k_f32 = vec![0.0f32; rows * stride];
+    let mut v_f32 = vec![0.0f32; rows * stride];
+    for x in k_f32.iter_mut() { *x = rng.f32(); }
+    for x in v_f32.iter_mut() { *x = rng.f32(); }
+    let mut q_data = vec![0.0f32; nh * hd];
+    for v in q_data.iter_mut() { *v = rng.f32(); }
+
+    let arena_elems = rows * stride * 36 / 32;
+    let k_arena = dev.zeros(&Shape::from_slice(&[arena_elems]), u8ty())?;
+    let v_arena = dev.zeros(&Shape::from_slice(&[arena_elems]), u8ty())?;
+    for r in 0..rows {
+        let krow = dev.from_cpu(&k_f32[r * stride..(r + 1) * stride], &Shape::from_slice(&[1, stride]), f32ty())?;
+        let vrow = dev.from_cpu(&v_f32[r * stride..(r + 1) * stride], &Shape::from_slice(&[1, stride]), f32ty())?;
+        let pos_r = dev.from_cpu(&[f32::from_bits(r as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
+        for arena in [&k_arena, &v_arena] {
+            grim_backend_rocm::launch_kv_append_q81(
+                &dev,
+                if std::ptr::eq(arena, &k_arena) { krow.as_ref() } else { vrow.as_ref() },
+                pos_r.as_ref(),
+                arena.as_ref(),
+                stride, nkv, hd, 1, 1, slot_stride,
+                grim_backend_rocm::KvRingPolicy::UNLIMITED,
+            )?;
+        }
+    }
+
+    // One attention launch per configuration; returns rows of `nh*hd`.
+    let run = |steps: usize, past: usize| -> TestResult<Vec<f32>> {
+        let q_dev = dev.from_cpu(&q_data, &Shape::from_slice(&[1, nh * hd]), f32ty())?;
+        let out_shape = Shape::from_slice(&[steps, nh * hd]);
+        let past_t = dev.from_cpu(&[f32::from_bits(past as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
+        let out = dev.zeros(&out_shape, f32ty())?;
+        let max_q = dev.zeros(&Shape::from_slice(&[steps, nh]), f32ty())?;
+        let sum_q = dev.zeros(&Shape::from_slice(&[steps, nh]), f32ty())?;
+        grim_backend_rocm::launch_qkv_attention_dev_batch_q81(
+            &dev, q_dev.as_ref(), k_arena.as_ref(), v_arena.as_ref(),
+            as_rocm(out.as_ref()).unwrap(),
+            as_rocm(max_q.as_ref()).unwrap(),
+            as_rocm(sum_q.as_ref()).unwrap(),
+            past_t.as_ref(), nh as u32, nkv as u32, hd as u32,
+            steps as u32, 1, 1.0 / (hd as f32).sqrt(), 0, 0.0,
+            q_dev.as_ref(), 0, 0, q_dev.as_ref(), 0, 1,
+            slot_stride, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+        )?;
+        dev.synchronize();
+        Ok(out.to_cpu_vec_f32()?)
+    };
+
+    let past = rows - 2;
+    let win = run(2, past)?;
+    for r in 0..2 {
+        let solo = run(1, past + r)?;
+        let mut diff = 0usize;
+        let mut worst = 0.0f32;
+        for d in 0..nh * hd {
+            let a = win[r * nh * hd + d];
+            let b = solo[d];
+            if a.to_bits() != b.to_bits() {
+                diff += 1;
+                worst = worst.max((a - b).abs());
+            }
+        }
+        eprintln!("[q81-row] row {r}: {diff}/{} elements differ, max {worst:e}", nh * hd);
+        assert_eq!(
+            diff, 0,
+            "Q8_1 attention row {r} of an M=2 launch is not bitwise its M=1 launch ({diff} elements, max {worst:e})"
+        );
+    }
+    Ok(())
+}
+
