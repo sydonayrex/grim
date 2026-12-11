@@ -7,6 +7,10 @@ fixes and on the f32 KV arena).
 
 Model: `/home/nelson/.grim/models/Qwen3.5-27B-MTP-Q4_K_M.gguf` (the MTP
 variant - the official Qwen3.5-27B GGUF carries no nextn tensors).
+KV: with MTP enabled the arena now defaults to **K8V4** (the format where the
+2-row window stays token-exact: 0/500 soak divergences, vs Q8_1's near-tie
+flips); the plain arm keeps the Q8_1 default, and `GRIM_KV_ARENA` /
+`GRIM_KV_DTYPE` / `GRIM_F16_KV` still win when set.
 Every GPU command runs under `flock /tmp/grim-gpu.lock`. Artifacts:
 `benches/baseline/decode_2026-12-10/`.
 
