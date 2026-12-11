@@ -4763,6 +4763,72 @@ extern "C" __global__ void grim_kda_step_window(
     }
 }
 #endif
+// Fused GDN window with a COLLECTIVE head norm+gate. Same delta-rule core and
+// same norm+gate formula as grim_kda_step_window, but the norm reduction runs
+// across the head's head_dim threads (one element per thread, one shared
+// stage) instead of serially on thread 0 of each head. The reduction order
+// therefore differs from grim_kda_head_norm_gate_dev's serial loop.
+extern "C" __global__ void grim_kda_step_window_v2(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ alpha_seq,
+    const float* __restrict__ beta_seq,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ z_seq,
+    float* __restrict__ S,
+    float* __restrict__ acc,
+    float* __restrict__ out_seq,
+    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z,
+    float* __restrict__ nk_win,
+    float* __restrict__ v_win,
+    float* __restrict__ decay_win,
+    float* __restrict__ beta_win
+)
+{
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    const int idx = h * head_dim + j;
+    const int key_dim = num_k * head_dim;
+    const int value_dim = num_v * head_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const int nw = blockDim.x >> 5;
+    __shared__ float s_ss[8];
+
+    for (int t = 0; t < seq_len; ++t) {
+        kda_delta_rule_batched_dev(
+            conv_out_seq + (long long)t * conv_dim,
+            alpha_seq + (long long)t * num_v,
+            beta_seq + (long long)t * num_v,
+            dt_bias, ssm_a, S, acc,
+            idx, num_v, num_k, head_dim, eps,
+            nullptr,
+            nk_win ? nk_win + (long long)t * num_k * head_dim : nullptr,
+            v_win ? v_win + (long long)t * num_v * head_dim : nullptr,
+            decay_win ? decay_win + (long long)t * num_v : nullptr,
+            beta_win ? beta_win + (long long)t * num_v : nullptr);
+        __syncthreads();
+        const float* acc_h = acc + (size_t)h * head_dim;
+        float* out_h = out_seq + (long long)t * value_dim + (size_t)h * head_dim;
+        const float a = acc_h[j];
+        float ss = a * a;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+        if ((j & 31) == 0) s_ss[j >> 5] = ss;
+        __syncthreads();
+        float tot = 0.0f;
+        for (int w = 0; w < nw; ++w) tot += s_ss[w];
+        const float inv_rms = 1.0f / sqrtf(tot / head_dim + eps);
+        float g = 1.0f;
+        if (has_z) {
+            const float zv = z_seq[(long long)t * value_dim + (size_t)h * head_dim + j];
+            g = zv / (1.0f + expf(-zv));
+        }
+        out_h[j] = a * inv_rms * norm_weight[j] * g;
+        __syncthreads();
+    }
+}
+
 "#;
 
 #[cfg(test)]
