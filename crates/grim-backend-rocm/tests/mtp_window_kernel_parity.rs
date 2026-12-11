@@ -337,6 +337,29 @@ fn q4k_m_equals_two_bitwise_matches_two_single_rows() {
     let (a0, b0, c_a, c_b) = run_case(&dev, "q4k", QuantFormat::Q4K, &q4k, &a_row, &b_row, n, k);
     assert!(bit_equal(&a0, &c_a), "Q4K m=2 rowA != m=1");
     assert!(bit_equal(&b0, &c_b), "Q4K m=2 rowB != m=1");
+
+    // ... and at the head shape (n in the head band, k = 5120, m = 2), where
+    // the head's 1.04 GB is read once for both rows instead of twice.
+    let (nh, kh) = (65536usize, 5120usize);
+    let bh_f32: Vec<f32> = (0..nh * kh).map(|_| rand_f32(&mut seed)).collect();
+    let q4k_h = grim_quant::quant_q4k(&bh_f32).expect("q4k head");
+    let ah: Vec<f32> = (0..kh).map(|_| rand_f32(&mut seed)).collect();
+    let bh: Vec<f32> = (0..kh).map(|_| rand_f32(&mut seed)).collect();
+    unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
+    let (a0h, b0h, c_ah, c_bh) = run_case(&dev, "q4k_head_rows", QuantFormat::Q4K, &q4k_h, &ah, &bh, nh, kh);
+    unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
+    assert!(bit_equal(&a0h, &c_ah), "Q4K head rows_r2 m=2 rowA != m=1");
+    assert!(bit_equal(&b0h, &c_bh), "Q4K head rows_r2 m=2 rowB != m=1");
+
+    // The rows_r2 bakeoff route must meet the same bar. Its float tail is
+    // now the m=1 tree (`d_a*(d*(float)sc)*pos - sum_a*(dmin*m)`), not the
+    // old pre-associated `(d*sc)*(pos*d_a)`, so it should reproduce the m=1
+    // rows bit for bit while sharing the weight read.
+    unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
+    let (a0r, b0r, c_ar, c_br) = run_case(&dev, "q4k_rows", QuantFormat::Q4K, &q4k, &a_row, &b_row, n, k);
+    unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
+    assert!(bit_equal(&a0r, &c_ar), "Q4K rows_r2 m=2 rowA != m=1");
+    assert!(bit_equal(&b0r, &c_br), "Q4K rows_r2 m=2 rowB != m=1");
 }
 
 /// The LM head (n >= 65536) must enter the same bitwise per-row window at
