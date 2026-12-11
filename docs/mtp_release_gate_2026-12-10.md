@@ -69,3 +69,17 @@ Notes:
 - Criterion 2's Q8_1 near-ties are the M=2 row-variance class: literal M=1 rows (`GRIM_MTP_ROWWISE_BLOCK=1`) give 0 divergences, the strict bitwise boundary gate passes, and a plain-vs-plain control (two processes) is 0/3, so the reference is reproducible. The variance survives every per-op exact switch (row-wise GDN scan/conv/alpha/head/out_proj, per-row quant GEMV incl. Q4_K, deterministic attention split) and is absent under K8V4 - the Q8_1 M-row attention kernel's row handling is the remaining suspect.
 - The rp=1.1 residual (8/25 under K8V4): with a penalty the nextn drafts from a KV stream that no longer matches the emitted one (the emitted token is the PENALISED argmax, the nextn conditioned on the raw one), so drafts degrade and get rejected; the trunk verify stays exact, but the emitted bonus rows eventually disagree with the reference at large margins. Fix direction: reset/realign the nextn cache when the emitted token differs from the nextn's bonus.
 - Sampled arms consume different RNG streams by construction, so criterion 6 is a speed row only. The wrapper samples at T=1 (the session carries no temperature); the T=0.7 label is the harness sampler's.
+
+## Bakeoff results (Phase B, measured)
+
+| target | arm | m2/m1 | bitwise vs m=1 | verdict |
+|---|---|---|---|---|
+| Q4_K ffn_gate/ffn_up (n=17408, k=5120) | 2-row window (current default) | 1.24 | yes (gate `q4k_m_equals_two_bitwise_matches_two_single_rows`) | keep |
+| same | `rows_r2` (`GRIM_Q4K_WINDOW_ROWS=1`) | **0.90** | **NO** - rowA differs from m=1 | **REJECT** (admission rule: byte-identical is required) |
+| Q4_K attn_qkv (n=10240) | `rows_r2` | 0.71 | NO | REJECT |
+
+The rows_r2 arm looks 10-30% faster than a single m=1 call, which is only
+possible if it is not computing the same rows; the parity gate confirms it.
+The diagnostic route stays (`GRIM_Q4K_WINDOW_ROWS=1`) but can never be a
+default. Q5_K `ssm_out` bakeoff and the ported radiance-style ordering are
+still open.

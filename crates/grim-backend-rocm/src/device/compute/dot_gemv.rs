@@ -4385,7 +4385,15 @@ impl RocmDevice {
             std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
             Ok("0" | "false" | "off")
         );
-        if !force_perrow && m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        // Bakeoff route: GRIM_Q4K_WINDOW_ROWS=1 lets the existing rows_r2/r4
+        // arms serve the MTP window so they can be measured against the 2-row
+        // specialization. Diagnostic only - those arms are not bitwise yet
+        // (Q5K is documented at 1.5e-5; Q4_K has no such proof either way).
+        let window_rows = matches!(
+            std::env::var("GRIM_Q4K_WINDOW_ROWS").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if !force_perrow && !window_rows && m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             // m=2 gets its own specialization: same single weight read and the
             // same per-row math, but two accumulators instead of eight. The
             // GRIM_MTP_WINDOW_SHARED arm keeps its pinned `_multi` route (its
