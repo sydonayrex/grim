@@ -1068,7 +1068,7 @@ impl Qwen35Block {
         }
         // seq_len == 2 is the MTP verify window: the same split there shows
         // what a 2-row step spends (attention block vs FFN).
-        let ttft_detail = (seq_len == 27 || seq_len == 2)
+        let ttft_detail = (seq_len == 27 || seq_len == 2 || seq_len == 1)
             && matches!(self.layer_idx, 0 | 1 | 3 | 40 | 43)
             && std::env::var("GRIM_TTFT_DETAIL").as_deref() == Ok("1");
         let sync_if = |on: bool, dev: &Device| {
