@@ -87,3 +87,8 @@ as the default: at 60/4 the fast card has no VRAM left, and a long context (32k 
 arena on the 15 attention layers there) would OOM. `GRIM_SPLIT_LAYERS=56,8` is the
 measured recommendation for short-context runs; the planner needs a context-aware
 time model before this can be a default.
+
+Verified 2026-12-11 at ctx 4096 (4099-token prompt): `GRIM_SPLIT_LAYERS=56,8` and
+`60,4` both OOM; only the auto split runs (12.44 tok/s, 142.6 ms/step). So the
+sweep's optimum is a short-context setting only, and the auto planner stays the
+default until it gets a context-aware time model.
