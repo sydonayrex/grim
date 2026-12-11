@@ -3025,7 +3025,8 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v2(
     const float* z_seq,
     float* S,
     float* out_seq,
-    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z)
+    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z,
+    float* nk_win, float* v_win, float* decay_win, float* beta_win)
 {
     const int h = blockIdx.x;
     const int j = threadIdx.x;
@@ -3065,6 +3066,12 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v2(
         s_nk[j] = (kden > 0.0f) ? kk / kden : kk;
         s_nq[j] = (qden > 0.0f) ? qq / qden : qq;
         s_vv[j] = vv;
+        // Commit-plane rows, same convention as kda_delta_rule_batched_dev:
+        // normalised k, silu(v), decay and beta per head.
+        if (nk_win && h < num_k) nk_win[(long long)t * num_k * head_dim + h * head_dim + j] = s_nk[j];
+        if (v_win) v_win[(long long)t * num_v * head_dim + h * head_dim + j] = s_vv[j];
+        if (decay_win && j == 0) decay_win[(long long)t * num_v + h] = decay;
+        if (beta_win && j == 0) beta_win[(long long)t * num_v + h] = beta_val;
         __syncthreads();
 
         float pred = 0.0f;

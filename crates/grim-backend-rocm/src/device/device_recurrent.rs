@@ -654,6 +654,37 @@ impl RecurrentOps for RocmDevice {
         eps: f32,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.kda_gated_delta_rule_scan_win(
+            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state,
+            seq_len, num_value_heads, num_key_heads, head_dim, eps, out_shape,
+            None, None, None, None,
+        )
+    }
+
+    /// `kda_gated_delta_rule_scan` with optional commit-plane rows recorded by
+    /// the v2 kernel (the only variant a verify window of <= 8 rows reaches).
+    #[allow(clippy::too_many_arguments)]
+    fn kda_gated_delta_rule_scan_win(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        seq_len: usize,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        out_shape: &Shape,
+        nk_win: Option<&dyn BackendStorage>,
+        v_win: Option<&dyn BackendStorage>,
+        decay_win: Option<&dyn BackendStorage>,
+        beta_win: Option<&dyn BackendStorage>,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let cm_s = as_rocm(conv_out)?;
         let al_s = as_rocm(alpha)?;
@@ -872,32 +903,74 @@ impl RecurrentOps for RocmDevice {
         }
 
         let kernel = choice.kernel;
+        let (mut nk_p, mut v_p, mut dw_p, mut be_p) = (0u64, 0u64, 0u64, 0u64);
+        if let Some(w) = nk_win {
+            nk_p = dev_ptr(as_rocm(w)?)?;
+        }
+        if let Some(w) = v_win {
+            v_p = dev_ptr(as_rocm(w)?)?;
+        }
+        if let Some(w) = decay_win {
+            dw_p = dev_ptr(as_rocm(w)?)?;
+        }
+        if let Some(w) = beta_win {
+            be_p = dev_ptr(as_rocm(w)?)?;
+        }
         let (grid, block) = (
             HipDim3::new(choice.grid, 1, 1),
             HipDim3::new(choice.block, 1, 1),
         );
-        self.launch_compute_kernel(
-            kernel,
-            grid,
-            block,
-            &mut [
-                arg(&mut cm_ptr),
-                arg(&mut al_ptr),
-                arg(&mut be_ptr),
-                arg(&mut db_ptr),
-                arg(&mut sa_ptr),
-                arg(&mut nw_ptr),
-                arg(&mut z_ptr),
-                arg(&mut s_ptr),
-                arg(&mut out_ptr),
-                arg(&mut seq_len_i),
-                arg(&mut nv_i),
-                arg(&mut nk_i),
-                arg(&mut hd_i),
-                arg(&mut eps_f),
-                arg(&mut has_z_i),
-            ],
-        )?;
+        if kernel == "grim_kda_gated_delta_rule_scan_v2" {
+            self.launch_compute_kernel(
+                kernel,
+                grid,
+                block,
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut al_ptr),
+                    arg(&mut be_ptr),
+                    arg(&mut db_ptr),
+                    arg(&mut sa_ptr),
+                    arg(&mut nw_ptr),
+                    arg(&mut z_ptr),
+                    arg(&mut s_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut hd_i),
+                    arg(&mut eps_f),
+                    arg(&mut has_z_i),
+                    arg(&mut nk_p),
+                    arg(&mut v_p),
+                    arg(&mut dw_p),
+                    arg(&mut be_p),
+                ],
+            )?;
+        } else {
+            self.launch_compute_kernel(
+                kernel,
+                grid,
+                block,
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut al_ptr),
+                    arg(&mut be_ptr),
+                    arg(&mut db_ptr),
+                    arg(&mut sa_ptr),
+                    arg(&mut nw_ptr),
+                    arg(&mut z_ptr),
+                    arg(&mut s_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut hd_i),
+                    arg(&mut eps_f),
+                    arg(&mut has_z_i),
+                ],
+            )?;
+        }
 
         Ok((
             Box::new(storage),

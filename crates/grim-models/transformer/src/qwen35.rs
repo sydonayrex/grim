@@ -7120,7 +7120,46 @@ fn gated_delta_net_forward_d2d(
             grim_backend_rocm::RocmDevice::shared(0).synchronize();
         }
         let t_scan0 = if gdn_detail { Some(std::time::Instant::now()) } else { None };
-        let res = dev.kda_gated_delta_rule_scan(
+        // Commit-plane rows for the wider verify window (m >= 3): the scan
+        // entry is the path those rows take, so it must record the same rows
+        // the commit kernels read (they were only recorded on the m=2 window).
+        let commit_plane = grim_core::env_config::commit_plane_enabled();
+        let (nk_w, v_w, dw_w, be_w) = if commit_plane {
+            let nk_elems = seq_len * n_key_heads * head_dim;
+            let v_elems = seq_len * n_val_heads * head_dim;
+            let g_elems = seq_len * n_val_heads;
+            let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, n: usize| {
+                c.as_ref().map(|s| s.shape().elem_count() >= n).unwrap_or(false)
+            };
+            if !fits(&cache.nk_win, nk_elems) {
+                cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
+            }
+            if !fits(&cache.v_win, v_elems) {
+                cache.v_win = Some(dev.alloc_storage(&Shape::new(vec![v_elems]), DType::F32)?);
+            }
+            if !fits(&cache.decay_win, g_elems) {
+                cache.decay_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+            if !fits(&cache.beta_win, g_elems) {
+                cache.beta_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+            let qkv_elems = seq_len * conv_dim;
+            if !fits(&cache.qkv_win, qkv_elems) {
+                cache.qkv_win = Some(dev.alloc_storage(&Shape::new(vec![qkv_elems]), DType::F32)?);
+            }
+            if let Some(buf) = cache.qkv_win.as_ref() {
+                dev.copy_slice_range(buf.as_ref(), 0, qkv.storage().as_ref(), 0, qkv_elems)?;
+            }
+            (
+                cache.nk_win.as_deref(),
+                cache.v_win.as_deref(),
+                cache.decay_win.as_deref(),
+                cache.beta_win.as_deref(),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        let res = dev.kda_gated_delta_rule_scan_win(
             conv_out.as_ref(),
             alpha.storage().as_ref(),
             beta.storage().as_ref(),
@@ -7135,6 +7174,10 @@ fn gated_delta_net_forward_d2d(
             head_dim,
             eps,
             &Shape::new(vec![seq_len, value_dim]),
+            nk_w,
+            v_w,
+            dw_w,
+            be_w,
         )?;
         if gdn_detail {
             grim_backend_rocm::RocmDevice::shared(0).synchronize();
