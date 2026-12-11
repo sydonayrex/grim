@@ -6846,10 +6846,8 @@ fn gated_delta_net_forward_d2d(
         // per-row inputs grim_gdn_commit_ssm_n needs, so a partially accepted
         // window can advance the anchor by exactly its accepted rows instead
         // of re-running the window.
-        let commit_plane = matches!(
-            std::env::var("GRIM_SPEC_COMMIT_PLANE").as_deref(),
-            Ok("1" | "true" | "on")
-        );
+        // Same predicate the wrapper's gate uses (grim-core owns the default).
+        let commit_plane = grim_core::env_config::commit_plane_enabled();
         let acc_row_box = if commit_plane {
             Some(dev.alloc_storage(&Shape::new(vec![n_val_heads * head_dim]), DType::F32)?)
         } else {
