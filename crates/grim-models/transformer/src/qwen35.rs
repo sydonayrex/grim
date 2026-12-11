@@ -6342,6 +6342,16 @@ fn linear_rowwise_into_2d(
     ))
 }
 
+/// FNV-1a over a device buffer's bytes (state-dump probe).
+pub fn probe_state_hash(st: &dyn grim_tensor::backend::BackendStorage) -> Option<u64> {
+    let bytes = grim_backend_rocm::device::util::as_rocm(st).ok()?.copy_to_host().ok()?;
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes.iter().step_by(4) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    Some(h)
+}
+
 fn gated_delta_net_forward_d2d(
     blk: &Qwen35Block,
     cache: &mut Qwen35LayerCache,
@@ -7165,6 +7175,15 @@ fn gated_delta_net_forward_d2d(
         } else {
             (None, None, None, None)
         };
+        // State-dump probe: hash the GDN state before/after the scan on a few
+        // layers so the plane and snapshot runs can be compared layer by layer.
+        let probe = std::env::var_os("GRIM_STATE_HASH").is_some();
+        let probe_before = if probe { probe_state_hash(ssm_state.as_ref()) } else { None };
+        let probe_conv_before = if probe {
+            cache.conv_state_dev.as_deref().and_then(probe_state_hash)
+        } else {
+            None
+        };
         let res = dev.kda_gated_delta_rule_scan_win(
             conv_out.as_ref(),
             alpha.storage().as_ref(),
@@ -7185,6 +7204,16 @@ fn gated_delta_net_forward_d2d(
             dw_w,
             be_w,
         )?;
+        if probe {
+            eprintln!(
+                "[state-hash] layer={} ssm_before={:016x?} ssm_after={:016x?} conv_before={:016x?} conv_after={:016x?}",
+                blk.layer_idx,
+                probe_before,
+                probe_state_hash(ssm_state.as_ref()),
+                probe_conv_before,
+                cache.conv_state_dev.as_deref().and_then(probe_state_hash)
+            );
+        }
         if gdn_detail {
             grim_backend_rocm::RocmDevice::shared(0).synchronize();
             let conv_ms = t_conv0.unwrap().elapsed().as_secs_f64() * 1000.0
