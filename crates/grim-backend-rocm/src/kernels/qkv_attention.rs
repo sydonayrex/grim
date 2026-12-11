@@ -10750,6 +10750,73 @@ extern "C" __global__ void grim_kv_append_f32_devidx(
         }
     }
 }
+// K8V4 decode attention with a barrier-light reduction.
+// Same per-thread partials and same V update as grim_qkv_attention_k8v4_decode,
+// but the per-token Q.K reduction is a warp shuffle tree plus ONE shared stage
+// (2 __syncthreads per token) instead of a 256-thread shared-memory tree
+// (10 per token). At 500 KV x 16 layers x 2 rows the old form issued ~160k
+// barriers per step, which was the whole attention wall.
+extern "C" __global__ void grim_qkv_attention_k8v4_decode_v2(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_arena,
+    const unsigned char* __restrict__ v_arena,
+    float* __restrict__ out,
+    int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
+    int cache_offset, float inv_sqrt_d
+) {
+    const int qi = blockIdx.y;
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (qi >= seq_len || h >= num_heads || tid >= head_dim) return;
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int kvh = h / q_per_kv;
+    const int n_q8 = head_dim >> 5;
+    const int k_hb = n_q8 * 36;
+    const int v_hb = n_q8 * 20;
+    const long long k_rb = (long long)num_kv_heads * k_hb;
+    const long long v_rb = (long long)num_kv_heads * v_hb;
+    const int blk = tid >> 5;
+    const int lane = tid & 31;
+    const int nw = head_dim >> 5;
+    const int hi = (cache_offset + qi + 1 < kv_seq_len) ? (cache_offset + qi + 1) : kv_seq_len;
+
+    const float qv = q[((long long)qi * num_heads + h) * head_dim + tid];
+    __shared__ float s_warp[8];
+    float rmax = -1e30f;
+    float rsum = 0.0f;
+    float acc = 0.0f;
+
+    for (int t = 0; t < hi; ++t) {
+        const unsigned char* kbp = k_arena + (long long)t * k_rb + (long long)kvh * k_hb + blk * 36;
+        const float kd = __half2float(*reinterpret_cast<const __half*>(kbp));
+        const float kv = kd * (float)reinterpret_cast<const signed char*>(kbp + 4)[lane];
+        float part = qv * kv;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) part += __shfl_xor(part, off);
+        if (lane == 0) s_warp[tid >> 5] = part;
+        __syncthreads();
+        float dot = 0.0f;
+        for (int w = 0; w < nw; ++w) dot += s_warp[w];
+        const float sc = dot * inv_sqrt_d;
+        const float m_new = fmaxf(rmax, sc);
+        const float alpha = (rmax > -1e20f) ? expf(rmax - m_new) : 0.0f;
+        const float p = expf(sc - m_new);
+        rmax = m_new;
+        rsum = rsum * alpha + p;
+
+        const unsigned char* vbp = v_arena + (long long)t * v_rb + (long long)kvh * v_hb + blk * 20;
+        const float vd = __half2float(*reinterpret_cast<const __half*>(vbp));
+        const float vm = __half2float(*reinterpret_cast<const __half*>(vbp + 2));
+        const unsigned char vp = vbp[4 + (lane & 15)];
+        const int nib = (lane < 16) ? (vp & 0x0F) : ((vp >> 4) & 0x0F);
+        const float vv = vd * (float)nib + vm;
+        acc = acc * alpha + p * vv;
+        __syncthreads();
+    }
+    const float inv_s = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+    out[((long long)qi * num_heads + h) * head_dim + tid] = acc * inv_s;
+}
+
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
