@@ -2010,6 +2010,7 @@ impl SpeculativeCausalLm {
                 let rowwise_gdn = [
                     "GRIM_MTP_ROWWISE_BLOCK",
                     "GRIM_KDA_STEP_WINDOW",
+                    "GRIM_KDA_STEP_WINDOW_FUSED",
                     "GRIM_KDA_ROWWISE_SCAN",
                     "GRIM_KDA_ROWWISE_CONV",
                     "GRIM_KDA_ROWWISE_ALPHA",

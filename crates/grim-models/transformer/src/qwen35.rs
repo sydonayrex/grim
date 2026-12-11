@@ -6797,7 +6797,15 @@ fn gated_delta_net_forward_d2d(
         // ~78 us launch per extra verify row. Measured 2026-12-10 at the MTP
         // geometry: ON 4.859 tok/s / TTFT 1214 ms vs OFF 4.851 / 1220 ms - no
         // win beyond noise, so it stays opt-in (GRIM_KDA_STEP_WINDOW).
-        let use_step_window = rowwise_op_enabled("scan", seq_len) && head_dim <= 1024;
+        // Own switch so the fused window can be measured without turning on
+        // every rowwise GDN op (GRIM_KDA_STEP_WINDOW is the master for those
+        // AND for this); GRIM_KDA_STEP_WINDOW still enables it.
+        let step_window_fused = matches!(
+            std::env::var("GRIM_KDA_STEP_WINDOW_FUSED").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        let use_step_window =
+            (step_window_fused || rowwise_op_enabled("scan", seq_len)) && head_dim <= 1024;
         if use_step_window {
             let out_shape = Shape::new(vec![seq_len, value_dim]);
             let out_storage = dev.alloc_storage(&out_shape, DType::F32)?;
