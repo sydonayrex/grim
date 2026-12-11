@@ -9121,15 +9121,38 @@ pub(crate) fn resolve_kv_arena_format_qwen(
     }
 }
 
+/// MTP's KV-arena default: K8V4 when MTP is enabled and nothing was chosen
+/// explicitly, else `None` (the normal resolver decides).
+///
+/// MTP decodes 2-row verify windows, and K8V4 is the format where the window
+/// stays token-exact end to end: 0 divergences over the plan's 500-run soak,
+/// while the Q8_1 default shows near-tie row flips (0 hard). `GRIM_MTP` reads
+/// `auto|on` here, matching [`qwen35_mtp_mode`]; `GRIM_KV_ARENA`,
+/// `GRIM_KV_DTYPE` and `GRIM_F16_KV` all still win when set.
+pub(crate) fn mtp_kv_arena_default(
+    arena: Option<&str>,
+    f16_kv: Option<&str>,
+    kv_dtype: Option<&str>,
+    mtp_on: bool,
+) -> Option<grim_backend_rocm::KvArenaFormat> {
+    (mtp_on && arena.is_none() && f16_kv.is_none() && kv_dtype.is_none())
+        .then_some(grim_backend_rocm::KvArenaFormat::K8V4)
+}
+
 pub(crate) fn kv_arena_format_qwen(device: &Device) -> grim_backend_rocm::KvArenaFormat {
     if !matches!(device, Device::Rocm(_)) {
         return grim_backend_rocm::KvArenaFormat::F32;
     }
-    resolve_kv_arena_format_qwen(
-        std::env::var("GRIM_KV_ARENA").ok().as_deref(),
-        std::env::var("GRIM_F16_KV").ok().as_deref(),
-        std::env::var("GRIM_KV_DTYPE").ok().as_deref(),
-    )
+    let arena = std::env::var("GRIM_KV_ARENA").ok();
+    let f16 = std::env::var("GRIM_F16_KV").ok();
+    let dtype = std::env::var("GRIM_KV_DTYPE").ok();
+    let mtp_on = matches!(qwen35_mtp_mode().as_str(), "auto" | "on");
+    if let Some(f) =
+        mtp_kv_arena_default(arena.as_deref(), f16.as_deref(), dtype.as_deref(), mtp_on)
+    {
+        return f;
+    }
+    resolve_kv_arena_format_qwen(arena.as_deref(), f16.as_deref(), dtype.as_deref())
 }
 
 /// Codes-element dtype for the dense ROCm KV arenas. F32/F16/U8 per
@@ -10882,6 +10905,20 @@ mod tests {
         assert_eq!(s.generated_history(), &[7, 9]);
         s.clear_generated_history();
         assert!(s.generated_history().is_empty());
+    }
+
+    /// MTP's KV default is K8V4 only when MTP is enabled AND nothing explicit
+    /// was chosen. Mutation: flip any condition -> one assertion goes RED.
+    #[test]
+    fn mtp_defaults_the_kv_arena_to_k8v4_only_when_unset() {
+        use grim_backend_rocm::KvArenaFormat as F;
+        assert_eq!(mtp_kv_arena_default(None, None, None, true), Some(F::K8V4));
+        assert_eq!(mtp_kv_arena_default(None, None, None, false), None);
+        // An explicit choice always wins.
+        assert_eq!(mtp_kv_arena_default(Some("f32"), None, None, true), None);
+        assert_eq!(mtp_kv_arena_default(Some("q8_1"), None, None, true), None);
+        assert_eq!(mtp_kv_arena_default(None, Some("1"), None, true), None);
+        assert_eq!(mtp_kv_arena_default(None, None, Some("q8_1"), true), None);
     }
 
     /// WI-0a: the fused Q4_K gate+up path is decode-only, and nothing said so.
