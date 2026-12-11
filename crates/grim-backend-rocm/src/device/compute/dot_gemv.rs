@@ -5439,7 +5439,9 @@ impl RocmDevice {
         )
     }
 
-    pub(crate) fn launch_dot4_q6k_q81_gemv(
+    /// Q6_K GEMV dispatch for the MTP verify window. Public so the window
+    /// parity tests can drive the real form selection (`GRIM_Q6K_HEAD_PATH`).
+    pub fn launch_dot4_q6k_q81_gemv(
         &self,
         act_q81: &RocmStorage,
         b_storage: &RocmStorage,
@@ -5448,25 +5450,21 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let window_multi = matches!(
-            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
-            Ok("1" | "true" | "on")
-        );
-        // Task 8: GRIM_MTP_WINDOW_SHARED is the lossless arm - it selects the
-        // same weight-shared kernel but only where it is bitwise equal to
-        // M=1 (gated by tests/mtp_window_kernel_parity.rs::
-        // window_shared_rows_bitwise_equal_m1). GRIM_MTP_WINDOW_MULTI stays
-        // the explicit non-bitwise escape hatch.
-        let window_shared = matches!(
-            std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
-            Ok("1" | "true" | "on")
-        );
+        let path = q6k_head_path();
         if m >= 2
             && m <= 8
-            && (window_multi || window_shared)
             && k % 256 == 0
             && self.gpu_target.starts_with("gfx12")
+            && matches!(
+                path,
+                Q6kHeadPath::Shared | Q6kHeadPath::Table | Q6kHeadPath::SharedArgmax
+            )
         {
+            // One launch for every row: the weight super-block is read and
+            // decoded once and applied to all M activation rows, each row
+            // keeping its own accumulator and reduction (the m=1 expression).
+            // tests/mtp_window_kernel_parity.rs::
+            // window_shared_rows_bitwise_equal_m1 is the admission gate.
             return self.launch_dot4_4row_u4_multi_for_ab(
                 "grim_dot4_q6k_q81_gemv_4row_u4_multi",
                 act_q81,
@@ -5478,14 +5476,10 @@ impl RocmDevice {
             );
         }
         if m >= 1 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
-            // BITWISE MTP WINDOW (default): run the SAME per-row kernel as m=1
-            // with grid.y = m, so each row is an independent CTA executing the
-            // identical code. tests/mtp_window_kernel_parity.rs requires row A
-            // of an M=2 call to equal a standalone M=1 call BITWISE for
-            // lossless MTP; the weight-sharing multi-row arm rounds
-            // differently (measured Q6K max 5.2e-2 vs m=1). The multi arm
-            // above is reached only with GRIM_MTP_WINDOW_MULTI=1 (faster,
-            // not bitwise).
+            // Bitwise MTP window: run the SAME per-row kernel as m=1 with
+            // grid.y = m, so each row is an independent CTA executing the
+            // identical code. Reachable by default and whenever
+            // GRIM_Q6K_HEAD_PATH=rowwise (or GRIM_MTP_WINDOW_MULTI=0).
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_q6k_q81_gemv_4row_u4",
                 act_q81,
@@ -8730,5 +8724,66 @@ impl RocmDevice {
                 arg(&mut ee),
             ],
         )
+    }
+}
+
+/// Which multi-row form the Q6_K MTP verify window runs.
+///
+/// Every form keeps the m=1 kernel's per-row expression; a form is admitted
+/// only when `tests/mtp_window_kernel_parity.rs` proves it bitwise (or
+/// argmax-exact, for the screened forms) at its shape. Design and the
+/// reference-engine survey: `docs/mtp_head_kernel_paths_2026-12-10.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Q6kHeadPath {
+    /// m=1 kernel with `grid.y = m`: bitwise by construction, one weight read per row.
+    Rowwise,
+    /// One launch for all rows; the weight super-block is read once.
+    Shared,
+    /// `Shared` plus a fused per-row block argmax.
+    SharedArgmax,
+    /// Coarse screen over all rows, exact rescoring of the shortlist.
+    Screen,
+    /// Bit-plane monotone lower bound, exact rescoring of survivors.
+    Plane,
+    /// Shared read + bound screen + fused argmax.
+    Unified,
+    /// Measured form table: decide per (quant, shape, M band).
+    Table,
+}
+
+/// Resolve the window form. Legacy spellings keep working:
+/// `GRIM_MTP_WINDOW_MULTI=0` forces the per-row window, `=1` or
+/// `GRIM_MTP_WINDOW_SHARED=1` selects the shared read.
+fn q6k_head_path() -> Q6kHeadPath {
+    if matches!(
+        std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+        Ok("0" | "false" | "off")
+    ) {
+        return Q6kHeadPath::Rowwise;
+    }
+    if matches!(
+        std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+        Ok("1" | "true" | "on")
+    ) || matches!(
+        std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+        Ok("1" | "true" | "on")
+    ) {
+        return Q6kHeadPath::Shared;
+    }
+    match std::env::var("GRIM_Q6K_HEAD_PATH")
+        .ok()
+        .map(|v| v.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("rowwise") => Q6kHeadPath::Rowwise,
+        Some("shared") => Q6kHeadPath::Shared,
+        Some("shared_argmax") => Q6kHeadPath::SharedArgmax,
+        Some("screen") => Q6kHeadPath::Screen,
+        Some("plane") => Q6kHeadPath::Plane,
+        Some("unified") => Q6kHeadPath::Unified,
+        // Default: the measured table. It admits the shared-read form for
+        // Q6_K at 2..8 rows (attested bitwise by the parity suite); every
+        // other form falls back to the per-row window until attested.
+        _ => Q6kHeadPath::Table,
     }
 }

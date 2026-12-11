@@ -282,25 +282,60 @@ fn lm_head_27b_m_sweep() {
         .expect("upload head");
 
     let a_rows: Vec<f32> = (0..8 * k).map(|_| rand_f32(&mut seed)).collect();
+    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let b_st = grim_backend_rocm::as_rocm(b_dev.as_ref()).expect("head weights on rocm");
     let mut t1 = f64::INFINITY;
     let mut results = Vec::new();
     for m in [1usize, 2, 4, 8] {
-        let a = CoreTensorOps::from_cpu(&dev, &a_rows[..m * k], &Shape::new(vec![m, k]), DType::F32)
-            .expect("a");
-        // Warmup (also fills the Q8_1/f16 act caches for this m).
-        let (o, h) = dev
-            .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
-            .expect("warmup");
-        h.synchronize().expect("sync");
-        drop(o);
+        // Drive the real Q8_1 decode entry: the model prequantizes every
+        // activation to Q8_1 and calls this dispatch, so timing
+        // `quantized_matmul` on f32 activations would measure the f32act
+        // kernel instead (and never the multi-row forms under test).
+        let a_f32 = MemoryOps::from_cpu_bytes(
+            &dev,
+            &a_rows[..m * k].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            &Shape::new(vec![m, k]),
+            f32_dt(),
+        )
+        .expect("a");
+        let a_q81 = MemoryOps::from_cpu_bytes(
+            &dev,
+            &vec![0u8; m * (k / 32) * 36],
+            &Shape::new(vec![m, k]),
+            u8_dt(),
+        )
+        .expect("a81");
+        let a_f32_st = grim_backend_rocm::as_rocm(&*a_f32).expect("a rocm");
+        let a_st = grim_backend_rocm::as_rocm(&*a_q81).expect("a81 rocm");
+        dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize act");
+        let y = MemoryOps::from_cpu_bytes(
+            &dev,
+            &vec![0u8; m * n * 4],
+            &Shape::new(vec![m, n]),
+            f32_dt(),
+        )
+        .expect("y");
+        let y_st = grim_backend_rocm::as_rocm(&*y).expect("y rocm");
+        // Warmup (JIT + act caches for this m).
+        dev.launch_dot4_q6k_q81_gemv(a_st, b_st, y_st, m, n, k).expect("warm");
         dev.synchronize();
-        let t_once = time_calls(&dev, b_dev.as_ref(), a.as_ref(), qfmt, m, n, 1);
+        let time = |reps: usize| -> f64 {
+            dev.synchronize();
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                dev.launch_dot4_q6k_q81_gemv(a_st, b_st, y_st, m, n, k).expect("gemv");
+            }
+            dev.synchronize();
+            t0.elapsed().as_secs_f64() / reps as f64
+        };
+        let t_once = time(1);
         let reps = ((0.03 / t_once.max(1e-9)) as usize)
             .clamp(3, 200)
             .min((128e6 / (n * 4) as f64) as usize);
         let mut t = f64::INFINITY;
         for _ in 0..3 {
-            t = t.min(time_calls(&dev, b_dev.as_ref(), a.as_ref(), qfmt, m, n, reps));
+            t = t.min(time(reps));
         }
         if m == 1 {
             t1 = t;
