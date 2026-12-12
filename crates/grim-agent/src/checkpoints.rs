@@ -130,7 +130,7 @@ impl CheckpointStore {
                     .collect()
             })
             .unwrap_or_default();
-        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out.sort_by_key(|a| std::cmp::Reverse(a.id));
         out.truncate(200);
         out
     }

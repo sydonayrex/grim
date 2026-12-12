@@ -142,7 +142,7 @@ pub struct AgentConfig {
 /// RAII guard that redirects stderr to a temporary log file for the duration of a model load.
 /// Uses the `gag` crate which safely handles the platform-specific details of stderr redirection without corrupting.
 pub fn is_eos_token(tok: &GgufTokenizer, id: u32) -> bool {
-    tok.eos_token_id.map_or(false, |eos| id == eos)
+    (tok.eos_token_id == Some(id))
         || tok.token_to_id.get("<|im_end|>").copied() == Some(id)
         || tok.token_to_id.get("<|endoftext|>").copied() == Some(id)
         || tok.token_to_id.get("</s>").copied() == Some(id)
@@ -992,11 +992,7 @@ pub fn spawn_agent(
             tools: crate::tools::coding_tools(),
         };
 
-        loop {
-            let cmd = match rx.recv() {
-                Ok(c) => c,
-                Err(_) => break,
-            };
+        while let Ok(cmd) = rx.recv() {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| worker.handle(cmd, &rx)));
             match result {
                 Ok(WorkerOutcome::Quit) => break,
