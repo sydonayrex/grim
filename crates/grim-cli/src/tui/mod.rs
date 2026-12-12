@@ -54,9 +54,6 @@ pub mod markdown;
 /// Line-based diff for edit previews.
 pub mod diff;
 
-/// Persisted always-allow rules for tool approvals.
-pub mod permissions;
-
 /// Queue of user messages typed while the worker is generating.
 pub mod queue;
 
@@ -72,20 +69,8 @@ pub mod transcript;
 /// Agent task list panel for the sidebar.
 pub mod tasks;
 
-/// XDG base dirs for persisted TUI state.
-pub mod paths;
-
 /// Central session store: autosave, titles, listing.
 pub mod sessions;
-
-/// Context compaction planning (pure logic).
-pub mod compact;
-
-/// File-store checkpoints for agent edits.
-pub mod checkpoints;
-
-/// MCP (Model Context Protocol) client support.
-pub mod mcp;
 
 /// Keyboard-navigable selection menu.
 pub mod select_list;
@@ -96,17 +81,11 @@ pub mod layout;
 /// Toast notification system.
 pub mod toast;
 
-/// Coding tool definitions and sandboxed execution.
-pub mod tools;
-
 /// 16ms render-throttle scheduler.
 pub mod throttle;
 
 /// Generic bounded undo stack.
 pub mod undo_stack;
-
-/// Worker thread and channel protocol.
-pub mod worker;
 
 pub use commands::{CommandRegistry, CommandSpec, ParsedCommand};
 pub use composer::Composer;
@@ -126,7 +105,12 @@ pub use throttle::{MIN_FRAME_INTERVAL, RenderScheduler};
 pub use toast::{Toast, ToastVariant, render_toast};
 pub use transcript::{MessageNode, Role, Transcript};
 pub use undo_stack::UndoStack;
-pub use worker::{DiagnosticsSnapshot, TurnStats, WorkerCommand, WorkerEvent, WorkerParams};
+
+// The harness lives in grim-agent; these aliases keep the TUI's short module
+// paths readable.
+use grim_agent::{checkpoints, compact, mcp, permissions, runtime};
+pub use grim_agent::runtime::{AgentCommand, AgentConfig, AgentEvent, TurnStats};
+pub use grim_agent::types::DiagnosticsSnapshot;
 
 /// Fraction of the context window that triggers auto-compaction.
 pub const COMPACT_THRESHOLD: f32 = 0.85;
@@ -134,7 +118,8 @@ pub const COMPACT_THRESHOLD: f32 = 0.85;
 pub const COMPACT_KEEP_TURNS: usize = 2;
 
 /// Re-export of the task list types for convenience.
-pub use tasks::{Task, TaskList, TaskStatus};
+pub use grim_agent::tools::TaskStatus;
+pub use tasks::{Task, TaskList};
 
 /// Slash commands parsed from the input line.
 #[derive(Debug, PartialEq)]
@@ -306,7 +291,7 @@ pub struct App {
     pub registry: CommandRegistry,
     pub speed_history: SpeedHistory,
     pub snap: DiagnosticsSnapshot,
-    pub cmd_tx: Sender<WorkerCommand>,
+    pub cmd_tx: Sender<AgentCommand>,
     pub messages: Vec<grim_format::ChatMessage>,
     pub system_prompt: Option<String>,
     pub should_quit: bool,
@@ -380,7 +365,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cmd_tx: Sender<WorkerCommand>) -> Self {
+    pub fn new(cmd_tx: Sender<AgentCommand>) -> Self {
         let project_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         // Discover skills from the default skills directory.
         let skills = crate::tui::skills::default_skills_dir()
@@ -407,7 +392,7 @@ impl App {
             generation_complete_notified: false,
             pending_tool_call: None,
             pending_tool_diff: None,
-            tools: crate::tui::tools::coding_tools(),
+            tools: grim_agent::tools::coding_tools(),
             sandbox_root: project_dir.clone(),
             tool_approval_mode: false,
             frame_count: 0,
@@ -506,7 +491,7 @@ impl App {
         self.compacting = true;
         self.transcript
             .push_system("context nearly full; compacting...".into());
-        let _ = self.cmd_tx.send(WorkerCommand::Compact { to_summarize });
+        let _ = self.cmd_tx.send(AgentCommand::Compact { to_summarize });
     }
 
     /// Auto-trigger compaction near the context limit.
@@ -521,9 +506,9 @@ impl App {
     }
 
     /// Apply a worker event to app state.
-    pub fn handle_event(&mut self, evt: WorkerEvent) {
+    pub fn handle_event(&mut self, evt: AgentEvent) {
         match evt {
-            WorkerEvent::Token { text } => {
+            AgentEvent::Token { text } => {
                 // Auto-scroll lock: when at bottom keep pinned, otherwise queue pending.
                 let at_bottom = self.was_at_bottom || self.scroll_offset == 0;
                 self.transcript.append_token(&text);
@@ -537,7 +522,7 @@ impl App {
                     self.pending_new_lines = self.pending_new_lines.saturating_add(1);
                 }
             }
-            WorkerEvent::TurnComplete { stats } => {
+            AgentEvent::TurnComplete { stats } => {
                 // Capture the final assistant segment into history so the next turn
                 // sees what the model said (and, across the loop, the tool exchanges).
                 self.close_stream_segment(None, None);
@@ -580,7 +565,7 @@ impl App {
                     }
                 }
             }
-            WorkerEvent::CompactionDone { summary, .. } => {
+            AgentEvent::CompactionDone { summary, .. } => {
                 if let Some(plan) = self.pending_compaction.take() {
                     self.messages = compact::apply(&self.messages, &plan, &summary);
                 }
@@ -595,20 +580,20 @@ impl App {
                     }
                 }
             }
-            WorkerEvent::Diagnostics { snap } => {
+            AgentEvent::Diagnostics { snap } => {
                 self.snap = snap;
             }
-            WorkerEvent::Error { message } => {
+            AgentEvent::Error { message } => {
                 self.transcript.push_error(message);
                 self.generating = false;
                 self.autosave_now();
             }
-            WorkerEvent::ModelLoadStarted { name } => {
+            AgentEvent::ModelLoadStarted { name } => {
                 self.snap.loading = true;
                 self.snap.model_name = Some(name.clone());
                 self.transcript.push_system(format!("loading {name}"));
             }
-            WorkerEvent::ModelLoadOk {
+            AgentEvent::ModelLoadOk {
                 name,
                 quant,
                 context_length: _,
@@ -622,12 +607,12 @@ impl App {
                     .push_system(format!("model loaded: {name} ({strategy})"));
                 self.messages.clear();
             }
-            WorkerEvent::ModelLoadFailed { name, error } => {
+            AgentEvent::ModelLoadFailed { name, error } => {
                 self.snap.loading = false;
                 self.transcript
                     .push_system(format!("model '{name}' failed to load: {error}"));
             }
-            WorkerEvent::ToolCall {
+            AgentEvent::ToolCall {
                 call_id,
                 name,
                 arguments,
@@ -639,7 +624,7 @@ impl App {
                 let preview = crate::tui::diff::preview_edit(
                     &name,
                     &arguments,
-                    &crate::tui::tools::Sandbox::new(self.sandbox_root.clone()),
+                    &grim_agent::tools::Sandbox::new(self.sandbox_root.clone()),
                 );
                 self.transcript.push_tool_call_with_diff(
                     &name,
@@ -654,7 +639,7 @@ impl App {
                     "Tool: {name} — y: approve, a: always allow, n: deny"
                 )));
             }
-            WorkerEvent::ToolExec {
+            AgentEvent::ToolExec {
                 call_id,
                 name,
                 arguments,
@@ -675,7 +660,7 @@ impl App {
                     tool_calls: None,
                 });
             }
-            WorkerEvent::TaskSync { tasks } => {
+            AgentEvent::TaskSync { tasks } => {
                 let converted: Vec<Task> = tasks
                     .into_iter()
                     .map(|t| {
@@ -868,7 +853,7 @@ impl App {
             KeyCode::Enter => {
                 self.input_mode = InputMode::Chat;
                 if let Some(entry) = models.get(selected) {
-                    let _ = self.cmd_tx.send(WorkerCommand::LoadModel {
+                    let _ = self.cmd_tx.send(AgentCommand::LoadModel {
                         name: entry.name.clone(),
                     });
                 }
@@ -1085,7 +1070,7 @@ impl App {
                     self.transcript.push_user(trimmed.clone());
                     self.generating = true;
                     self.generation_complete_notified = false;
-                    let _ = self.cmd_tx.send(WorkerCommand::Generate {
+                    let _ = self.cmd_tx.send(AgentCommand::Generate {
                         messages: self.messages.clone(),
                     });
                 }
@@ -1134,7 +1119,7 @@ impl App {
                     ThinkingLevel::High => ThinkingLevel::Off,
                     ThinkingLevel::Custom(_) => ThinkingLevel::Default,
                 };
-                let _ = self.cmd_tx.send(WorkerCommand::SetThinking {
+                let _ = self.cmd_tx.send(AgentCommand::SetThinking {
                     level: self.thinking_level,
                 });
                 let level_label = thinking_level_label(&self.thinking_level);
@@ -1219,7 +1204,7 @@ impl App {
                     self.transcript
                         .push_system("cleared queued messages".into());
                 } else {
-                    let _ = self.cmd_tx.send(WorkerCommand::Cancel);
+                    let _ = self.cmd_tx.send(AgentCommand::Cancel);
                     // Immediate UI feedback: show cancelling state.
                     if self.generating {
                         self.transcript.push_system("cancelling...".into());
@@ -1732,10 +1717,10 @@ impl App {
                 }
             }
             SlashCommand::Model(Some(name)) => {
-                let _ = self.cmd_tx.send(WorkerCommand::LoadModel { name });
+                let _ = self.cmd_tx.send(AgentCommand::LoadModel { name });
             }
             SlashCommand::Temp(Some(val)) => {
-                let _ = self.cmd_tx.send(WorkerCommand::SetSamplingParams {
+                let _ = self.cmd_tx.send(AgentCommand::SetSamplingParams {
                     temperature: Some(val),
                     top_p: None,
                 });
@@ -1747,7 +1732,7 @@ impl App {
                     .push_error("invalid temperature: use /temp <float> (e.g. /temp 0.7)".into());
             }
             SlashCommand::TopP(Some(val)) => {
-                let _ = self.cmd_tx.send(WorkerCommand::SetSamplingParams {
+                let _ = self.cmd_tx.send(AgentCommand::SetSamplingParams {
                     temperature: None,
                     top_p: Some(val),
                 });
@@ -1761,7 +1746,7 @@ impl App {
             SlashCommand::Ctx(opt) => {
                 let _ = self
                     .cmd_tx
-                    .send(WorkerCommand::SetContextLimit { limit: opt });
+                    .send(AgentCommand::SetContextLimit { limit: opt });
                 match opt {
                     Some(n) => self.transcript.push_system(format!("ctx limit: {n}")),
                     None => self.transcript.push_system("ctx limit: auto".into()),
@@ -1945,7 +1930,7 @@ impl App {
                 use grim_core::sampler::ThinkingLevel;
                 let level = ThinkingLevel::parse(&level_str);
                 self.thinking_level = level;
-                let _ = self.cmd_tx.send(WorkerCommand::SetThinking { level });
+                let _ = self.cmd_tx.send(AgentCommand::SetThinking { level });
                 let label = thinking_level_label(&self.thinking_level);
                 self.transcript
                     .push_system(format!("thinking level: {label}"));
@@ -1982,7 +1967,7 @@ impl App {
                 self.plan_mode = enable;
                 let _ = self
                     .cmd_tx
-                    .send(WorkerCommand::SetPlanMode { enabled: enable });
+                    .send(AgentCommand::SetPlanMode { enabled: enable });
                 let state = if enable { "on" } else { "off" };
                 self.transcript.push_system(if enable {
                     "plan mode on — mutations blocked; the model will research and propose a plan"
@@ -2068,7 +2053,7 @@ impl App {
                 });
                 self.transcript.push_user(trimmed.to_string());
                 self.generating = true;
-                let _ = self.cmd_tx.send(WorkerCommand::Generate {
+                let _ = self.cmd_tx.send(AgentCommand::Generate {
                     messages: self.messages.clone(),
                 });
             }
@@ -2088,13 +2073,13 @@ impl App {
                     CtxOverride::Auto => {
                         let _ = self
                             .cmd_tx
-                            .send(WorkerCommand::SetContextLimit { limit: None });
+                            .send(AgentCommand::SetContextLimit { limit: None });
                         self.transcript.push_system("ctx limit: auto".into());
                     }
                     CtxOverride::Apply(n) => {
                         let _ = self
                             .cmd_tx
-                            .send(WorkerCommand::SetContextLimit { limit: Some(n) });
+                            .send(AgentCommand::SetContextLimit { limit: Some(n) });
                         self.transcript.push_system(format!("ctx limit: {n}"));
                     }
                     CtxOverride::Invalid => {
@@ -2126,9 +2111,9 @@ impl App {
                 name: name.clone(),
                 arguments,
             };
-            let result = crate::tui::tools::execute_tool_checked(
+            let result = grim_agent::tools::execute_tool_checked(
                 &call,
-                &crate::tui::tools::Sandbox::new(self.sandbox_root.clone()),
+                &grim_agent::tools::Sandbox::new(self.sandbox_root.clone()),
                 &self.checkpoints,
                 &self.mcp.clone(),
             );
@@ -2145,7 +2130,7 @@ impl App {
                 name: Some(name),
                 tool_calls: None,
             });
-            let _ = self.cmd_tx.send(WorkerCommand::ToolResult {
+            let _ = self.cmd_tx.send(AgentCommand::ToolResult {
                 call_id: call.id,
                 output,
             });
@@ -2196,7 +2181,7 @@ impl App {
                     });
                     let _ = self
                         .cmd_tx
-                        .send(WorkerCommand::ToolResult { call_id, output });
+                        .send(AgentCommand::ToolResult { call_id, output });
                 }
                 self.tool_approval_mode = false;
                 self.transcript.push_system("tool call denied".to_string());
@@ -3935,11 +3920,11 @@ pub async fn cmd_tui(
 
     let mut term = ratatui::init();
 
-    let (cmd_tx, cmd_rx): (Sender<WorkerCommand>, Receiver<WorkerCommand>) =
+    let (cmd_tx, cmd_rx): (Sender<AgentCommand>, Receiver<AgentCommand>) =
         std::sync::mpsc::channel();
-    let (evt_tx, evt_rx): (Sender<WorkerEvent>, Receiver<WorkerEvent>) = std::sync::mpsc::channel();
+    let (evt_tx, evt_rx): (Sender<AgentEvent>, Receiver<AgentEvent>) = std::sync::mpsc::channel();
 
-    let params = WorkerParams {
+    let params = AgentConfig {
         temperature,
         top_p,
         top_k,
@@ -3953,9 +3938,9 @@ pub async fn cmd_tui(
     // One MCP manager shared by worker (tool routing) and the App (/mcp).
     let mcp: mcp::manager::SharedMcp =
         std::sync::Arc::new(std::sync::Mutex::new(mcp::manager::McpManager::load()));
-    let worker = worker::spawn_worker(params, cmd_rx, evt_tx, perms.clone(), mcp.clone());
+    let worker = runtime::spawn_agent(params, cmd_rx, evt_tx, perms.clone(), mcp.clone());
     if let Some(m) = &model {
-        let _ = cmd_tx.send(WorkerCommand::LoadModel { name: m.clone() });
+        let _ = cmd_tx.send(AgentCommand::LoadModel { name: m.clone() });
     }
 
     let mut app = App::new(cmd_tx.clone());
@@ -3969,10 +3954,10 @@ pub async fn cmd_tui(
                 let status = mgr.connect_all();
                 // Worker and UI must agree on the SAME merged tool list:
                 // built-ins + prefixed MCP tools.
-                let mut all = crate::tui::tools::coding_tools();
+                let mut all = grim_agent::tools::coding_tools();
                 all.extend(mgr.tool_defs());
                 drop(mgr);
-                let _ = cmd_tx.send(WorkerCommand::SetTools { tools: all.clone() });
+                let _ = cmd_tx.send(AgentCommand::SetTools { tools: all.clone() });
                 app.tools = all;
                 status
             }
@@ -4089,7 +4074,7 @@ pub async fn cmd_tui(
         }
     }
 
-    let _ = cmd_tx.send(WorkerCommand::Quit);
+    let _ = cmd_tx.send(AgentCommand::Quit);
     let _ = worker.join();
     let _ = ratatui::restore();
     if std::env::var("GRIM_MOUSE").as_deref() == Ok("1") {
@@ -4097,6 +4082,14 @@ pub async fn cmd_tui(
     }
     let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     Ok(())
+}
+
+/// Serializes tests that mutate process-wide environment variables.
+/// (grim-agent has its own copy; a `#[cfg(test)]` item cannot cross crates.)
+#[cfg(test)]
+pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -4137,7 +4130,7 @@ mod tests {
         app.generating = true;
         app.submit_chat("queued msg");
         assert_eq!(app.queue.len(), 1);
-        app.handle_event(WorkerEvent::TurnComplete {
+        app.handle_event(AgentEvent::TurnComplete {
             stats: zero_stats(),
         });
         assert!(app.generating, "queued submit restarts generation");
@@ -4161,7 +4154,7 @@ mod tests {
     /// Isolate App tests from the real `~/.local/share/grim` state: point
     /// XDG_DATA_HOME at a throwaway dir. Guard must be held for the test body.
     fn isolated_data_dir() -> (tempfile::TempDir, std::sync::MutexGuard<'static, ()>) {
-        let guard = crate::tui::paths::env_lock();
+        let guard = crate::tui::env_lock();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
         (dir, guard)
@@ -4242,7 +4235,7 @@ mod tests {
         assert!(app.compacting);
         let cut = app.pending_compaction.as_ref().unwrap().cut;
         assert_eq!(app.messages[cut].content, "t2"); // last 2 turns kept
-        app.handle_event(WorkerEvent::CompactionDone {
+        app.handle_event(AgentEvent::CompactionDone {
             summary: "the summary".into(),
             compacted_tokens: 900,
         });
@@ -4386,13 +4379,13 @@ mod tests {
         app.submit_chat("/plan");
         assert!(app.plan_mode);
         match rx.try_recv().unwrap() {
-            WorkerCommand::SetPlanMode { enabled } => assert!(enabled),
+            AgentCommand::SetPlanMode { enabled } => assert!(enabled),
             other => panic!("expected SetPlanMode, got {other:?}"),
         }
         app.submit_chat("/plan off");
         assert!(!app.plan_mode);
         match rx.try_recv().unwrap() {
-            WorkerCommand::SetPlanMode { enabled } => assert!(!enabled),
+            AgentCommand::SetPlanMode { enabled } => assert!(!enabled),
             other => panic!("expected SetPlanMode, got {other:?}"),
         }
     }
@@ -4673,8 +4666,8 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(tx);
 
-        // Simulate a WorkerEvent::ToolCall.
-        app.handle_event(WorkerEvent::ToolCall {
+        // Simulate a AgentEvent::ToolCall.
+        app.handle_event(AgentEvent::ToolCall {
             call_id: "call_1".into(),
             name: "write_file".into(),
             arguments: r#"{"path": "a.txt", "content": "hello"}"#.into(),
@@ -4702,7 +4695,7 @@ mod tests {
         app.sandbox_root = dir.path().to_path_buf();
 
         // Enter approval mode with a read tool.
-        app.handle_event(WorkerEvent::ToolCall {
+        app.handle_event(AgentEvent::ToolCall {
             call_id: "call_2".into(),
             name: "write_file".into(),
             arguments: serde_json::json!({"path": "test.txt", "content": "approved"}).to_string(),
@@ -4719,7 +4712,7 @@ mod tests {
         let result = rx.try_recv();
         assert!(matches!(
             result,
-            Ok(WorkerCommand::ToolResult { call_id, .. }) if call_id == "call_2"
+            Ok(AgentCommand::ToolResult { call_id, .. }) if call_id == "call_2"
         ));
     }
 
@@ -4728,7 +4721,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = App::new(tx);
 
-        app.handle_event(WorkerEvent::ToolCall {
+        app.handle_event(AgentEvent::ToolCall {
             call_id: "call_3".into(),
             name: "run_command".into(),
             arguments: r#"{"command": "rm -rf /"}"#.into(),
@@ -4744,7 +4737,7 @@ mod tests {
         let result = rx.try_recv();
         assert!(matches!(
             result,
-            Ok(WorkerCommand::ToolResult { call_id, output }) if call_id == "call_3" && output.contains("denied")
+            Ok(AgentCommand::ToolResult { call_id, output }) if call_id == "call_3" && output.contains("denied")
         ));
     }
 
@@ -4915,7 +4908,7 @@ mod tests {
         let result = rx.try_recv();
         assert!(matches!(
             result,
-            Ok(WorkerCommand::SetThinking { level }) if level == grim_core::sampler::ThinkingLevel::High
+            Ok(AgentCommand::SetThinking { level }) if level == grim_core::sampler::ThinkingLevel::High
         ));
     }
 

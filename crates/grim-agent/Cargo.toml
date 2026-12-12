@@ -1,0 +1,33 @@
+[package]
+name = "grim-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Frontend-agnostic agent harness: runtime loop, tools, permissions, checkpoints, compaction, MCP client."
+
+[dependencies]
+grim-core = { workspace = true }
+grim-format = { workspace = true }
+grim-tensor = { workspace = true }
+grim-engine = { workspace = true }
+grim-server = { workspace = true }
+grim-speculative = { workspace = true }
+grim-backend-cpu = { workspace = true }
+grim-backend-rocm = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = ["rocm"]
+rocm = ["grim-backend-rocm/rocm"]
+
+[lints]
+workspace = true

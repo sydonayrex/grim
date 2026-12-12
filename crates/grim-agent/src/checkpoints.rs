@@ -62,7 +62,7 @@ impl CheckpointStore {
             .canonicalize()
             .unwrap_or_else(|_| project_dir.to_path_buf());
         let hash = Sha256::digest(key.to_string_lossy().as_bytes());
-        let dir = crate::tui::paths::data_dir()
+        let dir = crate::paths::data_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("checkpoints")
             .join(format!("{hash:x}"));
@@ -85,7 +85,7 @@ impl CheckpointStore {
     pub fn capture(
         &self,
         call: &grim_format::ToolCallMsg,
-        sandbox: &crate::tui::tools::Sandbox,
+        sandbox: &crate::tools::Sandbox,
     ) -> Option<PendingCheckpoint> {
         let rel = Self::tool_target(call)?;
         let abs = sandbox.resolve(&rel).ok()?;
@@ -172,7 +172,7 @@ impl CheckpointStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::tools::Sandbox;
+    use crate::tools::Sandbox;
 
     fn write_tool(file: &str, content: &str) -> grim_format::ToolCallMsg {
         grim_format::ToolCallMsg {
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn capture_persist_restore_roundtrip() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::paths::env_lock();
         let proj = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn restore_deletes_file_that_did_not_exist() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::paths::env_lock();
         let proj = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn list_newest_first() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::paths::env_lock();
         let proj = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };

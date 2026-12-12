@@ -1,7 +1,7 @@
 //! Minimal MCP client over stdio: one child process per server, JSON-RPC lines on stdin/stdout, reader thread feeding a timeout-guarded channel.
 //! Everything a server writes is untrusted input: non-JSON lines are dropped, results are parsed defensively.
 
-use crate::tui::mcp::types;
+use crate::mcp::types;
 use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Duration;

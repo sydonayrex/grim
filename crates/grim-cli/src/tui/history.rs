@@ -59,7 +59,7 @@ impl PromptHistory {
 
     /// Load from `$XDG_DATA_HOME/grim/history.jsonl`; empty on any error.
     pub fn load() -> Self {
-        let Some(dir) = crate::tui::paths::data_dir() else {
+        let Some(dir) = grim_agent::paths::data_dir() else {
             return Self::default();
         };
         let Ok(text) = std::fs::read_to_string(dir.join("history.jsonl")) else {
@@ -75,7 +75,7 @@ impl PromptHistory {
 
     /// Atomic rewrite; returns false when there is no data dir (non-fatal).
     pub fn save(&self) -> bool {
-        let Some(dir) = crate::tui::paths::data_dir() else {
+        let Some(dir) = grim_agent::paths::data_dir() else {
             return false;
         };
         if std::fs::create_dir_all(&dir).is_err() {

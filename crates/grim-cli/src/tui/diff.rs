@@ -169,7 +169,7 @@ fn lcs_diff(old: &[&str], new: &[&str]) -> Vec<(DiffKind, String)> {
 pub fn preview_edit(
     name: &str,
     arguments: &str,
-    sandbox: &crate::tui::tools::Sandbox,
+    sandbox: &grim_agent::tools::Sandbox,
 ) -> Option<Vec<DiffLine>> {
     let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let path = args["path"].as_str()?;

@@ -248,7 +248,7 @@ impl Transcript {
     /// be stored as the assistant's message content in the history the next turn is built from.
     pub fn streaming_text_clean(&self) -> String {
         let (_thinking, content) = parse_thinking_tags(&self.streaming_raw);
-        crate::tui::tools::strip_tool_markup(&content)
+        grim_agent::tools::strip_tool_markup(&content)
     }
 
     /// Finalize assistant turn, parsing optional `<think>...</think>` tags and attaching metrics.

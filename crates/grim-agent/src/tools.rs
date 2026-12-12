@@ -55,7 +55,7 @@ pub fn parse_update_tasks(arguments: &str) -> Result<Vec<TaskItem>, String> {
         }
         if item
             .status
-            .parse::<crate::tui::tasks::TaskStatus>()
+            .parse::<crate::tools::TaskStatus>()
             .is_err()
         {
             bad.push(format!(
@@ -72,13 +72,13 @@ pub fn parse_update_tasks(arguments: &str) -> Result<Vec<TaskItem>, String> {
 
 /// Summarize a parsed task list for the tool-result message.
 pub fn summarize_tasks(items: &[TaskItem]) -> String {
-    let count = |want: crate::tui::tasks::TaskStatus| {
+    let count = |want: crate::tools::TaskStatus| {
         items
             .iter()
-            .filter(|t| t.status.parse::<crate::tui::tasks::TaskStatus>().ok() == Some(want))
+            .filter(|t| t.status.parse::<crate::tools::TaskStatus>().ok() == Some(want))
             .count()
     };
-    use crate::tui::tasks::TaskStatus as S;
+    use crate::tools::TaskStatus as S;
     format!(
         "tasks updated: {} total ({} pending, {} in progress, {} completed, {} failed, {} cancelled)",
         items.len(),
@@ -496,8 +496,8 @@ pub fn execute_tool(call: &ToolCallMsg, sandbox: &Sandbox) -> Result<String, Str
 pub fn execute_tool_checked(
     call: &ToolCallMsg,
     sandbox: &Sandbox,
-    store: &crate::tui::checkpoints::CheckpointStore,
-    mcp: &crate::tui::mcp::manager::SharedMcp,
+    store: &crate::checkpoints::CheckpointStore,
+    mcp: &crate::mcp::manager::SharedMcp,
 ) -> Result<String, String> {
     if call.name.starts_with("mcp_") {
         // Untrusted remote tool: no checkpoint capture (file effects unknown),
@@ -625,25 +625,69 @@ fn cap_head_tail(s: &str, max_bytes: usize) -> String {
     )
 }
 
+/// Status of a single task in the agent's task list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskStatus {
+    /// Not yet started.
+    Pending,
+    /// Currently being worked on.
+    InProgress,
+    /// Finished successfully.
+    Completed,
+    /// Failed with an error.
+    Failed,
+    /// Cancelled by the user or the agent.
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Cycle to the next logical state (for a Tab key on a task).
+    pub fn cycle(&self) -> Self {
+        match self {
+            TaskStatus::Pending => TaskStatus::InProgress,
+            TaskStatus::InProgress => TaskStatus::Completed,
+            TaskStatus::Completed => TaskStatus::Pending,
+            TaskStatus::Failed => TaskStatus::Pending,
+            TaskStatus::Cancelled => TaskStatus::Pending,
+        }
+    }
+}
+
+impl std::str::FromStr for TaskStatus {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "pending" | "todo" | "planned" => Ok(TaskStatus::Pending),
+            "in-progress" | "in_progress" | "inprogress" | "active" | "doing" => {
+                Ok(TaskStatus::InProgress)
+            }
+            "completed" | "complete" | "done" | "finished" | "ok" => Ok(TaskStatus::Completed),
+            "failed" | "error" | "fail" => Ok(TaskStatus::Failed),
+            "cancelled" | "canceled" | "skip" | "skipped" => Ok(TaskStatus::Cancelled),
+            other => Err(format!("unknown task status: {other}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mcp_handle() -> std::sync::Arc<std::sync::Mutex<crate::tui::mcp::manager::McpManager>> {
+    fn mcp_handle() -> std::sync::Arc<std::sync::Mutex<crate::mcp::manager::McpManager>> {
         std::sync::Arc::new(std::sync::Mutex::new(
-            crate::tui::mcp::manager::McpManager::load(),
+            crate::mcp::manager::McpManager::load(),
         ))
     }
 
     #[test]
     fn checked_tool_snapshots_on_success_only() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::paths::env_lock();
         let proj = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
         fs::write(proj.path().join("f.txt"), "v1").unwrap();
         let sandbox = Sandbox::new(proj.path().to_path_buf());
-        let store = crate::tui::checkpoints::CheckpointStore::open(proj.path());
+        let store = crate::checkpoints::CheckpointStore::open(proj.path());
         let call = ToolCallMsg {
             id: "x".into(),
             name: "write_file".into(),
@@ -665,7 +709,7 @@ mod tests {
         let mcp = mcp_handle();
         let proj = tempfile::tempdir().unwrap();
         let sandbox = Sandbox::new(proj.path().to_path_buf());
-        let store = crate::tui::checkpoints::CheckpointStore::open(proj.path());
+        let store = crate::checkpoints::CheckpointStore::open(proj.path());
         let call = ToolCallMsg {
             id: "m1".into(),
             name: "mcp_gone_tool".into(),
