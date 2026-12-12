@@ -3931,6 +3931,7 @@ pub async fn cmd_tui(
         max_tokens,
         seed,
         repeat_penalty,
+        sandbox_root: None,
     };
     // One permissions store shared by worker (checks before prompting) and
     // the App (adds rules on "always allow").
