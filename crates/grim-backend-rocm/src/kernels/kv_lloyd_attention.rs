@@ -190,6 +190,8 @@ extern "C" __global__ void grim_kvq_lloyd_flash_decode(
     int h = blockIdx.x;
     int tid = threadIdx.x;
     if (h >= num_heads || tid >= head_dim) return;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
 
     int kv_seq_len = *total_dev;
     const int n_rows = (rows > 0) ? rows : 1;
@@ -205,8 +207,10 @@ extern "C" __global__ void grim_kvq_lloyd_flash_decode(
     int qs_len = bs - 4;
 
     __shared__ float q_rot[256];
-    __shared__ float red[KVQ_MAX_ROWS * 256];
+    // Per (row, wave) partial dots; blockDim <= head_dim <= 256 keeps waves <= 8.
+    __shared__ float red[KVQ_MAX_ROWS * 8];
     __shared__ float o_rot[256];
+    const int n_waves = (blockDim.x + 31) >> 5;
 
     for (int r0 = 0; r0 < n_rows; r0 += KVQ_MAX_ROWS) {
         const int rg = min(KVQ_MAX_ROWS, n_rows - r0);
@@ -240,19 +244,23 @@ extern "C" __global__ void grim_kvq_lloyd_flash_decode(
             float k_val = unpack_code_val(k_blk + 4, qs_len, tid, bits, uk.f);
             float v_val = unpack_code_val(v_blk + 4, qs_len, tid, bits, uv.f);
 
-            for (int r = 0; r < rg; ++r) red[r * head_dim + tid] = q_val[r] * k_val;
-            __syncthreads();
-            // One reduction tree per row, but ONE barrier per tree step for
-            // all rows: the barrier count per key stays log2(head_dim).
-            for (int s = head_dim >> 1; s > 0; s >>= 1) {
-                for (int r = 0; r < rg; ++r) {
-                    if (tid < s) red[r * head_dim + tid] += red[r * head_dim + tid + s];
-                }
-                __syncthreads();
-            }
+            // Wave-shuffle reduction: each wave folds its 32 lanes with shfl
+            // (no barrier), one partial per (row, wave) lands in LDS, and every
+            // thread sums the <= 8 partials after ONE barrier. The LDS tree
+            // this replaces cost log2(head_dim) barriers per key.
             for (int r = 0; r < rg; ++r) {
                 if (t > q_hi_base + r0 + r) continue; // past this row's causal limit
-                float score = red[r * head_dim] * inv_sqrt_d;
+                float part = q_val[r] * k_val;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) part += __shfl_xor(part, off);
+                if (lane == 0) red[r * n_waves + wave] = part;
+            }
+            __syncthreads();
+            for (int r = 0; r < rg; ++r) {
+                if (t > q_hi_base + r0 + r) continue;
+                float dot = 0.0f;
+                for (int w_idx = 0; w_idx < n_waves; ++w_idx) dot += red[r * n_waves + w_idx];
+                float score = dot * inv_sqrt_d;
                 float m_new = fmaxf(m_acc[r], score);
                 float corr = (l_acc[r] > 0.0f) ? expf(m_acc[r] - m_new) : 0.0f;
                 float p = expf(score - m_new);

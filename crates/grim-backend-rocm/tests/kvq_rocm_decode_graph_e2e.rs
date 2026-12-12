@@ -216,7 +216,7 @@ fn kvq_rocm_multi_row_causal_limit() {
     let head_dim = 64usize;
     let num_heads = 4usize;
     let num_kv_heads = 2usize;
-    let max_seq = 16usize;
+    let max_seq = 4096usize; // long enough that the per-token reduction cost shows in timing
     // 9 rows = one full 8-row group plus a 1-row tail, so the group loop and
     // the causal limit are both exercised.
     let n_rows = 9usize;
@@ -314,6 +314,20 @@ fn kvq_rocm_multi_row_causal_limit() {
             &single[..],
             "rows=9 row {r} must equal rows=1 at total={} (causal limit + row groups)",
             8 + r
+        );
+    }
+
+    // Timing: row-group reduction cost at a long KV. rows=9 is one full group
+    // plus a tail; rows=1 is the same work without row packing.
+    for (rows, total) in [(1i32, 4096i32), (9, 4096)] {
+        let _ = run(total, rows, 0); // warm
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            let _ = run(total, rows, 0);
+        }
+        eprintln!(
+            "[kvq-multirow-timing] rows={rows} kv={total}: {:.1} us/launch",
+            t0.elapsed().as_secs_f64() * 1e6 / 100.0
         );
     }
 
