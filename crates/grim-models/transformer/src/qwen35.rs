@@ -9222,6 +9222,13 @@ fn ring_append_runs(
     runs
 }
 
+/// Byte offset of the KVQ arena append point: every head of every preceding
+/// row occupies `block_bytes`, so `row_off` rows skip `row_off * nkv * block_bytes`.
+/// Kept as a function so the offset contract has a CPU-testable name.
+fn kvq_arena_append_off(row_off: usize, nkv: usize, block_bytes: usize) -> usize {
+    row_off * nkv * block_bytes
+}
+
 fn arena_append_kv_rows<'a>(
     dev: &Arc<dyn grim_tensor::BackendDevice>,
     device: &Device,
@@ -9362,7 +9369,7 @@ fn arena_append_kv_rows<'a>(
             _ => 6usize,
         };
         let bs = kv_arena_head_extent(format, head_dim);
-        let dst_off = row_off * nkv * bs;
+        let dst_off = kvq_arena_append_off(row_off, nkv, bs);
         let ordinal = k_dst.device_ordinal() as usize;
         let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
         grim_backend_rocm::kernels::kv_lloyd_attention::launch_kvq_lloyd_pack_rows(
@@ -10744,6 +10751,23 @@ mod tests {
         assert_eq!(kv_arena_row_scale_bytes(F::Int4, nkv), nkv * 4 * 2);
         assert_eq!(kv_arena_row_scale_bytes(F::Int8, nkv), nkv * 4 * 2);
         assert_eq!(kv_arena_row_scale_bytes(F::F16, nkv), 0);
+    }
+
+    /// The KVQ append writes every head of every row in `bs`-byte blocks; the
+    /// offset must skip exactly the preceding rows' arena bytes. A row-count
+    /// offset that forgot `nkv` (or `bs`) overwrites row 0 on every append.
+    #[test]
+    fn kvq_arena_append_off_is_per_row_and_head() {
+        let (nkv, bs) = (4usize, 36usize);
+        assert_eq!(kvq_arena_append_off(0, nkv, bs), 0);
+        assert_eq!(kvq_arena_append_off(1, nkv, bs), nkv * bs);
+        assert_eq!(kvq_arena_append_off(3, nkv, bs), 3 * nkv * bs);
+        // Totality: row r's span is exactly [off(r), off(r) + nkv*bs) and does
+        // not overlap its neighbours.
+        for r in 0..4 {
+            let here = kvq_arena_append_off(r, nkv, bs);
+            assert_eq!(kvq_arena_append_off(r + 1, nkv, bs) - here, nkv * bs);
+        }
     }
 
     /// WS-3A: every declared arena format passes the support guard now that
@@ -12676,5 +12700,128 @@ mod placement_share_tests {
         assert_eq!(split_layers_fast_card(64, 1.0), 63);
         assert_eq!(split_layers_fast_card(64, 0.0), 1);
         assert_eq!(split_layers_fast_card(2, 0.5), 1);
+    }
+}
+
+/// KVQ arena append contract: each (row, head) lands at its own byte span, a
+/// later append never touches an earlier row, and a rewrite after truncation
+/// produces exactly what a fresh one-row arena would. The pack kernel's own
+/// GPU-vs-CPU-golden parity lives in `kvq_rocm_oracle_and_mutants.rs`; this
+/// test pins the append offsets around it.
+#[cfg(test)]
+mod kvq_arena_append_tests {
+    use super::*;
+    use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_f32(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32 / u32::MAX as f32 - 0.5) * 2.0
+        }
+    }
+
+    fn f32_bytes(v: &[f32]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+    }
+
+    fn read_back(s: &dyn grim_tensor::BackendStorage) -> Vec<u8> {
+        grim_backend_rocm::as_rocm(s).unwrap().copy_to_host().unwrap()
+    }
+
+    #[test]
+    fn kvq_arena_append_rows_are_independent() {
+        if !grim_backend_rocm::gpu_test_enabled() {
+            eprintln!("SKIP: GRIM_GPU_TEST unset");
+            return;
+        }
+        let rocm = grim_backend_rocm::RocmDevice::shared(0);
+        let dev: std::sync::Arc<dyn grim_tensor::BackendDevice> = rocm.clone();
+        let device = Device::Rocm(0);
+        temp_env::with_var("GRIM_KV_ARENA", Some("kv4"), || {
+            use grim_backend_rocm::KvArenaFormat as F;
+            let f = kv_arena_format_qwen(&device);
+            assert_eq!(f, F::Kv4);
+            let (hd, nkv, rows) = (64usize, 2usize, 3usize);
+            let bs = kv_arena_head_extent(f, hd);
+            let mut rng = Lcg(0x4B56_0100);
+            let src: Vec<f32> = (0..rows * nkv * hd).map(|_| rng.next_f32()).collect();
+
+            let f32_st = |vals: &[f32]| {
+                MemoryOps::from_cpu_bytes(
+                    dev.as_ref(),
+                    f32_bytes(vals),
+                    &Shape::new(vec![vals.len()]),
+                    DType { arith: ArithType::F32, storage: Storage::Native },
+                )
+                .unwrap()
+            };
+            let u8_st = |len: usize| {
+                MemoryOps::alloc_storage(
+                    dev.as_ref(),
+                    &Shape::new(vec![len]),
+                    DType { arith: ArithType::U8, storage: Storage::Native },
+                )
+                .unwrap()
+            };
+            let src_st = f32_st(&src);
+            let arena = u8_st(rows * nkv * bs);
+            let arena_v = u8_st(rows * nkv * bs);
+
+            let append = |dst_row: usize,
+                          src_row: usize,
+                          n_tok: usize,
+                          k_dst: &dyn grim_tensor::BackendStorage,
+                          v_dst: &dyn grim_tensor::BackendStorage,
+                          k_src: &dyn grim_tensor::BackendStorage,
+                          v_src: &dyn grim_tensor::BackendStorage,
+                          launch_nkv: usize| {
+                arena_append_kv_rows(
+                    &dev, &device, k_dst, v_dst, dst_row, k_src, v_src, src_row, n_tok, launch_nkv,
+                    hd, None, None,
+                )
+                .unwrap();
+            };
+
+            // Two rows at once, then one more row, then a rewrite of that row.
+            append(0, 0, 2, arena.as_ref(), arena_v.as_ref(), src_st.as_ref(), src_st.as_ref(), nkv);
+            let s0 = read_back(arena.as_ref());
+            append(2, 2, 1, arena.as_ref(), arena_v.as_ref(), src_st.as_ref(), src_st.as_ref(), nkv);
+            let s1 = read_back(arena.as_ref());
+            assert_eq!(&s1[..2 * nkv * bs], &s0[..2 * nkv * bs], "row-2 append overwrote rows 0..2");
+            assert_ne!(&s1[2 * nkv * bs..], &s0[..nkv * bs], "row 2 holds another row's data");
+
+            append(2, 1, 1, arena.as_ref(), arena_v.as_ref(), src_st.as_ref(), src_st.as_ref(), nkv);
+            let s2 = read_back(arena.as_ref());
+            assert_eq!(&s2[..2 * nkv * bs], &s0[..2 * nkv * bs], "rewrite touched rows 0..2");
+            assert_ne!(&s2[2 * nkv * bs..], &s1[2 * nkv * bs..], "rewrite changed nothing");
+
+            // Offset oracle: writing src row 1 at dst row 2 must equal a fresh
+            // arena's row 0 for the same source.
+            let oracle = u8_st(rows * nkv * bs);
+            let oracle_v = u8_st(rows * nkv * bs);
+            append(0, 1, 1, oracle.as_ref(), oracle_v.as_ref(), src_st.as_ref(), src_st.as_ref(), nkv);
+            assert_eq!(&read_back(oracle.as_ref())[..nkv * bs], &s2[2 * nkv * bs..]);
+
+            // Head addressing: each head's block equals a single-head append
+            // of that head's own source bytes.
+            for h in 0..nkv {
+                let head_src: Vec<f32> = (0..rows)
+                    .flat_map(|r| src[(r * nkv + h) * hd..(r * nkv + h + 1) * hd].to_vec())
+                    .collect();
+                let head_st = f32_st(&head_src);
+                let head_dst = u8_st(rows * bs);
+                let head_dst_v = u8_st(rows * bs);
+                append(0, 1, 1, head_dst.as_ref(), head_dst_v.as_ref(), head_st.as_ref(), head_st.as_ref(), 1);
+                assert_eq!(
+                    &read_back(head_dst.as_ref())[..bs],
+                    &s2[(2 * nkv + h) * bs..(2 * nkv + h + 1) * bs],
+                    "head {h} block mismatch"
+                );
+            }
+        });
     }
 }
