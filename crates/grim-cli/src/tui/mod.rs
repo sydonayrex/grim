@@ -109,7 +109,7 @@ pub use undo_stack::UndoStack;
 // The harness lives in grim-agent; these aliases keep the TUI's short module
 // paths readable.
 use grim_agent::{checkpoints, compact, mcp, permissions, runtime};
-pub use grim_agent::runtime::{AgentCommand, AgentConfig, AgentEvent, TurnStats};
+pub use grim_agent::runtime::{AgentCommand, AgentConfig, AgentEvent, ToolDecision, TurnStats};
 pub use grim_agent::types::DiagnosticsSnapshot;
 
 /// Fraction of the context window that triggers auto-compaction.
@@ -362,6 +362,10 @@ pub struct App {
     pub checkpoints: checkpoints::CheckpointStore,
     /// MCP servers shared with the worker; routes `mcp_*` tool calls.
     pub mcp: mcp::manager::SharedMcp,
+    /// Monotonic turn id handed to each Generate.
+    pub turn_counter: u64,
+    /// The turn currently in flight (used for tool decisions).
+    pub current_turn_id: u64,
 }
 
 impl App {
@@ -417,7 +421,16 @@ impl App {
             pending_compaction: None,
             checkpoints: checkpoints::CheckpointStore::open(&project_dir),
             mcp: std::sync::Arc::new(std::sync::Mutex::new(mcp::manager::McpManager::load())),
+            turn_counter: 0,
+            current_turn_id: 0,
         }
+    }
+
+    /// Assign the next turn id and remember it as current.
+    fn next_turn_id(&mut self) -> u64 {
+        self.turn_counter = self.turn_counter.saturating_add(1);
+        self.current_turn_id = self.turn_counter;
+        self.current_turn_id
     }
 
     /// Change the project (sandbox) directory and reopen its checkpoint store.
@@ -508,7 +521,10 @@ impl App {
     /// Apply a worker event to app state.
     pub fn handle_event(&mut self, evt: AgentEvent) {
         match evt {
-            AgentEvent::Token { text } => {
+            AgentEvent::Thinking { text, .. } => {
+                self.transcript.append_thinking(&text);
+            }
+            AgentEvent::Token { text, .. } => {
                 // Auto-scroll lock: when at bottom keep pinned, otherwise queue pending.
                 let at_bottom = self.was_at_bottom || self.scroll_offset == 0;
                 self.transcript.append_token(&text);
@@ -522,7 +538,7 @@ impl App {
                     self.pending_new_lines = self.pending_new_lines.saturating_add(1);
                 }
             }
-            AgentEvent::TurnComplete { stats } => {
+            AgentEvent::TurnComplete { stats, .. } => {
                 // Capture the final assistant segment into history so the next turn
                 // sees what the model said (and, across the loop, the tool exchanges).
                 self.close_stream_segment(None, None);
@@ -616,6 +632,7 @@ impl App {
                 call_id,
                 name,
                 arguments,
+                ..
             } => {
                 // Close the current text segment so transcript and message
                 // history read: text → tool call → result → more text.
@@ -644,12 +661,20 @@ impl App {
                 name,
                 arguments,
                 output,
+                ..
             } => {
-                // A tool the worker auto-executed: mirror it into the
-                // transcript and the message history we own.
-                self.close_stream_segment(Some(&call_id), Some((&name, &arguments)));
-                self.transcript
-                    .push_tool_call_with_diff(&name, Some(&call_id), &arguments, None);
+                // The worker executed a tool. Approved calls were already
+                // recorded by the ToolCall arm; only auto-executed calls still
+                // need mirroring into the transcript and message history.
+                let already_shown = self.transcript.nodes.iter().any(|n| {
+                    n.role == Role::ToolCall
+                        && n.tool_call_id.as_deref() == Some(call_id.as_str())
+                });
+                if !already_shown {
+                    self.close_stream_segment(Some(&call_id), Some((&name, &arguments)));
+                    self.transcript
+                        .push_tool_call_with_diff(&name, Some(&call_id), &arguments, None);
+                }
                 self.transcript
                     .push_tool_result_for(output.clone(), Some(call_id.clone()));
                 self.messages.push(grim_format::ChatMessage {
@@ -1070,7 +1095,9 @@ impl App {
                     self.transcript.push_user(trimmed.clone());
                     self.generating = true;
                     self.generation_complete_notified = false;
+                    let turn_id = self.next_turn_id();
                     let _ = self.cmd_tx.send(AgentCommand::Generate {
+                        turn_id,
                         messages: self.messages.clone(),
                     });
                 }
@@ -2053,7 +2080,9 @@ impl App {
                 });
                 self.transcript.push_user(trimmed.to_string());
                 self.generating = true;
+                let turn_id = self.next_turn_id();
                 let _ = self.cmd_tx.send(AgentCommand::Generate {
+                    turn_id,
                     messages: self.messages.clone(),
                 });
             }
@@ -2102,40 +2131,18 @@ impl App {
         }
     }
 
-    /// Execute the pending tool call and forward the result to the worker.
-    fn approve_pending_tool(&mut self) {
+    /// Send the user's decision for the pending tool call. The worker
+    /// executes it and mirrors the result back as ToolExec.
+    fn approve_pending_tool(&mut self, decision: ToolDecision) {
         self.pending_tool_diff = None;
-        if let Some((call_id, name, arguments)) = self.pending_tool_call.take() {
-            let call = grim_format::ToolCallMsg {
-                id: call_id,
-                name: name.clone(),
-                arguments,
-            };
-            let result = grim_agent::tools::execute_tool_checked(
-                &call,
-                &grim_agent::tools::Sandbox::new(self.sandbox_root.clone()),
-                &self.checkpoints,
-                &self.mcp.clone(),
-            );
-            let output = match result {
-                Ok(s) => s,
-                Err(e) => format!("error: {e}"),
-            };
-            self.transcript
-                .push_tool_result_for(output.clone(), Some(call.id.clone()));
-            self.messages.push(grim_format::ChatMessage {
-                role: "tool".to_string(),
-                content: output.clone(),
-                tool_call_id: Some(call.id.clone()),
-                name: Some(name),
-                tool_calls: None,
-            });
-            let _ = self.cmd_tx.send(AgentCommand::ToolResult {
-                call_id: call.id,
-                output,
+        self.tool_approval_mode = false;
+        if let Some((call_id, _name, _args)) = self.pending_tool_call.take() {
+            let _ = self.cmd_tx.send(AgentCommand::ToolDecision {
+                turn_id: self.current_turn_id,
+                call_id,
+                decision,
             });
         }
-        self.tool_approval_mode = false;
     }
 
     /// Handle key presses during tool-call approval mode.
@@ -2143,47 +2150,18 @@ impl App {
         match key.code {
             KeyCode::Enter | KeyCode::Char('y') => {
                 // Approve once.
-                self.approve_pending_tool();
+                self.approve_pending_tool(ToolDecision::AllowOnce);
             }
             KeyCode::Char('a') => {
-                // Always allow: persist a rule so future matching calls skip
-                // the prompt, then run this one.
-                if let Some((_, name, arguments)) = &self.pending_tool_call {
-                    let rule = permissions::rule_for_tool_call(name, arguments);
-                    let mut rules = self.permissions.lock().unwrap_or_else(|e| e.into_inner());
-                    rules.add(rule.clone());
-                    let summary = match &rule.command_prefix {
-                        Some(prefix) => format!("{} '{}…'", rule.tool, prefix),
-                        None => format!("'{}'", rule.tool),
-                    };
-                    match rules.save() {
-                        Ok(()) => self
-                            .transcript
-                            .push_system(format!("always allowing {summary}")),
-                        Err(e) => self
-                            .transcript
-                            .push_system(format!("rule kept for this session; save failed: {e}")),
-                    }
+                // Always allow: the worker persists the rule, then runs it.
+                if let Some((_, name, _)) = &self.pending_tool_call {
+                    self.transcript
+                        .push_system(format!("always allowing '{name}'"));
                 }
-                self.approve_pending_tool();
+                self.approve_pending_tool(ToolDecision::AllowAlways);
             }
             KeyCode::Esc | KeyCode::Char('n') => {
-                // Deny: send an error result so the model knows the tool was rejected.
-                self.pending_tool_diff = None;
-                if let Some((call_id, name, _arguments)) = self.pending_tool_call.take() {
-                    let output = "tool call denied by user".to_string();
-                    self.messages.push(grim_format::ChatMessage {
-                        role: "tool".to_string(),
-                        content: output.clone(),
-                        tool_call_id: Some(call_id.clone()),
-                        name: Some(name),
-                        tool_calls: None,
-                    });
-                    let _ = self
-                        .cmd_tx
-                        .send(AgentCommand::ToolResult { call_id, output });
-                }
-                self.tool_approval_mode = false;
+                self.approve_pending_tool(ToolDecision::RejectOnce);
                 self.transcript.push_system("tool call denied".to_string());
             }
             _ => {}
@@ -3932,6 +3910,8 @@ pub async fn cmd_tui(
         seed,
         repeat_penalty,
         sandbox_root: None,
+        max_iters: 10,
+        approval_timeout_ms: 300_000,
     };
     // One permissions store shared by worker (checks before prompting) and
     // the App (adds rules on "always allow").
@@ -4108,6 +4088,7 @@ mod tests {
             accepted_per_step: None,
             cancelled: false,
             context_used: 0,
+            stop_reason: grim_agent::types::StopReason::EndTurn,
         }
     }
 
@@ -4132,6 +4113,7 @@ mod tests {
         app.submit_chat("queued msg");
         assert_eq!(app.queue.len(), 1);
         app.handle_event(AgentEvent::TurnComplete {
+            turn_id: 0,
             stats: zero_stats(),
         });
         assert!(app.generating, "queued submit restarts generation");
@@ -4669,6 +4651,7 @@ mod tests {
 
         // Simulate a AgentEvent::ToolCall.
         app.handle_event(AgentEvent::ToolCall {
+            turn_id: 1,
             call_id: "call_1".into(),
             name: "write_file".into(),
             arguments: r#"{"path": "a.txt", "content": "hello"}"#.into(),
@@ -4697,6 +4680,7 @@ mod tests {
 
         // Enter approval mode with a read tool.
         app.handle_event(AgentEvent::ToolCall {
+            turn_id: 1,
             call_id: "call_2".into(),
             name: "write_file".into(),
             arguments: serde_json::json!({"path": "test.txt", "content": "approved"}).to_string(),
@@ -4709,11 +4693,12 @@ mod tests {
         assert!(!app.tool_approval_mode);
         assert!(app.pending_tool_call.is_none());
 
-        // Verify a ToolResult was sent to the worker.
+        // Verify the approval decision was sent to the worker.
         let result = rx.try_recv();
         assert!(matches!(
             result,
-            Ok(AgentCommand::ToolResult { call_id, .. }) if call_id == "call_2"
+            Ok(AgentCommand::ToolDecision { call_id, decision: ToolDecision::AllowOnce, .. })
+                if call_id == "call_2"
         ));
     }
 
@@ -4723,6 +4708,7 @@ mod tests {
         let mut app = App::new(tx);
 
         app.handle_event(AgentEvent::ToolCall {
+            turn_id: 1,
             call_id: "call_3".into(),
             name: "run_command".into(),
             arguments: r#"{"command": "rm -rf /"}"#.into(),
@@ -4734,12 +4720,67 @@ mod tests {
 
         assert!(!app.tool_approval_mode);
 
-        // Verify a ToolResult with denial was sent.
+        // Verify the denial decision was sent.
         let result = rx.try_recv();
         assert!(matches!(
             result,
-            Ok(AgentCommand::ToolResult { call_id, output }) if call_id == "call_3" && output.contains("denied")
+            Ok(AgentCommand::ToolDecision { call_id, decision: ToolDecision::RejectOnce, .. })
+                if call_id == "call_3"
         ));
+    }
+
+    #[test]
+    fn tool_exec_does_not_duplicate_approved_call() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.handle_event(AgentEvent::ToolCall {
+            turn_id: 1,
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        });
+        app.handle_event(AgentEvent::ToolExec {
+            turn_id: 1,
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+            output: "ok".into(),
+        });
+        let calls = app
+            .transcript
+            .nodes
+            .iter()
+            .filter(|n| n.role == Role::ToolCall && n.tool_call_id.as_deref() == Some("c1"))
+            .count();
+        assert_eq!(calls, 1);
+        assert!(app.transcript.nodes.iter().any(|n| n.role == Role::ToolResult));
+        assert_eq!(
+            app.messages
+                .iter()
+                .filter(|m| m.role == "assistant" && m.tool_calls.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(app.messages.iter().filter(|m| m.role == "tool").count(), 1);
+    }
+
+    #[test]
+    fn tool_exec_alone_mirrors_auto_executed_call() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.handle_event(AgentEvent::ToolExec {
+            turn_id: 1,
+            call_id: "c2".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            output: "data".into(),
+        });
+        assert!(app
+            .transcript
+            .nodes
+            .iter()
+            .any(|n| n.role == Role::ToolCall && n.tool_call_id.as_deref() == Some("c2")));
+        assert_eq!(app.messages.iter().filter(|m| m.role == "tool").count(), 1);
     }
 
     #[test]

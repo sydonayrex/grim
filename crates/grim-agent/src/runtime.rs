@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use crate::types::{acceptance_rate, DiagnosticsSnapshot};
+use crate::types::{acceptance_rate, DiagnosticsSnapshot, StopReason};
 use grim_core::sampler::{Sampler, SamplingParams, ThinkingLevel};
 use grim_engine::{Engine, EngineConfig, Request};
 use grim_format::{GgufProvider, GgufTokenizer, render_messages_or_last};
@@ -20,6 +20,8 @@ pub enum AgentCommand {
         name: String,
     },
     Generate {
+        /// Correlates the turn's events; assigned by the frontend.
+        turn_id: u64,
         messages: Vec<grim_format::ChatMessage>,
     },
     SetContextLimit {
@@ -28,11 +30,6 @@ pub enum AgentCommand {
     SetSamplingParams {
         temperature: Option<f32>,
         top_p: Option<f32>,
-    },
-    /// UI → worker: the result of a tool call that the worker requested.
-    ToolResult {
-        call_id: String,
-        output: String,
     },
     /// UI → worker: change the thinking/reasoning effort level.
     SetThinking {
@@ -51,6 +48,12 @@ pub enum AgentCommand {
     SetSandboxRoot {
         root: PathBuf,
     },
+    /// UI -> worker: the user's decision for a tool call awaiting approval.
+    ToolDecision {
+        turn_id: u64,
+        call_id: String,
+        decision: ToolDecision,
+    },
     /// UI → worker: summarize these older messages with the same engine
     /// (compaction). Reply is AgentEvent::CompactionDone.
     Compact {
@@ -58,6 +61,17 @@ pub enum AgentCommand {
     },
     Cancel,
     Quit,
+}
+
+/// User decision for a tool call awaiting approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolDecision {
+    /// Run this call now.
+    AllowOnce,
+    /// Run it and persist an always-allow rule.
+    AllowAlways,
+    /// Do not run it.
+    RejectOnce,
 }
 
 /// Event produced by the worker and consumed by the UI thread.
@@ -77,11 +91,18 @@ pub enum AgentEvent {
         error: String,
     },
     Token {
+        turn_id: u64,
         text: String,
     },
-    /// AgentRuntime → UI: the model emitted a tool call. The UI executes it and
-    /// replies with `AgentCommand::ToolResult`.
+    /// UI: a chunk of model reasoning (think-marker spans of the stream).
+    Thinking {
+        turn_id: u64,
+        text: String,
+    },
+    /// AgentRuntime → UI: the model emitted a tool call. The UI replies with
+    /// `AgentCommand::ToolDecision`.
     ToolCall {
+        turn_id: u64,
         call_id: String,
         name: String,
         arguments: String,
@@ -89,6 +110,7 @@ pub enum AgentEvent {
     /// AgentRuntime → UI: a tool the worker auto-executed (read-only or covered by an always-allow rule).
     /// The UI mirrors it into the transcript and the message history it owns, so the.
     ToolExec {
+        turn_id: u64,
         call_id: String,
         name: String,
         arguments: String,
@@ -100,6 +122,7 @@ pub enum AgentEvent {
         tasks: Vec<crate::tools::TaskItem>,
     },
     TurnComplete {
+        turn_id: u64,
         stats: TurnStats,
     },
     Diagnostics {
@@ -130,6 +153,8 @@ pub struct TurnStats {
     pub accepted_per_step: Option<f64>,
     pub cancelled: bool,
     pub context_used: u64,
+    /// Why the turn ended.
+    pub stop_reason: StopReason,
 }
 
 /// Sampling parameters forwarded to the worker at construction time.
@@ -143,6 +168,10 @@ pub struct AgentConfig {
     pub repeat_penalty: f32,
     /// Tool sandbox root; `None` means the process working directory.
     pub sandbox_root: Option<PathBuf>,
+    /// Maximum generate/act iterations per turn.
+    pub max_iters: usize,
+    /// How long an approval prompt may wait, in milliseconds.
+    pub approval_timeout_ms: u64,
 }
 
 /// RAII guard that redirects stderr to a temporary log file for the duration of a model load.
@@ -235,6 +264,10 @@ struct AgentRuntime {
     mcp: crate::mcp::manager::SharedMcp,
     /// Tool definitions offered to the model (built-ins + MCP).
     tools: Vec<grim_format::ToolDef>,
+    /// Maximum generate/act iterations per turn.
+    max_iters: usize,
+    /// Approval wait bound, in milliseconds.
+    approval_timeout_ms: u64,
 }
 
 /// System preamble injected when plan mode is active. Read-only tools stay
@@ -253,9 +286,6 @@ impl AgentRuntime {
                 self.cancel_requested = true;
                 WorkerOutcome::Ignored
             }
-            // ToolResult is consumed by agentic_generate's internal rx loop;
-            // if it reaches here (e.g. tools disabled), ignore it.
-            AgentCommand::ToolResult { .. } => WorkerOutcome::Ignored,
             AgentCommand::SetThinking { level } => {
                 self.sampling_params.thinking_level = level;
                 // Rebuild the sampler so the new thinking level takes effect.
@@ -270,6 +300,9 @@ impl AgentRuntime {
                 self.tools = tools;
                 WorkerOutcome::Ignored
             }
+            // Decisions are consumed by the agentic loop's wait; if one
+            // reaches here no turn is waiting for it.
+            AgentCommand::ToolDecision { .. } => WorkerOutcome::Ignored,
             AgentCommand::SetSandboxRoot { root } => {
                 self.checkpoint_store = crate::checkpoints::CheckpointStore::open(&root);
                 self.sandbox_root = root;
@@ -282,7 +315,7 @@ impl AgentRuntime {
             AgentCommand::Compact { to_summarize } => {
                 // Same-engine summarization, quiet run (no Token events).
                 let msgs = crate::compact::summary_messages(&to_summarize);
-                let (summary, stats) = self.generate_inner(&msgs, rx, None, false);
+                let (summary, stats) = self.generate_inner(0, &msgs, rx, None, false);
                 let _ = self.tx.send(AgentEvent::CompactionDone {
                     summary,
                     compacted_tokens: stats.context_used,
@@ -300,7 +333,7 @@ impl AgentRuntime {
                 WorkerOutcome::Ignored
             }
             AgentCommand::LoadModel { name } => self.load_model(name),
-            AgentCommand::Generate { messages } => {
+            AgentCommand::Generate { turn_id, messages } => {
                 // Plan mode prepends its preamble without touching the UI's
                 // copy of the history.
                 let messages = if self.plan_mode {
@@ -319,14 +352,15 @@ impl AgentRuntime {
                 };
                 if self.tools_enabled {
                     self.agentic_generate(
+                        turn_id,
                         messages,
                         rx,
                         &self.tools.clone(),
                         self.sandbox_root.clone(),
                     );
                 } else {
-                    let (_text, stats) = self.generate(&messages, rx, None);
-                    let _ = self.tx.send(AgentEvent::TurnComplete { stats });
+                    let (_text, stats) = self.generate(turn_id, &messages, rx, None);
+                    let _ = self.tx.send(AgentEvent::TurnComplete { turn_id, stats });
                 }
                 WorkerOutcome::Ignored
             }
@@ -481,17 +515,19 @@ impl AgentRuntime {
     /// Returns the collected assistant text and turn stats.
     fn generate(
         &mut self,
+        turn_id: u64,
         messages: &[grim_format::ChatMessage],
         rx: &Receiver<AgentCommand>,
         tools: Option<&[grim_format::ToolDef]>,
     ) -> (String, TurnStats) {
-        self.generate_inner(messages, rx, tools, true)
+        self.generate_inner(turn_id, messages, rx, tools, true)
     }
 
     /// Like `generate`, but can suppress Token/Diagnostics streaming — used
     /// by compaction so the summary is not rendered into the transcript.
     fn generate_inner(
         &mut self,
+        turn_id: u64,
         messages: &[grim_format::ChatMessage],
         rx: &Receiver<AgentCommand>,
         tools: Option<&[grim_format::ToolDef]>,
@@ -507,6 +543,7 @@ impl AgentRuntime {
             accepted_per_step: None,
             cancelled: false,
             context_used: 0,
+            stop_reason: StopReason::default(),
         };
         let Some(model_id) = self.current_id.clone() else {
             let _ = self.tx.send(AgentEvent::Error {
@@ -553,6 +590,7 @@ impl AgentRuntime {
 
         let mut history: Vec<u32> = prompt_ids.clone();
         let mut generated_count: usize = 0;
+        let mut thought_splitter = ThoughtSplitter::default();
         let mut accepted_total: usize = 0;
         let mut accepted_steps: usize = 0;
         let mut cancelled = false;
@@ -648,7 +686,13 @@ impl AgentRuntime {
             let text = tok.decode(&[token]);
             generated_text.push_str(&text);
             if emit_tokens {
-                let _ = self.tx.send(AgentEvent::Token { text });
+                let (thought, visible) = thought_splitter.feed(&text);
+                if !thought.is_empty() {
+                    let _ = self.tx.send(AgentEvent::Thinking { turn_id, text: thought });
+                }
+                if !visible.is_empty() {
+                    let _ = self.tx.send(AgentEvent::Token { turn_id, text: visible });
+                }
             }
 
             if last_diag.elapsed() >= Duration::from_millis(100) {
@@ -663,6 +707,23 @@ impl AgentRuntime {
 
         self.engine.finish_request(request_id);
 
+        if emit_tokens {
+            let (thought, visible) = thought_splitter.finish();
+            if !thought.is_empty() {
+                let _ = self.tx.send(AgentEvent::Thinking { turn_id, text: thought });
+            }
+            if !visible.is_empty() {
+                let _ = self.tx.send(AgentEvent::Token { turn_id, text: visible });
+            }
+        }
+
+        let stop_reason = if cancelled {
+            StopReason::Cancelled
+        } else if generated_count >= self.max_tokens {
+            StopReason::MaxTokens
+        } else {
+            StopReason::EndTurn
+        };
         let elapsed = turn_start.elapsed().as_secs_f64();
         let stats = TurnStats {
             encode_ms,
@@ -677,6 +738,7 @@ impl AgentRuntime {
             accepted_per_step: acceptance_rate(accepted_total, accepted_steps),
             cancelled,
             context_used: (prompt_ids.len() + generated_count) as u64,
+            stop_reason,
         };
         let snap = self.make_snapshot(ctx_limit, stats.context_used);
         let _ = self.tx.send(AgentEvent::Diagnostics { snap });
@@ -689,13 +751,14 @@ impl AgentRuntime {
     /// calls → emit ToolCall → wait for ToolResult → inject → re-generate.
     fn agentic_generate(
         &mut self,
+        turn_id: u64,
         mut messages: Vec<grim_format::ChatMessage>,
         rx: &Receiver<AgentCommand>,
         tools: &[grim_format::ToolDef],
         sandbox_root: PathBuf,
     ) {
         use grim_server::tool_parse::{self, ToolFamily};
-        let max_iters = 10; // Prevent infinite loops.
+        let max_iters = self.max_iters; // Prevent infinite loops.
         // Clear any stale cancel request at the start of a new turn.
         self.cancel_requested = false;
         let mut total_stats = TurnStats {
@@ -707,20 +770,24 @@ impl AgentRuntime {
             accepted_per_step: None,
             cancelled: false,
             context_used: 0,
+            stop_reason: StopReason::default(),
         };
 
         for _ in 0..max_iters {
-            let (generated_text, stats) = self.generate(&messages, rx, Some(tools));
+            let (generated_text, stats) = self.generate(turn_id, &messages, rx, Some(tools));
             total_stats.tokens_generated += stats.tokens_generated;
             total_stats.context_used = stats.context_used;
+            total_stats.stop_reason = stats.stop_reason;
 
             // Check for cancel between generation iterations.
             if self.cancel_requested {
                 self.cancel_requested = false;
                 total_stats.cancelled = true;
-                let _ = self
-                    .tx
-                    .send(AgentEvent::TurnComplete { stats: total_stats });
+                total_stats.stop_reason = StopReason::Cancelled;
+                let _ = self.tx.send(AgentEvent::TurnComplete {
+                    turn_id,
+                    stats: total_stats,
+                });
                 return;
             }
 
@@ -730,10 +797,11 @@ impl AgentRuntime {
             let calls = match outcome.calls {
                 Some(calls) if !calls.is_empty() => calls,
                 _ => {
-                    // No tool calls — turn is complete.
-                    let _ = self
-                        .tx
-                        .send(AgentEvent::TurnComplete { stats: total_stats });
+                    // No tool calls - the turn is complete.
+                    let _ = self.tx.send(AgentEvent::TurnComplete {
+                        turn_id,
+                        stats: total_stats,
+                    });
                     return;
                 }
             };
@@ -765,6 +833,7 @@ impl AgentRuntime {
                         Err(e) => format!("error: {e}"),
                     };
                     let _ = self.tx.send(AgentEvent::ToolExec {
+                        turn_id,
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: call.arguments.clone(),
@@ -788,6 +857,7 @@ impl AgentRuntime {
                          present the plan and ask the user to exit plan mode."
                     );
                     let _ = self.tx.send(AgentEvent::ToolExec {
+                        turn_id,
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: call.arguments.clone(),
@@ -827,6 +897,7 @@ impl AgentRuntime {
                     // Mirror the exchange to the UI so the transcript shows
                     // the call and the next turn's history includes it.
                     let _ = self.tx.send(AgentEvent::ToolExec {
+                        turn_id,
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: call.arguments.clone(),
@@ -840,39 +911,92 @@ impl AgentRuntime {
                         tool_calls: None,
                     });
                 } else {
-                    // Mutation tool — emit ToolCall, wait for UI approval/result.
+                    // Mutation tool - emit ToolCall and wait for the user's decision.
                     let _ = self.tx.send(AgentEvent::ToolCall {
+                        turn_id,
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: call.arguments.clone(),
                     });
-                    // Block waiting for ToolResult from the UI.
-                    match rx.recv_timeout(std::time::Duration::from_secs(300)) {
-                        Ok(AgentCommand::ToolResult {
-                            call_id: resp_id,
-                            output,
-                        }) if resp_id == call_id => {
-                            messages.push(grim_format::ChatMessage {
-                                role: "tool".to_string(),
-                                content: output,
-                                tool_call_id: Some(call_id),
-                                name: Some(name),
-                                tool_calls: None,
-                            });
+                    let decision = self.wait_for_decision(rx, turn_id, &call_id);
+                    let output = match decision {
+                        None | Some(ToolDecision::RejectOnce) => {
+                            "tool call denied by user".to_string()
                         }
-                        _ => {
-                            let _ = self
-                                .tx
-                                .send(AgentEvent::TurnComplete { stats: total_stats });
-                            return;
+                        Some(decision) => {
+                            if decision == ToolDecision::AllowAlways {
+                                if let Ok(mut rules) = self.permissions.lock() {
+                                    rules.add(crate::permissions::rule_for_tool_call(
+                                        &name,
+                                        &call.arguments,
+                                    ));
+                                    let _ = rules.save();
+                                }
+                            }
+                            match crate::tools::execute_tool_checked(
+                                &call,
+                                &crate::tools::Sandbox::new(sandbox_root.clone()),
+                                &self.checkpoint_store,
+                                &self.mcp.clone(),
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => format!("error: {e}"),
+                            }
                         }
-                    }
+                    };
+                    let _ = self.tx.send(AgentEvent::ToolExec {
+                        turn_id,
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: call.arguments.clone(),
+                        output: output.clone(),
+                    });
+                    messages.push(grim_format::ChatMessage {
+                        role: "tool".to_string(),
+                        content: output,
+                        tool_call_id: Some(call_id),
+                        name: Some(name),
+                        tool_calls: None,
+                    });
                 }
             }
         }
-        let _ = self
-            .tx
-            .send(AgentEvent::TurnComplete { stats: total_stats });
+        total_stats.stop_reason = StopReason::MaxTurnRequests;
+        let _ = self.tx.send(AgentEvent::TurnComplete {
+            turn_id,
+            stats: total_stats,
+        });
+    }
+
+    /// Wait for the user's decision on `call_id`, discarding unrelated
+    /// commands. `None` means the wait timed out, the channel closed, or a
+    /// cancel arrived (which is recorded for the outer loop).
+    fn wait_for_decision(
+        &mut self,
+        rx: &Receiver<AgentCommand>,
+        turn_id: u64,
+        call_id: &str,
+    ) -> Option<ToolDecision> {
+        let deadline = Instant::now() + Duration::from_millis(self.approval_timeout_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(AgentCommand::ToolDecision {
+                    turn_id: t,
+                    call_id: c,
+                    decision,
+                }) if t == turn_id && c == call_id => return Some(decision),
+                Ok(AgentCommand::Cancel) => {
+                    self.cancel_requested = true;
+                    return None;
+                }
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
     }
 }
 
@@ -1007,6 +1131,8 @@ pub fn spawn_agent(
             ),
             mcp,
             tools: crate::tools::coding_tools(),
+            max_iters: params.max_iters,
+            approval_timeout_ms: params.approval_timeout_ms,
         };
 
         while let Ok(cmd) = rx.recv() {
@@ -1038,6 +1164,75 @@ pub fn spawn_agent(
             }
         }
     })
+}
+
+/// Incremental splitter for `think`-style reasoning spans in a token stream.
+///
+/// Markers can be split across deltas, so a suffix that could be the start of
+/// the active marker is held back until the next feed (or [`Self::finish`]).
+#[derive(Debug, Default)]
+pub struct ThoughtSplitter {
+    inside: bool,
+    pending: String,
+}
+
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+impl ThoughtSplitter {
+    /// Feed a delta; returns `(thought, visible)` text ready to emit.
+    pub fn feed(&mut self, text: &str) -> (String, String) {
+        self.pending.push_str(text);
+        let mut thought = String::new();
+        let mut visible = String::new();
+        loop {
+            let marker = if self.inside { THINK_CLOSE } else { THINK_OPEN };
+            match self.pending.find(marker) {
+                Some(pos) => {
+                    let before: String = self.pending.drain(..pos).collect();
+                    if self.inside {
+                        thought.push_str(&before);
+                    } else {
+                        visible.push_str(&before);
+                    }
+                    self.pending.drain(..marker.len());
+                    self.inside = !self.inside;
+                }
+                None => {
+                    let hold = partial_suffix_len(&self.pending, marker);
+                    let ready = self.pending.len() - hold;
+                    let ready_text: String = self.pending.drain(..ready).collect();
+                    if self.inside {
+                        thought.push_str(&ready_text);
+                    } else {
+                        visible.push_str(&ready_text);
+                    }
+                    break;
+                }
+            }
+        }
+        (thought, visible)
+    }
+
+    /// Flush held-back text at the end of a turn.
+    pub fn finish(&mut self) -> (String, String) {
+        let rest = std::mem::take(&mut self.pending);
+        let inside = std::mem::replace(&mut self.inside, false);
+        if inside {
+            (rest, String::new())
+        } else {
+            (String::new(), rest)
+        }
+    }
+}
+
+/// Length of the longest suffix of `s` that is a prefix of `marker`.
+fn partial_suffix_len(s: &str, marker: &str) -> usize {
+    let max = marker.len().min(s.len());
+    (1..=max)
+        .rev()
+        .find(|&n| s.is_char_boundary(s.len() - n) && marker.starts_with(&s[s.len() - n..]))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1086,6 +1281,35 @@ mod tests {
     #[test]
     fn bos_prefix_finds_first_candidate() {
         assert_eq!(bos_prefix(&tok()), vec![0]);
+    }
+
+    #[test]
+    fn thought_splitter_separates_think_spans() {
+        let mut sp = ThoughtSplitter::default();
+        assert_eq!(sp.feed("plain "), (String::new(), "plain ".into()));
+        // Marker split across two deltas.
+        let (t, v) = sp.feed("<thi");
+        assert_eq!((t.as_str(), v.as_str()), ("", ""));
+        let (t, v) = sp.feed("nk>hmm");
+        assert_eq!((t.as_str(), v.as_str()), ("hmm", ""));
+        let (t, v) = sp.feed(" ok</thin");
+        assert_eq!((t.as_str(), v.as_str()), (" ok", ""));
+        let (t, v) = sp.feed("k>done");
+        assert_eq!((t.as_str(), v.as_str()), ("", "done"));
+    }
+
+    #[test]
+    fn thought_splitter_finish_flushes_held_text() {
+        let mut sp = ThoughtSplitter::default();
+        let (t, v) = sp.feed("abc<th");
+        assert_eq!((t.as_str(), v.as_str()), ("", "abc"));
+        let (t, v) = sp.finish();
+        assert_eq!((t.as_str(), v.as_str()), ("", "<th"));
+        let mut sp = ThoughtSplitter::default();
+        let (t, v) = sp.feed("<think>open");
+        assert_eq!((t.as_str(), v.as_str()), ("open", ""));
+        let (t, v) = sp.finish();
+        assert_eq!((t.as_str(), v.as_str()), ("", ""));
     }
 
     #[test]

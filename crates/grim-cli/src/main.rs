@@ -1474,6 +1474,8 @@ async fn main() -> Result<()> {
                     seed,
                     repeat_penalty,
                     sandbox_root: None,
+                    max_iters: 10,
+                    approval_timeout_ms: 300_000,
                 },
             )?;
         }
