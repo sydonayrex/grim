@@ -1,0 +1,139 @@
+# PLAN - MTP test coverage: gates from prompt to emitted token
+
+Status: approved 2026-12-12. Scope: Qwen35 MTP + generic spec math. Each track is
+TDD (RED gate, fix in-track when in scope, mutation proof, commit + tag
+`mtp-gate-<track>-2026-12-12`).
+
+## Context
+
+MTP keeps failing in acceptance or divergence and each failure needs a manual
+bisect. Two real latent defects are gated first:
+
+- MTP drafts by argmax (a point mass) but `verify_accepted_count` uses
+  `q = softmax(draft logits)` (speculative_wrapper.rs:962-966); rejection
+  sampling is lossless only when the draft token is drawn from `q`.
+- Tree verify clones one RNG state for every uniform (:1414-1422) and commits
+  `emitted-1` even for a non-BFS-prefix accepted path (:1444).
+
+## T1 - Verify/acceptance decision core (CPU; fix expected)
+
+New `crates/grim-speculative/tests/verify_decision_exactness.rs` through the
+public wrapper with a fake `CausalLm`/`NativeMtp`.
+
+- Greedy chain all-accept / reject row 0 / mid / tail; bonus row is row
+  `verify_len`; stochastic arm `emitted.len() == accepted+1`; exactly
+  `verify_len+1` uniforms in order for `verify_len > 1`; `q_tok == 0`;
+  `residual_total == 0` (selects token 0).
+- Point-mass gate: an argmax draft must leave the emitted marginal equal to the
+  target (Monte Carlo, abs tol 0.02). Expected RED.
+- Fix scope: a `point_mass` flag on `DraftBlock`, set true by the MTP adapter
+  and argmax backbones, false for n-gram/suffix drafters; use `q = 1` at the
+  draft token only when set. Never a global change;
+  `stochastic_verify_preserves_target_distribution` must stay green.
+- The CPU path mirrors the device kernel: add a CPU-vs-device point-mass parity
+  case (`grim-engine/tests/speculative_gpu_verify_parity.rs`, currently ignored)
+  or state explicitly that only the CPU arm is fixed.
+- Mutation: flip the accept comparison, consume a uniform twice, shift the
+  bonus row.
+
+## T2 - Tree verify exactness (CPU; fix expected)
+
+New `crates/grim-speculative/tests/tree_verify_exactness.rs`.
+
+- `draw_uniforms` returns distinct values (RED today).
+- A non-prefix accepted path is refused and rolled back (RED today). Trade-off
+  stated in the test doc: refusing discards otherwise-accepted tokens, so this
+  is the safe fix; KV compaction of the accepted path is follow-up work.
+- Fix in the tree path (`hooks/tree.rs`, `draft_tree.rs`, the tree branch of
+  `speculative_wrapper.rs`).
+- Mutation: clone the RNG again; accept a non-prefix path.
+
+## T3 - Primitives: argmax contract first, then batch invariance (GPU + CPU)
+
+New `crates/grim-backend-rocm/tests/mtp_primitives_batch_invariance.rs`.
+
+- Argmax contract: decide the NaN rule explicitly first ("NaN is never
+  selected, like -inf"), then assert host `argmax_first` (lowest index, already
+  matching the verify loops' strict `>`), CPU `max_by` and the device kernel
+  agree on ties and NaN. Expected RED for the device on ties; fix in-track.
+- RMS norm rows {1,2,3,4,8} x row_len {128,256,5120}, f32 only, bitwise vs one
+  row; extend `mtp_window_kernel_parity.rs` (batch 2 today).
+- `fused_add_rms_norm` rows N vs 1 bitwise (the graph output_norm is fused).
+- Device softmax rows vs 1 bitwise.
+- Mutation: force a cross-row reduction, change eps, flip the tie direction.
+
+## T4 - Synthetic MTP-on == MTP-off greedy equivalence (GPU; targets p2)
+
+New `crates/grim-models/transformer/tests/mtp_greedy_equivalence_synth.rs` on
+`qwen35_synth` (inject nextn tensors through the public `SynthProvider.tensors`;
+do not edit the shared helper).
+
+- Sweep m=2, 3, 4 and several prompts: greedy MTP-on output equals MTP-off
+  token for token.
+- Include near-tie logits (small top-2 margin) - the documented ~4e-3 residual
+  at m>=3 is the likely one-off source.
+- The only gate that answers "is p2 fixed"; keep it even if red, with the
+  divergence bucket recorded.
+- Mutation: force a draft row mismatch; force accept-all.
+
+## T5 - LM head parity (GPU)
+
+New `crates/grim-models/transformer/tests/mtp_head_parity.rs`.
+
+- Step 0: confirm which flag controls the rowwise LM head by reading
+  `rowwise_op_enabled` and the head call sites (qwen35.rs:2756, 5472) - the ops
+  list seen so far does not include "head". Adjust scope if no flag forces it.
+- Rowwise verify head at m=2, bitwise vs two m=1 calls; m=3/4 are not rowwise
+  (`seq_len == 2` gate) - assert the ~4e-3 bound there.
+- Draft head: the same normed hidden through `shared_head_norm` + head equals
+  the trunk head bitwise.
+- Sub-vocab GEMV vs full head (Q6K, ROCm; one `GRIM_MTP_DRAFT_VOCAB` per
+  process - OnceLock).
+- Mutation: disable the rowwise head; wrong head weight slice.
+
+## T6 - Spec state contracts (CPU + GPU)
+
+New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
+
+- Recording `KvCache` wrapper: exact `[tentative_append(k), commit(a)]` /
+  `[..., rollback_to(base)]` sequences and final length for full accept, partial
+  reject, error. Covers the eager wrapper path only - production MTP commits
+  through `commit_graph_spec_state`/`rollback_graph_to_accepted`.
+- Graph-path variant: reject-then-continue at m=2 through the graph, bitwise vs
+  plain decode, for K8V4 and Q8_1 (serialize `GRIM_KV_ARENA` with `ENV_LOCK`).
+- nextn `pos_log` after reject: behavioral proxy - the next draft equals a
+  fresh session's draft at the committed prefix.
+- Mutation: `commit(tentative)`; skip the rollback.
+
+## Cuts (evaluator-backed)
+
+- Attention verify-row bitwise at BOUNDARY_POS / m=3-4: Lane B owns it and it is
+  in flight; bitwise contradicts the documented M=3 residual (1e-3/2e-1);
+  BOUNDARY_POS exists only in a worktree; Quest-sparse is prefill-only.
+- Multi-run soak: blocked (grim-cli link failure, Qwen3.5-27B MTP checkpoint
+  absent), duplicates existing scripts, seeds are meaningless for parity arms.
+- Prefill->draft seeding as its own track: folded into T6.
+- M=3 rollback exactness: needs a production change (per-row snapshot).
+- EOS in the verify window: the wrapper has no EOS logic - a feature gap.
+
+## Rules
+
+- GPU: `amd-smi` first, `flock /tmp/grim-gpu.lock`, `GRIM_GPU_TEST=1`, GPU 0
+  while peers hold GPU 1.
+- Shared tree: stage only my hunks, wait out peer edits, never write another
+  agent's uncommitted files.
+- No assertion-free harness; each gate gets a mutation proof.
+- Reuse `qwen35_synth`, `mtp_window_kernel_parity` patterns, `MockKvCache`,
+  `ENV_LOCK`.
+
+## Verification
+
+- T1/T2: `cargo test -p grim-speculative`
+- T3: `GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test mtp_primitives_batch_invariance`
+  and `--test mtp_window_kernel_parity`
+- T4: `GRIM_GPU_TEST=1 cargo test -p grim-models-transformer --test mtp_greedy_equivalence_synth`
+- T5: `GRIM_GPU_TEST=1 cargo test -p grim-models-transformer --test mtp_head_parity`
+- T6: `GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test kv_spec_state_contracts`
+  and `--test k8v4_row_parity`
+- Regression: `scripts/check-mtp-semantic-gate.sh`; every gate shown failing
+  under its mutation before tagging.
