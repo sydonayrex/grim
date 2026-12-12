@@ -88,6 +88,14 @@ the B2 bars.
     accumulated module/order artifact. Marked NOT production-suitable. Caveat: the KVQ
     sources carry concurrent uncommitted work, so this may be transient.
   - Frontier: f16 2.000 B/el | int8 1.000 | q8_1 1.125 | k8v4 0.875 | kv6 0.812 | kv5 0.688.
+- **B2 correction (same day): the "kv4 DOES NOT RUN" line above is WRONG.** With kv4 placed
+  first it scored normally; the crash hits whichever format runs LAST in a multi-format
+  process (`hipModuleLoad(kvq_lloyd) failed: 209`), i.e. an end-of-loop accumulation in the
+  harness, not a KV format. KV4 measured against f16 (two-format run): top-1 100.00%,
+  mean KL 0.0000, p99 KL 0.0003, PPL 11169.264 vs 11162.246 (+0.063%) -> the <=3% bar is
+  MET. KV4 also passes both `kvq_rocm_decode_graph_e2e` tests when pinned to Kv4. Open
+  harness defect: print per-format metrics before failing so one bad arm cannot erase the
+  rest.
 - **B3 DONE - NULL, variant deleted.** Norm-preserving gain `d = ||x||/||l||` was
   implemented in the pack kernel (carried in bit 0x100 of the `bits` argument so the kernel
   signature and the raw-launch test stay unchanged) plus `quantize_block_np` on the CPU, and
