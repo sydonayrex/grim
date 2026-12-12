@@ -232,7 +232,7 @@ impl NativeMtp for Qwen35MtpAdapter {
         // Trunk seed is post-output_norm hidden (`h_nextn`-equivalent, llama.cpp qwen3next /
         // Strata normed-seed contract); nextn applies its own enorm/hnorm in forward_step.
         // TODO(gpu-verify): confirm acceptance/identity on clean sequential GPUs.
-        let (mut tokens, step_logits) = qwen.predict_nextn_draft(
+        let (mut tokens, step_logits, confidence) = qwen.predict_nextn_draft(
             bonus_token,
             &h_prev,
             bonus_pos.saturating_add(1),
@@ -305,7 +305,15 @@ impl NativeMtp for Qwen35MtpAdapter {
         // greedy mode (where q is irrelevant and the delta rule is exact);
         // treating q as a delta rejected every sampled draft.
         Ok(DraftBlock { point_mass: session.sampling_greedy(),
-            confidence: vec![1.0; tokens.len()],
+            // Real per-position top-1 softmax probabilities (empty when no
+            // width consumer is enabled, in which case the honest default is
+            // 1.0 = "no information"). The width scheduler treats a missing
+            // entry as `default_confidence`.
+            confidence: if confidence.is_empty() {
+                vec![1.0; tokens.len()]
+            } else {
+                confidence
+            },
             tokens,
             base_logits,
         })
@@ -366,6 +374,13 @@ impl NativeMtp for Qwen35MtpAdapter {
     ) -> Result<()> {
         let qwen = self.qwen()?;
         qwen.prewarm_m2_graph(graph_slot)
+    }
+
+    fn reset_for_new_session(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<()> {
+        self.qwen()?.reset_session_state(graph_slot)
     }
 
     fn publish_m2_graph_hidden_row(

@@ -405,7 +405,10 @@ fn q81_arena_attention_m2_rows_bitwise_equal_m1() -> TestResult {
 
     // One attention launch per configuration; returns rows of `nh*hd`.
     let run = |steps: usize, past: usize| -> TestResult<Vec<f32>> {
-        let q_dev = dev.from_cpu(&q_data, &Shape::from_slice(&[1, nh * hd]), f32ty())?;
+        // Every launch row gets the SAME q row as its M=1 reference; a
+        // 1-row upload left row >= 1 reading past the tensor.
+        let q_rows: Vec<f32> = (0..steps).flat_map(|_| q_data.iter().copied()).collect();
+        let q_dev = dev.from_cpu(&q_rows, &Shape::from_slice(&[steps, nh * hd]), f32ty())?;
         let out_shape = Shape::from_slice(&[steps, nh * hd]);
         let past_t = dev.from_cpu(&[f32::from_bits(past as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
         let out = dev.zeros(&out_shape, f32ty())?;
@@ -417,7 +420,10 @@ fn q81_arena_attention_m2_rows_bitwise_equal_m1() -> TestResult {
             as_rocm(max_q.as_ref()).unwrap(),
             as_rocm(sum_q.as_ref()).unwrap(),
             past_t.as_ref(), nh as u32, nkv as u32, hd as u32,
-            steps as u32, 1, 1.0 / (hd as f32).sqrt(), 0, 0.0,
+            // steps = the number of NEW rows in the window (the graph passes
+            // batch here). With steps=1 the M=2 row 0 was queried at past-1,
+            // so "row 0 differs from M=1" compared different positions.
+            steps as u32, steps as u32, 1.0 / (hd as f32).sqrt(), 0, 0.0,
             q_dev.as_ref(), 0, 0, q_dev.as_ref(), 0, 1,
             slot_stride, grim_backend_rocm::KvRingPolicy::UNLIMITED,
         )?;
@@ -448,3 +454,82 @@ fn q81_arena_attention_m2_rows_bitwise_equal_m1() -> TestResult {
     Ok(())
 }
 
+
+/// The M-row KV WRITE must be byte-identical to M single-row appends: the
+/// verify window appends its rows as ONE launch (`steps = batch`,
+/// `eff_batch = 1`), so any per-row drift in the quantized arena is inherited
+/// by every attention row that reads it.
+#[test]
+#[ignore = "device-gated: run with GRIM_GPU_TEST=1"]
+fn q81_kv_append_multirow_bytes_equal_single() -> TestResult {
+    let dev = match gpu_device() {
+        Some(d) => d,
+        None => return Ok(()),
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    let (nkv, hd) = (4_usize, 256_usize);
+    let stride = nkv * hd;
+    let rows = 6_usize;
+    let mut rng = Lcg(0x51B7);
+    let src: Vec<f32> = (0..rows * stride).map(|_| rng.f32()).collect();
+    let row_bytes = stride * 36 / 32;
+    let arena_elems = rows * row_bytes;
+    let src_dev = dev.from_cpu(&src, &Shape::from_slice(&[rows, stride]), f32ty())?;
+
+    let ref_arena = dev.zeros(&Shape::from_slice(&[arena_elems]), u8ty())?;
+    for r in 0..rows {
+        let past = dev.from_cpu(&[f32::from_bits(r as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
+        let row = dev.from_cpu(&src[r * stride..(r + 1) * stride], &Shape::from_slice(&[1, stride]), f32ty())?;
+        let _ = grim_backend_rocm::launch_kv_append_q81(
+            &dev, row.as_ref(), past.as_ref(), ref_arena.as_ref(), stride, nkv, hd, 1, 1,
+            arena_elems, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+        )?;
+    }
+    dev.synchronize();
+    let ref_bytes = as_rocm(ref_arena.as_ref())?.copy_to_host()?;
+
+    for k in [2usize, 3] {
+        let arena = dev.zeros(&Shape::from_slice(&[arena_elems]), u8ty())?;
+        let past0 = dev.from_cpu(&[0.0f32], &Shape::from_slice(&[1]), f32ty())?;
+        // Production form: one launch, steps = k rows, one slot.
+        let _ = grim_backend_rocm::launch_kv_append_q81(
+            &dev, src_dev.as_ref(), past0.as_ref(), arena.as_ref(), stride, nkv, hd, k, 1,
+            arena_elems, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+        )?;
+        dev.synchronize();
+        let got = as_rocm(arena.as_ref())?.copy_to_host()?;
+        let n = k * row_bytes;
+        let diff = ref_bytes[..n].iter().zip(got[..n].iter()).filter(|(a, b)| a != b).count();
+        let nz = ref_bytes[..n].iter().filter(|b| **b != 0).count();
+        eprintln!("[q81-append] steps={k}: {diff} bytes differ over {n}, {nz} nonzero");
+        assert!(nz > 0, "arena is all zero - gate would be vacuous");
+        assert_eq!(diff, 0, "steps={k} KV append differs from {k} single-row appends in {diff} bytes");
+
+        // V side: Q4_1 arena (20 B / 32 elems), its own append kernel.
+        let v_row_bytes = stride * 20 / 32;
+        let v_elems = rows * v_row_bytes;
+        let v_ref = dev.zeros(&Shape::from_slice(&[v_elems]), u8ty())?;
+        for r in 0..rows {
+            let past = dev.from_cpu(&[f32::from_bits(r as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
+            let row = dev.from_cpu(&src[r * stride..(r + 1) * stride], &Shape::from_slice(&[1, stride]), f32ty())?;
+            let _ = grim_backend_rocm::launch_kv_append_q41(
+                &dev, row.as_ref(), past.as_ref(), v_ref.as_ref(), stride, nkv, hd, 1, 1,
+                v_elems, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+            )?;
+        }
+        dev.synchronize();
+        let v_ref_bytes = as_rocm(v_ref.as_ref())?.copy_to_host()?;
+        let v_arena = dev.zeros(&Shape::from_slice(&[v_elems]), u8ty())?;
+        let _ = grim_backend_rocm::launch_kv_append_q41(
+            &dev, src_dev.as_ref(), past0.as_ref(), v_arena.as_ref(), stride, nkv, hd, k, 1,
+            v_elems, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+        )?;
+        dev.synchronize();
+        let v_got = as_rocm(v_arena.as_ref())?.copy_to_host()?;
+        let vn = k * v_row_bytes;
+        let v_diff = v_ref_bytes[..vn].iter().zip(v_got[..vn].iter()).filter(|(a, b)| a != b).count();
+        eprintln!("[q81-append] V steps={k}: {v_diff} bytes differ over {vn}");
+        assert_eq!(v_diff, 0, "steps={k} V append differs from {k} single-row appends in {v_diff} bytes");
+    }
+    Ok(())
+}

@@ -214,7 +214,11 @@ impl AdaptiveDepthBandit {
     /// Select the depth `d in [min_depth, d_max]` maximizing expected tokens/sec.
     pub fn choose(&mut self, d_max: usize) -> usize {
         let dmax = d_max.min(ADAPT_MAX_DEPTH);
-        let dmin = self.config.min_depth.min(dmax);
+        let dmin = std::env::var("GRIM_SPEC_MIN_DEPTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(self.config.min_depth)
+            .min(dmax);
         if dmax == 0 {
             self.last_chosen = 0;
             return 0;

@@ -1723,6 +1723,14 @@ impl LlamaBlock {
 
             let wg_opt = self.w_gate.as_ref();
             let wu_opt = self.w_up.as_ref();
+            // Per-row FFN (same env as the other rowwise arms): the batched
+            // gate/up/down GEMVs sum in a different order than the M=1
+            // kernels, which is the residual M-row variance the soak sees.
+            let rowwise_ffn = batch.max(1) >= 2
+                && !matches!(
+                    std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
+                    Ok("0" | "off" | "false")
+                );
             let fused_residual_ffn = self.ffn_norm.kind == NormKind::Rms
                 && dot_fused_ok(dev, hidden)
                 && wg_opt.map(|w| is_q80(w.weight())).unwrap_or(false)
@@ -1899,7 +1907,45 @@ impl LlamaBlock {
                         )
                         .map_err(|e| grim_core::error::Error::Backend(format!("fp32 fused gateup: {e}")))?;
                     } else {
-                        {
+                        if rowwise_ffn {
+                            let n_g = wg.weight().shape().dim(0).unwrap_or(0);
+                            let n_u = wu.weight().shape().dim(0).unwrap_or(0);
+                            let mut graph_emitter = RocmGraphEmitter { dev, emit: None };
+                            for t in 0..batch.max(1) {
+                                for (w, dst, n_dim, tag) in [
+                                    (wg.weight(), &buffers.gate_buf[layer_idx], n_g, "ffn.gate"),
+                                    (wu.weight(), &buffers.up_buf[layer_idx], n_u, "ffn.up"),
+                                ] {
+                                    dev.copy_slice_range(
+                                        &buffers.ffn_in_scratch[layer_idx],
+                                        0,
+                                        &buffers.norm_buf[layer_idx],
+                                        t * hidden,
+                                        hidden,
+                                    )
+                                    .map_err(|e| grim_core::error::Error::Backend(format!("{tag} rowwise in copy: {e}")))?;
+                                    let _ = grim_graph::emit_linear_dedup(
+                                        &mut graph_emitter,
+                                        &buffers.ffn_in_scratch[layer_idx],
+                                        w,
+                                        &buffers.ffn_out_scratch[layer_idx],
+                                        act,
+                                        tag,
+                                        layer_idx,
+                                        grim_graph::QuantFlags::default(),
+                                        false,
+                                    )?;
+                                    dev.copy_slice_range(
+                                        dst,
+                                        t * n_dim,
+                                        &buffers.ffn_out_scratch[layer_idx],
+                                        0,
+                                        n_dim,
+                                    )
+                                    .map_err(|e| grim_core::error::Error::Backend(format!("{tag} rowwise out copy: {e}")))?;
+                                }
+                            }
+                        } else {
                             let mut graph_emitter = RocmGraphEmitter {
                                 dev,
                                 emit: None,
@@ -1975,7 +2021,39 @@ impl LlamaBlock {
                     dev,
                 )?;
             } else {
-                {
+                if rowwise_ffn {
+                    let n_d = wd.weight().shape().dim(0).unwrap_or(0);
+                    let mut graph_emitter = RocmGraphEmitter { dev, emit: None };
+                    for t in 0..batch.max(1) {
+                        dev.copy_slice_range(
+                            &buffers.ffn_in_scratch[layer_idx],
+                            0,
+                            &buffers.activated_buf[layer_idx],
+                            t * ffn_k,
+                            ffn_k,
+                        )
+                        .map_err(|e| grim_core::error::Error::Backend(format!("ffn.down rowwise in copy: {e}")))?;
+                        let _ = grim_graph::emit_linear_dedup(
+                            &mut graph_emitter,
+                            &buffers.ffn_in_scratch[layer_idx],
+                            wd.weight(),
+                            &buffers.ffn_out_scratch[layer_idx],
+                            act,
+                            "ffn.down",
+                            layer_idx,
+                            grim_graph::QuantFlags::default(),
+                            false,
+                        )?;
+                        dev.copy_slice_range(
+                            &buffers.norm_buf[layer_idx],
+                            t * n_d,
+                            &buffers.ffn_out_scratch[layer_idx],
+                            0,
+                            n_d,
+                        )
+                        .map_err(|e| grim_core::error::Error::Backend(format!("ffn.down rowwise out copy: {e}")))?;
+                    }
+                } else {
                     let mut graph_emitter = RocmGraphEmitter {
                         dev,
                         emit: None,
@@ -3649,7 +3727,12 @@ impl Qwen35Block {
         // k_buf, v_buf, attn_out_buf) is otherwise only readable for the LAST
         // layer after replay; these copies make layer 3's values readable.
         // Copies are exact D2D, so they cannot change the numbers.
-        let m2_dump = std::env::var_os("GRIM_M2_LAYER_DUMP").is_some() && layer_idx == 3;
+        let m2_dump_layer: usize = std::env::var("GRIM_M2_DUMP_LAYER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let m2_dump = std::env::var_os("GRIM_M2_LAYER_DUMP").is_some()
+            && layer_idx == m2_dump_layer;
         let m2_dump_slot =
             |slot: usize, src: &grim_backend_rocm::RocmStorage, len: usize| -> Result<()> {
                 if !m2_dump {
@@ -4975,7 +5058,7 @@ impl Qwen35Block {
                             grim_core::error::Error::Backend(format!("qwen35 ring wait: {e}"))
                         })?;
                 }
-                None => self.forward_graph_recurrent_kda(layer_idx, buffers, dev)?,
+                None => self.forward_graph_recurrent_kda(layer_idx, buffers, dev, true)?,
             }
 
             // 4. Output projection (ssm_out)
@@ -5564,28 +5647,74 @@ impl Qwen35Block {
                 false,
             )?
         };
-        let flags = grim_graph::emit_linear_dedup(
-            &mut graph_emitter,
-            normed,
-            beta_lin.weight(),
-            &kda_buf.beta,
-            act,
-            "kda.beta",
-            layer_idx,
-            flags,
-            false,
-        )?;
-        let _ = grim_graph::emit_linear_dedup(
-            &mut graph_emitter,
-            normed,
-            gate_lin.weight(),
-            &kda_buf.gate,
-            act,
-            "kda.attn_gate",
-            layer_idx,
-            flags,
-            false,
-        )?;
+        // WI-2 rowwise beta / z-gate (same env as alpha): per-row M=1 GEMMs so
+        // the graph M-row verify reproduces the M=1 GEMV bits for these two
+        // projections as well. They were the remaining M-row projections.
+        let flags = if rowwise_alpha {
+            let batch = buffers.batch.max(1);
+            let hidden = normed.shape().dims().get(1).copied().unwrap_or(0);
+            let n_val = kda_buf.beta.shape().dims().get(1).copied().unwrap_or(0);
+            let n_gate = kda_buf.gate.shape().dims().get(1).copied().unwrap_or(0);
+            for t in 0..batch {
+                dev.copy_slice_range(&kda_buf.beta_in_scratch[t], 0, normed, t * hidden, hidden)
+                    .map_err(|e| grim_core::error::Error::Backend(format!("beta rowwise in copy: {e}")))?;
+                let _ = grim_graph::emit_linear_dedup(
+                    &mut graph_emitter,
+                    &kda_buf.beta_in_scratch[t],
+                    beta_lin.weight(),
+                    &kda_buf.beta_out_scratch[t],
+                    act,
+                    "kda.beta",
+                    layer_idx,
+                    grim_graph::QuantFlags::default(),
+                    false,
+                )?;
+                dev.copy_slice_range(&kda_buf.beta, t * n_val, &kda_buf.beta_out_scratch[t], 0, n_val)
+                    .map_err(|e| grim_core::error::Error::Backend(format!("beta rowwise out copy: {e}")))?;
+                dev.copy_slice_range(&kda_buf.gate_in_scratch[t], 0, normed, t * hidden, hidden)
+                    .map_err(|e| grim_core::error::Error::Backend(format!("gate rowwise in copy: {e}")))?;
+                let _ = grim_graph::emit_linear_dedup(
+                    &mut graph_emitter,
+                    &kda_buf.gate_in_scratch[t],
+                    gate_lin.weight(),
+                    &kda_buf.gate_out_scratch[t],
+                    act,
+                    "kda.attn_gate",
+                    layer_idx,
+                    grim_graph::QuantFlags::default(),
+                    false,
+                )?;
+                dev.copy_slice_range(&kda_buf.gate, t * n_gate, &kda_buf.gate_out_scratch[t], 0, n_gate)
+                    .map_err(|e| grim_core::error::Error::Backend(format!("gate rowwise out copy: {e}")))?;
+            }
+            eprintln!("[rowwise-graph] beta+gate layer {layer_idx} rows={batch}");
+            grim_graph::QuantFlags::default()
+        } else {
+            let flags = grim_graph::emit_linear_dedup(
+                &mut graph_emitter,
+                normed,
+                beta_lin.weight(),
+                &kda_buf.beta,
+                act,
+                "kda.beta",
+                layer_idx,
+                flags,
+                false,
+            )?;
+            let _ = grim_graph::emit_linear_dedup(
+                &mut graph_emitter,
+                normed,
+                gate_lin.weight(),
+                &kda_buf.gate,
+                act,
+                "kda.attn_gate",
+                layer_idx,
+                flags,
+                false,
+            )?;
+            flags
+        };
+        let _ = flags;
         Ok(())
     }
 
@@ -5601,6 +5730,7 @@ impl Qwen35Block {
         layer_idx: usize,
         buffers: &DecodeGraphBuffers,
         dev: &Dev,
+        save_conv_in: bool,
     ) -> Result<()> {
         let conv_w = self.ssm_conv1d.as_ref().ok_or_else(|| {
             grim_core::error::Error::Backend("recurrent block missing ssm_conv1d".into())
@@ -5645,6 +5775,39 @@ impl Qwen35Block {
         let channels = dims.first().copied().unwrap_or(0);
         let kernel_size = dims.get(1).copied().unwrap_or(0);
 
+        // The conv input rows. On the CAPTURE path `q_buf` still holds them, so
+        // they are copied into `conv_x_win` as a graph node; later stages of the
+        // same captured sequence overwrite `q_buf` in place, so on the REJECT
+        // REPLAY it no longer holds this window's inputs - the replay must read
+        // the saved rows. (Measured before this: restore alone exact, first
+        // replayed row off by 7e-2 in the conv ring.)
+        let conv_in: &RocmStorage = if buffers.conv_x_win.is_empty() {
+            &buffers.q_buf[layer_idx]
+        } else {
+            if save_conv_in {
+                let src = &buffers.q_buf[layer_idx];
+                let dst = &buffers.conv_x_win[layer_idx];
+                if let (Some(sp), Some(dp)) = (src.device_ptr_u64(), dst.device_ptr_u64()) {
+                    let bytes = (batch * channels * 4).min(src.bytes()).min(dst.bytes());
+                    let res: grim_backend_rocm::HipErrorT = unsafe {
+                        grim_backend_rocm::hipMemcpyAsync(
+                            dp as *mut std::ffi::c_void,
+                            sp as *const std::ffi::c_void,
+                            bytes,
+                            grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
+                            dev.active_stream(),
+                        )
+                    };
+                    if res != grim_backend_rocm::hipSuccess {
+                        return Err(grim_core::error::Error::Backend(format!(
+                            "conv_x_win save failed: {res}"
+                        )));
+                    }
+                }
+            }
+            &buffers.conv_x_win[layer_idx]
+        };
+
         const USE_FUSED_KDA: bool = true;
         let use_fused_kda = USE_FUSED_KDA;
 
@@ -5661,7 +5824,7 @@ impl Qwen35Block {
                 None
             };
             dev.kda_fused_step_into_with_ckpt(
-                &buffers.q_buf[layer_idx],
+                conv_in,
                 conv_w.storage().as_ref(),
                 None,
                 &buffers.sc_state[layer_idx],
@@ -5687,7 +5850,7 @@ impl Qwen35Block {
             .map_err(|e| grim_core::error::Error::Backend(format!("kda fused step: {e}")))?;
         } else {
             dev.short_conv1d_causal_step_into(
-                &buffers.q_buf[layer_idx],
+                conv_in,
                 conv_w.storage().as_ref(),
                 None,
                 &buffers.sc_state[layer_idx],
@@ -5712,6 +5875,31 @@ impl Qwen35Block {
                 eps,
             )
             .map_err(|e| grim_core::error::Error::Backend(format!("kda gated delta rule: {e}")))?;
+        }
+        // Per-op GDN snapshots for the M-row bisect (slots 14..19): the
+        // attention-section slots never run on a GDN layer, so the recurrent
+        // step's own buffers are the only per-layer copies available.
+        {
+            let dump_layer: usize = std::env::var("GRIM_M2_DUMP_LAYER")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3);
+            if std::env::var_os("GRIM_M2_LAYER_DUMP").is_some() && layer_idx == dump_layer {
+                let stride = grim_backend_rocm::decode_graph_buffers::M2_DUMP_SLOTS;
+                for (slot, src) in [
+                    (14usize, &kda_buf.conv_out),
+                    (15usize, &kda_buf.alpha),
+                    (16usize, &kda_buf.beta),
+                    (17usize, &kda_buf.gate),
+                    (18usize, &kda_buf.branch),
+                ] {
+                    if let Some(buf) = buffers.m2_dump.get(layer_idx * stride + slot) {
+                        let len = src.shape().elem_count().min(buf.shape().elem_count());
+                        dev.copy_slice_range(buf, 0, src, 0, len)
+                            .map_err(|e| grim_core::error::Error::Backend(format!("m2 gdn dump {slot}: {e}")))?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -6997,7 +7185,7 @@ impl Qwen35 {
                         };
                         if ord == blk_ord
                             && block
-                                .forward_graph_recurrent_kda(i, &g.buffers, &blk_dev)
+                                .forward_graph_recurrent_kda(i, &g.buffers, &blk_dev, false)
                                 .is_err()
                         {
                             ok = false;
@@ -7020,7 +7208,7 @@ impl Qwen35 {
                             _ => 0,
                         };
                         if ord == blk_ord {
-                            block.forward_graph_recurrent_kda(i, &g.buffers, &blk_dev)?;
+                            block.forward_graph_recurrent_kda(i, &g.buffers, &blk_dev, false)?;
                         }
                     }
                 }
@@ -7521,6 +7709,32 @@ impl Qwen35 {
         Ok(())
     }
 
+    /// Start-of-session reset for per-request state that lives OUTSIDE the
+    /// session: the M=2 graph's KV/recurrent cursor and the nextn draft cache.
+    /// Both are fields of the shared model wrapper, so a second request would
+    /// otherwise inherit the first one's KV rows and position log (measured:
+    /// the same prompt is clean alone and flips on its first verify window
+    /// after another run in the same process). The graph reseeds itself from
+    /// the eager session KV on the first window after this (`current_pos == 0
+    /// && pos > 0`), so nothing is re-captured.
+    pub fn reset_session_state(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<()> {
+        if let Some(g) = graph_slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<DecodeGraph>())
+        {
+            g.buffers.current_pos = 0;
+        }
+        if let Some(nextn) = self.nextn.as_ref() {
+            let mut c = nextn.cache.lock().unwrap_or_else(|e| e.into_inner());
+            c.0 = None;
+            c.1.clear();
+        }
+        Ok(())
+    }
+
     /// Run one M-token (`1 <= M <= max_batch`) DecodeGraph step over a shared `DecodeGraphBuffers`
     /// pool (capture on first call for each batch size `M`, replay on subsequent calls).
     /// Returns `Ok(None)` if `GRIM_DECODE_GRAPH_M2=0` or if capture is unavailable.
@@ -8012,6 +8226,37 @@ impl Qwen35 {
                 self.forward_replay(g, tokens[0])?;
             }
         }
+        // Per-layer residual dump for the row-exactness bisect: row 0 of each
+        // layer's INPUT after the replay, matching the eager M=1 dump.
+        if let Ok(dir) = std::env::var("GRIM_ROW_DUMP_DIR") {
+            let want: u32 = std::env::var("GRIM_ROW_DUMP_POS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(u32::MAX);
+            if want == u32::MAX || pos == want {
+                let hidden = self.cfg.hidden_size;
+                for li in 0..g.buffers.layer_input.len() {
+                    if let Some(p) = g.buffers.layer_input[li].device_ptr_u64() {
+                        let mut row = vec![0f32; hidden];
+                        let res: grim_backend_rocm::HipErrorT = unsafe {
+                            grim_backend_rocm::hipMemcpy(
+                                row.as_mut_ptr() as *mut std::ffi::c_void,
+                                p as *const std::ffi::c_void,
+                                hidden * 4,
+                                grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                            )
+                        };
+                        if res == grim_backend_rocm::hipSuccess {
+                            let mut bytes = Vec::with_capacity(hidden * 4);
+                            for x in &row {
+                                bytes.extend_from_slice(&x.to_le_bytes());
+                            }
+                            let _ = std::fs::write(format!("{dir}/g{li:02}_p{pos:06}.bin"), &bytes);
+                        }
+                    }
+                }
+            }
+        }
         let logits_dev = g.logits_device_storage();
         let ord = logits_dev.device_ordinal();
         let vocab = self.cfg.vocab_size;
@@ -8021,6 +8266,31 @@ impl Qwen35 {
         }
         let _guard = grim_backend_rocm::device::util::DeviceGuard::set(ord as i32);
         let dev = grim_backend_rocm::RocmDevice::shared(ord);
+        // Stage attribution: dump row 0 of the head INPUT (post output-norm,
+        // pre head) so it can be compared with the eager M=1 row at the same
+        // position. The head itself is row-invariant (bitwise gate), so a
+        // difference here is the trunk, not the head.
+        if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
+            let hd = self.cfg.hidden_size;
+            if let Some(p) = g.buffers.head_input.device_ptr_u64() {
+                let mut row = vec![0f32; hd];
+                let res: grim_backend_rocm::HipErrorT = unsafe {
+                    grim_backend_rocm::hipMemcpy(
+                        row.as_mut_ptr() as *mut std::ffi::c_void,
+                        p as *const std::ffi::c_void,
+                        hd * 4,
+                        grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                    )
+                };
+                if res == grim_backend_rocm::hipSuccess {
+                    let mut bytes = Vec::with_capacity(hd * 4);
+                    for x in &row {
+                        bytes.extend_from_slice(&x.to_le_bytes());
+                    }
+                    let _ = std::fs::write(format!("{prefix}.hin.p{pos:06}.bin"), &bytes);
+                }
+            }
+        }
         // Publish last row of `head_input` (or pre-output_norm `layer_input[last]` when
         // `GRIM_MTP_PRE_NORM_H=1`) into `_session` so `predict_multi_after_forward` drafts from fresh Mk state.
         let hidden = self.cfg.hidden_size;
@@ -8110,10 +8380,22 @@ impl Qwen35 {
             // dumps below are only the LAST layer's values). Same slot order
             // as M2_DUMP_SLOTS.
             {
-                let stride = grim_backend_rocm::decode_graph_buffers::M2_DUMP_SLOTS;
-                for slot in 0..stride {
-                    if let Some(buf) = g.buffers.m2_dump.get(3 * stride + slot) {
-                        dump(&format!("m2slot{slot:02}"), buf);
+                // Which layer's per-op snapshots to keep: layer 3 by default,
+                // GRIM_M2_DUMP_LAYER selects another; GRIM_M2_DUMP_POS pins the
+                // window position (the dump runs every window and overwrites).
+                let dump_layer: usize = std::env::var("GRIM_M2_DUMP_LAYER")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3);
+                let want_pos: Option<u32> = std::env::var("GRIM_M2_DUMP_POS")
+                    .ok()
+                    .and_then(|v| v.parse().ok());
+                if want_pos.map(|p| p == pos).unwrap_or(true) {
+                    let stride = grim_backend_rocm::decode_graph_buffers::M2_DUMP_SLOTS;
+                    for slot in 0..stride {
+                        if let Some(buf) = g.buffers.m2_dump.get(dump_layer * stride + slot) {
+                            dump(&format!("m2slot{slot:02}"), buf);
+                        }
                     }
                 }
             }
@@ -9712,10 +9994,15 @@ impl DecodeGraphModel for Qwen35 {
             // INLINE in each 67-byte block — `k_scales_device` is None for
             // them, so treating one as int8 would fail the sidecar lookup
             // above with a misleading "int8 KV arena without a sidecar".
+            // Only the formats whose scales ride in a separate per-(row, head)
+            // f32 sidecar need one: Int8/Int4/Int2V4. Q8_1, K8V4, WhiteCrow,
+            // KVQ and FP4 all carry inline scales.
             let eager_is_i8 = k_rocm.dtype().arith == grim_tensor::ArithType::U8
-                && !matches!(
+                && matches!(
                     crate::qwen35::kv_arena_format_qwen(&self.device),
-                    grim_backend_rocm::KvArenaFormat::WhiteCrow | grim_backend_rocm::KvArenaFormat::Q8_1
+                    grim_backend_rocm::KvArenaFormat::Int8
+                        | grim_backend_rocm::KvArenaFormat::Int4
+                        | grim_backend_rocm::KvArenaFormat::Int2V4
                 );
             let (ksc_ptr, vsc_ptr) = if eager_is_i8 {
                 let ks = cache
