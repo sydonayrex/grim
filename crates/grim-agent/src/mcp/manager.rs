@@ -14,11 +14,28 @@ pub struct McpConfig {
     pub servers: HashMap<String, ServerConfig>,
 }
 
-#[derive(serde::Deserialize, Clone)]
+#[derive(serde::Deserialize, Clone, Default)]
 pub struct ServerConfig {
-    pub command: String,
+    /// Executable for a stdio server. Exactly one of `command`/`url`.
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Extra environment variables for the child process.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Working directory for the child process.
+    #[serde(default)]
+    pub cwd: Option<std::path::PathBuf>,
+    /// Streamable HTTP endpoint (mutually exclusive with `command`).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// HTTP headers for `url` servers.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Per-request timeout override, in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -32,6 +49,8 @@ pub struct McpManager {
     clients: HashMap<String, McpClient>,
     tools: Vec<(String, McpTool)>, // (server name, tool)
     statuses: Vec<String>,
+    /// Why `mcp.toml` could not be read, if it could not.
+    config_error: Option<String>,
 }
 
 pub type SharedMcp = Arc<Mutex<McpManager>>;
@@ -54,15 +73,28 @@ pub fn sanitize(server: &str, tool: &str) -> String {
 
 impl McpManager {
     pub fn load() -> Self {
-        let config = crate::paths::config_dir()
-            .and_then(|d| std::fs::read_to_string(d.join("mcp.toml")).ok())
-            .and_then(|t| toml::from_str::<McpConfig>(&t).ok())
-            .unwrap_or_default();
+        let mut config_error = None;
+        let config = match crate::paths::config_dir().map(|d| d.join("mcp.toml")) {
+            Some(path) => match std::fs::read_to_string(&path) {
+                Ok(text) => match toml::from_str::<McpConfig>(&text) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        config_error =
+                            Some(format!("{}: invalid mcp.toml: {e}", path.display()));
+                        McpConfig::default()
+                    }
+                },
+                // A missing file is not an error.
+                Err(_) => McpConfig::default(),
+            },
+            None => McpConfig::default(),
+        };
         Self {
             config,
             clients: HashMap::new(),
             tools: Vec::new(),
             statuses: Vec::new(),
+            config_error,
         }
     }
 
@@ -71,6 +103,9 @@ impl McpManager {
     pub fn connect_all(&mut self) -> Vec<String> {
         self.statuses.clear();
         self.tools.clear();
+        if let Some(err) = &self.config_error {
+            self.statuses.push(err.clone());
+        }
         let servers: Vec<(String, ServerConfig)> = self
             .config
             .servers
@@ -79,27 +114,72 @@ impl McpManager {
             .map(|(n, c)| (n.clone(), c.clone()))
             .collect();
         for (name, cfg) in servers {
-            match McpClient::spawn(&cfg.command, &cfg.args).and_then(|mut c| {
-                let info = c.initialize()?;
-                let tools = c.list_tools()?;
-                Ok((c, info, tools))
-            }) {
-                Ok((client, info, tools)) => {
-                    self.statuses.push(format!(
-                        "{name}: connected to {} {}, {} tool(s)",
-                        info.name,
-                        info.version,
-                        tools.len()
-                    ));
-                    for t in tools {
-                        self.tools.push((name.clone(), t));
-                    }
-                    self.clients.insert(name, client);
-                }
-                Err(e) => self.statuses.push(format!("{name}: FAILED — {e}")),
+            if let Some(status) = self.connect_one(&name, &cfg) {
+                self.statuses.push(status);
             }
         }
         self.statuses.clone()
+    }
+
+    /// Register a server handed in at runtime (e.g. by an ACP `session/new`)
+    /// and connect it immediately. Its tools join the shared tool list.
+    pub fn register_session_server(&mut self, name: &str, cfg: ServerConfig) {
+        self.config.servers.insert(name.to_string(), cfg.clone());
+        let status = self.connect_one(name, &cfg);
+        if let Some(status) = status {
+            self.statuses.push(status);
+        }
+    }
+
+    /// Connect one server. Returns a status line (also pushed by callers).
+    fn connect_one(&mut self, name: &str, cfg: &ServerConfig) -> Option<String> {
+        match (&cfg.command, &cfg.url) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Some(format!(
+                    "{name}: FAILED \u{2014} exactly one of command/url is required"
+                ));
+            }
+            (None, Some(_)) => {
+                return Some(format!(
+                    "{name}: FAILED \u{2014} http transport is not implemented yet"
+                ));
+            }
+            (Some(command), None) => {
+                match McpClient::spawn_with(command, &cfg.args, &cfg.env, cfg.cwd.as_deref()).and_then(
+                    |mut c| {
+                        let info = c.initialize()?;
+                        let tools = c.list_tools()?;
+                        Ok((c, info, tools))
+                    },
+                ) {
+                    Ok((client, info, tools)) => {
+                        let mut added = 0usize;
+                        for t in tools {
+                            let prefixed = sanitize(name, &t.name);
+                            if let Some((other, _)) = self
+                                .tools
+                                .iter()
+                                .find(|(s, x)| sanitize(s, &x.name) == prefixed)
+                            {
+                                self.statuses.push(format!(
+                                    "{name}: tool '{}' collides with server '{other}' as {prefixed}; skipped",
+                                    t.name
+                                ));
+                                continue;
+                            }
+                            self.tools.push((name.to_string(), t));
+                            added += 1;
+                        }
+                        self.clients.insert(name.to_string(), client);
+                        Some(format!(
+                            "{name}: connected to {} {}, {added} tool(s)",
+                            info.name, info.version
+                        ))
+                    }
+                    Err(e) => Some(format!("{name}: FAILED \u{2014} {e}")),
+                }
+            }
+        }
     }
 
     /// grim `ToolDef`s for every connected MCP tool, with prefixed names.
@@ -184,8 +264,107 @@ mod tests {
             "[servers.filesystem]\ncommand = \"mcp-server-fs\"\nargs = [\"/tmp\"]\nenabled = false\n",
         )
         .unwrap();
-        assert_eq!(cfg.servers["filesystem"].command, "mcp-server-fs");
+        assert_eq!(
+            cfg.servers["filesystem"].command.as_deref(),
+            Some("mcp-server-fs")
+        );
         assert!(!cfg.servers["filesystem"].enabled);
+        assert!(cfg.servers["filesystem"].env.is_empty());
+        assert!(cfg.servers["filesystem"].url.is_none());
+    }
+
+    /// A minimal stdio MCP server advertising one tool named `t`.
+    fn fake_server(dir: &std::path::Path, seen: Option<&std::path::Path>) -> String {
+        let script = dir.join("srv.sh");
+        let record = seen
+            .map(|p| format!("printf '%s|%s' \"$MY_VAR\" \"$PWD\" > {}\n", p.display()))
+            .unwrap_or_default();
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+{record}read _init
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake","version":"9"}}}}}}'
+read _notif
+read _list
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"t","description":"d","inputSchema":{{"type":"object"}}}}]}}}}'
+read _hold
+"#
+            ),
+        )
+        .unwrap();
+        script.to_string_lossy().to_string()
+    }
+
+    /// Write an mcp.toml under a temp XDG_CONFIG_HOME and return the guard dir.
+    fn config_home(toml: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let grim = dir.path().join("grim");
+        std::fs::create_dir_all(&grim).unwrap();
+        std::fs::write(grim.join("mcp.toml"), toml).unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
+        dir
+    }
+
+    #[test]
+    fn env_and_cwd_reach_the_child() {
+        let _guard = crate::paths::env_lock();
+        let work = tempfile::tempdir().unwrap();
+        let seen = work.path().join("seen.txt");
+        let script = fake_server(work.path(), Some(&seen));
+        let _cfg = config_home(&format!(
+            "[servers.s]\ncommand = \"sh\"\nargs = [\"{script}\"]\nenv = {{ MY_VAR = \"hello\" }}\ncwd = \"{}\"\n",
+            work.path().display()
+        ));
+        let mut m = McpManager::load();
+        let status = m.connect_all();
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+        assert!(status.iter().any(|l| l.contains("connected to fake 9")), "{status:?}");
+        let recorded = std::fs::read_to_string(&seen).unwrap();
+        assert!(recorded.starts_with("hello|"), "{recorded}");
+        assert!(recorded.contains(&work.path().to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn duplicate_sanitized_tool_names_are_rejected() {
+        let _guard = crate::paths::env_lock();
+        let work = tempfile::tempdir().unwrap();
+        let script = fake_server(work.path(), None);
+        let _cfg = config_home(&format!(
+            "[servers.\"a b\"]\ncommand = \"sh\"\nargs = [\"{script}\"]\n[servers.a_b]\ncommand = \"sh\"\nargs = [\"{script}\"]\n"
+        ));
+        let mut m = McpManager::load();
+        let status = m.connect_all();
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+        assert_eq!(m.tool_defs().len(), 1);
+        assert!(status.iter().any(|l| l.contains("collides")), "{status:?}");
+    }
+
+    #[test]
+    fn malformed_config_is_reported() {
+        let _guard = crate::paths::env_lock();
+        let _cfg = config_home("this is [ not toml");
+        let mut m = McpManager::load();
+        let status = m.connect_all();
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+        assert!(status.iter().any(|l| l.contains("invalid mcp.toml")), "{status:?}");
+    }
+
+    #[test]
+    fn session_server_registration_connects_and_lists_tools() {
+        let _guard = crate::paths::env_lock();
+        let work = tempfile::tempdir().unwrap();
+        let script = fake_server(work.path(), None);
+        let mut m = McpManager::load();
+        m.register_session_server(
+            "injected",
+            ServerConfig {
+                command: Some("sh".into()),
+                args: vec![script],
+                ..Default::default()
+            },
+        );
+        assert_eq!(m.tool_defs()[0].function.name, "mcp_injected_t");
     }
 
     #[test]
