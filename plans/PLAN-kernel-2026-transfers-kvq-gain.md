@@ -77,4 +77,15 @@ the B2 bars.
   (a) earlier rows are byte-unchanged, (b) a fresh one-row arena is the byte oracle for the
   rewritten row, (c) each head block equals a single-head append of that head's source.
   "Truncation" is exercised as a rewrite of the last row (the arena has no truncate API).
-- **B2 OPEN. B3 OPEN.**
+- **B2 DONE (coverage + numbers; KV4 blocked).** The harness already loops
+  `kv6/kv5/kv4` and carries the pre-registered bars. Measured on Qwen3.5-9B Q4_K_M,
+  192 positions, eager (`GRIM_DECODE_GRAPH=0`):
+  - kv6: top-1 100.00%, mean KL 0.0000, p99 KL 0.0001, PPL 11162.268 vs f16 11162.246
+    (+0.0002%) -> 8-bit bar MET.
+  - kv5: top-1 100.00%, mean KL 0.0001, p99 KL 0.0003, PPL 11163.013 (+0.007%) -> <=1% bar MET.
+  - kv4: DOES NOT RUN - `hipModuleLoad(kvq_lloyd) failed: 209` on the first forward.
+    Reproduced in a fresh run with kv4 FIRST in the loop, so it is KV4-specific and not an
+    accumulated module/order artifact. Marked NOT production-suitable. Caveat: the KVQ
+    sources carry concurrent uncommitted work, so this may be transient.
+  - Frontier: f16 2.000 B/el | int8 1.000 | q8_1 1.125 | k8v4 0.875 | kv6 0.812 | kv5 0.688.
+- **B3 OPEN.**
