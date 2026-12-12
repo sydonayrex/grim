@@ -88,4 +88,13 @@ the B2 bars.
     accumulated module/order artifact. Marked NOT production-suitable. Caveat: the KVQ
     sources carry concurrent uncommitted work, so this may be transient.
   - Frontier: f16 2.000 B/el | int8 1.000 | q8_1 1.125 | k8v4 0.875 | kv6 0.812 | kv5 0.688.
-- **B3 OPEN.**
+- **B3 DONE - NULL, variant deleted.** Norm-preserving gain `d = ||x||/||l||` was
+  implemented in the pack kernel (carried in bit 0x100 of the `bits` argument so the kernel
+  signature and the raw-launch test stay unchanged) plus `quantize_block_np` on the CPU, and
+  A/B'd on the B2 harness (kv6/kv5; kv4 excluded because it cannot run):
+  - kv6: mean KL 0.0000 -> 0.0000, PPL 11162.268 -> 11162.140 (-0.0011%)
+  - kv5: mean KL 0.0001 -> 0.0001, PPL 11163.013 -> 11162.416 (-0.0053%)
+  The pre-registered margin (KL drops >= 5% OR PPL drops >= 0.5%) is not met - PPL moved
+  0.005%, about 100x short. Per this plan's rule the variant, the flag and the kernel path
+  were deleted; least-squares stays.
+- Follow-ups recorded, out of scope: per-64-dim scales, Kv3 format.
