@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
+use crate::tui::sessions;
 use grim_agent::runtime::{AgentCommand, AgentConfig, AgentEvent, ToolDecision};
 use grim_agent::types::StopReason;
 use grim_format::ChatMessage;
@@ -106,6 +107,12 @@ pub fn run_acp(
 struct Session {
     /// Conversation so far, in model-message form.
     history: Vec<ChatMessage>,
+    /// Where the transcript is persisted.
+    transcript_path: PathBuf,
+    /// Working directory recorded for the session.
+    cwd: String,
+    /// Model selected through the config option, if any.
+    model: Option<String>,
 }
 
 /// The prompt currently being generated.
@@ -172,6 +179,10 @@ impl Server {
             "session/new" => self.new_session(params).map(Some),
             "session/prompt" => self.prompt(id.clone(), params),
             "session/cancel" => self.cancel(params).map(Some),
+            "session/load" => self.load_session(params, writer).map(Some),
+            "session/resume" => self.resume_session(params).map(Some),
+            "session/list" => self.list_sessions(params).map(Some),
+            "session/set_config_option" => self.set_config_option(params).map(Some),
             other => Err((
                 acp::error_codes::METHOD_NOT_FOUND,
                 format!("method not found: {other}"),
@@ -200,10 +211,14 @@ impl Server {
         let resp = acp::InitializeResponse {
             protocol_version: version,
             agent_capabilities: Some(acp::AgentCapabilities {
-                load_session: Some(false),
+                load_session: Some(true),
                 prompt_capabilities: Some(acp::PromptCapabilities::default()),
                 mcp_capabilities: Some(acp::McpCapabilities::default()),
-                session_capabilities: None,
+                session_capabilities: Some(acp::SessionCapabilities {
+                    list: Some(acp::EmptyCapability {}),
+                    resume: Some(acp::EmptyCapability {}),
+                    ..Default::default()
+                }),
             }),
             auth_methods: Vec::new(),
             agent_info: Some(acp::Implementation {
@@ -218,7 +233,11 @@ impl Server {
     fn new_session(&mut self, params: serde_json::Value) -> Result<serde_json::Value, (i64, String)> {
         let req: acp::NewSessionRequest =
             serde_json::from_value(params).map_err(invalid_params)?;
-        let id = format!("session-{}", self.next_session);
+        let id = format!(
+            "acp-{}-{}",
+            chrono::Local::now().format("%Y%m%d-%H%M%S"),
+            self.next_session
+        );
         self.next_session += 1;
         if !req.additional_directories.is_empty() {
             eprintln!("[acp] additional directories are not sandboxed yet: {:?}", req.additional_directories);
@@ -226,11 +245,21 @@ impl Server {
         let _ = self.cmd_tx.send(AgentCommand::SetSandboxRoot {
             root: PathBuf::from(&req.cwd),
         });
-        self.sessions
-            .insert(id.clone(), Session { history: Vec::new() });
+        let transcript_path = sessions::sessions_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("{id}.jsonl"));
+        self.sessions.insert(
+            id.clone(),
+            Session {
+                history: Vec::new(),
+                transcript_path,
+                cwd: req.cwd,
+                model: None,
+            },
+        );
         let resp = acp::NewSessionResponse {
             session_id: id,
-            config_options: None,
+            config_options: Some(config_options(None)),
         };
         serde_json::to_value(resp).map_err(internal)
     }
@@ -344,6 +373,17 @@ impl Server {
                             tool_call_id: None,
                             name: None,
                         });
+                    }
+                    // Persist the conversation so it can be listed and resumed.
+                    if let Some(session) = self.sessions.get(&active.session_id) {
+                        if let Err(e) = save_history(
+                            &session.transcript_path,
+                            &session.history,
+                            &session.cwd,
+                            session.model.as_deref(),
+                        ) {
+                            eprintln!("[acp] autosave failed: {e}");
+                        }
                     }
                     // Permission requests of a finished turn can no longer be answered.
                     self.pending_permissions
@@ -476,6 +516,142 @@ impl Server {
         Ok(())
     }
 
+    /// Find a stored transcript by its session id (the file stem).
+    fn find_session(&self, id: &str) -> Result<PathBuf, (i64, String)> {
+        sessions::list_sessions()
+            .into_iter()
+            .find(|m| m.path.file_stem().and_then(|s| s.to_str()) == Some(id))
+            .map(|m| m.path)
+            .ok_or_else(|| {
+                (
+                    acp::error_codes::INVALID_PARAMS,
+                    format!("unknown session: {id}"),
+                )
+            })
+    }
+
+    /// `session/list`: stored transcripts, newest first, optionally filtered by cwd.
+    fn list_sessions(&mut self, params: serde_json::Value) -> Result<serde_json::Value, (i64, String)> {
+        let req: acp::ListSessionsRequest =
+            serde_json::from_value(params).map_err(invalid_params)?;
+        let mut out = Vec::new();
+        for meta in sessions::list_sessions() {
+            let Some(stem) = meta.path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let side = read_session_meta(&meta.path);
+            let cwd = side.as_ref().map(|m| m.cwd.clone()).unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            if let Some(filter) = &req.cwd {
+                if &cwd != filter {
+                    continue;
+                }
+            }
+            out.push(acp::SessionInfo {
+                session_id: stem.to_string(),
+                cwd,
+                title: Some(meta.title.clone()),
+                updated_at: chrono::DateTime::from_timestamp(meta.modified as i64, 0)
+                    .map(|d| d.to_rfc3339()),
+            });
+        }
+        serde_json::to_value(acp::ListSessionsResponse {
+            sessions: out,
+            next_cursor: None,
+        })
+        .map_err(internal)
+    }
+
+    /// `session/load`: restore a stored session and replay it to the client.
+    fn load_session(
+        &mut self,
+        params: serde_json::Value,
+        writer: &mut impl Write,
+    ) -> Result<serde_json::Value, (i64, String)> {
+        let req: acp::LoadSessionRequest = serde_json::from_value(params).map_err(invalid_params)?;
+        let path = self.find_session(&req.session_id)?;
+        let (_nodes, messages) = crate::tui::import_transcript(&path.to_string_lossy())
+            .map_err(|e| (acp::error_codes::INVALID_PARAMS, format!("cannot load session: {e}")))?;
+        let _ = self.cmd_tx.send(AgentCommand::SetSandboxRoot {
+            root: PathBuf::from(&req.cwd),
+        });
+        for msg in &messages {
+            replay_message(msg, &req.session_id, writer).map_err(|e| {
+                (acp::error_codes::SERVER_ERROR, format!("replay failed: {e}"))
+            })?;
+        }
+        let model = read_session_meta(&path).and_then(|m| m.model);
+        self.sessions.insert(
+            req.session_id,
+            Session {
+                history: messages,
+                transcript_path: path,
+                cwd: req.cwd,
+                model: model.clone(),
+            },
+        );
+        serde_json::to_value(acp::LoadSessionResponse {
+            config_options: Some(config_options(model.as_deref())),
+        })
+        .map_err(internal)
+    }
+
+    /// `session/resume`: restore a stored session without replaying it.
+    fn resume_session(&mut self, params: serde_json::Value) -> Result<serde_json::Value, (i64, String)> {
+        let req: acp::ResumeSessionRequest =
+            serde_json::from_value(params).map_err(invalid_params)?;
+        let path = self.find_session(&req.session_id)?;
+        let (_nodes, messages) = crate::tui::import_transcript(&path.to_string_lossy())
+            .map_err(|e| (acp::error_codes::INVALID_PARAMS, format!("cannot resume session: {e}")))?;
+        let _ = self.cmd_tx.send(AgentCommand::SetSandboxRoot {
+            root: PathBuf::from(&req.cwd),
+        });
+        let model = read_session_meta(&path).and_then(|m| m.model);
+        self.sessions.insert(
+            req.session_id,
+            Session {
+                history: messages,
+                transcript_path: path,
+                cwd: req.cwd,
+                model: model.clone(),
+            },
+        );
+        serde_json::to_value(acp::ResumeSessionResponse {
+            config_options: Some(config_options(model.as_deref())),
+        })
+        .map_err(internal)
+    }
+
+    /// `session/set_config_option`: select the model for a session.
+    fn set_config_option(&mut self, params: serde_json::Value) -> Result<serde_json::Value, (i64, String)> {
+        let req: acp::SetSessionConfigOptionRequest =
+            serde_json::from_value(params).map_err(invalid_params)?;
+        let Some(session) = self.sessions.get_mut(&req.session_id) else {
+            return Err((
+                acp::error_codes::INVALID_PARAMS,
+                format!("unknown session: {}", req.session_id),
+            ));
+        };
+        if req.config_id != "model" {
+            return Err((
+                acp::error_codes::INVALID_PARAMS,
+                format!("unknown config option: {}", req.config_id),
+            ));
+        }
+        session.model = Some(req.value.clone());
+        let model = req.value;
+        let _ = self.cmd_tx.send(AgentCommand::LoadModel {
+            name: model.clone(),
+        });
+        serde_json::to_value(acp::SetSessionConfigOptionResponse {
+            config_options: config_options(Some(&model)),
+        })
+        .map_err(internal)
+    }
+
     /// Handle a response from the client (permission outcomes).
     fn handle_client_response(&mut self, msg: RpcMessage) -> Result<(), AcpRpcError> {
         let Some(id) = msg.id else { return Ok(()) };
@@ -514,6 +690,166 @@ impl Server {
         let params = serde_json::to_value(note).unwrap_or(serde_json::Value::Null);
         rpc::write_message(writer, &RpcMessage::notification("session/update", params))?;
         Ok(())
+    }
+}
+
+/// Sidecar metadata written next to a stored transcript.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct SessionMetaFile {
+    cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+}
+
+fn read_session_meta(transcript: &std::path::Path) -> Option<SessionMetaFile> {
+    let text = std::fs::read_to_string(transcript.with_extension("meta.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Persist a conversation as JSONL (the format `import_transcript` reads) and
+/// write its metadata sidecar.
+fn save_history(
+    path: &std::path::Path,
+    history: &[ChatMessage],
+    cwd: &str,
+    model: Option<&str>,
+) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut out = String::new();
+    for m in history {
+        match m.role.as_str() {
+            "assistant" => {
+                if !m.content.is_empty() {
+                    out.push_str(&serde_json::json!({"role":"assistant","content":m.content}).to_string());
+                    out.push('\n');
+                }
+                for c in m.tool_calls.iter().flatten() {
+                    out.push_str(&serde_json::json!({
+                        "role":"tool_call","content":"",
+                        "tool_name":c.name,"tool_arguments":c.arguments,"tool_call_id":c.id
+                    }).to_string());
+                    out.push('\n');
+                }
+            }
+            "tool" => {
+                out.push_str(&serde_json::json!({
+                    "role":"tool_result","content":m.content,
+                    "tool_name":m.name,"tool_call_id":m.tool_call_id
+                }).to_string());
+                out.push('\n');
+            }
+            role => {
+                out.push_str(&serde_json::json!({"role":role,"content":m.content}).to_string());
+                out.push('\n');
+            }
+        }
+    }
+    std::fs::write(path, out)?;
+    let meta = SessionMetaFile {
+        cwd: cwd.to_string(),
+        model: model.map(str::to_string),
+    };
+    std::fs::write(
+        path.with_extension("meta.json"),
+        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+    )
+}
+
+/// The model select offered to clients.
+fn config_options(current: Option<&str>) -> Vec<acp::SessionConfigOption> {
+    let models = grim_core::catalog::list_local_models();
+    if models.is_empty() {
+        return Vec::new();
+    }
+    let current_value = current
+        .map(str::to_string)
+        .unwrap_or_else(|| models[0].name.clone());
+    vec![acp::SessionConfigOption::Select {
+        id: "model".into(),
+        name: "Model".into(),
+        description: Some("Local model used for this session".into()),
+        current_value,
+        options: models
+            .iter()
+            .map(|m| acp::SessionConfigSelectOption {
+                value: m.name.clone(),
+                name: m.name.clone(),
+                description: None,
+            })
+            .collect(),
+    }]
+}
+
+/// Replay one stored message as `session/update` notifications.
+fn replay_message(
+    m: &ChatMessage,
+    session_id: &str,
+    writer: &mut impl Write,
+) -> Result<(), AcpRpcError> {
+    fn send(
+        writer: &mut impl Write,
+        session_id: &str,
+        update: acp::SessionUpdate,
+    ) -> Result<(), AcpRpcError> {
+        let note = acp::SessionNotification {
+            session_id: session_id.to_string(),
+            update,
+        };
+        let params = serde_json::to_value(note).unwrap_or(serde_json::Value::Null);
+        rpc::write_message(writer, &RpcMessage::notification("session/update", params))?;
+        Ok(())
+    }
+    match m.role.as_str() {
+        "user" => send(
+            writer,
+            session_id,
+            acp::SessionUpdate::UserMessageChunk {
+                content: acp::ContentBlock::Text { text: m.content.clone() },
+            },
+        ),
+        "assistant" => {
+            if !m.content.is_empty() {
+                send(
+                    writer,
+                    session_id,
+                    acp::SessionUpdate::AgentMessageChunk {
+                        content: acp::ContentBlock::Text { text: m.content.clone() },
+                    },
+                )?;
+            }
+            for c in m.tool_calls.iter().flatten() {
+                send(
+                    writer,
+                    session_id,
+                    acp::SessionUpdate::ToolCall {
+                        tool_call_id: c.id.clone(),
+                        title: c.name.clone(),
+                        kind: Some(tool_kind(&c.name)),
+                        status: Some(acp::ToolCallStatus::Completed),
+                        raw_input: serde_json::from_str(&c.arguments).ok(),
+                        content: None,
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        "tool" => send(
+            writer,
+            session_id,
+            acp::SessionUpdate::ToolCallUpdate {
+                tool_call_id: m.tool_call_id.clone().unwrap_or_default(),
+                status: Some(acp::ToolCallStatus::Completed),
+                title: None,
+                content: Some(vec![acp::ToolCallContent::Content {
+                    content: acp::ContentBlock::Text { text: m.content.clone() },
+                }]),
+                raw_output: None,
+            },
+        ),
+        // System preamble is not replayed.
+        _ => Ok(()),
     }
 }
 
@@ -556,8 +892,9 @@ mod tests {
     use super::*;
     use grim_agent::runtime::TurnStats;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    /// Collects everything written by the server.
+    /// Collects everything the server writes.
     #[derive(Clone)]
     struct SharedWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -568,6 +905,25 @@ mod tests {
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// Reader backed by a channel so a test can inject lines while the
+    /// server runs (closing the channel is EOF).
+    struct ChannelReader(Receiver<Vec<u8>>, Vec<u8>);
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(chunk) => self.1 = chunk,
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = self.1.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.1[..n]);
+            self.1.drain(..n);
+            Ok(n)
         }
     }
 
@@ -585,209 +941,204 @@ mod tests {
         }
     }
 
-    /// Feed `input` (NDJSON) to a server, sending `scripted` events right after
-    /// each `Generate` command. Returns the server's NDJSON output and every
-    /// command it sent to the runtime.
-    fn drive(input: &str, mut scripted: Vec<AgentEvent>) -> (Vec<RpcMessage>, Vec<AgentCommand>) {
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
-        let out = Arc::new(Mutex::new(Vec::new()));
-        let writer = SharedWriter(out.clone());
-        let reader = std::io::Cursor::new(input.as_bytes().to_vec());
-        let handle = std::thread::spawn(move || run_acp(reader, writer, cmd_tx, evt_rx));
-
-        let mut cmds = Vec::new();
-        for cmd in cmd_rx.iter() {
-            let is_generate = matches!(cmd, AgentCommand::Generate { .. });
-            cmds.push(cmd);
-            if is_generate {
-                for evt in scripted.drain(..) {
-                    let _ = evt_tx.send(evt);
-                }
-            }
-        }
-        handle.join().unwrap().unwrap();
-
-        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
-        let msgs = text
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        (msgs, cmds)
+    /// A live `run_acp` instance a test can talk to from both ends.
+    struct Live {
+        in_tx: Sender<Vec<u8>>,
+        out: Arc<Mutex<Vec<u8>>>,
+        cmd_rx: Receiver<AgentCommand>,
+        evt_tx: Sender<AgentEvent>,
+        handle: std::thread::JoinHandle<Result<(), AcpRpcError>>,
     }
 
-    fn line(v: serde_json::Value) -> String {
-        format!("{v}\n")
+    impl Live {
+        fn start() -> Self {
+            let (in_tx, in_rx) = std::sync::mpsc::channel();
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+            let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let writer = SharedWriter(out.clone());
+            let handle = std::thread::spawn(move || {
+                run_acp(ChannelReader(in_rx, Vec::new()), writer, cmd_tx, evt_rx)
+            });
+            Self { in_tx, out, cmd_rx, evt_tx, handle }
+        }
+
+        fn send(&self, v: serde_json::Value) {
+            self.in_tx.send(format!("{v}\n").into_bytes()).unwrap();
+        }
+
+        fn msgs(&self) -> Vec<RpcMessage> {
+            let text = String::from_utf8(self.out.lock().unwrap().clone()).unwrap();
+            text.lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        }
+
+        fn wait<F: Fn(&RpcMessage) -> bool>(&self, pred: F) -> RpcMessage {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(m) = self.msgs().into_iter().find(&pred) {
+                    return m;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for a message");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn wait_update(&self, kind: &str) -> RpcMessage {
+            self.wait(|m| {
+                m.method.as_deref() == Some("session/update")
+                    && m.params.as_ref().unwrap()["update"]["sessionUpdate"] == kind
+            })
+        }
+
+        fn cmd(&self) -> AgentCommand {
+            self.cmd_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("expected a command for the runtime")
+        }
+
+        /// Close stdin and return everything written plus the leftover commands.
+        fn close(self) -> (Vec<RpcMessage>, Vec<AgentCommand>) {
+            let Self { in_tx, out, cmd_rx, evt_tx: _, handle } = self;
+            drop(in_tx);
+            handle.join().unwrap().unwrap();
+            let msgs = {
+                let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+                text.lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect()
+            };
+            (msgs, cmd_rx.try_iter().collect())
+        }
+    }
+
+    /// Send `session/new` and return the new session id.
+    fn open_session(live: &Live) -> String {
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
+            "params":{"cwd":"/tmp","mcpServers":[]}}));
+        let id = live
+            .wait(|m| m.id == Some(RpcId::Num(1)))
+            .result
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // session/new retargets the sandbox before the caller does anything else.
+        assert!(matches!(live.cmd(), AgentCommand::SetSandboxRoot { .. }));
+        id
+    }
+
+    fn prompt(live: &Live, id: u64, session: &str, text: &str) {
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":id,"method":"session/prompt",
+            "params":{"sessionId":session,"prompt":[{"type":"text","text":text}]}}));
     }
 
     #[test]
     fn initialize_negotiates_version_and_reports_capabilities() {
-        let input = line(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": 2, "clientCapabilities": {}}
-        }));
-        let (out, cmds) = drive(&input, vec![]);
+        let live = Live::start();
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":2,"clientCapabilities":{}}}));
+        let resp = live.wait(|m| m.id == Some(RpcId::Num(1)));
+        let r = resp.result.unwrap();
+        assert_eq!(r["protocolVersion"], 2);
+        assert_eq!(r["agentInfo"]["name"], "grim");
+        assert_eq!(r["agentCapabilities"]["loadSession"], true);
+        assert!(r["agentCapabilities"]["sessionCapabilities"]["list"].is_object());
+        assert!(r["agentCapabilities"]["sessionCapabilities"]["resume"].is_object());
+        let (_, cmds) = live.close();
         assert!(cmds.is_empty());
-        let resp = &out[0];
-        assert_eq!(resp.id, Some(RpcId::Num(1)));
-        let result = resp.result.as_ref().unwrap();
-        assert_eq!(result["protocolVersion"], 2);
-        assert_eq!(result["agentInfo"]["name"], "grim");
-        assert_eq!(result["agentCapabilities"]["loadSession"], false);
     }
 
     #[test]
-    fn new_session_returns_an_id() {
-        let input = line(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "session/new",
-            "params": {"cwd": "/tmp", "mcpServers": []}
-        }));
-        let (out, _) = drive(&input, vec![]);
-        assert_eq!(out[0].result.as_ref().unwrap()["sessionId"], "session-1");
+    fn new_session_returns_an_id_and_config_options() {
+        let live = Live::start();
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
+            "params":{"cwd":"/tmp","mcpServers":[]}}));
+        let r = live.wait(|m| m.id == Some(RpcId::Num(1))).result.unwrap();
+        assert!(r["sessionId"].as_str().unwrap().starts_with("acp-"));
+        assert!(r["configOptions"].is_array());
+        assert!(matches!(live.cmd(), AgentCommand::SetSandboxRoot { .. }));
+        live.close();
     }
 
     #[test]
     fn prompt_streams_text_and_resolves_at_turn_end() {
-        let input = [
-            line(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
-                "params":{"cwd":"/tmp","mcpServers":[]}})),
-            line(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
-                "params":{"sessionId":"session-1","prompt":[{"type":"text","text":"hi"}]}})),
-        ]
-        .concat();
-        let events = vec![
-            AgentEvent::Token { turn_id: 1, text: "hel".into() },
-            AgentEvent::Token { turn_id: 1, text: "lo".into() },
-            AgentEvent::TurnComplete { turn_id: 1, stats: stats() },
-        ];
-        let (out, cmds) = drive(&input, events);
-        assert!(cmds.iter().any(|c| matches!(c, AgentCommand::Generate { .. })));
-        let updates: Vec<_> = out
-            .iter()
-            .filter(|m| m.method.as_deref() == Some("session/update"))
-            .collect();
-        assert_eq!(updates.len(), 2);
-        assert_eq!(updates[0].params.as_ref().unwrap()["update"]["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(updates[0].params.as_ref().unwrap()["update"]["content"]["text"], "hel");
-        let resp = out.iter().find(|m| m.id == Some(RpcId::Num(2))).unwrap();
-        assert!(resp.result.is_some(), "unexpected response: {resp:?}");
-        assert_eq!(resp.result.as_ref().unwrap()["stopReason"], "end_turn");
+        let live = Live::start();
+        let session = open_session(&live);
+        prompt(&live, 2, &session, "hi");
+        assert!(matches!(live.cmd(), AgentCommand::Generate { .. }));
+        live.evt_tx.send(AgentEvent::Token { turn_id: 1, text: "hel".into() }).unwrap();
+        live.evt_tx.send(AgentEvent::Token { turn_id: 1, text: "lo".into() }).unwrap();
+        live.evt_tx.send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() }).unwrap();
+        let resp = live.wait(|m| m.id == Some(RpcId::Num(2)));
+        assert_eq!(resp.result.unwrap()["stopReason"], "end_turn");
+        let upd = live.wait_update("agent_message_chunk");
+        assert_eq!(upd.params.unwrap()["update"]["content"]["text"], "hel");
+        live.close();
+    }
+
+    #[test]
+    fn thought_chunks_map_to_agent_thought_chunk() {
+        let live = Live::start();
+        let session = open_session(&live);
+        prompt(&live, 2, &session, "hi");
+        let _ = live.cmd();
+        live.evt_tx.send(AgentEvent::Thinking { turn_id: 1, text: "why".into() }).unwrap();
+        let upd = live.wait_update("agent_thought_chunk");
+        assert_eq!(upd.params.unwrap()["update"]["content"]["text"], "why");
+        live.evt_tx.send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() }).unwrap();
+        live.wait(|m| m.id == Some(RpcId::Num(2)));
+        live.close();
     }
 
     #[test]
     fn second_prompt_while_active_is_rejected() {
-        let input = [
-            line(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
-                "params":{"cwd":"/tmp","mcpServers":[]}})),
-            line(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
-                "params":{"sessionId":"session-1","prompt":[{"type":"text","text":"one"}]}})),
-            line(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
-                "params":{"sessionId":"session-1","prompt":[{"type":"text","text":"two"}]}})),
-        ]
-        .concat();
-        let (out, _) = drive(&input, vec![AgentEvent::TurnComplete { turn_id: 1, stats: stats() }]);
-        let second = out.iter().find(|m| m.id == Some(RpcId::Num(3))).unwrap();
-        assert_eq!(second.error.as_ref().unwrap().code, acp::error_codes::SERVER_ERROR);
-        assert!(second.error.as_ref().unwrap().message.contains("in progress"));
+        let live = Live::start();
+        let session = open_session(&live);
+        prompt(&live, 2, &session, "one");
+        let _ = live.cmd();
+        prompt(&live, 3, &session, "two");
+        let second = live.wait(|m| m.id == Some(RpcId::Num(3)));
+        let err = second.error.unwrap();
+        assert_eq!(err.code, acp::error_codes::SERVER_ERROR);
+        assert!(err.message.contains("in progress"));
+        live.evt_tx.send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() }).unwrap();
+        live.wait(|m| m.id == Some(RpcId::Num(2)));
+        live.close();
     }
 
     #[test]
     fn cancel_notification_forwards_to_the_runtime() {
-        let input = [
-            line(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
-                "params":{"cwd":"/tmp","mcpServers":[]}})),
-            line(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
-                "params":{"sessionId":"session-1","prompt":[{"type":"text","text":"go"}]}})),
-            line(serde_json::json!({"jsonrpc":"2.0","method":"session/cancel",
-                "params":{"sessionId":"session-1"}})),
-        ]
-        .concat();
-        let (out, cmds) = drive(&input, vec![AgentEvent::TurnComplete { turn_id: 1, stats: stats() }]);
-        assert!(cmds.iter().any(|c| matches!(c, AgentCommand::Cancel)));
-        let resp = out.iter().find(|m| m.id == Some(RpcId::Num(2))).unwrap();
-        assert_eq!(resp.result.as_ref().unwrap()["stopReason"], "cancelled");
+        let live = Live::start();
+        let session = open_session(&live);
+        prompt(&live, 2, &session, "go");
+        let _ = live.cmd();
+        live.send(serde_json::json!({"jsonrpc":"2.0","method":"session/cancel",
+            "params":{"sessionId": session}}));
+        assert!(matches!(live.cmd(), AgentCommand::Cancel));
+        live.evt_tx.send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() }).unwrap();
+        let resp = live.wait(|m| m.id == Some(RpcId::Num(2)));
+        assert_eq!(resp.result.unwrap()["stopReason"], "cancelled");
+        live.close();
     }
 
     #[test]
     fn unknown_method_is_method_not_found() {
-        let input = line(serde_json::json!({"jsonrpc":"2.0","id":9,"method":"nope"}));
-        let (out, _) = drive(&input, vec![]);
-        assert_eq!(out[0].error.as_ref().unwrap().code, acp::error_codes::METHOD_NOT_FOUND);
+        let live = Live::start();
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":9,"method":"nope"}));
+        let resp = live.wait(|m| m.id == Some(RpcId::Num(9)));
+        assert_eq!(resp.error.unwrap().code, acp::error_codes::METHOD_NOT_FOUND);
+        live.close();
     }
 
     #[test]
-    fn pending_tool_call_asks_the_client_for_permission() {
-        let input = [
-            line(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
-                "params":{"cwd":"/tmp","mcpServers":[]}})),
-            line(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
-                "params":{"sessionId":"session-1","prompt":[{"type":"text","text":"write"}]}})),
-        ]
-        .concat();
-        let events = vec![
-            AgentEvent::ToolCall {
-                turn_id: 1,
-                call_id: "c1".into(),
-                name: "write_file".into(),
-                arguments: "{}".into(),
-            },
-            AgentEvent::TurnComplete { turn_id: 1, stats: stats() },
-        ];
-        let (out, _cmds) = drive(&input, events);
-        let tool_update = out
-            .iter()
-            .find(|m| {
-                m.method.as_deref() == Some("session/update")
-                    && m.params.as_ref().unwrap()["update"]["sessionUpdate"] == "tool_call"
-            })
-            .expect("tool_call update");
-        assert_eq!(tool_update.params.as_ref().unwrap()["update"]["status"], "pending");
-        let perm = out
-            .iter()
-            .find(|m| m.method.as_deref() == Some("session/request_permission"))
-            .expect("permission request");
-        assert_eq!(perm.params.as_ref().unwrap()["options"].as_array().unwrap().len(), 3);
-    }
-
-    /// Reader backed by a channel so a test can inject lines while the
-    /// server runs.
-    struct ChannelReader(std::sync::mpsc::Receiver<Vec<u8>>, Vec<u8>);
-
-    impl Read for ChannelReader {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.1.is_empty() {
-                match self.0.recv() {
-                    Ok(chunk) => self.1 = chunk,
-                    Err(_) => return Ok(0),
-                }
-            }
-            let n = self.1.len().min(buf.len());
-            buf[..n].copy_from_slice(&self.1[..n]);
-            self.1.drain(..n);
-            Ok(n)
-        }
-    }
-
-    #[test]
-    fn permission_response_maps_to_a_tool_decision() {
-        let (in_tx, in_rx) = std::sync::mpsc::channel();
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
-        let out = Arc::new(Mutex::new(Vec::new()));
-        let writer = SharedWriter(out.clone());
-        let handle = std::thread::spawn(move || {
-            run_acp(ChannelReader(in_rx, Vec::new()), writer, cmd_tx, evt_rx)
-        });
-        let send = |v: serde_json::Value| {
-            in_tx.send(format!("{v}\n").into_bytes()).unwrap();
-        };
-        send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
-            "params":{"cwd":"/tmp","mcpServers":[]}}));
-        send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
-            "params":{"sessionId":"session-1","prompt":[{"type":"text","text":"write"}]}}));
-        assert!(matches!(cmd_rx.recv().unwrap(), AgentCommand::SetSandboxRoot { .. }));
-        assert!(matches!(cmd_rx.recv().unwrap(), AgentCommand::Generate { .. }));
-        evt_tx
+    fn tool_call_asks_for_permission_and_the_answer_becomes_a_decision() {
+        let live = Live::start();
+        let session = open_session(&live);
+        prompt(&live, 2, &session, "write");
+        let _ = live.cmd();
+        live.evt_tx
             .send(AgentEvent::ToolCall {
                 turn_id: 1,
                 call_id: "c1".into(),
@@ -795,34 +1146,69 @@ mod tests {
                 arguments: "{}".into(),
             })
             .unwrap();
-        let perm_id = {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
-                if let Some(m) = text
-                    .lines()
-                    .filter_map(|l| serde_json::from_str::<RpcMessage>(l).ok())
-                    .find(|m| m.method.as_deref() == Some("session/request_permission"))
-                {
-                    break m.id.unwrap();
-                }
-                assert!(std::time::Instant::now() < deadline, "no permission request");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
-        send(serde_json::json!({"jsonrpc":"2.0","id":perm_id,
+        let tool_update = live.wait_update("tool_call");
+        assert_eq!(tool_update.params.unwrap()["update"]["status"], "pending");
+        let perm = live.wait(|m| m.method.as_deref() == Some("session/request_permission"));
+        assert_eq!(perm.params.as_ref().unwrap()["options"].as_array().unwrap().len(), 3);
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":perm.id,
             "result":{"outcome":{"outcome":"selected","optionId":"allow_always"}}}));
-        match cmd_rx.recv().unwrap() {
+        match live.cmd() {
             AgentCommand::ToolDecision { call_id, decision, .. } => {
                 assert_eq!(call_id, "c1");
                 assert_eq!(decision, ToolDecision::AllowAlways);
             }
             other => panic!("expected ToolDecision, got {other:?}"),
         }
-        evt_tx
-            .send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() })
-            .unwrap();
-        drop(in_tx); // EOF: the loop exits once the turn is done.
-        handle.join().unwrap().unwrap();
+        live.evt_tx.send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() }).unwrap();
+        live.wait(|m| m.id == Some(RpcId::Num(2)));
+        live.close();
+    }
+
+    #[test]
+    fn session_save_list_and_load_round_trip() {
+        let _guard = crate::tui::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
+
+        let live = Live::start();
+        let session = open_session(&live);
+        prompt(&live, 2, &session, "remember me");
+        let _ = live.cmd();
+        live.evt_tx.send(AgentEvent::Token { turn_id: 1, text: "saved answer".into() }).unwrap();
+        live.evt_tx.send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() }).unwrap();
+        live.wait(|m| m.id == Some(RpcId::Num(2)));
+        live.close();
+
+        let live = Live::start();
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/list","params":{}}));
+        let listed = live.wait(|m| m.id == Some(RpcId::Num(1))).result.unwrap();
+        let entries = listed["sessions"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["sessionId"] == session.as_str()),
+            "saved session must be listed: {entries:?}");
+
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/load",
+            "params":{"sessionId":session,"cwd":"/tmp","mcpServers":[]}}));
+        let loaded = live.wait(|m| m.id == Some(RpcId::Num(2))).result.unwrap();
+        assert!(loaded["configOptions"].is_array());
+        let replay = live.wait_update("agent_message_chunk");
+        assert_eq!(replay.params.unwrap()["update"]["content"]["text"], "saved answer");
+        live.close();
+
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+    }
+
+    #[test]
+    fn set_config_option_loads_the_model() {
+        let live = Live::start();
+        let session = open_session(&live);
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/set_config_option",
+            "params":{"sessionId":session,"configId":"model","value":"some-model"}}));
+        let resp = live.wait(|m| m.id == Some(RpcId::Num(2))).result.unwrap();
+        assert!(resp["configOptions"].is_array());
+        match live.cmd() {
+            AgentCommand::LoadModel { name } => assert_eq!(name, "some-model"),
+            other => panic!("expected LoadModel, got {other:?}"),
+        }
+        live.close();
     }
 }
