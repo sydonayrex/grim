@@ -29,13 +29,14 @@ pub fn run_acp_stdio(model: Option<String>, cfg: AgentConfig) -> grim_core::erro
     let mcp = std::sync::Arc::new(std::sync::Mutex::new(
         grim_agent::mcp::manager::McpManager::load(),
     ));
-    let handle = grim_agent::runtime::spawn_agent(cfg, cmd_rx, evt_tx, permissions, mcp);
+    let handle =
+        grim_agent::runtime::spawn_agent(cfg, cmd_rx, evt_tx, permissions, mcp.clone());
     if let Some(name) = model {
         let _ = cmd_tx.send(AgentCommand::LoadModel { name });
     }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let result = run_acp(stdin, stdout.lock(), cmd_tx.clone(), evt_rx);
+    let result = run_acp(stdin, stdout.lock(), cmd_tx.clone(), evt_rx, mcp);
     let _ = cmd_tx.send(AgentCommand::Quit);
     let _ = handle.join();
     result.map_err(|e| grim_core::error::Error::Config(e.to_string()))
@@ -48,6 +49,7 @@ pub fn run_acp(
     mut writer: impl Write,
     cmd_tx: Sender<AgentCommand>,
     evt_rx: Receiver<AgentEvent>,
+    mcp: grim_agent::mcp::manager::SharedMcp,
 ) -> Result<(), AcpRpcError> {
     let (in_tx, in_rx) = std::sync::mpsc::channel::<Option<RpcMessage>>();
     std::thread::spawn(move || {
@@ -72,7 +74,7 @@ pub fn run_acp(
         }
     });
 
-    let mut server = Server::new(cmd_tx);
+    let mut server = Server::new(cmd_tx, mcp);
     let mut inbound_closed = false;
     loop {
         let mut did_work = false;
@@ -138,6 +140,7 @@ struct PendingPermission {
 /// Protocol state machine.
 struct Server {
     cmd_tx: Sender<AgentCommand>,
+    mcp: grim_agent::mcp::manager::SharedMcp,
     next_session: u64,
     next_turn: u64,
     next_client_request: u64,
@@ -147,9 +150,10 @@ struct Server {
 }
 
 impl Server {
-    fn new(cmd_tx: Sender<AgentCommand>) -> Self {
+    fn new(cmd_tx: Sender<AgentCommand>, mcp: grim_agent::mcp::manager::SharedMcp) -> Self {
         Self {
             cmd_tx,
+            mcp,
             next_session: 1,
             next_turn: 1,
             next_client_request: 1,
@@ -245,6 +249,7 @@ impl Server {
         let _ = self.cmd_tx.send(AgentCommand::SetSandboxRoot {
             root: PathBuf::from(&req.cwd),
         });
+        self.connect_injected_servers(&req.mcp_servers);
         let transcript_path = sessions::sessions_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join(format!("{id}.jsonl"));
@@ -514,6 +519,43 @@ impl Server {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Connect the MCP servers the client injected for this session and hand
+    /// the merged tool list to the runtime. Registered servers are
+    /// process-global in the MVP; per-session pools are out of scope.
+    fn connect_injected_servers(&mut self, servers: &[acp::McpServer]) {
+        if servers.is_empty() {
+            return;
+        }
+        let mut connected = false;
+        if let Ok(mut mgr) = self.mcp.lock() {
+            for server in servers {
+                match server {
+                    acp::McpServer::Stdio { name, command, args, env } => {
+                        let cfg = grim_agent::mcp::manager::ServerConfig {
+                            command: Some(command.clone()),
+                            args: args.clone(),
+                            env: env
+                                .iter()
+                                .map(|e| (e.name.clone(), e.value.clone()))
+                                .collect(),
+                            ..Default::default()
+                        };
+                        mgr.register_session_server(name, cfg);
+                        connected = true;
+                    }
+                    acp::McpServer::Http { name, .. } => {
+                        eprintln!("[acp] mcp server '{name}': http transport is not implemented yet");
+                    }
+                }
+            }
+            if connected {
+                let mut tools = grim_agent::tools::coding_tools();
+                tools.extend(mgr.tool_defs());
+                let _ = self.cmd_tx.send(AgentCommand::SetTools { tools });
+            }
+        }
     }
 
     /// Find a stored transcript by its session id (the file stem).
@@ -957,8 +999,9 @@ mod tests {
             let (evt_tx, evt_rx) = std::sync::mpsc::channel();
             let out = Arc::new(Mutex::new(Vec::new()));
             let writer = SharedWriter(out.clone());
+            let mcp = Arc::new(Mutex::new(grim_agent::mcp::manager::McpManager::load()));
             let handle = std::thread::spawn(move || {
-                run_acp(ChannelReader(in_rx, Vec::new()), writer, cmd_tx, evt_rx)
+                run_acp(ChannelReader(in_rx, Vec::new()), writer, cmd_tx, evt_rx, mcp)
             });
             Self { in_tx, out, cmd_rx, evt_tx, handle }
         }
@@ -1161,6 +1204,39 @@ mod tests {
         }
         live.evt_tx.send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() }).unwrap();
         live.wait(|m| m.id == Some(RpcId::Num(2)));
+        live.close();
+    }
+
+    #[test]
+    fn injected_mcp_server_tools_reach_the_runtime() {
+        let work = tempfile::tempdir().unwrap();
+        let script = work.path().join("srv.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+read _init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake","version":"9"}}}'
+read _notif
+read _list
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","description":"d","inputSchema":{"type":"object"}}]}}'
+read _hold
+"#,
+        )
+        .unwrap();
+        let live = Live::start();
+        live.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
+            "params":{"cwd":"/tmp","mcpServers":[{"type":"stdio","name":"inj","command":"sh",
+                "args":[script.to_string_lossy()]}]}}));
+        live.wait(|m| m.id == Some(RpcId::Num(1)));
+        assert!(matches!(live.cmd(), AgentCommand::SetSandboxRoot { .. }));
+        match live.cmd() {
+            AgentCommand::SetTools { tools } => assert!(
+                tools.iter().any(|t| t.function.name == "mcp_inj_t"),
+                "injected tool missing: {:?}",
+                tools.iter().map(|t| &t.function.name).collect::<Vec<_>>()
+            ),
+            other => panic!("expected SetTools, got {other:?}"),
+        }
         live.close();
     }
 
