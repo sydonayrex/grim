@@ -10,6 +10,7 @@
 pub mod checkpoints;
 pub mod compact;
 pub mod mcp;
+pub mod memory;
 pub mod paths;
 pub mod permissions;
 pub mod runtime;
