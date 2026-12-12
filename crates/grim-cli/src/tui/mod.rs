@@ -862,6 +862,11 @@ impl App {
             .map(|n| n.content.clone())
     }
 
+    /// Insert pasted text at the composer cursor.
+    pub fn handle_paste(&mut self, text: &str) {
+        self.composer.insert_text(text);
+    }
+
     fn handle_model_picker_key(&mut self, key: KeyEvent, selected: usize) {
         let models = grim_core::catalog::list_local_models();
         match key.code {
@@ -3853,12 +3858,16 @@ pub async fn cmd_tui(
     if mouse_capture {
         let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     }
+    // Bracketed paste: pasted text arrives as one event instead of
+    // thousands of key presses.
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
 
     // Panic hook: restore the terminal so the panic message lands in the terminal scrollback (and the redirected log file).
     // The stderr redirect above already captures all eprintln!
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
         let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         let _ = ratatui::restore();
         eprintln!(
@@ -3873,6 +3882,7 @@ pub async fn cmd_tui(
     // Restore the terminal before re-raising so the user's shell isn't left in raw mode.
     unsafe extern "C" fn fatal_signal_handler(sig: libc::c_int) {
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
         let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         let _ = ratatui::restore();
         eprintln!(
@@ -4012,6 +4022,10 @@ pub async fn cmd_tui(
                     app.handle_key(k);
                     scheduler.request_immediate();
                 }
+                crossterm::event::Event::Paste(text) => {
+                    app.handle_paste(&text);
+                    scheduler.request_immediate();
+                }
                 crossterm::event::Event::Mouse(m) => {
                     match m.kind {
                         MouseEventKind::Down(_) => {
@@ -4050,6 +4064,7 @@ pub async fn cmd_tui(
     if std::env::var("GRIM_MOUSE").as_deref() == Ok("1") {
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     }
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     Ok(())
 }
@@ -4130,6 +4145,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
         (dir, guard)
+    }
+
+    #[test]
+    fn paste_inserts_whole_text_including_escapes() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.handle_paste("a\nb\u{1b}c");
+        assert_eq!(app.composer.text(), "a\nb\u{1b}c");
     }
 
     #[test]
