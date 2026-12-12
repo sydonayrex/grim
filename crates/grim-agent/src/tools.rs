@@ -406,10 +406,16 @@ pub fn execute_tool(call: &ToolCallMsg, sandbox: &Sandbox) -> Result<String, Str
             let new = args["new_string"].as_str().ok_or("missing new_string")?;
             let full = sandbox.resolve(path)?;
             let existing = fs::read_to_string(&full).map_err(|e| format!("read error: {e}"))?;
-            if !existing.contains(old) {
-                return Err("old_string not found in file".to_string());
+            match existing.matches(old).count() {
+                0 => return Err("old_string not found in file".to_string()),
+                1 => {}
+                n => {
+                    return Err(format!(
+                        "old_string occurs {n} times; include more surrounding context to make it unique"
+                    ));
+                }
             }
-            let replaced = existing.replace(old, new);
+            let replaced = existing.replacen(old, new, 1);
             fs::write(&full, &replaced).map_err(|e| format!("write error: {e}"))?;
             Ok("edited".to_string())
         }
@@ -919,6 +925,28 @@ mod tests {
         assert!(capped.starts_with("aaa"));
         assert!(capped.ends_with("ccc"));
         assert!(capped.contains("bytes omitted"));
+    }
+
+    #[test]
+    fn edit_file_rejects_an_ambiguous_old_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = Sandbox::new(dir.path().to_path_buf());
+        let write = ToolCallMsg {
+            id: "1".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "a.txt", "content": "x x"}).to_string(),
+        };
+        execute_tool(&write, &sb).unwrap();
+        let edit = ToolCallMsg {
+            id: "2".into(),
+            name: "edit_file".into(),
+            arguments: serde_json::json!({"path": "a.txt", "old_string": "x", "new_string": "y"})
+                .to_string(),
+        };
+        let err = execute_tool(&edit, &sb).unwrap_err();
+        assert!(err.contains("occurs 2 times"), "{err}");
+        // The file is untouched.
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x x");
     }
 
     #[test]

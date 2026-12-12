@@ -865,6 +865,23 @@ impl App {
             .map(|n| n.content.clone())
     }
 
+    /// True while the slash-command popup is showing (starts with `/`, no space yet).
+    fn command_popup_visible(&self) -> bool {
+        let text = self.composer.text();
+        text.starts_with('/') && !text.contains(' ')
+    }
+
+    /// Move the command-popup selection, clamped to the filtered list.
+    fn move_completion(&mut self, delta: isize) {
+        let n = self.palette_filtered_commands().len();
+        if n == 0 {
+            self.selected_completion = 0;
+            return;
+        }
+        let cur = self.selected_completion.min(n - 1) as isize;
+        self.selected_completion = (cur + delta).clamp(0, n as isize - 1) as usize;
+    }
+
     /// Insert pasted text at the composer cursor.
     pub fn handle_paste(&mut self, text: &str) {
         self.composer.insert_text(text);
@@ -975,14 +992,18 @@ impl App {
                 self.scroll_offset = 0;
             }
             KeyCode::Up => {
-                if self.composer.text().is_empty() && !self.task_list.is_empty() {
+                if self.command_popup_visible() {
+                    self.move_completion(-1);
+                } else if self.composer.text().is_empty() && !self.task_list.is_empty() {
                     self.task_list.move_up();
                 } else {
                     self.composer.move_cursor_up();
                 }
             }
             KeyCode::Down => {
-                if self.composer.text().is_empty() && !self.task_list.is_empty() {
+                if self.command_popup_visible() {
+                    self.move_completion(1);
+                } else if self.composer.text().is_empty() && !self.task_list.is_empty() {
                     self.task_list.move_down();
                 } else {
                     self.composer.move_cursor_down();
@@ -1192,7 +1213,8 @@ impl App {
                     );
                     if !suggestions.is_empty() {
                         // Record frecency for the selected file.
-                        let selected = &suggestions[0];
+                        let selected = &suggestions
+                            [self.selected_completion.min(suggestions.len() - 1)];
                         self.frecency.record_open(&selected.value);
                         self.frecency.save();
                         crate::tui::file_complete::apply_file_completion(
@@ -1227,6 +1249,10 @@ impl App {
                         menu.set_filter(query);
                     }
                     if menu.filtered_len() > 0 {
+                        let sel = self.selected_completion.min(menu.filtered_len() - 1);
+                        for _ in 0..sel {
+                            menu.move_down();
+                        }
                         if let Some(item) = menu.selected() {
                             self.composer.set_text(&format!("/{} ", item.value));
                         }
@@ -3172,9 +3198,9 @@ fn ui(f: &mut Frame, app: &App) {
             menu.set_filter("");
         } else {
             menu.set_filter(query);
-            for _ in 0..(app.selected_completion % 6) {
-                menu.move_down();
-            }
+        }
+        for _ in 0..app.selected_completion.min(menu.filtered_len().saturating_sub(1)) {
+            menu.move_down();
         }
         let filtered_count = menu.filtered_len();
         if filtered_count > 0 {
@@ -4171,6 +4197,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
         (dir, guard)
+    }
+
+    #[test]
+    fn command_popup_selection_moves_and_completes() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.composer.set_text("/m");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        assert_eq!(app.selected_completion, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(app.composer.text(), "/mcp ");
+        // Up clamps at the top.
+        app.composer.set_text("/m");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        assert_eq!(app.selected_completion, 0);
     }
 
     #[test]
