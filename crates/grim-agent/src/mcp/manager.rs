@@ -3,8 +3,18 @@
 
 use crate::mcp::client::{McpClient, McpConnection};
 use crate::mcp::types::McpTool;
+use crate::runtime::AgentCommand;
 use std::collections::HashMap;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Backoff between connection attempts.
+pub const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 20_000;
 
@@ -51,6 +61,10 @@ pub struct McpManager {
     statuses: Vec<String>,
     /// Why `mcp.toml` could not be read, if it could not.
     config_error: Option<String>,
+    /// Where lifecycle status lines are pushed (the runtime's event channel).
+    event_tx: Option<Sender<crate::runtime::AgentEvent>>,
+    /// Where tool-list updates are pushed (the runtime's command channel).
+    cmd_tx: Option<Sender<AgentCommand>>,
 }
 
 pub type SharedMcp = Arc<Mutex<McpManager>>;
@@ -95,7 +109,27 @@ impl McpManager {
             tools: Vec::new(),
             statuses: Vec::new(),
             config_error,
+            event_tx: None,
+            cmd_tx: None,
         }
+    }
+
+    /// Route lifecycle updates: status lines go to the UI event channel,
+    /// tool-list refreshes to the runtime command channel.
+    pub fn set_lifecycle_senders(
+        &mut self,
+        cmd_tx: Sender<AgentCommand>,
+        evt_tx: Sender<crate::runtime::AgentEvent>,
+    ) {
+        self.cmd_tx = Some(cmd_tx);
+        self.event_tx = Some(evt_tx);
+    }
+
+    /// Built-in plus MCP tool definitions, as the runtime should see them.
+    pub fn merged_tools(&self) -> Vec<grim_format::ToolDef> {
+        let mut tools = crate::tools::coding_tools();
+        tools.extend(self.tool_defs());
+        tools
     }
 
     /// Spawn + initialize every enabled server and cache its tool list.
@@ -121,7 +155,85 @@ impl McpManager {
         self.statuses.clone()
     }
 
-    /// Register a server handed in at runtime (e.g. by an ACP `session/new`)
+    /// Connect every enabled server on background threads so the UI never
+    /// blocks. Results are pushed to the event sender (when set) as tool-list
+    /// updates and status lines.
+    pub fn connect_all_async(shared: &SharedMcp) {
+        Self::connect_all_async_with(shared, &RETRY_DELAYS);
+    }
+
+    /// [`Self::connect_all_async`] with explicit backoff (tests use tiny delays).
+    pub fn connect_all_async_with(shared: &SharedMcp, delays: &[Duration]) {
+        let servers = match shared.lock() {
+            Ok(m) => m.config.servers.clone(),
+            Err(e) => e.into_inner().config.servers.clone(),
+        };
+        for (name, cfg) in servers {
+            if !cfg.enabled {
+                continue;
+            }
+            let shared = shared.clone();
+            let delays = delays.to_vec();
+            std::thread::spawn(move || {
+                let mut last_line = String::new();
+                for (attempt, delay) in delays.iter().enumerate() {
+                    let (line, tools) = {
+                        let mut mgr = match shared.lock() {
+                            Ok(m) => m,
+                            Err(e) => e.into_inner(),
+                        };
+                        match mgr.connect_one(&name, &cfg) {
+                            Some(line) => {
+                                let ok = !line.contains("FAILED");
+                                mgr.statuses.push(line.clone());
+                                let tools = ok.then(|| mgr.merged_tools());
+                                (line, tools)
+                            }
+                            None => (String::new(), None),
+                        }
+                    };
+                    last_line = line.clone();
+                    if let Some(tools) = tools {
+                        let (cmd_tx, evt_tx) = match shared.lock() {
+                            Ok(mgr) => (mgr.cmd_tx.clone(), mgr.event_tx.clone()),
+                            Err(e) => {
+                                let mgr = e.into_inner();
+                                (mgr.cmd_tx.clone(), mgr.event_tx.clone())
+                            }
+                        };
+                        if let Some(tx) = cmd_tx {
+                            let _ = tx.send(AgentCommand::SetTools { tools });
+                        }
+                        if let Some(tx) = evt_tx {
+                            let _ = tx.send(crate::runtime::AgentEvent::McpStatus {
+                                line: line.clone(),
+                            });
+                        }
+                        return;
+                    }
+                    if attempt + 1 < delays.len() {
+                        std::thread::sleep(*delay);
+                    }
+                }
+                if !last_line.is_empty() {
+                    let evt_tx = shared
+                        .lock()
+                        .ok()
+                        .and_then(|mgr| mgr.event_tx.clone());
+                    match evt_tx {
+                        Some(tx) => {
+                            let _ = tx.send(crate::runtime::AgentEvent::McpStatus {
+                                line: last_line,
+                            });
+                        }
+                        None => eprintln!("[mcp] {last_line}"),
+                    }
+                }
+            });
+        }
+    }
+
+    /// Register a server handed in at runtime (e.g. an ACP `session/new`)
     /// and connect it immediately. Its tools join the shared tool list.
     pub fn register_session_server(&mut self, name: &str, cfg: ServerConfig) {
         self.config.servers.insert(name.to_string(), cfg.clone());
@@ -403,6 +515,78 @@ read _hold
         assert_eq!(expand_env("plain").unwrap(), "plain");
         assert!(expand_env("${GRIM_TEST_MISSING_9X}").is_err());
         unsafe { std::env::remove_var("GRIM_TEST_TOKEN") };
+    }
+
+    #[test]
+    fn async_connect_pushes_the_tool_list_and_status() {
+        let _guard = crate::paths::env_lock();
+        let work = tempfile::tempdir().unwrap();
+        let script = fake_server(work.path(), None);
+        let _cfg = config_home(&format!(
+            "[servers.s]\ncommand = \"sh\"\nargs = [\"{script}\"]\n"
+        ));
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+        let shared: SharedMcp = Arc::new(Mutex::new(McpManager::load()));
+        {
+            let mut m = shared.lock().unwrap();
+            m.set_lifecycle_senders(cmd_tx, evt_tx);
+        }
+        McpManager::connect_all_async_with(&shared, &[Duration::from_millis(1)]);
+        match cmd_rx.recv_timeout(Duration::from_secs(10)).expect("SetTools") {
+            AgentCommand::SetTools { tools } => assert!(
+                tools.iter().any(|t| t.function.name == "mcp_s_t"),
+                "{:?}",
+                tools.iter().map(|t| &t.function.name).collect::<Vec<_>>()
+            ),
+            other => panic!("expected SetTools, got {other:?}"),
+        }
+        match evt_rx.recv_timeout(Duration::from_secs(10)).expect("status") {
+            crate::runtime::AgentEvent::McpStatus { line } => {
+                assert!(line.contains("connected"), "{line}")
+            }
+            other => panic!("expected McpStatus, got {other:?}"),
+        }
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+    }
+
+    #[test]
+    fn async_connect_retries_then_gives_up_after_the_configured_attempts() {
+        let _guard = crate::paths::env_lock();
+        let work = tempfile::tempdir().unwrap();
+        let script = work.path().join("fail.sh");
+        let counter = work.path().join("count");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nn=$(cat {} 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > {}\nexit 1\n",
+                counter.display(),
+                counter.display()
+            ),
+        )
+        .unwrap();
+        let _cfg = config_home(&format!(
+            "[servers.s]\ncommand = \"sh\"\nargs = [\"{}\"]\n",
+            script.display()
+        ));
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+        let shared: SharedMcp = Arc::new(Mutex::new(McpManager::load()));
+        {
+            let mut m = shared.lock().unwrap();
+            m.set_lifecycle_senders(cmd_tx, evt_tx);
+        }
+        McpManager::connect_all_async_with(&shared, &[Duration::from_millis(1); 3]);
+        match evt_rx.recv_timeout(Duration::from_secs(10)).expect("status") {
+            crate::runtime::AgentEvent::McpStatus { line } => {
+                assert!(line.contains("FAILED"), "{line}")
+            }
+            other => panic!("expected McpStatus, got {other:?}"),
+        }
+        // Exactly three attempts: not two, not four.
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "3");
+        assert!(cmd_rx.try_recv().is_err());
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
     }
 
     #[test]
