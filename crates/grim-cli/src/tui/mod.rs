@@ -323,6 +323,8 @@ pub struct App {
     pub skills: Vec<crate::tui::skills::Skill>,
     /// Name of the currently active skill (body injected into system prompt).
     pub active_skill_name: Option<String>,
+    /// The user's own system prompt (/system), kept across skill changes.
+    pub base_system_prompt: Option<String>,
     /// Project directory set by /project or /cd; defaults to current_dir.
     pub project_dir: PathBuf,
     /// Current thinking/reasoning effort level.
@@ -402,6 +404,7 @@ impl App {
             frame_count: 0,
             skills,
             active_skill_name: None,
+            base_system_prompt: None,
             project_dir: project_dir.clone(),
             thinking_level: grim_core::sampler::ThinkingLevel::Default,
             plan_mode: false,
@@ -1560,11 +1563,11 @@ impl App {
         match crate::tui::skills::load_skill_body(skill) {
             Ok(body) => {
                 let body = body.trim().to_string();
-                // Build a system prompt that wraps the skill body.
-                let injected = if let Some(existing) = &self.system_prompt {
-                    format!("{existing}\n\n# Skill: {}\n{body}", skill.name)
-                } else {
-                    format!("# Skill: {}\n{}", skill.name, body)
+                // Build from the user's base prompt so activating a second
+                // skill replaces the first instead of stacking.
+                let injected = match &self.base_system_prompt {
+                    Some(base) => format!("{base}\n\n# Skill: {}\n{body}", skill.name),
+                    None => format!("# Skill: {}\n{body}", skill.name),
                 };
                 self.system_prompt = Some(injected.clone());
                 // Inject or replace the system message at the head of the conversation.
@@ -1789,6 +1792,7 @@ impl App {
             }
             SlashCommand::System(Some(prompt)) => {
                 self.system_prompt = Some(prompt.clone());
+                self.base_system_prompt = Some(prompt.clone());
                 // Prepend or replace system message at head of conversation
                 if let Some(first) = self.messages.first_mut() {
                     if first.role == "system" {
@@ -1893,13 +1897,30 @@ impl App {
             SlashCommand::Skill(Some(name)) => {
                 let name = name.trim();
                 if name.eq_ignore_ascii_case("off") || name.eq_ignore_ascii_case("clear") {
-                    // Deactivate the current skill.
+                    // Deactivate the current skill, restoring the user's own
+                    // system prompt instead of deleting it.
                     if self.active_skill_name.take().is_some() {
-                        // Remove the system message so the skill body is no longer injected.
-                        if let Some(pos) = self.messages.iter().position(|m| m.role == "system") {
-                            self.messages.remove(pos);
+                        self.system_prompt = self.base_system_prompt.clone();
+                        let pos = self.messages.iter().position(|m| m.role == "system");
+                        match (&self.base_system_prompt, pos) {
+                            (Some(base), Some(pos)) => {
+                                self.messages[pos].content = base.clone();
+                            }
+                            (Some(base), None) => self.messages.insert(
+                                0,
+                                grim_format::ChatMessage {
+                                    role: "system".to_string(),
+                                    content: base.clone(),
+                                    tool_calls: None,
+                                    tool_call_id: None,
+                                    name: None,
+                                },
+                            ),
+                            (None, Some(pos)) => {
+                                self.messages.remove(pos);
+                            }
+                            (None, None) => {}
                         }
-                        self.system_prompt = None;
                         self.transcript.push_system("skill deactivated".into());
                         self.show_toast(Toast::info("Skill deactivated"));
                     } else {
@@ -4158,6 +4179,29 @@ mod tests {
         let mut app = App::new(tx);
         app.handle_paste("a\nb\u{1b}c");
         assert_eq!(app.composer.text(), "a\nb\u{1b}c");
+    }
+
+    #[test]
+    fn skill_deactivation_keeps_the_user_system_prompt() {
+        let (_dir, _guard) = isolated_data_dir();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        let skill_dir = tempfile::tempdir().unwrap();
+        let skill_path = skill_dir.path().join("SKILL.md");
+        std::fs::write(&skill_path, "Demo body\n").unwrap();
+        app.skills.push(crate::tui::skills::Skill {
+            id: "demo".into(),
+            name: "Demo".into(),
+            description: String::new(),
+            path: skill_path,
+        });
+        app.submit_chat("/system be terse");
+        app.activate_skill("demo");
+        assert!(app.messages[0].content.contains("be terse"));
+        assert!(app.messages[0].content.contains("# Skill: Demo"));
+        app.submit_chat("/skill off");
+        assert_eq!(app.messages[0].content, "be terse");
+        assert_eq!(app.system_prompt.as_deref(), Some("be terse"));
     }
 
     #[test]
