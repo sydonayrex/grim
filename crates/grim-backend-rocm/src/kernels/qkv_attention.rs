@@ -5433,7 +5433,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
     constexpr int HD = 256;
     constexpr int HEAD_BYTES = 288; // (256 / 32) * 36
     constexpr int JT = 4;
-    constexpr int MAX_Q_PER_WAVE = 3; // exact for q_per_kv=6, seq_len<=2 (12/4=3) -> 48 VGPRs, zero spill; raising to 5 regressed M=1/M=2 (measured 2026-12-08)
+    constexpr int MAX_Q_PER_WAVE = 3; // 24 slots over 8 waves: one CTA covers q_per_kv=6 up to seq_len=4. Raising to 5 regressed M=1/M=2 (measured 2026-12-08); the wave count does not change per-thread registers.
 
     const int split_id = blockIdx.x;
     const int kv_head = blockIdx.y;
@@ -5459,7 +5459,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
     int q_hi[MAX_Q_PER_WAVE];
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
+        const int qi = blockIdx.z * (8 * MAX_Q_PER_WAVE) + wave + m * 8;
         rmax[m] = -1e30f;
         rsum[m] = 0.0f;
         if (qi < n_q) {
@@ -5535,7 +5535,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
 
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
+        const int qi = blockIdx.z * (8 * MAX_Q_PER_WAVE) + wave + m * 8;
         if (qi >= n_q) continue;
         const int qr = qi / q_per_kv;
         const int h = kv_head * q_per_kv + (qi % q_per_kv);
@@ -13909,6 +13909,10 @@ pub fn launch_qkv_attention_dev_batch_k8v4(
     let (mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr) = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?
         .ok_or_else(|| crate::Error::Backend("k8v4_gqa_splitk: scratch alloc failed".into()))?;
 
+    // grid.z tiles the query rows in 12-slot CTAs (MAX_Q_PER_WAVE=3 x 4 waves).
+    // It was hardcoded to 1, so every row past the first 12 was silently dropped.
+    let q_tiles = (((num_heads as usize) * (seq_len as usize)) / (num_kv_heads.max(1) as usize))
+        .div_ceil(12) as u32;
     let pct = sparse_decode_pct();
     if pct > 0 && head_dim == 256 {
         let max_ctx = std::env::var("GRIM_KV_CACHE_LEN")
@@ -13964,7 +13968,7 @@ pub fn launch_qkv_attention_dev_batch_k8v4(
         )?;
         dev.launch_compute_kernel(
             "grim_qkv_attention_dev_k8v4_gqa_splitk_sparse",
-            crate::HipDim3::new(split_k as u32, num_kv_heads, 1),
+            crate::HipDim3::new(split_k as u32, num_kv_heads, q_tiles),
             crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr), arg(&mut bids_ptr), arg(&mut kkeep_ptr),
@@ -13976,7 +13980,7 @@ pub fn launch_qkv_attention_dev_batch_k8v4(
     } else {
         dev.launch_compute_kernel(
             "grim_qkv_attention_dev_k8v4_gqa_splitk",
-            crate::HipDim3::new(split_k as u32, num_kv_heads, 1),
+            crate::HipDim3::new(split_k as u32, num_kv_heads, q_tiles),
             crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr),
@@ -14274,10 +14278,10 @@ pub fn launch_qkv_attention_dev_batch_q81(
                 crate::HipDim3::new(
                     split_k as u32,
                     nkv as u32,
-                    (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(4 * 3))
+                    (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(8 * 3))
                         .max(1) as u32,
                 ),
-                crate::HipDim3::new(128, 1, 1),
+                crate::HipDim3::new(256, 1, 1),
                 &mut [
                     arg(&mut q_ptr),
                     arg(&mut k_ptr),
@@ -16377,12 +16381,13 @@ pub fn launch_qkv_attention_eager_q81_gqa_splitk(
         crate::HipDim3::new(
             SPLIT_K as u32,
             nkv as u32,
-            // grid.z tiles the query rows: MAX_Q_PER_WAVE=3 x 4 waves = 12 rows
-            // per CTA, so ceil(n_q/12) CTAs cover seq_len>2 without raising
-            // register pressure (raising it regressed M=1/M=2).
-            (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(4 * 3)).max(1) as u32,
+            // grid.z tiles the query rows: MAX_Q_PER_WAVE=3 x 8 waves = 24 rows
+            // per CTA, so one CTA covers q_per_kv=6 up to seq_len=4. The extra
+            // waves do not raise per-thread register pressure (that regressed
+            // M=1/M=2 when MAX_Q_PER_WAVE was raised).
+            (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(8 * 3)).max(1) as u32,
         ),
-        crate::HipDim3::new(128, 1, 1),
+        crate::HipDim3::new(256, 1, 1),
         &mut [
             arg(&mut q_p), arg(&mut k_p), arg(&mut v_p),
             arg(&mut p_out_ptr), arg(&mut p_max_ptr), arg(&mut p_sum_ptr),

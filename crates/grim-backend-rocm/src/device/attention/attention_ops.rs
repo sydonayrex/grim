@@ -2449,9 +2449,10 @@ impl RocmDevice {
         }
 
         let q81_gqa_splitk_ok = seq_len >= 1
-            // grid.z tiles the query rows (ceil(n_q/12) CTAs), so seq_len=3 is
-            // covered without raising MAX_Q_PER_WAVE.
-            && seq_len <= 3
+            // grid.z tiles the query rows in 12-row CTAs (MAX_Q_PER_WAVE * 4
+            // waves) and the split-K scratch is pre-sized for 8 rows, so every
+            // verify width up to 8 is covered; the graph path already allows 8.
+            && seq_len <= 8
             && kv_seq_len >= 64
             && head_dim == 256
             && num_kv_heads > 0
