@@ -1202,8 +1202,7 @@ impl App {
                 if let Some((start, prefix)) =
                     crate::tui::file_complete::extract_at_prefix(&text, cursor)
                 {
-                    let base =
-                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    let base = self.project_dir.clone();
                     let after_at = prefix.trim_start_matches('@');
                     let suggestions = crate::tui::file_complete::get_file_suggestions_ranked(
                         after_at,
@@ -3229,7 +3228,7 @@ fn ui(f: &mut Frame, app: &App) {
             crate::tui::file_complete::extract_at_prefix(&input_text, cursor)
         {
             let after_at = prefix.trim_start_matches('@');
-            let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let base = app.project_dir.clone();
             let suggestions = crate::tui::file_complete::get_file_suggestions_ranked(
                 after_at,
                 &base,
@@ -4197,6 +4196,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
         (dir, guard)
+    }
+
+    #[test]
+    fn file_completion_uses_the_project_dir() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("projonly.txt"), "x").unwrap();
+        app.set_project_dir(dir.path().to_path_buf());
+        app.composer.set_text("@proj");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(app.composer.text(), "projonly.txt");
     }
 
     #[test]
