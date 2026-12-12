@@ -441,6 +441,10 @@ impl App {
         self.project_dir = dir;
         self.sandbox_root = self.project_dir.clone();
         self.checkpoints = checkpoints::CheckpointStore::open(&self.project_dir);
+        // The worker keeps its own sandbox root and checkpoint store.
+        let _ = self.cmd_tx.send(AgentCommand::SetSandboxRoot {
+            root: self.project_dir.clone(),
+        });
     }
 
     /// Show a toast notification, replacing any existing one.
@@ -4196,6 +4200,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
         (dir, guard)
+    }
+
+    #[test]
+    fn project_dir_change_reaches_the_worker() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        let dir = tempfile::tempdir().unwrap();
+        app.set_project_dir(dir.path().to_path_buf());
+        match rx.try_recv().unwrap() {
+            AgentCommand::SetSandboxRoot { root } => assert_eq!(root, dir.path()),
+            other => panic!("expected SetSandboxRoot, got {other:?}"),
+        }
     }
 
     #[test]
