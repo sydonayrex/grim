@@ -3052,4 +3052,419 @@ extern "C" __global__ void grim_fused_madam_step(
 
     p[i] = param_val - lr * (step_val + weight_decay * param_val);
 }
+
+// ---------------------------------------------------------------------------
+// Recurrent state updates: KDA (gated delta rule), Mamba selective scan, RWKV.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float grim_silu_f(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float grim_softplus_f(float x) {
+    // exp(x) overflows well before ln_1p does; the tails are exact to f32.
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return expf(x);
+    return log1pf(expf(x));
+}
+
+// Block-wide sum of one value per thread. `s_red` holds one float per warp.
+// Requires blockDim.x to be a multiple of 32 and every thread to call it.
+__device__ __forceinline__ float grim_block_sum(float val, float* s_red) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, off);
+    if (lane == 0) s_red[warp] = val;
+    __syncthreads();
+    const int nwarps = (blockDim.x + 31) >> 5;
+    float total = (tid < nwarps) ? s_red[tid] : 0.0f;
+    if (warp == 0) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) total += __shfl_down_sync(0xFFFFFFFFu, total, off);
+        if (lane == 0) s_red[0] = total;
+    }
+    __syncthreads();
+    const float res = s_red[0];
+    __syncthreads();
+    return res;
+}
+
+// One (value head, state row) of the gated delta rule state update:
+// decay the row, apply the delta correction, accumulate q·S_new and return
+// the raw head output (before the 1/sqrt(head_dim) scale).
+__device__ __forceinline__ float grim_kda_row_update(
+    float* s_row, const float* nk, const float* nq,
+    float decay, float delta, int head_dim
+) {
+    float a = 0.0f;
+    for (int i = 0; i < head_dim; ++i) {
+        const float s = decay * s_row[i] + nk[i] * delta;
+        s_row[i] = s;
+        a += nq[i] * s;
+    }
+    return a;
+}
+
+// Head output tail: RMS over the head, the ssm_norm weight, then silu(z).
+__device__ __forceinline__ void grim_kda_head_norm_gate_dev(
+    const float* acc, const float* norm_weight, const float* z,
+    float* out, int h, int head_dim, float eps, int has_z
+) {
+    const float* acc_h = acc + (long long)h * head_dim;
+    float* out_h = out + (long long)h * head_dim;
+    const float* z_h = has_z ? z + (long long)h * head_dim : z;
+    float ss = 0.0f;
+    for (int i = 0; i < head_dim; ++i) ss += acc_h[i] * acc_h[i];
+    const float inv_rms = 1.0f / sqrtf(ss / (float)head_dim + eps);
+    for (int i = 0; i < head_dim; ++i) {
+        float g = 1.0f;
+        if (has_z) {
+            const float zv = z_h[i];
+            g = zv / (1.0f + expf(-zv));
+        }
+        out_h[i] = acc_h[i] * inv_rms * norm_weight[i] * g;
+    }
+}
+
+// Batched Gated DeltaNet (KDA) decode step over every value head of one
+// token. One thread per (value head, state row); the state is updated in
+// place and the raw per-row accumulator is written for the head-norm pass.
+// Stream layout is [q | k | v] per llama.cpp qwen35.cpp.
+extern "C" __global__ void grim_kda_gated_delta_rule_batched(
+    const float* conv_out, const float* alpha, const float* beta,
+    const float* dt_bias, const float* ssm_a,
+    float* S, float* acc, int num_v, int num_k, int head_dim, float eps
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_v * head_dim) return;
+    const int h = idx / head_dim;
+    const int j = idx - h * head_dim;
+    const int key_dim = num_k * head_dim;
+    const float* q_raw = conv_out + (h % num_k) * head_dim;
+    const float* k_raw = conv_out + key_dim + (h % num_k) * head_dim;
+    const float* v_raw = conv_out + 2 * key_dim + h * head_dim;
+
+    const float gate = grim_softplus_f(alpha[h] + dt_bias[h]) * ssm_a[h];
+    const float beta_val = 1.0f / (1.0f + expf(-beta[h]));
+    const float decay = expf(gate);
+
+    float kss = 0.0f, qss = 0.0f;
+    for (int i = 0; i < head_dim; ++i) {
+        const float kk = grim_silu_f(k_raw[i]);
+        const float qq = grim_silu_f(q_raw[i]);
+        kss += kk * kk;
+        qss += qq * qq;
+    }
+    const float kden = sqrtf(kss + eps);
+    const float qden = sqrtf(qss + eps);
+
+    float* s_row = S + ((long long)h * head_dim + j) * head_dim;
+    float pred = 0.0f;
+    for (int i = 0; i < head_dim; ++i) {
+        const float kk = (kden > 0.0f) ? grim_silu_f(k_raw[i]) / kden : grim_silu_f(k_raw[i]);
+        pred += kk * (decay * s_row[i]);
+    }
+    const float delta = beta_val * (grim_silu_f(v_raw[j]) - pred);
+
+    float a = 0.0f;
+    for (int i = 0; i < head_dim; ++i) {
+        const float kk = (kden > 0.0f) ? grim_silu_f(k_raw[i]) / kden : grim_silu_f(k_raw[i]);
+        const float qq = (qden > 0.0f) ? grim_silu_f(q_raw[i]) / qden : grim_silu_f(q_raw[i]);
+        const float s = decay * s_row[i] + kk * delta;
+        s_row[i] = s;
+        a += qq * s;
+    }
+    acc[idx] = a * rsqrtf((float)head_dim);
+}
+
+extern "C" __global__ void grim_kda_head_norm_gate(
+    const float* acc, const float* norm_weight, const float* z,
+    float* out, int num_v, int head_dim, float eps, int has_z
+) {
+    const int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= num_v) return;
+    grim_kda_head_norm_gate_dev(acc, norm_weight, z, out, h, head_dim, eps, has_z);
+}
+
+// KDA prefill scan: one block per value head, one thread per state row.
+// Token-serial in the block; every token runs the same delta-rule row update
+// as the decode kernel, so the result equals seq_len decode steps on the
+// same state. `blockDim.x` must be head_dim rounded up to a multiple of 32
+// and at most 1024.
+extern "C" __global__ void grim_kda_gated_delta_rule_scan(
+    const float* conv_out_seq, const float* alpha_seq, const float* beta_seq,
+    const float* dt_bias, const float* ssm_a, const float* norm_weight,
+    const float* z_seq, float* S, float* out_seq,
+    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z
+) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    const bool active = j < head_dim;
+
+    __shared__ float s_nk[1024];
+    __shared__ float s_nq[1024];
+    __shared__ float s_vv[1024];
+    __shared__ float s_red[32];
+
+    const int key_dim = num_k * head_dim;
+    const int value_dim = num_v * head_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+    float* s_row = active ? S + ((long long)h * head_dim + j) * head_dim : S;
+    const float rstd_d = rsqrtf((float)head_dim);
+
+    for (int t = 0; t < seq_len; ++t) {
+        const float* conv_tok = conv_out_seq + (long long)t * conv_dim;
+        const float* q_raw = conv_tok + (h % num_k) * head_dim;
+        const float* k_raw = conv_tok + key_dim + (h % num_k) * head_dim;
+        const float* v_raw = conv_tok + 2 * key_dim + h * head_dim;
+
+        const float kk = active ? grim_silu_f(k_raw[j]) : 0.0f;
+        const float qq = active ? grim_silu_f(q_raw[j]) : 0.0f;
+        const float vv = active ? grim_silu_f(v_raw[j]) : 0.0f;
+
+        const float alpha_t = alpha_seq[t * num_v + h];
+        const float beta_t = beta_seq[t * num_v + h];
+        const float gate = grim_softplus_f(alpha_t + dt_bias[h]) * ssm_a[h];
+        const float beta_val = 1.0f / (1.0f + expf(-beta_t));
+        const float decay = expf(gate);
+
+        const float kden = sqrtf(grim_block_sum(kk * kk, s_red) + eps);
+        const float qden = sqrtf(grim_block_sum(qq * qq, s_red) + eps);
+
+        if (active) {
+            s_nk[j] = (kden > 0.0f) ? kk / kden : kk;
+            s_nq[j] = (qden > 0.0f) ? qq / qden : qq;
+            s_vv[j] = vv;
+        }
+        __syncthreads();
+
+        float a_scaled = 0.0f;
+        if (active) {
+            float pred = 0.0f;
+            for (int i = 0; i < head_dim; ++i) pred += s_nk[i] * (decay * s_row[i]);
+            const float delta = beta_val * (s_vv[j] - pred);
+            a_scaled = grim_kda_row_update(s_row, s_nk, s_nq, decay, delta, head_dim) * rstd_d;
+        }
+
+        // RMS over the head's rows: sum of squares of the row outputs.
+        const float ss = grim_block_sum(a_scaled * a_scaled, s_red);
+        if (active) {
+            const float inv_rms = 1.0f / sqrtf(ss * rstd_d * rstd_d + eps);
+            float g = 1.0f;
+            if (has_z && z_seq) {
+                const float zv = z_seq[(long long)t * value_dim + h * head_dim + j];
+                g = zv / (1.0f + expf(-zv));
+            }
+            out_seq[(long long)t * value_dim + h * head_dim + j] =
+                a_scaled * inv_rms * norm_weight[j] * g;
+        }
+        // s_nk/s_nq/s_vv are rewritten next token.
+        __syncthreads();
+    }
+}
+
+// Single-step Mamba selective scan, one thread per (batch, d_inner) row.
+// The state row lives in dynamic shared memory while it is scanned: a
+// thread-private row indexed at runtime would otherwise spill to local
+// memory. `a` is used as given (the caller precomputes A = exp(a_log + 1)),
+// and the trait's `d` is both the dt bias and the D bypass, matching the
+// ROCm launcher.
+extern "C" __global__ void grim_selective_scan(
+    const float* a_log, const float* b_tensor, const float* c_tensor,
+    const float* d_tensor, const float* dt_tensor,
+    float* h_in_out, const float* x_tensor, float* y_data,
+    int batch, int d_inner, int d_state
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= batch * d_inner) return;
+    const int bi = idx / d_inner;
+    const int n = idx - bi * d_inner;
+
+    extern __shared__ float lds_h[];
+    float* my_h = lds_h + threadIdx.x * d_state;
+
+    float* h_row = h_in_out + (long long)idx * d_state;
+    for (int s = 0; s < d_state; ++s) my_h[s] = h_row[s];
+
+    const float* a_row = a_log + (long long)n * d_state;
+    const float* b_row = b_tensor + (long long)n * d_state;
+    const float c_n = c_tensor[n];
+    const float x_n = x_tensor[idx];
+    const float dt_n = dt_tensor[n];
+    float y = 0.0f;
+    for (int s = 0; s < d_state; ++s) {
+        const float h_new = a_row[s] * my_h[s] + dt_n * x_n * b_row[s];
+        my_h[s] = h_new;
+        y += c_n * h_new;
+    }
+    y += d_tensor[n] * x_n;
+
+    for (int s = 0; s < d_state; ++s) h_row[s] = my_h[s];
+    y_data[idx] = y;
+}
+
+// Headed single-step scan (Falcon-H1 / Mamba-2 decode): per-head decay and
+// dt, a shared B/C state vector, and a per-head bypass. State is
+// [d_inner, d_state] and is updated in place.
+extern "C" __global__ void grim_selective_scan_headed(
+    const float* x_tensor, const float* dt_tensor, const float* a_tensor,
+    const float* b_tensor, const float* c_tensor, const float* d_tensor,
+    float* h_in_out, float* y_data,
+    int n_heads, int d_state, int head_dim_ssm
+) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    const int d_inner = n_heads * head_dim_ssm;
+    if (n >= d_inner) return;
+    const int h = n / head_dim_ssm;
+    const float dt_h = dt_tensor[h];
+    const float decay = expf(dt_h * a_tensor[h]);
+
+    extern __shared__ float lds_hh[];
+    float* my_h = lds_hh + threadIdx.x * d_state;
+    float* h_row = h_in_out + (long long)n * d_state;
+    for (int s = 0; s < d_state; ++s) my_h[s] = h_row[s];
+
+    const float x_n = x_tensor[n];
+    float y = 0.0f;
+    for (int s = 0; s < d_state; ++s) {
+        const float h_new = decay * my_h[s] + b_tensor[s] * x_n * dt_h;
+        my_h[s] = h_new;
+        y += c_tensor[s] * h_new;
+    }
+    y += d_tensor[h] * x_n * dt_h;
+
+    for (int s = 0; s < d_state; ++s) h_row[s] = my_h[s];
+    y_data[n] = y;
+}
+
+// Single-step backward pass for the selective scan. The trait carries no C
+// or dt, so the adjoint is that of y[n] = D[n]*x[n] + x[n]*sum_s(b[n,s])
+// + sum_s(a[n,s]*h_prev[n,s]); it matches the CPU and ROCm kernels.
+extern "C" __global__ void grim_selective_scan_backward(
+    const float* a_log, const float* b_tensor, const float* d_tensor,
+    const float* d_y, const float* x_tensor,
+    float* d_x, float* d_h_prev,
+    int batch_index, int d_inner, int d_state
+) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= d_inner) return;
+    const float* a_row = a_log + (long long)n * d_state;
+    const float* b_row = b_tensor + (long long)n * d_state;
+    const int row = batch_index * d_inner + n;
+    const float d_val = d_tensor[n];
+    const float dy_n = d_y[row];
+
+    float d_x_val = d_val * dy_n;
+    float* d_h_prev_row = d_h_prev + (long long)row * d_state;
+    for (int s = 0; s < d_state; ++s) {
+        d_h_prev_row[s] = a_row[s] * dy_n;
+        d_x_val += b_row[s] * dy_n;
+    }
+    d_x[row] = d_x_val;
+}
+
+// RWKV time-mix: per (batch, channel) thread, recurrence over time.
+// state_t = w[d] * state_{t-1} + k * v;  out_t = state_t * sigmoid(g).
+// The *_len arguments preserve the fallback's behaviour for short buffers.
+extern "C" __global__ void grim_rwkv_time_mix(
+    const float* x, const float* w, const float* k, const float* v, const float* g,
+    float* out, int batch, int dim, int seq_len,
+    int w_len, int k_len, int v_len, int g_len
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= batch * dim) return;
+    const int b = idx / dim;
+    const int d = idx - b * dim;
+    const float w_val = (w_len > d) ? w[d] : 0.9f;
+    float state = 0.0f;
+    for (int t = 0; t < seq_len; ++t) {
+        const int off = (b * seq_len + t) * dim + d;
+        const float k_t = (k_len > off) ? k[off] : x[off];
+        const float v_t = (v_len > off) ? v[off] : x[off];
+        const float g_t = (g_len > off) ? g[off] : 1.0f;
+        state = w_val * state + k_t * v_t;
+        out[off] = state * (1.0f / (1.0f + expf(-g_t)));
+    }
+}
+
+// RWKV channel-mix: out = sigmoid(r) * relu(k)^2 * v, with the fallback's
+// behaviour for short buffers (k -> x, r -> 1, v -> x).
+extern "C" __global__ void grim_rwkv_channel_mix(
+    const float* x, const float* k, const float* r, const float* v,
+    float* out, int n, int k_len, int r_len, int v_len
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x_val = x[i];
+    const float k_val = (k_len > i) ? k[i] : x_val;
+    const float r_val = (r_len > i) ? r[i] : 1.0f;
+    const float v_val = (v_len > i) ? v[i] : x_val;
+    const float sig_r = 1.0f / (1.0f + expf(-r_val));
+    const float relu_k = fmaxf(k_val, 0.0f);
+    out[i] = sig_r * relu_k * relu_k * v_val;
+}
+
+// Standard delta rule decode (DeltaNet / SolarOpen2). One thread per
+// (head, value row i): S is [num_heads, d_v, d_k] row-major and updated in
+// place; out is [num_heads, d_v].
+extern "C" __global__ void grim_delta_rule_decode(
+    const float* q, const float* k, const float* v,
+    float* S_state, float* out,
+    int d_k, int d_v, int num_heads, float beta
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_heads * d_v) return;
+    const int head = idx / d_v;
+    const int i = idx - head * d_v;
+    const int state_base = head * d_k * d_v;
+    const int qk_base = head * d_k;
+    float* s_row = S_state + state_base + i * d_k;
+
+    float sk = 0.0f;
+    for (int j = 0; j < d_k; ++j) sk += s_row[j] * k[qk_base + j];
+    const float delta_v = beta * (v[head * d_v + i] - sk);
+    for (int j = 0; j < d_k; ++j) s_row[j] += delta_v * k[qk_base + j];
+
+    float acc = 0.0f;
+    for (int j = 0; j < d_k; ++j) acc += q[qk_base + j] * s_row[j];
+    out[head * d_v + i] = acc;
+}
+
+// RWKV-4 WKV recurrence, one thread per channel; (aa, bb, pp) updated in place.
+extern "C" __global__ void grim_rwkv_wkv_recurrence(
+    const float* k, const float* v, const float* r,
+    const float* time_first, const float* time_decay,
+    float* aa, float* bb, float* pp, float* out, int dim
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    const float ww = time_first[i] + k[i];
+    const float p = fmaxf(pp[i], k[i]);
+    const float e1 = expf(pp[i] - p);
+    const float e2 = expf(ww - p);
+    const float num = e1 * aa[i] + e2 * v[i];
+    const float den = e1 * bb[i] + e2;
+    const float sig_r = 1.0f / (1.0f + expf(-r[i]));
+    out[i] = sig_r * ((den != 0.0f) ? num / den : 0.0f);
+    aa[i] = num;
+    bb[i] = den;
+    pp[i] = p + time_decay[i];
+}
+
+// RWKV-4 channel-mix with token shift, one thread per channel.
+// ffn_xx holds the previous token and is updated in place.
+extern "C" __global__ void grim_rwkv_channel_mix_full(
+    const float* x, const float* mix_k, const float* mix_r,
+    float* ffn_xx, float* out, int dim
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    const float k_mix = mix_k[i] * x[i] + (1.0f - mix_k[i]) * ffn_xx[i];
+    const float r_mix = mix_r[i] * x[i] + (1.0f - mix_r[i]) * ffn_xx[i];
+    const float sig_r = 1.0f / (1.0f + expf(-r_mix));
+    out[i] = sig_r * fmaxf(k_mix, 0.0f);
+    ffn_xx[i] = x[i];
+}
 "#;

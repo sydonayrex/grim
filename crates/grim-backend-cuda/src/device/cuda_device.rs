@@ -354,9 +354,8 @@ impl CudaDevice {
     }
 
     /// Opts a kernel into more than the 48 KB default dynamic shared memory.
-    /// Exercised by `test_cuda_dynamic_shared_memory_over_48k`; LDS-heavy
-    /// kernels (selective scan) use it once ported.
-    #[allow(dead_code)]
+    /// Exercised by `test_cuda_dynamic_shared_memory_over_48k` and by the
+    /// LDS-heavy selective-scan launches.
     pub(crate) fn set_max_dynamic_shared_mem(&self, func: CUfunction, bytes: usize) -> Result<()> {
         // SAFETY: `func` was resolved from a loaded module; the attribute is a byte count.
         unsafe {
@@ -420,6 +419,51 @@ impl CudaDevice {
                 0,
                 self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
+                std::ptr::null_mut(),
+            );
+            if launch_res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    kid.name()
+                )));
+            }
+        }
+        Ok(Box::new(CudaHandle {
+            completed: Arc::new(Mutex::new(false)),
+        }))
+    }
+
+    /// Launches a registered kernel with an explicit grid/block and a dynamic
+    /// shared-memory request. Requests above the 48 KB static cap are opted in
+    /// through `cuFuncSetAttribute` first (CP-0.2), so LDS-heavy scan kernels
+    /// launch instead of failing with `CUDA_ERROR_INVALID_VALUE`.
+    pub(crate) fn launch_kernel_config(
+        &self,
+        kid: KernelId,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_bytes: usize,
+        args: &mut [*mut c_void],
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let func = self.resolve_kernel(kid)?;
+        if shared_bytes > 48 * 1024 {
+            self.set_max_dynamic_shared_mem(func, shared_bytes)?;
+        }
+        // SAFETY: `func` was resolved from a loaded module, `args` holds one
+        // pointer per kernel parameter in declaration order, and the
+        // grid/block/shared-memory geometry is the caller's launch contract.
+        unsafe {
+            let launch_res = cuLaunchKernel(
+                func,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                shared_bytes as u32,
+                self.stream(),
+                args.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
