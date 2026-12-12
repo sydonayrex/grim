@@ -277,6 +277,15 @@ smoke golden:  CAPTURED 2026-12-12 in a PTY (expect) after the attempt exposed t
 
 ## Milestone M1: Extract `grim-agent` (no behavior change)
 
+**Execution log 2026-12-12:** Task 1.1 landed as `3f0ca9f4` - the whole cluster moved in one
+commit (`git diff -M` shows renames; remaining hunks are import rewrites and the five runtime
+renames). Tests: grim-agent 49 + grim-cli 195 = 244 >= the 241 baseline, none lost. The scripted TUI
+smoke session is node-identical to the M0 golden (checkpoint ids normalized). `TaskStatus` moved to
+grim-agent with a `TaskStatusUi` trait left in the TUI for ratatui colors; `DiagnosticsSnapshot`
+and `acceptance_rate` moved to `types.rs`. Task 1.2 fixed three pre-existing clippy lints in the
+moved code (grim-agent is now clippy-clean with `--no-deps`); pre-existing clippy errors in
+`grim-cli/src/{distill,eval}.rs` are outside this plan's files and are left untouched.
+
 ### Task 1.1: Create the crate and move the harness cluster atomically
 
 **Files:**
