@@ -15,6 +15,11 @@ pub const cudaMemcpyHostToDevice: i32 = 1;
 pub const cudaMemcpyDeviceToHost: i32 = 2;
 #[allow(non_upper_case_globals)]
 pub const cudaMemcpyDeviceToDevice: i32 = 3;
+/// `cudaStreamNonBlocking`: the stream does not synchronize with the legacy
+/// default stream, so it can be put into capture mode without disturbing
+/// legacy-stream work on other threads.
+#[allow(non_upper_case_globals)]
+pub const cudaStreamNonBlocking: u32 = 1;
 
 pub const CUBLAS_STATUS_SUCCESS: i32 = 0;
 pub const CUBLAS_OP_N: i32 = 0;
@@ -107,6 +112,7 @@ unsafe extern "C" {
     ) -> i32;
 
     pub fn cudaStreamCreate(stream: *mut CUstream) -> i32;
+    pub fn cudaStreamCreateWithFlags(stream: *mut CUstream, flags: u32) -> i32;
     pub fn cudaStreamDestroy(stream: CUstream) -> i32;
     pub fn cudaStreamSynchronize(stream: CUstream) -> i32;
     pub fn cudaStreamBeginCapture(stream: CUstream, mode: i32) -> i32;

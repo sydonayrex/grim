@@ -26,6 +26,7 @@ use crate::device::handles::{
     cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::graph_capture::GraphCaptureManager;
 use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
@@ -67,9 +68,12 @@ pub struct CudaDevice {
     /// The owned stream every kernel launch, cuBLAS call and captured copy on
     /// this device is issued on. Shared across clones of the pooled device.
     pub(crate) stream: Arc<OwnedStream>,
+    /// Named graph capture sessions and their instantiated graphs, shared
+    /// across clones of the pooled device.
+    pub(crate) graph_capture: Arc<GraphCaptureManager>,
 }
 
-// SAFETY: `CudaDevice` contains `usize`, `CudaCaps`, `CudaAutotuner` (Mutex-guarded HashMap), `Arc<Mutex<Option<CublasHandle>>>` and `Arc<OwnedStream>`.
+// SAFETY: `CudaDevice` contains `usize`, `CudaCaps`, `CudaAutotuner` (Mutex-guarded HashMap), `Arc<Mutex<Option<CublasHandle>>>`, `Arc<OwnedStream>` and `Arc<GraphCaptureManager>`.
 // All fields are `Send + Sync` by construction; the CUDA driver serializes concurrent use.
 unsafe impl Send for CudaDevice {}
 unsafe impl Sync for CudaDevice {}
@@ -181,9 +185,47 @@ impl CudaDevice {
             autotuner,
             cublas_handle: Arc::new(Mutex::new(cublas_handle)),
             stream,
+            graph_capture: Arc::new(GraphCaptureManager::default()),
         };
         pool.insert(ordinal, dev.clone());
         Ok(dev)
+    }
+
+    /// Test-only: a device for `ordinal` whose stream is a private,
+    /// non-blocking `CUstream` instead of the pooled one.
+    ///
+    /// Stream capture applies to the whole stream, so a test that captures
+    /// must not share the pooled stream with tests running in parallel. A
+    /// non-blocking stream also stays out of the legacy default stream's
+    /// implicit synchronization, so concurrent synchronous copies elsewhere
+    /// are unaffected while capture is active.
+    #[cfg(test)]
+    pub(crate) fn with_private_stream(ordinal: usize) -> Result<Self> {
+        use crate::device::handles::{cudaStreamCreateWithFlags, cudaStreamNonBlocking};
+
+        let base = Self::new(ordinal)?;
+        let set_res = unsafe { cudaSetDevice(ordinal as i32) };
+        if set_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "cudaSetDevice failed for device {ordinal} (code {set_res})"
+            )));
+        }
+        let mut raw_stream: CUstream = std::ptr::null_mut();
+        let stream_res =
+            unsafe { cudaStreamCreateWithFlags(&mut raw_stream, cudaStreamNonBlocking) };
+        if stream_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "cudaStreamCreateWithFlags failed for device {ordinal} (code {stream_res})"
+            )));
+        }
+        Ok(Self {
+            ordinal,
+            caps: base.caps.clone(),
+            autotuner: base.autotuner.clone(),
+            cublas_handle: Arc::new(Mutex::new(None)),
+            stream: Arc::new(OwnedStream(raw_stream)),
+            graph_capture: Arc::new(GraphCaptureManager::default()),
+        })
     }
 
     pub fn caps(&self) -> &CudaCaps {

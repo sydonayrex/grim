@@ -4,8 +4,11 @@ use super::common::*;
 mod tests {
     use super::*;
     use crate::device::cuda_device::CudaDevice;
+    use crate::kernels::registry::KernelId;
     use grim_tensor::dtype::DType;
-    use grim_tensor::{CoreTensorOps, ElementwiseOps, FusionOps, MemoryOps, OptimizerOps, Shape};
+    use grim_tensor::{
+        CoreTensorOps, ElementwiseOps, FusionOps, GraphCaptureOps, MemoryOps, OptimizerOps, Shape,
+    };
 
     #[test]
     fn test_cuda_device_probe() {
@@ -155,6 +158,113 @@ mod tests {
             }
         }
         assert_close("cublas matmul under stream", &got, &expected, 1e-4);
+    }
+
+    /// Launch a rank-1 kernel `(a, b, out, n)` into an existing output buffer.
+    /// The function handle is passed in already resolved so a captured region
+    /// records only the kernel node, never JIT/module work.
+    fn launch_rank1_into(
+        dev: &CudaDevice,
+        func: crate::device::handles::CUfunction,
+        kid: KernelId,
+        a: &crate::memory::storage::CudaStorage,
+        b: &crate::memory::storage::CudaStorage,
+        out: &crate::memory::storage::CudaStorage,
+        n: usize,
+    ) {
+        let mut a_ptr = a.device_ptr.unwrap() as *mut std::ffi::c_void;
+        let mut b_ptr = b.device_ptr.unwrap() as *mut std::ffi::c_void;
+        let mut out_ptr = out.device_ptr.unwrap() as *mut std::ffi::c_void;
+        let mut n_i = n as i32;
+        let mut args = [
+            &mut a_ptr as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
+            &mut b_ptr as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
+            &mut out_ptr as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
+            &mut n_i as *mut i32 as *mut std::ffi::c_void,
+        ];
+        let block = 256usize;
+        let grid = n.div_ceil(block);
+        let res = unsafe {
+            crate::device::handles::cuLaunchKernel(
+                func,
+                grid as u32,
+                1,
+                1,
+                block as u32,
+                1,
+                1,
+                0,
+                dev.stream(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(res, 0, "cuLaunchKernel({}) failed: {res}", kid.name());
+    }
+
+    /// CP-9: capture a short rank-1 kernel chain on the device stream, replay
+    /// it twice, and require each replay to reproduce the eager chain's output.
+    /// The outputs are clobbered between replays, so matching values can only
+    /// come from the captured device work re-executing.
+    #[test]
+    fn test_cuda_graph_capture_replay_rank1_chain() {
+        let Some(base) = dequant_test_device() else {
+            return;
+        };
+        // Capture applies to the whole stream: use a private non-blocking
+        // stream so tests running in parallel on the pooled device stream are
+        // not recorded into this graph or rejected while capture is active.
+        let Ok(dev) = CudaDevice::with_private_stream(base.ordinal) else {
+            return;
+        };
+        let shape = Shape::new(vec![64]);
+        let n = shape.elem_count();
+        let a_data = pseudo_random(0x9e37, n);
+        let b_data = pseudo_random(0x79b9, n);
+        let a = dev.from_cpu(&a_data, &shape, DType::F32).unwrap();
+        let b = dev.from_cpu(&b_data, &shape, DType::F32).unwrap();
+
+        // Eager reference through the public ops; the graph records the same
+        // ADD -> MUL kernels.
+        let (sum, h) = dev.add(a.as_ref(), b.as_ref(), &shape).unwrap();
+        h.synchronize().unwrap();
+        let (prod, h) = dev.mul(sum.as_ref(), b.as_ref(), &shape).unwrap();
+        h.synchronize().unwrap();
+        let expected = prod.to_cpu_vec_f32().unwrap();
+
+        // The captured chain writes into pre-allocated buffers: cudaMalloc is
+        // not a stream-ordered operation and cannot run inside a capture.
+        let mid = dev.alloc_storage(&shape, DType::F32).unwrap();
+        let out = dev.alloc_storage(&shape, DType::F32).unwrap();
+        let a_s = as_cuda_storage(a.as_ref());
+        let b_s = as_cuda_storage(b.as_ref());
+        let mid_s = as_cuda_storage(mid.as_ref());
+        let out_s = as_cuda_storage(out.as_ref());
+
+        // Resolve the functions before capture: a module lookup is not a
+        // stream-ordered operation and would invalidate the capture.
+        let add_func = dev.resolve_kernel(KernelId::ADD).unwrap();
+        let mul_func = dev.resolve_kernel(KernelId::MUL).unwrap();
+
+        let key = "cp9_rank1_chain";
+        assert!(!dev.has_captured_graph(key));
+        assert!(!dev.replay_graph(key).unwrap(), "miss returns Ok(false)");
+
+        dev.begin_graph_capture(key).unwrap();
+        launch_rank1_into(&dev, add_func, KernelId::ADD, a_s, b_s, mid_s, n);
+        launch_rank1_into(&dev, mul_func, KernelId::MUL, mid_s, b_s, out_s, n);
+        // A second begin while a session is open is rejected.
+        assert!(dev.begin_graph_capture("cp9_other").is_err());
+        dev.end_graph_capture(key).unwrap();
+        assert!(dev.has_captured_graph(key));
+
+        for garbage in [-1234.5f32, 4321.0] {
+            let junk = dev.from_cpu(&vec![garbage; n], &shape, DType::F32).unwrap();
+            dev.copy_slice_into(out.as_ref(), junk.as_ref(), 0, n)
+                .unwrap();
+            assert!(dev.replay_graph(key).unwrap());
+            assert_eq!(out.to_cpu_vec_f32().unwrap(), expected);
+        }
     }
 
     #[test]

@@ -382,4 +382,20 @@ impl MemoryOps for CudaDevice {
     }
 }
 
-impl GraphCaptureOps for CudaDevice {}
+impl GraphCaptureOps for CudaDevice {
+    fn begin_graph_capture(&self, key: &str) -> Result<()> {
+        self.graph_capture.begin_named_capture(key, self.stream())
+    }
+
+    fn end_graph_capture(&self, key: &str) -> Result<()> {
+        self.graph_capture.end_named_capture(key)
+    }
+
+    fn replay_graph(&self, key: &str) -> Result<bool> {
+        self.graph_capture.replay_named(key, self.stream())
+    }
+
+    fn has_captured_graph(&self, key: &str) -> bool {
+        self.graph_capture.has_named(key)
+    }
+}
