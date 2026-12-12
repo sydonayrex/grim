@@ -35,6 +35,7 @@ pub mod cp;
 pub mod distill;
 pub mod distill_fm;
 pub mod doctor;
+pub mod acp;
 pub mod echo;
 pub mod eval;
 pub mod multimodal;
