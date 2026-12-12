@@ -3857,7 +3857,9 @@ impl RocmDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_iq3s_q81_gemv_rows_r2: out has no device ptr".into()))?;
         let grid_x = (n as u32).div_ceil(16);
-        let (kernel_name, grid_y) = if m >= 3 {
+        let (kernel_name, grid_y) = if (6..=16).contains(&m) {
+            ("grim_dot4_iq3s_q81_gemv_rows_r8", (m as u32).div_ceil(8))
+        } else if m >= 3 {
             ("grim_dot4_iq3s_q81_gemv_rows_r4", (m as u32).div_ceil(4))
         } else {
             ("grim_dot4_iq3s_q81_gemv_rows_r2", (m as u32).div_ceil(2))
@@ -3872,6 +3874,48 @@ impl RocmDevice {
         let mut kk = k as i32;
         self.launch_compute_kernel(
             kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// Launch IQ3_S eight-row weight reuse dot4 GEMV (`grim_dot4_iq3s_q81_gemv_rows_r8`).
+    pub fn launch_dot4_iq3s_q81_gemv_rows_r8_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3s_q81_gemv_rows_r8: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("dot4_iq3s_q81_gemv_rows_r8: b has no device ptr".into()))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("dot4_iq3s_q81_gemv_rows_r8: out has no device ptr".into()))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(16), (m as u32).div_ceil(8), 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            "grim_dot4_iq3s_q81_gemv_rows_r8",
             grid_dim,
             block_dim,
             &mut [
@@ -5125,6 +5169,59 @@ impl RocmDevice {
         let grid_y = (m as u32).div_ceil(16);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
         let block_dim = HipDim3::new(128, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// Generic host launcher for any `grim_mmq_<tag>_wmma_<tm>x<tn>` entry of
+    /// the MMQ engine: q8_1 activations, packed weights, f32 `[m, n]` output.
+    /// Grid follows the kernel's own tile; thread count from `wmma_threads`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mmq_wmma_for_ab(
+        &self,
+        kernel_name: &str,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+        tile_m: usize,
+        tile_n: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no device ptr")))?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
+        let threads = crate::kernels::mmq_rdna::wmma_threads(tile_m, tile_n);
+        let grid_dim = HipDim3::new(
+            (n as u32).div_ceil(tile_n as u32),
+            (m as u32).div_ceil(tile_m as u32),
+            1,
+        );
+        let block_dim = HipDim3::new(threads, 1, 1);
         let mut aptr = a_ptr;
         let mut bptr = b_ptr;
         let mut optr = out_ptr;

@@ -14750,6 +14750,7 @@ grim_dot4_iq4xs_q81_gemv_rows##SFX(                                       \
     const int col_base = blockIdx.x * 4;                                    \
     const int row_base = blockIdx.y * R;                                    \
     if (col_base >= N) return;                                              \
+    if (row_base >= M) return;\
     const int sub  = lane & 7;                                              \
     const int slot = lane >> 3;                                             \
     const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;                          \
@@ -14782,8 +14783,8 @@ grim_dot4_iq4xs_q81_gemv_rows##SFX(                                       \
         }                                                                   \
         _Pragma("unroll")                                                   \
         for (int r = 0; r < R; r++) {                                       \
-            const int row = row_base + r;                                   \
-            if (row >= M) break;                                            \
+            const int row = row_base + r;\
+            if (row < M) {\
             const unsigned char* a_row = A_q81 +                            \
                 (long long)row * (K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES; \
             const unsigned char* a_blk = a_row +                            \
@@ -14795,7 +14796,6 @@ grim_dot4_iq4xs_q81_gemv_rows##SFX(                                       \
             const float d_a = fp16_to_float_device(a_scale);                \
             _Pragma("unroll")                                               \
             for (int j = 0; j < 4; j++) {                                   \
-                if (j >= active_cols) break;                                \
                 const unsigned hdr = hdr_col[j].x;                          \
                 const unsigned sc_l4 = hdr_col[j].y;                        \
                 const float d = fp16_to_float_device(                       \
@@ -14816,6 +14816,7 @@ grim_dot4_iq4xs_q81_gemv_rows##SFX(                                       \
                 }                                                           \
                 facc[r][j] += dl * d_a * (float)pos;                       \
             }                                                               \
+            }\
         }                                                                   \
     }                                                                       \
     _Pragma("unroll")                                                       \
@@ -14831,8 +14832,9 @@ grim_dot4_iq4xs_q81_gemv_rows##SFX(                                       \
         _Pragma("unroll")                                                   \
         for (int r = 0; r < R; r++) {                                       \
             const int row = row_base + r;                                   \
-            if (row >= M) break;                                            \
-            for (int j = 0; j < active_cols; j++)                           \
+        _Pragma("unroll")\
+        for (int j = 0; j < 4; j++)\
+            if (j < active_cols && row < M)\
                 C[(long long)row * N + col_base + j] = facc[r][j];          \
         }                                                                   \
     }                                                                       \
@@ -14864,6 +14866,7 @@ FNAME(                                                                       \
     const int col_base = blockIdx.x * 16 + wave * 4;                        \
     const int row_base = blockIdx.y * R;                                    \
     if (col_base >= N) return;                                              \
+    if (row_base >= M) return;\
     const int sub  = lane & 7;                                              \
     const int slot = lane >> 3;                                             \
     const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;                          \
@@ -14899,7 +14902,7 @@ FNAME(                                                                       \
         int kv_hi[4][4];                                                    \
         _Pragma("unroll")                                                   \
         for (int j = 0; j < 4; j++) {                                       \
-            if (j >= active_cols) { dl_col[j] = 0.0f; continue; }           \
+            if (j >= active_cols) { dl_col[j] = 0.0f; for (int w = 0; w < 4; w++) { kv_lo[j][w] = 0; kv_hi[j][w] = 0; } continue; }\
             const unsigned hdr = hdr_col[j].x;                              \
             const unsigned sc_l4 = hdr_col[j].y;                            \
             const float d = fp16_to_float_device(                           \
@@ -14918,8 +14921,8 @@ FNAME(                                                                       \
         }                                                                   \
         _Pragma("unroll")                                                   \
         for (int r = 0; r < R; r++) {                                       \
-            const int row = row_base + r;                                   \
-            if (row >= M) break;                                            \
+            const int row = row_base + r;\
+            if (row < M) {\
             const unsigned char* a_row = A_q81 +                            \
                 (long long)row * (K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES; \
             const unsigned char* a_blk = a_row +                            \
@@ -14931,7 +14934,6 @@ FNAME(                                                                       \
             const float d_a = fp16_to_float_device(a_scale);                \
             _Pragma("unroll")                                               \
             for (int j = 0; j < 4; j++) {                                   \
-                if (j >= active_cols) break;                                \
                 int pos = 0;                                                \
                 _Pragma("unroll")                                           \
                 for (int w = 0; w < 4; w++) {                               \
@@ -14940,6 +14942,7 @@ FNAME(                                                                       \
                 }                                                           \
                 facc[r][j] += dl_col[j] * d_a * (float)pos;                \
             }                                                               \
+            }\
         }                                                                   \
     }                                                                       \
     _Pragma("unroll")                                                       \
@@ -14955,8 +14958,9 @@ FNAME(                                                                       \
         _Pragma("unroll")                                                   \
         for (int r = 0; r < R; r++) {                                       \
             const int row = row_base + r;                                   \
-            if (row >= M) break;                                            \
-            for (int j = 0; j < active_cols; j++)                           \
+        _Pragma("unroll")\
+        for (int j = 0; j < 4; j++)\
+            if (j < active_cols && row < M)\
                 C[(long long)row * N + col_base + j] = facc[r][j];          \
         }                                                                   \
     }                                                                       \
@@ -15273,7 +15277,6 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3xxs_q81_gemv_rows
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint8_t* q_sub = (const uint8_t*)&q_col[j];
             const uint32_t aux = aux_col[j];
             int sumi[4] = {0, 0, 0, 0};
@@ -15303,7 +15306,6 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3xxs_q81_gemv_rows
 
     #pragma unroll
     for (int r = 0; r < 4; r++) {
-        if (r >= active_rows) break;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             #pragma unroll
@@ -15313,9 +15315,15 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3xxs_q81_gemv_rows
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -16885,7 +16893,6 @@ grim_dot4_iq2xxs_q81_gemv_rows_r4(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint32_t aux8_u32 = raw_col[j].x;
             const uint32_t aux32    = raw_col[j].y;
             const uint8_t* aux8     = (const uint8_t*)&aux8_u32;
@@ -16922,9 +16929,15 @@ grim_dot4_iq2xxs_q81_gemv_rows_r4(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -17007,7 +17020,6 @@ grim_dot4_iq2xxs_q81_gemv_rows_r5(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint32_t aux8_u32 = raw_col[j].x;
             const uint32_t aux32    = raw_col[j].y;
             const uint8_t* aux8     = (const uint8_t*)&aux8_u32;
@@ -17044,9 +17056,15 @@ grim_dot4_iq2xxs_q81_gemv_rows_r5(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 5; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -17130,7 +17148,6 @@ grim_dot4_iq2xxs_q81_gemv_rows_r8(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint32_t aux8_u32 = raw_col[j].x;
             const uint32_t aux32    = raw_col[j].y;
             const uint8_t* aux8     = (const uint8_t*)&aux8_u32;
@@ -17167,9 +17184,15 @@ grim_dot4_iq2xxs_q81_gemv_rows_r8(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -17256,7 +17279,6 @@ grim_dot4_iq2xs_q81_gemv_rows_r4(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint16_t* q16 = (const uint16_t*)&raw_col[j];
             int sumi_lo[4] = {0, 0, 0, 0};
             int sumi_hi[4] = {0, 0, 0, 0};
@@ -17301,9 +17323,15 @@ grim_dot4_iq2xs_q81_gemv_rows_r4(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -17387,7 +17415,6 @@ grim_dot4_iq2xs_q81_gemv_rows_r5(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint16_t* q16 = (const uint16_t*)&raw_col[j];
             int sumi_lo[5] = {0, 0, 0, 0, 0};
             int sumi_hi[5] = {0, 0, 0, 0, 0};
@@ -17432,9 +17459,15 @@ grim_dot4_iq2xs_q81_gemv_rows_r5(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 5; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -17518,7 +17551,6 @@ grim_dot4_iq2xs_q81_gemv_rows_r8(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint16_t* q16 = (const uint16_t*)&raw_col[j];
             int sumi_lo[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             int sumi_hi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -17563,9 +17595,15 @@ grim_dot4_iq2xs_q81_gemv_rows_r8(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -17660,7 +17698,6 @@ grim_dot4_iq2s_q81_gemv_rows_r4(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint8_t* qs_bytes = (const uint8_t*)&qs_col[j];
             const uint8_t* s_bytes  = (const uint8_t*)&signs_col[j];
             const uint32_t qh_val   = qh_col[j];
@@ -17707,9 +17744,15 @@ grim_dot4_iq2s_q81_gemv_rows_r4(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -17801,7 +17844,6 @@ grim_dot4_iq2s_q81_gemv_rows_r5(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint8_t* qs_bytes = (const uint8_t*)&qs_col[j];
             const uint8_t* s_bytes  = (const uint8_t*)&signs_col[j];
             const uint32_t qh_val   = qh_col[j];
@@ -17848,9 +17890,15 @@ grim_dot4_iq2s_q81_gemv_rows_r5(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 5; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -17942,7 +17990,6 @@ grim_dot4_iq2s_q81_gemv_rows_r8(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            if (j >= active_cols) break;
             const uint8_t* qs_bytes = (const uint8_t*)&qs_col[j];
             const uint8_t* s_bytes  = (const uint8_t*)&signs_col[j];
             const uint32_t qh_val   = qh_col[j];
@@ -17989,9 +18036,15 @@ grim_dot4_iq2s_q81_gemv_rows_r8(
         }
     }
     if (lane == 0) {
-        for (int r = 0; r < active_rows; r++) {
-            for (int j = 0; j < active_cols; j++) {
-                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
             }
         }
     }
@@ -18510,6 +18563,140 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_moe_grouped(
         } else {
             for (int j = 0; j < active_cols; j++)
                 C[(long long)k_idx * N + col_base + j] = facc[j];
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// IQ3_S eight-row weight reuse dot4 GEMV (M >= 6): one warp per 4 columns,
+// each B block decoded once for 8 rows. 128 threads = 4 warps; grid
+// ceil(N/16) x ceil(M/8). The column loop and the write-back use constant
+// indices (no runtime break) so the accumulators stay in registers.
+// ----------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3s_q81_gemv_rows_r8(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_iq3s,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = blockIdx.x * 16 + wave * 4;
+    const int row_base = blockIdx.y * 8;
+    if (row_base >= M || col_base >= N) return;
+
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+    const int n_sb = K / 256;
+    const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 110;
+    const unsigned char* b0 = B_iq3s + (long long)col_base * col_stride;
+
+    float facc[8][4];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) facc[r][j] = 0.0f;
+    }
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        int a4[8][8];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (sb_valid && (row_base + r < M)) {
+                const unsigned char* a_blk = A_q81 + (long long)(row_base + r) * a_row_stride + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+                d_a[r] = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+                __builtin_memcpy(a4[r], a_blk + 4, 32);
+            } else {
+                #pragma unroll
+                for (int w = 0; w < 8; w++) a4[r][w] = 0;
+            }
+        }
+
+        float db_col[4];
+        uint2 q_col[4];
+        uint32_t signs_col[4];
+        uint8_t qh_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 110;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* scales = b_sb + 106;
+                const uint8_t sc = scales[sub / 2];
+                const int sc_val = (sub & 1) ? (sc >> 4) : (sc & 0x0Fu);
+                db_col[j] = d * (1.0f + 2.0f * (float)sc_val);
+                const unsigned char* qs = b_sb + 2;
+                q_col[j] = ((const uint2*)(qs + sub * 8))[0];
+                const unsigned char* qh = b_sb + 66;
+                qh_col[j] = qh[sub];
+                const unsigned char* signs = b_sb + 74;
+                signs_col[j] = ((const uint32_t*)(signs + sub * 4))[0];
+            } else {
+                db_col[j] = 0.0f;
+                q_col[j] = make_uint2(0u, 0u);
+                qh_col[j] = 0;
+                signs_col[j] = 0u;
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const uint8_t* q_sub = (const uint8_t*)&q_col[j];
+            const uint32_t signs32 = signs_col[j];
+            const uint32_t qh = qh_col[j];
+            int sumi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const uint32_t idx0 = (uint32_t)q_sub[2 * l + 0] | (((qh >> (2 * l)) & 1u) << 8);
+                const uint32_t idx1 = (uint32_t)q_sub[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8);
+                const uint32_t g0 = IQ3S_GRID[idx0];
+                const uint32_t g1 = IQ3S_GRID[idx1];
+                const uint32_t s = (signs32 >> (8 * l)) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                #pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    if (row_base + r < M) {
+                        sumi[r] = grim_sdot4(a4[r][2 * l + 0], grid_l, sumi[r]);
+                        sumi[r] = grim_sdot4(a4[r][2 * l + 1], grid_h, sumi[r]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                if (row_base + r < M) {
+                    facc[r][j] += db_col[j] * d_a[r] * (float)sumi[r];
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 8; r++) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                facc[r][j] += __shfl_xor(facc[r][j], off);
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (row_base + r < M) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
+            }
         }
     }
 }
