@@ -1,4 +1,4 @@
-//! Worker thread and channel protocol for the in-process engine.
+//! AgentRuntime thread and channel protocol for the in-process engine.
 //! The worker owns the `Engine`, tokenizer, and sampler.
 
 use std::any::Any;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use super::diagnostics::{self};
+use crate::types::{acceptance_rate, DiagnosticsSnapshot};
 use grim_core::sampler::{Sampler, SamplingParams, ThinkingLevel};
 use grim_engine::{Engine, EngineConfig, Request};
 use grim_format::{GgufProvider, GgufTokenizer, render_messages_or_last};
@@ -15,7 +15,7 @@ use grim_speculative::Strategy;
 
 /// Command sent from the UI thread to the worker.
 #[derive(Debug)]
-pub enum WorkerCommand {
+pub enum AgentCommand {
     LoadModel {
         name: String,
     },
@@ -48,7 +48,7 @@ pub enum WorkerCommand {
         tools: Vec<grim_format::ToolDef>,
     },
     /// UI → worker: summarize these older messages with the same engine
-    /// (compaction). Reply is WorkerEvent::CompactionDone.
+    /// (compaction). Reply is AgentEvent::CompactionDone.
     Compact {
         to_summarize: Vec<grim_format::ChatMessage>,
     },
@@ -58,7 +58,7 @@ pub enum WorkerCommand {
 
 /// Event produced by the worker and consumed by the UI thread.
 #[derive(Debug)]
-pub enum WorkerEvent {
+pub enum AgentEvent {
     ModelLoadStarted {
         name: String,
     },
@@ -75,14 +75,14 @@ pub enum WorkerEvent {
     Token {
         text: String,
     },
-    /// Worker → UI: the model emitted a tool call. The UI executes it and
-    /// replies with `WorkerCommand::ToolResult`.
+    /// AgentRuntime → UI: the model emitted a tool call. The UI executes it and
+    /// replies with `AgentCommand::ToolResult`.
     ToolCall {
         call_id: String,
         name: String,
         arguments: String,
     },
-    /// Worker → UI: a tool the worker auto-executed (read-only or covered by an always-allow rule).
+    /// AgentRuntime → UI: a tool the worker auto-executed (read-only or covered by an always-allow rule).
     /// The UI mirrors it into the transcript and the message history it owns, so the.
     ToolExec {
         call_id: String,
@@ -90,10 +90,10 @@ pub enum WorkerEvent {
         arguments: String,
         output: String,
     },
-    /// Worker → UI: the model emitted `update_tasks`; the UI replaces its
+    /// AgentRuntime → UI: the model emitted `update_tasks`; the UI replaces its
     /// sidebar task list with these items.
     TaskSync {
-        tasks: Vec<crate::tui::tools::TaskItem>,
+        tasks: Vec<crate::tools::TaskItem>,
     },
     TurnComplete {
         stats: TurnStats,
@@ -104,7 +104,7 @@ pub enum WorkerEvent {
     Error {
         message: String,
     },
-    /// Worker → UI: compaction summary finished generating. The UI splices
+    /// AgentRuntime → UI: compaction summary finished generating. The UI splices
     /// the summary into its canonical message history.
     CompactionDone {
         summary: String,
@@ -112,7 +112,7 @@ pub enum WorkerEvent {
     },
 }
 
-pub use super::diagnostics::DiagnosticsSnapshot;
+
 
 /// Turn-level statistics emitted with `TurnComplete`.
 /// `decode_tps` is `None` when the turn produced no tokens (e.g.
@@ -130,7 +130,7 @@ pub struct TurnStats {
 
 /// Sampling parameters forwarded to the worker at construction time.
 #[derive(Debug, Clone)]
-pub struct WorkerParams {
+pub struct AgentConfig {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: u32,
@@ -196,8 +196,8 @@ enum WorkerOutcome {
 }
 
 /// Owns all engine state for the lifetime of the worker thread.
-/// `rx` is intentionally *not* stored here: it lives in `spawn_worker` so a panic in any.
-struct Worker {
+/// `rx` is intentionally *not* stored here: it lives in `spawn_agent` so a panic in any.
+struct AgentRuntime {
     engine: Engine,
     sampler: Box<dyn Sampler>,
     sampling_params: SamplingParams,
@@ -208,7 +208,7 @@ struct Worker {
     ctx_override: Option<u64>,
     next_request_id: u64,
     max_tokens: usize,
-    tx: Sender<WorkerEvent>,
+    tx: Sender<AgentEvent>,
     /// When true, the agentic loop runs with tool calling.
     tools_enabled: bool,
     /// Sandbox root directory for tool execution.
@@ -219,14 +219,14 @@ struct Worker {
     backend: String,
     /// Persisted always-allow rules shared with the UI thread. A mutation
     /// tool covered by a rule runs without the approval prompt.
-    permissions: crate::tui::permissions::SharedPermissions,
+    permissions: crate::permissions::SharedPermissions,
     /// Plan mode: mutations are hard-blocked and a plan-first system
     /// preamble is injected into each prompt.
     plan_mode: bool,
     /// File-store checkpoints captured before mutating tool calls.
-    checkpoint_store: crate::tui::checkpoints::CheckpointStore,
+    checkpoint_store: crate::checkpoints::CheckpointStore,
     /// MCP servers shared with the UI thread; routes `mcp_*` tool calls.
-    mcp: crate::tui::mcp::manager::SharedMcp,
+    mcp: crate::mcp::manager::SharedMcp,
     /// Tool definitions offered to the model (built-ins + MCP).
     tools: Vec<grim_format::ToolDef>,
 }
@@ -239,46 +239,46 @@ write_file, edit_file, and run_command are DISABLED in this mode — any call to
 Research thoroughly, then present a concrete implementation plan: files to change, what to change, \
 and in what order. End the plan with a question asking the user whether to proceed with implementation.";
 
-impl Worker {
-    fn handle(&mut self, cmd: WorkerCommand, rx: &Receiver<WorkerCommand>) -> WorkerOutcome {
+impl AgentRuntime {
+    fn handle(&mut self, cmd: AgentCommand, rx: &Receiver<AgentCommand>) -> WorkerOutcome {
         match cmd {
-            WorkerCommand::Quit => WorkerOutcome::Quit,
-            WorkerCommand::Cancel => {
+            AgentCommand::Quit => WorkerOutcome::Quit,
+            AgentCommand::Cancel => {
                 self.cancel_requested = true;
                 WorkerOutcome::Ignored
             }
             // ToolResult is consumed by agentic_generate's internal rx loop;
             // if it reaches here (e.g. tools disabled), ignore it.
-            WorkerCommand::ToolResult { .. } => WorkerOutcome::Ignored,
-            WorkerCommand::SetThinking { level } => {
+            AgentCommand::ToolResult { .. } => WorkerOutcome::Ignored,
+            AgentCommand::SetThinking { level } => {
                 self.sampling_params.thinking_level = level;
                 // Rebuild the sampler so the new thinking level takes effect.
                 self.sampler = self.sampling_params.into_sampler(self.seed);
                 WorkerOutcome::Ignored
             }
-            WorkerCommand::SetPlanMode { enabled } => {
+            AgentCommand::SetPlanMode { enabled } => {
                 self.plan_mode = enabled;
                 WorkerOutcome::Ignored
             }
-            WorkerCommand::SetTools { tools } => {
+            AgentCommand::SetTools { tools } => {
                 self.tools = tools;
                 WorkerOutcome::Ignored
             }
-            WorkerCommand::SetContextLimit { limit } => {
+            AgentCommand::SetContextLimit { limit } => {
                 self.ctx_override = limit;
                 WorkerOutcome::Ignored
             }
-            WorkerCommand::Compact { to_summarize } => {
+            AgentCommand::Compact { to_summarize } => {
                 // Same-engine summarization, quiet run (no Token events).
-                let msgs = crate::tui::compact::summary_messages(&to_summarize);
+                let msgs = crate::compact::summary_messages(&to_summarize);
                 let (summary, stats) = self.generate_inner(&msgs, rx, None, false);
-                let _ = self.tx.send(WorkerEvent::CompactionDone {
+                let _ = self.tx.send(AgentEvent::CompactionDone {
                     summary,
                     compacted_tokens: stats.context_used,
                 });
                 WorkerOutcome::Ignored
             }
-            WorkerCommand::SetSamplingParams { temperature, top_p } => {
+            AgentCommand::SetSamplingParams { temperature, top_p } => {
                 if let Some(t) = temperature {
                     self.sampling_params.temperature = t;
                 }
@@ -288,8 +288,8 @@ impl Worker {
                 self.sampler = self.sampling_params.into_sampler(self.seed);
                 WorkerOutcome::Ignored
             }
-            WorkerCommand::LoadModel { name } => self.load_model(name),
-            WorkerCommand::Generate { messages } => {
+            AgentCommand::LoadModel { name } => self.load_model(name),
+            AgentCommand::Generate { messages } => {
                 // Plan mode prepends its preamble without touching the UI's
                 // copy of the history.
                 let messages = if self.plan_mode {
@@ -315,7 +315,7 @@ impl Worker {
                     );
                 } else {
                     let (_text, stats) = self.generate(&messages, rx, None);
-                    let _ = self.tx.send(WorkerEvent::TurnComplete { stats });
+                    let _ = self.tx.send(AgentEvent::TurnComplete { stats });
                 }
                 WorkerOutcome::Ignored
             }
@@ -327,7 +327,7 @@ impl Worker {
     fn load_model(&mut self, name: String) -> WorkerOutcome {
         let _ = self
             .tx
-            .send(WorkerEvent::ModelLoadStarted { name: name.clone() });
+            .send(AgentEvent::ModelLoadStarted { name: name.clone() });
 
         let resolved = grim_core::catalog::resolve_model_preferring_grim(&name).or_else(|| {
             let p = std::path::Path::new(&name);
@@ -419,7 +419,7 @@ impl Worker {
         // Update active backend for diagnostics display.
         self.backend = std::env::var("GRIM_BACKEND").unwrap_or_else(|_| "rocm".into());
         let snapshot = self.make_snapshot(context_length, 0);
-        let _ = self.tx.send(WorkerEvent::Diagnostics { snap: snapshot });
+        let _ = self.tx.send(AgentEvent::Diagnostics { snap: snapshot });
         WorkerOutcome::ModelLoadOk {
             name,
             quant,
@@ -471,7 +471,7 @@ impl Worker {
     fn generate(
         &mut self,
         messages: &[grim_format::ChatMessage],
-        rx: &Receiver<WorkerCommand>,
+        rx: &Receiver<AgentCommand>,
         tools: Option<&[grim_format::ToolDef]>,
     ) -> (String, TurnStats) {
         self.generate_inner(messages, rx, tools, true)
@@ -482,7 +482,7 @@ impl Worker {
     fn generate_inner(
         &mut self,
         messages: &[grim_format::ChatMessage],
-        rx: &Receiver<WorkerCommand>,
+        rx: &Receiver<AgentCommand>,
         tools: Option<&[grim_format::ToolDef]>,
         emit_tokens: bool,
     ) -> (String, TurnStats) {
@@ -498,13 +498,13 @@ impl Worker {
             context_used: 0,
         };
         let Some(model_id) = self.current_id.clone() else {
-            let _ = self.tx.send(WorkerEvent::Error {
+            let _ = self.tx.send(AgentEvent::Error {
                 message: "no model loaded; use /model first".into(),
             });
             return (generated_text, default_stats);
         };
         let Some(tok) = self.tokenizer.clone() else {
-            let _ = self.tx.send(WorkerEvent::Error {
+            let _ = self.tx.send(AgentEvent::Error {
                 message: "tokenizer unavailable".into(),
             });
             return (generated_text, default_stats);
@@ -553,7 +553,7 @@ impl Worker {
         let turn_start = Instant::now();
 
         if let Err(e) = self.engine.enqueue_request(req) {
-            let _ = self.tx.send(WorkerEvent::Error {
+            let _ = self.tx.send(AgentEvent::Error {
                 message: format!("enqueue failed: {e}"),
             });
             return (generated_text, default_stats);
@@ -568,7 +568,7 @@ impl Worker {
                 break;
             }
             match rx.try_recv() {
-                Ok(WorkerCommand::Cancel) => {
+                Ok(AgentCommand::Cancel) => {
                     cancelled = true;
                     break;
                 }
@@ -579,7 +579,7 @@ impl Worker {
                 break;
             }
             if let Err(e) = self.engine.tick() {
-                let _ = self.tx.send(WorkerEvent::Error {
+                let _ = self.tx.send(AgentEvent::Error {
                     message: format!("engine tick failed: {e}"),
                 });
                 break;
@@ -589,7 +589,7 @@ impl Worker {
                 // Request not driven this tick (e.g. paused). Skip sampling;
                 // stall-guard bounds wall-clock time, not tick count.
                 if last_logits_at.elapsed() > no_logits_timeout {
-                    let _ = self.tx.send(WorkerEvent::Error {
+                    let _ = self.tx.send(AgentEvent::Error {
                         message: "engine produced no logits for 10s".into(),
                     });
                     break;
@@ -609,7 +609,7 @@ impl Worker {
             let full = match logits.to_vec_f32() {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = self.tx.send(WorkerEvent::Error {
+                    let _ = self.tx.send(AgentEvent::Error {
                         message: format!("logits readback failed: {e}"),
                     });
                     break;
@@ -637,14 +637,14 @@ impl Worker {
             let text = tok.decode(&[token]);
             generated_text.push_str(&text);
             if emit_tokens {
-                let _ = self.tx.send(WorkerEvent::Token { text });
+                let _ = self.tx.send(AgentEvent::Token { text });
             }
 
             if last_diag.elapsed() >= Duration::from_millis(100) {
                 if emit_tokens {
                     let snap =
                         self.make_snapshot(ctx_limit, (prompt_ids.len() + generated_count) as u64);
-                    let _ = self.tx.send(WorkerEvent::Diagnostics { snap });
+                    let _ = self.tx.send(AgentEvent::Diagnostics { snap });
                 }
                 last_diag = Instant::now();
             }
@@ -663,12 +663,12 @@ impl Worker {
                 None
             },
             tokens_generated: generated_count,
-            accepted_per_step: diagnostics::acceptance_rate(accepted_total, accepted_steps),
+            accepted_per_step: acceptance_rate(accepted_total, accepted_steps),
             cancelled,
             context_used: (prompt_ids.len() + generated_count) as u64,
         };
         let snap = self.make_snapshot(ctx_limit, stats.context_used);
-        let _ = self.tx.send(WorkerEvent::Diagnostics { snap });
+        let _ = self.tx.send(AgentEvent::Diagnostics { snap });
         // Note: TurnComplete is now sent by the caller (agentic_generate) after
         // the tool loop resolves, or directly by generate when tools are off.
         (generated_text, stats)
@@ -679,7 +679,7 @@ impl Worker {
     fn agentic_generate(
         &mut self,
         mut messages: Vec<grim_format::ChatMessage>,
-        rx: &Receiver<WorkerCommand>,
+        rx: &Receiver<AgentCommand>,
         tools: &[grim_format::ToolDef],
         sandbox_root: PathBuf,
     ) {
@@ -709,7 +709,7 @@ impl Worker {
                 total_stats.cancelled = true;
                 let _ = self
                     .tx
-                    .send(WorkerEvent::TurnComplete { stats: total_stats });
+                    .send(AgentEvent::TurnComplete { stats: total_stats });
                 return;
             }
 
@@ -722,7 +722,7 @@ impl Worker {
                     // No tool calls — turn is complete.
                     let _ = self
                         .tx
-                        .send(WorkerEvent::TurnComplete { stats: total_stats });
+                        .send(AgentEvent::TurnComplete { stats: total_stats });
                     return;
                 }
             };
@@ -731,7 +731,7 @@ impl Worker {
             // matches the canonical sequence (assistant with tool_calls, then one tool message per call) on the next render.
             messages.push(grim_format::ChatMessage {
                 role: "assistant".to_string(),
-                content: crate::tui::tools::strip_tool_markup(&generated_text),
+                content: crate::tools::strip_tool_markup(&generated_text),
                 tool_calls: Some(calls.clone()),
                 tool_call_id: None,
                 name: None,
@@ -745,15 +745,15 @@ impl Worker {
                 // update_tasks targets the UI sidebar, not the filesystem: parse it here, push the new list to
                 // the UI, and reply with a summary - no approval needed, it mutates no user data.
                 if name == "update_tasks" {
-                    let output = match crate::tui::tools::parse_update_tasks(&call.arguments) {
+                    let output = match crate::tools::parse_update_tasks(&call.arguments) {
                         Ok(items) => {
-                            let summary = crate::tui::tools::summarize_tasks(&items);
-                            let _ = self.tx.send(WorkerEvent::TaskSync { tasks: items });
+                            let summary = crate::tools::summarize_tasks(&items);
+                            let _ = self.tx.send(AgentEvent::TaskSync { tasks: items });
                             summary
                         }
                         Err(e) => format!("error: {e}"),
                     };
-                    let _ = self.tx.send(WorkerEvent::ToolExec {
+                    let _ = self.tx.send(AgentEvent::ToolExec {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: call.arguments.clone(),
@@ -776,7 +776,7 @@ impl Worker {
                         "rejected: plan mode is active. {name} is disabled; \
                          present the plan and ask the user to exit plan mode."
                     );
-                    let _ = self.tx.send(WorkerEvent::ToolExec {
+                    let _ = self.tx.send(AgentEvent::ToolExec {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: call.arguments.clone(),
@@ -803,9 +803,9 @@ impl Worker {
                         .unwrap_or(false)
                 };
                 if allowed {
-                    let result = crate::tui::tools::execute_tool_checked(
+                    let result = crate::tools::execute_tool_checked(
                         &call,
-                        &crate::tui::tools::Sandbox::new(sandbox_root.clone()),
+                        &crate::tools::Sandbox::new(sandbox_root.clone()),
                         &self.checkpoint_store,
                         &self.mcp.clone(),
                     );
@@ -815,7 +815,7 @@ impl Worker {
                     };
                     // Mirror the exchange to the UI so the transcript shows
                     // the call and the next turn's history includes it.
-                    let _ = self.tx.send(WorkerEvent::ToolExec {
+                    let _ = self.tx.send(AgentEvent::ToolExec {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: call.arguments.clone(),
@@ -830,14 +830,14 @@ impl Worker {
                     });
                 } else {
                     // Mutation tool — emit ToolCall, wait for UI approval/result.
-                    let _ = self.tx.send(WorkerEvent::ToolCall {
+                    let _ = self.tx.send(AgentEvent::ToolCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: call.arguments.clone(),
                     });
                     // Block waiting for ToolResult from the UI.
                     match rx.recv_timeout(std::time::Duration::from_secs(300)) {
-                        Ok(WorkerCommand::ToolResult {
+                        Ok(AgentCommand::ToolResult {
                             call_id: resp_id,
                             output,
                         }) if resp_id == call_id => {
@@ -852,7 +852,7 @@ impl Worker {
                         _ => {
                             let _ = self
                                 .tx
-                                .send(WorkerEvent::TurnComplete { stats: total_stats });
+                                .send(AgentEvent::TurnComplete { stats: total_stats });
                             return;
                         }
                     }
@@ -861,7 +861,7 @@ impl Worker {
         }
         let _ = self
             .tx
-            .send(WorkerEvent::TurnComplete { stats: total_stats });
+            .send(AgentEvent::TurnComplete { stats: total_stats });
     }
 }
 
@@ -951,12 +951,12 @@ fn tokenizer_for_path(path_str: &str) -> Option<GgufTokenizer> {
 
 /// Spawn the worker thread. The worker exits on `Quit`; a backend panic in
 /// any command handler becomes an `Error` event rather than killing the UI thread.
-pub fn spawn_worker(
-    params: WorkerParams,
-    rx: Receiver<WorkerCommand>,
-    tx: Sender<WorkerEvent>,
-    permissions: crate::tui::permissions::SharedPermissions,
-    mcp: crate::tui::mcp::manager::SharedMcp,
+pub fn spawn_agent(
+    params: AgentConfig,
+    rx: Receiver<AgentCommand>,
+    tx: Sender<AgentEvent>,
+    permissions: crate::permissions::SharedPermissions,
+    mcp: crate::mcp::manager::SharedMcp,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let sampling = SamplingParams {
@@ -967,7 +967,7 @@ pub fn spawn_worker(
             thinking_level: ThinkingLevel::Default,
             min_tokens: 0,
         };
-        let mut worker = Worker {
+        let mut worker = AgentRuntime {
             engine: Engine::new(EngineConfig::default()),
             sampler: sampling.into_sampler(params.seed),
             sampling_params: sampling,
@@ -985,11 +985,11 @@ pub fn spawn_worker(
             backend: "rocm".into(), // Updated when a model is loaded.
             permissions,
             plan_mode: false,
-            checkpoint_store: crate::tui::checkpoints::CheckpointStore::open(
+            checkpoint_store: crate::checkpoints::CheckpointStore::open(
                 &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             ),
             mcp,
-            tools: crate::tui::tools::coding_tools(),
+            tools: crate::tools::coding_tools(),
         };
 
         loop {
@@ -1007,7 +1007,7 @@ pub fn spawn_worker(
                     context_length,
                     strategy,
                 }) => {
-                    let _ = worker.tx.send(WorkerEvent::ModelLoadOk {
+                    let _ = worker.tx.send(AgentEvent::ModelLoadOk {
                         name,
                         quant,
                         context_length,
@@ -1015,10 +1015,10 @@ pub fn spawn_worker(
                     });
                 }
                 Ok(WorkerOutcome::ModelLoadFailed { name, error }) => {
-                    let _ = worker.tx.send(WorkerEvent::ModelLoadFailed { name, error });
+                    let _ = worker.tx.send(AgentEvent::ModelLoadFailed { name, error });
                 }
                 Err(payload) => {
-                    let _ = worker.tx.send(WorkerEvent::Error {
+                    let _ = worker.tx.send(AgentEvent::Error {
                         message: panic_message(payload),
                     });
                 }
@@ -1077,7 +1077,7 @@ mod tests {
 
     #[test]
     fn stall_timeout_reads_env_with_default() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::paths::env_lock();
         unsafe { std::env::remove_var("GRIM_TUI_STALL_TIMEOUT_MS") };
         assert_eq!(stall_timeout_ms(), 10_000);
         unsafe { std::env::set_var("GRIM_TUI_STALL_TIMEOUT_MS", "600000") };

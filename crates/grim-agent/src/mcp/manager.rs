@@ -1,8 +1,8 @@
 //! MCP server registry: config from `$XDG_CONFIG_HOME/grim/mcp.toml`, one `McpClient` per enabled server, tools exposed to the model with `mcp_<server>_<tool>` names.
 //! All MCP output is untrusted: truncated hard.
 
-use crate::tui::mcp::client::McpClient;
-use crate::tui::mcp::types::McpTool;
+use crate::mcp::client::McpClient;
+use crate::mcp::types::McpTool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -54,7 +54,7 @@ pub fn sanitize(server: &str, tool: &str) -> String {
 
 impl McpManager {
     pub fn load() -> Self {
-        let config = crate::tui::paths::config_dir()
+        let config = crate::paths::config_dir()
             .and_then(|d| std::fs::read_to_string(d.join("mcp.toml")).ok())
             .and_then(|t| toml::from_str::<McpConfig>(&t).ok())
             .unwrap_or_default();
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn load_without_config_is_empty() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::paths::env_lock();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
         let m = McpManager::load();

@@ -14,6 +14,7 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
+grim-agent = { workspace = true }
 grim-tensor = { workspace = true }
 grim-core = { workspace = true }
 grim-engine = { workspace = true }

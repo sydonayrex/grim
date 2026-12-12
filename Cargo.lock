@@ -2451,6 +2451,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "grim-agent"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "grim-backend-cpu",
+ "grim-backend-rocm",
+ "grim-core",
+ "grim-engine",
+ "grim-format",
+ "grim-server",
+ "grim-speculative",
+ "grim-tensor",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "grim-autograd"
 version = "0.1.0"
 dependencies = [
@@ -2614,6 +2635,7 @@ dependencies = [
  "crossterm 0.28.1",
  "futures-util",
  "gag",
+ "grim-agent",
  "grim-autograd",
  "grim-backend-cpu",
  "grim-backend-cuda",
