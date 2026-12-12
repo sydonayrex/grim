@@ -2598,6 +2598,11 @@ pub async fn cmd_run(
             .downcast_ref::<grim_models_transformer::Qwen38FlashNextMtp>()
             .map(|m| grim_models_transformer::MtpDepthProvider::mtp_depth(m))
             .unwrap_or(0);
+        let qwen4_mtp_depth = model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+            .map(|m| grim_models_transformer::MtpDepthProvider::mtp_depth(m))
+            .unwrap_or(0);
         let inkling2_mtp_depth = model
             .as_any()
             .downcast_ref::<grim_models_transformer::Inkling2Loop>()
@@ -2641,6 +2646,32 @@ pub async fn cmd_run(
             let adapter = Arc::new(grim_speculative::MtpProviderAdapter::new(arc_flash.clone()));
             let mut wrapped = grim_speculative::SpeculativeCausalLm::with_native_mtp(
                 Box::new(grim_speculative::MtpProviderAdapter::new(arc_flash)),
+                adapter,
+            );
+            wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+            Box::new(wrapped) as Box<dyn CausalLm>
+        } else if wants_mtp && qwen4_mtp_depth > 0 {
+            eprintln!(
+                "[grim] Native MTP: enabling Qwen4 MTP draft (GRIM_MTP={mtp_mode}, depth={qwen4_mtp_depth})"
+            );
+            // Same verified-downcast ownership dance as the arm above.
+            let arc_draft = Arc::new(
+                *model
+                    .as_any()
+                    .downcast_ref::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+                    .map(|_| ())
+                    .ok_or_else(|| {
+                        grim_core::error::Error::Config("Qwen4MtpProvider downcast failed".into())
+                    })
+                    .map(|_| {
+                        // Safe: the concrete type was verified above via `as_any().downcast_ref`.
+                        let raw = Box::into_raw(model) as *mut grim_models_transformer::qwen4_mtp::Qwen4MtpProvider;
+                        unsafe { Box::from_raw(raw) }
+                    })?,
+            );
+            let adapter = Arc::new(grim_speculative::MtpProviderAdapter::new(arc_draft.clone()));
+            let mut wrapped = grim_speculative::SpeculativeCausalLm::with_native_mtp(
+                Box::new(grim_speculative::MtpProviderAdapter::new(arc_draft)),
                 adapter,
             );
             wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
@@ -3142,7 +3173,7 @@ pub async fn cmd_run(
                                     mtp_base_top1_hits += 1;
                                 }
                                 if let Some(h_prev) = sess.get_last_hidden_state() {
-                                    if let Ok((drafts, _)) = qwen.predict_nextn_draft(
+                                    if let Ok((drafts, _, _)) = qwen.predict_nextn_draft(
                                         full[global_pos],
                                         &h_prev,
                                         (local_pos - 1) as u32,
@@ -4977,6 +5008,61 @@ pub(crate) fn arena_ctx_from_explicit_capacity(
     user_capacity
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|c| *c > 0)
+}
+
+pub(crate) fn ids_tensor(ids: &[u32], device: &grim_tensor::Device) -> Result<grim_tensor::Tensor> {
+    let data: Vec<f32> = ids.iter().map(|&t| t as f32).collect();
+    let shape = grim_tensor::Shape::new(vec![1, ids.len()]);
+    let storage = grim_backend_cpu::CpuDevice::new().from_cpu(
+        &data,
+        &shape,
+        grim_tensor::dtype::DType::F32,
+    )?;
+    Ok(grim_tensor::Tensor::new(
+        std::sync::Arc::from(storage),
+        shape,
+        grim_tensor::dtype::DType::F32,
+        grim_tensor::dtype::QuantProvenance::default(),
+        device.clone(),
+    ))
+}
+
+/// Prefill `prompt` through `model` in VRAM-aware chunks (the same chunk size
+/// the `run` command uses), returning the logits of the last chunk.
+///
+/// One 32k chunk asked for an 806 MB attention workspace that 16 GB cards do
+/// not have spare; chunking bounds the workspace while keeping the logits of
+/// the final chunk (only the last chunk needs the output projection).
+pub(crate) fn prefill_chunked(
+    model: &dyn CausalLm,
+    session: &mut dyn SessionT,
+    prompt: &[u32],
+    max_new: usize,
+) -> Result<grim_tensor::Tensor> {
+    let chunk = compute_auto_chunk_size(prompt.len(), max_new);
+    if prompt.len() <= chunk {
+        let positions: Vec<u32> = (0..prompt.len() as u32).collect();
+        let inp = ids_tensor(prompt, model.device())?;
+        let pos = ids_tensor(&positions, model.device())?;
+        return model.forward(session, &inp, &pos, &[]);
+    }
+    let mut final_out = None;
+    let mut start = 0usize;
+    while start < prompt.len() {
+        let end = (start + chunk).min(prompt.len());
+        let is_last = end == prompt.len();
+        session.set_skip_output_projection(!is_last);
+        let sub: Vec<u32> = prompt[start..end].to_vec();
+        let sub_pos: Vec<u32> = (start..end).map(|i| i as u32).collect();
+        let inp = ids_tensor(&sub, model.device())?;
+        let pos = ids_tensor(&sub_pos, model.device())?;
+        let out = model.forward(session, &inp, &pos, &[])?;
+        if is_last {
+            final_out = Some(out);
+        }
+        start = end;
+    }
+    final_out.ok_or_else(|| grim_core::error::Error::Config("empty prefill".into()))
 }
 
 #[cfg(test)]

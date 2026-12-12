@@ -140,6 +140,20 @@ pub fn compute_kernel_source() -> String {
     // launches the pack kernel through the aggregate unit (it used to be
     // compiled only by tests via jit_compile_or_cache).
     s.push_str(crate::kernels::kv_lloyd_attention::KERNEL_SOURCE);
+    // MMQ engine (int8-WMMA over q8_1 at 32/64/128-row tiles). END-appended per
+    // the HIPRTC rule: its unpack functions reuse the IQ lattice tables defined
+    // in iq_gemm (above), so it can never move earlier in the TU.
+    //
+    // OPT-IN: the engine is every format x five tiles of source, and hipRTC
+    // compiles the whole TU in host memory - including it unconditionally
+    // roughly doubles the compile footprint of every grim process for a path
+    // only reachable behind GRIM_IQ_MMQ_PREFILL. Keep the default TU lean.
+    if matches!(
+        std::env::var("GRIM_IQ_MMQ_PREFILL").as_deref(),
+        Ok("1" | "true" | "on")
+    ) {
+        s.push_str(&crate::kernels::mmq_rdna::mmq_rdna_source());
+    }
     s
 }
 

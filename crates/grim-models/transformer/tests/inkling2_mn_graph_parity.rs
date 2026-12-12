@@ -317,10 +317,14 @@ fn inkling2_mn_graph_seq2_matches_eager() -> std::result::Result<(), Box<dyn std
     // Mask-leak probe: MN_OUTLIER=1 replaces the SECOND row with a token whose
     // K/V is far from the first's. Row 0's outputs must not move if the anchor
     // masks block rows correctly; a large move means the anchor attends row 1.
+    let anchor: u32 = std::env::var("MN_ANCHOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(152717);
     let w: Vec<u32> = if std::env::var("MN_OUTLIER").as_deref() == Ok("1") {
-        vec![152717, 13]
+        vec![anchor, 13]
     } else {
-        vec![152717, 149917]
+        vec![anchor, 149917]
     };
     let p1 = prompt.len();
 
@@ -366,5 +370,51 @@ fn inkling2_mn_graph_seq2_matches_eager() -> std::result::Result<(), Box<dyn std
     check_window("seq2 last row", &last_row(&g, vocab), &eager_last, vocab)?;
     check_window("seq2 row0 (anchor)", &g_row0, &eager_row0, vocab)?;
     eprintln!("[mn-gate] PASS: seq=2 matches eager on both rows");
+    Ok(())
+}
+
+/// Real-shape LM-head window test: the graph tail unembeds `m=seq` rows while
+/// the single-row reference is `m=1`. This loads ONLY the production unembed
+/// weight from the .grim (3-bit, [201024, 2304]) and checks whether row 0 of an
+/// m=4 call is bitwise equal to a standalone m=1 call - the exact question the
+/// synthetic n=256 gate cannot answer.
+#[test]
+#[ignore]
+fn inkling2_head_real_shape_row0_bitwise() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1]");
+        return Ok(());
+    }
+    use grim_tensor::{CoreTensorOps, QuantFormat, QuantOps};
+    let device = Device::Rocm(0);
+    let provider =
+        grim_format::GrimProvider::open("/drive/bigfast/grim/models/Inkling2mini/Inkling-2-Mini-GSQ-RCO.grim")?;
+    let ws = WeightSource::root(&provider, device.clone());
+    let w = ws.get([201024usize, 2304usize], "model.llm.unembed.weight")?;
+    let n = 201024usize;
+    let k = 2304usize;
+    let dev = grim_backend_rocm::RocmDevice::shared(0);
+    let mut seed = 0x4EADu64;
+    let rnd = |s: &mut u64| {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*s >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+    let row0: Vec<f32> = (0..k).map(|_| rnd(&mut seed)).collect();
+    let rows4: Vec<f32> = (0..4 * k).map(|_| rnd(&mut seed)).collect();
+    let run = |x: &[f32], m: usize| -> Vec<f32> {
+        let a = CoreTensorOps::from_cpu(&dev, x, &Shape::new(vec![m, k]), grim_tensor::DType::F32)
+            .expect("act upload");
+        let (o, h) = dev
+            .quantized_matmul(a.as_ref(), w.storage().as_ref(), &[], QuantFormat::Q3K, &Shape::new(vec![m, n]))
+            .expect("head matmul");
+        h.synchronize().expect("sync");
+        o.to_cpu_vec_f32().expect("d2h")
+    };
+    let single = run(&row0, 1);
+    let multi = run(&rows4, 4);
+    let md = single.iter().zip(&multi[..n]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let bad = single.iter().zip(&multi[..n]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    eprintln!("[head-real] m=4 row0 vs m=1: max|d| = {md:.3e}, non-bitwise elems = {bad}/{n}");
+    assert!(bad == 0, "real-shape head row0 is NOT bitwise ({bad} elems, max {md})");
     Ok(())
 }

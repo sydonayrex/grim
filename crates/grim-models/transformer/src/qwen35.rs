@@ -927,6 +927,120 @@ impl Qwen35Block {
         ))
     }
 
+    /// Fused IQ GEMM epilogues: one LDS-tiled GEMM computes `y = W x` and can
+    /// (a) store `silu(partner) * y` (the `grim_silu_mul` formula, `GRIM_IQ_EPILOGUE`)
+    /// and/or (b) store `y + residual` (`GRIM_IQ_RESIDUAL`), removing the
+    /// separate kernel and the intermediate round trip through HBM.
+    ///
+    /// Returns `None` - so the caller runs the two-step path - unless the
+    /// projection is an IQ quant on the tiled path, the matching flag is on,
+    /// and x / partner / residual / weight share one ROCm device.
+    fn fused_proj_iq(
+        &self,
+        linear: &Linear,
+        x: &Tensor,
+        partner: Option<&Tensor>,
+        residual: Option<&Tensor>,
+        seq_len: usize,
+    ) -> Option<Result<Tensor>> {
+        static SILU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static ADD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let silu_on = *SILU.get_or_init(|| {
+            matches!(
+                std::env::var("GRIM_IQ_EPILOGUE").as_deref(),
+                Ok("1" | "true" | "on")
+            )
+        });
+        let add_on = *ADD.get_or_init(|| {
+            matches!(
+                std::env::var("GRIM_IQ_RESIDUAL").as_deref(),
+                Ok("1" | "true" | "on")
+            )
+        });
+        let partner = partner.filter(|_| silu_on);
+        let residual = residual.filter(|_| add_on);
+        if partner.is_none() && residual.is_none() {
+            return None;
+        }
+        if seq_len < 4 {
+            return None;
+        }
+        let Device::Rocm(xo) = x.device() else {
+            return None;
+        };
+        for t in partner.into_iter().chain(residual) {
+            if t.device() != x.device() {
+                return None;
+            }
+        }
+        let w = &linear.weight;
+        if w.device() != x.device() {
+            return None;
+        }
+        let scheme = match w.dtype().storage {
+            grim_tensor::Storage::KQuant(s) => s,
+            _ => return None,
+        };
+        let kernel = match scheme {
+            grim_tensor::KQuantScheme::IQ3XXS => "grim_fused_dequant_gemm_iq3xxs_ldstile",
+            grim_tensor::KQuantScheme::IQ2XXS => "grim_fused_dequant_gemm_iq2xxs_ldstile",
+            grim_tensor::KQuantScheme::IQ2XS => "grim_fused_dequant_gemm_iq2xs_ldstile",
+            grim_tensor::KQuantScheme::IQ2S => "grim_fused_dequant_gemm_iq2s_ldstile",
+            _ => return None,
+        };
+        let wd = w.shape().dims();
+        if wd.len() != 2 {
+            return None;
+        }
+        let (n, k) = (wd[0], wd[1]);
+        if k % 256 != 0 || n < 16 {
+            return None;
+        }
+        for t in partner.into_iter().chain(residual) {
+            if t.shape().elem_count() < seq_len * n {
+                return None;
+            }
+        }
+        let dev = grim_backend_rocm::RocmDevice::shared(*xo);
+        let a = grim_backend_rocm::as_rocm(x.storage().as_ref()).ok()?;
+        let b = grim_backend_rocm::as_rocm(w.storage().as_ref()).ok()?;
+        let p = match partner {
+            Some(t) => Some(grim_backend_rocm::as_rocm(t.storage().as_ref()).ok()?),
+            None => None,
+        };
+        let r = match residual {
+            Some(t) => Some(grim_backend_rocm::as_rocm(t.storage().as_ref()).ok()?),
+            None => None,
+        };
+        Some((|| {
+            let shape = Shape::new(vec![seq_len, n]);
+            let out = dev.alloc_storage(&shape, DType::F32)?;
+            {
+                let out_r = grim_backend_rocm::as_rocm(out.as_ref())?;
+                dev.launch_fused_dequant_gemm_iq_ldstile_full_for_ab(
+                    kernel,
+                    &a,
+                    &b,
+                    p,
+                    None,
+                    None,
+                    r,
+                    out_r,
+                    seq_len,
+                    n,
+                    k,
+                )?;
+            }
+            Ok(Tensor::new(
+                Arc::from(out),
+                Shape::new(vec![seq_len, n]),
+                DType::F32,
+                QuantProvenance::default(),
+                x.device().clone(),
+            ))
+        })())
+    }
+
     pub fn forward(
         &self,
         x: &Tensor,
@@ -2182,7 +2296,7 @@ impl Qwen35Block {
         // 4. SwiGLU FFN
         sync_if(ttft_detail, &device);
         let t_mlp0 = if ttft_detail { Some(std::time::Instant::now()) } else { None };
-        let (gate, up, ffn_out) = if let Some(peer) = self.ffn_peer.as_ref() {
+        let (gate, up_dbg, ffn_out, ffn_res_done) = if let Some(peer) = self.ffn_peer.as_ref() {
             // Asymmetric FFN-only TP=2: broadcast h_normed_t to peer GPU, run both
             // shards concurrently on their async device streams, then reduce on dev0.
             let h_peer = grim_nn::modules::move_to_device(&h_normed_t, &peer.peer_device)?;
@@ -2202,7 +2316,7 @@ impl Qwen35Block {
 
             let out1_on_dev0 = grim_nn::modules::move_to_device(&out1, &device)?;
             let out = grim_nn::modules::add_on_device(&out0, &out1_on_dev0)?;
-            (gate0, up0, out)
+            (gate0, Some(up0), out, false)
         } else {
             // The fused Q4_K gate+up path is M=1-only (WI-0a): `seq_len == 1`
             // is part of the selection, not an assumption about the caller.
@@ -2210,30 +2324,73 @@ impl Qwen35Block {
                 .w_gate_up_q4k_fused
                 .as_ref()
                 .filter(|_| fused_gate_up_applies(seq_len, true));
-            let (gate, up) = match fused {
-                Some(fused) => self.fused_gate_up_q4k_decode(&h_normed_t, fused)?,
+            let (gate, up_fused) = match fused {
+                Some(fused) => {
+                    let (g, u) = self.fused_gate_up_q4k_decode(&h_normed_t, fused)?;
+                    (g, Some(u))
+                }
                 None => (
                     linear_forward_verify_op(&self.ffn_gate, &h_normed_t, seq_len, self.intermediate_size, "ffn")?,
-                    linear_forward_verify_op(&self.ffn_up, &h_normed_t, seq_len, self.intermediate_size, "ffn")?,
+                    None,
                 ),
             };
-            let up = apply_loop_lora_if(
-                pass_loras,
-                grim_loops::LoopLoraTarget::MlpUp,
-                &h_normed_t,
-                up,
-            )?;
-            let act = grim_nn::modules::silu_mul_on_device(&gate, &up)?;
+            // Epilogue fusion: when no loop LoRA rewrites `up` before the
+            // activation, the up GEMM can store silu(gate)*up directly
+            // (GRIM_IQ_EPILOGUE, IQ quants on the tiled path only).
+            let (up_dbg, act) = if up_fused.is_none() && pass_loras.is_none() {
+                match self.fused_proj_iq(&self.ffn_up, &h_normed_t, Some(&gate), None, seq_len) {
+                    Some(r) => (None, r?),
+                    None => {
+                        let up = linear_forward_verify_op(&self.ffn_up, &h_normed_t, seq_len, self.intermediate_size, "ffn")?;
+                        let act = grim_nn::modules::silu_mul_on_device(&gate, &up)?;
+                        (Some(up), act)
+                    }
+                }
+            } else {
+                let up = match up_fused {
+                    Some(u) => u,
+                    None => linear_forward_verify_op(&self.ffn_up, &h_normed_t, seq_len, self.intermediate_size, "ffn")?,
+                };
+                let up = apply_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::MlpUp,
+                    &h_normed_t,
+                    up,
+                )?;
+                let act = grim_nn::modules::silu_mul_on_device(&gate, &up)?;
+                (Some(up), act)
+            };
             let act_t = crate::decode_graph::hadamard_transform_tensor(&act, self.layer_idx, "ffn.down")
                 .unwrap_or_else(|_| act.clone());
-            let out = linear_forward_verify_op(&self.ffn_down, &act_t, seq_len, self.hidden_size, "ffn")?;
-            let out = apply_loop_lora_if(
-                pass_loras,
-                grim_loops::LoopLoraTarget::MlpDown,
-                &act_t,
-                out,
-            )?;
-            (gate, up, out)
+            // Residual epilogue: the down GEMM can accumulate into the residual
+            // stream directly (GRIM_IQ_RESIDUAL), skipping the separate add and
+            // the ffn_out round trip. `res_done` suppresses the outer add.
+            let mut res_done = false;
+            let out = if pass_loras.is_none() {
+                match self.fused_proj_iq(&self.ffn_down, &act_t, None, Some(&h), seq_len) {
+                    Some(r) => {
+                        res_done = true;
+                        r?
+                    }
+                    None => {
+                        // Residual stays OUT of the projection here: the outer
+                        // add below applies it exactly once. Adding it inside
+                        // this branch too doubled the residual every layer
+                        // (measured: h grew ~2x per layer to 3.5e20, and the
+                        // output norm then overflowed its sum of squares to 0).
+                        linear_forward_verify_op(&self.ffn_down, &act_t, seq_len, self.hidden_size, "ffn")?
+                    }
+                }
+            } else {
+                let out = linear_forward_verify_op(&self.ffn_down, &act_t, seq_len, self.hidden_size, "ffn")?;
+                apply_loop_lora_if(
+                    pass_loras,
+                    grim_loops::LoopLoraTarget::MlpDown,
+                    &act_t,
+                    out,
+                )?
+            };
+            (gate, up_dbg, out, res_done)
         };
         if ttft_detail {
             sync_if(true, &device);
@@ -2303,7 +2460,9 @@ impl Qwen35Block {
                 };
                 dump(&h_normed, "h_normed");
                 dump(&gate, "gate");
-                dump(&up, "up");
+                if let Some(u) = &up_dbg {
+                    dump(u, "up");
+                }
                 dump(&ffn_out, "ffn_out");
                 let _mode = if std::env::var("GRIM_QWEN_KDA_D2D").as_deref() == Ok("0") {
                     "host"
@@ -2369,7 +2528,11 @@ impl Qwen35Block {
         }
 
         // Residual 2
-        let out = grim_nn::modules::add_on_device(&h, &ffn_out)?;
+        let out = if ffn_res_done {
+            ffn_out
+        } else {
+            grim_nn::modules::add_on_device(&h, &ffn_out)?
+        };
         // KDA-STEP-PROBE: block-output fingerprint + device at the first
         // decode step, per layer — the first divergent element hunt.
         if std::env::var("GRIM_KDA_STEP_PROBE").as_deref() == Ok("1")
@@ -3500,6 +3663,7 @@ impl SessionT for Qwen35Session {
     fn device(&self) -> &Device { self.inner.device() }
     fn current_pos(&self) -> usize { self.inner.current_pos() }
     fn advance_pos(&mut self, by: usize) { self.inner.advance_pos(by) }
+    fn set_pos(&mut self, pos: usize) { self.inner.set_pos(pos) }
     fn has_kv(&self) -> bool { self.inner.has_kv() }
     fn append_kv(&mut self, k: &Tensor, v: &Tensor) -> Result<()> { self.inner.append_kv(k, v) }
     fn append_kv_layer(&mut self, layer: usize, k: &Tensor, v: &Tensor) -> Result<()> {
@@ -3524,6 +3688,9 @@ impl SessionT for Qwen35Session {
     fn set_model_state(&mut self, state: Box<dyn std::any::Any + Send>) { self.inner.set_model_state(state) }
     fn request_rng(&self) -> Option<&grim_core::rng::SimpleRng> { self.inner.request_rng() }
     fn request_rng_mut(&mut self) -> Option<&mut grim_core::rng::SimpleRng> { self.inner.request_rng_mut() }
+    fn generated_history(&self) -> &[u32] { self.inner.generated_history() }
+    fn push_generated(&mut self, tok: u32) { self.inner.push_generated(tok) }
+    fn clear_generated_history(&mut self) { self.inner.clear_generated_history() }
     fn live_gpu_utilization(&self) -> f32 { self.inner.live_gpu_utilization() }
     fn batch_pressure(&self) -> usize { self.inner.batch_pressure() }
     fn last_accepted_tokens(&self) -> usize { self.inner.last_accepted_tokens() }
@@ -3539,6 +3706,8 @@ impl SessionT for Qwen35Session {
     fn set_full_output_logits(&mut self, full: bool) { self.inner.set_full_output_logits(full) }
     fn sampling_greedy(&self) -> bool { self.inner.sampling_greedy() }
     fn set_sampling_greedy(&mut self, greedy: bool) { self.inner.set_sampling_greedy(greedy) }
+    fn repeat_penalty(&self) -> f32 { self.inner.repeat_penalty() }
+    fn set_repeat_penalty(&mut self, rp: f32) { self.inner.set_repeat_penalty(rp) }
     fn last_sampled_token(&self) -> Option<u32> { self.inner.last_sampled_token() }
     fn set_last_sampled_token(&mut self, tok: Option<u32>) { self.inner.set_last_sampled_token(tok) }
 
@@ -3609,13 +3778,17 @@ impl Qwen35 {
     }
 
     /// M1: native MTP depth supported by this model instance (currently 1 nextn block).
+    /// The depth-2 default (2026-12-11, measured) chains the nextn block twice: on the
+    /// 27B GSQ-RCO pair it is 44.9 tok/s at 2.47 tok/step vs 1.30 tok/step at depth 1,
+    /// and depth 1 loops on thinking prompts (pre-existing defect). `GRIM_MTP_DEPTH=1`
+    /// restores the old default.
     pub fn mtp_depth(&self) -> usize {
         if self.nextn.is_some() {
             std::env::var("GRIM_MTP_DEPTH")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&d| d >= 1)
-                .unwrap_or(1)
+                .unwrap_or(2)
         } else {
             0
         }
@@ -3817,18 +3990,20 @@ impl Qwen35 {
     /// from `(bonus_token, h_prev)` at `bonus_pos`, step 2 feeds step 1's draft token and
     /// block hidden at `bonus_pos+1`, etc.
     ///
-    /// Returns `(draft_tokens, step_logits)` in draft order. `step_logits[i]` is the
-    /// logits tensor `[1, vocab]` for draft token `i`.
+    /// Returns `(draft_tokens, step_logits, confidence)` in draft order. `step_logits[i]`
+    /// is the logits tensor `[1, vocab]` for draft token `i`; `confidence[i]` is that
+    /// position's top-1 softmax probability (empty unless a consumer asks for it -
+    /// `GRIM_SPEC_WIDTH=1` or `GRIM_MTP_MIN_CONF>0` - because it costs a vocab D2H).
     pub fn predict_nextn_draft(
         &self,
         bonus_token: u32,
         h_prev: &Tensor,
         bonus_pos: u32,
         depth: usize,
-    ) -> Result<(Vec<u32>, Vec<Tensor>)> {
+    ) -> Result<(Vec<u32>, Vec<Tensor>, Vec<f32>)> {
         let depth = depth.min(self.mtp_depth());
         if depth == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         let nextn = self.nextn.as_ref().ok_or_else(|| {
             grim_core::error::Error::Backend("predict_nextn_draft: no nextn block loaded".into())
@@ -3862,27 +4037,41 @@ impl Qwen35 {
         }
         let mut tokens = Vec::with_capacity(depth);
         let mut logits_vec = Vec::with_capacity(depth);
+        let mut confidence = Vec::with_capacity(depth);
         let mut curr_tok = bonus_token;
         let mut curr_h = h_prev.clone();
         let min_conf: f32 = std::env::var("GRIM_MTP_MIN_CONF")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.0);
+        // Top-1 softmax probability per draft row: the survival estimate the
+        // width scheduler (`GRIM_SPEC_WIDTH=1`) consumes, and the min_conf
+        // gate below. Computing it needs a vocab-wide D2H, so it stays off
+        // unless one of those consumers is enabled.
+        let want_conf = {
+            static WANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *WANT.get_or_init(|| {
+                std::env::var("GRIM_SPEC_WIDTH").ok().as_deref() == Some("1")
+                    || std::env::var("GRIM_MTP_MIN_CONF").is_ok()
+            })
+        } || min_conf > 0.0;
         for i in 0..depth {
             let pos = bonus_pos.saturating_add(i as u32);
             let (tok, logits, h_next) =
                 self.draft_nextn_one(curr_tok, &curr_h, pos, cache)?;
             pos_log.push(pos);
-            if i > 0 && min_conf > 0.0 {
-                if let Ok(v) = logits.to_vec_f32() {
-                    if !v.is_empty() {
+            if want_conf {
+                let p_max = match logits.to_vec_f32() {
+                    Ok(v) if !v.is_empty() => {
                         let max_v = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                         let sum_exp: f32 = v.iter().map(|&x| (x - max_v).exp()).sum();
-                        let p_max = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
-                        if p_max < min_conf {
-                            break;
-                        }
+                        if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
                     }
+                    _ => 1.0,
+                };
+                confidence.push(p_max);
+                if i > 0 && min_conf > 0.0 && p_max < min_conf {
+                    break;
                 }
             }
             tokens.push(tok);
@@ -3890,7 +4079,7 @@ impl Qwen35 {
             curr_tok = tok;
             curr_h = h_next;
         }
-        Ok((tokens, logits_vec))
+        Ok((tokens, logits_vec, confidence))
     }
 
     pub fn load(device: Device, ws: &WeightSource<'_>, cfg: Qwen35Config) -> Result<Self> {
@@ -8843,7 +9032,7 @@ pub(crate) fn kv_eviction_policy(device: &Device) -> KvEvictionPolicy {
 }
 
 /// Pure core of [`kv_arena_format_qwen`]: resolve from already-read env
-/// strings, with the Qwen35-specific DEFAULT (Q8_1) applied only when
+/// strings, with the Qwen35-specific DEFAULT (KV4) applied only when
 /// `GRIM_KV_ARENA` is unset. Explicit values go through the backend's ONE
 /// spelling table ([`grim_backend_rocm::parse_kv_arena_env`]) so an explicit
 /// `GRIM_KV_ARENA` can never mean different things to the model and to the

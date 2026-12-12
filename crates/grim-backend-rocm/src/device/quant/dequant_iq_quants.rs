@@ -290,8 +290,28 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xxs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
+            return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+                "grim_fused_dequant_gemm_iq2xxs_ldstile",
+                a,
+                b,
+                None,
+                out,
+                m,
+                n,
+                k,
+            );
+        }
         // D2-2: group-hoisted kernel; scalar entry kept as the parity oracle.
-        self.launch_fused_deq_gemm_simple(
+                if matches!(
+            std::env::var("GRIM_IQ_WMMA").as_deref(),
+            Ok("1" | "true" | "on")
+        ) && m >= 16
+            && k % 256 == 0
+        {
+            return self.launch_wmma_fused_dequant_iq2xxs(a, b, out, m, n, k);
+        }
+self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq2xxs_grouped",
             a,
             b,
@@ -359,8 +379,28 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
+            return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+                "grim_fused_dequant_gemm_iq2xs_ldstile",
+                a,
+                b,
+                None,
+                out,
+                m,
+                n,
+                k,
+            );
+        }
         // D2-2: group-hoisted kernel; scalar entry kept as the parity oracle.
-        self.launch_fused_deq_gemm_simple(
+                if matches!(
+            std::env::var("GRIM_IQ_WMMA").as_deref(),
+            Ok("1" | "true" | "on")
+        ) && m >= 16
+            && k % 256 == 0
+        {
+            return self.launch_wmma_fused_dequant_iq2xs(a, b, out, m, n, k);
+        }
+self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq2xs_grouped",
             a,
             b,
@@ -417,7 +457,15 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        self.launch_fused_deq_gemm_simple(
+                if matches!(
+            std::env::var("GRIM_IQ_WMMA").as_deref(),
+            Ok("1" | "true" | "on")
+        ) && m >= 16
+            && k % 256 == 0
+        {
+            return self.launch_wmma_fused_dequant_iq2s(a, b, out, m, n, k);
+        }
+self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq2s_grouped_lds",
             a,
             b,
@@ -451,6 +499,18 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
+            return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+                "grim_fused_dequant_gemm_iq2s_ldstile",
+                a,
+                b,
+                None,
+                out,
+                m,
+                n,
+                k,
+            );
+        }
         self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq2s_grouped_lds",
             a,
@@ -508,7 +568,15 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        self.launch_fused_deq_gemm_simple(
+                if matches!(
+            std::env::var("GRIM_IQ_WMMA").as_deref(),
+            Ok("1" | "true" | "on")
+        ) && m >= 16
+            && k % 256 == 0
+        {
+            return self.launch_wmma_fused_dequant_iq3xxs(a, b, out, m, n, k);
+        }
+self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq3xxs_grouped_lds",
             a,
             b,
@@ -517,6 +585,57 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
             n,
             k,
             1,
+        )
+    }
+
+    /// WMMA+LDS IQ3_XXS GEMM (`grim_fused_dequant_gemm_iq3xxs_wmma_lds`):
+    /// tensor-core MACs with the 64-row shared dequant. Not bitwise vs the
+    /// scalar path (f16 dequant), so it is a bakeoff arm behind
+    /// `GRIM_IQ_TILE_SHAPE=wmma`.
+    pub fn launch_fused_dequant_gemm_iq3xxs_wmma_lds_for_ab(
+        &self,
+        a: &RocmStorage,
+        b: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = a
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3xxs_wmma_lds: a has no device ptr".into()))?;
+        let b_ptr = b
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3xxs_wmma_lds: b has no device ptr".into()))?;
+        let out_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq3xxs_wmma_lds: out has no device ptr".into()))?;
+        let grid_x: u32 = n
+            .div_ceil(16)
+            .try_into()
+            .map_err(|_| Error::Backend("iq3xxs_wmma_lds: grid overflow".into()))?;
+        let grid_y: u32 = m
+            .div_ceil(64)
+            .try_into()
+            .map_err(|_| Error::Backend("iq3xxs_wmma_lds: grid overflow".into()))?;
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            "grim_fused_dequant_gemm_iq3xxs_wmma_lds",
+            HipDim3::new(grid_x, grid_y, 1),
+            HipDim3::new(128, 1, 1),
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
         )
     }
 
@@ -542,6 +661,25 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if matches!(
+            std::env::var("GRIM_IQ_TILE_SHAPE").as_deref(),
+            Ok("wmma")
+        ) && k % 256 == 0
+        {
+            return self.launch_fused_dequant_gemm_iq3xxs_wmma_lds_for_ab(a, b, out, m, n, k);
+        }
+        if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
+            return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+                Self::iq3xxs_ldstile_kernel(),
+                a,
+                b,
+                None,
+                out,
+                m,
+                n,
+                k,
+            );
+        }
         self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq3xxs_grouped_lds",
             a,
@@ -553,6 +691,154 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
             1,
         )
     }
+
+    /// Master switch for the LDS-tiled IQ forward GEMMs. Default off until the
+    /// 27B TTFT win is measured; per-quant kernels are bitwise-equal variants.
+    fn iq_ldstile_enabled() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // DEFAULT ON (2026-12-11, 27B GSQ-RCO IQ3_XXS, 301/1001-token prompts):
+        // prefill TTFT 13.9s -> 3.0s / 40.3s -> 12.7s (4.2-4.6x) with
+        // token-identical greedy output. The iq3xxs arm is bitwise-equal to the
+        // grouped kernel by test; the other three use the same dequant formula
+        // and accumulation order. GRIM_IQ_LDSTILE=0 restores the old path.
+        *V.get_or_init(|| {
+            !matches!(
+                std::env::var("GRIM_IQ_LDSTILE").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+        })
+    }
+
+    /// LDS-tiled IQ forward GEMM: 64 rows x 16 cols per CTA, weight block
+    /// dequantized once per CTA into LDS for all rows (`kernel` names the
+    /// per-quant instantiation, e.g. `grim_fused_dequant_gemm_iq2xs_ldstile`).
+    /// `partner = Some(gate)` applies the SwiGLU epilogue at the store.
+    pub fn launch_fused_dequant_gemm_iq_ldstile_for_ab(
+        &self,
+        kernel: &str,
+        a: &RocmStorage,
+        b: &RocmStorage,
+        partner: Option<&RocmStorage>,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_fused_dequant_gemm_iq_ldstile_full_for_ab(
+            kernel, a, b, partner, None, None, None, out, m, n, k,
+        )
+    }
+
+    /// Tile shape (rows, cols) of an LDS-tiled IQ kernel instantiation. The
+    /// launcher's grid must match the kernel's compile-time tile exactly.
+    fn iq_ldstile_shape(kernel: &str) -> (usize, usize, u32) {
+        if kernel.ends_with("_t128x16") {
+            (128, 16, 1024)
+        } else if kernel.ends_with("_t64x32") {
+            (64, 32, 1024)
+        } else if kernel.ends_with("_t128x32") {
+            (128, 32, 1024)
+        } else if kernel.ends_with("_t64x64") {
+            (64, 64, 1024)
+        } else if kernel.ends_with("_t96x16") {
+            (96, 16, 512)
+        } else if kernel.ends_with("_t96x32") {
+            (96, 32, 1024)
+        } else if kernel.ends_with("_t96x64") {
+            (96, 64, 1024)
+        } else {
+            (64, 16, 1024)
+        }
+    }
+
+    /// `GRIM_IQ_TILE_SHAPE` selects a bakeoff tile shape for the IQ3_XXS
+    /// instantiation (64x16 default; 128x16, 64x32, 128x32, 64x64 variants).
+    fn iq3xxs_ldstile_kernel() -> &'static str {
+        match std::env::var("GRIM_IQ_TILE_SHAPE").as_deref() {
+            Ok("128x16") => "grim_fused_dequant_gemm_iq3xxs_ldstile_t128x16",
+            Ok("64x32") => "grim_fused_dequant_gemm_iq3xxs_ldstile_t64x32",
+            Ok("128x32") => "grim_fused_dequant_gemm_iq3xxs_ldstile_t128x32",
+            Ok("64x64") => "grim_fused_dequant_gemm_iq3xxs_ldstile_t64x64",
+            Ok("96x16") => "grim_fused_dequant_gemm_iq3xxs_ldstile_t96x16",
+            Ok("96x32") => "grim_fused_dequant_gemm_iq3xxs_ldstile_t96x32",
+            Ok("96x64") => "grim_fused_dequant_gemm_iq3xxs_ldstile_t96x64",
+            _ => "grim_fused_dequant_gemm_iq3xxs_ldstile",
+        }
+    }
+
+    /// Full form of the LDS-tiled IQ GEMM launcher: optional SwiGLU epilogue
+    /// (`partner`), optional RMS-norm prologue (`norm_w` + `inv_rms`, one
+    /// inverse-RMS per activation row) and optional residual-add epilogue
+    /// (`residual`, added to the stored value - the GEMM accumulates into the
+    /// residual stream). Null-able pointers, one kernel serves every combination.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_fused_dequant_gemm_iq_ldstile_full_for_ab(
+        &self,
+        kernel: &str,
+        a: &RocmStorage,
+        b: &RocmStorage,
+        partner: Option<&RocmStorage>,
+        norm_w: Option<&RocmStorage>,
+        inv_rms: Option<&RocmStorage>,
+        residual: Option<&RocmStorage>,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let (tile_m, tile_n, threads) = Self::iq_ldstile_shape(kernel);
+        let a_ptr = a
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel}: a has no device ptr")))?;
+        let b_ptr = b
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel}: b has no device ptr")))?;
+        let out_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel}: out has no device ptr")))?;
+        let partner_ptr = partner.and_then(|p| p.device_ptr).unwrap_or(0);
+        let norm_ptr = norm_w.and_then(|p| p.device_ptr).unwrap_or(0);
+        let inv_ptr = inv_rms.and_then(|p| p.device_ptr).unwrap_or(0);
+        let res_ptr = residual.and_then(|p| p.device_ptr).unwrap_or(0);
+        let grid_x: u32 = n
+            .div_ceil(tile_n)
+            .try_into()
+            .map_err(|_| Error::Backend(format!("{kernel}: grid overflow")))?;
+        let grid_y: u32 = m
+            .div_ceil(tile_m)
+            .try_into()
+            .map_err(|_| Error::Backend(format!("{kernel}: grid overflow")))?;
+        let grid_dim = HipDim3::new(grid_x, grid_y, 1);
+        let block_dim = HipDim3::new(threads, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut part = partner_ptr;
+        let mut nptr = norm_ptr;
+        let mut iptr = inv_ptr;
+        let mut rptr = res_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            kernel,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut part),
+                arg(&mut nptr),
+                arg(&mut iptr),
+                arg(&mut rptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
 
     /// Scalar IQ3_XXS oracle for the grouped kernel's parity gate.
     #[cfg(test)]
@@ -779,7 +1065,7 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        const TILE_M: usize = 16;
+        const TILE_M: usize = 64;
         const TILE_N: usize = 16;
         let mut aptr = a
             .device_ptr

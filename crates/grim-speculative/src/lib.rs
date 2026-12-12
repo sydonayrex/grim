@@ -8,6 +8,7 @@ pub mod distill;
 pub mod draft_backbone;
 pub mod eagle3_drafter;
 pub mod entropy_confidence_head;
+pub mod hooks;
 pub mod llama_mtp_adapter;
 pub mod qwen35_mtp_adapter;
 pub mod mamba_speculative;

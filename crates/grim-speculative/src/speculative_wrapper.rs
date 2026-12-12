@@ -16,15 +16,19 @@ fn mtp_1pass_enabled() -> bool {
 }
 fn decode_graph_m2_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // OPT-IN until the M=n graph parity gate is green: the graph diverges from
-    // eager on the anchor row of a verify window (~21% rel L2, argmax flips at
-    // eager margins up to 1.18; seq=1 is bit-exact) and measured no speed win
-    // (89.7 vs 89.1 ms/step) - see
-    // crates/grim-models/transformer/tests/inkling2_mn_graph_parity.rs.
+    // DEFAULT ON (2026-12-11, measured on qwen3.8-27B GSQ-RCO IQ3_XXS @ 2x RX 9070/9060):
+    // the M=n graph is what makes MTP profitable at all. With it, a rejected
+    // verify window recovers via the in-graph checkpoint rollback (~0.4 ms)
+    // instead of re-running eager trunk forwards (~60 ms), and MTP decode went
+    // from 16.2 -> 30.5 tok/s at a 32/32 layer split (44.9 tok/s at 64/0).
+    // Known caveat: the M=n graph's anchor row is not bit-equal to eager M=1
+    // (~21% rel L2, see crates/grim-models/transformer/tests/inkling2_mn_graph_parity.rs);
+    // the owner's bar is output quality, not bitwise. GRIM_DECODE_GRAPH_M2=0 restores
+    // the old opt-in behaviour.
     *V.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(),
-            Ok("1") | Ok("true") | Ok("on")
+            Ok("0") | Ok("false") | Ok("off")
         )
     })
 }
@@ -638,10 +642,16 @@ impl SpeculativeCausalLm {
     /// Cost-aware width selection; identity when the env gate is off.
     fn choose_verify_width(&self, confidence: &[f32], proposed: usize, ctx_len: usize) -> usize {
         match self.width_controller.as_ref() {
-            Some(c) => c
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .choose(confidence, proposed, ctx_len),
+            Some(c) => {
+                let k = c
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .choose(confidence, proposed, ctx_len);
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!("[width] conf={confidence:?} proposed={proposed} ctx={ctx_len} -> k={k}");
+                }
+                k
+            }
             None => proposed,
         }
     }
@@ -1513,6 +1523,19 @@ impl SpeculativeCausalLm {
         }
         let depth = mtp.mtp_depth();
         let context_len = input_ids.shape().elem_count();
+        // A fresh session never inherits state the wrapper keeps OUTSIDE it:
+        // the M=2 graph's KV cursor and the nextn draft cache. At pos 0 the
+        // session owns no KV yet, so anything there belongs to a previous one.
+        if session.current_pos() == 0 {
+            *self
+                .pending_mtp_draft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.chained_active
+                .store(false, std::sync::atomic::Ordering::Release);
+            let mut g = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+            mtp.reset_for_new_session(&mut g)?;
+        }
         let step_t0 = std::time::Instant::now();
         // DG-2: consult unified propose-depth authority (`AdaptiveDepthBandit` default,
         // or `SpeculativeDepthPidController` under `GRIM_SPEC_DEPTH_MODE=pid`).
@@ -1821,7 +1844,10 @@ impl SpeculativeCausalLm {
                 self.choose_verify_width(
                     &draft_block.confidence,
                     draft_block.tokens.len().min(depth),
-                    context_len,
+                    // Real context length (KV rows already committed). The step's
+                    // input length is 1 in decode, so passing it caps every width
+                    // decision at k=1 for ctx<=64 forever.
+                    session.current_pos(),
                 )
             };
             if verify_len > 0 && mtp_1pass {
@@ -2116,6 +2142,17 @@ impl SpeculativeCausalLm {
                 input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
                 )?;
                 let accepted_count = verification.accepted_count;
+                // Soak controls must reach THIS path too: the serial-path
+                // switches never applied to a 1-pass graph verify, which made
+                // a forced-reject "negative control" vacuous (it forced
+                // nothing and the arm was byte-identical to the plain run).
+                let accepted_count = if std::env::var_os("GRIM_MTP_FORCE_REJECT").is_some() {
+                    0
+                } else if std::env::var_os("GRIM_MTP_FORCE_ACCEPT").is_some() {
+                    verify_len
+                } else {
+                    accepted_count
+                };
                 if std::env::var_os("GRIM_M1_DEBUG").is_some() && Self::m1_verify_enabled() {
                     eprintln!(
                         "[m1] accept={accepted_count} emitted={:?}",

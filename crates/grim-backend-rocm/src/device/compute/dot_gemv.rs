@@ -3857,7 +3857,12 @@ impl RocmDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_iq3s_q81_gemv_rows_r2: out has no device ptr".into()))?;
         let grid_x = (n as u32).div_ceil(16);
-        let (kernel_name, grid_y) = if (6..=16).contains(&m) {
+        // rows_r8 was measured against rows_r4 at N=28672 K=5120 for
+        // m in {8,16,17,24,32,48,64}: it wins everywhere (1.09x at 17, 1.25x at
+        // 24, 1.30x at 32, 1.29x at 48, 1.32x at 64) and the outputs are
+        // bitwise identical, so the old 6..=16 band was leaving 9-32% on the
+        // table above 16. Above 64 is still unmeasured and stays on r4.
+        let (kernel_name, grid_y) = if (6..=64).contains(&m) {
             ("grim_dot4_iq3s_q81_gemv_rows_r8", (m as u32).div_ceil(8))
         } else if m >= 3 {
             ("grim_dot4_iq3s_q81_gemv_rows_r4", (m as u32).div_ceil(4))
@@ -3897,16 +3902,68 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        self.launch_dot4_iq3s_q81_gemv_rows_n_for_ab(
+            "grim_dot4_iq3s_q81_gemv_rows_r8",
+            8,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+        )
+    }
+
+    /// Launch IQ3_S four-row weight reuse dot4 GEMV
+    /// (`grim_dot4_iq3s_q81_gemv_rows_r4`) directly - the dispatch below picks
+    /// it for `3 <= m` outside the r8 band, and the m sweep needs both arms at
+    /// the same m.
+    pub fn launch_dot4_iq3s_q81_gemv_rows_r4_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq3s_q81_gemv_rows_n_for_ab(
+            "grim_dot4_iq3s_q81_gemv_rows_r4",
+            4,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+        )
+    }
+
+    fn launch_dot4_iq3s_q81_gemv_rows_n_for_ab(
+        &self,
+        kernel: &str,
+        rows_per_block: usize,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend("dot4_iq3s_q81_gemv_rows_r8: act_q81 has no device ptr".into())
+            Error::Backend(format!("{kernel}: act_q81 has no device ptr"))
         })?;
         let b_ptr = b_storage
             .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3s_q81_gemv_rows_r8: b has no device ptr".into()))?;
+            .ok_or_else(|| Error::Backend(format!("{kernel}: b has no device ptr")))?;
         let out_ptr = out_storage
             .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3s_q81_gemv_rows_r8: out has no device ptr".into()))?;
-        let grid_dim = HipDim3::new((n as u32).div_ceil(16), (m as u32).div_ceil(8), 1);
+            .ok_or_else(|| Error::Backend(format!("{kernel}: out has no device ptr")))?;
+        let grid_dim = HipDim3::new(
+            (n as u32).div_ceil(16),
+            (m as u32).div_ceil(rows_per_block as u32),
+            1,
+        );
         let block_dim = HipDim3::new(128, 1, 1);
         let mut aptr = a_ptr;
         let mut bptr = b_ptr;
@@ -3915,7 +3972,7 @@ impl RocmDevice {
         let mut nn = n as i32;
         let mut kk = k as i32;
         self.launch_compute_kernel(
-            "grim_dot4_iq3s_q81_gemv_rows_r8",
+            kernel,
             grid_dim,
             block_dim,
             &mut [

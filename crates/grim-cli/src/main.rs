@@ -27,6 +27,7 @@ pub mod adapter;
 pub mod arch_plugin;
 pub mod baseline;
 pub mod bench;
+pub mod bench_decode;
 pub mod calibrate_channels;
 pub mod catalog;
 pub mod client;
@@ -39,6 +40,7 @@ pub mod echo;
 pub mod eval;
 pub mod multimodal;
 pub mod oxidizer;
+pub mod parity_soak;
 pub mod plugin;
 pub mod progress;
 pub mod provenance;
@@ -441,6 +443,53 @@ enum Commands {
         /// Duration in seconds for serve mode.
         #[arg(long, default_value_t = 60)]
         duration: u64,
+    },
+    /// Greedy lossless soak: compare MTP-on decode against an MTP-off reference
+    /// trace and classify each divergence (NearTie = numeric row variance,
+    /// Hard = state/rollback bug).
+    ParitySoak {
+        /// Path to a model file (.gguf, .grim, .safetensors). If omitted,
+        /// a small random Llama is used for smoke testing.
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Runs to execute (prompts are cycled). Ignored with --reference.
+        #[arg(long, default_value_t = 100)]
+        runs: usize,
+        /// Tokens generated per run.
+        #[arg(long, default_value_t = 256)]
+        tokens: usize,
+        /// Prompt: text, or comma-separated token ids. Repeatable.
+        #[arg(long)]
+        prompt: Vec<String>,
+        /// Read a soak prompt from a UTF-8 text file (repeatable; appended
+        /// after --prompt). Long prompts exceed the exec arg limit.
+        #[arg(long)]
+        prompt_file: Vec<std::path::PathBuf>,
+        /// NearTie/Hard threshold on the reference top-2 margin.
+        #[arg(long, default_value_t = 0.05)]
+        margin_eps: f32,
+        /// Stop a run after this token id (EOS inside a draft window).
+        #[arg(long)]
+        eos: Option<u32>,
+        /// Repeat penalty for both arms (1.0 = off; != 1.0 exercises the
+        /// verify penalty path).
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
+        /// Sampling temperature. Omit/0 = greedy (the parity arms). A positive
+        /// value makes the arm sampled: INFORMATIONAL for parity (the arms
+        /// consume different RNG streams); set GRIM_MTP_SAMPLED=1 so the
+        /// wrapper drafts under sampling.
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Divergence JSONL output.
+        #[arg(long, default_value = "soak_divergences.jsonl")]
+        out: String,
+        /// Compare against a reference JSONL written by a GRIM_MTP=off run.
+        #[arg(long)]
+        reference: Option<String>,
+        /// Write this run's traces as the reference JSONL (run with GRIM_MTP=off).
+        #[arg(long)]
+        write_reference: Option<String>,
     },
     /// Evaluate model on benchmark datasets (PPL, GSM8k).
     Eval {
@@ -1764,7 +1813,55 @@ async fn main() -> Result<()> {
             port,
             duration,
         } => {
-            bench::cmd_bench(tokens, concurrency, model.as_deref(), &mode, port, duration).await?;
+            bench::cmd_bench(
+                tokens,
+                concurrency,
+                model.as_deref(),
+                &mode,
+                port,
+                duration,
+                &[],
+                None,
+                None,
+            )
+            .await?;
+        }
+        Commands::ParitySoak {
+            model,
+            runs,
+            tokens,
+            prompt,
+            prompt_file,
+            margin_eps,
+            eos,
+            repeat_penalty,
+            temperature,
+            out,
+            reference,
+            write_reference,
+        } => {
+            let mut prompt = prompt;
+            for path in &prompt_file {
+                prompt.push(std::fs::read_to_string(path).map_err(|e| {
+                    grim_core::error::Error::Config(format!(
+                        "failed to read --prompt-file {}: {e}",
+                        path.display()
+                    ))
+                })?);
+            }
+            bench::cmd_parity_soak(bench::ParitySoakArgs {
+                model_path: model.as_deref(),
+                runs,
+                tokens,
+                prompts: &prompt,
+                margin_eps,
+                eos,
+                repeat_penalty,
+                temperature,
+                out: &out,
+                reference: reference.as_deref(),
+                write_reference: write_reference.as_deref(),
+            })?;
         }
         Commands::Eval {
             model,

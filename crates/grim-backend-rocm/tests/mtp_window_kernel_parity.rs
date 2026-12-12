@@ -182,6 +182,99 @@ fn m_equals_two_bitwise_matches_two_single_rows() {
     }
 }
 
+/// One M-row GEMM case: run eager `quantized_matmul` at M=1 for each row and
+/// once at M=m for all rows. Returns (per-row M=1 results, M=m rows).
+fn run_case_m(
+    dev: &RocmDevice,
+    label: &str,
+    qfmt: QuantFormat,
+    b_bytes: &[u8],
+    a_rows: &[Vec<f32>],
+    n: usize,
+    k: usize,
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let q_dtype = DType {
+        arith: grim_tensor::ArithType::F32,
+        storage: Storage::from(qfmt),
+    };
+    let b_dev = MemoryOps::from_cpu_bytes(dev, b_bytes, &Shape::new(vec![b_bytes.len()]), q_dtype)
+        .expect("upload weights");
+    let m = a_rows.len();
+    let solo: Vec<Vec<f32>> = a_rows
+        .iter()
+        .map(|row| {
+            let a_dev = CoreTensorOps::from_cpu(dev, row, &Shape::new(vec![1, k]), DType::F32)
+                .expect("upload act");
+            let (c, handle) = dev
+                .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+                .expect("m=1 matmul");
+            handle.synchronize().expect("sync");
+            c.to_cpu_vec_f32().expect("d2h")
+        })
+        .collect();
+    let mut all = Vec::with_capacity(m * k);
+    for r in a_rows {
+        all.extend_from_slice(r);
+    }
+    let a_dev = CoreTensorOps::from_cpu(dev, &all, &Shape::new(vec![m, k]), DType::F32)
+        .expect("upload m rows");
+    let (c, handle) = dev
+        .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+        .expect("m rows matmul");
+    handle.synchronize().expect("sync");
+    let c = c.to_cpu_vec_f32().expect("d2h");
+    let batched: Vec<Vec<f32>> = (0..m).map(|r| c[r * n..(r + 1) * n].to_vec()).collect();
+    for r in 0..m {
+        let d = solo[r]
+            .iter()
+            .zip(&batched[r])
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        eprintln!(
+            "[{label}] m={m} row{r} bitwise vs m=1: {} (max {d:.3e})",
+            bit_equal(&solo[r], &batched[r])
+        );
+    }
+    (solo, batched)
+}
+
+/// The 3-row window is the depth-2 production verify shape. Every row is
+/// asserted, not just row A: at m=3 the dispatch switches from `rows_r2` to
+/// `rows_r4`/`hv4` (or stays on the per-row kernel for IQ2_S), and a kernel
+/// that silently leaves a row with the previous launch's output must fail
+/// HERE, naming the quant and the row.
+#[test]
+fn m_equals_three_bitwise_matches_every_single_row() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let n = 256usize;
+    let k = 512usize;
+    let mut seed = 0xBEEF5u64;
+    let a_rows: Vec<Vec<f32>> = (0..3)
+        .map(|_| (0..k).map(|_| rand_f32(&mut seed)).collect())
+        .collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let cases: Vec<(&str, QuantFormat, Vec<u8>)> = vec![
+        ("q4k", QuantFormat::Q4K, grim_quant::quant_q4k(&b_f32).expect("q4k")),
+        ("q5k", QuantFormat::Q5K, grim_quant::quant_q5k(&b_f32).expect("q5k")),
+        ("q6k", QuantFormat::Q6K, grim_quant::quant_q6k(&b_f32).expect("q6k")),
+        ("q3k", QuantFormat::Q3K, grim_quant::quant_q3k(&b_f32).expect("q3k")),
+        ("q8_0", QuantFormat::Q8_0, grim_quant::quant_q80(&b_f32).expect("q8_0")),
+    ];
+    for (label, qfmt, bytes) in cases {
+        let (solo, batched) = run_case_m(&dev, label, qfmt, &bytes, &a_rows, n, k);
+        for r in 0..a_rows.len() {
+            assert!(
+                bit_equal(&solo[r], &batched[r]),
+                "{label} m=3 row{r} is not bitwise equal to the same row at m=1"
+            );
+        }
+    }
+}
+
 #[test]
 fn quantize_q8_1_is_row_independent() {
     let _lock = take_gpu_test_lock_logged();

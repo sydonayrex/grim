@@ -15,6 +15,7 @@ pub mod paths;
 pub mod rng;
 pub mod sampler;
 pub mod session;
+pub mod spec_stats;
 pub mod telemetry;
 
 pub use architecture::{ModelArchitecture, TensorNamingRegistry, TensorRole};

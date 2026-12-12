@@ -2419,12 +2419,21 @@ impl DecodeGraphBuffers {
                 .last()
                 .copied()
                 .unwrap_or(0);
-            if arena_k_cols != arena_row_extent || arena_v_cols != arena_row_extent {
+            if arena_k_cols != arena_row_extent {
                 return Err(Error::Backend(format!(
-                    "seed_kv_arena: layer {layer_idx} arena width k={arena_k_cols} v={arena_v_cols} != format row extent {arena_row_extent} (kv_stride {})",
+                    "seed_kv_arena: layer {layer_idx} arena width k={arena_k_cols} != format row extent {arena_row_extent} (kv_stride {})",
                     src.kv_stride
                 )));
             }
+            // Asymmetric formats (K8V4) give V its own, narrower row width
+            // (Q4_1 values: 20 B / 32 elems vs K's 36). The eager V arena comes
+            // from the same format resolver, so the graph V width is the row
+            // extent for the V copy - using K's width there overran the V arena.
+            let v_row_extent: usize = if arena_v_cols == 0 {
+                arena_row_extent
+            } else {
+                arena_v_cols
+            };
             if n_elem > self.k_arena[layer_idx].shape.elem_count() {
                 return Err(Error::Backend(format!(
                     "seed_kv_arena: layer {layer_idx} prefill {n_elem} > arena {}",
@@ -2454,6 +2463,9 @@ impl DecodeGraphBuffers {
                 }
             };
             let n_bytes = n_elem * arena_elem_bytes;
+            // V's own byte count (see v_row_extent): equal to n_bytes for
+            // symmetric formats, 20/36 of it for K8V4.
+            let n_bytes_v = (n_rows as usize) * v_row_extent * arena_elem_bytes;
             debug_assert_eq!(
                 n_bytes,
                 (n_rows as usize) * arena_row_extent * arena_elem_bytes,
@@ -2596,7 +2608,7 @@ impl DecodeGraphBuffers {
                     })?;
 
                     crate::peer_access::p2p_memcpy_async(
-                        dst_v, dst_ord, src_v, src_ord, n_bytes, stream,
+                        dst_v, dst_ord, src_v, src_ord, n_bytes_v, stream,
                     )
                     .map_err(|e| {
                         Error::Backend(format!("seed_kv_arena: P2P copy V failed: {e}"))
@@ -2620,7 +2632,7 @@ impl DecodeGraphBuffers {
                         crate::hipMemcpyAsync(
                             dst_v,
                             src_v,
-                            n_bytes,
+                            n_bytes_v,
                             HipMemcpyKind::DeviceToDevice,
                             stream,
                         )
@@ -2633,6 +2645,7 @@ impl DecodeGraphBuffers {
                 }
                 // Zero out any remaining tail rows in the arena for layer_idx
                 let total_k_bytes = self.k_arena[layer_idx].bytes;
+                let total_v_bytes = self.v_arena[layer_idx].bytes;
                 if total_k_bytes > n_bytes {
                     let tail_bytes = total_k_bytes - n_bytes;
                     crate::check_hip("seed_kv_arena hipMemsetAsync K tail", unsafe {
@@ -2643,9 +2656,12 @@ impl DecodeGraphBuffers {
                             stream,
                         )
                     })?;
+                }
+                if total_v_bytes > n_bytes_v {
+                    let tail_bytes = total_v_bytes - n_bytes_v;
                     crate::check_hip("seed_kv_arena hipMemsetAsync V tail", unsafe {
                         crate::device::handles::hipMemsetAsync(
-                            (dst_v as *mut u8).add(n_bytes) as *mut std::ffi::c_void,
+                            (dst_v as *mut u8).add(n_bytes_v) as *mut std::ffi::c_void,
                             0,
                             tail_bytes,
                             stream,
@@ -2653,7 +2669,7 @@ impl DecodeGraphBuffers {
                     })?;
                 }
                 eprintln!(
-                    "[seed-debug] layer {layer_idx}: copied {n_bytes} bytes ({n_rows} rows), tail {} bytes zeroed. total_arena={total_k_bytes}",
+                    "[seed-debug] layer {layer_idx}: copied K {n_bytes} B / V {n_bytes_v} B ({n_rows} rows), tail K {} B zeroed. total_k_arena={total_k_bytes}",
                     total_k_bytes.saturating_sub(n_bytes)
                 );
                 // BYTE-COMPARE CHECK (only if debug copy enabled)
@@ -2663,8 +2679,8 @@ impl DecodeGraphBuffers {
                     })?;
                     let mut host_eager_k = vec![0u8; n_bytes];
                     let mut host_graph_k = vec![0u8; n_bytes];
-                    let mut host_eager_v = vec![0u8; n_bytes];
-                    let mut host_graph_v = vec![0u8; n_bytes];
+                    let mut host_eager_v = vec![0u8; n_bytes_v];
+                    let mut host_graph_v = vec![0u8; n_bytes_v];
                     check_hip("seed_kv_arena D2H eager_k", unsafe {
                         crate::hipMemcpy(
                             host_eager_k.as_mut_ptr() as *mut std::ffi::c_void,
@@ -2685,7 +2701,7 @@ impl DecodeGraphBuffers {
                         crate::hipMemcpy(
                             host_eager_v.as_mut_ptr() as *mut std::ffi::c_void,
                             src_v,
-                            n_bytes,
+                            n_bytes_v,
                             HipMemcpyKind::DeviceToHost,
                         )
                     })?;
@@ -2693,7 +2709,7 @@ impl DecodeGraphBuffers {
                         crate::hipMemcpy(
                             host_graph_v.as_mut_ptr() as *mut std::ffi::c_void,
                             dst_v,
-                            n_bytes,
+                            n_bytes_v,
                             HipMemcpyKind::DeviceToHost,
                         )
                     })?;
@@ -2708,7 +2724,7 @@ impl DecodeGraphBuffers {
                         .filter(|(a, b)| a != b)
                         .count();
                     eprintln!(
-                        "[seed-verify] layer {layer_idx}: k_diff_bytes={k_diff}/{n_bytes}, v_diff_bytes={v_diff}/{n_bytes}"
+                        "[seed-verify] layer {layer_idx}: k_diff_bytes={k_diff}/{n_bytes}, v_diff_bytes={v_diff}/{n_bytes_v}"
                     );
                 }
                 continue;
