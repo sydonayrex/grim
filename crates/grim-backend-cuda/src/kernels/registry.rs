@@ -87,6 +87,7 @@ kernel_registry! {
     KDA_GATED_DELTA_RULE_STEP => "grim_kda_gated_delta_rule_step" @ KERNELS_SOURCE,
     KV_DEQUANT_ATTENTION => "grim_kv_dequant_attention" @ KV_DEQUANT_ATTENTION_SOURCE,
     MLA_ABSORBED_DECODE => "grim_mla_absorbed_decode" @ MLA_DECODE_SOURCE,
+    MLA_ABSORBED_PREFILL => "grim_mla_absorbed_prefill" @ MLA_DECODE_SOURCE,
     MLA_Q_KV_NORM_SPLIT => "grim_mla_q_kv_norm_split" @ KERNELS_SOURCE,
     MOE_FUSED_DISPATCH => "grim_moe_fused_dispatch" @ CHARON_SOURCE,
     MUL => "grim_mul" @ KERNELS_SOURCE,
@@ -99,6 +100,7 @@ kernel_registry! {
     QUANT_FP8 => "grim_quant_fp8" @ KERNELS_SOURCE,
     QUANT_Q8_0 => "grim_quant_q8_0" @ KERNELS_SOURCE,
     RECIP => "grim_recip" @ KERNELS_SOURCE,
+    REROPE => "grim_rerope" @ KERNELS_SOURCE,
     RMS_NORM => "grim_rms_norm" @ KERNELS_SOURCE,
     ROPE => "grim_rope" @ KERNELS_SOURCE,
     ROPE_YARN => "grim_rope_yarn" @ KERNELS_SOURCE,
@@ -112,6 +114,7 @@ kernel_registry! {
     SPECULATIVE_REJECTION_SAMPLE => "grim_speculative_rejection_sample" @ SPECULATIVE_SAMPLER_SOURCE,
     SQRT => "grim_sqrt" @ KERNELS_SOURCE,
     SUB => "grim_sub" @ KERNELS_SOURCE,
+    TREE_ATTENTION => "grim_tree_attention" @ KERNELS_SOURCE,
     W8A8_FP8_DEQUANT_GEMM => "grim_w8a8_fp8_dequant_gemm" @ COMPRESSED_GEMM_SOURCE,
     W8A8_INT8_DEQUANT_GEMM => "grim_w8a8_int8_dequant_gemm" @ COMPRESSED_GEMM_SOURCE,
 }
