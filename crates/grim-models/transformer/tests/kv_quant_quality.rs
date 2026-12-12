@@ -112,12 +112,10 @@ fn kv_arena_formats_scored_against_fp16_reference() {
         })
         .collect();
 
-    let model = grim_engine::model_loader::load_model_from_gguf(MODEL, device.clone())
-        .map_err(|e| format!("load: {e}"))
-        .expect("load 9B");
-
     let mut all: Vec<(String, Vec<RowStats>)> = Vec::new();
-    for format in ["f16", "int8", "q8_1"] {
+    // K8V4 is the max-context baseline: the Lloyd formats are judged on the
+    // quality-vs-bytes frontier against it, not only against f16.
+    for format in ["f16", "int8", "q8_1", "k8v4", "kv6", "kv5", "kv4"] {
         // SAFETY: single-threaded test.
         unsafe {
             std::env::set_var("GRIM_KV_ARENA", format);
@@ -127,7 +125,14 @@ fn kv_arena_formats_scored_against_fp16_reference() {
             std::env::set_var("GRIM_FULL_PREFILL_LOGITS", "1");
             std::env::remove_var("GRIM_F16_KV");
         }
+        // Fresh model per format: the KV arena is allocated at model/session
+        // setup, so reusing one model keeps the first KVQ format's arena and
+        // makes KV5/KV4 indistinguishable from KV6.
+        let model = grim_engine::model_loader::load_model_from_gguf(MODEL, device.clone())
+            .map_err(|e| format!("load: {e}"))
+            .expect("load 9B");
         let mut session = model.new_session();
+        grim_backend_rocm::reset_kernel_route_counters();
         let mut rows: Vec<RowStats> = Vec::new();
         for (input, targets) in &windows {
             let ids_f: Vec<f32> = input.iter().map(|&t| t as f32).collect();
@@ -161,6 +166,12 @@ fn kv_arena_formats_scored_against_fp16_reference() {
             }
         }
         eprintln!("[kv-quality] {format}: {} positions scored", rows.len());
+        let routes: Vec<String> = grim_backend_rocm::kernel_route_snapshot()
+            .into_iter()
+            .filter(|(_, c)| *c > 0)
+            .map(|(k, c)| format!("{k}x{c}"))
+            .collect();
+        eprintln!("[kv-quality] {format} routes: {}", routes.join(" "));
         all.push((format.to_string(), rows));
     }
 
@@ -173,6 +184,7 @@ fn kv_arena_formats_scored_against_fp16_reference() {
         ref_rows.len(),
         ref_ppl
     );
+    let mut failures: Vec<String> = Vec::new();
     for (name, rows) in all.iter().skip(1) {
         let mut agree = 0usize;
         let mut kls: Vec<f32> = Vec::with_capacity(rows.len());
@@ -212,15 +224,59 @@ fn kv_arena_formats_scored_against_fp16_reference() {
             var_ppl,
             ref_ppl
         );
-        // Honest bars for 8-bit KV formats: top-1 agreement high, KL small.
-        assert!(
-            agree as f32 / n >= 0.99,
-            "{name}: top-1 agreement {:.2}% below 99%",
-            100.0 * agree as f32 / n
-        );
-        assert!(
-            mean_kl <= 0.05,
-            "{name}: mean KL {mean_kl:.4} above 0.05"
-        );
+        // Pre-registered bars (decided before the run):
+        //   8-bit-class formats (int8, q8_1, k8v4, kv6): top-1 >= 99%, mean KL <= 0.05
+        //   kv5: PPL increase <= 1% over f16
+        //   kv4: PPL increase <= 3% over f16
+        let eight_bit = matches!(name.as_str(), "int8" | "q8_1" | "k8v4" | "kv6");
+        let ppl_slack = match name.as_str() {
+            "kv5" => Some(0.01),
+            "kv4" => Some(0.03),
+            _ => None,
+        };
+        if eight_bit {
+            if agree as f32 / n < 0.99 {
+                failures.push(format!(
+                    "{name}: top-1 agreement {:.2}% below 99%",
+                    100.0 * agree as f32 / n
+                ));
+            }
+            if mean_kl > 0.05 {
+                failures.push(format!("{name}: mean KL {mean_kl:.4} above 0.05"));
+            }
+        }
+        if let Some(slack) = ppl_slack {
+            if var_ppl > ref_ppl * (1.0 + slack) {
+                failures.push(format!(
+                    "{name}: PPL {var_ppl:.3} exceeds f16 {ref_ppl:.3} by more than {:.0}%",
+                    slack * 100.0
+                ));
+            }
+        }
     }
+
+    // Frontier: quality per byte the arena actually charges, printed once.
+    let bpkv = |n: &str| match n {
+        "f16" => 2.0,
+        "int8" => 1.0,
+        "q8_1" => 36.0 / 32.0,
+        "k8v4" => (36.0 + 20.0) / 64.0,
+        "kv6" => 52.0 / 64.0,
+        "kv5" => 44.0 / 64.0,
+        "kv4" => 36.0 / 64.0,
+        _ => f64::NAN,
+    };
+    let frontier: Vec<String> = all
+        .iter()
+        .map(|(name, rows)| {
+            let ppl = (-rows.iter().map(|r| r.true_lp).sum::<f32>() / rows.len() as f32).exp();
+            format!("{name} {:.3}B/el PPL {ppl:.3}", bpkv(name))
+        })
+        .collect();
+    eprintln!("[kv-quality] frontier: {}", frontier.join(" | "));
+    assert!(
+        failures.is_empty(),
+        "kv arena quality failures:\n  {}",
+        failures.join("\n  ")
+    );
 }
