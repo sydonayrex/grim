@@ -298,6 +298,29 @@ enum Commands {
         #[arg(short = 'c', long = "continue")]
         continue_last: bool,
     },
+    /// Headless ACP (Agent Client Protocol) agent over stdio, for GUI orchestrators.
+    Acp {
+        /// Name or path of the model (optional; loaded on startup when given).
+        model: Option<String>,
+        /// Sampling temperature (0 = greedy).
+        #[arg(long, default_value = "0.7")]
+        temperature: f32,
+        /// Top-p (nucleus) sampling threshold.
+        #[arg(long, default_value = "0.9")]
+        top_p: f32,
+        /// Top-k sampling limit (0 = disabled).
+        #[arg(long, default_value = "40")]
+        top_k: u32,
+        /// Maximum tokens per turn.
+        #[arg(long, default_value = "512")]
+        max_tokens: usize,
+        /// RNG seed (0 = random).
+        #[arg(long, default_value = "0")]
+        seed: u64,
+        /// Repetition penalty (1.0 = disabled). Default 1.10 matches Ollama.
+        #[arg(long, default_value = "1.1")]
+        repeat_penalty: f32,
+    },
     /// Delete a model from local cache.
     Rm {
         /// Model name or path to delete.
@@ -1431,6 +1454,28 @@ async fn main() -> Result<()> {
                 continue_last,
             )
             .await?;
+        }
+        Commands::Acp {
+            model,
+            temperature,
+            top_p,
+            top_k,
+            max_tokens,
+            seed,
+            repeat_penalty,
+        } => {
+            acp::server::run_acp_stdio(
+                model,
+                grim_agent::runtime::AgentConfig {
+                    temperature,
+                    top_p,
+                    top_k,
+                    max_tokens,
+                    seed,
+                    repeat_penalty,
+                    sandbox_root: None,
+                },
+            )?;
         }
         Commands::Run {
             model,

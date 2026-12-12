@@ -47,6 +47,10 @@ pub enum AgentCommand {
     SetTools {
         tools: Vec<grim_format::ToolDef>,
     },
+    /// UI -> worker: retarget the tool sandbox and checkpoint store.
+    SetSandboxRoot {
+        root: PathBuf,
+    },
     /// UI → worker: summarize these older messages with the same engine
     /// (compaction). Reply is AgentEvent::CompactionDone.
     Compact {
@@ -137,6 +141,8 @@ pub struct AgentConfig {
     pub max_tokens: usize,
     pub seed: u64,
     pub repeat_penalty: f32,
+    /// Tool sandbox root; `None` means the process working directory.
+    pub sandbox_root: Option<PathBuf>,
 }
 
 /// RAII guard that redirects stderr to a temporary log file for the duration of a model load.
@@ -262,6 +268,11 @@ impl AgentRuntime {
             }
             AgentCommand::SetTools { tools } => {
                 self.tools = tools;
+                WorkerOutcome::Ignored
+            }
+            AgentCommand::SetSandboxRoot { root } => {
+                self.checkpoint_store = crate::checkpoints::CheckpointStore::open(&root);
+                self.sandbox_root = root;
                 WorkerOutcome::Ignored
             }
             AgentCommand::SetContextLimit { limit } => {
@@ -980,13 +991,19 @@ pub fn spawn_agent(
             max_tokens: params.max_tokens,
             tx,
             tools_enabled: true, // Agentic coding mode enabled by default in TUI.
-            sandbox_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            sandbox_root: params
+                .sandbox_root
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
             cancel_requested: false,
             backend: "rocm".into(), // Updated when a model is loaded.
             permissions,
             plan_mode: false,
             checkpoint_store: crate::checkpoints::CheckpointStore::open(
-                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                &params
+                    .sandbox_root
+                    .clone()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
             ),
             mcp,
             tools: crate::tools::coding_tools(),
