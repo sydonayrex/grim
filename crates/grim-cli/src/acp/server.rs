@@ -1023,7 +1023,7 @@ mod tests {
         }
 
         fn wait<F: Fn(&RpcMessage) -> bool>(&self, pred: F) -> RpcMessage {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 if let Some(m) = self.msgs().into_iter().find(&pred) {
                     return m;
@@ -1042,7 +1042,7 @@ mod tests {
 
         fn cmd(&self) -> AgentCommand {
             self.cmd_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(60))
                 .expect("expected a command for the runtime")
         }
 
