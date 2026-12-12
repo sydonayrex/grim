@@ -2394,7 +2394,7 @@ pub(crate) fn export_transcript(transcript: &Transcript, path: &str) -> std::io:
 }
 
 /// Helper importing transcript nodes and chat messages from JSONL session file.
-fn import_transcript(
+pub(crate) fn import_transcript(
     path: &str,
 ) -> std::io::Result<(Vec<MessageNode>, Vec<grim_format::ChatMessage>)> {
     use std::io::BufRead;

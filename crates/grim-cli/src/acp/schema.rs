@@ -241,6 +241,99 @@ pub struct SessionConfigSelectOption {
     pub description: Option<String>,
 }
 
+/// `session/load` request: replay a stored session into the client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadSessionRequest {
+    /// MCP servers to use for the resumed session.
+    #[serde(rename = "mcpServers", default)]
+    pub mcp_servers: Vec<McpServer>,
+    /// Working directory.
+    pub cwd: String,
+    /// Extra roots.
+    #[serde(rename = "additionalDirectories", default)]
+    pub additional_directories: Vec<String>,
+    /// The stored session.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+}
+
+/// `session/load` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadSessionResponse {
+    /// Selectable configuration.
+    #[serde(rename = "configOptions", default, skip_serializing_if = "Option::is_none")]
+    pub config_options: Option<Vec<SessionConfigOption>>,
+}
+
+/// `session/resume` request: continue a stored session without replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumeSessionRequest {
+    /// The stored session.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Working directory.
+    pub cwd: String,
+    /// Extra roots.
+    #[serde(rename = "additionalDirectories", default)]
+    pub additional_directories: Vec<String>,
+    /// MCP servers.
+    #[serde(rename = "mcpServers", default)]
+    pub mcp_servers: Vec<McpServer>,
+}
+
+/// `session/resume` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumeSessionResponse {
+    /// Selectable configuration.
+    #[serde(rename = "configOptions", default, skip_serializing_if = "Option::is_none")]
+    pub config_options: Option<Vec<SessionConfigOption>>,
+}
+
+/// `session/list` request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListSessionsRequest {
+    /// Filter by working directory.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Pagination cursor (not used yet).
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// One stored session in a list response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    /// Stable session id (the stored transcript's stem).
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Working directory recorded when the session was saved.
+    pub cwd: String,
+    /// Display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Last update, RFC 3339.
+    #[serde(rename = "updatedAt", default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// `session/list` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListSessionsResponse {
+    /// Matching sessions, newest first.
+    pub sessions: Vec<SessionInfo>,
+    /// Pagination cursor (not used yet).
+    #[serde(rename = "nextCursor", default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `session/set_config_option` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSessionConfigOptionResponse {
+    /// The full option list with the new selection.
+    #[serde(rename = "configOptions")]
+    pub config_options: Vec<SessionConfigOption>,
+}
+
 /// `session/set_config_option` request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetSessionConfigOptionRequest {
@@ -335,6 +428,11 @@ pub struct SessionNotification {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 pub enum SessionUpdate {
+    /// A chunk of user text (used when replaying a stored session).
+    UserMessageChunk {
+        /// The chunk.
+        content: ContentBlock,
+    },
     /// A chunk of assistant-visible text.
     AgentMessageChunk {
         /// The chunk.
@@ -706,6 +804,26 @@ mod tests {
         let cancelled: RequestPermissionResponse =
             de(json!({"outcome": {"outcome": "cancelled"}})).unwrap();
         assert_eq!(cancelled.outcome, PermissionOutcome::Cancelled);
+    }
+
+    #[test]
+    fn session_management_shapes() {
+        let load: LoadSessionRequest = de(json!({
+            "mcpServers": [], "cwd": "/p", "sessionId": "20261212-x"
+        }))
+        .unwrap();
+        assert_eq!(load.session_id, "20261212-x");
+        assert!(load.additional_directories.is_empty());
+
+        let list: ListSessionsResponse = de(json!({"sessions": [
+            {"sessionId": "a", "cwd": "/p", "title": "A", "updatedAt": "2026-12-12T00:00:00Z"}
+        ]})).unwrap();
+        assert_eq!(list.sessions[0].session_id, "a");
+
+        let cfg: SetSessionConfigOptionRequest = de(json!({
+            "sessionId": "a", "configId": "model", "value": "LFM2.5-350M"
+        })).unwrap();
+        assert_eq!(cfg.config_id, "model");
     }
 
     #[test]
