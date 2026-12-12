@@ -158,6 +158,16 @@ pub fn bos_prefix(tok: &GgufTokenizer) -> Vec<u32> {
     Vec::new()
 }
 
+/// Wall-clock bound before a turn is abandoned when the engine produces no
+/// logits. `GRIM_TUI_STALL_TIMEOUT_MS` overrides it (a long prefill on a slow
+/// backend can legitimately exceed the 10 s default).
+pub fn stall_timeout_ms() -> u64 {
+    std::env::var("GRIM_TUI_STALL_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10_000)
+}
+
 /// Extracts a panic message string from a panic payload, if possible.
 pub fn panic_message(p: Box<dyn Any + Send>) -> String {
     if let Some(s) = p.downcast_ref::<&str>() {
@@ -536,7 +546,9 @@ impl Worker {
         let mut accepted_steps: usize = 0;
         let mut cancelled = false;
         let mut last_logits_at = Instant::now();
-        let no_logits_timeout = Duration::from_secs(10);
+        // Wall-clock bound on a stalled engine; tunable because a long prompt
+        // prefill on a slow backend can legitimately exceed the default.
+        let no_logits_timeout = Duration::from_millis(stall_timeout_ms());
         let mut last_diag = Instant::now();
         let turn_start = Instant::now();
 
@@ -1061,6 +1073,18 @@ mod tests {
     #[test]
     fn bos_prefix_finds_first_candidate() {
         assert_eq!(bos_prefix(&tok()), vec![0]);
+    }
+
+    #[test]
+    fn stall_timeout_reads_env_with_default() {
+        let _guard = crate::tui::paths::env_lock();
+        unsafe { std::env::remove_var("GRIM_TUI_STALL_TIMEOUT_MS") };
+        assert_eq!(stall_timeout_ms(), 10_000);
+        unsafe { std::env::set_var("GRIM_TUI_STALL_TIMEOUT_MS", "600000") };
+        assert_eq!(stall_timeout_ms(), 600_000);
+        unsafe { std::env::set_var("GRIM_TUI_STALL_TIMEOUT_MS", "not-a-number") };
+        assert_eq!(stall_timeout_ms(), 10_000);
+        unsafe { std::env::remove_var("GRIM_TUI_STALL_TIMEOUT_MS") };
     }
 
     #[test]
