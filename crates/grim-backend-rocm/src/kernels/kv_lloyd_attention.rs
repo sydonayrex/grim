@@ -193,6 +193,11 @@ extern "C" __global__ void grim_kvq_lloyd_flash_decode(
 
     int kv_seq_len = *total_dev;
     const int n_rows = (rows > 0) ? rows : 1;
+    // Causal limit per row: row r sits at the last `rows` positions of the
+    // cache, so it attends t < kv_seq_len - (rows - 1 - r). Same rule as the
+    // q81 gqa kernel's q_hi. Without it every row would see the later draft
+    // tokens.
+    const int q_hi_base = (kv_seq_len > n_rows) ? kv_seq_len - n_rows : 0;
 
     int group = num_heads / num_kv_heads;
     int kv_h = h / group;
@@ -246,6 +251,7 @@ extern "C" __global__ void grim_kvq_lloyd_flash_decode(
                 __syncthreads();
             }
             for (int r = 0; r < rg; ++r) {
+                if (t > q_hi_base + r0 + r) continue; // past this row's causal limit
                 float score = red[r * head_dim] * inv_sqrt_d;
                 float m_new = fmaxf(m_acc[r], score);
                 float corr = (l_acc[r] > 0.0f) ? expf(m_acc[r] - m_new) : 0.0f;
@@ -330,6 +336,9 @@ pub fn launch_kvq_lloyd_flash_decode_rocm(
     };
 
     let scale: f32 = 1.0 / (head_dim as f32).sqrt();
+    // This launch bypasses launch_compute_kernel (raw hipModuleLaunchKernel),
+    // so the route counter would never see the KVQ arm without this line.
+    crate::device::compute::kernel_infra::record_kernel_route("grim_kvq_lloyd_flash_decode");
     let mut args: [*mut std::ffi::c_void; 11] = [
         (&q_ptr as *const _ as *mut std::ffi::c_void),
         (&k_ptr as *const _ as *mut std::ffi::c_void),
