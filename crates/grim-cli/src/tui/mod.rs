@@ -1836,6 +1836,9 @@ impl App {
                             let count = nodes.len();
                             self.transcript.nodes = nodes;
                             self.messages = chat_msgs;
+                            // Continue autosaving the loaded session instead
+                            // of starting a new file on the next prompt.
+                            self.session_path = Some(std::path::PathBuf::from(&path));
                             self.transcript
                                 .push_system(format!("loaded {count} message nodes from {path}"));
                         }
@@ -3966,6 +3969,8 @@ pub async fn cmd_tui(
                 let count = nodes.len();
                 app.transcript.nodes = nodes;
                 app.messages = chat_msgs;
+                // Keep autosaving into the resumed file.
+                app.session_path = Some(std::path::PathBuf::from(&path));
                 app.transcript
                     .push_system(format!("resumed session {path} ({count} nodes)"));
             }
@@ -4153,6 +4158,32 @@ mod tests {
         let mut app = App::new(tx);
         app.handle_paste("a\nb\u{1b}c");
         assert_eq!(app.composer.text(), "a\nb\u{1b}c");
+    }
+
+    #[test]
+    fn load_rebinds_autosave_to_the_loaded_file() {
+        let (_dir, _guard) = isolated_data_dir();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.snap.model_name = Some("test-model".into());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loaded.jsonl");
+        std::fs::write(&path, "{\"role\":\"user\",\"content\":\"old\"}\n").unwrap();
+        app.submit_chat(&format!("/load {}", path.display()));
+        assert_eq!(app.session_path.as_deref(), Some(path.as_path()));
+        let before = std::fs::metadata(&path).unwrap().len();
+        app.submit_chat("next message");
+        app.handle_event(AgentEvent::TurnComplete {
+            turn_id: 0,
+            stats: zero_stats(),
+        });
+        // The loaded file grew; no new autosave file was created.
+        assert!(std::fs::metadata(&path).unwrap().len() > before);
+        assert!(
+            !crate::tui::sessions::list_sessions()
+                .iter()
+                .any(|s| s.path != path && s.title.contains("next-message"))
+        );
     }
 
     #[test]
