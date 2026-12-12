@@ -113,6 +113,7 @@ fn kv_arena_formats_scored_against_fp16_reference() {
         .collect();
 
     let mut all: Vec<(String, Vec<RowStats>)> = Vec::new();
+    let mut crashed: Vec<(String, String)> = Vec::new();
     // K8V4 is the max-context baseline: the Lloyd formats are judged on the
     // quality-vs-bytes frontier against it, not only against f16.
     for format in ["f16", "int8", "q8_1", "k8v4", "kv6", "kv5", "kv4"] {
@@ -128,51 +129,72 @@ fn kv_arena_formats_scored_against_fp16_reference() {
         // Fresh model per format: the KV arena is allocated at model/session
         // setup, so reusing one model keeps the first KVQ format's arena and
         // makes KV5/KV4 indistinguishable from KV6.
-        let model = grim_engine::model_loader::load_model_from_gguf(MODEL, device.clone())
-            .map_err(|e| format!("load: {e}"))
-            .expect("load 9B");
-        let mut session = model.new_session();
-        grim_backend_rocm::reset_kernel_route_counters();
-        let mut rows: Vec<RowStats> = Vec::new();
-        for (input, targets) in &windows {
-            let ids_f: Vec<f32> = input.iter().map(|&t| t as f32).collect();
-            let pos: Vec<f32> = (0..input.len()).map(|p| p as f32).collect();
-            let dev_box: Box<dyn grim_tensor::backend::BackendDevice> = Box::new(
-                grim_backend_rocm::device::roc_device::RocmDevice::shared(dev.ordinal()),
-            );
-            let mk = |vals: &[f32]| -> grim_tensor::Tensor {
-                let shape = Shape::new(vec![1, vals.len()]);
-                let st = dev_box
-                    .from_cpu(vals, &shape, grim_tensor::DType::F32)
-                    .expect("from_cpu");
-                grim_tensor::Tensor::new(
-                    std::sync::Arc::from(st),
-                    shape,
-                    grim_tensor::DType::F32,
-                    grim_tensor::QuantProvenance::default(),
-                    device.clone(),
-                )
-            };
-            let ids_t = mk(&ids_f);
-            let pos_t = mk(&pos);
-            let logits = model
-                .forward(session.as_mut(), &ids_t, &pos_t, &[] as &[AdapterHandle])
-                .expect("forward");
-            let flat = logits.to_vec_f32().expect("logits f32");
-            let vocab = flat.len() / input.len();
-            for (p, target) in targets.iter().enumerate() {
-                let row = &flat[p * vocab..(p + 1) * vocab];
-                rows.push(softmax_top(row, *target));
+        //
+        // A format that panics is CAUGHT and recorded: one broken arm must not
+        // erase every other format's metrics (the harness still fails at the
+        // end). Without this, whichever format runs last aborts the run before
+        // a single metric prints.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let model = grim_engine::model_loader::load_model_from_gguf(MODEL, device.clone())
+                .map_err(|e| format!("load: {e}"))
+                .expect("load 9B");
+            let mut session = model.new_session();
+            grim_backend_rocm::reset_kernel_route_counters();
+            let mut rows: Vec<RowStats> = Vec::new();
+            for (input, targets) in &windows {
+                let ids_f: Vec<f32> = input.iter().map(|&t| t as f32).collect();
+                let pos: Vec<f32> = (0..input.len()).map(|p| p as f32).collect();
+                let dev_box: Box<dyn grim_tensor::backend::BackendDevice> = Box::new(
+                    grim_backend_rocm::device::roc_device::RocmDevice::shared(dev.ordinal()),
+                );
+                let mk = |vals: &[f32]| -> grim_tensor::Tensor {
+                    let shape = Shape::new(vec![1, vals.len()]);
+                    let st = dev_box
+                        .from_cpu(vals, &shape, grim_tensor::DType::F32)
+                        .expect("from_cpu");
+                    grim_tensor::Tensor::new(
+                        std::sync::Arc::from(st),
+                        shape,
+                        grim_tensor::DType::F32,
+                        grim_tensor::QuantProvenance::default(),
+                        device.clone(),
+                    )
+                };
+                let ids_t = mk(&ids_f);
+                let pos_t = mk(&pos);
+                let logits = model
+                    .forward(session.as_mut(), &ids_t, &pos_t, &[] as &[AdapterHandle])
+                    .expect("forward");
+                let flat = logits.to_vec_f32().expect("logits f32");
+                let vocab = flat.len() / input.len();
+                for (p, target) in targets.iter().enumerate() {
+                    let row = &flat[p * vocab..(p + 1) * vocab];
+                    rows.push(softmax_top(row, *target));
+                }
+            }
+            rows
+        }));
+        match outcome {
+            Ok(rows) => {
+                eprintln!("[kv-quality] {format}: {} positions scored", rows.len());
+                let routes: Vec<String> = grim_backend_rocm::kernel_route_snapshot()
+                    .into_iter()
+                    .filter(|(_, c)| *c > 0)
+                    .map(|(k, c)| format!("{k}x{c}"))
+                    .collect();
+                eprintln!("[kv-quality] {format} routes: {}", routes.join(" "));
+                all.push((format.to_string(), rows));
+            }
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "<non-string panic>".to_string());
+                eprintln!("[kv-quality] {format}: CRASHED - {msg}");
+                crashed.push((format.to_string(), msg));
             }
         }
-        eprintln!("[kv-quality] {format}: {} positions scored", rows.len());
-        let routes: Vec<String> = grim_backend_rocm::kernel_route_snapshot()
-            .into_iter()
-            .filter(|(_, c)| *c > 0)
-            .map(|(k, c)| format!("{k}x{c}"))
-            .collect();
-        eprintln!("[kv-quality] {format} routes: {}", routes.join(" "));
-        all.push((format.to_string(), rows));
     }
 
     let (ref_name, ref_rows) = &all[0];
@@ -274,6 +296,11 @@ fn kv_arena_formats_scored_against_fp16_reference() {
         })
         .collect();
     eprintln!("[kv-quality] frontier: {}", frontier.join(" | "));
+    // A format that could not run at all fails the harness too, after every
+    // other format's numbers have been reported.
+    for (name, msg) in &crashed {
+        failures.push(format!("{name}: crashed - {msg}"));
+    }
     assert!(
         failures.is_empty(),
         "kv arena quality failures:\n  {}",
