@@ -100,6 +100,54 @@ extern "C" __global__ void grim_add_rms_norm(const float* x, const float* residu
     norm_out[idx] = y_val * w[col] / rms;
 }
 
+// RMSNorm backward, one warp per row:
+//   dx[i] = (w[i]/rms)*g[i] - x[i] * sum_j(g[j]*w[j]*x[j]) / (row_len * rms^3)
+//   dw[i] = sum_rows g[row,i] * x[row,i] / rms_row   (atomic; dw is zero-filled first)
+extern "C" __global__ void grim_rmsnorm_backward(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ out_grad,
+    float* __restrict__ dx,
+    float* __restrict__ dw,
+    int row_len,
+    float eps,
+    int total
+) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rows = total / row_len;
+    if (warp_id >= rows) return;
+    const float* x_row = x + (size_t)warp_id * row_len;
+    const float* g_row = out_grad + (size_t)warp_id * row_len;
+    float* dx_row = dx + (size_t)warp_id * row_len;
+
+    float ss = 0.0f;
+    float sum_g_w_x = 0.0f;
+    for (int col = lane; col < row_len; col += 32) {
+        float xv = x_row[col];
+        float gv = g_row[col];
+        float wv = w[col];
+        ss += xv * xv;
+        sum_g_w_x += gv * wv * xv;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        sum_g_w_x += __shfl_xor_sync(0xffffffffu, sum_g_w_x, off);
+    }
+    float rms = sqrtf(ss / (float)row_len + eps);
+    float rms_inv = 1.0f / rms;
+    float scale_sub = (sum_g_w_x / (float)row_len) * (rms_inv * rms_inv * rms_inv);
+
+    for (int col = lane; col < row_len; col += 32) {
+        float xv = x_row[col];
+        float gv = g_row[col];
+        float wv = w[col];
+        dx_row[col] = (wv * rms_inv) * gv - xv * scale_sub;
+        atomicAdd(&dw[col], gv * xv * rms_inv);
+    }
+}
+
 extern "C" __global__ void grim_softmax(float* x, float* out, int last_dim, int total) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -119,6 +167,122 @@ extern "C" __global__ void grim_softmax(float* x, float* out, int last_dim, int 
     out[idx] = expf(x[idx] - max_val) / sum;
 }
 
+// Reverse-mode autodiff for Softmax, one warp per row:
+// dx_i = s_i * (g_i - sum_j g_j * s_j)
+extern "C" __global__ void grim_softmax_backward(
+    const float* __restrict__ out_grad,
+    const float* __restrict__ s_out,
+    float* __restrict__ dx,
+    int row_len,
+    int total
+) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rows = total / row_len;
+    if (warp_id >= rows) return;
+    const float* g_row = out_grad + (size_t)warp_id * row_len;
+    const float* s_row = s_out + (size_t)warp_id * row_len;
+    float* dx_row = dx + (size_t)warp_id * row_len;
+
+    float sum_g_s = 0.0f;
+    for (int col = lane; col < row_len; col += 32) {
+        sum_g_s += g_row[col] * s_row[col];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_g_s += __shfl_xor_sync(0xffffffffu, sum_g_s, off);
+    }
+    for (int col = lane; col < row_len; col += 32) {
+        dx_row[col] = s_row[col] * (g_row[col] - sum_g_s);
+    }
+}
+
+// Fused log-softmax VJP (cross-entropy / preference-training gradient):
+// dL/dz = dL/dlogp * (onehot(target) - softmax(logits)); ignored rows are zero.
+__device__ __forceinline__ float warp_reduce_max_vjp(float val) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        val = fmaxf(val, __shfl_down_sync(0xffffffffu, val, offset));
+    }
+    return val;
+}
+
+__device__ __forceinline__ float warp_reduce_sum_vjp(float val) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+extern "C" __global__ void grim_log_softmax_vjp_kernel(
+    const float* logits,
+    const unsigned int* targets,
+    float* grad_out,
+    float d_loss_d_logp,
+    unsigned int ignore_index,
+    int vocab_size,
+    int seq_len
+) {
+    int row = blockIdx.x;
+    if (row >= seq_len) return;
+
+    unsigned int target = targets[row];
+    if (target == ignore_index || target >= (unsigned int)vocab_size) {
+        for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            grad_out[row * vocab_size + v] = 0.0f;
+        }
+        return;
+    }
+
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    const float* row_logits = &logits[row * vocab_size];
+
+    // 1. Threadblock-level maximum reduction.
+    float local_max = -3.402823466e+38f;
+    for (int v = tid; v < vocab_size; v += bdim) {
+        local_max = fmaxf(local_max, row_logits[v]);
+    }
+    __shared__ float s_max[64];
+    float w_max = warp_reduce_max_vjp(local_max);
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    if (lane == 0) s_max[wid] = w_max;
+    __syncthreads();
+
+    float row_max = (tid < (bdim / 32)) ? s_max[tid] : -3.402823466e+38f;
+    row_max = warp_reduce_max_vjp(row_max);
+    __shared__ float final_max;
+    if (tid == 0) final_max = row_max;
+    __syncthreads();
+    row_max = final_max;
+
+    // 2. Threadblock-level denominator sum reduction.
+    float local_sum = 0.0f;
+    for (int v = tid; v < vocab_size; v += bdim) {
+        local_sum += expf(row_logits[v] - row_max);
+    }
+    float w_sum = warp_reduce_sum_vjp(local_sum);
+    __shared__ float s_sum[64];
+    if (lane == 0) s_sum[wid] = w_sum;
+    __syncthreads();
+
+    float row_sum = (tid < (bdim / 32)) ? s_sum[tid] : 0.0f;
+    row_sum = warp_reduce_sum_vjp(row_sum);
+    __shared__ float final_sum;
+    if (tid == 0) final_sum = row_sum;
+    __syncthreads();
+    row_sum = final_sum;
+    float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
+
+    // 3. Write the analytical VJP gradient.
+    float* row_grad = &grad_out[row * vocab_size];
+    for (int v = tid; v < vocab_size; v += bdim) {
+        float prob = expf(row_logits[v] - row_max) * inv_sum;
+        float delta = (v == (int)target) ? 1.0f : 0.0f;
+        row_grad[v] = d_loss_d_logp * (delta - prob);
+    }
+}
+
 extern "C" __global__ void grim_embedding(const float* weight, const int* indices, float* out,
                                           int embedding_dim, int num_indices) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -130,6 +294,33 @@ extern "C" __global__ void grim_embedding(const float* weight, const int* indice
 
     int word_idx = indices[token_idx];
     out[idx] = weight[word_idx * embedding_dim + embed_offset];
+}
+
+// Plain f32 zero-fill on the device stream (used before atomic accumulators).
+extern "C" __global__ void grim_zero_f32(float* __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = 0.0f;
+}
+
+// Reverse-mode autodiff for token-embedding lookup:
+// dweight[token_ids[t], :] += out_grad[t, :]  (dweight is zero-filled first).
+extern "C" __global__ void grim_embedding_backward(
+    const float* __restrict__ out_grad,
+    const unsigned int* __restrict__ token_ids,
+    float* __restrict__ dweight,
+    int num_tokens,
+    int hidden_dim,
+    int vocab_size
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = num_tokens * hidden_dim;
+    if (idx >= total) return;
+    int t = idx / hidden_dim;
+    int d = idx - t * hidden_dim;
+    unsigned int tok = token_ids[t];
+    if (tok >= (unsigned int)vocab_size) return;
+    atomicAdd(&dweight[(size_t)tok * hidden_dim + d], out_grad[idx]);
 }
 
 extern "C" __global__ void grim_qkv_attention(
@@ -282,6 +473,30 @@ extern "C" __global__ void grim_add_scalar(const float* x, float scalar, float* 
     out[i] = x[i] + scalar;
 }
 
+// Fused LoRA accumulation epilogue:
+// out[b, o] = base[b, o] + scale * sum_r h[b, r] * b_w[o, r]
+// where h = x @ A^T is the already-projected low-rank activation.
+extern "C" __global__ void grim_lora_accumulate(
+    const float* __restrict__ h,
+    const float* __restrict__ b_w,
+    const float* __restrict__ base,
+    float* __restrict__ out,
+    int rank,
+    int out_features,
+    float scale,
+    int total
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int row = idx / out_features;
+    int o = idx - row * out_features;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        acc += h[row * rank + r] * b_w[o * rank + r];
+    }
+    out[idx] = base[idx] + scale * acc;
+}
+
 // Per-row vector scale: out[r, c] = scale[r] * x[r, c] (row-major).
 // The device-resident primitive for per-token gating.
 extern "C" __global__ void grim_row_scale(const float* x, const float* scale, float* out,
@@ -401,6 +616,36 @@ extern "C" __global__ void grim_rope(const float* x, const int* pos, float* out,
 
     out[i0] = v0 * cos_v - v1 * sin_v;
     out[i1] = v0 * sin_v + v1 * cos_v;
+}
+
+// Reverse-mode autodiff for RoPE (half-split pairing): the rotation is
+// orthogonal, so its backward is R(-theta):
+//   dx0 = g0 * cos + g1 * sin
+//   dx1 = -g0 * sin + g1 * cos
+extern "C" __global__ void grim_rope_backward(
+    const float* __restrict__ out_grad,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    float* __restrict__ dx,
+    int half_dim,
+    int total_tokens
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int head_dim = half_dim * 2;
+    int total_pairs = (total_tokens * head_dim) / 2;
+    if (idx >= total_pairs) return;
+
+    int t = idx / half_dim;
+    int i = idx % half_dim;
+    int offset = t * head_dim;
+
+    float g0 = out_grad[offset + i];
+    float g1 = out_grad[offset + half_dim + i];
+    float c = cos_tab[i];
+    float s = sin_tab[i];
+
+    dx[offset + i] = g0 * c + g1 * s;
+    dx[offset + half_dim + i] = -g0 * s + g1 * c;
 }
 
 // Partial-rotary + YaRN kernel. Mirrors the ROCm `grim_rope_yarn` so
