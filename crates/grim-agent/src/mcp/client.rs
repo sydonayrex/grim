@@ -244,6 +244,52 @@ impl McpClient {
     }
 }
 
+/// A connected MCP server, over stdio or streamable HTTP.
+pub enum McpConnection {
+    /// Child process over stdio.
+    Stdio(McpClient),
+    /// Streamable HTTP endpoint.
+    Http(crate::mcp::http::HttpClient),
+}
+
+impl McpConnection {
+    /// Perform the handshake.
+    pub fn initialize(&mut self) -> Result<ServerInfo, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.initialize(),
+            McpConnection::Http(c) => c.initialize(),
+        }
+    }
+
+    /// What `initialize` reported.
+    pub fn server_info(&self) -> Option<&ServerInfo> {
+        match self {
+            McpConnection::Stdio(c) => c.server_info(),
+            McpConnection::Http(c) => c.server_info(),
+        }
+    }
+
+    /// List the server's tools.
+    pub fn list_tools(&mut self) -> Result<Vec<types::McpTool>, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.list_tools(),
+            McpConnection::Http(c) => c.list_tools(),
+        }
+    }
+
+    /// Call one tool.
+    pub fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<String, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.call_tool(name, arguments),
+            McpConnection::Http(c) => c.call_tool(name, arguments),
+        }
+    }
+}
+
 impl Drop for McpClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
