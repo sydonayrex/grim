@@ -596,6 +596,9 @@ impl App {
                     }
                 }
             }
+            AgentEvent::McpStatus { line } => {
+                self.transcript.push_system(format!("mcp: {line}"));
+            }
             AgentEvent::Diagnostics { snap } => {
                 self.snap = snap;
             }
@@ -3919,6 +3922,10 @@ pub async fn cmd_tui(
     // One MCP manager shared by worker (tool routing) and the App (/mcp).
     let mcp: mcp::manager::SharedMcp =
         std::sync::Arc::new(std::sync::Mutex::new(mcp::manager::McpManager::load()));
+    {
+        let mut mgr = mcp.lock().unwrap_or_else(|e| e.into_inner());
+        mgr.set_lifecycle_senders(cmd_tx.clone(), evt_tx.clone());
+    }
     let worker = runtime::spawn_agent(params, cmd_rx, evt_tx, perms.clone(), mcp.clone());
     if let Some(m) = &model {
         let _ = cmd_tx.send(AgentCommand::LoadModel { name: m.clone() });
@@ -3927,27 +3934,9 @@ pub async fn cmd_tui(
     let mut app = App::new(cmd_tx.clone());
     app.permissions = perms;
 
-    // Connect configured MCP servers before the first frame; report status
-    // and extend the model's tool list with the prefixed MCP tools.
-    {
-        let status = match mcp.lock() {
-            Ok(mut mgr) => {
-                let status = mgr.connect_all();
-                // Worker and UI must agree on the SAME merged tool list:
-                // built-ins + prefixed MCP tools.
-                let mut all = grim_agent::tools::coding_tools();
-                all.extend(mgr.tool_defs());
-                drop(mgr);
-                let _ = cmd_tx.send(AgentCommand::SetTools { tools: all.clone() });
-                app.tools = all;
-                status
-            }
-            Err(_) => Vec::new(),
-        };
-        for line in status {
-            app.transcript.push_system(format!("mcp: {line}"));
-        }
-    }
+    // Connect configured MCP servers in the background: the first frame is
+    // never blocked. Results arrive as McpStatus events and tool-list updates.
+    mcp::manager::McpManager::connect_all_async(&mcp);
     app.mcp = mcp;
 
     // Session resume: --resume <path> uses that file; --continue picks the most recently modified *.jsonl

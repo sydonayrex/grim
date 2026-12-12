@@ -57,6 +57,7 @@ pub struct McpClient {
     responses: std::sync::mpsc::Receiver<serde_json::Value>,
     next_id: u64,
     server_info: Option<ServerInfo>,
+    tools_changed: bool,
 }
 
 impl McpClient {
@@ -115,6 +116,7 @@ impl McpClient {
             responses: rx,
             next_id: 1,
             server_info: None,
+            tools_changed: false,
         })
     }
 
@@ -159,8 +161,19 @@ impl McpClient {
                 }
                 return Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
             }
-            // Notification or stale response: ignore, keep waiting.
+            // Notifications are not responses: note tool-list changes and
+            // keep waiting.
+            if v.get("method").and_then(|m| m.as_str())
+                == Some("notifications/tools/list_changed")
+            {
+                self.tools_changed = true;
+            }
         }
+    }
+
+    /// True once the server announced a tool-list change; clears the flag.
+    pub fn take_tools_changed(&mut self) -> bool {
+        std::mem::take(&mut self.tools_changed)
     }
 
     /// Perform the MCP handshake and return what the server reported.

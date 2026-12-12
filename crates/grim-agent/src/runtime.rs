@@ -133,6 +133,9 @@ pub enum AgentEvent {
     },
     /// AgentRuntime → UI: compaction summary finished generating. The UI splices
     /// the summary into its canonical message history.
+    McpStatus {
+        line: String,
+    },
     CompactionDone {
         summary: String,
         compacted_tokens: u64,

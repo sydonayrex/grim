@@ -29,6 +29,10 @@ pub fn run_acp_stdio(model: Option<String>, cfg: AgentConfig) -> grim_core::erro
     let mcp = std::sync::Arc::new(std::sync::Mutex::new(
         grim_agent::mcp::manager::McpManager::load(),
     ));
+    {
+        let mut mgr = mcp.lock().unwrap_or_else(|e| e.into_inner());
+        mgr.set_lifecycle_senders(cmd_tx.clone(), evt_tx.clone());
+    }
     let handle =
         grim_agent::runtime::spawn_agent(cfg, cmd_rx, evt_tx, permissions, mcp.clone());
     if let Some(name) = model {
@@ -500,6 +504,7 @@ impl Server {
                     self.notify(writer, note)?;
                 }
             }
+            AgentEvent::McpStatus { line } => eprintln!("[mcp] {line}"),
             AgentEvent::Error { message } => {
                 if let Some(active) = self.active.take() {
                     rpc::write_message(
