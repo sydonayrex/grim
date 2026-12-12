@@ -61,11 +61,26 @@ pub struct McpClient {
 
 impl McpClient {
     pub fn spawn(command: &str, args: &[String]) -> Result<Self, McpError> {
-        let mut child = Command::new(command)
-            .args(args)
+        Self::spawn_with(command, args, &std::collections::BTreeMap::new(), None)
+    }
+
+    /// Spawn with extra environment variables and an optional working directory.
+    pub fn spawn_with(
+        command: &str,
+        args: &[String],
+        env: &std::collections::BTreeMap<String, String>,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Self, McpError> {
+        let mut cmd = Command::new(command);
+        cmd.args(args)
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| McpError::Transport(format!("spawn {command}: {e}")))?;
         let stdin = child
