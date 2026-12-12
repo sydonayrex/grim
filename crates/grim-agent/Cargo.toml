@@ -21,6 +21,9 @@ toml = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
 base64 = "0.22"
+# Already in the workspace graph through grim-cli/grim-server; used by the MCP
+# streamable HTTP transport on its own blocking thread.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 
 [dev-dependencies]
 tempfile = "3"

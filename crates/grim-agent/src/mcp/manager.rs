@@ -1,7 +1,7 @@
 //! MCP server registry: config from `$XDG_CONFIG_HOME/grim/mcp.toml`, one `McpClient` per enabled server, tools exposed to the model with `mcp_<server>_<tool>` names.
 //! All MCP output is untrusted: truncated hard.
 
-use crate::mcp::client::McpClient;
+use crate::mcp::client::{McpClient, McpConnection};
 use crate::mcp::types::McpTool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -46,7 +46,7 @@ fn default_true() -> bool {
 
 pub struct McpManager {
     pub config: McpConfig,
-    clients: HashMap<String, McpClient>,
+    clients: HashMap<String, McpConnection>,
     tools: Vec<(String, McpTool)>, // (server name, tool)
     statuses: Vec<String>,
     /// Why `mcp.toml` could not be read, if it could not.
@@ -133,52 +133,60 @@ impl McpManager {
 
     /// Connect one server. Returns a status line (also pushed by callers).
     fn connect_one(&mut self, name: &str, cfg: &ServerConfig) -> Option<String> {
-        match (&cfg.command, &cfg.url) {
+        let conn = match (&cfg.command, &cfg.url) {
             (Some(_), Some(_)) | (None, None) => {
                 return Some(format!(
                     "{name}: FAILED \u{2014} exactly one of command/url is required"
                 ));
             }
-            (None, Some(_)) => {
-                return Some(format!(
-                    "{name}: FAILED \u{2014} http transport is not implemented yet"
-                ));
-            }
             (Some(command), None) => {
-                match McpClient::spawn_with(command, &cfg.args, &cfg.env, cfg.cwd.as_deref()).and_then(
-                    |mut c| {
-                        let info = c.initialize()?;
-                        let tools = c.list_tools()?;
-                        Ok((c, info, tools))
-                    },
-                ) {
-                    Ok((client, info, tools)) => {
-                        let mut added = 0usize;
-                        for t in tools {
-                            let prefixed = sanitize(name, &t.name);
-                            if let Some((other, _)) = self
-                                .tools
-                                .iter()
-                                .find(|(s, x)| sanitize(s, &x.name) == prefixed)
-                            {
-                                self.statuses.push(format!(
-                                    "{name}: tool '{}' collides with server '{other}' as {prefixed}; skipped",
-                                    t.name
-                                ));
-                                continue;
-                            }
-                            self.tools.push((name.to_string(), t));
-                            added += 1;
-                        }
-                        self.clients.insert(name.to_string(), client);
-                        Some(format!(
-                            "{name}: connected to {} {}, {added} tool(s)",
-                            info.name, info.version
-                        ))
-                    }
-                    Err(e) => Some(format!("{name}: FAILED \u{2014} {e}")),
-                }
+                McpClient::spawn_with(command, &cfg.args, &cfg.env, cfg.cwd.as_deref())
+                    .map(McpConnection::Stdio)
             }
+            (None, Some(url)) => {
+                let mut headers = std::collections::BTreeMap::new();
+                for (key, value) in &cfg.headers {
+                    match expand_env(value) {
+                        Ok(value) => {
+                            headers.insert(key.clone(), value);
+                        }
+                        Err(e) => return Some(format!("{name}: FAILED \u{2014} {e}")),
+                    }
+                }
+                crate::mcp::http::HttpClient::new(url, &headers, cfg.timeout_ms)
+                    .map(McpConnection::Http)
+            }
+        };
+        match conn.and_then(|mut c| {
+            let info = c.initialize()?;
+            let tools = c.list_tools()?;
+            Ok((c, info, tools))
+        }) {
+            Ok((client, info, tools)) => {
+                let mut added = 0usize;
+                for t in tools {
+                    let prefixed = sanitize(name, &t.name);
+                    if let Some((other, _)) = self
+                        .tools
+                        .iter()
+                        .find(|(s, x)| sanitize(s, &x.name) == prefixed)
+                    {
+                        self.statuses.push(format!(
+                            "{name}: tool '{}' collides with server '{other}' as {prefixed}; skipped",
+                            t.name
+                        ));
+                        continue;
+                    }
+                    self.tools.push((name.to_string(), t));
+                    added += 1;
+                }
+                self.clients.insert(name.to_string(), client);
+                Some(format!(
+                    "{name}: connected to {} {}, {added} tool(s)",
+                    info.name, info.version
+                ))
+            }
+            Err(e) => Some(format!("{name}: FAILED \u{2014} {e}")),
         }
     }
 
@@ -227,6 +235,26 @@ impl McpManager {
     pub fn status_lines(&self) -> Vec<String> {
         self.statuses.clone()
     }
+}
+
+/// Expand `${NAME}` from the environment; an undefined variable is an error.
+fn expand_env(value: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            return Err(format!("unterminated ${{ in value: {value}"));
+        };
+        let name = &after[..end];
+        let val = std::env::var(name)
+            .map_err(|_| format!("undefined environment variable {name} in value: {value}"))?;
+        out.push_str(&val);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -365,6 +393,16 @@ read _hold
             },
         );
         assert_eq!(m.tool_defs()[0].function.name, "mcp_injected_t");
+    }
+
+    #[test]
+    fn env_expansion_in_header_values() {
+        let _guard = crate::paths::env_lock();
+        unsafe { std::env::set_var("GRIM_TEST_TOKEN", "abc123") };
+        assert_eq!(expand_env("Bearer ${GRIM_TEST_TOKEN}").unwrap(), "Bearer abc123");
+        assert_eq!(expand_env("plain").unwrap(), "plain");
+        assert!(expand_env("${GRIM_TEST_MISSING_9X}").is_err());
+        unsafe { std::env::remove_var("GRIM_TEST_TOKEN") };
     }
 
     #[test]
