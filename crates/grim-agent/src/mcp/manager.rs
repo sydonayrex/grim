@@ -80,13 +80,17 @@ impl McpManager {
             .collect();
         for (name, cfg) in servers {
             match McpClient::spawn(&cfg.command, &cfg.args).and_then(|mut c| {
-                c.initialize()?;
+                let info = c.initialize()?;
                 let tools = c.list_tools()?;
-                Ok((c, tools))
+                Ok((c, info, tools))
             }) {
-                Ok((client, tools)) => {
-                    self.statuses
-                        .push(format!("{name}: connected, {} tool(s)", tools.len()));
+                Ok((client, info, tools)) => {
+                    self.statuses.push(format!(
+                        "{name}: connected to {} {}, {} tool(s)",
+                        info.name,
+                        info.version,
+                        tools.len()
+                    ));
                     for t in tools {
                         self.tools.push((name.clone(), t));
                     }
@@ -132,7 +136,7 @@ impl McpManager {
             .clients
             .get_mut(&server)
             .ok_or_else(|| format!("mcp server {server} not connected"))?;
-        let out = client.call_tool(&tool, args)?;
+        let out = client.call_tool(&tool, args).map_err(|e| e.to_string())?;
         let mut truncated: String = out.chars().take(MAX_TOOL_OUTPUT_CHARS).collect();
         if out.chars().count() > MAX_TOOL_OUTPUT_CHARS {
             truncated.push_str("\n[truncated by grim]");

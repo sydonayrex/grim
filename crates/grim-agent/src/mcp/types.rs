@@ -30,7 +30,7 @@ pub struct ContentItem {
 pub struct CallToolResult {
     #[serde(default)]
     pub content: Vec<ContentItem>,
-    #[serde(default)]
+    #[serde(default, rename = "isError")]
     pub is_error: bool,
 }
 
@@ -62,6 +62,17 @@ mod tests {
         .unwrap();
         assert!(!v.is_error);
         assert_eq!(v.content[0].text, "hi");
+    }
+
+    #[test]
+    fn call_result_reads_the_is_error_flag() {
+        // The spec field is camelCase `isError`; a server-reported error must
+        // not deserialize as success.
+        let v: CallToolResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "boom"}], "isError": true
+        }))
+        .unwrap();
+        assert!(v.is_error);
     }
 
     #[test]
