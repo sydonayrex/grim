@@ -121,6 +121,12 @@ fn kv_arena_formats_scored_against_fp16_reference() {
         unsafe {
             std::env::set_var("GRIM_KV_ARENA", format);
             std::env::set_var("GRIM_DECODE_GRAPH", "0");
+            // This harness scores a few hundred positions. Without a cap the
+            // arena is sized to the model's advertised context (221k -> 2.5 GB
+            // per format), and the per-format arenas outlive their models, so
+            // the process climbs to the card limit and the LAST format dies in
+            // hipModuleLoad. 8192 positions is far above anything scored here.
+            std::env::set_var("GRIM_KV_CACHE_LEN", "8192");
             // per-position logits for teacher-forced scoring (the default
             // forward returns last-row logits only)
             std::env::set_var("GRIM_FULL_PREFILL_LOGITS", "1");
@@ -195,6 +201,11 @@ fn kv_arena_formats_scored_against_fp16_reference() {
                 crashed.push((format.to_string(), msg));
             }
         }
+        // Hand pooled VRAM back before the next model loads. The KV arenas
+        // themselves are still live, so `empty_cache` alone cannot unmap them -
+        // the context cap above is what keeps the process off the card limit.
+        dev.synchronize();
+        dev.empty_cache();
     }
 
     let (ref_name, ref_rows) = &all[0];
