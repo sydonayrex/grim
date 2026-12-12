@@ -1091,6 +1091,472 @@ impl AutogradOps for CudaDevice {
         let handle = self.launch_rank1_kernel(KernelId::SILU_MUL_BACKWARD, &mut args, n)?;
         Ok((Box::new(df_storage), Box::new(de_storage), handle))
     }
+
+    /// RMSNorm backward, one warp per row. Returns `(dx, dw)` where
+    /// `dw[i] = sum_rows g[row,i] * x[row,i] / rms_row`; the warp-per-row
+    /// kernel atomically accumulates `dw`, so it is zero-filled on the same
+    /// stream first.
+    fn rmsnorm_backward(
+        &self,
+        x: &dyn BackendStorage,
+        weight: &dyn BackendStorage,
+        out_grad: &dyn BackendStorage,
+        eps: f32,
+        x_shape: &Shape,
+        w_shape: &Shape,
+    ) -> Result<(
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn ComputeHandle>,
+    )> {
+        let x_s = x
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rmsnorm_backward: x is not CudaStorage".into()))?;
+        let w_s = weight
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rmsnorm_backward: weight is not CudaStorage".into()))?;
+        let g_s = out_grad
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("rmsnorm_backward: out_grad is not CudaStorage".into())
+            })?;
+        Self::ensure_f32_input("rmsnorm_backward x", x_s)?;
+        Self::ensure_f32_input("rmsnorm_backward weight", w_s)?;
+        Self::ensure_f32_input("rmsnorm_backward out_grad", g_s)?;
+
+        let row_len = *w_shape.dims().last().unwrap_or(&1);
+        let total = x_shape.elem_count();
+        if row_len == 0 || total % row_len != 0 {
+            return Err(Error::Shape(format!(
+                "rmsnorm_backward: x holds {total} elements, not a whole number of rows of {row_len}"
+            )));
+        }
+        if w_shape.elem_count() != row_len {
+            return Err(Error::Shape(format!(
+                "rmsnorm_backward: weight holds {} elements, expected row length {row_len}",
+                w_shape.elem_count()
+            )));
+        }
+        let rows = total / row_len;
+
+        let dx_storage = CudaStorage::alloc_gpu(x_shape, DType::F32, self.ordinal)?;
+        let dw_storage = CudaStorage::alloc_gpu(w_shape, DType::F32, self.ordinal)?;
+
+        let mut x_ptr = Self::dev_ptr_or_err("rmsnorm_backward x", x_s)?;
+        let mut w_ptr = Self::dev_ptr_or_err("rmsnorm_backward weight", w_s)?;
+        let mut g_ptr = Self::dev_ptr_or_err("rmsnorm_backward out_grad", g_s)?;
+        let mut dx_ptr = Self::dev_ptr_or_err("rmsnorm_backward dx", &dx_storage)?;
+        let mut dw_ptr = Self::dev_ptr_or_err("rmsnorm_backward dw", &dw_storage)?;
+
+        // `dw` is an atomic accumulator: zero it on the same stream before the
+        // accumulation kernel. `dx` needs no pre-fill (every element is
+        // written exactly once by the warp that owns its row).
+        let mut w_total_i = w_shape.elem_count() as i32;
+        let mut zero_args = [
+            &mut dw_ptr as *mut *mut c_void as *mut c_void,
+            &mut w_total_i as *mut i32 as *mut c_void,
+        ];
+        self.launch_rank1_kernel(KernelId::ZERO_F32, &mut zero_args, w_shape.elem_count())?;
+
+        let mut row_len_i = row_len as i32;
+        let mut eps_f = eps;
+        let mut total_i = total as i32;
+        let mut args = [
+            &mut x_ptr as *mut *mut c_void as *mut c_void,
+            &mut w_ptr as *mut *mut c_void as *mut c_void,
+            &mut g_ptr as *mut *mut c_void as *mut c_void,
+            &mut dx_ptr as *mut *mut c_void as *mut c_void,
+            &mut dw_ptr as *mut *mut c_void as *mut c_void,
+            &mut row_len_i as *mut i32 as *mut c_void,
+            &mut eps_f as *mut f32 as *mut c_void,
+            &mut total_i as *mut i32 as *mut c_void,
+        ];
+        // One warp (32 threads) per row.
+        let handle = self.launch_rank1_kernel(KernelId::RMSNORM_BACKWARD, &mut args, rows * 32)?;
+        Ok((Box::new(dx_storage), Box::new(dw_storage), handle))
+    }
+
+    /// RoPE backward (half-split pairing): `dx = R(-theta) g`, with the
+    /// per-pair cos/sin tables shared by every token and head.
+    fn rope_backward(
+        &self,
+        out_grad: &dyn BackendStorage,
+        cos: &dyn BackendStorage,
+        sin: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let g_s = out_grad
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rope_backward: out_grad is not CudaStorage".into()))?;
+        let c_s = cos
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rope_backward: cos is not CudaStorage".into()))?;
+        let s_s = sin
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rope_backward: sin is not CudaStorage".into()))?;
+        Self::ensure_f32_input("rope_backward out_grad", g_s)?;
+        Self::ensure_f32_input("rope_backward cos", c_s)?;
+        Self::ensure_f32_input("rope_backward sin", s_s)?;
+
+        let half_dim = c_s.shape().elem_count();
+        if s_s.shape().elem_count() != half_dim {
+            return Err(Error::Shape(format!(
+                "rope_backward: cos holds {half_dim} elements but sin holds {}",
+                s_s.shape().elem_count()
+            )));
+        }
+        let head_dim = half_dim * 2;
+        let total = out_shape.elem_count();
+        if head_dim == 0 || total % head_dim != 0 {
+            return Err(Error::Shape(format!(
+                "rope_backward: out holds {total} elements, not a whole number of tokens of head_dim {head_dim}"
+            )));
+        }
+        let total_tokens = total / head_dim;
+
+        let dx_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let mut g_ptr = Self::dev_ptr_or_err("rope_backward out_grad", g_s)?;
+        let mut c_ptr = Self::dev_ptr_or_err("rope_backward cos", c_s)?;
+        let mut s_ptr = Self::dev_ptr_or_err("rope_backward sin", s_s)?;
+        let mut dx_ptr = Self::dev_ptr_or_err("rope_backward dx", &dx_storage)?;
+        let mut half_dim_i = half_dim as i32;
+        let mut total_tokens_i = total_tokens as i32;
+        let mut args = [
+            &mut g_ptr as *mut *mut c_void as *mut c_void,
+            &mut c_ptr as *mut *mut c_void as *mut c_void,
+            &mut s_ptr as *mut *mut c_void as *mut c_void,
+            &mut dx_ptr as *mut *mut c_void as *mut c_void,
+            &mut half_dim_i as *mut i32 as *mut c_void,
+            &mut total_tokens_i as *mut i32 as *mut c_void,
+        ];
+        let total_pairs = total / 2;
+        let handle = self.launch_rank1_kernel(KernelId::ROPE_BACKWARD, &mut args, total_pairs)?;
+        Ok((Box::new(dx_storage), handle))
+    }
+
+    /// Softmax backward, one warp per row: `dx_i = s_i * (g_i - sum_j g_j s_j)`.
+    fn softmax_backward(
+        &self,
+        out_grad: &dyn BackendStorage,
+        softmax_out: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let g_s = out_grad
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("softmax_backward: out_grad is not CudaStorage".into())
+            })?;
+        let s_s = softmax_out
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("softmax_backward: softmax_out is not CudaStorage".into())
+            })?;
+        Self::ensure_f32_input("softmax_backward out_grad", g_s)?;
+        Self::ensure_f32_input("softmax_backward softmax_out", s_s)?;
+
+        let row_len = *out_shape.dims().last().unwrap_or(&1);
+        let total = out_shape.elem_count();
+        if row_len == 0 || total % row_len != 0 {
+            return Err(Error::Shape(format!(
+                "softmax_backward: out holds {total} elements, not a whole number of rows of {row_len}"
+            )));
+        }
+        let rows = total / row_len;
+
+        let dx_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let mut g_ptr = Self::dev_ptr_or_err("softmax_backward out_grad", g_s)?;
+        let mut s_ptr = Self::dev_ptr_or_err("softmax_backward softmax_out", s_s)?;
+        let mut dx_ptr = Self::dev_ptr_or_err("softmax_backward dx", &dx_storage)?;
+        let mut row_len_i = row_len as i32;
+        let mut total_i = total as i32;
+        let mut args = [
+            &mut g_ptr as *mut *mut c_void as *mut c_void,
+            &mut s_ptr as *mut *mut c_void as *mut c_void,
+            &mut dx_ptr as *mut *mut c_void as *mut c_void,
+            &mut row_len_i as *mut i32 as *mut c_void,
+            &mut total_i as *mut i32 as *mut c_void,
+        ];
+        // One warp (32 threads) per row.
+        let handle = self.launch_rank1_kernel(KernelId::SOFTMAX_BACKWARD, &mut args, rows * 32)?;
+        Ok((Box::new(dx_storage), handle))
+    }
+
+    /// Embedding backward: `dweight[token_ids[t], :] += out_grad[t, :]`, with
+    /// token ids uploaded as a small U32 buffer and `dweight` zero-filled on
+    /// the device stream before the atomic scatter.
+    fn embedding_backward(
+        &self,
+        out_grad: &dyn BackendStorage,
+        token_ids: &[u32],
+        vocab_size: usize,
+        hidden_dim: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let g_s = out_grad
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("embedding_backward: out_grad is not CudaStorage".into())
+            })?;
+        Self::ensure_f32_input("embedding_backward out_grad", g_s)?;
+
+        let num_tokens = token_ids.len();
+        if num_tokens == 0 || hidden_dim == 0 || vocab_size == 0 {
+            return Err(Error::Shape(
+                "embedding_backward: empty vocab/hidden/tokens".into(),
+            ));
+        }
+        if g_s.shape().elem_count() != num_tokens * hidden_dim {
+            return Err(Error::Shape(format!(
+                "embedding_backward: out_grad holds {} elements, expected {num_tokens}x{hidden_dim}",
+                g_s.shape().elem_count()
+            )));
+        }
+
+        let dw_shape = Shape::new(vec![vocab_size, hidden_dim]);
+        let dw_storage = CudaStorage::alloc_gpu(&dw_shape, DType::F32, self.ordinal)?;
+
+        let ids_shape = Shape::new(vec![num_tokens]);
+        let ids_bytes: Vec<u8> = token_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let ids_storage = CudaStorage::copy_from_host_raw_bytes(
+            &ids_bytes,
+            &ids_shape,
+            DType::U32,
+            self.ordinal,
+        )?;
+
+        let mut g_ptr = Self::dev_ptr_or_err("embedding_backward out_grad", g_s)?;
+        let mut ids_ptr = Self::dev_ptr_or_err("embedding_backward token_ids", &ids_storage)?;
+        let mut dw_ptr = Self::dev_ptr_or_err("embedding_backward dweight", &dw_storage)?;
+
+        let dw_total = vocab_size * hidden_dim;
+        let mut dw_total_i = dw_total as i32;
+        let mut zero_args = [
+            &mut dw_ptr as *mut *mut c_void as *mut c_void,
+            &mut dw_total_i as *mut i32 as *mut c_void,
+        ];
+        self.launch_rank1_kernel(KernelId::ZERO_F32, &mut zero_args, dw_total)?;
+
+        let mut num_tokens_i = num_tokens as i32;
+        let mut hidden_dim_i = hidden_dim as i32;
+        let mut vocab_size_i = vocab_size as i32;
+        let mut args = [
+            &mut g_ptr as *mut *mut c_void as *mut c_void,
+            &mut ids_ptr as *mut *mut c_void as *mut c_void,
+            &mut dw_ptr as *mut *mut c_void as *mut c_void,
+            &mut num_tokens_i as *mut i32 as *mut c_void,
+            &mut hidden_dim_i as *mut i32 as *mut c_void,
+            &mut vocab_size_i as *mut i32 as *mut c_void,
+        ];
+        let handle = self.launch_rank1_kernel(
+            KernelId::EMBEDDING_BACKWARD,
+            &mut args,
+            num_tokens * hidden_dim,
+        )?;
+        Ok((Box::new(dw_storage), handle))
+    }
+
+    /// Fused log-softmax VJP: one 256-thread block per sequence row.
+    fn log_softmax_vjp(
+        &self,
+        logits: &dyn BackendStorage,
+        targets: &dyn BackendStorage,
+        d_loss_d_logp: f32,
+        ignore_index: u32,
+        vocab_size: usize,
+        seq_len: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let logits_s = logits
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("log_softmax_vjp: logits is not CudaStorage".into()))?;
+        let targets_s = targets
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("log_softmax_vjp: targets is not CudaStorage".into()))?;
+        Self::ensure_f32_input("log_softmax_vjp logits", logits_s)?;
+        if targets_s.dtype != DType::U32 {
+            return Err(Error::DTypeMismatch(format!(
+                "log_softmax_vjp targets: expected U32 token ids (got {:?})",
+                targets_s.dtype
+            )));
+        }
+
+        if vocab_size == 0 || seq_len == 0 {
+            return Err(Error::Shape("log_softmax_vjp: empty vocab/sequence".into()));
+        }
+        if logits_s.shape().elem_count() != seq_len * vocab_size {
+            return Err(Error::Shape(format!(
+                "log_softmax_vjp: logits holds {} elements, expected {seq_len}x{vocab_size}",
+                logits_s.shape().elem_count()
+            )));
+        }
+        if targets_s.shape().elem_count() != seq_len {
+            return Err(Error::Shape(format!(
+                "log_softmax_vjp: targets holds {} elements, expected {seq_len}",
+                targets_s.shape().elem_count()
+            )));
+        }
+
+        let grad_shape = Shape::new(vec![seq_len, vocab_size]);
+        let grad_out = CudaStorage::alloc_gpu(&grad_shape, DType::F32, self.ordinal)?;
+
+        let mut l_ptr = Self::dev_ptr_or_err("log_softmax_vjp logits", logits_s)?;
+        let mut t_ptr = Self::dev_ptr_or_err("log_softmax_vjp targets", targets_s)?;
+        let mut grad_ptr = Self::dev_ptr_or_err("log_softmax_vjp grad_out", &grad_out)?;
+        let mut loss_factor = d_loss_d_logp;
+        let mut ign_idx = ignore_index;
+        let mut vs = vocab_size as i32;
+        let mut sl = seq_len as i32;
+        let mut args = [
+            &mut l_ptr as *mut *mut c_void as *mut c_void,
+            &mut t_ptr as *mut *mut c_void as *mut c_void,
+            &mut grad_ptr as *mut *mut c_void as *mut c_void,
+            &mut loss_factor as *mut f32 as *mut c_void,
+            &mut ign_idx as *mut u32 as *mut c_void,
+            &mut vs as *mut i32 as *mut c_void,
+            &mut sl as *mut i32 as *mut c_void,
+        ];
+        let handle = self.launch_kernel_config(
+            KernelId::LOG_SOFTMAX_VJP,
+            (seq_len as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+        Ok((Box::new(grad_out), handle))
+    }
+
+    /// Native LoRA accumulator: `out = base + scale * (x @ A^T) @ B^T`.
+    /// The low-rank activation `h = x @ A^T` is a cuBLAS matmul; the second
+    /// projection and the scaled add are fused into one kernel, so no delta
+    /// buffer is materialized.
+    fn lora_accumulate(
+        &self,
+        base: &dyn BackendStorage,
+        x: &dyn BackendStorage,
+        a: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        scale: f32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_dims = x.shape().dims();
+        let (batch, in_features) = match x_dims.len() {
+            1 => (1, x_dims[0]),
+            2 => (x_dims[0], x_dims[1]),
+            _ => (
+                x_dims[..x_dims.len() - 1].iter().product(),
+                x_dims[x_dims.len() - 1],
+            ),
+        };
+        let (rank, in_features_a) = (a.shape().dims()[0], a.shape().dims()[1]);
+        let (out_features, rank_b) = (b.shape().dims()[0], b.shape().dims()[1]);
+        if rank != rank_b {
+            return Err(Error::Shape(format!(
+                "lora_accumulate: A rank {rank} != B rank {rank_b}"
+            )));
+        }
+        if in_features != in_features_a {
+            return Err(Error::Shape(format!(
+                "lora_accumulate: x in_features {in_features} != A in_features {in_features_a}"
+            )));
+        }
+
+        // x as [batch, in_features] (relabel is unimplemented on CudaStorage,
+        // so non-2-D inputs take the upload path, exactly like the default).
+        let target_x_shape = Shape::new(vec![batch, in_features]);
+        let owned_x_2d;
+        let x_2d: &dyn BackendStorage = if x_dims.len() == 2 {
+            x
+        } else if let Ok(relabeled) = x.relabel_storage(&target_x_shape) {
+            owned_x_2d = relabeled;
+            owned_x_2d.as_ref()
+        } else {
+            let vec_x = x.to_cpu_vec_f32()?;
+            owned_x_2d = self.from_cpu(&vec_x, &target_x_shape, DType::F32)?;
+            owned_x_2d.as_ref()
+        };
+
+        let h_shape = Shape::new(vec![batch, rank]);
+        let (h_storage, h_handle) = self.matmul(x_2d, a, &h_shape)?;
+        // Same stream as the fused epilogue below: no host wait is needed.
+        drop(h_handle);
+
+        let delta_shape = Shape::new(vec![batch, out_features]);
+        let owned_base_2d;
+        let base_2d: &dyn BackendStorage = if base.shape().dims().len() == 2 {
+            base
+        } else if let Ok(relabeled) = base.relabel_storage(&delta_shape) {
+            owned_base_2d = relabeled;
+            owned_base_2d.as_ref()
+        } else {
+            let vec_base = base.to_cpu_vec_f32()?;
+            owned_base_2d = self.from_cpu(&vec_base, &delta_shape, DType::F32)?;
+            owned_base_2d.as_ref()
+        };
+
+        let b_s = b
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("lora_accumulate: b is not CudaStorage".into()))?;
+        let h_s = h_storage
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("lora_accumulate: h is not CudaStorage".into()))?;
+        let base_s = base_2d
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("lora_accumulate: base is not CudaStorage".into()))?;
+        Self::ensure_f32_input("lora_accumulate b", b_s)?;
+        Self::ensure_f32_input("lora_accumulate h", h_s)?;
+        Self::ensure_f32_input("lora_accumulate base", base_s)?;
+        if base_s.shape().elem_count() != batch * out_features {
+            return Err(Error::Shape(format!(
+                "lora_accumulate: base holds {} elements, expected {}",
+                base_s.shape().elem_count(),
+                batch * out_features
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(&delta_shape, DType::F32, self.ordinal)?;
+        let mut h_ptr = Self::dev_ptr_or_err("lora_accumulate h", h_s)?;
+        let mut b_ptr = Self::dev_ptr_or_err("lora_accumulate b", b_s)?;
+        let mut base_ptr = Self::dev_ptr_or_err("lora_accumulate base", base_s)?;
+        let mut out_ptr = Self::dev_ptr_or_err("lora_accumulate out", &out_storage)?;
+        let mut rank_i = rank as i32;
+        let mut out_features_i = out_features as i32;
+        let mut scale_f = scale;
+        let mut total_i = (batch * out_features) as i32;
+        let mut args = [
+            &mut h_ptr as *mut *mut c_void as *mut c_void,
+            &mut b_ptr as *mut *mut c_void as *mut c_void,
+            &mut base_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut rank_i as *mut i32 as *mut c_void,
+            &mut out_features_i as *mut i32 as *mut c_void,
+            &mut scale_f as *mut f32 as *mut c_void,
+            &mut total_i as *mut i32 as *mut c_void,
+        ];
+        let handle =
+            self.launch_rank1_kernel(KernelId::LORA_ACCUMULATE, &mut args, batch * out_features)?;
+
+        let out_storage: Box<dyn BackendStorage> = Box::new(out_storage);
+        if out_storage.shape().dims() == out_shape.dims() {
+            Ok((out_storage, handle))
+        } else if let Ok(relabeled) = out_storage.relabel_storage(out_shape) {
+            Ok((relabeled, handle))
+        } else {
+            let vec_out = out_storage.to_cpu_vec_f32()?;
+            Ok((self.from_cpu(&vec_out, out_shape, DType::F32)?, handle))
+        }
+    }
 }
 
 impl OptimizerOps for CudaDevice {
