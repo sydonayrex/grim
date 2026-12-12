@@ -69,10 +69,16 @@ extern "C" __global__ void grim_kvq_lloyd_pack_f32(
     const float* __restrict__ src,
     unsigned char* __restrict__ dst,
     int num_rows,
+    int src_stride,
+    int nkv,
     int head_dim,
     int bits
 ) {
-    int row = blockIdx.x;
+    // One block per (token row, kv head): the arena source is a dense
+    // [rows, nkv*head_dim] f32 tensor, the destination packs each row.
+    const int row_head = blockIdx.x;
+    const int row = row_head / nkv;
+    const int head = row_head % nkv;
     int tid = threadIdx.x;
     if (row >= num_rows || tid >= head_dim) return;
 
@@ -80,7 +86,7 @@ extern "C" __global__ void grim_kvq_lloyd_pack_f32(
     __shared__ float red[256];
     __shared__ unsigned int codes[256];
 
-    smem[tid] = src[(size_t)row * head_dim + tid];
+    smem[tid] = src[(size_t)row * src_stride + (size_t)head * head_dim + tid];
     fwht_lds(smem, head_dim, tid);
 
     float x = smem[tid];
@@ -118,7 +124,7 @@ extern "C" __global__ void grim_kvq_lloyd_pack_f32(
     float d = (red_cc[0] > 0.0f) ? (red_xc[0] / red_cc[0]) : 0.0f;
 
     int bs = kvq_block_bytes(head_dim, bits);
-    unsigned char* out = dst + (size_t)row * bs;
+    unsigned char* out = dst + (size_t)row_head * bs;
     if (tid == 0) {
         union { float f; unsigned char b[4]; } u;
         u.f = d;
@@ -163,6 +169,11 @@ extern "C" __global__ void grim_kvq_lloyd_unpack_f32(
 // Graph-capture-safe single-pass GQA decode attention over packed KV4/KV5/KV6 arenas.
 // Reads `kv_seq_len` from device pointer `total_dev` (never baked host scalar).
 // Grid: (num_heads), Block: (head_dim) where head_dim in {64, 128, 256}.
+// Rows handled per KV pass. The whole verify window (<= 8) fits one group;
+// longer sequences (prefill) repeat the KV pass once per group, still reading
+// each KV tile once per group instead of once per row.
+#define KVQ_MAX_ROWS 8
+
 extern "C" __global__ void grim_kvq_lloyd_flash_decode(
     const float* __restrict__ q,
     const unsigned char* __restrict__ k_packed,
@@ -173,17 +184,15 @@ extern "C" __global__ void grim_kvq_lloyd_flash_decode(
     int num_kv_heads,
     int head_dim,
     int bits,
-    float inv_sqrt_d
+    float inv_sqrt_d,
+    int rows
 ) {
     int h = blockIdx.x;
     int tid = threadIdx.x;
     if (h >= num_heads || tid >= head_dim) return;
 
     int kv_seq_len = *total_dev;
-    if (kv_seq_len <= 0) {
-        out[(size_t)h * head_dim + tid] = 0.0f;
-        return;
-    }
+    const int n_rows = (rows > 0) ? rows : 1;
 
     int group = num_heads / num_kv_heads;
     int kv_h = h / group;
@@ -191,50 +200,70 @@ extern "C" __global__ void grim_kvq_lloyd_flash_decode(
     int qs_len = bs - 4;
 
     __shared__ float q_rot[256];
-    __shared__ float red[256];
+    __shared__ float red[KVQ_MAX_ROWS * 256];
     __shared__ float o_rot[256];
 
-    // Pre-rotate Q once via FWHT-D (<H q, H k> == <q, k>).
-    q_rot[tid] = q[(size_t)h * head_dim + tid];
-    fwht_lds(q_rot, head_dim, tid);
-    float q_val = q_rot[tid];
-
-    float m_acc = -3.402823466e+38f;
-    float l_acc = 0.0f;
-    float o_val = 0.0f;
-
-    for (int t = 0; t < kv_seq_len; ++t) {
-        size_t row_idx = (size_t)t * (size_t)num_kv_heads + (size_t)kv_h;
-        const unsigned char* k_blk = k_packed + row_idx * (size_t)bs;
-        const unsigned char* v_blk = v_packed + row_idx * (size_t)bs;
-
-        union { float f; unsigned char b[4]; } uk, uv;
-        uk.b[0] = k_blk[0]; uk.b[1] = k_blk[1]; uk.b[2] = k_blk[2]; uk.b[3] = k_blk[3];
-        uv.b[0] = v_blk[0]; uv.b[1] = v_blk[1]; uv.b[2] = v_blk[2]; uv.b[3] = v_blk[3];
-
-        float k_val = unpack_code_val(k_blk + 4, qs_len, tid, bits, uk.f);
-        float v_val = unpack_code_val(v_blk + 4, qs_len, tid, bits, uv.f);
-
-        red[tid] = q_val * k_val;
-        __syncthreads();
-        for (int s = head_dim >> 1; s > 0; s >>= 1) {
-            if (tid < s) red[tid] += red[tid + s];
-            __syncthreads();
+    for (int r0 = 0; r0 < n_rows; r0 += KVQ_MAX_ROWS) {
+        const int rg = min(KVQ_MAX_ROWS, n_rows - r0);
+        float q_val[KVQ_MAX_ROWS];
+        float m_acc[KVQ_MAX_ROWS];
+        float l_acc[KVQ_MAX_ROWS];
+        float o_val[KVQ_MAX_ROWS];
+        #pragma unroll
+        for (int r = 0; r < KVQ_MAX_ROWS; ++r) {
+            m_acc[r] = -3.402823466e+38f;
+            l_acc[r] = 0.0f;
+            o_val[r] = 0.0f;
         }
-        float score = red[0] * inv_sqrt_d;
+        // Rotate each row's Q via FWHT-D (<H q, H k> == <q, k>), reusing the
+        // one shared buffer; the rotated values live in registers.
+        for (int r = 0; r < rg; ++r) {
+            q_rot[tid] = q[((size_t)(r0 + r) * num_heads + h) * head_dim + tid];
+            fwht_lds(q_rot, head_dim, tid);
+            q_val[r] = q_rot[tid];
+        }
 
-        float m_new = fmaxf(m_acc, score);
-        float corr = (l_acc > 0.0f) ? expf(m_acc - m_new) : 0.0f;
-        float p = expf(score - m_new);
-        l_acc = l_acc * corr + p;
-        o_val = o_val * corr + p * v_val;
-        m_acc = m_new;
+        for (int t = 0; t < kv_seq_len; ++t) {
+            size_t row_idx = (size_t)t * (size_t)num_kv_heads + (size_t)kv_h;
+            const unsigned char* k_blk = k_packed + row_idx * (size_t)bs;
+            const unsigned char* v_blk = v_packed + row_idx * (size_t)bs;
+
+            union { float f; unsigned char b[4]; } uk, uv;
+            uk.b[0] = k_blk[0]; uk.b[1] = k_blk[1]; uk.b[2] = k_blk[2]; uk.b[3] = k_blk[3];
+            uv.b[0] = v_blk[0]; uv.b[1] = v_blk[1]; uv.b[2] = v_blk[2]; uv.b[3] = v_blk[3];
+
+            float k_val = unpack_code_val(k_blk + 4, qs_len, tid, bits, uk.f);
+            float v_val = unpack_code_val(v_blk + 4, qs_len, tid, bits, uv.f);
+
+            for (int r = 0; r < rg; ++r) red[r * head_dim + tid] = q_val[r] * k_val;
+            __syncthreads();
+            // One reduction tree per row, but ONE barrier per tree step for
+            // all rows: the barrier count per key stays log2(head_dim).
+            for (int s = head_dim >> 1; s > 0; s >>= 1) {
+                for (int r = 0; r < rg; ++r) {
+                    if (tid < s) red[r * head_dim + tid] += red[r * head_dim + tid + s];
+                }
+                __syncthreads();
+            }
+            for (int r = 0; r < rg; ++r) {
+                float score = red[r * head_dim] * inv_sqrt_d;
+                float m_new = fmaxf(m_acc[r], score);
+                float corr = (l_acc[r] > 0.0f) ? expf(m_acc[r] - m_new) : 0.0f;
+                float p = expf(score - m_new);
+                l_acc[r] = l_acc[r] * corr + p;
+                o_val[r] = o_val[r] * corr + p * v_val;
+                m_acc[r] = m_new;
+            }
+            __syncthreads(); // red[] is reused by the next key
+        }
+
+        for (int r = 0; r < rg; ++r) {
+            o_rot[tid] = (l_acc[r] > 0.0f) ? (o_val[r] / l_acc[r]) : 0.0f;
+            // ONE final inverse FWHT-D per row: V accumulated in the rotated basis.
+            fwht_lds(o_rot, head_dim, tid);
+            out[((size_t)(r0 + r) * num_heads + h) * head_dim + tid] = o_rot[tid];
+        }
     }
-
-    o_rot[tid] = (l_acc > 0.0f) ? (o_val / l_acc) : 0.0f;
-    // Apply ONE final inverse FWHT-D to rotate accumulated V output back to original basis!
-    fwht_lds(o_rot, head_dim, tid);
-    out[(size_t)h * head_dim + tid] = o_rot[tid];
 }
 "#;
 
@@ -252,6 +281,7 @@ pub fn launch_kvq_lloyd_flash_decode_rocm(
     num_kv_heads: u32,
     head_dim: u32,
     bits: u32,
+    rows: u32,
     stream: *mut std::ffi::c_void,
 ) -> grim_tensor::Result<()> {
     let (hsaco_path, lowered) = dev.jit_compile_or_cache(
@@ -300,7 +330,7 @@ pub fn launch_kvq_lloyd_flash_decode_rocm(
     };
 
     let scale: f32 = 1.0 / (head_dim as f32).sqrt();
-    let mut args: [*mut std::ffi::c_void; 10] = [
+    let mut args: [*mut std::ffi::c_void; 11] = [
         (&q_ptr as *const _ as *mut std::ffi::c_void),
         (&k_ptr as *const _ as *mut std::ffi::c_void),
         (&v_ptr as *const _ as *mut std::ffi::c_void),
@@ -311,6 +341,7 @@ pub fn launch_kvq_lloyd_flash_decode_rocm(
         (&head_dim as *const u32 as *mut std::ffi::c_void),
         (&bits as *const u32 as *mut std::ffi::c_void),
         (&scale as *const f32 as *mut std::ffi::c_void),
+        (&rows as *const u32 as *mut std::ffi::c_void),
     ];
     let launch_rc = unsafe {
         crate::device::handles::hipModuleLaunchKernel(
@@ -336,4 +367,74 @@ pub fn launch_kvq_lloyd_flash_decode_rocm(
         )));
     }
     Ok(())
+}
+
+/// Pack dense f32 KV rows into a KVQ Lloyd arena.
+///
+/// One block per (token row, kv head). `src_off` is in f32 ELEMENTS of the
+/// dense `[rows, nkv*head_dim]` source and `dst_off` in BYTES of the packed
+/// arena; both are folded into the pointers here, so the kernel itself only
+/// deals with dense strides. Called once for K and once for V.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_kvq_lloyd_pack_rows(
+    dev: &crate::RocmDevice,
+    src: &dyn grim_tensor::BackendStorage,
+    src_off: usize,
+    dst: &dyn grim_tensor::BackendStorage,
+    dst_off: usize,
+    n_rows: usize,
+    kv_stride: usize,
+    nkv_heads: usize,
+    head_dim: usize,
+    bits: usize,
+) -> Result<*mut std::ffi::c_void, grim_tensor::Error> {
+    use crate::memory::storage::RocmStorage;
+    use grim_tensor::dtype::ArithType;
+    let src_s = src.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
+        grim_tensor::Error::Backend("kvq_pack_rows: src must be RocmStorage".into())
+    })?;
+    if src_s.dtype.arith != ArithType::F32 {
+        return Err(grim_tensor::Error::Backend(
+            "kvq_pack_rows: src must be F32".into(),
+        ));
+    }
+    let dst_s = dst.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
+        grim_tensor::Error::Backend("kvq_pack_rows: dst must be RocmStorage".into())
+    })?;
+    if dst_s.dtype.arith != ArithType::U8 {
+        return Err(grim_tensor::Error::Backend(
+            "kvq_pack_rows: dst must be U8".into(),
+        ));
+    }
+    // UNIT: f32 source offset is in elements (4 bytes), arena offset in bytes.
+    let mut sptr = src_s
+        .device_ptr
+        .ok_or_else(|| grim_tensor::Error::Backend("kvq_pack_rows: src has no device ptr".into()))?
+        + (src_off as u64) * 4;
+    let mut dptr = dst_s
+        .device_ptr
+        .ok_or_else(|| grim_tensor::Error::Backend("kvq_pack_rows: dst has no device ptr".into()))?
+        + dst_off as u64;
+    let mut n_rows_i = n_rows as i32;
+    let mut stride_i = kv_stride as i32;
+    let mut nkv_i = nkv_heads as i32;
+    let mut hd_i = head_dim as i32;
+    let mut bits_i = bits as i32;
+    let grid = crate::HipDim3::new((n_rows * nkv_heads) as u32, 1, 1);
+    let block = crate::HipDim3::new(head_dim as u32, 1, 1);
+    let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
+    dev.launch_compute_kernel(
+        "grim_kvq_lloyd_pack_f32",
+        grid,
+        block,
+        &mut [
+            crate::arg(&mut sptr),
+            crate::arg(&mut dptr),
+            crate::arg(&mut n_rows_i),
+            crate::arg(&mut stride_i),
+            crate::arg(&mut nkv_i),
+            crate::arg(&mut hd_i),
+            crate::arg(&mut bits_i),
+        ],
+    )
 }

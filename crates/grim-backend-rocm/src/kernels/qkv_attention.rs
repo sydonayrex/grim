@@ -276,15 +276,19 @@ pub fn parse_kv_arena_env(v: &str) -> Option<KvArenaFormat> {
 pub(crate) fn resolve_kv_arena_format(arena: Option<&str>, f16_kv: Option<&str>) -> KvArenaFormat {
     match arena {
         Some(v) => parse_kv_arena_env(v).unwrap_or_else(|| {
-            eprintln!("[kv] GRIM_KV_ARENA={v:?} unrecognized (f32|f16|int8|q8_1|int4); using Q8_1");
-            KvArenaFormat::Q8_1
+            eprintln!("[kv] GRIM_KV_ARENA={v:?} unrecognized (f32|f16|int8|q8_1|int4); using KV4");
+            KvArenaFormat::Kv4
         }),
         None => {
             if parse_f16_kv_env(f16_kv) {
                 KvArenaFormat::F16
             } else {
-                // Default to Q8_1 Dot4 on ROCm
-                KvArenaFormat::Q8_1
+                // Default to the KV4 Lloyd arena on ROCm: 0.5625 B per KV
+                // element (half of Q8_1) and it clears the 8-bit quality bars
+                // (99.48% top-1, mean KL 5e-4 vs f16). Every model without an
+                // explicit GRIM_KV_ARENA gets it, so a caller that needs the
+                // old behavior sets GRIM_KV_ARENA=q8_1.
+                KvArenaFormat::Kv4
             }
         }
     }
@@ -15136,15 +15140,15 @@ mod tests {
     fn kv_arena_resolver_is_consistent_with_f16_flag() {
         use KvArenaFormat::*;
         // Unset arena -> driven by the legacy flag, defaulting to Q8_1 on ROCm.
-        assert_eq!(resolve_kv_arena_format(None, None), Q8_1);
+        assert_eq!(resolve_kv_arena_format(None, None), Kv4);
         assert_eq!(resolve_kv_arena_format(None, Some("1")), F16);
-        assert_eq!(resolve_kv_arena_format(None, Some("off")), Q8_1);
+        assert_eq!(resolve_kv_arena_format(None, Some("off")), Kv4);
         // Explicit arena wins over the flag, in every spelling.
         assert_eq!(resolve_kv_arena_format(Some("f32"), Some("1")), F32);
         assert_eq!(resolve_kv_arena_format(Some("int8"), Some("1")), Int8);
         assert_eq!(resolve_kv_arena_format(Some("int4"), Some("0")), Int4);
         // Unrecognized explicit value falls back to Q8_1 (with a warning).
-        assert_eq!(resolve_kv_arena_format(Some("q7"), None), Q8_1);
+        assert_eq!(resolve_kv_arena_format(Some("q7"), None), Kv4);
     }
 
     /// The f16 flag's disabled spellings are ONE set, not two — this is the
