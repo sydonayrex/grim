@@ -989,16 +989,36 @@ mod tests {
     }
 
     /// A live `run_acp` instance a test can talk to from both ends.
+    ///
+    /// Lives serialize on the process-wide env lock and point
+    /// `XDG_DATA_HOME` at an isolated directory for their lifetime, so
+    /// parallel tests cannot collide on session ids or the session store.
     struct Live {
         in_tx: Sender<Vec<u8>>,
         out: Arc<Mutex<Vec<u8>>>,
         cmd_rx: Receiver<AgentCommand>,
         evt_tx: Sender<AgentEvent>,
         handle: std::thread::JoinHandle<Result<(), AcpRpcError>>,
+        env_guard: Option<std::sync::MutexGuard<'static, ()>>,
     }
 
     impl Live {
         fn start() -> Self {
+            Self::start_in(None)
+        }
+
+        /// Start with `XDG_DATA_HOME` set to `dir` (or a fresh temp dir when
+        /// `None`). The directory lives until `close`.
+        fn start_in(dir: Option<&std::path::Path>) -> Self {
+            let env_guard = crate::tui::env_lock();
+            match dir {
+                Some(dir) => unsafe { std::env::set_var("XDG_DATA_HOME", dir) },
+                None => {
+                    let tmp = tempfile::tempdir().unwrap();
+                    unsafe { std::env::set_var("XDG_DATA_HOME", tmp.path()) };
+                    std::mem::forget(tmp); // cleaned up by the OS temp dir policy
+                }
+            }
             let (in_tx, in_rx) = std::sync::mpsc::channel();
             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
             let (evt_tx, evt_rx) = std::sync::mpsc::channel();
@@ -1008,7 +1028,7 @@ mod tests {
             let handle = std::thread::spawn(move || {
                 run_acp(ChannelReader(in_rx, Vec::new()), writer, cmd_tx, evt_rx, mcp)
             });
-            Self { in_tx, out, cmd_rx, evt_tx, handle }
+            Self { in_tx, out, cmd_rx, evt_tx, handle, env_guard: Some(env_guard) }
         }
 
         fn send(&self, v: serde_json::Value) {
@@ -1048,9 +1068,11 @@ mod tests {
 
         /// Close stdin and return everything written plus the leftover commands.
         fn close(self) -> (Vec<RpcMessage>, Vec<AgentCommand>) {
-            let Self { in_tx, out, cmd_rx, evt_tx: _, handle } = self;
+            let Self { in_tx, out, cmd_rx, evt_tx: _, handle, env_guard } = self;
             drop(in_tx);
             handle.join().unwrap().unwrap();
+            unsafe { std::env::remove_var("XDG_DATA_HOME") };
+            drop(env_guard);
             let msgs = {
                 let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
                 text.lines()
@@ -1247,11 +1269,8 @@ read _hold
 
     #[test]
     fn session_save_list_and_load_round_trip() {
-        let _guard = crate::tui::env_lock();
         let dir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
-
-        let live = Live::start();
+        let live = Live::start_in(Some(dir.path()));
         let session = open_session(&live);
         prompt(&live, 2, &session, "remember me");
         let _ = live.cmd();
@@ -1260,7 +1279,7 @@ read _hold
         live.wait(|m| m.id == Some(RpcId::Num(2)));
         live.close();
 
-        let live = Live::start();
+        let live = Live::start_in(Some(dir.path()));
         live.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/list","params":{}}));
         let listed = live.wait(|m| m.id == Some(RpcId::Num(1))).result.unwrap();
         let entries = listed["sessions"].as_array().unwrap();
@@ -1274,8 +1293,6 @@ read _hold
         let replay = live.wait_update("agent_message_chunk");
         assert_eq!(replay.params.unwrap()["update"]["content"]["text"], "saved answer");
         live.close();
-
-        unsafe { std::env::remove_var("XDG_DATA_HOME") };
     }
 
     #[test]
