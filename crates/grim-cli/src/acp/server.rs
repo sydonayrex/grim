@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
-use grim_agent::runtime::{AgentCommand, AgentConfig, AgentEvent};
+use grim_agent::runtime::{AgentCommand, AgentConfig, AgentEvent, ToolDecision};
+use grim_agent::types::StopReason;
 use grim_format::ChatMessage;
 
 use crate::acp::rpc::{self, AcpRpcError, RpcId, RpcMessage};
@@ -109,6 +110,8 @@ struct Session {
 
 /// The prompt currently being generated.
 struct ActivePrompt {
+    /// The runtime turn this prompt drives.
+    turn_id: u64,
     /// JSON-RPC id of the `session/prompt` request.
     request_id: RpcId,
     /// Owning session.
@@ -119,12 +122,21 @@ struct ActivePrompt {
     cancelled: bool,
 }
 
+/// A `session/request_permission` request we sent and its tool call.
+struct PendingPermission {
+    turn_id: u64,
+    call_id: String,
+}
+
 /// Protocol state machine.
 struct Server {
     cmd_tx: Sender<AgentCommand>,
     next_session: u64,
+    next_turn: u64,
+    next_client_request: u64,
     sessions: HashMap<String, Session>,
     active: Option<ActivePrompt>,
+    pending_permissions: HashMap<RpcId, PendingPermission>,
 }
 
 impl Server {
@@ -132,8 +144,11 @@ impl Server {
         Self {
             cmd_tx,
             next_session: 1,
+            next_turn: 1,
+            next_client_request: 1,
             sessions: HashMap::new(),
             active: None,
+            pending_permissions: HashMap::new(),
         }
     }
 
@@ -144,9 +159,8 @@ impl Server {
         writer: &mut impl Write,
     ) -> Result<(), AcpRpcError> {
         if msg.method.is_none() {
-            // A response to one of our client-directed requests. Permission
-            // responses are wired in M2 Task 2.3; others are ignored.
-            return Ok(());
+            // A response to one of our client-directed requests.
+            return self.handle_client_response(msg);
         }
         let method = msg.method.clone().unwrap_or_default();
         let id = msg.id.clone();
@@ -261,10 +275,14 @@ impl Server {
             tool_call_id: None,
             name: None,
         });
+        let turn_id = self.next_turn;
+        self.next_turn += 1;
         let _ = self.cmd_tx.send(AgentCommand::Generate {
+            turn_id,
             messages: session.history.clone(),
         });
         self.active = Some(ActivePrompt {
+            turn_id,
             request_id: id,
             session_id: req.session_id,
             text: String::new(),
@@ -293,7 +311,7 @@ impl Server {
         writer: &mut impl Write,
     ) -> Result<(), AcpRpcError> {
         match evt {
-            AgentEvent::Token { text } => {
+            AgentEvent::Token { text, .. } => {
                 if let Some(active) = &mut self.active {
                     active.text.push_str(&text);
                     let note = acp::SessionNotification {
@@ -305,7 +323,18 @@ impl Server {
                     self.notify(writer, note)?;
                 }
             }
-            AgentEvent::TurnComplete { stats } => {
+            AgentEvent::Thinking { text, .. } => {
+                if let Some(active) = &self.active {
+                    let note = acp::SessionNotification {
+                        session_id: active.session_id.clone(),
+                        update: acp::SessionUpdate::AgentThoughtChunk {
+                            content: acp::ContentBlock::Text { text },
+                        },
+                    };
+                    self.notify(writer, note)?;
+                }
+            }
+            AgentEvent::TurnComplete { stats, .. } => {
                 if let Some(active) = self.active.take() {
                     if let Some(session) = self.sessions.get_mut(&active.session_id) {
                         session.history.push(ChatMessage {
@@ -316,11 +345,10 @@ impl Server {
                             name: None,
                         });
                     }
-                    let stop_reason = if active.cancelled || stats.cancelled {
-                        acp::StopReason::Cancelled
-                    } else {
-                        acp::StopReason::EndTurn
-                    };
+                    // Permission requests of a finished turn can no longer be answered.
+                    self.pending_permissions
+                        .retain(|_, pending| pending.turn_id != active.turn_id);
+                    let stop_reason = map_stop_reason(stats.stop_reason, active.cancelled || stats.cancelled);
                     let resp = acp::PromptResponse {
                         stop_reason,
                         usage: None,
@@ -332,31 +360,100 @@ impl Server {
                     )?;
                 }
             }
-            AgentEvent::ToolCall { call_id, name, arguments } => {
-                // Tools are not exposed over ACP yet (M2 Task 2.3): tell the
-                // model the call was refused so the turn cannot block.
+            AgentEvent::ToolCall {
+                turn_id,
+                call_id,
+                name,
+                arguments,
+            } => {
+                let Some(session_id) = self.active.as_ref().map(|a| a.session_id.clone()) else {
+                    // No turn is listening; refuse so the runtime cannot block.
+                    let _ = self.cmd_tx.send(AgentCommand::ToolDecision {
+                        turn_id,
+                        call_id,
+                        decision: ToolDecision::RejectOnce,
+                    });
+                    return Ok(());
+                };
+                let raw_input = serde_json::from_str(&arguments).ok();
+                let kind = tool_kind(&name);
+                let note = acp::SessionNotification {
+                    session_id: session_id.clone(),
+                    update: acp::SessionUpdate::ToolCall {
+                        tool_call_id: call_id.clone(),
+                        title: name.clone(),
+                        kind: Some(kind),
+                        status: Some(acp::ToolCallStatus::Pending),
+                        raw_input: raw_input.clone(),
+                        content: None,
+                    },
+                };
+                self.notify(writer, note)?;
+                let request_id = RpcId::Num(self.next_client_request as i64);
+                self.next_client_request += 1;
+                self.pending_permissions.insert(
+                    request_id.clone(),
+                    PendingPermission {
+                        turn_id,
+                        call_id: call_id.clone(),
+                    },
+                );
+                let req = acp::RequestPermissionRequest {
+                    session_id,
+                    tool_call: acp::ToolCallUpdate {
+                        tool_call_id: call_id,
+                        kind: Some(kind),
+                        status: Some(acp::ToolCallStatus::Pending),
+                        title: Some(name),
+                        raw_input,
+                    },
+                    options: vec![
+                        acp::PermissionOption {
+                            option_id: "allow_once".into(),
+                            name: "Allow once".into(),
+                            kind: acp::PermissionOptionKind::AllowOnce,
+                        },
+                        acp::PermissionOption {
+                            option_id: "allow_always".into(),
+                            name: "Always allow".into(),
+                            kind: acp::PermissionOptionKind::AllowAlways,
+                        },
+                        acp::PermissionOption {
+                            option_id: "reject_once".into(),
+                            name: "Reject".into(),
+                            kind: acp::PermissionOptionKind::RejectOnce,
+                        },
+                    ],
+                };
+                let params = serde_json::to_value(req).unwrap_or(serde_json::Value::Null);
+                rpc::write_message(
+                    writer,
+                    &RpcMessage::request(request_id, "session/request_permission", params),
+                )?;
+            }
+            AgentEvent::ToolExec {
+                call_id, output, ..
+            } => {
                 if let Some(active) = &self.active {
+                    let failed = output.starts_with("error:");
                     let note = acp::SessionNotification {
                         session_id: active.session_id.clone(),
-                        update: acp::SessionUpdate::ToolCall {
-                            tool_call_id: call_id.clone(),
-                            title: name.clone(),
-                            kind: None,
-                            status: Some(acp::ToolCallStatus::Failed),
-                            raw_input: serde_json::from_str(&arguments).ok(),
+                        update: acp::SessionUpdate::ToolCallUpdate {
+                            tool_call_id: call_id,
+                            status: Some(if failed {
+                                acp::ToolCallStatus::Failed
+                            } else {
+                                acp::ToolCallStatus::Completed
+                            }),
+                            title: None,
                             content: Some(vec![acp::ToolCallContent::Content {
-                                content: acp::ContentBlock::Text {
-                                    text: "tools are not available in this session".into(),
-                                },
+                                content: acp::ContentBlock::Text { text: output.clone() },
                             }]),
+                            raw_output: None,
                         },
                     };
                     self.notify(writer, note)?;
                 }
-                let _ = self.cmd_tx.send(AgentCommand::ToolResult {
-                    call_id,
-                    output: "error: tools are not available in this session".into(),
-                });
             }
             AgentEvent::Error { message } => {
                 if let Some(active) = self.active.take() {
@@ -379,6 +476,36 @@ impl Server {
         Ok(())
     }
 
+    /// Handle a response from the client (permission outcomes).
+    fn handle_client_response(&mut self, msg: RpcMessage) -> Result<(), AcpRpcError> {
+        let Some(id) = msg.id else { return Ok(()) };
+        let Some(pending) = self.pending_permissions.remove(&id) else {
+            return Ok(());
+        };
+        let decision = if msg.error.is_some() {
+            ToolDecision::RejectOnce
+        } else {
+            let outcome = msg
+                .result
+                .and_then(|v| serde_json::from_value::<acp::RequestPermissionResponse>(v).ok())
+                .map(|r| r.outcome);
+            match outcome {
+                Some(acp::PermissionOutcome::Selected { option_id }) => match option_id.as_str() {
+                    "allow_once" => ToolDecision::AllowOnce,
+                    "allow_always" => ToolDecision::AllowAlways,
+                    _ => ToolDecision::RejectOnce,
+                },
+                _ => ToolDecision::RejectOnce,
+            }
+        };
+        let _ = self.cmd_tx.send(AgentCommand::ToolDecision {
+            turn_id: pending.turn_id,
+            call_id: pending.call_id,
+            decision,
+        });
+        Ok(())
+    }
+
     fn notify(
         &self,
         writer: &mut impl Write,
@@ -387,6 +514,32 @@ impl Server {
         let params = serde_json::to_value(note).unwrap_or(serde_json::Value::Null);
         rpc::write_message(writer, &RpcMessage::notification("session/update", params))?;
         Ok(())
+    }
+}
+
+/// Map the runtime's stop reason onto the ACP schema.
+fn map_stop_reason(reason: StopReason, cancelled: bool) -> acp::StopReason {
+    if cancelled {
+        return acp::StopReason::Cancelled;
+    }
+    match reason {
+        StopReason::EndTurn => acp::StopReason::EndTurn,
+        StopReason::MaxTokens => acp::StopReason::MaxTokens,
+        StopReason::MaxTurnRequests => acp::StopReason::MaxTurnRequests,
+        StopReason::Refusal => acp::StopReason::Refusal,
+        StopReason::Cancelled => acp::StopReason::Cancelled,
+    }
+}
+
+/// ACP category for a grim tool name.
+fn tool_kind(name: &str) -> acp::ToolKind {
+    match name {
+        "read_file" | "list_files" => acp::ToolKind::Read,
+        "search_files" => acp::ToolKind::Search,
+        "write_file" | "edit_file" => acp::ToolKind::Edit,
+        "run_command" => acp::ToolKind::Execute,
+        "update_tasks" => acp::ToolKind::Think,
+        _ => acp::ToolKind::Other,
     }
 }
 
@@ -428,6 +581,7 @@ mod tests {
             accepted_per_step: None,
             cancelled: false,
             context_used: 2,
+            stop_reason: StopReason::EndTurn,
         }
     }
 
@@ -502,9 +656,9 @@ mod tests {
         ]
         .concat();
         let events = vec![
-            AgentEvent::Token { text: "hel".into() },
-            AgentEvent::Token { text: "lo".into() },
-            AgentEvent::TurnComplete { stats: stats() },
+            AgentEvent::Token { turn_id: 1, text: "hel".into() },
+            AgentEvent::Token { turn_id: 1, text: "lo".into() },
+            AgentEvent::TurnComplete { turn_id: 1, stats: stats() },
         ];
         let (out, cmds) = drive(&input, events);
         assert!(cmds.iter().any(|c| matches!(c, AgentCommand::Generate { .. })));
@@ -531,7 +685,7 @@ mod tests {
                 "params":{"sessionId":"session-1","prompt":[{"type":"text","text":"two"}]}})),
         ]
         .concat();
-        let (out, _) = drive(&input, vec![AgentEvent::TurnComplete { stats: stats() }]);
+        let (out, _) = drive(&input, vec![AgentEvent::TurnComplete { turn_id: 1, stats: stats() }]);
         let second = out.iter().find(|m| m.id == Some(RpcId::Num(3))).unwrap();
         assert_eq!(second.error.as_ref().unwrap().code, acp::error_codes::SERVER_ERROR);
         assert!(second.error.as_ref().unwrap().message.contains("in progress"));
@@ -548,7 +702,7 @@ mod tests {
                 "params":{"sessionId":"session-1"}})),
         ]
         .concat();
-        let (out, cmds) = drive(&input, vec![AgentEvent::TurnComplete { stats: stats() }]);
+        let (out, cmds) = drive(&input, vec![AgentEvent::TurnComplete { turn_id: 1, stats: stats() }]);
         assert!(cmds.iter().any(|c| matches!(c, AgentCommand::Cancel)));
         let resp = out.iter().find(|m| m.id == Some(RpcId::Num(2))).unwrap();
         assert_eq!(resp.result.as_ref().unwrap()["stopReason"], "cancelled");
@@ -562,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_tool_call_is_refused_so_the_turn_cannot_block() {
+    fn pending_tool_call_asks_the_client_for_permission() {
         let input = [
             line(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
                 "params":{"cwd":"/tmp","mcpServers":[]}})),
@@ -572,14 +726,14 @@ mod tests {
         .concat();
         let events = vec![
             AgentEvent::ToolCall {
+                turn_id: 1,
                 call_id: "c1".into(),
                 name: "write_file".into(),
                 arguments: "{}".into(),
             },
-            AgentEvent::TurnComplete { stats: stats() },
+            AgentEvent::TurnComplete { turn_id: 1, stats: stats() },
         ];
-        let (out, cmds) = drive(&input, events);
-        assert!(cmds.iter().any(|c| matches!(c, AgentCommand::ToolResult { call_id, .. } if call_id == "c1")));
+        let (out, _cmds) = drive(&input, events);
         let tool_update = out
             .iter()
             .find(|m| {
@@ -587,6 +741,88 @@ mod tests {
                     && m.params.as_ref().unwrap()["update"]["sessionUpdate"] == "tool_call"
             })
             .expect("tool_call update");
-        assert_eq!(tool_update.params.as_ref().unwrap()["update"]["status"], "failed");
+        assert_eq!(tool_update.params.as_ref().unwrap()["update"]["status"], "pending");
+        let perm = out
+            .iter()
+            .find(|m| m.method.as_deref() == Some("session/request_permission"))
+            .expect("permission request");
+        assert_eq!(perm.params.as_ref().unwrap()["options"].as_array().unwrap().len(), 3);
+    }
+
+    /// Reader backed by a channel so a test can inject lines while the
+    /// server runs.
+    struct ChannelReader(std::sync::mpsc::Receiver<Vec<u8>>, Vec<u8>);
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(chunk) => self.1 = chunk,
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = self.1.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.1[..n]);
+            self.1.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn permission_response_maps_to_a_tool_decision() {
+        let (in_tx, in_rx) = std::sync::mpsc::channel();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let writer = SharedWriter(out.clone());
+        let handle = std::thread::spawn(move || {
+            run_acp(ChannelReader(in_rx, Vec::new()), writer, cmd_tx, evt_rx)
+        });
+        let send = |v: serde_json::Value| {
+            in_tx.send(format!("{v}\n").into_bytes()).unwrap();
+        };
+        send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new",
+            "params":{"cwd":"/tmp","mcpServers":[]}}));
+        send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
+            "params":{"sessionId":"session-1","prompt":[{"type":"text","text":"write"}]}}));
+        assert!(matches!(cmd_rx.recv().unwrap(), AgentCommand::SetSandboxRoot { .. }));
+        assert!(matches!(cmd_rx.recv().unwrap(), AgentCommand::Generate { .. }));
+        evt_tx
+            .send(AgentEvent::ToolCall {
+                turn_id: 1,
+                call_id: "c1".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+            })
+            .unwrap();
+        let perm_id = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+                if let Some(m) = text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<RpcMessage>(l).ok())
+                    .find(|m| m.method.as_deref() == Some("session/request_permission"))
+                {
+                    break m.id.unwrap();
+                }
+                assert!(std::time::Instant::now() < deadline, "no permission request");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        send(serde_json::json!({"jsonrpc":"2.0","id":perm_id,
+            "result":{"outcome":{"outcome":"selected","optionId":"allow_always"}}}));
+        match cmd_rx.recv().unwrap() {
+            AgentCommand::ToolDecision { call_id, decision, .. } => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(decision, ToolDecision::AllowAlways);
+            }
+            other => panic!("expected ToolDecision, got {other:?}"),
+        }
+        evt_tx
+            .send(AgentEvent::TurnComplete { turn_id: 1, stats: stats() })
+            .unwrap();
+        drop(in_tx); // EOF: the loop exits once the turn is done.
+        handle.join().unwrap().unwrap();
     }
 }

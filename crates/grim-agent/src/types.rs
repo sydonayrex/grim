@@ -53,6 +53,22 @@ pub struct DiagnosticsSnapshot {
     pub generating: bool,
 }
 
+/// Why an agent turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StopReason {
+    /// The turn ended successfully.
+    #[default]
+    EndTurn,
+    /// The agent hit its token limit.
+    MaxTokens,
+    /// The agent hit its request limit for the turn.
+    MaxTurnRequests,
+    /// The agent refused to continue.
+    Refusal,
+    /// The client cancelled the turn.
+    Cancelled,
+}
+
 /// Average accepted tokens per step. Returns `None` when there were no steps.
 pub fn acceptance_rate(accepted: usize, steps: usize) -> Option<f64> {
     if steps == 0 {
@@ -70,6 +86,11 @@ mod tests {
     fn acceptance_rate_handles_zero_steps() {
         assert_eq!(acceptance_rate(0, 0), None);
         assert_eq!(acceptance_rate(7, 3), Some(7.0 / 3.0));
+    }
+
+    #[test]
+    fn stop_reason_defaults_to_end_turn() {
+        assert_eq!(StopReason::default(), StopReason::EndTurn);
     }
 
     #[test]
