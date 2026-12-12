@@ -136,6 +136,10 @@ pub fn compute_kernel_source() -> String {
     // dequant_q4k_element (shared_device_fns, first) and dequant_iq4xs
     // (iq_gemm, above). Never insert mid-TU.
     s.push_str(crate::kernels::synth_g1::SYNTH_G1_KERNEL_SOURCE);
+    // KVQ Lloyd pack/unpack/flash-decode. End-appended: the arena append now
+    // launches the pack kernel through the aggregate unit (it used to be
+    // compiled only by tests via jit_compile_or_cache).
+    s.push_str(crate::kernels::kv_lloyd_attention::KERNEL_SOURCE);
     s
 }
 
