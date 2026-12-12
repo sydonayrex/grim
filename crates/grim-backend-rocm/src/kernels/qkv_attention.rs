@@ -5443,15 +5443,15 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
     const long long row_bytes = (long long)num_kv_heads * HEAD_BYTES;
     const int total_h = seq_len * num_heads;
 
-    const int base = total / split_k;
-    const int rem = total % split_k;
-    const int j_start = split_id * base + (split_id < rem ? split_id : rem);
-    const int j_end = j_start + base + (split_id < rem ? 1 : 0);
 
     float qreg[MAX_Q_PER_WAVE][8];
     float acc[MAX_Q_PER_WAVE][8];
     float rmax[MAX_Q_PER_WAVE];
     float rsum[MAX_Q_PER_WAVE];
+    int js[MAX_Q_PER_WAVE];
+    int je[MAX_Q_PER_WAVE];
+    int j_lo = total;
+    int j_hi = 0;
     int q_hi[MAX_Q_PER_WAVE];
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
@@ -5462,6 +5462,14 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
             const int qr = qi / q_per_kv;
             const int h = kv_head * q_per_kv + (qi % q_per_kv);
             q_hi[m] = total - (seq_len - 1 - qr);
+            {
+                const int b_r = q_hi[m] / split_k;
+                const int r_r = q_hi[m] % split_k;
+                js[m] = split_id * b_r + (split_id < r_r ? split_id : r_r);
+                je[m] = js[m] + b_r + (split_id < r_r ? 1 : 0);
+                if (js[m] < j_lo) j_lo = js[m];
+                if (je[m] > j_hi) j_hi = je[m];
+            }
             const float* q_row = q + ((long long)qr * num_heads + h) * HD;
             #pragma unroll
             for (int c = 0; c < 8; ++c) {
@@ -5470,6 +5478,8 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
             }
         } else {
             q_hi[m] = -1;
+            js[m] = 0;
+            je[m] = 0;
             #pragma unroll
             for (int c = 0; c < 8; ++c) {
                 qreg[m][c] = 0.0f;
@@ -5484,10 +5494,10 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
     const int ld_t = tid / 18;
     const int ld_b = (tid % 18) * 16;
 
-    for (int j0 = j_start; j0 < j_end; j0 += JT) {
+    for (int j0 = j_lo; j0 < j_hi; j0 += JT) {
         if (tid < 72) {
             const int j = j0 + ld_t;
-            if (j < j_end) {
+            if (j < j_hi) {
                 const long long off = (long long)j * row_bytes + (long long)kv_head * HEAD_BYTES + ld_b;
                 *reinterpret_cast<uint4*>(&sK[ld_t][ld_b]) = *reinterpret_cast<const uint4*>(&k_arena[off]);
                 *reinterpret_cast<uint4*>(&sV[ld_t][ld_b]) = *reinterpret_cast<const uint4*>(&v_arena[off]);
@@ -5495,7 +5505,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
         }
         __syncthreads();
 
-        const int jt_cnt = (j0 + JT <= j_end) ? JT : (j_end - j0);
+        const int jt_cnt = (j0 + JT <= j_hi) ? JT : (j_hi - j0);
         for (int t = 0; t < jt_cnt; ++t) {
             float kv_k[8], kv_v[8];
             #pragma unroll
@@ -5510,7 +5520,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
             const int cur_j = j0 + t;
             #pragma unroll
             for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-                if (cur_j >= q_hi[m]) continue;
+                if (cur_j < js[m] || cur_j >= je[m]) continue;
                 float score = 0.0f;
                 #pragma unroll
                 for (int c = 0; c < 8; ++c) score += qreg[m][c] * kv_k[c];
@@ -5529,6 +5539,10 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
         __syncthreads();
     }
 
+    if (j_hi < j_lo) {
+        j_lo = 0;
+        j_hi = 0;
+    }
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
         const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
@@ -8488,11 +8502,6 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
     const long long v_row_bytes = (long long)num_kv_heads * V_HEAD_BYTES;
     const int total_h = seq_len * num_heads;
 
-    const int base = total / split_k;
-    const int rem = total % split_k;
-    const int j_start = split_id * base + (split_id < rem ? split_id : rem);
-    const int j_end = j_start + base + (split_id < rem ? 1 : 0);
-
     int qpack0[MAX_Q_PER_WAVE];
     int qpack1[MAX_Q_PER_WAVE];
     float qd[MAX_Q_PER_WAVE];
@@ -8500,6 +8509,16 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
     float rmax[MAX_Q_PER_WAVE];
     float rsum[MAX_Q_PER_WAVE];
     int q_hi[MAX_Q_PER_WAVE];
+    // Per-row KV bounds. Row qr is causally at kv_len = q_hi[m], so its split
+    // partition is derived from ITS OWN length: the partial-softmax triple this
+    // row produces in split s is then exactly the one an M=1 launch at
+    // q_hi[m] produces in split s, and the combine reproduces the M=1 row
+    // bitwise. A partition shared over `total` (the LAST row's length) shifts
+    // every earlier row's split boundaries, so only row M-1 matched M=1.
+    int js[MAX_Q_PER_WAVE];
+    int je[MAX_Q_PER_WAVE];
+    int j_lo = total;
+    int j_hi = 0;
 
     #pragma unroll
     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
@@ -8512,6 +8531,14 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
             const int qr = qi / q_per_kv;
             const int h = kv_head * q_per_kv + (qi % q_per_kv);
             q_hi[m] = total - (seq_len - 1 - qr);
+            {
+                const int b_r = q_hi[m] / split_k;
+                const int r_r = q_hi[m] % split_k;
+                js[m] = split_id * b_r + (split_id < r_r ? split_id : r_r);
+                je[m] = js[m] + b_r + (split_id < r_r ? 1 : 0);
+                if (js[m] < j_lo) j_lo = js[m];
+                if (je[m] > j_hi) j_hi = je[m];
+            }
             const float* q_row = q + ((long long)qr * num_heads + h) * HD + blk * 32 + sub;
             float qv[8];
             float amax = 0.0f;
@@ -8540,10 +8567,17 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
             qpack1[m] = (int)p1;
         } else {
             q_hi[m] = -1;
+            js[m] = 0;
+            je[m] = 0;
             qpack0[m] = 0;
             qpack1[m] = 0;
             qd[m] = 0.0f;
         }
+    }
+
+    if (j_hi < j_lo) {
+        j_lo = 0;
+        j_hi = 0;
     }
 
     __shared__ alignas(16) unsigned char sK[JT][K_HEAD_BYTES];
@@ -8554,24 +8588,24 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
     const int ld_kt1 = tid1 / 18;
     const int ld_kb1 = (tid1 % 18) * 16;
 
-    for (int j0 = j_start; j0 < j_end; j0 += JT) {
+    for (int j0 = j_lo; j0 < j_hi; j0 += JT) {
         {
             const int j = j0 + ld_kt0;
-            if (j < j_end) {
+            if (j < j_hi) {
                 const long long off = (long long)j * k_row_bytes + (long long)kv_head * K_HEAD_BYTES + ld_kb0;
                 *reinterpret_cast<uint4*>(&sK[ld_kt0][ld_kb0]) = *reinterpret_cast<const uint4*>(&k_arena[off]);
             }
         }
         if (tid < 16) {
             const int j = j0 + ld_kt1;
-            if (j < j_end) {
+            if (j < j_hi) {
                 const long long off = (long long)j * k_row_bytes + (long long)kv_head * K_HEAD_BYTES + ld_kb1;
                 *reinterpret_cast<uint4*>(&sK[ld_kt1][ld_kb1]) = *reinterpret_cast<const uint4*>(&k_arena[off]);
             }
         }
         __syncthreads();
 
-        const int jt_cnt = (j0 + JT <= j_end) ? JT : (j_end - j0);
+        const int jt_cnt = (j0 + JT <= j_hi) ? JT : (j_hi - j0);
         for (int t = 0; t < jt_cnt; ++t) {
             const int cur_j = j0 + t;
             const unsigned char* kb = &sK[t][blk * 36];
@@ -8583,7 +8617,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
             bool wave_need_v = false;
             #pragma unroll
             for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-                if (cur_j >= q_hi[m]) {
+                if (cur_j < js[m] || cur_j >= je[m]) {
                     scores[m] = -1e30f;
                     continue;
                 }
@@ -8618,7 +8652,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
 
                 #pragma unroll
                 for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
-                    if (cur_j >= q_hi[m]) continue;
+                    if (cur_j < js[m] || cur_j >= je[m]) continue;
                     const float sc = scores[m];
                     if (sc - rmax[m] <= -12.0f) continue;
                     const float m_new = fmaxf(rmax[m], sc);
@@ -13902,6 +13936,12 @@ pub fn launch_qkv_attention_dev_batch_k8v4(
     let mut split_k_i = split_k as i32;
     let total_h = (seq_len as usize) * (num_heads as usize);
     let mut total_h_i = total_h as i32;
+    // The kernel walks 4 waves x MAX_Q_PER_WAVE(3) q rows per CTA in
+    // blockIdx.z, so the grid must cover every query row of the window. It
+    // was fixed at 1 CTA: at M=3 (q_per_kv=6 -> n_q=18) the last 6 q rows
+    // were never computed and their split-K partials kept stale scratch -
+    // the whole-row garbage the M=3 soak saw. M=2 (n_q=12) fit exactly.
+    let q_tiles = (((num_heads / num_kv_heads.max(1)) * seq_len) as u32).div_ceil(12);
     let (mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr) = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?
         .ok_or_else(|| crate::Error::Backend("k8v4_gqa_splitk: scratch alloc failed".into()))?;
 
@@ -13960,7 +14000,7 @@ pub fn launch_qkv_attention_dev_batch_k8v4(
         )?;
         dev.launch_compute_kernel(
             "grim_qkv_attention_dev_k8v4_gqa_splitk_sparse",
-            crate::HipDim3::new(split_k as u32, num_kv_heads, 1),
+            crate::HipDim3::new(split_k as u32, num_kv_heads, q_tiles),
             crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr), arg(&mut bids_ptr), arg(&mut kkeep_ptr),
@@ -13972,7 +14012,7 @@ pub fn launch_qkv_attention_dev_batch_k8v4(
     } else {
         dev.launch_compute_kernel(
             "grim_qkv_attention_dev_k8v4_gqa_splitk",
-            crate::HipDim3::new(split_k as u32, num_kv_heads, 1),
+            crate::HipDim3::new(split_k as u32, num_kv_heads, q_tiles),
             crate::HipDim3::new(128, 1, 1),
             &mut [
                 arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr),

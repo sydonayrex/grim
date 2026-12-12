@@ -712,3 +712,156 @@ Still open: the near-tie flips in the 500-run Q8_1 soak are all at kv_len
 < 64 (pos 26/38/41), below the split-K gate, so they are a SECOND source
 in the plain per-row kernel path that this fix does not reach. Under the
 K8V4 MTP default the 500-run soak is clean.
+
+## 2026-12-12: the multi-run soak was measuring a cross-session state leak
+
+Every earlier soak in this doc ran MANY runs in one process on one model wrapper.
+The M=2 decode graph and the nextn draft cache live on the WRAPPER, not the
+session, and nothing reset them when a new session started: each run inherited
+the previous run's KV cursor and position log. Proof: the hash-table prompt is
+clean alone (`runs=1 divergences=0`) and flips on its first verify window when
+run after another prompt. All multi-run HARD verdicts before this date are
+therefore contaminated and must not be quoted as MTP defects.
+
+Fixes (worktree, uncommitted):
+- `Qwen35::reset_session_state` (decode_graph.rs), called from
+  `SpeculativeCausalLm::decode_native_mtp` at session position 0: the graph
+  cursor returns to 0 so the next window reseeds from the eager KV, and the
+  nextn cache is dropped.
+- `seed_kv_arena` (decode_graph_buffers.rs): asymmetric formats (K8V4) give V a
+  narrower row (20 B/32 vs K's 36) - the V copy now uses the V arena's own row
+  extent and byte count instead of K's. Only Int8/Int4/Int2V4 have f32 scale
+  sidecars; K8V4/Q8_1/WhiteCrow/KVQ/FP4 carry inline scales and no longer demand
+  one when seeding.
+- 1-pass call site: the verify was gated on the replay ring while
+  `use_m2_graph` (default on) gated the commit, so the graph was never called
+  but its commit was required. Both now key on `use_m2_graph`.
+- No-pending-draft serial step: it ran an eager trunk forward over the
+  graph-adopted KV; it now goes through `plain_step_after_draft_disable`.
+- The d=0 plain-decode bypass replays the graph at batch 1, which does not
+  reproduce the captured state updates (forced-reject soak flips at pos 24;
+  clean with min depth 1). With a graph attached the depth authority is clamped
+  to >= 1.
+
+Result - Qwen3.8-27B GSQ-RCO IQ3_XXS, K8V4, graph verify, depth 1 (M=2 window),
+4 runs x 32 tokens: `runs=4 divergences=0 near_tie=0 hard=0`, and a debug run
+shows 321 accepted windows (non-vacuous).
+
+Depth 2 (M=3 window) still diverges after full-accept windows, identically
+across configs. `grim_qkv_attention_dev_k8v4_gqa_splitk` / `_q81_gqa_splitk`
+now derive each query row's split range from its own `q_hi` (a row's partial
+triple is then exactly its M=1 launch's), but `GRIM_KDA_STEP_WINDOW` and
+`GRIM_MTP_ROWWISE_BLOCK` are inert in the captured graph, and replaying the
+accepted prefix instead of trusting the in-place commit changes nothing. The
+remaining M=3 error is in captured M-row kernels/state updates that cannot be
+switched per row - open.
+
+## 2026-12-12: M=3 root cause - K8V4 split-K attention never launched the row tiles
+
+The M=3 window's third verify row was never computed. `grim_qkv_attention_dev_k8v4_gqa_splitk`
+walks `4 waves x MAX_Q_PER_WAVE(3) = 12` q rows per CTA in `blockIdx.z`, but
+`launch_qkv_attention_dev_batch_k8v4` launched grid z = 1. At M=3, q_per_kv=6 gives n_q=18,
+so qi 12..17 (the whole last row) were skipped and their split-K partials kept stale
+scratch. M=2 has n_q=12 - exactly one CTA - which is why depth 1 was lossless and depth 2
+was not. Fixed in this worktree (main already carried the same fix from an earlier session:
+`q_tiles = ceil(n_q/12)`).
+
+Gates added and now GREEN:
+- `q81_kv_arena_parity::q81_arena_attention_m2_rows_bitwise_equal_m1` - 0/6144 differ on
+  every row. It had been RED for harness reasons, not kernel reasons: it passed steps=1
+  while seq_len=steps (comparing different positions), and uploaded one q row for a
+  multi-row launch. Its old verdict is retracted.
+- `q81_kv_arena_parity::k8v4_attention_m_rows_bitwise_equal_m1` - hand-built K8V4 arena;
+  rows bitwise equal at M=2 AND M=3 after the grid fix (before it, M=3 row 2 differed in
+  5964/6144 elements, max 15).
+- `q6k_head_parity::q6k_head_m3_rows_equal_m1` - the LM head is row-invariant (0.0 diff on
+  all three rows at the head shape).
+
+After the grid fix the depth-2 soak's first divergences moved from token 4/16 to token
+9/26 with reference margins 0.21-0.36 - the remaining near-tie row-variance class, no
+longer whole-row garbage. The per-layer bisect (row 0 residual dump, graph vs eager M=1)
+is the tool for the rest: `GRIM_ROW_DUMP_DIR` + `GRIM_ROW_DUMP_POS` on both arms.
+
+### 2026-12-12: eager M-row bisect - the residual is GDN-block reassociation, not a kernel bug
+
+Method: a 3-token prefill (one seq_len=3 forward) vs three sequential M=1 steps of the
+SAME tokens, comparing per-layer residuals with `GRIM_ROW_DUMP_DIR` (row dumps added to
+`Qwen35::forward` and the graph tail; the soak gained `GRIM_SOAK_FORCE_TOKENS` for
+teacher-forcing, without which the sequential arm generates its own tokens and the
+comparison is apples-to-oranges - it "matched" row 1 only because the model happened to
+predict the same token).
+
+Result (27B GSQ-RCO IQ3_XXS, K8V4): layers 0-1 bitwise equal; layer 2 is the first
+divergent residual, rel 3.5e-5..1.3e-4 per row. That magnitude is fp32 reduction-order
+noise from the M-row kernels, not a wrong-row/wrong-mask defect (which reads 1e-1..1e1,
+see the K8V4 grid bug above). It compounds over 64 layers and flips greedy tokens only
+where the reference margin is small - the near-tie class.
+
+So the remaining M=3 soak flips are the expected consequence of non-bitwise M-row
+kernels, not another hidden bug. Closing them means either per-row launches for every
+GDN/FFN op in the graph (bitwise, at extra weight reads) or bit-invariant M-row kernels.
+
+### 2026-12-12: per-op dump of layer 1 at seq_len=3 vs 3x M=1
+
+`GRIM_EAGER_KDA_DUMP=1 GRIM_EAGER_KDA_DUMP_LAYER=1`, teacher-forced tokens
+(`GRIM_SOAK_FORCE_TOKENS`), comparing row r of the 3-row prefill against the step at pos r:
+
+| op | worst row diff |
+|---|---|
+| xnormed_t (post-Hadamard) | 0 |
+| qkv | 0 |
+| z gate | 0 |
+| alpha | 2.6e-6 |
+| beta | 5.1e-6 |
+
+alpha/beta are the first non-bitwise ops at M=3 - the same numbers the audit measured at
+M=2 (2.4e-6 / 3.0e-6). With `GRIM_KDA_STEP_WINDOW=1` the residual is bitwise through 3
+layers, so the per-row path closes them; the next difference is then in layer 3 (the first
+attention layer), where the eager attention uses a different kernel than the graph's gated
+K8V4 launcher.
+
+The head-norm gate needs no M-row gate: `grim_kda_gated_delta_rule_norm_gate` has no batch
+dimension and `kda_fused_step_into_with_ckpt` launches it once per row in a `for t in
+0..batch` loop, so every row runs the M=1 kernel. (Oddity, benign: `acc`/`S` pointers are
+not row-advanced in that loop while conv/alpha/beta/z/branch are; `acc` is scratch and the
+real per-row output is `branch`.)
+
+## 2026-12-12: depth-2 soak LOSSLESS in the eager rowwise configuration
+
+The bisect was driven to closure one op at a time, each named by the per-op dump at the
+first divergent layer, each fixed with a measured before/after:
+
+| op | measurement | fix |
+|---|---|---|
+| rowwise gate | all switches dead at seq_len != 2 | `rowwise_op_enabled` covers the 3-row window |
+| GDN `qkv` | layer 2 row 2: 0.0258 abs / 5e-3 rel while alpha/beta/z were exact | per-row path wired |
+| per-row attention KV bound | at M=3 row 1 attended row 2's slot (`if t == 0 { kv0 } else { total_kv }` is M=2 logic) | `live_rows(pos + 1 + t)` |
+| per-row attention reach | limited to `seq_len == 2 && Q8_1` | M=3 and K8V4 |
+| GDN `z` gate | layer 5 row 0: 0.0307 abs / 3.5e-3 rel | per-row path wired |
+
+Bisect progression (teacher-forced 3-row prefill vs 3 sequential M=1, first divergent layer):
+2 -> 3 -> 4 -> 6 -> **19** (rel 2.7e-4 -> 2.1e-5).
+
+End-to-end: `GRIM_DECODE_GRAPH_M2=0 GRIM_KDA_STEP_WINDOW=1`, 4 runs x 32 tokens:
+`runs=4 divergences=0 near_tie=0 hard=0`. MTP at M=3 is lossless on this configuration.
+
+The production graph path still reports 4/4: it carries its own rowwise arms and does not
+consult the eager switches, so the graph is now the only remaining gap - and its arms
+already cover qkv/alpha/beta/gate/ssm_out/attn_out/FFN while its per-row attention pair
+is still `batch == 2` only (line ~4683).
+
+### 2026-12-12: graph path status after the rowwise port
+
+The graph's own arms (qkv, alpha, beta, z, ssm_out, attn_out, FFN) were re-measured at the
+divergence position: their outputs are unchanged when the arms run, i.e. they were already
+bit-exact. The graph still first differs from the eager M=1 reference at the residual
+entering layer 1 (pos 22: 1.87e-2 abs / 1.7e-3 rel) - a magnitude far above the eager
+rowwise path's residual (2.1e-5 rel, first difference at layer 19), so the graph's
+remaining difference is NOT a named non-rowwise op. Every individually gateable component
+(head, Q8_1/K8V4 attention rows, KV append bytes, FFN rows, scan, conv, commit/rollback)
+measures exact in isolation, which points at accumulated state drift across windows from
+the captured kernels' reduction order.
+
+Configurations proven today:
+- eager + master rowwise: depth-2 soak `runs=4 divergences=0` (LOSSLESS).
+- production graph: `runs=4 divergences=4`, reference margins 0.21-0.36 (near-tie class).

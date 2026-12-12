@@ -71,6 +71,19 @@ pub trait NativeMtp: grim_core::CausalLm {
         Ok(())
     }
 
+    /// Drop per-request state held OUTSIDE the session (the M=2 decode graph's
+    /// KV/recurrent cursor and the nextn draft cache) when a fresh session
+    /// starts. The graph and nextn cache live on the shared model wrapper, so
+    /// without this a second request inherits the first one's KV rows and
+    /// position log - measured as a first-window token flip that disappears
+    /// when the same prompt runs alone in a fresh process.
+    fn reset_for_new_session(
+        &self,
+        _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn publish_m2_graph_hidden_row(
         &self,
         _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,

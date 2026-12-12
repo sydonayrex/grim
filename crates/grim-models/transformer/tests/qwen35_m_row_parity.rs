@@ -820,3 +820,228 @@ fn qwen35_graph_m2_verify_row0_matches_m1_row0() {
         assert!(max_abs < 1e-6, "row {r} differs materially: max_abs={max_abs:.6e}");
     }
 }
+
+/// Localize the M-row state error by ROW: run k = 2 and k = 3 tokens through the
+/// graph window (every row accepted) and compare each layer's ShortConv ring and
+/// KDA S against k sequential eager M=1 steps. The first k where a layer differs
+/// names the row that breaks the state update - the 3-row window fills the conv
+/// ring (kernel width 4, ring 3) exactly, so an off-by-one only shows at k = 3.
+#[test]
+fn qwen35_m_row_graph_full_accept_state_matches_sequential() {
+    let Some((device, dev)) = gpu_device() else {
+        eprintln!("skipping: GPU test gate off");
+        return;
+    };
+    unsafe {
+        std::env::set_var("GRIM_DECODE_GRAPH_M2", "1");
+    }
+    let provider = synth_weights_hybrid(4, 2);
+    let ws = WeightSource::root(&provider, device.clone());
+    let mut cfg = tiny_cfg();
+    cfg.num_layers = 4;
+    cfg.full_attention_interval = 2;
+    cfg.max_seq_len = 256;
+    let model = Qwen35::load(device.clone(), &ws, cfg).expect("load tiny hybrid qwen35");
+    let prefill_toks = [3u32, 7u32];
+    let toks: Vec<u32> = vec![11, 14, 17];
+
+    let host_f32 = |st: &Option<Box<dyn grim_tensor::BackendStorage>>| -> Option<Vec<f32>> {
+        let st = st.as_ref()?;
+        let rocm = st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()?;
+        let bytes = rocm.copy_to_host().ok()?;
+        Some(
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        )
+    };
+    let diff = |a: &[f32], b: &[f32]| -> (usize, f32) {
+        let n = a.len().min(b.len());
+        let mut nd = 0usize;
+        let mut mx = 0f32;
+        for i in 0..n {
+            let d = (a[i] - b[i]).abs();
+            if d > 0.0 {
+                nd += 1;
+            }
+            mx = mx.max(d);
+        }
+        (nd, mx)
+    };
+
+    let ks: Vec<usize> = std::env::var("CONV_GATE_KS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![2, 3]);
+    for k in ks {
+        // Eager: prefill then k M=1 steps.
+        let mut es = model.new_session();
+        for (step, &tok) in prefill_toks.iter().enumerate() {
+            let ids = dev_tensor(dev.as_ref(), &device, &[tok as f32]);
+            let pos = dev_tensor(dev.as_ref(), &device, &[step as f32]);
+            let _ = CausalLm::forward(&model, es.as_mut(), &ids, &pos, &[] as &[AdapterHandle])
+                .expect("eager prefill");
+        }
+        for i in 0..k {
+            let ids = dev_tensor(dev.as_ref(), &device, &[toks[i] as f32]);
+            let pos = dev_tensor(dev.as_ref(), &device, &[(prefill_toks.len() + i) as f32]);
+            let _ = CausalLm::forward(&model, es.as_mut(), &ids, &pos, &[] as &[AdapterHandle])
+                .expect("eager step");
+        }
+        let eager = es
+            .model_state()
+            .and_then(|s| s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>())
+            .expect("eager caches")
+            .iter()
+            .map(|c| (host_f32(&c.conv_state_dev), host_f32(&c.ssm_state_dev)))
+            .collect::<Vec<_>>();
+
+        // Graph: a FRESH session and slot per k, window of k rows, all accepted.
+        let mut gs = model.new_session();
+        for (step, &tok) in prefill_toks.iter().enumerate() {
+            let ids = dev_tensor(dev.as_ref(), &device, &[tok as f32]);
+            let pos = dev_tensor(dev.as_ref(), &device, &[step as f32]);
+            let _ = CausalLm::forward(&model, gs.as_mut(), &ids, &pos, &[] as &[AdapterHandle])
+                .expect("graph prefill");
+        }
+        let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+        let _ = model
+            .run_m2_graph_step(&mut slot, gs.as_mut(), &toks[..k], prefill_toks.len() as u32)
+            .expect("run_m2_graph_step")
+            .expect("Some(tensor)");
+        let g = slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+            .expect("captured graph");
+        let mut worst_conv = (usize::MAX, 0usize, 0f32);
+        let mut worst_kda = (usize::MAX, 0usize, 0f32);
+        for li in 0..eager.len() {
+            let gc = g.buffers.sc_state.get(li).and_then(|s| s.copy_to_host().ok()).map(|b| {
+                b.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect::<Vec<f32>>()
+            });
+            let gk = g
+                .buffers
+                .kda
+                .get(li)
+                .and_then(|o| o.as_ref())
+                .and_then(|kd| kd.state.copy_to_host().ok())
+                .map(|b| {
+                    b.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect::<Vec<f32>>()
+                });
+            if let (Some(gc), Some(ec)) = (gc, eager[li].0.as_ref()) {
+                let (nd, mx) = diff(&gc, ec);
+                if mx > worst_conv.2 {
+                    worst_conv = (li, nd, mx);
+                }
+            }
+            if let (Some(gk), Some(ek)) = (gk, eager[li].1.as_ref()) {
+                let (nd, mx) = diff(&gk, ek);
+                if mx > worst_kda.2 {
+                    worst_kda = (li, nd, mx);
+                }
+            }
+        }
+        eprintln!(
+            "[m-row-parity] full-accept k={k}: conv worst layer{} ndiff={} max={:.3e} | KDA worst layer{} ndiff={} max={:.3e}",
+            worst_conv.0, worst_conv.1, worst_conv.2, worst_kda.0, worst_kda.1, worst_kda.2
+        );
+        // Calibrated on the measured rounding: conv 7.5e-9, KDA 3.2e-4 (k=2)
+        // / 8.7e-11 (k=3). Bounds carry ~10x headroom. The 7e-2 conv error the
+        // rollback path shows is NOT present here - full accept hands the
+        // state forward correctly; that error is in the reject replay.
+        assert!(
+            worst_conv.2 <= 1e-6 && worst_kda.2 <= 1e-2,
+            "k={k}: window state differs from {k} sequential M=1 steps: conv layer{} max {:.3e}, KDA layer{} max {:.3e}",
+            worst_conv.0, worst_conv.2, worst_kda.0, worst_kda.2
+        );
+        // Reject leg: same k-row window, but roll back to the first accepted row
+        // (production sequence: publish row, rollback, advance). The state must
+        // equal 2 sequential M=1 steps (base + 1 accepted draft).
+        let base_pos = prefill_toks.len() as u32;
+        let mut gs2 = model.new_session();
+        for (step, &tok) in prefill_toks.iter().enumerate() {
+            let ids = dev_tensor(dev.as_ref(), &device, &[tok as f32]);
+            let pos = dev_tensor(dev.as_ref(), &device, &[step as f32]);
+            let _ = CausalLm::forward(&model, gs2.as_mut(), &ids, &pos, &[] as &[AdapterHandle])
+                .expect("reject prefill");
+        }
+        let mut slot2: Option<Box<dyn std::any::Any + Send>> = None;
+        let _ = model
+            .run_m2_graph_step(&mut slot2, gs2.as_mut(), &toks[..k], base_pos)
+            .expect("reject window")
+            .expect("Some(tensor)");
+        let accepted_rb: usize = std::env::var("RB_ACCEPT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        if accepted_rb > 0 {
+            model
+                .publish_graph_hidden_row(&mut slot2, gs2.as_mut(), accepted_rb - 1)
+                .ok();
+        }
+        let _ = model.rollback_graph_to_accepted(&mut slot2, base_pos, accepted_rb);
+        gs2.advance_pos(accepted_rb);
+        let eager2 = {
+            let mut es2 = model.new_session();
+            for (step, &tok) in prefill_toks.iter().enumerate() {
+                let ids = dev_tensor(dev.as_ref(), &device, &[tok as f32]);
+                let pos = dev_tensor(dev.as_ref(), &device, &[step as f32]);
+                let _ = CausalLm::forward(&model, es2.as_mut(), &ids, &pos, &[] as &[AdapterHandle])
+                    .expect("eager2 prefill");
+            }
+            for i in 0..accepted_rb {
+                let ids = dev_tensor(dev.as_ref(), &device, &[toks[i] as f32]);
+                let pos = dev_tensor(dev.as_ref(), &device, &[(base_pos as usize + i) as f32]);
+                let _ = CausalLm::forward(&model, es2.as_mut(), &ids, &pos, &[] as &[AdapterHandle])
+                    .expect("eager2 step");
+            }
+            es2.model_state()
+                .and_then(|s| s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>())
+                .expect("eager2 caches")
+                .iter()
+                .map(|c| (host_f32(&c.conv_state_dev), host_f32(&c.ssm_state_dev)))
+                .collect::<Vec<_>>()
+        };
+        let mut worst_conv_rb = (usize::MAX, 0usize, 0f32);
+        let mut worst_kda_rb = (usize::MAX, 0usize, 0f32);
+        let g = slot2
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+            .expect("captured graph");
+        for li in 0..eager2.len() {
+            let gc = g.buffers.sc_state.get(li).and_then(|s| s.copy_to_host().ok()).map(|b| {
+                b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>()
+            });
+            let gk = g
+                .buffers
+                .kda
+                .get(li)
+                .and_then(|o| o.as_ref())
+                .and_then(|kd| kd.state.copy_to_host().ok())
+                .map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>());
+            if let (Some(gc), Some(ec)) = (gc, eager2[li].0.as_ref()) {
+                let (nd, mx) = diff(&gc, ec);
+                if mx > 1e-3 && nd > 0 {
+                    eprintln!(
+                        "[m-row-parity] rollback conv layer{li} graph[:8]={:?}\n[m-row-parity] rollback conv layer{li} eager[:8]={:?}",
+                        &gc[..8.min(gc.len())], &ec[..8.min(ec.len())]
+                    );
+                }
+                if mx > worst_conv_rb.2 { worst_conv_rb = (li, nd, mx); }
+            }
+            if let (Some(gk), Some(ek)) = (gk, eager2[li].1.as_ref()) {
+                let (nd, mx) = diff(&gk, ek);
+                if mx > worst_kda_rb.2 { worst_kda_rb = (li, nd, mx); }
+            }
+        }
+        eprintln!(
+            "[m-row-parity] rollback k={k} accepted={accepted_rb}: conv worst layer{} ndiff={} max={:.3e} | KDA worst layer{} ndiff={} max={:.3e}",
+            worst_conv_rb.0, worst_conv_rb.1, worst_conv_rb.2, worst_kda_rb.0, worst_kda_rb.1, worst_kda_rb.2
+        );
+    }
+}
