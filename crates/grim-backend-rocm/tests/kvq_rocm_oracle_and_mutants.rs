@@ -144,12 +144,16 @@ mod gpu_tests {
 
                     // 1. Pack K & V on GPU
                     let mut n_rows_i = num_kv_rows as i32;
+                    let mut stride_i = head_dim as i32;
+                    let mut nkv_i = 1i32;
                     let mut hd_i = head_dim as i32;
                     let mut bits_i = bits;
-                    let mut args_k: [*mut c_void; 5] = [
+                    let mut args_k: [*mut c_void; 7] = [
                         &mut d_k_f32 as *mut _ as _,
                         &mut d_k_pk as *mut _ as _,
                         &mut n_rows_i as *mut _ as _,
+                        &mut stride_i as *mut _ as _,
+                        &mut nkv_i as *mut _ as _,
                         &mut hd_i as *mut _ as _,
                         &mut bits_i as *mut _ as _,
                     ];
@@ -162,10 +166,12 @@ mod gpu_tests {
                         ),
                         0
                     );
-                    let mut args_v: [*mut c_void; 5] = [
+                    let mut args_v: [*mut c_void; 7] = [
                         &mut d_v_f32 as *mut _ as _,
                         &mut d_v_pk as *mut _ as _,
                         &mut n_rows_i as *mut _ as _,
+                        &mut stride_i as *mut _ as _,
+                        &mut nkv_i as *mut _ as _,
                         &mut hd_i as *mut _ as _,
                         &mut bits_i as *mut _ as _,
                     ];
@@ -201,7 +207,8 @@ mod gpu_tests {
                     let mut nh_i = num_heads as i32;
                     let mut nkv_i = num_kv_heads as i32;
                     let mut inv_sqrt = 1.0f32 / (head_dim as f32).sqrt();
-                    let mut args_d: [*mut c_void; 10] = [
+                    let mut rows_i = 1i32;
+                    let mut args_d: [*mut c_void; 11] = [
                         &mut d_q as *mut _ as _,
                         &mut d_k_pk as *mut _ as _,
                         &mut d_v_pk as *mut _ as _,
@@ -212,6 +219,7 @@ mod gpu_tests {
                         &mut hd_i as *mut _ as _,
                         &mut bits_i as *mut _ as _,
                         &mut inv_sqrt as *mut _ as _,
+                        &mut rows_i as *mut _ as _,
                     ];
                     assert_eq!(
                         grim_hip_sys::hipModuleLaunchKernel(

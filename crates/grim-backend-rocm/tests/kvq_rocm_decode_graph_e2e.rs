@@ -87,7 +87,8 @@ fn kvq_rocm_decode_graph_0_ulp_parity_and_advancing_total_dev() {
         let mut hd_i = head_dim as i32;
         let mut bits_i = fmt.bits() as i32;
         let mut inv_sqrt = 1.0f32 / (head_dim as f32).sqrt();
-        let mut args_g: [*mut c_void; 10] = [
+        let mut rows_i = 1i32;
+        let mut args_g: [*mut c_void; 11] = [
             &mut d_q as *mut _ as _,
             &mut d_k as *mut _ as _,
             &mut d_v as *mut _ as _,
@@ -98,6 +99,7 @@ fn kvq_rocm_decode_graph_0_ulp_parity_and_advancing_total_dev() {
             &mut hd_i as *mut _ as _,
             &mut bits_i as *mut _ as _,
             &mut inv_sqrt as *mut _ as _,
+            &mut rows_i as *mut _ as _,
         ];
         assert_eq!(
             grim_hip_sys::hipModuleLaunchKernel(
@@ -121,7 +123,7 @@ fn kvq_rocm_decode_graph_0_ulp_parity_and_advancing_total_dev() {
         for step_total in [4i32, 5, 6] {
             assert_eq!(grim_hip_sys::hipMemcpy(d_total, &step_total as *const i32 as _, 4, h2d), 0);
             assert_eq!(grim_hip_sys::hipGraphLaunch(exec, stream as _), 0);
-            let mut args_e: [*mut c_void; 10] = [
+            let mut args_e: [*mut c_void; 11] = [
                 &mut d_q as *mut _ as _,
                 &mut d_k as *mut _ as _,
                 &mut d_v as *mut _ as _,
@@ -132,6 +134,7 @@ fn kvq_rocm_decode_graph_0_ulp_parity_and_advancing_total_dev() {
                 &mut hd_i as *mut _ as _,
                 &mut bits_i as *mut _ as _,
                 &mut inv_sqrt as *mut _ as _,
+                &mut rows_i as *mut _ as _,
             ];
             assert_eq!(
                 grim_hip_sys::hipModuleLaunchKernel(

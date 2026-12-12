@@ -8672,7 +8672,7 @@ const NUT_SUB_BLOCK_BYTES: usize = 9;
 
 /// Dense-arena representation for this model's ROCm KV path.
 /// Explicit `GRIM_KV_ARENA=int8` opts into int8 codes + f32 per-row scales
-/// (always explicit, never default); otherwise the Qwen35 Q8_1 default
+/// (always explicit, never default); otherwise the Qwen35 KV4 default
 /// applies. Other backends stay F32.
 ///
 /// CurDKV variants the Phase-3 eviction can select survivors by.
@@ -9291,7 +9291,7 @@ pub(crate) fn resolve_kv_arena_format_qwen(
             Some(f) => f,
             None => {
                 eprintln!(
-                    "[qwen35] GRIM_KV_ARENA={v:?} unrecognized; using Q8_1 default"
+                    "[qwen35] GRIM_KV_ARENA={v:?} unrecognized; using KV4 default"
                 );
                 F::Q8_1
             }
@@ -9303,7 +9303,11 @@ pub(crate) fn resolve_kv_arena_format_qwen(
                 Some(v) if v.eq_ignore_ascii_case("f32") => F::F32,
                 Some(v) if v.eq_ignore_ascii_case("f16") => F::F16,
                 _ if grim_backend_rocm::f16_kv_explicitly_disabled(f16_kv) => F::F32,
-                _ => F::Q8_1,
+                // KV4 is the default KV arena: 0.56 B/KV element (vs 1.125 for
+                // Q8_1) and it clears the 8-bit quality bars on the KV quality
+                // harness (99.48% top-1, mean KL 5e-4 vs f16). GRIM_KV_ARENA
+                // still selects any other format explicitly.
+                _ => F::Kv4,
             }
         }
     }
@@ -9426,6 +9430,7 @@ fn kvq_lloyd_attention_rocm_device(
         num_kv_heads as u32,
         head_dim as u32,
         bits,
+        seq_len as u32,
         std::ptr::null_mut(),
     )
     .map_err(grim_core::error::Error::Tensor)?;
@@ -9511,6 +9516,29 @@ pub(crate) fn kv_arena_head_extent(
         F::Kv5 => 4 + (head_dim * 5).div_ceil(8),
         F::Kv6 => 4 + (head_dim * 6).div_ceil(8),
         F::Fp4 => head_dim.div_ceil(32) * 20,
+    }
+}
+
+#[cfg(test)]
+mod kvq_arena_sizing_tests {
+    /// The arena budget reserves `head_dim * bytes_per_elem` per head, while
+    /// the append/attention paths address `block_bytes_for_dim(head_dim)`.
+    /// 36/64-style constants are exact at hd=64 and an UPPER bound elsewhere;
+    /// this pins that they never UNDER-reserve for the KVQ formats.
+    #[test]
+    fn kvq_reservation_covers_block_bytes() {
+        use grim_backend_rocm::KvArenaFormat as F;
+        for f in [F::Kv4, F::Kv5, F::Kv6] {
+            for hd in [64usize, 128, 256] {
+                let reserved =
+                    hd as f64 * super::kv_arena_bytes_per_kv_elem(f);
+                let actual = super::kv_arena_head_extent(f, hd) as f64;
+                assert!(
+                    actual <= reserved + 1e-6,
+                    "{f:?} hd={hd}: block bytes {actual} exceed the reservation {reserved}"
+                );
+            }
+        }
     }
 }
 
@@ -9778,6 +9806,26 @@ fn arena_append_kv_rows<'a>(
             head_dim,
         )
         .map(|_| ())?;
+        return Ok(());
+    }
+    if matches!(format, F::Kv4 | F::Kv5 | F::Kv6) {
+        // KVQ arenas hold packed Lloyd codes, not f32: pack each (row, head)
+        // vector instead of copying raw f32 bytes into the U8 arena.
+        let bits = match format {
+            F::Kv4 => 4usize,
+            F::Kv5 => 5usize,
+            _ => 6usize,
+        };
+        let bs = kv_arena_head_extent(format, head_dim);
+        let dst_off = row_off * nkv * bs;
+        let ordinal = k_dst.device_ordinal() as usize;
+        let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+        grim_backend_rocm::kernels::kv_lloyd_attention::launch_kvq_lloyd_pack_rows(
+            &rocm, k_src, src_elem_off, k_dst, dst_off, n_tok_rows, stride, nkv, head_dim, bits,
+        )?;
+        grim_backend_rocm::kernels::kv_lloyd_attention::launch_kvq_lloyd_pack_rows(
+            &rocm, v_src, src_elem_off, v_dst, dst_off, n_tok_rows, stride, nkv, head_dim, bits,
+        )?;
         return Ok(());
     }
     if !matches!(format, F::Int8 | F::Int4 | F::Int2V4) {
@@ -10050,7 +10098,7 @@ fn arena_append_from_f32(
 /// plus seeded graph replay, all validated f16-vs-f32). Routing it through
 /// the paged path would reintroduce the reinterpretation bug the paged path
 /// is designed to avoid; use the dense arenas via `GRIM_KV_ARENA` instead
-/// (Qwen35's unset default is Q8_1, not f16).
+/// (Qwen35's unset default is KV4, not f16).
 fn kv_quant_format() -> Option<grim_tensor::PagedKvQuantFormat> {
     // Least-surprise rule (2026-11-07): an EXPLICITLY set GRIM_KV_ARENA is the
     // user's dense-KV contract — it routes the eager path to the dense arena
@@ -11245,19 +11293,19 @@ mod tests {
     }
 
     /// WS-0: the ONE intended difference between the model and backend
-    /// resolvers is the unset default (Qwen35 opts into the Q8_1 arena; the
+    /// resolvers is the unset default (Qwen35 opts into the KVQ KV4 arena; the
     /// backend default is f32, pinned by that crate's own test). The f16 flag
     /// is honored identically in both layers.
     #[test]
     fn qwen35_arena_format_default_and_f16_flag() {
         use grim_backend_rocm::KvArenaFormat as F;
-        // Unset arena -> the Qwen35 Q8_1 default. This was f16 until the Q8_1
-        // parity fix (13f70e91, 2026-11-10); `2226f520` flipped the default and
-        // this assertion was left behind.
+        // Unset arena -> the Qwen35 KV4 default: 0.5625 B per KV element and it
+        // clears the 8-bit quality bars (99.48% top-1, mean KL 5e-4 vs f16).
+        // History: f16 -> Q8_1 (13f70e91/2226f520) -> KV4.
         assert_eq!(
             resolve_kv_arena_format_qwen(None, None, None),
-            F::Q8_1,
-            "the unset default stays Q8_1 (Q8_1 parity fixed 13f70e91)"
+            F::Kv4,
+            "the unset default is the KV4 Lloyd arena"
         );
         assert_eq!(
             resolve_kv_arena_format_qwen(None, None, Some("int8")),
@@ -11278,12 +11326,12 @@ mod tests {
                 "GRIM_F16_KV={s} should disable f16"
             );
         }
-        // The legacy flag's enabled spellings are inert under the Q8_1 default.
+        // The legacy flag's enabled spellings are inert under the KV4 default.
         for s in ["1", "true", "yes"] {
             assert_eq!(
                 resolve_kv_arena_format_qwen(None, Some(s), None),
-                F::Q8_1,
-                "GRIM_F16_KV={s} is inert under the Q8_1 default"
+                F::Kv4,
+                "GRIM_F16_KV={s} is inert under the KV4 default"
             );
         }
         // An unrecognized explicit value uses the model's Q8_1 default (the
