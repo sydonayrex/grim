@@ -146,15 +146,21 @@ impl CudaHandle {
 
 impl ComputeHandle for CudaHandle {
     /// Blocks the host thread until all tracked ops complete.
+    ///
+    /// Synchronizes the legacy default stream rather than the whole device:
+    /// every stream this backend issues work on is a blocking stream, which
+    /// the legacy stream already waits on, while a device-wide sync is
+    /// illegal (error 900) while another thread captures a non-blocking
+    /// stream. This keeps handle sync legal during concurrent graph capture.
     fn synchronize(&self) -> Result<()> {
         let mut completed = self.completed.lock().unwrap_or_else(|e| e.into_inner());
         if !*completed {
-            // SAFETY: `cudaDeviceSynchronize` blocks until all previous CUDA work on the current device completes.
-            // It is always valid to call on the current device.
-            let res = unsafe { cudaDeviceSynchronize() };
+            // SAFETY: synchronizing the legacy default stream is always valid
+            // on the current device and covers all blocking-stream work.
+            let res = unsafe { cudaStreamSynchronize(std::ptr::null_mut()) };
             if res != cudaSuccess {
                 return Err(Error::Backend(format!(
-                    "cudaDeviceSynchronize failed with error code {}",
+                    "cudaStreamSynchronize(default) failed with error code {}",
                     res
                 )));
             }

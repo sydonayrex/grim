@@ -4,14 +4,14 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
-use grim_tensor::dtype::DType;
+use grim_tensor::dtype::{ArithType, DType};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{AttentionOps, BackendStorage, Shape};
 
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
     CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction, cudaDeviceSynchronize, cudaFree,
-    cudaMalloc, cudaMemcpy, cudaMemcpyHostToDevice, cudaSuccess,
+    cudaMalloc, cudaMemcpy, cudaMemcpyHostToDevice, cudaStreamSynchronize, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
 use crate::kernels::registry::KernelId;
@@ -367,6 +367,157 @@ impl AttentionOps for CudaDevice {
         ))
     }
 
+    fn tree_attention(
+        &self,
+        q: &dyn BackendStorage,
+        k: &dyn BackendStorage,
+        v: &dyn BackendStorage,
+        tree_parents: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let q_s = q
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("tree_attention: q is not CudaStorage".into()))?;
+        let k_s = k
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("tree_attention: k is not CudaStorage".into()))?;
+        let v_s = v
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("tree_attention: v is not CudaStorage".into()))?;
+        let tp_s = tree_parents
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("tree_attention: tree_parents is not CudaStorage".into())
+            })?;
+
+        Self::ensure_f32_input("tree_attention q", q_s)?;
+        Self::ensure_f32_input("tree_attention k", k_s)?;
+        Self::ensure_f32_input("tree_attention v", v_s)?;
+        if tp_s.dtype.arith != ArithType::U32 {
+            return Err(Error::DTypeMismatch(format!(
+                "tree_attention: tree_parents must be U32 (got {:?})",
+                tp_s.dtype
+            )));
+        }
+
+        let dims = out_shape.dims();
+        if dims.len() != 4 {
+            return Err(Error::Shape(format!(
+                "tree_attention: out_shape must be [batch, 1+gamma, num_heads, head_dim], got {dims:?}"
+            )));
+        }
+        let (batch, tree_len, num_heads, head_dim) = (dims[0], dims[1], dims[2], dims[3]);
+        if tree_len == 0 || num_heads == 0 {
+            return Err(Error::Shape(
+                "tree_attention: empty tree block or zero heads".into(),
+            ));
+        }
+        if num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(format!(
+                "tree_attention: num_heads ({num_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(Error::Shape(format!(
+                "tree_attention: head_dim must be in 1..=256 (got {head_dim})"
+            )));
+        }
+        if cache_offset as usize > kv_seq_len {
+            return Err(Error::Shape(format!(
+                "tree_attention: cache_offset {cache_offset} exceeds kv_seq_len {kv_seq_len}"
+            )));
+        }
+        let gamma = tree_len - 1;
+        if q_s.shape().elem_count() < batch * tree_len * num_heads * head_dim {
+            return Err(Error::Shape(
+                "tree_attention: q has fewer elements than [batch, 1+gamma, num_heads, head_dim]"
+                    .into(),
+            ));
+        }
+        let kv_elems = batch * kv_seq_len * num_kv_heads * head_dim;
+        if k_s.shape().elem_count() < kv_elems || v_s.shape().elem_count() < kv_elems {
+            return Err(Error::Shape(
+                "tree_attention: k/v have fewer elements than [batch, kv_seq_len, num_kv_heads, head_dim]".into(),
+            ));
+        }
+        if tp_s.shape().elem_count() < tree_len {
+            return Err(Error::Shape(format!(
+                "tree_attention: tree_parents holds {} entries, need {tree_len}",
+                tp_s.shape().elem_count()
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut q_ptr = Self::dev_ptr_or_err("tree_attention q", q_s)?;
+        let mut k_ptr = Self::dev_ptr_or_err("tree_attention k", k_s)?;
+        let mut v_ptr = Self::dev_ptr_or_err("tree_attention v", v_s)?;
+        let mut p_ptr = Self::dev_ptr_or_err("tree_attention tree_parents", tp_s)?;
+        let mut out_ptr = Self::dev_ptr_or_err("tree_attention out", &out_storage)?;
+
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut gm = gamma as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = inv_sqrt_d;
+
+        let mut args: [*mut c_void; 12] = [
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut p_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut nkv as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+            &mut gm as *mut i32 as *mut c_void,
+            &mut ksl as *mut i32 as *mut c_void,
+            &mut co as *mut i32 as *mut c_void,
+            &mut isd as *mut f32 as *mut c_void,
+        ];
+
+        let func = self.resolve_kernel(KernelId::TREE_ATTENTION)?;
+        // SAFETY: `func` was resolved from the loaded monolith, `args` holds
+        // one pointer per kernel parameter in declaration order, and the grid
+        // covers every (tree node, head, batch) triple.
+        unsafe {
+            let launch_res = cuLaunchKernel(
+                func,
+                tree_len as u32,
+                num_heads as u32,
+                batch as u32,
+                256,
+                1,
+                1,
+                0,
+                self.stream(),
+                args.as_mut_ptr() as *mut *mut c_void,
+                std::ptr::null_mut(),
+            );
+            if launch_res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::TREE_ATTENTION.name()
+                )));
+            }
+        }
+
+        Ok((
+            Box::new(out_storage),
+            Box::new(CudaHandle::ready(self.ordinal)),
+        ))
+    }
+
     fn rope(
         &self,
         x: &dyn BackendStorage,
@@ -565,6 +716,132 @@ impl AttentionOps for CudaDevice {
         unsafe {
             let _ = cudaDeviceSynchronize();
             cudaFree(pos_dev_ptr);
+        }
+
+        Ok((Box::new(out_storage), handle))
+    }
+
+    fn rerope(
+        &self,
+        k: &dyn BackendStorage,
+        old_positions: &[u32],
+        new_positions: &[u32],
+        cfg: &grim_tensor::RopeConfig,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let dim = cfg.dim;
+        let base = cfg.base;
+        let k_s = k
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rerope: k is not CudaStorage".into()))?;
+        Self::ensure_f32_input("rerope k", k_s)?;
+
+        let dims = out_shape.dims();
+        if dims.len() != 3 || dims[2] != dim {
+            return Err(Error::Shape(format!(
+                "rerope: expected [B, S, D={dim}] out_shape, got {dims:?}"
+            )));
+        }
+        let (b, s, d) = (dims[0], dims[1], dims[2]);
+        if d % 2 != 0 {
+            return Err(Error::Shape(format!(
+                "rerope: head dim must be even (got {d})"
+            )));
+        }
+        let half = d / 2;
+        if old_positions.len() != s || new_positions.len() != s {
+            return Err(Error::Shape(
+                "rerope: old/new positions length must match seq_len".into(),
+            ));
+        }
+        if k_s.shape().elem_count() < b * s * d {
+            return Err(Error::Shape(format!(
+                "rerope: k holds {} elements, need {}",
+                k_s.shape().elem_count(),
+                b * s * d
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+
+        // Stage the old/new position tables on device for the kernel.
+        let pos_bytes = s * std::mem::size_of::<u32>();
+        let mut old_dev_ptr: *mut c_void = std::ptr::null_mut();
+        let mut new_dev_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let res = cudaMalloc(&mut old_dev_ptr, pos_bytes);
+            if res != cudaSuccess {
+                return Err(Error::Backend(format!(
+                    "rerope: cudaMalloc for old positions failed: {res}"
+                )));
+            }
+            let res = cudaMalloc(&mut new_dev_ptr, pos_bytes);
+            if res != cudaSuccess {
+                cudaFree(old_dev_ptr);
+                return Err(Error::Backend(format!(
+                    "rerope: cudaMalloc for new positions failed: {res}"
+                )));
+            }
+            let res = cudaMemcpy(
+                old_dev_ptr,
+                old_positions.as_ptr() as *const c_void,
+                pos_bytes,
+                cudaMemcpyHostToDevice,
+            );
+            if res != cudaSuccess {
+                cudaFree(old_dev_ptr);
+                cudaFree(new_dev_ptr);
+                return Err(Error::Backend(format!(
+                    "rerope: cudaMemcpy for old positions failed: {res}"
+                )));
+            }
+            let res = cudaMemcpy(
+                new_dev_ptr,
+                new_positions.as_ptr() as *const c_void,
+                pos_bytes,
+                cudaMemcpyHostToDevice,
+            );
+            if res != cudaSuccess {
+                cudaFree(old_dev_ptr);
+                cudaFree(new_dev_ptr);
+                return Err(Error::Backend(format!(
+                    "rerope: cudaMemcpy for new positions failed: {res}"
+                )));
+            }
+        }
+
+        let mut k_ptr = Self::dev_ptr_or_err("rerope k", k_s)?;
+        let mut out_ptr = Self::dev_ptr_or_err("rerope out", &out_storage)?;
+        let mut b_i = b as i32;
+        let mut s_i = s as i32;
+        let mut d_i = d as i32;
+        let mut half_i = half as i32;
+        let mut base_f = base;
+        let mut inter_i = if cfg.interleaved { 1i32 } else { 0i32 };
+
+        let mut args = [
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut old_dev_ptr as *mut *mut c_void as *mut c_void,
+            &mut new_dev_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut b_i as *mut i32 as *mut c_void,
+            &mut s_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut half_i as *mut i32 as *mut c_void,
+            &mut base_f as *mut f32 as *mut c_void,
+            &mut inter_i as *mut i32 as *mut c_void,
+        ];
+
+        let handle = self.launch_rank1_kernel(KernelId::REROPE, &mut args, b * s * half)?;
+
+        // The position tables are kernel inputs: wait for this stream, then
+        // release them (stream-scoped, so it stays legal while another stream
+        // is being captured).
+        unsafe {
+            let _ = cudaStreamSynchronize(self.stream());
+            cudaFree(old_dev_ptr);
+            cudaFree(new_dev_ptr);
         }
 
         Ok((Box::new(out_storage), handle))
@@ -1016,6 +1293,46 @@ impl AttentionOps for CudaDevice {
         w_uv_offset_words: usize,
         w_uv_head_stride_words: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
+        // Kernel default: 1/sqrt(rank + rope width).
+        let inv_sqrt_d = 1.0f32 / ((kv_lora_rank + qk_rope_dim) as f32).sqrt();
+        self.mla_absorbed_decode_scaled(
+            q_absorbed,
+            q_rope,
+            kv_cache,
+            w_uv,
+            out,
+            num_heads,
+            kv_lora_rank,
+            qk_rope_dim,
+            v_head_dim,
+            seq_len,
+            w_uv_offset_words,
+            w_uv_head_stride_words,
+            inv_sqrt_d,
+        )
+    }
+
+    fn mla_absorbed_decode_scaled(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        w_uv: Option<&dyn BackendStorage>,
+        out: &dyn BackendStorage,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        v_head_dim: usize,
+        seq_len: usize,
+        w_uv_offset_words: usize,
+        w_uv_head_stride_words: usize,
+        inv_sqrt_d: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        if num_heads == 0 {
+            return Err(Error::Shape(
+                "mla_absorbed_decode: num_heads is zero".into(),
+            ));
+        }
         let q_abs = q_absorbed
             .as_any()
             .downcast_ref::<CudaStorage>()
@@ -1038,6 +1355,51 @@ impl AttentionOps for CudaDevice {
             .as_any()
             .downcast_ref::<CudaStorage>()
             .ok_or_else(|| Error::Backend("mla_absorbed_decode: out is not CudaStorage".into()))?;
+        Self::ensure_f32_input("mla_absorbed_decode q_absorbed", q_abs)?;
+        Self::ensure_f32_input("mla_absorbed_decode q_rope", q_r)?;
+        Self::ensure_f32_input("mla_absorbed_decode kv_cache", kv)?;
+        Self::ensure_f32_input("mla_absorbed_decode out", o)?;
+
+        let total_kv_dim = kv_lora_rank + qk_rope_dim;
+        if q_abs.shape().elem_count() < num_heads * kv_lora_rank {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: q_absorbed holds {} elements, need {}",
+                q_abs.shape().elem_count(),
+                num_heads * kv_lora_rank
+            )));
+        }
+        if q_r.shape().elem_count() < num_heads * qk_rope_dim {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: q_rope holds {} elements, need {}",
+                q_r.shape().elem_count(),
+                num_heads * qk_rope_dim
+            )));
+        }
+        if kv.shape().elem_count() < seq_len * total_kv_dim {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: kv_cache holds {} elements, need {}",
+                kv.shape().elem_count(),
+                seq_len * total_kv_dim
+            )));
+        }
+        let want_out = if w_uv.is_some() {
+            num_heads * v_head_dim
+        } else {
+            num_heads * kv_lora_rank
+        };
+        if o.shape().elem_count() < want_out {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: out holds {} elements, need {want_out}",
+                o.shape().elem_count()
+            )));
+        }
+        // The W_UV path stages the normalized latent in a fixed 512-float
+        // shared buffer; a wider rank would silently drop columns.
+        if w_uv.is_some() && kv_lora_rank > 512 {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: kv_lora_rank {kv_lora_rank} exceeds the W_UV path's 512-float staging buffer"
+            )));
+        }
 
         let mut qabs_ptr = Self::dev_ptr_or_err("mla_absorbed_decode q_abs", q_abs)?;
         let mut qrope_ptr = Self::dev_ptr_or_err("mla_absorbed_decode q_rope", q_r)?;
@@ -1059,7 +1421,7 @@ impl AttentionOps for CudaDevice {
         let mut rope_d = qk_rope_dim as i32;
         let mut v_dim = v_head_dim as i32;
         let mut slen = seq_len as i32;
-        let mut inv_sqrt = 1.0f32 / ((kv_lora_rank + qk_rope_dim) as f32).sqrt();
+        let mut inv_sqrt = inv_sqrt_d;
         let mut has_w = has_w_uv_val;
         let mut w_off = w_uv_offset_words as i32;
         let mut w_stride = w_uv_head_stride_words as i32;
@@ -1111,6 +1473,144 @@ impl AttentionOps for CudaDevice {
                 return Err(Error::Backend(format!(
                     "cuLaunchKernel({}) failed: {launch_res}",
                     KernelId::MLA_ABSORBED_DECODE.name()
+                )));
+            }
+        }
+
+        Ok(Box::new(CudaHandle::ready(self.ordinal)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mla_absorbed_prefill(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        out: &dyn BackendStorage,
+        q_len: usize,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        q_abs_offset: usize,
+        kv_len: usize,
+        inv_sqrt_d: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        if q_len == 0 || num_heads == 0 {
+            return Ok(Box::new(CudaHandle::ready(self.ordinal)));
+        }
+        let q_abs = q_absorbed
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("mla_absorbed_prefill: q_absorbed is not CudaStorage".into())
+            })?;
+        let q_r = q_rope
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("mla_absorbed_prefill: q_rope is not CudaStorage".into())
+            })?;
+        let kv = kv_cache
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("mla_absorbed_prefill: kv_cache is not CudaStorage".into())
+            })?;
+        let o = out
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("mla_absorbed_prefill: out is not CudaStorage".into()))?;
+        Self::ensure_f32_input("mla_absorbed_prefill q_absorbed", q_abs)?;
+        Self::ensure_f32_input("mla_absorbed_prefill q_rope", q_r)?;
+        Self::ensure_f32_input("mla_absorbed_prefill kv_cache", kv)?;
+        Self::ensure_f32_input("mla_absorbed_prefill out", o)?;
+
+        // The per-thread accumulator is a fixed 8 registers deep.
+        const BLOCK: usize = 256;
+        if kv_lora_rank > 8 * BLOCK {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: kv_lora_rank {kv_lora_rank} exceeds the kernel's \
+                 8 x block_size accumulator capacity"
+            )));
+        }
+        let q_abs_elems = q_len * num_heads * kv_lora_rank;
+        if q_abs.shape().elem_count() != q_abs_elems {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: q_absorbed holds {} elements, expected {q_abs_elems}",
+                q_abs.shape().elem_count()
+            )));
+        }
+        if q_r.shape().elem_count() != q_len * num_heads * qk_rope_dim {
+            return Err(Error::Shape(
+                "mla_absorbed_prefill: q_rope element count mismatch".into(),
+            ));
+        }
+        if kv.shape().elem_count() != kv_len * (kv_lora_rank + qk_rope_dim) {
+            return Err(Error::Shape(
+                "mla_absorbed_prefill: kv_cache element count mismatch".into(),
+            ));
+        }
+        if o.shape().elem_count() != q_abs_elems {
+            return Err(Error::Shape(
+                "mla_absorbed_prefill: out element count mismatch".into(),
+            ));
+        }
+        if q_abs_offset + q_len > kv_len {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: query block ends at {} but kv_len is {kv_len}",
+                q_abs_offset + q_len
+            )));
+        }
+
+        let mut q_abs_ptr = Self::dev_ptr_or_err("mla_absorbed_prefill q_abs", q_abs)?;
+        let mut q_rope_ptr = Self::dev_ptr_or_err("mla_absorbed_prefill q_rope", q_r)?;
+        let mut kv_ptr = Self::dev_ptr_or_err("mla_absorbed_prefill kv", kv)?;
+        let mut out_ptr = Self::dev_ptr_or_err("mla_absorbed_prefill out", o)?;
+        let mut a_q = q_len as i32;
+        let mut a_h = num_heads as i32;
+        let mut a_rank = kv_lora_rank as i32;
+        let mut a_rope = qk_rope_dim as i32;
+        let mut a_off = q_abs_offset as i32;
+        let mut a_kv = kv_len as i32;
+        let mut a_scale = inv_sqrt_d;
+
+        let mut args: [*mut c_void; 11] = [
+            &mut q_abs_ptr as *mut *mut c_void as *mut c_void,
+            &mut q_rope_ptr as *mut *mut c_void as *mut c_void,
+            &mut kv_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut a_q as *mut i32 as *mut c_void,
+            &mut a_h as *mut i32 as *mut c_void,
+            &mut a_rank as *mut i32 as *mut c_void,
+            &mut a_rope as *mut i32 as *mut c_void,
+            &mut a_off as *mut i32 as *mut c_void,
+            &mut a_kv as *mut i32 as *mut c_void,
+            &mut a_scale as *mut f32 as *mut c_void,
+        ];
+
+        let func = self.resolve_kernel(KernelId::MLA_ABSORBED_PREFILL)?;
+        let shared_bytes = (BLOCK * std::mem::size_of::<f32>()) as u32;
+        // SAFETY: `func` was resolved from the loaded MLA module, `args` holds
+        // one pointer per kernel parameter in declaration order, and the grid
+        // covers every (query, head) pair.
+        unsafe {
+            let launch_res = cuLaunchKernel(
+                func,
+                (q_len * num_heads) as u32,
+                1,
+                1,
+                BLOCK as u32,
+                1,
+                1,
+                shared_bytes,
+                self.stream(),
+                args.as_mut_ptr() as *mut *mut c_void,
+                std::ptr::null_mut(),
+            );
+            if launch_res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::MLA_ABSORBED_PREFILL.name()
                 )));
             }
         }
