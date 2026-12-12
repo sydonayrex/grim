@@ -170,6 +170,12 @@ impl KvArenaFormat {
     /// `Int2V4` is the average of its two widths: 2-bit K + 4-bit V.
     /// `WhiteCrow` is the amortized width of its interleaved 67-byte blocks
     /// (67 bytes per 128 values), since its scale/zero ride inline.
+    ///
+    /// The KVQ rows (`Kv4/Kv5/Kv6`) are an UPPER bound: 36/44/52 bytes per 64
+    /// values is exact at `head_dim = 64` and overstates wider heads, where
+    /// the 4-byte block header amortizes over more values. Arena sizing
+    /// reserves from this figure, so the bound must hold -
+    /// `kv_arena_size_tracks_the_representation` pins it at hd 64/128/256.
     pub fn bytes_per_elem(self) -> f32 {
         match self {
             KvArenaFormat::F32 => 4.0,
