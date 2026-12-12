@@ -896,6 +896,17 @@ where
     best
 }
 
+/// Sustained load before timing: the card idles at clock level 1
+/// (1320 MHz) and only boosts after ~a second of work, which swings every
+/// arm by ~1.8x. One burn per format keeps all arms in the same clock state.
+fn burn(dev: &RocmDevice, secs: f64, mut launch: impl FnMut()) {
+    let t0 = Instant::now();
+    while t0.elapsed().as_secs_f64() < secs {
+        launch();
+    }
+    dev.synchronize();
+}
+
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b.iter())
@@ -950,7 +961,35 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
         )?;
 
         let iters = 25;
-        for m in [1usize, 2, 3, 4, 8, 16] {
+        // Boost the clocks on this format's weight stream before any arm.
+        {
+            let a_burn_vals = vec![rng.next_f32(); 4 * k];
+            let a_burn = MemoryOps::from_cpu_bytes(
+                &dev, f32_bytes(&a_burn_vals),
+                &Shape::new(vec![4, k]),
+                DType { arith: ArithType::F32, storage: Storage::Native },
+            )?;
+            let q81_burn = MemoryOps::alloc_storage(
+                &dev, &Shape::new(vec![4 * (k / 32) * 36]),
+                DType { arith: ArithType::U8, storage: Storage::Native },
+            )?;
+            dev.launch_quantize_q8_1(
+                as_rocm(a_burn.as_ref()).unwrap(), as_rocm(q81_burn.as_ref()).unwrap(), 4, k,
+            )?;
+            let y_burn = MemoryOps::alloc_storage(
+                &dev, &Shape::new(vec![4 * n]),
+                DType { arith: ArithType::F32, storage: Storage::Native },
+            )?;
+            let q_r = as_rocm(q81_burn.as_ref()).unwrap();
+            let w_r = as_rocm(w_st.as_ref()).unwrap();
+            let y_r = as_rocm(y_burn.as_ref()).unwrap();
+            burn(&dev, 1.0, || match scheme {
+                KQuantScheme::IQ2XXS => { let _ = dev.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k); }
+                KQuantScheme::IQ2XS => { let _ = dev.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k); }
+                _ => { let _ = dev.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k); }
+            });
+        }
+        for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 16] {
             let a_vals: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
             let a_st = MemoryOps::from_cpu_bytes(
                 &dev,
@@ -981,6 +1020,18 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
                 &Shape::new(vec![m * n]),
                 DType { arith: ArithType::F32, storage: Storage::Native },
             )?;
+            let out_r8 = MemoryOps::from_cpu_bytes(
+                &dev,
+                f32_bytes(&vec![f32::NAN; m * n]),
+                &Shape::new(vec![m * n]),
+                DType { arith: ArithType::F32, storage: Storage::Native },
+            )?;
+            let out_r5 = MemoryOps::from_cpu_bytes(
+                &dev,
+                f32_bytes(&vec![f32::NAN; m * n]),
+                &Shape::new(vec![m * n]),
+                DType { arith: ArithType::F32, storage: Storage::Native },
+            )?;
             let out_r4 = MemoryOps::from_cpu_bytes(
                 &dev,
                 f32_bytes(&vec![f32::NAN; m * n]),
@@ -1000,6 +1051,8 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
             let base_r = as_rocm(out_base.as_ref()).unwrap();
             let r2_r = as_rocm(out_r2.as_ref()).unwrap();
             let r4_r = as_rocm(out_r4.as_ref()).unwrap();
+            let r5_r = as_rocm(out_r5.as_ref()).unwrap();
+            let r8_r = as_rocm(out_r8.as_ref()).unwrap();
             let prod_r = as_rocm(out_prod.as_ref()).unwrap();
 
             let launch_base = |q: &RocmStorage, o: &RocmStorage| match scheme {
@@ -1018,19 +1071,38 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
                 _ => dev.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(q, w_r, o, m, n, k),
             };
 
+            let launch_r5 = |q: &RocmStorage, o: &RocmStorage| match scheme {
+                KQuantScheme::IQ2XXS => dev.launch_dot4_iq2xxs_q81_gemv_rows_r5_for_ab(q, w_r, o, m, n, k),
+                KQuantScheme::IQ2XS => dev.launch_dot4_iq2xs_q81_gemv_rows_r5_for_ab(q, w_r, o, m, n, k),
+                _ => dev.launch_dot4_iq2s_q81_gemv_rows_r5_for_ab(q, w_r, o, m, n, k),
+            };
+            let launch_r8 = |q: &RocmStorage, o: &RocmStorage| match scheme {
+                KQuantScheme::IQ2XXS => dev.launch_dot4_iq2xxs_q81_gemv_rows_r8_for_ab(q, w_r, o, m, n, k),
+                KQuantScheme::IQ2XS => dev.launch_dot4_iq2xs_q81_gemv_rows_r8_for_ab(q, w_r, o, m, n, k),
+                _ => dev.launch_dot4_iq2s_q81_gemv_rows_r8_for_ab(q, w_r, o, m, n, k),
+            };
+
             // Parity: base is the oracle; r2/r4 must reproduce it on every row.
             launch_base(q81_r, base_r)?;
             launch_r2(q81_r, r2_r)?;
             launch_r4(q81_r, r4_r)?;
+            launch_r5(q81_r, r5_r)?;
+            launch_r8(q81_r, r8_r)?;
             dev.synchronize();
             let v_base = f32_vec(&out_base)?;
             let v_r2 = f32_vec(&out_r2)?;
             let v_r4 = f32_vec(&out_r4)?;
+            let v_r5 = f32_vec(&out_r5)?;
+            let v_r8 = f32_vec(&out_r8)?;
             let d_r2 = max_abs_diff(&v_base, &v_r2);
             let d_r4 = max_abs_diff(&v_base, &v_r4);
-            println!("  m={m} parity vs base dot4: rows_r2 max|d|={d_r2:.6}, rows_r4 max|d|={d_r4:.6}");
+            let d_r5 = max_abs_diff(&v_base, &v_r5);
+            let d_r8 = max_abs_diff(&v_base, &v_r8);
+            println!("  m={m} parity vs base dot4: rows_r2 max|d|={d_r2:.6}, rows_r4 max|d|={d_r4:.6}, rows_r5 max|d|={d_r5:.6}, rows_r8 max|d|={d_r8:.6}");
             assert!(d_r2 < 1e-4, "{name} m={m}: rows_r2 disagrees with base dot4");
             assert!(d_r4 < 1e-4, "{name} m={m}: rows_r4 disagrees with base dot4");
+            assert!(d_r5 < 1e-4, "{name} m={m}: rows_r5 disagrees with base dot4");
+            assert!(d_r8 < 1e-4, "{name} m={m}: rows_r8 disagrees with base dot4");
 
             // Production entry: must produce exactly the arm the ladder names.
             dev.linear_decode_into(a_r, w_r, prod_r, q81_r)?;
@@ -1040,27 +1112,61 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
                 ("base", &v_base)
             } else if m == 2 {
                 ("rows_r2", &v_r2)
-            } else {
+            } else if m == 3 || m == 4 {
                 ("rows_r4", &v_r4)
+            } else if m == 5 {
+                ("rows_r5", &v_r5)
+            } else if (6..=16).contains(&m) {
+                ("rows_r8", &v_r8)
+            } else {
+                ("base", &v_base)
             };
             let d_prod = max_abs_diff(&v_prod, expected);
             println!("  m={m} production route == {expected_name}: max|d|={d_prod:.6}");
             assert!(d_prod < 1e-4, "{name} m={m}: production entry did not run {expected_name}");
 
-            let t_base = time_arm(&dev, 3, iters, || launch_base(q81_r, base_r));
-            let t_r2 = time_arm(&dev, 3, iters, || launch_r2(q81_r, r2_r));
-            let t_r4 = time_arm(&dev, 3, iters, || launch_r4(q81_r, r4_r));
-            let t_prod = time_arm(&dev, 3, iters, || {
-                dev.linear_decode_into(a_r, w_r, prod_r, q81_r)
-                    .map(|_| std::ptr::null_mut())
-            });
+            // Round-robin across arms, min per arm: the card's clock drifts
+            // over a run (a later arm measured 955 us while an earlier one at
+            // the same shape measured 740), so timing one arm to completion
+            // before the next compares different clock states.
+            let mut arms: Vec<(&str, Box<dyn FnMut() -> grim_tensor::Result<*mut std::ffi::c_void>>)> = vec![
+                ("base", Box::new(|| launch_base(q81_r, base_r))),
+                ("r2", Box::new(|| launch_r2(q81_r, r2_r))),
+                ("r4", Box::new(|| launch_r4(q81_r, r4_r))),
+                ("r5", Box::new(|| launch_r5(q81_r, r5_r))),
+                ("r8", Box::new(|| launch_r8(q81_r, r8_r))),
+                ("prod", Box::new(|| {
+                    dev.linear_decode_into(a_r, w_r, prod_r, q81_r)
+                        .map(|_| std::ptr::null_mut())
+                })),
+            ];
+            let mut best = vec![f64::INFINITY; arms.len()];
+            for _round in 0..4 {
+                for (i, (_name, launch)) in arms.iter_mut().enumerate() {
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        launch().expect("timed launch");
+                    }
+                    dev.synchronize();
+                    let t = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    if t < best[i] {
+                        best[i] = t;
+                    }
+                }
+            }
+            let t_base = best[0];
+            let t_r2 = best[1];
+            let t_r4 = best[2];
+            let t_r5 = best[3];
+            let t_r8 = best[4];
+            let t_prod = best[5];
 
             // Actual DRAM traffic floor is one weight read per launch for the
             // reuse arms; the base kernel reads them once per row group.
             let gbs = |t_us: f64, rows: usize| (tensor_bytes as f64 * rows as f64) / (t_us * 1e-6) / 1e9;
             println!(
-                "  m={m} time (us): base {:7.2} | rows_r2 {:7.2} | rows_r4 {:7.2} | production {:7.2}",
-                t_base, t_r2, t_r4, t_prod
+                "  m={m} time (us): base {:7.2} | rows_r2 {:7.2} | rows_r4 {:7.2} | rows_r5 {:7.2} | rows_r8 {:7.2} | production {:7.2}",
+                t_base, t_r2, t_r4, t_r5, t_r8, t_prod
             );
             println!(
                 "  m={m} eff GB/s: base {:6.1} | rows_r2 {:6.1} | rows_r4 {:6.1} | production {:6.1}",
