@@ -8491,7 +8491,7 @@ impl RocmDevice {
 
     /// Shared launcher for the quad-row IQ2 dot4 GEMV kernels:
     /// one warp per 4 columns, 4 warps per block, one 4-row group per `blockIdx.y`.
-    fn launch_dot4_iq2_rows_r4_with(
+    fn launch_dot4_iq2_rows_with(
         &self,
         act_q81: &RocmStorage,
         b_storage: &RocmStorage,
@@ -8499,6 +8499,7 @@ impl RocmDevice {
         m: usize,
         n: usize,
         k: usize,
+        rows_per_group: usize,
         kernel_name: &str,
     ) -> Result<*mut c_void> {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
@@ -8510,7 +8511,11 @@ impl RocmDevice {
         let out_ptr = out_storage
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
-        let grid_dim = HipDim3::new((n as u32).div_ceil(16), (m as u32).div_ceil(4), 1);
+        let grid_dim = HipDim3::new(
+            (n as u32).div_ceil(16),
+            (m as u32).div_ceil(rows_per_group as u32),
+            1,
+        );
         let block_dim = HipDim3::new(128, 1, 1);
 
         let mut a_arg = a_ptr;
@@ -8540,14 +8545,48 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        self.launch_dot4_iq2_rows_r4_with(
-            act_q81, b_storage, out_storage, m, n, k,
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 4,
             "grim_dot4_iq2xxs_q81_gemv_rows_r4",
         )
     }
 
-    /// Master IQ2_XXS dispatch: base at M=1, `rows_r2` at M=2, `rows_r4` for
-    /// M=3..=16 (each weight block read once per 4-row group), base above.
+    /// PROTOTYPE: IQ2_XXS eight-row weight reuse (`grim_dot4_iq2xxs_q81_gemv_rows_r8`).
+    pub fn launch_dot4_iq2xxs_q81_gemv_rows_r8_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 8,
+            "grim_dot4_iq2xxs_q81_gemv_rows_r8",
+        )
+    }
+
+    /// PROTOTYPE: IQ2_XXS five-row weight reuse (`grim_dot4_iq2xxs_q81_gemv_rows_r5`).
+    pub fn launch_dot4_iq2xxs_q81_gemv_rows_r5_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 5,
+            "grim_dot4_iq2xxs_q81_gemv_rows_r5",
+        )
+    }
+
+    /// Master IQ2_XXS dispatch, per measured arm (RX 9070 XT, K=5120,
+    /// ~64 MB weights, pinned clocks): base at M=1, `rows_r2` at M=2,
+    /// `rows_r4` at M=3..=4, `rows_r5` at M=5, `rows_r8` at M=6..=16,
+    /// base above. Each arm reads a weight block once per row group.
     pub fn launch_dot4_iq2xxs_q81_gemv(
         &self,
         act_q81: &RocmStorage,
@@ -8557,12 +8596,12 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m == 2 {
-            self.launch_dot4_iq2xxs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else if (3..=16).contains(&m) {
-            self.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else {
-            self.launch_dot4_iq2xxs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        match m {
+            2 => self.launch_dot4_iq2xxs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            3 | 4 => self.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            5 => self.launch_dot4_iq2xxs_q81_gemv_rows_r5_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            6..=16 => self.launch_dot4_iq2xxs_q81_gemv_rows_r8_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            _ => self.launch_dot4_iq2xxs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k),
         }
     }
 
@@ -8689,14 +8728,50 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        self.launch_dot4_iq2_rows_r4_with(
-            act_q81, b_storage, out_storage, m, n, k,
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 4,
             "grim_dot4_iq2xs_q81_gemv_rows_r4",
         )
     }
 
-    /// Master IQ2_XS dispatch: base at M=1, `rows_r2` at M=2, `rows_r4` for
-    /// M=3..=16, base above.
+    /// Launch IQ2_XS 5-row Weight Reuse dot4 GEMV
+    /// (`grim_dot4_iq2xs_q81_gemv_rows_r5`).
+    pub fn launch_dot4_iq2xs_q81_gemv_rows_r5_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 5,
+            "grim_dot4_iq2xs_q81_gemv_rows_r5",
+        )
+    }
+
+    /// Launch IQ2_XS 8-row Weight Reuse dot4 GEMV
+    /// (`grim_dot4_iq2xs_q81_gemv_rows_r8`).
+    pub fn launch_dot4_iq2xs_q81_gemv_rows_r8_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 8,
+            "grim_dot4_iq2xs_q81_gemv_rows_r8",
+        )
+    }
+
+    /// Master IQ2_XS dispatch, per measured arm (RX 9070 XT, K=5120,
+    /// ~64 MB weights, pinned clocks): base at M=1, `rows_r2` at M=2,
+    /// `rows_r4` at M=3..=4, `rows_r5` at M=5, `rows_r8` at M=6..=16,
+    /// base above.
     pub fn launch_dot4_iq2xs_q81_gemv(
         &self,
         act_q81: &RocmStorage,
@@ -8706,12 +8781,12 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m == 2 {
-            self.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else if (3..=16).contains(&m) {
-            self.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else {
-            self.launch_dot4_iq2xs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        match m {
+            2 => self.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            3 | 4 => self.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            5 => self.launch_dot4_iq2xs_q81_gemv_rows_r5_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            6..=16 => self.launch_dot4_iq2xs_q81_gemv_rows_r8_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            _ => self.launch_dot4_iq2xs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k),
         }
     }
 
@@ -8836,14 +8911,50 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        self.launch_dot4_iq2_rows_r4_with(
-            act_q81, b_storage, out_storage, m, n, k,
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 4,
             "grim_dot4_iq2s_q81_gemv_rows_r4",
         )
     }
 
-    /// Master IQ2_S dispatch: base at M=1, `rows_r2` at M=2, `rows_r4` for
-    /// M=3..=16, base above.
+    /// Launch IQ2_S 5-row Weight Reuse dot4 GEMV
+    /// (`grim_dot4_iq2s_q81_gemv_rows_r5`).
+    pub fn launch_dot4_iq2s_q81_gemv_rows_r5_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 5,
+            "grim_dot4_iq2s_q81_gemv_rows_r5",
+        )
+    }
+
+    /// Launch IQ2_S 8-row Weight Reuse dot4 GEMV
+    /// (`grim_dot4_iq2s_q81_gemv_rows_r8`).
+    pub fn launch_dot4_iq2s_q81_gemv_rows_r8_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq2_rows_with(
+            act_q81, b_storage, out_storage, m, n, k, 8,
+            "grim_dot4_iq2s_q81_gemv_rows_r8",
+        )
+    }
+
+    /// Master IQ2_S dispatch, per measured arm (RX 9070 XT, K=5120,
+    /// ~64 MB weights, pinned clocks): base at M=1, `rows_r2` at M=2,
+    /// `rows_r4` at M=3..=4, `rows_r5` at M=5, `rows_r8` at M=6..=16,
+    /// base above.
     pub fn launch_dot4_iq2s_q81_gemv(
         &self,
         act_q81: &RocmStorage,
@@ -8853,12 +8964,12 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if m == 2 {
-            self.launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else if (3..=16).contains(&m) {
-            self.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k)
-        } else {
-            self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+        match m {
+            2 => self.launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            3 | 4 => self.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            5 => self.launch_dot4_iq2s_q81_gemv_rows_r5_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            6..=16 => self.launch_dot4_iq2s_q81_gemv_rows_r8_for_ab(act_q81, b_storage, out_storage, m, n, k),
+            _ => self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k),
         }
     }
 
