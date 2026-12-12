@@ -208,8 +208,11 @@ impl MmqFormat {
         match self {
             MmqFormat::Q4_0 => Storage::Block(BlockDtype::Q4_0),
             MmqFormat::Q4_1 => Storage::Block(BlockDtype::Q4_1),
-            MmqFormat::Q5_0 => Storage::Block(BlockDtype::Q5_0),
-            MmqFormat::Q5_1 => Storage::Block(BlockDtype::Q5_1),
+            // grim-tensor no longer carries Q5_0/Q5_1 as a BlockDtype, so no
+            // tensor can reach these engine formats.
+            MmqFormat::Q5_0 | MmqFormat::Q5_1 => {
+                unreachable!("Q5_0/Q5_1 have no BlockDtype in grim-tensor")
+            }
             MmqFormat::Q8_0 => Storage::KQuant(KQuantScheme::Q80),
             MmqFormat::Q2K => Storage::KQuant(KQuantScheme::Q2K),
             MmqFormat::Q3K => Storage::KQuant(KQuantScheme::Q3K),
@@ -1927,8 +1930,6 @@ pub fn mmq_format_for(storage: &grim_tensor::dtype::Storage) -> Option<MmqFormat
         Storage::Block(b) => Some(match b {
             BlockDtype::Q4_0 => MmqFormat::Q4_0,
             BlockDtype::Q4_1 => MmqFormat::Q4_1,
-            BlockDtype::Q5_0 => MmqFormat::Q5_0,
-            BlockDtype::Q5_1 => MmqFormat::Q5_1,
             BlockDtype::Pq2_0 => MmqFormat::Pq2_0,
             _ => return None,
         }),
@@ -1945,16 +1946,28 @@ pub fn mmq_entry(fmt: MmqFormat, arch: GcnArch, m: usize, n: usize) -> String {
     match arch {
         GcnArch::RDNA2 | GcnArch::RDNA1 => fmt.dp4a_entry(),
         _ => {
+            let (tm, tn) = mmq_tile(arch, m, n);
+            fmt.wmma_entry(tm, tn)
+        }
+    }
+}
+
+/// The WMMA tile `mmq_entry` picks for a shape: the launcher's grid must match
+/// it exactly, so this is the single source of truth for both.
+pub fn mmq_tile(arch: GcnArch, m: usize, n: usize) -> (usize, usize) {
+    match arch {
+        GcnArch::RDNA2 | GcnArch::RDNA1 => (64, 64),
+        _ => {
             if m <= 32 {
                 // Few-row window (MTP / verify): the 32-row tile does half the
                 // fixed WMMA work of the 64-row one.
-                fmt.wmma_entry(32, 64)
+                (32, 64)
             } else if m >= 256 && n >= 128 {
-                fmt.wmma_entry(128, 128)
+                (128, 128)
             } else if n >= 128 {
-                fmt.wmma_entry(64, 128)
+                (64, 128)
             } else {
-                fmt.wmma_entry(64, 64)
+                (64, 64)
             }
         }
     }
@@ -2088,4 +2101,43 @@ pub fn record_m_cut_panel(
     let key = mcut_panel_key(gpu_target, fmt, n, k);
     let mut table = panel_mcut_table().lock().unwrap_or_else(|e| e.into_inner());
     table.insert(key, m_cut_panel);
+}
+
+/// Minimal standalone source for a bench arm: the prelude plus ONLY the
+/// requested (format, tile) WMMA kernels, for `RocmDevice::launch_from_source`
+/// experiments that must not pay the whole engine's compile time. Callers must
+/// list every format whose unpack function is used; shared constants a format
+/// needs (e.g. the IQ1 lattice) are not emitted here.
+pub fn mmq_bench_source(fmts: &[MmqFormat], tiles: &[(usize, usize)]) -> String {
+    let mut s = String::new();
+    // Mirror the aggregate TU's shared prelude so standalone compilation sees
+    // the same device helpers (fp16_to_float_device, ...).
+    s.push_str(crate::kernels::shared_device_fns::KERNEL_SOURCE);
+    s.push_str(PRELUDE);
+    s.push_str(C_ROW_MACRO);
+    for &f in fmts {
+        s.push_str(&unpack_fn(f));
+        for &(tm, tn) in tiles {
+            s.push_str(&wmma_kernel(f, tm, tn, false));
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod engine_size_probe {
+    /// Diagnostic: how much HIP source the full engine emits (the aggregate's
+    /// compile cost is driven by this, not by the 2.1k lines of Rust that
+    /// generate it). `cargo test -p grim-backend-rocm --lib engine_size -- --nocapture`
+    #[test]
+    fn engine_size_probe_prints_source_bytes() {
+        let full = super::mmq_rdna_source();
+        let one = super::mmq_bench_source(&[super::MmqFormat::IQ3XXS], &[(128, 128)]);
+        println!(
+            "[mmq-size] full engine source = {} bytes ({} lines); one format + one tile = {} bytes",
+            full.len(),
+            full.lines().count(),
+            one.len()
+        );
+    }
 }

@@ -27,6 +27,9 @@ pub mod device_sampler;
 pub mod dot_gemv;
 pub mod extend_attention;
 pub mod flash_decode;
+/// Zero-rocBLAS RDNA quantized linear engine: int8-WMMA MMQ at 64x64 / 64x128 /
+/// 128x128 tiles over q8_1 activations, per-format unpack + preference tables.
+pub mod mmq_rdna;
 /// Prism/Bonsai FWHT-1024 (Hadamard) HIP kernels — port of PrismML fwht.cu.
 pub mod fwht;
 pub mod fp8_standalone;

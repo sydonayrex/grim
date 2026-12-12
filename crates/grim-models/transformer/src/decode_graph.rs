@@ -7521,6 +7521,32 @@ impl Qwen35 {
         Ok(())
     }
 
+    /// Start-of-session reset for per-request state that lives OUTSIDE the
+    /// session: the M=2 graph's KV/recurrent cursor and the nextn draft cache.
+    /// Both are fields of the shared model wrapper, so a second request would
+    /// otherwise inherit the first one's KV rows and position log (measured:
+    /// the same prompt is clean alone and flips on its first verify window
+    /// after another run in the same process). The graph reseeds itself from
+    /// the eager session KV on the first window after this (`current_pos == 0
+    /// && pos > 0`), so nothing is re-captured.
+    pub fn reset_session_state(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<()> {
+        if let Some(g) = graph_slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<DecodeGraph>())
+        {
+            g.buffers.current_pos = 0;
+        }
+        if let Some(nextn) = self.nextn.as_ref() {
+            let mut c = nextn.cache.lock().unwrap_or_else(|e| e.into_inner());
+            c.0 = None;
+            c.1.clear();
+        }
+        Ok(())
+    }
+
     /// Run one M-token (`1 <= M <= max_batch`) DecodeGraph step over a shared `DecodeGraphBuffers`
     /// pool (capture on first call for each batch size `M`, replay on subsequent calls).
     /// Returns `Ok(None)` if `GRIM_DECODE_GRAPH_M2=0` or if capture is unavailable.
@@ -9712,10 +9738,15 @@ impl DecodeGraphModel for Qwen35 {
             // INLINE in each 67-byte block — `k_scales_device` is None for
             // them, so treating one as int8 would fail the sidecar lookup
             // above with a misleading "int8 KV arena without a sidecar".
+            // Only the formats whose scales ride in a separate per-(row, head)
+            // f32 sidecar need one: Int8/Int4/Int2V4. Q8_1, K8V4, WhiteCrow,
+            // KVQ and FP4 all carry inline scales.
             let eager_is_i8 = k_rocm.dtype().arith == grim_tensor::ArithType::U8
-                && !matches!(
+                && matches!(
                     crate::qwen35::kv_arena_format_qwen(&self.device),
-                    grim_backend_rocm::KvArenaFormat::WhiteCrow | grim_backend_rocm::KvArenaFormat::Q8_1
+                    grim_backend_rocm::KvArenaFormat::Int8
+                        | grim_backend_rocm::KvArenaFormat::Int4
+                        | grim_backend_rocm::KvArenaFormat::Int2V4
                 );
             let (ksc_ptr, vsc_ptr) = if eager_is_i8 {
                 let ks = cache

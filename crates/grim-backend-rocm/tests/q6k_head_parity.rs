@@ -124,3 +124,77 @@ fn q6k_fused_gemm_matches_host_reference() {
         );
     }
 }
+
+/// Row invariance of the Q6_K head: each row of an m=3 launch must be the
+/// m=1 launch's bits for the SAME activation row. The MTP accept decision
+/// compares the verify window's row against a plain decode row, so a row that
+/// depends on its neighbours in the batch silently flips greedy tokens.
+#[test]
+#[ignore = "device-gated: run with GRIM_GPU_TEST=1"]
+fn q6k_head_m3_rows_equal_m1() {
+    let Some(dev) = gpu_device() else { return };
+    let w_host: Vec<f32> = (0..N_ROWS * DIM)
+        .map(|i| {
+            let t = i as f32;
+            (t * 0.0007).sin() * 0.8 + (t * 0.013).cos() * 0.2
+        })
+        .collect();
+    let w_packed = grim_quant::quant_q6k(&w_host).expect("quant_q6k");
+    let packed_storage = dev
+        .from_cpu_bytes(
+            &w_packed,
+            &Shape::new(vec![N_ROWS, DIM]),
+            DType {
+                arith: grim_tensor::ArithType::F32,
+                storage: grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q6K),
+            },
+        )
+        .expect("upload packed q6k");
+
+    // Three DIFFERENT rows, so a batch-position mixup cannot hide.
+    let rows: Vec<Vec<f32>> = (0..3)
+        .map(|r| (0..DIM).map(|i| ((i + r * 17) as f32) * 0.01 - 25.0).collect())
+        .collect();
+    let flat: Vec<f32> = rows.concat();
+    let a3 = dev
+        .from_cpu(&flat, &Shape::new(vec![3, DIM]), DType::F32)
+        .expect("upload m=3 acts");
+    let (o3, _h) = dev
+        .fused_quant_gemm(
+            a3.as_ref(),
+            packed_storage.as_ref(),
+            grim_tensor::QuantFormat::Q6K,
+            &Shape::new(vec![3, N_ROWS]),
+        )
+        .expect("m=3 head");
+    let v3 = o3.to_cpu_vec_f32().expect("read m=3");
+
+    let mut worst = (0usize, 0f32);
+    for r in 0..3 {
+        let a1 = dev
+            .from_cpu(&rows[r], &Shape::new(vec![1, DIM]), DType::F32)
+            .expect("upload m=1 act");
+        let (o1, _h) = dev
+            .fused_quant_gemm(
+                a1.as_ref(),
+                packed_storage.as_ref(),
+                grim_tensor::QuantFormat::Q6K,
+                &Shape::new(vec![1, N_ROWS]),
+            )
+            .expect("m=1 head");
+        let v1 = o1.to_cpu_vec_f32().expect("read m=1");
+        let maxd = (0..N_ROWS)
+            .map(|i| (v3[r * N_ROWS + i] - v1[i]).abs())
+            .fold(0f32, f32::max);
+        eprintln!("[q6k-head-row] row {r}: max|diff| vs m=1 = {maxd:.3e}");
+        if maxd > worst.1 {
+            worst = (r, maxd);
+        }
+    }
+    assert!(
+        worst.1 == 0.0,
+        "Q6_K head row {} of an m=3 launch differs from the m=1 launch by {:.3e}",
+        worst.0,
+        worst.1
+    );
+}
