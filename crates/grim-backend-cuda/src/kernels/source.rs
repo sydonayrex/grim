@@ -3712,4 +3712,619 @@ extern "C" __global__ void grim_rwkv_channel_mix_full(
     out[i] = sig_r * fmaxf(k_mix, 0.0f);
     ffn_xx[i] = x[i];
 }
+
+// ── Quantized-KV attention variants ────────────────────────────────────────
+//
+// Each variant keeps the f32 `grim_qkv_attention` skeleton - one block per
+// (query, head), online softmax over the causal/window KV range, per-warp
+// partials merged through LDS - and swaps the KV read for a dequantizing
+// one. Packed dense arenas hold [kv_seq_len, num_kv_heads, head_dim]
+// ELEMENTS row-major with f32 scales per (row, kv_head); the packed width
+// applies its byte stride inside the read. out is [seq_len, heads*head_dim].
+
+// One packed KV code element -> f32. `bits` is the code width: 8 = biased u8
+// (q + 128 over [-127, 127]), 4 = two signed nibbles per byte biased +7,
+// 2 = four signed 2-bit codes per byte biased +1. `d` indexes ELEMENTS.
+__device__ __forceinline__ float grim_kv_dequant_packed(
+    const unsigned char* __restrict__ base,
+    long long row_bytes,
+    int d,
+    int bits,
+    float sc)
+{
+    if (bits == 8) {
+        return (((float)((int)base[row_bytes + d]) - 128.0f) / 127.0f) * sc;
+    }
+    if (bits == 2) {
+        const int code = ((int)base[row_bytes + (d >> 2)] >> ((d & 3) * 2)) & 0x03;
+        return ((float)(code - 1)) * sc;
+    }
+    const int packed = (int)base[row_bytes + (d >> 1)];
+    const int code = (d & 1) ? ((packed >> 4) & 0x0f) : (packed & 0x0f);
+    return ((float)(code - 7) / 7.0f) * sc;
+}
+
+// Merge the per-warp online-softmax partials for output element `d` and
+// return the normalized value. Warp 0 only, after __syncthreads.
+__device__ __forceinline__ float grim_merge_wave_partials(
+    const float* __restrict__ s_max,
+    const float* __restrict__ s_sum,
+    const float (*__restrict__ s_acc)[256],
+    int d,
+    int num_waves)
+{
+    float m_final = s_max[0];
+    float sum_final = s_sum[0];
+    float acc_final = s_acc[0][d];
+    for (int w = 1; w < 8; ++w) {
+        if (w >= num_waves) break;
+        const float mw = s_max[w];
+        const float uw = s_sum[w];
+        const float aw = s_acc[w][d];
+        const float m_new = fmaxf(m_final, mw);
+        const float scale_a = expf(m_final - m_new);
+        const float scale_b = expf(mw - m_new);
+        sum_final = sum_final * scale_a + uw * scale_b;
+        acc_final = acc_final * scale_a + aw * scale_b;
+        m_final = m_new;
+    }
+    const float inv_sum = (sum_final > 0.0f) ? (1.0f / sum_final) : 0.0f;
+    return acc_final * inv_sum;
+}
+
+// Shared body of the packed-width readers (i8 / i4 / i2v4).
+__device__ void grim_kv_packed_attention_body(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_codes,
+    const float* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_codes,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int seq_len,
+    int kv_seq_len,
+    int cache_offset,
+    float inv_sqrt_d,
+    int window_lo,
+    int k_bits,
+    int v_bits,
+    float* s_max,
+    float* s_sum,
+    float (*s_acc)[256])
+{
+    const int i = blockIdx.x;
+    const int h = blockIdx.y;
+    if (i >= seq_len || h >= num_heads) return;
+
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int kv_head = h / q_per_kv;
+    const int q_offset = (i * num_heads + h) * head_dim;
+    const int abs_i = cache_offset + i;
+
+    const int tid = threadIdx.x;
+    const int wave_size = 32;
+    const int wave_id = tid / wave_size;
+    const int lane_id = tid % wave_size;
+    const int num_waves = (int)(blockDim.x / wave_size);
+
+    if (head_dim > 256) {
+        for (int chunk = 0; chunk < 8; ++chunk) {
+            const int d = lane_id + chunk * wave_size;
+            if (d < head_dim) out[q_offset + d] = nanf("");
+        }
+        return;
+    }
+
+    const int hi = (abs_i < kv_seq_len) ? (abs_i + 1) : kv_seq_len;
+    const int lo = window_lo;
+    const int range_len = hi - lo;
+    const int base = range_len / num_waves;
+    const int rem = range_len % num_waves;
+    const int j_start = wave_id * base + (wave_id < rem ? wave_id : rem);
+    const int j_end = j_start + base + (wave_id < rem ? 1 : 0);
+
+    const int k_elems_per_byte = 8 / k_bits;
+    const int v_elems_per_byte = 8 / v_bits;
+    const int k_stride_bytes = (num_kv_heads * head_dim) / k_elems_per_byte;
+    const int v_stride_bytes = (num_kv_heads * head_dim) / v_elems_per_byte;
+    const unsigned char* __restrict__ k_base =
+        k_codes + (kv_head * head_dim) / k_elems_per_byte;
+    const unsigned char* __restrict__ v_base =
+        v_codes + (kv_head * head_dim) / v_elems_per_byte;
+
+    float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float running_max = -1e30f;
+    float running_sum = 0.0f;
+
+    for (int j = lo + j_start; j < lo + j_end; ++j) {
+        const long long k_row = (long long)j * k_stride_bytes;
+        const float k_sc = k_scales[(long long)j * num_kv_heads + kv_head];
+        float score = 0.0f;
+        for (int dim = 0; dim < 256; ++dim) {
+            if (dim < head_dim) {
+                score += q[q_offset + dim]
+                    * grim_kv_dequant_packed(k_base, k_row, dim, k_bits, k_sc);
+            }
+        }
+        score *= inv_sqrt_d;
+
+        const float old_max = running_max;
+        running_max = fmaxf(running_max, score);
+        const float scale_old = expf(old_max - running_max);
+        const float scale_new = expf(score - running_max);
+        running_sum = running_sum * scale_old + scale_new;
+
+        const long long v_row = (long long)j * v_stride_bytes;
+        const float v_sc = v_scales[(long long)j * num_kv_heads + kv_head];
+        for (int chunk = 0; chunk < 8; ++chunk) {
+            const int d = lane_id + chunk * wave_size;
+            if (d < head_dim) {
+                const float v_dq = grim_kv_dequant_packed(v_base, v_row, d, v_bits, v_sc);
+                out_acc[chunk] = out_acc[chunk] * scale_old + scale_new * v_dq;
+            }
+        }
+    }
+
+    if (lane_id == 0) {
+        s_max[wave_id] = running_max;
+        s_sum[wave_id] = running_sum;
+    }
+    for (int chunk = 0; chunk < 8; ++chunk) {
+        const int d = lane_id + chunk * wave_size;
+        if (d < head_dim) s_acc[wave_id][d] = out_acc[chunk];
+        else if (d < 256) s_acc[wave_id][d] = 0.0f;
+    }
+    __syncthreads();
+
+    if (wave_id != 0) return;
+    for (int chunk = 0; chunk < 8; ++chunk) {
+        const int d = lane_id + chunk * wave_size;
+        if (d < head_dim) {
+            out[q_offset + d] = grim_merge_wave_partials(s_max, s_sum, s_acc, d, num_waves);
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void grim_qkv_attention_i8kv(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_codes,
+    const float* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_codes,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int seq_len,
+    int kv_seq_len,
+    int cache_offset,
+    float inv_sqrt_d,
+    int window_lo)
+{
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8][256];
+    grim_kv_packed_attention_body(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        num_heads, num_kv_heads, head_dim, seq_len, kv_seq_len, cache_offset,
+        inv_sqrt_d, window_lo, 8, 8, s_max, s_sum, s_acc);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void grim_qkv_attention_i4kv(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_codes,
+    const float* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_codes,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int seq_len,
+    int kv_seq_len,
+    int cache_offset,
+    float inv_sqrt_d,
+    int window_lo)
+{
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8][256];
+    grim_kv_packed_attention_body(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        num_heads, num_kv_heads, head_dim, seq_len, kv_seq_len, cache_offset,
+        inv_sqrt_d, window_lo, 4, 4, s_max, s_sum, s_acc);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void grim_qkv_attention_i2v4(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_codes,
+    const float* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_codes,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int seq_len,
+    int kv_seq_len,
+    int cache_offset,
+    float inv_sqrt_d,
+    int window_lo)
+{
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8][256];
+    grim_kv_packed_attention_body(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        num_heads, num_kv_heads, head_dim, seq_len, kv_seq_len, cache_offset,
+        inv_sqrt_d, window_lo, 2, 4, s_max, s_sum, s_acc);
+}
+
+// WhiteCrow element: interleaved 67-byte group-128 blocks (64 B u4 codes,
+// 2 B LE bf16 scale, 1 B u8 zero). `head` is this kv_head's first block.
+__device__ __forceinline__ float grim_kv_dequant_whitecrow(
+    const unsigned char* __restrict__ head,
+    long long row_bytes,
+    int d)
+{
+    const unsigned char* blk = head + row_bytes + (long long)(d >> 7) * 67;
+    const unsigned int sc_u32 =
+        (((unsigned int)blk[64] | ((unsigned int)blk[65] << 8)) << 16);
+    const int in_grp = d & 127;
+    const int b = (int)blk[in_grp >> 1];
+    const int nib = (in_grp & 1) ? ((b >> 4) & 0x0F) : (b & 0x0F);
+    return __uint_as_float(sc_u32) * ((float)(nib - (int)blk[66]));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void grim_qkv_attention_whitecrow(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_arena,
+    const unsigned char* __restrict__ v_arena,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int seq_len,
+    int kv_seq_len,
+    int cache_offset,
+    float inv_sqrt_d,
+    int window_lo)
+{
+    const int i = blockIdx.x;
+    const int h = blockIdx.y;
+    if (i >= seq_len || h >= num_heads) return;
+
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int kv_head = h / q_per_kv;
+    const int q_offset = (i * num_heads + h) * head_dim;
+    const int abs_i = cache_offset + i;
+
+    const int tid = threadIdx.x;
+    const int wave_size = 32;
+    const int wave_id = tid / wave_size;
+    const int lane_id = tid % wave_size;
+    const int num_waves = (int)(blockDim.x / wave_size);
+
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8][256];
+
+    if (head_dim > 256 || head_dim % 128 != 0) {
+        for (int chunk = 0; chunk < 8; ++chunk) {
+            const int d = lane_id + chunk * wave_size;
+            if (d < head_dim) out[q_offset + d] = nanf("");
+        }
+        return;
+    }
+
+    const int hi = (abs_i < kv_seq_len) ? (abs_i + 1) : kv_seq_len;
+    const int lo = window_lo;
+    const int range_len = hi - lo;
+    const int base = range_len / num_waves;
+    const int rem = range_len % num_waves;
+    const int j_start = wave_id * base + (wave_id < rem ? wave_id : rem);
+    const int j_end = j_start + base + (wave_id < rem ? 1 : 0);
+
+    const int blocks_per_head = head_dim >> 7;
+    const long long kv_stride_bytes = (long long)num_kv_heads * blocks_per_head * 67;
+    const long long head_bytes = (long long)kv_head * blocks_per_head * 67;
+    const unsigned char* __restrict__ k_head = k_arena + head_bytes;
+    const unsigned char* __restrict__ v_head = v_arena + head_bytes;
+
+    float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float running_max = -1e30f;
+    float running_sum = 0.0f;
+
+    for (int j = lo + j_start; j < lo + j_end; ++j) {
+        const long long row_base = (long long)j * kv_stride_bytes;
+        float score = 0.0f;
+        for (int dim = 0; dim < 256; ++dim) {
+            if (dim < head_dim) {
+                score += q[q_offset + dim] * grim_kv_dequant_whitecrow(k_head, row_base, dim);
+            }
+        }
+        score *= inv_sqrt_d;
+
+        const float old_max = running_max;
+        running_max = fmaxf(running_max, score);
+        const float scale_old = expf(old_max - running_max);
+        const float scale_new = expf(score - running_max);
+        running_sum = running_sum * scale_old + scale_new;
+
+        for (int chunk = 0; chunk < 8; ++chunk) {
+            const int d = lane_id + chunk * wave_size;
+            if (d < head_dim) {
+                const float v_dq = grim_kv_dequant_whitecrow(v_head, row_base, d);
+                out_acc[chunk] = out_acc[chunk] * scale_old + scale_new * v_dq;
+            }
+        }
+    }
+
+    if (lane_id == 0) {
+        s_max[wave_id] = running_max;
+        s_sum[wave_id] = running_sum;
+    }
+    for (int chunk = 0; chunk < 8; ++chunk) {
+        const int d = lane_id + chunk * wave_size;
+        if (d < head_dim) s_acc[wave_id][d] = out_acc[chunk];
+        else if (d < 256) s_acc[wave_id][d] = 0.0f;
+    }
+    __syncthreads();
+
+    if (wave_id != 0) return;
+    for (int chunk = 0; chunk < 8; ++chunk) {
+        const int d = lane_id + chunk * wave_size;
+        if (d < head_dim) {
+            out[q_offset + d] = grim_merge_wave_partials(s_max, s_sum, s_acc, d, num_waves);
+        }
+    }
+}
+
+// ── Paged attention over a quantized KV cache ─────────────────────────────
+//
+// Same page walk as `grim_qkv_attention_paged`, but every page element is
+// decoded by `grim_dequant_kv_element`, so a packed page is dequantized on
+// the read instead of reinterpreted as f32. `elem_offset` indexes ELEMENTS
+// of the packed arena; each format applies its own byte stride.
+
+__device__ __forceinline__ float grim_e2m1_val(int nibble) {
+    const int exp = (nibble >> 1) & 0x03;
+    const int mant = nibble & 1;
+    return (exp == 0)
+        ? ((float)mant * 0.5f)
+        : ((1.0f + (float)mant * 0.5f) * ldexpf(1.0f, exp - 1));
+}
+
+__device__ __forceinline__ float grim_e4m3_scale_dev(unsigned char b) {
+    const int sign = (b >> 7) & 1;
+    const int e = (b >> 3) & 0x0F;
+    const int mant = b & 0x07;
+    float val;
+    if (e == 0) val = (float)mant / 512.0f;
+    else if (e == 15) val = (mant == 7) ? nanf("") : 448.0f;
+    else val = (1.0f + (float)mant / 8.0f) * ldexpf(1.0f, e - 7);
+    return sign ? -val : val;
+}
+
+__device__ __forceinline__ float grim_dequant_kv_element(
+    const unsigned char* __restrict__ data,
+    long long idx,
+    int quant_format,
+    float scale)
+{
+    if (quant_format == 0) {  // Int8 (signed)
+        return ((float)((signed char)data[idx])) * scale;
+    } else if (quant_format == 1) {  // Int4 (packed signed nibbles)
+        const unsigned char b = data[idx >> 1];
+        int nib = (idx & 1) ? ((int)(b >> 4)) : ((int)(b & 0x0F));
+        if (nib >= 8) nib -= 16;
+        return ((float)nib) * scale;
+    } else if (quant_format == 2) {  // FP8 E4M3
+        const unsigned char b = data[idx];
+        const int sign = (b >> 7) & 1;
+        const int e = (b >> 3) & 0x0F;
+        const int mant = b & 0x07;
+        float val;
+        if (e == 0) val = (float)mant / 512.0f;
+        else if (e == 15 && mant == 7) val = 0.0f;
+        else val = (1.0f + (float)mant / 8.0f) * ldexpf(1.0f, e - 7);
+        return (sign ? -val : val) * scale;
+    } else if (quant_format == 3) {  // FP8 E5M2
+        const unsigned char b = data[idx];
+        const int sign = (b >> 7) & 1;
+        const int e = (b >> 2) & 0x1F;
+        const int mant = b & 0x03;
+        float val;
+        if (e == 0) val = (float)mant / 4.0f * (1.0f / 16384.0f);
+        else if (e == 31) val = 0.0f;
+        else val = (1.0f + (float)mant / 4.0f) * ldexpf(1.0f, e - 15);
+        return (sign ? -val : val) * scale;
+    } else if (quant_format == 4) {  // FP4 E2M1
+        const unsigned char b = data[idx >> 1];
+        const int nib = (idx & 1) ? ((int)(b >> 4)) : ((int)(b & 0x0F));
+        const float val = grim_e2m1_val(nib);
+        return ((nib >> 3) & 1) ? -val * scale : val * scale;
+    } else if (quant_format == 5) {  // MXFP4 (E2M1 + E8M0 scale per 32)
+        const int grp = (int)(idx / 32);
+        const int in_grp = (int)(idx % 32);
+        const unsigned char* g = data + (long long)grp * 17;
+        const float blk_scale = exp2f((float)(int)g[0] - 127.0f);
+        const unsigned char cb = g[1 + (in_grp >> 1)];
+        const int nib = (in_grp & 1) ? ((int)(cb >> 4)) : ((int)(cb & 0x0F));
+        const float val = grim_e2m1_val(nib);
+        return ((nib >> 3) & 1 ? -val : val) * blk_scale * scale;
+    } else if (quant_format == 6) {  // MXFP8 (E4M3 + E8M0 scale per 32)
+        const int grp = (int)(idx / 32);
+        const int in_grp = (int)(idx % 32);
+        const unsigned char* g = data + (long long)grp * 33;
+        const float blk_scale = exp2f((float)(int)g[0] - 127.0f);
+        const unsigned char b = g[1 + in_grp];
+        const int sign = (b >> 7) & 1;
+        const int e = (b >> 3) & 0x0F;
+        const int mant = b & 0x07;
+        const float val = (e == 0)
+            ? ((float)mant / 512.0f)
+            : ((1.0f + (float)mant / 8.0f) * ldexpf(1.0f, e - 7));
+        return (sign ? -val : val) * blk_scale * scale;
+    } else if (quant_format == 7) {  // NVFP4 (E2M1 + inline E4M3 scale per 16)
+        const long long sub = idx >> 4;
+        const int in_sub = (int)(idx & 15);
+        const unsigned char* blk = data + sub * 9;
+        const float blk_scale = grim_e4m3_scale_dev(blk[0]);
+        const unsigned char code_byte = blk[1 + (in_sub >> 1)];
+        const int nib = (in_sub & 1) ? ((int)(code_byte >> 4)) : ((int)(code_byte & 0x0F));
+        const float val = grim_e2m1_val(nib);
+        return ((nib >> 3) & 1 ? -val : val) * blk_scale;
+    } else if (quant_format == 8) {  // Nutcracker (E2M1 + inline per-16 block scale)
+        const long long sub = idx >> 4;
+        const int in_sub = (int)(idx & 15);
+        const unsigned char* blk = data + sub * 9;
+        const int sel = blk[0] & 0x3;
+        const float blk_scale = ldexpf(1.0f, (int)(blk[0] >> 2) - 31);
+        const unsigned char code_byte = blk[1 + (in_sub >> 1)];
+        const int nibble = (in_sub & 1) ? ((int)(code_byte >> 4)) : ((int)(code_byte & 0x0F));
+        if ((nibble & 0x7) == 0) {
+            const float mag = (sel & 0x1) ? 2.5f : 5.0f;
+            return ((sel & 0x2) ? -mag : mag) * blk_scale;
+        }
+        const float val = grim_e2m1_val(nibble);
+        return ((nibble >> 3) & 1 ? -val : val) * blk_scale;
+    } else if (quant_format == 9) {  // WhiteCrow (u4 group-128 OSTQuant)
+        const long long grp = idx / 128;
+        const int in_grp = (int)(idx % 128);
+        const unsigned char* g = data + grp * 67;
+        const unsigned int sc_u32 =
+            (((unsigned int)g[64] | ((unsigned int)g[65] << 8)) << 16);
+        const int nib = (in_grp & 1) ? ((int)(g[in_grp >> 1] >> 4)) : ((int)(g[in_grp >> 1] & 0x0F));
+        return __uint_as_float(sc_u32) * ((float)(nib - (int)g[66]));
+    }
+    return 0.0f;
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void grim_qkv_attention_paged_quant(
+    const float* __restrict__ q,
+    const BlockTableEntry* __restrict__ block_tables,
+    const unsigned char* __restrict__ k_pages,
+    const unsigned char* __restrict__ v_pages,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int max_blocks,
+    int page_size,
+    int kv_seq_len,
+    int cache_offset,
+    float inv_sqrt_d,
+    int window_lo,
+    int quant_format,
+    float k_scale,
+    float v_scale)
+{
+    const int batch_idx = blockIdx.x;
+    const int h = blockIdx.y;
+
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int kv_head = h / q_per_kv;
+    const int q_offset = (batch_idx * num_heads + h) * head_dim;
+    const int abs_i = cache_offset;
+
+    const int tid = threadIdx.x;
+    const int wave_size = 32;
+    const int wave_id = tid / wave_size;
+    const int lane_id = tid % wave_size;
+    const int num_waves = (int)(blockDim.x / wave_size);
+
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8][256];
+
+    if (head_dim > 256) {
+        for (int chunk = 0; chunk < 8; ++chunk) {
+            const int d = lane_id + chunk * wave_size;
+            if (d < head_dim) out[q_offset + d] = nanf("");
+        }
+        return;
+    }
+
+    const int range_lo = window_lo > 0 ? window_lo : 0;
+    const int range_hi = (abs_i + 1 < kv_seq_len) ? (abs_i + 1) : kv_seq_len;
+    const int range_len = range_hi > range_lo ? range_hi - range_lo : 0;
+
+    const int base = range_len / num_waves;
+    const int rem = range_len % num_waves;
+    const int j_start = range_lo + wave_id * base + (wave_id < rem ? wave_id : rem);
+    const int j_end = j_start + base + (wave_id < rem ? 1 : 0);
+
+    float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float running_max = -1e30f;
+    float running_sum = 0.0f;
+
+    const long long page_stride = (long long)page_size * num_kv_heads * head_dim;
+    const BlockTableEntry* my_table = block_tables + batch_idx * max_blocks;
+
+    for (int j = j_start; j < j_end; ++j) {
+        const int page_idx = j / page_size;
+        const int page_offset = j % page_size;
+        if (page_idx >= max_blocks) continue;
+
+        const long long elem_offset =
+            (long long)my_table[page_idx].block_id * page_stride
+            + (long long)(page_offset * num_kv_heads + kv_head) * head_dim;
+
+        float score = 0.0f;
+        for (int dim = 0; dim < 256; ++dim) {
+            if (dim < head_dim) {
+                score += q[q_offset + dim]
+                    * grim_dequant_kv_element(k_pages, elem_offset + dim, quant_format, k_scale);
+            }
+        }
+        score *= inv_sqrt_d;
+
+        float w = expf(score - running_max);
+        if (score > running_max) {
+            const float scale = expf(running_max - score);
+            running_sum = running_sum * scale;
+            for (int chunk = 0; chunk < 8; ++chunk) {
+                out_acc[chunk] = out_acc[chunk] * scale;
+            }
+            running_max = score;
+            w = 1.0f;
+        }
+
+        for (int chunk = 0; chunk < 8; ++chunk) {
+            const int d = lane_id + chunk * wave_size;
+            if (d < head_dim) {
+                out_acc[chunk] += w
+                    * grim_dequant_kv_element(v_pages, elem_offset + d, quant_format, v_scale);
+            }
+        }
+        running_sum += w;
+    }
+
+    if (lane_id == 0) {
+        s_max[wave_id] = running_max;
+        s_sum[wave_id] = running_sum;
+    }
+    for (int chunk = 0; chunk < 8; ++chunk) {
+        const int d = lane_id + chunk * wave_size;
+        if (d < head_dim) s_acc[wave_id][d] = out_acc[chunk];
+        else if (d < 256) s_acc[wave_id][d] = 0.0f;
+    }
+    __syncthreads();
+
+    if (wave_id != 0) return;
+    for (int chunk = 0; chunk < 8; ++chunk) {
+        const int d = lane_id + chunk * wave_size;
+        if (d < head_dim) {
+            out[q_offset + d] = grim_merge_wave_partials(s_max, s_sum, s_acc, d, num_waves);
+        }
+    }
+}
 "#;
