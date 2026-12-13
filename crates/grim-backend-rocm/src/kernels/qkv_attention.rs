@@ -7250,6 +7250,75 @@ extern "C" __global__ void grim_qsa_kv_append(
     v_arena[dst_off] = v_src[i];
 }
 
+// QSA D2D indexer key append + block-completion pool + RMSNorm + partial NeoX RoPE.
+// Single block of 256 threads; supports idx_dim <= 256 (Qwen4 uses idx_dim = 128).
+// Pooled keys are rotated at their block's first token position `block_id * r` (HF `cos_groups[:, :, 0]`).
+extern "C" __global__ void grim_qsa_indexer_append_pool(
+    const float* __restrict__ k_new,    // [idx_dim]
+    float* __restrict__ k_tail,         // [r, idx_dim]
+    float* __restrict__ k_pooled,       // [max_blocks, idx_dim]
+    const float* __restrict__ k_norm_w, // [idx_dim] or nullptr
+    int pos,
+    int r,
+    int idx_dim,
+    int rotary_dim,
+    float rms_eps,
+    float rope_theta
+) {
+    const int tid = threadIdx.x;
+    const int slot = pos % r;
+    if (tid < idx_dim) {
+        k_tail[(long long)slot * idx_dim + tid] = k_new[tid];
+    }
+    __syncthreads();
+    if ((pos + 1) % r != 0) return;
+
+    __shared__ float s_vec[256];
+    __shared__ float s_sq[256];
+    float val = 0.0f;
+    if (tid < idx_dim) {
+        for (int t = 0; t < r; ++t) {
+            val += k_tail[(long long)t * idx_dim + tid];
+        }
+        val /= (float)r;
+        s_vec[tid] = val;
+        s_sq[tid] = val * val;
+    } else {
+        s_sq[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    if (k_norm_w != nullptr) {
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) s_sq[tid] += s_sq[tid + off];
+            __syncthreads();
+        }
+        float inv_rms = rsqrtf(s_sq[0] / (float)idx_dim + rms_eps);
+        if (tid < idx_dim) {
+            s_vec[tid] = s_vec[tid] * inv_rms * k_norm_w[tid];
+        }
+        __syncthreads();
+    }
+
+    const int block_id = pos / r;
+    const float blk_pos = (float)(block_id * r);
+    const int half = rotary_dim / 2;
+    if (tid < half) {
+        float freq = powf(rope_theta, -2.0f * (float)tid / (float)rotary_dim);
+        float angle = blk_pos * freq;
+        float c = cosf(angle);
+        float s = sinf(angle);
+        float x0 = s_vec[tid];
+        float x1 = s_vec[tid + half];
+        s_vec[tid] = x0 * c - x1 * s;
+        s_vec[tid + half] = x1 * c + x0 * s;
+    }
+    __syncthreads();
+    if (tid < idx_dim) {
+        k_pooled[(long long)block_id * idx_dim + tid] = s_vec[tid];
+    }
+}
+
 // QSA D2D block-level top-k matching HF `select_compression_indices`:
 //   - Only complete blocks `0..complete` compete for `block_budget = top_k / r`.
 //   - Deterministic tie-breaking: higher score first, lower block_id first.
@@ -12754,6 +12823,53 @@ pub fn launch_qsa_kv_append(
             crate::arg(&mut vap),
             crate::arg(&mut p),
             crate::arg(&mut st),
+        ],
+    )
+}
+
+/// QSA D2D indexer key append + block-completion pool + RMSNorm + NeoX RoPE launcher.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_qsa_indexer_append_pool(
+    dev: &crate::RocmDevice,
+    k_new: &crate::memory::storage::RocmStorage,
+    k_tail: &crate::memory::storage::RocmStorage,
+    k_pooled: &crate::memory::storage::RocmStorage,
+    k_norm_w: Option<&crate::memory::storage::RocmStorage>,
+    pos: usize,
+    r: usize,
+    idx_dim: usize,
+    rotary_dim: usize,
+    rms_eps: f32,
+    rope_theta: f32,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    let mut knp = k_new.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_new ptr".into()))?;
+    let mut ktp = k_tail.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_tail ptr".into()))?;
+    let mut kpp = k_pooled.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_pooled ptr".into()))?;
+    let mut nwp: u64 = match k_norm_w {
+        Some(w) => w.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_norm_w ptr".into()))?,
+        None => 0u64,
+    };
+    let mut p = pos as i32;
+    let mut rr = r as i32;
+    let mut dim = idx_dim as i32;
+    let mut rdim = rotary_dim as i32;
+    let mut eps = rms_eps;
+    let mut theta = rope_theta;
+    dev.launch_compute_kernel(
+        "grim_qsa_indexer_append_pool",
+        crate::HipDim3::new(1, 1, 1),
+        crate::HipDim3::new(256, 1, 1),
+        &mut [
+            crate::arg(&mut knp),
+            crate::arg(&mut ktp),
+            crate::arg(&mut kpp),
+            crate::arg(&mut nwp),
+            crate::arg(&mut p),
+            crate::arg(&mut rr),
+            crate::arg(&mut dim),
+            crate::arg(&mut rdim),
+            crate::arg(&mut eps),
+            crate::arg(&mut theta),
         ],
     )
 }

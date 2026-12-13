@@ -482,3 +482,83 @@ fn qsa_block_topk_matches_hf_reference() -> grim_core::error::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
+    if !grim_backend_rocm::gpu_test_enabled() {
+        return Ok(());
+    }
+    let dev = RocmDevice::try_new(0)?;
+    let r = 4usize;
+    let idx_dim = 128usize;
+    let rotary_dim = 64usize;
+    let eps = 1e-6f32;
+    let theta = 1e7f32;
+    let n_blocks = 3usize;
+    let n_tokens = n_blocks * r;
+
+    let norm_w: Vec<f32> = (0..idx_dim).map(|d| 0.5 + (d as f32) * 0.01).collect();
+    let norm_w_t = CoreTensorOps::from_cpu(&dev, &norm_w, &Shape::new(vec![idx_dim]), f32ty())?;
+    let k_tail = dev.zeros(&Shape::new(vec![r * idx_dim]), f32ty())?;
+    let k_pooled = dev.zeros(&Shape::new(vec![n_blocks * idx_dim]), f32ty())?;
+
+    let mut host_raw = Vec::with_capacity(n_tokens * idx_dim);
+    for pos in 0..n_tokens {
+        let k_new: Vec<f32> = (0..idx_dim)
+            .map(|d| (((pos * 31 + d * 17) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+        host_raw.extend_from_slice(&k_new);
+        let k_new_t = CoreTensorOps::from_cpu(&dev, &k_new, &Shape::new(vec![idx_dim]), f32ty())?;
+        grim_backend_rocm::kernels::qkv_attention::launch_qsa_indexer_append_pool(
+            &dev,
+            as_rocm(k_new_t.as_ref()).unwrap(),
+            as_rocm(k_tail.as_ref()).unwrap(),
+            as_rocm(k_pooled.as_ref()).unwrap(),
+            Some(as_rocm(norm_w_t.as_ref()).unwrap()),
+            pos,
+            r,
+            idx_dim,
+            rotary_dim,
+            eps,
+            theta,
+        )?;
+    }
+    dev.synchronize();
+    let got = k_pooled.to_cpu_vec_f32()?;
+
+    // Host reference: pool mean -> RMSNorm -> NeoX partial RoPE at block_id * r.
+    let mut want = vec![0.0f32; n_blocks * idx_dim];
+    for b in 0..n_blocks {
+        let mut v = vec![0.0f32; idx_dim];
+        for t in 0..r {
+            for d in 0..idx_dim {
+                v[d] += host_raw[(b * r + t) * idx_dim + d];
+            }
+        }
+        for d in 0..idx_dim {
+            v[d] /= r as f32;
+        }
+        let ss: f32 = v.iter().map(|x| x * x).sum::<f32>() / idx_dim as f32;
+        let inv = 1.0f32 / (ss + eps).sqrt();
+        for d in 0..idx_dim {
+            v[d] = v[d] * inv * norm_w[d];
+        }
+        let half = rotary_dim / 2;
+        let blk_pos = (b * r) as f32;
+        for d in 0..half {
+            let freq = theta.powf(-2.0 * d as f32 / rotary_dim as f32);
+            let ang = blk_pos * freq;
+            let (s, c) = ang.sin_cos();
+            let x0 = v[d];
+            let x1 = v[d + half];
+            v[d] = x0 * c - x1 * s;
+            v[d + half] = x1 * c + x0 * s;
+        }
+        want[b * idx_dim..(b + 1) * idx_dim].copy_from_slice(&v);
+    }
+
+    let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("[qsa-indexer-pool] 3 blocks x 128 dim: worst |diff| = {worst:.3e}");
+    assert!(worst < 1e-5, "qsa_indexer_append_pool worst diff {worst:.3e} >= 1e-5");
+    Ok(())
+}
