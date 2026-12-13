@@ -65,6 +65,7 @@ impl UniqueId {
 }
 
 /// RAII wrapper for an NCCL communicator.
+#[derive(Debug)]
 pub struct CudaComm {
     comm: NcclComm,
 }
@@ -335,7 +336,10 @@ struct NcclBindings {
 static NCCL_BINDINGS: Mutex<Option<Arc<NcclBindings>>> = Mutex::new(None);
 
 impl NcclBindings {
-    #[allow(unused_mut)]
+    // The local bindings mirror the C symbol names (`ncclGetUniqueId`, ...) so
+    // the loader lines up one-to-one with the header; the struct-level allow
+    // does not cover locals inside this function.
+    #[allow(non_snake_case, unused_mut)]
     fn get() -> Result<Arc<Self>> {
         let mut guard = NCCL_BINDINGS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(bindings) = guard.as_ref() {

@@ -84,6 +84,7 @@ impl HostStagingRing {
 }
 
 /// Parallel communicator managing collective operations across CUDA GPUs.
+#[derive(Debug)]
 pub struct ParallelCommunicator {
     pub topology: ParallelTopology,
     pub backend: CommBackendType,
@@ -120,6 +121,16 @@ impl ParallelCommunicator {
             staging_ring: None,
             nccl_comm: Some(nccl_comm),
         })
+    }
+
+    /// The NCCL communicator backing this group, if it was built on NCCL.
+    pub fn nccl_comm(&self) -> Option<Arc<CudaComm>> {
+        self.nccl_comm.clone()
+    }
+
+    /// The shared host-staging ring, if this group exchanges through host memory.
+    pub fn staging_ring(&self) -> Option<Arc<HostStagingRing>> {
+        self.staging_ring.clone()
     }
 
     pub fn all_reduce_sum_f32(&self, buf: &mut [f32]) -> Result<()> {

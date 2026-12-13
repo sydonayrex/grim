@@ -2,6 +2,7 @@
 
 mod attention_parity_tests;
 mod autograd_parity_tests;
+mod collective_tests;
 mod common;
 mod device_basics_tests;
 mod moe_dispatch_tests;

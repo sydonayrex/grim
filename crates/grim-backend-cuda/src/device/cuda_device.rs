@@ -26,6 +26,7 @@ use crate::device::handles::{
     cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::device::parallel_comm::ParallelCommunicator;
 use crate::graph_capture::GraphCaptureManager;
 use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
@@ -71,9 +72,12 @@ pub struct CudaDevice {
     /// Named graph capture sessions and their instantiated graphs, shared
     /// across clones of the pooled device.
     pub(crate) graph_capture: Arc<GraphCaptureManager>,
+    /// Tensor-parallel communicator attached after construction
+    /// (`set_parallel_comm`), shared across clones of the pooled device.
+    pub(crate) parallel_comm: Arc<Mutex<Option<Arc<ParallelCommunicator>>>>,
 }
 
-// SAFETY: `CudaDevice` contains `usize`, `CudaCaps`, `CudaAutotuner` (Mutex-guarded HashMap), `Arc<Mutex<Option<CublasHandle>>>`, `Arc<OwnedStream>` and `Arc<GraphCaptureManager>`.
+// SAFETY: `CudaDevice` contains `usize`, `CudaCaps`, `CudaAutotuner` (Mutex-guarded HashMap), `Arc<Mutex<Option<CublasHandle>>>`, `Arc<OwnedStream>`, `Arc<GraphCaptureManager>` and `Arc<Mutex<Option<Arc<ParallelCommunicator>>>>`.
 // All fields are `Send + Sync` by construction; the CUDA driver serializes concurrent use.
 unsafe impl Send for CudaDevice {}
 unsafe impl Sync for CudaDevice {}
@@ -186,6 +190,7 @@ impl CudaDevice {
             cublas_handle: Arc::new(Mutex::new(cublas_handle)),
             stream,
             graph_capture: Arc::new(GraphCaptureManager::default()),
+            parallel_comm: Arc::new(Mutex::new(None)),
         };
         pool.insert(ordinal, dev.clone());
         Ok(dev)
@@ -225,6 +230,7 @@ impl CudaDevice {
             cublas_handle: Arc::new(Mutex::new(None)),
             stream: Arc::new(OwnedStream(raw_stream)),
             graph_capture: Arc::new(GraphCaptureManager::default()),
+            parallel_comm: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -332,6 +338,21 @@ impl CudaDevice {
     /// this device is issued on.
     pub(crate) fn stream(&self) -> CUstream {
         self.stream.0
+    }
+
+    /// Attaches (or clears) the tensor-parallel communicator used by
+    /// `CollectiveOps::all_reduce` and `CollectiveOps::comm_fuse_reduce`.
+    /// The slot is shared across clones of the pooled device.
+    pub fn set_parallel_comm(&self, comm: Option<Arc<ParallelCommunicator>>) {
+        *self.parallel_comm.lock().unwrap_or_else(|e| e.into_inner()) = comm;
+    }
+
+    /// Returns the attached tensor-parallel communicator, if any.
+    pub fn parallel_comm(&self) -> Option<Arc<ParallelCommunicator>> {
+        self.parallel_comm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Rejects non-F32 input early; all kernels are float* and would silently miscompute on F16/BF16.
