@@ -865,3 +865,147 @@ the captured kernels' reduction order.
 Configurations proven today:
 - eager + master rowwise: depth-2 soak `runs=4 divergences=0` (LOSSLESS).
 - production graph: `runs=4 divergences=4`, reference margins 0.21-0.36 (near-tie class).
+
+### 2026-12-12: KV arena comparison at the isolated window - history exact, difference is kernel-variant
+
+Layer-3 KV arena prefixes (first 64 KiB), isolated M=3 window at pos 22 vs the eager M=1
+step at the same position: K differs first at byte 26496 = row 23, V at 14720 = row 23
+(K row 1152 B, V row 640 B). Row 23 is the FIRST DRAFT row, so every row the base token
+attends - the whole history 0..22 plus the base's own row - is byte-identical.
+
+Therefore the attention output difference (1.14e-2 pre-gate) is NOT KV history drift and
+NOT the projections (q_rope 2.6e-6, k_rope 7.7e-7, v 0). The eager arm and the graph arm
+serve this layer through different attention variants at M=3; the graph's K8V4 split-K
+launch is the one proven row-bitwise by its kernel gate, so the eager M=3 path is the one
+that deviates from its own M=1 kernel. That matters for the soak only in that the
+reference arm's M=1 rows are exact either way.
+
+### 2026-12-12: eager vs graph attention are different kernels; aligning them is not a one-liner
+
+`shared_attention::fused_or_scalar_attention_k8v4_arena_device` (the eager M-row
+arm) calls `qkv_attention_k8v4`, which for short windows launches
+`grim_qkv_attention_k8v4_decode_v2` - NOT the `grim_qkv_attention_dev_k8v4_gqa_splitk`
+the decode graph runs. So an eager-vs-graph M=3 attention diff compares two
+implementations, which is why the pre-gate output differed (1.14e-2) with identical
+KV (rows 0-22 byte-identical) and rounding-level q/k/v.
+
+Aligning the eager entry to the split-K launcher was implemented and faults on first
+use from that entry (GPU coredump) - the graph calls it with device scalars and
+graph-owned buffers, so the eager wiring needs its own launch setup. It is now
+opt-in (`GRIM_K8V4_SPLITK_EAGER=1`, faults) and the default is the previous eager
+kernel; the depth-2 graph soak is unchanged at 4/4.
+
+### 2026-12-12: the graph FFN rowwise arms live in Qwen35Block, and are blocked on act staging
+
+An earlier "FFN rowwise measured no change" was vacuous: it was implemented in `impl
+LlamaBlock`, which never runs for Qwen35. The real Qwen35 FFN graph path is in
+`impl Qwen35Block` (~5128-5470). Porting the per-row arms there makes the M=2 graph
+decline to capture:
+
+`linear_decode[ffn.gate @ layer 0]: tensor shape mismatch: expected [1, 5120], got [1, 17408] (act [1, 17408], weight [17408, 5120], out [1, 17408])`
+
+The shared Q8_1 staging buffer is sized for the widest activation, but each per-row
+linear requires a staging view of exactly its own `[rows, k]`. Fix path: give the rowwise
+FFN its own correctly-shaped staging buffers (per k), or slice the shared one. Until
+then the arms are behind `GRIM_FFN_ROWWISE=1` (off) and the graph soak is at its
+baseline 4/4.
+
+### 2026-12-12 (later): exact-shape FFN row scratch; the arm still computes wrong values
+
+`FfnRowScratch` (per layer: `[1,hidden]` in, `[1,inter]` out, `[1,inter]` in, `[1,hidden]`
+out, and `[1,k]` Q8_1 staging for k=hidden/inter) removed the shape-mismatch decline: the
+gate/up/down row emissions now capture. But with `GRIM_FFN_ROWWISE=1` the soak flips on the
+VERY FIRST window (token 1, margins 0.84/0.37) on every run, i.e. the per-row FFN values are
+wrong, not merely non-bitwise. Bypassing the fused silu+q81 staging branch (it leaves
+`activated_buf` stale, which the rowwise down reads) did not change that, so the defect is
+elsewhere in the row path (candidate: the residual-2 fusion reading `norm_buf` rows that the
+rowwise down writes).
+
+The eager rowwise FFN IS correct (`GRIM_KDA_STEP_WINDOW=1` soak is lossless), so the graph
+arm has to be made to match it. The arm stays behind `GRIM_FFN_ROWWISE=1` (off) and the graph
+soak is at its baseline.
+
+### 2026-12-13: exact flow trace - the verify (batch=3) never runs the FFN launch body
+
+Branch markers at the Qwen35Block FFN entry, the silu chain, the plain gate/up arm and
+the slot-19 gate, attributed by batch:
+
+- entry trace: fires at batch=1 AND batch=3 for every layer;
+- silu chain / dump gate / plain gate-up arm: **128 lines each, ALL `batch=1 rw=false`** -
+  the batch=3 executions reach the FFN entry and then never execute the silu or the
+  projections before it.
+
+So the per-row FFN arm added at that site cannot affect the verify pass, and every
+"rowwise FFN measured no change" result is explained: the verify's FFN is computed by a
+different execution path (the multi-row/capture path), not the launch body around
+qwen35.rs 5128-5392. The next step is to trace WHERE the batch=3 FFN work is issued -
+the entry is reached, so the enclosing block must dispatch it elsewhere (IR walk vs
+capture emitter), which is a control-flow map of `forward_graph_with_hadamard_and_loras`
+rather than more value debugging.
+
+### 2026-12-13: the rowwise FFN value bug was a stale `activated_buf`
+
+Brace-nesting map of the Qwen35Block FFN: the silu-mul lives INSIDE the plain
+gate/up arm (nested in the `fused_residual_ffn`/projection elses), while the down
+projection is a sibling that always runs. So with `GRIM_FFN_ROWWISE=1` the rowwise
+gate/up wrote `gate_buf`/`up_buf` rows, no silu-mul ran, and the rowwise down
+consumed the PREVIOUS step's activations - the first-window token flips.
+
+Arm markers attribute it exactly: `T-arm-rowwise` 128x at batch=3,
+`T-arm-fused-silu` never; the silu-chain/dump-gate markers are inside the plain
+arm, which is why they showed only at batch=1.
+
+Fix: the rowwise arm applies `silu_mul_into` itself. Measured after the fix:
+- depth 2: 4/4 divergences -> 2/4 (remaining two both at pos 23, margin 0.208)
+- depth 1: 0/4 (unchanged)
+- with the master rowwise switch too: same 2/4
+
+The arm stays behind `GRIM_FFN_ROWWISE=1` until the last two are understood.
+
+### 2026-12-13: M=1 verify path - position mirror fixed, row 0 still differs from eager
+
+After the session-position fix (the M=1 arm advanced the graph cursor but not the session
+mirror, so the next draft was one position ahead of the trunk - the Am-1 guard error), the
+M=1 verify path runs. Probed at the first window (pos 8, ocean prompt):
+
+`m1logits_p000008.bin` vs eager `logits_s1_r0_p000008.bin`: max |diff| 3.67e-1
+(rel 1.8e-2), top-1 agrees (248068). So the base row of the M=1 graph replay is not the
+eager M=1 row either - same class as the M=3 window residual, not a token/KV-length mixup.
+
+Configurations today: eager+rowwise lossless (0/4); graph window 2/4 (FFN rowwise);
+graph M=1 verify 4/4 before the fix, position error after.
+
+### 2026-12-13: M=1 verify path - KV bytes exact, KV LENGTH lags the trunk
+
+Probe after the base replay of each M=1 verify window (`layer_totals[3]`, the scalar the
+attention reads):
+
+| base_pos | layer_totals[3] | expected | lag |
+|---|---|---|---|
+| 8 | 9 | 9 | 0 |
+| 10 | 11 | 11 | 0 |
+| 12 | 12 | 13 | 1 |
+| 14 | 13 | 15 | 2 |
+| 16 | 15 | 17 | 2 |
+
+The arena BYTES at pos 8 are byte-identical to eager (0/65536 for K and V), so the seeding
+is correct and the drift is the length scalar: accepted rows are not reflected in
+`layer_totals`, so attention reads a shorter KV than the trunk frontier. That is the
+mechanism behind the M=1 verify base-row drift (m1logits rel 1.8e-2 at pos 8). Next: find
+where the M=1 arm should advance `layer_totals` (the commit path does it for M=2 via
+`write_layer_totals`).
+
+### 2026-12-13 (later): M=1 verify path - position fix landed, row 0 still wrong
+
+- Session-mirror fix (`advance_pos(1 + accepted_count)` in the M=1 arm) plus extending
+  the d=0 bypass clamp to `m1_verify_enabled()`: the Am-1 guard error is gone and the path
+  runs. The d=0 bypass was the suspected extra advance: `plain_step_after_draft_disable`
+  only serves through `graph_m2`, so under M=1 verify it eagerly forwards (session
+  advances, graph cursor does not).
+- Still 4/4 at the FIRST window against the 4-run reference (e.g. run 2: ref 248068 vs
+  760, margin 0.84). At pos 8 the KV bytes are byte-identical to eager and the KV length
+  is correct (9), and the row-0 logits differ by rel 1.8e-2 - so the remaining difference
+  is in the M=1 graph's captured kernel path (kernel selection at replay), not seeding,
+  not KV length at that position.
+- Open: name the captured kernel in the M=1 graph whose replay differs from eager at
+  seq_len=1 (candidates: attention launch variant, Q8_1 dequant arm, norm/quant fusion).

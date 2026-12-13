@@ -106,7 +106,20 @@ pub const KV_ARENA_BITS_K8V4: u32 = 84;
 /// Order is fixed by the writer in `decode_graph.rs` (forward_graph_...):
 /// 0 norm out, 1 q pre-norm, 2 q post-qk-norm, 3 q post-rope, 4 k post-qk-norm,
 /// 5 k post-rope, 6 v projection, 7 attention out (pre gate), 8 wo out.
-pub const M2_DUMP_SLOTS: usize = 20;
+pub const M2_DUMP_SLOTS: usize = 22;
+
+/// Per-row FFN scratch for the rowwise M-row verify: every buffer has the
+/// EXACT shape of one linear, because the linear launcher validates
+/// `input`, staging act and out against `[rows, k]` / `[rows, n]`.
+#[derive(Debug)]
+pub struct FfnRowScratch {
+    pub in_h: RocmStorage,  // [1, hidden]        gate/up input
+    pub out_i: RocmStorage, // [1, intermediate]  gate/up output
+    pub in_i: RocmStorage,  // [1, intermediate]  down input
+    pub out_h: RocmStorage, // [1, hidden]        down output
+    pub act_h: RocmStorage, // [1, hidden]        Q8_1 staging for k=hidden
+    pub act_i: RocmStorage, // [1, intermediate]  Q8_1 staging for k=intermediate
+}
 
 /// Spec §Phase 1: owns all decode intermediates at fixed addresses.
 /// Allocated once at model load, never freed until unload.
@@ -176,6 +189,14 @@ pub struct DecodeGraphBuffers {
     /// reduction order is not the M=1 kernel's.
     pub ffn_in_scratch: Vec<RocmStorage>,
     pub ffn_out_scratch: Vec<RocmStorage>,
+    /// Exact-shape per-row FFN scratch (see [`FfnRowScratch`]).
+    pub ffn_row: Vec<FfnRowScratch>,
+    /// Per-row attention q/k/v scratch with EXACT widths (`[1, n_q]`,
+    /// `[1, max(n_k, n_v)]`): the M-row verify otherwise runs wq/wk/wv as
+    /// batched GEMMs whose reduction order is not the M=1 GEMV's (first
+    /// divergent layer at the first window is the attention layer).
+    pub attn_q_row: Vec<RocmStorage>,
+    pub attn_kv_row: Vec<RocmStorage>,
     pub up_buf: Vec<RocmStorage>,        // [batch, intermediate_size]
     pub activated_buf: Vec<RocmStorage>, // [batch, intermediate_size]
     /// Per-layer [batch, hidden] staging for norm outputs and GEMM results that
@@ -978,6 +999,9 @@ impl DecodeGraphBuffers {
         let mut q_gate_buf = Vec::with_capacity(num_layers);
         let mut gate_up_buf = Vec::with_capacity(num_layers);
         let mut gate_buf = Vec::with_capacity(num_layers);
+        let mut ffn_row: Vec<FfnRowScratch> = Vec::with_capacity(num_layers);
+        let mut attn_q_row = Vec::with_capacity(num_layers);
+        let mut attn_kv_row = Vec::with_capacity(num_layers);
         let mut ffn_in_scratch = Vec::with_capacity(num_layers);
         let mut ffn_out_scratch = Vec::with_capacity(num_layers);
         let mut up_buf = Vec::with_capacity(num_layers);
@@ -1685,6 +1709,58 @@ impl DecodeGraphBuffers {
                 &l_dev.allocator,
                 l_dev.ordinal,
             )?);
+            attn_q_row.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, nqk]),
+                dt.clone(),
+                &l_dev.allocator,
+                l_dev.ordinal,
+            )?);
+            attn_kv_row.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, nkk.max(nvk)]),
+                dt.clone(),
+                &l_dev.allocator,
+                l_dev.ordinal,
+            )?);
+            ffn_row.push(FfnRowScratch {
+                in_h: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, hidden_size.max(1)]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                out_i: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, intermediate_size.max(1)]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                in_i: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, intermediate_size.max(1)]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                out_h: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, hidden_size.max(1)]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                // Staging must match the shared `act` buffer's contract: U8
+                // raw Q8_1 bytes, (k/32)*36 per row.
+                act_h: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![(hidden_size.max(32) / 32) * 36]),
+                    q81_dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                act_i: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![(intermediate_size.max(32) / 32) * 36]),
+                    q81_dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+            });
             push_all(
                 &*l_dev,
                 &dt,
@@ -1768,6 +1844,9 @@ impl DecodeGraphBuffers {
             gate_up_buf,
             gate_buf,
             ffn_in_scratch,
+            ffn_row,
+            attn_q_row,
+            attn_kv_row,
             ffn_out_scratch,
             up_buf,
             activated_buf,
@@ -3860,6 +3939,18 @@ impl DecodeGraph {
     fn publish_task_graph(&mut self) {
         if let Some(b) = self.emitter.take() {
             let ir = b.finish();
+            if let Some(path) = std::env::var_os("GRIM_TASK_GRAPH_DUMP") {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::File::create(&path) {
+                    for (i, n) in ir.nodes.iter().enumerate() {
+                        let _ = writeln!(
+                            f,
+                            "{i:04} {:?} params={:?} dev={} n_args={}",
+                            n.opcode, n.params, n.device, n.n_args
+                        );
+                    }
+                }
+            }
             // The ring is an EXECUTION choice, not an emission side effect.
             // `GRIM_EMIT_TASK_GRAPH=1` only asks capture to publish the IR for
             // inspection; building the ring here unconditionally made that debug

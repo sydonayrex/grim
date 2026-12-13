@@ -16053,7 +16053,16 @@ fn get_or_alloc_splitk_scratch(
     head_dim: u32,
 ) -> Result<Option<(u64, u64, u64)>, crate::Error> {
     const SPLIT_K: usize = 64;
-    let alloc_h = 8usize * (num_heads as usize); // rows: max seq_len covered by the splitk gates
+    // Rows the split-K scratch must cover. Fixed at 8 it silently overflowed
+    // the partial-slot index (`split_id * total_h + g_h`) once a launch ran more
+    // rows - a 14-token prefill faulted on the next agent's VA. The pool
+    // re-checks `cap` per call, so raising this reallocates at most once.
+    let max_q_rows: usize = std::env::var("GRIM_SPLITK_MAX_Q_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+        .max(8);
+    let alloc_h = max_q_rows * (num_heads as usize); // rows: max seq_len covered
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
     let alloc_dev = |bytes: usize| -> Result<u64, crate::Error> {
@@ -16120,7 +16129,16 @@ pub fn prewarm_splitk_scratch_ordinal(
     // small and split-K silently falls back to serial inside capture. This was
     // 8 while the eager Q8_1 launcher used 64.
     const SPLIT_K: usize = 64;
-    let alloc_h = 8usize * (num_heads as usize); // rows: max seq_len covered by the splitk gates
+    // Rows the split-K scratch must cover. Fixed at 8 it silently overflowed
+    // the partial-slot index (`split_id * total_h + g_h`) once a launch ran more
+    // rows - a 14-token prefill faulted on the next agent's VA. The pool
+    // re-checks `cap` per call, so raising this reallocates at most once.
+    let max_q_rows: usize = std::env::var("GRIM_SPLITK_MAX_Q_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+        .max(8);
+    let alloc_h = max_q_rows * (num_heads as usize); // rows: max seq_len covered
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
     let map = SPLITK_SCRATCH_POOL

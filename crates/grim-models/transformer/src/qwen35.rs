@@ -2106,6 +2106,21 @@ impl Qwen35Block {
         } else {
             branch_tensor
         };
+        if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+            let base = cache.current_pos;
+            if let Ok(r) = grim_backend_rocm::device::util::as_rocm(proj_out.storage().as_ref()) {
+                if let Device::Rocm(ord) = proj_out.device() {
+                    grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                }
+                if let Ok(b) = r.copy_to_host() {
+                    let _ = std::fs::write(
+                        format!("{dir}/proj_e{:02}_s{seq_len}_p{base:06}.bin", self.layer_idx),
+                        &b,
+                    );
+                }
+            }
+        }
 
         if let Some(tp) = t_proj0 {
             sync_if(true, &device);
@@ -2516,6 +2531,21 @@ impl Qwen35Block {
             }
         }
 
+        if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+            let base = cache.current_pos;
+            if let Ok(r) = grim_backend_rocm::device::util::as_rocm(ffn_out.storage().as_ref()) {
+                if let Device::Rocm(ord) = ffn_out.device() {
+                    grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                }
+                if let Ok(b) = r.copy_to_host() {
+                    let _ = std::fs::write(
+                        format!("{dir}/down_e{:02}_s{seq_len}_p{base:06}.bin", self.layer_idx),
+                        &b,
+                    );
+                }
+            }
+        }
         // Residual 2
         let out = grim_nn::modules::add_on_device(&h, &ffn_out)?;
         // KDA-STEP-PROBE: block-output fingerprint + device at the first
@@ -7307,7 +7337,7 @@ fn gated_delta_net_forward_d2d(
     };
 
     // Post-step decode dumps (device, synchronized): ssm state, ring, branch.
-    if seq_len == 1 || seq_len == 2 {
+    if seq_len <= 3 {
         static PROBED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let probe_on = std::env::var("GRIM_KDA_STEP_PROBE").as_deref() == Ok("1")
             && blk.layer_idx == kda_probe_prefill_layer();
@@ -7317,10 +7347,14 @@ fn gated_delta_net_forward_d2d(
             None
         } else if seq_len == 1 {
             let n = PROBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n > 1 {
+            if n > 2 {
                 None
             } else {
-                Some(if n == 0 { "dec" } else { "dec2" })
+                Some(match n {
+                    0 => "dec",
+                    1 => "dec2",
+                    _ => "dec3",
+                })
             }
         } else {
             Some("win")
