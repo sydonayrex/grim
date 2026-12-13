@@ -67,6 +67,25 @@ fn maybe_attach_qwen35_loop_adapter(model: &mut Qwen35) -> Result<()> {
     Ok(())
 }
 
+/// Wraps the trunk in the Qwen4 MTP draft provider when `GRIM_FLASH_MTP` is set.
+///
+/// The provider owns the trunk and implements `CausalLm + MtpDepthProvider`, so
+/// `run.rs` can hand it to the speculative adapter. An explicitly requested
+/// draft must not degrade into a silent no-op: a load failure is an error.
+fn maybe_wrap_qwen4_mtp(
+    model: Qwen38FlashNext,
+    ws: &WeightSource<'_>,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    if !grim_models_transformer::native_mtp::flash_mtp_enabled() {
+        return Ok(Box::new(model));
+    }
+    let base = std::sync::Arc::new(model);
+    let cfg = base.cfg.clone();
+    let draft = grim_models_transformer::qwen4_mtp::Qwen4MtpProvider::load(ws, &cfg, tp, base)?;
+    Ok(Box::new(draft))
+}
+
 /// Load and attach a `grim-loops` adapter to `Qwen38FlashNext` when `GRIM_LOOP_ADAPTER` is set.
 fn maybe_attach_qwen38_flash_next_loop_adapter(model: &mut Qwen38FlashNext) -> Result<()> {
     let Ok(path) = std::env::var("GRIM_LOOP_ADAPTER") else {
@@ -4214,6 +4233,11 @@ fn load_model_with_providers(
             let eps = qwen38_cfg.rms_norm_eps;
             let n_layers = qwen38_cfg.num_layers;
             let mut m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
+            // The Qwen4 MTP draft (GRIM_FLASH_MTP) owns the trunk; it takes
+            // precedence over the older MTP-HC wrapper below.
+            if grim_models_transformer::native_mtp::flash_mtp_enabled() {
+                return maybe_wrap_qwen4_mtp(m, &ws, tp);
+            }
             // Optional vision tower: it lives in a separate mmproj GGUF, so it
             // is attached only when asked for (`GRIM_MMPROJ=<path>`, or `auto`
             // for the sibling file).
