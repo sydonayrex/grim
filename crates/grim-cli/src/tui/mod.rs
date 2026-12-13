@@ -4125,6 +4125,8 @@ pub async fn cmd_tui(
         app.inject_memory();
     }
     let mut scheduler = RenderScheduler::new();
+    // Warn once (to the log) if the terminal reports a zero-sized area.
+    let mut warned_zero_area = false;
     // Initial frame should render immediately.
     scheduler.request_render();
     loop {
@@ -4196,9 +4198,21 @@ pub async fn cmd_tui(
             }
         }
         if scheduler.should_render() {
-            app.frame_count = app.frame_count.wrapping_add(1);
-            term.draw(|f| ui(f, &app))
-                .map_err(|e| Error::Config(format!("render failed: {e}")))?;
+            // A PTY without a window size reports 0x0; ratatui would draw into
+            // an empty buffer and the screen stays blank with no explanation.
+            let size = term.size().unwrap_or_default();
+            if size.width == 0 || size.height == 0 {
+                if !warned_zero_area {
+                    warned_zero_area = true;
+                    eprintln!(
+                        "[grim-tui] terminal area is 0x0; set a window size (e.g. stty rows 40 cols 120)"
+                    );
+                }
+            } else {
+                app.frame_count = app.frame_count.wrapping_add(1);
+                term.draw(|f| ui(f, &app))
+                    .map_err(|e| Error::Config(format!("render failed: {e}")))?;
+            }
         }
         if app.should_quit {
             break;
