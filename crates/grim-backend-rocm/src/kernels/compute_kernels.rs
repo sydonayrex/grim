@@ -2547,7 +2547,12 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
     const float* dt_bias, const float* ssm_a,
     float* S, float* acc,
     int idx, int num_v, int num_k, int head_dim, float eps,
-    float* S_out = nullptr
+    float* S_out = nullptr,
+    // Optional per-row window rows for the off-graph commit plane
+    // (grim_gdn_commit_ssm_n): normalised k [num_k, head_dim], raw silu(v)
+    // [num_v, head_dim], decay [num_v], beta [num_v]. Null = not recorded.
+    float* nk_out = nullptr, float* v_out = nullptr,
+    float* decay_out = nullptr, float* beta_out = nullptr
 ) {
     int h = idx / head_dim;
     int j = idx - h * head_dim;
@@ -2566,6 +2571,9 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
     float gate = kda_softplus_dev(alpha[h] + dt_bias[h]) * ssm_a[h];
     float beta_val = 1.0f / (1.0f + expf(-beta[h]));
     float decay = expf(gate);
+    if (decay_out && j == 0) decay_out[h] = decay;
+    if (beta_out && j == 0) beta_out[h] = beta_val;
+    if (v_out) v_out[h * head_dim + j] = kda_silu_dev(v_raw[j]);
 
     // build_gdn_l2_norm on both k and q, per head.
     //
@@ -2651,6 +2659,12 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
         const float nq1 = (qden > 0.0f) ? q1 / qden : q1;
         const float nq2 = (qden > 0.0f) ? q2 / qden : q2;
         const float nq3 = (qden > 0.0f) ? q3 / qden : q3;
+        if (nk_out && j == 0 && h < num_k) {
+            nk_out[h * head_dim + i] = nk0;
+            nk_out[h * head_dim + i + 1] = nk1;
+            nk_out[h * head_dim + i + 2] = nk2;
+            nk_out[h * head_dim + i + 3] = nk3;
+        }
         const float s0 = decay * s_row[i] + nk0 * delta;
         const float s1 = decay * s_row[i + 1] + nk1 * delta;
         const float s2 = decay * s_row[i + 2] + nk2 * delta;
@@ -2668,6 +2682,7 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
         float kk = (kden > 0.0f) ? kda_silu_dev(k_raw[i]) / kden : kda_silu_dev(k_raw[i]);
         float qq = (qden > 0.0f) ? kda_silu_dev(q_raw[i]) / qden : kda_silu_dev(q_raw[i]);
         float s = decay * s_row[i] + kk * delta;
+        if (nk_out && j == 0 && h < num_k) nk_out[h * head_dim + i] = kk;
         s_row_out[i] = s;
         a += qq * s;
     }
@@ -2683,13 +2698,14 @@ extern "C" __global__ void grim_kda_gated_delta_rule_batched(
     const float* conv_out, const float* alpha, const float* beta,
     const float* dt_bias, const float* ssm_a,
     float* S, float* acc,
-    int num_v, int num_k, int head_dim, float eps
+    int num_v, int num_k, int head_dim, float eps,
+    float* nk_out, float* v_out, float* decay_out, float* beta_out
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= num_v * head_dim) return;
     kda_delta_rule_batched_dev(
         conv_out, alpha, beta, dt_bias, ssm_a, S, acc,
-        idx, num_v, num_k, head_dim, eps
+        idx, num_v, num_k, head_dim, eps, nullptr, nk_out, v_out, decay_out, beta_out
     );
 }
 
@@ -3025,7 +3041,8 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v2(
     const float* z_seq,
     float* S,
     float* out_seq,
-    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z)
+    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z,
+    float* nk_win, float* v_win, float* decay_win, float* beta_win)
 {
     const int h = blockIdx.x;
     const int j = threadIdx.x;
@@ -3065,6 +3082,12 @@ extern "C" __global__ void grim_kda_gated_delta_rule_scan_v2(
         s_nk[j] = (kden > 0.0f) ? kk / kden : kk;
         s_nq[j] = (qden > 0.0f) ? qq / qden : qq;
         s_vv[j] = vv;
+        // Commit-plane rows, same convention as kda_delta_rule_batched_dev:
+        // normalised k, silu(v), decay and beta per head.
+        if (nk_win && h < num_k) nk_win[(long long)t * num_k * head_dim + h * head_dim + j] = s_nk[j];
+        if (v_win) v_win[(long long)t * num_v * head_dim + h * head_dim + j] = s_vv[j];
+        if (decay_win && j == 0) decay_win[(long long)t * num_v + h] = decay;
+        if (beta_win && j == 0) beta_win[(long long)t * num_v + h] = beta_val;
         __syncthreads();
 
         float pred = 0.0f;
@@ -3285,14 +3308,37 @@ extern "C" __global__ void grim_gdn_commit_ssm_n(
         const float vv = v_win[((long long)t * num_v + h) * 128 + j];
         const float dec = decay_win[(long long)t * num_v + h];
         const float b = beta_win[(long long)t * num_v + h];
+        // 4-WIDE UNROLL, SAME ORDER as kda_delta_rule_batched_dev: the scan and
+        // this commit must round identically or the replayed state drifts by
+        // ulps (measured 3.7e-9 with the old loop shapes).
         float pred = 0.0f;
-        #pragma unroll 8
-        for (int i = 0; i < 128; ++i) {
+        int i = 0;
+        for (; i + 3 < 128; i += 4) {
+            const float s0 = dec * s_reg[i];
+            const float s1 = dec * s_reg[i + 1];
+            const float s2 = dec * s_reg[i + 2];
+            const float s3 = dec * s_reg[i + 3];
+            pred += nk_t[i] * s0;
+            pred += nk_t[i + 1] * s1;
+            pred += nk_t[i + 2] * s2;
+            pred += nk_t[i + 3] * s3;
+        }
+        for (; i < 128; ++i) {
             pred += nk_t[i] * (dec * s_reg[i]);
         }
         const float delta = b * (vv - pred);
-        #pragma unroll 8
-        for (int i = 0; i < 128; ++i) {
+        i = 0;
+        for (; i + 3 < 128; i += 4) {
+            const float s0 = dec * s_reg[i] + nk_t[i] * delta;
+            const float s1 = dec * s_reg[i + 1] + nk_t[i + 1] * delta;
+            const float s2 = dec * s_reg[i + 2] + nk_t[i + 2] * delta;
+            const float s3 = dec * s_reg[i + 3] + nk_t[i + 3] * delta;
+            s_reg[i] = s0;
+            s_reg[i + 1] = s1;
+            s_reg[i + 2] = s2;
+            s_reg[i + 3] = s3;
+        }
+        for (; i < 128; ++i) {
             s_reg[i] = dec * s_reg[i] + nk_t[i] * delta;
         }
     }
@@ -4701,7 +4747,12 @@ extern "C" __global__ void grim_kda_step_window(
     float* __restrict__ S,
     float* __restrict__ acc,
     float* __restrict__ out_seq,
-    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z
+    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z,
+    // Optional per-row commit-plane rows (null = not recorded).
+    float* __restrict__ nk_win,
+    float* __restrict__ v_win,
+    float* __restrict__ decay_win,
+    float* __restrict__ beta_win
 )
 {
     const int h = blockIdx.x;
@@ -4717,7 +4768,12 @@ extern "C" __global__ void grim_kda_step_window(
             alpha_seq + (long long)t * num_v,
             beta_seq + (long long)t * num_v,
             dt_bias, ssm_a, S, acc,
-            idx, num_v, num_k, head_dim, eps);
+            idx, num_v, num_k, head_dim, eps,
+            nullptr,
+            nk_win ? nk_win + (long long)t * num_k * head_dim : nullptr,
+            v_win ? v_win + (long long)t * num_v * head_dim : nullptr,
+            decay_win ? decay_win + (long long)t * num_v : nullptr,
+            beta_win ? beta_win + (long long)t * num_v : nullptr);
         __syncthreads();
         if (j == 0) {
             kda_head_norm_gate_dev(
@@ -4730,6 +4786,72 @@ extern "C" __global__ void grim_kda_step_window(
     }
 }
 #endif
+// Fused GDN window with a COLLECTIVE head norm+gate. Same delta-rule core and
+// same norm+gate formula as grim_kda_step_window, but the norm reduction runs
+// across the head's head_dim threads (one element per thread, one shared
+// stage) instead of serially on thread 0 of each head. The reduction order
+// therefore differs from grim_kda_head_norm_gate_dev's serial loop.
+extern "C" __global__ void grim_kda_step_window_v2(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ alpha_seq,
+    const float* __restrict__ beta_seq,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ z_seq,
+    float* __restrict__ S,
+    float* __restrict__ acc,
+    float* __restrict__ out_seq,
+    int seq_len, int num_v, int num_k, int head_dim, float eps, int has_z,
+    float* __restrict__ nk_win,
+    float* __restrict__ v_win,
+    float* __restrict__ decay_win,
+    float* __restrict__ beta_win
+)
+{
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    const int idx = h * head_dim + j;
+    const int key_dim = num_k * head_dim;
+    const int value_dim = num_v * head_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const int nw = blockDim.x >> 5;
+    __shared__ float s_ss[8];
+
+    for (int t = 0; t < seq_len; ++t) {
+        kda_delta_rule_batched_dev(
+            conv_out_seq + (long long)t * conv_dim,
+            alpha_seq + (long long)t * num_v,
+            beta_seq + (long long)t * num_v,
+            dt_bias, ssm_a, S, acc,
+            idx, num_v, num_k, head_dim, eps,
+            nullptr,
+            nk_win ? nk_win + (long long)t * num_k * head_dim : nullptr,
+            v_win ? v_win + (long long)t * num_v * head_dim : nullptr,
+            decay_win ? decay_win + (long long)t * num_v : nullptr,
+            beta_win ? beta_win + (long long)t * num_v : nullptr);
+        __syncthreads();
+        const float* acc_h = acc + (size_t)h * head_dim;
+        float* out_h = out_seq + (long long)t * value_dim + (size_t)h * head_dim;
+        const float a = acc_h[j];
+        float ss = a * a;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+        if ((j & 31) == 0) s_ss[j >> 5] = ss;
+        __syncthreads();
+        float tot = 0.0f;
+        for (int w = 0; w < nw; ++w) tot += s_ss[w];
+        const float inv_rms = 1.0f / sqrtf(tot / head_dim + eps);
+        float g = 1.0f;
+        if (has_z) {
+            const float zv = z_seq[(long long)t * value_dim + (size_t)h * head_dim + j];
+            g = zv / (1.0f + expf(-zv));
+        }
+        out_h[j] = a * inv_rms * norm_weight[j] * g;
+        __syncthreads();
+    }
+}
+
 "#;
 
 #[cfg(test)]

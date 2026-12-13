@@ -334,35 +334,38 @@ pub fn fused_or_scalar_attention_arena_device(
 /// lifetime only — never persisted — so a fixed kernel in a new binary gets
 /// a fresh attempt.
 static QKV_STICKY_FAILURES: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<(usize, usize, usize)>>,
+    std::sync::Mutex<std::collections::HashSet<(usize, usize, usize, String)>>,
 > = std::sync::OnceLock::new();
 /// Device `qkv_attention` attempts (arena path).
 static QKV_DEVICE_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Times the arena path fell back to full-arena D2H + host attention.
 static QKV_ARENA_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn qkv_sticky_failed(key: (usize, usize, usize)) -> bool {
+fn qkv_sticky_failed(key: &(usize, usize, usize, String)) -> bool {
     QKV_STICKY_FAILURES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
         .lock()
-        .map(|s| s.contains(&key))
+        .map(|s| s.contains(key))
         .unwrap_or(false)
 }
 
-fn qkv_record_sticky_failure(key: (usize, usize, usize)) {
+fn qkv_record_sticky_failure(key: (usize, usize, usize, String), reason: &str) {
     if let Ok(mut s) = QKV_STICKY_FAILURES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
         .lock()
     {
-        if s.insert(key) {
+        if s.insert(key.clone()) {
             eprintln!(
-                "[grim] qkv_attention: device kernel failed for config (heads={}, kv_heads={}, head_dim={}); sticking to host fallback for this config (process lifetime only)",
-                key.0, key.1, key.2
+                "[grim] qkv_attention: device kernel failed for config (heads={}, kv_heads={}, head_dim={}, backend={}); sticking to host fallback for this config (process lifetime only): {reason}",
+                key.0, key.1, key.2, key.3
             );
             grim_core::emit_fallback(
                 "grim-models-transformer/shared_attention",
                 grim_core::FallbackReason::QkvStickyConfig,
-                format!("heads={} kv_heads={} head_dim={}", key.0, key.1, key.2),
+                format!(
+                    "heads={} kv_heads={} head_dim={} backend={}",
+                    key.0, key.1, key.2, key.3
+                ),
             );
         }
     }
@@ -408,14 +411,16 @@ pub fn fused_or_scalar_attention_arena(
     let dev = pick_device_for_storage_device(device);
     let q_st = dev.from_cpu(q, &q_shape, DType::F32)?;
     let cache_offset = kv_len.saturating_sub(steps);
-    let cfg_key = (num_heads, num_kv_heads, head_dim);
+    // The key includes the backend: a failure on one device (or a transient
+    // error) must not poison the same geometry on another.
+    let cfg_key = (num_heads, num_kv_heads, head_dim, format!("{device:?}"));
     // A2: skip the doomed device dispatch for configs that already failed
     // this process lifetime; count every fallback for telemetry.
-    let attempt_device = !qkv_sticky_failed(cfg_key);
+    let attempt_device = !qkv_sticky_failed(&cfg_key);
     if attempt_device {
         use std::sync::atomic::Ordering;
         QKV_DEVICE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-        if let Ok((storage, _handle)) = dev.qkv_attention(
+        match dev.qkv_attention(
             q_st.as_ref(),
             k_arena,
             v_arena,
@@ -427,15 +432,17 @@ pub fn fused_or_scalar_attention_arena(
             None,
             None,
         ) {
-            return Ok(Tensor::new(
-                Arc::from(storage),
-                out_shape.clone(),
-                DType::F32,
-                grim_tensor::QuantProvenance::default(),
-                device.clone(),
-            ));
+            Ok((storage, _handle)) => {
+                return Ok(Tensor::new(
+                    Arc::from(storage),
+                    out_shape.clone(),
+                    DType::F32,
+                    grim_tensor::QuantProvenance::default(),
+                    device.clone(),
+                ));
+            }
+            Err(e) => qkv_record_sticky_failure(cfg_key, &format!("{e}")),
         }
-        qkv_record_sticky_failure(cfg_key);
     }
     // Fallback: materialize exactly `kv_len` rows (the arena may be larger than
     // the live history - capacity grows geometrically) and take the host-history path.
@@ -450,12 +457,27 @@ pub fn fused_or_scalar_attention_arena(
         );
     }
     let kv_stride = num_kv_heads * head_dim;
-    let k_hist = k_arena.to_cpu_vec_f32()?;
-    let v_hist = v_arena.to_cpu_vec_f32()?;
+    let live = kv_len * kv_stride;
+    // Borrow a host-resident arena instead of copying it; a device arena pays
+    // one full copy (a ranged D2H would need a device staging round trip that
+    // costs more than it saves). Only the live rows are ever used.
+    let (k_hist, v_hist): (std::borrow::Cow<'_, [f32]>, std::borrow::Cow<'_, [f32]>) = match (
+        k_arena.as_any().downcast_ref::<grim_backend_cpu::CpuStorage>(),
+        v_arena.as_any().downcast_ref::<grim_backend_cpu::CpuStorage>(),
+    ) {
+        (Some(k), Some(v)) if k.data().len() >= live && v.data().len() >= live => (
+            std::borrow::Cow::Borrowed(&k.data()[..live]),
+            std::borrow::Cow::Borrowed(&v.data()[..live]),
+        ),
+        _ => (
+            std::borrow::Cow::Owned(k_arena.to_cpu_vec_f32()?),
+            std::borrow::Cow::Owned(v_arena.to_cpu_vec_f32()?),
+        ),
+    };
     fused_or_scalar_attention(
         q,
-        &k_hist[..kv_len * kv_stride],
-        &v_hist[..kv_len * kv_stride],
+        k_hist.as_ref(),
+        v_hist.as_ref(),
         num_heads,
         num_kv_heads,
         head_dim,
@@ -1528,15 +1550,24 @@ mod tests {
     /// stats accessor reports it. Uses a sentinel key no real model uses.
     #[test]
     fn qkv_sticky_failure_records_once() {
-        let key = (usize::MAX, usize::MAX - 1, usize::MAX - 2);
-        assert!(!qkv_sticky_failed(key));
+        let key = (
+            usize::MAX,
+            usize::MAX - 1,
+            usize::MAX - 2,
+            "Cpu".to_string(),
+        );
+        assert!(!qkv_sticky_failed(&key));
         // Parallel lib tests may insert OTHER keys concurrently, so only
         // monotonicity + idempotence of THIS key can be asserted.
         let (_, _, sticky_before) = qkv_arena_fallback_stats();
-        qkv_record_sticky_failure(key);
-        assert!(qkv_sticky_failed(key));
+        qkv_record_sticky_failure(key.clone(), "test");
+        assert!(qkv_sticky_failed(&key));
         // Recording twice does not duplicate the entry.
-        qkv_record_sticky_failure(key);
+        qkv_record_sticky_failure(key.clone(), "test");
+        // The same geometry on another backend is a different key.
+        let mut other = key.clone();
+        other.3 = "Rocm(0)".to_string();
+        assert!(!qkv_sticky_failed(&other));
         let (_, _, sticky_after) = qkv_arena_fallback_stats();
         assert!(
             sticky_after > sticky_before,

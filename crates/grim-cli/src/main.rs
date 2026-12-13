@@ -36,6 +36,8 @@ pub mod cp;
 pub mod distill;
 pub mod distill_fm;
 pub mod doctor;
+pub mod acp;
+pub mod agent_cmd;
 pub mod echo;
 pub mod eval;
 pub mod multimodal;
@@ -299,6 +301,61 @@ enum Commands {
         #[arg(short = 'c', long = "continue")]
         continue_last: bool,
     },
+    /// Headless ACP (Agent Client Protocol) agent over stdio, for GUI orchestrators.
+    Acp {
+        /// Name or path of the model (optional; loaded on startup when given).
+        model: Option<String>,
+        /// Sampling temperature (0 = greedy).
+        #[arg(long, default_value = "0.7")]
+        temperature: f32,
+        /// Top-p (nucleus) sampling threshold.
+        #[arg(long, default_value = "0.9")]
+        top_p: f32,
+        /// Top-k sampling limit (0 = disabled).
+        #[arg(long, default_value = "40")]
+        top_k: u32,
+        /// Maximum tokens per turn.
+        #[arg(long, default_value = "512")]
+        max_tokens: usize,
+        /// RNG seed (0 = random).
+        #[arg(long, default_value = "0")]
+        seed: u64,
+        /// Repetition penalty (1.0 = disabled). Default 1.10 matches Ollama.
+        #[arg(long, default_value = "1.1")]
+        repeat_penalty: f32,
+    },
+    /// One headless agent turn with tools (prompt in, answer out).
+    Agent {
+        /// The prompt.
+        #[arg(short = 'p', long = "print")]
+        prompt: String,
+        /// Project directory for the tool sandbox (default: current directory).
+        #[arg(long)]
+        project: Option<String>,
+        /// Emit one JSON object instead of plain text.
+        #[arg(long)]
+        json: bool,
+        /// Name or path of the model.
+        model: Option<String>,
+        /// Sampling temperature (0 = greedy).
+        #[arg(long, default_value = "0.7")]
+        temperature: f32,
+        /// Top-p (nucleus) sampling threshold.
+        #[arg(long, default_value = "0.9")]
+        top_p: f32,
+        /// Top-k sampling limit (0 = disabled).
+        #[arg(long, default_value = "40")]
+        top_k: u32,
+        /// Maximum tokens per turn.
+        #[arg(long, default_value = "512")]
+        max_tokens: usize,
+        /// RNG seed (0 = random).
+        #[arg(long, default_value = "0")]
+        seed: u64,
+        /// Repetition penalty (1.0 = disabled). Default 1.10 matches Ollama.
+        #[arg(long, default_value = "1.1")]
+        repeat_penalty: f32,
+    },
     /// Delete a model from local cache.
     Rm {
         /// Model name or path to delete.
@@ -433,8 +490,9 @@ enum Commands {
         /// a small random Llama is used for smoke testing.
         #[arg(short, long)]
         model: Option<String>,
-        /// Bench mode: 'local' (default) or 'serve' (load-test a running
-        /// server's /v1/chat/completions endpoint; §WI-E2).
+        /// Bench mode: 'local' (default), 'serve' (load-test a running
+        /// server's /v1/chat/completions endpoint; §WI-E2) or 'decode'
+        /// (greedy decode with spec metrics + token hash).
         #[arg(long, default_value = "local")]
         mode: String,
         /// Server port for serve mode.
@@ -443,6 +501,68 @@ enum Commands {
         /// Duration in seconds for serve mode.
         #[arg(long, default_value_t = 60)]
         duration: u64,
+        /// Decode-bench prompt: text, or comma-separated token ids. Repeatable.
+        #[arg(long)]
+        prompt: Vec<String>,
+        /// Read a decode-bench prompt from a UTF-8 text file (repeatable;
+        /// appended after --prompt). Long prompts exceed the exec arg limit.
+        #[arg(long)]
+        prompt_file: Vec<std::path::PathBuf>,
+        /// Sampling temperature for the decode bench. Omit/0 = greedy. With a
+        /// positive value the arm is sampled (set GRIM_MTP_SAMPLED=1 so the
+        /// wrapper drafts); it reports tok/s for criterion 6.
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Write the decode-bench JSON report here (it is also printed).
+        #[arg(long)]
+        output: Option<String>,
+    },
+    /// Greedy lossless soak: compare MTP-on decode against an MTP-off reference
+    /// trace and classify each divergence (NearTie = numeric row variance,
+    /// Hard = state/rollback bug).
+    ParitySoak {
+        /// Path to a model file (.gguf, .grim, .safetensors). If omitted,
+        /// a small random Llama is used for smoke testing.
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Runs to execute (prompts are cycled). Ignored with --reference.
+        #[arg(long, default_value_t = 100)]
+        runs: usize,
+        /// Tokens generated per run.
+        #[arg(long, default_value_t = 256)]
+        tokens: usize,
+        /// Prompt: text, or comma-separated token ids. Repeatable.
+        #[arg(long)]
+        prompt: Vec<String>,
+        /// Read a soak prompt from a UTF-8 text file (repeatable; appended
+        /// after --prompt). Long prompts exceed the exec arg limit.
+        #[arg(long)]
+        prompt_file: Vec<std::path::PathBuf>,
+        /// NearTie/Hard threshold on the reference top-2 margin.
+        #[arg(long, default_value_t = 0.05)]
+        margin_eps: f32,
+        /// Stop a run after this token id (EOS inside a draft window).
+        #[arg(long)]
+        eos: Option<u32>,
+        /// Repeat penalty for both arms (1.0 = off; != 1.0 exercises the
+        /// verify penalty path).
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
+        /// Sampling temperature. Omit/0 = greedy (the parity arms). A positive
+        /// value makes the arm sampled: INFORMATIONAL for parity (the arms
+        /// consume different RNG streams); set GRIM_MTP_SAMPLED=1 so the
+        /// wrapper drafts under sampling.
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Divergence JSONL output.
+        #[arg(long, default_value = "soak_divergences.jsonl")]
+        out: String,
+        /// Compare against a reference JSONL written by a GRIM_MTP=off run.
+        #[arg(long)]
+        reference: Option<String>,
+        /// Write this run's traces as the reference JSONL (run with GRIM_MTP=off).
+        #[arg(long)]
+        write_reference: Option<String>,
     },
     /// Greedy lossless soak: compare MTP-on decode against an MTP-off reference
     /// trace and classify each divergence (NearTie = numeric row variance,
@@ -1165,12 +1285,20 @@ fn gcn_to_rocml_profile_str(gcn: &str) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Task 8.2: initialize structured logging with EnvFilter
+    let cli = Cli::parse();
+    // Task 8.2: initialize structured logging with EnvFilter. Machine-readable
+    // agent output owns stdout, so its logs go to stderr instead.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    if matches!(&cli.command, Commands::Agent { json: true, .. }) {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
 
-    let cli = Cli::parse();
     match cli.command {
         Commands::Serve {
             model,
@@ -1479,6 +1607,63 @@ async fn main() -> Result<()> {
                 continue_last,
             )
             .await?;
+        }
+        Commands::Acp {
+            model,
+            temperature,
+            top_p,
+            top_k,
+            max_tokens,
+            seed,
+            repeat_penalty,
+        } => {
+            acp::server::run_acp_stdio(
+                model,
+                grim_agent::runtime::AgentConfig {
+                    temperature,
+                    top_p,
+                    top_k,
+                    max_tokens,
+                    seed,
+                    repeat_penalty,
+                    sandbox_root: None,
+                    max_iters: 10,
+                    approval_timeout_ms: 300_000,
+                },
+            )?;
+        }
+        Commands::Agent {
+            prompt,
+            project,
+            json,
+            model,
+            temperature,
+            top_p,
+            top_k,
+            max_tokens,
+            seed,
+            repeat_penalty,
+        } => {
+            let code = agent_cmd::run_agent(
+                &prompt,
+                project.as_deref(),
+                json,
+                model.as_deref(),
+                grim_agent::runtime::AgentConfig {
+                    temperature,
+                    top_p,
+                    top_k,
+                    max_tokens,
+                    seed,
+                    repeat_penalty,
+                    sandbox_root: None,
+                    max_iters: 10,
+                    approval_timeout_ms: 300_000,
+                },
+            )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Commands::Run {
             model,
@@ -1812,7 +1997,20 @@ async fn main() -> Result<()> {
             mode,
             port,
             duration,
+            prompt,
+            prompt_file,
+            temperature,
+            output,
         } => {
+            let mut prompt = prompt;
+            for path in &prompt_file {
+                prompt.push(std::fs::read_to_string(path).map_err(|e| {
+                    grim_core::error::Error::Config(format!(
+                        "failed to read --prompt-file {}: {e}",
+                        path.display()
+                    ))
+                })?);
+            }
             bench::cmd_bench(
                 tokens,
                 concurrency,
@@ -1820,9 +2018,9 @@ async fn main() -> Result<()> {
                 &mode,
                 port,
                 duration,
-                &[],
-                None,
-                None,
+                &prompt,
+                temperature,
+                output.as_deref(),
             )
             .await?;
         }

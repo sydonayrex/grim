@@ -117,8 +117,15 @@ impl AdmissionController {
     }
 
     pub fn admit(&self, request: &Request, backlog: &BatchTokenBacklog) -> AdmissionDecision {
-        // Solo-prompt predicted TTFT check (§5.2): if a single request's prompt length is so large that its predicted TTFT alone exceeds the target_ttft_ms, it would be deferred forever causing livelock.
-        // We bypass the defer decision and admit it if no other requests are waiting in.
+        // The backlog is computed over the waiting queue, which still contains
+        // this request, so adding its prompt again double-counts it. A request
+        // that is alone in the queue can never be deferred usefully - nothing
+        // else can run in its place - so admitting it is the only livelock-free
+        // answer.
+        let backlog_excl_self = backlog.total.saturating_sub(request.prompt_tokens);
+        if backlog_excl_self == 0 {
+            return AdmissionDecision::Admit;
+        }
         let solo_predicted = self.predict_ttft(request.prompt_tokens, 0);
         if backlog.total <= request.prompt_tokens
             && solo_predicted.as_millis() as u64 > self.target_ttft_ms
@@ -134,7 +141,7 @@ impl AdmissionController {
             return AdmissionDecision::Admit;
         }
 
-        let predicted = self.predict_ttft(request.prompt_tokens, backlog.total);
+        let predicted = self.predict_ttft(request.prompt_tokens, backlog_excl_self);
 
         // ITL (Inter-Token Latency) check (§5.2): verify expected decode latency does not exceed target limit
         let rate = *self
@@ -945,6 +952,25 @@ mod tests {
         });
         let out = sched.schedule();
         // Livelock floor bypass: should still admit it since backlog is empty
+        assert_eq!(out.prefill_ids, vec![1]);
+    }
+
+    #[test]
+    fn solo_request_over_ttft_target_is_admitted() {
+        // A lone waiting request must never be deferred: the backlog includes
+        // the request itself, so predicting prompt + backlog double-counts it
+        // (1005 tok at 1000 tok/s = 2.01 s > the 2 s target) and deferring
+        // forever is a livelock.
+        let ctrl = AdmissionController::new(2000, 0);
+        let mut sched = Scheduler::new(4096, 8, ctrl);
+        sched.enqueue(Request {
+            id: 1,
+            prompt_tokens: 1005,
+            priority: 0,
+            consumed_tokens: 0,
+            ..Default::default()
+        });
+        let out = sched.schedule();
         assert_eq!(out.prefill_ids, vec![1]);
     }
 

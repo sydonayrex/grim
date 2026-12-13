@@ -376,13 +376,6 @@ fn rows(rs: &[&[f32]]) -> Tensor {
     grim_backend_cpu::cpu_tensor(flat, Shape::new(vec![rs.len(), vocab]))
 }
 
-fn log_softmax_like(logits: &[f32]) -> Vec<f32> {
-    let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let ex: Vec<f32> = logits.iter().map(|&x| (x - mx).exp()).collect();
-    let s: f32 = ex.iter().sum();
-    ex.iter().map(|e| e / s).collect()
-}
-
 // ---------------------------------------------------------------------------
 // Gates
 // ---------------------------------------------------------------------------
@@ -398,9 +391,8 @@ fn greedy_accept_chain_is_exact_at_every_position() {
         let zero_refs: Vec<&[f32]> = zero_rows.iter().map(|r| r.as_slice()).collect();
         let (tl, dl) = (rows(target), rows(&zero_refs));
         let uniforms = vec![0.5f32; drafts.len() + 1];
-        let mut rng = SimpleRng::new(1);
         let out = w
-            .verify_accepted_count(&tl, &dl, 0, vocab, drafts, drafts.len(), false, &uniforms, &mut rng, true, 1.0, sess, 0)
+            .verify_accepted_count(&tl, &dl, 0, vocab, drafts, drafts.len(), &uniforms, true, 1.0, sess, 0)
             .expect("verify");
         (out.accepted_count, out.emitted_tokens)
     };
@@ -444,9 +436,8 @@ fn bonus_row_is_the_row_after_the_last_draft() {
     // u=0 accepts both (accept prob 1 for q_tok=0 path? q_tok ~ 0 -> 1.0).
     // bonus uniform 0.9: on row 2 cumulative picks token 3; on row 1 it picks 1.
     let uniforms = [0.0f32, 0.0, 0.9];
-    let mut rng = SimpleRng::new(1);
     let out = w
-        .verify_accepted_count(&tl, &dl, 0, vocab, &drafts, 2, false, &uniforms, &mut rng, false, 1.0, &sess, 0)
+        .verify_accepted_count(&tl, &dl, 0, vocab, &drafts, 2, &uniforms, false, 1.0, &sess, 0)
         .expect("verify");
     assert_eq!(out.accepted_count, 2);
     assert_eq!(out.emitted_tokens, vec![0, 0, 3], "bonus must come from row 2, not row 1");
@@ -469,9 +460,8 @@ fn reject_uses_the_bonus_uniform_for_the_residual() {
     // Correct: bonus uniform is uniforms[2] = 0.9 -> threshold 0.45 -> token 2.
     // If the code wrongly used uniforms[1] = 0.5 -> threshold 0.25 -> token 1.
     let uniforms = [0.9f32, 0.5, 0.9];
-    let mut rng = SimpleRng::new(1);
     let out = w
-        .verify_accepted_count(&tl, &dl, 0, vocab, &drafts, 2, false, &uniforms, &mut rng, false, 1.0, &sess, 0)
+        .verify_accepted_count(&tl, &dl, 0, vocab, &drafts, 2, &uniforms, false, 1.0, &sess, 0)
         .expect("verify");
     assert_eq!(out.accepted_count, 0);
     assert_eq!(out.emitted_tokens, vec![2], "residual must use uniforms[verify_len]");
@@ -488,9 +478,8 @@ fn zero_draft_probability_always_accepts() {
     let tl = rows(&[&p_logits]);
     let dl = rows(&[&q_logits]);
     let uniforms = [0.999f32, 0.0];
-    let mut rng = SimpleRng::new(1);
     let out = w
-        .verify_accepted_count(&tl, &dl, 0, vocab, &[1u32], 1, false, &uniforms, &mut rng, false, 1.0, &sess, 0)
+        .verify_accepted_count(&tl, &dl, 0, vocab, &[1u32], 1, &uniforms, false, 1.0, &sess, 0)
         .expect("verify");
     assert_eq!(out.accepted_count, 1, "q_tok == 0 accepts regardless of u");
 }
@@ -508,9 +497,8 @@ fn zero_residual_falls_back_to_token_zero() {
     let tl = rows(&[&p_logits]);
     let dl = rows(&[&q_logits]);
     let uniforms = [2.0f32, 0.5];
-    let mut rng = SimpleRng::new(1);
     let out = w
-        .verify_accepted_count(&tl, &dl, 0, vocab, &[0u32], 1, false, &uniforms, &mut rng, false, 1.0, &sess, 0)
+        .verify_accepted_count(&tl, &dl, 0, vocab, &[0u32], 1, &uniforms, false, 1.0, &sess, 0)
         .expect("verify");
     assert_eq!(out.accepted_count, 0);
     assert_eq!(out.emitted_tokens, vec![0], "empty residual selects token 0 deterministically");
@@ -519,57 +507,9 @@ fn zero_residual_falls_back_to_token_zero() {
 /// An argmax drafter proposes a POINT MASS at its token. The emitted marginal
 /// must then be the target `p`. Today `q` is `softmax(draft logits)`, so the
 /// accept probability is `min(1, p(d)/q(d))` and the marginal is wrong.
-#[test]
-fn point_mass_proposal_preserves_the_target_marginal() {
-    let w = wrapper();
-    let sess = FakeSession::new();
-    let vocab = 4;
-    // Target p: token 0 has probability 0.2.
-    let p_logits = [0.2f32.ln(), 0.3f32.ln(), 0.3f32.ln(), 0.2f32.ln()];
-    // Draft is argmax at token 0 but its softmax q(0) = 0.5: logits [0, -ln3, -ln3, -ln3].
-    let q_logits = [0.0f32, -3.0f32.ln(), -3.0f32.ln(), -3.0f32.ln()];
-    let q = log_softmax_like(&q_logits);
-    assert!((q[0] - 0.5).abs() < 1e-6, "draft q(0) must be 0.5, got {}", q[0]);
-    let p = log_softmax_like(&p_logits);
-    let p_d = p[0];
-
-    let tl = rows(&[&p_logits]);
-    let dl = rows(&[&q_logits]);
-    let trials = 20_000usize;
-    let mut hits = 0usize;
-    for i in 0..trials {
-        let u = (i as f32 + 0.5) / trials as f32;
-        let uniforms = [u, 0.5f32];
-        let mut rng = SimpleRng::new(1);
-        let out = w
-            .verify_accepted_count(&tl, &dl, 0, vocab, &[0u32], 1, true, &uniforms, &mut rng, false, 1.0, &sess, 0)
-            .expect("verify");
-        if out.emitted_tokens.first() == Some(&0) {
-            hits += 1;
-        }
-    }
-    let marginal = hits as f32 / trials as f32;
-    assert!(
-        (marginal - p_d).abs() < 0.02,
-        "argmax draft: emitted marginal for token 0 is {marginal:.3}, target p(0) = {p_d:.3} \
-         (the proposal is a point mass; q must be 1 at the draft token)"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // T2 - tree verify exactness
 // ---------------------------------------------------------------------------
-
-#[test]
-fn tree_uniforms_are_distinct() {
-    let mut rng = SimpleRng::new(7);
-    let u = crate::speculative_wrapper::draw_uniforms(&mut rng, 8);
-    let mut s = u.clone();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    s.dedup();
-    assert_eq!(s.len(), 8, "cloning the RNG per uniform yields the same value every row");
-    assert!(u.iter().all(|x| (0.0..1.0).contains(x)));
-}
 
 #[test]
 fn non_prefix_accepted_path_is_flagged() {

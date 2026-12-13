@@ -16,7 +16,7 @@
 
 use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_backend_rocm::RocmDevice;
-use grim_tensor::{CoreTensorOps, DType, MemoryOps, QuantFormat, QuantOps, RecurrentOps, Shape, Storage};
+use grim_tensor::{ArithType, CoreTensorOps, DType, MemoryOps, QuantFormat, QuantOps, RecurrentOps, Shape, Storage};
 
 fn gpu_device() -> Option<RocmDevice> {
     if !grim_backend_rocm::gpu_test_enabled() {
@@ -411,6 +411,140 @@ fn q6k_m_equals_two_bitwise_matches_two_single_rows() {
     assert!(bit_equal(&a0, &c_a), "Q6K m=2 rowA != m=1");
 }
 
+/// Q4_K at m=2 must be bitwise per row, also through the 2-row specialization
+/// (`grim_dot4_q4k_q81_gemv_2row_u4`).
+/// Run `m` rows solo and as one window, print/return per-row bitwise equality.
+fn run_case_m_bitwise(
+    dev: &RocmDevice,
+    label: &str,
+    qfmt: QuantFormat,
+    b_bytes: &[u8],
+    acts: &[Vec<f32>],
+    n: usize,
+    k: usize,
+) -> Vec<bool> {
+    let q_dtype = DType { arith: ArithType::F32, storage: Storage::from(qfmt) };
+    let b_dev = MemoryOps::from_cpu_bytes(dev, b_bytes, &Shape::new(vec![b_bytes.len()]), q_dtype)
+        .expect("upload weights");
+    let mut solo = Vec::new();
+    for row in acts {
+        let a_dev = CoreTensorOps::from_cpu(dev, row, &Shape::new(vec![1, k]), DType::F32)
+            .expect("upload act");
+        let (c, h) = dev
+            .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+            .expect("m=1");
+        h.synchronize().expect("sync");
+        solo.push(c.to_cpu_vec_f32().expect("d2h"));
+    }
+    let flat: Vec<f32> = acts.iter().flat_map(|r| r.iter().copied()).collect();
+    let m = acts.len();
+    let a_dev = CoreTensorOps::from_cpu(dev, &flat, &Shape::new(vec![m, k]), DType::F32)
+        .expect("upload m");
+    let (c, h) = dev
+        .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+        .expect("m-row");
+    h.synchronize().expect("sync");
+    let win = c.to_cpu_vec_f32().expect("d2h");
+    let mut eq = Vec::new();
+    for r in 0..m {
+        let same = bit_equal(&win[r * n..(r + 1) * n], &solo[r]);
+        let d = win[r * n..(r + 1) * n]
+            .iter()
+            .zip(&solo[r])
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        eprintln!("[{label}] m={m} row {r}: bitwise={same} (max {d:.3e})");
+        eq.push(same);
+    }
+    eq
+}
+
+#[test]
+fn q4k_rows_r4_bitwise_matches_four_single_rows() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k) = (256usize, 512usize);
+    let mut seed = 0x4243u64;
+    let acts: Vec<Vec<f32>> = (0..4).map(|_| (0..k).map(|_| rand_f32(&mut seed)).collect()).collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let q4k = grim_quant::quant_q4k(&b_f32).expect("q4k");
+    unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
+    let eq = run_case_m_bitwise(&dev, "q4k_rows_r4", QuantFormat::Q4K, &q4k, &acts, n, k);
+    unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
+    assert!(eq.iter().all(|&e| e), "Q4_K rows_r4 m=4 rows not bitwise: {eq:?}");
+}
+
+#[test]
+fn q4k_m_equals_two_bitwise_matches_two_single_rows() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let n = 256usize;
+    let k = 512usize;
+    let mut seed = 0x4242u64;
+    let a_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
+    let b_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let q4k = grim_quant::quant_q4k(&b_f32).expect("q4k");
+    let (a0, b0, c_a, c_b) = run_case(&dev, "q4k", QuantFormat::Q4K, &q4k, &a_row, &b_row, n, k);
+    assert!(bit_equal(&a0, &c_a), "Q4K m=2 rowA != m=1");
+    assert!(bit_equal(&b0, &c_b), "Q4K m=2 rowB != m=1");
+
+    // ... and at the head shape (n in the head band, k = 5120, m = 2), where
+    // the head's 1.04 GB is read once for both rows instead of twice.
+    let (nh, kh) = (65536usize, 5120usize);
+    let bh_f32: Vec<f32> = (0..nh * kh).map(|_| rand_f32(&mut seed)).collect();
+    let q4k_h = grim_quant::quant_q4k(&bh_f32).expect("q4k head");
+    let ah: Vec<f32> = (0..kh).map(|_| rand_f32(&mut seed)).collect();
+    let bh: Vec<f32> = (0..kh).map(|_| rand_f32(&mut seed)).collect();
+    unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
+    let (a0h, b0h, c_ah, c_bh) = run_case(&dev, "q4k_head_rows", QuantFormat::Q4K, &q4k_h, &ah, &bh, nh, kh);
+    unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
+    assert!(bit_equal(&a0h, &c_ah), "Q4K head rows_r2 m=2 rowA != m=1");
+    assert!(bit_equal(&b0h, &c_bh), "Q4K head rows_r2 m=2 rowB != m=1");
+
+    // The rows_r2 bakeoff route must meet the same bar. Its float tail is
+    // now the m=1 tree (`d_a*(d*(float)sc)*pos - sum_a*(dmin*m)`), not the
+    // old pre-associated `(d*sc)*(pos*d_a)`, so it should reproduce the m=1
+    // rows bit for bit while sharing the weight read.
+    unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
+    let (a0r, b0r, c_ar, c_br) = run_case(&dev, "q4k_rows", QuantFormat::Q4K, &q4k, &a_row, &b_row, n, k);
+    unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
+    assert!(bit_equal(&a0r, &c_ar), "Q4K rows_r2 m=2 rowA != m=1");
+    assert!(bit_equal(&b0r, &c_br), "Q4K rows_r2 m=2 rowB != m=1");
+}
+
+/// The LM head (n >= 65536) must enter the same bitwise per-row window at
+/// m=2 as the body does. Regression for the dispatch gate that used to send
+/// m>1 head rows to the 16-row WMMA tile (measured 9.8-10x an m=1 head at the
+/// 27B head shape, benches/mtp_window_gemv_bench.rs::lm_head_27b_m_sweep).
+#[test]
+fn q6k_head_m_equals_two_bitwise_matches_two_single_rows() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    // n = 65536 is the smallest LM-head width (kquant_dot4_ok_for is n < 65536);
+    // k = 5120 is the 27B head's inner dim.
+    let n = 65536usize;
+    let k = 5120usize;
+    let mut seed = 0x678Au64;
+    let a_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
+    let b_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let q6k = grim_quant::quant_q6k(&b_f32).expect("q6k");
+    let (a0, b0, c_a, c_b) =
+        run_case(&dev, "q6k_head", QuantFormat::Q6K, &q6k, &a_row, &b_row, n, k);
+    assert!(bit_equal(&a0, &c_a), "Q6K head m=2 rowA != m=1");
+    assert!(bit_equal(&b0, &c_b), "Q6K head m=2 rowB != m=1");
+}
+
 #[test]
 fn f32_matmul_batch_two_bitwise_matches_batch_one() {
     let _lock = take_gpu_test_lock_logged();
@@ -746,4 +880,419 @@ fn f32_attention_seq_two_row0_matches_seq_one() {
     let md = row0.iter().zip(&o1v).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
     eprintln!("[f32attn] row0 seq=2 (arena+outlier) vs seq=1: max|d| = {md:.3e}");
     assert!(bit_equal(row0, &o1v), "f32 attention row0 not bitwise ({md})");
+}
+
+// ── M-window shared weight-read arm (Task 8) ─────────────────────────────────
+
+/// Pack `w` (n rows of k) with grim-quant's own encoder for `qfmt`.
+fn pack_weights(qfmt: QuantFormat, w: &[f32]) -> Vec<u8> {
+    match qfmt {
+        QuantFormat::Q4K => grim_quant::quant_q4k(w).expect("q4k"),
+        QuantFormat::Q5K => grim_quant::quant_q5k(w).expect("q5k"),
+        QuantFormat::Q6K => grim_quant::quant_q6k(w).expect("q6k"),
+        QuantFormat::Iq4Xs => grim_quant::quant_iq4xs(w).expect("iq4xs"),
+        QuantFormat::Iq3S => grim_quant::quant_iq3s(w).expect("iq3s"),
+        other => panic!("no packer wired for {other:?}"),
+    }
+}
+
+/// Run one m-row window call and the same m rows as m separate 1-row calls.
+/// Returns (window rows concatenated, per-row solo results).
+fn run_window_vs_solo(
+    dev: &RocmDevice,
+    qfmt: QuantFormat,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let mut seed = 0x51D0u64;
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let b_bytes = pack_weights(qfmt, &b_f32);
+    let q_dtype = DType {
+        arith: grim_tensor::ArithType::F32,
+        storage: Storage::from(qfmt),
+    };
+    let b_dev = MemoryOps::from_cpu_bytes(dev, &b_bytes, &Shape::new(vec![b_bytes.len()]), q_dtype)
+        .expect("upload weights");
+
+    let acts: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
+
+    let mut solo = Vec::with_capacity(m);
+    for r in 0..m {
+        let a = CoreTensorOps::from_cpu(dev, &acts[r * k..(r + 1) * k], &Shape::new(vec![1, k]), DType::F32)
+            .expect("upload 1-row act");
+        let (c, h) = dev
+            .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+            .expect("m=1 matmul");
+        h.synchronize().expect("sync");
+        solo.push(c.to_cpu_vec_f32().expect("d2h"));
+    }
+
+    let a = CoreTensorOps::from_cpu(dev, &acts, &Shape::new(vec![m, k]), DType::F32)
+        .expect("upload m-row act");
+    let (c, h) = dev
+        .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+        .expect("m-row matmul");
+    h.synchronize().expect("sync");
+    let win = c.to_cpu_vec_f32().expect("d2h");
+    (win, solo)
+}
+
+/// GRIM_MTP_WINDOW_SHARED=1 must serve the M-window with the weight-shared
+/// kernels AND every window row must be bit-equal to the same row as a plain
+/// M=1 decode. Q5_K is deliberately absent: its `_multi` kernel rounds
+/// differently (max 1.5e-5 under GRIM_MTP_WINDOW_MULTI=1), so the shared flag
+/// must never select it.
+#[test]
+fn window_shared_rows_bitwise_equal_m1() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k) = (256usize, 512usize);
+    // (format, kernel entry the shared branch must select)
+    let cases = [
+        (QuantFormat::Q4K, "grim_dot4_q4k_q81_gemv_4row_u4_multi"),
+        (QuantFormat::Q6K, "grim_dot4_q6k_q81_gemv_4row_u4_multi"),
+        (QuantFormat::Iq4Xs, "grim_dot4_iq4xs_q81_gemv_4row_u4_multi"),
+    ];
+    // Read per launch by the dispatch (same as GRIM_MTP_WINDOW_MULTI), so
+    // toggling it here is visible. GPU-test bodies are serialized by the lock.
+    unsafe { std::env::set_var("GRIM_MTP_WINDOW_SHARED", "1") };
+    for (qfmt, entry) in cases {
+        for &m in &[2usize, 3, 4, 8] {
+            // Warm the JIT/function cache so the route counter sees the entry.
+            let _ = run_window_vs_solo(&dev, qfmt, m, n, k);
+            grim_backend_rocm::reset_kernel_route_counters();
+            let (win, solo) = run_window_vs_solo(&dev, qfmt, m, n, k);
+            for r in 0..m {
+                assert!(
+                    bit_equal(&win[r * n..(r + 1) * n], &solo[r]),
+                    "{qfmt:?} m={m} row {r}: shared window row != M=1"
+                );
+            }
+            let routes = grim_backend_rocm::kernel_route_snapshot();
+            assert!(
+                routes.iter().any(|(e, c)| e == entry && *c > 0),
+                "{qfmt:?} m={m}: shared branch did not select {entry}; routes={routes:?}"
+            );
+        }
+    }
+    unsafe { std::env::remove_var("GRIM_MTP_WINDOW_SHARED") };
+}
+
+/// The lm head is the shape where sharing decides 2x (m2/m1 = 1.99
+/// measured). This drives the REAL Q8_1 dispatch entry at n=65536, k=5120,
+/// m=2 in both forms and requires the rows to be bitwise equal:
+/// `quantized_matmul` with f32 activations routes to the f32act kernel, so it
+/// cannot attest this path.
+#[test]
+fn window_shared_head_q81_rows_bitwise_equal_m1() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k, m) = (65536usize, 5120usize, 2usize);
+    let mut seed = 0x678Au64;
+    let w: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
+    let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
+
+    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let a_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        &Shape::new(vec![m, k]),
+        f32_dt(),
+    )
+    .expect("upload act");
+    let a_q81_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * (k / 32) * 36],
+        &Shape::new(vec![m, k]),
+        u8_dt(),
+    )
+    .expect("alloc q81");
+    let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
+    let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize act");
+
+    let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt())
+        .expect("upload w");
+    let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
+    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
+        .expect("alloc y");
+    let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
+
+    let run = |path: &str, y: &grim_backend_rocm::RocmStorage| -> Vec<f32> {
+        unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", path) };
+        dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y, m, n, k).expect("gemv");
+        dev.synchronize();
+        unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
+        y.copy_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    // Warm JIT on the per-row form, then measure both forms.
+    let _ = run("rowwise", y_st);
+    let rowwise = run("rowwise", y_st);
+    let shared = run("shared", y_st);
+    for r in 0..m {
+        assert!(
+            bit_equal(&rowwise[r * n..(r + 1) * n], &shared[r * n..(r + 1) * n]),
+            "Q6K head m=2 row {r}: shared form != per-row form"
+        );
+    }
+}
+
+/// The head emission chain (shared GEMV + fused candidate merge) must return
+/// exactly the host argmax of the same rows - ids AND values - so a caller can
+/// skip the vocabulary-wide D2H. Ties keep the lower id on both sides.
+#[test]
+fn head_argmax_chain_matches_host_argmax() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k, m) = (4096usize, 5120usize, 3usize);
+    let mut seed = 0x1234u64;
+    let w: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
+    let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
+
+    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let a_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        &Shape::new(vec![m, k]),
+        f32_dt(),
+    )
+    .expect("upload act");
+    let a_q81_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * (k / 32) * 36],
+        &Shape::new(vec![m, k]),
+        u8_dt(),
+    )
+    .expect("alloc q81");
+    let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
+    let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize act");
+
+    let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt())
+        .expect("upload w");
+    let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
+    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
+        .expect("alloc y");
+    let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
+    let n_blocks = n.div_ceil(4);
+    let cand_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * n_blocks * 8],
+        &Shape::new(vec![m, n_blocks]),
+        u8_dt(),
+    )
+    .expect("alloc cand");
+    let cand_st = grim_backend_rocm::as_rocm(&*cand_t).unwrap();
+    let bval_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * 4], &Shape::new(vec![m]), f32_dt())
+        .expect("alloc bval");
+    let bval_st = grim_backend_rocm::as_rocm(&*bval_t).unwrap();
+    let btok_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * 4], &Shape::new(vec![m]), u8_dt())
+        .expect("alloc btok");
+    let btok_st = grim_backend_rocm::as_rocm(&*btok_t).unwrap();
+
+    // Reference rows: the per-row form through the same Q8_1 entry.
+    unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", "rowwise") };
+    dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y_st, m, n, k).expect("rowwise gemv");
+    dev.synchronize();
+    unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
+    let rows: Vec<f32> = y_st
+        .copy_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    dev.launch_q6k_head_argmax_for_ab(a_st, w_st, y_st, cand_st, bval_st, btok_st, m, n, k)
+        .expect("head argmax chain");
+    dev.synchronize();
+    let toks: Vec<u32> = btok_st
+        .copy_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let vals: Vec<f32> = bval_st
+        .copy_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    for r in 0..m {
+        let row = &rows[r * n..(r + 1) * n];
+        let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+        for (i, &v) in row.iter().enumerate() {
+            if v > bv {
+                bv = v;
+                bi = i;
+            }
+        }
+        assert_eq!(toks[r] as usize, bi, "row {r}: chain argmax != host argmax");
+        assert_eq!(
+            vals[r].to_bits(),
+            bv.to_bits(),
+            "row {r}: chain value {} != host {}",
+            vals[r],
+            bv
+        );
+    }
+}
+
+/// Stage 1/2 of the screened head:
+/// - the exact rerank of a candidate is BITWISE the m=1 GEMV's value for that
+///   (row, token) (same lane mapping and expression);
+/// - the qh-plane proxy's top-1 recall against the exact argmax is measured
+///   and printed (it is a screen, never an emitted logit).
+#[test]
+fn head_proxy_and_exact_rerank() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k, m) = (4096usize, 5120usize, 3usize);
+    let mut seed = 0x9876u64;
+    let w: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
+    let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
+    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
+    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let a_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        &Shape::new(vec![m, k]),
+        f32_dt(),
+    )
+    .expect("act");
+    let a_q81_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * (k / 32) * 36], &Shape::new(vec![m, k]), u8_dt())
+        .expect("q81");
+    let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
+    let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize");
+    let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt()).expect("w");
+    let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
+    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
+        .expect("rows");
+    let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
+    let px_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
+        .expect("rows");
+    let px_st = grim_backend_rocm::as_rocm(&*px_t).unwrap();
+    let read = |st: &grim_backend_rocm::RocmStorage| -> Vec<f32> {
+        st.copy_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    // Exact rows: the per-row form through the real Q8_1 entry.
+    unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", "rowwise") };
+    dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y_st, m, n, k).expect("exact");
+    dev.synchronize();
+    unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
+    let rows = read(y_st);
+    // Proxy rows.
+    dev.launch_dot4_4row_u4_multi_for_ab("grim_q6k_head_proxy", a_st, w_st, px_st, m, n, k)
+        .expect("proxy");
+    dev.synchronize();
+    let proxy = read(px_st);
+
+    let argmax = |row: &[f32]| -> usize {
+        let mut bi = 0usize;
+        let mut bv = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > bv {
+                bv = v;
+                bi = i;
+            }
+        }
+        bi
+    };
+    let mut hits = 0usize;
+    for r in 0..m {
+        let er = &rows[r * n..(r + 1) * n];
+        let pr = &proxy[r * n..(r + 1) * n];
+        if argmax(er) == argmax(pr) {
+            hits += 1;
+        }
+    }
+    eprintln!("[proxy] top-1 recall {hits}/{m}");
+
+    // Exact rerank: candidates = the exact argmax plus two random tokens per
+    // row. Every reranked value must be bitwise the exact row's value.
+    let mut toks: Vec<u32> = Vec::new();
+    for r in 0..m {
+        toks.push(argmax(&rows[r * n..(r + 1) * n]) as u32);
+        toks.push(((r * 7919 + 13) % n) as u32);
+        toks.push(((r * 104729 + 7) % n) as u32);
+    }
+    let n_cand = 3usize;
+    let tok_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &toks.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>(),
+        &Shape::new(vec![m, n_cand]),
+        u8_dt(),
+    )
+    .expect("tok");
+    let tok_st = grim_backend_rocm::as_rocm(&*tok_t).unwrap();
+    let val_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n_cand * 4], &Shape::new(vec![m, n_cand]), f32_dt())
+        .expect("vals");
+    let val_st = grim_backend_rocm::as_rocm(&*val_t).unwrap();
+    dev.launch_q6k_rerank_candidates_for_ab(a_st, w_st, tok_st, val_st, m, n, k, n_cand)
+        .expect("rerank");
+    dev.synchronize();
+    let vals = read(val_st);
+    for r in 0..m {
+        for c in 0..n_cand {
+            let tok = toks[r * n_cand + c] as usize;
+            let want = rows[r * n + tok];
+            let got = vals[r * n_cand + c];
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "row {r} cand {c} (token {tok}): rerank {got} != exact {want}"
+            );
+        }
+    }
+}
+
+/// The default m>=2 ladders of the model's dominant dtypes must also be
+/// bit-equal to M=1, or the MTP window is already lossy before any
+/// shared-read work: IQ3_S `rows_r2`/`rows_r4`, IQ4_XS `rows_hv2`/`hv4`/`hv8`.
+/// Not gated by a flag: this is the default path.
+#[test]
+fn default_window_rows_bitwise_matches_m1() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k) = (256usize, 512usize);
+    for qfmt in [QuantFormat::Iq3S, QuantFormat::Iq4Xs] {
+        for &m in &[2usize, 3, 4, 8] {
+            let (win, solo) = run_window_vs_solo(&dev, qfmt, m, n, k);
+            for r in 0..m {
+                assert!(
+                    bit_equal(&win[r * n..(r + 1) * n], &solo[r]),
+                    "{qfmt:?} m={m} row {r}: default rows ladder != M=1"
+                );
+            }
+        }
+    }
 }

@@ -180,8 +180,8 @@ pub trait CausalLm: Model {
     fn has_recurrent_state(&self) -> bool {
         false
     }
-    /// Speculative-decoding counters, when the model is a spec wrapper that
-    /// tracks them. `None` for plain models.
+    /// Speculative decode counters, when the model wraps a speculative path.
+    /// Plain models keep the default `None`.
     fn spec_stats(&self) -> Option<crate::spec_stats::SpecStats> {
         None
     }

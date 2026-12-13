@@ -190,6 +190,7 @@ impl GarageClient {
                 TrainingMode::SoulEater => "SoulEater",
                 TrainingMode::OmniGrad => "OmniGrad",
                 TrainingMode::Scythe1 => "Scythe1",
+                TrainingMode::VllmOpt => "VllmOpt",
                 TrainingMode::TokenPrune => "TokenPrune",
                 TrainingMode::OmniloPrune => "OmniloPrune",
                 TrainingMode::ContrastOmni => "ContrastOmni",

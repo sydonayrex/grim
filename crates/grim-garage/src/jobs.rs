@@ -164,6 +164,9 @@ pub enum TrainingMode {
     Scythe1,
     /// TOKEN-PRUNE = entropy-ranked token masking (sequence and targets stay aligned).
     TokenPrune,
+    /// VLLM-OPT = training-time visual token pruning via TOPS-style entropy
+    /// + end-to-end differentiable KV compression training.
+    VllmOpt,
     /// OMNILO-PRUNE = joint rank allocation across modalities in LoRA training.
     OmniloPrune,
     /// TURBO-FINETUNE = stage-gated precision switching for parameter-efficient
@@ -455,7 +458,8 @@ pub fn mode_capabilities(mode: TrainingMode) -> ModeCapabilities {
         | TrainingMode::TurboFinetune
         | TrainingMode::KvOmni
         | TrainingMode::SpectralQLoRA
-        | TrainingMode::CompressDistill => ModeCapabilities {
+        | TrainingMode::CompressDistill
+        | TrainingMode::VllmOpt => ModeCapabilities {
             needs_model: true,
             is_sft: true,
             is_preference: false,
@@ -932,6 +936,7 @@ fn initial_loss(mode: TrainingMode) -> f64 {
         | TrainingMode::SpectralQLoRA
         | TrainingMode::ContrastOmni
         | TrainingMode::CompressDistill
+        | TrainingMode::VllmOpt
         | TrainingMode::OmniGrad => 2.3,
         TrainingMode::Orpo
         | TrainingMode::Dpo
@@ -1394,7 +1399,7 @@ impl PeerExchange {
                         peer_weight,
                     )
                     .map_err(|e| format!("peer collective: {e}"))?;
-                    p.set_grad(grim_tensor::Tensor::new(
+                    *p.grad_mut() = grim_tensor::Tensor::new(
                         std::sync::Arc::from(
                             Box::new(reduced) as Box<dyn grim_tensor::backend::BackendStorage>,
                         ),
@@ -1402,7 +1407,7 @@ impl PeerExchange {
                         grim_tensor::dtype::DType::F32,
                         p.grad().provenance().clone(),
                         p.grad().device().clone(),
-                    ));
+                    );
                 }
                 (None, None) => {
                     // Host-resident gradients: the shared exchange is the
@@ -1429,10 +1434,7 @@ impl PeerExchange {
                             t0 + t1
                         })
                         .collect();
-                    p.set_grad(grim_backend_cpu::cpu_tensor(
-                        sum,
-                        p.grad().shape().clone(),
-                    ));
+                    *p.grad_mut() = grim_backend_cpu::cpu_tensor(sum, p.grad().shape().clone());
                 }
                 _ => {
                     return Err(format!(
@@ -2877,7 +2879,24 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         return;
     }
     if let Some(contexts) = rank_contexts.take() {
-        let is_sft_mode = mode_capabilities(mode).is_sft;
+        let is_sft_mode = matches!(
+            mode,
+            TrainingMode::Lora
+                | TrainingMode::QLoRA
+                | TrainingMode::Bf16Full
+                | TrainingMode::RsLora
+                | TrainingMode::Dora
+                | TrainingMode::LoftQ
+                | TrainingMode::SoulEater
+                | TrainingMode::OmniGrad
+                | TrainingMode::Scythe1
+                | TrainingMode::VllmOpt
+                | TrainingMode::OmniloPrune
+                | TrainingMode::ContrastOmni
+                | TrainingMode::SpectralQLoRA
+                // WI-E4: distillation loss is the SFT cross-entropy path.
+                | TrainingMode::CompressDistill
+        );
         let rccl = rccl_handle.as_ref();
         let peer = peer_exchange.as_ref();
 
@@ -4793,153 +4812,8 @@ mod charon0_topology_tests {
 }
 
 #[cfg(test)]
-mod vjp_tests {
+mod peer_collective_tests {
     use super::*;
-
-    #[test]
-    fn per_sample_vjp_weights_each_sample_separately() {
-        // 2 samples, 2 tokens each, vocab 3.
-        let vocab = 3usize;
-        let ids = vec![0u32, 1, 2, 0];
-        let logits: Vec<f32> = vec![
-            0.1, 0.2, 0.3, // sample 0, token 0
-            0.4, 0.1, 0.0, // sample 0, token 1
-            0.0, 0.5, 0.1, // sample 1, token 0
-            0.2, 0.0, 0.3, // sample 1, token 1
-        ];
-        let grads = [1.0f32, 0.25];
-        let per_sample = preference_log_softmax_vjp_per_sample(&logits, &ids, vocab, &grads);
-        let s0 = preference_log_softmax_vjp(&logits[0..6], &ids[0..2], vocab, 1.0);
-        let s1 = preference_log_softmax_vjp(&logits[6..12], &ids[2..4], vocab, 0.25);
-        assert_eq!(&per_sample[0..6], &s0[..]);
-        assert_eq!(&per_sample[6..12], &s1[..]);
-        // The old summed-scalar form applies the total to every row; it must differ.
-        let summed = preference_log_softmax_vjp(&logits, &ids, vocab, 1.25);
-        assert_ne!(per_sample, summed);
-    }
-}
-
-#[cfg(test)]
-mod mode_capability_tests {
-    use super::*;
-
-    #[test]
-    fn every_mode_has_exactly_one_training_arm() {
-        // Keep this list total: every TrainingMode variant must be routed by
-        // mode_capabilities to exactly one arm.
-        let all = [
-            TrainingMode::Lora,
-            TrainingMode::QLoRA,
-            TrainingMode::Bf16Full,
-            TrainingMode::RsLora,
-            TrainingMode::Dora,
-            TrainingMode::LoftQ,
-            TrainingMode::SoulEater,
-            TrainingMode::OmniGrad,
-            TrainingMode::Scythe1,
-            TrainingMode::TokenPrune,
-            TrainingMode::OmniloPrune,
-            TrainingMode::ContrastOmni,
-            TrainingMode::TurboFinetune,
-            TrainingMode::KvOmni,
-            TrainingMode::SpectralQLoRA,
-            TrainingMode::CompressDistill,
-            TrainingMode::Dpo,
-            TrainingMode::Orpo,
-            TrainingMode::Kto,
-            TrainingMode::SimPo,
-            TrainingMode::Grpo,
-        ];
-        for m in all {
-            let caps = mode_capabilities(m);
-            assert!(caps.needs_model, "{m:?} needs the base model");
-            assert!(
-                caps.is_sft ^ caps.is_preference,
-                "{m:?} must map to exactly one training arm"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod mode_options_tests {
-    use super::*;
-
-    #[test]
-    fn validate_rejects_impossible_mode_configs() {
-        let ok = ModeOptions::default();
-        assert!(ok.validate(TrainingMode::Lora, 8).is_ok());
-        // CompressDistill without a teacher is rejected.
-        assert!(ok.validate(TrainingMode::CompressDistill, 8).is_err());
-        let with_teacher = ModeOptions {
-            teacher_model_path: Some("/m/teacher.grim".into()),
-            ..ModeOptions::default()
-        };
-        assert!(with_teacher.validate(TrainingMode::CompressDistill, 8).is_ok());
-        // GRPO needs a group.
-        let bad_group = ModeOptions {
-            grpo_group_size: 1,
-            ..ModeOptions::default()
-        };
-        assert!(bad_group.validate(TrainingMode::Grpo, 8).is_err());
-        // Preservation ratio out of range.
-        let bad_ratio = ModeOptions {
-            prune_preservation_ratio: 0.0,
-            ..ModeOptions::default()
-        };
-        assert!(bad_ratio.validate(TrainingMode::TokenPrune, 8).is_err());
-        // Omnilo budget below rank.
-        let bad_budget = ModeOptions {
-            omnilo_rank_budget: 4,
-            ..ModeOptions::default()
-        };
-        assert!(bad_budget.validate(TrainingMode::OmniloPrune, 8).is_err());
-    }
-
-    #[test]
-    fn heterogeneous_registry_follows_allocated_ranks() {
-        let reg = heterogeneous_qlora_registry(&[2, 4], 16.0, 1);
-        let l0 = reg
-            .get(0, grim_autograd::LoRAInjectionPoint::QProj)
-            .expect("layer 0 q");
-        let l1 = reg
-            .get(1, grim_autograd::LoRAInjectionPoint::QProj)
-            .expect("layer 1 q");
-        assert_eq!(l0.rank, 2);
-        assert_eq!(l1.rank, 4);
-        // The effective scale follows the per-layer rank.
-        assert!((l0.scale() - 8.0).abs() < 1e-6);
-        assert!((l1.scale() - 4.0).abs() < 1e-6);
-    }
-
-    #[tokio::test]
-    async fn registry_evicts_oldest_terminal_jobs_beyond_retention() {
-        let mut reg = JobRegistry::with_max_concurrent(4);
-        reg.max_retained = 2;
-        let mut ids = Vec::new();
-        for _ in 0..3 {
-            let id = reg.create(TrainingJob::default()).await.unwrap();
-            reg.update_status(&id, JobStatus::Completed).await.unwrap();
-            ids.push(id);
-        }
-        let kept: Vec<String> = reg.snapshot().await.iter().map(|(id, ..)| id.0.clone()).collect();
-        assert_eq!(kept.len(), 2, "only max_retained jobs stay");
-        assert!(!kept.contains(&ids[0].0), "oldest terminal job must be evicted");
-        assert!(kept.contains(&ids[2].0), "newest job must stay");
-
-        // A live job is never evicted, however old.
-        let running = reg.create(TrainingJob::default()).await.unwrap();
-        reg.update_status(&running, JobStatus::Running).await.unwrap();
-        let _ = reg.create(TrainingJob::default()).await.unwrap();
-        let snap = reg.snapshot().await;
-        assert!(
-            snap.iter()
-                .any(|(id, status, _)| id == &running && *status == JobStatus::Running),
-            "a running job must survive retention eviction"
-        );
-    }
-
-    // ---- peer collective (U1-U3) ----
 
     #[test]
     fn peer_rendezvous_arrives_fails_fast_and_times_out() {

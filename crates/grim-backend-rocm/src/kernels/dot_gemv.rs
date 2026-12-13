@@ -6331,9 +6331,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q4k_q81_gemv_rows_r2(
                 if (r1_valid) pos1 = grim_sdot4(a4_1[w], (int)nib, pos1);
             }
             if (sb_valid) {
-                facc0[j] += d * (float)sc * ((float)pos0 * d_a0) - dmin * (float)m * sum_a0;
+                facc0[j] += d_a0 * (d * (float)sc) * (float)pos0 - sum_a0 * (dmin * (float)m);
                 if (r1_valid) {
-                    facc1[j] += d * (float)sc * ((float)pos1 * d_a1) - dmin * (float)m * sum_a1;
+                    facc1[j] += d_a1 * (d * (float)sc) * (float)pos1 - sum_a1 * (dmin * (float)m);
                 }
             }
         }
@@ -6489,10 +6489,10 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q4k_q81_gemv_rows_r4(
                 if (r3_valid) pos3 = grim_sdot4(a4_3[w], (int)nib, pos3);
             }
             if (sb_valid) {
-                facc0[j] += d * (float)sc * ((float)pos0 * d_a0) - dmin * (float)m * sum_a0;
-                if (r1_valid) facc1[j] += d * (float)sc * ((float)pos1 * d_a1) - dmin * (float)m * sum_a1;
-                if (r2_valid) facc2[j] += d * (float)sc * ((float)pos2 * d_a2) - dmin * (float)m * sum_a2;
-                if (r3_valid) facc3[j] += d * (float)sc * ((float)pos3 * d_a3) - dmin * (float)m * sum_a3;
+                facc0[j] += d_a0 * (d * (float)sc) * (float)pos0 - sum_a0 * (dmin * (float)m);
+                if (r1_valid) facc1[j] += d_a1 * (d * (float)sc) * (float)pos1 - sum_a1 * (dmin * (float)m);
+                if (r2_valid) facc2[j] += d_a2 * (d * (float)sc) * (float)pos2 - sum_a2 * (dmin * (float)m);
+                if (r3_valid) facc3[j] += d_a3 * (d * (float)sc) * (float)pos3 - sum_a3 * (dmin * (float)m);
             }
         }
     }
@@ -9014,9 +9014,9 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q5k_q81_gemv_rows_r2(
                 if (r1_valid) pos1 = grim_sdot4(a4_1[w], qval, pos1);
             }
             if (sb_valid) {
-                facc0[j] += d * (float)sc * ((float)pos0 * d_a0) - dmin * (float)m * sum_a0;
+                facc0[j] += d_a0 * (d * (float)sc) * (float)pos0 - sum_a0 * (dmin * (float)m);
                 if (r1_valid) {
-                    facc1[j] += d * (float)sc * ((float)pos1 * d_a1) - dmin * (float)m * sum_a1;
+                    facc1[j] += d_a1 * (d * (float)sc) * (float)pos1 - sum_a1 * (dmin * (float)m);
                 }
             }
         }
@@ -9184,10 +9184,10 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q5k_q81_gemv_rows_r4(
                 if (r3_valid) pos3 = grim_sdot4(a4_3[w], qval, pos3);
             }
             if (sb_valid) {
-                facc0[j] += d * (float)sc * ((float)pos0 * d_a0) - dmin * (float)m * sum_a0;
-                if (r1_valid) facc1[j] += d * (float)sc * ((float)pos1 * d_a1) - dmin * (float)m * sum_a1;
-                if (r2_valid) facc2[j] += d * (float)sc * ((float)pos2 * d_a2) - dmin * (float)m * sum_a2;
-                if (r3_valid) facc3[j] += d * (float)sc * ((float)pos3 * d_a3) - dmin * (float)m * sum_a3;
+                facc0[j] += d_a0 * (d * (float)sc) * (float)pos0 - sum_a0 * (dmin * (float)m);
+                if (r1_valid) facc1[j] += d_a1 * (d * (float)sc) * (float)pos1 - sum_a1 * (dmin * (float)m);
+                if (r2_valid) facc2[j] += d_a2 * (d * (float)sc) * (float)pos2 - sum_a2 * (dmin * (float)m);
+                if (r3_valid) facc3[j] += d_a3 * (d * (float)sc) * (float)pos3 - sum_a3 * (dmin * (float)m);
             }
         }
     }
@@ -16893,6 +16893,7 @@ grim_dot4_iq2xxs_q81_gemv_rows_r4(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint32_t aux8_u32 = raw_col[j].x;
             const uint32_t aux32    = raw_col[j].y;
             const uint8_t* aux8     = (const uint8_t*)&aux8_u32;
@@ -16929,15 +16930,9 @@ grim_dot4_iq2xxs_q81_gemv_rows_r4(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 4; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -17020,6 +17015,7 @@ grim_dot4_iq2xxs_q81_gemv_rows_r5(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint32_t aux8_u32 = raw_col[j].x;
             const uint32_t aux32    = raw_col[j].y;
             const uint8_t* aux8     = (const uint8_t*)&aux8_u32;
@@ -17056,15 +17052,9 @@ grim_dot4_iq2xxs_q81_gemv_rows_r5(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 5; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -17148,6 +17138,7 @@ grim_dot4_iq2xxs_q81_gemv_rows_r8(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint32_t aux8_u32 = raw_col[j].x;
             const uint32_t aux32    = raw_col[j].y;
             const uint8_t* aux8     = (const uint8_t*)&aux8_u32;
@@ -17184,15 +17175,9 @@ grim_dot4_iq2xxs_q81_gemv_rows_r8(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -17279,6 +17264,7 @@ grim_dot4_iq2xs_q81_gemv_rows_r4(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint16_t* q16 = (const uint16_t*)&raw_col[j];
             int sumi_lo[4] = {0, 0, 0, 0};
             int sumi_hi[4] = {0, 0, 0, 0};
@@ -17323,15 +17309,9 @@ grim_dot4_iq2xs_q81_gemv_rows_r4(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 4; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -17415,6 +17395,7 @@ grim_dot4_iq2xs_q81_gemv_rows_r5(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint16_t* q16 = (const uint16_t*)&raw_col[j];
             int sumi_lo[5] = {0, 0, 0, 0, 0};
             int sumi_hi[5] = {0, 0, 0, 0, 0};
@@ -17459,15 +17440,9 @@ grim_dot4_iq2xs_q81_gemv_rows_r5(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 5; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -17551,6 +17526,7 @@ grim_dot4_iq2xs_q81_gemv_rows_r8(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint16_t* q16 = (const uint16_t*)&raw_col[j];
             int sumi_lo[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             int sumi_hi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -17595,15 +17571,9 @@ grim_dot4_iq2xs_q81_gemv_rows_r8(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -17698,6 +17668,7 @@ grim_dot4_iq2s_q81_gemv_rows_r4(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint8_t* qs_bytes = (const uint8_t*)&qs_col[j];
             const uint8_t* s_bytes  = (const uint8_t*)&signs_col[j];
             const uint32_t qh_val   = qh_col[j];
@@ -17744,15 +17715,9 @@ grim_dot4_iq2s_q81_gemv_rows_r4(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 4; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -17844,6 +17809,7 @@ grim_dot4_iq2s_q81_gemv_rows_r5(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint8_t* qs_bytes = (const uint8_t*)&qs_col[j];
             const uint8_t* s_bytes  = (const uint8_t*)&signs_col[j];
             const uint32_t qh_val   = qh_col[j];
@@ -17890,15 +17856,9 @@ grim_dot4_iq2s_q81_gemv_rows_r5(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 5; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -17990,6 +17950,7 @@ grim_dot4_iq2s_q81_gemv_rows_r8(
 
         #pragma unroll
         for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
             const uint8_t* qs_bytes = (const uint8_t*)&qs_col[j];
             const uint8_t* s_bytes  = (const uint8_t*)&signs_col[j];
             const uint32_t qh_val   = qh_col[j];
@@ -18036,15 +17997,9 @@ grim_dot4_iq2s_q81_gemv_rows_r8(
         }
     }
     if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            if (r < active_rows) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    if (j < active_cols) {
-                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
-                    }
-                }
+        for (int r = 0; r < active_rows; r++) {
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
             }
         }
     }
@@ -18567,12 +18522,423 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_moe_grouped(
     }
 }
 
-// ----------------------------------------------------------------------------
-// IQ3_S eight-row weight reuse dot4 GEMV (M >= 6): one warp per 4 columns,
-// each B block decoded once for 8 rows. 128 threads = 4 warps; grid
-// ceil(N/16) x ceil(M/8). The column loop and the write-back use constant
-// indices (no runtime break) so the accumulators stay in registers.
-// ----------------------------------------------------------------------------
+// 2-row specialization of grim_dot4_q4k_q81_gemv_4row_u4_multi for the MTP
+// verify geometry: the same single weight read per super-block, but two
+// accumulators instead of eight (register pressure, not a different
+// algorithm). The per-row arithmetic and the shfl reduction order are the
+// multi kernel's, so each row is bitwise equal to a standalone m=1 call.
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_q4k_q81_gemv_2row_u4(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_q4k,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int wave   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int col    = blockIdx.x * 4 + wave;
+    if (col >= N) return;
+
+    const int n_sb   = K / 256;
+    const long long a_stride = (long long)(K / 32) * 36;
+    const unsigned char* b_col = B_q4k + (long long)col * n_sb * 144;
+
+    const int sb_g   = lane >> 3;
+    const int sb_idx = lane & 7;
+    const int ch     = sb_idx >> 1;
+    const int hi     = sb_idx & 1;
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int sb = sb_g; sb < n_sb; sb += 4) {
+        const unsigned char* b_sb = b_col + (long long)sb * 144;
+        const float d_b    = fp16_to_float_device(*(const unsigned short*)(b_sb + 0));
+        const float dmin_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 2));
+        const unsigned char* sc_ptr = b_sb + 4;
+        const unsigned char* qs_ptr = b_sb + 16;
+
+        int sc_i, m_i;
+        if (sb_idx < 4) {
+            sc_i = sc_ptr[sb_idx] & 63;
+            m_i  = sc_ptr[sb_idx + 4] & 63;
+        } else {
+            sc_i = (sc_ptr[sb_idx + 4] & 0x0F) | ((sc_ptr[sb_idx - 4] >> 6) << 4);
+            m_i  = (sc_ptr[sb_idx + 4] >> 4)   | ((sc_ptr[sb_idx]     >> 6) << 4);
+        }
+        const float d_sc   = d_b * (float)sc_i;
+        const float dmin_m = dmin_b * (float)m_i;
+
+        const unsigned char* b_qs = qs_ptr + ch * 32;
+        const uint4 w_lo = *(const uint4*)(b_qs);
+        const uint4 w_hi = *(const uint4*)(b_qs + 16);
+        int q[8];
+        if (hi == 0) {
+            q[0] = (int)(w_lo.x & 0x0F0F0F0Fu); q[1] = (int)(w_lo.y & 0x0F0F0F0Fu);
+            q[2] = (int)(w_lo.z & 0x0F0F0F0Fu); q[3] = (int)(w_lo.w & 0x0F0F0F0Fu);
+            q[4] = (int)(w_hi.x & 0x0F0F0F0Fu); q[5] = (int)(w_hi.y & 0x0F0F0F0Fu);
+            q[6] = (int)(w_hi.z & 0x0F0F0F0Fu); q[7] = (int)(w_hi.w & 0x0F0F0F0Fu);
+        } else {
+            q[0] = (int)((w_lo.x >> 4) & 0x0F0F0F0Fu); q[1] = (int)((w_lo.y >> 4) & 0x0F0F0F0Fu);
+            q[2] = (int)((w_lo.z >> 4) & 0x0F0F0F0Fu); q[3] = (int)((w_lo.w >> 4) & 0x0F0F0F0Fu);
+            q[4] = (int)((w_hi.x >> 4) & 0x0F0F0F0Fu); q[5] = (int)((w_hi.y >> 4) & 0x0F0F0F0Fu);
+            q[6] = (int)((w_hi.z >> 4) & 0x0F0F0F0Fu); q[7] = (int)((w_hi.w >> 4) & 0x0F0F0F0Fu);
+        }
+
+        const long long blk_off = (long long)(sb * 8 + sb_idx) * 36;
+        {
+            const unsigned char* a_blk = A_q81 + blk_off;
+            const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+            const float s_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 2));
+            const uint4 a_lo = *(const uint4*)(a_blk + 4);
+            const uint4 a_hi = *(const uint4*)(a_blk + 20);
+            int dot = 0;
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, q[0], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, q[1], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, q[2], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.w, true, q[3], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, q[4], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q[5], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q[6], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q[7], dot, false);
+            sum0 += d_a * d_sc * (float)dot - s_a * dmin_m;
+        }
+        {
+            const unsigned char* a_blk = A_q81 + a_stride + blk_off;
+            const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+            const float s_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 2));
+            const uint4 a_lo = *(const uint4*)(a_blk + 4);
+            const uint4 a_hi = *(const uint4*)(a_blk + 20);
+            int dot = 0;
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, q[0], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, q[1], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, q[2], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_lo.w, true, q[3], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, q[4], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q[5], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q[6], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q[7], dot, false);
+            sum1 += d_a * d_sc * (float)dot - s_a * dmin_m;
+        }
+    }
+    {
+        float s = sum0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0) C[col] = s;
+    }
+    {
+        float s = sum1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0) C[(long long)N + col] = s;
+    }
+}
+
+// ---- Head emission chain (Path A of docs/mtp_head_kernel_paths_2026-12-10.md) ----
+// Shared-read Q6_K head with a fused per-(row, CTA) candidate. Same per-row
+// arithmetic as grim_dot4_q6k_q81_gemv_4row_u4_multi - each row keeps its own
+// accumulator and reduction - and additionally the CTA's best (value, token)
+// per row goes to CAND[r * n_blocks + blockIdx.x]. grim_head_argmax_merge
+// reduces those, so a greedy verify can get token ids without a
+// vocabulary-wide D2H. Ties keep the LOWER token id.
+extern "C" __global__ void __launch_bounds__(128) grim_q6k_head_shared_argmax(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_q6k,
+    float* __restrict__ C,
+    float2* __restrict__ CAND,
+    int M, int N, int K, int n_blocks)
+{
+    const int wave   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int col    = blockIdx.x * 4 + wave;
+    // Inactive waves (N not a multiple of 4) duplicate the last column so the
+    // CTA max staging below is always defined; they never write C.
+    const int ccol   = (col < N) ? col : (N - 1);
+
+    const int n_sb   = K / 256;
+    const long long a_stride = (long long)(K / 32) * 36;
+    const unsigned char* b_col = B_q6k + (long long)ccol * n_sb * 210;
+
+    const int sb_g     = lane >> 3;
+    const int sb_idx   = lane & 7;
+    const int half     = sb_idx >> 2;
+    const int quad     = sb_idx & 3;
+    const int ql_off   = half * 64 + ((quad & 1) ? 32 : 0);
+    const int hi_nib   = (quad >= 2) ? 1 : 0;
+    const int qh_shift = quad * 2;
+    const int sc_base  = half * 8 + quad * 2;
+
+    float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int sb = sb_g; sb < n_sb; sb += 4) {
+        const unsigned char* b_sb = b_col + (long long)sb * 210;
+        const unsigned char* ql_p = b_sb + ql_off;
+        const unsigned char* qh_p = b_sb + 128 + half * 32;
+        const signed char*   sc_p = (const signed char*)(b_sb + 192);
+        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 208));
+        const float sc0 = (float)sc_p[sc_base];
+        const float sc1 = (float)sc_p[sc_base + 1];
+
+        int q0[4], q1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned char* p0 = ql_p + i * 4;
+            const unsigned char* p1 = ql_p + 16 + i * 4;
+            const unsigned char* h0 = qh_p + i * 4;
+            const unsigned char* h1 = qh_p + 16 + i * 4;
+            unsigned int ql0 = (unsigned int)p0[0] | ((unsigned int)p0[1] << 8) | ((unsigned int)p0[2] << 16) | ((unsigned int)p0[3] << 24);
+            unsigned int ql1 = (unsigned int)p1[0] | ((unsigned int)p1[1] << 8) | ((unsigned int)p1[2] << 16) | ((unsigned int)p1[3] << 24);
+            unsigned int qh0 = (unsigned int)h0[0] | ((unsigned int)h0[1] << 8) | ((unsigned int)h0[2] << 16) | ((unsigned int)h0[3] << 24);
+            unsigned int qh1 = (unsigned int)h1[0] | ((unsigned int)h1[1] << 8) | ((unsigned int)h1[2] << 16) | ((unsigned int)h1[3] << 24);
+            unsigned int u6_0 = (hi_nib ? ((ql0 >> 4) & 0x0F0F0F0Fu) : (ql0 & 0x0F0F0F0Fu)) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+            unsigned int u6_1 = (hi_nib ? ((ql1 >> 4) & 0x0F0F0F0Fu) : (ql1 & 0x0F0F0F0Fu)) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+            q0[i] = (int)(((u6_0 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            q1[i] = (int)(((u6_1 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+
+        const long long blk_off = (long long)(sb * 8 + sb_idx) * 36;
+        for (int r = 0; r < M; ++r) {
+            const unsigned char* a_blk = A_q81 + (long long)r * a_stride + blk_off;
+            const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+            const uint4 a_lo = *(const uint4*)(a_blk + 4);
+            const uint4 a_hi = *(const uint4*)(a_blk + 20);
+            int dot0 = 0;
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, q0[0], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, q0[1], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, q0[2], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.w, true, q0[3], dot0, false);
+            int dot1 = 0;
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, q1[0], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q1[1], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q1[2], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q1[3], dot1, false);
+            sum[r] += d_a * d_b * (sc0 * (float)dot0 + sc1 * (float)dot1);
+        }
+    }
+    __shared__ float s_val[8][4];
+    __shared__ int   s_tok[8][4];
+    for (int r = 0; r < M; ++r) {
+        float s = sum[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0) {
+            if (col < N) C[(long long)r * N + col] = s;
+            s_val[r][wave] = s;
+            s_tok[r][wave] = ccol;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int r = 0; r < M; ++r) {
+            float bv = s_val[r][0];
+            int bt = s_tok[r][0];
+            for (int w = 1; w < 4; ++w) {
+                float v = s_val[r][w];
+                int t = s_tok[r][w];
+                if (v > bv || (v == bv && t < bt)) { bv = v; bt = t; }
+            }
+            CAND[(long long)r * n_blocks + blockIdx.x] = make_float2(bv, (float)bt);
+        }
+    }
+}
+
+// Reduce the per-CTA candidates of grim_q6k_head_shared_argmax to one
+// (value, token) per row. One block per row, 256 threads. Ties keep the LOWER
+// token id, matching the host argmax.
+extern "C" __global__ void __launch_bounds__(256) grim_head_argmax_merge(
+    const float2* __restrict__ CAND,
+    float* __restrict__ BEST_VAL,
+    unsigned int* __restrict__ BEST_TOK,
+    int n_blocks)
+{
+    const int r = blockIdx.x;
+    const float2* row = CAND + (long long)r * n_blocks;
+    float best = -1e30f;
+    unsigned int bt = 0xFFFFFFFFu;
+    for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) {
+        float2 c = row[i];
+        unsigned int t = (unsigned int)c.y;
+        if (c.x > best || (c.x == best && t < bt)) { best = c.x; bt = t; }
+    }
+    int lane = threadIdx.x & 31;
+    int w = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor(best, off);
+        unsigned int ot = __shfl_xor(bt, off);
+        if (ov > best || (ov == best && ot < bt)) { best = ov; bt = ot; }
+    }
+    __shared__ float sv[8];
+    __shared__ unsigned int st[8];
+    if (lane == 0) { sv[w] = best; st[w] = bt; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float b = sv[0];
+        unsigned int t = st[0];
+        for (int i = 1; i < 8; ++i) {
+            if (sv[i] > b || (sv[i] == b && st[i] < t)) { b = sv[i]; t = st[i]; }
+        }
+        BEST_VAL[r] = b;
+        BEST_TOK[r] = t;
+    }
+}
+
+
+// Q6_K head PROXY pass (Path B/D stage 1): scores every (row, column) from the
+// 2-bit high plane only - qh, the sub-block scales and the super-block scale -
+// so it reads 82 of the 210 bytes per super-block. The weight estimate uses
+// the expectation of the 4-bit low plane (8): w_hat = 16*h2 + 8 - 32. Same
+// per-row expression and reduction as the exact kernel, so a proxy row is a
+// lower-fidelity version of the same quantity. Never used for emitted logits:
+// a shortlist from here is reranked exactly by grim_q6k_rerank_candidates.
+extern "C" __global__ void __launch_bounds__(128) grim_q6k_head_proxy(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_q6k,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int wave   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int col    = blockIdx.x * 4 + wave;
+    if (col >= N) return;
+
+    const int n_sb   = K / 256;
+    const long long a_stride = (long long)(K / 32) * 36;
+    const unsigned char* b_col = B_q6k + (long long)col * n_sb * 210;
+
+    const int sb_g     = lane >> 3;
+    const int sb_idx   = lane & 7;
+    const int half     = sb_idx >> 2;
+    const int quad     = sb_idx & 3;
+    const int hi_nib   = (quad >= 2) ? 1 : 0;
+    const int qh_shift = quad * 2;
+    const int sc_base  = half * 8 + quad * 2;
+
+    float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int sb = sb_g; sb < n_sb; sb += 4) {
+        const unsigned char* b_sb = b_col + (long long)sb * 210;
+        const unsigned char* qh_p = b_sb + 128 + half * 32;
+        const signed char*   sc_p = (const signed char*)(b_sb + 192);
+        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 208));
+        const float sc0 = (float)sc_p[sc_base];
+        const float sc1 = (float)sc_p[sc_base + 1];
+
+        int q0[4], q1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned char* h0 = qh_p + i * 4;
+            const unsigned char* h1 = qh_p + 16 + i * 4;
+            unsigned int qh0 = (unsigned int)h0[0] | ((unsigned int)h0[1] << 8) | ((unsigned int)h0[2] << 16) | ((unsigned int)h0[3] << 24);
+            unsigned int qh1 = (unsigned int)h1[0] | ((unsigned int)h1[1] << 8) | ((unsigned int)h1[2] << 16) | ((unsigned int)h1[3] << 24);
+            unsigned int u6_0 = (((qh0 >> qh_shift) & 0x03030303u) << 4) | 0x08080808u;
+            unsigned int u6_1 = (((qh1 >> qh_shift) & 0x03030303u) << 4) | 0x08080808u;
+            q0[i] = (int)(((u6_0 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            q1[i] = (int)(((u6_1 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+
+        const long long blk_off = (long long)(sb * 8 + sb_idx) * 36;
+        for (int r = 0; r < M; ++r) {
+            const unsigned char* a_blk = A_q81 + (long long)r * a_stride + blk_off;
+            const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+            const uint4 a_lo = *(const uint4*)(a_blk + 4);
+            const uint4 a_hi = *(const uint4*)(a_blk + 20);
+            int dot0 = 0;
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, q0[0], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, q0[1], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, q0[2], dot0, false);
+            dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.w, true, q0[3], dot0, false);
+            int dot1 = 0;
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, q1[0], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, q1[1], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, q1[2], dot1, false);
+            dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, q1[3], dot1, false);
+            sum[r] += d_a * d_b * (sc0 * (float)dot0 + sc1 * (float)dot1);
+        }
+        (void)hi_nib;
+    }
+    for (int r = 0; r < M; ++r) {
+        float s = sum[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0) C[(long long)r * N + col] = s;
+    }
+}
+
+// Exact rescoring of a candidate list (Path B/D stage 2). One warp per
+// (row, candidate): the lane mapping, the super-block split and the per-row
+// expression are exactly the m=1 kernel's, so a reranked value is BITWISE the
+// m=1 GEMV's value for that (row, token) - no bound or proxy math survives.
+extern "C" __global__ void __launch_bounds__(32) grim_q6k_rerank_candidates(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_q6k,
+    const unsigned int* __restrict__ CAND_TOK,
+    float* __restrict__ CAND_VAL,
+    int M, int N, int K, int n_cand)
+{
+    const int idx  = blockIdx.x;          // one warp per (row, candidate)
+    const int lane = threadIdx.x & 31;
+    const int r    = idx / n_cand;
+    const int c    = idx % n_cand;
+    if (r >= M) return;
+    const unsigned int tok = CAND_TOK[(long long)r * n_cand + c];
+    if (tok >= (unsigned int)N) { CAND_VAL[(long long)r * n_cand + c] = -1e30f; return; }
+
+    const int n_sb   = K / 256;
+    const long long a_stride = (long long)(K / 32) * 36;
+    const unsigned char* a_row = A_q81 + (long long)r * a_stride;
+    const unsigned char* b_col = B_q6k + (long long)tok * n_sb * 210;
+
+    const int sb_g     = lane >> 3;
+    const int sb_idx   = lane & 7;
+    const int half     = sb_idx >> 2;
+    const int quad     = sb_idx & 3;
+    const int ql_off   = half * 64 + ((quad & 1) ? 32 : 0);
+    const int hi_nib   = (quad >= 2) ? 1 : 0;
+    const int qh_shift = quad * 2;
+    const int sc_base  = half * 8 + quad * 2;
+
+    float sum = 0.0f;
+    for (int sb = sb_g; sb < n_sb; sb += 4) {
+        const unsigned char* b_sb = b_col + (long long)sb * 210;
+        const unsigned char* ql_p = b_sb + ql_off;
+        const unsigned char* qh_p = b_sb + 128 + half * 32;
+        const signed char*   sc_p = (const signed char*)(b_sb + 192);
+        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 208));
+        const unsigned char* a_blk = a_row + (long long)(sb * 8 + sb_idx) * 36;
+        const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+        const uint4 a_lo = *(const uint4*)(a_blk + 4);
+        const uint4 a_hi = *(const uint4*)(a_blk + 20);
+        int w0[4], w1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned char* p0 = ql_p + i * 4;
+            const unsigned char* p1 = ql_p + 16 + i * 4;
+            const unsigned char* h0 = qh_p + i * 4;
+            const unsigned char* h1 = qh_p + 16 + i * 4;
+            unsigned int ql0 = (unsigned int)p0[0] | ((unsigned int)p0[1] << 8) | ((unsigned int)p0[2] << 16) | ((unsigned int)p0[3] << 24);
+            unsigned int ql1 = (unsigned int)p1[0] | ((unsigned int)p1[1] << 8) | ((unsigned int)p1[2] << 16) | ((unsigned int)p1[3] << 24);
+            unsigned int qh0 = (unsigned int)h0[0] | ((unsigned int)h0[1] << 8) | ((unsigned int)h0[2] << 16) | ((unsigned int)h0[3] << 24);
+            unsigned int qh1 = (unsigned int)h1[0] | ((unsigned int)h1[1] << 8) | ((unsigned int)h1[2] << 16) | ((unsigned int)h1[3] << 24);
+            unsigned int u6_0 = (hi_nib ? ((ql0 >> 4) & 0x0F0F0F0Fu) : (ql0 & 0x0F0F0F0Fu)) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+            unsigned int u6_1 = (hi_nib ? ((ql1 >> 4) & 0x0F0F0F0Fu) : (ql1 & 0x0F0F0F0Fu)) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+            w0[i] = (int)(((u6_0 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            w1[i] = (int)(((u6_1 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+        int dot0 = 0, dot1 = 0;
+        dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.x, true, w0[0], dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.y, true, w0[1], dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.z, true, w0[2], dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)a_lo.w, true, w0[3], dot0, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.x, true, w1[0], dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.y, true, w1[1], dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.z, true, w1[2], dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)a_hi.w, true, w1[3], dot1, false);
+        sum += d_a * d_b * ((float)sc_p[sc_base] * (float)dot0 + (float)sc_p[sc_base + 1] * (float)dot1);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off);
+    if (lane == 0) CAND_VAL[(long long)r * n_cand + c] = sum;
+}
+
+
+// Appended from the MTP branch (absent on main):
 extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3s_q81_gemv_rows_r8(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_iq3s,

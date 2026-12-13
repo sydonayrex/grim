@@ -2632,8 +2632,108 @@ impl RocmDevice {
             return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
         }
 
+        // Opt-in: run the SAME split-K kernel the decode graph runs, so an
+        // eager-vs-graph M-row diff compares one implementation (they differed:
+        // decode_v2 here vs gqa_splitk in the graph). The earlier attempt faulted
+        // on the peer GPU because it launched under the block's device while the
+        // session KV arenas can live on another ordinal - so every arena's
+        // ordinal is pinned here first, and ONE guard covers the whole launch
+        // group (the launcher's scratch cache is keyed by the device it is given).
+        // The split-K scratch is sized for at most 8 query rows
+        // (`alloc_h = 8 * num_heads`), so the path is capped there: at a
+        // 14-token prefill the partial-slot index ran past the allocation and
+        // the kernel faulted on the next agent's VA.
+        // The split-K scratch is sized by GRIM_SPLITK_MAX_Q_ROWS (default 8);
+        // never launch more rows than it can hold.
+        let splitk_max_rows: usize = std::env::var("GRIM_SPLITK_MAX_Q_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+            .max(8);
+        if seq_len <= splitk_max_rows
+            && matches!(
+                std::env::var("GRIM_K8V4_SPLITK_EAGER").as_deref(),
+                Ok("1" | "true" | "on")
+            )
+        {
+            let ord = k_s.device_ordinal();
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[k8v4-eager] ordinals: self={} q={} k={} v={} | ptrs q={:#x} k={:#x} v={:#x} out={:#x} seq_len={seq_len} kv={kv_seq_len} co={cache_offset}",
+                    self.ordinal,
+                    q_s.device_ordinal(),
+                    ord,
+                    v_s.device_ordinal(),
+                    q_s.device_ptr.unwrap_or(0),
+                    k_s.device_ptr.unwrap_or(0),
+                    v_s.device_ptr.unwrap_or(0),
+                    storage.device_ptr.unwrap_or(0),
+                );
+            }
+            if q_s.device_ordinal() != ord || v_s.device_ordinal() != ord {
+                return Err(Error::Backend(format!(
+                    "k8v4 eager splitk: arenas disagree on device (q={} k={} v={})",
+                    q_s.device_ordinal(),
+                    ord,
+                    v_s.device_ordinal()
+                )));
+            }
+            let _splitk_guard = crate::device::util::DeviceGuard::set(ord as i32);
+            let owner = crate::RocmDevice::shared(ord);
+            let out_max = RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq_len, num_heads]),
+                grim_tensor::DType::F32,
+                &owner.allocator,
+                ord,
+            )?;
+            let out_sum = RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq_len, num_heads]),
+                grim_tensor::DType::F32,
+                &owner.allocator,
+                ord,
+            )?;
+            // total_dev is an int* the kernel reads: upload the integer in f32 bits.
+            let total_dev = RocmStorage::alloc_gpu(
+                &Shape::new(vec![1]),
+                grim_tensor::DType::F32,
+                &owner.allocator,
+                ord,
+            )?;
+            if let Some(dp) = total_dev.device_ptr {
+                let bits = f32::from_bits(cache_offset);
+                let res: crate::HipErrorT = unsafe {
+                    crate::hipMemcpy(
+                        dp as *mut std::ffi::c_void,
+                        (&bits as *const f32) as *const std::ffi::c_void,
+                        4,
+                        crate::HipMemcpyKind::HostToDevice,
+                    )
+                };
+                if res != crate::hipSuccess {
+                    return Err(Error::Backend(format!("k8v4: total upload failed: {res}")));
+                }
+            }
+            let stream = crate::kernels::qkv_attention::launch_qkv_attention_dev_batch_k8v4(
+                &owner,
+                q,
+                k_q81,
+                v_q41,
+                &storage,
+                &out_max,
+                &out_sum,
+                &total_dev,
+                num_heads as u32,
+                num_kv_heads as u32,
+                head_dim as u32,
+                seq_len as u32,
+                seq_len as u32,
+                isd,
+            )?;
+            return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
+        }
+
         let stream = self.launch_compute_kernel(
-            "grim_qkv_attention_k8v4_decode",
+            "grim_qkv_attention_k8v4_decode_v2",
             crate::HipDim3::new(num_heads as u32, seq_len as u32, 1),
             crate::HipDim3::new(head_dim as u32, 1, 1),
             &mut [

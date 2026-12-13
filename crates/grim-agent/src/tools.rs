@@ -55,7 +55,7 @@ pub fn parse_update_tasks(arguments: &str) -> Result<Vec<TaskItem>, String> {
         }
         if item
             .status
-            .parse::<crate::tui::tasks::TaskStatus>()
+            .parse::<crate::tools::TaskStatus>()
             .is_err()
         {
             bad.push(format!(
@@ -72,13 +72,13 @@ pub fn parse_update_tasks(arguments: &str) -> Result<Vec<TaskItem>, String> {
 
 /// Summarize a parsed task list for the tool-result message.
 pub fn summarize_tasks(items: &[TaskItem]) -> String {
-    let count = |want: crate::tui::tasks::TaskStatus| {
+    let count = |want: crate::tools::TaskStatus| {
         items
             .iter()
-            .filter(|t| t.status.parse::<crate::tui::tasks::TaskStatus>().ok() == Some(want))
+            .filter(|t| t.status.parse::<crate::tools::TaskStatus>().ok() == Some(want))
             .count()
     };
-    use crate::tui::tasks::TaskStatus as S;
+    use crate::tools::TaskStatus as S;
     format!(
         "tasks updated: {} total ({} pending, {} in progress, {} completed, {} failed, {} cancelled)",
         items.len(),
@@ -297,6 +297,27 @@ pub fn coding_tools() -> Vec<ToolDef> {
                 })),
             },
         },
+        ToolDef {
+            r#type: "function".to_string(),
+            function: FunctionDef {
+                name: "task".to_string(),
+                description: Some(
+                    "Delegate a self-contained subtask to a sub-agent. It has the same \
+                 tools as you (except `task`), works in a fresh context, and returns \
+                 only its final answer. Use it to research or verify something without \
+                 flooding your own context."
+                        .to_string(),
+                ),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "description": { "type": "string", "description": "Short label for the subtask" },
+                        "prompt": { "type": "string", "description": "Complete instructions; the sub-agent cannot see your conversation" }
+                    },
+                    "required": ["prompt"]
+                })),
+            },
+        },
     ]
 }
 
@@ -406,10 +427,16 @@ pub fn execute_tool(call: &ToolCallMsg, sandbox: &Sandbox) -> Result<String, Str
             let new = args["new_string"].as_str().ok_or("missing new_string")?;
             let full = sandbox.resolve(path)?;
             let existing = fs::read_to_string(&full).map_err(|e| format!("read error: {e}"))?;
-            if !existing.contains(old) {
-                return Err("old_string not found in file".to_string());
+            match existing.matches(old).count() {
+                0 => return Err("old_string not found in file".to_string()),
+                1 => {}
+                n => {
+                    return Err(format!(
+                        "old_string occurs {n} times; include more surrounding context to make it unique"
+                    ));
+                }
             }
-            let replaced = existing.replace(old, new);
+            let replaced = existing.replacen(old, new, 1);
             fs::write(&full, &replaced).map_err(|e| format!("write error: {e}"))?;
             Ok("edited".to_string())
         }
@@ -496,8 +523,8 @@ pub fn execute_tool(call: &ToolCallMsg, sandbox: &Sandbox) -> Result<String, Str
 pub fn execute_tool_checked(
     call: &ToolCallMsg,
     sandbox: &Sandbox,
-    store: &crate::tui::checkpoints::CheckpointStore,
-    mcp: &crate::tui::mcp::manager::SharedMcp,
+    store: &crate::checkpoints::CheckpointStore,
+    mcp: &crate::mcp::manager::SharedMcp,
 ) -> Result<String, String> {
     if call.name.starts_with("mcp_") {
         // Untrusted remote tool: no checkpoint capture (file effects unknown),
@@ -625,25 +652,69 @@ fn cap_head_tail(s: &str, max_bytes: usize) -> String {
     )
 }
 
+/// Status of a single task in the agent's task list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskStatus {
+    /// Not yet started.
+    Pending,
+    /// Currently being worked on.
+    InProgress,
+    /// Finished successfully.
+    Completed,
+    /// Failed with an error.
+    Failed,
+    /// Cancelled by the user or the agent.
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Cycle to the next logical state (for a Tab key on a task).
+    pub fn cycle(&self) -> Self {
+        match self {
+            TaskStatus::Pending => TaskStatus::InProgress,
+            TaskStatus::InProgress => TaskStatus::Completed,
+            TaskStatus::Completed => TaskStatus::Pending,
+            TaskStatus::Failed => TaskStatus::Pending,
+            TaskStatus::Cancelled => TaskStatus::Pending,
+        }
+    }
+}
+
+impl std::str::FromStr for TaskStatus {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "pending" | "todo" | "planned" => Ok(TaskStatus::Pending),
+            "in-progress" | "in_progress" | "inprogress" | "active" | "doing" => {
+                Ok(TaskStatus::InProgress)
+            }
+            "completed" | "complete" | "done" | "finished" | "ok" => Ok(TaskStatus::Completed),
+            "failed" | "error" | "fail" => Ok(TaskStatus::Failed),
+            "cancelled" | "canceled" | "skip" | "skipped" => Ok(TaskStatus::Cancelled),
+            other => Err(format!("unknown task status: {other}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mcp_handle() -> std::sync::Arc<std::sync::Mutex<crate::tui::mcp::manager::McpManager>> {
+    fn mcp_handle() -> std::sync::Arc<std::sync::Mutex<crate::mcp::manager::McpManager>> {
         std::sync::Arc::new(std::sync::Mutex::new(
-            crate::tui::mcp::manager::McpManager::load(),
+            crate::mcp::manager::McpManager::load(),
         ))
     }
 
     #[test]
     fn checked_tool_snapshots_on_success_only() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::paths::env_lock();
         let proj = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
         fs::write(proj.path().join("f.txt"), "v1").unwrap();
         let sandbox = Sandbox::new(proj.path().to_path_buf());
-        let store = crate::tui::checkpoints::CheckpointStore::open(proj.path());
+        let store = crate::checkpoints::CheckpointStore::open(proj.path());
         let call = ToolCallMsg {
             id: "x".into(),
             name: "write_file".into(),
@@ -665,7 +736,7 @@ mod tests {
         let mcp = mcp_handle();
         let proj = tempfile::tempdir().unwrap();
         let sandbox = Sandbox::new(proj.path().to_path_buf());
-        let store = crate::tui::checkpoints::CheckpointStore::open(proj.path());
+        let store = crate::checkpoints::CheckpointStore::open(proj.path());
         let call = ToolCallMsg {
             id: "m1".into(),
             name: "mcp_gone_tool".into(),
@@ -875,6 +946,28 @@ mod tests {
         assert!(capped.starts_with("aaa"));
         assert!(capped.ends_with("ccc"));
         assert!(capped.contains("bytes omitted"));
+    }
+
+    #[test]
+    fn edit_file_rejects_an_ambiguous_old_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = Sandbox::new(dir.path().to_path_buf());
+        let write = ToolCallMsg {
+            id: "1".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "a.txt", "content": "x x"}).to_string(),
+        };
+        execute_tool(&write, &sb).unwrap();
+        let edit = ToolCallMsg {
+            id: "2".into(),
+            name: "edit_file".into(),
+            arguments: serde_json::json!({"path": "a.txt", "old_string": "x", "new_string": "y"})
+                .to_string(),
+        };
+        let err = execute_tool(&edit, &sb).unwrap_err();
+        assert!(err.contains("occurs 2 times"), "{err}");
+        // The file is untouched.
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x x");
     }
 
     #[test]
