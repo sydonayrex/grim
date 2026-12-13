@@ -1144,15 +1144,31 @@ impl SpeculativeCausalLm {
         session.set_emitted_token_ids(Vec::new());
         let result = match self.strategy {
             Strategy::Plain => self.target.forward(session, input_ids, positions, adapters),
-            Strategy::NativeMtp => Ok(
+            Strategy::NativeMtp => Ok({
+                // A fresh session never inherits state the wrapper keeps OUTSIDE
+                // it: the pending draft, the chained flag and the nextn draft
+                // cache. This runs BEFORE decode_tree, which would otherwise
+                // consume a stale pending draft first.
+                if session.current_pos() == 0 {
+                    *self
+                        .pending_mtp_draft
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    self.chained_active
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    if let Some(mtp) = self.mtp_target.as_ref() {
+                        let mut g = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                        mtp.reset_for_new_session(&mut g)?;
+                    }
+                }
                 if self.drafting_disabled.load(std::sync::atomic::Ordering::Relaxed) {
                     self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?
                 } else if let Some(out) = self.decode_tree(session, input_ids, positions, adapters)? {
                     out
                 } else {
                     self.decode_native_mtp(session, input_ids, positions, adapters)?
-                },
-            ),
+                }
+            }),
             Strategy::DSpark => {
                 let draft = self.draft.as_ref().unwrap();
                 let markov = self.markov.as_ref().unwrap();
@@ -1554,19 +1570,6 @@ impl SpeculativeCausalLm {
         }
         let depth = mtp.mtp_depth();
         let context_len = input_ids.shape().elem_count();
-        // A fresh session never inherits state the wrapper keeps OUTSIDE it:
-        // the M=2 graph's KV cursor and the nextn draft cache. At pos 0 the
-        // session owns no KV yet, so anything there belongs to a previous one.
-        if session.current_pos() == 0 {
-            *self
-                .pending_mtp_draft
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.chained_active
-                .store(false, std::sync::atomic::Ordering::Release);
-            let mut g = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-            mtp.reset_for_new_session(&mut g)?;
-        }
         let step_t0 = std::time::Instant::now();
         // DG-2: consult unified propose-depth authority (`AdaptiveDepthBandit` default,
         // or `SpeculativeDepthPidController` under `GRIM_SPEC_DEPTH_MODE=pid`).

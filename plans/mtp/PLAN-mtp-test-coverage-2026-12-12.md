@@ -287,3 +287,14 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   Deviation: the plan's (iii) plain-arm continuation is NOT implemented - it needs the draft
   tokens, which the wrapper does not expose (`emitted_tokens` is empty on the greedy arm);
   the position-advance assertion covers the bookkeeping instead.
+- **T2b reset ordering DONE.** The pos-0 reset (pending draft, chained flag, nextn cache) moved
+  from `decode_native_mtp` to the top of the NativeMtp branch in `decode_one`, BEFORE
+  `decode_tree` can consume a stale pending draft. Gate `fresh_session_resets_before_tree_
+  consumes_stale_draft`: FakeMtp records both `reset_for_new_session` and `forward_tree`;
+  after a prefill parks a draft and the session rewinds to pos 0, the next decode must log
+  `reset` and NO `forward_tree`. Mutation (skip the pre-tree reset) -> RED. Side finding: the
+  tree path (once GRIM_SPEC_TREE latches) ranks the pending block, so the kv_ops drafts were
+  made peaked to keep the [5, 6] path; the whole lib suite is 72/72 both serially and in
+  parallel. Also unblocked the shared tree: peer commit d8be38d9 left `RcclAllReduce.aborted`
+  read only under the rccl feature, breaking the default build (9c4e6ed3 restores it with
+  one allow attribute).

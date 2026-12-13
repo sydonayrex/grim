@@ -237,6 +237,7 @@ struct FakeMtp {
     cfg: FakeConfig,
     dev: Device,
     draft: Mutex<Option<DraftBlock>>,
+    events: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Model for FakeMtp {
@@ -276,6 +277,25 @@ impl NativeMtp for FakeMtp {
     fn mtp_depth(&self) -> usize {
         2
     }
+    fn reset_for_new_session(
+        &self,
+        _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) -> CoreResult<()> {
+        self.note("reset");
+        Ok(())
+    }
+    fn forward_tree(
+        &self,
+        _s: &mut dyn SessionT,
+        _tokens: &[u32],
+        _depths: &[usize],
+        _parents: &[u32],
+        _base_pos: u32,
+        _adapters: &[AdapterHandle],
+    ) -> CoreResult<Option<Tensor>> {
+        self.note("forward_tree");
+        Ok(None)
+    }
     fn predict_multi(
         &self,
         _s: &mut dyn SessionT,
@@ -296,6 +316,11 @@ impl NativeMtp for FakeMtp {
 }
 
 impl FakeMtp {
+    fn note(&self, e: &str) {
+        if let Some(ev) = &self.events {
+            ev.lock().unwrap_or_else(|e| e.into_inner()).push(e.to_string());
+        }
+    }
     fn take_draft(&self) -> CoreResult<DraftBlock> {
         Ok(self
             .draft
@@ -335,7 +360,7 @@ fn wrapper_scripted(
             recurrent,
             vocab: 8,
         }),
-        Arc::new(FakeMtp { cfg, dev: Device::Cpu, draft: Mutex::new(Some(draft)) }),
+        Arc::new(FakeMtp { cfg, dev: Device::Cpu, draft: Mutex::new(Some(draft)), events: None }),
     )
 }
 
@@ -577,7 +602,21 @@ fn kv_ops_for(verify_rows: &[&[f32]], recurrent: bool) -> Vec<String> {
     let vocab = 8usize;
     let draft = DraftBlock {
         tokens: vec![5, 6],
-        base_logits: rows(&[&vec![0.0f32; vocab], &vec![0.0f32; vocab]]),
+        // Peaked so tree ranking (which GRIM_SPEC_TREE enables process-wide)
+        // keeps the whole [5, 6] path: an ambiguous all-zero block ranks to one
+        // token and would silently shrink the verify window.
+        base_logits: rows(&[
+            &{
+                let mut r = vec![0.0f32; vocab];
+                r[5] = 10.0;
+                r
+            },
+            &{
+                let mut r = vec![0.0f32; vocab];
+                r[6] = 10.0;
+                r
+            },
+        ]),
         confidence: vec![1.0, 1.0],
         point_mass: true,
     };
@@ -644,7 +683,21 @@ fn kv_ops_forward_error_rolls_back_the_window() {
     let vocab = 8usize;
     let draft = DraftBlock {
         tokens: vec![5, 6],
-        base_logits: rows(&[&vec![0.0f32; vocab], &vec![0.0f32; vocab]]),
+        // Peaked so tree ranking (which GRIM_SPEC_TREE enables process-wide)
+        // keeps the whole [5, 6] path: an ambiguous all-zero block ranks to one
+        // token and would silently shrink the verify window.
+        base_logits: rows(&[
+            &{
+                let mut r = vec![0.0f32; vocab];
+                r[5] = 10.0;
+                r
+            },
+            &{
+                let mut r = vec![0.0f32; vocab];
+                r[6] = 10.0;
+                r
+            },
+        ]),
         confidence: vec![1.0, 1.0],
         point_mass: true,
     };
@@ -691,7 +744,21 @@ fn verify_window_position_accounting() {
     ] {
         let draft = DraftBlock {
             tokens: vec![5, 6],
-            base_logits: rows(&[&vec![0.0f32; vocab], &vec![0.0f32; vocab]]),
+            // Peaked so tree ranking (which GRIM_SPEC_TREE enables process-wide)
+        // keeps the whole [5, 6] path: an ambiguous all-zero block ranks to one
+        // token and would silently shrink the verify window.
+        base_logits: rows(&[
+            &{
+                let mut r = vec![0.0f32; vocab];
+                r[5] = 10.0;
+                r
+            },
+            &{
+                let mut r = vec![0.0f32; vocab];
+                r[6] = 10.0;
+                r
+            },
+        ]),
             confidence: vec![1.0, 1.0],
             point_mass: true,
         };
@@ -722,4 +789,62 @@ fn verify_window_position_accounting() {
             "{label}: KV rows after the verify window (pre-window {kv_base})"
         );
     }
+}
+
+
+/// T2b: a fresh session must reset the wrapper state BEFORE decode_tree can
+/// consume a stale pending draft. The event log records both the reset and the
+/// tree consumption, so the assertion cannot pass vacuously.
+#[test]
+fn fresh_session_resets_before_tree_consumes_stale_draft() {
+    unsafe {
+        std::env::set_var("GRIM_SPEC_TREE", "1");
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let draft = DraftBlock {
+        tokens: vec![1],
+        base_logits: rows(&[&vec![0.0f32; 8]]),
+        confidence: vec![1.0],
+        point_mass: true,
+    };
+    let w = SpeculativeCausalLm::with_native_mtp(
+        Box::new(FakeTarget {
+            cfg: FakeConfig,
+            dev: Device::Cpu,
+            queue: Mutex::new(VecDeque::from(vec![Ok(rows(&[&vec![0.0f32; 8], &vec![0.0f32; 8]]))])),
+            recurrent: false,
+            vocab: 8,
+        }),
+        Arc::new(FakeMtp {
+            cfg: FakeConfig,
+            dev: Device::Cpu,
+            draft: Mutex::new(Some(draft)),
+            events: Some(events.clone()),
+        }),
+    );
+    let mut sess = FakeSession::new();
+    // Prefill parks a pending draft.
+    w.decode_one(
+        &mut sess,
+        &rows(&[&vec![0.0f32; 8], &vec![0.0f32; 8]]),
+        &rows(&[&[0.0, 1.0]]),
+        0.0,
+        0,
+        &[],
+    )
+    .expect("prefill");
+    assert!(sess.pos > 0, "prefill advanced the session");
+    // Rewind to a fresh-session position; the parked draft is now stale.
+    sess.set_pos(0);
+    events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    w.decode_one(&mut sess, &row(&[0.0]), &row(&[0.0]), 0.0, 0, &[]).expect("decode");
+    let ev = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(
+        ev.iter().any(|e| e == "reset"),
+        "a fresh session must reset wrapper state: {ev:?}"
+    );
+    assert!(
+        !ev.iter().any(|e| e == "forward_tree"),
+        "the stale draft reached the tree path before the reset: {ev:?}"
+    );
 }
