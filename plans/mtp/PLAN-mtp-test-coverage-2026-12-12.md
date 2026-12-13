@@ -280,3 +280,10 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   plain_pos == spec_pos == 9 after a forced reject. Mutation: the old unconditional advance
   returns 7 vs 4 -> RED. M1-verify under-advance (:2317) DESCOPED (needs the concrete
   Qwen35) and filed as an open item.
+- **T2a flatten under forced accept DONE.** `forced_accept_flattens_the_full_window`
+  (mtp_on_off_greedy_probe): a forced-accept step returns 3 contiguous rows for depth 2
+  (verify_len+1), `last_accepted_tokens` = 3, the position advances by exactly 3, and row 0
+  matches a no-force run within 1e-2. Mutation: extracting `emitted-1` rows turns it red.
+  Deviation: the plan's (iii) plain-arm continuation is NOT implemented - it needs the draft
+  tokens, which the wrapper does not expose (`emitted_tokens` is empty on the greedy arm);
+  the position-advance assertion covers the bookkeeping instead.
