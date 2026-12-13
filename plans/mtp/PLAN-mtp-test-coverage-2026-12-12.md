@@ -238,3 +238,18 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   identity (`self.output` shared) is structural. The MTP-on vs MTP-off greedy stream gate
   is the observable that catches a wrong head. No direct test was written rather than
   assert something the architecture does not promise.
+  pos_log proxy SHARPENED same day. Root cause of the earlier insensitivity: the session
+  was never greedy, so Qwen35MtpAdapter returned an EMPTY draft and no drafting (hence no
+  truncation) happened at all; `last_accepted_tokens()` is also accepted+1, so the old
+  `accepted >= 1` assert was vacuous. The gate now sets greedy, GRIM_MTP_1PASS=0 and
+  GRIM_MTP_NEXTN_BACKFILL=0, and asserts the live nextn position log is STRICTLY
+  INCREASING after the reject plus the bitwise trunk row against the plain arm.
+  Unmutated: cache_pos=9 log_len=11 tail=[4..11]. Mutated (`p <= bonus_pos`):
+  cache_pos=16 log_len=18 tail=[7, 8, 8, 9, 9, 10, 10, 11] -> FAILED. Reverted
+  (qwen35.rs diff = 0). Independently reproduced by the parent.
+  OPEN LEAD, hypothesis only: with the default 1-pass verify the t2 bitwise assert fails
+  after a forced reject; the agent's explanation is a session-position over-advance on the
+  rejected window (the eager verify forward advances by seq_len and the graph branch
+  advances 1+accepted again). Kernel reduction order is an equally plausible cause - this
+  is NOT root-caused. A full continuation sweep after the reject is not usable in the
+  serial path: device memory is exhausted after ~12 forwards.
