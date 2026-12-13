@@ -2929,27 +2929,43 @@ impl Qwen38FlashNextBlock {
                 };
 
                 let out_shape = Shape::new(vec![seq_len, *num_heads * *head_dim]);
+                let force_host_fallback = matches!(
+                    std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
+                    Ok("1" | "true" | "on")
+                );
                 let dev_qsa_out: Option<Tensor> = if seq_len == 1
-                    && !has_history
                     && !x.device().is_cpu()
-                    && qsa_device_gather_enabled()
+                    && !force_host_fallback
                 {
                     if let Some((_, sel)) = qsa_masks.as_ref().and_then(|m| m.first()) {
                         if !sel.is_empty() {
-                            match qsa_device_gather_attention(
-                                &q_rope,
-                                &k_rope,
-                                &v,
-                                sel,
-                                *num_heads,
-                                *num_kv_heads,
-                                *head_dim,
-                            ) {
-                                Ok(t) => Some(t),
-                                Err(err) => {
-                                    eprintln!("[qsa-device-gather] fallback: {err}");
-                                    None
+                            if !has_history {
+                                match qsa_device_gather_attention(
+                                    &q_rope,
+                                    &k_rope,
+                                    &v,
+                                    sel,
+                                    *num_heads,
+                                    *num_kv_heads,
+                                    *head_dim,
+                                ) {
+                                    Ok(t) => Some(t),
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[qsa-d2d] FAILOVER to host D2H/H2D: device gather failed ({err})"
+                                        );
+                                        None
+                                    }
                                 }
+                            } else {
+                                static LOGGED_HISTORY_FAILOVER: std::sync::OnceLock<()> =
+                                    std::sync::OnceLock::new();
+                                LOGGED_HISTORY_FAILOVER.get_or_init(|| {
+                                    eprintln!(
+                                        "[qsa-d2d] FAILOVER to host D2H/H2D: device-resident KV history arena not attached (kv_len={kv_len}); falling back to host D2H/H2D"
+                                    );
+                                });
+                                None
                             }
                         } else {
                             None
