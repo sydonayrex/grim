@@ -125,6 +125,50 @@ impl Scythe1Optimizer {
         }
         out
     }
+
+    /// Step the U/V/Sigma auxiliary parameters, grouped per (layer, point).
+    /// Bridges `AuxParams` to [`Self::step`] so the FIM-preconditioned update
+    /// is what actually moves the structural adapter.
+    pub fn step_aux(&mut self, aux: &mut crate::param::AuxParams) -> Result<()> {
+        use crate::param::AuxKind;
+        let mut groups: std::collections::HashMap<
+            (usize, crate::injection::LoRAInjectionPoint),
+            [Option<crate::param::AuxParamId>; 3],
+        > = std::collections::HashMap::new();
+        for (id, _) in aux.iter() {
+            let slot = groups.entry((id.layer_idx, id.point)).or_insert([None; 3]);
+            match id.kind {
+                AuxKind::U => slot[0] = Some(*id),
+                AuxKind::V => slot[1] = Some(*id),
+                AuxKind::Sigma => slot[2] = Some(*id),
+                AuxKind::Magnitude => {}
+            }
+        }
+        for ((layer, point), [u, v, s]) in groups {
+            let (Some(u), Some(v), Some(s)) = (u, v, s) else {
+                continue;
+            };
+            let name = format!("{layer}:{point:?}");
+            let (mut u_t, mut v_t, mut s_t, g_u, g_v, g_s) = {
+                let up = aux.get(u).expect("id from aux");
+                let vp = aux.get(v).expect("id from aux");
+                let sp = aux.get(s).expect("id from aux");
+                (
+                    up.data.clone(),
+                    vp.data.clone(),
+                    sp.data.clone(),
+                    up.grad.to_vec_f32()?,
+                    vp.grad.to_vec_f32()?,
+                    sp.grad.to_vec_f32()?,
+                )
+            };
+            self.step(&name, &mut u_t, &mut v_t, &mut s_t, &g_u, &g_v, &g_s)?;
+            aux.get_mut(u).expect("id from aux").data = u_t;
+            aux.get_mut(v).expect("id from aux").data = v_t;
+            aux.get_mut(s).expect("id from aux").data = s_t;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

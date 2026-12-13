@@ -56,13 +56,12 @@ async fn poll_once_after_start_training_records_job_in_state() {
     let client = GarageClient::new(&base);
     let mut state = DisplayState::new();
 
-    // Submit a training job via the real HTTP surface. Paths are
-    // `model.gguf` / `data.jsonl` (no leading slash) — start_training
-    // rejects any string containing '/', '\', or '..' as a path-traversal
-    // defense (M1).
+    // Submit a training job via the real HTTP surface. Paths must resolve
+    // under the discovery roots (models/ and datasets/): start_training
+    // canonicalizes the longest existing prefix and rejects escapes.
     let body = GarageClient::build_start_training_request(
-        "model.gguf",
-        "data.jsonl",
+        "models/model.gguf",
+        "datasets/data.jsonl",
         grim_garage::jobs::TrainingMode::Lora,
         16,
         2e-5,

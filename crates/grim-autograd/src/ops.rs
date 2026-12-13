@@ -320,7 +320,11 @@ pub fn dora_backward(
     // In DoRA, V = W_base + scale * (B @ A), so dL/dW_base = dL/dV.
     // For parameter-frozen adapters, downstream TrainableParam filtering zeroes unneeded updates; computing dL/dW_base = grad_v ensures full-parameter.
     let grad_w_base = Tensor::new(
-        Arc::from(dev.from_cpu(&grad_v_vec, &out_shape_w, DType::F32)?),
+        Arc::from(crate::pick_device_for_tensor(w_base).from_cpu(
+            &grad_v_vec,
+            &out_shape_w,
+            DType::F32,
+        )?),
         out_shape_w.clone(),
         DType::F32,
         w_base.provenance().clone(),
@@ -328,21 +332,27 @@ pub fn dora_backward(
     );
 
     let grad_a = Tensor::new(
-        Arc::from(dev.from_cpu(&grad_a_vec, &out_shape_a, DType::F32)?),
+        Arc::from(
+            crate::pick_device_for_tensor(a).from_cpu(&grad_a_vec, &out_shape_a, DType::F32)?,
+        ),
         out_shape_a,
         DType::F32,
         a.provenance().clone(),
         a.device().clone(),
     );
     let grad_b = Tensor::new(
-        Arc::from(dev.from_cpu(&grad_b_vec, &out_shape_b, DType::F32)?),
+        Arc::from(
+            crate::pick_device_for_tensor(b).from_cpu(&grad_b_vec, &out_shape_b, DType::F32)?,
+        ),
         out_shape_b,
         DType::F32,
         b.provenance().clone(),
         b.device().clone(),
     );
     let grad_m = Tensor::new(
-        Arc::from(dev.from_cpu(&grad_m_vec, &out_shape_m, DType::F32)?),
+        Arc::from(
+            crate::pick_device_for_tensor(m).from_cpu(&grad_m_vec, &out_shape_m, DType::F32)?,
+        ),
         out_shape_m,
         DType::F32,
         m.provenance().clone(),
@@ -1261,6 +1271,8 @@ pub fn apply_and_record_lora(
     base_id: crate::tape::TensorId,
     x: Tensor,
     x_id: crate::tape::TensorId,
+    // Base weight [out, in], required only for DoRA.
+    w_base: Option<&Tensor>,
 ) -> Result<(crate::tape::TensorId, Tensor)> {
     if autograd_reg.scope == crate::AutogradScope::FullParameter {
         return Ok((base_id, base));
@@ -1268,6 +1280,62 @@ pub fn apply_and_record_lora(
 
     if let Some(cfg) = autograd_reg.injection_registry.get(layer_idx, point) {
         if cfg.enabled {
+            // Scythe1: U/V/Sigma structural adapter replaces the A/B delta.
+            if cfg.use_scythe {
+                let aux_id = |kind| crate::param::AuxParamId::new(layer_idx, point, kind);
+                let (uid, vid, sid) = (
+                    aux_id(crate::param::AuxKind::U),
+                    aux_id(crate::param::AuxKind::V),
+                    aux_id(crate::param::AuxKind::Sigma),
+                );
+                if let (Some(u_p), Some(v_p), Some(s_p)) = (
+                    autograd_reg.params.aux.get(uid),
+                    autograd_reg.params.aux.get(vid),
+                    autograd_reg.params.aux.get(sid),
+                ) {
+                    let adapter = crate::soul_eater::SoulEaterAdapter {
+                        u: u_p.data.clone(),
+                        v: v_p.data.clone(),
+                        sigma: s_p.data.clone(),
+                        scale: cfg.scale(),
+                        rank: cfg.rank,
+                    };
+                    let delta = adapter.forward(&x)?;
+                    // The adapter yields the low-rank delta on the host; add it to the
+                    // base on the host and upload to the base's device.
+                    let base_vec = base.to_vec_f32()?;
+                    let delta_vec = delta.to_vec_f32()?;
+                    let sum: Vec<f32> = base_vec
+                        .iter()
+                        .zip(delta_vec.iter())
+                        .map(|(a, d)| a + d)
+                        .collect();
+                    let dev = crate::pick_device_for_tensor(&base);
+                    let storage = dev.from_cpu(&sum, base.shape(), DType::F32)?;
+                    let out = Tensor::new(
+                        std::sync::Arc::from(storage),
+                        base.shape().clone(),
+                        DType::F32,
+                        base.provenance().clone(),
+                        base.device().clone(),
+                    );
+                    let u_tid = tape.register(u_p.data.clone());
+                    let v_tid = tape.register(v_p.data.clone());
+                    let s_tid = tape.register(s_p.data.clone());
+                    let out_id = tape.record_scythe_apply(
+                        x_id,
+                        u_tid,
+                        v_tid,
+                        s_tid,
+                        out.clone(),
+                        cfg.scale(),
+                        uid,
+                        vid,
+                        sid,
+                    );
+                    return Ok((out_id, out));
+                }
+            }
             let param_a = autograd_reg.params.get(cfg.param_id_a()).ok_or_else(|| {
                 Error::Backend(format!("missing param a for layer {layer_idx} {point:?}"))
             })?;
@@ -1298,6 +1366,33 @@ pub fn apply_and_record_lora(
                     DType::F32,
                 )?)
             };
+            // DoRA: weight-decomposed forward; the magnitude lives in the aux namespace.
+            if cfg.use_dora {
+                let m_aux = crate::param::AuxParamId::new(
+                    layer_idx,
+                    point,
+                    crate::param::AuxKind::Magnitude,
+                );
+                if let (Some(w), Some(m_param)) = (w_base, autograd_reg.params.aux.get(m_aux)) {
+                    let w_id = tape.register(w.clone());
+                    let m_id = tape.register(m_param.data.clone());
+                    let out =
+                        dora_forward(&x, w, &param_a.data, &param_b.data, &m_param.data, scale)?;
+                    let out_id = tape.record_dora_apply(
+                        x_id,
+                        a_id,
+                        b_id,
+                        m_id,
+                        w_id,
+                        out.clone(),
+                        scale,
+                        cfg.param_id_a(),
+                        cfg.param_id_b(),
+                        m_aux,
+                    );
+                    return Ok((out_id, out));
+                }
+            }
             let (out_storage, handle) = dev.lora_accumulate(
                 base.storage().as_ref(),
                 x.storage().as_ref(),
@@ -1322,7 +1417,7 @@ pub fn apply_and_record_lora(
                 a_id,
                 b_id,
                 out_tensor.clone(),
-                cfg.alpha,
+                cfg.scale(),
                 cfg.rank,
                 cfg.param_id_a(),
                 cfg.param_id_b(),
@@ -1356,6 +1451,7 @@ pub fn fused_swiglu_lora_mlp(
         gate_base_id,
         x.clone(),
         x_id,
+        None,
     )?;
 
     let (up_id, up_out) = apply_and_record_lora(
@@ -1367,6 +1463,7 @@ pub fn fused_swiglu_lora_mlp(
         up_base_id,
         x,
         x_id,
+        None,
     )?;
 
     let dev = crate::pick_device_for_tensor(&gate_out);
@@ -2203,6 +2300,7 @@ mod tests {
             base_id,
             x_tensor,
             x_id,
+            None,
         )
         .unwrap();
 

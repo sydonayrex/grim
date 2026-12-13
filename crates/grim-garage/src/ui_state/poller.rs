@@ -176,7 +176,7 @@ fn job_summary_to_ui_job(s: JobSummaryDto) -> UiJob {
             crate::jobs::TrainingMode::SoulEater => "SOUL EATER".into(),
             crate::jobs::TrainingMode::OmniGrad => "OmniGrad".into(),
             crate::jobs::TrainingMode::Scythe1 => "Scythe1".into(),
-            crate::jobs::TrainingMode::VllmOpt => "VllmOpt".into(),
+            crate::jobs::TrainingMode::TokenPrune => "TokenPrune".into(),
             crate::jobs::TrainingMode::OmniloPrune => "OmniloPrune".into(),
             crate::jobs::TrainingMode::ContrastOmni => "ContrastOmni".into(),
             crate::jobs::TrainingMode::TurboFinetune => "TurboFinetune".into(),

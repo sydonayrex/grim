@@ -101,7 +101,7 @@ pub fn backward(
         let out_grad = ctx.get_grad(entry.output)?.clone();
 
         match &entry.metadata {
-            TapeMetadata::LoRAApply { alpha, rank, a, b } => {
+            TapeMetadata::LoRAApply { scale, a, b, .. } => {
                 let _base = get_any(tape, &overlay, entry.inputs[0])
                     .ok_or_else(|| Error::Backend("missing base tensor".into()))?;
                 let x = get_any(tape, &overlay, entry.inputs[1])
@@ -111,7 +111,9 @@ pub fn backward(
                 let b_t = get_any(tape, &overlay, entry.inputs[3])
                     .ok_or_else(|| Error::Backend("missing b tensor".into()))?;
 
-                let scale = alpha / (*rank as f32);
+                // The forward's effective scale, used verbatim: recomputing
+                // alpha/rank here disagreed with the forward for RsLoRA.
+                let scale = *scale;
                 let (g_base, g_x, g_a, g_b) = lora_backward(&out_grad, x, a_t, b_t, scale)?;
 
                 // Accumulate gradients into trainable params
@@ -125,6 +127,75 @@ pub fn backward(
                 // Propagate gradients to inputs
                 accumulate_tensor_grad(&mut ctx.grads, entry.inputs[0], g_base)?;
                 accumulate_tensor_grad(&mut ctx.grads, entry.inputs[1], g_x)?;
+            }
+            TapeMetadata::DoRAApply { scale, a, b, m } => {
+                let x = get_any(tape, &overlay, entry.inputs[0])
+                    .ok_or_else(|| Error::Backend("missing dora x".into()))?;
+                let a_t = get_any(tape, &overlay, entry.inputs[1])
+                    .ok_or_else(|| Error::Backend("missing dora a".into()))?;
+                let b_t = get_any(tape, &overlay, entry.inputs[2])
+                    .ok_or_else(|| Error::Backend("missing dora b".into()))?;
+                let m_t = get_any(tape, &overlay, entry.inputs[3])
+                    .ok_or_else(|| Error::Backend("missing dora m".into()))?;
+                let w_base = get_any(tape, &overlay, entry.inputs[4])
+                    .ok_or_else(|| Error::Backend("missing dora w_base".into()))?;
+
+                let (dx, _dw, da, db, dm) =
+                    crate::ops::dora_backward(&out_grad, x, w_base, a_t, b_t, m_t, *scale)?;
+
+                if let Some(param) = trainable_params.get_mut(*a) {
+                    param.accumulate_grad(&da)?;
+                }
+                if let Some(param) = trainable_params.get_mut(*b) {
+                    param.accumulate_grad(&db)?;
+                }
+                // Magnitude lives in the auxiliary namespace.
+                if let Some(param) = trainable_params.aux.get_mut(*m) {
+                    param.accumulate_grad(&dm)?;
+                }
+                accumulate_tensor_grad(&mut ctx.grads, entry.inputs[0], dx)?;
+            }
+            TapeMetadata::ScytheApply {
+                scale,
+                u,
+                v,
+                sigma,
+            } => {
+                let x = get_any(tape, &overlay, entry.inputs[0])
+                    .ok_or_else(|| Error::Backend("missing scythe x".into()))?;
+                let u_t = get_any(tape, &overlay, entry.inputs[1])
+                    .ok_or_else(|| Error::Backend("missing scythe u".into()))?;
+                let v_t = get_any(tape, &overlay, entry.inputs[2])
+                    .ok_or_else(|| Error::Backend("missing scythe v".into()))?;
+                let s_t = get_any(tape, &overlay, entry.inputs[3])
+                    .ok_or_else(|| Error::Backend("missing scythe sigma".into()))?;
+                let adapter = crate::soul_eater::SoulEaterAdapter {
+                    u: u_t.clone(),
+                    v: v_t.clone(),
+                    sigma: s_t.clone(),
+                    scale: *scale,
+                    rank: s_t.shape().dims()[0],
+                };
+                let (g_x, g_u, g_v, g_sigma) = adapter.backward(&out_grad, x)?;
+                if let Some(p) = trainable_params.aux.get_mut(*u) {
+                    p.accumulate_grad(&grim_backend_cpu::cpu_tensor(
+                        g_u,
+                        u_t.shape().clone(),
+                    ))?;
+                }
+                if let Some(p) = trainable_params.aux.get_mut(*v) {
+                    p.accumulate_grad(&grim_backend_cpu::cpu_tensor(
+                        g_v,
+                        v_t.shape().clone(),
+                    ))?;
+                }
+                if let Some(p) = trainable_params.aux.get_mut(*sigma) {
+                    p.accumulate_grad(&grim_backend_cpu::cpu_tensor(
+                        g_sigma,
+                        s_t.shape().clone(),
+                    ))?;
+                }
+                accumulate_tensor_grad(&mut ctx.grads, entry.inputs[0], g_x)?;
             }
             TapeMetadata::MatMul {
                 transpose_a,
@@ -147,7 +218,9 @@ pub fn backward(
 
                 if let Some(pid) = entry.param_id {
                     if let Some(param) = trainable_params.get_mut(pid) {
-                        param.accumulate_grad(&g_a)?;
+                        // The parameter is the WEIGHT, recorded as input b
+                        // (transpose_b): its gradient is g_b, not g_a.
+                        param.accumulate_grad(&g_b)?;
                     }
                 }
 
@@ -297,7 +370,7 @@ pub fn backward_step(
         let out_grad = ctx.get_grad(entry.output)?.clone();
 
         match &entry.metadata {
-            TapeMetadata::LoRAApply { alpha, rank, a, b } => {
+            TapeMetadata::LoRAApply { scale, a, b, .. } => {
                 let _base = get_any(tape, &overlay, entry.inputs[0])
                     .ok_or_else(|| Error::Backend("missing base tensor".into()))?;
                 let x = get_any(tape, &overlay, entry.inputs[1])
@@ -307,7 +380,9 @@ pub fn backward_step(
                 let b_t = get_any(tape, &overlay, entry.inputs[3])
                     .ok_or_else(|| Error::Backend("missing b tensor".into()))?;
 
-                let scale = alpha / (*rank as f32);
+                // The forward's effective scale, used verbatim: recomputing
+                // alpha/rank here disagreed with the forward for RsLoRA.
+                let scale = *scale;
                 let (g_base, g_x, g_a, g_b) = lora_backward(&out_grad, x, a_t, b_t, scale)?;
 
                 // Fused LOMO step: immediately step parameter and release gradient buffer
@@ -338,6 +413,82 @@ pub fn backward_step(
 
                 accumulate_tensor_grad(&mut ctx.grads, entry.inputs[0], g_base)?;
                 accumulate_tensor_grad(&mut ctx.grads, entry.inputs[1], g_x)?;
+            }
+            TapeMetadata::DoRAApply { scale, a, b, m } => {
+                let x = get_any(tape, &overlay, entry.inputs[0])
+                    .ok_or_else(|| Error::Backend("missing dora x".into()))?;
+                let a_t = get_any(tape, &overlay, entry.inputs[1])
+                    .ok_or_else(|| Error::Backend("missing dora a".into()))?;
+                let b_t = get_any(tape, &overlay, entry.inputs[2])
+                    .ok_or_else(|| Error::Backend("missing dora b".into()))?;
+                let m_t = get_any(tape, &overlay, entry.inputs[3])
+                    .ok_or_else(|| Error::Backend("missing dora m".into()))?;
+                let w_base = get_any(tape, &overlay, entry.inputs[4])
+                    .ok_or_else(|| Error::Backend("missing dora w_base".into()))?;
+
+                let (dx, _dw, da, db, dm) =
+                    crate::ops::dora_backward(&out_grad, x, w_base, a_t, b_t, m_t, *scale)?;
+
+                for (pid, grad) in [(*a, &da), (*b, &db)] {
+                    if let Some(param) = trainable_params.get_mut(pid) {
+                        if !stepped_params.insert(pid) {
+                            return Err(Error::Backend(format!(
+                                "backward_step: parameter {pid:?} contributes through multiple tape entries"
+                            )));
+                        }
+                        param.accumulate_grad(grad)?;
+                        optimizer.step_param(pid, param)?;
+                        param.zero_grad()?;
+                    }
+                }
+                // The magnitude is stepped by Optimizer::step_aux after this pass.
+                if let Some(param) = trainable_params.aux.get_mut(*m) {
+                    param.accumulate_grad(&dm)?;
+                }
+                accumulate_tensor_grad(&mut ctx.grads, entry.inputs[0], dx)?;
+            }
+            TapeMetadata::ScytheApply {
+                scale,
+                u,
+                v,
+                sigma,
+            } => {
+                let x = get_any(tape, &overlay, entry.inputs[0])
+                    .ok_or_else(|| Error::Backend("missing scythe x".into()))?;
+                let u_t = get_any(tape, &overlay, entry.inputs[1])
+                    .ok_or_else(|| Error::Backend("missing scythe u".into()))?;
+                let v_t = get_any(tape, &overlay, entry.inputs[2])
+                    .ok_or_else(|| Error::Backend("missing scythe v".into()))?;
+                let s_t = get_any(tape, &overlay, entry.inputs[3])
+                    .ok_or_else(|| Error::Backend("missing scythe sigma".into()))?;
+                let adapter = crate::soul_eater::SoulEaterAdapter {
+                    u: u_t.clone(),
+                    v: v_t.clone(),
+                    sigma: s_t.clone(),
+                    scale: *scale,
+                    rank: s_t.shape().dims()[0],
+                };
+                let (g_x, g_u, g_v, g_sigma) = adapter.backward(&out_grad, x)?;
+                // U/V/Sigma are auxiliary parameters; the optimizer steps them.
+                if let Some(p) = trainable_params.aux.get_mut(*u) {
+                    p.accumulate_grad(&grim_backend_cpu::cpu_tensor(
+                        g_u,
+                        u_t.shape().clone(),
+                    ))?;
+                }
+                if let Some(p) = trainable_params.aux.get_mut(*v) {
+                    p.accumulate_grad(&grim_backend_cpu::cpu_tensor(
+                        g_v,
+                        v_t.shape().clone(),
+                    ))?;
+                }
+                if let Some(p) = trainable_params.aux.get_mut(*sigma) {
+                    p.accumulate_grad(&grim_backend_cpu::cpu_tensor(
+                        g_sigma,
+                        s_t.shape().clone(),
+                    ))?;
+                }
+                accumulate_tensor_grad(&mut ctx.grads, entry.inputs[0], g_x)?;
             }
             TapeMetadata::MatMul {
                 transpose_a,
@@ -702,6 +853,194 @@ mod tests {
         assert!(
             err.to_string().contains("multiple tape entries"),
             "error should explain the refusal: {err}"
+        );
+    }
+
+    /// S1.3 gate: the tape carries the forward's effective scale, so backward
+    /// cannot disagree with it (the old code recomputed alpha/rank).
+    #[test]
+    fn lora_backward_uses_the_forward_scale_verbatim() {
+        let mut tape = Tape::new();
+        let mut params = TrainableParams::new();
+
+        let base = tape.register(cpu_tensor(vec![0.0], Shape::new(vec![1, 1])));
+        let x = tape.register(cpu_tensor(vec![1.0, -0.5], Shape::new(vec![1, 2])));
+
+        let pid_a = ParamId::a(0, 1, LoRAInjectionPoint::QProj);
+        let pid_b = ParamId::b(0, 1, LoRAInjectionPoint::QProj);
+        let a_data = cpu_tensor(vec![0.3, -0.7], Shape::new(vec![1, 2]));
+        let b_data = cpu_tensor(vec![0.5], Shape::new(vec![1, 1]));
+        let a_id = tape.register_param(pid_a, a_data.clone());
+        let b_id = tape.register_param(pid_b, b_data.clone());
+        params.insert(crate::param::TrainableParam::new(pid_a, a_data).unwrap());
+        params.insert(crate::param::TrainableParam::new(pid_b, b_data).unwrap());
+
+        // RsLoRA effective scale for alpha=2, rank=4 is 1.0 (standard LoRA: 0.5).
+        // Record 1.0 and require backward to use exactly that.
+        let out = tape.record_lora_apply(
+            base,
+            x,
+            a_id,
+            b_id,
+            cpu_tensor(vec![0.325], Shape::new(vec![1, 1])),
+            1.0,
+            4,
+            pid_a,
+            pid_b,
+        );
+
+        let loss_grad = cpu_tensor(vec![1.0], Shape::new(vec![1, 1]));
+        backward(&tape, loss_grad, out, &mut params).unwrap();
+
+        let g_b = params.get(pid_b).unwrap().grad().to_vec_f32().unwrap();
+        let g_a = params.get(pid_a).unwrap().grad().to_vec_f32().unwrap();
+        // dB = scale * (A x) = 1.0 * 0.65; dA = scale * B^T * out_grad * x^T
+        assert!((g_b[0] - 0.65).abs() < 1e-5, "g_b {} != 0.65", g_b[0]);
+        assert!((g_a[0] - 0.5).abs() < 1e-5, "g_a[0] {}", g_a[0]);
+        assert!((g_a[1] + 0.25).abs() < 1e-5, "g_a[1] {}", g_a[1]);
+    }
+
+    /// DoRA gate: tape-computed gradients for A, B and the magnitude match
+    /// finite differences of the same forward.
+    #[test]
+    fn dora_backward_matches_finite_differences() {
+        use crate::param::{AuxKind, AuxParamId, TrainableAuxParam};
+
+        // out=2, in=2, rank=1, batch=1.
+        let x = cpu_tensor(vec![1.0, -0.5], Shape::new(vec![1, 2]));
+        let w = cpu_tensor(vec![0.2, 0.1, -0.3, 0.4], Shape::new(vec![2, 2]));
+        let a0 = vec![0.3f32, -0.7];
+        let b0 = vec![0.5f32, -0.2];
+        let m0 = vec![1.1f32, 0.9];
+        let scale = 0.7f32;
+
+        let forward = |a: &[f32], b: &[f32], m: &[f32]| -> f32 {
+            let a_t = cpu_tensor(a.to_vec(), Shape::new(vec![1, 2]));
+            let b_t = cpu_tensor(b.to_vec(), Shape::new(vec![2, 1]));
+            let m_t = cpu_tensor(m.to_vec(), Shape::new(vec![2]));
+            crate::ops::dora_forward(&x, &w, &a_t, &b_t, &m_t, scale)
+                .unwrap()
+                .to_vec_f32()
+                .unwrap()
+                .iter()
+                .sum()
+        };
+
+        let mut tape = Tape::new();
+        let mut params = TrainableParams::new();
+        let pid_a = ParamId::a(0, 1, LoRAInjectionPoint::QProj);
+        let pid_b = ParamId::b(0, 1, LoRAInjectionPoint::QProj);
+        let aux_id = AuxParamId::new(0, LoRAInjectionPoint::QProj, AuxKind::Magnitude);
+
+        let a_t = cpu_tensor(a0.clone(), Shape::new(vec![1, 2]));
+        let b_t = cpu_tensor(b0.clone(), Shape::new(vec![2, 1]));
+        let m_t = cpu_tensor(m0.clone(), Shape::new(vec![2]));
+        let x_id = tape.register(x.clone());
+        let w_id = tape.register(w.clone());
+        let a_id = tape.register_param(pid_a, a_t.clone());
+        let b_id = tape.register_param(pid_b, b_t.clone());
+        let m_id = tape.register(m_t.clone());
+        params.insert(crate::param::TrainableParam::new(pid_a, a_t).unwrap());
+        params.insert(crate::param::TrainableParam::new(pid_b, b_t).unwrap());
+        params
+            .aux
+            .insert(TrainableAuxParam::new(aux_id, m_t).unwrap());
+
+        let out_tensor = crate::ops::dora_forward(
+            &x,
+            &w,
+            &cpu_tensor(a0.clone(), Shape::new(vec![1, 2])),
+            &cpu_tensor(b0.clone(), Shape::new(vec![2, 1])),
+            &cpu_tensor(m0.clone(), Shape::new(vec![2])),
+            scale,
+        )
+        .unwrap();
+        let out = tape.record_dora_apply(
+            x_id, a_id, b_id, m_id, w_id, out_tensor, scale, pid_a, pid_b, aux_id,
+        );
+
+        let out_grad = cpu_tensor(vec![1.0, 1.0], Shape::new(vec![2]));
+        backward(&tape, out_grad, out, &mut params).unwrap();
+
+        let eps = 1e-3f32;
+        let check = |base: &[f32], analytic: &[f32], f: &dyn Fn(&[f32]) -> f32| {
+            for i in 0..base.len() {
+                let mut plus = base.to_vec();
+                plus[i] += eps;
+                let mut minus = base.to_vec();
+                minus[i] -= eps;
+                let numeric = (f(&plus) - f(&minus)) / (2.0 * eps);
+                assert!(
+                    (numeric - analytic[i]).abs() < 2e-2,
+                    "idx {i}: numeric {numeric} vs analytic {}",
+                    analytic[i]
+                );
+            }
+        };
+
+        let ga = params.get(pid_a).unwrap().grad().to_vec_f32().unwrap();
+        check(&a0, &ga, &|v| forward(v, &b0, &m0));
+        let gb = params.get(pid_b).unwrap().grad().to_vec_f32().unwrap();
+        check(&b0, &gb, &|v| forward(&a0, v, &m0));
+        let gm = params.aux.get(aux_id).unwrap().grad.to_vec_f32().unwrap();
+        check(&m0, &gm, &|v| forward(&a0, &b0, v));
+    }
+
+    /// Scythe1 gate: tape plumbing for the U/V/Sigma adapter matches the
+    /// adapter's own (parity-tested) backward, and all three aux grads land.
+    #[test]
+    fn scythe_apply_backward_matches_adapter() {
+        use crate::param::{AuxKind, AuxParamId, TrainableAuxParam};
+        use crate::soul_eater::SoulEaterAdapter;
+
+        let (d_out, d_in, r) = (2usize, 3usize, 2usize);
+        let adapter = SoulEaterAdapter::new(d_out, d_in, r, 2.0).unwrap();
+        let x = cpu_tensor(vec![1.0, -0.5, 0.25], Shape::new(vec![1, d_in]));
+        let out_grad = cpu_tensor(vec![0.5, -1.0], Shape::new(vec![1, d_out]));
+        let out = adapter.forward(&x).unwrap();
+
+        let mut tape = Tape::new();
+        let mut params = TrainableParams::new();
+        let u_id = AuxParamId::new(0, LoRAInjectionPoint::QProj, AuxKind::U);
+        let v_id = AuxParamId::new(0, LoRAInjectionPoint::QProj, AuxKind::V);
+        let s_id = AuxParamId::new(0, LoRAInjectionPoint::QProj, AuxKind::Sigma);
+        let x_tid = tape.register(x.clone());
+        let u_tid = tape.register(adapter.u.clone());
+        let v_tid = tape.register(adapter.v.clone());
+        let s_tid = tape.register(adapter.sigma.clone());
+        params
+            .aux
+            .insert(TrainableAuxParam::new(u_id, adapter.u.clone()).unwrap());
+        params
+            .aux
+            .insert(TrainableAuxParam::new(v_id, adapter.v.clone()).unwrap());
+        params
+            .aux
+            .insert(TrainableAuxParam::new(s_id, adapter.sigma.clone()).unwrap());
+
+        let out_id = tape.record_scythe_apply(
+            x_tid,
+            u_tid,
+            v_tid,
+            s_tid,
+            out,
+            adapter.scale,
+            u_id,
+            v_id,
+            s_id,
+        );
+        let grads = backward(&tape, out_grad.clone(), out_id, &mut params).unwrap();
+
+        let (g_x, g_u, g_v, g_s) = adapter.backward(&out_grad, &x).unwrap();
+        assert_eq!(params.aux.get(u_id).unwrap().grad.to_vec_f32().unwrap(), g_u);
+        assert_eq!(params.aux.get(v_id).unwrap().grad.to_vec_f32().unwrap(), g_v);
+        assert_eq!(
+            params.aux.get(s_id).unwrap().grad.to_vec_f32().unwrap(),
+            g_s
+        );
+        assert_eq!(
+            grads.get(&x_tid).unwrap().to_vec_f32().unwrap(),
+            g_x.to_vec_f32().unwrap()
         );
     }
 }

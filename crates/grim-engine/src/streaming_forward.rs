@@ -333,19 +333,31 @@ impl StreamingBlockForward {
     }
 
     /// F2 (full-parameter write-back): copy stepped base weights from the autograd registry into the cached blocks, so every subsequent forward pass (which clones from this cache) trains on the updated weights.
-    /// CPU-resident blocks only - device-resident weight mirrors land with the dirty-block upload work.
     pub fn overwrite_base_weights(&self, reg: &grim_autograd::AutogradRegistry) -> Result<()> {
         use grim_autograd::{LoRAInjectionPoint, ParamId};
         let mut cache = self.block_cache.lock().unwrap_or_else(|e| e.into_inner());
         for ((layer_idx, dev), block) in cache.iter_mut() {
-            if *dev != Device::Cpu {
-                continue;
-            }
             let layer = *layer_idx;
+            // The master base weights live on the host; upload them to the
+            // block's device instead of skipping device-resident blocks.
+            let upload = |t: &Tensor| -> Result<Tensor> {
+                if t.device() == dev {
+                    return Ok(t.clone());
+                }
+                let backend_dev = pick_device_for_storage_device(dev);
+                let storage = backend_dev.from_cpu(&t.to_vec_f32()?, t.shape(), t.dtype())?;
+                Ok(Tensor::new(
+                    std::sync::Arc::from(storage),
+                    t.shape().clone(),
+                    t.dtype(),
+                    t.provenance().clone(),
+                    dev.clone(),
+                ))
+            };
             let apply =
                 |point: LoRAInjectionPoint, linear: &mut grim_nn::modules::Linear| -> Result<()> {
                     if let Some(p) = reg.params.get(ParamId::base(layer, point)) {
-                        linear.replace_weight(p.data.clone())?;
+                        linear.replace_weight(upload(&p.data)?)?;
                     }
                     Ok(())
                 };
@@ -550,6 +562,7 @@ impl StreamingBlockForward {
             q_base_id,
             x_norm.clone(),
             x_norm_base_id,
+            Some(block.wq.weight()),
         )?;
 
         let k_base = block.wk.forward(&x_norm)?;
@@ -584,6 +597,7 @@ impl StreamingBlockForward {
             k_base_id,
             x_norm.clone(),
             x_norm_base_id,
+            Some(block.wk.weight()),
         )?;
 
         let v_base = block.wv.forward(&x_norm)?;
@@ -618,6 +632,7 @@ impl StreamingBlockForward {
             v_base_id,
             x_norm.clone(),
             x_norm_base_id,
+            Some(block.wv.weight()),
         )?;
 
         // Apply RoPE + qkv_attention via placement-aware BackendDevice.
@@ -742,6 +757,7 @@ impl StreamingBlockForward {
             wo_base_id,
             attn_raw,
             attn_raw_id,
+            Some(block.wo.weight()),
         )?;
 
         // Residual addition 1
@@ -798,6 +814,7 @@ impl StreamingBlockForward {
             gate_base_id,
             ffn_norm_out.clone(),
             ffn_norm_id,
+            Some(gate_lin.weight()),
         )?;
 
         let up_lin = block.w_up.as_ref().ok_or_else(|| {
@@ -835,6 +852,7 @@ impl StreamingBlockForward {
             up_base_id,
             ffn_norm_out.clone(),
             ffn_norm_id,
+            Some(up_lin.weight()),
         )?;
 
         let (silu_storage, _) =
@@ -883,6 +901,7 @@ impl StreamingBlockForward {
             down_base_id,
             silu_tensor,
             silu_id,
+            Some(down_lin.weight()),
         )?;
 
         // Residual addition 2

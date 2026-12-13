@@ -159,9 +159,8 @@ pub enum TrainingMode {
     OmniGrad,
     /// SCYTHE1 = SOUL EATER adapter + Natural GaLore inverse-FIM preconditioning.
     Scythe1,
-    /// VLLM-OPT = training-time visual token pruning via TOPS-style entropy
-    /// + end-to-end differentiable KV compression training.
-    VllmOpt,
+    /// TOKEN-PRUNE = entropy-ranked token masking (sequence and targets stay aligned).
+    TokenPrune,
     /// OMNILO-PRUNE = joint rank allocation across modalities in LoRA training.
     OmniloPrune,
     /// TURBO-FINETUNE = stage-gated precision switching for parameter-efficient
@@ -242,6 +241,19 @@ pub struct TrainingJob {
     /// >1 = RCCL all-reduce across N devices.
     #[serde(default)]
     pub num_gpus: u32,
+    /// Sequences per micro-batch (per rank on the single-device path).
+    /// Previously the worker used the GPU count as the batch size.
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    /// RNG seed for data shuffling (init uses the registry's own seed path).
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Shuffle the dataset each epoch with `seed`.
+    #[serde(default = "default_shuffle")]
+    pub shuffle: bool,
+    /// Per-mode knobs (validated by the route against the active mode).
+    #[serde(default)]
+    pub mode_options: ModeOptions,
     /// PiSSA: initialize adapter A/B via truncated SVD of the base weight
     /// (principal singular components) instead of Kaiming-style random init.
     #[serde(default)]
@@ -276,8 +288,170 @@ pub struct TrainingJob {
     pub cancel: CancellationToken,
 }
 
+/// Per-mode knobs. One serde-defaulted struct keeps the wire format flat and
+/// lets each mode read only what it needs; `validate` rejects impossible combos.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModeOptions {
+    /// OmniloPrune: total rank budget across layers (0 = derive from lora_rank).
+    #[serde(default)]
+    pub omnilo_rank_budget: u32,
+    /// OmniGrad: per-layer learning-rate multiplier.
+    #[serde(default = "one_f32")]
+    pub omnigrad_layer_lr_scale: f32,
+    /// OmniGrad: steps before the phase gate opens.
+    #[serde(default)]
+    pub omnigrad_phase_steps: u32,
+    /// CompressDistill: frozen teacher model path.
+    #[serde(default)]
+    pub teacher_model_path: Option<String>,
+    /// CompressDistill: soft-target temperature.
+    #[serde(default = "one_f32")]
+    pub distill_temperature: f32,
+    /// GRPO: rollouts per prompt.
+    #[serde(default = "default_grpo_group")]
+    pub grpo_group_size: u32,
+    /// TurboFinetune: LISA freeze/unfreeze interval in steps.
+    #[serde(default = "default_lisa_interval")]
+    pub lisa_interval: u32,
+    /// TokenPrune: fraction of token rows kept.
+    #[serde(default = "default_preservation")]
+    pub prune_preservation_ratio: f32,
+}
+
+fn one_f32() -> f32 {
+    1.0
+}
+fn default_grpo_group() -> u32 {
+    4
+}
+fn default_lisa_interval() -> u32 {
+    50
+}
+fn default_preservation() -> f32 {
+    0.2
+}
+
+impl Default for ModeOptions {
+    fn default() -> Self {
+        Self {
+            omnilo_rank_budget: 0,
+            omnigrad_layer_lr_scale: 1.0,
+            omnigrad_phase_steps: 0,
+            teacher_model_path: None,
+            distill_temperature: 1.0,
+            grpo_group_size: 4,
+            lisa_interval: 50,
+            prune_preservation_ratio: 0.2,
+        }
+    }
+}
+
+impl ModeOptions {
+    /// Reject values that cannot work for the active mode or in general.
+    pub fn validate(&self, mode: TrainingMode, lora_rank: u32) -> Result<(), String> {
+        if !self.omnigrad_layer_lr_scale.is_finite() || self.omnigrad_layer_lr_scale <= 0.0 {
+            return Err("omnigrad_layer_lr_scale must be finite and > 0".into());
+        }
+        if !(self.prune_preservation_ratio > 0.0 && self.prune_preservation_ratio <= 1.0) {
+            return Err("prune_preservation_ratio must be in (0, 1]".into());
+        }
+        if !self.distill_temperature.is_finite()
+            || self.distill_temperature <= 0.0
+            || self.distill_temperature > 10.0
+        {
+            return Err("distill_temperature must be in (0, 10]".into());
+        }
+        if self.lisa_interval == 0 {
+            return Err("lisa_interval must be >= 1".into());
+        }
+        match mode {
+            TrainingMode::CompressDistill => {
+                if self
+                    .teacher_model_path
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(
+                        "CompressDistill requires mode_options.teacher_model_path".into(),
+                    );
+                }
+            }
+            TrainingMode::Grpo => {
+                if self.grpo_group_size < 2 {
+                    return Err("GRPO needs grpo_group_size >= 2".into());
+                }
+            }
+            TrainingMode::OmniloPrune => {
+                if self.omnilo_rank_budget != 0 && self.omnilo_rank_budget < lora_rank {
+                    return Err("omnilo_rank_budget must be 0 (auto) or >= lora_rank".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Routing facts about a training mode, in ONE place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeCapabilities {
+    /// Needs the real base model for forward passes.
+    pub needs_model: bool,
+    /// Runs the supervised (cross-entropy) arm.
+    pub is_sft: bool,
+    /// Runs the preference/RL arm.
+    pub is_preference: bool,
+}
+
+/// The single source of truth for mode routing. Replaces the three lists that
+/// used to disagree (`needs_model`, `is_sft_mode`, and the single-rank SFT match),
+/// which routed Scythe1/KvOmni/TurboFinetune inconsistently.
+pub fn mode_capabilities(mode: TrainingMode) -> ModeCapabilities {
+    match mode {
+        TrainingMode::Lora
+        | TrainingMode::QLoRA
+        | TrainingMode::Bf16Full
+        | TrainingMode::RsLora
+        | TrainingMode::Dora
+        | TrainingMode::LoftQ
+        | TrainingMode::SoulEater
+        | TrainingMode::OmniGrad
+        | TrainingMode::Scythe1
+        | TrainingMode::TokenPrune
+        | TrainingMode::OmniloPrune
+        | TrainingMode::ContrastOmni
+        | TrainingMode::TurboFinetune
+        | TrainingMode::KvOmni
+        | TrainingMode::SpectralQLoRA
+        | TrainingMode::CompressDistill => ModeCapabilities {
+            needs_model: true,
+            is_sft: true,
+            is_preference: false,
+        },
+        TrainingMode::Dpo
+        | TrainingMode::Orpo
+        | TrainingMode::Kto
+        | TrainingMode::SimPo
+        | TrainingMode::Grpo => ModeCapabilities {
+            needs_model: true,
+            is_sft: false,
+            is_preference: true,
+        },
+    }
+}
+
 fn default_accumulation_steps() -> u32 {
     1
+}
+
+fn default_batch_size() -> usize {
+    1
+}
+
+fn default_shuffle() -> bool {
+    true
 }
 
 impl Default for TrainingJob {
@@ -299,6 +473,10 @@ impl Default for TrainingJob {
             scheduler: grim_autograd::LRScheduler::Cosine,
             min_lr: 2e-7, // 1% of default learning rate 2e-5
             num_gpus: 0,
+            batch_size: 1,
+            seed: None,
+            shuffle: true,
+            mode_options: ModeOptions::default(),
             use_pissa: false,
             use_olora: false,
             olora_lambda: 0.0,
@@ -314,9 +492,9 @@ impl Default for TrainingJob {
 }
 
 impl TrainingJob {
-    /// Append a metric sample. Used by worker tasks and by tests.
+    /// Append a metric sample with a zeroed payload. Used by tests.
     pub fn push_metric(&mut self, step: u64, loss: f64, tokens: u64) {
-        self.metrics.push(Metric {
+        self.push_full_metric(Metric {
             step,
             loss,
             tokens,
@@ -325,6 +503,12 @@ impl TrainingJob {
             vram_used_mb: 0,
             samples_per_sec: 0.0,
         });
+    }
+
+    /// Append a fully-populated metric sample. The worker uses this so SSE replay
+    /// keeps every field (grad_norm/lr/vram/samples_per_sec), not just step/loss/tokens.
+    pub fn push_full_metric(&mut self, metric: Metric) {
+        self.metrics.push(metric);
     }
 }
 
@@ -529,7 +713,7 @@ impl JobRegistry {
             .get_mut(id)
             .ok_or_else(|| JobError::NotFound(id.0.clone()))?;
         let status = job.status;
-        job.push_metric(metric.step, metric.loss, metric.tokens);
+        job.push_full_metric(metric.clone());
         // Best-effort broadcast; if there are no subscribers (SSE clients) this returns Err
         // and we just ignore — the next subscriber would need a snapshot via /api/train/status.
         let _ = self.metrics_tx.send(MetricStreamEvent {
@@ -569,7 +753,7 @@ fn initial_loss(mode: TrainingMode) -> f64 {
         | TrainingMode::LoftQ
         | TrainingMode::SoulEater
         | TrainingMode::Scythe1
-        | TrainingMode::VllmOpt
+        | TrainingMode::TokenPrune
         | TrainingMode::OmniloPrune
         | TrainingMode::TurboFinetune
         | TrainingMode::KvOmni
@@ -751,6 +935,7 @@ impl RankReplica {
         inputs: &grim_tensor::Tensor,
         targets: &[usize],
         mode: TrainingMode,
+        prune_ratio: f32,
     ) -> Result<(f32, grim_tensor::Tensor, grim_autograd::TensorId), String> {
         // Single-replica path: no C²PLR controller is constructed, so no
         // per-layer placement decisions are consulted.
@@ -762,6 +947,7 @@ impl RankReplica {
             inputs,
             targets,
             mode,
+            prune_ratio,
             None,
         )?;
         Ok((loss, grad, logits_id))
@@ -790,6 +976,9 @@ impl RankReplica {
         self.optimizer
             .step(&mut self.autograd.params)
             .map_err(|e| format!("rank {} optimizer step: {e}", self.context.rank.rank))?;
+        self.optimizer
+            .step_aux(&mut self.autograd.params.aux)
+            .map_err(|e| format!("rank {} aux optimizer step: {e}", self.context.rank.rank))?;
         self.autograd
             .params
             .zero_all_grads()
@@ -931,6 +1120,28 @@ fn compute_visual_token_entropy(x: &grim_tensor::Tensor) -> Vec<f32> {
     entropy
 }
 
+/// Build a LoRA registry whose per-layer rank follows an allocation
+/// (OmniloPrune). Every layer gets the standard 7 QLoRA points.
+fn heterogeneous_qlora_registry(
+    ranks: &[usize],
+    alpha: f32,
+    adapter_id: u32,
+) -> grim_autograd::LoRAInjectionRegistry {
+    let mut reg = grim_autograd::LoRAInjectionRegistry::new();
+    for (layer, &rank) in ranks.iter().enumerate() {
+        for &point in grim_autograd::LoRAInjectionPoint::all_standard_qlora() {
+            reg.add(grim_autograd::LoRAInjectionConfig::new(
+                point,
+                layer,
+                adapter_id,
+                rank.max(1),
+                alpha,
+            ));
+        }
+    }
+    reg
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rank_sft_forward(
     model: &mut RankModel,
@@ -940,6 +1151,7 @@ fn run_rank_sft_forward(
     x_tensor: &grim_tensor::Tensor,
     targets: &[usize],
     mode: TrainingMode,
+    prune_ratio: f32,
     mut scythe: Option<PerLayerScythe<'_>>,
 ) -> Result<
     (
@@ -964,13 +1176,43 @@ fn run_rank_sft_forward(
         .forward(&input_ids, seq_len, hparams.hidden_size)
         .map_err(|e| format!("embedding forward: {e}"))?;
 
-    // VLLM-OPT: training-time visual token pruning via TOPS-style entropy.
-    if mode == TrainingMode::VllmOpt {
+    // TOKEN-PRUNE: training-time token pruning via TOPS-style entropy.
+    // MASK instead of slice: dropping rows changes the sequence length and
+    // desynchronizes next-token targets, and the pruner returns a CPU tensor.
+    if mode == TrainingMode::TokenPrune {
         let entropy = compute_visual_token_entropy(&curr_x);
-        let pruner = grim_autograd::TopsPruner::new(grim_autograd::TopsConfig::default());
-        curr_x = match pruner.prune(&curr_x, &entropy) {
-            (tensor, _indices) => tensor,
-        };
+        let pruner = grim_autograd::TopsPruner::new(grim_autograd::TopsConfig {
+            preservation_ratio: prune_ratio.clamp(0.0, 1.0),
+            ..Default::default()
+        });
+        let (_pruned, keep) = pruner.prune(&curr_x, &entropy);
+        let dims = curr_x.shape().dims().to_vec();
+        let (seq, hid) = (dims[0], dims[1]);
+        let mut masked = curr_x.storage().to_cpu_vec_f32().unwrap_or_default();
+        let mut keep_mask = vec![false; seq];
+        for &i in &keep {
+            if i < seq {
+                keep_mask[i] = true;
+            }
+        }
+        for (t, kept) in keep_mask.iter().enumerate() {
+            if !kept {
+                for h in 0..hid {
+                    masked[t * hid + h] = 0.0;
+                }
+            }
+        }
+        let dev = grim_autograd::pick_device_for_tensor(&curr_x);
+        let storage = dev
+            .from_cpu(&masked, &curr_x.shape(), grim_tensor::DType::F32)
+            .map_err(|e| format!("token-prune mask upload: {e}"))?;
+        curr_x = grim_tensor::Tensor::new(
+            std::sync::Arc::from(storage),
+            curr_x.shape().clone(),
+            grim_tensor::DType::F32,
+            curr_x.provenance().clone(),
+            curr_x.device().clone(),
+        );
     }
 
     let mut curr_x_id = tape.register(curr_x.clone());
@@ -1002,10 +1244,66 @@ fn run_rank_sft_forward(
     curr_x = output_norm
         .forward(&curr_x)
         .map_err(|e| format!("output norm forward: {e}"))?;
+    // Record the final RMSNorm on the tape: without it the CE seed is placed on a
+    // pre-norm id (or a leaf) and never reaches the transformer blocks.
+    let norm_weight_id = tape.register(output_norm.weight.clone());
+    curr_x_id = tape.record_rmsnorm(
+        curr_x_id,
+        norm_weight_id,
+        curr_x.clone(),
+        output_norm.eps,
+        None,
+    );
+
+    // The fused linear-CE returns only dL/d(hidden); it cannot carry gradient into
+    // lm_head or a Logits adapter, so it is used only when neither is trainable.
+    let logits_adapter = registry
+        .injection_registry
+        .get(hparams.num_layers, grim_autograd::LoRAInjectionPoint::Logits)
+        .filter(|cfg| cfg.enabled);
+    let lm_head_trainable = registry.scope == grim_autograd::AutogradScope::FullParameter;
+    // WI-E6: route through the fused linear-CE on ROCm (avoids materializing [B, V] logits); CPU keeps the materialized-logits fallback.
+    // Default-on for Rocm devices; GRIM_FUSED_CE=0 forces the fallback everywhere.
+    let use_fused_ce = match std::env::var("GRIM_FUSED_CE") {
+        Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+        Err(_) => curr_x.device().is_rocm(),
+    } && !lm_head_trainable
+        && logits_adapter.is_none();
+
+    if use_fused_ce {
+        if let Ok((loss, grad_h)) =
+            grim_autograd::fused_linear_ce(&curr_x, &lm_head.weight, targets, 4096)
+        {
+            return Ok((loss, grad_h, curr_x_id, layer_placements));
+        }
+    }
+
     let logits_base = lm_head
         .forward(&curr_x)
         .map_err(|e| format!("lm head forward: {e}"))?;
-    let logits_base_id = tape.register(logits_base.clone());
+    // Always record the lm_head MatMul: the gradient must flow back into curr_x_id
+    // (and thus the blocks). Under FullParameter the base weight is also a parameter.
+    let weight_id = tape.register(lm_head.weight.clone());
+    let dims = logits_base.shape().dims().to_vec();
+    let (m, n) = (dims[0], dims[1]);
+    let k = curr_x.shape().dims()[1];
+    let logits_param = lm_head_trainable.then(|| {
+        grim_autograd::ParamId::base(
+            hparams.num_layers,
+            grim_autograd::LoRAInjectionPoint::Logits,
+        )
+    });
+    let logits_base_id = tape.record_matmul(
+        curr_x_id,
+        weight_id,
+        logits_base.clone(),
+        false,
+        true,
+        m,
+        k,
+        n,
+        logits_param,
+    );
     let (logits_id, logits_out) = grim_autograd::apply_and_record_lora(
         registry,
         tape,
@@ -1015,24 +1313,9 @@ fn run_rank_sft_forward(
         logits_base_id,
         curr_x.clone(),
         curr_x_id,
+        Some(&lm_head.weight),
     )
     .map_err(|e| format!("logits lora apply: {e}"))?;
-    // WI-E6: route through the fused linear-CE on ROCm (avoids materializing [B, V] logits); CPU keeps the materialized-logits fallback.
-    // Default-on for Rocm devices; GRIM_FUSED_CE=0 forces the fallback everywhere.
-    let use_fused_ce = match std::env::var("GRIM_FUSED_CE") {
-        Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
-        Err(_) => logits_out.device().is_rocm(),
-    };
-
-    if use_fused_ce {
-        let fused_hidden = curr_x.clone();
-        if let Ok((loss, grad_h)) =
-            grim_autograd::fused_linear_ce(&fused_hidden, &lm_head.weight, targets, 4096)
-        {
-            let dummy_out_id = tape.register(fused_hidden);
-            return Ok((loss, grad_h, dummy_out_id, layer_placements));
-        }
-    }
 
     let (loss, grad) = grim_autograd::cross_entropy_loss(&logits_out, targets)
         .map_err(|e| format!("cross entropy: {e}"))?;
@@ -1044,6 +1327,7 @@ fn run_one_rank_sft_step(
     dataloader: &mut crate::dataloader::JsonlBatchIterator,
     hparams: &grim_core::hyperparams::ArchHyperparameters,
     mode: TrainingMode,
+    prune_ratio: f32,
     total_ranks: usize,
     contribution_weight: f32,
     rccl: Option<&grim_backend_rocm::RcclAllReduce>,
@@ -1062,7 +1346,7 @@ fn run_one_rank_sft_step(
     let targets: Vec<usize> = label_vec.iter().map(|&value| value as usize).collect();
     let mut tape = grim_autograd::Tape::new();
     let (loss, loss_grad, logits_id) =
-        replica.forward_sft(hparams, &mut tape, &inputs, &targets, mode)?;
+        replica.forward_sft(hparams, &mut tape, &inputs, &targets, mode, prune_ratio)?;
     let scaled_grad = grim_autograd::scale_backward(&grim_autograd::ScaleArgs {
         input_grad: loss_grad,
         factor: 1.0,
@@ -1155,18 +1439,19 @@ fn run_one_rank_preference_step(
         &rejected_logps,
         &reference_chosen,
         &reference_rejected,
-    );
-    let chosen_grad = preference_log_softmax_vjp(
+        None,
+    )?;
+    let chosen_grad = preference_log_softmax_vjp_per_sample(
         &chosen_logits,
         &chosen_ids,
         hparams.vocab_size,
-        chosen_logp_grad.iter().sum(),
+        &chosen_logp_grad,
     );
-    let rejected_grad = preference_log_softmax_vjp(
+    let rejected_grad = preference_log_softmax_vjp_per_sample(
         &rejected_logits,
         &rejected_ids,
         hparams.vocab_size,
-        rejected_logp_grad.iter().sum(),
+        &rejected_logp_grad,
     );
     let dev = replica.context.backend.device_impl();
     let chosen_shape = grim_tensor::Shape::new(vec![chosen_ids.len(), hparams.vocab_size]);
@@ -1239,19 +1524,28 @@ fn run_rank_preference_forward(
         .map_err(|e| format!("embedding forward: {e}"))?;
     let mut curr_x_id = tape.register(curr_x.clone());
     for layer_idx in 0..hparams.num_layers {
-        let (next_id, next_h) = streaming
-            .forward_block_with_autograd(
-                &gguf_provider,
-                llama_cfg,
-                registry,
-                tape,
-                layer_idx,
-                &curr_x,
-                curr_x_id,
-            )
-            .map_err(|e| format!("layer {layer_idx} forward: {e}"))?;
-        curr_x = next_h;
-        curr_x_id = next_id;
+        if with_lora {
+            let (next_id, next_h) = streaming
+                .forward_block_with_autograd(
+                    &gguf_provider,
+                    llama_cfg,
+                    registry,
+                    tape,
+                    layer_idx,
+                    &curr_x,
+                    curr_x_id,
+                )
+                .map_err(|e| format!("layer {layer_idx} forward: {e}"))?;
+            curr_x = next_h;
+            curr_x_id = next_id;
+        } else {
+            // Reference pass: run the block WITHOUT the LoRA registry and without
+            // recording to the tape, so the policy adapters cannot leak in.
+            curr_x = streaming
+                .forward_block(&gguf_provider, llama_cfg, layer_idx, &curr_x, None)
+                .map_err(|e| format!("layer {layer_idx} reference forward: {e}"))?;
+            curr_x_id = tape.register(curr_x.clone());
+        }
     }
     curr_x = output_norm
         .forward(&curr_x)
@@ -1270,6 +1564,7 @@ fn run_rank_preference_forward(
             logits_base_id,
             curr_x,
             curr_x_id,
+            Some(&lm_head.weight),
         )
         .map_err(|e| format!("logits lora apply: {e}"))?
     } else {
@@ -1316,13 +1611,43 @@ fn preference_log_softmax_vjp(
     )
 }
 
+/// Per-sample VJP: each sample's scalar weight scales only its own logit rows.
+/// `sample_grads` has one entry per sample; rows are a flat batch*seq layout.
+fn preference_log_softmax_vjp_per_sample(
+    logits_vec: &[f32],
+    input_ids: &[u32],
+    vocab_size: usize,
+    sample_grads: &[f32],
+) -> Vec<f32> {
+    let samples = sample_grads.len().max(1);
+    let seq = input_ids.len() / samples;
+    let mut out = Vec::with_capacity(logits_vec.len());
+    for (s, &g) in sample_grads.iter().enumerate() {
+        let row_lo = s * seq * vocab_size;
+        let row_hi = ((s + 1) * seq * vocab_size).min(logits_vec.len());
+        if row_lo >= row_hi {
+            break;
+        }
+        let id_lo = s * seq;
+        let id_hi = ((s + 1) * seq).min(input_ids.len());
+        out.extend(preference_log_softmax_vjp(
+            &logits_vec[row_lo..row_hi],
+            &input_ids[id_lo..id_hi],
+            vocab_size,
+            g,
+        ));
+    }
+    out
+}
+
 fn preference_loss_and_grads(
     mode: TrainingMode,
     chosen: &[f32],
     rejected: &[f32],
     ref_chosen: &[f32],
     ref_rejected: &[f32],
-) -> (f32, Vec<f32>, Vec<f32>) {
+    rewards: Option<&[f32]>,
+) -> Result<(f32, Vec<f32>, Vec<f32>), String> {
     let trainer = grim_autograd::PreferenceTrainer::with_default_config();
     let kind = match mode {
         TrainingMode::Dpo => grim_autograd::PreferenceKind::Dpo,
@@ -1345,9 +1670,9 @@ fn preference_loss_and_grads(
             ref_rejected,
             &c_lens,
             &r_lens,
-            None,
+            rewards,
         )
-        .unwrap_or((0.5, vec![-0.1], vec![0.1]))
+        .map_err(|e| format!("preference step failed: {e}"))
 }
 
 fn run_multi_rank_sft(
@@ -1355,6 +1680,7 @@ fn run_multi_rank_sft(
     mut dataloaders: Vec<crate::dataloader::JsonlBatchIterator>,
     hparams: grim_core::hyperparams::ArchHyperparameters,
     mode: TrainingMode,
+    prune_ratio: f32,
     total_steps: usize,
     schedule_total_steps: usize,
     scheduler: grim_autograd::LRScheduler,
@@ -1395,6 +1721,7 @@ fn run_multi_rank_sft(
                     &mut dataloader,
                     hparams_ref,
                     mode,
+                    prune_ratio,
                     rank_count,
                     weight,
                     Some(rccl_ref),
@@ -1555,7 +1882,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
     let epochs = job.epochs.max(1) as u64;
     // Derive steps per epoch from the dataset size when available; otherwise default to a conservative 100 steps.
     // The previous code hardcoded 10, which under-trained on real datasets.
-    let batch_size = job.num_gpus.max(1) as usize;
+    let batch_size = job.batch_size.max(1);
     let steps_per_epoch: u64 = if !job.dataset_path.is_empty() {
         use std::io::BufRead;
         match std::fs::File::open(&job.dataset_path) {
@@ -1698,30 +2025,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
 
     // Training modes that need the real base model for forward passes:
     // SFT modes for cross-entropy loss, RL modes for preference log-probs.
-    let needs_model = matches!(
-        mode,
-        TrainingMode::Lora
-            | TrainingMode::QLoRA
-            | TrainingMode::Bf16Full
-            | TrainingMode::RsLora
-            | TrainingMode::Dora
-            | TrainingMode::LoftQ
-            | TrainingMode::SoulEater
-            | TrainingMode::OmniGrad
-            | TrainingMode::Dpo
-            | TrainingMode::Orpo
-            | TrainingMode::Kto
-            | TrainingMode::SimPo
-            | TrainingMode::Grpo
-            | TrainingMode::VllmOpt
-            | TrainingMode::OmniloPrune
-            | TrainingMode::TurboFinetune
-            | TrainingMode::ContrastOmni
-            | TrainingMode::SpectralQLoRA
-            // WI-E4: CompressDistill flows through the scaled-loss SFT
-            // cross-entropy arm, which needs the teacher (base model) forward.
-            | TrainingMode::CompressDistill
-    );
+    let needs_model = mode_capabilities(mode).needs_model;
     let mut sft_base: Option<RankModel> = None;
     if needs_model {
         match load_rank_model(&job.model_path, &backend, &hparams) {
@@ -1753,7 +2057,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         intermediate_size: hparams.intermediate_size,
         vocab_size,
     };
-    let inj_reg = LoRAInjectionRegistry::standard_qlora_with_flags(
+    let mut inj_reg = LoRAInjectionRegistry::standard_qlora_with_flags(
         num_layers,
         lora_rank,
         16.0,
@@ -1763,6 +2067,15 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         job.olora_lambda,
         job.use_spectral_qlora || mode == TrainingMode::SoulEater,
     );
+    // RsLoRA: rank-stabilized scaling alpha/sqrt(r). The tape carries the
+    // effective scale, so forward and backward both use it.
+    inj_reg.set_rs_lora(mode == TrainingMode::RsLora);
+    // LoftQ: quantize-then-SVD adapter initialization from base weights.
+    inj_reg.set_loftq(mode == TrainingMode::LoftQ);
+    // DoRA: weight-decomposed forward (magnitude lives in the aux namespace).
+    inj_reg.set_dora(mode == TrainingMode::Dora);
+    // Scythe1: U/V/Sigma structural adapter (aux namespace).
+    inj_reg.set_scythe(mode == TrainingMode::Scythe1);
     let scope = if mode == TrainingMode::Bf16Full {
         AutogradScope::FullParameter
     } else {
@@ -1770,7 +2083,10 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
     };
     // PI-T1: When PiSSA is enabled and a base model is loaded, extract the real base weights from the GGUF so PiSSA can initialize A/B from the principal singular components instead of degrading to standard LoRA init (Kaiming A / zero B).
     // We load each base weight on CPU and dequantize to f32 - matching the forward.
-    let pissa_base_weights: grim_autograd::registry::BaseWeightMap = if job.use_pissa {
+    // Extract base weights whenever the init strategy needs them (PiSSA today,
+    // LoftQ next) - not only when `use_pissa` was set.
+    let pissa_base_weights: grim_autograd::registry::BaseWeightMap =
+        if job.use_pissa || mode == TrainingMode::LoftQ || mode == TrainingMode::Bf16Full {
         if let Some((provider, _, _, _, _, _)) = sft_base.as_ref() {
             let gguf_provider = streaming_gguf_provider(provider, num_layers);
             extract_pissa_base_weights(&gguf_provider, &inj_cfg, num_layers)
@@ -1803,24 +2119,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
     // Real multi-rank path: each rank owns a model, registry, optimizer, and
     // sharded loader, and all ranks enter the RCCL collective together.
     if let Some(contexts) = rank_contexts.take() {
-        let is_sft_mode = matches!(
-            mode,
-            TrainingMode::Lora
-                | TrainingMode::QLoRA
-                | TrainingMode::Bf16Full
-                | TrainingMode::RsLora
-                | TrainingMode::Dora
-                | TrainingMode::LoftQ
-                | TrainingMode::SoulEater
-                | TrainingMode::OmniGrad
-                | TrainingMode::Scythe1
-                | TrainingMode::VllmOpt
-                | TrainingMode::OmniloPrune
-                | TrainingMode::ContrastOmni
-                | TrainingMode::SpectralQLoRA
-                // WI-E4: distillation loss is the SFT cross-entropy path.
-                | TrainingMode::CompressDistill
-        );
+        let is_sft_mode = mode_capabilities(mode).is_sft;
         let rccl = match rccl_handle.as_ref() {
             Some(handle) => handle,
             None => {
@@ -1968,6 +2267,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 dataloaders,
                 hparams.clone(),
                 mode,
+                job.mode_options.prune_preservation_ratio,
                 remaining_steps,
                 total_steps as usize,
                 job.scheduler,
@@ -2032,6 +2332,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                     let mut state = replica
                         .optimizer
                         .save_to_train_state(&replica.autograd.params);
+                    replica.autograd.params.aux.save_to_train_state(&mut state);
                     state.step = step_counter + completed_steps;
                     let sidecar_path = format!("{}.train", job.model_path);
                     if let Some(parent) = std::path::Path::new(&sidecar_path).parent() {
@@ -2059,7 +2360,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
     }
 
     let mut autograd_reg = match AutogradRegistry::with_scope_and_base_weights(
-        inj_cfg,
+        inj_cfg.clone(),
         inj_reg,
         scope,
         pissa_base_weights,
@@ -2091,6 +2392,20 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 return;
             }
         };
+    // Scythe1 owns the U/V/Sigma update (FIM-preconditioned), not the generic optimizer.
+    let mut scythe1_opt = if mode == TrainingMode::Scythe1 {
+        // The inverse-FIM step is not Adam-normalized, so it needs a much
+        // smaller step than the AdamW LR used by the other modes.
+        let s1_lr = job.learning_rate as f32 * 0.01;
+        Some(grim_autograd::scythe1::Scythe1Optimizer::new(
+            s1_lr,
+            s1_lr,
+            0.9,
+            lora_rank as usize,
+        ))
+    } else {
+        None
+    };
 
     // Restore LoRA adapter weights and optimizer state (Adam moments) from checkpoint.
     // Without this, resumed training starts from freshly initialized weights and zero momentum - silently discarding.
@@ -2102,6 +2417,12 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                     id
                 );
             } else {
+                if let Err(e) = autograd_reg.params.aux.load_from_train_state(&state) {
+                    eprintln!(
+                        "[grim-garage] worker: {} failed to load aux checkpoint state: {e}",
+                        id
+                    );
+                }
                 eprintln!(
                     "[grim-garage] worker: {} restored {} optimizer blobs from checkpoint",
                     id,
@@ -2119,12 +2440,30 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
 
     // Gradient accumulation state.
     let accumulation_steps = job.accumulation_steps.max(1) as usize;
-    let mut accum_loss = 0.0f32;
     // Tracks whether a step's autograd ops failed so the post-loop sidecar write /
     // Completed transition is skipped - the job is already in a terminal (Failed) state.
+    // OmniGrad: per-layer gradient routing (layer LR, norm clip, phase gate).
+    let mut omnigrad = if mode == TrainingMode::OmniGrad {
+        let phase_gate = if job.mode_options.omnigrad_phase_steps == 0 {
+            0.0
+        } else {
+            job.mode_options.omnigrad_phase_steps as f32 / total_steps.max(1) as f32
+        };
+        Some(grim_autograd::OmniGradRouter::new(
+            grim_autograd::OmniGradConfig {
+                per_layer_lr: vec![
+                    job.mode_options.omnigrad_layer_lr_scale;
+                    hparams.num_layers
+                ],
+                noise_threshold: 1.5,
+                phase_gate_threshold: phase_gate,
+            },
+            std::collections::HashMap::new(),
+        ))
+    } else {
+        None
+    };
     let mut step_failed = false;
-    // SCYTHE-2 WI-9: step_counter was previously re-declared here, silently shadowing the checkpoint-restored value above and resetting to 0.
-    // Removed the `let mut step_counter: u64 = 0;` redeclaration so the checkpoint value (or 0.
 
     // SCYTHE-2 WI-9: C²PLR controller for multi-GPU training.
     // Constructed once per job; the controller's PlacementCache amortises per-layer routing decisions across micro-steps.
@@ -2162,7 +2501,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         .unwrap_or_default()
     };
     let seq_len = 64usize;
-    let batch_size = job.num_gpus.max(1) as usize;
+    let batch_size = job.batch_size.max(1);
     let mut dataloader = if !job.dataset_path.is_empty()
         && std::path::Path::new(&job.dataset_path).exists()
     {
@@ -2172,7 +2511,22 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
             seq_len,
             batch_size,
         ) {
-            Ok(it) => Some(it),
+            Ok(it) => {
+                if job.shuffle {
+                    match it.with_shuffled_lines(job.seed.unwrap_or(0)) {
+                        Ok(shuffled) => Some(shuffled),
+                        Err(e) => {
+                            eprintln!(
+                                "[grim-garage] worker: shuffle failed for {}: {e}",
+                                job.dataset_path
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    Some(it)
+                }
+            }
             Err(e) => {
                 eprintln!(
                     "[grim-garage] worker: dataloader init failed for {}: {e} — falling back to synthetic",
@@ -2187,37 +2541,39 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
 
     // Loss is reassigned inside the per-mode match block, so we don't seed it here -
     // that avoids the previous `loss * 0.9` decay-from-previous bug (M3) and the dead `let mut` warning.
-    let step_start = std::time::Instant::now();
+    let total_optimizer_steps = (total_steps as u64)
+        .div_ceil(accumulation_steps as u64)
+        .max(1);
+    // Window accumulators: the reported loss is the mean over the micro-steps since the
+    // last optimizer step, not a decaying whole-run value.
+    let mut window_loss = 0.0f64;
+    let mut window_micros: u64 = 0;
+    let mut micros_done: u64 = 0;
+    let mut epochs_started: u64 = 1;
+    // OmniloPrune: measure salience for a quarter of the run, then reallocate once.
+    let omnilo_warmup = (total_steps / 4).max(1);
+    let mut omnilo_reallocated = false;
     'step: for micro_step in 0..total_steps {
         // Honor a pending cancellation before computing the step; if a cancel has already been
         // requested while we were Running, we exit immediately rather than running one more iteration.
         if cancel.is_cancelled() {
             break;
         }
+        micros_done = micro_step as u64 + 1;
+        let step_start = std::time::Instant::now();
 
-        if let Err(e) = autograd_reg.zero_grads() {
-            eprintln!("[grim-garage] worker: zero_grads failed: {e}");
-        }
+        // The schedule is evaluated on the OPTIMIZER-step index and applied BEFORE the
+        // step (the old code set it after the step, one step late, on a micro-step index).
+        optimizer.set_lr(
+            job.scheduler
+                .get_lr(base_lr, step_counter as usize, total_optimizer_steps as usize)
+                .max(min_lr),
+        );
 
         let mut tape = Tape::new();
 
         let scaled_loss = match mode {
-            TrainingMode::Lora
-            | TrainingMode::QLoRA
-            | TrainingMode::Bf16Full
-            | TrainingMode::RsLora
-            | TrainingMode::Dora
-            | TrainingMode::LoftQ
-            | TrainingMode::SoulEater
-            | TrainingMode::OmniGrad
-            | TrainingMode::Scythe1
-            | TrainingMode::VllmOpt
-            | TrainingMode::OmniloPrune
-            | TrainingMode::ContrastOmni
-            | TrainingMode::TurboFinetune
-            | TrainingMode::KvOmni
-            | TrainingMode::SpectralQLoRA
-            | TrainingMode::CompressDistill => {
+            _ if mode_capabilities(mode).is_sft => {
                 let (x_tensor, targets) = if let Some(ref mut dl) = dataloader {
                     match dl.next_batch() {
                         Ok((inputs, labels)) => {
@@ -2229,8 +2585,28 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                             (inputs, targets)
                         }
                         Err(_) => {
-                            // Dataloader exhausted mid-epoch - break the step loop to finish the job cleanly rather than fabricating a synthetic batch.
-                            // Previously this silently substituted `vec![0.0f32; hidden_size]`, which was a simulation masquerading as a step.
+                            // Epoch boundary: reopen the dataset for the next epoch instead of
+                            // silently ending the run (epochs > 1 used to be ignored).
+                            epochs_started += 1;
+                            if epochs_started <= epochs && !cancel.is_cancelled() {
+                                dataloader = crate::dataloader::JsonlBatchIterator::new(
+                                    &job.dataset_path,
+                                    tokenizer.clone(),
+                                    seq_len,
+                                    batch_size,
+                                )
+                                .ok()
+                                .and_then(|it| {
+                                    if job.shuffle {
+                                        it.with_shuffled_lines(job.seed.unwrap_or(0)).ok()
+                                    } else {
+                                        Some(it)
+                                    }
+                                });
+                                if dataloader.is_some() {
+                                    continue 'step;
+                                }
+                            }
                             break 'step;
                         }
                     }
@@ -2291,6 +2667,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                         &x_tensor,
                         &targets,
                         mode,
+                        job.mode_options.prune_preservation_ratio,
                         scythe_ctx,
                     )
                 } else {
@@ -2302,8 +2679,8 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                         // OLoRA: add the orthogonality penalty to the scalar loss before backward.
                         // Host-computed (off-tape) per the OLoRA plan; contributes to the reported/accum loss only.
                         let loss_val = loss_val + olora_penalty_for_registry(&autograd_reg);
-                        // Accumulate the unscaled loss; the gradient is scaled by 1/accumulation_steps via scale_backward (correct), but the reported loss should be divided once at
-                        // report time - NOT here AND at report time (was: accum_loss / accumulation_steps where accum_loss already contained per-step /accumulation_steps, giving a double division).
+                        // The gradient is scaled by 1/accumulation_steps; the reported loss is the
+                        // unscaled mean over the window, emitted with the metric below.
                         let scaled_grad = grim_autograd::ScaleArgs {
                             input_grad: loss_grad,
                             factor: 1.0 / accumulation_steps as f32,
@@ -2312,15 +2689,111 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                             Ok(t) => t,
                             Err(e) => {
                                 eprintln!("[grim-garage] worker: scale_backward failed: {e}");
+                                let _ = registry
+                                    .update_status_and_broadcast(&id, JobStatus::Failed)
+                                    .await;
+                                step_failed = true;
                                 break 'step;
                             }
                         };
-                        let _ = backward(
+                        if let Err(e) = backward(
                             &tape,
                             scaled_grad_tensor,
                             logits_id,
                             &mut autograd_reg.params,
-                        );
+                        ) {
+                            eprintln!("[grim-garage] worker: backward failed: {e}");
+                            let _ = registry
+                                .update_status_and_broadcast(&id, JobStatus::Failed)
+                                .await;
+                            step_failed = true;
+                            break 'step;
+                        }
+                        // OmniGrad: transform the accumulated gradients (layer LR,
+                        // norm clip, phase gate) before the optimizer step.
+                        if let Some(ref mut router) = omnigrad {
+                            router.advance_phase(total_steps, micro_step);
+                            for (pid, param) in autograd_reg.params.iter_mut() {
+                                let Ok(raw) = param.grad().to_vec_f32() else {
+                                    continue;
+                                };
+                                let mut routed = raw;
+                                router.route_gradients(pid.layer_idx, &mut routed, "text");
+                                let shape = param.grad().shape().clone();
+                                param.set_grad(grim_backend_cpu::cpu_tensor(routed, shape));
+                            }
+                        }
+                        // OmniloPrune: ONE-SHOT per-layer rank reallocation at the warmup
+                        // boundary, salience = accumulated grad-norm energy per layer.
+                        if mode == TrainingMode::OmniloPrune
+                            && !omnilo_reallocated
+                            && micro_step >= omnilo_warmup
+                            && (micro_step + 1) % accumulation_steps as usize == 0
+                        {
+                            omnilo_reallocated = true;
+                            let mut salience = vec![0f32; hparams.num_layers as usize];
+                            for (pid, p) in autograd_reg.params.iter() {
+                                if let Ok(g) = p.grad().to_vec_f32() {
+                                    salience[pid.layer_idx] +=
+                                        g.iter().map(|v| v * v).sum::<f32>();
+                                }
+                            }
+                            let budget = if job.mode_options.omnilo_rank_budget == 0 {
+                                lora_rank as usize * hparams.num_layers as usize
+                            } else {
+                                job.mode_options.omnilo_rank_budget as usize
+                            };
+                            let modalities = vec![String::new(); hparams.num_layers as usize];
+                            let mut allocator =
+                                grim_autograd::omnilo_prune::OmniloRankAllocator::new(
+                                    Default::default(),
+                                    hparams.num_layers as usize,
+                                );
+                            let ranks = allocator.allocate(
+                                budget,
+                                hparams.num_layers as usize,
+                                &modalities,
+                                Some(&salience),
+                            );
+                            let new_reg = heterogeneous_qlora_registry(&ranks, 16.0, 1);
+                            match grim_autograd::AutogradRegistry::with_scope_and_base_weights(
+                                inj_cfg.clone(),
+                                new_reg,
+                                scope,
+                                None,
+                            ) {
+                                Ok(r) => autograd_reg = r,
+                                Err(e) => {
+                                    eprintln!(
+                                        "[grim-garage] worker: omnilo reallocation failed: {e}"
+                                    );
+                                    let _ = registry
+                                        .update_status_and_broadcast(&id, JobStatus::Failed)
+                                        .await;
+                                    step_failed = true;
+                                    break 'step;
+                                }
+                            }
+                            match grim_autograd::Optimizer::new(
+                                effective_optimizer,
+                                job.learning_rate as f32,
+                            ) {
+                                Ok(o) => optimizer = o,
+                                Err(e) => {
+                                    eprintln!(
+                                        "[grim-garage] worker: omnilo optimizer rebuild failed: {e}"
+                                    );
+                                    let _ = registry
+                                        .update_status_and_broadcast(&id, JobStatus::Failed)
+                                        .await;
+                                    step_failed = true;
+                                    break 'step;
+                                }
+                            }
+                            eprintln!(
+                                "[grim-garage] worker: omnilo reallocated per-layer ranks {ranks:?}"
+                            );
+                        }
                         if (micro_step + 1) % accumulation_steps as usize == 0 {
                             if num_gpus > 1 {
                                 let placement_struct = grim_tensor::backend::ScythePlacement {
@@ -2351,16 +2824,45 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                                     break 'step;
                                 }
                             }
-                            let _ = optimizer.step(&mut autograd_reg.params);
-                            let _ = autograd_reg.params.zero_all_grads();
+                            let step_res = optimizer.step(&mut autograd_reg.params);
+                            let aux_res = match scythe1_opt.as_mut() {
+                                Some(s1) => s1.step_aux(&mut autograd_reg.params.aux),
+                                None => optimizer.step_aux(&mut autograd_reg.params.aux),
+                            };
+                            let zero_res = autograd_reg.params.zero_all_grads();
+                            if let Err(e) = step_res.and(aux_res).and(zero_res) {
+                                eprintln!("[grim-garage] worker: optimizer step failed: {e}");
+                                let _ = registry
+                                    .update_status_and_broadcast(&id, JobStatus::Failed)
+                                    .await;
+                                step_failed = true;
+                                break 'step;
+                            }
                             step_counter += 1;
+                            // Full-parameter write-back: push the stepped base weights into
+                            // the cached blocks so the next forward sees them.
+                            if mode == TrainingMode::Bf16Full {
+                                if let Some(model) = sft_base.as_mut() {
+                                    if let Err(e) =
+                                        model.4.overwrite_base_weights(&autograd_reg)
+                                    {
+                                        eprintln!(
+                                            "[grim-garage] worker: base-weight write-back failed: {e}"
+                                        );
+                                        let _ = registry
+                                            .update_status_and_broadcast(&id, JobStatus::Failed)
+                                            .await;
+                                        step_failed = true;
+                                        break 'step;
+                                    }
+                                }
+                            }
                             // SCYTHE-2 WI-9: online controller update - dual-ascent on the Lagrangian budget using the observed step wall-time as the latency signal.
                             // WI-EP1: feed every per-layer placement from this step's forward - `update`'s REINFORCE-style blame counts GPU.
                             if let Some(ref mut ctrl) = scythe_controller {
                                 let elapsed_ms = step_start.elapsed().as_secs_f64() * 1e3;
                                 ctrl.update(elapsed_ms, &layer_placements);
                             }
-                            accum_loss = 0.0;
                         }
                         loss_val as f64
                     }
@@ -2376,11 +2878,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                     }
                 }
             }
-            TrainingMode::Dpo
-            | TrainingMode::Orpo
-            | TrainingMode::Kto
-            | TrainingMode::SimPo
-            | TrainingMode::Grpo => {
+            _ if mode_capabilities(mode).is_preference => {
                 // Load a real preference pair from the dataloader instead of
                 // feeding the loss functions hardcoded constant vectors.
                 let (chosen_ids, rejected_ids) = if let Some(ref mut dl) = dataloader {
@@ -2470,8 +2968,8 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                     }
                 };
 
-                // Simple reward signal for GRPO: chosen minus rejected logp.
-                let _rewards: Vec<f32> = chosen_logps
+                // Reward signal for GRPO: chosen minus rejected logp (normalized inside the loss).
+                let rewards: Vec<f32> = chosen_logps
                     .iter()
                     .zip(rejected_logps.iter())
                     .map(|(&c, &r)| c - r)
@@ -2479,27 +2977,38 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
 
                 // _legacy_loss_and_grads was computed but discarded — pure wasted compute.
                 // [P2-14 fix: removed dead _legacy_loss_and_grads call.]
-                let (loss_val, d_l_d_chosen_logp, d_l_d_rejected_logp) = preference_loss_and_grads(
+                let (loss_val, d_l_d_chosen_logp, d_l_d_rejected_logp) = match preference_loss_and_grads(
                     mode,
                     &chosen_logps,
                     &rejected_logps,
                     &ref_chosen,
                     &ref_rejected,
-                );
+                    Some(&rewards),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("[grim-garage] worker: preference loss failed: {e}");
+                        let _ = registry
+                            .update_status_and_broadcast(&id, JobStatus::Failed)
+                            .await;
+                        step_failed = true;
+                        break 'step;
+                    }
+                };
 
                 // Backward: VJP the per-sample log-probability gradients through
                 // the model's logits so the LoRA adapters receive real signals.
-                let chosen_grad_vec = preference_log_softmax_vjp(
+                let chosen_grad_vec = preference_log_softmax_vjp_per_sample(
                     &chosen_logits_vec,
                     &chosen_ids,
                     vocab_size,
-                    d_l_d_chosen_logp.iter().sum::<f32>(),
+                    &d_l_d_chosen_logp,
                 );
-                let rejected_grad_vec = preference_log_softmax_vjp(
+                let rejected_grad_vec = preference_log_softmax_vjp_per_sample(
                     &rejected_logits_vec,
                     &rejected_ids,
                     vocab_size,
-                    d_l_d_rejected_logp.iter().sum::<f32>(),
+                    &d_l_d_rejected_logp,
                 );
 
                 let dev = backend.device_impl();
@@ -2541,27 +3050,26 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 // OLoRA: add the orthogonality penalty to the scalar
                 // preference loss, matching the SFT branch.
                 let loss_val = loss_val + olora_penalty_for_registry(&autograd_reg);
-                let scaled_loss_val = loss_val / accumulation_steps as f32;
-                accum_loss += scaled_loss_val;
                 if (micro_step + 1) % accumulation_steps as usize == 0 {
-                    let _ = optimizer.step(&mut autograd_reg.params);
-                    let _ = autograd_reg.params.zero_all_grads();
+                    let step_res = optimizer.step(&mut autograd_reg.params);
+                    let zero_res = autograd_reg.params.zero_all_grads();
+                    if let Err(e) = step_res.and(zero_res) {
+                        eprintln!("[grim-garage] worker: optimizer step failed: {e}");
+                        let _ = registry
+                            .update_status_and_broadcast(&id, JobStatus::Failed)
+                            .await;
+                        step_failed = true;
+                        break 'step;
+                    }
                     step_counter += 1;
-                    accum_loss = 0.0;
                 }
                 loss_val as f64
             }
+            _ => unreachable!("mode_capabilities covers every training mode"),
         };
 
-        // Apply LR schedule at each optimizer step (every accumulation_steps micro-steps).
-        // The decay is applied to the optimizer's internal LR slot before the next step.
-        let current_step = (micro_step + 1) / accumulation_steps as usize;
-        let clamped_step = current_step as usize;
-        optimizer.set_lr(
-            job.scheduler
-                .get_lr(base_lr, clamped_step, total_steps)
-                .max(min_lr),
-        );
+        window_loss += scaled_loss;
+        window_micros += 1;
 
         let elapsed = step_start.elapsed().as_secs_f32().max(1e-6);
 
@@ -2587,28 +3095,19 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
             _ => 0,
         };
 
-        let samples_per_sec = 1.0f32 / elapsed;
+        let samples_per_sec = batch_size as f32 / elapsed;
 
-        // Report the running average loss over the accumulation window.
-        // This uses `accum_loss` (the sum of scaled per-micro-step losses) so the metric reflects the true.
-        let reported_loss = if accumulation_steps > 1 {
-            (accum_loss / (accumulation_steps as f32)) as f64
-        } else {
-            scaled_loss
-        };
+        // Mean loss over the micro-steps since the last optimizer step.
+        let reported_loss = window_loss / window_micros as f64;
 
         let metric = Metric {
-            step: current_step as u64,
+            step: step_counter,
             loss: reported_loss,
-            // Real token count: seq_len (64) × batch_size (1) × steps × accumulation.
-            // Previously hardcoded as 512 - now derived from the actual batch shape the dataloader yields.
-            tokens: (current_step as u64 + 1)
-                * (64 * batch_size as u64)
-                * accumulation_steps as u64,
+            tokens: micros_done * (seq_len as u64) * batch_size as u64,
             grad_norm,
             lr: job
                 .scheduler
-                .get_lr(base_lr, clamped_step, total_steps)
+                .get_lr(base_lr, step_counter as usize, total_optimizer_steps as usize)
                 .max(min_lr),
             vram_used_mb,
             samples_per_sec,
@@ -2624,6 +3123,11 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                     .await;
                 return;
             }
+        }
+        // Reset the accumulation window only after the metric that reports it was emitted.
+        if (micro_step + 1) % accumulation_steps as usize == 0 {
+            window_loss = 0.0;
+            window_micros = 0;
         }
         // Pace the inner loop; simultaneously honor a pending cancel so we
         // don't sleep through a cancel request straight to natural completion.
@@ -2650,7 +3154,24 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         return;
     }
 
+    // Flush a trailing partial accumulation window: the `% accumulation == 0` gate
+    // inside the loop would otherwise discard its gradients.
+    if micros_done % accumulation_steps as u64 != 0 {
+        if let Err(e) = optimizer
+            .step(&mut autograd_reg.params)
+            .and_then(|()| autograd_reg.params.zero_all_grads())
+        {
+            eprintln!("[grim-garage] worker: final partial-window step failed: {e}");
+            let _ = registry
+                .update_status_and_broadcast(&id, JobStatus::Failed)
+                .await;
+            return;
+        }
+        step_counter += 1;
+    }
+
     let mut train_state = optimizer.save_to_train_state(&autograd_reg.params);
+    autograd_reg.params.aux.save_to_train_state(&mut train_state);
     // Persist the current optimizer step so resumed training
     // picks up exactly where it left off.
     train_state.step = step_counter;
@@ -3064,5 +3585,126 @@ mod charon0_topology_tests {
             );
             assert!(valid, "invalid ScytheLink at {i}: {l:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod vjp_tests {
+    use super::*;
+
+    #[test]
+    fn per_sample_vjp_weights_each_sample_separately() {
+        // 2 samples, 2 tokens each, vocab 3.
+        let vocab = 3usize;
+        let ids = vec![0u32, 1, 2, 0];
+        let logits: Vec<f32> = vec![
+            0.1, 0.2, 0.3, // sample 0, token 0
+            0.4, 0.1, 0.0, // sample 0, token 1
+            0.0, 0.5, 0.1, // sample 1, token 0
+            0.2, 0.0, 0.3, // sample 1, token 1
+        ];
+        let grads = [1.0f32, 0.25];
+        let per_sample = preference_log_softmax_vjp_per_sample(&logits, &ids, vocab, &grads);
+        let s0 = preference_log_softmax_vjp(&logits[0..6], &ids[0..2], vocab, 1.0);
+        let s1 = preference_log_softmax_vjp(&logits[6..12], &ids[2..4], vocab, 0.25);
+        assert_eq!(&per_sample[0..6], &s0[..]);
+        assert_eq!(&per_sample[6..12], &s1[..]);
+        // The old summed-scalar form applies the total to every row; it must differ.
+        let summed = preference_log_softmax_vjp(&logits, &ids, vocab, 1.25);
+        assert_ne!(per_sample, summed);
+    }
+}
+
+#[cfg(test)]
+mod mode_capability_tests {
+    use super::*;
+
+    #[test]
+    fn every_mode_has_exactly_one_training_arm() {
+        // Keep this list total: every TrainingMode variant must be routed by
+        // mode_capabilities to exactly one arm.
+        let all = [
+            TrainingMode::Lora,
+            TrainingMode::QLoRA,
+            TrainingMode::Bf16Full,
+            TrainingMode::RsLora,
+            TrainingMode::Dora,
+            TrainingMode::LoftQ,
+            TrainingMode::SoulEater,
+            TrainingMode::OmniGrad,
+            TrainingMode::Scythe1,
+            TrainingMode::TokenPrune,
+            TrainingMode::OmniloPrune,
+            TrainingMode::ContrastOmni,
+            TrainingMode::TurboFinetune,
+            TrainingMode::KvOmni,
+            TrainingMode::SpectralQLoRA,
+            TrainingMode::CompressDistill,
+            TrainingMode::Dpo,
+            TrainingMode::Orpo,
+            TrainingMode::Kto,
+            TrainingMode::SimPo,
+            TrainingMode::Grpo,
+        ];
+        for m in all {
+            let caps = mode_capabilities(m);
+            assert!(caps.needs_model, "{m:?} needs the base model");
+            assert!(
+                caps.is_sft ^ caps.is_preference,
+                "{m:?} must map to exactly one training arm"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod mode_options_tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_impossible_mode_configs() {
+        let ok = ModeOptions::default();
+        assert!(ok.validate(TrainingMode::Lora, 8).is_ok());
+        // CompressDistill without a teacher is rejected.
+        assert!(ok.validate(TrainingMode::CompressDistill, 8).is_err());
+        let with_teacher = ModeOptions {
+            teacher_model_path: Some("/m/teacher.grim".into()),
+            ..ModeOptions::default()
+        };
+        assert!(with_teacher.validate(TrainingMode::CompressDistill, 8).is_ok());
+        // GRPO needs a group.
+        let bad_group = ModeOptions {
+            grpo_group_size: 1,
+            ..ModeOptions::default()
+        };
+        assert!(bad_group.validate(TrainingMode::Grpo, 8).is_err());
+        // Preservation ratio out of range.
+        let bad_ratio = ModeOptions {
+            prune_preservation_ratio: 0.0,
+            ..ModeOptions::default()
+        };
+        assert!(bad_ratio.validate(TrainingMode::TokenPrune, 8).is_err());
+        // Omnilo budget below rank.
+        let bad_budget = ModeOptions {
+            omnilo_rank_budget: 4,
+            ..ModeOptions::default()
+        };
+        assert!(bad_budget.validate(TrainingMode::OmniloPrune, 8).is_err());
+    }
+
+    #[test]
+    fn heterogeneous_registry_follows_allocated_ranks() {
+        let reg = heterogeneous_qlora_registry(&[2, 4], 16.0, 1);
+        let l0 = reg
+            .get(0, grim_autograd::LoRAInjectionPoint::QProj)
+            .expect("layer 0 q");
+        let l1 = reg
+            .get(1, grim_autograd::LoRAInjectionPoint::QProj)
+            .expect("layer 1 q");
+        assert_eq!(l0.rank, 2);
+        assert_eq!(l1.rank, 4);
+        // The effective scale follows the per-layer rank.
+        assert!((l0.scale() - 8.0).abs() < 1e-6);
+        assert!((l1.scale() - 4.0).abs() < 1e-6);
     }
 }
