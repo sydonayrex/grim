@@ -120,13 +120,11 @@ fn replay_state_enabled() -> bool {
 }
 
 fn spec_tree_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        matches!(
-            std::env::var("GRIM_SPEC_TREE").as_deref(),
-            Ok("1") | Ok("true") | Ok("on")
-        )
-    })
+    // Read per call, not OnceLock-cached, so tests can toggle it deterministically.
+    matches!(
+        std::env::var("GRIM_SPEC_TREE").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
 }
 
 /// Draw `n` verify uniforms from the session request RNG, ADVANCING it.
