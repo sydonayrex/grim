@@ -336,6 +336,8 @@ pub struct App {
     pub thinking_level: grim_core::sampler::ThinkingLevel,
     /// Plan mode: mutating tools are blocked; the model presents a plan.
     pub plan_mode: bool,
+    /// A plan was presented and is waiting for Enter (implement) or Esc.
+    pub plan_ready: bool,
     /// Agent task list rendered in the sidebar.
     pub task_list: crate::tui::tasks::TaskList,
     /// Selected inference backend (rocm, cuda, metal, cpu). None = auto-detect.
@@ -414,6 +416,7 @@ impl App {
             project_dir: project_dir.clone(),
             thinking_level: grim_core::sampler::ThinkingLevel::Default,
             plan_mode: false,
+            plan_ready: false,
             task_list: crate::tui::tasks::TaskList::new(),
             backend: std::env::var("GRIM_BACKEND").ok(),
             was_at_bottom: true,
@@ -593,6 +596,14 @@ impl App {
                 );
                 self.transcript.finish_turn(summary);
                 self.generating = false;
+                // In plan mode the turn ending means a plan was presented:
+                // offer to implement it.
+                if self.plan_mode && stats.tokens_generated > 0 {
+                    self.plan_ready = true;
+                    self.transcript.push_system(
+                        "plan ready - Enter implements it, Esc stays in plan mode".into(),
+                    );
+                }
                 // Desktop notification on completion (once per turn).
                 if !self.generation_complete_notified {
                     self.generation_complete_notified = true;
@@ -956,6 +967,25 @@ impl App {
         if self.tool_approval_mode {
             self.handle_tool_approval_key(key);
             return;
+        }
+
+        // A presented plan waits for a yes/no before normal input resumes.
+        if self.plan_ready {
+            match key.code {
+                KeyCode::Enter => {
+                    self.plan_ready = false;
+                    self.plan_mode = false;
+                    let _ = self.cmd_tx.send(AgentCommand::SetPlanMode { enabled: false });
+                    self.submit_chat("implement the plan above");
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.plan_ready = false;
+                    self.transcript.push_system("staying in plan mode".into());
+                    return;
+                }
+                _ => self.plan_ready = false,
+            }
         }
 
         let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -3002,6 +3032,10 @@ fn ui(f: &mut Frame, app: &App) {
             };
             (c_cyan, label)
         }
+        InputMode::Chat if app.plan_ready => (
+            c_green,
+            " plan ready  Enter implements, Esc stays in plan mode ".into(),
+        ),
         InputMode::Chat => (
             c_purple_dim,
             " /  commands   @  files   Tab  autocomplete   F2  sidebar ".into(),
@@ -4699,6 +4733,38 @@ mod tests {
             SlashCommand::ProjectDir(p) if p == "/tmp"
         ));
         assert!(matches!(parse_slash_command("/pwd"), SlashCommand::Pwd));
+    }
+
+    #[test]
+    fn plan_ready_enter_implements_and_esc_stays() {
+        let (_dir, _guard) = isolated_data_dir();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.snap.model_name = Some("test-model".into());
+        app.plan_mode = true;
+        app.plan_ready = true;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(app.plan_mode, "Esc stays in plan mode");
+        assert!(!app.plan_ready);
+        assert!(rx.try_recv().is_err(), "Esc sends nothing");
+
+        app.plan_ready = true;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(!app.plan_mode);
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.content == "implement the plan above"));
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, AgentCommand::SetPlanMode { enabled: false })));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, AgentCommand::Generate { .. })));
     }
 
     #[test]
