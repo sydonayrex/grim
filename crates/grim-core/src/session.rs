@@ -206,6 +206,21 @@ pub trait SessionT: Send {
     }
     fn set_repeat_penalty(&mut self, _rp: f32) {}
 
+    /// Full sampling parameters (temperature, top_p, top_k, repeat_penalty)
+    /// so speculative verification transforms target logits with the exact
+    /// same distribution as the sampler.
+    fn sampling_params(&self) -> crate::sampler::SamplingParams {
+        crate::sampler::SamplingParams {
+            temperature: if self.sampling_greedy() { 0.0 } else { 1.0 },
+            repeat_penalty: self.repeat_penalty(),
+            ..crate::sampler::SamplingParams::default()
+        }
+    }
+    fn set_sampling_params(&mut self, params: crate::sampler::SamplingParams) {
+        self.set_sampling_greedy(params.temperature <= 0.0);
+        self.set_repeat_penalty(params.repeat_penalty);
+    }
+
     /// Full generated-token history (see `Inner::generated_history`). The
     /// speculative verify reads this to apply the sampler's repeat_penalty.
     fn generated_history(&self) -> &[u32] {
@@ -292,6 +307,8 @@ pub struct Inner {
     /// Repetition penalty the sampler applies (1.0 = off). Mirrored here so the
     /// speculative verify can apply the identical processor before argmax.
     pub repeat_penalty: f32,
+    /// Full sampling parameters mirrored from the caller's sampler config.
+    pub sampling_params: crate::sampler::SamplingParams,
     /// Full generated-token history (generated only, never prompt), in emit
     /// order. The CLI mirrors its sampler `history` here at its single emit
     /// site so the speculative verify reads the SAME list the sampler uses.
@@ -326,6 +343,7 @@ impl Inner {
             full_output_logits: false,
             sampling_greedy: false,
             repeat_penalty: 1.0,
+            sampling_params: crate::sampler::SamplingParams::default(),
             generated_history: Vec::new(),
             last_sampled_token: None,
             device_argmax: None,
@@ -350,6 +368,7 @@ impl Inner {
             full_output_logits: false,
             sampling_greedy: false,
             repeat_penalty: 1.0,
+            sampling_params: crate::sampler::SamplingParams::default(),
             generated_history: Vec::new(),
             last_sampled_token: None,
             device_argmax: None,
@@ -499,12 +518,26 @@ impl SessionT for Inner {
     }
     fn set_sampling_greedy(&mut self, greedy: bool) {
         self.sampling_greedy = greedy;
+        if greedy {
+            self.sampling_params.temperature = 0.0;
+        } else if self.sampling_params.temperature <= 0.0 {
+            self.sampling_params.temperature = 1.0;
+        }
     }
     fn repeat_penalty(&self) -> f32 {
         self.repeat_penalty
     }
     fn set_repeat_penalty(&mut self, rp: f32) {
         self.repeat_penalty = rp;
+        self.sampling_params.repeat_penalty = rp;
+    }
+    fn sampling_params(&self) -> crate::sampler::SamplingParams {
+        self.sampling_params
+    }
+    fn set_sampling_params(&mut self, params: crate::sampler::SamplingParams) {
+        self.sampling_params = params;
+        self.sampling_greedy = params.temperature <= 0.0;
+        self.repeat_penalty = params.repeat_penalty;
     }
     fn generated_history(&self) -> &[u32] {
         &self.generated_history
