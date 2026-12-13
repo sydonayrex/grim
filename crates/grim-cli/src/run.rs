@@ -3038,8 +3038,13 @@ pub async fn cmd_run(
         .map_err(|e| grim_core::error::Error::Config(format!("stdout flush failed: {e}")))?;
 
     let mut session = SessionInner::new(model.device().clone());
-    session.set_sampling_greedy(temperature <= 0.0);
-    session.set_repeat_penalty(repeat_penalty);
+    session.set_sampling_params(SamplingParams {
+        temperature,
+        top_p,
+        top_k,
+        repeat_penalty,
+        ..SamplingParams::default()
+    });
 
     // GRAVE Phase 0.2: teacher-forced perplexity scorer (`GRIM_SCORE_FILE`).
     // Scores a text file chunk-by-chunk with plain forward passes (no chat
@@ -3980,20 +3985,17 @@ pub async fn cmd_run(
                     );
                 }
 
-                if use_multi {
+                let verified_forced =
+                    consume_verified_emitted_tokens(is_prefill, emitted, session.emitted_token_ids());
+                if let Some(forced) = verified_forced {
                     // A stochastic speculative verify already performed rejection
-                    // sampling: its emitted ids (accepted drafts + residual/bonus)
-                    // are the only lossless tokens to output. Re-sampling these
-                    // rows would re-roll accepted drafts and lose the correction.
-                    let forced = session.emitted_token_ids().to_vec();
-                    if forced.len() == emitted {
-                        let mut hist = history.clone();
-                        for &tok in &forced {
-                            hist.push(tok);
-                        }
-                        forced
-                    } else {
-                    // Multi-row emission (native MTP). Sample per-row on CPU to preserve
+                    // sampling: its emitted ids (accepted drafts + residual/bonus,
+                    // including the single residual token when emitted == 1) are
+                    // the only lossless tokens to output. Re-sampling the base
+                    // row would re-roll accepted drafts or lose the residual.
+                    forced
+                } else if use_multi {
+                    // Multi-row emission (native MTP greedy). Sample per-row on CPU to preserve
                     // per-token history/repeat-penalty semantics.
                     let logits_vec = logits.to_vec_f32()?;
                     let mut toks = Vec::with_capacity(emitted);
@@ -4020,7 +4022,6 @@ pub async fn cmd_run(
                         toks.push(tok);
                     }
                     if toks.is_empty() { vec![0u32] } else { toks }
-                    }
                 } else {
                     // Single-row decode/prefill sampling (existing path).
                     let gpu_sample_ok = logits.shape().elem_count() == vocab
@@ -4500,8 +4501,13 @@ pub fn init_generation(
     };
 
     let mut session = SessionInner::new(model.device().clone());
-    session.set_sampling_greedy(temperature <= 0.0);
-    session.set_repeat_penalty(repeat_penalty);
+    session.set_sampling_params(SamplingParams {
+        temperature,
+        top_p,
+        top_k,
+        repeat_penalty,
+        ..SamplingParams::default()
+    });
 
     Ok(GenerationContext {
         model,
@@ -4798,8 +4804,13 @@ pub async fn cmd_run_interactive(
 
     // Session and KV cache persist across turns.
     let mut session = SessionInner::new(model.device().clone());
-    session.set_sampling_greedy(temperature <= 0.0);
-    session.set_repeat_penalty(repeat_penalty);
+    session.set_sampling_params(SamplingParams {
+        temperature,
+        top_p,
+        top_k,
+        repeat_penalty,
+        ..SamplingParams::default()
+    });
     // Repeat-penalty history persists across turns.
     let mut history: Vec<u32> = Vec::new();
     // Multi-turn chat template history.
@@ -5405,5 +5416,165 @@ mod tests {
     fn mutation_chunk_01_gfx12_ceiling_is_detected() {
         assert_eq!(super::chunk_ceiling_for_arch("gfx1201"), 32768);
         assert_ne!(super::chunk_ceiling_for_arch("gfx1201"), super::PREFILL_CHUNK_CEILING_DEFAULT);
+    }
+
+    /// A1a gate: rejected draft row (emitted == 1) must consume the verifier's
+    /// residual token instead of falling back to base-row resampling.
+    #[test]
+    fn a1a_consume_verified_emitted_handles_single_residual_token() {
+        assert_eq!(
+            super::consume_verified_emitted_tokens(false, 1, &[42]),
+            Some(vec![42])
+        );
+        assert_eq!(
+            super::consume_verified_emitted_tokens(false, 2, &[7, 9]),
+            Some(vec![7, 9])
+        );
+        // Prefill or empty forced list falls through to normal sampling.
+        assert_eq!(super::consume_verified_emitted_tokens(true, 1, &[42]), None);
+        assert_eq!(super::consume_verified_emitted_tokens(false, 1, &[]), None);
+    }
+
+    /// A1a gate: end-to-end distribution test through the CLI emission helper
+    /// with configured sampler (T=0.5, top_k=3, top_p=0.9, repeat_penalty=1.2)
+    /// and fake target/draft:
+    /// 1) Emitted frequencies match the target sampler's transformed `p` within
+    ///    a 5-sigma binomial band;
+    /// 2) Seeded scalar reference matches token-for-token;
+    /// 3) Plain T=1 softmax `p` mutation falls outside the binomial band.
+    #[test]
+    fn a1a_e2e_cli_emission_matches_configured_sampler_distribution() {
+        use grim_core::sampler::{logits_to_probs_with_params, SamplingParams};
+        use grim_speculative::hooks::verify::point_mass_path_with_params;
+
+        let target_logits_row = vec![2.0f32, 1.5, 0.8, 0.1, -0.5];
+        let vocab = target_logits_row.len();
+        let params = SamplingParams {
+            temperature: 0.5,
+            top_p: 0.9,
+            top_k: 3,
+            repeat_penalty: 1.2,
+            ..SamplingParams::default()
+        };
+        let history = vec![0u32];
+        let expected_p = logits_to_probs_with_params(&target_logits_row, &params, &history);
+        let plain_t1_p = logits_to_probs_with_params(
+            &target_logits_row,
+            &SamplingParams::default(),
+            &[],
+        );
+
+        // Two-row [base, bonus] tensor so verify_len = 1.
+        let mut flat = target_logits_row.clone();
+        flat.extend_from_slice(&target_logits_row);
+        let tensor = grim_backend_cpu::cpu_tensor(flat, grim_tensor::Shape::new(vec![2, vocab]));
+
+        let draft = [0u32]; // deterministic argmax proposal
+        let draws = 20_000usize;
+        let mut counts = vec![0usize; vocab];
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u = || -> f32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        let mut seeded_run_a = Vec::with_capacity(64);
+        for step in 0..draws {
+            let u0 = next_u();
+            let u1 = next_u();
+            let out = point_mass_path_with_params(
+                &tensor,
+                0,
+                vocab,
+                &draft,
+                1,
+                &[u0, u1],
+                &params,
+                &history,
+                None,
+            )
+            .unwrap();
+            let emitted_len = out.accepted_count + 1;
+            let cli_tokens =
+                super::consume_verified_emitted_tokens(false, emitted_len, &out.emitted_tokens)
+                    .expect("CLI emission helper must consume verifier tokens even when emitted == 1");
+            // First emitted token is the marginal draw for position 0.
+            let tok0 = cli_tokens[0] as usize;
+            counts[tok0] += 1;
+            if step < 64 {
+                seeded_run_a.push(cli_tokens[0]);
+            }
+        }
+
+        // 1) Binomial 5-sigma band check against expected_p.
+        for v in 0..vocab {
+            let p = expected_p[v] as f64;
+            let obs = counts[v] as f64 / draws as f64;
+            let se = (p * (1.0 - p) / draws as f64).sqrt().max(1e-6);
+            assert!(
+                (obs - p).abs() <= 5.0 * se,
+                "token {v}: obs={obs:.5} expected={p:.5} (5*se={:.5})",
+                5.0 * se
+            );
+        }
+
+        // 2) Seeded scalar reference matches token-for-token.
+        let mut ref_state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut ref_next_u = || -> f32 {
+            ref_state = ref_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((ref_state >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        for (step, &got) in seeded_run_a.iter().enumerate() {
+            let u0 = ref_next_u();
+            let u1 = ref_next_u();
+            let expected = if u0 <= expected_p[0] {
+                0u32
+            } else {
+                let total: f32 = expected_p[1..].iter().sum();
+                let mut cum = 0.0f32;
+                let mut pick = 1u32;
+                for (i, &pv) in expected_p.iter().enumerate().skip(1) {
+                    cum += pv / total;
+                    if cum > u1 {
+                        pick = i as u32;
+                        break;
+                    }
+                    if pv > 0.0 {
+                        pick = i as u32;
+                    }
+                }
+                pick
+            };
+            assert_eq!(got, expected, "seeded reference mismatch at step {step}");
+        }
+
+        // 3) Mutation check: plain T=1 softmax `p` must fail the 5-sigma band.
+        let plain_violates = (0..vocab).any(|v| {
+            let p = plain_t1_p[v] as f64;
+            let obs = counts[v] as f64 / draws as f64;
+            let se = (p * (1.0 - p) / draws as f64).sqrt().max(1e-6);
+            (obs - p).abs() > 5.0 * se
+        });
+        assert!(
+            plain_violates,
+            "mutation (plain T=1 softmax) must be rejected by the distribution gate"
+        );
+    }
+}
+
+/// Consume verifier-emitted token IDs on non-prefill decode steps whenever the
+/// speculative verifier performed rejection/residual sampling — including when
+/// `emitted == 1` (draft rejected, single residual/correction token emitted).
+pub(crate) fn consume_verified_emitted_tokens(
+    is_prefill: bool,
+    emitted: usize,
+    forced: &[u32],
+) -> Option<Vec<u32>> {
+    if !is_prefill && emitted >= 1 && forced.len() == emitted {
+        Some(forced.to_vec())
+    } else {
+        None
     }
 }
