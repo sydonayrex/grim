@@ -764,6 +764,8 @@ impl AgentRuntime {
         let max_iters = self.max_iters; // Prevent infinite loops.
         // Clear any stale cancel request at the start of a new turn.
         self.cancel_requested = false;
+        // Hooks are re-read per turn so a config edit applies without a restart.
+        let hooks = crate::hooks::load_hooks();
         let mut total_stats = TurnStats {
             encode_ms: 0.0,
             prompt_tokens: 0,
@@ -876,6 +878,44 @@ impl AgentRuntime {
                     continue;
                 }
 
+                // pre_tool hook: a non-zero exit blocks the call and its
+                // message is fed back to the model as the tool result.
+                if let Some(hook) = &hooks.pre_tool {
+                    let payload = crate::hooks::tool_payload(
+                        "pre_tool",
+                        &name,
+                        &call.arguments,
+                        &sandbox_root,
+                        None,
+                    );
+                    let rejection = match crate::hooks::run_hook(hook, &payload) {
+                        crate::hooks::HookOutcome::Allowed { .. } => None,
+                        crate::hooks::HookOutcome::Blocked { message } => {
+                            Some(format!("blocked by pre_tool hook: {message}"))
+                        }
+                        crate::hooks::HookOutcome::TimedOut => {
+                            Some("blocked: pre_tool hook timed out".to_string())
+                        }
+                    };
+                    if let Some(output) = rejection {
+                        let _ = self.tx.send(AgentEvent::ToolExec {
+                            turn_id,
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: call.arguments.clone(),
+                            output: output.clone(),
+                        });
+                        messages.push(grim_format::ChatMessage {
+                            role: "tool".to_string(),
+                            content: output,
+                            tool_call_id: Some(call_id),
+                            name: Some(name),
+                            tool_calls: None,
+                        });
+                        continue;
+                    }
+                }
+
                 // Auto-execute read-only built-in tools; everything else (mutations and ALL mcp_* tools, since
                 // they are not in this match) requires either an always-allow rule or approval.
                 let is_read_only =
@@ -897,6 +937,13 @@ impl AgentRuntime {
                         Ok(s) => s,
                         Err(e) => format!("error: {e}"),
                     };
+                    self.run_post_tool_hook(
+                        hooks.post_tool.as_ref(),
+                        &name,
+                        &call.arguments,
+                        &output,
+                        &sandbox_root,
+                    );
                     // Mirror the exchange to the UI so the transcript shows
                     // the call and the next turn's history includes it.
                     let _ = self.tx.send(AgentEvent::ToolExec {
@@ -947,6 +994,13 @@ impl AgentRuntime {
                             }
                         }
                     };
+                    self.run_post_tool_hook(
+                        hooks.post_tool.as_ref(),
+                        &name,
+                        &call.arguments,
+                        &output,
+                        &sandbox_root,
+                    );
                     let _ = self.tx.send(AgentEvent::ToolExec {
                         turn_id,
                         call_id: call_id.clone(),
@@ -969,6 +1023,27 @@ impl AgentRuntime {
             turn_id,
             stats: total_stats,
         });
+    }
+
+    /// Run the post_tool hook, if any. Its failure is logged, not fatal -
+    /// the tool already ran.
+    fn run_post_tool_hook(
+        &mut self,
+        hook: Option<&crate::hooks::HookCommand>,
+        name: &str,
+        arguments: &str,
+        output: &str,
+        cwd: &std::path::Path,
+    ) {
+        if let Some(hook) = hook {
+            let payload =
+                crate::hooks::tool_payload("post_tool", name, arguments, cwd, Some(output));
+            if let crate::hooks::HookOutcome::Blocked { message } =
+                crate::hooks::run_hook(hook, &payload)
+            {
+                eprintln!("[hooks] post_tool failed for {name}: {message}");
+            }
+        }
     }
 
     /// Wait for the user's decision on `call_id`, discarding unrelated
@@ -1137,6 +1212,18 @@ pub fn spawn_agent(
             max_iters: params.max_iters,
             approval_timeout_ms: params.approval_timeout_ms,
         };
+
+        // session_start hook: once per runtime, before any command.
+        let hooks = crate::hooks::load_hooks();
+        if let Some(hook) = &hooks.session_start {
+            let payload = serde_json::json!({
+                "event": "session_start",
+                "cwd": std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            });
+            let _ = crate::hooks::run_hook(hook, &payload);
+        }
 
         while let Ok(cmd) = rx.recv() {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| worker.handle(cmd, &rx)));
