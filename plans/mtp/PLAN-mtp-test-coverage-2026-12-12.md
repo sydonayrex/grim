@@ -212,3 +212,13 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   (max|d| = 0). Mutation: rolling back to accepted=2 (keeping the rejected row) makes it
   non-bitwise and red. One format per process via KVQ_FMT (the arena format is global).
   Remaining: the real-model pos_log behavioral proxy (needs the nextn probe checkpoint).
+  Real-model pos_log proxy added same day: `grim-engine/tests/mtp_pos_log_proxy.rs` loads
+  the probe8-mtp checkpoint with MTP on, prefills, forces a REJECT on the next verify, then
+  takes one more step. On the 3.86 GB probe: t2 first row is BITWISE equal to a plain
+  (non-drafting) arm at the same prefix (max|d| = 0), the greedy verify emits no ids (the
+  documented arm contract, on the real model), and the next draft was ACCEPTED
+  (accepted=1) - the proxy for "the nextn cache returned to the committed prefix".
+  Sensitivity limit, measured: mutating `p < bonus_pos` to `p <= bonus_pos` does NOT fail
+  this proxy (no logged row sits exactly at the bonus in this scenario), so the truncation
+  logic itself is covered by the pure `mtp_pos_log_tests` gate, not by the proxy. A
+  sharper real-model probe would need a scenario with a row exactly at the bonus.
