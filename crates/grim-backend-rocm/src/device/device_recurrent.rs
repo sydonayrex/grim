@@ -498,6 +498,7 @@ impl RecurrentOps for RocmDevice {
         let mut hd_i = head_dim as i32;
         let mut eps_f = eps;
 
+        let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) = (0u64, 0u64, 0u64, 0u64);
         let (grid, block) = linear_launch(num_value_heads * head_dim);
         self.launch_compute_kernel(
             "grim_kda_gated_delta_rule_batched",
@@ -515,6 +516,11 @@ impl RecurrentOps for RocmDevice {
                 arg(&mut nk_i),
                 arg(&mut hd_i),
                 arg(&mut eps_f),
+                // Optional commit-plane rows: not recorded on this path.
+                arg(&mut null_p1),
+                arg(&mut null_p2),
+                arg(&mut null_p3),
+                arg(&mut null_p4),
             ],
         )?;
 
@@ -647,6 +653,37 @@ impl RecurrentOps for RocmDevice {
         head_dim: usize,
         eps: f32,
         out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.kda_gated_delta_rule_scan_win(
+            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state,
+            seq_len, num_value_heads, num_key_heads, head_dim, eps, out_shape,
+            None, None, None, None,
+        )
+    }
+
+    /// `kda_gated_delta_rule_scan` with optional commit-plane rows recorded by
+    /// the v2 kernel (the only variant a verify window of <= 8 rows reaches).
+    #[allow(clippy::too_many_arguments)]
+    fn kda_gated_delta_rule_scan_win(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        seq_len: usize,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        out_shape: &Shape,
+        nk_win: Option<&dyn BackendStorage>,
+        v_win: Option<&dyn BackendStorage>,
+        decay_win: Option<&dyn BackendStorage>,
+        beta_win: Option<&dyn BackendStorage>,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let cm_s = as_rocm(conv_out)?;
@@ -866,32 +903,74 @@ impl RecurrentOps for RocmDevice {
         }
 
         let kernel = choice.kernel;
+        let (mut nk_p, mut v_p, mut dw_p, mut be_p) = (0u64, 0u64, 0u64, 0u64);
+        if let Some(w) = nk_win {
+            nk_p = dev_ptr(as_rocm(w)?)?;
+        }
+        if let Some(w) = v_win {
+            v_p = dev_ptr(as_rocm(w)?)?;
+        }
+        if let Some(w) = decay_win {
+            dw_p = dev_ptr(as_rocm(w)?)?;
+        }
+        if let Some(w) = beta_win {
+            be_p = dev_ptr(as_rocm(w)?)?;
+        }
         let (grid, block) = (
             HipDim3::new(choice.grid, 1, 1),
             HipDim3::new(choice.block, 1, 1),
         );
-        self.launch_compute_kernel(
-            kernel,
-            grid,
-            block,
-            &mut [
-                arg(&mut cm_ptr),
-                arg(&mut al_ptr),
-                arg(&mut be_ptr),
-                arg(&mut db_ptr),
-                arg(&mut sa_ptr),
-                arg(&mut nw_ptr),
-                arg(&mut z_ptr),
-                arg(&mut s_ptr),
-                arg(&mut out_ptr),
-                arg(&mut seq_len_i),
-                arg(&mut nv_i),
-                arg(&mut nk_i),
-                arg(&mut hd_i),
-                arg(&mut eps_f),
-                arg(&mut has_z_i),
-            ],
-        )?;
+        if kernel == "grim_kda_gated_delta_rule_scan_v2" {
+            self.launch_compute_kernel(
+                kernel,
+                grid,
+                block,
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut al_ptr),
+                    arg(&mut be_ptr),
+                    arg(&mut db_ptr),
+                    arg(&mut sa_ptr),
+                    arg(&mut nw_ptr),
+                    arg(&mut z_ptr),
+                    arg(&mut s_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut hd_i),
+                    arg(&mut eps_f),
+                    arg(&mut has_z_i),
+                    arg(&mut nk_p),
+                    arg(&mut v_p),
+                    arg(&mut dw_p),
+                    arg(&mut be_p),
+                ],
+            )?;
+        } else {
+            self.launch_compute_kernel(
+                kernel,
+                grid,
+                block,
+                &mut [
+                    arg(&mut cm_ptr),
+                    arg(&mut al_ptr),
+                    arg(&mut be_ptr),
+                    arg(&mut db_ptr),
+                    arg(&mut sa_ptr),
+                    arg(&mut nw_ptr),
+                    arg(&mut z_ptr),
+                    arg(&mut s_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut hd_i),
+                    arg(&mut eps_f),
+                    arg(&mut has_z_i),
+                ],
+            )?;
+        }
 
         Ok((
             Box::new(storage),
@@ -1077,6 +1156,18 @@ impl RecurrentOps for RocmDevice {
             Box::new(RocmHandle::new(Some(self.active_stream()))),
         ))
     }
+}
+
+/// Per-row window rows the eager batched scan can emit for the commit plane
+/// (`grim_gdn_commit_ssm_n`): normalised k, raw silu(v), decay and beta.
+pub struct KdaWindowRows<'a> {
+    pub nk: &'a dyn BackendStorage,
+    pub v: &'a dyn BackendStorage,
+    pub decay: &'a dyn BackendStorage,
+    pub beta: &'a dyn BackendStorage,
+    /// First window row to write (the launcher offsets by its own batch index
+    /// on top of this, so a per-token call passes the token's row).
+    pub row: usize,
 }
 
 impl RocmDevice {
@@ -1713,6 +1804,35 @@ impl RocmDevice {
         head_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        self.kda_gated_delta_rule_batched_into_win(
+            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state, acc_scratch, out,
+            num_value_heads, num_key_heads, head_dim, eps, None,
+        )
+    }
+
+    /// [`Self::kda_gated_delta_rule_batched_into`] with optional per-row window
+    /// rows written for the off-graph commit plane: normalised k
+    /// `[batch, num_k, head_dim]`, raw silu(v) `[batch, num_v, head_dim]`,
+    /// decay `[batch, num_v]` and beta `[batch, num_v]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kda_gated_delta_rule_batched_into_win(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        acc_scratch: &RocmStorage,
+        out: &RocmStorage,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        win: Option<KdaWindowRows<'_>>,
+    ) -> Result<()> {
         let cm_s = as_rocm(conv_out)?;
         let al_s = as_rocm(alpha)?;
         let be_s = as_rocm(beta)?;
@@ -1758,6 +1878,15 @@ impl RocmDevice {
 
         for t in 0..batch {
             let mut cm_ptr = cm_base + (t * conv_channels * 4) as u64;
+            let (mut nk_ptr, mut v_ptr, mut dec_ptr, mut bet_ptr) = match win.as_ref() {
+                Some(w) => (
+                    dev_ptr(as_rocm(w.nk)?)? + ((t + w.row) * num_key_heads * head_dim * 4) as u64,
+                    dev_ptr(as_rocm(w.v)?)? + ((t + w.row) * num_value_heads * head_dim * 4) as u64,
+                    dev_ptr(as_rocm(w.decay)?)? + ((t + w.row) * num_value_heads * 4) as u64,
+                    dev_ptr(as_rocm(w.beta)?)? + ((t + w.row) * num_value_heads * 4) as u64,
+                ),
+                None => (0u64, 0u64, 0u64, 0u64),
+            };
             let mut al_ptr = al_base + (t * num_value_heads * 4) as u64;
             let mut be_ptr = be_base + (t * num_value_heads * 4) as u64;
             self.launch_compute_kernel(
@@ -1776,6 +1905,10 @@ impl RocmDevice {
                     arg(&mut nk_i),
                     arg(&mut hd_i),
                     arg(&mut eps_f),
+                    arg(&mut nk_ptr),
+                    arg(&mut v_ptr),
+                    arg(&mut dec_ptr),
+                    arg(&mut bet_ptr),
                 ],
             )?;
 
@@ -1835,6 +1968,34 @@ impl RocmDevice {
         head_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        self.kda_step_window_into_win(
+            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state, acc_scratch, out,
+            batch, num_value_heads, num_key_heads, head_dim, eps, None,
+        )
+    }
+
+    /// `kda_step_window_into` with the optional per-row commit-plane rows
+    /// (normalised k, silu(v), decay, beta) recorded into `win`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kda_step_window_into_win(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        acc_scratch: &dyn BackendStorage,
+        out: &dyn BackendStorage,
+        batch: usize,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        win: Option<crate::device::device_recurrent::KdaWindowRows<'_>>,
+    ) -> Result<()> {
         let cm_s = as_rocm(conv_out)?;
         let al_s = as_rocm(alpha)?;
         let be_s = as_rocm(beta)?;
@@ -1867,8 +2028,22 @@ impl RocmDevice {
         let mut eps_f = eps;
         let mut has_z_i = i32::from(z_s.is_some());
 
+        let (mut nk_p, mut v_p, mut dw_p, mut be_p) = (0u64, 0u64, 0u64, 0u64);
+        if let Some(w) = win.as_ref() {
+            nk_p = dev_ptr(as_rocm(w.nk)?)?;
+            v_p = dev_ptr(as_rocm(w.v)?)?;
+            dw_p = dev_ptr(as_rocm(w.decay)?)?;
+            be_p = dev_ptr(as_rocm(w.beta)?)?;
+        }
         self.launch_compute_kernel(
-            "grim_kda_step_window",
+            if matches!(
+                std::env::var("GRIM_KDA_STEP_WINDOW_COLLECTIVE").as_deref(),
+                Ok("1" | "true" | "on")
+            ) {
+                "grim_kda_step_window_v2"
+            } else {
+                "grim_kda_step_window"
+            },
             HipDim3::new(num_value_heads as u32, 1, 1),
             HipDim3::new(head_dim as u32, 1, 1),
             &mut [
@@ -1888,6 +2063,10 @@ impl RocmDevice {
                 arg(&mut hd_i),
                 arg(&mut eps_f),
                 arg(&mut has_z_i),
+                arg(&mut nk_p),
+                arg(&mut v_p),
+                arg(&mut dw_p),
+                arg(&mut be_p),
             ],
         )?;
         Ok(())
@@ -2100,6 +2279,8 @@ impl RocmDevice {
                     ],
                 )?;
             } else {
+                let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) =
+                    (0u64, 0u64, 0u64, 0u64);
                 self.launch_compute_kernel(
                     "grim_kda_gated_delta_rule_batched",
                     kda_grid,
@@ -2116,6 +2297,11 @@ impl RocmDevice {
                         arg(&mut nk_i),
                         arg(&mut hd_i),
                         arg(&mut eps_f),
+                        // Optional commit-plane rows: not recorded here.
+                        arg(&mut null_p1),
+                        arg(&mut null_p2),
+                        arg(&mut null_p3),
+                        arg(&mut null_p4),
                     ],
                 )?;
 

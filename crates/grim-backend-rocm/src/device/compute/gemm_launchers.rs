@@ -327,18 +327,17 @@ impl RocmDevice {
             }
         }
 
-        // Prefill A conversion is fused when the WMMA f16-A kernel runs: the
-        // f32-A variant rounds to f16 on the LDS store with the same RNE
-        // rounding grim_cvt_f32_f16 would apply, so the separate pass only
-        // buys DRAM traffic. The rocBLAS fallback still needs real f16 A.
-        // `GRIM_PREFILL_CVT_FUSION=0` restores the pre-conversion for the A/B.
+        // Prefill A conversion must always run before the WMMA kernel: only
+        // `grim_wmma_f16_tn_128x128x32` exists. There is no f32-A WMMA variant
+        // (the launcher used to name `grim_wmma_f32_tn_128x128x32`, which is
+        // defined nowhere), so the "round on the LDS store" fusion was never
+        // available and the launch failed with hipModuleGetFunction 500.
+        // Converting first applies the same RNE rounding the fused store
+        // would have, so the result is unchanged, just one extra pass.
+        // `GRIM_PREFILL_CVT_FUSION` no longer has an effect on this path.
         let use_wmma =
             matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201") && k % 16 == 0 && n % 16 == 0;
-        let cvt_fused = use_wmma
-            && !matches!(
-                std::env::var("GRIM_PREFILL_CVT_FUSION").as_deref(),
-                Ok("0") | Ok("false") | Ok("off")
-            );
+        let cvt_fused = false;
 
         // 3. Prepare activation A in F16 (skipped when the WMMA kernel reads f32 A)
         let a_f16_storage = if Self::is_fp16_activation(a_storage) || cvt_fused {
@@ -377,10 +376,7 @@ impl RocmDevice {
                 .ok_or_else(|| Error::Backend("cvt A: dst ptr".into()))?;
             let mut n_i = a_elems as i32;
             let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-            // Reached only when the WMMA f16-A kernel cannot run (rocBLAS
-            // fallback needs a real f16 A operand) or the fusion is disabled.
-            // The WMMA path skips this pass entirely: grim_wmma_f32_tn reads
-            // f32 A and rounds on the LDS store.
+            // The WMMA path needs real f16 A: only the f16-A kernel exists.
             self.launch_compute_kernel(
                 "grim_cvt_f32_f16",
                 HipDim3::new(1024, 1, 1),
@@ -483,10 +479,15 @@ impl RocmDevice {
         // A f32 activation is rounded to f16 on the LDS store by the f32-A
         // variant (same rounding, same WMMA order), so a caller holding f32 A
         // needs no separate grim_cvt_f32_f16 pass.
+        // Only the f16-A kernel exists: a f32 A must be converted by the
+        // caller (see launch_iq_prefill_dequant_rocblas_f16).
         let kname = if Self::is_fp16_activation(a_storage) {
             "grim_wmma_f16_tn_128x128x32"
         } else {
-            "grim_wmma_f32_tn_128x128x32"
+            return Err(Error::Backend(
+                "launch_wmma_f16_tn_128x128x32: f32 A unsupported (no grim_wmma_f32_tn kernel); convert A to f16 first"
+                    .into(),
+            ));
         };
         self.launch_compute_kernel(
             kname,
@@ -5733,16 +5734,16 @@ mod cvt_fusion_tests {
     use super::*;
     use grim_tensor::CoreTensorOps;
 
-    /// The fused-conversion TN GEMM must produce the same bits as the
-    /// pre-converted path: `grim_cvt_f32_f16` rounds A once, and the f32-A
-    /// fill rounds it once at the LDS store - same RNE rounding, same WMMA
-    /// sequence, same accumulation order. Any drift here is a kernel bug,
-    /// not reduction-order noise.
+    /// f32 A has no WMMA kernel (`grim_wmma_f32_tn_128x128x32` is defined
+    /// nowhere), so the launcher must refuse it loudly instead of naming a
+    /// nonexistent entry point and dying at hipModuleGetFunction. The
+    /// supported path is convert A to f16 (same RNE rounding), then the
+    /// existing f16-A kernel.
     ///
-    /// Non-vacuity: a third GEMM on a perturbed A must differ from the first,
-    /// so "both outputs are zero" cannot pass this gate.
+    /// Non-vacuity: a perturbed A must change the output, so "both outputs
+    /// are zero" cannot pass this gate.
     #[test]
-    fn tn_f32_a_matches_cvt_then_f16_a() {
+    fn tn_f32_a_is_refused_and_f16_a_runs() {
         if !crate::gpu_test_enabled() {
             return;
         }
@@ -5818,33 +5819,40 @@ mod cvt_fusion_tests {
             )
             .expect("cvt launch");
 
-            dev.launch_wmma_f16_tn_128x128x32(a, b, out_f32, m, n, k)
-                .expect("fused f32-A launch");
+            // f32 A: loud refusal, no kernel launch.
+            let err = dev
+                .launch_wmma_f16_tn_128x128x32(a, b, out_f32, m, n, k)
+                .expect_err("f32 A must be refused");
+            assert!(
+                format!("{err}").contains("f32 A"),
+                "unexpected error: {err}"
+            );
             dev.launch_wmma_f16_tn_128x128x32(&a16, b, out_cvt, m, n, k)
                 .expect("pre-converted f16-A launch");
-            dev.launch_wmma_f16_tn_128x128x32(a2, b, out_mut, m, n, k)
-                .expect("perturbed launch");
             dev.synchronize();
 
-            let g_f32 = out_f32.to_cpu_vec_f32().expect("fused readback");
             let g_cvt = out_cvt.to_cpu_vec_f32().expect("cvt readback");
-            let g_mut = out_mut.to_cpu_vec_f32().expect("perturbed readback");
-            let mut nonzero = 0usize;
-            for i in 0..m * n {
-                assert_eq!(
-                    g_f32[i].to_bits(),
-                    g_cvt[i].to_bits(),
-                    "m={m} n={n} k={k} elem {i}: fused {} vs cvt {}",
-                    g_f32[i],
-                    g_cvt[i]
-                );
-                if g_f32[i] != 0.0 {
-                    nonzero += 1;
-                }
-            }
-            assert!(nonzero > 0, "m={m} n={n} k={k}: output is all zeros");
             assert!(
-                (0..m * n).any(|i| g_mut[i].to_bits() != g_f32[i].to_bits()),
+                g_cvt.iter().any(|&x| x != 0.0),
+                "m={m} n={n} k={k}: output is all zeros"
+            );
+            // Perturbed A, converted the same way, must change the output.
+            let mut sptr2 = a2.device_ptr.expect("a2 ptr");
+            let mut dptr2 = a16.device_ptr.expect("a16 ptr");
+            let mut n2 = (m * k) as i32;
+            dev.launch_compute_kernel(
+                "grim_cvt_f32_f16",
+                HipDim3::new(1024, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut [arg(&mut sptr2), arg(&mut dptr2), arg(&mut n2)],
+            )
+            .expect("cvt a2 launch");
+            dev.launch_wmma_f16_tn_128x128x32(&a16, b, out_mut, m, n, k)
+                .expect("perturbed launch");
+            dev.synchronize();
+            let g_mut = out_mut.to_cpu_vec_f32().expect("perturbed readback");
+            assert!(
+                (0..m * n).any(|i| g_mut[i].to_bits() != g_cvt[i].to_bits()),
                 "m={m} n={n} k={k}: perturbed A produced an identical output"
             );
         }

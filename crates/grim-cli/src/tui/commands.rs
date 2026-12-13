@@ -130,6 +130,11 @@ impl CommandRegistry {
             description: "Restore files changed by the last agent tool call (checkpoint)",
         });
         reg.register(CommandSpec {
+            name: "memory",
+            hint: "",
+            description: "List loaded memory files (AGENTS.md)",
+        });
+        reg.register(CommandSpec {
             name: "mcp",
             hint: "",
             description: "List configured MCP servers and their connection status",
@@ -195,7 +200,7 @@ mod tests {
     fn test_autocomplete_candidates() {
         let registry = CommandRegistry::default_commands();
         let matches = registry.find_completions("/m");
-        assert_eq!(matches.len(), 2); // model, mcp
+        assert_eq!(matches.len(), 3); // model, memory, mcp
         assert_eq!(matches[0].name, "model");
 
         let all = registry.find_completions("/");

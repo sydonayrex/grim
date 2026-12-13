@@ -232,6 +232,32 @@ pub struct Qwen35LayerCache {
     /// be held at once). `None` unless the bridge is active.
     #[doc(hidden)]
     pub bridge_kv: Option<(Tensor, Tensor)>,
+    /// Speculative mirror of `ssm_state_dev` for a verify window
+    /// (`GRIM_SPEC_COMMIT_PLANE=1`). `begin_spec_state` copies live -> mirror
+    /// and points the window at the mirror, so rejected rows never touch live
+    /// state; `end_spec_state(true)` keeps the mirror (full accept) and
+    /// `end_spec_state(false)` swaps the untouched live state back.
+    #[doc(hidden)]
+    pub ssm_state_spec: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// Speculative mirror of `conv_state_dev`; see `ssm_state_spec`.
+    #[doc(hidden)]
+    pub conv_state_spec: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// Per-row window rows emitted by the eager scan for the commit plane
+    /// (`GRIM_SPEC_COMMIT_PLANE=1`): normalised k `[t, num_k, hd]`, silu(v)
+    /// `[t, num_v, hd]`, decay `[t, num_v]`, beta `[t, num_v]`. They let
+    /// `grim_gdn_commit_ssm_n` advance the anchor by exactly the accepted
+    /// rows instead of re-running the window.
+    #[doc(hidden)]
+    pub nk_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    #[doc(hidden)]
+    pub v_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    #[doc(hidden)]
+    pub decay_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    #[doc(hidden)]
+    pub beta_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// The window's fused qkv rows `[t, conv_dim]`, the conv commit's input.
+    #[doc(hidden)]
+    pub qkv_win: Option<Box<dyn grim_tensor::BackendStorage>>,
 }
 
 // `BackendStorage` doesn't implement Debug — hand-roll one that prints the
@@ -251,6 +277,7 @@ impl std::fmt::Debug for Qwen35LayerCache {
             .field("k_pages", &self.k_pages.is_some())
             .field("conv_state_dev", &self.conv_state_dev.is_some())
             .field("ssm_state_dev", &self.ssm_state_dev.is_some())
+            .field("ssm_state_spec", &self.ssm_state_spec.is_some())
             .finish()
     }
 }
@@ -275,6 +302,13 @@ impl Clone for Qwen35LayerCache {
             conv_state_dev: None,
             ssm_state_dev: None,
             bridge_kv: None,
+            ssm_state_spec: None,
+            conv_state_spec: None,
+            nk_win: None,
+            v_win: None,
+            decay_win: None,
+            beta_win: None,
+            qkv_win: None,
         }
     }
 }
@@ -309,6 +343,65 @@ impl Qwen35LayerCache {
             conv_state_dev: None,
             ssm_state_dev: None,
             bridge_kv: None,
+            ssm_state_spec: None,
+            conv_state_spec: None,
+            nk_win: None,
+            v_win: None,
+            decay_win: None,
+            beta_win: None,
+            qkv_win: None,
+        }
+    }
+
+    /// Allocate the speculative ssm/conv mirrors on first use, with the same
+    /// shape and dtype as the live device buffers. No-op when the live state is
+    /// host-only (nothing to mirror).
+    fn ensure_spec_state(&mut self) -> Result<()> {
+        if let (None, Some(live)) = (self.ssm_state_spec.as_ref(), self.ssm_state_dev.as_ref()) {
+            let dev = grim_backend_rocm::RocmDevice::shared(live.device_ordinal() as usize);
+            self.ssm_state_spec =
+                Some(MemoryOps::alloc_storage(dev.as_ref(), &live.shape(), live.dtype())?);
+        }
+        if let (None, Some(live)) = (self.conv_state_spec.as_ref(), self.conv_state_dev.as_ref()) {
+            let dev = grim_backend_rocm::RocmDevice::shared(live.device_ordinal() as usize);
+            self.conv_state_spec =
+                Some(MemoryOps::alloc_storage(dev.as_ref(), &live.shape(), live.dtype())?);
+        }
+        Ok(())
+    }
+
+    /// Copy one device buffer into another (D2D on the compute stream).
+    fn copy_dev_state(
+        src: &Option<Box<dyn grim_tensor::BackendStorage>>,
+        dst: &Option<Box<dyn grim_tensor::BackendStorage>>,
+    ) -> Result<()> {
+        if let (Some(s), Some(d)) = (src.as_ref(), dst.as_ref()) {
+            let dev = grim_backend_rocm::RocmDevice::shared(s.device_ordinal() as usize);
+            dev.copy_slice_range(d.as_ref(), 0, s.as_ref(), 0, s.shape().elem_count())?;
+        }
+        Ok(())
+    }
+
+    /// Start a verify window in speculative state: copy the live device
+    /// ssm/conv state into its mirror and point the forward at the mirror, so
+    /// rows the window writes never touch live state. Finish the window with
+    /// `end_spec_state(accepted == verify_len)`.
+    pub fn begin_spec_state(&mut self) -> Result<()> {
+        self.ensure_spec_state()?;
+        Self::copy_dev_state(&self.ssm_state_dev, &self.ssm_state_spec)?;
+        Self::copy_dev_state(&self.conv_state_dev, &self.conv_state_spec)?;
+        std::mem::swap(&mut self.ssm_state_dev, &mut self.ssm_state_spec);
+        std::mem::swap(&mut self.conv_state_dev, &mut self.conv_state_spec);
+        Ok(())
+    }
+
+    /// End a speculative window. `keep = true` (full accept) leaves the
+    /// mirror's rows live. `keep = false` swaps the untouched pre-window state
+    /// back, so a rejected window leaves no trace in the live state.
+    pub fn end_spec_state(&mut self, keep: bool) {
+        if !keep {
+            std::mem::swap(&mut self.ssm_state_dev, &mut self.ssm_state_spec);
+            std::mem::swap(&mut self.conv_state_dev, &mut self.conv_state_spec);
         }
     }
 }
@@ -1087,7 +1180,9 @@ impl Qwen35Block {
             return Ok(Tensor::new(out.into(), Shape::new(vec![2, hidden]), DType::F32,
                 x.provenance().clone(), x.device().clone()));
         }
-        let ttft_detail = seq_len == 27
+        // seq_len == 2 is the MTP verify window: the same split there shows
+        // what a 2-row step spends (attention block vs FFN).
+        let ttft_detail = (seq_len == 27 || seq_len == 2 || seq_len == 1)
             && matches!(self.layer_idx, 0 | 1 | 3 | 40 | 43)
             && std::env::var("GRIM_TTFT_DETAIL").as_deref() == Ok("1");
         let sync_if = |on: bool, dev: &Device| {
@@ -1958,6 +2053,12 @@ impl Qwen35Block {
             // the conv and recurrent state in VRAM across tokens; it declines
             // (without touching state) for prefill or any missing weight, in
             // which case the host reference runs instead.
+            let t_gdn0 = if ttft_detail {
+                sync_if(true, &device);
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let on_device = gated_delta_net_forward_d2d(
                 self,
                 cache,
@@ -1966,6 +2067,15 @@ impl Qwen35Block {
                 branch_width,
                 pass_loras,
             )?;
+            if let Some(tg) = t_gdn0 {
+                sync_if(true, &device);
+                eprintln!(
+                    "[ttft-mark] layer={} gdn_chain={:.2}ms on_device={}",
+                    self.layer_idx,
+                    tg.elapsed().as_secs_f64() * 1000.0,
+                    on_device.is_some()
+                );
+            }
             match on_device {
                 Some(t) => branch_dev = Some(t),
                 None => {
@@ -2072,6 +2182,15 @@ impl Qwen35Block {
             crate::decode_graph::hadamard_transform_tensor(&branch_tensor, self.layer_idx, "ssm_out")
                 .unwrap_or_else(|_| branch_tensor.clone())
         };
+        // Per-op split for the M=2 branch: time the ssm_out/attn output
+        // projection so the detail line separates pre-projection work
+        // (projections, conv, scan, norm+gate) from the projection itself.
+        let t_proj0 = if ttft_detail {
+            sync_if(true, &device);
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let proj_out = if let Some(ref wo) = self.wo {
             let base = linear_forward_verify(wo, &branch_tensor, seq_len, self.hidden_size)?;
             apply_loop_lora_if(
@@ -2101,6 +2220,43 @@ impl Qwen35Block {
         } else {
             branch_tensor
         };
+        if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+            let base = cache.current_pos;
+            if let Ok(r) = grim_backend_rocm::device::util::as_rocm(proj_out.storage().as_ref()) {
+                if let Device::Rocm(ord) = proj_out.device() {
+                    grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                }
+                if let Ok(b) = r.copy_to_host() {
+                    let _ = std::fs::write(
+                        format!("{dir}/proj_e{:02}_s{seq_len}_p{base:06}.bin", self.layer_idx),
+                        &b,
+                    );
+                }
+            }
+        }
+
+        if let Some(tp) = t_proj0 {
+            sync_if(true, &device);
+            let proj_ms = tp.elapsed().as_secs_f64() * 1000.0;
+            let at_ms = t_blk0.unwrap().elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[ttft-mark] layer={} proj={proj_ms:.2}ms at={at_ms:.2}ms pre={:.2}ms",
+                self.layer_idx,
+                at_ms - proj_ms
+            );
+        }
+
+        if let Some(tp) = t_proj0 {
+            sync_if(true, &device);
+            let proj_ms = tp.elapsed().as_secs_f64() * 1000.0;
+            let at_ms = t_blk0.unwrap().elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[ttft-mark] layer={} proj={proj_ms:.2}ms at={at_ms:.2}ms pre={:.2}ms",
+                self.layer_idx,
+                at_ms - proj_ms
+            );
+        }
 
         // KDA-STEP-PROBE: proj_out dump (after ssm_out/ssm_out projection).
         if kda_probe_layer0 {
@@ -2360,6 +2516,24 @@ impl Qwen35Block {
                 let act = grim_nn::modules::silu_mul_on_device(&gate, &up)?;
                 (Some(up), act)
             };
+            if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+                let want: u32 = std::env::var("GRIM_ROW_DUMP_POS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(u32::MAX);
+                let pos = positions.first().copied().unwrap_or(0);
+                if want == u32::MAX || pos == want {
+                    if let Ok(r) = grim_backend_rocm::device::util::as_rocm(act.storage().as_ref()) {
+                        if let Device::Rocm(ord) = act.device() {
+                            grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                        }
+                        if let Ok(b) = r.copy_to_host() {
+                            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+                            let _ = std::fs::write(format!("{dir}/act_e{:02}_s{seq_len}_p{pos:06}.bin", self.layer_idx), &b);
+                        }
+                    }
+                }
+            }
             let act_t = crate::decode_graph::hadamard_transform_tensor(&act, self.layer_idx, "ffn.down")
                 .unwrap_or_else(|_| act.clone());
             // Residual epilogue: the down GEMM can accumulate into the residual
@@ -2527,6 +2701,21 @@ impl Qwen35Block {
             }
         }
 
+        if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+            let base = cache.current_pos;
+            if let Ok(r) = grim_backend_rocm::device::util::as_rocm(ffn_out.storage().as_ref()) {
+                if let Device::Rocm(ord) = ffn_out.device() {
+                    grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                }
+                if let Ok(b) = r.copy_to_host() {
+                    let _ = std::fs::write(
+                        format!("{dir}/down_e{:02}_s{seq_len}_p{base:06}.bin", self.layer_idx),
+                        &b,
+                    );
+                }
+            }
+        }
         // Residual 2
         let out = if ffn_res_done {
             ffn_out
@@ -2819,8 +3008,11 @@ impl Qwen35Nextn {
         } else {
             grim_nn::modules::move_to_device(embed_shifted, target_device)?
         };
+        let t_bf0 = std::time::Instant::now();
         let e = self.enorm.forward(&embed_shifted)?;
+        let t_e = t_bf0.elapsed().as_secs_f64() * 1000.0;
         let h = self.hnorm.forward(h_shifted)?;
+        let t_h = t_bf0.elapsed().as_secs_f64() * 1000.0;
         let e = if e.device() == target_device {
             e
         } else {
@@ -2833,7 +3025,17 @@ impl Qwen35Nextn {
         };
         let x_in = grim_nn::modules::concat_2d_horizontal_on_device(&e, &h)?;
         let x = self.eh_proj.forward(&x_in)?;
+        let t_x = t_bf0.elapsed().as_secs_f64() * 1000.0;
         let _ = self.block.forward(&x, positions, cache)?;
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[backfill] rows={} enorm={t_e:.2}ms +hnorm={:.2} +eh_proj={:.2} +block={:.2}",
+                positions.len(),
+                t_h - t_e,
+                t_x - t_h,
+                t_bf0.elapsed().as_secs_f64() * 1000.0 - t_x
+            );
+        }
         Ok(())
     }
 }
@@ -2845,6 +3047,12 @@ fn qwen35_mtp_mode() -> String {
     // runs only cap the rate at ~7% (95%). The speedup is real (S 1.16-1.31x),
     // so flipping back is one line. `auto` loads nextn only when a valid block
     // is present; `on` requires a loadable nextn block.
+    // Release gate 2026-12-09 (Task 11) did not pass: the strict verify-row
+    // bitwise test is still ignored (GDN ssm_out M=2 projection is not
+    // bit-invariant; docs/mtp_p2_divergence.md), and the 500-run soak and
+    // bench matrix are unmeasured (no 27B Qwen3.5 GGUF on the build box;
+    // grim-cli bin does not link: ERR_get_error_all). The default stays
+    // `off`. See docs/mtp_release_gate_2026-12-09.md.
     std::env::var("GRIM_MTP")
         .unwrap_or_else(|_| "off".to_string())
         .to_ascii_lowercase()
@@ -3663,6 +3871,10 @@ impl SessionT for Qwen35Session {
     fn device(&self) -> &Device { self.inner.device() }
     fn current_pos(&self) -> usize { self.inner.current_pos() }
     fn advance_pos(&mut self, by: usize) { self.inner.advance_pos(by) }
+    // The trait default is a no-op; the MTP window rewinds the position after a
+    // rejected draft (`set_pos(base + 1 + accepted)`), so silently ignoring it
+    // leaves the trunk one row ahead and the next forward writes KV at the
+    // wrong index (hard greedy divergence at the first reject).
     fn set_pos(&mut self, pos: usize) { self.inner.set_pos(pos) }
     fn has_kv(&self) -> bool { self.inner.has_kv() }
     fn append_kv(&mut self, k: &Tensor, v: &Tensor) -> Result<()> { self.inner.append_kv(k, v) }
@@ -3688,6 +3900,10 @@ impl SessionT for Qwen35Session {
     fn set_model_state(&mut self, state: Box<dyn std::any::Any + Send>) { self.inner.set_model_state(state) }
     fn request_rng(&self) -> Option<&grim_core::rng::SimpleRng> { self.inner.request_rng() }
     fn request_rng_mut(&mut self) -> Option<&mut grim_core::rng::SimpleRng> { self.inner.request_rng_mut() }
+    // The speculative wrapper reads this stream to apply the sampler's repeat
+    // penalty on the rows it serves; the trait defaults are a no-op/empty, so
+    // without the delegation the wrapper's penalty history was always empty and
+    // the penalty silently did nothing there (measured: rp=1.1 arm, token 2).
     fn generated_history(&self) -> &[u32] { self.inner.generated_history() }
     fn push_generated(&mut self, tok: u32) { self.inner.push_generated(tok) }
     fn clear_generated_history(&mut self) { self.inner.clear_generated_history() }
@@ -4007,6 +4223,23 @@ impl Qwen35 {
     /// is the logits tensor `[1, vocab]` for draft token `i`; `confidence[i]` is that
     /// position's top-1 softmax probability (empty unless a consumer asks for it -
     /// `GRIM_SPEC_WIDTH=1` or `GRIM_MTP_MIN_CONF>0` - because it costs a vocab D2H).
+    /// How many draft iterations this checkpoint serves. Normally the nextn
+    /// block count, but one block can be iterated (each step consumes the
+    /// previous step's token and block hidden); `GRIM_MTP_DRAFT_ITERS` raises
+    /// the cap for the depth-2 experiment on a single-block checkpoint, at
+    /// lower per-token acceptance.
+    pub fn mtp_iter_cap(&self) -> usize {
+        let d = self.mtp_depth();
+        if d == 0 {
+            return 0;
+        }
+        let env: usize = std::env::var("GRIM_MTP_DRAFT_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        d.max(env)
+    }
+
     pub fn predict_nextn_draft(
         &self,
         bonus_token: u32,
@@ -4014,7 +4247,7 @@ impl Qwen35 {
         bonus_pos: u32,
         depth: usize,
     ) -> Result<(Vec<u32>, Vec<Tensor>, Vec<f32>)> {
-        let depth = depth.min(self.mtp_depth());
+        let depth = depth.min(self.mtp_iter_cap());
         if depth == 0 {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
@@ -5097,6 +5330,29 @@ impl CausalLm for Qwen35 {
                 )
             })?;
         for (i, block) in self.blocks.iter().enumerate() {
+            // Per-layer residual dump for row-exactness bisects: at one chosen
+            // position, write the residual ENTERING layer i. The decode graph
+            // dumps its `layer_input[i]` row 0 under the same directory, so the
+            // first layer whose M-row value differs from this M=1 value names
+            // the kernel that breaks row invariance.
+            if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+                let want: u32 = std::env::var("GRIM_ROW_DUMP_POS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(u32::MAX);
+                let pos = positions_vec.first().copied().unwrap_or(0);
+                if want == u32::MAX || pos == want {
+                    if let Ok(r) = grim_backend_rocm::device::util::as_rocm(h.storage().as_ref()) {
+                        if let Device::Rocm(ord) = h.device() {
+                            grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                        }
+                        if let Ok(b) = r.copy_to_host() {
+                            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+                            let _ = std::fs::write(format!("{dir}/e{i:02}_s{seq_len}_p{pos:06}.bin"), &b);
+                        }
+                    }
+                }
+            }
             if h.device() != &block.device {
                 let tp0 = if ttft_prof {
                     Some(std::time::Instant::now())
@@ -5306,10 +5562,20 @@ impl CausalLm for Qwen35 {
                         Ok("0" | "false" | "off")
                     );
                     if backfill_on && ids.len() == rows && positions_vec.len() == rows {
-                        let n_shift = rows - 1;
+                        // Bounded backfill (GRIM_MTP_NEXTN_BACKFILL_ROWS, default
+                        // 256): the nextn's own KV only needs recent context,
+                        // and a full-prompt backfill is a whole nextn layer over
+                        // every prompt row - 67 ms at 505 tokens, i.e. 3% of
+                        // TTFT, and it grows with the prompt.
+                        let cap: usize = std::env::var("GRIM_MTP_NEXTN_BACKFILL_ROWS")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(256);
+                        let n_shift = (rows - 1).min(cap.max(1));
+                        let first_shift = rows - 1 - n_shift;
                         let shift_shape = grim_tensor::Shape::new(vec![n_shift, hidden]);
                         let (h_shift_storage, _h_handle) =
-                            dev.narrow_rows(h.storage().as_ref(), 0, n_shift, hidden, &shift_shape)?;
+                            dev.narrow_rows(h.storage().as_ref(), first_shift, n_shift, hidden, &shift_shape)?;
                         let h_shift = grim_tensor::Tensor::new(
                             std::sync::Arc::from(h_shift_storage),
                             shift_shape,
@@ -5318,7 +5584,7 @@ impl CausalLm for Qwen35 {
                             h.device().clone(),
                         );
                         let mut embed_shift =
-                            self.tok_embeddings.forward(&ids[1..rows], n_shift, hidden)?;
+                            self.tok_embeddings.forward(&ids[first_shift + 1..rows], n_shift, hidden)?;
                         if std::env::var_os("GRIM_EAGER_INVERSE").as_deref()
                             != Some(std::ffi::OsStr::new("0"))
                         {
@@ -5331,7 +5597,7 @@ impl CausalLm for Qwen35 {
                                 }
                             }
                         }
-                        let pos_shift = &positions_vec[1..rows];
+                        let pos_shift = &positions_vec[first_shift + 1..rows];
                         let mut cache_guard =
                             nextn.cache.lock().unwrap_or_else(|e| e.into_inner());
                         let (ref mut cache_opt, ref mut pos_log) = *cache_guard;
@@ -5531,7 +5797,7 @@ impl CausalLm for Qwen35 {
             // verify window, plus whether the rowwise head ran, so a row-0
             // argmax flip can be attributed to the norm, the head kernel, or
             // the accept logic. Raw bytes so max|diff| and exact f32 are kept.
-            if (seq_len == 1 || seq_len == 2) && std::env::var_os("GRIM_HEAD_PROBE").is_some() {
+            if seq_len <= 3 && std::env::var_os("GRIM_HEAD_PROBE").is_some() {
                 if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
                     if !dir.is_empty() {
                         let pos = positions_vec.first().copied().unwrap_or(0) as usize;
@@ -6263,7 +6529,10 @@ fn kda_probe_host_post(ssm_state: &[f32], seq_len: usize) {
 /// op OFF (`=0`) to measure its contribution. `op` is one of:
 /// `alpha`, `out_proj`, `attn_out`, `attn_qkv`, `conv`, `scan`.
 fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
-    if seq_len != 2 {
+    // The rowwise paths are per-row loops, so they are valid for any window
+    // width; the gate used to be pinned to exactly 2 rows, which silently
+    // disabled every per-op exact switch at M=3 (measured: MTP depth 2).
+    if !(2..=3).contains(&seq_len) {
         return false;
     }
     let master = matches!(
@@ -6274,6 +6543,12 @@ fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
     match std::env::var(&key).as_deref() {
         Ok("0" | "false" | "off") => false,
         Ok("1" | "true" | "on") => true,
+        // Owner rule (2026-12-10): speed first, gate quality. The per-row
+        // out_proj reproduces the M=1 bits but measured 3.3 ms/step slower
+        // (95.2 vs 98.5 at ctx 505), so it is opt-in again via
+        // GRIM_KDA_ROWWISE_OUT_PROJ=1; the batched form's quality gate is the
+        // MTP soak (near-tie flips only, 0 hard, recorded in
+        // docs/mtp_release_gate_2026-12-10.md).
         _ => master,
     }
 }
@@ -6344,6 +6619,16 @@ fn linear_rowwise_into_2d(
         x.provenance().clone(),
         x.device().clone(),
     ))
+}
+
+/// FNV-1a over a device buffer's bytes (state-dump probe).
+pub fn probe_state_hash(st: &dyn grim_tensor::backend::BackendStorage) -> Option<u64> {
+    let bytes = grim_backend_rocm::device::util::as_rocm(st).ok()?.copy_to_host().ok()?;
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes.iter().step_by(4) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    Some(h)
 }
 
 fn gated_delta_net_forward_d2d(
@@ -6465,11 +6750,20 @@ fn gated_delta_net_forward_d2d(
     let x_normed_t = crate::decode_graph::hadamard_transform_tensor(x_normed, blk.layer_idx, "kda.attn_qkv")
         .unwrap_or_else(|_| x_normed.clone());
 
+    // The M-row qkv projection sums in a different order than the M=1 GEMV
+    // (measured at layer 2 row 2: 0.0258 abs / 5e-3 rel against 3 sequential
+    // steps while alpha/beta/z were exact). Run it per row when the rowwise
+    // path is on - the same `attn_qkv` op the graph already rows.
+    let qkv_base = if rowwise_op_enabled("attn_qkv", seq_len) {
+        linear_rowwise_into_2d(&dev, qkv_lin, &x_normed_t, seq_len, conv_dim)?
+    } else {
+        qkv_lin.forward(&x_normed_t)?
+    };
     let qkv = apply_loop_lora_if(
         pass_loras,
         grim_loops::LoopLoraTarget::GdnInQkv,
         &x_normed_t,
-        qkv_lin.forward(&x_normed_t)?,
+        qkv_base,
     )?;
     if qkv.device() != x_normed.device() {
         d2d_decline!("kda: attn_qkv projection landed on a different device than its input");
@@ -6514,7 +6808,14 @@ fn gated_delta_net_forward_d2d(
     // `q_dim.max(value_dim)` because the same tensor serves both layer types;
     // the op reads the leading `value_dim` elements, which is the same slice
     // the host path reaches through `z_stride`.
-    let z = gate_lin.forward(&x_normed_t)?;
+    // Same M-row reduction difference as qkv: measured 0.0307 abs (3.5e-3 rel)
+    // at layer 5 row 0 against 3 sequential steps. Per row when rowwise is on.
+    let z = if rowwise_op_enabled("attn_gate", seq_len) {
+        let z_dim = gate_lin.weight().shape().dim(0)?;
+        linear_rowwise_into_2d(&dev, gate_lin, &x_normed_t, seq_len, z_dim)?
+    } else {
+        gate_lin.forward(&x_normed_t)?
+    };
 
     // EAGER-PROBE: layer-0 KDA intermediates for the graph-vs-eager diff
     // (gated like the state dump in the model forward loop).
@@ -6540,7 +6841,8 @@ fn gated_delta_net_forward_d2d(
             ] {
                 if let Ok(r) = grim_backend_rocm::device::util::as_rocm(t.storage().as_ref()) {
                     if let Ok(b) = r.copy_to_host() {
-                        let fname = format!("{dir}/{tag}_s{seq_len}_n{dump_seq:03}.bin");
+                        let cur_pos = cache.current_pos;
+                        let fname = format!("{dir}/{tag}_s{seq_len}_p{cur_pos:06}_n{dump_seq:03}.bin");
                         let _ = std::fs::write(&fname, &b);
                     }
                 }
@@ -6849,9 +7151,21 @@ fn gated_delta_net_forward_d2d(
         // WI-2c dispatch: one launch of the decode kernel's own cores, looped
         // token-serially inside the kernel. Bitwise identical to the per-token
         // loop below (gate: `kda_scan_chunked_parity::wi2c_*`), without the
-        // ~78 us launch per extra verify row. Opt-in for now; default keeps the
-        // existing step loop until the model-level lossless gate is re-run.
-        let use_step_window = rowwise_op_enabled("scan", seq_len) && head_dim <= 1024;
+        // ~78 us launch per extra verify row. Measured 2026-12-10 at the MTP
+        // geometry: ON 4.859 tok/s / TTFT 1214 ms vs OFF 4.851 / 1220 ms - no
+        // win beyond noise, so it stays opt-in (GRIM_KDA_STEP_WINDOW).
+        // Own switch so the fused window can be measured without turning on
+        // every rowwise GDN op (GRIM_KDA_STEP_WINDOW is the master for those
+        // AND for this); GRIM_KDA_STEP_WINDOW still enables it.
+        // Default on: bitwise identical to the per-token loop
+        // (kda_scan_chunked_parity::wi2c_verify_window_is_bitwise_identical_to_sequential_decode)
+        // and 4.9 ms/step faster at ctx 505. GRIM_KDA_STEP_WINDOW_FUSED=0 opts out.
+        let step_window_fused = !matches!(
+            std::env::var("GRIM_KDA_STEP_WINDOW_FUSED").as_deref(),
+            Ok("0" | "false" | "off")
+        );
+        let use_step_window =
+            (step_window_fused || rowwise_op_enabled("scan", seq_len)) && head_dim <= 1024;
         if use_step_window {
             let out_shape = Shape::new(vec![seq_len, value_dim]);
             let out_storage = dev.alloc_storage(&out_shape, DType::F32)?;
@@ -6863,7 +7177,47 @@ fn gated_delta_net_forward_d2d(
             if std::env::var_os("GRIM_TRACE_LAYERS").is_some() {
                 eprintln!("[kda-step-window] layer {} seq_len {} -> one-launch decode-order window", blk.layer_idx, seq_len);
             }
-            rocm_dev.kda_step_window_into(
+            // Same commit-plane rows as the per-token path, so the fused
+            // window composes with the commit plane (it used to bypass it).
+            let fused_win = if grim_core::env_config::commit_plane_enabled() {
+                let nk_elems = seq_len * n_key_heads * head_dim;
+                let v_elems = seq_len * n_val_heads * head_dim;
+                let g_elems = seq_len * n_val_heads;
+                let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, k: usize| {
+                    // EXACT, not >=: the commit loop derives channels/n_k from elem_count,
+                    // so a leftover larger buffer (a prefill-sized one) corrupts the commit.
+                    c.as_ref().map(|s| s.shape().elem_count() == k).unwrap_or(false)
+                };
+                if !fits(&cache.nk_win, nk_elems) {
+                    cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
+                }
+                if !fits(&cache.v_win, v_elems) {
+                    cache.v_win = Some(dev.alloc_storage(&Shape::new(vec![v_elems]), DType::F32)?);
+                }
+                if !fits(&cache.decay_win, g_elems) {
+                    cache.decay_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+                }
+                if !fits(&cache.beta_win, g_elems) {
+                    cache.beta_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+                }
+                let qkv_elems = seq_len * conv_dim;
+                if !fits(&cache.qkv_win, qkv_elems) {
+                    cache.qkv_win = Some(dev.alloc_storage(&Shape::new(vec![qkv_elems]), DType::F32)?);
+                }
+                if let Some(buf) = cache.qkv_win.as_ref() {
+                    dev.copy_slice_range(buf.as_ref(), 0, qkv.storage().as_ref(), 0, qkv_elems)?;
+                }
+                Some(grim_backend_rocm::device::device_recurrent::KdaWindowRows {
+                    nk: cache.nk_win.as_ref().expect("nk_win").as_ref(),
+                    v: cache.v_win.as_ref().expect("v_win").as_ref(),
+                    decay: cache.decay_win.as_ref().expect("decay_win").as_ref(),
+                    beta: cache.beta_win.as_ref().expect("beta_win").as_ref(),
+                    row: 0,
+                })
+            } else {
+                None
+            };
+            rocm_dev.kda_step_window_into_win(
                 conv_out.as_ref(),
                 alpha.storage().as_ref(),
                 beta.storage().as_ref(),
@@ -6879,6 +7233,7 @@ fn gated_delta_net_forward_d2d(
                 n_key_heads,
                 head_dim,
                 eps,
+                fused_win,
             )?;
             let handle = Box::new(grim_backend_rocm::RocmHandle::new(Some(rocm_dev.active_stream())))
                 as Box<dyn grim_tensor::backend::ComputeHandle>;
@@ -6896,6 +7251,65 @@ fn gated_delta_net_forward_d2d(
         // intermittent GPU page fault on dev1 (caught by the semantic gate).
         let mut keep_storage: Vec<Box<dyn grim_tensor::backend::BackendStorage>> = Vec::new();
         let mut keep_handles: Vec<Box<dyn grim_tensor::backend::ComputeHandle>> = Vec::new();
+        // Commit-plane rows (GRIM_SPEC_COMMIT_PLANE=1): the scan also emits the
+        // per-row inputs grim_gdn_commit_ssm_n needs, so a partially accepted
+        // window can advance the anchor by exactly its accepted rows instead
+        // of re-running the window.
+        // Same predicate the wrapper's gate uses (grim-core owns the default).
+        let commit_plane = grim_core::env_config::commit_plane_enabled();
+        let acc_row_box = if commit_plane {
+            Some(dev.alloc_storage(&Shape::new(vec![n_val_heads * head_dim]), DType::F32)?)
+        } else {
+            None
+        };
+        let out_row_box = if commit_plane {
+            Some(dev.alloc_storage(&Shape::new(vec![1, value_dim]), DType::F32)?)
+        } else {
+            None
+        };
+        let acc_row = match acc_row_box.as_ref() {
+            Some(b) => Some(grim_backend_rocm::device::util::as_rocm(&**b)?),
+            None => None,
+        };
+        let out_row = match out_row_box.as_ref() {
+            Some(b) => Some(grim_backend_rocm::device::util::as_rocm(&**b)?),
+            None => None,
+        };
+        if commit_plane {
+            let nk_elems = seq_len * n_key_heads * head_dim;
+            let v_elems = seq_len * n_val_heads * head_dim;
+            let g_elems = seq_len * n_val_heads;
+            let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, n: usize| {
+                // EXACT, not >=: the commit loop derives channels/n_k from elem_count,
+                // so a leftover larger buffer (a prefill-sized one) corrupts the commit.
+                c.as_ref().map(|s| s.shape().elem_count() == n).unwrap_or(false)
+            };
+            if !fits(&cache.nk_win, nk_elems) {
+                cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
+            }
+            if !fits(&cache.v_win, v_elems) {
+                cache.v_win = Some(dev.alloc_storage(&Shape::new(vec![v_elems]), DType::F32)?);
+            }
+            if !fits(&cache.decay_win, g_elems) {
+                cache.decay_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+            if !fits(&cache.beta_win, g_elems) {
+                cache.beta_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+            let qkv_elems = seq_len * conv_dim;
+            if !fits(&cache.qkv_win, qkv_elems) {
+                cache.qkv_win = Some(dev.alloc_storage(&Shape::new(vec![qkv_elems]), DType::F32)?);
+            }
+            if let Some(buf) = cache.qkv_win.as_ref() {
+                dev.copy_slice_range(buf.as_ref(), 0, qkv.storage().as_ref(), 0, qkv_elems)?;
+            }
+        }
+        let rocm_dev = commit_plane.then(|| {
+            grim_backend_rocm::RocmDevice::shared(match x_normed.device() {
+                Device::Rocm(ordinal) => *ordinal,
+                _ => 0,
+            })
+        });
         for t in 0..seq_len {
             let (c_t, h_c) = dev.narrow_rows(
                 conv_out.as_ref(),
@@ -6925,23 +7339,62 @@ fn gated_delta_net_forward_d2d(
                 value_dim,
                 &Shape::new(vec![1, value_dim]),
             )?;
-            let (br, h_br) = dev.kda_gated_delta_rule_batched(
-                c_t.as_ref(),
-                a_t.as_ref(),
-                b_t.as_ref(),
-                dt_bias_d.as_ref(),
-                ssm_a_d.as_ref(),
-                ssm_norm_d.as_ref(),
-                Some(z_t.as_ref()),
-                ssm_state.as_ref(),
-                n_val_heads,
-                n_key_heads,
-                head_dim,
-                eps,
-                &Shape::new(vec![1, value_dim]),
-            )?;
-            dev.copy_slice_range(out_storage.as_ref(), t * value_dim, br.as_ref(), 0, value_dim)?;
-            keep_storage.push(br);
+            let (br, h_br) = if let (Some(acc_row), Some(out_row)) = (acc_row, out_row) {
+                let win = grim_backend_rocm::device::device_recurrent::KdaWindowRows {
+                    nk: cache.nk_win.as_ref().expect("nk_win").as_ref(),
+                    v: cache.v_win.as_ref().expect("v_win").as_ref(),
+                    decay: cache.decay_win.as_ref().expect("decay_win").as_ref(),
+                    beta: cache.beta_win.as_ref().expect("beta_win").as_ref(),
+                    row: t,
+                };
+                rocm_dev
+                    .as_ref()
+                    .expect("commit plane has a rocm device")
+                    .kda_gated_delta_rule_batched_into_win(
+                    c_t.as_ref(),
+                    a_t.as_ref(),
+                    b_t.as_ref(),
+                    dt_bias_d.as_ref(),
+                    ssm_a_d.as_ref(),
+                    ssm_norm_d.as_ref(),
+                    Some(z_t.as_ref()),
+                    ssm_state.as_ref(),
+                    acc_row,
+                    out_row,
+                    n_val_heads,
+                    n_key_heads,
+                    head_dim,
+                    eps,
+                    Some(win),
+                )?;
+                (None, Box::new(grim_backend_rocm::RocmHandle::new(None))
+                    as Box<dyn grim_tensor::backend::ComputeHandle>)
+            } else {
+                let (br, h_br) = dev.kda_gated_delta_rule_batched(
+                    c_t.as_ref(),
+                    a_t.as_ref(),
+                    b_t.as_ref(),
+                    dt_bias_d.as_ref(),
+                    ssm_a_d.as_ref(),
+                    ssm_norm_d.as_ref(),
+                    Some(z_t.as_ref()),
+                    ssm_state.as_ref(),
+                    n_val_heads,
+                    n_key_heads,
+                    head_dim,
+                    eps,
+                    &Shape::new(vec![1, value_dim]),
+                )?;
+                (Some(br), h_br)
+            };
+            let src: &dyn grim_tensor::backend::BackendStorage = match &br {
+                Some(b) => b.as_ref(),
+                None => out_row.expect("out_row with commit plane"),
+            };
+            dev.copy_slice_range(out_storage.as_ref(), t * value_dim, src, 0, value_dim)?;
+            if let Some(br) = br {
+                keep_storage.push(br);
+            }
             keep_storage.push(c_t);
             keep_storage.push(a_t);
             keep_storage.push(b_t);
@@ -6977,7 +7430,57 @@ fn gated_delta_net_forward_d2d(
             grim_backend_rocm::RocmDevice::shared(0).synchronize();
         }
         let t_scan0 = if gdn_detail { Some(std::time::Instant::now()) } else { None };
-        let res = dev.kda_gated_delta_rule_scan(
+        // Commit-plane rows for the wider verify window (m >= 3): the scan
+        // entry is the path those rows take, so it must record the same rows
+        // the commit kernels read (they were only recorded on the m=2 window).
+        let commit_plane = grim_core::env_config::commit_plane_enabled();
+        let (nk_w, v_w, dw_w, be_w) = if commit_plane {
+            let nk_elems = seq_len * n_key_heads * head_dim;
+            let v_elems = seq_len * n_val_heads * head_dim;
+            let g_elems = seq_len * n_val_heads;
+            let fits = |c: &Option<Box<dyn grim_tensor::backend::BackendStorage>>, n: usize| {
+                // EXACT, not >=: the commit loop derives channels/n_k from elem_count,
+                // so a leftover larger buffer (a prefill-sized one) corrupts the commit.
+                c.as_ref().map(|s| s.shape().elem_count() == n).unwrap_or(false)
+            };
+            if !fits(&cache.nk_win, nk_elems) {
+                cache.nk_win = Some(dev.alloc_storage(&Shape::new(vec![nk_elems]), DType::F32)?);
+            }
+            if !fits(&cache.v_win, v_elems) {
+                cache.v_win = Some(dev.alloc_storage(&Shape::new(vec![v_elems]), DType::F32)?);
+            }
+            if !fits(&cache.decay_win, g_elems) {
+                cache.decay_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+            if !fits(&cache.beta_win, g_elems) {
+                cache.beta_win = Some(dev.alloc_storage(&Shape::new(vec![g_elems]), DType::F32)?);
+            }
+            let qkv_elems = seq_len * conv_dim;
+            if !fits(&cache.qkv_win, qkv_elems) {
+                cache.qkv_win = Some(dev.alloc_storage(&Shape::new(vec![qkv_elems]), DType::F32)?);
+            }
+            if let Some(buf) = cache.qkv_win.as_ref() {
+                dev.copy_slice_range(buf.as_ref(), 0, qkv.storage().as_ref(), 0, qkv_elems)?;
+            }
+            (
+                cache.nk_win.as_deref(),
+                cache.v_win.as_deref(),
+                cache.decay_win.as_deref(),
+                cache.beta_win.as_deref(),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        // State-dump probe: hash the GDN state before/after the scan on a few
+        // layers so the plane and snapshot runs can be compared layer by layer.
+        let probe = std::env::var_os("GRIM_STATE_HASH").is_some();
+        let probe_before = if probe { probe_state_hash(ssm_state.as_ref()) } else { None };
+        let probe_conv_before = if probe {
+            cache.conv_state_dev.as_deref().and_then(probe_state_hash)
+        } else {
+            None
+        };
+        let res = dev.kda_gated_delta_rule_scan_win(
             conv_out.as_ref(),
             alpha.storage().as_ref(),
             beta.storage().as_ref(),
@@ -6992,7 +7495,22 @@ fn gated_delta_net_forward_d2d(
             head_dim,
             eps,
             &Shape::new(vec![seq_len, value_dim]),
+            nk_w,
+            v_w,
+            dw_w,
+            be_w,
         )?;
+        if probe {
+            eprintln!(
+                "[state-hash] layer={} pos={} ssm_before={:016x?} ssm_after={:016x?} conv_before={:016x?} conv_after={:016x?}",
+                blk.layer_idx,
+                cache.current_pos,
+                probe_before,
+                probe_state_hash(ssm_state.as_ref()),
+                probe_conv_before,
+                cache.conv_state_dev.as_deref().and_then(probe_state_hash)
+            );
+        }
         if gdn_detail {
             grim_backend_rocm::RocmDevice::shared(0).synchronize();
             let conv_ms = t_conv0.unwrap().elapsed().as_secs_f64() * 1000.0
@@ -7004,7 +7522,7 @@ fn gated_delta_net_forward_d2d(
     };
 
     // Post-step decode dumps (device, synchronized): ssm state, ring, branch.
-    if seq_len == 1 || seq_len == 2 {
+    if seq_len <= 3 {
         static PROBED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let probe_on = std::env::var("GRIM_KDA_STEP_PROBE").as_deref() == Ok("1")
             && blk.layer_idx == kda_probe_prefill_layer();
@@ -7014,10 +7532,14 @@ fn gated_delta_net_forward_d2d(
             None
         } else if seq_len == 1 {
             let n = PROBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n > 1 {
+            if n > 2 {
                 None
             } else {
-                Some(if n == 0 { "dec" } else { "dec2" })
+                Some(match n {
+                    0 => "dec",
+                    1 => "dec2",
+                    _ => "dec3",
+                })
             }
         } else {
             Some("win")
@@ -7865,15 +8387,26 @@ fn attention_layer_d2d(
     }
 
     let format = kv_arena_format_qwen(&device);
-    // WI-2 ROW0 experiment (env-gated, OFF by default; Q8_1 only): keep the
+    // WI-2 ROW0 (default ON for the 2-row window; Q8_1 only): keep the
     // batched KV append above, then launch the EXISTING M=1 attend kernel once
     // per row with kv_len=pos+1 (row0, excludes row1's slot) and pos+2 (row1).
-    // No per-row append / arena growth / eviction — the risky parts are untouched.
-    let rowwise_attn = seq_len == 2
-        && format == grim_backend_rocm::KvArenaFormat::Q8_1
+    // No per-row append / arena growth / eviction - the risky parts are untouched.
+    //
+    // Why it is the default: the batched GQA split-K launch partitions the KV
+    // range over `total + steps`, i.e. over every row of the call, so row 0's
+    // split boundaries are not its M=1 boundaries (max 2.1e-3 over 6144
+    // elements; gate q81_arena_attention_m2_rows_bitwise_equal_m1). The graph
+    // path already defaults to rowwise for batch 2 for the same reason. Cost
+    // measured as noise (75.6 vs 76 ms of window attention).
+    // GRIM_KDA_ROWWISE_ATTN=0 restores the single batched launch.
+    let rowwise_attn = (2..=3).contains(&seq_len)
         && matches!(
+            format,
+            grim_backend_rocm::KvArenaFormat::Q8_1 | grim_backend_rocm::KvArenaFormat::K8V4
+        )
+        && !matches!(
             std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-            Ok("1" | "true" | "on")
+            Ok("0" | "false" | "off")
         );
     let attn = if rowwise_attn {
         let out = dev.alloc_storage(&Shape::new(vec![seq_len, q_dim]), DType::F32)?;
@@ -7894,28 +8427,47 @@ fn attention_layer_d2d(
                 q_rope.provenance().clone(),
                 q_rope.device().clone(),
             );
-            // Row0 attends [0, pos]; row1 attends [0, pos+1] (row0 K/V already
-            // written by the batched append). Row0's kv_len excludes row1's slot.
-            let kv_t = if t == 0 { kv0 } else { total_kv };
-            let a = crate::shared_attention::fused_or_scalar_attention_q81_arena_device(
-                row_t.storage().as_ref(),
-                k_arena.as_ref(),
-                v_arena.as_ref(),
-                kv_t,
-                blk.num_heads,
-                blk.num_kv_heads,
-                blk.head_dim,
-                1,
-                None,
-                &device,
-            )?;
+            // Row t attends [0, pos+t]: the batched append above already wrote
+            // every row's K/V, so each row must exclude the slots after it.
+            // `if t == 0 { kv0 } else { total_kv }` was written for M=2, where
+            // row 1's bound IS the total; at M=3 row 1 attended row 2's slot.
+            let kv_t = evict.live_rows(cache.current_pos + 1 + t);
+            let a = match format {
+                grim_backend_rocm::KvArenaFormat::K8V4 => {
+                    crate::shared_attention::fused_or_scalar_attention_k8v4_arena_device(
+                        row_t.storage().as_ref(),
+                        k_arena.as_ref(),
+                        v_arena.as_ref(),
+                        kv_t,
+                        blk.num_heads,
+                        blk.num_kv_heads,
+                        blk.head_dim,
+                        1,
+                        &device,
+                    )?
+                }
+                _ => crate::shared_attention::fused_or_scalar_attention_q81_arena_device(
+                    row_t.storage().as_ref(),
+                    k_arena.as_ref(),
+                    v_arena.as_ref(),
+                    kv_t,
+                    blk.num_heads,
+                    blk.num_kv_heads,
+                    blk.head_dim,
+                    1,
+                    None,
+                    &device,
+                )?,
+            };
             dev.copy_slice_range(out.as_ref(), t * q_dim, a.storage().as_ref(), 0, q_dim)?;
             launches += 1;
         }
-        eprintln!(
-            "[rowwise-attn] layer {} window kv=[{},{}] launches={}",
-            blk.layer_idx, kv0, total_kv, launches
-        );
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[rowwise-attn] layer {} window kv=[{},{}] launches={}",
+                blk.layer_idx, kv0, total_kv, launches
+            );
+        }
         Tensor::new(
             out.into(),
             Shape::new(vec![seq_len, q_dim]),
@@ -8182,7 +8734,7 @@ fn attention_layer_d2d(
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(3);
-        if blk.layer_idx == want && (seq_len == 1 || seq_len == 2) {
+        if blk.layer_idx == want && seq_len <= 3 {
             // Decode-call index: the prefill call is not counted (seq_len>1),
             // so this equals the harness's decode step number (1-based).
             // seq_len==2 (verify window) dumps with a win_ tag so its rows can
@@ -8213,6 +8765,25 @@ fn attention_layer_d2d(
                     }
                 }
             };
+            // KV arena prefix (first 64 KiB, same range as the graph's
+            // GRIM_M2_ARENA_DUMP) so KV-history drift can be told from an
+            // attention-kernel difference.
+            if std::env::var_os("GRIM_M2_ARENA_DUMP").is_some() {
+                for (name, st) in [("k", k_arena.as_ref()), ("v", v_arena.as_ref())] {
+                    if let Ok(r) = grim_backend_rocm::device::util::as_rocm(st) {
+                        if let Device::Rocm(ord) = device {
+                            grim_backend_rocm::RocmDevice::shared(ord).synchronize();
+                        }
+                        if let Ok(b) = r.copy_to_host() {
+                            let n = (64 * 1024).min(b.len());
+                            let _ = std::fs::write(
+                                format!("{}/grim_kv_p{first_pos:06}_{name}.bin", dir.to_string_lossy()),
+                                &b[..n],
+                            );
+                        }
+                    }
+                }
+            }
             dump("q_rope", &q_rope);
             dump("k_rope", &k_rope);
             dump("k_prenorm", &k_prenorm);
@@ -9081,15 +9652,38 @@ pub(crate) fn resolve_kv_arena_format_qwen(
     }
 }
 
+/// MTP's KV-arena default: K8V4 when MTP is enabled and nothing was chosen
+/// explicitly, else `None` (the normal resolver decides).
+///
+/// MTP decodes 2-row verify windows, and K8V4 is the format where the window
+/// stays token-exact end to end: 0 divergences over the plan's 500-run soak,
+/// while the Q8_1 default shows near-tie row flips (0 hard). `GRIM_MTP` reads
+/// `auto|on` here, matching [`qwen35_mtp_mode`]; `GRIM_KV_ARENA`,
+/// `GRIM_KV_DTYPE` and `GRIM_F16_KV` all still win when set.
+pub(crate) fn mtp_kv_arena_default(
+    arena: Option<&str>,
+    f16_kv: Option<&str>,
+    kv_dtype: Option<&str>,
+    mtp_on: bool,
+) -> Option<grim_backend_rocm::KvArenaFormat> {
+    (mtp_on && arena.is_none() && f16_kv.is_none() && kv_dtype.is_none())
+        .then_some(grim_backend_rocm::KvArenaFormat::K8V4)
+}
+
 pub(crate) fn kv_arena_format_qwen(device: &Device) -> grim_backend_rocm::KvArenaFormat {
     if !matches!(device, Device::Rocm(_)) {
         return grim_backend_rocm::KvArenaFormat::F32;
     }
-    resolve_kv_arena_format_qwen(
-        std::env::var("GRIM_KV_ARENA").ok().as_deref(),
-        std::env::var("GRIM_F16_KV").ok().as_deref(),
-        std::env::var("GRIM_KV_DTYPE").ok().as_deref(),
-    )
+    let arena = std::env::var("GRIM_KV_ARENA").ok();
+    let f16 = std::env::var("GRIM_F16_KV").ok();
+    let dtype = std::env::var("GRIM_KV_DTYPE").ok();
+    let mtp_on = matches!(qwen35_mtp_mode().as_str(), "auto" | "on");
+    if let Some(f) =
+        mtp_kv_arena_default(arena.as_deref(), f16.as_deref(), dtype.as_deref(), mtp_on)
+    {
+        return f;
+    }
+    resolve_kv_arena_format_qwen(arena.as_deref(), f16.as_deref(), dtype.as_deref())
 }
 
 /// Codes-element dtype for the dense ROCm KV arenas. F32/F16/U8 per
@@ -10862,6 +11456,52 @@ fn bound_kv_arena(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SessionT::set_pos` has a default NO-OP body. The MTP window rewinds the
+    /// trunk after a rejected draft with `set_pos(base + 1 + accepted)`, so a
+    /// session that does not forward it silently keeps the window-end position:
+    /// the next forward writes KV one row ahead and greedy output flips at the
+    /// first reject (measured: hard divergence at token 22, margin 7.6).
+    /// Mutation: delete the `set_pos` override -> current_pos stays 5 -> RED.
+    #[test]
+    fn qwen35_session_set_pos_reaches_the_inner_session() {
+        use grim_core::session::{Inner, SessionT};
+        let inner = Inner::new(Device::Cpu);
+        let mut s = Qwen35Session::new(inner, Vec::new());
+        s.advance_pos(5);
+        s.set_pos(2);
+        assert_eq!(s.current_pos(), 2, "set_pos must not be the trait no-op");
+    }
+
+    /// The speculative wrapper applies the repeat penalty from this stream.
+    /// Trait defaults are empty/no-op, so a missing delegation makes the
+    /// wrapper's penalty a silent no-op (rp=1.1 soak diverged at token 2).
+    /// Mutation: delete the delegations -> history stays empty -> RED.
+    #[test]
+    fn qwen35_session_forwards_generated_history() {
+        use grim_core::session::{Inner, SessionT};
+        let inner = Inner::new(Device::Cpu);
+        let mut s = Qwen35Session::new(inner, Vec::new());
+        s.push_generated(7);
+        s.push_generated(9);
+        assert_eq!(s.generated_history(), &[7, 9]);
+        s.clear_generated_history();
+        assert!(s.generated_history().is_empty());
+    }
+
+    /// MTP's KV default is K8V4 only when MTP is enabled AND nothing explicit
+    /// was chosen. Mutation: flip any condition -> one assertion goes RED.
+    #[test]
+    fn mtp_defaults_the_kv_arena_to_k8v4_only_when_unset() {
+        use grim_backend_rocm::KvArenaFormat as F;
+        assert_eq!(mtp_kv_arena_default(None, None, None, true), Some(F::K8V4));
+        assert_eq!(mtp_kv_arena_default(None, None, None, false), None);
+        // An explicit choice always wins.
+        assert_eq!(mtp_kv_arena_default(Some("f32"), None, None, true), None);
+        assert_eq!(mtp_kv_arena_default(Some("q8_1"), None, None, true), None);
+        assert_eq!(mtp_kv_arena_default(None, Some("1"), None, true), None);
+        assert_eq!(mtp_kv_arena_default(None, None, Some("q8_1"), true), None);
+    }
 
     /// WI-0a: the fused Q4_K gate+up path is decode-only, and nothing said so.
     ///

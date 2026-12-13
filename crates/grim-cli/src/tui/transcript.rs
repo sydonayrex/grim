@@ -65,6 +65,8 @@ pub struct Transcript {
     pub nodes: Vec<MessageNode>,
     /// Ongoing streaming buffer for the active turn.
     pub streaming_raw: String,
+    /// Reasoning text streamed separately from the visible content.
+    pub streaming_thinking: String,
     /// Cached rendered lines invalidated only when `nodes.len()` or `streaming_raw` changes.
     cached_lines: RefCell<Option<Vec<Line<'static>>>>,
     cached_nodes_len: RefCell<usize>,
@@ -77,6 +79,7 @@ impl Default for Transcript {
         Self {
             nodes: Vec::new(),
             streaming_raw: String::new(),
+            streaming_thinking: String::new(),
             cached_lines: RefCell::new(None),
             cached_nodes_len: RefCell::new(usize::MAX),
             cached_streaming_len: RefCell::new(usize::MAX),
@@ -223,6 +226,12 @@ impl Transcript {
         self.invalidate_cache();
     }
 
+    /// Append a reasoning chunk to the active turn's thinking buffer.
+    pub fn append_thinking(&mut self, text: &str) {
+        self.streaming_thinking.push_str(text);
+        self.invalidate_cache();
+    }
+
     /// Append a token chunk to the active turn streaming buffer.
     pub fn append_token(&mut self, token: &str) {
         self.streaming_raw.push_str(token);
@@ -234,7 +243,7 @@ impl Transcript {
     /// Finalize the current streaming buffer as an assistant node with no stats footer.
     /// Used mid-turn when a tool call interrupts the stream so the transcript reads: text →.
     pub fn finish_segment(&mut self) {
-        if self.streaming_raw.is_empty() {
+        if self.streaming_raw.is_empty() && self.streaming_thinking.is_empty() {
             return;
         }
         self.finish_turn(String::new());
@@ -248,12 +257,19 @@ impl Transcript {
     /// be stored as the assistant's message content in the history the next turn is built from.
     pub fn streaming_text_clean(&self) -> String {
         let (_thinking, content) = parse_thinking_tags(&self.streaming_raw);
-        crate::tui::tools::strip_tool_markup(&content)
+        grim_agent::tools::strip_tool_markup(&content)
     }
 
     /// Finalize assistant turn, parsing optional `<think>...</think>` tags and attaching metrics.
     pub fn finish_turn(&mut self, summary_line: String) {
-        let (thinking, content) = parse_thinking_tags(&self.streaming_raw);
+        let (parsed_thinking, content) = parse_thinking_tags(&self.streaming_raw);
+        // The runtime may already have split reasoning out of the stream;
+        // prefer it, and fall back to inline tags for older frontends.
+        let thinking = if self.streaming_thinking.is_empty() {
+            parsed_thinking
+        } else {
+            Some(std::mem::take(&mut self.streaming_thinking))
+        };
         self.nodes.push(MessageNode {
             role: Role::Assistant,
             content,

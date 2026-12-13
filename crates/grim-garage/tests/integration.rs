@@ -2052,6 +2052,13 @@ async fn worker_seed_init_warmup_and_eval_metric() {
 /// and the peer path actually ran. Runs only on a 2-GPU host (like the
 /// hardware-gated backend tests); the per-step rank adapter checksum assert
 /// inside the worker proves both ranks applied the identical reduced gradient.
+/// Serializes tests that set process-global environment variables.
+static PEER_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Peer-collective gate: a 2-rank SFT job over HIP peer copies completes,
+/// and the peer path actually ran. Runs only on a 2-GPU host; the per-step
+/// rank adapter checksum assert inside the worker proves both ranks applied
+/// the identical reduced gradient.
 #[tokio::test]
 #[ignore]
 async fn worker_peer_collective_2rank() {
@@ -2064,6 +2071,7 @@ async fn worker_peer_collective_2rank() {
         return;
     }
     let _env = WORKER_ENV_LOCK.lock().await;
+    let _env = PEER_ENV_LOCK.lock().await;
     let dir = tempdir().unwrap();
     let model_path = dir.path().join("tiny-peer.gguf");
     write_tiny_llama_gguf(&model_path);
@@ -2082,6 +2090,7 @@ async fn worker_peer_collective_2rank() {
     }
 
     // SAFETY: serialized by WORKER_ENV_LOCK; no other worker test reads this var.
+    // SAFETY: serialized by PEER_ENV_LOCK; no other test reads this var.
     unsafe { std::env::set_var("GRIM_COLLECTIVE", "peer"); }
     let before = grim_garage::jobs::PEER_COLLECTIVE_STEPS.load(Ordering::Relaxed);
 
@@ -2105,6 +2114,7 @@ async fn worker_peer_collective_2rank() {
 
     grim_garage::jobs::run_training_worker(reg.clone(), id.clone()).await;
     // SAFETY: under WORKER_ENV_LOCK, as above.
+    // SAFETY: under PEER_ENV_LOCK, as above.
     unsafe { std::env::remove_var("GRIM_COLLECTIVE"); }
 
     let job = reg.get(&id).await.expect("get job");

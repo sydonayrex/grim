@@ -268,11 +268,10 @@ mod tests {
             grim_tensor::QuantProvenance::GrimNative,
             grim_tensor::Device::Cpu,
         );
-        DraftBlock {
+        DraftBlock { point_mass: false,
             tokens: vec![0u32; n],
             base_logits,
             confidence: conf,
-            point_mass: false,
         }
     }
 

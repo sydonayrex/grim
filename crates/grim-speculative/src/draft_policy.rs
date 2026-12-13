@@ -9,6 +9,21 @@
 pub enum DraftSource {
     Mtp,
     Suffix,
+    /// No draft source: plain decode wins the arbitration margin.
+    ///
+    /// `Suffix` stays a unit variant because the frozen
+    /// `speculative_wrapper.rs` matches it as `DraftSource::Suffix`; the suffix
+    /// window length `k` is an input of [`choose_source`], not carried here.
+    None,
+}
+
+/// Per-step verify cost model used by draft-source arbitration (Task 10).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VerifyCost {
+    /// Fixed cost of one verify step, in milliseconds.
+    pub base_ms: f64,
+    /// Extra cost per verified draft row, in milliseconds.
+    pub per_row_ms: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +147,8 @@ impl DraftPolicy {
         match src {
             DraftSource::Mtp => self.mtp.per_bucket[b].observe(x, ALPHA),
             DraftSource::Suffix => self.suffix.per_bucket[b].observe(x, ALPHA),
+            // Plain decode is not a draft source: nothing to learn.
+            DraftSource::None => {}
         }
     }
 
@@ -151,4 +168,71 @@ impl DraftPolicy {
 
 pub fn draft_policy_enabled() -> bool {
     std::env::var("GRIM_ASTRUM_DRAFT_POLICY").ok().as_deref() == Some("1")
+}
+
+/// Minimum suffix match the prompt-lookup drafter will use (`SuffixDrafter`
+/// clamps `min_match` to 3).
+pub const SUFFIX_MIN_MATCH: usize = 3;
+
+/// Relative gain over plain decode required before any draft source is used.
+pub const PLAIN_MARGIN: f64 = 0.05;
+
+/// Expected emitted tokens for a draft chain of up to `k` extra tokens with
+/// per-token acceptance probability `p`: `1 + p + p^2 + ... + p^k`.
+fn expected_chain(p: f64, k: usize) -> f64 {
+    let p = p.clamp(0.0, 1.0);
+    let mut acc = 1.0;
+    let mut term = 1.0;
+    for _ in 0..k {
+        term *= p;
+        acc += term;
+    }
+    acc
+}
+
+/// Pick the draft source with the highest expected tokens per millisecond.
+///
+/// `mtp_accept_ewma` is the observed (or assumed) per-token MTP acceptance; it
+/// doubles as the conservative per-token acceptance proxy for a suffix chain.
+/// `suffix_match_len` is the longest repeated suffix at the current tail (0 =
+/// none). The cost model charges `base_ms` per verify step plus `per_row_ms`
+/// per verified draft row (MTP = 1 row, suffix = k rows).
+///
+/// A draft source is only used when it beats plain decode by
+/// [`PLAIN_MARGIN`]; with no usable cost model the decision falls back to
+/// availability (suffix when a >= 3 token match exists).
+pub fn choose_source(
+    mtp_accept_ewma: f32,
+    suffix_match_len: usize,
+    cost: &VerifyCost,
+) -> DraftSource {
+    let base = cost.base_ms;
+    if base <= 0.0 || !base.is_finite() {
+        return if suffix_match_len >= SUFFIX_MIN_MATCH {
+            DraftSource::Suffix
+        } else {
+            DraftSource::Mtp
+        };
+    }
+    let per_row = if cost.per_row_ms.is_finite() {
+        cost.per_row_ms.max(0.0)
+    } else {
+        f64::INFINITY
+    };
+    let p = (mtp_accept_ewma as f64).clamp(0.0, 1.0);
+    let plain = 1.0 / base;
+    let mtp = expected_chain(p, 1) / (base + per_row);
+    let suffix = if suffix_match_len >= SUFFIX_MIN_MATCH {
+        expected_chain(p, suffix_match_len) / (base + per_row * suffix_match_len as f64)
+    } else {
+        f64::NEG_INFINITY
+    };
+    let floor = plain * (1.0 + PLAIN_MARGIN);
+    if suffix >= mtp && suffix > floor {
+        DraftSource::Suffix
+    } else if mtp > floor {
+        DraftSource::Mtp
+    } else {
+        DraftSource::None
+    }
 }

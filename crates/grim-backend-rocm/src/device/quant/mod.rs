@@ -748,23 +748,16 @@ impl QuantOps for RocmDevice {
                     // out_storage is written by the lane GEMV.
                 } else if q6k_dot4_ok
                     && (is_rdna2 || is_rdna34)
-                    // Verify window (m<=8) allowed: the launcher serves
-                    // m=1..8 with the SAME per-row kernel as m=1 (grid.y=m,
-                    // independent CTAs), which is bitwise identical by
+                    // Verify window (m<=8) allowed for BOTH body and LM head:
+                    // the launcher serves m=1..8 with the SAME per-row kernel as
+                    // m=1 (grid.y=m, independent CTAs), bitwise identical by
                     // construction - the property tests/mtp_window_kernel_parity.rs
                     // requires for lossless MTP. The weight-sharing rows/multi
                     // arms (which round differently) are opt-in via
-                    // GRIM_MTP_WINDOW_MULTI=1.
-                    //
-                    // The LM HEAD is included in the window (m=2..5): its
-                    // rows took the generic dequant-GEMM and were slower than
-                    // m=64 (measured 2026-12-09 on the Qwen4 Q6_K head). The
-                    // head keeps its exact f32-activation arm, one independent
-                    // CTA per row. m=6..8 goes to the 64x128 big tile instead:
-                    // measured against this exact path it agrees to 8.2e-5 on
-                    // the logits with 0/8 top-1 flips (qwen4moe_lmhead_bench),
-                    // and it is 3.6x faster than the per-row window there.
-                    && m <= 5
+                    // GRIM_MTP_WINDOW_MULTI=1. Measured at the 27B head shape
+                    // (248320x5120 Q6_K): the m>=2 16-row WMMA tile was 9.8-10x
+                    // an m=1 head; the per-row f32act window is m x m=1.
+                    && (m == 1 || m <= 8)
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()
@@ -910,10 +903,7 @@ impl QuantOps for RocmDevice {
                             )?;
                         }
                     }
-                } else if is_rdna34 && m >= 6 && n % 128 == 0 && k % 256 == 0 {
-                    // m>=9, not m>=33: the kernel bounds-checks rows, and the
-                    // smaller WMMA tile it displaced measured 13 ms at m=24..32
-                    // vs 2.5 ms here (Qwen4 head, 2026-12-09).
+                } else if is_rdna34 && m >= 33 && n % 128 == 0 && k % 256 == 0 {
                     self.launch_wmma_big64x128_q6k(a_storage, b_storage, &out_storage, m, n, k)?;
                 } else if is_rdna34 && m >= 128 && n % 64 == 0 && k % 256 == 0 {
                     self.launch_wmma_big128_q6k(a_storage, b_storage, &out_storage, m, n, k)?;

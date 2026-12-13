@@ -539,3 +539,21 @@ mod runtime_env_tests {
         clear_grim_vars();
     }
 }
+
+/// `GRIM_SPEC_COMMIT_PLANE`: the speculative verify window runs in mirrored
+/// state and commits exactly its accepted rows with the device commit
+/// kernels. On by default - it is the measured-better path (skips the
+/// 17 ms/step recurrent snapshot on the success path) and the 500-run K8V4
+/// soak is clean with it; `GRIM_SPEC_COMMIT_PLANE=0` restores the
+/// snapshot/replay path.
+///
+/// ONE definition on purpose: the wrapper's gate and the model's decision to
+/// record the per-row window inputs must never disagree about the default
+/// (they did once: the wrapper armed the plane while the model still read the
+/// old opt-in default and recorded nothing).
+pub fn commit_plane_enabled() -> bool {
+    !matches!(
+        std::env::var("GRIM_SPEC_COMMIT_PLANE").as_deref(),
+        Ok("0" | "false" | "off")
+    )
+}

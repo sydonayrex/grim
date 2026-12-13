@@ -30,6 +30,7 @@ fn test_scheduler_chunked_prefill_and_decode_interleaving() {
         input_ids: None,
         session: None,
         max_new_tokens: 0,
+        ..Default::default()
     };
     scheduler.enqueue(req1);
 
