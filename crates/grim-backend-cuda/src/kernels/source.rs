@@ -323,6 +323,89 @@ extern "C" __global__ void grim_embedding_backward(
     atomicAdd(&dweight[(size_t)tok * hidden_dim + d], out_grad[idx]);
 }
 
+// Tiled 2-D f32 transpose: [rows, cols] -> [cols, rows]. The 32x32 shared tile
+// is padded by one column to dodge bank conflicts; ragged edges are guarded.
+#define GRIM_TRANSPOSE_TILE 32
+extern "C" __global__ void grim_transpose_2d(
+    const float* __restrict__ in,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    __shared__ float tile[GRIM_TRANSPOSE_TILE][GRIM_TRANSPOSE_TILE + 1];
+
+    int x = blockIdx.x * GRIM_TRANSPOSE_TILE + threadIdx.x; // col in the input
+    int y = blockIdx.y * GRIM_TRANSPOSE_TILE + threadIdx.y; // row in the input
+    if (x < cols) {
+        for (int j = 0; j < GRIM_TRANSPOSE_TILE; j += blockDim.y) {
+            if (y + j < rows) {
+                tile[threadIdx.y + j][threadIdx.x] = in[(size_t)(y + j) * cols + x];
+            }
+        }
+    }
+    __syncthreads();
+
+    x = blockIdx.y * GRIM_TRANSPOSE_TILE + threadIdx.x; // row in the output
+    y = blockIdx.x * GRIM_TRANSPOSE_TILE + threadIdx.y; // col in the output
+    if (x < rows) {
+        for (int j = 0; j < GRIM_TRANSPOSE_TILE; j += blockDim.y) {
+            if (y + j < cols) {
+                out[(size_t)(y + j) * rows + x] = tile[threadIdx.x][threadIdx.y + j];
+            }
+        }
+    }
+}
+
+// In-place RMSNorm: one block per row. The block reduces the row's sum of
+// squares through shared memory (256 threads = the launched block size), then
+// scales the row back over itself, so no output buffer is allocated.
+extern "C" __global__ void grim_rms_norm_inplace(
+    float* __restrict__ x,
+    const float* __restrict__ w,
+    int row_len,
+    float eps
+) {
+    __shared__ float ss_shared[256];
+    const int row = blockIdx.x;
+    float* x_row = x + (size_t)row * row_len;
+
+    float ss = 0.0f;
+    for (int j = threadIdx.x; j < row_len; j += blockDim.x) {
+        float v = x_row[j];
+        ss += v * v;
+    }
+    ss_shared[threadIdx.x] = ss;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            ss_shared[threadIdx.x] += ss_shared[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(ss_shared[0] / (float)row_len + eps);
+    for (int j = threadIdx.x; j < row_len; j += blockDim.x) {
+        x_row[j] = x_row[j] * inv_rms * w[j];
+    }
+}
+
+// Byte-gather of packed rows: out[i, :] = packed[indices[i], :] with a row of
+// `row_bytes` raw bytes. `embedding_packed` uses it to compact the selected
+// rows of a packed quantized table before the per-scheme dequant kernels
+// decode them, so the gather stays format-agnostic.
+extern "C" __global__ void grim_gather_rows_bytes(
+    const unsigned char* __restrict__ packed,
+    const int* __restrict__ indices,
+    unsigned char* __restrict__ out,
+    int row_bytes,
+    int total_bytes
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total_bytes) return;
+    int row = i / row_bytes;
+    int off = i - row * row_bytes;
+    out[i] = packed[(size_t)indices[row] * row_bytes + off];
+}
+
 extern "C" __global__ void grim_qkv_attention(
     const float* __restrict__ q,
     const float* __restrict__ k_tensor,

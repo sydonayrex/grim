@@ -904,4 +904,252 @@ extern "C" __global__ void grim_lds_probe(float* out) {
         assert_close("madam m", &m.to_cpu_vec_f32().unwrap(), &want_m, 1e-6);
         assert_close("madam v", &v.to_cpu_vec_f32().unwrap(), &want_v, 1e-6);
     }
+
+    /// `transpose_2d` is a pure permutation: square, non-square, odd, tall,
+    /// wide and multi-tile shapes must all be bit-exact against the CPU
+    /// reference. A mis-sized input is rejected.
+    #[test]
+    fn test_cuda_transpose_2d_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let shapes = [
+            (4usize, 4usize),
+            (3, 7),
+            (7, 3),
+            (33, 2),
+            (2, 33),
+            (1, 9),
+            (9, 1),
+            (35, 67),
+        ];
+        for (rows, cols) in shapes {
+            let data = pseudo_random((rows * 131 + cols) as u64, rows * cols);
+            let x = dev
+                .from_cpu(&data, &Shape::new(vec![rows, cols]), DType::F32)
+                .unwrap();
+            let out_shape = Shape::new(vec![cols, rows]);
+            let (out, h) = dev
+                .transpose_2d(x.as_ref(), rows, cols, &out_shape)
+                .unwrap();
+            h.synchronize().unwrap();
+            let got = out.to_cpu_vec_f32().unwrap();
+
+            let mut want = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    want[c * rows + r] = data[r * cols + c];
+                }
+            }
+            assert_eq!(got, want, "transpose_2d [{rows}, {cols}]");
+        }
+
+        // The element count must match rows*cols.
+        let x = dev
+            .from_cpu(&[1.0f32, 2.0, 3.0], &Shape::new(vec![3]), DType::F32)
+            .unwrap();
+        assert!(
+            dev.transpose_2d(x.as_ref(), 2, 2, &Shape::new(vec![2, 2]))
+                .is_err(),
+            "transpose_2d must reject a mismatched element count"
+        );
+    }
+
+    /// In-place RMSNorm writes the same values the out-of-place kernel returns,
+    /// for single-row, multi-row and non-block-aligned row widths.
+    #[test]
+    fn test_cuda_rms_norm_inplace_matches_out_of_place() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        for (rows, row_len) in [(1usize, 1usize), (3, 5), (2, 128), (4, 300), (2, 1024)] {
+            let shape = Shape::new(vec![rows, row_len]);
+            let data = pseudo_random((rows * 61 + row_len) as u64, rows * row_len);
+            let w: Vec<f32> = pseudo_random(0xFEED, row_len)
+                .iter()
+                .map(|v| 1.0 + 0.5 * v)
+                .collect();
+            let x = dev.from_cpu(&data, &shape, DType::F32).unwrap();
+            let weight = dev
+                .from_cpu(&w, &Shape::new(vec![row_len]), DType::F32)
+                .unwrap();
+
+            let (expected_storage, h) =
+                dev.rms_norm(x.as_ref(), weight.as_ref(), 1e-5, &shape).unwrap();
+            h.synchronize().unwrap();
+            let expected = expected_storage.to_cpu_vec_f32().unwrap();
+
+            let h = dev
+                .rms_norm_inplace(x.as_ref(), weight.as_ref(), 1e-5, &shape)
+                .unwrap();
+            h.synchronize().unwrap();
+            let got = x.to_cpu_vec_f32().unwrap();
+
+            assert_close(
+                &format!("rms_norm_inplace [{rows}, {row_len}]"),
+                &got,
+                &expected,
+                1e-4,
+            );
+        }
+    }
+
+    /// `matmul_with_solution` is the documented CUDA alias of `matmul`:
+    /// cuBLAS has no rocBLAS-style solution index, so the hint is ignored and
+    /// the result is identical.
+    #[test]
+    fn test_cuda_matmul_with_solution_matches_matmul() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (m, n, k) = (3usize, 5usize, 4usize);
+        let a_data = pseudo_random(0xAA, m * k);
+        let b_data = pseudo_random(0xBB, n * k);
+        let a = dev
+            .from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32)
+            .unwrap();
+        let b = dev
+            .from_cpu(&b_data, &Shape::new(vec![n, k]), DType::F32)
+            .unwrap();
+        let out_shape = Shape::new(vec![m, n]);
+
+        let (plain, h) = dev.matmul(a.as_ref(), b.as_ref(), &out_shape).unwrap();
+        h.synchronize().unwrap();
+        let (hinted, h) = dev
+            .matmul_with_solution(a.as_ref(), b.as_ref(), &out_shape, 42)
+            .unwrap();
+        h.synchronize().unwrap();
+
+        assert_eq!(
+            plain.to_cpu_vec_f32().unwrap(),
+            hinted.to_cpu_vec_f32().unwrap(),
+            "matmul_with_solution must equal matmul on CUDA"
+        );
+    }
+
+    /// Gather one packed embedding table through `embedding_packed` and compare
+    /// against the CPU dequant of the same bytes plus a row gather. Also checks
+    /// that an out-of-range token id and a non-block-aligned width are errors.
+    fn check_embedding_packed_scheme(
+        dev: &CudaDevice,
+        label: &str,
+        scheme: grim_tensor::dtype::KQuantScheme,
+        quant: fn(&[f32]) -> grim_tensor::error::Result<Vec<u8>>,
+        dequant: fn(&[u8], usize) -> grim_tensor::error::Result<Vec<f32>>,
+    ) {
+        let (rows, dim) = (3usize, 256usize);
+        let table: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32) * 0.06).sin() * 0.45)
+            .collect();
+        let packed = quant(&table).unwrap_or_else(|e| panic!("{label}: quant failed: {e}"));
+        let decoded =
+            dequant(&packed, rows * dim).unwrap_or_else(|e| panic!("{label}: cpu dequant failed: {e}"));
+
+        let weight = upload_packed(
+            dev,
+            &packed,
+            &Shape::new(vec![rows, dim]),
+            grim_tensor::dtype::Storage::KQuant(scheme),
+        );
+        let indices = [2u32, 0, 1, 2, 0];
+        let out_shape = Shape::new(vec![indices.len(), dim]);
+        let (out, h) = dev
+            .embedding_packed(weight.as_ref(), &indices, &out_shape, dim)
+            .unwrap_or_else(|e| panic!("{label}: embedding_packed failed: {e}"));
+        h.synchronize().unwrap();
+        let got = out.to_cpu_vec_f32().unwrap();
+
+        let mut want = Vec::with_capacity(indices.len() * dim);
+        for &t in &indices {
+            let start = t as usize * dim;
+            want.extend_from_slice(&decoded[start..start + dim]);
+        }
+        assert_dequant_close(&format!("embedding_packed {label}"), &got, &want);
+
+        // An out-of-range token id is rejected before it can index past the table.
+        assert!(
+            dev.embedding_packed(
+                weight.as_ref(),
+                &[rows as u32],
+                &Shape::new(vec![1, dim]),
+                dim
+            )
+            .is_err(),
+            "{label}: out-of-range token id must be rejected"
+        );
+        // A width that is not a whole number of super-blocks is rejected.
+        assert!(
+            dev.embedding_packed(
+                weight.as_ref(),
+                &[0u32],
+                &Shape::new(vec![1, dim - 1]),
+                dim - 1
+            )
+            .is_err(),
+            "{label}: non-block-aligned dim must be rejected"
+        );
+    }
+
+    /// `embedding_packed` decodes every K-quant scheme the device can
+    /// dequantize, gathering only the selected rows.
+    #[test]
+    fn test_cuda_embedding_packed_k_quant_schemes() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        use grim_tensor::dtype::KQuantScheme;
+        check_embedding_packed_scheme(
+            &dev, "q4k", KQuantScheme::Q4K,
+            grim_quant::quant_q4k, grim_quant::dequant_q4k,
+        );
+        check_embedding_packed_scheme(
+            &dev, "q5k", KQuantScheme::Q5K,
+            grim_quant::quant_q5k, grim_quant::dequant_q5k,
+        );
+        check_embedding_packed_scheme(
+            &dev, "q6k", KQuantScheme::Q6K,
+            grim_quant::quant_q6k, grim_quant::dequant_q6k,
+        );
+        check_embedding_packed_scheme(
+            &dev, "q8_0", KQuantScheme::Q80,
+            grim_quant::quant_q80, grim_quant::dequant_q80,
+        );
+    }
+
+    /// `embedding_packed` for every IQ scheme with a CUDA dequant kernel.
+    #[test]
+    fn test_cuda_embedding_packed_iq_schemes() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        use grim_tensor::dtype::KQuantScheme;
+        check_embedding_packed_scheme(
+            &dev, "iq2xxs", KQuantScheme::IQ2XXS,
+            grim_quant::quant_iq2xxs, grim_quant::dequant_iq2xxs,
+        );
+        check_embedding_packed_scheme(
+            &dev, "iq2xs", KQuantScheme::IQ2XS,
+            grim_quant::quant_iq2xs, grim_quant::dequant_iq2xs,
+        );
+        check_embedding_packed_scheme(
+            &dev, "iq2s", KQuantScheme::IQ2S,
+            grim_quant::quant_iq2s, grim_quant::dequant_iq2s,
+        );
+        check_embedding_packed_scheme(
+            &dev, "iq3xxs", KQuantScheme::IQ3XXS,
+            grim_quant::quant_iq3xxs, grim_quant::dequant_iq3xxs,
+        );
+        check_embedding_packed_scheme(
+            &dev, "iq3s", KQuantScheme::IQ3S,
+            grim_quant::quant_iq3s, grim_quant::dequant_iq3s,
+        );
+        check_embedding_packed_scheme(
+            &dev, "iq4nl", KQuantScheme::IQ4NL,
+            grim_quant::quant_iq4nl, grim_quant::dequant_iq4nl,
+        );
+        check_embedding_packed_scheme(
+            &dev, "iq4xs", KQuantScheme::IQ4XS,
+            grim_quant::quant_iq4xs, grim_quant::dequant_iq4xs,
+        );
+    }
 }

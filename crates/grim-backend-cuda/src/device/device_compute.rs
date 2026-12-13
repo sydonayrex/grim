@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
-use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
+use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage as DTypeStorage};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{
     AutogradOps, BackendStorage, CoreTensorOps, ElementwiseOps, FusionOps, MemoryOps,
@@ -281,6 +281,82 @@ impl CoreTensorOps for CudaDevice {
         self.matmul_op(a, b, out_shape, None)
     }
 
+    /// CUDA counterpart of the rocBLAS solution-index entry point. cuBLAS has
+    /// no caller-selectable solution index - its heuristics choose the kernel -
+    /// so this is an alias of [`Self::matmul`] and the hint is ignored.
+    fn matmul_with_solution(
+        &self,
+        a: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        out_shape: &Shape,
+        solution_index: i32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let _ = solution_index;
+        self.matmul_op(a, b, out_shape, None)
+    }
+
+    /// Device-side 2-D transpose `[rows, cols] -> [cols, rows]` via a tiled
+    /// shared-memory kernel, so the tensor never round-trips through the host.
+    fn transpose_2d(
+        &self,
+        x: &dyn BackendStorage,
+        rows: usize,
+        cols: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let x_storage = x
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("transpose_2d x is not CudaStorage".into()))?;
+        Self::ensure_f32_input("transpose_2d x", x_storage)?;
+        let expected = rows.checked_mul(cols).ok_or_else(|| {
+            Error::Shape("transpose_2d: rows*cols overflows usize".into())
+        })?;
+        if x_storage.shape.elem_count() != expected {
+            return Err(Error::Shape(format!(
+                "transpose_2d: storage holds {} elements, expected {rows}x{cols}",
+                x_storage.shape.elem_count()
+            )));
+        }
+        if out_shape.elem_count() != expected {
+            return Err(Error::Shape(format!(
+                "transpose_2d: out shape {:?} holds {} elements, expected {rows}x{cols}",
+                out_shape.dims(),
+                out_shape.elem_count()
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        if expected == 0 {
+            return Ok((
+                Box::new(out_storage),
+                Box::new(CudaHandle {
+                    completed: Arc::new(Mutex::new(true)),
+                }),
+            ));
+        }
+
+        let mut in_ptr = Self::dev_ptr_or_err("transpose_2d x", x_storage)?;
+        let mut out_ptr = Self::dev_ptr_or_err("transpose_2d out", &out_storage)?;
+        let mut rows_i = rows as i32;
+        let mut cols_i = cols as i32;
+        let mut args = [
+            &mut in_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut rows_i as *mut i32 as *mut c_void,
+            &mut cols_i as *mut i32 as *mut c_void,
+        ];
+        const TILE: usize = 32;
+        let handle = self.launch_kernel_config(
+            KernelId::TRANSPOSE_2D,
+            (cols.div_ceil(TILE) as u32, rows.div_ceil(TILE) as u32, 1),
+            (TILE as u32, 8, 1),
+            0,
+            &mut args,
+        )?;
+        Ok((Box::new(out_storage), handle))
+    }
+
     fn add(
         &self,
         a: &dyn BackendStorage,
@@ -423,6 +499,64 @@ impl CoreTensorOps for CudaDevice {
         Ok((Box::new(out_storage), handle))
     }
 
+    /// In-place RMSNorm: one 256-thread block per row reduces the sum of
+    /// squares in shared memory, then scales the row back over itself. No
+    /// output allocation is made - the caller reads the result from `x`.
+    fn rms_norm_inplace(
+        &self,
+        x: &dyn BackendStorage,
+        weight: &dyn BackendStorage,
+        eps: f32,
+        out: &Shape,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let x_storage = x
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rms_norm_inplace x is not CudaStorage".into()))?;
+        let w_storage = weight
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rms_norm_inplace w is not CudaStorage".into()))?;
+        Self::ensure_f32_input("rms_norm_inplace x", x_storage)?;
+        Self::ensure_f32_input("rms_norm_inplace w", w_storage)?;
+
+        let total = out.elem_count();
+        if x_storage.shape.elem_count() != total {
+            return Err(Error::Shape(format!(
+                "rms_norm_inplace: x holds {} elements, expected {total}",
+                x_storage.shape.elem_count()
+            )));
+        }
+        if total == 0 {
+            return Ok(Box::new(CudaHandle {
+                completed: Arc::new(Mutex::new(true)),
+            }));
+        }
+        let row_len = out.dims()[out.dims().len() - 1];
+        if row_len == 0 {
+            return Err(Error::Shape("rms_norm_inplace: last dim is zero".into()));
+        }
+        let rows = total / row_len;
+
+        let mut x_ptr = Self::dev_ptr_or_err("rms_norm_inplace x", x_storage)?;
+        let mut w_ptr = Self::dev_ptr_or_err("rms_norm_inplace w", w_storage)?;
+        let mut row_len_i = row_len as i32;
+        let mut eps_val = eps;
+        let mut args = [
+            &mut x_ptr as *mut *mut c_void as *mut c_void,
+            &mut w_ptr as *mut *mut c_void as *mut c_void,
+            &mut row_len_i as *mut i32 as *mut c_void,
+            &mut eps_val as *mut f32 as *mut c_void,
+        ];
+        self.launch_kernel_config(
+            KernelId::RMS_NORM_INPLACE,
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )
+    }
+
     fn softmax(
         &self,
         x: &dyn BackendStorage,
@@ -553,6 +687,187 @@ impl CoreTensorOps for CudaDevice {
             completed: Arc::new(Mutex::new(true)),
         });
         Ok((Box::new(out_storage), compute_handle))
+    }
+
+    /// Packed embedding gather: the table stays packed in VRAM and rows are
+    /// dequantized on read. A format-agnostic byte-gather compacts the selected
+    /// packed rows, then the storage's own scheme decodes them with the same
+    /// dequant kernel the dense path uses - so every scheme the device can
+    /// dequantize is supported here.
+    fn embedding_packed(
+        &self,
+        weight: &dyn BackendStorage,
+        indices: &[u32],
+        out: &Shape,
+        dim: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let weight_storage = weight
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("embedding_packed weight is not CudaStorage".into()))?;
+        let scheme = match &weight_storage.dtype.storage {
+            DTypeStorage::KQuant(s) => *s,
+            other => {
+                return Err(Error::Backend(format!(
+                    "embedding_packed: weight storage is {other:?}, expected a K-quant scheme"
+                )));
+            }
+        };
+        // (elements per super-block, bytes per super-block, dequant kernel)
+        let (qk_block, qk_block_bytes, kernel): (usize, usize, KernelId) = match scheme {
+            KQuantScheme::Q4K => (256, 144, KernelId::DEQUANT_Q4K),
+            KQuantScheme::Q80 => (32, 34, KernelId::DEQUANT_Q8_0),
+            KQuantScheme::Q5K => (256, 176, KernelId::DEQUANT_Q5K),
+            KQuantScheme::Q6K => (256, 210, KernelId::DEQUANT_Q6K),
+            KQuantScheme::IQ4NL => (32, 18, KernelId::DEQUANT_IQ4NL),
+            KQuantScheme::IQ4XS => (256, 136, KernelId::DEQUANT_IQ4XS),
+            KQuantScheme::IQ3XXS => (256, 98, KernelId::DEQUANT_IQ3XXS),
+            KQuantScheme::IQ3S => (256, 110, KernelId::DEQUANT_IQ3S),
+            KQuantScheme::IQ2XXS => (256, 66, KernelId::DEQUANT_IQ2XXS),
+            KQuantScheme::IQ2XS => (256, 74, KernelId::DEQUANT_IQ2XS),
+            KQuantScheme::IQ2S => (256, 82, KernelId::DEQUANT_IQ2S),
+            other => {
+                return Err(Error::Unimplemented(format!(
+                    "embedding_packed: no on-device gather for {other:?}"
+                )));
+            }
+        };
+
+        let out_dims = out.dims();
+        if out_dims.len() != 2 {
+            return Err(Error::Shape("embedding_packed: out must be [n, dim]".into()));
+        }
+        if out_dims[1] != dim {
+            return Err(Error::Shape(format!(
+                "embedding_packed: out width {} != dim {dim}",
+                out_dims[1]
+            )));
+        }
+        if out_dims[0] != indices.len() {
+            return Err(Error::Shape(format!(
+                "embedding_packed: indices len {} != out leading dim {}",
+                indices.len(),
+                out_dims[0]
+            )));
+        }
+        // Every row must be a whole number of super-blocks so the row byte
+        // stride is exact; reject rather than read misaligned bytes.
+        if dim == 0 || dim % qk_block != 0 {
+            return Err(Error::Shape(format!(
+                "embedding_packed: dim {dim} must be a non-zero multiple of the \
+                 super-block size {qk_block} for {scheme:?}"
+            )));
+        }
+
+        // Packed byte length; the table may be shaped [vocab, dim] or [bytes].
+        let packed_bytes = if weight_storage.shape.dims().len() == 1 {
+            weight_storage.shape.dims()[0]
+        } else {
+            (weight_storage.shape.elem_count() / qk_block) * qk_block_bytes
+        };
+        let row_bytes = (dim / qk_block) * qk_block_bytes;
+        if packed_bytes == 0 || packed_bytes % row_bytes != 0 {
+            return Err(Error::Shape(format!(
+                "embedding_packed: packed table of {packed_bytes} B is not a whole \
+                 number of {row_bytes}-B rows"
+            )));
+        }
+        if packed_bytes > weight_storage.bytes {
+            return Err(Error::Shape(format!(
+                "embedding_packed: shape describes {packed_bytes} packed bytes but \
+                 the storage holds only {}",
+                weight_storage.bytes
+            )));
+        }
+        let rows = packed_bytes / row_bytes;
+        if let Some(bad) = indices.iter().find(|&&t| t as usize >= rows) {
+            return Err(Error::Backend(format!(
+                "embedding_packed: token id {bad} is out of range for a {rows}-row table"
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(out, DType::F32, self.ordinal)?;
+        if indices.is_empty() {
+            return Ok((
+                Box::new(out_storage),
+                Box::new(CudaHandle {
+                    completed: Arc::new(Mutex::new(true)),
+                }),
+            ));
+        }
+
+        let n = indices.len();
+        let row_blocks = dim / qk_block;
+        let n_blocks = n * row_blocks;
+        let gathered_bytes = n * row_bytes;
+        let gathered = CudaStorage::alloc_gpu_bytes(
+            &Shape::new(vec![n * dim]),
+            weight_storage.dtype.clone(),
+            gathered_bytes,
+            self.ordinal,
+        )?;
+
+        // Upload indices, run the byte-gather and the dequant, then release the
+        // staging buffers. Error paths free before returning.
+        let mut dev_indices_ptr: *mut c_void = std::ptr::null_mut();
+        let size_indices = n * 4;
+        unsafe {
+            let res = cudaMalloc(&mut dev_indices_ptr, size_indices);
+            if res != cudaSuccess {
+                return Err(Error::Backend(format!(
+                    "cudaMalloc for indices failed: {res}"
+                )));
+            }
+            let res = cudaMemcpy(
+                dev_indices_ptr,
+                indices.as_ptr() as *const c_void,
+                size_indices,
+                cudaMemcpyHostToDevice,
+            );
+            if res != cudaSuccess {
+                let _ = cudaFree(dev_indices_ptr);
+                return Err(Error::Backend(format!(
+                    "cudaMemcpy for indices failed: {res}"
+                )));
+            }
+        }
+
+        let launched = (|| -> Result<Box<dyn ComputeHandle>> {
+            let mut packed_ptr = Self::dev_ptr_or_err("embedding_packed weight", weight_storage)?;
+            let mut indices_ptr = dev_indices_ptr;
+            let mut gathered_ptr = Self::dev_ptr_or_err("embedding_packed gathered", &gathered)?;
+            let mut row_bytes_i = row_bytes as i32;
+            let mut gathered_bytes_i = gathered_bytes as i32;
+            let mut gather_args = [
+                &mut packed_ptr as *mut *mut c_void as *mut c_void,
+                &mut indices_ptr as *mut *mut c_void as *mut c_void,
+                &mut gathered_ptr as *mut *mut c_void as *mut c_void,
+                &mut row_bytes_i as *mut i32 as *mut c_void,
+                &mut gathered_bytes_i as *mut i32 as *mut c_void,
+            ];
+            self.launch_rank1_kernel(
+                KernelId::GATHER_ROWS_BYTES,
+                &mut gather_args,
+                gathered_bytes,
+            )?;
+
+            let out_ptr = Self::dev_ptr_or_err("embedding_packed out", &out_storage)?;
+            self.launch_dequant_generic(
+                kernel,
+                gathered_ptr as *const c_void,
+                out_ptr,
+                n_blocks,
+                qk_block,
+            )
+        })();
+
+        // Both staging buffers are read by the kernels, so wait before freeing.
+        unsafe {
+            let _ = cudaDeviceSynchronize();
+            let _ = cudaFree(dev_indices_ptr);
+        }
+        let handle = launched?;
+        Ok((Box::new(out_storage), handle))
     }
 
     fn from_cpu(
