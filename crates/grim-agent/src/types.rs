@@ -69,6 +69,19 @@ pub enum StopReason {
     Cancelled,
 }
 
+impl StopReason {
+    /// Stable wire name (matches the ACP schema).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StopReason::EndTurn => "end_turn",
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::MaxTurnRequests => "max_turn_requests",
+            StopReason::Refusal => "refusal",
+            StopReason::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// Average accepted tokens per step. Returns `None` when there were no steps.
 pub fn acceptance_rate(accepted: usize, steps: usize) -> Option<f64> {
     if steps == 0 {

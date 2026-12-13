@@ -36,6 +36,7 @@ pub mod distill;
 pub mod distill_fm;
 pub mod doctor;
 pub mod acp;
+pub mod agent_cmd;
 pub mod echo;
 pub mod eval;
 pub mod multimodal;
@@ -301,6 +302,38 @@ enum Commands {
     /// Headless ACP (Agent Client Protocol) agent over stdio, for GUI orchestrators.
     Acp {
         /// Name or path of the model (optional; loaded on startup when given).
+        model: Option<String>,
+        /// Sampling temperature (0 = greedy).
+        #[arg(long, default_value = "0.7")]
+        temperature: f32,
+        /// Top-p (nucleus) sampling threshold.
+        #[arg(long, default_value = "0.9")]
+        top_p: f32,
+        /// Top-k sampling limit (0 = disabled).
+        #[arg(long, default_value = "40")]
+        top_k: u32,
+        /// Maximum tokens per turn.
+        #[arg(long, default_value = "512")]
+        max_tokens: usize,
+        /// RNG seed (0 = random).
+        #[arg(long, default_value = "0")]
+        seed: u64,
+        /// Repetition penalty (1.0 = disabled). Default 1.10 matches Ollama.
+        #[arg(long, default_value = "1.1")]
+        repeat_penalty: f32,
+    },
+    /// One headless agent turn with tools (prompt in, answer out).
+    Agent {
+        /// The prompt.
+        #[arg(short = 'p', long = "print")]
+        prompt: String,
+        /// Project directory for the tool sandbox (default: current directory).
+        #[arg(long)]
+        project: Option<String>,
+        /// Emit one JSON object instead of plain text.
+        #[arg(long)]
+        json: bool,
+        /// Name or path of the model.
         model: Option<String>,
         /// Sampling temperature (0 = greedy).
         #[arg(long, default_value = "0.7")]
@@ -1140,12 +1173,20 @@ fn gcn_to_rocml_profile_str(gcn: &str) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Task 8.2: initialize structured logging with EnvFilter
+    let cli = Cli::parse();
+    // Task 8.2: initialize structured logging with EnvFilter. Machine-readable
+    // agent output owns stdout, so its logs go to stderr instead.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    if matches!(&cli.command, Commands::Agent { json: true, .. }) {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
 
-    let cli = Cli::parse();
     match cli.command {
         Commands::Serve {
             model,
@@ -1478,6 +1519,39 @@ async fn main() -> Result<()> {
                     approval_timeout_ms: 300_000,
                 },
             )?;
+        }
+        Commands::Agent {
+            prompt,
+            project,
+            json,
+            model,
+            temperature,
+            top_p,
+            top_k,
+            max_tokens,
+            seed,
+            repeat_penalty,
+        } => {
+            let code = agent_cmd::run_agent(
+                &prompt,
+                project.as_deref(),
+                json,
+                model.as_deref(),
+                grim_agent::runtime::AgentConfig {
+                    temperature,
+                    top_p,
+                    top_k,
+                    max_tokens,
+                    seed,
+                    repeat_penalty,
+                    sandbox_root: None,
+                    max_iters: 10,
+                    approval_timeout_ms: 300_000,
+                },
+            )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Commands::Run {
             model,
