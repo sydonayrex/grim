@@ -180,7 +180,7 @@ impl SessionT for FakeSession {
 struct FakeTarget {
     cfg: FakeConfig,
     dev: Device,
-    queue: Mutex<VecDeque<Tensor>>,
+    queue: Mutex<VecDeque<CoreResult<Tensor>>>,
     recurrent: bool,
     vocab: usize,
 }
@@ -214,8 +214,8 @@ impl CausalLm for FakeTarget {
         _pos: &Tensor,
         _adapters: &[AdapterHandle],
     ) -> CoreResult<Tensor> {
-        if let Some(t) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
-            return Ok(t);
+        if let Some(r) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+            return r;
         }
         Ok(row(&vec![0.0; self.vocab]))
     }
@@ -310,7 +310,7 @@ fn wrapper() -> SpeculativeCausalLm {
 /// Wrapper whose target returns `logits` in call order and whose MTP drafts
 /// `draft` once; `recurrent` selects the recurrent KV reject path.
 fn wrapper_scripted(
-    logits: Vec<Tensor>,
+    logits: Vec<CoreResult<Tensor>>,
     draft: DraftBlock,
     recurrent: bool,
 ) -> SpeculativeCausalLm {
@@ -575,7 +575,7 @@ fn kv_ops_for(verify_rows: &[&[f32]], recurrent: bool) -> Vec<String> {
     let mut sess = FakeSession::with_kv(log.clone());
     // Greedy: the accept chain is exact, so the KV contract is deterministic.
     sess.greedy = true;
-    let w = wrapper_scripted(vec![base, win], draft, recurrent);
+    let w = wrapper_scripted(vec![Ok(base), Ok(win)], draft, recurrent);
     let ids = row(&[3.0]);
     let pos = row(&[0.0]);
     // Call 1 drafts and parks the block; call 2 runs the verify window. The
@@ -626,4 +626,40 @@ fn kv_ops_recurrent_reject_rolls_back() {
     // Recurrent state: a reject must roll the KV back to the pre-window length.
     let ops = kv_ops_for(&[&hit(7), &hit(7), &hit(1)], true);
     assert_eq!(ops, vec!["tentative_append(2)", "rollback_to(0)"], "recurrent reject must roll back");
+}
+
+#[test]
+fn kv_ops_forward_error_rolls_back_the_window() {
+    let vocab = 8usize;
+    let draft = DraftBlock {
+        tokens: vec![5, 6],
+        base_logits: rows(&[&vec![0.0f32; vocab], &vec![0.0f32; vocab]]),
+        confidence: vec![1.0, 1.0],
+        point_mass: true,
+    };
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut sess = FakeSession::with_kv(log.clone());
+    sess.greedy = true;
+    // Base forward succeeds; the verify forward fails.
+    let w = wrapper_scripted(
+        vec![
+            Ok(row(&vec![0.0f32; vocab])),
+            Err(grim_core::error::Error::Backend("scripted forward failure".into())),
+        ],
+        draft,
+        false,
+    );
+    let ids = row(&[3.0]);
+    let pos = row(&[0.0]);
+    w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
+    sess.advance_pos(1);
+    let pos2 = row(&[1.0]);
+    let err = w.decode_one(&mut sess, &ids, &pos2, 0.0, 0, &[]);
+    assert!(err.is_err(), "the scripted verify forward must fail");
+    let ops = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        ops,
+        vec!["tentative_append(2)", "rollback_to(0)"],
+        "a failed verify forward must roll the tentative window back"
+    );
 }
