@@ -123,6 +123,11 @@ impl TrainableParam {
         Ok(())
     }
 
+    /// Replace the gradient buffer (used by gradient transforms such as OmniGrad).
+    pub fn set_grad(&mut self, grad: Tensor) {
+        self.grad = grad;
+    }
+
     /// Whether this parameter is frozen (tracked but not updated).
     pub fn is_frozen(&self) -> bool {
         self.frozen
@@ -144,11 +149,197 @@ impl TrainableParam {
     }
 }
 
+/// Which kind of auxiliary parameter an [`AuxParamId`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuxKind {
+    /// DoRA per-output-channel magnitude `m`.
+    Magnitude,
+    /// Scythe1/SoulEater basis matrices.
+    U,
+    V,
+    Sigma,
+}
+
+/// Identifies a trainable parameter that is NOT a LoRA A/B matrix (DoRA
+/// magnitude, Scythe1 basis, ...). Kept in a separate namespace so A/B
+/// `ParamId`s, optimizers and existing sidecars are untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AuxParamId {
+    pub layer_idx: usize,
+    pub point: LoRAInjectionPoint,
+    pub kind: AuxKind,
+}
+
+impl AuxParamId {
+    pub fn new(layer_idx: usize, point: LoRAInjectionPoint, kind: AuxKind) -> Self {
+        Self {
+            layer_idx,
+            point,
+            kind,
+        }
+    }
+
+    /// Stable blob name in the `.grim.train` sidecar (distinct from the
+    /// `param_*` slots, so old sidecars keep loading unchanged). The `v1`
+    /// prefix versions the auxiliary section.
+    pub fn slot(&self) -> String {
+        format!(
+            "aux_v1_{}_{}_{:?}",
+            self.layer_idx,
+            crate::adamw::point_suffix(self.point),
+            self.kind
+        )
+    }
+}
+
+/// One auxiliary trainable tensor: live value, gradient accumulator and Adam
+/// moments. Mirrors `TrainableParam`, keyed by [`AuxParamId`].
+#[derive(Debug, Clone)]
+pub struct TrainableAuxParam {
+    pub id: AuxParamId,
+    pub data: Tensor,
+    pub grad: Tensor,
+    pub m: Tensor,
+    pub v: Tensor,
+}
+
+impl TrainableAuxParam {
+    pub fn new(id: AuxParamId, data: Tensor) -> Result<Self> {
+        let grad = zeros_like(&data)?;
+        let m = zeros_like(&data)?;
+        let v = zeros_like(&data)?;
+        Ok(Self {
+            id,
+            data,
+            grad,
+            m,
+            v,
+        })
+    }
+
+    /// Accumulate `grad` into the gradient buffer (`grad += g`).
+    /// Host round-trip: aux tensors may live on a different device than the
+    /// activation gradient (e.g. CPU magnitude with ROCm activations).
+    pub fn accumulate_grad(&mut self, grad: &Tensor) -> Result<()> {
+        let acc = self.grad.to_vec_f32()?;
+        let g = grad.to_vec_f32()?;
+        let sum: Vec<f32> = acc.iter().zip(g.iter()).map(|(a, b)| a + b).collect();
+        self.grad = grim_backend_cpu::cpu_tensor(sum, self.grad.shape().clone());
+        Ok(())
+    }
+
+    pub fn zero_grad(&mut self) -> Result<()> {
+        self.grad = zeros_like(&self.data)?;
+        Ok(())
+    }
+
+    /// Replace the gradient buffer (used by gradient transforms such as OmniGrad).
+    pub fn set_grad(&mut self, grad: Tensor) {
+        self.grad = grad;
+    }
+}
+
+/// Separate registry for non-A/B parameters (see [`AuxParamId`]). Keeping it
+/// apart means LoRA A/B ids, optimizers and existing sidecars are untouched.
+#[derive(Debug, Clone, Default)]
+pub struct AuxParams {
+    params: HashMap<AuxParamId, TrainableAuxParam>,
+}
+
+impl AuxParams {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, param: TrainableAuxParam) {
+        self.params.insert(param.id, param);
+    }
+
+    pub fn get(&self, id: AuxParamId) -> Option<&TrainableAuxParam> {
+        self.params.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: AuxParamId) -> Option<&mut TrainableAuxParam> {
+        self.params.get_mut(&id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&AuxParamId, &TrainableAuxParam)> {
+        self.params.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&AuxParamId, &mut TrainableAuxParam)> {
+        self.params.iter_mut()
+    }
+
+    pub fn len(&self) -> usize {
+        self.params.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.params.is_empty()
+    }
+
+    pub fn zero_all_grads(&mut self) -> Result<()> {
+        for param in self.params.values_mut() {
+            param.zero_grad()?;
+        }
+        Ok(())
+    }
+
+    /// Append every aux tensor to a `TrainState` under its versioned
+    /// `aux_v1_*` slot. A/B blobs are untouched.
+    pub fn save_to_train_state(&self, state: &mut grim_format::train::TrainState) {
+        for (id, p) in self.params.iter() {
+            if let Ok(data) = p.data.to_vec_f32() {
+                let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                state.add_blob(id.slot(), p.data.shape().dims().to_vec(), bytes);
+            }
+        }
+    }
+
+    /// Restore `data` from the aux section. Missing slots are left as-is, so an
+    /// older sidecar without an aux section still loads.
+    pub fn load_from_train_state(
+        &mut self,
+        state: &grim_format::train::TrainState,
+    ) -> Result<()> {
+        for (id, p) in self.params.iter_mut() {
+            let Some(blob) = state.blobs.get(&id.slot()) else {
+                continue;
+            };
+            if blob.data.len() % 4 != 0 {
+                return Err(grim_tensor::error::Error::Backend(format!(
+                    "aux slot {} has a non-f32 payload",
+                    id.slot()
+                )));
+            }
+            let data: Vec<f32> = blob
+                .data
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let dev = crate::pick_device_for_tensor(&p.data);
+            let storage = dev.from_cpu(&data, p.data.shape(), grim_tensor::DType::F32)?;
+            p.data = Tensor::new(
+                std::sync::Arc::from(storage),
+                p.data.shape().clone(),
+                grim_tensor::DType::F32,
+                p.data.provenance().clone(),
+                p.data.device().clone(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Registry of all trainable parameters in the model — the full set of
 /// gradient accumulation buffers for `A`/`B` per adapter, per layer.
 #[derive(Debug, Clone, Default)]
 pub struct TrainableParams {
     params: HashMap<ParamId, TrainableParam>,
+    /// Non-A/B parameters (DoRA magnitude, ...) in their own namespace, so
+    /// backward and the optimizer can reach them without touching A/B ids.
+    pub aux: AuxParams,
 }
 
 impl TrainableParams {
@@ -277,7 +468,15 @@ impl TrainableParams {
         // we have >1 GPU, reduce gradients on-device via ncclAllReduce to avoid the D2H round-trip.
         if let Some(rccl_handle) = rccl {
             if num_gpus > 1 {
-                for param in self.params.values_mut() {
+                // HashMaps have no order: every rank must issue the collectives in the
+                // SAME sequence or RCCL mismatches/deadlocks. Sort by the stable slot name.
+                let mut ids: Vec<crate::param::ParamId> = self.params.keys().copied().collect();
+                ids.sort_by_key(|id| crate::adamw::weight_slot(id));
+                for id in ids {
+                    let param = self
+                        .params
+                        .get_mut(&id)
+                        .expect("id came from self.params.keys()");
                     let dev_ptr = param.grad.storage().device_ptr();
                     let count = param.grad.shape().elem_count();
 
@@ -658,5 +857,53 @@ mod tests {
             params.get(pid).unwrap().grad().to_vec_f32().unwrap(),
             vec![1.0, 2.0]
         );
+    }
+
+    #[test]
+    fn aux_params_round_trip_through_train_state() {
+        let id = AuxParamId::new(0, LoRAInjectionPoint::QProj, AuxKind::Magnitude);
+        let mut aux = AuxParams::new();
+        aux.insert(TrainableAuxParam::new(id, tensor(vec![1.0, -2.0], vec![2])).unwrap());
+
+        let mut state = grim_format::train::TrainState {
+            step: 3,
+            fp_format: grim_format::train::TrainFpFormat::Fp32,
+            dtypes: Default::default(),
+            blobs: Default::default(),
+        };
+        aux.save_to_train_state(&mut state);
+        assert!(state.blobs.contains_key(&id.slot()), "aux slot written");
+
+        // A fresh registry with different data restores the saved values.
+        let mut restored = AuxParams::new();
+        restored.insert(TrainableAuxParam::new(id, tensor(vec![0.0, 0.0], vec![2])).unwrap());
+        restored.load_from_train_state(&state).unwrap();
+        assert_eq!(
+            restored.get(id).unwrap().data.to_vec_f32().unwrap(),
+            vec![1.0, -2.0]
+        );
+    }
+
+    #[test]
+    fn aux_params_get_an_adamw_step() {
+        use crate::adamw::{AdamW, AdamWConfig};
+
+        let id = AuxParamId::new(0, LoRAInjectionPoint::QProj, AuxKind::Magnitude);
+        let mut aux = AuxParams::new();
+        aux.insert(TrainableAuxParam::new(id, tensor(vec![1.0], vec![1])).unwrap());
+        aux.get_mut(id)
+            .unwrap()
+            .accumulate_grad(&tensor(vec![0.5], vec![1]))
+            .unwrap();
+
+        let mut opt = AdamW::new(AdamWConfig {
+            lr: 0.1,
+            weight_decay: 0.0,
+            ..AdamWConfig::default()
+        });
+        opt.step_aux(&mut aux).unwrap();
+
+        let moved = aux.get(id).unwrap().data.to_vec_f32().unwrap()[0];
+        assert!(moved < 1.0, "must move against the gradient, got {moved}");
     }
 }

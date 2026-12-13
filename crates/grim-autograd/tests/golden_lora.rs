@@ -63,6 +63,7 @@ fn test_apply_and_record_lora_golden_mutation_resistant() {
         base_id,
         x.clone(),
         x_id,
+        None,
     )
     .expect("apply_and_record_lora failed");
 

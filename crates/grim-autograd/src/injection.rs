@@ -166,6 +166,10 @@ pub struct LoRAInjectionConfig {
     pub enabled: bool,
     pub use_dora: bool,
     pub use_rs_lora: bool,
+    /// LoftQ: initialize A/B from the quantize-then-SVD alternating scheme.
+    pub use_loftq: bool,
+    /// Scythe1: use the U/V/Sigma structural adapter instead of A/B.
+    pub use_scythe: bool,
     /// PiSSA: initialize A/B via truncated SVD of the base weight (principal
     /// singular components) instead of Kaiming-style random init.
     pub use_pissa: bool,
@@ -213,6 +217,8 @@ impl LoRAInjectionConfig {
             enabled: true,
             use_dora: false,
             use_rs_lora: false,
+            use_loftq: false,
+            use_scythe: false,
             use_pissa: false,
             use_olora: false,
             olora_lambda: 0.0,
@@ -290,6 +296,35 @@ impl LoRAInjectionRegistry {
 
     /// Build the standard 7-point-per-layer QLoRA registry, propagating
     /// the PiSSA / OLoRA / SPECTRAL-QLORA adapter flags to every injection config.
+    /// Enable/disable Rank-Stabilized LoRA scaling (`alpha / sqrt(r)`) on every
+    /// adapter. The tape records `scale()`, so forward and backward both follow.
+    pub fn set_rs_lora(&mut self, enabled: bool) {
+        for cfg in self.configs.values_mut() {
+            cfg.use_rs_lora = enabled;
+        }
+    }
+
+    /// Enable/disable LoftQ initialization on every adapter.
+    pub fn set_loftq(&mut self, enabled: bool) {
+        for cfg in self.configs.values_mut() {
+            cfg.use_loftq = enabled;
+        }
+    }
+
+    /// Enable/disable DoRA (weight-decomposed) forward on every adapter.
+    pub fn set_dora(&mut self, enabled: bool) {
+        for cfg in self.configs.values_mut() {
+            cfg.use_dora = enabled;
+        }
+    }
+
+    /// Enable/disable the Scythe1 U/V/Sigma structural adapter.
+    pub fn set_scythe(&mut self, enabled: bool) {
+        for cfg in self.configs.values_mut() {
+            cfg.use_scythe = enabled;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn standard_qlora_with_flags(
         num_layers: usize,
@@ -369,6 +404,42 @@ impl LoRAInjectionRegistry {
     }
 }
 
+/// How LoRA A/B are initialized. One explicit strategy replaces the if-chain
+/// on per-config flags, so forward-side init has a single source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InitStrategy {
+    /// Kaiming-style A, zero B.
+    #[default]
+    Standard,
+    /// Principal singular components of the base weight.
+    PiSSA,
+    /// Alternating quantize/SVD init (LoftQ).
+    LoftQ,
+    /// Well-conditioned seed + Newton-Schulz orthogonalization.
+    Spectral,
+}
+
+impl InitStrategy {
+    /// Derive the strategy from the per-adapter flags. LoftQ wins over
+    /// Spectral, which wins over PiSSA.
+    pub fn from_configs(reg: &LoRAInjectionRegistry) -> Self {
+        if reg.configs.values().any(|c| c.use_loftq) {
+            Self::LoftQ
+        } else if reg.configs.values().any(|c| c.use_spectral_qlora) {
+            Self::Spectral
+        } else if reg.configs.values().any(|c| c.use_pissa) {
+            Self::PiSSA
+        } else {
+            Self::Standard
+        }
+    }
+
+    /// Whether this strategy consumes base weights.
+    pub fn needs_base_weights(self) -> bool {
+        matches!(self, Self::PiSSA | Self::LoftQ)
+    }
+}
+
 /// LoftQ (Low-Rank Transfer Quantization) initialization.
 /// Minimizes initialization error ||W0 - (Q(W0 - BA) + BA)||_F via alternating SVD quantization.
 pub fn loftq_initialize(
@@ -391,7 +462,7 @@ pub fn loftq_initialize(
     let mut b_vec = vec![0.0f32; rows * rank];
 
     // Copy base weights to work with
-    let mut w_current = w_base.to_vec();
+    let w_current = w_base.to_vec();
 
     // Helper: simple Q8_0 quantization (scale + 8-bit symmetric)
     let quantize_q80 = |data: &[f32]| -> (Vec<u8>, f32) {
@@ -472,8 +543,8 @@ pub fn loftq_initialize(
             }
         }
 
-        // Update W_current for next iteration (use quantized residual)
-        w_current[..rows * cols].copy_from_slice(&q_dequant[..rows * cols]);
+        // NOTE: w_current deliberately stays W0. Overwriting it with the quantized
+        // residual made every later iteration solve against the wrong matrix.
     }
 
     // Final quantized base: Q = W0 - B @ A

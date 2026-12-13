@@ -522,6 +522,16 @@ impl Optimizer {
         }
     }
 
+    pub fn step_aux(&mut self, aux: &mut crate::param::AuxParams) -> Result<()> {
+        match self {
+            Optimizer::AdamW(o) => o.step_aux(aux),
+            other => Err(Error::Unimplemented(format!(
+                "auxiliary parameters are not supported by optimizer '{}' yet",
+                other.kind()
+            ))),
+        }
+    }
+
     /// Update a single parameter using the configured optimizer (LOMO streaming step).
     pub fn step_param(
         &mut self,
@@ -689,6 +699,49 @@ impl AdamW {
             v: HashMap::new(),
             param_steps: HashMap::new(),
         }
+    }
+
+    /// AdamW update over auxiliary (non-A/B) parameters, using this
+    /// optimizer's config and global step.
+    pub fn step_aux(&mut self, aux: &mut crate::param::AuxParams) -> Result<()> {
+        // Does NOT bump the step counter: callers run this right after `step`
+        // so aux params share the same bias-correction index.
+        let t = self.step_count.max(1) as i32;
+        self.step_aux_at(aux, t)
+    }
+
+    fn step_aux_at(&mut self, aux: &mut crate::param::AuxParams, t: i32) -> Result<()> {
+        let cfg = self.config.clone();
+        let bias1 = 1.0 - cfg.beta1.powi(t);
+        let bias2 = 1.0 - cfg.beta2.powi(t);
+        for (_, p) in aux.iter_mut() {
+            let g = p.grad.to_vec_f32()?;
+            let mut d = p.data.to_vec_f32()?;
+            let mut m = p.m.to_vec_f32()?;
+            let mut v = p.v.to_vec_f32()?;
+            for i in 0..d.len() {
+                m[i] = cfg.beta1 * m[i] + (1.0 - cfg.beta1) * g[i];
+                v[i] = cfg.beta2 * v[i] + (1.0 - cfg.beta2) * g[i] * g[i];
+                let mh = m[i] / bias1;
+                let vh = v[i] / bias2;
+                d[i] -= cfg.lr * (mh / (vh.sqrt() + cfg.eps) + cfg.weight_decay * d[i]);
+            }
+            let dev = crate::pick_device_for_tensor(&p.data);
+            let rebuild = |values: &[f32], like: &Tensor| -> Result<Tensor> {
+                let storage = dev.from_cpu(values, like.shape(), grim_tensor::DType::F32)?;
+                Ok(Tensor::new(
+                    std::sync::Arc::from(storage),
+                    like.shape().clone(),
+                    grim_tensor::DType::F32,
+                    like.provenance().clone(),
+                    like.device().clone(),
+                ))
+            };
+            p.data = rebuild(&d, &p.data.clone())?;
+            p.m = rebuild(&m, &p.m.clone())?;
+            p.v = rebuild(&v, &p.v.clone())?;
+        }
+        Ok(())
     }
 
     /// Perform one device-resident optimization step over all parameters in `params`.

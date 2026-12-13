@@ -159,10 +159,11 @@ impl AutogradRegistry {
                     (default_a.clone(), zero_b.clone())
                 };
 
-                // PiSSA: initialize A/B from the base weight's principal singular components.
-                // The base weight is [out, in] = [b_rows, a_cols]; pissa returns a = [rank, in],.
-                let (a_data, b_data) = if config.use_pissa {
-                    match base_weights
+                // Adapter initialization is dispatched by one explicit strategy
+                // instead of an if-chain on per-config flags.
+                let strategy = crate::injection::InitStrategy::from_configs(&injection_registry);
+                let (a_data, b_data) = match strategy {
+                    crate::injection::InitStrategy::PiSSA => match base_weights
                         .and_then(|m| m.get(&(config.layer_idx, config.injection_point)))
                     {
                         Some(w) => {
@@ -170,22 +171,24 @@ impl AutogradRegistry {
                                 crate::injection::pissa_initialize(w, b_rows, a_cols, config.rank)?;
                             (a, b)
                         }
-                        // No base weight yet (pre-WI-T8 worker): fall back to the well-conditioned spectral
-                        // seed (if SpectralQLoRA) or the default Kaiming A / zero B otherwise.
-                        None => {
-                            if config.use_spectral_qlora {
-                                (spectral_a, spectral_b)
-                            } else {
-                                (default_a, zero_b)
-                            }
+                        // No base weight supplied: fall back to the default seed.
+                        None => (default_a, zero_b),
+                    },
+                    // LoftQ: alternating quantize/SVD initialization from the base weight.
+                    crate::injection::InitStrategy::LoftQ => match base_weights
+                        .and_then(|m| m.get(&(config.layer_idx, config.injection_point)))
+                    {
+                        Some(w) => {
+                            let (_q, a, b) = crate::injection::loftq_initialize(
+                                w, b_rows, a_cols, config.rank, 0,
+                            )?;
+                            (a, b)
                         }
-                    }
-                } else if config.use_spectral_qlora {
-                    // SpectralQLoRA: start from the well-conditioned 2D-dependent
-                    // seed so Newton-Schulz has a full-rank matrix to orthogonalize.
-                    (spectral_a, spectral_b)
-                } else {
-                    (default_a, zero_b)
+                        None => (default_a, zero_b),
+                    },
+                    // SpectralQLoRA: well-conditioned seed for Newton-Schulz.
+                    crate::injection::InitStrategy::Spectral => (spectral_a, spectral_b),
+                    crate::injection::InitStrategy::Standard => (default_a, zero_b),
                 };
 
                 // SPECTRAL-QLORA: orthogonal adapter initialization.
@@ -255,6 +258,42 @@ impl AutogradRegistry {
 
                 let param_a = TrainableParam::new(config.param_id_a(), a_tensor)?;
                 let param_b = TrainableParam::new(config.param_id_b(), b_tensor)?;
+                if config.use_dora {
+                    // DoRA magnitude m[out], initialized to 1 so the initial output
+                    // is m * normalize(W0 + BA) x.
+                    let m_id = crate::param::AuxParamId::new(
+                        config.layer_idx,
+                        config.injection_point,
+                        crate::param::AuxKind::Magnitude,
+                    );
+                    let m_data = cpu_tensor(vec![1.0f32; b_rows], Shape::new(vec![b_rows]));
+                    params
+                        .aux
+                        .insert(crate::param::TrainableAuxParam::new(m_id, m_data)?);
+                }
+                if config.use_scythe {
+                    // U/V/Sigma structural adapter; the scale is applied in the forward.
+                    let adapter = crate::soul_eater::SoulEaterAdapter::new(
+                        b_rows,
+                        a_cols,
+                        config.rank,
+                        config.alpha,
+                    )?;
+                    for (kind, data) in [
+                        (crate::param::AuxKind::U, adapter.u),
+                        (crate::param::AuxKind::V, adapter.v),
+                        (crate::param::AuxKind::Sigma, adapter.sigma),
+                    ] {
+                        let id = crate::param::AuxParamId::new(
+                            config.layer_idx,
+                            config.injection_point,
+                            kind,
+                        );
+                        params
+                            .aux
+                            .insert(crate::param::TrainableAuxParam::new(id, data)?);
+                    }
+                }
 
                 params.insert(param_a);
                 params.insert(param_b);

@@ -74,10 +74,26 @@ pub enum TapeMetadata {
     Scale { factor: f32 },
     /// LoRA fused op — both A and B are trainable.
     LoRAApply {
-        alpha: f32,
+        /// The EFFECTIVE scale applied by the forward (`cfg.scale()`), used
+        /// verbatim by backward so the two cannot disagree (RsLoRA etc.).
+        scale: f32,
         rank: usize,
         a: ParamId,
         b: ParamId,
+    },
+    /// DoRA fused op: `y = m * normalize(W0 + scale * B A) @ x^T`.
+    DoRAApply {
+        scale: f32,
+        a: ParamId,
+        b: ParamId,
+        m: crate::param::AuxParamId,
+    },
+    /// Scythe1 fused op: `y = scale * ((x V) * Sigma) U^T`.
+    ScytheApply {
+        scale: f32,
+        u: crate::param::AuxParamId,
+        v: crate::param::AuxParamId,
+        sigma: crate::param::AuxParamId,
     },
     /// SwiGLU activation: `output = silu(gate) * up`.
     SiluMul,
@@ -306,7 +322,7 @@ impl Tape {
         a: TensorId,
         b: TensorId,
         output: Tensor,
-        alpha: f32,
+        scale: f32,
         rank: usize,
         a_param: ParamId,
         b_param: ParamId,
@@ -320,10 +336,74 @@ impl Tape {
             // accumulated by backward() and the registry picks them up.
             param_id: Some(a_param),
             metadata: TapeMetadata::LoRAApply {
-                alpha,
+                scale,
                 rank,
                 a: a_param,
                 b: b_param,
+            },
+            segment_idx: self.current_segment,
+            is_checkpoint: false,
+        });
+        out_id
+    }
+
+    /// Record a DoRA application. Inputs are `[x, a, b, m, w_base]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dora_apply(
+        &mut self,
+        x: TensorId,
+        a: TensorId,
+        b: TensorId,
+        m: TensorId,
+        w_base: TensorId,
+        output: Tensor,
+        scale: f32,
+        a_param: ParamId,
+        b_param: ParamId,
+        m_aux: crate::param::AuxParamId,
+    ) -> TensorId {
+        let out_id = self.register(output);
+        self.entries.push(TapeEntry {
+            kind: TapeKind::LoRAApply,
+            inputs: vec![x, a, b, m, w_base],
+            output: out_id,
+            param_id: Some(a_param),
+            metadata: TapeMetadata::DoRAApply {
+                scale,
+                a: a_param,
+                b: b_param,
+                m: m_aux,
+            },
+            segment_idx: self.current_segment,
+            is_checkpoint: false,
+        });
+        out_id
+    }
+
+    /// Record a Scythe1 (SoulEater U/V/Sigma) application. Inputs are `[x, u, v, sigma]`.
+    pub fn record_scythe_apply(
+        &mut self,
+        x: TensorId,
+        u: TensorId,
+        v: TensorId,
+        sigma: TensorId,
+        output: Tensor,
+        scale: f32,
+        u_aux: crate::param::AuxParamId,
+        v_aux: crate::param::AuxParamId,
+        s_aux: crate::param::AuxParamId,
+    ) -> TensorId {
+        let out_id = self.register(output);
+        self.entries.push(TapeEntry {
+            kind: TapeKind::LoRAApply,
+            inputs: vec![x, u, v, sigma],
+            output: out_id,
+            param_id: None,
+            metadata: TapeMetadata::ScytheApply {
+                scale,
+                u: u_aux,
+                v: v_aux,
+                sigma: s_aux,
             },
             segment_idx: self.current_segment,
             is_checkpoint: false,

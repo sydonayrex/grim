@@ -167,8 +167,17 @@ fn replay_entry(
             Ok(cpu_f32(out, inp.shape().clone()))
         }
         TapeKind::LoRAApply => {
-            let (alpha, rank, meta_a, meta_b) = match &entry.metadata {
-                TapeMetadata::LoRAApply { alpha, rank, a, b } => (*alpha, *rank, *a, *b),
+            // DoRA entries replay through the same fused forward they were recorded from.
+            if let TapeMetadata::DoRAApply { scale, .. } = &entry.metadata {
+                let x = r(0)?;
+                let a = r(1)?;
+                let b = r(2)?;
+                let m = r(3)?;
+                let w = r(4)?;
+                return crate::ops::dora_forward(&x, &w, &a, &b, &m, *scale);
+            }
+            let (scale, meta_a, meta_b) = match &entry.metadata {
+                TapeMetadata::LoRAApply { scale, a, b, .. } => (*scale, *a, *b),
                 other => return Err(meta_mismatch(TapeKind::LoRAApply, other)),
             };
             let base = r(0)?;
@@ -245,7 +254,7 @@ fn replay_entry(
                     batch * b_out
                 )));
             }
-            let scale = alpha / rank as f32;
+            // The recorded effective scale, verbatim (matches forward/backward).
             for bi in 0..batch {
                 let h_row = bi * a_rank;
                 let o_row = bi * b_out;

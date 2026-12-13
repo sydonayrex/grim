@@ -106,6 +106,7 @@ fn run_overfit_test_for_device(device: Device) -> (f32, f32) {
             logits_base_id,
             h_norm,
             h_norm_id,
+            None,
         )
         .unwrap();
 

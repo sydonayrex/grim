@@ -90,6 +90,18 @@ pub struct StartTrainingRequest {
     /// >1 = RCCL all-reduce across N devices.
     #[serde(default)]
     pub num_gpus: u32,
+    /// Sequences per micro-batch. Defaults to 1.
+    #[serde(default)]
+    pub batch_size: Option<usize>,
+    /// Seed for data shuffling.
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Shuffle the dataset each epoch (default true).
+    #[serde(default)]
+    pub shuffle: Option<bool>,
+    /// Per-mode knobs; validated against the active mode below.
+    #[serde(default)]
+    pub mode_options: Option<crate::jobs::ModeOptions>,
     /// PiSSA: initialize adapter A/B via truncated SVD of the base weight.
     #[serde(default)]
     pub use_pissa: bool,
@@ -300,6 +312,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sse/metrics/{id}", get(sse_metrics))
         .route("/", get(static_index))
         .route("/{*path}", get(embedded_asset_handler))
+        // Previously defined but never mounted: /healthz did not exist in production.
+        .merge(health_router())
         .with_state(state);
 
     api
@@ -392,14 +406,43 @@ async fn start_training(
     State(state): State<AppState>,
     Json(req): Json<StartTrainingRequest>,
 ) -> Result<Json<StartTrainingResponse>, (StatusCode, Json<serde_json::Value>)> {
-    // M1: reject path-traversal-style strings in model_path and dataset_path.
-    // Pre-fix the worker wrote sidecars under attacker- chosen directories because `create_dir_all(parent)` had no allowlist check.
-    if let Err(e) = validate_job_path("model_path", &req.model_path) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e }))));
-    }
-    if let Err(e) = validate_job_path("dataset_path", &req.dataset_path) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e }))));
-    }
+    // M1: model/dataset/resume paths must resolve under the discovery roots.
+    // The longest existing prefix is canonicalized, so symlinks cannot escape, and
+    // absolute paths the UI got from /api/models are now accepted.
+    let model_path = crate::discovery::resolve_under(
+        &crate::discovery::model_roots(),
+        &req.model_path,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("model_path: {e}") }))))?
+    .to_string_lossy()
+    .to_string();
+    let dataset_path = crate::discovery::resolve_under(
+        &crate::discovery::dataset_roots(),
+        &req.dataset_path,
+    )
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("dataset_path: {e}") })),
+        )
+    })?
+    .to_string_lossy()
+    .to_string();
+    // The resume sidecar is read directly by the worker, so it is validated too.
+    let resume_from_checkpoint = match req.resume_from_checkpoint.as_deref() {
+        Some(resume) => Some(
+            crate::discovery::resolve_under(&crate::discovery::model_roots(), resume)
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("resume_from_checkpoint: {e}") })),
+                    )
+                })?
+                .to_string_lossy()
+                .to_string(),
+        ),
+        None => None,
+    };
     // Task 6.2: Enforce max concurrent jobs limit
     let active_jobs = state.registry.running_count().await;
     if active_jobs >= state.registry.max_concurrent {
@@ -457,9 +500,14 @@ async fn start_training(
         use_spectral_qlora = true;
     }
 
+    let mode_options = req.mode_options.clone().unwrap_or_default();
+    if let Err(e) = mode_options.validate(req.training_mode, rank.value()) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e }))));
+    }
+
     let job = TrainingJob {
-        model_path: req.model_path,
-        dataset_path: req.dataset_path,
+        model_path,
+        dataset_path,
         training_mode: req.training_mode,
         lora_rank: rank.value(),
         lora_alpha: req.lora_alpha,
@@ -474,12 +522,16 @@ async fn start_training(
         scheduler: req.scheduler,
         min_lr: (req.learning_rate * 1e-2).max(1e-10),
         num_gpus: req.num_gpus,
+        batch_size: req.batch_size.unwrap_or(1),
+        seed: req.seed,
+        shuffle: req.shuffle.unwrap_or(true),
+        mode_options,
         use_pissa: req.use_pissa,
         use_olora: req.use_olora,
         olora_lambda: req.olora_lambda,
         use_spectral_qlora,
         bake_on_completion: req.bake_on_completion,
-        resume_from_checkpoint: req.resume_from_checkpoint,
+        resume_from_checkpoint,
         status: crate::jobs::JobStatus::Pending,
         metrics: Vec::new(),
         rank_metrics: Vec::new(),
@@ -1589,10 +1641,11 @@ async fn get_diagnostics(State(state): State<AppState>) -> Json<serde_json::Valu
             "kv_block_pool_capacity": kv_blocks,
         },
         "diagnostics": [
-            { "name": "ROCm Driver Check", "passed": true, "message": if rocm_devices.is_empty() { "CPU Fallback Active" } else { "ROCm/HIP Hardware Initialized" } },
-            { "name": "Memory Block Pool", "passed": true, "message": format!("Pool size {} blocks configured", kv_blocks) },
-            { "name": "Autograd Tape Scoping", "passed": true, "message": "Multi-segment gradient checkpointing ready" },
-            { "name": "Multimodal Pipeline", "passed": true, "message": "Flux.2 Diffusion & Kokoro/Vocos Audio online" }
+            { "name": "ROCm Driver Check", "passed": !rocm_devices.is_empty(), "message": if rocm_devices.is_empty() { "CPU Fallback Active" } else { "ROCm/HIP Hardware Initialized" } },
+            { "name": "Memory Block Pool", "passed": kv_blocks > 0, "message": format!("Pool size {} blocks configured", kv_blocks) },
+            // These two are not verifiable from this process and were previously reported as passed unconditionally.
+            { "name": "Autograd Tape Scoping", "passed": false, "message": "Not verifiable from the garage process" },
+            { "name": "Multimodal Pipeline", "passed": false, "message": "Demo/synthetic pipelines only" }
         ]
     }))
 }
@@ -1944,7 +1997,10 @@ async fn audio_audio2audio_handler(
     }))
 }
 
-pub fn health_router() -> Router {
+pub fn health_router<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     Router::new().route("/healthz", get(health))
 }
 
@@ -1981,7 +2037,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_router_returns_ok() {
-        let r = health_router();
+        let r = health_router::<()>();
         let resp = r
             .oneshot(
                 axum::http::Request::builder()
@@ -2035,8 +2091,8 @@ mod tests {
         let r = build_router(state.clone());
 
         let start_body = serde_json::json!({
-            "model_path": "model.grim",
-            "dataset_path": "dataset.jsonl",
+            "model_path": "models/model.grim",
+            "dataset_path": "datasets/dataset.jsonl",
             "training_mode": "Lora"
         });
 

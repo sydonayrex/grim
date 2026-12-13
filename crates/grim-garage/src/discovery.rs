@@ -227,6 +227,75 @@ pub fn discover_models(dir: &Path) -> Result<Vec<ModelEntry>, DiscoveryError> {
     Ok(out)
 }
 
+/// Every directory the model discovery can surface: the configured models dir,
+/// the legacy `~/.grim/models`, and `./models`. Used as the allowlist roots for
+/// model paths coming from the API/UI.
+pub fn model_roots() -> Vec<PathBuf> {
+    roots_for(default_models_dir(), "models")
+}
+
+/// Dataset counterpart of [`model_roots`].
+pub fn dataset_roots() -> Vec<PathBuf> {
+    roots_for(default_datasets_dir(), "datasets")
+}
+
+fn roots_for(dir: PathBuf, leaf: &str) -> Vec<PathBuf> {
+    let mut roots = vec![dir];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join(".grim").join(leaf));
+    }
+    roots.push(Path::new(".").join(leaf));
+    roots
+}
+
+/// Resolve `input` and require it to live under one of `roots`.
+///
+/// The longest existing prefix is canonicalized first, so symlinks cannot
+/// escape the roots; a non-existent tail (e.g. a `.train` sidecar not yet
+/// written) is re-appended. Rejects `..` components outright.
+pub fn resolve_under(roots: &[PathBuf], input: &str) -> Result<PathBuf, String> {
+    if input.trim().is_empty() {
+        return Err("path is empty".to_string());
+    }
+    let p = Path::new(input);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{input:?}: path traversal forbidden"));
+    }
+
+    let mut prefix = p.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !prefix.exists() {
+        match prefix.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                prefix.pop();
+            }
+            None => break,
+        }
+    }
+    let mut resolved = if prefix.as_os_str().is_empty() {
+        std::env::current_dir().map_err(|e| format!("{input:?}: {e}"))?
+    } else {
+        prefix.canonicalize().map_err(|e| format!("{input:?}: {e}"))?
+    };
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_default();
+    for root in roots {
+        let root_resolved = root.canonicalize().unwrap_or_else(|_| cwd.join(root));
+        if resolved.starts_with(&root_resolved) {
+            return Ok(resolved);
+        }
+    }
+    Err(format!(
+        "{input:?}: outside the allowed model/dataset directories"
+    ))
+}
+
 /// Scan `dir` for raw convertible source models (.gguf, .safetensors, .bin, .fp16, .fp8, .fp4, .mxfp4, .nvfp4, bitsandbytes).
 pub fn discover_convertible_models(dir: &Path) -> Result<Vec<ModelEntry>, DiscoveryError> {
     if !dir.exists() {
@@ -310,4 +379,33 @@ pub fn default_datasets_dir() -> PathBuf {
         }
     }
     PathBuf::from("./datasets")
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_under_accepts_discovery_paths_and_rejects_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("models");
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("m.grim");
+        std::fs::write(&model, b"x").unwrap();
+        let roots = vec![root.clone()];
+
+        // Absolute path as /api/models hands it to the UI.
+        assert!(resolve_under(&roots, model.to_str().unwrap()).is_ok());
+        // Not-yet-existing sidecar tail.
+        let sidecar = format!("{}.train", model.display());
+        assert!(resolve_under(&roots, &sidecar).is_ok());
+        // Traversal is rejected outright.
+        assert!(resolve_under(&roots, "../etc/passwd").is_err());
+        // Existing file outside every root is rejected.
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        assert!(resolve_under(&roots, outside.to_str().unwrap()).is_err());
+        // Empty is rejected.
+        assert!(resolve_under(&roots, "").is_err());
+    }
 }
