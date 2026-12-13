@@ -520,15 +520,29 @@ pub trait ElementwiseOps {
             .ok_or_else(|| crate::error::Error::Backend("reduce_max: empty tensor".into()))
     }
 
-    /// Index of the maximum element (last index wins ties, matching `Iterator::max_by`).
-    /// Default is a host fallback - this is what [`Self::sample_on_device`]'s greedy path needs and what.
+    /// Index of the maximum element. FIRST index wins ties and NaN is never
+    /// selected, matching the M=1 greedy sampler (`argmax_first`): the draft
+    /// head and the sampler must agree on ties, or MTP accepts a token that
+    /// plain decode would never emit.
     fn argmax(&self, x: &dyn BackendStorage) -> Result<u32> {
         let v = x.to_cpu_vec_f32()?;
-        v.iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(idx, _)| idx as u32)
-            .ok_or_else(|| crate::error::Error::Backend("argmax: empty tensor".into()))
+        if v.is_empty() {
+            return Err(crate::error::Error::Backend("argmax: empty tensor".into()));
+        }
+        // NaN is skipped entirely (a NaN can neither be selected nor block a
+        // later value); an all-NaN row falls back to index 0.
+        let mut best: Option<(usize, f32)> = None;
+        for (i, &val) in v.iter().enumerate() {
+            if val.is_nan() {
+                continue;
+            }
+            // strict `>`: the first maximum wins a tie
+            match best {
+                Some((_, bv)) if val <= bv => {}
+                _ => best = Some((i, val)),
+            }
+        }
+        Ok(best.map(|(i, _)| i as u32).unwrap_or(0))
     }
 
     /// Elementwise square root: `out = sqrt(x)`.

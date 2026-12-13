@@ -19,10 +19,9 @@ fn host_fallback_reductions_compute_correct_values() {
         "argmax is 2 (value 3.5)"
     );
 
-    // Last index wins ties (`Iterator::max_by` semantics, matching the
-    // greedy sampling path).
+    // First index wins ties, matching the M=1 greedy sampler.
     let tied = cpu_tensor(vec![5.0, 5.0], Shape::new(vec![2]));
-    assert_eq!(dev.argmax(tied.storage().as_ref()).unwrap(), 1);
+    assert_eq!(dev.argmax(tied.storage().as_ref()).unwrap(), 0);
 
     // Empty tensors error instead of fabricating a value.
     let empty = cpu_tensor(Vec::<f32>::new(), Shape::new(vec![0]));

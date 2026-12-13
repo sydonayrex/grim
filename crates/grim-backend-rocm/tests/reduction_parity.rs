@@ -93,8 +93,8 @@ fn gpu_argmax_tie_breaker_parity() {
         return;
     };
 
-    // Test tie breaking: multiple occurrences of the maximum element
-    // CPU contract: Iterator::max_by chooses the last index that ties
+    // Test tie breaking: multiple occurrences of the maximum element.
+    // Contract: the first index wins, matching the M=1 greedy sampler.
     let mut data = vec![1.0f32; 1000];
     data[100] = 50.0;
     data[500] = 50.0;
@@ -107,7 +107,7 @@ fn gpu_argmax_tie_breaker_parity() {
 
     let gpu_argmax = dev.argmax(dev_storage.as_ref()).expect("gpu argmax");
     assert_eq!(
-        gpu_argmax, 950,
+        gpu_argmax, 100,
         "argmax must pick the last maximum element on ties"
     );
 }

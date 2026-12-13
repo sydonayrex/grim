@@ -417,8 +417,9 @@ extern "C" __global__ void grim_argmax_stage1(
 
     for (int i = gid; i < n; i += stride) {
         float val = x[i];
-        // For tie-breaking matching Iterator::max_by / argmax on CPU: last index wins (val >= max_val)
-        if (val >= max_val || max_idx == -1) {
+        if (val != val) continue; // NaN is never selected
+        // First index wins a tie, matching the M=1 greedy sampler.
+        if (val > max_val || max_idx == -1) {
             max_val = val;
             max_idx = i;
         }
@@ -432,10 +433,16 @@ extern "C" __global__ void grim_argmax_stage1(
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (tid < s) {
-            // Later thread index has greater original array indices; if >=, later wins
-            if (s_val[tid + s] > s_val[tid] || (s_val[tid + s] == s_val[tid] && s_idx[tid + s] > s_idx[tid])) {
-                s_val[tid] = s_val[tid + s];
-                s_idx[tid] = s_idx[tid + s];
+            const int o = tid + s;
+            bool take = false;
+            if (s_idx[o] != -1) {
+                if (s_idx[tid] == -1) take = true;
+                else if (s_val[o] > s_val[tid]) take = true;
+                else if (s_val[o] == s_val[tid] && s_idx[o] < s_idx[tid]) take = true;
+            }
+            if (take) {
+                s_val[tid] = s_val[o];
+                s_idx[tid] = s_idx[o];
             }
         }
         __syncthreads();
@@ -504,7 +511,9 @@ extern "C" __global__ void grim_argmax_stage2(
     for (int i = tid; i < num_partials; i += blockDim.x) {
         float val = partial_vals[i];
         unsigned int idx = partial_idxs[i];
-        if (val > max_val || (val == max_val && (int)idx > max_idx) || max_idx == -1) {
+        if (val != val) continue; // NaN is never selected
+        // First index wins a tie, matching the M=1 greedy sampler.
+        if (val > max_val || max_idx == -1) {
             max_val = val;
             max_idx = (int)idx;
         }
@@ -518,9 +527,16 @@ extern "C" __global__ void grim_argmax_stage2(
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (tid < s) {
-            if (s_val[tid + s] > s_val[tid] || (s_val[tid + s] == s_val[tid] && s_idx[tid + s] > s_idx[tid])) {
-                s_val[tid] = s_val[tid + s];
-                s_idx[tid] = s_idx[tid + s];
+            const int o = tid + s;
+            bool take = false;
+            if (s_idx[o] != -1) {
+                if (s_idx[tid] == -1) take = true;
+                else if (s_val[o] > s_val[tid]) take = true;
+                else if (s_val[o] == s_val[tid] && s_idx[o] < s_idx[tid]) take = true;
+            }
+            if (take) {
+                s_val[tid] = s_val[o];
+                s_idx[tid] = s_idx[o];
             }
         }
         __syncthreads();

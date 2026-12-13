@@ -42,12 +42,19 @@ impl Drop for EnvGuard {
     }
 }
 
-fn cpu_argmax_highest_tie(v: &[f32]) -> u32 {
-    v.iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0)
+/// Contract: the first index wins a tie, matching the M=1 greedy sampler.
+fn cpu_argmax_first_tie(v: &[f32]) -> u32 {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, &x) in v.iter().enumerate() {
+        if x.is_nan() {
+            continue;
+        }
+        match best {
+            Some((_, bv)) if x <= bv => {}
+            _ => best = Some((i, x)),
+        }
+    }
+    best.map(|(i, _)| i as u32).unwrap_or(0)
 }
 
 #[test]
@@ -82,7 +89,7 @@ fn device_argmax_full_248320_vocab_parity_and_ab() -> GrimResult<()> {
     }
     spread[123456] = 9.5;
 
-    // 2) Ties (grim_argmax_stage1 uses >= / highest-index tie-break, matching Iterator::max_by)
+    // 2) Ties (first index wins, matching the M=1 greedy sampler)
     let mut ties = spread.clone();
     ties[500] = 12.0;
     ties[200000] = 12.0;
@@ -96,11 +103,11 @@ fn device_argmax_full_248320_vocab_parity_and_ab() -> GrimResult<()> {
 
     for (label, row) in [
         ("spread", &spread),
-        ("ties_highest_wins", &ties),
+        ("ties_first_wins", &ties),
         ("uniform", &uniform),
         ("last_index_max", &last_max),
     ] {
-        let expected = cpu_argmax_highest_tie(row);
+        let expected = cpu_argmax_first_tie(row);
         let t_dev = grim_nn::modules::move_to_device(
             &cpu_tensor(row.clone(), Shape::new(vec![1, VOCAB])),
             &dev,
@@ -125,7 +132,7 @@ fn device_argmax_full_248320_vocab_parity_and_ab() -> GrimResult<()> {
         let t0 = Instant::now();
         for _ in 0..100 {
             let v = t_dev.to_vec_f32()?;
-            let _ = cpu_argmax_highest_tie(&v);
+            let _ = cpu_argmax_first_tie(&v);
         }
         host_runs.push(t0.elapsed().as_secs_f64() * 1e3);
     }
