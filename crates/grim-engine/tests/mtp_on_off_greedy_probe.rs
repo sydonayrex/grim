@@ -1,0 +1,349 @@
+//! MTP-on vs MTP-off greedy equivalence gate: whole token streams.
+//!
+//! The existing row-equivalence gate
+//! (`crates/grim-models/transformer/tests/mtp_greedy_equivalence_synth.rs`)
+//! compares individual verify rows. This gate compares complete GREEDY token
+//! STREAMS through the MTP wrapper on the real probe checkpoint:
+//!
+//!   plain arm: the trunk (`arc_model`) driven one token at a time, no drafting
+//!   spec arm:  `SpeculativeCausalLm` with native MTP drafting + verify
+//!
+//! Both arms are greedy, share the same prompt and positions, and each arm
+//! consumes its OWN previously emitted token. The MTP wrapper may return
+//! several logits rows per step (accepted draft rows + the bonus row); their
+//! argmaxes are flattened in row order. The two streams are then compared
+//! token by token.
+//!
+//! Greedy MTP MUST be token-identical to MTP-off: this is the p2-targeting
+//! gate (see the p2 divergence note on `qwen35_mtp_mode`). A first divergence
+//! is reported with the step, the position in the stream, both tokens and the
+//! top logits of both rows.
+//!
+//! Uses the real probe checkpoint (`qwen38-27b-probe8-mtp.gguf`): the synth
+//! weight provider has no nextn tensors, so the MTP wrapper cannot be built
+//! on a synth Qwen35.
+//!
+//! Environment adaptations for a single 16 GB card (numerics unchanged):
+//! `GRIM_DECODE_GRAPH_M2=0` (the M=2 verify graph does not fit beside the 27B
+//! probe) and `GRIM_ROCM_MANAGED_FALLBACK=allow` (eager decode scratch outgrows
+//! device VRAM). On this probe the nextn draft head proposes token 0 and is
+//! always rejected by the target, so the compared stream exercises the
+//! draft/verify/REJECT path; telemetry is printed and a non-zero drafted count
+//! is asserted so the gate cannot pass vacuously.
+//!
+//! Run: GRIM_GPU_TEST=1 flock /tmp/grim-gpu.lock cargo test -p grim-engine \
+//!        --release --test mtp_on_off_greedy_probe -- --nocapture
+
+use std::sync::Arc;
+
+use grim_core::model::{AdapterHandle, CausalLm};
+use grim_speculative::{Qwen35MtpAdapter, SpeculativeCausalLm};
+use grim_tensor::{Device, Shape};
+
+const PROBE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../models/qwen38-27b/qwen38-27b-probe8-mtp.gguf"
+);
+
+/// Decode steps per arm (the task requires >= 16; the 16 GB card caps this).
+const STEPS: usize = 16;
+
+/// Same CLI prompt ids as `window_decode_parity.rs` / `cli_decode_parity`
+/// ("Explain how a transistor ...").
+const PROMPT: [u32; 20] = [
+    248045, 1156, 198, 814, 20139, 1204, 264, 94562, 4138, 303, 1330, 41228, 25, 248046, 198, 248045,
+    17313, 198, 248068, 198,
+];
+
+/// One emitted token plus the full logits row it came from.
+struct Emitted {
+    token: u32,
+    step: usize,
+    row: usize,
+    logits: Vec<f32>,
+}
+
+/// Argmax with the same semantics as `Qwen35::argmax_logits_row`'s host
+/// fallback: first index wins ties, NaN never wins.
+fn argmax(row: &[f32]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in row.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    best_idx
+}
+
+/// Top-k `(token, logit)` pairs, descending.
+fn top_k(row: &[f32], k: usize) -> Vec<(usize, f32)> {
+    let mut idx: Vec<usize> = (0..row.len()).collect();
+    idx.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+    idx.truncate(k);
+    idx.into_iter().map(|i| (i, row[i])).collect()
+}
+
+fn fmt_top(row: &[f32], k: usize) -> String {
+    top_k(row, k)
+        .into_iter()
+        .map(|(i, v)| format!("{i}:{v:.4}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn tok_tensor(tok: u32) -> grim_tensor::Tensor {
+    grim_backend_cpu::cpu_tensor(vec![tok as f32], Shape::new(vec![1, 1]))
+}
+
+fn pos_tensor(pos: usize) -> grim_tensor::Tensor {
+    grim_backend_cpu::cpu_tensor(vec![pos as f32], Shape::new(vec![1, 1]))
+}
+
+/// Device-0 VRAM headroom, so an OOM is attributable to a phase from the log.
+fn vram(tag: &str) {
+    let (free, total) = grim_backend_rocm::vram_info(0);
+    eprintln!(
+        "[mtp-on-off] vram {tag}: free={:.2} GB / {:.2} GB",
+        free as f64 / 1e9,
+        total as f64 / 1e9
+    );
+}
+
+#[test]
+fn greedy_mtp_stream_matches_plain_stream() {
+    if std::env::var("GRIM_GPU_TEST").is_err() {
+        eprintln!("[SKIP] set GRIM_GPU_TEST=1");
+        return;
+    }
+    if !std::path::Path::new(PROBE).exists() {
+        eprintln!("[SKIP] no probe8-mtp checkpoint at {PROBE}");
+        return;
+    }
+    // The probe carries nextn tensors; the KV arena is bounded for this short
+    // run. Single test in this binary, so the process-wide env is safe.
+    //
+    // GRIM_DECODE_GRAPH_M2=0: the M=2 verify graph does not fit next to the 27B probe
+    // on a 16 GB card (measured: graph pool alloc leaves 0.00 GB free and the
+    // capture guard aborts). This is the CLI's documented opt-out; the eager
+    // verify path snapshots/restores the recurrent state itself, so the stream
+    // comparison is unaffected in meaning.
+    unsafe {
+        std::env::set_var("GRIM_MTP", "on");
+        std::env::set_var("GRIM_KV_CACHE_LEN", "1024");
+        std::env::set_var("GRIM_DECODE_GRAPH_M2", "0");
+        // 16 GB card shared with the rest of the stack: the eager decode path's
+        // scratch outgrows device VRAM over ~16 steps, so overflow goes to
+        // host-backed managed memory (a documented knob; contents/numerics are
+        // unchanged, only placement).
+        std::env::set_var("GRIM_ROCM_MANAGED_FALLBACK", "allow");
+    }
+    let device = Device::Rocm(0);
+    let model = grim_engine::model_loader::load_model_from_gguf(PROBE, device)
+        .expect("load probe8-mtp");
+    vram("after load");
+
+    // Exactly the wrapper construction from run.rs (Qwen35 native MTP arm).
+    let arc_model: Arc<dyn CausalLm> = Arc::from(model);
+    let adapter = Arc::new(Qwen35MtpAdapter::new(arc_model.clone()));
+    let wrapped = SpeculativeCausalLm::with_native_mtp(
+        Box::new(Qwen35MtpAdapter::new(arc_model.clone())),
+        adapter,
+    );
+
+    // ── shared prefill ────────────────────────────────────────────────────
+    let prefill_ids = grim_backend_cpu::cpu_tensor(
+        PROMPT.iter().map(|&t| t as f32).collect(),
+        Shape::new(vec![1, PROMPT.len()]),
+    );
+    let prefill_pos = grim_backend_cpu::cpu_tensor(
+        (0..PROMPT.len()).map(|i| i as f32).collect(),
+        Shape::new(vec![1, PROMPT.len()]),
+    );
+
+    let mut plain_sess = arc_model.new_session();
+    plain_sess.set_sampling_greedy(true);
+    let plain_prefill = arc_model
+        .forward(plain_sess.as_mut(), &prefill_ids, &prefill_pos, &[] as &[AdapterHandle])
+        .expect("plain prefill")
+        .to_vec_f32()
+        .expect("plain prefill readback");
+
+    let mut spec_sess = wrapped.new_session();
+    spec_sess.set_sampling_greedy(true);
+    let spec_prefill = wrapped
+        .forward(spec_sess.as_mut(), &prefill_ids, &prefill_pos, &[] as &[AdapterHandle])
+        .expect("spec prefill")
+        .to_vec_f32()
+        .expect("spec prefill readback");
+
+    let plain_vocab = plain_prefill.len();
+    let spec_vocab = spec_prefill.len();
+    assert_eq!(plain_vocab, spec_vocab, "both arms must see the same vocabulary");
+    let vocab = plain_vocab;
+    vram("after spec prefill");
+    let prefill_tok = argmax(&plain_prefill[plain_vocab - vocab..]) as u32;
+    let spec_prefill_tok = argmax(&spec_prefill[spec_prefill.len() - vocab..]) as u32;
+    assert_eq!(
+        prefill_tok, spec_prefill_tok,
+        "prefill argmax must agree (same trunk forward)"
+    );
+    eprintln!(
+        "[mtp-on-off] prefill: {} prompt tokens, next token = {prefill_tok} \
+         (pos={})",
+        PROMPT.len(),
+        plain_sess.current_pos(),
+    );
+
+    // ── plain arm: one row per step, each step consumes its own last token ─
+    let mut plain: Vec<Emitted> = Vec::new();
+    let mut plain_tok = prefill_tok;
+    for step in 0..STEPS {
+        let pos = plain_sess.current_pos();
+        let out = arc_model
+            .forward(plain_sess.as_mut(), &tok_tensor(plain_tok), &pos_tensor(pos), &[] as &[AdapterHandle])
+            .expect("plain decode")
+            .to_vec_f32()
+            .expect("plain decode readback");
+        assert_eq!(out.len(), vocab, "plain decode returns one row");
+        let tok = argmax(&out) as u32;
+        plain.push(Emitted { token: tok, step, row: 0, logits: out });
+        plain_tok = tok;
+    }
+    // The plain session's KV/scratch is no longer needed: release it (and the
+    // allocator's cached blocks) before the spec arm so both arms fit on one
+    // 16 GB card. The emitted rows above are host copies.
+    vram("after plain arm");
+    drop(plain_sess);
+    grim_backend_rocm::RocmDevice::shared(0)
+        .allocator_handle()
+        .empty_cache();
+    vram("after plain release");
+
+    // ── spec arm: flatten the wrapper's rows (accepted drafts + bonus) ────
+    let mut spec: Vec<Emitted> = Vec::new();
+    let mut spec_tok = prefill_tok;
+    let mut multi_row_steps = 0usize;
+    for step in 0..STEPS {
+        let pos = spec_sess.current_pos();
+        let out = wrapped
+            .forward(spec_sess.as_mut(), &tok_tensor(spec_tok), &pos_tensor(pos), &[] as &[AdapterHandle])
+            .expect("spec decode")
+            .to_vec_f32()
+            .expect("spec decode readback");
+        assert_eq!(out.len() % vocab, 0, "spec rows are whole logits rows");
+        let rows = out.len() / vocab;
+        assert!(rows >= 1, "the wrapper always emits at least the base row");
+        if rows > 1 {
+            multi_row_steps += 1;
+        }
+        let mut last = spec_tok;
+        for r in 0..rows {
+            let row = &out[r * vocab..(r + 1) * vocab];
+            let tok = argmax(row) as u32;
+            spec.push(Emitted { token: tok, step, row: r, logits: row.to_vec() });
+            last = tok;
+        }
+        spec_tok = last;
+    }
+
+    let plain_stream: Vec<u32> = plain.iter().map(|e| e.token).collect();
+    let spec_stream: Vec<u32> = spec.iter().map(|e| e.token).collect();
+    let tel = wrapped.telemetry();
+    eprintln!(
+        "[mtp-on-off] telemetry: accept_rate_ema={:.3} steps={} drafted={} accepted={} \
+         multi_row_steps={multi_row_steps}",
+        tel.accept_rate_ema,
+        tel.steps_observed,
+        tel.total_drafted_tokens,
+        tel.total_accepted_tokens
+    );
+    // Non-vacuity: a wrapper that never drafts would make both arms the same
+    // plain decode and the equivalence below meaningless.
+    assert!(
+        tel.total_drafted_tokens > 0,
+        "the MTP wrapper never verified a draft; the gate would compare the plain path to itself"
+    );
+    eprintln!("[mtp-on-off] plain stream ({} tokens): {:?}", plain_stream.len(), plain_stream);
+    eprintln!("[mtp-on-off] spec  stream ({} tokens): {:?}", spec_stream.len(), spec_stream);
+
+    // Informational: how far apart the two arms' logits rows are at the same
+    // stream position (tokens can agree while the rows drift).
+    let (mut worst_d, mut worst_at) = (0.0f32, 0usize);
+    for (i, (p, s)) in plain.iter().zip(spec.iter()).enumerate() {
+        let d = p
+            .logits
+            .iter()
+            .zip(&s.logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        if d > worst_d {
+            worst_d = d;
+            worst_at = i;
+        }
+    }
+    eprintln!(
+        "[mtp-on-off] logits: worst max|d| = {worst_d:.3e} at stream position {worst_at} \
+         (plain top1 {}, spec top1 {})",
+        plain.get(worst_at).map(|e| e.token).unwrap_or(u32::MAX),
+        spec.get(worst_at).map(|e| e.token).unwrap_or(u32::MAX),
+    );
+
+    assert!(
+        spec_stream.len() >= plain_stream.len(),
+        "each spec step emits at least one token, so the spec stream cannot be shorter"
+    );
+    let compared = plain_stream.len();
+    let mut divergence: Option<usize> = None;
+    for i in 0..compared {
+        if plain_stream[i] != spec_stream[i] {
+            divergence = Some(i);
+            break;
+        }
+    }
+    match divergence {
+        None => {
+            eprintln!(
+                "[mtp-on-off] PASS: streams equal for {compared} tokens \
+                 ({STEPS} plain steps, {STEPS} spec steps, {} spec tokens)",
+                spec_stream.len()
+            );
+        }
+        Some(i) => {
+            let p = &plain[i];
+            let s = &spec[i];
+            eprintln!(
+                "[mtp-on-off] DIVERGENCE at stream position {i}: plain={} (step {} row {}) \
+                 spec={} (step {} row {})",
+                p.token, p.step, p.row, s.token, s.step, s.row
+            );
+            let lo = i.saturating_sub(2);
+            let hi = (i + 3).min(compared);
+            for (j, token) in plain_stream.iter().enumerate().take(hi).skip(lo) {
+                let spec_tok = spec_stream.get(j).copied().unwrap_or(u32::MAX);
+                eprintln!(
+                    "[mtp-on-off]   pos {j}: plain={token} spec={spec_tok}{}",
+                    if j == i { "  <-- first divergence" } else { "" }
+                );
+            }
+            eprintln!(
+                "[mtp-on-off]   plain row: top8 [{}], logit(spec token {}) = {}",
+                fmt_top(&p.logits, 8),
+                s.token,
+                p.logits.get(s.token as usize).copied().unwrap_or(f32::NAN)
+            );
+            eprintln!(
+                "[mtp-on-off]   spec  row: top8 [{}], logit(plain token {}) = {}",
+                fmt_top(&s.logits, 8),
+                p.token,
+                s.logits.get(p.token as usize).copied().unwrap_or(f32::NAN)
+            );
+        }
+    }
+    assert_eq!(
+        plain_stream,
+        spec_stream[..compared],
+        "greedy MTP stream must be token-identical to MTP-off (p2-targeting gate)"
+    );
+}
