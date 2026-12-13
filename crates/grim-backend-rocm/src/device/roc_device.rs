@@ -1529,6 +1529,7 @@ impl RocmDevice {
         // [P1-7 fix: DeviceGuard before sync.]
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let _ = unsafe { hipDeviceSynchronize() };
+        crate::device::compute::kernel_infra::drain_kernel_time_events(Some(self.ordinal as usize));
         // All stream-ordered H2D copies are complete, so the pinned host sources they read are now safe to release.
         // Draining here (rather than at each upload) is what allows consecutive uploads to queue on.
         if let Ok(mut pins) = self.retained_pins.lock() {
