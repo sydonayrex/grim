@@ -206,6 +206,12 @@ pub fn stall_timeout_ms() -> u64 {
         .unwrap_or(10_000)
 }
 
+/// Tools a plan-mode turn may still use: research only, never mutations.
+/// (`update_tasks` is handled before this check; it only touches the sidebar.)
+pub fn plan_mode_allows(name: &str) -> bool {
+    matches!(name, "read_file" | "list_files" | "search_files")
+}
+
 /// Extracts a panic message string from a panic payload, if possible.
 pub fn panic_message(p: Box<dyn Any + Send>) -> String {
     if let Some(s) = p.downcast_ref::<&str>() {
@@ -902,9 +908,11 @@ impl AgentRuntime {
                     continue;
                 }
 
-                // Plan mode hard-blocks mutations: answer the model with a rejection instead of prompting the
-                // user, so the loop keeps going and the model must present a plan as text.
-                if self.plan_mode {
+                // Plan mode blocks mutations: answer the model with a rejection
+                // instead of prompting the user, so the loop keeps going and
+                // the model must present a plan as text. Research tools stay
+                // available, matching the preamble.
+                if self.plan_mode && !plan_mode_allows(&name) {
                     let output = format!(
                         "rejected: plan mode is active. {name} is disabled; \
                          present the plan and ask the user to exit plan mode."
@@ -1505,6 +1513,23 @@ mod tests {
     #[test]
     fn bos_prefix_finds_first_candidate() {
         assert_eq!(bos_prefix(&tok()), vec![0]);
+    }
+
+    #[test]
+    fn plan_mode_allows_only_research_tools() {
+        for name in ["read_file", "list_files", "search_files"] {
+            assert!(plan_mode_allows(name), "{name}");
+        }
+        for name in [
+            "write_file",
+            "edit_file",
+            "run_command",
+            "task",
+            "update_tasks",
+            "mcp_x_y",
+        ] {
+            assert!(!plan_mode_allows(name), "{name}");
+        }
     }
 
     #[test]
