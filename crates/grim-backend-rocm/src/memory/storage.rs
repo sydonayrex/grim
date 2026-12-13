@@ -1327,4 +1327,34 @@ mod capture_scratch_tests {
         assert!(capture_scratch_carve_peek(64, 0).is_none());
         capture_scratch_disarm();
     }
+
+    #[test]
+    fn iq2xxs_repack_80b_roundtrip_matches_cpu_dequant() {
+        let n_blocks = 4usize;
+        let elem_count = n_blocks * 256;
+        let mut raw66 = vec![0u8; n_blocks * 66];
+        for b in 0..n_blocks {
+            let s = &mut raw66[b * 66..(b + 1) * 66];
+            s[0] = 0x00;
+            s[1] = 0x3C; // d = 1.0 f16
+            for i in 2..66 {
+                s[i] = ((b * 37 + i * 13) & 0xFF) as u8;
+            }
+        }
+        let mut repacked80 = vec![0u8; n_blocks * 80];
+        for b in 0..n_blocks {
+            let s = &raw66[b * 66..(b + 1) * 66];
+            let d = &mut repacked80[b * 80..(b + 1) * 80];
+            d[0..2].copy_from_slice(&s[0..2]);
+            d[16..80].copy_from_slice(&s[2..66]);
+            assert!(d[2..16].iter().all(|&x| x == 0), "padding must be zero");
+        }
+        let ref_f32 = grim_quant::dequant_iq2xxs(&raw66, elem_count).expect("ref dequant");
+        let dt = DType {
+            arith: grim_tensor::ArithType::F32,
+            storage: grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS),
+        };
+        let got_f32 = dequant_cpu(&repacked80, elem_count, &dt).expect("repacked dequant");
+        assert_eq!(got_f32, ref_f32, "80B repacked IQ2_XXS must unpack bit-identically to 66B");
+    }
 }
