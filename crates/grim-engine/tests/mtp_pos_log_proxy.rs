@@ -10,8 +10,15 @@
 //!   spec arm:  the MTP wrapper: prefill, t with a FORCED reject, then t2
 //! and then:
 //!   - the t2 logits of both arms are bitwise equal (trunk state is clean), and
-//!   - the first token the spec arm emits at t2 is the plain arm's greedy pick
-//!     (the next draft was correct, i.e. it started from the committed prefix).
+//!   - the nextn position log stays strictly increasing: a truncation that
+//!     keeps the row equal to the bonus position leaves a stale KV row that is
+//!     never dropped again.
+//!
+//! Greedy decode and the serial verify path are required: the native MTP draft
+//! is greedy-only, and the per-row path books positions through `set_pos` so a
+//! reject restores exactly the committed prefix. The nextn prefill backfill is
+//! off so the position log is written only by the draft path (with it on, the
+//! 3-row verify batch appends positions too and the log legitimately repeats).
 //!
 //! Run: GRIM_GPU_TEST=1 cargo test -p grim-engine --release \
 //!        --test mtp_pos_log_proxy -- --nocapture
@@ -48,6 +55,11 @@ fn next_step_after_reject_matches_fresh_prefix() {
     unsafe {
         std::env::set_var("GRIM_MTP", "on");
         std::env::set_var("GRIM_KV_CACHE_LEN", "1024");
+        // Serial (non 1-pass) verify: the per-row path books positions through
+        // set_pos, so the trunk state after a reject is exactly the committed
+        // prefix. The 1-pass path reuses the graph and is exercised elsewhere.
+        std::env::set_var("GRIM_MTP_1PASS", "0");
+        std::env::set_var("GRIM_MTP_NEXTN_BACKFILL", "0");
     }
     let device = Device::Rocm(0);
     let model = grim_engine::model_loader::load_model_from_gguf(PROBE, device.clone())
@@ -74,6 +86,10 @@ fn next_step_after_reject_matches_fresh_prefix() {
 
     // Spec arm: same trunk through the MTP wrapper.
     let mut spec = wrapped.new_session();
+    // Greedy decode: the native MTP draft path is greedy-only (a sampled
+    // proposal has no lossless rejection rule yet), so without this the
+    // wrapper drafts nothing and the whole proxy is vacuous.
+    spec.set_sampling_greedy(true);
     for (p, &tok) in prompt.iter().enumerate() {
         let _ = wrapped.forward(spec.as_mut(), &mk(tok as f32), &mk(p as f32), &[] as &[AdapterHandle]).expect("prefill");
     }
@@ -95,7 +111,7 @@ fn next_step_after_reject_matches_fresh_prefix() {
     let bitwise = a_first.iter().zip(&b2).all(|(x, y)| x.to_bits() == y.to_bits());
     let d = a_first.iter().zip(&b2).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
     eprintln!(
-        "[pos-log-proxy] t2: accepted={accepted} emitted={emitted:?} bitwise_first_row={bitwise} \
+        "[pos-log-proxy] t2: last_accepted_tokens={accepted} emitted={emitted:?} bitwise_first_row={bitwise} \
          max|d|={d:.3e} plain_argmax={} spec_first_argmax={}",
         argmax(&b2),
         argmax(a_first)
@@ -109,12 +125,32 @@ fn next_step_after_reject_matches_fresh_prefix() {
     // Greedy verification emits no ids (the caller uses accepted+1 and the
     // logits) - pinned here on the real model, not just in the decision unit.
     assert!(emitted.is_empty(), "greedy verify must not emit ids, got {emitted:?}");
-    // THE PROXY: the draft at t2 was built after the forced reject. If the
-    // nextn position log had not been truncated to the committed prefix, the
-    // draft would start from stale rows and be rejected (accepted == 0).
-    assert!(
-        accepted >= 1,
-        "the first draft after a reject was rejected: the nextn cache did not \
-         return to the committed prefix"
-    );
+
+    // THE PROXY: the nextn block keeps the position log of the KV rows it has
+    // written, and every draft truncates it back to the committed prefix. A
+    // truncation that keeps the row EQUAL to the bonus position (off-by-one)
+    // leaves a stale row that is never dropped again: the log stops being
+    // strictly increasing and the cache cursor stays one row ahead forever.
+    // Read the live cache through the public model state.
+    let nextn_pos = |label: &str| {
+        let qwen = arc
+            .as_any()
+            .downcast_ref::<grim_models_transformer::Qwen35>()
+            .expect("spec arm runs on Qwen35");
+        let nextn = qwen.nextn.as_ref().expect("nextn block loaded");
+        let guard = nextn.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (cache, log) = &*guard;
+        let cache_pos = cache.as_ref().map(|c| c.current_pos).unwrap_or(0);
+        eprintln!(
+            "[pos-log-proxy] {label}: cache_pos={cache_pos} log_len={} tail={:?}",
+            log.len(),
+            &log[log.len().saturating_sub(8)..]
+        );
+        assert!(
+            log.windows(2).all(|w| w[0] < w[1]),
+            "{label}: nextn position log is not strictly increasing - a row at or past \
+             the bonus position survived truncation: {log:?}"
+        );
+    };
+    nextn_pos("t2");
 }
