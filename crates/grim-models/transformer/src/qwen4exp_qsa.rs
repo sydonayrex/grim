@@ -294,6 +294,48 @@ pub fn top_k_cells(cell_scores: &[f32], width: usize) -> Vec<usize> {
     idx
 }
 
+/// Canonical HF `select_compression_indices` block-level QSA selection.
+///
+/// Only COMPLETE blocks (`b < (q_pos + 1) / r`) compete for the top-k budget
+/// (`block_budget = top_k / r`, no floor). Ties are broken deterministically
+/// by ascending block id (`total_cmp` descending, then `a.cmp(b)`). Tokens in
+/// the incomplete tail (`complete * r..=q_pos`) are unconditionally appended
+/// outside the budget. Returns sorted, deduplicated cell indices `< kv_len`.
+pub fn select_compression_indices(
+    scores: &[f32],
+    blk_of: &[i32],
+    q_pos: usize,
+    n_kv: usize,
+    kv_len: usize,
+    r: usize,
+    top_k: usize,
+) -> Vec<usize> {
+    let r = r.max(1);
+    let complete = (q_pos + 1) / r;
+    let block_budget = top_k / r;
+    let mut order: Vec<usize> = (0..scores.len().min(complete)).collect();
+    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+    let mut sel: Vec<usize> = Vec::new();
+    for &b in order.iter().take(block_budget) {
+        if !scores[b].is_finite() {
+            continue;
+        }
+        for (cell, &blk) in blk_of.iter().enumerate() {
+            if blk == b as i32 {
+                sel.push(cell);
+            }
+        }
+    }
+    for cell in complete * r..=q_pos {
+        if cell < n_kv {
+            sel.push(cell);
+        }
+    }
+    sel.sort_unstable();
+    sel.dedup();
+    sel.into_iter().filter(|c| *c < kv_len).collect()
+}
+
 /// Build the additive attention mask: `0.0` on selected cells, `-inf` on all
 /// others, with an optional additive causal mask summed on top.
 ///
@@ -887,5 +929,28 @@ mod tests {
         let q = vec![1.0];
         let sel = qsa_select_cells(&c, &k, &q, 10, 1).expect("select");
         assert_eq!(sel.len(), 10, "all 10 cells fit in the budget");
+    }
+
+    #[test]
+    fn select_compression_indices_adversarial_cases() {
+        let r = 4usize;
+        // 1. All-zero ReLU ties: earlier block ids win deterministically.
+        let blk_of: Vec<i32> = (0..16).map(|c| (c / r) as i32).collect();
+        let scores = vec![0.0f32; 4];
+        let sel = select_compression_indices(&scores, &blk_of, 15, 16, 16, r, 8);
+        assert_eq!(sel, vec![0, 1, 2, 3, 4, 5, 6, 7], "ties pick lowest block ids");
+
+        // 2. top_k < r -> block_budget == 0; only incomplete tail is selected.
+        let blk_of10: Vec<i32> = (0..10).map(|c| if c < 8 { (c / r) as i32 } else { -1 }).collect();
+        let sel_tail = select_compression_indices(&[5.0, 9.0], &blk_of10, 9, 10, 10, r, 3);
+        assert_eq!(sel_tail, vec![8, 9], "top_k < r selects only the incomplete tail");
+
+        // 3. complete < block_budget: all complete blocks + incomplete tail.
+        let sel_all = select_compression_indices(&[1.0, 2.0], &blk_of10, 9, 10, 10, r, 64);
+        assert_eq!(sel_all, (0..10).collect::<Vec<_>>());
+
+        // 4. Exact block boundary (q_pos = 7, r = 4 -> complete = 2, tail empty).
+        let sel_exact = select_compression_indices(&[1.0, 5.0], &blk_of10[..8], 7, 8, 8, r, 4);
+        assert_eq!(sel_exact, vec![4, 5, 6, 7], "higher-scoring block 1 wins; no tail");
     }
 }
