@@ -534,7 +534,69 @@ extern "C" {
     // entirely on-device, writing sortless (token, expert, weight) triples into three
     // persistent device buffers. Keeps the gate logits resident — no D2H, no H2D
     // re-upload of the routing table (see decode-plan-universal-optimization.md Phase 3aD).
-    // One block per token; threads stride over num_experts and block-reduce top-k.
+    // One block per token (256 threads); k-round wave-parallel argmax over (score, lower index)
+    // with winner masking in registers for num_experts <= 1024 and finite/Inf rows, falling back
+    // to the exact serial insertion loop for NaN rows or num_experts > 1024.
+    __device__ __forceinline__ unsigned long long charon_pack_score_key(float val, int idx) {
+        const float v = (val == 0.0f) ? 0.0f : val;
+        const unsigned int bits = __float_as_uint(v);
+        const unsigned int key_hi = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        const unsigned int key_lo = 0xFFFFFFFFu - (unsigned int)idx;
+        return ((unsigned long long)key_hi << 32) | (unsigned long long)key_lo;
+    }
+
+    __device__ __forceinline__ void charon_wave_argmax_topk(
+        const float* my_s, const int* my_v, int my_cnt,
+        int k, int tid, int block,
+        int* s_chosen_i, float* s_chosen_v)
+    {
+        unsigned long long my_k[4];
+        for (int c = 0; c < my_cnt; ++c) {
+            my_k[c] = charon_pack_score_key(my_s[c], my_v[c]);
+        }
+        unsigned int used_mask = 0u;
+        const int wsize = warpSize;
+        const int lane = tid & (wsize - 1);
+        const int wid = tid / wsize;
+        const int num_waves = block / wsize;
+        __shared__ unsigned long long s_wk[8];
+
+        for (int r = 0; r < k; ++r) {
+            unsigned long long bk = 0ULL;
+            for (int c = 0; c < my_cnt; ++c) {
+                if (used_mask & (1u << c)) continue;
+                if (my_k[c] > bk) bk = my_k[c];
+            }
+            for (int off = wsize >> 1; off > 0; off >>= 1) {
+                const unsigned long long ok = __shfl_down(bk, off, wsize);
+                if (ok > bk) bk = ok;
+            }
+            if (lane == 0) {
+                s_wk[wid] = bk;
+            }
+            __syncthreads();
+            if (wid == 0) {
+                unsigned long long wk = (lane < num_waves) ? s_wk[lane] : 0ULL;
+                for (int off = num_waves >> 1; off > 0; off >>= 1) {
+                    const unsigned long long ok = __shfl_down(wk, off, wsize);
+                    if (ok > wk) wk = ok;
+                }
+                if (lane == 0) {
+                    s_chosen_i[r] = (int)(0xFFFFFFFFu - (unsigned int)(wk & 0xFFFFFFFFULL));
+                }
+            }
+            __syncthreads();
+            const int win_i = s_chosen_i[r];
+            for (int c = 0; c < my_cnt; ++c) {
+                if (my_v[c] == win_i) {
+                    s_chosen_v[r] = my_s[c];
+                    used_mask |= (1u << c);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
     __global__ void grim_moe_route_topk(
         const float* __restrict__ logits,       // [seq_len, num_experts] row-major
         const float* __restrict__ bias,         // [num_experts] or null (mode 2 only)
@@ -542,7 +604,7 @@ extern "C" {
         unsigned int* __restrict__ out_experts, // [seq_len * top_k]
         float* __restrict__ out_weights,        // [seq_len * top_k]
         int seq_len, int num_experts, int top_k,
-        int route_mode,                        // 0 = softmax, 1 = sqrt-softplus, 2 = sigmoid+bias
+        int route_mode,                        // 0 = softmax, 1 = sqrt-softplus, 2 = sigmoid+bias, 3 = renorm
         int norm_weights)                      // 1 = normalize top-k combine weights to sum 1
     {
         const int tok = blockIdx.x;
@@ -551,15 +613,59 @@ extern "C" {
         const int block = blockDim.x;
 
         const float* row = logits + (long long)tok * num_experts;
+        const int k = top_k < num_experts ? top_k : num_experts;
 
-        // Score: apply the architecture's gating transform before top-k selection.
         __shared__ float s_val[256];
+        __shared__ int s_chosen_i[64];
+        __shared__ float s_chosen_v[64];
+        __shared__ int s_has_nan;
+
+        if (tid == 0) s_has_nan = 0;
+        __syncthreads();
+
+        const bool can_wave = (num_experts <= 1024 && k <= 64 && block == 256);
 
         if (route_mode == 2) {
             // Sigmoid + per-expert bias (MoeRouter::SigmoidTopKWithBias, laguna/maple/moe_block).
-            // Selection score = sigmoid(logit) + bias[i]; combine weight = sigmoid(logit) (unnormalized).
+            // Selection score = sigmoid(logit) + bias[i]; combine weight = sigmoid(logit).
+            float my_s[4];
+            int my_v[4];
+            int my_cnt = 0;
+            if (can_wave) {
+                for (int v = tid; v < num_experts; v += block) {
+                    const float sig = 1.0f / (1.0f + __expf(-row[v]));
+                    const float score = sig + (bias != nullptr ? bias[v] : 0.0f);
+                    if (isnan(score)) s_has_nan = 1;
+                    my_s[my_cnt] = score;
+                    my_v[my_cnt] = v;
+                    my_cnt++;
+                }
+                __syncthreads();
+            }
+            if (can_wave && s_has_nan == 0) {
+                charon_wave_argmax_topk(my_s, my_v, my_cnt, k, tid, block, s_chosen_i, s_chosen_v);
+                if (tid == 0) {
+                    float wsum = 0.0f;
+                    for (int i = 0; i < k; ++i) {
+                        if (s_chosen_i[i] >= 0) wsum += 1.0f / (1.0f + __expf(-row[s_chosen_i[i]]));
+                    }
+                    const float wden = norm_weights ? fmaxf(wsum, 6.103515625e-5f) : 1.0f;
+                    const long long base = (long long)tok * top_k;
+                    for (int i = 0; i < top_k; ++i) {
+                        if (i < k && s_chosen_i[i] >= 0) {
+                            out_tokens[base + i]  = (unsigned int)tok;
+                            out_experts[base + i] = (unsigned int)s_chosen_i[i];
+                            out_weights[base + i] = (1.0f / (1.0f + __expf(-row[s_chosen_i[i]]))) / wden;
+                        } else {
+                            out_tokens[base + i]  = (unsigned int)tok;
+                            out_experts[base + i] = 0u;
+                            out_weights[base + i] = 0.0f;
+                        }
+                    }
+                }
+                return;
+            }
             if (tid == 0) {
-                const int k = top_k < num_experts ? top_k : num_experts;
                 int chosen[64];
                 float chosen_v[64];
                 for (int i = 0; i < k; ++i) { chosen[i] = -1; chosen_v[i] = -1e30f; }
@@ -576,11 +682,6 @@ extern "C" {
                     chosen[pos] = v;
                     chosen_v[pos] = score;
                 }
-                // Reference (llama.cpp build_moe_ffn with norm_w): the
-                // combine weights are the gathered sigmoid probs NORMALIZED to
-                // sum 1 before expert_weights_scale is applied. Without this
-                // the grouped GEMM scales by raw probs - Xing4.0 measured a
-                // 0.76 relative divergence against the CPU reference.
                 float wsum = 0.0f;
                 for (int i = 0; i < k; ++i) {
                     if (chosen[i] >= 0) wsum += 1.0f / (1.0f + __expf(-row[chosen[i]]));
@@ -605,28 +706,21 @@ extern "C" {
         if (route_mode == 1) {
             // Sqrt-softplus (DeepSeek-V4): s(x) = sqrt(softplus(x)); softplus(x)=ln(1+e^x),
             // with the l>20 linear guard to avoid exp overflow.
-            float local_max = -1e30f;
-            for (int v = tid; v < num_experts; v += block) {
-                const float l = row[v];
-                const float sp = (l > 20.0f) ? l : __logf(1.0f + __expf(l));
-                const float s = sqrtf(fmaxf(sp, 0.0f));
-                if (s > local_max) local_max = s;
-            }
-            s_val[tid] = local_max;
-            __syncthreads();
-            for (int stride = block / 2; stride > 0; stride >>= 1) {
-                if (tid < stride && s_val[tid + stride] > s_val[tid]) s_val[tid] = s_val[tid + stride];
-                __syncthreads();
-            }
-            const float max_s = s_val[0];
-            __syncthreads();
-
-            // Sum of all sqrt-softplus scores (normalization denominator).
+            float my_s[4];
+            int my_v[4];
+            int my_cnt = 0;
             float denom = 0.0f;
             for (int v = tid; v < num_experts; v += block) {
                 const float l = row[v];
                 const float sp = (l > 20.0f) ? l : __logf(1.0f + __expf(l));
-                denom += sqrtf(fmaxf(sp, 0.0f));
+                const float s = sqrtf(fmaxf(sp, 0.0f));
+                denom += s;
+                if (can_wave) {
+                    if (isnan(s)) s_has_nan = 1;
+                    my_s[my_cnt] = s;
+                    my_v[my_cnt] = v;
+                    my_cnt++;
+                }
             }
             s_val[tid] = denom;
             __syncthreads();
@@ -637,8 +731,25 @@ extern "C" {
             const float inv_z = 1.0f / fmaxf(s_val[0], 1e-30f);
             __syncthreads();
 
+            if (can_wave && s_has_nan == 0) {
+                charon_wave_argmax_topk(my_s, my_v, my_cnt, k, tid, block, s_chosen_i, s_chosen_v);
+                if (tid == 0) {
+                    const long long base = (long long)tok * top_k;
+                    for (int i = 0; i < top_k; ++i) {
+                        if (i < k && s_chosen_i[i] >= 0) {
+                            out_tokens[base + i]  = (unsigned int)tok;
+                            out_experts[base + i] = (unsigned int)s_chosen_i[i];
+                            out_weights[base + i] = s_chosen_v[i] * inv_z;
+                        } else {
+                            out_tokens[base + i]  = (unsigned int)tok;
+                            out_experts[base + i] = 0u;
+                            out_weights[base + i] = 0.0f;
+                        }
+                    }
+                }
+                return;
+            }
             if (tid == 0) {
-                const int k = top_k < num_experts ? top_k : num_experts;
                 int chosen[64];
                 float chosen_v[64];
                 for (int i = 0; i < k; ++i) { chosen[i] = -1; chosen_v[i] = -1e30f; }
@@ -675,8 +786,51 @@ extern "C" {
         // route_mode == 0: softmax top-k (global softmax denominator).
         // route_mode == 3: softmax top-k renormalized over top-k only (GLM / shared_moe::normalize_weights).
         if (route_mode == 3) {
+            float my_s[4];
+            int my_v[4];
+            int my_cnt = 0;
+            if (can_wave) {
+                for (int v = tid; v < num_experts; v += block) {
+                    const float lv = row[v];
+                    if (isnan(lv)) s_has_nan = 1;
+                    my_s[my_cnt] = lv;
+                    my_v[my_cnt] = v;
+                    my_cnt++;
+                }
+                __syncthreads();
+            }
+            if (can_wave && s_has_nan == 0) {
+                charon_wave_argmax_topk(my_s, my_v, my_cnt, k, tid, block, s_chosen_i, s_chosen_v);
+                if (tid == 0) {
+                    float topk_max = -1e30f;
+                    for (int i = 0; i < k; ++i) {
+                        if (s_chosen_i[i] >= 0 && s_chosen_v[i] > topk_max) {
+                            topk_max = s_chosen_v[i];
+                        }
+                    }
+                    float sum_exp = 0.0f;
+                    for (int i = 0; i < k; ++i) {
+                        if (s_chosen_i[i] >= 0) {
+                            sum_exp += __expf(s_chosen_v[i] - topk_max);
+                        }
+                    }
+                    const float inv_sum = 1.0f / fmaxf(sum_exp, 1e-12f);
+                    const long long base = (long long)tok * top_k;
+                    for (int i = 0; i < top_k; ++i) {
+                        if (i < k && s_chosen_i[i] >= 0) {
+                            out_tokens[base + i]  = (unsigned int)tok;
+                            out_experts[base + i] = (unsigned int)s_chosen_i[i];
+                            out_weights[base + i] = __expf(s_chosen_v[i] - topk_max) * inv_sum;
+                        } else {
+                            out_tokens[base + i]  = (unsigned int)tok;
+                            out_experts[base + i] = 0u;
+                            out_weights[base + i] = 0.0f;
+                        }
+                    }
+                }
+                return;
+            }
             if (tid == 0) {
-                const int k = top_k < num_experts ? top_k : num_experts;
                 int chosen[64];
                 float chosen_v[64];
                 for (int i = 0; i < k; ++i) { chosen[i] = -1; chosen_v[i] = -1e30f; }
@@ -721,9 +875,20 @@ extern "C" {
             return;
         }
 
+        // route_mode == 0: global softmax top-k.
+        float my_s[4];
+        int my_v[4];
+        int my_cnt = 0;
         float lmax = -1e30f;
         for (int v = tid; v < num_experts; v += block) {
-            if (row[v] > lmax) lmax = row[v];
+            const float lv = row[v];
+            if (lv > lmax) lmax = lv;
+            if (can_wave) {
+                if (isnan(lv)) s_has_nan = 1;
+                my_s[my_cnt] = lv;
+                my_v[my_cnt] = v;
+                my_cnt++;
+            }
         }
         s_val[tid] = lmax;
         __syncthreads();
@@ -734,10 +899,16 @@ extern "C" {
         const float max_l = s_val[0];
         __syncthreads();
 
-        // Pass 2: softmax denominator over ALL experts (stable), and gather top-k.
+        // Pass 2: softmax denominator over ALL experts (stable).
         float denom = 0.0f;
-        for (int v = tid; v < num_experts; v += block) {
-            denom += __expf(row[v] - max_l);
+        if (can_wave) {
+            for (int c = 0; c < my_cnt; ++c) {
+                denom += __expf(my_s[c] - max_l);
+            }
+        } else {
+            for (int v = tid; v < num_experts; v += block) {
+                denom += __expf(row[v] - max_l);
+            }
         }
         s_val[tid] = denom;
         __syncthreads();
@@ -748,21 +919,31 @@ extern "C" {
         const float inv_z = 1.0f / fmaxf(s_val[0], 1e-30f);
         __syncthreads();
 
-        // Pass 3: emit top-k. Each thread selects its own top-k candidates over its
-        // strided slice, then we reduce the *union* to the global top-k. For small
-        // num_experts (the common MoE case) this is cheap; we do a serial per-thread
-        // top-k and a final block-wide merge via a fixed-size shared array.
-        // Simple approach: one thread computes top-k serially (num_experts is small,
-        // typically 4-256), writes results directly.
+        if (can_wave && s_has_nan == 0) {
+            charon_wave_argmax_topk(my_s, my_v, my_cnt, k, tid, block, s_chosen_i, s_chosen_v);
+            if (tid == 0) {
+                const long long base = (long long)tok * top_k;
+                for (int i = 0; i < top_k; ++i) {
+                    if (i < k) {
+                        out_tokens[base + i]  = (unsigned int)tok;
+                        out_experts[base + i] = (unsigned int)s_chosen_i[i];
+                        out_weights[base + i] = __expf(s_chosen_v[i] - max_l) * inv_z;
+                    } else {
+                        out_tokens[base + i]  = (unsigned int)tok;
+                        out_experts[base + i] = 0u;
+                        out_weights[base + i] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+
         if (tid == 0) {
-            // Serial top-k over num_experts via threshold refinement (safe for small N).
-            const int k = top_k < num_experts ? top_k : num_experts;
             int chosen[64];
             float chosen_v[64];
             for (int i = 0; i < k; ++i) { chosen[i] = -1; chosen_v[i] = -1e30f; }
             for (int v = 0; v < num_experts; ++v) {
                 const float lv = row[v];
-                // insertion sort into chosen (descending)
                 int pos = k - 1;
                 if (lv <= chosen_v[pos] && chosen[pos] >= 0) continue;
                 while (pos > 0 && (chosen[pos - 1] < 0 || lv > chosen_v[pos - 1])) {
