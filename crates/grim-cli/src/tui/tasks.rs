@@ -4,35 +4,31 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Status of a single task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TaskStatus {
-    /// Not yet started.
-    Pending,
-    /// Currently being worked on.
-    InProgress,
-    /// Finished successfully.
-    Completed,
-    /// Failed with an error.
-    Failed,
-    /// Cancelled by the user or the agent.
-    Cancelled,
+pub use grim_agent::tools::TaskStatus;
+
+/// TUI display helpers for a task status (the status type itself lives in
+/// grim-agent so the harness and every frontend share it).
+pub trait TaskStatusUi {
+    /// Short single-character indicator for compact display.
+    fn indicator(&self) -> &'static str;
+    /// Human-readable label.
+    fn label(&self) -> &'static str;
+    /// Color for the status indicator.
+    fn color(&self) -> Color;
 }
 
-impl TaskStatus {
-    /// Short single-character indicator for compact display.
-    pub fn indicator(&self) -> &'static str {
+impl TaskStatusUi for TaskStatus {
+    fn indicator(&self) -> &'static str {
         match self {
-            TaskStatus::Pending => "○",
-            TaskStatus::InProgress => "◐",
-            TaskStatus::Completed => "●",
-            TaskStatus::Failed => "✖",
-            TaskStatus::Cancelled => "⊘",
+            TaskStatus::Pending => "\u{25cb}",
+            TaskStatus::InProgress => "\u{25d0}",
+            TaskStatus::Completed => "\u{25cf}",
+            TaskStatus::Failed => "\u{2716}",
+            TaskStatus::Cancelled => "\u{2298}",
         }
     }
 
-    /// Human-readable label.
-    pub fn label(&self) -> &'static str {
+    fn label(&self) -> &'static str {
         match self {
             TaskStatus::Pending => "pending",
             TaskStatus::InProgress => "in-progress",
@@ -42,41 +38,13 @@ impl TaskStatus {
         }
     }
 
-    /// Color for the status indicator.
-    pub fn color(&self) -> Color {
+    fn color(&self) -> Color {
         match self {
-            TaskStatus::Pending => Color::Rgb(136, 136, 136), // muted
-            TaskStatus::InProgress => Color::Rgb(245, 158, 11), // amber
-            TaskStatus::Completed => Color::Rgb(16, 185, 129), // green
-            TaskStatus::Failed => Color::Rgb(239, 68, 68),    // red
-            TaskStatus::Cancelled => Color::Rgb(112, 50, 180), // dim purple
-        }
-    }
-
-    /// Cycle to the next logical state (for Tab key on a task).
-    pub fn cycle(&self) -> Self {
-        match self {
-            TaskStatus::Pending => TaskStatus::InProgress,
-            TaskStatus::InProgress => TaskStatus::Completed,
-            TaskStatus::Completed => TaskStatus::Pending,
-            TaskStatus::Failed => TaskStatus::Pending,
-            TaskStatus::Cancelled => TaskStatus::Pending,
-        }
-    }
-}
-
-impl std::str::FromStr for TaskStatus {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_lowercase().as_str() {
-            "pending" | "todo" | "planned" => Ok(TaskStatus::Pending),
-            "in-progress" | "in_progress" | "inprogress" | "active" | "doing" => {
-                Ok(TaskStatus::InProgress)
-            }
-            "completed" | "complete" | "done" | "finished" | "ok" => Ok(TaskStatus::Completed),
-            "failed" | "error" | "fail" => Ok(TaskStatus::Failed),
-            "cancelled" | "canceled" | "skip" | "skipped" => Ok(TaskStatus::Cancelled),
-            other => Err(format!("unknown task status: {other}")),
+            TaskStatus::Pending => Color::Rgb(136, 136, 136),
+            TaskStatus::InProgress => Color::Rgb(245, 158, 11),
+            TaskStatus::Completed => Color::Rgb(16, 185, 129),
+            TaskStatus::Failed => Color::Rgb(239, 68, 68),
+            TaskStatus::Cancelled => Color::Rgb(112, 50, 180),
         }
     }
 }

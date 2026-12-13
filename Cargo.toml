@@ -24,6 +24,7 @@ members = [
     "crates/grim-scheduler",
     "crates/grim-engine",
     "crates/grim-server",
+    "crates/grim-agent",
     "crates/grim-cli",
     "crates/grim-speculative",
     "crates/grim-kvquant",
@@ -82,6 +83,7 @@ grim-memory        = { path = "crates/grim-memory" }
 grim-scheduler     = { path = "crates/grim-scheduler" }
 grim-engine        = { path = "crates/grim-engine" }
 grim-server        = { path = "crates/grim-server" }
+grim-agent         = { path = "crates/grim-agent" }
 grim-cli           = { path = "crates/grim-cli" }
 grim-speculative   = { path = "crates/grim-speculative" }
 grim-kvquant       = { path = "crates/grim-kvquant" }

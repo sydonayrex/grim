@@ -122,6 +122,21 @@ impl Composer {
         self.last_kill_was_cut = false;
     }
 
+    /// Insert pasted text at the cursor as one undo entry. Newlines and
+    /// control characters are stored literally.
+    pub fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for c in text.chars() {
+            self.chars.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+        self.last_yank_span = None;
+        self.last_kill_was_cut = false;
+    }
+
     /// Delete character immediately before the cursor (Backspace).
     pub fn delete_prev_char(&mut self) {
         if self.cursor > 0 {
@@ -582,5 +597,23 @@ mod tests {
         assert!(c.jump_backward('l'));
         assert_eq!(c.cursor_offset(), 3);
         assert!(!c.jump_forward('z'));
+    }
+
+    #[test]
+    fn insert_text_pastes_multiline_at_once() {
+        let mut c = Composer::new();
+        c.insert_text("line1\nline2");
+        assert_eq!(c.text(), "line1\nline2");
+        assert_eq!(c.cursor_offset(), 11);
+        // One paste is one undo entry.
+        c.undo();
+        assert_eq!(c.text(), "");
+    }
+
+    #[test]
+    fn insert_text_keeps_escape_bytes_literal() {
+        let mut c = Composer::new();
+        c.insert_text("a\u{1b}[31mred");
+        assert_eq!(c.text(), "a\u{1b}[31mred");
     }
 }

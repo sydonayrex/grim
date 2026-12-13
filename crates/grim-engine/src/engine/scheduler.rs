@@ -167,12 +167,37 @@ impl Engine {
         grim_backend_rocm::set_prefill_in_flight(true);
         let outcome = self.drive_prefill_inner(id);
         grim_backend_rocm::set_prefill_in_flight(false);
-        // Task 6.2: a completed prefill is a successful GPU step — arm the
-        // watchdog so any later stall trips the banner + exit 101.
+        // Task 6.2: a completed prefill is a successful GPU step - arm the
+        // watchdog so any later stall trips the banner + exit 101. Only ROCm
+        // work can stall the ROCm watchdog, so a CPU request neither arms it
+        // nor disarms it while another ROCm model is loaded.
         if outcome.is_ok() {
-            grim_backend_rocm::arm_rocm_watchdog();
+            self.update_rocm_watchdog(id);
         }
         outcome
+    }
+
+    /// True when the request's model lives on a ROCm device.
+    fn request_device_is_rocm(&self, id: u64) -> bool {
+        self.model_for_request(id)
+            .and_then(|(mid, _)| self.models.get(&mid).map(|m| m.device.is_rocm()))
+            .unwrap_or(false)
+    }
+
+    /// True when any loaded model lives on a ROCm device. The watchdog flag is
+    /// process-global, so it stays armed while such a model exists.
+    fn any_rocm_model(&self) -> bool {
+        self.models.values().any(|m| m.device.is_rocm())
+    }
+
+    /// Arm the ROCm watchdog after ROCm work; disarm it only when no ROCm
+    /// model is loaded at all (a CPU step must not blind a ROCm run).
+    fn update_rocm_watchdog(&self, id: u64) {
+        if self.request_device_is_rocm(id) {
+            grim_backend_rocm::arm_rocm_watchdog();
+        } else if !self.any_rocm_model() {
+            grim_backend_rocm::disarm_rocm_watchdog();
+        }
     }
 
     pub(crate) fn drive_prefill_inner(&mut self, id: u64) -> Result<usize> {
@@ -760,9 +785,8 @@ impl Engine {
     /// Drives a decode step for sequence `id`, recording the outcome step.
     pub fn drive_decode(&mut self, id: u64) -> Result<()> {
         let outcome = self.drive_decode_with_outcome(id)?;
-        // Task 6.2: first successful decode step arms the watchdog — from here
-        // on, a no-progress window trips the banner + exit 101.
-        grim_backend_rocm::arm_rocm_watchdog();
+        // Task 6.2: a successful decode step arms the watchdog for ROCm work.
+        self.update_rocm_watchdog(id);
         if let Some(outcome) = outcome {
             self.last_outcomes.insert(id, outcome);
         }
@@ -2053,6 +2077,21 @@ mod scheduler_fallback_tests {
         let ids = grim_backend_cpu::cpu_tensor(vec![token], grim_tensor::Shape::new(vec![1]));
         let positions = grim_backend_cpu::cpu_tensor(vec![pos], grim_tensor::Shape::new(vec![1]));
         (ids, positions)
+    }
+
+    #[test]
+    fn cpu_prefill_does_not_arm_rocm_watchdog() {
+        // WATCHDOG_ARMED is process-global; serialize with the GPU-tier tests.
+        let _lock = grim_backend_rocm::gpu_test_lock();
+        grim_backend_rocm::disarm_rocm_watchdog();
+        let engine = prefilled_engine();
+        assert!(
+            !grim_backend_rocm::watchdog_armed(),
+            "a CPU prefill must not arm the ROCm watchdog"
+        );
+        // The predicates agree: this model is on CPU.
+        assert!(!engine.request_device_is_rocm(1));
+        assert!(!engine.any_rocm_model());
     }
 
     #[test]

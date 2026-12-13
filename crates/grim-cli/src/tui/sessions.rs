@@ -11,7 +11,7 @@ pub struct SessionMeta {
 }
 
 pub fn sessions_dir() -> Option<PathBuf> {
-    crate::tui::paths::data_dir().map(|d| d.join("sessions"))
+    grim_agent::paths::data_dir().map(|d| d.join("sessions"))
 }
 
 /// Filename-safe slug of the first user prompt (max 40 chars).
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn list_sessions_reads_store_dir() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::tui::env_lock();
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", tmp.path()) };
         let dir = sessions_dir().unwrap();
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn autosave_writes_exportable_jsonl() {
-        let _guard = crate::tui::paths::env_lock();
+        let _guard = crate::tui::env_lock();
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", tmp.path()) };
         let mut tr = crate::tui::transcript::Transcript::new();
