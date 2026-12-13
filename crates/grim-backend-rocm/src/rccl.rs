@@ -56,6 +56,7 @@ unsafe extern "C" {
     ) -> NcclResult;
     pub fn ncclCommInitAll(comms: *mut NcclComm, ndev: i32, devlist: *const i32) -> NcclResult;
     pub fn ncclCommDestroy(comm: NcclComm) -> NcclResult;
+    pub fn ncclCommAbort(comm: NcclComm) -> NcclResult;
     pub fn ncclAllReduce(
         sendbuff: *const c_void,
         recvbuff: *mut c_void,
@@ -530,6 +531,8 @@ pub struct RcclAllReduce {
     /// or the `rccl` feature is disabled.
     #[allow(dead_code)] // read only inside #[cfg(feature = "rccl")]
     comms: Vec<NcclComm>,
+    /// Set once the communicators were aborted; Drop must then not destroy them.
+    aborted: std::sync::atomic::AtomicBool,
 }
 
 impl RcclAllReduce {
@@ -541,10 +544,15 @@ impl RcclAllReduce {
             return Ok(Self {
                 num_gpus,
                 comms: Vec::new(),
+                aborted: std::sync::atomic::AtomicBool::new(false),
             });
         }
         let comms = Self::init_comm(device_ordinals)?;
-        Ok(Self { num_gpus, comms })
+        Ok(Self {
+            num_gpus,
+            comms,
+            aborted: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     #[cfg(feature = "rccl")]
@@ -572,6 +580,26 @@ impl RcclAllReduce {
         Err(Error::Backend(
             "multi-GPU RCCL training requires the `rccl` feature flag".into(),
         ))
+    }
+
+    /// Abort every communicator. A rank that hit a collective error must call
+    /// this so its peers return from the collective with an error instead of
+    /// spinning forever (a rank error cannot unblock its peer otherwise).
+    /// Safe to call from another thread than the one inside the collective;
+    /// repeated calls are harmless.
+    pub fn abort(&self) {
+        #[cfg(feature = "rccl")]
+        {
+            self.aborted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            for comm in &self.comms {
+                if !comm.0.is_null() {
+                    unsafe {
+                        let _ = ncclCommAbort(*comm);
+                    }
+                }
+            }
+        }
     }
 
     /// Sum gradients across all GPUs using RCCL all-reduce on device memory.
@@ -638,6 +666,9 @@ impl RcclAllReduce {
                 )
             };
             if status != NCCL_SUCCESS {
+                // The peer is likely still inside the collective: abort so it
+                // returns with an error instead of hanging forever.
+                self.abort();
                 return Err(Error::Backend(format!(
                     "RcclAllReduce::sum_gradients_device: ncclAllReduce failed (status {})",
                     status,
@@ -696,6 +727,7 @@ impl RcclAllReduce {
                 )
             };
             if status != NCCL_SUCCESS {
+                self.abort();
                 return Err(Error::Backend(format!(
                     "RcclAllReduce::all_reduce_device: ncclAllReduce failed (status {})",
                     status,
@@ -851,6 +883,12 @@ impl RcclAllReduce {
 
 impl Drop for RcclAllReduce {
     fn drop(&mut self) {
+        #[cfg(feature = "rccl")]
+        if self.aborted.load(std::sync::atomic::Ordering::SeqCst) {
+            // Abort already freed the communicators; destroying them again
+            // would be a double free.
+            self.comms.clear();
+        }
         #[cfg(feature = "rccl")]
         for comm in self.comms.drain(..) {
             if !comm.0.is_null() {

@@ -130,12 +130,26 @@ fn rccl_multi_gpu_all_reduce_sums_real_device_buffers() -> TestResult {
             .map(|(ordinal, _, _, ptr)| {
                 let communicator = &communicator;
                 let ord = *ordinal;
-                scope.spawn(move || {
-                    // Set active HIP device context for the current thread
+                scope.spawn(move || -> Result<(), TestError> {
+                    // Set active HIP device context for the current thread.
                     unsafe {
                         grim_backend_rocm::hipSetDevice(ord as i32);
                     }
-                    communicator.sum_gradients_device(*ptr, *ptr, 4, 0, *ordinal)
+                    // One stream per rank, owned by that rank's thread: the
+                    // legacy default stream is not a valid RCCL work stream.
+                    let mut stream: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let res = unsafe { grim_backend_rocm::hipStreamCreate(&mut stream) };
+                    if res != 0 {
+                        return Err(format!("hipStreamCreate on device {ord} failed: {res}").into());
+                    }
+                    let result =
+                        communicator.sum_gradients_device(*ptr, *ptr, 4, stream as u64, *ordinal);
+                    unsafe {
+                        grim_backend_rocm::hipStreamSynchronize(stream);
+                        grim_backend_rocm::hipStreamDestroy(stream);
+                    }
+                    result?;
+                    Ok(())
                 })
             })
             .collect::<Vec<_>>();
