@@ -15,5 +15,6 @@ pub mod memory;
 pub mod paths;
 pub mod permissions;
 pub mod runtime;
+pub mod subagents;
 pub mod tools;
 pub mod types;

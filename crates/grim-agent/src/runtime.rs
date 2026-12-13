@@ -826,6 +826,49 @@ impl AgentRuntime {
                 let call_id = call.id.clone();
                 let name = call.name.clone();
 
+                // A sub-agent runs on this thread with a fresh history; only
+                // its final answer returns to the parent.
+                if name == "task" {
+                    let args: serde_json::Value =
+                        serde_json::from_str(&call.arguments).unwrap_or_default();
+                    let prompt = args["prompt"].as_str().unwrap_or_default().to_string();
+                    let description = args["description"].as_str().unwrap_or("subtask").to_string();
+                    let outcome = if prompt.trim().is_empty() {
+                        crate::subagents::SubagentOutcome {
+                            final_text: "error: task needs a prompt".to_string(),
+                            tools_used: Vec::new(),
+                            iterations: 0,
+                        }
+                    } else {
+                        self.run_subagent(turn_id, &description, &prompt, rx)
+                    };
+                    let output = format!(
+                        "{}\n\n[sub-agent: {} iteration(s), tools: {}]",
+                        outcome.final_text,
+                        outcome.iterations,
+                        if outcome.tools_used.is_empty() {
+                            "none".to_string()
+                        } else {
+                            outcome.tools_used.join(", ")
+                        }
+                    );
+                    let _ = self.tx.send(AgentEvent::ToolExec {
+                        turn_id,
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: call.arguments.clone(),
+                        output: output.clone(),
+                    });
+                    messages.push(grim_format::ChatMessage {
+                        role: "tool".to_string(),
+                        content: output,
+                        tool_call_id: Some(call_id),
+                        name: Some(name),
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+
                 // update_tasks targets the UI sidebar, not the filesystem: parse it here, push the new list to
                 // the UI, and reply with a summary - no approval needed, it mutates no user data.
                 if name == "update_tasks" {
@@ -1023,6 +1066,92 @@ impl AgentRuntime {
             turn_id,
             stats: total_stats,
         });
+    }
+
+    /// Run a nested agent on this thread: fresh history, nothing streamed to
+    /// the frontend, the same tools minus `task`, bounded iterations.
+    fn run_subagent(
+        &mut self,
+        turn_id: u64,
+        description: &str,
+        prompt: &str,
+        rx: &Receiver<AgentCommand>,
+    ) -> crate::subagents::SubagentOutcome {
+        use grim_server::tool_parse::{self, ToolFamily};
+        let tools = crate::subagents::sub_tools(&self.tools);
+        let mut messages = vec![grim_format::ChatMessage {
+            role: "user".to_string(),
+            content: format!("{description}\n\n{prompt}"),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        let mut tools_used = Vec::new();
+        for iteration in 0..crate::subagents::MAX_SUBAGENT_ITERS {
+            let (text, stats) = self.generate_inner(turn_id, &messages, rx, Some(&tools), false);
+            if stats.cancelled {
+                return crate::subagents::SubagentOutcome {
+                    final_text: "[sub-agent cancelled]".to_string(),
+                    tools_used,
+                    iterations: iteration + 1,
+                };
+            }
+            let calls = tool_parse::parse_tool_calls(&text, ToolFamily::Auto)
+                .calls
+                .unwrap_or_default();
+            if calls.is_empty() {
+                return crate::subagents::SubagentOutcome {
+                    final_text: crate::tools::strip_tool_markup(&text),
+                    tools_used,
+                    iterations: iteration + 1,
+                };
+            }
+            messages.push(grim_format::ChatMessage {
+                role: "assistant".to_string(),
+                content: crate::tools::strip_tool_markup(&text),
+                tool_calls: Some(calls.clone()),
+                tool_call_id: None,
+                name: None,
+            });
+            for call in calls {
+                tools_used.push(call.name.clone());
+                // No interactive approval inside a sub-agent: read-only tools
+                // run, mutations need an always-allow rule.
+                let is_read_only =
+                    matches!(call.name.as_str(), "read_file" | "list_files" | "search_files");
+                let allowed = is_read_only
+                    || self
+                        .permissions
+                        .lock()
+                        .map(|p| p.permits(&call.name, &call.arguments))
+                        .unwrap_or(false);
+                let output = if allowed {
+                    match crate::tools::execute_tool_checked(
+                        &call,
+                        &crate::tools::Sandbox::new(self.sandbox_root.clone()),
+                        &self.checkpoint_store,
+                        &self.mcp.clone(),
+                    ) {
+                        Ok(o) => o,
+                        Err(e) => format!("error: {e}"),
+                    }
+                } else {
+                    "error: this tool needs approval in the main agent".to_string()
+                };
+                messages.push(grim_format::ChatMessage {
+                    role: "tool".to_string(),
+                    content: output,
+                    tool_call_id: Some(call.id),
+                    name: Some(call.name),
+                    tool_calls: None,
+                });
+            }
+        }
+        crate::subagents::SubagentOutcome {
+            final_text: "[sub-agent hit its iteration cap]".to_string(),
+            tools_used,
+            iterations: crate::subagents::MAX_SUBAGENT_ITERS,
+        }
     }
 
     /// Run the post_tool hook, if any. Its failure is logged, not fatal -

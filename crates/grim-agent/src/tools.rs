@@ -297,6 +297,27 @@ pub fn coding_tools() -> Vec<ToolDef> {
                 })),
             },
         },
+        ToolDef {
+            r#type: "function".to_string(),
+            function: FunctionDef {
+                name: "task".to_string(),
+                description: Some(
+                    "Delegate a self-contained subtask to a sub-agent. It has the same \
+                 tools as you (except `task`), works in a fresh context, and returns \
+                 only its final answer. Use it to research or verify something without \
+                 flooding your own context."
+                        .to_string(),
+                ),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "description": { "type": "string", "description": "Short label for the subtask" },
+                        "prompt": { "type": "string", "description": "Complete instructions; the sub-agent cannot see your conversation" }
+                    },
+                    "required": ["prompt"]
+                })),
+            },
+        },
     ]
 }
 
