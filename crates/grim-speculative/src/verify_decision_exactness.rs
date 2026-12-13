@@ -1,0 +1,417 @@
+//! T1 gates for the verify/acceptance decision core (`verify_accepted_count`).
+//!
+//! These call the decision function directly with crafted logits so every
+//! branch is exact: the greedy accept chain, the bonus row, uniform order and
+//! consumption, `q_tok == 0`, `residual_total == 0`, and the marginal of a
+//! point-mass (argmax) proposal.
+//!
+//! The point-mass gate is the one that targets recurring MTP acceptance
+//! failures: an argmax drafter proposes a POINT MASS, but the verify ratio and
+//! residual are computed from `q = softmax(draft logits)`, which is only the
+//! right `q` for a drafter that actually samples from it.
+
+use std::sync::Arc;
+
+use grim_core::error::Result as CoreResult;
+use grim_core::model::{AdapterHandle, CausalLm, ModalityHint, Model, ModelConfig};
+use grim_core::rng::SimpleRng;
+use grim_core::session::SessionT;
+use grim_tensor::{Device, Shape, Tensor};
+
+use crate::draft_backbone::DraftBlock;
+use crate::native_mtp::NativeMtp;
+use crate::speculative_wrapper::SpeculativeCausalLm;
+
+// ---------------------------------------------------------------------------
+// Minimal fake target / MTP / session: enough to construct the wrapper.
+// ---------------------------------------------------------------------------
+
+struct FakeConfig;
+impl ModelConfig for FakeConfig {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn modality(&self) -> ModalityHint {
+        ModalityHint::TextInTextOut
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct FakeSession {
+    dev: Device,
+    pos: usize,
+    greedy: bool,
+    rng: SimpleRng,
+    emitted: Vec<u32>,
+    last_acc: usize,
+    hidden: Option<Tensor>,
+}
+
+impl FakeSession {
+    fn new() -> Self {
+        Self {
+            dev: Device::Cpu,
+            pos: 0,
+            greedy: false,
+            rng: SimpleRng::new(0x5EED),
+            emitted: Vec::new(),
+            last_acc: 1,
+            hidden: None,
+        }
+    }
+}
+
+impl SessionT for FakeSession {
+    fn device(&self) -> &Device {
+        &self.dev
+    }
+    fn current_pos(&self) -> usize {
+        self.pos
+    }
+    fn advance_pos(&mut self, by: usize) {
+        self.pos += by;
+    }
+    fn has_kv(&self) -> bool {
+        false
+    }
+    fn append_kv(&mut self, _k: &Tensor, _v: &Tensor) -> grim_core::error::Result<()> {
+        Ok(())
+    }
+    fn rollback_kv_to(&mut self, _len: usize) -> grim_core::error::Result<()> {
+        Ok(())
+    }
+    fn sampling_greedy(&self) -> bool {
+        self.greedy
+    }
+    fn request_rng(&self) -> Option<&SimpleRng> {
+        Some(&self.rng)
+    }
+    fn request_rng_mut(&mut self) -> Option<&mut SimpleRng> {
+        Some(&mut self.rng)
+    }
+    fn set_emitted_token_ids(&mut self, ids: Vec<u32>) {
+        self.emitted = ids;
+    }
+    fn emitted_token_ids(&self) -> &[u32] {
+        &self.emitted
+    }
+    fn last_accepted_tokens(&self) -> usize {
+        self.last_acc
+    }
+    fn set_last_accepted_tokens(&mut self, n: usize) {
+        self.last_acc = n;
+    }
+    fn get_last_hidden_state(&self) -> Option<Tensor> {
+        self.hidden.clone()
+    }
+    fn set_last_hidden_state(&mut self, h: Tensor) {
+        self.hidden = Some(h);
+    }
+}
+
+struct FakeTarget {
+    cfg: FakeConfig,
+    dev: Device,
+}
+
+impl Model for FakeTarget {
+    fn config(&self) -> &dyn ModelConfig {
+        &self.cfg
+    }
+    fn device(&self) -> &Device {
+        &self.dev
+    }
+    fn param_arith(&self) -> grim_tensor::ArithType {
+        grim_tensor::ArithType::F32
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl CausalLm for FakeTarget {
+    fn new_session(&self) -> Box<dyn SessionT> {
+        Box::new(FakeSession::new())
+    }
+    fn forward(
+        &self,
+        _s: &mut dyn SessionT,
+        _ids: &Tensor,
+        _pos: &Tensor,
+        _adapters: &[AdapterHandle],
+    ) -> CoreResult<Tensor> {
+        Ok(row(&[0.0]))
+    }
+}
+
+struct FakeMtp {
+    cfg: FakeConfig,
+    dev: Device,
+}
+
+impl Model for FakeMtp {
+    fn config(&self) -> &dyn ModelConfig {
+        &self.cfg
+    }
+    fn device(&self) -> &Device {
+        &self.dev
+    }
+    fn param_arith(&self) -> grim_tensor::ArithType {
+        grim_tensor::ArithType::F32
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl CausalLm for FakeMtp {
+    fn new_session(&self) -> Box<dyn SessionT> {
+        Box::new(FakeSession::new())
+    }
+    fn forward(
+        &self,
+        _s: &mut dyn SessionT,
+        _ids: &Tensor,
+        _pos: &Tensor,
+        _adapters: &[AdapterHandle],
+    ) -> CoreResult<Tensor> {
+        Ok(row(&[0.0]))
+    }
+}
+
+impl NativeMtp for FakeMtp {
+    fn as_causal_lm(&self) -> &dyn CausalLm {
+        self
+    }
+    fn mtp_depth(&self) -> usize {
+        2
+    }
+    fn predict_multi(
+        &self,
+        _s: &mut dyn SessionT,
+        _ids: &Tensor,
+        _pos: &Tensor,
+    ) -> CoreResult<DraftBlock> {
+        Ok(empty_block())
+    }
+    fn predict_multi_after_forward(
+        &self,
+        _s: &mut dyn SessionT,
+        _ids: &Tensor,
+        _pos: &Tensor,
+        _base: &Tensor,
+    ) -> CoreResult<DraftBlock> {
+        Ok(empty_block())
+    }
+}
+
+fn empty_block() -> DraftBlock {
+    DraftBlock {
+        tokens: Vec::new(),
+        base_logits: row(&[0.0]),
+        confidence: Vec::new(),
+        point_mass: false,
+    }
+}
+
+fn wrapper() -> SpeculativeCausalLm {
+    let cfg = FakeConfig;
+    SpeculativeCausalLm::with_native_mtp(
+        Box::new(FakeTarget { cfg: FakeConfig, dev: Device::Cpu }),
+        Arc::new(FakeMtp { cfg, dev: Device::Cpu }),
+    )
+}
+
+/// One CPU tensor row.
+fn row(v: &[f32]) -> Tensor {
+    grim_backend_cpu::cpu_tensor(v.to_vec(), Shape::new(vec![1, v.len()]))
+}
+
+/// Stack `rows` into a `[rows, vocab]` CPU tensor.
+fn rows(rs: &[&[f32]]) -> Tensor {
+    let vocab = rs[0].len();
+    let flat: Vec<f32> = rs.iter().flat_map(|r| r.iter().copied()).collect();
+    grim_backend_cpu::cpu_tensor(flat, Shape::new(vec![rs.len(), vocab]))
+}
+
+fn log_softmax_like(logits: &[f32]) -> Vec<f32> {
+    let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let ex: Vec<f32> = logits.iter().map(|&x| (x - mx).exp()).collect();
+    let s: f32 = ex.iter().sum();
+    ex.iter().map(|e| e / s).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Gates
+// ---------------------------------------------------------------------------
+
+#[test]
+fn greedy_accept_chain_is_exact_at_every_position() {
+    let w = wrapper();
+    let mut sess = FakeSession::new();
+    sess.greedy = true;
+    let vocab = 8;
+    let run = |target: &[&[f32]], drafts: &[u32], sess: &FakeSession| {
+        let zero_rows: Vec<Vec<f32>> = vec![vec![0.0f32; vocab]; drafts.len()];
+        let zero_refs: Vec<&[f32]> = zero_rows.iter().map(|r| r.as_slice()).collect();
+        let (tl, dl) = (rows(target), rows(&zero_refs));
+        let uniforms = vec![0.5f32; drafts.len() + 1];
+        let mut rng = SimpleRng::new(1);
+        let out = w
+            .verify_accepted_count(&tl, &dl, 0, vocab, drafts, drafts.len(), false, &uniforms, &mut rng, true, 1.0, sess, 0)
+            .expect("verify");
+        (out.accepted_count, out.emitted_tokens)
+    };
+    // argmax rows: 5, 6, 7.
+    let a5 = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let a6 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let a7 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+    // All accepted.
+    let (acc, em) = run(&[&a5, &a6, &a7], &[5, 6, 7], &sess);
+    assert_eq!(acc, 3, "all drafts must be accepted");
+    assert!(em.is_empty(), "greedy arm emits no ids; the caller does accepted+1");
+
+    // Rejected at row 0.
+    let (acc, _) = run(&[&a6, &a6, &a7], &[5, 6, 7], &sess);
+    assert_eq!(acc, 0, "row 0 mismatch must stop the chain");
+
+    // Rejected mid-window: row 0 accepts, row 1 does not.
+    let (acc, _) = run(&[&a5, &a5, &a7], &[5, 6, 7], &sess);
+    assert_eq!(acc, 1, "only the first draft is accepted");
+
+    // Tail: shorter draft list than the verify width allows.
+    let (acc, _) = run(&[&a5, &a6], &[5, 6], &sess);
+    assert_eq!(acc, 2, "tail window accepts both drafts");
+}
+
+#[test]
+fn bonus_row_is_the_row_after_the_last_draft() {
+    let w = wrapper();
+    let sess = FakeSession::new();
+    let vocab = 4;
+    // Rows 0/1 accept the drafts; row 2 (bonus) is skewed to token 3, row 1 is
+    // skewed to token 1 - so reading the wrong row changes the answer.
+    let accept0 = [0.0, 0.0, 0.0, 0.0]; // uniform p; draft token 0 has q=1 below
+    let row1 = [0.0, 4.0, 0.0, 0.0];
+    let bonus2 = [0.0, 0.0, 0.0, 4.0];
+    let tl = rows(&[&accept0, &row1, &bonus2]);
+    // Draft logits: q is a point mass at token 0 for both draft rows.
+    let dl = rows(&[&[-50.0, 0.0, 0.0, 0.0], &[-50.0, 0.0, 0.0, 0.0]]);
+    let drafts = [0u32, 0];
+    // u=0 accepts both (accept prob 1 for q_tok=0 path? q_tok ~ 0 -> 1.0).
+    // bonus uniform 0.9: on row 2 cumulative picks token 3; on row 1 it picks 1.
+    let uniforms = [0.0f32, 0.0, 0.9];
+    let mut rng = SimpleRng::new(1);
+    let out = w
+        .verify_accepted_count(&tl, &dl, 0, vocab, &drafts, 2, false, &uniforms, &mut rng, false, 1.0, &sess, 0)
+        .expect("verify");
+    assert_eq!(out.accepted_count, 2);
+    assert_eq!(out.emitted_tokens, vec![0, 0, 3], "bonus must come from row 2, not row 1");
+    assert_eq!(out.emitted_tokens.len(), out.accepted_count + 1);
+}
+
+#[test]
+fn reject_uses_the_bonus_uniform_for_the_residual() {
+    let w = wrapper();
+    let sess = FakeSession::new();
+    let vocab = 4;
+    // p = [0.5, 0.3, 0.2, 0.0]; q = [1, 0, 0, 0] (draft logits -inf off token 0).
+    let p_logits = [0.5f32.ln(), 0.3f32.ln(), 0.2f32.ln(), f32::NEG_INFINITY];
+    let q_logits = [0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let tl = rows(&[&p_logits]);
+    let dl = rows(&[&q_logits]);
+    let drafts = [0u32];
+    // u0 = 0.9 > accept_prob = 0.5 -> reject. Residual = [0, 0.3, 0.2, 0],
+    // total 0.5, bucket boundaries at u = 0.6 and 1.0.
+    // Correct: bonus uniform is uniforms[2] = 0.9 -> threshold 0.45 -> token 2.
+    // If the code wrongly used uniforms[1] = 0.5 -> threshold 0.25 -> token 1.
+    let uniforms = [0.9f32, 0.5, 0.9];
+    let mut rng = SimpleRng::new(1);
+    let out = w
+        .verify_accepted_count(&tl, &dl, 0, vocab, &drafts, 2, false, &uniforms, &mut rng, false, 1.0, &sess, 0)
+        .expect("verify");
+    assert_eq!(out.accepted_count, 0);
+    assert_eq!(out.emitted_tokens, vec![2], "residual must use uniforms[verify_len]");
+}
+
+#[test]
+fn zero_draft_probability_always_accepts() {
+    let w = wrapper();
+    let sess = FakeSession::new();
+    let vocab = 4;
+    let p_logits = [0.0f32, 0.0, 0.0, 0.0];
+    // Draft token 1 has probability zero (logit -inf).
+    let q_logits = [0.0f32, f32::NEG_INFINITY, 0.0, 0.0];
+    let tl = rows(&[&p_logits]);
+    let dl = rows(&[&q_logits]);
+    let uniforms = [0.999f32, 0.0];
+    let mut rng = SimpleRng::new(1);
+    let out = w
+        .verify_accepted_count(&tl, &dl, 0, vocab, &[1u32], 1, false, &uniforms, &mut rng, false, 1.0, &sess, 0)
+        .expect("verify");
+    assert_eq!(out.accepted_count, 1, "q_tok == 0 accepts regardless of u");
+}
+
+#[test]
+fn zero_residual_falls_back_to_token_zero() {
+    let w = wrapper();
+    let sess = FakeSession::new();
+    let vocab = 4;
+    // max(0, p - q) sums to zero only when p == q componentwise (both sum to
+    // 1), and then accept_prob is exactly 1.0 - so the defensive branch is
+    // unreachable from an RNG in [0, 1). u = 2.0 pins the guard on purpose.
+    let p_logits = [0.0f32; 4];
+    let q_logits = [0.0f32; 4];
+    let tl = rows(&[&p_logits]);
+    let dl = rows(&[&q_logits]);
+    let uniforms = [2.0f32, 0.5];
+    let mut rng = SimpleRng::new(1);
+    let out = w
+        .verify_accepted_count(&tl, &dl, 0, vocab, &[0u32], 1, false, &uniforms, &mut rng, false, 1.0, &sess, 0)
+        .expect("verify");
+    assert_eq!(out.accepted_count, 0);
+    assert_eq!(out.emitted_tokens, vec![0], "empty residual selects token 0 deterministically");
+}
+
+/// An argmax drafter proposes a POINT MASS at its token. The emitted marginal
+/// must then be the target `p`. Today `q` is `softmax(draft logits)`, so the
+/// accept probability is `min(1, p(d)/q(d))` and the marginal is wrong.
+#[test]
+fn point_mass_proposal_preserves_the_target_marginal() {
+    let w = wrapper();
+    let sess = FakeSession::new();
+    let vocab = 4;
+    // Target p: token 0 has probability 0.2.
+    let p_logits = [0.2f32.ln(), 0.3f32.ln(), 0.3f32.ln(), 0.2f32.ln()];
+    // Draft is argmax at token 0 but its softmax q(0) = 0.5: logits [0, -ln3, -ln3, -ln3].
+    let q_logits = [0.0f32, -3.0f32.ln(), -3.0f32.ln(), -3.0f32.ln()];
+    let q = log_softmax_like(&q_logits);
+    assert!((q[0] - 0.5).abs() < 1e-6, "draft q(0) must be 0.5, got {}", q[0]);
+    let p = log_softmax_like(&p_logits);
+    let p_d = p[0];
+
+    let tl = rows(&[&p_logits]);
+    let dl = rows(&[&q_logits]);
+    let trials = 20_000usize;
+    let mut hits = 0usize;
+    for i in 0..trials {
+        let u = (i as f32 + 0.5) / trials as f32;
+        let uniforms = [u, 0.5f32];
+        let mut rng = SimpleRng::new(1);
+        let out = w
+            .verify_accepted_count(&tl, &dl, 0, vocab, &[0u32], 1, true, &uniforms, &mut rng, false, 1.0, &sess, 0)
+            .expect("verify");
+        if out.emitted_tokens.first() == Some(&0) {
+            hits += 1;
+        }
+    }
+    let marginal = hits as f32 / trials as f32;
+    assert!(
+        (marginal - p_d).abs() < 0.02,
+        "argmax draft: emitted marginal for token 0 is {marginal:.3}, target p(0) = {p_d:.3} \
+         (the proposal is a point mass; q must be 1 at the draft token)"
+    );
+}

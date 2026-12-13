@@ -109,6 +109,7 @@ impl Eagle3Drafter {
             tokens: drafted_tokens,
             base_logits,
             confidence: confidences,
+            point_mass: false,
         })
     }
 }
@@ -174,6 +175,7 @@ impl DraftBackbone for Eagle3Drafter {
             tokens: drafted_tokens,
             base_logits: logits,
             confidence: confidences,
+            point_mass: false,
         })
     }
 

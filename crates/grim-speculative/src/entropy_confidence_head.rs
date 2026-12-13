@@ -78,6 +78,7 @@ mod tests {
             tokens: vec![5, 0],
             base_logits: grim_backend_cpu::cpu_tensor(logits, Shape::new(vec![2, 16])),
             confidence: Vec::new(),
+            point_mass: false,
         };
         let scores = head.score(&block);
         assert_eq!(scores.len(), 2);
@@ -103,6 +104,7 @@ mod tests {
             tokens: vec![0, 0, 0],
             base_logits: grim_backend_cpu::cpu_tensor(logits, Shape::new(vec![3, 8])),
             confidence: Vec::new(),
+            point_mass: false,
         };
         let scores = head.score(&block);
         assert_eq!(scores.len(), 3);

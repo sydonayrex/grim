@@ -94,6 +94,7 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
                 tokens: Vec::new(),
                 base_logits: empty_logits(),
                 confidence: Vec::new(),
+                point_mass: false,
             });
         }
         let tokens = self
@@ -104,6 +105,7 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
                 tokens: Vec::new(),
                 base_logits: empty_logits(),
                 confidence: Vec::new(),
+                point_mass: false,
             });
         }
         let n = tokens.len();
@@ -117,6 +119,7 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
             tokens,
             base_logits: draft_logits,
             confidence: vec![1.0; n],
+            point_mass: false,
         })
     }
 }
