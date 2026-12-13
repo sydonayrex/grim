@@ -81,9 +81,11 @@ fn test_confidence_scheduler_dynamic_block_length_and_adaptation() {
         "Saturated GPU should clamp to minimum verify len"
     );
 
-    // 3. Record acceptance telemetry and verify adaptation trigger
-    for _ in 0..15 {
-        scheduler.record_acceptance(1, 5); // 20% acceptance rate < 30% threshold
+    // 3. Record acceptance telemetry and verify adaptation trigger.
+    // Past the 32-step warm-up (commit 841a6445): below it the one-way
+    // disable is deliberately held back, so 15 steps could never trigger.
+    for _ in 0..40 {
+        scheduler.record_acceptance(1, 5); // 20% acceptance rate < 33% floor
     }
     assert!(
         scheduler.should_adapt_draft(),
