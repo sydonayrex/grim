@@ -196,6 +196,86 @@ impl CpuDevice {
     /// Shared scalar GQA attention core with optional ALiBi bias.
     /// Used by both the plain and ALiBi trait methods so the reference math stays in.
     #[allow(clippy::too_many_arguments)]
+    /// Validate attention operand shapes shared by the strict and fast paths
+    /// and return `(seq_len, num_heads, head_dim)`.
+    ///
+    /// `out_shape` may be 3-D `[seq, heads, hd]` or the flat `[seq,
+    /// heads*hd]` form the KV-arena path uses. K/V may be per-head 3-D or the
+    /// packed arena `[rows, kv_heads*hd]` - the kernel indexes both with
+    /// `kv_stride = kv_heads*hd`.
+    fn qkv_attention_geometry(
+        q_dims: &[usize],
+        k_dims: &[usize],
+        v_dims: &[usize],
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        out_dims: &[usize],
+    ) -> Result<(usize, usize, usize)> {
+        if q_dims.len() < 2 || k_dims.len() < 2 || v_dims.len() < 2 {
+            return Err(Error::Shape("qkv_attention: q/k/v must be >= 2-D".into()));
+        }
+        if num_kv_heads == 0 {
+            return Err(Error::Shape("qkv_attention: num_kv_heads must be > 0".into()));
+        }
+        let (seq_len, num_heads, head_dim) = match out_dims.len() {
+            3 => (out_dims[0], out_dims[1], out_dims[2]),
+            2 => {
+                // Recover head_dim the way the ROCm path does: from q when it
+                // is per-head, otherwise from K.
+                let head_dim = if q_dims.len() == 3 {
+                    q_dims[2]
+                } else {
+                    let k_last = k_dims[k_dims.len() - 1];
+                    if k_last % num_kv_heads != 0 {
+                        return Err(Error::Shape(
+                            "qkv_attention: cannot derive head_dim from k".into(),
+                        ));
+                    }
+                    k_last / num_kv_heads
+                };
+                if head_dim == 0 || out_dims[1] % head_dim != 0 {
+                    return Err(Error::Shape("qkv_attention: out_shape mismatch".into()));
+                }
+                (out_dims[0], out_dims[1] / head_dim, head_dim)
+            }
+            _ => return Err(Error::Shape("qkv_attention: out_shape mismatch".into())),
+        };
+        if num_heads == 0 || head_dim == 0 {
+            return Err(Error::Shape("qkv_attention: empty head geometry".into()));
+        }
+        // q must agree with the geometry derived from out_shape.
+        let q_agrees = if q_dims.len() == 3 {
+            q_dims[0] == seq_len && q_dims[1] == num_heads && q_dims[2] == head_dim
+        } else {
+            q_dims[0] == seq_len && q_dims[1] == num_heads * head_dim
+        };
+        if !q_agrees {
+            return Err(Error::Shape(
+                "qkv_attention: q shape disagrees with out_shape".into(),
+            ));
+        }
+        let packed = num_kv_heads * head_dim;
+        let k_last = k_dims[k_dims.len() - 1];
+        let v_last = v_dims[v_dims.len() - 1];
+        if !(k_last == head_dim || k_last == packed) || !(v_last == head_dim || v_last == packed) {
+            return Err(Error::Shape(
+                "qkv_attention: k/v last dim must match head_dim".into(),
+            ));
+        }
+        // The kernel reads rows 0..kv_seq_len.
+        if k_dims[0] < kv_seq_len || v_dims[0] < kv_seq_len {
+            return Err(Error::Shape(
+                "qkv_attention: k/v rows shorter than kv_seq_len".into(),
+            ));
+        }
+        if num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(
+                "qkv_attention: num_heads must be multiple of num_kv_heads".into(),
+            ));
+        }
+        Ok((seq_len, num_heads, head_dim))
+    }
+
     fn qkv_attention_inner(
         &self,
         q: &dyn BackendStorage,
@@ -211,27 +291,23 @@ impl CpuDevice {
         let q_st = a_storage(q)?;
         let k_st = a_storage(k)?;
         let v_st = a_storage(v)?;
-        let q_dims = q_st.shape().dims();
-        let k_dims = k_st.shape().dims();
-
-        if q_dims.len() < 2 || k_dims.len() < 2 {
-            return Err(Error::Shape("qkv_attention: q/k/v must be >= 2-D".into()));
-        }
-        let out_dims = out_shape.dims();
-        if out_dims.len() != 3 {
-            return Err(Error::Shape("qkv_attention: out_shape mismatch".into()));
-        }
-        let seq_len = out_dims[0];
-        let num_heads = out_dims[1];
-        let head_dim = out_dims[2];
-        if k_dims[k_dims.len() - 1] != head_dim || v_st.shape().dims().len() < 2 {
-            return Err(Error::Shape(
-                "qkv_attention: k/v last dim must match head_dim".into(),
-            ));
-        }
-        if num_heads % num_kv_heads != 0 {
-            return Err(Error::Shape(
-                "qkv_attention: num_heads must be multiple of num_kv_heads".into(),
+        let (seq_len, num_heads, head_dim) = Self::qkv_attention_geometry(
+            q_st.shape().dims(),
+            k_st.shape().dims(),
+            v_st.shape().dims(),
+            num_kv_heads,
+            kv_seq_len,
+            out_shape.dims(),
+        )?;
+        if kv_seq_len == 0 {
+            // Attention over an empty history is zero, not a panic.
+            return Ok((
+                Box::new(CpuStorage::new(
+                    vec![0.0; seq_len * num_heads * head_dim],
+                    Shape::new(vec![seq_len, num_heads * head_dim]),
+                    DType::F32,
+                )),
+                Box::new(ReadyHandle),
             ));
         }
         let qd = q_st.data();
@@ -1410,14 +1486,18 @@ impl AttentionOps for CpuDevice {
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         // HW-3: Under `GRIM_DETERMINISM=strict` (no sliding window), route to
         // canonical 1024-key chunked GQA attention for 0-ULP prefill/decode parity.
-        if window.is_none()
-            && std::env::var("GRIM_DETERMINISM").as_deref() == Ok("strict")
-            && out_shape.dims().len() == 3
-        {
+        if window.is_none() && std::env::var("GRIM_DETERMINISM").as_deref() == Ok("strict") {
             if let (Ok(qs), Ok(ks), Ok(vs)) = (a_storage(q), a_storage(k), a_storage(v)) {
-                let d = out_shape.dims();
-                let (seq_len, num_heads, head_dim) = (d[0], d[1], d[2]);
-                if qs.data.len() == seq_len * num_heads * head_dim
+                let geometry = Self::qkv_attention_geometry(
+                    qs.shape().dims(),
+                    ks.shape().dims(),
+                    vs.shape().dims(),
+                    num_kv_heads,
+                    kv_seq_len,
+                    out_shape.dims(),
+                );
+                if let Ok((seq_len, num_heads, head_dim)) = geometry {
+                    if qs.data.len() == seq_len * num_heads * head_dim
                     && ks.data.len() >= kv_seq_len * num_kv_heads * head_dim
                     && vs.data.len() >= kv_seq_len * num_kv_heads * head_dim
                 {
@@ -1434,6 +1514,7 @@ impl AttentionOps for CpuDevice {
                     );
                     let storage = CpuStorage::new(out, out_shape.clone(), DType::F32);
                     return Ok((Box::new(storage), Box::new(ReadyHandle)));
+                    }
                 }
             }
         }
@@ -5971,6 +6052,85 @@ mod tests {
     // reference online-softmax recurrence already in this crate. The rewired
     // `qkv_attention` must reproduce it exactly (no ALiBi, no softcap, which are
     // the only two inputs the partial API lacks).
+
+    #[test]
+    fn qkv_attention_flat_arena_shape_matches_the_3d_contract() {
+        // heads=4, kv_heads=2 so the packed arena's last dim (16) differs from
+        // head_dim (8) - the GQA case the old validation rejected.
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+        const HEAD_DIM: usize = 8;
+        const SEQ: usize = 2;
+        const KV_SEQ: usize = 6;
+        let dev = CpuDevice::new();
+        let q: Vec<f32> = (0..SEQ * HEADS * HEAD_DIM)
+            .map(|i| (i as f32 * 0.031).sin())
+            .collect();
+        let k: Vec<f32> = (0..KV_SEQ * KV_HEADS * HEAD_DIM)
+            .map(|i| (i as f32 * 0.017).cos())
+            .collect();
+        let v: Vec<f32> = (0..KV_SEQ * KV_HEADS * HEAD_DIM)
+            .map(|i| (i as f32 * 0.013).sin())
+            .collect();
+        let q_st = dev
+            .from_cpu(&q, &Shape::new(vec![SEQ, HEADS * HEAD_DIM]), DType::F32)
+            .unwrap();
+        let k_st = dev
+            .from_cpu(&k, &Shape::new(vec![KV_SEQ, KV_HEADS * HEAD_DIM]), DType::F32)
+            .unwrap();
+        let v_st = dev
+            .from_cpu(&v, &Shape::new(vec![KV_SEQ, KV_HEADS * HEAD_DIM]), DType::F32)
+            .unwrap();
+
+        let per_head = dev
+            .qkv_attention(
+                q_st.as_ref(), k_st.as_ref(), v_st.as_ref(), KV_HEADS, KV_SEQ, 0, None,
+                &Shape::new(vec![SEQ, HEADS, HEAD_DIM]), None, None,
+            )
+            .expect("3-D out_shape")
+            .0
+            .to_cpu_vec_f32()
+            .unwrap();
+        let flat = dev
+            .qkv_attention(
+                q_st.as_ref(), k_st.as_ref(), v_st.as_ref(), KV_HEADS, KV_SEQ, 0, None,
+                &Shape::new(vec![SEQ, HEADS * HEAD_DIM]), None, None,
+            )
+            .expect("flat arena out_shape")
+            .0
+            .to_cpu_vec_f32()
+            .unwrap();
+        assert_eq!(per_head.len(), flat.len());
+        for (a, b) in per_head.iter().zip(&flat) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn qkv_attention_rejects_inconsistent_shapes() {
+        let dev = CpuDevice::new();
+        let q = dev
+            .from_cpu(&[0f32; 16], &Shape::new(vec![2, 8]), DType::F32)
+            .unwrap();
+        let k = dev
+            .from_cpu(&[0f32; 8], &Shape::new(vec![4, 2]), DType::F32)
+            .unwrap();
+        let v = dev
+            .from_cpu(&[0f32; 8], &Shape::new(vec![4, 2]), DType::F32)
+            .unwrap();
+        // out_shape disagrees with q.
+        assert!(dev
+            .qkv_attention(q.as_ref(), k.as_ref(), v.as_ref(), 1, 4, 0, None, &Shape::new(vec![2, 4]), None, None)
+            .is_err());
+        // K rows shorter than kv_seq_len (the kernel would read past them).
+        assert!(dev
+            .qkv_attention(q.as_ref(), k.as_ref(), v.as_ref(), 1, 5, 0, None, &Shape::new(vec![2, 8]), None, None)
+            .is_err());
+        // Zero KV heads would divide by zero.
+        assert!(dev
+            .qkv_attention(q.as_ref(), k.as_ref(), v.as_ref(), 0, 4, 0, None, &Shape::new(vec![2, 8]), None, None)
+            .is_err());
+    }
 
     #[test]
     fn qkv_attention_online_matches_the_partial_oracle() {

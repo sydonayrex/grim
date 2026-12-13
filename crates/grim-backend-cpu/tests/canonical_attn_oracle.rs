@@ -175,5 +175,24 @@ fn hw3_cpu_device_strict_qkv_attention_0_ulp_causal_prefill_vs_decode_and_gqa_ki
             );
         }
     }
+    // The flat arena contract (2-D out_shape, packed K/V) must take the same
+    // canonical path bit-for-bit.
+    let q_flat = CpuStorage::new(q_data.clone(), Shape::new(vec![seq_len, num_heads * head_dim]), DType::F32);
+    let k_flat = CpuStorage::new(k_data.clone(), Shape::new(vec![kv_seq_len, num_kv_heads * head_dim]), DType::F32);
+    let v_flat = CpuStorage::new(v_data.clone(), Shape::new(vec![kv_seq_len, num_kv_heads * head_dim]), DType::F32);
+    let (flat_out, _) = dev
+        .qkv_attention(
+            &q_flat, &k_flat, &v_flat, num_kv_heads, kv_seq_len, 0, None,
+            &Shape::new(vec![seq_len, num_heads * head_dim]), None, None,
+        )
+        .expect("flat arena under strict");
+    let flat_vec = flat_out.to_cpu_vec_f32().expect("to_vec");
+    for i in 0..prefill_vec.len() {
+        assert_eq!(
+            prefill_vec[i].to_bits(),
+            flat_vec[i].to_bits(),
+            "flat arena must match the 3-D contract bit-for-bit at {i}"
+        );
+    }
     unsafe { std::env::remove_var("GRIM_DETERMINISM") };
 }
