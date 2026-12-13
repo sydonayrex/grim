@@ -178,3 +178,12 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   hard gate (zero flips above margin 0.5) is an assertion. LIMITATION: this is the
   row-equivalence core, not yet the full wrapper-level MTP-on vs MTP-off run, which needs
   synth nextn tensors + MTP-mode wiring (qwen35 nextn loading) - recorded as the next slice.
+- **T5 DONE (numeric head gate) 2026-12-12.** Flag confirmed: the rowwise LM head is
+  `rowwise_op_enabled("head", seq_len)`, hard-gated to `seq_len == 2` plus
+  `GRIM_KDA_STEP_WINDOW` (or `GRIM_KDA_ROWWISE_HEAD`). `tests/mtp_head_parity.rs` compares
+  each row of an m-row window against the r-th sequential M=1 forward on the synth model:
+  m=2 (rowwise head) and m=3 (batched head) are BOTH bitwise equal (max|d| = 0), and setting
+  `GRIM_KDA_ROWWISE_HEAD=0` does not change that - the documented ~4e-3 gap does not
+  reproduce at this tiny head shape, so the gate proves the invariant but cannot
+  distinguish the two arms here. NOT done: draft-head-vs-trunk-head and the Q6K sub-vocab
+  arm (both need nextn weights / a Q6K head the synth model does not carry).
