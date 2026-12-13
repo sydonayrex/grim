@@ -600,3 +600,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mtp_pos_log_tests;
