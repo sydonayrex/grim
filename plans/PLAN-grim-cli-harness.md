@@ -880,3 +880,16 @@ after a judged plan round (verdict 1: needs-revision; revision 2 approved).
 Final M0 conversation smoke re-run: node-identical to the golden sequence (8 nodes: user,
 assistant tool markup, tool_call, tool result, checkpoint restore).
 
+---
+
+## M5 Task 5.1 verdict: NO (2026-12-13)
+
+A2UI is a generative-UI protocol (agent -> renderer), and the a2ui repo ships renderers for
+Lit/React/Angular/Flutter/SwiftUI/Compose. No host that grim's users actually run was identified:
+T3 code - the GUI orchestrator this work targets - speaks ACP and contains no a2ui code, and grim's
+own frontends are a terminal TUI and the ACP stdio server. Per the task's own rule, the verdict is
+**no** and no follow-up plan is written. If a host with an A2UI renderer appears, the emission
+layer sketched in the M5 section (capability metadata, catalog negotiation, validated envelopes,
+action handling, conformance tests from `old/repo/a2ui/conformance/agent/`) is the starting point.
+
+
