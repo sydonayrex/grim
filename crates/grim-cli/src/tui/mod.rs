@@ -151,6 +151,8 @@ pub enum SlashCommand {
     Undo,
     /// List configured MCP servers and their status.
     Mcp,
+    /// List loaded memory files (AGENTS.md).
+    Memory,
     /// Select the inference backend (rocm, cuda, metal, cpu, auto).
     Backend(Option<String>),
     Exit,
@@ -203,6 +205,7 @@ pub fn parse_slash_command(input: &str) -> SlashCommand {
         "compact" => SlashCommand::Compact,
         "undo" => SlashCommand::Undo,
         "mcp" => SlashCommand::Mcp,
+        "memory" => SlashCommand::Memory,
         "plan" => SlashCommand::Plan(Some(after.trim().to_string())),
         "backend" if after.is_empty() => SlashCommand::Backend(None),
         "backend" => SlashCommand::Backend(Some(after.trim().to_string())),
@@ -325,6 +328,8 @@ pub struct App {
     pub active_skill_name: Option<String>,
     /// The user's own system prompt (/system), kept across skill changes.
     pub base_system_prompt: Option<String>,
+    /// Memory files injected into this session.
+    pub loaded_memory: Vec<grim_agent::memory::MemoryFile>,
     /// Project directory set by /project or /cd; defaults to current_dir.
     pub project_dir: PathBuf,
     /// Current thinking/reasoning effort level.
@@ -405,6 +410,7 @@ impl App {
             skills,
             active_skill_name: None,
             base_system_prompt: None,
+            loaded_memory: Vec::new(),
             project_dir: project_dir.clone(),
             thinking_level: grim_core::sampler::ThinkingLevel::Default,
             plan_mode: false,
@@ -445,6 +451,29 @@ impl App {
         let _ = self.cmd_tx.send(AgentCommand::SetSandboxRoot {
             root: self.project_dir.clone(),
         });
+        self.inject_memory();
+    }
+
+    /// Load the project's and user's AGENTS.md and inject them as system
+    /// context: full text into the model history, one line on screen.
+    pub fn inject_memory(&mut self) {
+        let files = grim_agent::memory::load_memory(&self.project_dir);
+        for f in &files {
+            self.messages.push(grim_format::ChatMessage {
+                role: "system".to_string(),
+                content: format!("[memory: {}]\n{}", f.source.display(), f.content),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            });
+            self.transcript.push_system(format!(
+                "memory loaded: {} ({} bytes{})",
+                f.source.display(),
+                f.content.len(),
+                if f.truncated { ", truncated" } else { "" }
+            ));
+        }
+        self.loaded_memory = files;
     }
 
     /// Show a toast notification, replacing any existing one.
@@ -2081,6 +2110,29 @@ impl App {
                     self.transcript.push_system("no checkpoints yet".into());
                 } else {
                     self.input_mode = InputMode::CheckpointPicker { selected: 0 };
+                }
+            }
+            SlashCommand::Memory => {
+                if self.loaded_memory.is_empty() {
+                    self.transcript.push_system(format!(
+                        "no memory files loaded (looked in {} and the grim config dir)",
+                        self.project_dir.display()
+                    ));
+                } else {
+                    let lines: Vec<String> = self
+                        .loaded_memory
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "  {} ({} bytes{})",
+                                f.source.display(),
+                                f.content.len(),
+                                if f.truncated { ", truncated" } else { "" }
+                            )
+                        })
+                        .collect();
+                    self.transcript
+                        .push_system(format!("memory files:\n{}", lines.join("\n")));
                 }
             }
             SlashCommand::Mcp => match self.mcp.lock() {
@@ -4013,6 +4065,7 @@ pub async fn cmd_tui(
         }
         (None, false) => None,
     };
+    let resumed = resume_target.is_some();
     if let Some(path) = resume_target {
         match import_transcript(&path) {
             Ok((nodes, chat_msgs)) => {
@@ -4031,6 +4084,11 @@ pub async fn cmd_tui(
     } else if continue_last {
         app.transcript
             .push_system("no saved session found to continue (no *.jsonl in cwd)".into());
+    }
+    // A resumed conversation already carries the memory injected when it was
+    // saved; a fresh one gets it now.
+    if !resumed {
+        app.inject_memory();
     }
     let mut scheduler = RenderScheduler::new();
     // Initial frame should render immediately.
@@ -4234,7 +4292,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
         assert_eq!(app.selected_completion, 1);
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
-        assert_eq!(app.composer.text(), "/mcp ");
+        assert_eq!(app.composer.text(), "/memory ");
         // Up clamps at the top.
         app.composer.set_text("/m");
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
@@ -4272,6 +4330,32 @@ mod tests {
         app.submit_chat("/skill off");
         assert_eq!(app.messages[0].content, "be terse");
         assert_eq!(app.system_prompt.as_deref(), Some("be terse"));
+    }
+
+    #[test]
+    fn project_memory_is_injected_and_listed() {
+        let (_dir, _guard) = isolated_data_dir();
+        let cfg = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", cfg.path()) };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::write(proj.path().join("AGENTS.md"), "use tabs").unwrap();
+        app.set_project_dir(proj.path().to_path_buf());
+        assert_eq!(app.loaded_memory.len(), 1);
+        assert!(
+            app.messages
+                .iter()
+                .any(|m| m.role == "system" && m.content.contains("use tabs"))
+        );
+        app.submit_chat("/memory");
+        assert!(
+            app.transcript
+                .nodes
+                .iter()
+                .any(|n| n.content.contains("AGENTS.md"))
+        );
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
     }
 
     #[test]
