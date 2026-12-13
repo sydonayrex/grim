@@ -53,6 +53,7 @@ fn negative_model_fingerprint_and_dtype_mismatch_fail_closed() {
     let ckpt = PrefixCheckpoint {
         meta: PrefixCheckpointMeta {
             model_fingerprint: 0xDEAD_BEEF_CAFE_0001,
+            env_hash: 0,
             kv_dtype: PrefixKvDtype::Q8_1,
             prefix_len: 28_672,
             num_attn_layers: 16,

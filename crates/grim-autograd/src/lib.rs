@@ -19,6 +19,7 @@ pub mod collate;
 pub mod contrast_omni;
 pub mod galore;
 pub mod injection;
+pub mod kv_omni;
 pub mod lomo;
 pub mod loss;
 pub mod lr_schedule;
@@ -33,6 +34,7 @@ pub mod sophia;
 pub use came::{Came, CameConfig, CameMatrixState, CameVectorState};
 pub use galore::{GaLoreConfig, GaLoreMatrixState, GaLoreOptimizer};
 pub use lomo::{AdaLomo, AdaLomoConfig, Lomo, LomoConfig};
+pub use kv_omni::{KvOmniConfig, fake_quantize_per_tensor};
 pub use sophia::{Sophia, SophiaConfig, SophiaState};
 
 pub use contrast_omni::{ContrastOmniConfig, ContrastOmniLoss};
@@ -56,7 +58,9 @@ pub use scale::column_rms;
 pub use scythe::{ScytheAdapter, ScytheOptimizer, U_TILE_ROWS};
 pub use scythe1::{Scythe1Adapter, Scythe1Optimizer};
 pub use soul_eater::{SickleAdapter, SickleOptimizer, SoulEaterAdapter, SoulEaterOptimizer};
-pub use turbo_finetune::{TrainingMode, TurboFinetuneConfig, TurboFinetuneScheduler};
+pub use turbo_finetune::{
+    PrecisionKind, TrainingMode, TurboFinetuneConfig, TurboFinetuneScheduler, TurboStage,
+};
 
 pub use adamw::{
     Adafactor, AdafactorConfig, AdamW, AdamWConfig, LRScheduler, Lion8Bit, Lion8BitConfig,
@@ -69,7 +73,7 @@ pub use injection::{
     InjectionConfig, LoRAInjectionConfig, LoRAInjectionPoint, LoRAInjectionRegistry,
     loftq_initialize, oft_initialize, pissa_initialize,
 };
-pub use loss::{cross_entropy_loss, fused_linear_ce, fused_linear_cross_entropy_loss};
+pub use loss::{cross_entropy_loss, fused_linear_ce, fused_linear_cross_entropy_loss, kd_kl_loss};
 pub use lr_schedule::CosineWarmupSchedule;
 pub use omnigrad::{OmniGradConfig, OmniGradRouter};
 pub use ops::{

@@ -523,6 +523,11 @@ impl Optimizer {
     }
 
     pub fn step_aux(&mut self, aux: &mut crate::param::AuxParams) -> Result<()> {
+        // A mode that registers no aux parameters (e.g. SoulEater on Muon) must
+        // not fail here: there is nothing to update.
+        if aux.is_empty() {
+            return Ok(());
+        }
         match self {
             Optimizer::AdamW(o) => o.step_aux(aux),
             other => Err(Error::Unimplemented(format!(
@@ -3445,6 +3450,32 @@ mod tests {
         let kind: OptimizerKind = "muon".parse().unwrap();
         assert_eq!(kind, OptimizerKind::Muon);
         assert_eq!(format!("{}", OptimizerKind::Muon), "muon");
+    }
+
+    /// SoulEater runs Muon and registers no aux parameters: the aux step must
+    /// be a no-op, not an "unimplemented" failure. With a real aux parameter
+    /// the honest error stays.
+    #[test]
+    fn test_muon_step_aux_empty_is_noop_nonempty_is_unimplemented() {
+        use crate::injection::LoRAInjectionPoint;
+        use crate::param::{AuxKind, AuxParamId, AuxParams, TrainableAuxParam};
+
+        let mut opt = Optimizer::Muon(Muon::new(MuonConfig::default()));
+        let mut empty = AuxParams::new();
+        opt.step_aux(&mut empty)
+            .expect("empty aux set must be a no-op for Muon");
+
+        let id = AuxParamId::new(0, LoRAInjectionPoint::QProj, AuxKind::Magnitude);
+        let mut nonempty = AuxParams::new();
+        nonempty.insert(
+            TrainableAuxParam::new(id, grim_backend_cpu::cpu_tensor(vec![1.0f32], Shape::new(vec![1])))
+                .unwrap(),
+        );
+        let err = opt.step_aux(&mut nonempty).unwrap_err();
+        assert!(
+            matches!(err, Error::Unimplemented(_)),
+            "Muon with real aux params must stay honestly unimplemented, got {err:?}"
+        );
     }
 
     #[test]

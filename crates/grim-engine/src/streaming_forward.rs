@@ -703,10 +703,31 @@ impl StreamingBlockForward {
             k.device().clone(),
         );
 
+        // KV-OMNI (QAT): simulate the KV cache's quantization on the K
+        // (post-RoPE) and V activations that attention consumes, so training
+        // adapts the model to the inference-time KV precision.
+        let (k_attn, v_attn) = if let Some(cfg) = autograd_reg.kv_omni {
+            let quantize = |t: &Tensor, bits: u32| -> grim_core::error::Result<Tensor> {
+                let mut data = t.to_vec_f32()?;
+                grim_autograd::fake_quantize_per_tensor(&mut data, bits);
+                let storage = dev.from_cpu(&data, t.shape(), DType::F32)?;
+                Ok(Tensor::new(
+                    std::sync::Arc::from(storage),
+                    t.shape().clone(),
+                    DType::F32,
+                    t.provenance().clone(),
+                    t.device().clone(),
+                ))
+            };
+            (quantize(&k_rot, cfg.key_bits)?, quantize(&v, cfg.value_bits)?)
+        } else {
+            (k_rot, v)
+        };
+
         let (attn_s, _) = dev.qkv_attention(
             q_rot.storage().as_ref(),
-            k_rot.storage().as_ref(),
-            v.storage().as_ref(),
+            k_attn.storage().as_ref(),
+            v_attn.storage().as_ref(),
             cfg.num_kv_heads,
             total_tokens,
             0,

@@ -237,6 +237,122 @@ impl ContrastOmniLoss {
     }
 }
 
+/// Differentiable within-modality InfoNCE over `[n, dim]` row-major features.
+///
+/// Rows are cosine-normalized; two rows with the same label are positives.
+/// Returns `(loss, d_loss/d_features)`, so a training loop can seed its tape
+/// with the gradient. Anchors with no positive contribute nothing (and a
+/// feature set with no positives yields a zero loss and zero gradient).
+pub fn contrastive_infonce_loss(
+    features: &[f32],
+    labels: &[usize],
+    dim: usize,
+    temperature: f32,
+) -> Result<(f32, Vec<f32>), grim_tensor::error::Error> {
+    if dim == 0 || features.len() % dim != 0 || labels.len() != features.len() / dim {
+        return Err(grim_tensor::error::Error::Backend(
+            "contrastive_infonce_loss: features/labels shape mismatch".into(),
+        ));
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(grim_tensor::error::Error::Backend(
+            "contrastive_infonce_loss: temperature must be finite and > 0".into(),
+        ));
+    }
+    let n = labels.len();
+    let mut grad = vec![0.0f32; features.len()];
+    if n < 2 {
+        return Ok((0.0, grad));
+    }
+
+    // Cosine-normalized rows and their norms.
+    let mut norms = vec![0.0f32; n];
+    let mut unit = vec![0.0f32; features.len()];
+    for i in 0..n {
+        let row = &features[i * dim..(i + 1) * dim];
+        let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+        norms[i] = norm.max(1e-12);
+        for d in 0..dim {
+            unit[i * dim + d] = row[d] / norms[i];
+        }
+    }
+
+    let mut anchors = 0usize;
+    let mut total_loss = 0.0f64;
+    let mut g = vec![0.0f32; n * n]; // dL/ds_ij, ordered pairs
+    for i in 0..n {
+        let ui = &unit[i * dim..(i + 1) * dim];
+        let mut sims = vec![f32::NEG_INFINITY; n];
+        let mut max_s = f32::NEG_INFINITY;
+        for j in 0..n {
+            if j == i {
+                continue;
+            }
+            let uj = &unit[j * dim..(j + 1) * dim];
+            let c: f32 = (0..dim).map(|d| ui[d] * uj[d]).sum();
+            sims[j] = c / temperature;
+            max_s = max_s.max(sims[j]);
+        }
+        let has_positive = (0..n).any(|j| j != i && labels[j] == labels[i]);
+        if !has_positive {
+            continue;
+        }
+        anchors += 1;
+        let mut denom = 0.0f32;
+        for j in 0..n {
+            if j != i {
+                denom += (sims[j] - max_s).exp();
+            }
+        }
+        let mut pos_sum = 0.0f32;
+        for j in 0..n {
+            if j != i && labels[j] == labels[i] {
+                pos_sum += (sims[j] - max_s).exp();
+            }
+        }
+        total_loss += (-(pos_sum / denom).ln()) as f64;
+        // dL_i/ds_ij = softmax_neg - softmax_pos (over the positive set).
+        for j in 0..n {
+            if j == i {
+                continue;
+            }
+            let w = (sims[j] - max_s).exp() / denom;
+            let q = if labels[j] == labels[i] {
+                (sims[j] - max_s).exp() / pos_sum
+            } else {
+                0.0
+            };
+            g[i * n + j] = w - q;
+        }
+    }
+
+    if anchors == 0 {
+        return Ok((0.0, grad));
+    }
+    let inv_anchors = 1.0 / anchors as f32;
+    let loss = (total_loss * inv_anchors as f64) as f32;
+    for i in 0..n {
+        for j in 0..n {
+            if i == j || g[i * n + j] == 0.0 {
+                continue;
+            }
+            let gi = &unit[i * dim..(i + 1) * dim];
+            let gj = &unit[j * dim..(j + 1) * dim];
+            let c: f32 = (0..dim).map(|d| gi[d] * gj[d]).sum();
+            let gij = g[i * n + j] * inv_anchors / temperature;
+            // d s_ij / d a_i = (u_j - c u_i) / ||a_i||
+            for d in 0..dim {
+                grad[i * dim + d] += gij * (gj[d] - c * gi[d]) / norms[i];
+            }
+            // d s_ij / d a_j = (u_i - c u_j) / ||a_j||
+            for d in 0..dim {
+                grad[j * dim + d] += gij * (gi[d] - c * gj[d]) / norms[j];
+            }
+        }
+    }
+    Ok((loss, grad))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +442,54 @@ mod tests {
             total > 0.0,
             "cross-modal penalty should be positive, got {total}"
         );
+    }
+
+    /// The analytic gradient (including the cosine-normalization Jacobian)
+    /// must match central finite differences of the returned loss.
+    #[test]
+    fn contrastive_infonce_gradient_matches_finite_difference() {
+        let features = vec![
+            0.3f32, -0.4, 1.1, // row 0, label 1
+            0.2, 0.9, -0.7, // row 1, label 0
+            -0.5, 0.6, 0.8, // row 2, label 1
+            0.7, -0.2, 0.4, // row 3, label 0
+        ];
+        let labels = vec![1usize, 0, 1, 0];
+        let dim = 3;
+        let temperature = 0.5f32;
+        let (loss, grad) =
+            contrastive_infonce_loss(&features, &labels, dim, temperature).unwrap();
+        assert!(loss > 0.0 && loss.is_finite(), "loss = {loss}");
+
+        let eps = 1e-3f32;
+        let mut probe = features.clone();
+        for i in 0..probe.len() {
+            let orig = probe[i];
+            probe[i] = orig + eps;
+            let plus = contrastive_infonce_loss(&probe, &labels, dim, temperature)
+                .unwrap()
+                .0;
+            probe[i] = orig - eps;
+            let minus = contrastive_infonce_loss(&probe, &labels, dim, temperature)
+                .unwrap()
+                .0;
+            probe[i] = orig;
+            let fd = (plus - minus) / (2.0 * eps);
+            assert!(
+                (fd - grad[i]).abs() <= 2e-3 * (1.0 + fd.abs()),
+                "idx {i}: analytic {} vs finite-difference {}",
+                grad[i],
+                fd
+            );
+        }
+    }
+
+    #[test]
+    fn contrastive_infonce_without_positives_is_zero() {
+        let features = vec![1.0f32, 0.0, 0.0, 1.0];
+        let labels = vec![0usize, 1];
+        let (loss, grad) = contrastive_infonce_loss(&features, &labels, 2, 0.07).unwrap();
+        assert_eq!(loss, 0.0);
+        assert!(grad.iter().all(|g| *g == 0.0));
     }
 }

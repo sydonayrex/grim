@@ -37,6 +37,9 @@ pub struct AppState {
     pub engine: Arc<std::sync::Mutex<Engine>>,
     pub tokenizer: Arc<std::sync::Mutex<Option<GgufTokenizer>>>,
     pub model_path: Option<std::path::PathBuf>,
+    /// Read-side UI state the poller keeps up to date; `/api/view-model`
+    /// projects it into the ViewModel the dashboard renders from.
+    pub display: Arc<tokio::sync::Mutex<crate::ui_state::DisplayState>>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -46,6 +49,7 @@ impl std::fmt::Debug for AppState {
             .field("engine", &"<Engine>")
             .field("tokenizer", &"<tokenizer>")
             .field("model_path", &self.model_path)
+            .field("display", &"<DisplayState>")
             .finish()
     }
 }
@@ -82,6 +86,9 @@ pub struct StartTrainingRequest {
     /// Which LR schedule to use.
     #[serde(default)]
     pub scheduler: grim_autograd::LRScheduler,
+    /// Optimizer steps of linear LR warmup before the scheduler decay (0 = off).
+    #[serde(default)]
+    pub warmup_steps: u32,
     /// Gradient accumulation steps. Optimizer step fires every N micro-steps;
     /// loss is reported as the average over the accumulation window.
     #[serde(default = "default_accumulation_steps")]
@@ -278,6 +285,10 @@ async fn embedded_asset_handler(AxumPath(path): AxumPath<String>) -> impl IntoRe
     }
 }
 
+/// Largest JSON request body the API accepts. Chat/diffusion/audio requests
+/// carry base64 media, so this is generous, but a request cannot be unbounded.
+pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Build main API & web app router.
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
@@ -292,6 +303,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/train/start", post(start_training))
         .route("/api/train/status/{id}", get(get_job_status))
         .route("/api/train/cancel/{id}", post(cancel_job))
+        .route("/api/train/pause/{id}", post(pause_job))
+        .route("/api/train/resume/{id}", post(resume_job))
+        .route("/api/view-model", get(get_view_model))
         .route(
             "/api/models/{id}/bolt-ons",
             get(get_bolt_ons).post(attach_bolt_on_route),
@@ -314,6 +328,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{*path}", get(embedded_asset_handler))
         // Previously defined but never mounted: /healthz did not exist in production.
         .merge(health_router())
+        // Cap the request body: without a limit an unbounded JSON payload is
+        // buffered into memory before any handler validation runs.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state);
 
     api
@@ -520,6 +537,7 @@ async fn start_training(
         accumulation_steps: req.accumulation_steps,
         optimizer,
         scheduler: req.scheduler,
+        warmup_steps: req.warmup_steps,
         min_lr: (req.learning_rate * 1e-2).max(1e-10),
         num_gpus: req.num_gpus,
         batch_size: req.batch_size.unwrap_or(1),
@@ -536,6 +554,7 @@ async fn start_training(
         metrics: Vec::new(),
         rank_metrics: Vec::new(),
         cancel: tokio_util::sync::CancellationToken::new(),
+        pause: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     match state.registry.create(job).await {
@@ -606,6 +625,48 @@ async fn cancel_job(
     }
 }
 
+/// `POST /api/train/pause/{id}`: stop a running worker between steps.
+async fn pause_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let jid = JobId(id);
+    match state.registry.request_pause(&jid).await {
+        Ok(status) => Ok(Json(json!({
+            "job_id": jid.0,
+            "status": status_label(status),
+        }))),
+        Err(e) => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": e.to_string() })),
+        )),
+    }
+}
+
+/// `POST /api/train/resume/{id}`: let a paused worker continue.
+async fn resume_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let jid = JobId(id);
+    match state.registry.request_resume(&jid).await {
+        Ok(status) => Ok(Json(json!({
+            "job_id": jid.0,
+            "status": status_label(status),
+        }))),
+        Err(e) => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": e.to_string() })),
+        )),
+    }
+}
+
+/// `GET /api/view-model`: the single UI snapshot the dashboard renders from.
+async fn get_view_model(State(state): State<AppState>) -> Json<crate::view_model::ViewModel> {
+    let display = state.display.lock().await;
+    Json(crate::view_model::ViewModel::from(&*display))
+}
+
 /// Validate a `model_path` or `dataset_path` value.
 /// Rejects any path containing `..`, `/`, or `\` because the worker constructs `{model_path}.train` and `create_dir_all`s.
 pub(crate) fn validate_job_path(field: &str, value: &str) -> std::result::Result<(), String> {
@@ -641,7 +702,7 @@ fn resolve_safe_model_path(
 ) -> Result<std::path::PathBuf, (StatusCode, Json<serde_json::Value>)> {
     prevent_path_traversal(id)?;
     let p = Path::new(id);
-    let resolved = if p.exists() {
+    let candidate = if p.exists() {
         p.to_path_buf()
     } else {
         let dir_candidate = default_models_dir().join(id);
@@ -655,15 +716,14 @@ fn resolve_safe_model_path(
         }
     };
 
-    // Verify canonical path does not contain traversal
-    if let Ok(canon) = resolved.canonicalize() {
-        Ok(canon)
-    } else {
-        Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("model not found: {id}") })),
-        ))
-    }
+    // Containment: an existing path anywhere on disk is not enough - the
+    // model must live under the discovery roots (the same rule the training
+    // route applies), so chat/bolt-on routes cannot read arbitrary files.
+    crate::discovery::resolve_under(
+        &crate::discovery::model_roots(),
+        &candidate.to_string_lossy(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))
 }
 
 async fn get_bolt_ons(
@@ -716,6 +776,50 @@ async fn get_bolt_ons(
     })))
 }
 
+/// Adapter A/B slots in a training sidecar, under both grim's own
+/// `param_*_a/_b` naming and the external `{tensor}.lora_A/B.weight` one,
+/// resolved to tensor names present in the model file:
+/// `(model_tensor_name, a_key, b_key)`.
+fn sidecar_adapter_slots(
+    sidecar: &grim_format::train::TrainState,
+    model_path: &std::path::Path,
+) -> Vec<(String, String, String)> {
+    use grim_format::train::TrainState;
+
+    let model_tensor_names: Vec<String> = std::fs::File::open(model_path)
+        .ok()
+        .and_then(|mut f| grim_format::format::GrimFile::read(&mut f).ok())
+        .map(|gf| gf.tensors_by_name.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let mut slots = Vec::new();
+    for (layer, point_suffix, a_key, b_key) in sidecar.adapter_pairs() {
+        let Some(point) = grim_autograd::LoRAInjectionPoint::all_points()
+            .iter()
+            .find(|p| p.suffix() == point_suffix)
+        else {
+            continue;
+        };
+        let prefix = point.adapter_prefix(layer);
+        if let Some(name) = TrainState::resolve_adapter_tensor_name(&model_tensor_names, &prefix)
+        {
+            slots.push((name, a_key, b_key));
+        }
+    }
+    for tensor_name in sidecar.lora_tensor_names() {
+        // Legacy-named adapters already carry a model-style name; keep it when
+        // it cannot be resolved so the caller reports the miss per tensor.
+        let resolved = TrainState::resolve_adapter_tensor_name(&model_tensor_names, &tensor_name)
+            .unwrap_or_else(|| tensor_name.clone());
+        slots.push((
+            resolved,
+            format!("{tensor_name}.lora_A.weight"),
+            format!("{tensor_name}.lora_B.weight"),
+        ));
+    }
+    slots
+}
+
 async fn attach_bolt_on_route(
     AxumPath(model_id): AxumPath<String>,
     Json(req): Json<AttachBoltOnRequest>,
@@ -745,9 +849,11 @@ async fn attach_bolt_on_route(
         }
     };
 
-    // Find all tensors with lora adapters in the sidecar.
-    let tensor_names = sidecar.lora_tensor_names();
-    if tensor_names.is_empty() {
+    // Find all tensors with lora adapters in the sidecar, under both the
+    // `param_*_a/_b` and the `{tensor}.lora_A/B.weight` namings, resolved to
+    // the tensor names the model file actually stores.
+    let adapter_slots = sidecar_adapter_slots(&sidecar, &model_path);
+    if adapter_slots.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "no lora adapters found in sidecar" })),
@@ -760,8 +866,8 @@ async fn attach_bolt_on_route(
     let mut attached = Vec::new();
     let mut errors = Vec::new();
 
-    for tensor_name in &tensor_names {
-        match sidecar.lora_weights_for(tensor_name) {
+    for (tensor_name, a_key, b_key) in &adapter_slots {
+        match sidecar.adapter_weights(a_key, b_key) {
             Some((a_data, a_shape, b_data, b_shape)) => {
                 // Create Tensor objects from the raw f32 data.
                 let a_shape = grim_tensor::Shape::from_slice(a_shape);
@@ -865,8 +971,8 @@ async fn merge_bolt_on_route(
         }
     };
 
-    let tensor_names = sidecar.lora_tensor_names();
-    if tensor_names.is_empty() {
+    let adapter_slots = sidecar_adapter_slots(&sidecar, &model_path);
+    if adapter_slots.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "no lora adapters found in sidecar" })),
@@ -877,8 +983,8 @@ async fn merge_bolt_on_route(
     let mut merged = Vec::new();
     let mut errors = Vec::new();
 
-    for tensor_name in &tensor_names {
-        match sidecar.lora_weights_for(tensor_name) {
+    for (tensor_name, a_key, b_key) in &adapter_slots {
+        match sidecar.adapter_weights(a_key, b_key) {
             Some((a_data, a_shape, b_data, b_shape)) => {
                 let a_shape = grim_tensor::Shape::from_slice(a_shape);
                 let b_shape = grim_tensor::Shape::from_slice(b_shape);
@@ -1054,6 +1160,7 @@ fn status_label(status: crate::jobs::JobStatus) -> &'static str {
     match status {
         JobStatus::Pending => "pending",
         JobStatus::Running => "running",
+        JobStatus::Paused => "paused",
         JobStatus::Completed => "completed",
         JobStatus::Failed => "failed",
         JobStatus::Cancelled => "cancelled",
@@ -1275,8 +1382,21 @@ async fn load_model_handler(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| req.model_path.clone());
 
-    // Load tokenizer from GGUF metadata
-    let tokenizer = load_tokenizer_from_path(&model_str);
+    // Tokenizer + model load are heavy blocking file work: keep them off the
+    // async runtime threads.
+    let load_path = model_str.clone();
+    let (tokenizer, model) = tokio::task::spawn_blocking(move || {
+        let tokenizer = load_tokenizer_from_path(&load_path);
+        let model = model_loader::load_from_path(&load_path);
+        (tokenizer, model)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("model load task failed: {e}") })),
+        )
+    })?;
     if tokenizer.is_none() {
         eprintln!(
             "[load_model] warning: failed to load tokenizer from {}",
@@ -1285,7 +1405,7 @@ async fn load_model_handler(
     }
 
     // Load the model
-    let model = match model_loader::load_from_path(&model_str) {
+    let model = match model {
         Ok(m) => m,
         Err(e) => {
             return Err((
@@ -1338,28 +1458,42 @@ async fn chat_handler(
 
     // Load model on demand if not yet registered (runs before tokenizer
     // check so the first request works without calling /api/chat/load).
-    {
-        let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
-
-        if !engine.loaded_models().contains(&model_name) {
-            // Lazily set the tokenizer from GGUF metadata too
-            if state
-                .tokenizer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-            {
-                if let Some(tok) = load_tokenizer_from_path(&model_str) {
-                    *state.tokenizer.lock().unwrap_or_else(|e| e.into_inner()) = Some(tok);
-                }
+    let needs_load = {
+        let engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+        !engine.loaded_models().contains(&model_name)
+    };
+    if needs_load {
+        // Lazily set the tokenizer from GGUF metadata too
+        if state
+            .tokenizer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            if let Some(tok) = load_tokenizer_from_path(&model_str) {
+                *state.tokenizer.lock().unwrap_or_else(|e| e.into_inner()) = Some(tok);
             }
+        }
 
-            let model = model_loader::load_from_path(&model_str).map_err(|e| {
+        // Model loading is heavy blocking file work: keep it off the runtime.
+        let load_path = model_str.clone();
+        let model = tokio::task::spawn_blocking(move || model_loader::load_from_path(&load_path))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("model load task failed: {e}") })),
+                )
+            })?
+            .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": format!("Failed to load model: {e}") })),
                 )
             })?;
+        let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+        // Another request may have loaded it while we were blocked.
+        if !engine.loaded_models().contains(&model_name) {
             engine.register_model(&model_name, model);
         }
     }
@@ -2013,6 +2147,7 @@ pub fn new_app_state() -> AppState {
         ))),
         tokenizer: Arc::new(std::sync::Mutex::new(None)),
         model_path: None,
+        display: Arc::new(tokio::sync::Mutex::new(crate::ui_state::DisplayState::new())),
     }
 }
 
@@ -2032,6 +2167,52 @@ mod tests {
         assert!(
             html.contains(r#"value="SoulEater""#),
             "embedded dashboard is missing the SoulEater training-mode option"
+        );
+    }
+
+    /// Bake reads the trainer's own sidecar naming (`param_{layer}_{adapter}_{point}_a/_b`)
+    /// and resolves it to the tensor names the model file stores - the mismatch that
+    /// used to make bake merge nothing.
+    #[test]
+    fn sidecar_adapter_slots_maps_param_slots_to_model_tensors() {
+        use grim_format::format::{GrimFile, GrimHeader, GrimTensorEntry};
+        use grim_format::gguf::GrimMetadata;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.grim");
+        let grim_file = GrimFile {
+            header: GrimHeader::new(1, 0),
+            metadata: GrimMetadata::default(),
+            tensors: vec![GrimTensorEntry {
+                name: "blk.0.attn_q.weight".into(),
+                shape: vec![4, 4],
+                base_bitwidth: 4,
+                payload_offset: 0,
+                payload_size: 16,
+                ..Default::default()
+            }],
+            tensors_by_name: HashMap::new(),
+            kv_blobs: HashMap::new(),
+            wave: grim_format::format::WaveSize::W64,
+        };
+        let mut buf = std::io::Cursor::new(Vec::new());
+        grim_file.write(&mut buf).unwrap();
+        std::fs::write(&path, &buf.into_inner()).unwrap();
+
+        let mut sidecar = grim_format::train::TrainState::default();
+        sidecar.add_blob("param_0_0_qproj_a", vec![2, 2], vec![0u8; 16]);
+        sidecar.add_blob("param_0_0_qproj_b", vec![2, 2], vec![0u8; 16]);
+
+        let slots = sidecar_adapter_slots(&sidecar, &path);
+        assert_eq!(
+            slots,
+            vec![(
+                "blk.0.attn_q.weight".to_string(),
+                "param_0_0_qproj_a".to_string(),
+                "param_0_0_qproj_b".to_string()
+            )],
+            "the param-named sidecar must resolve to the model tensor"
         );
     }
 

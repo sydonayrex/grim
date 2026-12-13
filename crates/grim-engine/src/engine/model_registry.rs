@@ -11,6 +11,38 @@ impl Engine {
             false,
         );
         self.register_speculative(id, model, None, None, None);
+        // Track the load order and evict the oldest idle models beyond the cap
+        // so a long-lived server process cannot pin every model ever loaded.
+        self.model_load_order.retain(|name| name != id);
+        self.model_load_order.push(id.to_string());
+        let cap = std::env::var("GRIM_MAX_LOADED_MODELS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        let evicted = self.evict_idle_models(cap);
+        for name in evicted {
+            eprintln!("[grim-engine] evicted idle model '{name}' (loaded-model cap {cap})");
+        }
+    }
+
+    /// Unload least-recently-loaded models that no active request uses until at
+    /// most `keep` models stay loaded. Returns the evicted names.
+    pub fn evict_idle_models(&mut self, keep: usize) -> Vec<String> {
+        let busy: std::collections::HashSet<String> =
+            self.request_model_ids.values().cloned().collect();
+        let mut evicted = Vec::new();
+        let mut kept = Vec::new();
+        for name in std::mem::take(&mut self.model_load_order) {
+            if self.models.len() > keep && !busy.contains(&name) && self.models.contains_key(&name)
+            {
+                self.models.remove(&name);
+                evicted.push(name);
+            } else {
+                kept.push(name);
+            }
+        }
+        self.model_load_order = kept;
+        evicted
     }
 
     /// Build a DSpark-wrapped model from a target + draft backbone, sizing the
@@ -77,6 +109,7 @@ impl Engine {
 
     /// Unload a model from memory by its name. Returns true if the model was loaded.
     pub fn unload_model(&mut self, name: &str) -> bool {
+        self.model_load_order.retain(|n| n != name);
         self.models.remove(name).is_some()
     }
 

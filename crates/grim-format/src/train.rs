@@ -315,14 +315,98 @@ impl TrainState {
         &self,
         tensor_name: &str,
     ) -> Option<(Vec<f32>, &[usize], Vec<f32>, &[usize])> {
-        let a_key = format!("{}.lora_A.weight", tensor_name);
-        let b_key = format!("{}.lora_B.weight", tensor_name);
-        let a_blob = self.blobs.get(&a_key)?;
-        let b_blob = self.blobs.get(&b_key)?;
+        self.adapter_weights(
+            &format!("{}.lora_A.weight", tensor_name),
+            &format!("{}.lora_B.weight", tensor_name),
+        )
+    }
+
+    /// Extract A/B adapter data by explicit blob keys, so callers can read both
+    /// the `{tensor}.lora_A.weight` and grim's own `param_*_a`/`_b` naming.
+    #[allow(clippy::type_complexity)]
+    pub fn adapter_weights(
+        &self,
+        a_key: &str,
+        b_key: &str,
+    ) -> Option<(Vec<f32>, &[usize], Vec<f32>, &[usize])> {
+        let a_blob = self.blobs.get(a_key)?;
+        let b_blob = self.blobs.get(b_key)?;
 
         let a_data = bytes_to_f32s(&a_blob.data, self.fp_format)?;
         let b_data = bytes_to_f32s(&b_blob.data, self.fp_format)?;
         Some((a_data, &a_blob.shape, b_data, &b_blob.shape))
+    }
+
+    /// LoRA A/B pairs stored under grim's own `param_{layer}_{adapter}_{point}_a`
+    /// / `_b` optimizer naming. Returns `(layer_idx, point_suffix, a_key, b_key)`
+    /// sorted by layer and point; the point suffix is the
+    /// `LoRAInjectionPoint::suffix()` form (`qproj`, `ffn_down`, `logits`, ...).
+    pub fn adapter_pairs(&self) -> Vec<(usize, String, String, String)> {
+        let mut out = Vec::new();
+        for name in self.blobs.keys() {
+            let Some(rest) = name.strip_prefix("param_") else {
+                continue;
+            };
+            let Some((head, a_or_b)) = rest.rsplit_once('_') else {
+                continue;
+            };
+            if a_or_b != "a" {
+                continue;
+            }
+            let parts: Vec<&str> = head.split('_').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let Ok(layer) = parts[0].parse::<usize>() else {
+                continue;
+            };
+            let b_key = format!("param_{head}_b");
+            if !self.blobs.contains_key(&b_key) {
+                continue; // a lone A blob is a base weight, not an adapter
+            }
+            out.push((layer, parts[2].to_string(), name.clone(), b_key));
+        }
+        out.sort();
+        out
+    }
+
+    /// Resolve an adapter prefix (`blk.0.attn_q`, the injection-point name) to a
+    /// tensor name present in a model. Tries the exact name, the `.weight`
+    /// suffix, and the same projection under the other common namings.
+    pub fn resolve_adapter_tensor_name(available: &[String], prefix: &str) -> Option<String> {
+        if available.iter().any(|n| n == prefix) {
+            return Some(prefix.to_string());
+        }
+        let with_weight = format!("{prefix}.weight");
+        if available.iter().any(|n| n == &with_weight) {
+            return Some(with_weight);
+        }
+        let (layer_part, suffix) = prefix.rsplit_once('.')?;
+        let aliases: &[&str] = match suffix {
+            "attn_q" => &["attn_q", "attention.wq", "attention.q", "q_proj", ".wq"],
+            "attn_k" => &["attn_k", "attention.wk", "attention.k", "k_proj", ".wk"],
+            "attn_v" => &["attn_v", "attention.wv", "attention.v", "v_proj", ".wv"],
+            "attn_o" => &["attn_o", "attention.wo", "attention.o", "o_proj", ".wo"],
+            "ffn_gate" => &["ffn_gate", "feed_forward.w1", "gate_proj", ".w1"],
+            "ffn_up" => &["ffn_up", "feed_forward.w3", "up_proj", ".w3"],
+            "ffn_down" => &["ffn_down", "feed_forward.w2", "down_proj", ".w2"],
+            // The Logits adapter lives on lm_head, whose prefix is synthetic
+            // (`blk.{num_layers}.output`), so it is matched by name alone.
+            "output" => {
+                return available
+                    .iter()
+                    .find(|n| n.contains("output.weight") || n.contains("lm_head.weight"))
+                    .cloned();
+            }
+            _ => return None,
+        };
+        let layer_prefix = format!("{layer_part}.");
+        available
+            .iter()
+            .find(|n| {
+                n.starts_with(&layer_prefix) && aliases.iter().any(|alias| n.contains(alias))
+            })
+            .cloned()
     }
 
     /// List all base tensor names that have lora adapters in this sidecar.
@@ -484,6 +568,83 @@ mod tests {
         let got = st.base_weight_blobs();
         let names: Vec<&str> = got.iter().map(|(_, _, b)| b.name.as_str()).collect();
         assert_eq!(names, vec!["param_0_0_qproj_a", "param_1_0_downproj_a"]);
+    }
+
+    #[test]
+    fn adapter_pairs_finds_param_named_pairs_only() {
+        let mut st = TrainState::default();
+        let mk = |n: &str| TrainBlob {
+            name: n.to_string(),
+            shape: vec![2, 2],
+            data: vec![0; 16],
+        };
+        st.blobs
+            .insert("param_0_0_qproj_a".into(), mk("param_0_0_qproj_a"));
+        st.blobs
+            .insert("param_0_0_qproj_b".into(), mk("param_0_0_qproj_b"));
+        st.blobs
+            .insert("param_1_0_downproj_a".into(), mk("param_1_0_downproj_a"));
+        st.blobs
+            .insert("param_1_0_downproj_b".into(), mk("param_1_0_downproj_b"));
+        // Lone A blob = base weight, not an adapter.
+        st.blobs
+            .insert("param_2_0_upproj_a".into(), mk("param_2_0_upproj_a"));
+        // Optimizer moments share the param_ prefix but are not adapters.
+        st.blobs
+            .insert("opt_m_0_0_qproj".into(), mk("opt_m_0_0_qproj"));
+
+        let pairs = st.adapter_pairs();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    0,
+                    "qproj".to_string(),
+                    "param_0_0_qproj_a".to_string(),
+                    "param_0_0_qproj_b".to_string()
+                ),
+                (
+                    1,
+                    "downproj".to_string(),
+                    "param_1_0_downproj_a".to_string(),
+                    "param_1_0_downproj_b".to_string()
+                ),
+            ]
+        );
+        assert!(st
+            .adapter_weights("param_0_0_qproj_a", "param_0_0_qproj_b")
+            .is_some());
+    }
+
+    #[test]
+    fn resolve_adapter_tensor_name_handles_the_common_namings() {
+        let available = vec![
+            "token_embd.weight".to_string(),
+            "blk.0.attn_q.weight".to_string(),
+            "blk.0.attention.wk.weight".to_string(),
+            "blk.0.ffn_gate.weight".to_string(),
+            "output.weight".to_string(),
+        ];
+        assert_eq!(
+            TrainState::resolve_adapter_tensor_name(&available, "blk.0.attn_q"),
+            Some("blk.0.attn_q.weight".to_string())
+        );
+        assert_eq!(
+            TrainState::resolve_adapter_tensor_name(&available, "blk.0.attn_k"),
+            Some("blk.0.attention.wk.weight".to_string())
+        );
+        assert_eq!(
+            TrainState::resolve_adapter_tensor_name(&available, "blk.0.ffn_gate"),
+            Some("blk.0.ffn_gate.weight".to_string())
+        );
+        assert_eq!(
+            TrainState::resolve_adapter_tensor_name(&available, "blk.1.output"),
+            Some("output.weight".to_string())
+        );
+        assert_eq!(
+            TrainState::resolve_adapter_tensor_name(&available, "blk.0.attn_v"),
+            None
+        );
     }
 
     use super::*;

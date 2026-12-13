@@ -255,6 +255,7 @@ impl Engine {
             scheduler,
             block_pool,
             models: HashMap::new(),
+            model_load_order: Vec::new(),
             sessions: HashMap::new(),
             adapters: HashMap::new(),
             last_outcomes: HashMap::new(),
