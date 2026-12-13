@@ -8,6 +8,7 @@
 use super::source::KERNELS_SOURCE;
 use super::charon::CHARON_SOURCE;
 use super::compressed_gemm::COMPRESSED_GEMM_SOURCE;
+use super::device_sampler::DEVICE_SAMPLER_SOURCE;
 use super::gptq_gemm::GPTQ_GEMM_SOURCE;
 use super::iq_gemm::IQ_GEMM_SOURCE;
 use super::kv_dequant_attention::KV_DEQUANT_ATTENTION_SOURCE;
@@ -107,6 +108,7 @@ kernel_registry! {
     QUANT_FP8 => "grim_quant_fp8" @ KERNELS_SOURCE,
     QUANT_Q8_0 => "grim_quant_q8_0" @ KERNELS_SOURCE,
     RECIP => "grim_recip" @ KERNELS_SOURCE,
+    REPEAT_PENALTY_APPLY => "grim_repeat_penalty_apply" @ DEVICE_SAMPLER_SOURCE,
     REROPE => "grim_rerope" @ KERNELS_SOURCE,
     RMSNORM_BACKWARD => "grim_rmsnorm_backward" @ KERNELS_SOURCE,
     RMS_NORM => "grim_rms_norm" @ KERNELS_SOURCE,
@@ -119,6 +121,7 @@ kernel_registry! {
     RWKV_TIME_MIX => "grim_rwkv_time_mix" @ KERNELS_SOURCE,
     RWKV_WKV_RECURRENCE => "grim_rwkv_wkv_recurrence" @ KERNELS_SOURCE,
     SAGE_ATTENTION => "grim_sage_attention" @ SAGE_ATTENTION_SOURCE,
+    SAMPLE_LOGITS_STOCHASTIC => "grim_sample_logits_stochastic" @ DEVICE_SAMPLER_SOURCE,
     SCALE_BIAS_EPILOGUE => "grim_scale_bias_epilogue" @ KERNELS_SOURCE,
     SELECTIVE_SCAN => "grim_selective_scan" @ KERNELS_SOURCE,
     SELECTIVE_SCAN_BACKWARD => "grim_selective_scan_backward" @ KERNELS_SOURCE,
@@ -129,6 +132,7 @@ kernel_registry! {
     SOFTMAX => "grim_softmax" @ KERNELS_SOURCE,
     SOFTMAX_BACKWARD => "grim_softmax_backward" @ KERNELS_SOURCE,
     SPECULATIVE_REJECTION_SAMPLE => "grim_speculative_rejection_sample" @ SPECULATIVE_SAMPLER_SOURCE,
+    SPECULATIVE_TREE_VERIFY => "grim_speculative_tree_verify" @ SPECULATIVE_SAMPLER_SOURCE,
     SQRT => "grim_sqrt" @ KERNELS_SOURCE,
     SUB => "grim_sub" @ KERNELS_SOURCE,
     TREE_ATTENTION => "grim_tree_attention" @ KERNELS_SOURCE,
