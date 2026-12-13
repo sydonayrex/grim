@@ -238,6 +238,7 @@ struct FakeMtp {
     dev: Device,
     draft: Mutex<Option<DraftBlock>>,
     events: Option<Arc<Mutex<Vec<String>>>>,
+    enqueue_chain: bool,
 }
 
 impl Model for FakeMtp {
@@ -283,6 +284,16 @@ impl NativeMtp for FakeMtp {
     ) -> CoreResult<()> {
         self.note("reset");
         Ok(())
+    }
+    fn enqueue_chained_draft(
+        &self,
+        _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        _session: &mut dyn SessionT,
+        _input_ids: &Tensor,
+        _positions: &Tensor,
+        _emitted_logits: &Tensor,
+    ) -> CoreResult<bool> {
+        Ok(self.enqueue_chain)
     }
     fn forward_tree(
         &self,
@@ -360,7 +371,7 @@ fn wrapper_scripted(
             recurrent,
             vocab: 8,
         }),
-        Arc::new(FakeMtp { cfg, dev: Device::Cpu, draft: Mutex::new(Some(draft)), events: None }),
+        Arc::new(FakeMtp { cfg, dev: Device::Cpu, draft: Mutex::new(Some(draft)), events: None, enqueue_chain: false }),
     )
 }
 
@@ -760,6 +771,7 @@ fn fresh_session_resets_before_tree_consumes_stale_draft() {
             dev: Device::Cpu,
             draft: Mutex::new(Some(draft)),
             events: Some(events.clone()),
+            enqueue_chain: false,
         }),
     );
     let mut sess = FakeSession::new();
@@ -865,4 +877,63 @@ fn greedy_sampler_with_repeat_penalty_matches_a_naive_reference() {
     }
     assert_eq!(got as usize, want, "rp rule: dedup history, sign-aware");
     assert_eq!(want, 1, "the penalised token must still win once");
+}
+
+/// T1: chained eager fallback (when `forward_m2_graph_chained` returns `Ok(None)`)
+/// must forward only the 1 base row so cursor and KV both advance by +1, not +2.
+#[test]
+fn chained_eager_fallback_forwards_one_row() {
+    let vocab = 8usize;
+    let hit = |tok: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[tok] = 10.0;
+        v
+    };
+    let draft = DraftBlock {
+        tokens: vec![5],
+        base_logits: rows(&[&hit(5)]),
+        confidence: vec![1.0],
+        point_mass: true,
+    };
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (mut sess, kv_len) = FakeSession::with_kv(log.clone());
+    sess.greedy = true;
+
+    let target = FakeTarget {
+        cfg: FakeConfig,
+        dev: Device::Cpu,
+        queue: Mutex::new(VecDeque::from(vec![
+            Ok(row(&vec![0.0f32; vocab])),            // 1. seed
+            Ok(rows(&[&hit(5), &hit(6)])),            // 2. full-accept verify (enqueues chain)
+            Ok(row(&hit(7))),                         // 3. chained eager fallback (1 row)
+        ])),
+        recurrent: false,
+        vocab,
+    };
+    let mtp = Arc::new(FakeMtp {
+        cfg: FakeConfig,
+        dev: Device::Cpu,
+        draft: Mutex::new(Some(draft)),
+        events: None,
+        enqueue_chain: true,
+    });
+    let w = SpeculativeCausalLm::with_native_mtp(Box::new(target), mtp);
+
+    // Enable draft chaining for this test; GRIM_MTP_DRAFT_CHAIN is read per call.
+    unsafe { std::env::set_var("GRIM_MTP_DRAFT_CHAIN", "1") };
+    let ids = row(&[3.0]);
+    let pos0 = row(&[0.0]);
+    w.decode_one(&mut sess, &ids, &pos0, 0.0, 0, &[]).expect("seed");
+    let pos1 = row(&[sess.current_pos() as f32]);
+    w.decode_one(&mut sess, &ids, &pos1, 0.0, 0, &[]).expect("full-accept verify");
+
+    let base_pos = sess.current_pos();
+    let base_kv = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+    let pos2 = row(&[base_pos as f32]);
+    w.decode_one(&mut sess, &ids, &pos2, 0.0, 0, &[]).expect("chained eager fallback");
+    unsafe { std::env::remove_var("GRIM_MTP_DRAFT_CHAIN") };
+
+    assert_eq!(sess.current_pos(), base_pos + 1, "chained eager fallback must advance pos by 1");
+    let after_kv = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(after_kv, base_kv, "tentative draft rows rolled back before 1-row eager fallback");
 }
