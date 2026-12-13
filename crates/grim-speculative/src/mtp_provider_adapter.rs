@@ -86,36 +86,26 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
         _positions: &Tensor,
         base_logits: &Tensor,
     ) -> Result<DraftBlock> {
-        // MtpDepthProvider exposes ids but not per-step draft distributions.
-        // Stochastic speculation without real q cannot be lossless; decline
-        // and let the wrapper use the plain target forward instead.
-        if !session.sampling_greedy() {
-            return Ok(DraftBlock { point_mass: false,
-                tokens: Vec::new(),
-                base_logits: empty_logits(),
-                confidence: Vec::new(),
-            });
-        }
+        // MtpDepthProvider produces deterministic argmax token IDs (point mass
+        // `q = delta_d`), independent of whether the session is greedy or
+        // sampled. Marking `point_mass: true` routes sampled verification to
+        // the exact point-mass rule without needing full draft logits.
         let tokens = self
             .inner
             .predict_mtp_tokens_after_forward(session, base_logits)?;
         if tokens.is_empty() {
-            return Ok(DraftBlock { point_mass: false,
+            return Ok(DraftBlock {
+                point_mass: false,
                 tokens: Vec::new(),
                 base_logits: empty_logits(),
                 confidence: Vec::new(),
             });
         }
         let n = tokens.len();
-        let draft_logits = if session.sampling_greedy() {
-            empty_logits()
-        } else {
-            let vocab = base_logits.shape().dims().last().copied().unwrap_or(1).max(1);
-            grim_backend_cpu::cpu_tensor(vec![0.0f32; n * vocab], Shape::new(vec![n, vocab]))
-        };
-        Ok(DraftBlock { point_mass: false,
+        Ok(DraftBlock {
+            point_mass: true,
             tokens,
-            base_logits: draft_logits,
+            base_logits: empty_logits(),
             confidence: vec![1.0; n],
         })
     }
