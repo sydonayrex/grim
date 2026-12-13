@@ -311,3 +311,9 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   distinguish the documented thinking loop from general probe degeneracy. It asserts
   nothing and always terminates; a fix would only be attempted if the cycle proved to be a
   wrapper stop/accept defect.
+- **T5c draft-chain ceiling pin DONE (ignored, inconclusive by cost).**
+  `grim-engine/tests/mtp_draft_chain_ceiling.rs` prefills with GRIM_MTP_DRAFT_CHAIN=1 at
+  doubling contexts (8k.., 4 attempts max) and reports the largest clean prefill. The first
+  run exceeded the 600 s practical budget and was stopped, so the outcome is INCONCLUSIVE -
+  exactly the pin's defined non-repro outcome. The test doc carries the EXPIRY note: invert
+  to "clean at 128k" when the crash is fixed. It is never counted as a pass.
