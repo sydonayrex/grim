@@ -265,3 +265,18 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   (multi_row_steps=0). Row-0 verify logits vs the plain M=1 row: max|d| = 8.877e-3 with
   argmax agreeing - the p2-relevant residual, reported but not asserted (the plan's hard
   gate is token identity).
+
+## Remediation plan v3 execution log (2026-12-13)
+
+- **T1 position accounting DONE.** Root cause confirmed: on the eager verify fallback the
+  forward advances the session by its input rows (`Qwen35::forward` qwen35.rs:5601) while the
+  wrapper advanced `1+accepted` again -> `base+2+verify_len` after a reject. Fix: anchor
+  `pos_pre_verify`, track `eager_fallback`, normalise the position ABSOLUTELY on both the
+  full-accept and the reject-recovery branches, use the anchor for `base_pos_rec`, and skip
+  the graph rollback when the graph did not serve the window. Gates: the unit fake now
+  advances the position like the real model and asserts `pos == base+1+accepted` plus
+  `KV == pre-window + accepted` for full accept and all reject (convention documented;
+  GRIM_HYBRID_PREFIX=0 precondition); the real probe (`mtp_1pass_position_probe`) gives
+  plain_pos == spec_pos == 9 after a forced reject. Mutation: the old unconditional advance
+  returns 7 vs 4 -> RED. M1-verify under-advance (:2317) DESCOPED (needs the concrete
+  Qwen35) and filed as an open item.

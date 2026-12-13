@@ -1926,6 +1926,12 @@ impl SpeculativeCausalLm {
                 let batched_positions = self.extend_positions(positions, verify_len)?;
                 let prev_full = session.full_output_logits();
                 session.set_full_output_logits(true);
+                // The eager verify forward advances the session by its input rows
+                // (Qwen35::forward: session.advance_pos(seq_len)); the M2 graph step
+                // does not. Anchor the position here so the reject path can restore
+                // it absolutely instead of adding a second advance on top.
+                let pos_pre_verify = session.current_pos() as u32;
+                let mut eager_fallback = false;
                 let t_verify0 = std::time::Instant::now();
                 let batched_res = if verify_len >= 1 {
                     let base_tok = input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32;
@@ -2092,6 +2098,7 @@ impl SpeculativeCausalLm {
                         }
                         Ok(None) => {
                             log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+                            eager_fallback = true;
                             self.target.forward(session, &batched_input, &batched_positions, adapters)
                         }
                         Err(e) => Err(e),
@@ -2126,6 +2133,7 @@ impl SpeculativeCausalLm {
                         }
                     }
                     log_verify_path_once(MtpVerifyPath::EagerDraftRows);
+                    eager_fallback = true;
                     self.target.forward(session, &batched_input, &batched_positions, adapters)
                 };
                 session.set_full_output_logits(prev_full);
@@ -2314,7 +2322,14 @@ impl SpeculativeCausalLm {
                                 let _ = mtp.commit_replay_records(&mut g_guard, accepted_count);
                             }
                         }
-                        session.advance_pos(1 + accepted_count);
+                        // The graph does not advance the session, but the eager
+                        // fallback already did (by 1+verify_len): normalise
+                        // absolutely in that case instead of advancing again.
+                        if eager_fallback {
+                            session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
+                        } else {
+                            session.advance_pos(1 + accepted_count);
+                        }
                         // WI-2 probe: where the next window resumes.
                         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                             eprintln!(
@@ -2358,7 +2373,9 @@ impl SpeculativeCausalLm {
                     }
                     let base_last_pos = positions.to_vec_f32().ok().and_then(|v| v.last().copied()).unwrap_or(0.0);
                     let base_tok_rec = input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32;
-                    let base_pos_rec = session.current_pos() as u32;
+                    // Pre-verify anchor: the eager fallback has already advanced
+                    // current_pos by 1+verify_len, so reading it here would be wrong.
+                    let base_pos_rec = pos_pre_verify;
                     let mut accepted_toks = Vec::with_capacity(1 + accepted_count);
                     accepted_toks.push(base_tok_rec);
                     accepted_toks.extend_from_slice(&draft_block.tokens[..accepted_count]);
@@ -2445,7 +2462,7 @@ impl SpeculativeCausalLm {
                             hashes[1],
                         );
                     };
-                    let fast_recovered = if use_m2_graph {
+                    let fast_recovered = if use_m2_graph && !eager_fallback {
                         let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                         if reject_dump {
                             dump_graph(&mut g_guard, "before rollback");
@@ -2462,7 +2479,7 @@ impl SpeculativeCausalLm {
                         false
                     };
                     let (last_rec_logits, last_rec_input, last_rec_pos) = if fast_recovered {
-                        session.advance_pos(1 + accepted_count);
+                        session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
                         if reject_dump {
                             eprintln!(
                                 "[reject-dump] session after advance: pos={} kv_len={:?}",
@@ -2490,6 +2507,9 @@ impl SpeculativeCausalLm {
                             l_input = step_input;
                             l_pos = step_pos;
                         }
+                        // The rebuild forwards above advance the session again; the
+                        // committed position is the anchor plus what was accepted.
+                        session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
                         (l_logits, l_input, l_pos)
                     };
                     // Immediately re-draft from recovered state so the next step stays
