@@ -783,6 +783,11 @@ impl AgentRuntime {
             total_stats.tokens_generated += stats.tokens_generated;
             total_stats.context_used = stats.context_used;
             total_stats.stop_reason = stats.stop_reason;
+            total_stats.encode_ms += stats.encode_ms;
+            total_stats.prompt_tokens = stats.prompt_tokens;
+            total_stats.prefill_ms = stats.prefill_ms;
+            total_stats.decode_tps = stats.decode_tps;
+            total_stats.accepted_per_step = stats.accepted_per_step;
 
             // Check for cancel between generation iterations.
             if self.cancel_requested {

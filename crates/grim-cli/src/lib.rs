@@ -22,6 +22,7 @@
 
 pub mod calibrate_channels;
 pub mod acp;
+pub mod agent_cmd;
 pub mod catalog;
 pub mod config;
 pub mod distill;
