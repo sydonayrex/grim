@@ -3767,6 +3767,19 @@ impl SessionT for Qwen35Session {
     }
 }
 
+/// Truncate the nextn position log to the committed prefix: keeps the leading
+/// run of positions below `bonus_pos` (the position the next draft starts
+/// from) and returns its length, which becomes the nextn cache cursor.
+///
+/// After a REJECTED draft, `bonus_pos` rewinds to the committed prefix, so
+/// every position logged for the rejected rows is dropped and the next draft
+/// starts exactly where a fresh session at that prefix would.
+pub(crate) fn truncate_pos_log(pos_log: &mut Vec<u32>, bonus_pos: u32) -> usize {
+    let valid_len = pos_log.iter().take_while(|&&p| p < bonus_pos).count();
+    pos_log.truncate(valid_len);
+    valid_len
+}
+
 impl Qwen35 {
     pub fn set_hadamard_plan(&mut self, plan: Option<crate::decode_graph::HadamardPlan>) {
         self.hadamard_plan = plan;
@@ -4019,9 +4032,7 @@ impl Qwen35 {
             cache.current_pos = 0;
             pos_log.clear();
         } else {
-            let valid_len = pos_log.iter().take_while(|&&p| p < bonus_pos).count();
-            pos_log.truncate(valid_len);
-            cache.current_pos = valid_len;
+            cache.current_pos = truncate_pos_log(pos_log, bonus_pos);
         }
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             let h_sum: f32 = h_prev
