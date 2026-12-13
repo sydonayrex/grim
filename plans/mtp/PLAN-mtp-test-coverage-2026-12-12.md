@@ -232,3 +232,9 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   bound gamma_64*sum|term| against an f64 oracle built from the same q8_1 codes and the host
   Q6_K decoder - measured ~1e-7*A, ~40x inside - and separately asserts the bitwise
   N-prefix property of both kernels. Independent rerun reproduces the numbers exactly.
+  T5 draft-head-vs-trunk slice - judged COVERED BEHAVIORALLY, not directly gateable: the
+  nextn block legitimately transforms the hidden (eh_proj + a full block), so the draft's
+  first-step logits are NOT expected to equal the trunk row logits; and the head module
+  identity (`self.output` shared) is structural. The MTP-on vs MTP-off greedy stream gate
+  is the observable that catches a wrong head. No direct test was written rather than
+  assert something the architecture does not promise.
