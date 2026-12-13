@@ -4479,6 +4479,85 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        // Test-only arm selector for B1 A/B measurements (no default change).
+        if let Ok(arm) = std::env::var("GRIM_Q4K_FORCE_ARM") {
+            match arm.as_str() {
+                "sub_v3" => {
+                    return self.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(
+                        act_q81,
+                        b_storage,
+                        out_storage,
+                        m,
+                        n,
+                        k,
+                    );
+                }
+                "u4" => {
+                    if m == 1 {
+                        return self.launch_dot4_4row_u4_for_ab(
+                            "grim_dot4_q4k_q81_gemv_4row_u4",
+                            act_q81,
+                            b_storage,
+                            out_storage,
+                            m,
+                            n,
+                            k,
+                        );
+                    } else if m == 2 {
+                        return self.launch_dot4_4row_u4_multi_for_ab(
+                            "grim_dot4_q4k_q81_gemv_2row_u4",
+                            act_q81,
+                            b_storage,
+                            out_storage,
+                            m,
+                            n,
+                            k,
+                        );
+                    } else if m <= 8 {
+                        return self.launch_dot4_4row_u4_multi_for_ab(
+                            "grim_dot4_q4k_q81_gemv_4row_u4_multi",
+                            act_q81,
+                            b_storage,
+                            out_storage,
+                            m,
+                            n,
+                            k,
+                        );
+                    } else {
+                        return Err(Error::Backend(format!(
+                            "GRIM_Q4K_FORCE_ARM=u4 only supports m<=8, got m={m}"
+                        )));
+                    }
+                }
+                "rows" => {
+                    if m >= 3 {
+                        return self.launch_dot4_q4k_q81_gemv_rows_r4_for_ab(
+                            act_q81,
+                            b_storage,
+                            out_storage,
+                            m,
+                            n,
+                            k,
+                        );
+                    } else {
+                        return self.launch_dot4_q4k_q81_gemv_rows_r2_for_ab(
+                            act_q81,
+                            b_storage,
+                            out_storage,
+                            m,
+                            n,
+                            k,
+                        );
+                    }
+                }
+                "" => {}
+                other => {
+                    return Err(Error::Backend(format!(
+                        "GRIM_Q4K_FORCE_ARM: unknown arm '{other}' (expected sub_v3|u4|rows)"
+                    )));
+                }
+            }
+        }
         // Explicit GRIM_MTP_WINDOW_MULTI=0 forces the bitwise per-row window
         // for Q4_K too, so the exact-window arm can be measured per kernel
         // class instead of only via GRIM_MTP_ROWWISE_BLOCK.
@@ -4531,6 +4610,19 @@ impl RocmDevice {
             );
         }
         if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+            if matches!(
+                std::env::var("GRIM_SUB_ROWS").as_deref(),
+                Ok("1" | "true" | "on")
+            ) {
+                return self.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(
+                    act_q81,
+                    b_storage,
+                    out_storage,
+                    m,
+                    n,
+                    k,
+                );
+            }
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_q4k_q81_gemv_4row_u4",
                 act_q81,
