@@ -205,3 +205,10 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   reject rewinds + idempotent, zero bonus clears, cursor == new length). Mutation:
   `p < bonus_pos` -> `p <= bonus_pos` kills 3 gates. The full behavioral proxy (next draft
   == fresh session's draft at the committed prefix with real nextn weights) is still open.
+  K8V4/Q8_1 graph reject-then-continue added same day:
+  `tests/k8v4_q8_1_graph_reject_continue.rs` runs both arms through the SAME decode graph
+  (control: two batch=1 steps; spec: batch=2 window, rollback to accepted=1, then the same
+  step) so the comparison is graph-vs-graph. Both formats are BITWISE equal on gfx1201
+  (max|d| = 0). Mutation: rolling back to accepted=2 (keeping the rejected row) makes it
+  non-bitwise and red. One format per process via KVQ_FMT (the arena format is global).
+  Remaining: the real-model pos_log behavioral proxy (needs the nextn probe checkpoint).
