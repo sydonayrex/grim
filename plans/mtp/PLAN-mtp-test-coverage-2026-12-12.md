@@ -196,3 +196,7 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   (69 lib tests + all integration tests). NOT yet gated: the target-forward ERROR rollback
   path, the nextn `pos_log` behavioral proxy, and the K8V4/Q8_1 graph reject-then-continue
   (needs the real model on GPU).
+  Error path added same day: a scripted FAILED verify forward records
+  `[tentative_append(2), rollback_to(0)]`; removing the rollback in the error
+  branch turns the gate red. Still not gated: nextn `pos_log` proxy, K8V4/Q8_1
+  graph reject-then-continue.
