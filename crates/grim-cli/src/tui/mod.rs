@@ -4273,6 +4273,15 @@ mod tests {
     }
 
     #[test]
+    fn exit_while_generating_sets_should_quit() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.generating = true;
+        app.submit_chat("/exit");
+        assert!(app.should_quit, "/exit is not queued behind generation");
+    }
+
+    #[test]
     fn esc_clears_queue_before_cancelling() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(tx);

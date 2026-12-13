@@ -277,6 +277,10 @@ struct AgentRuntime {
     max_iters: usize,
     /// Approval wait bound, in milliseconds.
     approval_timeout_ms: u64,
+    /// A Quit arrived mid-turn; every loop unwinds and the worker exits.
+    quit_requested: bool,
+    /// Commands received mid-turn, replayed after it.
+    deferred: std::collections::VecDeque<AgentCommand>,
 }
 
 /// System preamble injected when plan mode is active. Read-only tools stay
@@ -286,6 +290,34 @@ You may use read_file, list_files, search_files, and update_tasks to research th
 write_file, edit_file, and run_command are DISABLED in this mode — any call to them is rejected. \
 Research thoroughly, then present a concrete implementation plan: files to change, what to change, \
 and in what order. End the plan with a question asking the user whether to proceed with implementation.";
+
+/// What the generate loop should do after draining pending commands.
+#[derive(Debug, PartialEq, Eq)]
+enum TurnControl {
+    /// Keep generating.
+    Continue,
+    /// Stop this generation (a cancel).
+    Cancel,
+    /// Stop and leave the runtime (a quit).
+    Quit,
+}
+
+/// Drain queued commands without losing any: `Cancel` and `Quit` are
+/// reported to the caller, everything else is deferred for replay after the
+/// turn instead of being dropped.
+fn drain_turn_commands(
+    rx: &Receiver<AgentCommand>,
+    deferred: &mut std::collections::VecDeque<AgentCommand>,
+) -> TurnControl {
+    loop {
+        match rx.try_recv() {
+            Ok(AgentCommand::Cancel) => return TurnControl::Cancel,
+            Ok(AgentCommand::Quit) => return TurnControl::Quit,
+            Ok(cmd) => deferred.push_back(cmd),
+            Err(_) => return TurnControl::Continue,
+        }
+    }
+}
 
 impl AgentRuntime {
     fn handle(&mut self, cmd: AgentCommand, rx: &Receiver<AgentCommand>) -> WorkerOutcome {
@@ -625,13 +657,19 @@ impl AgentRuntime {
                 cancelled = true;
                 break;
             }
-            match rx.try_recv() {
-                Ok(AgentCommand::Cancel) => {
+            match drain_turn_commands(rx, &mut self.deferred) {
+                TurnControl::Continue => {}
+                TurnControl::Cancel => {
+                    // Also visible to the agentic loop after this returns.
+                    self.cancel_requested = true;
                     cancelled = true;
                     break;
                 }
-                Ok(_) => {}
-                Err(_) => {}
+                TurnControl::Quit => {
+                    self.quit_requested = true;
+                    cancelled = true;
+                    break;
+                }
             }
             if generated_count >= self.max_tokens {
                 break;
@@ -794,6 +832,15 @@ impl AgentRuntime {
             total_stats.prefill_ms = stats.prefill_ms;
             total_stats.decode_tps = stats.decode_tps;
             total_stats.accepted_per_step = stats.accepted_per_step;
+
+            // A quit ends the turn immediately.
+            if self.quit_requested {
+                let _ = self.tx.send(AgentEvent::TurnComplete {
+                    turn_id,
+                    stats: total_stats,
+                });
+                return;
+            }
 
             // Check for cancel between generation iterations.
             if self.cancel_requested {
@@ -1209,11 +1256,15 @@ impl AgentRuntime {
                     call_id: c,
                     decision,
                 }) if t == turn_id && c == call_id => return Some(decision),
+                Ok(AgentCommand::Quit) => {
+                    self.quit_requested = true;
+                    return None;
+                }
                 Ok(AgentCommand::Cancel) => {
                     self.cancel_requested = true;
                     return None;
                 }
-                Ok(_) => continue,
+                Ok(cmd) => self.deferred.push_back(cmd),
                 Err(_) => return None,
             }
         }
@@ -1353,6 +1404,8 @@ pub fn spawn_agent(
             tools: crate::tools::coding_tools(),
             max_iters: params.max_iters,
             approval_timeout_ms: params.approval_timeout_ms,
+            quit_requested: false,
+            deferred: std::collections::VecDeque::new(),
         };
 
         // session_start hook: once per runtime, before any command.
@@ -1368,34 +1421,66 @@ pub fn spawn_agent(
         }
 
         while let Ok(cmd) = rx.recv() {
-            let result = std::panic::catch_unwind(AssertUnwindSafe(|| worker.handle(cmd, &rx)));
-            match result {
-                Ok(WorkerOutcome::Quit) => break,
-                Ok(WorkerOutcome::Ignored) => {}
-                Ok(WorkerOutcome::ModelLoadOk {
-                    name,
-                    quant,
-                    context_length,
-                    strategy,
-                }) => {
-                    let _ = worker.tx.send(AgentEvent::ModelLoadOk {
-                        name,
-                        quant,
-                        context_length,
-                        strategy,
-                    });
-                }
-                Ok(WorkerOutcome::ModelLoadFailed { name, error }) => {
-                    let _ = worker.tx.send(AgentEvent::ModelLoadFailed { name, error });
-                }
-                Err(payload) => {
-                    let _ = worker.tx.send(AgentEvent::Error {
-                        message: panic_message(payload),
-                    });
-                }
+            if matches!(dispatch(&mut worker, cmd, &rx), WorkerOutcome::Quit) {
+                break;
+            }
+            replay_deferred(&mut worker, &rx);
+            if worker.quit_requested {
+                break;
             }
         }
     })
+}
+
+/// Dispatch one command with panic isolation, forwarding its outcome events.
+fn dispatch(
+    worker: &mut AgentRuntime,
+    cmd: AgentCommand,
+    rx: &Receiver<AgentCommand>,
+) -> WorkerOutcome {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| worker.handle(cmd, rx))) {
+        Ok(WorkerOutcome::Quit) => WorkerOutcome::Quit,
+        Ok(WorkerOutcome::Ignored) => WorkerOutcome::Ignored,
+        Ok(WorkerOutcome::ModelLoadOk {
+            name,
+            quant,
+            context_length,
+            strategy,
+        }) => {
+            let _ = worker.tx.send(AgentEvent::ModelLoadOk {
+                name,
+                quant,
+                context_length,
+                strategy,
+            });
+            WorkerOutcome::Ignored
+        }
+        Ok(WorkerOutcome::ModelLoadFailed { name, error }) => {
+            let _ = worker.tx.send(AgentEvent::ModelLoadFailed { name, error });
+            WorkerOutcome::Ignored
+        }
+        Err(payload) => {
+            let _ = worker.tx.send(AgentEvent::Error {
+                message: panic_message(payload),
+            });
+            WorkerOutcome::Ignored
+        }
+    }
+}
+
+/// Replay commands deferred during a turn. Stops as soon as a quit is
+/// requested, so a queued Generate or LoadModel never runs after /exit.
+fn replay_deferred(worker: &mut AgentRuntime, rx: &Receiver<AgentCommand>) {
+    while let Some(next) = worker.deferred.pop_front() {
+        if worker.quit_requested {
+            worker.deferred.push_front(next);
+            break;
+        }
+        if matches!(dispatch(worker, next, rx), WorkerOutcome::Quit) {
+            worker.quit_requested = true;
+            break;
+        }
+    }
 }
 
 /// Incremental splitter for `think`-style reasoning spans in a token stream.
@@ -1530,6 +1615,87 @@ mod tests {
         ] {
             assert!(!plan_mode_allows(name), "{name}");
         }
+    }
+
+    fn plain_runtime() -> AgentRuntime {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sampling = SamplingParams {
+            temperature: 0.0,
+            top_p: 0.9,
+            top_k: 40,
+            repeat_penalty: 1.1,
+            thinking_level: ThinkingLevel::Default,
+            min_tokens: 0,
+        };
+        AgentRuntime {
+            engine: Engine::new(EngineConfig::default()),
+            sampler: sampling.into_sampler(1),
+            sampling_params: sampling,
+            seed: 1,
+            tokenizer: None,
+            vocab: 512,
+            current_id: None,
+            ctx_override: None,
+            next_request_id: 1,
+            max_tokens: 8,
+            tx,
+            tools_enabled: true,
+            sandbox_root: std::path::PathBuf::from("."),
+            cancel_requested: false,
+            backend: "cpu".into(),
+            permissions: crate::permissions::shared(
+                crate::permissions::PermissionRules::default(),
+            ),
+            plan_mode: false,
+            checkpoint_store: crate::checkpoints::CheckpointStore::open(
+                std::path::Path::new("."),
+            ),
+            mcp: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::mcp::manager::McpManager::load(),
+            )),
+            tools: Vec::new(),
+            max_iters: 2,
+            approval_timeout_ms: 100,
+            quit_requested: false,
+            deferred: std::collections::VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn drain_defers_commands_and_reports_control() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(AgentCommand::SetPlanMode { enabled: true }).unwrap();
+        tx.send(AgentCommand::Quit).unwrap();
+        let mut deferred = std::collections::VecDeque::new();
+        assert_eq!(drain_turn_commands(&rx, &mut deferred), TurnControl::Quit);
+        assert_eq!(deferred.len(), 1, "the non-control command is not dropped");
+        assert!(matches!(deferred[0], AgentCommand::SetPlanMode { .. }));
+        assert_eq!(drain_turn_commands(&rx, &mut deferred), TurnControl::Continue);
+        tx.send(AgentCommand::Cancel).unwrap();
+        assert_eq!(drain_turn_commands(&rx, &mut deferred), TurnControl::Cancel);
+        assert_eq!(deferred.len(), 1, "Cancel is reported, not queued");
+    }
+
+    #[test]
+    fn replay_applies_deferred_commands_and_stops_on_quit() {
+        let _guard = crate::paths::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
+        let mut rt = plain_runtime();
+        let (_cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        rt.deferred.push_back(AgentCommand::SetPlanMode { enabled: true });
+        rt.deferred
+            .push_back(AgentCommand::SetThinking { level: ThinkingLevel::High });
+        replay_deferred(&mut rt, &cmd_rx);
+        assert!(rt.plan_mode);
+        assert!(rt.deferred.is_empty());
+
+        rt.quit_requested = true;
+        rt.deferred.push_back(AgentCommand::SetPlanMode { enabled: false });
+        replay_deferred(&mut rt, &cmd_rx);
+        assert!(rt.plan_mode, "a pending quit stops the replay");
+        assert_eq!(rt.deferred.len(), 1);
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
     }
 
     #[test]
