@@ -253,3 +253,15 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   advances 1+accepted again). Kernel reduction order is an equally plausible cause - this
   is NOT root-caused. A full continuation sweep after the reject is not usable in the
   serial path: device memory is exhausted after ~12 forwards.
+- **T4 full-stream slice DONE 2026-12-12** (`grim-engine/tests/mtp_on_off_greedy_probe.rs`).
+  Greedy plain arm vs the MTP wrapper on the probe8-mtp checkpoint: the two 16-token streams
+  are IDENTICAL (independently rerun by the parent), and the gate asserts drafted > 0 so it
+  cannot pass vacuously (telemetry: drafted=8, accepted=0). Adaptations forced by this box:
+  the real probe instead of synth (synth has no nextn), `GRIM_DECODE_GRAPH_M2=0` (the M=2
+  verify graph does not fit beside the probe on 16 GB), `GRIM_ROCM_MANAGED_FALLBACK=allow`
+  (eager scratch overflow; placement only). COVERAGE LIMIT: the probe's nextn head proposes
+  token 0 every step and the target always rejects it, so this gate exercises
+  draft/verify/REJECT/rollback but NOT the accepted multi-row flatten path
+  (multi_row_steps=0). Row-0 verify logits vs the plain M=1 row: max|d| = 8.877e-3 with
+  argmax agreeing - the p2-relevant residual, reported but not asserted (the plan's hard
+  gate is token identity).
