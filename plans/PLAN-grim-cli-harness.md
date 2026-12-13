@@ -861,3 +861,22 @@ harness note, the malformed-line policy, the 10 ms poll interval, and `NewSessio
 
 Final state: five independent judge rounds; no blocker survives; the only open items are nits a
 further round might re-litigate. Owner review is the next gate.
+
+---
+
+## Execution log - defect fixes (2026-12-13)
+
+The five defects recorded in the M0 log were fixed on `harness/m0-baseline`, one commit each,
+after a judged plan round (verdict 1: needs-revision; revision 2 approved).
+
+| Defect | Commit | Evidence |
+|---|---|---|
+| `/exit` cannot stop a spinning worker | `b4488858` | Quit is honored mid-turn; other commands are deferred and replayed, stopping on quit. PTY measurement: exits 46 s after `/exit`, i.e. at the first tick boundary after the in-flight ~45 s prefill. grim-agent 82 / grim-cli 239. |
+| ROCm watchdog armed on CPU | `4058d86c` | Arms only for ROCm requests; disarms only when no ROCm model is loaded. New test fails against the old unconditional arm (mutation proof). |
+| LFM2 GQA prefill cliff | `ab76646e` | CPU `qkv_attention` accepts the flat arena contract (validated geometry shared by strict and fast paths); strict mode stays canonical bit-for-bit; sticky key includes the backend; host fallback borrows CPU arenas. CPU backend suites + transformer lib 329. |
+| scheduler integration test compile | `7cc6f8e3` | `..Default::default()`; 4 tests pass. |
+| `--resume` PTY leg | `6e460a64` | `scripts/tui-smoke.exp` passes (frame, resume marker, transcript); zero-area guard proven by running without `stty_init`. |
+
+Final M0 conversation smoke re-run: node-identical to the golden sequence (8 nodes: user,
+assistant tool markup, tool_call, tool result, checkpoint restore).
+
