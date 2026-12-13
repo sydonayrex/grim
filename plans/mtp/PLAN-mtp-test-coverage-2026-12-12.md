@@ -169,3 +169,12 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   rows {2,3,4} bitwise; softmax rows {2,3,4} bitwise. All green on gfx1201. Sensitivity: an
   eps mutation on the multi-row RMS launch turned the gate red (2.3e-5), reverted green.
   Note: `grim_argmax_fused_u64` keeps its own `>=` combine - it is not on the argmax path.
+- **T4 DONE (row-equivalence core) 2026-12-12.** `tests/mtp_greedy_equivalence_synth.rs`:
+  on the 4-layer synth hybrid model, row r of an m-row eager forward is compared with the
+  r-th sequential M=1 forward from the same post-prefill state, for m=2/3/4 and 8 token sets
+  (one set per process via KVQ_T4_SET - each arm's KV arena outlives its session, so a
+  multi-set process exhausts the card). 72 rows: **0 hard flips (margin>0.5), 0 near-tie
+  flips, worst |d| = 3.7e-9**; bitwise varies (float rounding), argmax never flips. The
+  hard gate (zero flips above margin 0.5) is an assertion. LIMITATION: this is the
+  row-equivalence core, not yet the full wrapper-level MTP-on vs MTP-off run, which needs
+  synth nextn tensors + MTP-mode wiring (qwen35 nextn loading) - recorded as the next slice.
