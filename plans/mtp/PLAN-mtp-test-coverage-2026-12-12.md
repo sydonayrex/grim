@@ -327,3 +327,11 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   tokenizer stop ids at wrapper construction, but `grim-cli` could not be type-checked:
   a peer's uncommitted main.rs (`AppState` missing `display`) breaks the bin; rustc
   reported no error in run.rs.
+- **T6 residual classification + rp unit gate DONE.**
+  `kv_quant_quality` now classifies every top-1 miss by the REFERENCE top-2 margin
+  (near-tie < 0.1 vs hard) and prints `misses near/hard` per format; the bars are
+  UNCHANGED and no owner decision is claimed - it stays an investigation output.
+  New unit gate `greedy_sampler_with_repeat_penalty_matches_a_naive_reference`: the
+  GreedySampler's rp rule (dedup history, sign-aware, first-max) against an independent
+  reference on a case where a non-deduplicating penalty changes the winner.
+  Mutation: removing the history dedup in `apply_repeat_penalty` flips the gate (2 vs 1) -> RED.

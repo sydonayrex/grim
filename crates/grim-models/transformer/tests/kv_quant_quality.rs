@@ -220,10 +220,24 @@ fn kv_arena_formats_scored_against_fp16_reference() {
     let mut failures: Vec<String> = Vec::new();
     for (name, rows) in all.iter().skip(1) {
         let mut agree = 0usize;
+        // A top-1 miss is classified by the REFERENCE top-2 margin: near-tie
+        // (< 0.1) is a numerics coin-flip, hard is a real disagreement.
+        let mut miss_near = 0usize;
+        let mut miss_hard = 0usize;
         let mut kls: Vec<f32> = Vec::with_capacity(rows.len());
         for (r, v) in ref_rows.iter().zip(rows.iter()) {
             if r.argmax == v.argmax {
                 agree += 1;
+            } else {
+                let mg = match (r.top_lp.first(), r.top_lp.get(1)) {
+                    (Some(a), Some(b)) => a.1 - b.1,
+                    _ => 0.0,
+                };
+                if mg < 0.1 {
+                    miss_near += 1;
+                } else {
+                    miss_hard += 1;
+                }
             }
             // KL(ref || variant) over the reference top-64.
             let var_lp_of = |tok: u32| -> f32 {
@@ -250,7 +264,7 @@ fn kv_arena_formats_scored_against_fp16_reference() {
         let p99_kl = kls[((kls.len() as f32) * 0.99) as usize];
         let var_ppl = (-rows.iter().map(|r| r.true_lp).sum::<f32>() / n).exp();
         eprintln!(
-            "[kv-quality] {name}: top-1 agreement {:.2}%  mean KL {:.4}  p99 KL {:.4}  PPL {:.3} (ref {:.3})",
+            "[kv-quality] {name}: top-1 agreement {:.2}%  mean KL {:.4}  p99 KL {:.4}  PPL {:.3} (ref {:.3})  misses near/hard = {miss_near}/{miss_hard}",
             100.0 * agree as f32 / n,
             mean_kl,
             p99_kl,
