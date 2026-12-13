@@ -155,9 +155,21 @@ impl RocmDevice {
         Ok(values)
     }
 
-    /// Dequantize IQ2_XXS packed bytes via the ROCm kernel. 66 bytes / 256-elem super-block.
+    /// Dequantize IQ2_XXS packed bytes via the ROCm kernel. Accepts 66B GGUF or 80B repacked blocks.
     pub fn dequantize_iq2xxs_host(&self, bytes: &[u8], elem_count: usize) -> Result<Vec<f32>> {
-        self.dequantize_iq_host(bytes, elem_count, 80, 256, "grim_dequant_iq2xxs")
+        let n_blocks = elem_count.div_ceil(256);
+        if bytes.len() == n_blocks * 66 {
+            let mut repacked = vec![0u8; n_blocks * 80];
+            for b in 0..n_blocks {
+                let s = &bytes[b * 66..(b + 1) * 66];
+                let d = &mut repacked[b * 80..(b + 1) * 80];
+                d[0..2].copy_from_slice(&s[0..2]);
+                d[16..80].copy_from_slice(&s[2..66]);
+            }
+            self.dequantize_iq_host(&repacked, elem_count, 80, 256, "grim_dequant_iq2xxs")
+        } else {
+            self.dequantize_iq_host(bytes, elem_count, 80, 256, "grim_dequant_iq2xxs")
+        }
     }
 
     /// Dequantize IQ2_XS packed bytes via the ROCm kernel. 74 bytes / 256-elem super-block.
