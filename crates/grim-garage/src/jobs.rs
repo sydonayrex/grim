@@ -1991,17 +1991,17 @@ fn run_multi_rank_sft(
     base_lr: f32,
     min_lr: f32,
     warmup_steps: u32,
+    sample_shares: &[f32],
     initial_step: u64,
     rccl: &grim_backend_rocm::RcclAllReduce,
 ) -> Result<(Vec<f32>, Vec<RankReplica>, Vec<RankMetric>), String> {
     if replicas.is_empty() || replicas.len() != dataloaders.len() {
         return Err("rank replicas and dataloaders must have equal non-zero length".into());
     }
-    let weights: Vec<f32> = replicas
-        .iter()
-        .map(|replica| replica.rank_share())
-        .collect();
-    let rank_count = weights.len();
+    if sample_shares.len() != replicas.len() {
+        return Err("rank sample shares must cover every replica".into());
+    }
+    let rank_count = replicas.len();
     let hparams_ref = &hparams;
     let rccl_ref = rccl;
     let mut losses = Vec::with_capacity(total_steps);
@@ -2023,7 +2023,7 @@ fn run_multi_rank_sft(
         for ((mut replica, mut dataloader), weight) in replicas
             .drain(..)
             .zip(dataloaders.drain(..))
-            .zip(weights.iter().copied())
+            .zip(sample_shares.iter().copied())
         {
             jobs.push(move || {
                 let started = std::time::Instant::now();
@@ -2092,17 +2092,17 @@ fn run_multi_rank_preference(
     base_lr: f32,
     min_lr: f32,
     warmup_steps: u32,
+    sample_shares: &[f32],
     initial_step: u64,
     rccl: &grim_backend_rocm::RcclAllReduce,
 ) -> Result<(Vec<f32>, Vec<RankReplica>, Vec<RankMetric>), String> {
     if replicas.is_empty() || replicas.len() != dataloaders.len() {
         return Err("rank replicas and dataloaders must have equal non-zero length".into());
     }
-    let weights: Vec<f32> = replicas
-        .iter()
-        .map(|replica| replica.rank_share())
-        .collect();
-    let rank_count = weights.len();
+    if sample_shares.len() != replicas.len() {
+        return Err("rank sample shares must cover every replica".into());
+    }
+    let rank_count = replicas.len();
     let hparams_ref = &hparams;
     let mut losses = Vec::with_capacity(total_steps);
     let mut rank_metrics = Vec::with_capacity(total_steps * rank_count);
@@ -2123,7 +2123,7 @@ fn run_multi_rank_preference(
         for ((mut replica, mut dataloader), weight) in replicas
             .drain(..)
             .zip(dataloaders.drain(..))
-            .zip(weights.iter().copied())
+            .zip(sample_shares.iter().copied())
         {
             jobs.push(move || {
                 let started = std::time::Instant::now();
@@ -2637,6 +2637,9 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 );
             }
         }
+        // The global mean gradient weights each rank by the samples it actually
+        // ran, not by the VRAM share the batch was split with.
+        let sample_shares = crate::backend::sample_contribution_weights(&local_batches);
         let remaining_steps = total_steps.saturating_sub(step_counter) as usize;
         let run_result = if is_sft_mode {
             run_multi_rank_sft(
@@ -2651,6 +2654,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 job.learning_rate as f32,
                 job.min_lr as f32,
                 job.warmup_steps,
+                &sample_shares,
                 step_counter,
                 rccl,
             )
@@ -2665,6 +2669,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 job.learning_rate as f32,
                 job.min_lr as f32,
                 job.warmup_steps,
+                &sample_shares,
                 step_counter,
                 rccl,
             )

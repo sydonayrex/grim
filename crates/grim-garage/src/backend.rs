@@ -161,6 +161,22 @@ pub fn allocate_context_batch_sizes(contexts: &[RankContext], global_batch: usiz
     allocate_batch_sizes(&ranks, global_batch)
 }
 
+/// Gradient contribution weights for data-parallel ranks: each rank's share of
+/// the global batch it actually processed. Each rank's loss is the mean over
+/// its local samples, so averaging them into the global mean requires these
+/// shares - not the VRAM shares the batch was split by (integer rounding makes
+/// them differ, e.g. a 3/1 split of 4 is 0.75/0.25, not 2/3-1/3).
+pub fn sample_contribution_weights(local_batches: &[usize]) -> Vec<f32> {
+    let total: usize = local_batches.iter().sum();
+    if total == 0 {
+        return vec![0.0; local_batches.len()];
+    }
+    local_batches
+        .iter()
+        .map(|&n| n as f32 / total as f32)
+        .collect()
+}
+
 /// Execute one rank closure per OS thread and retain rank order in the results.
 /// HIP/RCCL collectives require every rank to enter the collective; sequentially iterating these closures would deadlock.
 pub fn run_concurrent_ranks<T, F>(jobs: Vec<F>) -> Vec<Result<T, String>>
@@ -682,6 +698,40 @@ mod tests {
         assert!((ranks.iter().map(|r| r.weight_share).sum::<f32>() - 1.0).abs() < 1e-6);
         assert_eq!(allocate_batch_sizes(&ranks, 12), vec![8, 4]);
         assert_eq!(allocate_batch_sizes(&ranks, 1), vec![1, 0]);
+    }
+
+    /// The gradient average must weight ranks by the samples they actually ran,
+    /// not by the VRAM share the allocator split the batch with: a 3/1 split of
+    /// four samples is 0.75/0.25 even though the capacity shares are 2/3-1/3.
+    #[test]
+    fn sample_contribution_weights_follow_the_integer_split() {
+        let w = sample_contribution_weights(&[3, 1]);
+        assert!((w[0] - 0.75).abs() < 1e-6, "got {w:?}");
+        assert!((w[1] - 0.25).abs() < 1e-6, "got {w:?}");
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        // Skewed capacity split of a small batch: floor + remainder gives
+        // [2, 1], and the weights must say 2/3-1/3 rather than the raw shares.
+        let ranks = vec![
+            TrainingRank {
+                rank: 0,
+                ordinal: 0,
+                gcn_arch: "gfx1200".into(),
+                vram_bytes: 16,
+                weight_share: 2.0 / 3.0,
+            },
+            TrainingRank {
+                rank: 1,
+                ordinal: 1,
+                gcn_arch: "gfx1200".into(),
+                vram_bytes: 8,
+                weight_share: 1.0 / 3.0,
+            },
+        ];
+        let batches = allocate_batch_sizes(&ranks, 4);
+        let w = sample_contribution_weights(&batches);
+        assert_eq!(batches, vec![3, 1]);
+        assert_eq!(w, vec![0.75, 0.25]);
+        assert_eq!(sample_contribution_weights(&[0, 0]), vec![0.0, 0.0]);
     }
 
     #[test]
