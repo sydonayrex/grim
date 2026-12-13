@@ -111,8 +111,11 @@ fn vram(tag: &str) {
     );
 }
 
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn greedy_mtp_stream_matches_plain_stream() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var("GRIM_GPU_TEST").is_err() {
         eprintln!("[SKIP] set GRIM_GPU_TEST=1");
         return;
@@ -346,4 +349,88 @@ fn greedy_mtp_stream_matches_plain_stream() {
         spec_stream[..compared],
         "greedy MTP stream must be token-identical to MTP-off (p2-targeting gate)"
     );
+}
+
+
+/// T2a: a forced-accept step must return the whole verify window as contiguous
+/// rows (accepted draft rows + the bonus row), in order, with row 0 unchanged -
+/// and it must book the position for what it accepted.
+///
+/// NOT asserted: row i argmax == drafts[i]. Forced accept overrides the count,
+/// so on a probe whose draft is always rejected that would be false even when
+/// the code is right (judge finding).
+#[test]
+fn forced_accept_flattens_the_full_window() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var("GRIM_GPU_TEST").is_err() {
+        eprintln!("[SKIP] set GRIM_GPU_TEST=1");
+        return;
+    }
+    if !std::path::Path::new(PROBE).exists() {
+        eprintln!("[SKIP] no probe8-mtp checkpoint");
+        return;
+    }
+    unsafe {
+        std::env::set_var("GRIM_MTP", "on");
+        std::env::set_var("GRIM_KV_CACHE_LEN", "1024");
+        std::env::set_var("GRIM_DECODE_GRAPH_M2", "0");
+        std::env::set_var("GRIM_ROCM_MANAGED_FALLBACK", "allow");
+    }
+    let device = Device::Rocm(0);
+    let model = grim_engine::model_loader::load_model_from_gguf(PROBE, device).expect("load probe8-mtp");
+    let arc_model: Arc<dyn CausalLm> = Arc::from(model);
+    let adapter = Arc::new(Qwen35MtpAdapter::new(arc_model.clone()));
+    let wrapped = SpeculativeCausalLm::with_native_mtp(
+        Box::new(Qwen35MtpAdapter::new(arc_model.clone())),
+        adapter,
+    );
+
+    let prefill_ids = grim_backend_cpu::cpu_tensor(
+        PROMPT.iter().map(|&t| t as f32).collect(),
+        Shape::new(vec![1, PROMPT.len()]),
+    );
+    let prefill_pos = grim_backend_cpu::cpu_tensor(
+        (0..PROMPT.len()).map(|i| i as f32).collect(),
+        Shape::new(vec![1, PROMPT.len()]),
+    );
+
+    // Both arms see an identical prefix; only the force flag differs.
+    let run = |force: bool| -> (Vec<f32>, usize, usize) {
+        let mut s = wrapped.new_session();
+        s.set_sampling_greedy(true);
+        let _ = wrapped
+            .forward(s.as_mut(), &prefill_ids, &prefill_pos, &[] as &[AdapterHandle])
+            .expect("prefill");
+        let pos = s.current_pos();
+        if force {
+            unsafe { std::env::set_var("GRIM_MTP_FORCE_ACCEPT", "1"); }
+        }
+        let out = wrapped
+            .forward(s.as_mut(), &tok_tensor(1156), &pos_tensor(pos), &[] as &[AdapterHandle])
+            .expect("step")
+            .to_vec_f32()
+            .expect("readback");
+        unsafe { std::env::remove_var("GRIM_MTP_FORCE_ACCEPT"); }
+        (out, s.current_pos(), s.last_accepted_tokens())
+    };
+
+    let (no_force, _, _) = run(false);
+    let (forced, pos_after, accepted) = run(true);
+    let vocab = no_force.len();
+    assert_eq!(forced.len() % vocab, 0);
+    let rows = forced.len() / vocab;
+    eprintln!(
+        "[forced-accept] no_force_rows={} forced_rows={rows} accepted={accepted} pos_advance={}",
+        no_force.len() / vocab,
+        pos_after
+    );
+    // depth 2 -> verify_len 2 -> 3 rows (2 accepted + bonus).
+    assert_eq!(rows, 3, "forced accept must return verify_len+1 contiguous rows");
+    assert_eq!(accepted, 3, "last_accepted_tokens is emitted = accepted+1");
+    let d = no_force
+        .iter()
+        .zip(&forced[..vocab])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(d <= 1e-2, "row 0 changed under forced accept (max|d| {d:.3e})");
 }
