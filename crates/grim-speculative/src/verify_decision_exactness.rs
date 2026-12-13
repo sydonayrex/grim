@@ -66,10 +66,11 @@ impl FakeSession {
         }
     }
 
-    fn with_kv(log: Arc<Mutex<Vec<String>>>) -> Self {
+    fn with_kv(log: Arc<Mutex<Vec<String>>>) -> (Self, Arc<Mutex<usize>>) {
+        let len_cell = Arc::new(Mutex::new(0usize));
         let mut s = Self::new();
-        s.kv = Some(Box::new(RecordingKv { committed: 0, tentative: 0, log }));
-        s
+        s.kv = Some(Box::new(RecordingKv { committed: 0, tentative: 0, log, len_cell: len_cell.clone() }));
+        (s, len_cell)
     }
 }
 
@@ -78,11 +79,13 @@ struct RecordingKv {
     committed: usize,
     tentative: usize,
     log: Arc<Mutex<Vec<String>>>,
+    len_cell: Arc<Mutex<usize>>,
 }
 
 impl RecordingKv {
     fn note(&self, s: String) {
         self.log.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+        *self.len_cell.lock().unwrap_or_else(|e| e.into_inner()) = self.committed + self.tentative;
     }
 }
 
@@ -110,7 +113,9 @@ impl KvCache for RecordingKv {
         Ok(())
     }
     fn len(&self) -> usize {
-        self.committed + self.tentative
+        let l = self.committed + self.tentative;
+        *self.len_cell.lock().unwrap_or_else(|e| e.into_inner()) = l;
+        l
     }
     fn current_k(&self) -> grim_core::error::Result<Tensor> {
         Ok(row(&[0.0]))
@@ -132,6 +137,9 @@ impl SessionT for FakeSession {
     }
     fn advance_pos(&mut self, by: usize) {
         self.pos += by;
+    }
+    fn set_pos(&mut self, pos: usize) {
+        self.pos = pos;
     }
     fn has_kv(&self) -> bool {
         false
@@ -209,11 +217,15 @@ impl CausalLm for FakeTarget {
     }
     fn forward(
         &self,
-        _s: &mut dyn SessionT,
-        _ids: &Tensor,
+        s: &mut dyn SessionT,
+        ids: &Tensor,
         _pos: &Tensor,
         _adapters: &[AdapterHandle],
     ) -> CoreResult<Tensor> {
+        // Like Qwen35::forward (qwen35.rs:5601): the forward advances the
+        // session by the number of input rows. The wrapper's own advance must
+        // account for that, which is exactly what the position gate checks.
+        s.advance_pos(ids.shape().elem_count());
         if let Some(r) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
             return r;
         }
@@ -572,7 +584,7 @@ fn kv_ops_for(verify_rows: &[&[f32]], recurrent: bool) -> Vec<String> {
     let base = row(&vec![0.0f32; vocab]);
     let win = rows(verify_rows);
     let log = Arc::new(Mutex::new(Vec::new()));
-    let mut sess = FakeSession::with_kv(log.clone());
+    let (mut sess, _kv_len) = FakeSession::with_kv(log.clone());
     // Greedy: the accept chain is exact, so the KV contract is deterministic.
     sess.greedy = true;
     let w = wrapper_scripted(vec![Ok(base), Ok(win)], draft, recurrent);
@@ -582,7 +594,6 @@ fn kv_ops_for(verify_rows: &[&[f32]], recurrent: bool) -> Vec<String> {
     // position advances between real decode steps - at pos 0 the wrapper
     // deliberately clears pending state as "a fresh session".
     w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
-    sess.advance_pos(1);
     let pos2 = row(&[1.0]);
     w.decode_one(&mut sess, &ids, &pos2, 0.0, 0, &[]).expect("verify");
     let out = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -638,7 +649,7 @@ fn kv_ops_forward_error_rolls_back_the_window() {
         point_mass: true,
     };
     let log = Arc::new(Mutex::new(Vec::new()));
-    let mut sess = FakeSession::with_kv(log.clone());
+    let (mut sess, _kv_len) = FakeSession::with_kv(log.clone());
     sess.greedy = true;
     // Base forward succeeds; the verify forward fails.
     let w = wrapper_scripted(
@@ -652,7 +663,6 @@ fn kv_ops_forward_error_rolls_back_the_window() {
     let ids = row(&[3.0]);
     let pos = row(&[0.0]);
     w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
-    sess.advance_pos(1);
     let pos2 = row(&[1.0]);
     let err = w.decode_one(&mut sess, &ids, &pos2, 0.0, 0, &[]);
     assert!(err.is_err(), "the scripted verify forward must fail");
@@ -662,4 +672,54 @@ fn kv_ops_forward_error_rolls_back_the_window() {
         vec!["tentative_append(2)", "rollback_to(0)"],
         "a failed verify forward must roll the tentative window back"
     );
+}
+
+
+#[test]
+fn verify_window_position_accounting() {
+    let vocab = 8usize;
+    let hit = |t: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[t] = 1.0;
+        v
+    };
+    // Recurrent target: the reject path takes the fast_recovered branch, the
+    // one that advances the position after the verify forward.
+    for (label, target_rows) in [
+        ("full accept", vec![hit(5), hit(6), hit(1)]),
+        ("all reject", vec![hit(7), hit(7), hit(1)]),
+    ] {
+        let draft = DraftBlock {
+            tokens: vec![5, 6],
+            base_logits: rows(&[&vec![0.0f32; vocab], &vec![0.0f32; vocab]]),
+            confidence: vec![1.0, 1.0],
+            point_mass: true,
+        };
+        let (mut sess, kv_len) = FakeSession::with_kv(Arc::new(Mutex::new(Vec::new())));
+        sess.greedy = true;
+        let refs: Vec<&[f32]> = target_rows.iter().map(|r| r.as_slice()).collect();
+        let w = wrapper_scripted(vec![Ok(row(&vec![0.0f32; vocab])), Ok(rows(&refs))], draft, true);
+        let ids = row(&[3.0]);
+        let pos = row(&[0.0]);
+        w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
+        let base = sess.current_pos();
+        let kv_base = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+        w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("verify");
+        // Convention: pos == base+1+accepted (last_accepted_tokens is accepted+1)
+        // and the window leaves KV at its pre-window length plus accepted.
+        // Precondition GRIM_HYBRID_PREFIX=0: the verify forward does not bridge
+        // rows into the session KV, so only tentative/commit/rollback move it.
+        let accepted = sess.last_accepted_tokens().saturating_sub(1);
+        let kv = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            sess.current_pos(),
+            base + 1 + accepted,
+            "{label}: session position after the verify window"
+        );
+        assert_eq!(
+            kv,
+            kv_base + accepted,
+            "{label}: KV rows after the verify window (pre-window {kv_base})"
+        );
+    }
 }
