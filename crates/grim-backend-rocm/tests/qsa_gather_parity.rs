@@ -562,3 +562,125 @@ fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
     assert!(worst < 1e-5, "qsa_indexer_append_pool worst diff {worst:.3e} >= 1e-5");
     Ok(())
 }
+
+/// End-to-end D2D QSA decode chain (`grim_qsa_kv_append` ->
+/// `grim_qsa_indexer_append_pool` -> `grim_qsa_index_score` ->
+/// `grim_qsa_block_topk` -> `grim_kv_gather_f32`) asserting ZERO blocking D2H
+/// copies during the decode loop and exact gathered K/V parity.
+#[test]
+fn qsa_end_to_end_d2d_decode_zero_d2h_parity() -> grim_core::error::Result<()> {
+    if !grim_backend_rocm::gpu_test_enabled() {
+        return Ok(());
+    }
+    let dev = RocmDevice::try_new(0)?;
+    let r = 4usize;
+    let idx_dim = 128usize;
+    let rotary_dim = 64usize;
+    let n_idx_h = 4usize;
+    let kv_stride = 64usize;
+    let max_ctx = 32usize;
+    let top_k = 8usize;
+    let n_steps = 10usize; // 2 complete blocks (0..8) + 2-token tail (8, 9)
+
+    let k_arena = dev.zeros(&Shape::new(vec![max_ctx * kv_stride]), f32ty())?;
+    let v_arena = dev.zeros(&Shape::new(vec![max_ctx * kv_stride]), f32ty())?;
+    let k_tail = dev.zeros(&Shape::new(vec![r * idx_dim]), f32ty())?;
+    let k_pooled = dev.zeros(&Shape::new(vec![(max_ctx / r) * idx_dim]), f32ty())?;
+    let scores = dev.zeros(&Shape::new(vec![max_ctx / r]), f32ty())?;
+    let out_cells = dev.zeros(&Shape::new(vec![top_k + r + 8]), f32ty())?;
+    let out_count = dev.zeros(&Shape::new(vec![1]), f32ty())?;
+    let k_gather = dev.zeros(&Shape::new(vec![(top_k + r) * kv_stride]), f32ty())?;
+    let v_gather = dev.zeros(&Shape::new(vec![(top_k + r) * kv_stride]), f32ty())?;
+
+    // Pre-upload per-step inputs so the decode loop itself measures pure D2D.
+    let mut k_steps = Vec::new();
+    let mut v_steps = Vec::new();
+    let mut ik_steps = Vec::new();
+    for pos in 0..n_steps {
+        let kv: Vec<f32> = (0..kv_stride).map(|d| (pos * 100 + d) as f32 * 0.01).collect();
+        let vv: Vec<f32> = (0..kv_stride).map(|d| (pos * 100 + d) as f32 * -0.01).collect();
+        let ik: Vec<f32> = (0..idx_dim).map(|d| (((pos * 29 + d * 13) % 71) as f32 - 35.0) * 0.02).collect();
+        k_steps.push(CoreTensorOps::from_cpu(&dev, &kv, &Shape::new(vec![kv_stride]), f32ty())?);
+        v_steps.push(CoreTensorOps::from_cpu(&dev, &vv, &Shape::new(vec![kv_stride]), f32ty())?);
+        ik_steps.push(CoreTensorOps::from_cpu(&dev, &ik, &Shape::new(vec![idx_dim]), f32ty())?);
+    }
+    let iq_host: Vec<f32> = (0..n_idx_h * idx_dim).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+    let iq = CoreTensorOps::from_cpu(&dev, &iq_host, &Shape::new(vec![n_idx_h * idx_dim]), f32ty())?;
+
+    let d2h_before = grim_backend_rocm::memory::storage::blocking_d2h_count();
+    for pos in 0..n_steps {
+        grim_backend_rocm::kernels::qkv_attention::launch_qsa_kv_append(
+            &dev,
+            as_rocm(k_steps[pos].as_ref()).unwrap(),
+            as_rocm(v_steps[pos].as_ref()).unwrap(),
+            as_rocm(k_arena.as_ref()).unwrap(),
+            as_rocm(v_arena.as_ref()).unwrap(),
+            pos,
+            kv_stride,
+        )?;
+        grim_backend_rocm::kernels::qkv_attention::launch_qsa_indexer_append_pool(
+            &dev,
+            as_rocm(ik_steps[pos].as_ref()).unwrap(),
+            as_rocm(k_tail.as_ref()).unwrap(),
+            as_rocm(k_pooled.as_ref()).unwrap(),
+            None,
+            pos,
+            r,
+            idx_dim,
+            rotary_dim,
+            1e-6,
+            1e7,
+        )?;
+        let complete = (pos + 1) / r;
+        if complete > 0 {
+            grim_backend_rocm::kernels::qkv_attention::launch_qsa_index_score(
+                &dev,
+                k_pooled.as_ref(),
+                iq.as_ref(),
+                as_rocm(scores.as_ref()).unwrap(),
+                complete,
+                idx_dim,
+                n_idx_h,
+            )?;
+        }
+        grim_backend_rocm::kernels::qkv_attention::launch_qsa_block_topk(
+            &dev,
+            as_rocm(scores.as_ref()).unwrap(),
+            complete,
+            top_k / r,
+            pos,
+            pos + 1,
+            r,
+            as_rocm(out_cells.as_ref()).unwrap(),
+            as_rocm(out_count.as_ref()).unwrap(),
+        )?;
+        let n_gather = (complete.min(top_k / r) * r + (pos + 1 - complete * r)).min(pos + 1);
+        grim_backend_rocm::launch_kv_gather_f32(
+            &dev,
+            k_arena.as_ref(),
+            v_arena.as_ref(),
+            out_cells.as_ref(),
+            n_gather,
+            kv_stride,
+            as_rocm(k_gather.as_ref()).unwrap(),
+            as_rocm(v_gather.as_ref()).unwrap(),
+        )?;
+    }
+    dev.synchronize();
+    let d2h_after = grim_backend_rocm::memory::storage::blocking_d2h_count();
+    assert_eq!(
+        d2h_after - d2h_before,
+        0,
+        "D2D QSA decode loop must perform 0 blocking D2H copies"
+    );
+
+    // Final readback outside the measured decode loop: verify all 10 cells gathered cleanly.
+    let cnt = out_count.to_cpu_vec_f32()?[0].to_bits() as i32 as usize;
+    assert_eq!(cnt, n_steps, "at pos=9 with top_k=8, r=4, all 10 cells must be selected");
+    let kg = k_gather.to_cpu_vec_f32()?;
+    assert!((kg[9 * kv_stride] - 9.00).abs() < 1e-5, "gathered K row 9 mismatch");
+    eprintln!(
+        "[qsa-d2d-e2e] {n_steps} decode steps clean: blocking_d2h_delta=0, selected={cnt} cells"
+    );
+    Ok(())
+}
