@@ -129,6 +129,13 @@ fn spec_tree_enabled() -> bool {
     })
 }
 
+/// One advancing RNG for a whole uniform vector. Cloning the request RNG per
+/// element (the old tree path) yields the SAME value every time, so every tree
+/// row sampled from one bucket.
+pub(crate) fn draw_uniforms(rng: &mut grim_core::rng::SimpleRng, n: usize) -> Vec<f32> {
+    (0..n).map(|_| rng.next_f32()).collect()
+}
+
 use grim_core::error::{Error, Result};
 use grim_core::model::AdapterHandle;
 use grim_core::session::SessionT;
@@ -1404,6 +1411,7 @@ impl SpeculativeCausalLm {
         let depths: Vec<usize> = tree.nodes.iter().map(|n| n.depth).collect();
         let parents = tree.parents_u32();
         let base_pos = session.current_pos() as u32;
+        let kv_len_before = session.kv_mut().map(|kv| kv.len());
         let Some(target_logits) =
             mtp.forward_tree(session, &tokens, &depths, &parents, base_pos, adapters)?
         else {
@@ -1425,15 +1433,11 @@ impl SpeculativeCausalLm {
         }
         let base_row = &t_flat[..t_vocab];
         let greedy = session.sampling_greedy();
-        let uniforms: Vec<f32> = (0..=tree.nodes.len())
-            .map(|_| {
-                session
-                    .request_rng()
-                    .cloned()
-                    .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15))
-                    .next_f32()
-            })
-            .collect();
+        let mut rng = session
+            .request_rng()
+            .cloned()
+            .unwrap_or_else(|| grim_core::rng::SimpleRng::new(0x9E37_79B9_7F4A_7C15));
+        let uniforms: Vec<f32> = draw_uniforms(&mut rng, tree.nodes.len() + 1);
         let verification = if greedy {
             crate::draft_tree::verify_tree_greedy(
                 &tree,
@@ -1451,6 +1455,19 @@ impl SpeculativeCausalLm {
                 &uniforms,
             )
         };
+        // The commit below keeps the first `emitted-1` BFS rows, which is only
+        // the accepted path when that path is a BFS prefix. Otherwise the rows
+        // would be compacted onto the wrong KV slots: refuse and roll back.
+        // This costs throughput (a non-prefix path is common), so compacting the
+        // accepted path is the real fix; refusing is the safe one.
+        if !tree.path_is_bfs_prefix(verification.best_node) {
+            if let (Some(kv), Some(len)) = (session.kv_mut(), kv_len_before) {
+                let _ = kv.rollback_to(len);
+            }
+            return Err(Error::Unimplemented(
+                "tree KV compaction not implemented; unset GRIM_SPEC_TREE".into(),
+            ));
+        }
         session.set_emitted_token_ids(verification.emitted_tokens.clone());
         session.set_last_accepted_tokens(verification.emitted_tokens.len().max(1));
         if let Some(kv) = session.kv_mut() {

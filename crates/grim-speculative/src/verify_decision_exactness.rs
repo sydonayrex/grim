@@ -415,3 +415,38 @@ fn point_mass_proposal_preserves_the_target_marginal() {
          (the proposal is a point mass; q must be 1 at the draft token)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T2 - tree verify exactness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tree_uniforms_are_distinct() {
+    let mut rng = SimpleRng::new(7);
+    let u = crate::speculative_wrapper::draw_uniforms(&mut rng, 8);
+    let mut s = u.clone();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    s.dedup();
+    assert_eq!(s.len(), 8, "cloning the RNG per uniform yields the same value every row");
+    assert!(u.iter().all(|x| (0.0..1.0).contains(x)));
+}
+
+#[test]
+fn non_prefix_accepted_path_is_flagged() {
+    use crate::draft_tree::{DraftTree, DraftTreeNode};
+    let node = |token, parent, depth| DraftTreeNode { token, parent, depth, log_mass: 0.0 };
+    // BFS rows: 0 = A (root child), 1 = A's child, 2 = B (root child), 3 = A's other child.
+    let tree = DraftTree {
+        nodes: vec![
+            node(1, None, 1),
+            node(2, Some(0), 2),
+            node(3, None, 1),
+            node(4, Some(0), 2),
+        ],
+    };
+    assert!(tree.path_is_bfs_prefix(None));
+    assert!(tree.path_is_bfs_prefix(Some(0)));
+    assert!(tree.path_is_bfs_prefix(Some(1)), "path [0, 1] is the prefix 0..2");
+    assert!(!tree.path_is_bfs_prefix(Some(2)), "path [2] does not start at row 0");
+    assert!(!tree.path_is_bfs_prefix(Some(3)), "path [0, 3] skips row 1");
+}

@@ -152,3 +152,11 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   turns two gates red; reverted after. `cargo test -p grim-speculative`: 64 lib tests green;
   the only failure is the pre-existing documented red
   `speculative_e2e_integration::test_confidence_scheduler_dynamic_block_length_and_adaptation`.
+- **T2 DONE 2026-12-12.** `draw_uniforms` (one advancing RNG) replaces the per-row cloned
+  RNG in the tree path - every uniform used to be identical. `DraftTree::path_is_bfs_prefix`
+  is now checked in `decode_tree` before any commit: a non-prefix accepted path returns
+  `Unimplemented` and rolls KV back to its pre-window length (the safe fix; compacting the
+  accepted path is the follow-up, it costs throughput today). Gates in
+  `verify_decision_exactness`: uniforms distinct and in range, and the prefix truth table
+  (None / [0] / [0,1] true; [2] / [0,3] false). Mutation proof: `.all` -> `.any` turns the
+  prefix gate red. Not gated end-to-end: the refusal itself needs a tree-capable model.
