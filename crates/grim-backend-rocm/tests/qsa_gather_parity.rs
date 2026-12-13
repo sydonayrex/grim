@@ -407,3 +407,78 @@ fn gathered_dense_attention_equals_masked_softmax() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn qsa_block_topk_matches_hf_reference() -> grim_core::error::Result<()> {
+    if !grim_backend_rocm::gpu_test_enabled() {
+        return Ok(());
+    }
+    let dev = RocmDevice::try_new(0)?;
+    let r = 4usize;
+
+    // Adversarial cases: (scores, q_pos, n_kv, top_k, label)
+    let cases: Vec<(Vec<f32>, usize, usize, usize, &str)> = vec![
+        (vec![0.0; 4], 15, 16, 8, "all_zero_ties"),
+        (vec![5.0, 9.0], 9, 10, 3, "top_k_lt_r_tail_only"),
+        (vec![1.0, 2.0], 9, 10, 64, "complete_lt_budget"),
+        (vec![1.0, 5.0], 7, 8, 4, "exact_boundary_no_tail"),
+        (
+            (0..64).map(|i| if i % 7 == 0 { 0.0 } else { ((i * 37) % 19) as f32 }).collect(),
+            258,
+            259,
+            32,
+            "64_blocks_with_ties_and_tail3",
+        ),
+    ];
+
+    for (scores, q_pos, n_kv, top_k, label) in cases {
+        let complete = (q_pos + 1) / r;
+        let block_budget = top_k / r;
+        // Host HF reference:
+        let mut order: Vec<usize> = (0..scores.len().min(complete)).collect();
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+        let mut want: Vec<i32> = Vec::new();
+        for &b in order.iter().take(block_budget) {
+            if !scores[b].is_finite() {
+                continue;
+            }
+            for j in 0..r {
+                let c = b * r + j;
+                if c < n_kv {
+                    want.push(c as i32);
+                }
+            }
+        }
+        for c in complete * r..=q_pos {
+            if c < n_kv {
+                want.push(c as i32);
+            }
+        }
+        want.sort_unstable();
+        want.dedup();
+
+        // Device grim_qsa_block_topk:
+        let sc_t = CoreTensorOps::from_cpu(&dev, &scores, &Shape::new(vec![scores.len()]), f32ty())?;
+        let out_cells = dev.zeros(&Shape::new(vec![top_k + r + 8]), f32ty())?;
+        let out_count = dev.zeros(&Shape::new(vec![1]), f32ty())?;
+        grim_backend_rocm::kernels::qkv_attention::launch_qsa_block_topk(
+            &dev,
+            as_rocm(sc_t.as_ref()).unwrap(),
+            complete,
+            block_budget,
+            q_pos,
+            n_kv,
+            r,
+            as_rocm(out_cells.as_ref()).unwrap(),
+            as_rocm(out_count.as_ref()).unwrap(),
+        )?;
+        dev.synchronize();
+        let cnt_f32 = out_count.to_cpu_vec_f32()?;
+        let n_sel = cnt_f32[0].to_bits() as i32 as usize;
+        let cells_f32 = out_cells.to_cpu_vec_f32()?;
+        let got: Vec<i32> = cells_f32[..n_sel].iter().map(|v| v.to_bits() as i32).collect();
+        assert_eq!(got, want, "qsa_block_topk mismatch on case '{label}'");
+        eprintln!("[qsa-block-topk] case={label}: exact match ({n_sel} cells)");
+    }
+    Ok(())
+}
