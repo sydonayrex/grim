@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 
+use grim_tensor::backend::{ComputeHandle, ReadyHandle, ScythePlacement};
 use grim_tensor::dtype::{ArithType, DType};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{BackendStorage, CollectiveOps, GraphCaptureOps, MemoryOps, Shape};
@@ -420,9 +421,377 @@ impl CudaDevice {
         }
         Ok(())
     }
+
+    /// Element width in bytes of a dtype the collective reduce supports.
+    ///
+    /// Only float arithmetic over unpacked (`Native`) storage is summable: a
+    /// packed quantized payload has no element-wise add, and integer types
+    /// have no sum contract on this backend.
+    fn collective_elem_bytes(dtype: &DType) -> Result<usize> {
+        if !matches!(dtype.storage, grim_tensor::dtype::Storage::Native) {
+            return Err(Error::Unimplemented(format!(
+                "collective reduce does not support packed storage {:?}",
+                dtype.storage
+            )));
+        }
+        match dtype.arith {
+            ArithType::F32 => Ok(4),
+            ArithType::F16 | ArithType::BF16 => Ok(2),
+            other => Err(Error::DTypeMismatch(format!(
+                "collective reduce supports F32/F16/BF16 arithmetic, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Stages a CUDA-resident float buffer to host `f32`, widening F16/BF16.
+    fn stage_storage_to_host_f32(storage: &CudaStorage) -> Result<Vec<f32>> {
+        let raw = storage.copy_to_host_raw_bytes()?;
+        match storage.dtype().arith {
+            ArithType::F32 => Ok(raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()),
+            ArithType::F16 => Ok(raw
+                .chunks_exact(2)
+                .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                .collect()),
+            ArithType::BF16 => Ok(raw
+                .chunks_exact(2)
+                .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                .collect()),
+            other => Err(Error::DTypeMismatch(format!(
+                "collective reduce supports F32/F16/BF16 arithmetic, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Uploads host `f32` values into an existing storage, narrowing to its dtype.
+    fn upload_host_f32(storage: &CudaStorage, host: &[f32]) -> Result<()> {
+        let elem_count = storage.shape_metadata().elem_count();
+        if host.len() != elem_count {
+            return Err(Error::Shape(format!(
+                "collective reduce: host buffer holds {} values, storage holds {elem_count}",
+                host.len()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(storage.bytes());
+        match storage.dtype().arith {
+            ArithType::F32 => {
+                for v in host {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ArithType::F16 => {
+                for v in host {
+                    bytes.extend_from_slice(&half::f16::from_f32(*v).to_bits().to_le_bytes());
+                }
+            }
+            ArithType::BF16 => {
+                for v in host {
+                    bytes.extend_from_slice(&half::bf16::from_f32(*v).to_bits().to_le_bytes());
+                }
+            }
+            other => {
+                return Err(Error::DTypeMismatch(format!(
+                    "collective reduce supports F32/F16/BF16 arithmetic, got {other:?}"
+                )));
+            }
+        }
+        if bytes.len() != storage.bytes() {
+            return Err(Error::Backend(format!(
+                "collective reduce: encoded {} bytes, storage holds {}",
+                bytes.len(),
+                storage.bytes()
+            )));
+        }
+        let ptr = storage.device_ptr().ok_or_else(|| {
+            Error::Backend("collective reduce: storage has no device pointer".into())
+        })?;
+        let set_res = unsafe { cudaSetDevice(storage.device_ordinal() as i32) };
+        if set_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "collective reduce: cudaSetDevice({}) failed: {set_res}",
+                storage.device_ordinal()
+            )));
+        }
+        let res = unsafe {
+            cudaMemcpy(
+                ptr as *mut c_void,
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                cudaMemcpyHostToDevice,
+            )
+        };
+        if res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "collective reduce: cudaMemcpy host->device failed: {res}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reads one input shard to host `f32`, routing it onto this device first
+    /// when it lives on another ordinal: `cudaMemcpyPeer` when peer access
+    /// exists, host bounce otherwise (both inside [`Self::copy_via_route`]).
+    fn stage_input_to_host_f32(&self, storage: &CudaStorage) -> Result<Vec<f32>> {
+        if storage.device_ordinal() == self.ordinal {
+            return Self::stage_storage_to_host_f32(storage);
+        }
+        let temp = CudaStorage::alloc_gpu(storage.shape_metadata(), storage.dtype(), self.ordinal)?;
+        let src = storage
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("all_reduce: input has no device pointer".into()))?;
+        let dst = temp.device_ptr.ok_or_else(|| {
+            Error::Backend("all_reduce: staging buffer has no device pointer".into())
+        })?;
+        self.copy_via_route(
+            storage.device_ordinal() as i32,
+            self.ordinal as i32,
+            src as *const c_void,
+            dst as *mut c_void,
+            storage.bytes(),
+        )?;
+        Self::stage_storage_to_host_f32(&temp)
+    }
+
+    /// Reduces `buf` in place across the ranks of the attached communicator.
+    ///
+    /// Path selection:
+    /// 1. NCCL (`ncclAllReduce`) when the communicator carries an NCCL comm -
+    ///    this includes world_size = 1, where NCCL performs a plain copy and the
+    ///    call still proves the binding end to end.
+    /// 2. Shared host-staging ring when the communicator is not NCCL-backed.
+    /// 3. No communicator attached: world_size = 1, a no-op.
+    fn reduce_rank_buffer(&self, buf: &CudaStorage) -> Result<()> {
+        let Some(comm) = self.parallel_comm() else {
+            return Ok(());
+        };
+        // NCCL and the staging copies below bind to the calling thread's
+        // current device: pin it to the owning ordinal first.
+        let set_res = unsafe { cudaSetDevice(self.ordinal as i32) };
+        if set_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "all_reduce: cudaSetDevice({}) failed: {set_res}",
+                self.ordinal
+            )));
+        }
+        if let Some(nccl) = comm.nccl_comm() {
+            let ptr = buf
+                .device_ptr()
+                .ok_or_else(|| Error::Backend("all_reduce: output has no device pointer".into()))?;
+            nccl.all_reduce(
+                ptr as *const c_void,
+                ptr as *mut c_void,
+                buf.shape_metadata().elem_count(),
+                &buf.dtype(),
+                self.stream() as *mut c_void,
+            )?;
+            // NCCL is stream-asynchronous: wait so the caller observes the
+            // reduced contents on return (the returned handle is ReadyHandle).
+            let res = unsafe { cudaStreamSynchronize(self.stream()) };
+            if res != cudaSuccess {
+                return Err(Error::Backend(format!(
+                    "all_reduce: cudaStreamSynchronize after ncclAllReduce failed: {res}"
+                )));
+            }
+            return Ok(());
+        }
+        if comm.topology.world_size <= 1 {
+            return Ok(());
+        }
+        if comm.staging_ring().is_none() {
+            return Err(Error::Backend(
+                "all_reduce: communicator has neither NCCL nor a shared staging ring".into(),
+            ));
+        }
+        let mut host = Self::stage_storage_to_host_f32(buf)?;
+        comm.all_reduce_sum_f32(&mut host)?;
+        Self::upload_host_f32(buf, &host)
+    }
 }
 
 impl CollectiveOps for CudaDevice {
+    /// Sums the local shards in `inputs` and then reduces across the ranks of
+    /// the attached communicator.
+    ///
+    /// Path selection: NCCL (`ncclAllReduce`) when the attached communicator is
+    /// NCCL-backed; otherwise the fan-in is host-staged (D2H, sum in f32, H2D),
+    /// which also covers shards living on different devices (routed with
+    /// `cudaMemcpyPeer` when peer access exists, host bounce otherwise). With no
+    /// communicator the rank reduction is a no-op (world_size = 1), but the
+    /// inputs are still validated and the single input's contents are returned.
+    fn all_reduce(
+        &self,
+        inputs: &[&dyn BackendStorage],
+        op: &str,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        if op != "sum" {
+            return Err(Error::Backend(format!(
+                "all_reduce: only 'sum' is supported, got '{op}'"
+            )));
+        }
+        let first = inputs
+            .first()
+            .ok_or_else(|| Error::Backend("all_reduce: no inputs".into()))?;
+        let shape = first.shape().clone();
+        let dtype = first.dtype();
+        let total = shape.elem_count();
+        // Rejects packed storage and non-float arithmetic up front, even on
+        // the world_size = 1 identity path.
+        let _elem_bytes = Self::collective_elem_bytes(&dtype)?;
+
+        let mut shards: Vec<&CudaStorage> = Vec::with_capacity(inputs.len());
+        for (i, s) in inputs.iter().enumerate() {
+            if s.shape() != &shape {
+                return Err(Error::Shape(format!(
+                    "all_reduce: input {i} shape {:?} != first input {:?}",
+                    s.shape().dims(),
+                    shape.dims()
+                )));
+            }
+            if s.dtype() != dtype {
+                return Err(Error::DTypeMismatch(format!(
+                    "all_reduce: input {i} dtype {:?} != first input {:?}",
+                    s.dtype(),
+                    dtype
+                )));
+            }
+            shards.push(s.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
+                Error::Backend(format!("all_reduce: input {i} is not CudaStorage"))
+            })?);
+        }
+
+        let out = CudaStorage::alloc_gpu(&shape, dtype.clone(), self.ordinal)?;
+
+        // Local fan-in: every shard this rank was handed contributes to `out`.
+        if shards.len() == 1 {
+            let only = shards[0];
+            if only.bytes() != out.bytes() {
+                return Err(Error::Shape(format!(
+                    "all_reduce: input holds {} bytes, output {}",
+                    only.bytes(),
+                    out.bytes()
+                )));
+            }
+            let src = only
+                .device_ptr()
+                .ok_or_else(|| Error::Backend("all_reduce: input has no device pointer".into()))?;
+            let dst = out
+                .device_ptr
+                .ok_or_else(|| Error::Backend("all_reduce: output has no device pointer".into()))?;
+            self.copy_via_route(
+                only.device_ordinal() as i32,
+                self.ordinal as i32,
+                src as *const c_void,
+                dst as *mut c_void,
+                out.bytes(),
+            )?;
+        } else {
+            let mut acc = vec![0.0f32; total];
+            for shard in &shards {
+                let host = self.stage_input_to_host_f32(shard)?;
+                for (a, b) in acc.iter_mut().zip(host.iter()) {
+                    *a += *b;
+                }
+            }
+            Self::upload_host_f32(&out, &acc)?;
+        }
+
+        // Cross-rank reduce over the attached communicator (no-op at world_size 1).
+        self.reduce_rank_buffer(&out)?;
+
+        Ok((Box::new(out), Box::new(ReadyHandle)))
+    }
+
+    /// CommFuse decomposed P2P fan-in: assembles each rank's `[m, n_local]`
+    /// column shard into a `[m, n_total]` buffer, then reduces across ranks.
+    ///
+    /// The fused `grim_comm_fuse_p2p_epilogue` kernel is not ported to this
+    /// backend; this is the documented unfused composition - one routed D2D
+    /// copy per row per shard into the disjoint column ranges (the epilogue),
+    /// followed by the same rank reduction `all_reduce` uses. The result is
+    /// numerically identical to the fused kernel's disjoint-range atomicAdd
+    /// accumulation because the ranges never overlap.
+    fn comm_fuse_reduce(
+        &self,
+        partials: &[(&dyn BackendStorage, &ScythePlacement)],
+    ) -> Result<Box<dyn BackendStorage>> {
+        let first = partials
+            .first()
+            .ok_or_else(|| Error::Backend("comm_fuse_reduce: no partials".into()))?;
+        let first_dims = first.0.shape().dims();
+        if first_dims.len() != 2 {
+            return Err(Error::Shape(format!(
+                "comm_fuse_reduce: partial 0 must be 2-D [m, n], got {:?}",
+                first_dims
+            )));
+        }
+        let m = first_dims[0];
+        let dtype = first.0.dtype();
+        let elem_bytes = Self::collective_elem_bytes(&dtype)?;
+
+        let mut shards: Vec<&CudaStorage> = Vec::with_capacity(partials.len());
+        let mut n_total = 0usize;
+        for (i, (s, _placement)) in partials.iter().enumerate() {
+            let dims = s.shape().dims();
+            if dims.len() != 2 || dims[0] != m {
+                return Err(Error::Shape(format!(
+                    "comm_fuse_reduce: partial {i} shape {:?} is not [{m}, n]",
+                    dims
+                )));
+            }
+            if s.dtype() != dtype {
+                return Err(Error::DTypeMismatch(format!(
+                    "comm_fuse_reduce: partial {i} dtype {:?} != first partial {:?}",
+                    s.dtype(),
+                    dtype
+                )));
+            }
+            shards.push(s.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
+                Error::Backend(format!("comm_fuse_reduce: partial {i} is not CudaStorage"))
+            })?);
+            n_total = n_total
+                .checked_add(dims[1])
+                .ok_or_else(|| Error::Shape("comm_fuse_reduce: n_total overflow".into()))?;
+        }
+
+        let out_shape = Shape::from_slice(&[m, n_total]);
+        let out = CudaStorage::alloc_gpu(&out_shape, dtype.clone(), self.ordinal)?;
+        out.fill_zeroes()?;
+        let out_ptr = out.device_ptr.ok_or_else(|| {
+            Error::Backend("comm_fuse_reduce: output has no device pointer".into())
+        })?;
+
+        let mut col_offset = 0usize;
+        for shard in shards {
+            let n_cols = shard.shape_metadata().dims()[1];
+            if n_cols > 0 {
+                let src_ptr = shard.device_ptr().ok_or_else(|| {
+                    Error::Backend("comm_fuse_reduce: partial has no device pointer".into())
+                })?;
+                for row in 0..m {
+                    let src = (src_ptr + (row * n_cols * elem_bytes) as u64) as *const c_void;
+                    let dst = (out_ptr + ((row * n_total + col_offset) * elem_bytes) as u64)
+                        as *mut c_void;
+                    self.copy_via_route(
+                        shard.device_ordinal() as i32,
+                        self.ordinal as i32,
+                        src,
+                        dst,
+                        n_cols * elem_bytes,
+                    )?;
+                }
+            }
+            col_offset += n_cols;
+        }
+
+        // Same rank reduction as all_reduce: NCCL when attached, host staging
+        // otherwise, no-op at world_size 1.
+        self.reduce_rank_buffer(&out)?;
+
+        Ok(Box::new(out))
+    }
+
     fn estimate_gemm_latency_ms(
         &self,
         m: usize,
