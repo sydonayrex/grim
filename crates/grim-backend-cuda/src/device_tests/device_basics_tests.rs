@@ -1152,4 +1152,58 @@ extern "C" __global__ void grim_lds_probe(float* out) {
             grim_quant::quant_iq4xs, grim_quant::dequant_iq4xs,
         );
     }
+
+    /// The `BackendDevice` declaration must agree with the probed `CudaCaps`
+    /// on the real device: arch string, dtype surface, FP8 gating, and the
+    /// `wgmma` / block-scaled MXFP8 exclusions.
+    #[test]
+    fn capability_declaration_matches_probed_device() {
+        use crate::caps::ALL_QUANT_FORMATS;
+        use grim_tensor::{ArithType, BackendDevice, OpCapability, QuantFormat};
+
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let caps = dev.caps();
+        let declared = dev.capabilities();
+        assert!(!declared.is_unknown(), "capabilities() must be declared");
+
+        // Arch string comes straight from the probe.
+        assert_eq!(dev.gpu_target_str(), caps.arch_str());
+        assert_eq!(
+            dev.gpu_target_str(),
+            format!("sm_{}{}", caps.compute_major, caps.compute_minor)
+        );
+
+        // F32/F16/BF16 are declared as the arithmetic surface.
+        assert_eq!(
+            caps.supported_arith_dtypes(),
+            &[ArithType::F32, ArithType::F16, ArithType::BF16]
+        );
+
+        // Quant formats are declared exactly when the hardware probe accepts
+        // them; this is what keeps FP8 off pre-Ada devices.
+        for fmt in ALL_QUANT_FORMATS {
+            assert_eq!(
+                declared.supports(OpCapability::QuantGemm(*fmt)),
+                caps.supports_quant_format(*fmt),
+                "QuantGemm({fmt:?}) declaration disagrees with CudaCaps"
+            );
+        }
+        assert_eq!(
+            declared.supports(OpCapability::QuantGemm(QuantFormat::Fp8)),
+            caps.supports_fp8_native(),
+            "FP8 is declared iff the device has native FP8 mma.sync"
+        );
+
+        // The RTX 4070 is sm_89: Ada FP8 mma.sync yes, Hopper wgmma and
+        // Blackwell block-scaled MXFP8 no.
+        if (caps.compute_major, caps.compute_minor) == (8, 9) {
+            assert_eq!(dev.gpu_target_str(), "sm_89");
+            assert!(caps.supports_fp8_native());
+            assert!(declared.supports(OpCapability::QuantGemm(QuantFormat::Fp8)));
+            assert!(!caps.supports_wgmma());
+            assert!(!caps.supports_block_scaled_mxfp8());
+        }
+    }
 }

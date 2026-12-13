@@ -13,6 +13,7 @@ use super::gptq_gemm::GPTQ_GEMM_SOURCE;
 use super::iq_gemm::IQ_GEMM_SOURCE;
 use super::kv_dequant_attention::KV_DEQUANT_ATTENTION_SOURCE;
 use super::mla_decode::MLA_DECODE_SOURCE;
+use super::mxfp_gemm::MXFP_GEMM_SOURCE;
 use super::nutcracker_gemm::NUTCRACKER_GEMM_SOURCE;
 use super::q_gemm::Q_GEMM_SOURCE;
 use super::sage_attention::SAGE_ATTENTION_SOURCE;
@@ -101,6 +102,7 @@ kernel_registry! {
     MOE_FUSED_DISPATCH => "grim_moe_fused_dispatch" @ CHARON_SOURCE,
     MUL => "grim_mul" @ KERNELS_SOURCE,
     MUL_SCALAR => "grim_mul_scalar" @ KERNELS_SOURCE,
+    MXFP4_GEMM => "grim_mxfp4_gemm" @ MXFP_GEMM_SOURCE,
     NUTCRACKER_GEMM => "grim_nutcracker_gemm" @ NUTCRACKER_GEMM_SOURCE,
     NVFP4_GEMM => "grim_nvfp4_gemm" @ NUTCRACKER_GEMM_SOURCE,
     QKV_ATTENTION => "grim_qkv_attention" @ KERNELS_SOURCE,
@@ -110,6 +112,7 @@ kernel_registry! {
     QKV_ATTENTION_PAGED => "grim_qkv_attention_paged" @ KERNELS_SOURCE,
     QKV_ATTENTION_PAGED_QUANT => "grim_qkv_attention_paged_quant" @ KERNELS_SOURCE,
     QKV_ATTENTION_WHITECROW => "grim_qkv_attention_whitecrow" @ KERNELS_SOURCE,
+    QK_NORM_ROPE => "grim_qk_norm_rope" @ MXFP_GEMM_SOURCE,
     QUANTIZED_MATMUL_Q8_0 => "grim_quantized_matmul_q8_0" @ KERNELS_SOURCE,
     QUANT_FP8 => "grim_quant_fp8" @ KERNELS_SOURCE,
     QUANT_Q8_0 => "grim_quant_q8_0" @ KERNELS_SOURCE,
@@ -136,6 +139,7 @@ kernel_registry! {
     SHORT_CONV1D_CAUSAL_STEP => "grim_short_conv1d_causal_step" @ KERNELS_SOURCE,
     SILU_MUL => "grim_silu_mul" @ KERNELS_SOURCE,
     SILU_MUL_BACKWARD => "grim_silu_mul_backward" @ KERNELS_SOURCE,
+    SILU_MUL_QUANT_Q8_0 => "grim_silu_mul_quant_q8_0" @ KERNELS_SOURCE,
     SOFTMAX => "grim_softmax" @ KERNELS_SOURCE,
     SOFTMAX_BACKWARD => "grim_softmax_backward" @ KERNELS_SOURCE,
     SPECULATIVE_REJECTION_SAMPLE => "grim_speculative_rejection_sample" @ SPECULATIVE_SAMPLER_SOURCE,
