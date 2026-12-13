@@ -10,10 +10,12 @@
 //! residual are computed from `q = softmax(draft logits)`, which is only the
 //! right `q` for a drafter that actually samples from it.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use grim_core::error::Result as CoreResult;
 use grim_core::model::{AdapterHandle, CausalLm, ModalityHint, Model, ModelConfig};
+use grim_core::kv_cache::KvCache;
 use grim_core::rng::SimpleRng;
 use grim_core::session::SessionT;
 use grim_tensor::{Device, Shape, Tensor};
@@ -47,6 +49,7 @@ struct FakeSession {
     emitted: Vec<u32>,
     last_acc: usize,
     hidden: Option<Tensor>,
+    kv: Option<Box<dyn KvCache>>,
 }
 
 impl FakeSession {
@@ -59,7 +62,64 @@ impl FakeSession {
             emitted: Vec::new(),
             last_acc: 1,
             hidden: None,
+            kv: None,
         }
+    }
+
+    fn with_kv(log: Arc<Mutex<Vec<String>>>) -> Self {
+        let mut s = Self::new();
+        s.kv = Some(Box::new(RecordingKv { committed: 0, tentative: 0, log }));
+        s
+    }
+}
+
+/// Records every speculative KV operation in order.
+struct RecordingKv {
+    committed: usize,
+    tentative: usize,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingKv {
+    fn note(&self, s: String) {
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+    }
+}
+
+impl KvCache for RecordingKv {
+    fn append_slot(&mut self) -> grim_core::error::Result<()> {
+        self.committed += 1;
+        self.note("append_slot".into());
+        Ok(())
+    }
+    fn tentative_append(&mut self, n: usize) -> grim_core::error::Result<()> {
+        self.tentative += n;
+        self.note(format!("tentative_append({n})"));
+        Ok(())
+    }
+    fn commit(&mut self, accepted: usize) -> grim_core::error::Result<()> {
+        self.committed += accepted;
+        self.tentative = 0;
+        self.note(format!("commit({accepted})"));
+        Ok(())
+    }
+    fn rollback_to(&mut self, len: usize) -> grim_core::error::Result<()> {
+        self.committed = len;
+        self.tentative = 0;
+        self.note(format!("rollback_to({len})"));
+        Ok(())
+    }
+    fn len(&self) -> usize {
+        self.committed + self.tentative
+    }
+    fn current_k(&self) -> grim_core::error::Result<Tensor> {
+        Ok(row(&[0.0]))
+    }
+    fn current_v(&self) -> grim_core::error::Result<Tensor> {
+        Ok(row(&[0.0]))
+    }
+    fn store_kv(&mut self, _k: &Tensor, _v: &Tensor) -> grim_core::error::Result<()> {
+        Ok(())
     }
 }
 
@@ -81,6 +141,12 @@ impl SessionT for FakeSession {
     }
     fn rollback_kv_to(&mut self, _len: usize) -> grim_core::error::Result<()> {
         Ok(())
+    }
+    fn kv_mut(&mut self) -> Option<&mut (dyn KvCache + 'static)> {
+        match self.kv.as_mut() {
+            Some(b) => Some(b.as_mut()),
+            None => None,
+        }
     }
     fn sampling_greedy(&self) -> bool {
         self.greedy
@@ -114,6 +180,9 @@ impl SessionT for FakeSession {
 struct FakeTarget {
     cfg: FakeConfig,
     dev: Device,
+    queue: Mutex<VecDeque<Tensor>>,
+    recurrent: bool,
+    vocab: usize,
 }
 
 impl Model for FakeTarget {
@@ -135,6 +204,9 @@ impl CausalLm for FakeTarget {
     fn new_session(&self) -> Box<dyn SessionT> {
         Box::new(FakeSession::new())
     }
+    fn has_recurrent_state(&self) -> bool {
+        self.recurrent
+    }
     fn forward(
         &self,
         _s: &mut dyn SessionT,
@@ -142,13 +214,17 @@ impl CausalLm for FakeTarget {
         _pos: &Tensor,
         _adapters: &[AdapterHandle],
     ) -> CoreResult<Tensor> {
-        Ok(row(&[0.0]))
+        if let Some(t) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+            return Ok(t);
+        }
+        Ok(row(&vec![0.0; self.vocab]))
     }
 }
 
 struct FakeMtp {
     cfg: FakeConfig,
     dev: Device,
+    draft: Mutex<Option<DraftBlock>>,
 }
 
 impl Model for FakeMtp {
@@ -194,7 +270,7 @@ impl NativeMtp for FakeMtp {
         _ids: &Tensor,
         _pos: &Tensor,
     ) -> CoreResult<DraftBlock> {
-        Ok(empty_block())
+        self.take_draft()
     }
     fn predict_multi_after_forward(
         &self,
@@ -203,7 +279,18 @@ impl NativeMtp for FakeMtp {
         _pos: &Tensor,
         _base: &Tensor,
     ) -> CoreResult<DraftBlock> {
-        Ok(empty_block())
+        self.take_draft()
+    }
+}
+
+impl FakeMtp {
+    fn take_draft(&self) -> CoreResult<DraftBlock> {
+        Ok(self
+            .draft
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(empty_block))
     }
 }
 
@@ -217,10 +304,26 @@ fn empty_block() -> DraftBlock {
 }
 
 fn wrapper() -> SpeculativeCausalLm {
+    wrapper_scripted(Vec::new(), empty_block(), false)
+}
+
+/// Wrapper whose target returns `logits` in call order and whose MTP drafts
+/// `draft` once; `recurrent` selects the recurrent KV reject path.
+fn wrapper_scripted(
+    logits: Vec<Tensor>,
+    draft: DraftBlock,
+    recurrent: bool,
+) -> SpeculativeCausalLm {
     let cfg = FakeConfig;
     SpeculativeCausalLm::with_native_mtp(
-        Box::new(FakeTarget { cfg: FakeConfig, dev: Device::Cpu }),
-        Arc::new(FakeMtp { cfg, dev: Device::Cpu }),
+        Box::new(FakeTarget {
+            cfg: FakeConfig,
+            dev: Device::Cpu,
+            queue: Mutex::new(logits.into()),
+            recurrent,
+            vocab: 8,
+        }),
+        Arc::new(FakeMtp { cfg, dev: Device::Cpu, draft: Mutex::new(Some(draft)) }),
     )
 }
 
@@ -449,4 +552,78 @@ fn non_prefix_accepted_path_is_flagged() {
     assert!(tree.path_is_bfs_prefix(Some(1)), "path [0, 1] is the prefix 0..2");
     assert!(!tree.path_is_bfs_prefix(Some(2)), "path [2] does not start at row 0");
     assert!(!tree.path_is_bfs_prefix(Some(3)), "path [0, 3] skips row 1");
+}
+
+
+// ---------------------------------------------------------------------------
+// T6 - the wrapper's KV commit/rollback contract per verify outcome
+// ---------------------------------------------------------------------------
+
+/// One decode pair with a scripted target: call 1 seeds the draft, call 2
+/// verifies it. Returns the recorded KV operation sequence.
+fn kv_ops_for(verify_rows: &[&[f32]], recurrent: bool) -> Vec<String> {
+    let vocab = 8usize;
+    let draft = DraftBlock {
+        tokens: vec![5, 6],
+        base_logits: rows(&[&vec![0.0f32; vocab], &vec![0.0f32; vocab]]),
+        confidence: vec![1.0, 1.0],
+        point_mass: true,
+    };
+    let base = row(&vec![0.0f32; vocab]);
+    let win = rows(verify_rows);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut sess = FakeSession::with_kv(log.clone());
+    // Greedy: the accept chain is exact, so the KV contract is deterministic.
+    sess.greedy = true;
+    let w = wrapper_scripted(vec![base, win], draft, recurrent);
+    let ids = row(&[3.0]);
+    let pos = row(&[0.0]);
+    // Call 1 drafts and parks the block; call 2 runs the verify window. The
+    // position advances between real decode steps - at pos 0 the wrapper
+    // deliberately clears pending state as "a fresh session".
+    w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
+    sess.advance_pos(1);
+    let pos2 = row(&[1.0]);
+    w.decode_one(&mut sess, &ids, &pos2, 0.0, 0, &[]).expect("verify");
+    let out = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    out
+}
+
+#[test]
+fn kv_ops_full_accept_commits_every_draft() {
+    let vocab = 8usize;
+    let hit = |t: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[t] = 1.0;
+        v
+    };
+    // Rows: base, then draft rows 5 and 6 both accepted.
+    let ops = kv_ops_for(&[&hit(5), &hit(6), &hit(1)], false);
+    assert_eq!(ops, vec!["tentative_append(2)", "commit(2)"], "full accept must commit both drafts");
+}
+
+#[test]
+fn kv_ops_partial_reject_commits_only_accepted() {
+    let vocab = 8usize;
+    let hit = |t: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[t] = 1.0;
+        v
+    };
+    // Row 0 accepts draft 5, row 1 rejects draft 6 (argmax 7).
+    let ops = kv_ops_for(&[&hit(5), &hit(7), &hit(1)], false);
+    assert_eq!(ops, vec!["tentative_append(2)", "commit(1)"], "partial reject commits only the accepted row");
+}
+
+#[test]
+fn kv_ops_recurrent_reject_rolls_back() {
+    let vocab = 8usize;
+    let hit = |t: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[t] = 1.0;
+        v
+    };
+    // Recurrent state: a reject must roll the KV back to the pre-window length.
+    let ops = kv_ops_for(&[&hit(7), &hit(7), &hit(1)], true);
+    assert_eq!(ops, vec!["tentative_append(2)", "rollback_to(0)"], "recurrent reject must roll back");
 }

@@ -187,3 +187,12 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   reproduce at this tiny head shape, so the gate proves the invariant but cannot
   distinguish the two arms here. NOT done: draft-head-vs-trunk-head and the Q6K sub-vocab
   arm (both need nextn weights / a Q6K head the synth model does not carry).
+- **T6 DONE (KV contract slice) 2026-12-12.** A recording `KvCache` (shared log) drives the
+  real 1-pass decode pair through `decode_one` with a scripted target and MTP draft:
+  full accept -> `[tentative_append(2), commit(2)]`; partial reject (row 0 accepted) ->
+  `[tentative_append(2), commit(1)]`; recurrent reject -> `[tentative_append(2),
+  rollback_to(0)]`. Mutation proof: `commit(accepted_count)` -> `commit(verify_len)` turns
+  the partial-reject gate red; reverted green. The whole `grim-speculative` suite is green
+  (69 lib tests + all integration tests). NOT yet gated: the target-forward ERROR rollback
+  path, the nextn `pos_log` behavioral proxy, and the K8V4/Q8_1 graph reject-then-continue
+  (needs the real model on GPU).
