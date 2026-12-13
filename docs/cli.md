@@ -378,6 +378,11 @@ MCP servers, and a diagnostics sidebar. Requires an interactive terminal.
 Environment: `GRIM_TUI_STALL_TIMEOUT_MS` (default 10000) bounds how long a turn waits for the
 engine before giving up - raise it when prefill is slow (e.g. a long prompt on CPU).
 
+`scripts/tui-smoke.exp [grim-cli]` drives `--resume` in a sized PTY and asserts that a saved
+session is rendered (frame, resume marker, transcript content). The PTY must have a window size:
+expect's default is 0x0, in which case the TUI logs a `terminal area is 0x0` warning and draws
+nothing.
+
 ## `grim acp`
 
 Headless agent speaking ACP (Agent Client Protocol v2) over stdio: newline-delimited JSON-RPC on

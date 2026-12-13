@@ -1,0 +1,54 @@
+#!/usr/bin/expect -f
+# Resume leg smoke: start `grim tui --resume <fixture>` in a sized PTY and
+# assert the stored conversation is actually rendered.
+#
+# Usage: expect -f scripts/tui-smoke.exp [path-to-grim-cli]
+#
+# The PTY needs an explicit window size - expect's default 0x0 makes ratatui
+# draw into an empty buffer, which looks like "the TUI renders nothing".
+# Markers are checked against the captured stream, not matched in sequence:
+# one frame carries all of them and expect consumes what it matches.
+
+set timeout 120
+set stty_init "rows 40 columns 120"
+set bin [lindex $argv 0]
+if {$bin eq ""} { set bin "./target/release/grim-cli" }
+
+# Keep every artifact in the repo: /tmp may be full or small.
+set tmp [file join [pwd] ".tui-smoke"]
+file mkdir $tmp
+set fixture [file join $tmp "resume-[pid].jsonl"]
+# The TUI redirects stderr to this file; keep it off /tmp too.
+set env(GRIM_TUI_LOG) [file join $tmp "tui-[pid].log"]
+
+# Deterministic fixture in the export_transcript JSONL format.
+set f [open $fixture w]
+puts $f "{\"role\":\"user\",\"content\":\"smoke question\"}"
+puts $f "{\"role\":\"tool_call\",\"content\":\"\",\"tool_name\":\"read_file\",\"tool_arguments\":\"{\\\"path\\\":\\\"smoke.txt\\\"}\",\"tool_call_id\":\"c1\"}"
+puts $f "{\"role\":\"tool_result\",\"content\":\"SMOKE-TOOL-OUTPUT\",\"tool_name\":\"read_file\",\"tool_call_id\":\"c1\"}"
+puts $f "{\"role\":\"assistant\",\"content\":\"SMOKE-ANSWER\"}"
+close $f
+
+spawn -noecho $bin tui --resume $fixture
+
+# Read continuously and accumulate: the three markers arrive in one frame in
+# an arbitrary order, and expect consumes whatever it matches.
+set captured ""
+set deadline [expr {[clock seconds] + 60}]
+while {[string first "Ctrl+P palette" $captured] < 0
+       || [string first "resumed session" $captured] < 0
+       || [string first "SMOKE-ANSWER" $captured] < 0} {
+    if {[clock seconds] > $deadline} {
+        puts "FAIL: frame=[expr {[string first "Ctrl+P palette" $captured] >= 0}] resume=[expr {[string first "resumed session" $captured] >= 0}] content=[expr {[string first "SMOKE-ANSWER" $captured] >= 0}]"
+        exit 1
+    }
+    set timeout 2
+    expect -re "(?s).+" {
+        append captured $expect_out(buffer)
+    }
+}
+
+send "/exit\r"
+expect eof
+file delete -force $fixture $env(GRIM_TUI_LOG)
+puts "PASS: resume leg rendered"
