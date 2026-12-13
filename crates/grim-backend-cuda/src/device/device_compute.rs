@@ -8,7 +8,7 @@ use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage as DTypeStorage
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{
     AutogradOps, BackendStorage, CoreTensorOps, ElementwiseOps, FusionOps, MemoryOps,
-    OptimizerOps, SamplingOps, Shape,
+    OptimizerOps, QuantOps, SamplingOps, Shape,
 };
 
 use crate::autotune::GemmOp;
@@ -1358,6 +1358,83 @@ impl FusionOps for CudaDevice {
         CudaDevice::fused_add_rms_norm(self, x, residual, weight, eps, out_shape)
     }
 
+    /// Native SwiGLU + quantization.
+    ///
+    /// Q8_0 runs the fused `grim_silu_mul_quant_q8_0` warp kernel: one warp
+    /// per 32-weight block computes `silu(gate) * up`, reduces the block
+    /// absmax, and emits the same 34-byte `[f16 scale][32 int8]` block that
+    /// `silu_mul` followed by `quantize(Q8_0)` produces, with no intermediate
+    /// f32 tensor. Other formats keep that unfused composition.
+    fn silu_mul_quantize(
+        &self,
+        gate: &dyn BackendStorage,
+        up: &dyn BackendStorage,
+        format: grim_tensor::QuantFormat,
+        out_shape: &Shape,
+    ) -> Result<(
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn ComputeHandle>,
+    )> {
+        if format != grim_tensor::QuantFormat::Q8_0 {
+            let (y, handle) = self.silu_mul(gate, up, out_shape)?;
+            handle.synchronize()?;
+            let q_bytes = self.quantize(y.as_ref(), format)?;
+            let scales = self.zeros(&Shape::from_slice(&[1]), DType::F32)?;
+            return Ok((q_bytes, scales, handle));
+        }
+
+        let gate_s = gate
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("silu_mul_quantize: gate is not CudaStorage".into()))?;
+        let up_s = up
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("silu_mul_quantize: up is not CudaStorage".into()))?;
+        Self::ensure_f32_input("silu_mul_quantize gate", gate_s)?;
+        Self::ensure_f32_input("silu_mul_quantize up", up_s)?;
+
+        let n = out_shape.elem_count();
+        if n == 0 || n % 32 != 0 {
+            return Err(Error::Shape(format!(
+                "silu_mul_quantize(Q8_0): element count ({n}) must be a non-zero multiple of 32"
+            )));
+        }
+        let n_blocks = n / 32;
+        let out_bytes = n_blocks * 34;
+        let q_out = CudaStorage::alloc_gpu_bytes(
+            &Shape::new(vec![out_bytes]),
+            DType {
+                arith: ArithType::U8,
+                storage: DTypeStorage::KQuant(KQuantScheme::Q80),
+            },
+            out_bytes,
+            self.ordinal,
+        )?;
+
+        let mut gate_ptr = Self::dev_ptr_or_err("silu_mul_quantize gate", gate_s)?;
+        let mut up_ptr = Self::dev_ptr_or_err("silu_mul_quantize up", up_s)?;
+        let mut out_ptr = Self::dev_ptr_or_err("silu_mul_quantize out", &q_out)?;
+        let mut n_blocks_i = n_blocks as i32;
+        let mut args = [
+            &mut gate_ptr as *mut *mut c_void as *mut c_void,
+            &mut up_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut n_blocks_i as *mut i32 as *mut c_void,
+        ];
+        // One warp per Q8_0 block.
+        let handle = self.launch_kernel_config(
+            KernelId::SILU_MUL_QUANT_Q8_0,
+            (n_blocks as u32, 1, 1),
+            (32, 1, 1),
+            0,
+            &mut args,
+        )?;
+        let scales = self.zeros(&Shape::from_slice(&[1]), DType::F32)?;
+        Ok((Box::new(q_out), scales, handle))
+    }
+
     fn broadcast_bias(
         &self,
         bias: &dyn BackendStorage,
@@ -1447,6 +1524,241 @@ impl FusionOps for CudaDevice {
             &mut out_dim_i as *mut i32 as *mut c_void,
         ];
         self.launch_rank1_kernel(KernelId::SCALE_BIAS_EPILOGUE, &mut args, batch * out_dim)
+    }
+
+    /// Fused LFM2-style QKV projection: MXFP4 GEMM (`x @ W_qkv`) followed by
+    /// per-head QK-Norm + RoPE, scattering Q/K/V into their destinations.
+    ///
+    /// Two registered kernels run back-to-back on the device stream:
+    /// `grim_mxfp4_gemm` stages the raw QKV projection into `out_all` (or a
+    /// transient scratch buffer), then `grim_qk_norm_rope` normalizes and
+    /// rotates each head in place. Optional storages passed as `None` become
+    /// null kernel arguments, which disable that output side.
+    fn fused_mxfp4_gemm_qk_norm_rope_kv(
+        &self,
+        x: &dyn BackendStorage,
+        gamma_q: &dyn BackendStorage,
+        gamma_k: &dyn BackendStorage,
+        w_codes: &dyn BackendStorage,
+        w_exps: &dyn BackendStorage,
+        q_out: Option<&dyn BackendStorage>,
+        k_cache: Option<&dyn BackendStorage>,
+        v_cache: Option<&dyn BackendStorage>,
+        out_all: Option<&dyn BackendStorage>,
+        positions: Option<&dyn BackendStorage>,
+        m: usize,
+        k: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+        inv_freq: Option<&dyn BackendStorage>,
+        mscale: f32,
+        eps: f32,
+        max_seq_len: usize,
+        rope_interleaved: bool,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        const LABEL: &str = "fused_mxfp4_gemm_qk_norm_rope_kv";
+        fn as_cuda<'a>(label: &str, s: &'a dyn BackendStorage) -> Result<&'a CudaStorage> {
+            s.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
+                Error::Backend(format!(
+                    "fused_mxfp4_gemm_qk_norm_rope_kv: {label} is not CudaStorage"
+                ))
+            })
+        }
+
+        let x_s = as_cuda("x", x)?;
+        Self::ensure_f32_input(&format!("{LABEL} x"), x_s)?;
+        let x_dims = x.shape().dims();
+        if x_dims.len() != 2 || x_dims[0] != m || x_dims[1] != k {
+            return Err(Error::Shape(format!(
+                "{LABEL}: x must be [{m}, {k}], got {x_dims:?}"
+            )));
+        }
+        if m == 0 || k == 0 || k % 32 != 0 {
+            return Err(Error::Shape(format!(
+                "{LABEL}: k ({k}) must be a non-zero multiple of 32"
+            )));
+        }
+        if head_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
+            return Err(Error::Shape(format!(
+                "{LABEL}: head_dim {head_dim} / rotary_dim {rotary_dim} invalid"
+            )));
+        }
+
+        let gamma_q_s = as_cuda("gamma_q", gamma_q)?;
+        let gamma_k_s = as_cuda("gamma_k", gamma_k)?;
+        for (label, g) in [("gamma_q", gamma_q_s), ("gamma_k", gamma_k_s)] {
+            Self::ensure_f32_input(&format!("{LABEL} {label}"), g)?;
+            if g.shape.elem_count() < head_dim {
+                return Err(Error::Shape(format!(
+                    "{LABEL}: {label} holds {} elements, expected head_dim {head_dim}",
+                    g.shape.elem_count()
+                )));
+            }
+        }
+        let w_codes_s = as_cuda("w_codes", w_codes)?;
+        let w_exps_s = as_cuda("w_exps", w_exps)?;
+
+        let n_q = num_q_heads * head_dim;
+        let n_k = num_kv_heads * head_dim;
+        let n_total = n_q + 2 * n_k;
+        if w_codes_s.bytes() < n_total * (k / 2) {
+            return Err(Error::Shape(format!(
+                "{LABEL}: w_codes holds {} bytes, expected at least {}",
+                w_codes_s.bytes(),
+                n_total * (k / 2)
+            )));
+        }
+        if w_exps_s.bytes() < n_total * (k / 32) {
+            return Err(Error::Shape(format!(
+                "{LABEL}: w_exps holds {} bytes, expected at least {}",
+                w_exps_s.bytes(),
+                n_total * (k / 32)
+            )));
+        }
+
+        // Optional output storages: null when absent, validated when present.
+        let optional_ptr = |label: &str,
+                                s: Option<&dyn BackendStorage>,
+                                min_elems: usize|
+         -> Result<*mut c_void> {
+            match s {
+                Some(s) => {
+                    let st = as_cuda(label, s)?;
+                    Self::ensure_f32_input(&format!("{LABEL} {label}"), st)?;
+                    if st.shape.elem_count() < min_elems {
+                        return Err(Error::Shape(format!(
+                            "{LABEL}: {label} holds {} elements, expected at least {min_elems}",
+                            st.shape.elem_count()
+                        )));
+                    }
+                    Self::dev_ptr_or_err(&format!("{LABEL} {label}"), st)
+                }
+                None => Ok(std::ptr::null_mut()),
+            }
+        };
+        let mut q_ptr = optional_ptr("q_out", q_out, m * n_q)?;
+        let mut k_ptr = optional_ptr("k_cache", k_cache, max_seq_len * n_k)?;
+        let mut v_ptr = optional_ptr("v_cache", v_cache, max_seq_len * n_k)?;
+
+        // Raw position / frequency tables, read by the rope kernel as typed arrays.
+        let mut pos_ptr = match positions {
+            Some(p) => {
+                let st = as_cuda("positions", p)?;
+                if st.shape.elem_count() < m {
+                    return Err(Error::Shape(format!(
+                        "{LABEL}: positions holds {} entries, expected {m}",
+                        st.shape.elem_count()
+                    )));
+                }
+                Self::dev_ptr_or_err(&format!("{LABEL} positions"), st)?
+            }
+            None => std::ptr::null_mut(),
+        };
+        let mut inv_freq_ptr = match inv_freq {
+            Some(f) => {
+                let st = as_cuda("inv_freq", f)?;
+                Self::ensure_f32_input(&format!("{LABEL} inv_freq"), st)?;
+                if st.shape.elem_count() < rotary_dim / 2 {
+                    return Err(Error::Shape(format!(
+                        "{LABEL}: inv_freq holds {} elements, expected {}",
+                        st.shape.elem_count(),
+                        rotary_dim / 2
+                    )));
+                }
+                Self::dev_ptr_or_err(&format!("{LABEL} inv_freq"), st)?
+            }
+            None => std::ptr::null_mut(),
+        };
+
+        // Stage the raw QKV GEMM output in `out_all` when given, else scratch.
+        let scratch = if out_all.is_none() {
+            Some(CudaStorage::alloc_gpu(
+                &Shape::new(vec![m, n_total]),
+                DType::F32,
+                self.ordinal,
+            )?)
+        } else {
+            None
+        };
+        let gemm_s = match out_all {
+            Some(o) => {
+                let st = as_cuda("out_all", o)?;
+                Self::ensure_f32_input(&format!("{LABEL} out_all"), st)?;
+                if st.shape.elem_count() < m * n_total {
+                    return Err(Error::Shape(format!(
+                        "{LABEL}: out_all holds {} elements, expected at least {}",
+                        st.shape.elem_count(),
+                        m * n_total
+                    )));
+                }
+                st
+            }
+            None => scratch
+                .as_ref()
+                .ok_or_else(|| Error::Backend(format!("{LABEL}: scratch allocation missing")))?,
+        };
+
+        // Phase 1: MXFP4 GEMM -> gemm_out (C = x @ W_qkv).
+        let mut x_ptr = Self::dev_ptr_or_err(&format!("{LABEL} x"), x_s)?;
+        let mut codes_ptr = Self::dev_ptr_or_err(&format!("{LABEL} w_codes"), w_codes_s)?;
+        let mut exps_ptr = Self::dev_ptr_or_err(&format!("{LABEL} w_exps"), w_exps_s)?;
+        let mut gemm_ptr = Self::dev_ptr_or_err(&format!("{LABEL} gemm out"), gemm_s)?;
+        let mut m_i = m as i32;
+        let mut n_i = n_total as i32;
+        let mut k_i = k as i32;
+        let mut gemm_args = [
+            &mut x_ptr as *mut *mut c_void as *mut c_void,
+            &mut codes_ptr as *mut *mut c_void as *mut c_void,
+            &mut exps_ptr as *mut *mut c_void as *mut c_void,
+            &mut gemm_ptr as *mut *mut c_void as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        self.launch_rank1_kernel(KernelId::MXFP4_GEMM, &mut gemm_args, m * n_total)?;
+
+        // Phase 2: per-head QK-Norm + RoPE -> q_out / k_cache / v_cache.
+        let mut gq_ptr = Self::dev_ptr_or_err(&format!("{LABEL} gamma_q"), gamma_q_s)?;
+        let mut gk_ptr = Self::dev_ptr_or_err(&format!("{LABEL} gamma_k"), gamma_k_s)?;
+        let mut nq_i = num_q_heads as i32;
+        let mut nkv_i = num_kv_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut rd_i = rotary_dim as i32;
+        let mut theta_f = rope_theta;
+        let mut mscale_f = mscale;
+        let mut eps_f = eps;
+        let mut max_seq_i = max_seq_len as i32;
+        let mut rope_ilv_i = rope_interleaved as i32;
+        let mut rope_args = [
+            &mut gemm_ptr as *mut *mut c_void as *mut c_void,
+            &mut gq_ptr as *mut *mut c_void as *mut c_void,
+            &mut gk_ptr as *mut *mut c_void as *mut c_void,
+            &mut pos_ptr as *mut *mut c_void as *mut c_void,
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nq_i as *mut i32 as *mut c_void,
+            &mut nkv_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+            &mut rd_i as *mut i32 as *mut c_void,
+            &mut theta_f as *mut f32 as *mut c_void,
+            &mut inv_freq_ptr as *mut *mut c_void as *mut c_void,
+            &mut mscale_f as *mut f32 as *mut c_void,
+            &mut eps_f as *mut f32 as *mut c_void,
+            &mut max_seq_i as *mut i32 as *mut c_void,
+            &mut rope_ilv_i as *mut i32 as *mut c_void,
+        ];
+        let total = m * (num_q_heads + 2 * num_kv_heads);
+        let handle = self.launch_rank1_kernel(KernelId::QK_NORM_ROPE, &mut rope_args, total)?;
+
+        // `scratch` (if any) returns to the driver at scope exit; cudaFree
+        // synchronizes, so the async kernels above have completed by then.
+        drop(scratch);
+        Ok(handle)
     }
 }
 

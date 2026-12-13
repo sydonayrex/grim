@@ -502,7 +502,74 @@ impl CudaDevice {
 
 ///
 /// Ties together all granular sub-traits to allow `Arc<dyn BackendDevice>` dispatch across the engine.
-impl grim_tensor::BackendDevice for CudaDevice {}
+impl grim_tensor::BackendDevice for CudaDevice {
+    /// CUDA target string from the probed compute capability, e.g. `"sm_89"`.
+    fn gpu_target_str(&self) -> String {
+        self.caps.arch_str()
+    }
+
+    /// The CUDA backend's declared capability surface, derived from the
+    /// probed [`CudaCaps`] rather than hard-coded:
+    ///
+    /// - Element types: F32 is the compute type of every kernel; F16/BF16 are
+    ///   served by storage and the collective/transport paths
+    ///   (`CudaCaps::supported_arith_dtypes`). FP8 is a storage encoding, not
+    ///   an arithmetic type, and is gated by `CudaCaps::supports_fp8_native`.
+    /// - Quantized GEMM: a format is declared exactly when
+    ///   `CudaCaps::supports_quant_format` accepts it, so FP8 (and its block
+    ///   forms) appear only on devices with native FP8 `mma.sync` (`sm_89`+).
+    /// - Not declared: Hopper `wgmma` and Blackwell block-scaled MXFP8 paths.
+    ///   `CudaCaps::supports_wgmma` / `supports_block_scaled_mxfp8` are false
+    ///   on Ada, and no capability entry claims those shapes.
+    fn capabilities(&self) -> grim_tensor::CapabilitySet {
+        use grim_tensor::{AttentionKind, OpCapability, RecurrentKind};
+        let mut set = grim_tensor::CapabilitySet::none();
+        for cap in [
+            OpCapability::CoreTensor,
+            OpCapability::Elementwise,
+            OpCapability::Sampling,
+            OpCapability::Fusion,
+            OpCapability::Autograd,
+            OpCapability::Optimizer,
+            OpCapability::Collective,
+            OpCapability::Memory,
+            OpCapability::GraphCapture,
+        ] {
+            set.insert(cap);
+        }
+        for kind in [
+            AttentionKind::Dense,
+            AttentionKind::Flash,
+            AttentionKind::Tree,
+            AttentionKind::Cross,
+            AttentionKind::MlaAbsorbed,
+            AttentionKind::Sage,
+            AttentionKind::Paged,
+            AttentionKind::QuantizedKv,
+        ] {
+            set.insert(OpCapability::Attention(kind));
+        }
+        for kind in [
+            RecurrentKind::ShortConv,
+            RecurrentKind::Kda,
+            RecurrentKind::SelectiveScan,
+            RecurrentKind::SelectiveScanHeaded,
+            RecurrentKind::RwkvTimeMix,
+            RecurrentKind::RwkvChannelMix,
+            RecurrentKind::DeltaRule,
+        ] {
+            set.insert(OpCapability::Recurrent(kind));
+        }
+        // Hardware-gated quant formats: `supports_quant_format` is the single
+        // source of truth (FP8 only where `mma.sync` exists).
+        for fmt in crate::caps::ALL_QUANT_FORMATS {
+            if self.caps.supports_quant_format(*fmt) {
+                set.insert(OpCapability::QuantGemm(*fmt));
+            }
+        }
+        set
+    }
+}
 
 /// Returns (free_bytes, total_bytes) VRAM via cudaMemGetInfo.
 pub fn vram_info(ordinal: usize) -> Option<(u64, u64)> {

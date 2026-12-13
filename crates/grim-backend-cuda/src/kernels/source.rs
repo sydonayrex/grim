@@ -2394,6 +2394,49 @@ extern "C" __global__ void grim_quant_q8_0(const float* __restrict__ x,
     bout[2 + lane] = (unsigned char)(signed char)q_f;
 }
 
+// ---- Fused SwiGLU + Q8_0 block quantization (34 B / 32 weights) --------------
+// One warp per Q8_0 block: computes silu(gate)*up with the exact expression
+// grim_silu_mul uses, warp-reduces the block absmax, then emits
+// [f16 scale][32 int8 codes] - byte-identical to grim_silu_mul followed by
+// grim_quant_q8_0, without materializing the intermediate f32 activation.
+extern "C" __global__ void grim_silu_mul_quant_q8_0(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    unsigned char* __restrict__ out,
+    int n_blocks)
+{
+    int blk = blockIdx.x;
+    int lane = threadIdx.x; // 0..31
+    if (blk >= n_blocks) return;
+
+    int i = blk * 32 + lane;
+    float g = gate[i];
+    float s = 1.0f / (1.0f + expf(-g));
+    float val = g * s * up[i];
+    float abs_val = fabsf(val);
+
+    // Warp-level reduction for amax (32 threads = one warp).
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = __shfl_xor_sync(0xFFFFFFFFu, abs_val, offset);
+        if (other > abs_val) abs_val = other;
+    }
+    float amax = abs_val; // broadcast to all lanes
+
+    float scale = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
+    unsigned short scale_f16 = grim_f32_to_f16(scale);
+    unsigned char* bout = out + blk * 34;
+    if (lane == 0) {
+        bout[0] = (unsigned char)(scale_f16 & 0xFFu);
+        bout[1] = (unsigned char)((scale_f16 >> 8) & 0xFFu);
+    }
+
+    float q_f = (scale == 0.0f) ? 0.0f : (val / scale);
+    q_f = rintf(q_f);
+    if (q_f > 127.0f) q_f = 127.0f;
+    if (q_f < -128.0f) q_f = -128.0f;
+    bout[2 + lane] = (unsigned char)(signed char)q_f;
+}
+
 // ---- Standalone FP8 E4M3 quantization (4-byte f32 scale + 1 byte/weight) ----- Mirrors grim_quant::quant_fp8 (lib.rs:1647).
 // One thread per weight.
 extern "C" __global__ void grim_quant_fp8(const float* __restrict__ x,
