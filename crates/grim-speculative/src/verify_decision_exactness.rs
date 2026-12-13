@@ -898,3 +898,31 @@ fn accepted_stop_token_ends_the_window() {
     assert_eq!(kv, kv_base + 1, "only the stop row is committed");
     assert_eq!(ops, vec!["tentative_append(2)", "commit(1)"], "KV ops with a stop at row 0");
 }
+
+
+/// T6: the greedy sampler's repeat-penalty rule against an independent
+/// reference (unique history tokens, sign-aware, first-max tie-break).
+#[test]
+fn greedy_sampler_with_repeat_penalty_matches_a_naive_reference() {
+    use grim_core::sampler::{GreedySampler, Sampler};
+    // Token 1's logit wins after ONE penalty but loses after two - so a
+    // non-deduplicating penalty changes the winner.
+    let logits = [0.0f32, 3.0, 1.5, -1.0];
+    let history = [1u32, 1, 3];
+    let rp = 1.5f32;
+    let got = GreedySampler::new(rp)
+        .sample(&row(&logits), &history)
+        .expect("sample");
+    let mut adj = logits;
+    for tok in [1usize, 3] {
+        adj[tok] = if adj[tok] < 0.0 { adj[tok] * rp } else { adj[tok] / rp };
+    }
+    let mut want = 0usize;
+    for (i, &v) in adj.iter().enumerate() {
+        if v > adj[want] {
+            want = i;
+        }
+    }
+    assert_eq!(got as usize, want, "rp rule: dedup history, sign-aware");
+    assert_eq!(want, 1, "the penalised token must still win once");
+}
