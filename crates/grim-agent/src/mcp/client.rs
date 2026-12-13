@@ -255,51 +255,50 @@ impl McpClient {
             Ok(text)
         }
     }
-}
-
-/// A connected MCP server, over stdio or streamable HTTP.
-pub enum McpConnection {
-    /// Child process over stdio.
-    Stdio(McpClient),
-    /// Streamable HTTP endpoint.
-    Http(crate::mcp::http::HttpClient),
-}
-
-impl McpConnection {
-    /// Perform the handshake.
-    pub fn initialize(&mut self) -> Result<ServerInfo, McpError> {
-        match self {
-            McpConnection::Stdio(c) => c.initialize(),
-            McpConnection::Http(c) => c.initialize(),
-        }
+    /// `resources/list`.
+    pub fn list_resources(&mut self) -> Result<Vec<types::McpResource>, McpError> {
+        let result = self.request("resources/list", serde_json::json!({}))?;
+        serde_json::from_value::<types::ResourcesListResult>(result)
+            .map(|r| r.resources)
+            .map_err(|e| McpError::Protocol(e.to_string()))
     }
 
-    /// What `initialize` reported.
-    pub fn server_info(&self) -> Option<&ServerInfo> {
-        match self {
-            McpConnection::Stdio(c) => c.server_info(),
-            McpConnection::Http(c) => c.server_info(),
-        }
+    /// `resources/read`, text contents joined by newlines.
+    pub fn read_resource(&mut self, uri: &str) -> Result<String, McpError> {
+        let result = self.request("resources/read", serde_json::json!({"uri": uri}))?;
+        let parsed: types::ResourceReadResult =
+            serde_json::from_value(result).map_err(|e| McpError::Protocol(e.to_string()))?;
+        Ok(parsed
+            .contents
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
-    /// List the server's tools.
-    pub fn list_tools(&mut self) -> Result<Vec<types::McpTool>, McpError> {
-        match self {
-            McpConnection::Stdio(c) => c.list_tools(),
-            McpConnection::Http(c) => c.list_tools(),
-        }
+    /// `prompts/list`.
+    pub fn list_prompts(&mut self) -> Result<Vec<types::McpPrompt>, McpError> {
+        let result = self.request("prompts/list", serde_json::json!({}))?;
+        serde_json::from_value::<types::PromptsListResult>(result)
+            .map(|r| r.prompts)
+            .map_err(|e| McpError::Protocol(e.to_string()))
     }
 
-    /// Call one tool.
-    pub fn call_tool(
+    /// `prompts/get`, returning `(role, text)` messages.
+    pub fn get_prompt(
         &mut self,
         name: &str,
         arguments: serde_json::Value,
-    ) -> Result<String, McpError> {
-        match self {
-            McpConnection::Stdio(c) => c.call_tool(name, arguments),
-            McpConnection::Http(c) => c.call_tool(name, arguments),
-        }
+    ) -> Result<Vec<(String, String)>, McpError> {
+        let result =
+            self.request("prompts/get", serde_json::json!({"name": name, "arguments": arguments}))?;
+        let parsed: types::PromptGetResult =
+            serde_json::from_value(result).map_err(|e| McpError::Protocol(e.to_string()))?;
+        Ok(parsed
+            .messages
+            .into_iter()
+            .map(|m| (m.role, m.content.text))
+            .collect())
     }
 }
 
@@ -389,6 +388,39 @@ mod tests {
     }
 
     #[test]
+    fn resources_and_prompts_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("rp_mcp.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+read _init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"rp","version":"1"}}}'
+read _notif
+read _rl
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resources":[{"uri":"res://a","name":"A"}]}}'
+read _rr
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"contents":[{"uri":"res://a","text":"body-a"}]}}'
+read _pl
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"prompts":[{"name":"p1","arguments":[{"name":"x","required":true}]}]}}'
+read _pg
+printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"messages":[{"role":"user","content":{"type":"text","text":"rendered"}}]}}'
+read _hold
+"#,
+        )
+        .unwrap();
+        let mut c = McpClient::spawn("sh", &[script.to_string_lossy().to_string()]).unwrap();
+        c.initialize().unwrap();
+        assert_eq!(c.list_resources().unwrap()[0].uri, "res://a");
+        assert_eq!(c.read_resource("res://a").unwrap(), "body-a");
+        assert_eq!(c.list_prompts().unwrap()[0].name, "p1");
+        assert_eq!(
+            c.get_prompt("p1", serde_json::json!({"x": "1"})).unwrap(),
+            vec![("user".to_string(), "rendered".to_string())]
+        );
+    }
+
+    #[test]
     fn server_exit_is_reported_as_disconnected() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("dead_mcp.sh");
@@ -405,4 +437,88 @@ mod tests {
     fn spawn_failure_is_reported() {
         assert!(McpClient::spawn("/nonexistent/grim-fake-cmd-9x", &[]).is_err());
     }
+
 }
+
+/// A connected MCP server, over stdio or streamable HTTP.
+pub enum McpConnection {
+    /// Child process over stdio.
+    Stdio(McpClient),
+    /// Streamable HTTP endpoint.
+    Http(crate::mcp::http::HttpClient),
+}
+
+impl McpConnection {
+    /// Perform the handshake.
+    pub fn initialize(&mut self) -> Result<ServerInfo, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.initialize(),
+            McpConnection::Http(c) => c.initialize(),
+        }
+    }
+
+    /// What `initialize` reported.
+    pub fn server_info(&self) -> Option<&ServerInfo> {
+        match self {
+            McpConnection::Stdio(c) => c.server_info(),
+            McpConnection::Http(c) => c.server_info(),
+        }
+    }
+
+    /// List the server's tools.
+    pub fn list_tools(&mut self) -> Result<Vec<types::McpTool>, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.list_tools(),
+            McpConnection::Http(c) => c.list_tools(),
+        }
+    }
+
+    /// Call one tool.
+    pub fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<String, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.call_tool(name, arguments),
+            McpConnection::Http(c) => c.call_tool(name, arguments),
+        }
+    }
+
+    /// List resources.
+    pub fn list_resources(&mut self) -> Result<Vec<types::McpResource>, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.list_resources(),
+            McpConnection::Http(c) => c.list_resources(),
+        }
+    }
+
+    /// Read one resource.
+    pub fn read_resource(&mut self, uri: &str) -> Result<String, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.read_resource(uri),
+            McpConnection::Http(c) => c.read_resource(uri),
+        }
+    }
+
+    /// List prompts.
+    pub fn list_prompts(&mut self) -> Result<Vec<types::McpPrompt>, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.list_prompts(),
+            McpConnection::Http(c) => c.list_prompts(),
+        }
+    }
+
+    /// Render a prompt.
+    pub fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<Vec<(String, String)>, McpError> {
+        match self {
+            McpConnection::Stdio(c) => c.get_prompt(name, arguments),
+            McpConnection::Http(c) => c.get_prompt(name, arguments),
+        }
+    }
+}
+
