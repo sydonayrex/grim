@@ -211,7 +211,7 @@ impl RocmDevice {
     const TILED_QUANT_TABLE: &[(&str, &str, u32, u32)] = &[
         ("grim_fused_dequant_gemm_q5k", "q5k", 256, 176),
         ("grim_fused_dequant_gemm_q6k", "q6k", 256, 210),
-        ("grim_fused_dequant_gemm_iq2xxs", "iq2xxs", 256, 66),
+        ("grim_fused_dequant_gemm_iq2xxs", "iq2xxs", 256, 80),
         ("grim_fused_dequant_gemm_iq2xs", "iq2xs", 256, 74),
         ("grim_fused_dequant_gemm_iq2s", "iq2s", 256, 82),
         ("grim_fused_dequant_gemm_iq3xxs", "iq3xxs", 256, 98),

@@ -157,7 +157,7 @@ impl RocmDevice {
 
     /// Dequantize IQ2_XXS packed bytes via the ROCm kernel. 66 bytes / 256-elem super-block.
     pub fn dequantize_iq2xxs_host(&self, bytes: &[u8], elem_count: usize) -> Result<Vec<f32>> {
-        self.dequantize_iq_host(bytes, elem_count, 66, 256, "grim_dequant_iq2xxs")
+        self.dequantize_iq_host(bytes, elem_count, 80, 256, "grim_dequant_iq2xxs")
     }
 
     /// Dequantize IQ2_XS packed bytes via the ROCm kernel. 74 bytes / 256-elem super-block.

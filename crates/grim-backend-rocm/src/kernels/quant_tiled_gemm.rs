@@ -110,7 +110,7 @@ pub const IQ_Q80_TILED_KERNEL_SOURCE: &str = r#"
 extern "C" {
 GRIM_TILED_QUANT_FWD_BWD(grim_fused_dequant_gemm_iq2xxs_tiled,
                          grim_fused_dequant_gemm_iq2xxs_backward_tiled,
-                         dequant_iq2xxs, 256, 66)
+                         dequant_iq2xxs, 256, 80)
 GRIM_TILED_QUANT_FWD_BWD(grim_fused_dequant_gemm_iq2xs_tiled,
                          grim_fused_dequant_gemm_iq2xs_backward_tiled,
                          dequant_iq2xs, 256, 74)
