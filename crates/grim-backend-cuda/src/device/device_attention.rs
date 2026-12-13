@@ -1133,6 +1133,11 @@ impl AttentionOps for CudaDevice {
         let mut num_h_i = num_heads as i32;
         let mut h_dim_i = head_dim as i32;
         let mut base_f = base;
+        // The kernel's 8th parameter selects interleaved (GPT-J) vs half-split
+        // (NeoX) pairing. It MUST be passed: an omitted trailing parameter is
+        // read from stale kernel-argument memory, which silently flipped the
+        // pairing on the decode call (prefill happened to see 0).
+        let mut inter_i = if cfg.interleaved { 1i32 } else { 0i32 };
 
         let mut args = [
             &mut x_ptr as *mut *mut c_void as *mut c_void,
@@ -1142,6 +1147,7 @@ impl AttentionOps for CudaDevice {
             &mut num_h_i as *mut i32 as *mut c_void,
             &mut h_dim_i as *mut i32 as *mut c_void,
             &mut base_f as *mut f32 as *mut c_void,
+            &mut inter_i as *mut i32 as *mut c_void,
         ];
 
         let total_pairs = num_tokens * num_heads * (head_dim / 2);
