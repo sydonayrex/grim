@@ -41,6 +41,9 @@ struct RowStats {
 }
 
 fn softmax_top(row: &[f32], true_tok: u32) -> RowStats {
+    if let Some((idx, &bad)) = row.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        panic!("non-finite logit at index {idx}: {bad}");
+    }
     let mut max = f32::NEG_INFINITY;
     for &v in row {
         if v > max {
@@ -331,4 +334,14 @@ fn kv_arena_formats_scored_against_fp16_reference() {
         "kv arena quality failures:\n  {}",
         failures.join("\n  ")
     );
+}
+
+#[test]
+#[should_panic(expected = "non-finite")]
+fn softmax_top_rejects_non_finite_beyond_topk() {
+    let mut row = vec![0.0f32; TOPK + 8];
+    row[0] = 3.0;
+    // Place NaN past the initial TOPK sort so only an explicit finiteness guard catches it.
+    row[TOPK + 3] = f32::NAN;
+    let _ = softmax_top(&row, 0);
 }
