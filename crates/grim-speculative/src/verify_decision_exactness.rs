@@ -848,3 +848,53 @@ fn fresh_session_resets_before_tree_consumes_stale_draft() {
         "the stale draft reached the tree path before the reset: {ev:?}"
     );
 }
+
+/// T4: an accepted stop token ends the window - it is kept and committed,
+/// everything after it is dropped.
+#[test]
+fn accepted_stop_token_ends_the_window() {
+    let vocab = 8usize;
+    let hit = |t: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[t] = 1.0;
+        v
+    };
+    let draft = DraftBlock {
+        tokens: vec![5, 6],
+        base_logits: rows(&[
+            &{
+                let mut r = vec![0.0f32; vocab];
+                r[5] = 10.0;
+                r
+            },
+            &{
+                let mut r = vec![0.0f32; vocab];
+                r[6] = 10.0;
+                r
+            },
+        ]),
+        confidence: vec![1.0, 1.0],
+        point_mass: true,
+    };
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (mut sess, kv_len) = FakeSession::with_kv(log.clone());
+    sess.greedy = true;
+    // Both draft rows would be accepted; token 5 is a stop token.
+    let w = wrapper_scripted(vec![Ok(row(&vec![0.0f32; vocab])), Ok(rows(&[&hit(5), &hit(6), &hit(1)]))], draft, false);
+    w.set_stop_tokens(vec![5]);
+    let ids = row(&[3.0]);
+    let pos = row(&[0.0]);
+    w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
+    let base = sess.current_pos();
+    let kv_base = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+    // The verify call runs at the position the seed advanced to.
+    let pos2 = row(&[base as f32]);
+    w.decode_one(&mut sess, &ids, &pos2, 0.0, 0, &[]).expect("verify");
+    let ops = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let accepted = sess.last_accepted_tokens().saturating_sub(1);
+    let kv = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(accepted, 1, "the stop token itself is accepted, nothing after it");
+    assert_eq!(sess.current_pos(), base + 2, "position stops after the stop row");
+    assert_eq!(kv, kv_base + 1, "only the stop row is committed");
+    assert_eq!(ops, vec!["tentative_append(2)", "commit(1)"], "KV ops with a stop at row 0");
+}

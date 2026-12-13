@@ -395,13 +395,14 @@ fn forced_accept_flattens_the_full_window() {
     );
 
     // Both arms see an identical prefix; only the force flag differs.
-    let run = |force: bool| -> (Vec<f32>, usize, usize) {
+    let run = |force: bool| -> (Vec<f32>, usize, usize, usize) {
         let mut s = wrapped.new_session();
         s.set_sampling_greedy(true);
         let _ = wrapped
             .forward(s.as_mut(), &prefill_ids, &prefill_pos, &[] as &[AdapterHandle])
             .expect("prefill");
         let pos = s.current_pos();
+        let kv = s.kv_mut().map(|kv| kv.len()).unwrap_or(0);
         if force {
             unsafe { std::env::set_var("GRIM_MTP_FORCE_ACCEPT", "1"); }
         }
@@ -411,11 +412,13 @@ fn forced_accept_flattens_the_full_window() {
             .to_vec_f32()
             .expect("readback");
         unsafe { std::env::remove_var("GRIM_MTP_FORCE_ACCEPT"); }
-        (out, s.current_pos(), s.last_accepted_tokens())
+        let pos_delta = s.current_pos() - pos;
+        let kv_delta = s.kv_mut().map(|kv| kv.len()).unwrap_or(0) - kv;
+        (out, pos_delta, s.last_accepted_tokens(), kv_delta)
     };
 
-    let (no_force, _, _) = run(false);
-    let (forced, pos_after, accepted) = run(true);
+    let (no_force, _, _, _) = run(false);
+    let (forced, pos_after, accepted, kv_after) = run(true);
     let vocab = no_force.len();
     assert_eq!(forced.len() % vocab, 0);
     let rows = forced.len() / vocab;
@@ -433,4 +436,19 @@ fn forced_accept_flattens_the_full_window() {
         .map(|(a, b)| (a - b).abs())
         .fold(0f32, f32::max);
     assert!(d <= 1e-2, "row 0 changed under forced accept (max|d| {d:.3e})");
+    assert_eq!(pos_after, 3, "a full window advances 1+accepted = 3");
+    // KV length is not exposed by a device-KV session (kv_mut is None), so the
+    // committed-row contract is asserted in the fake gate, not here.
+    let _ = kv_after;
+
+    // T4: the same forced window, but the draft token is a stop token. It is
+    // kept and committed; the row after it is not.
+    wrapped.set_stop_tokens(vec![0]);
+    let (_stopped, pos_stop, acc_stop, _kv_stop) = run(true);
+    wrapped.set_stop_tokens(Vec::new());
+    eprintln!(
+        "[stop-window] pos_delta={pos_stop} accepted={acc_stop} (full: {pos_after}/{accepted})"
+    );
+    assert_eq!(acc_stop, 2, "stop token accepted -> emitted 2");
+    assert_eq!(pos_stop, 2, "position stops after the stop row");
 }
