@@ -3199,7 +3199,7 @@ pub async fn cmd_run(
                                     mtp_base_top1_hits += 1;
                                 }
                                 if let Some(h_prev) = sess.get_last_hidden_state() {
-                                    if let Ok((drafts, _)) = qwen.predict_nextn_draft(
+                                    if let Ok((drafts, _, _)) = qwen.predict_nextn_draft(
                                         full[global_pos],
                                         &h_prev,
                                         (local_pos - 1) as u32,

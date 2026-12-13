@@ -265,9 +265,19 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
         return Ok(trace);
     }
 
+    // Teacher-forcing for M-row vs M=1 row bisects: feed these tokens one at a
+    // time instead of the model's own, so both arms process identical inputs.
+    let forced: Vec<u32> = std::env::var("GRIM_SOAK_FORCE_TOKENS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
     let mut pos_next = prompt.len() as u32;
     while trace.tokens.len() < cfg.max_new {
-        let last = *trace.tokens.last().unwrap();
+        let last = forced
+            // tokens[0] is the prefill token, never fed through this loop.
+            .get(trace.tokens.len().saturating_sub(1))
+            .copied()
+            .unwrap_or_else(|| *trace.tokens.last().unwrap());
         let inp = ids_tensor(&[last], model.device())?;
         let pos = ids_tensor(&[pos_next], model.device())?;
         let logits = model.forward(&mut *session, &inp, &pos, &[])?;

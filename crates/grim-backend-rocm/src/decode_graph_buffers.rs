@@ -106,7 +106,20 @@ pub const KV_ARENA_BITS_K8V4: u32 = 84;
 /// Order is fixed by the writer in `decode_graph.rs` (forward_graph_...):
 /// 0 norm out, 1 q pre-norm, 2 q post-qk-norm, 3 q post-rope, 4 k post-qk-norm,
 /// 5 k post-rope, 6 v projection, 7 attention out (pre gate), 8 wo out.
-pub const M2_DUMP_SLOTS: usize = 14;
+pub const M2_DUMP_SLOTS: usize = 22;
+
+/// Per-row FFN scratch for the rowwise M-row verify: every buffer has the
+/// EXACT shape of one linear, because the linear launcher validates
+/// `input`, staging act and out against `[rows, k]` / `[rows, n]`.
+#[derive(Debug)]
+pub struct FfnRowScratch {
+    pub in_h: RocmStorage,  // [1, hidden]        gate/up input
+    pub out_i: RocmStorage, // [1, intermediate]  gate/up output
+    pub in_i: RocmStorage,  // [1, intermediate]  down input
+    pub out_h: RocmStorage, // [1, hidden]        down output
+    pub act_h: RocmStorage, // [1, hidden]        Q8_1 staging for k=hidden
+    pub act_i: RocmStorage, // [1, intermediate]  Q8_1 staging for k=intermediate
+}
 
 /// Spec §Phase 1: owns all decode intermediates at fixed addresses.
 /// Allocated once at model load, never freed until unload.
@@ -171,6 +184,19 @@ pub struct DecodeGraphBuffers {
     /// FFN-specific
     pub gate_up_buf: Vec<RocmStorage>, // [batch, 2*intermediate_size] (reserved: fused gate+up path)
     pub gate_buf: Vec<RocmStorage>,      // [batch, intermediate_size]
+    /// Per-row FFN rowwise scratch `[1, max(hidden, intermediate)]` in/out:
+    /// the M-row verify otherwise runs gate/up/down as batched GEMVs whose
+    /// reduction order is not the M=1 kernel's.
+    pub ffn_in_scratch: Vec<RocmStorage>,
+    pub ffn_out_scratch: Vec<RocmStorage>,
+    /// Exact-shape per-row FFN scratch (see [`FfnRowScratch`]).
+    pub ffn_row: Vec<FfnRowScratch>,
+    /// Per-row attention q/k/v scratch with EXACT widths (`[1, n_q]`,
+    /// `[1, max(n_k, n_v)]`): the M-row verify otherwise runs wq/wk/wv as
+    /// batched GEMMs whose reduction order is not the M=1 GEMV's (first
+    /// divergent layer at the first window is the attention layer).
+    pub attn_q_row: Vec<RocmStorage>,
+    pub attn_kv_row: Vec<RocmStorage>,
     pub up_buf: Vec<RocmStorage>,        // [batch, intermediate_size]
     pub activated_buf: Vec<RocmStorage>, // [batch, intermediate_size]
     /// Per-layer [batch, hidden] staging for norm outputs and GEMM results that
@@ -271,6 +297,11 @@ pub struct DecodeGraphBuffers {
     /// has no history, and the caching allocator hands out recycled blocks
     /// that still hold the previous owner's values.
     pub sc_state: Vec<RocmStorage>, // [h_dim*(l_cache-1)] per layer
+    /// Per-layer [batch, sc_h_dim] copy of the verify window's conv INPUTS.
+    /// Saved by the captured sequence (a graph node) because `q_buf`, which the
+    /// conv reads during capture, is overwritten later in the same sequence -
+    /// the reject replay must convolve the rows the window consumed.
+    pub conv_x_win: Vec<RocmStorage>,
     /// Shared read-only dummy ([1], zeros) for unused attention inputs
     /// (o_proj weights with fuse_o=0, alibi slopes with has_alibi=0).
     pub attn_dummy: RocmStorage,
@@ -715,6 +746,13 @@ pub struct KdaLayerBuffers {
     /// outputs (len `batch`), so the graph M=2 verify can run `alpha` as M=1 GEMMs.
     pub alpha_in_scratch: Vec<RocmStorage>,
     pub alpha_out_scratch: Vec<RocmStorage>,
+    /// Same per-row pattern for the `beta` and z-gate projections: the graph
+    /// M-row verify otherwise runs them as one M-row GEMM whose reduction
+    /// order is not the M=1 GEMV's.
+    pub beta_in_scratch: Vec<RocmStorage>,
+    pub beta_out_scratch: Vec<RocmStorage>,
+    pub gate_in_scratch: Vec<RocmStorage>,
+    pub gate_out_scratch: Vec<RocmStorage>,
     pub num_val_heads: usize,
     pub num_key_heads: usize,
     pub head_dim: usize,
@@ -961,6 +999,11 @@ impl DecodeGraphBuffers {
         let mut q_gate_buf = Vec::with_capacity(num_layers);
         let mut gate_up_buf = Vec::with_capacity(num_layers);
         let mut gate_buf = Vec::with_capacity(num_layers);
+        let mut ffn_row: Vec<FfnRowScratch> = Vec::with_capacity(num_layers);
+        let mut attn_q_row = Vec::with_capacity(num_layers);
+        let mut attn_kv_row = Vec::with_capacity(num_layers);
+        let mut ffn_in_scratch = Vec::with_capacity(num_layers);
+        let mut ffn_out_scratch = Vec::with_capacity(num_layers);
         let mut up_buf = Vec::with_capacity(num_layers);
         let mut activated_buf = Vec::with_capacity(num_layers);
         let mut norm_buf = Vec::with_capacity(num_layers);
@@ -981,6 +1024,7 @@ impl DecodeGraphBuffers {
         let mut sc_sum = Vec::with_capacity(if sc_layers { num_layers } else { 0 });
         let mut sc_y = Vec::with_capacity(if sc_layers { num_layers } else { 0 });
         let mut sc_state = Vec::with_capacity(if sc_layers { num_layers } else { 0 });
+        let mut conv_x_win = Vec::with_capacity(if sc_layers { num_layers } else { 0 });
         let mut fused_qkv_out = Vec::with_capacity(num_layers);
         let mut fused_qkv_normed_scratch = Vec::with_capacity(num_layers * batch);
         let mut fused_qkv_act_scratch = Vec::with_capacity(num_layers * batch);
@@ -1652,6 +1696,71 @@ impl DecodeGraphBuffers {
                 }
                 Ok(())
             };
+            let ffn_scratch_w = hidden_size.max(intermediate_size).max(1);
+            ffn_in_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, ffn_scratch_w]),
+                dt.clone(),
+                &l_dev.allocator,
+                l_dev.ordinal,
+            )?);
+            ffn_out_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, ffn_scratch_w]),
+                dt.clone(),
+                &l_dev.allocator,
+                l_dev.ordinal,
+            )?);
+            attn_q_row.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, nqk]),
+                dt.clone(),
+                &l_dev.allocator,
+                l_dev.ordinal,
+            )?);
+            attn_kv_row.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, nkk.max(nvk)]),
+                dt.clone(),
+                &l_dev.allocator,
+                l_dev.ordinal,
+            )?);
+            ffn_row.push(FfnRowScratch {
+                in_h: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, hidden_size.max(1)]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                out_i: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, intermediate_size.max(1)]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                in_i: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, intermediate_size.max(1)]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                out_h: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![1, hidden_size.max(1)]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                // Staging must match the shared `act` buffer's contract: U8
+                // raw Q8_1 bytes, (k/32)*36 per row.
+                act_h: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![(hidden_size.max(32) / 32) * 36]),
+                    q81_dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+                act_i: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![(intermediate_size.max(32) / 32) * 36]),
+                    q81_dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?,
+            });
             push_all(
                 &*l_dev,
                 &dt,
@@ -1666,6 +1775,16 @@ impl DecodeGraphBuffers {
                 &mut sc_y,
                 &mut sc_state,
             )?;
+            if sc_layers {
+                let b = RocmStorage::alloc_gpu(
+                    &Shape::new(vec![batch * sc_h_dim]),
+                    dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?;
+                Self::zero_device_buffer(&l_dev, &b)?;
+                conv_x_win.push(b);
+            }
         }
         let (moe_route_tokens, moe_route_experts, moe_route_weights) = if moe_layers {
             let np = batch * top_k;
@@ -1724,6 +1843,11 @@ impl DecodeGraphBuffers {
             q_gate_buf,
             gate_up_buf,
             gate_buf,
+            ffn_in_scratch,
+            ffn_row,
+            attn_q_row,
+            attn_kv_row,
+            ffn_out_scratch,
             up_buf,
             activated_buf,
             norm_buf,
@@ -1783,6 +1907,7 @@ impl DecodeGraphBuffers {
             sc_sum,
             sc_y,
             sc_state,
+            conv_x_win,
             num_layers,
             max_ctx,
             batch,
@@ -2040,6 +2165,10 @@ impl DecodeGraphBuffers {
         let mut ssm_out_scratch = Vec::with_capacity(batch);
         let mut alpha_in_scratch = Vec::with_capacity(batch);
         let mut alpha_out_scratch = Vec::with_capacity(batch);
+        let mut beta_in_scratch = Vec::with_capacity(batch);
+        let mut beta_out_scratch = Vec::with_capacity(batch);
+        let mut gate_in_scratch = Vec::with_capacity(batch);
+        let mut gate_out_scratch = Vec::with_capacity(batch);
         for _ in 0..batch {
             ssm_in_scratch.push(RocmStorage::alloc_gpu(
                 &Shape::new(vec![1, value_dim]),
@@ -2065,6 +2194,30 @@ impl DecodeGraphBuffers {
                 &dev.allocator,
                 dev.ordinal,
             )?);
+            beta_in_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, hidden]),
+                dt.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )?);
+            beta_out_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, num_val_heads]),
+                dt.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )?);
+            gate_in_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, hidden]),
+                dt.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )?);
+            gate_out_scratch.push(RocmStorage::alloc_gpu(
+                &Shape::new(vec![1, value_dim]),
+                dt.clone(),
+                &dev.allocator,
+                dev.ordinal,
+            )?);
         }
 
         self.kda[layer_idx] = Some(KdaLayerBuffers {
@@ -2079,6 +2232,10 @@ impl DecodeGraphBuffers {
             ssm_out_scratch,
             alpha_in_scratch,
             alpha_out_scratch,
+            beta_in_scratch,
+            beta_out_scratch,
+            gate_in_scratch,
+            gate_out_scratch,
             num_val_heads,
             num_key_heads,
             head_dim,
@@ -2419,12 +2576,21 @@ impl DecodeGraphBuffers {
                 .last()
                 .copied()
                 .unwrap_or(0);
-            if arena_k_cols != arena_row_extent || arena_v_cols != arena_row_extent {
+            if arena_k_cols != arena_row_extent {
                 return Err(Error::Backend(format!(
-                    "seed_kv_arena: layer {layer_idx} arena width k={arena_k_cols} v={arena_v_cols} != format row extent {arena_row_extent} (kv_stride {})",
+                    "seed_kv_arena: layer {layer_idx} arena width k={arena_k_cols} != format row extent {arena_row_extent} (kv_stride {})",
                     src.kv_stride
                 )));
             }
+            // Asymmetric formats (K8V4) give V its own, narrower row width
+            // (Q4_1 values: 20 B / 32 elems vs K's 36). The eager V arena comes
+            // from the same format resolver, so the graph V width is the row
+            // extent for the V copy - using K's width there overran the V arena.
+            let v_row_extent: usize = if arena_v_cols == 0 {
+                arena_row_extent
+            } else {
+                arena_v_cols
+            };
             if n_elem > self.k_arena[layer_idx].shape.elem_count() {
                 return Err(Error::Backend(format!(
                     "seed_kv_arena: layer {layer_idx} prefill {n_elem} > arena {}",
@@ -2454,6 +2620,9 @@ impl DecodeGraphBuffers {
                 }
             };
             let n_bytes = n_elem * arena_elem_bytes;
+            // V's own byte count (see v_row_extent): equal to n_bytes for
+            // symmetric formats, 20/36 of it for K8V4.
+            let n_bytes_v = (n_rows as usize) * v_row_extent * arena_elem_bytes;
             debug_assert_eq!(
                 n_bytes,
                 (n_rows as usize) * arena_row_extent * arena_elem_bytes,
@@ -2596,7 +2765,7 @@ impl DecodeGraphBuffers {
                     })?;
 
                     crate::peer_access::p2p_memcpy_async(
-                        dst_v, dst_ord, src_v, src_ord, n_bytes, stream,
+                        dst_v, dst_ord, src_v, src_ord, n_bytes_v, stream,
                     )
                     .map_err(|e| {
                         Error::Backend(format!("seed_kv_arena: P2P copy V failed: {e}"))
@@ -2620,7 +2789,7 @@ impl DecodeGraphBuffers {
                         crate::hipMemcpyAsync(
                             dst_v,
                             src_v,
-                            n_bytes,
+                            n_bytes_v,
                             HipMemcpyKind::DeviceToDevice,
                             stream,
                         )
@@ -2633,6 +2802,7 @@ impl DecodeGraphBuffers {
                 }
                 // Zero out any remaining tail rows in the arena for layer_idx
                 let total_k_bytes = self.k_arena[layer_idx].bytes;
+                let total_v_bytes = self.v_arena[layer_idx].bytes;
                 if total_k_bytes > n_bytes {
                     let tail_bytes = total_k_bytes - n_bytes;
                     crate::check_hip("seed_kv_arena hipMemsetAsync K tail", unsafe {
@@ -2643,9 +2813,12 @@ impl DecodeGraphBuffers {
                             stream,
                         )
                     })?;
+                }
+                if total_v_bytes > n_bytes_v {
+                    let tail_bytes = total_v_bytes - n_bytes_v;
                     crate::check_hip("seed_kv_arena hipMemsetAsync V tail", unsafe {
                         crate::device::handles::hipMemsetAsync(
-                            (dst_v as *mut u8).add(n_bytes) as *mut std::ffi::c_void,
+                            (dst_v as *mut u8).add(n_bytes_v) as *mut std::ffi::c_void,
                             0,
                             tail_bytes,
                             stream,
@@ -2653,7 +2826,7 @@ impl DecodeGraphBuffers {
                     })?;
                 }
                 eprintln!(
-                    "[seed-debug] layer {layer_idx}: copied {n_bytes} bytes ({n_rows} rows), tail {} bytes zeroed. total_arena={total_k_bytes}",
+                    "[seed-debug] layer {layer_idx}: copied K {n_bytes} B / V {n_bytes_v} B ({n_rows} rows), tail K {} B zeroed. total_k_arena={total_k_bytes}",
                     total_k_bytes.saturating_sub(n_bytes)
                 );
                 // BYTE-COMPARE CHECK (only if debug copy enabled)
@@ -2663,8 +2836,8 @@ impl DecodeGraphBuffers {
                     })?;
                     let mut host_eager_k = vec![0u8; n_bytes];
                     let mut host_graph_k = vec![0u8; n_bytes];
-                    let mut host_eager_v = vec![0u8; n_bytes];
-                    let mut host_graph_v = vec![0u8; n_bytes];
+                    let mut host_eager_v = vec![0u8; n_bytes_v];
+                    let mut host_graph_v = vec![0u8; n_bytes_v];
                     check_hip("seed_kv_arena D2H eager_k", unsafe {
                         crate::hipMemcpy(
                             host_eager_k.as_mut_ptr() as *mut std::ffi::c_void,
@@ -2685,7 +2858,7 @@ impl DecodeGraphBuffers {
                         crate::hipMemcpy(
                             host_eager_v.as_mut_ptr() as *mut std::ffi::c_void,
                             src_v,
-                            n_bytes,
+                            n_bytes_v,
                             HipMemcpyKind::DeviceToHost,
                         )
                     })?;
@@ -2693,7 +2866,7 @@ impl DecodeGraphBuffers {
                         crate::hipMemcpy(
                             host_graph_v.as_mut_ptr() as *mut std::ffi::c_void,
                             dst_v,
-                            n_bytes,
+                            n_bytes_v,
                             HipMemcpyKind::DeviceToHost,
                         )
                     })?;
@@ -2708,7 +2881,7 @@ impl DecodeGraphBuffers {
                         .filter(|(a, b)| a != b)
                         .count();
                     eprintln!(
-                        "[seed-verify] layer {layer_idx}: k_diff_bytes={k_diff}/{n_bytes}, v_diff_bytes={v_diff}/{n_bytes}"
+                        "[seed-verify] layer {layer_idx}: k_diff_bytes={k_diff}/{n_bytes}, v_diff_bytes={v_diff}/{n_bytes_v}"
                     );
                 }
                 continue;
@@ -3766,6 +3939,18 @@ impl DecodeGraph {
     fn publish_task_graph(&mut self) {
         if let Some(b) = self.emitter.take() {
             let ir = b.finish();
+            if let Some(path) = std::env::var_os("GRIM_TASK_GRAPH_DUMP") {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::File::create(&path) {
+                    for (i, n) in ir.nodes.iter().enumerate() {
+                        let _ = writeln!(
+                            f,
+                            "{i:04} {:?} params={:?} dev={} n_args={}",
+                            n.opcode, n.params, n.device, n.n_args
+                        );
+                    }
+                }
+            }
             // The ring is an EXECUTION choice, not an emission side effect.
             // `GRIM_EMIT_TASK_GRAPH=1` only asks capture to publish the IR for
             // inspection; building the ring here unconditionally made that debug

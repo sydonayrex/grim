@@ -2106,6 +2106,32 @@ impl Qwen35Block {
         } else {
             branch_tensor
         };
+        if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+            let base = cache.current_pos;
+            if let Ok(r) = grim_backend_rocm::device::util::as_rocm(proj_out.storage().as_ref()) {
+                if let Device::Rocm(ord) = proj_out.device() {
+                    grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                }
+                if let Ok(b) = r.copy_to_host() {
+                    let _ = std::fs::write(
+                        format!("{dir}/proj_e{:02}_s{seq_len}_p{base:06}.bin", self.layer_idx),
+                        &b,
+                    );
+                }
+            }
+        }
+
+        if let Some(tp) = t_proj0 {
+            sync_if(true, &device);
+            let proj_ms = tp.elapsed().as_secs_f64() * 1000.0;
+            let at_ms = t_blk0.unwrap().elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[ttft-mark] layer={} proj={proj_ms:.2}ms at={at_ms:.2}ms pre={:.2}ms",
+                self.layer_idx,
+                at_ms - proj_ms
+            );
+        }
 
         if let Some(tp) = t_proj0 {
             sync_if(true, &device);
@@ -2354,6 +2380,24 @@ impl Qwen35Block {
                 up,
             )?;
             let act = grim_nn::modules::silu_mul_on_device(&gate, &up)?;
+            if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+                let want: u32 = std::env::var("GRIM_ROW_DUMP_POS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(u32::MAX);
+                let pos = positions.first().copied().unwrap_or(0);
+                if want == u32::MAX || pos == want {
+                    if let Ok(r) = grim_backend_rocm::device::util::as_rocm(act.storage().as_ref()) {
+                        if let Device::Rocm(ord) = act.device() {
+                            grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                        }
+                        if let Ok(b) = r.copy_to_host() {
+                            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+                            let _ = std::fs::write(format!("{dir}/act_e{:02}_s{seq_len}_p{pos:06}.bin", self.layer_idx), &b);
+                        }
+                    }
+                }
+            }
             let act_t = crate::decode_graph::hadamard_transform_tensor(&act, self.layer_idx, "ffn.down")
                 .unwrap_or_else(|_| act.clone());
             let out = linear_forward_verify_op(&self.ffn_down, &act_t, seq_len, self.hidden_size, "ffn")?;
@@ -2498,6 +2542,21 @@ impl Qwen35Block {
             }
         }
 
+        if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+            let base = cache.current_pos;
+            if let Ok(r) = grim_backend_rocm::device::util::as_rocm(ffn_out.storage().as_ref()) {
+                if let Device::Rocm(ord) = ffn_out.device() {
+                    grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                }
+                if let Ok(b) = r.copy_to_host() {
+                    let _ = std::fs::write(
+                        format!("{dir}/down_e{:02}_s{seq_len}_p{base:06}.bin", self.layer_idx),
+                        &b,
+                    );
+                }
+            }
+        }
         // Residual 2
         let out = grim_nn::modules::add_on_device(&h, &ffn_out)?;
         // KDA-STEP-PROBE: block-output fingerprint + device at the first
@@ -3772,13 +3831,17 @@ impl Qwen35 {
     }
 
     /// M1: native MTP depth supported by this model instance (currently 1 nextn block).
+    /// The depth-2 default (2026-12-11, measured) chains the nextn block twice: on the
+    /// 27B GSQ-RCO pair it is 44.9 tok/s at 2.47 tok/step vs 1.30 tok/step at depth 1,
+    /// and depth 1 loops on thinking prompts (pre-existing defect). `GRIM_MTP_DEPTH=1`
+    /// restores the old default.
     pub fn mtp_depth(&self) -> usize {
         if self.nextn.is_some() {
             std::env::var("GRIM_MTP_DEPTH")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&d| d >= 1)
-                .unwrap_or(1)
+                .unwrap_or(2)
         } else {
             0
         }
@@ -3980,8 +4043,10 @@ impl Qwen35 {
     /// from `(bonus_token, h_prev)` at `bonus_pos`, step 2 feeds step 1's draft token and
     /// block hidden at `bonus_pos+1`, etc.
     ///
-    /// Returns `(draft_tokens, step_logits)` in draft order. `step_logits[i]` is the
-    /// logits tensor `[1, vocab]` for draft token `i`.
+    /// Returns `(draft_tokens, step_logits, confidence)` in draft order. `step_logits[i]`
+    /// is the logits tensor `[1, vocab]` for draft token `i`; `confidence[i]` is that
+    /// position's top-1 softmax probability (empty unless a consumer asks for it -
+    /// `GRIM_SPEC_WIDTH=1` or `GRIM_MTP_MIN_CONF>0` - because it costs a vocab D2H).
     /// How many draft iterations this checkpoint serves. Normally the nextn
     /// block count, but one block can be iterated (each step consumes the
     /// previous step's token and block hidden); `GRIM_MTP_DRAFT_ITERS` raises
@@ -4005,10 +4070,10 @@ impl Qwen35 {
         h_prev: &Tensor,
         bonus_pos: u32,
         depth: usize,
-    ) -> Result<(Vec<u32>, Vec<Tensor>)> {
+    ) -> Result<(Vec<u32>, Vec<Tensor>, Vec<f32>)> {
         let depth = depth.min(self.mtp_iter_cap());
         if depth == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         let nextn = self.nextn.as_ref().ok_or_else(|| {
             grim_core::error::Error::Backend("predict_nextn_draft: no nextn block loaded".into())
@@ -4042,27 +4107,41 @@ impl Qwen35 {
         }
         let mut tokens = Vec::with_capacity(depth);
         let mut logits_vec = Vec::with_capacity(depth);
+        let mut confidence = Vec::with_capacity(depth);
         let mut curr_tok = bonus_token;
         let mut curr_h = h_prev.clone();
         let min_conf: f32 = std::env::var("GRIM_MTP_MIN_CONF")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.0);
+        // Top-1 softmax probability per draft row: the survival estimate the
+        // width scheduler (`GRIM_SPEC_WIDTH=1`) consumes, and the min_conf
+        // gate below. Computing it needs a vocab-wide D2H, so it stays off
+        // unless one of those consumers is enabled.
+        let want_conf = {
+            static WANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *WANT.get_or_init(|| {
+                std::env::var("GRIM_SPEC_WIDTH").ok().as_deref() == Some("1")
+                    || std::env::var("GRIM_MTP_MIN_CONF").is_ok()
+            })
+        } || min_conf > 0.0;
         for i in 0..depth {
             let pos = bonus_pos.saturating_add(i as u32);
             let (tok, logits, h_next) =
                 self.draft_nextn_one(curr_tok, &curr_h, pos, cache)?;
             pos_log.push(pos);
-            if i > 0 && min_conf > 0.0 {
-                if let Ok(v) = logits.to_vec_f32() {
-                    if !v.is_empty() {
+            if want_conf {
+                let p_max = match logits.to_vec_f32() {
+                    Ok(v) if !v.is_empty() => {
                         let max_v = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                         let sum_exp: f32 = v.iter().map(|&x| (x - max_v).exp()).sum();
-                        let p_max = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
-                        if p_max < min_conf {
-                            break;
-                        }
+                        if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
                     }
+                    _ => 1.0,
+                };
+                confidence.push(p_max);
+                if i > 0 && min_conf > 0.0 && p_max < min_conf {
+                    break;
                 }
             }
             tokens.push(tok);
@@ -4070,7 +4149,7 @@ impl Qwen35 {
             curr_tok = tok;
             curr_h = h_next;
         }
-        Ok((tokens, logits_vec))
+        Ok((tokens, logits_vec, confidence))
     }
 
     pub fn load(device: Device, ws: &WeightSource<'_>, cfg: Qwen35Config) -> Result<Self> {
@@ -5077,6 +5156,29 @@ impl CausalLm for Qwen35 {
                 )
             })?;
         for (i, block) in self.blocks.iter().enumerate() {
+            // Per-layer residual dump for row-exactness bisects: at one chosen
+            // position, write the residual ENTERING layer i. The decode graph
+            // dumps its `layer_input[i]` row 0 under the same directory, so the
+            // first layer whose M-row value differs from this M=1 value names
+            // the kernel that breaks row invariance.
+            if std::env::var_os("GRIM_ROW_DUMP_DIR").is_some() {
+                let want: u32 = std::env::var("GRIM_ROW_DUMP_POS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(u32::MAX);
+                let pos = positions_vec.first().copied().unwrap_or(0);
+                if want == u32::MAX || pos == want {
+                    if let Ok(r) = grim_backend_rocm::device::util::as_rocm(h.storage().as_ref()) {
+                        if let Device::Rocm(ord) = h.device() {
+                            grim_backend_rocm::RocmDevice::shared(*ord).synchronize();
+                        }
+                        if let Ok(b) = r.copy_to_host() {
+                            let dir = std::env::var("GRIM_ROW_DUMP_DIR").unwrap_or_default();
+                            let _ = std::fs::write(format!("{dir}/e{i:02}_s{seq_len}_p{pos:06}.bin"), &b);
+                        }
+                    }
+                }
+            }
             if h.device() != &block.device {
                 let tp0 = if ttft_prof {
                     Some(std::time::Instant::now())
@@ -5521,7 +5623,7 @@ impl CausalLm for Qwen35 {
             // verify window, plus whether the rowwise head ran, so a row-0
             // argmax flip can be attributed to the norm, the head kernel, or
             // the accept logic. Raw bytes so max|diff| and exact f32 are kept.
-            if (seq_len == 1 || seq_len == 2) && std::env::var_os("GRIM_HEAD_PROBE").is_some() {
+            if seq_len <= 3 && std::env::var_os("GRIM_HEAD_PROBE").is_some() {
                 if let Ok(dir) = std::env::var("GRIM_STATE_HASH_DIR") {
                     if !dir.is_empty() {
                         let pos = positions_vec.first().copied().unwrap_or(0) as usize;
@@ -6253,7 +6355,10 @@ fn kda_probe_host_post(ssm_state: &[f32], seq_len: usize) {
 /// op OFF (`=0`) to measure its contribution. `op` is one of:
 /// `alpha`, `out_proj`, `attn_out`, `attn_qkv`, `conv`, `scan`.
 fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
-    if seq_len != 2 {
+    // The rowwise paths are per-row loops, so they are valid for any window
+    // width; the gate used to be pinned to exactly 2 rows, which silently
+    // disabled every per-op exact switch at M=3 (measured: MTP depth 2).
+    if !(2..=3).contains(&seq_len) {
         return false;
     }
     let master = matches!(
@@ -6471,11 +6576,20 @@ fn gated_delta_net_forward_d2d(
     let x_normed_t = crate::decode_graph::hadamard_transform_tensor(x_normed, blk.layer_idx, "kda.attn_qkv")
         .unwrap_or_else(|_| x_normed.clone());
 
+    // The M-row qkv projection sums in a different order than the M=1 GEMV
+    // (measured at layer 2 row 2: 0.0258 abs / 5e-3 rel against 3 sequential
+    // steps while alpha/beta/z were exact). Run it per row when the rowwise
+    // path is on - the same `attn_qkv` op the graph already rows.
+    let qkv_base = if rowwise_op_enabled("attn_qkv", seq_len) {
+        linear_rowwise_into_2d(&dev, qkv_lin, &x_normed_t, seq_len, conv_dim)?
+    } else {
+        qkv_lin.forward(&x_normed_t)?
+    };
     let qkv = apply_loop_lora_if(
         pass_loras,
         grim_loops::LoopLoraTarget::GdnInQkv,
         &x_normed_t,
-        qkv_lin.forward(&x_normed_t)?,
+        qkv_base,
     )?;
     if qkv.device() != x_normed.device() {
         d2d_decline!("kda: attn_qkv projection landed on a different device than its input");
@@ -6520,7 +6634,14 @@ fn gated_delta_net_forward_d2d(
     // `q_dim.max(value_dim)` because the same tensor serves both layer types;
     // the op reads the leading `value_dim` elements, which is the same slice
     // the host path reaches through `z_stride`.
-    let z = gate_lin.forward(&x_normed_t)?;
+    // Same M-row reduction difference as qkv: measured 0.0307 abs (3.5e-3 rel)
+    // at layer 5 row 0 against 3 sequential steps. Per row when rowwise is on.
+    let z = if rowwise_op_enabled("attn_gate", seq_len) {
+        let z_dim = gate_lin.weight().shape().dim(0)?;
+        linear_rowwise_into_2d(&dev, gate_lin, &x_normed_t, seq_len, z_dim)?
+    } else {
+        gate_lin.forward(&x_normed_t)?
+    };
 
     // EAGER-PROBE: layer-0 KDA intermediates for the graph-vs-eager diff
     // (gated like the state dump in the model forward loop).
@@ -6546,7 +6667,8 @@ fn gated_delta_net_forward_d2d(
             ] {
                 if let Ok(r) = grim_backend_rocm::device::util::as_rocm(t.storage().as_ref()) {
                     if let Ok(b) = r.copy_to_host() {
-                        let fname = format!("{dir}/{tag}_s{seq_len}_n{dump_seq:03}.bin");
+                        let cur_pos = cache.current_pos;
+                        let fname = format!("{dir}/{tag}_s{seq_len}_p{cur_pos:06}_n{dump_seq:03}.bin");
                         let _ = std::fs::write(&fname, &b);
                     }
                 }
@@ -7226,7 +7348,7 @@ fn gated_delta_net_forward_d2d(
     };
 
     // Post-step decode dumps (device, synchronized): ssm state, ring, branch.
-    if seq_len == 1 || seq_len == 2 {
+    if seq_len <= 3 {
         static PROBED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let probe_on = std::env::var("GRIM_KDA_STEP_PROBE").as_deref() == Ok("1")
             && blk.layer_idx == kda_probe_prefill_layer();
@@ -7236,10 +7358,14 @@ fn gated_delta_net_forward_d2d(
             None
         } else if seq_len == 1 {
             let n = PROBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n > 1 {
+            if n > 2 {
                 None
             } else {
-                Some(if n == 0 { "dec" } else { "dec2" })
+                Some(match n {
+                    0 => "dec",
+                    1 => "dec2",
+                    _ => "dec3",
+                })
             }
         } else {
             Some("win")
@@ -8099,8 +8225,11 @@ fn attention_layer_d2d(
     // path already defaults to rowwise for batch 2 for the same reason. Cost
     // measured as noise (75.6 vs 76 ms of window attention).
     // GRIM_KDA_ROWWISE_ATTN=0 restores the single batched launch.
-    let rowwise_attn = seq_len == 2
-        && format == grim_backend_rocm::KvArenaFormat::Q8_1
+    let rowwise_attn = (2..=3).contains(&seq_len)
+        && matches!(
+            format,
+            grim_backend_rocm::KvArenaFormat::Q8_1 | grim_backend_rocm::KvArenaFormat::K8V4
+        )
         && !matches!(
             std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
             Ok("0" | "false" | "off")
@@ -8124,21 +8253,38 @@ fn attention_layer_d2d(
                 q_rope.provenance().clone(),
                 q_rope.device().clone(),
             );
-            // Row0 attends [0, pos]; row1 attends [0, pos+1] (row0 K/V already
-            // written by the batched append). Row0's kv_len excludes row1's slot.
-            let kv_t = if t == 0 { kv0 } else { total_kv };
-            let a = crate::shared_attention::fused_or_scalar_attention_q81_arena_device(
-                row_t.storage().as_ref(),
-                k_arena.as_ref(),
-                v_arena.as_ref(),
-                kv_t,
-                blk.num_heads,
-                blk.num_kv_heads,
-                blk.head_dim,
-                1,
-                None,
-                &device,
-            )?;
+            // Row t attends [0, pos+t]: the batched append above already wrote
+            // every row's K/V, so each row must exclude the slots after it.
+            // `if t == 0 { kv0 } else { total_kv }` was written for M=2, where
+            // row 1's bound IS the total; at M=3 row 1 attended row 2's slot.
+            let kv_t = evict.live_rows(cache.current_pos + 1 + t);
+            let a = match format {
+                grim_backend_rocm::KvArenaFormat::K8V4 => {
+                    crate::shared_attention::fused_or_scalar_attention_k8v4_arena_device(
+                        row_t.storage().as_ref(),
+                        k_arena.as_ref(),
+                        v_arena.as_ref(),
+                        kv_t,
+                        blk.num_heads,
+                        blk.num_kv_heads,
+                        blk.head_dim,
+                        1,
+                        &device,
+                    )?
+                }
+                _ => crate::shared_attention::fused_or_scalar_attention_q81_arena_device(
+                    row_t.storage().as_ref(),
+                    k_arena.as_ref(),
+                    v_arena.as_ref(),
+                    kv_t,
+                    blk.num_heads,
+                    blk.num_kv_heads,
+                    blk.head_dim,
+                    1,
+                    None,
+                    &device,
+                )?,
+            };
             dev.copy_slice_range(out.as_ref(), t * q_dim, a.storage().as_ref(), 0, q_dim)?;
             launches += 1;
         }
@@ -8414,7 +8560,7 @@ fn attention_layer_d2d(
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(3);
-        if blk.layer_idx == want && (seq_len == 1 || seq_len == 2) {
+        if blk.layer_idx == want && seq_len <= 3 {
             // Decode-call index: the prefill call is not counted (seq_len>1),
             // so this equals the harness's decode step number (1-based).
             // seq_len==2 (verify window) dumps with a win_ tag so its rows can
@@ -8445,6 +8591,25 @@ fn attention_layer_d2d(
                     }
                 }
             };
+            // KV arena prefix (first 64 KiB, same range as the graph's
+            // GRIM_M2_ARENA_DUMP) so KV-history drift can be told from an
+            // attention-kernel difference.
+            if std::env::var_os("GRIM_M2_ARENA_DUMP").is_some() {
+                for (name, st) in [("k", k_arena.as_ref()), ("v", v_arena.as_ref())] {
+                    if let Ok(r) = grim_backend_rocm::device::util::as_rocm(st) {
+                        if let Device::Rocm(ord) = device {
+                            grim_backend_rocm::RocmDevice::shared(ord).synchronize();
+                        }
+                        if let Ok(b) = r.copy_to_host() {
+                            let n = (64 * 1024).min(b.len());
+                            let _ = std::fs::write(
+                                format!("{}/grim_kv_p{first_pos:06}_{name}.bin", dir.to_string_lossy()),
+                                &b[..n],
+                            );
+                        }
+                    }
+                }
+            }
             dump("q_rope", &q_rope);
             dump("k_rope", &k_rope);
             dump("k_prenorm", &k_prenorm);

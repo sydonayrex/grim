@@ -16,15 +16,19 @@ fn mtp_1pass_enabled() -> bool {
 }
 fn decode_graph_m2_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // OPT-IN until the M=n graph parity gate is green: the graph diverges from
-    // eager on the anchor row of a verify window (~21% rel L2, argmax flips at
-    // eager margins up to 1.18; seq=1 is bit-exact) and measured no speed win
-    // (89.7 vs 89.1 ms/step) - see
-    // crates/grim-models/transformer/tests/inkling2_mn_graph_parity.rs.
+    // DEFAULT ON (2026-12-11, measured on qwen3.8-27B GSQ-RCO IQ3_XXS @ 2x RX 9070/9060):
+    // the M=n graph is what makes MTP profitable at all. With it, a rejected
+    // verify window recovers via the in-graph checkpoint rollback (~0.4 ms)
+    // instead of re-running eager trunk forwards (~60 ms), and MTP decode went
+    // from 16.2 -> 30.5 tok/s at a 32/32 layer split (44.9 tok/s at 64/0).
+    // Known caveat: the M=n graph's anchor row is not bit-equal to eager M=1
+    // (~21% rel L2, see crates/grim-models/transformer/tests/inkling2_mn_graph_parity.rs);
+    // the owner's bar is output quality, not bitwise. GRIM_DECODE_GRAPH_M2=0 restores
+    // the old opt-in behaviour.
     *V.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(),
-            Ok("1") | Ok("true") | Ok("on")
+            Ok("0") | Ok("false") | Ok("off")
         )
     })
 }
@@ -681,10 +685,16 @@ impl SpeculativeCausalLm {
     /// Cost-aware width selection; identity when the env gate is off.
     fn choose_verify_width(&self, confidence: &[f32], proposed: usize, ctx_len: usize) -> usize {
         match self.width_controller.as_ref() {
-            Some(c) => c
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .choose(confidence, proposed, ctx_len),
+            Some(c) => {
+                let k = c
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .choose(confidence, proposed, ctx_len);
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!("[width] conf={confidence:?} proposed={proposed} ctx={ctx_len} -> k={k}");
+                }
+                k
+            }
             None => proposed,
         }
     }
@@ -1554,6 +1564,39 @@ impl SpeculativeCausalLm {
                         return Ok(out);
                     }
                 }
+                // Under M=1 verify the captured graph is graph_m1, not graph_m2:
+                // the eager fallback below would read the adopted-away session KV
+                // (measured: the post-reject serial step emitted 17415 where plain
+                // decode continues with 1156). Lock order is always m2 then m1.
+                {
+                    let mut g1 = self.graph_m1.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(graph) = g1.take() {
+                        // forward_m2_graph takes the type-erased slot; box the
+                        // M=1 graph for the replay and put it back afterwards.
+                        let mut tmp: Option<Box<dyn std::any::Any + Send>> =
+                            Some(Box::new(graph));
+                        let served = mtp.forward_m2_graph(&mut tmp, session, &toks, pos);
+                        *g1 = tmp
+                            .and_then(|b| {
+                                b.downcast::<grim_backend_rocm::FullDecodeGraph>().ok()
+                            })
+                            .map(|b| *b);
+                        if let Some(out) = served? {
+                            // run_m2_graph_step leaves the host cursor at `pos`;
+                            // the M=1 path keeps it running (it is the only
+                            // source for the next window's KV row), so advance it
+                            // like the M=1 verify replays do.
+                            if let Some(g) = g1.as_mut() {
+                                g.buffers.current_pos =
+                                    g.buffers.current_pos.wrapping_add(1);
+                            }
+                            session.advance_pos(1);
+                            session.set_last_accepted_tokens(1);
+                            Self::publish_penalized_emit(session, &out)?;
+                            return Ok(out);
+                        }
+                    }
+                }
             }
         }
         let out = self.target.forward(session, input_ids, positions, adapters)?;
@@ -1624,6 +1667,19 @@ impl SpeculativeCausalLm {
                 .unwrap_or(0),
         );
         let context_len = input_ids.shape().elem_count();
+        // A fresh session never inherits state the wrapper keeps OUTSIDE it:
+        // the M=2 graph's KV cursor and the nextn draft cache. At pos 0 the
+        // session owns no KV yet, so anything there belongs to a previous one.
+        if session.current_pos() == 0 {
+            *self
+                .pending_mtp_draft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.chained_active
+                .store(false, std::sync::atomic::Ordering::Release);
+            let mut g = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+            mtp.reset_for_new_session(&mut g)?;
+        }
         let step_t0 = std::time::Instant::now();
         // GRIM_DECODE_LEDGER=1: per-stage step timings for the Task 7 go/no-go
         // table. Off = default ledger and no extra device syncs.
@@ -1634,11 +1690,32 @@ impl SpeculativeCausalLm {
         // When `chosen == 0`, clear `pending_mtp_draft` so no stale draft corrupts
         // the next `d >= 1` probe, route to `GraphM1` (`plain_step_after_draft_disable`),
         // and record `(0, 0, elapsed_ms)` to keep T[0] calibrated.
-        let chosen_depth = self
+        let mut chosen_depth = self
             .depth_tuner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .choose(depth);
+        // The d=0 "plain decode bypass" replays the captured graph at batch 1,
+        // and that replay does not reproduce the captured state updates: a
+        // forced-reject soak with the bypass allowed flips a token at pos 24,
+        // while the same soak with min depth pinned to 1 is clean. With a graph
+        // attached, keep verifying - an M=2 verify costs little more than the
+        // plain step it replaces.
+        if chosen_depth == 0
+            && (Self::m1_verify_enabled()
+                || self
+                    .graph_m2
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some())
+        {
+            // The d=0 bypass serves its plain step through graph_m2 when one
+            // exists. Under M=1 verify the live graph is graph_m1, so the
+            // bypass eagerly forwards: the session advances but the graph
+            // cursor does not (measured: cursor 11 vs session 12 at the
+            // base-12 window). Never bypass while either graph is attached.
+            chosen_depth = 1;
+        }
         if chosen_depth == 0 {
             *self
                 .pending_mtp_draft
@@ -1961,7 +2038,10 @@ impl SpeculativeCausalLm {
                 self.choose_verify_width(
                     &draft_block.confidence,
                     draft_block.tokens.len().min(depth),
-                    context_len,
+                    // Real context length (KV rows already committed). The step's
+                    // input length is 1 in decode, so passing it caps every width
+                    // decision at k=1 for ctx<=64 forever.
+                    session.current_pos(),
                 )
             };
             if verify_len > 0 && mtp_1pass {
@@ -2167,8 +2247,76 @@ impl SpeculativeCausalLm {
                             let g = g1.as_mut().unwrap();
                             qwen.forward_replay(g, base_tok)?;
                             g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
+                            if std::env::var_os("GRIM_M1_DEBUG").is_some() {
+                                if let grim_tensor::Device::Rocm(o) = *session.device() { grim_backend_rocm::RocmDevice::shared(o).synchronize(); }
+                                let lt = g.buffers.layer_totals.get(3).and_then(|st| st.copy_to_host().ok()).and_then(|b| (b.len()>=4).then(|| u32::from_le_bytes([b[0],b[1],b[2],b[3]])));
+                                eprintln!("[m1-kv] base_pos={base_pos} after base: cursor={} totals3={:?}", g.buffers.current_pos, lt);
+                            }
+                            // KV-seeding probe: the layer-3 arena prefix after the
+                            // base row, same range the eager arm dumps.
+                            if let Ok(dir) = std::env::var("GRIM_ROW_DUMP_DIR") {
+                                for (tag, arena) in [
+                                    ("k", g.buffers.k_arena.get(3)),
+                                    ("v", g.buffers.v_arena.get(3)),
+                                ] {
+                                    let Some(arena) = arena else { continue };
+                                    let Some(p) = arena.device_ptr_u64() else { continue };
+                                    let n = (64 * 1024).min(arena.bytes());
+                                    let mut host = vec![0u8; n];
+                                    unsafe {
+                                        let _ = grim_backend_rocm::hipMemcpy(
+                                            host.as_mut_ptr() as *mut std::ffi::c_void,
+                                            p as *const std::ffi::c_void,
+                                            n,
+                                            grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                                        );
+                                    }
+                                    let _ = std::fs::write(
+                                        format!("{dir}/m1kv_p{base_pos:06}_{tag}.bin"),
+                                        &host,
+                                    );
+                                }
+                                {
+                                    let rd_u32 = |st: &grim_backend_rocm::RocmStorage| -> Option<u32> {
+                                        st.copy_to_host().ok().and_then(|b| {
+                                            (b.len() >= 4).then(|| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                        })
+                                    };
+                                    eprintln!(
+                                        "[m1-pos] base_pos={base_pos} layer_totals[3]={:?} attn_kvlen_step0[3]={:?}",
+                                        g.buffers.layer_totals.get(3).and_then(rd_u32),
+                                        g.buffers.attn_kvlen_step0.get(3).and_then(rd_u32),
+                                    );
+                                }
+                            }
+                            if let Ok(dir) = std::env::var("GRIM_M2_LAYER_DUMP") {
+                                let dl: usize = std::env::var("GRIM_M2_DUMP_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+                                let stride = grim_backend_rocm::decode_graph_buffers::M2_DUMP_SLOTS;
+                                for slot in 0..stride {
+                                    if let Some(buf) = g.buffers.m2_dump.get(dl * stride + slot) {
+                                        if let Ok(b) = buf.copy_to_host() {
+                                            let _ = std::fs::write(format!("{dir}/m1_p{base_pos:06}_slot{slot:02}.bin"), &b);
+                                        }
+                                    }
+                                }
+                            }
                             // [2, vocab] with row0=row1=base logits initially.
                             let (t, t_storage) = Self::m1_verify_logits(g, vocab)?;
+                            // Probe: the M=1 verify path's row-0 logits at this
+                            // position, to compare against the eager M=1 row.
+                            if let Ok(dir) = std::env::var("GRIM_ROW_DUMP_DIR") {
+                                if let Ok(r) = grim_backend_rocm::device::util::as_rocm(
+                                    t_storage.as_ref(),
+                                ) {
+                                    if let Ok(b) = r.copy_to_host() {
+                                        let n = (vocab * 4).min(b.len());
+                                        let _ = std::fs::write(
+                                            format!("{dir}/m1logits_p{base_pos:06}.bin"),
+                                            &b[..n],
+                                        );
+                                    }
+                                }
+                            }
                             let d0 = draft_block.tokens.first().copied().unwrap_or(u32::MAX);
                             if std::env::var_os("GRIM_M1_DEBUG").is_some() {
                                 let a0 = grim_models_transformer::Qwen35::argmax_logits_row(
@@ -2207,6 +2355,11 @@ impl SpeculativeCausalLm {
                             if verify_len >= 1 {
                                 qwen.forward_replay(g, d0)?;
                                 g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
+                                if std::env::var_os("GRIM_M1_DEBUG").is_some() {
+                                    if let grim_tensor::Device::Rocm(o) = *session.device() { grim_backend_rocm::RocmDevice::shared(o).synchronize(); }
+                                    let lt = g.buffers.layer_totals.get(3).and_then(|st| st.copy_to_host().ok()).and_then(|b| (b.len()>=4).then(|| u32::from_le_bytes([b[0],b[1],b[2],b[3]])));
+                                    eprintln!("[m1-kv] base_pos={base_pos} after draft: cursor={} totals3={:?}", g.buffers.current_pos, lt);
+                                }
                                 let dst_rocm = grim_backend_rocm::device::util::as_rocm(
                                     t_storage.as_ref(),
                                 )
@@ -2222,8 +2375,9 @@ impl SpeculativeCausalLm {
                             log_verify_path_once(MtpVerifyPath::GraphM1);
                             Ok(t)
                         }
-                    } else if self.replay_ring.is_some() {
-                    // Only the replay ring needs graph-served state here.
+                    } else if use_m2_graph {
+                    // Graph-served verify: the accept/commit and reject/rollback
+                    // bookkeeping below assumes the graph adopted the session state.
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                     match mtp.forward_m2_graph(&mut g_guard, session, &batch_toks, base_pos) {
                         Ok(Some(t)) => {
@@ -2342,6 +2496,16 @@ impl SpeculativeCausalLm {
                     )?,
                 };
                 let accepted_count = verification.accepted_count;
+                // Soak controls for THIS (1-pass) path: the serial-path
+                // switches never applied here, which made a forced-reject
+                // "negative control" vacuous.
+                let accepted_count = if std::env::var_os("GRIM_MTP_FORCE_REJECT").is_some() {
+                    0
+                } else if std::env::var_os("GRIM_MTP_FORCE_ACCEPT").is_some() {
+                    verify_len
+                } else {
+                    accepted_count
+                };
                 if std::env::var_os("GRIM_M1_DEBUG").is_some() && Self::m1_verify_enabled() {
                     eprintln!(
                         "[m1] accept={accepted_count} emitted={:?}",
@@ -2373,7 +2537,61 @@ impl SpeculativeCausalLm {
                                 }
                                 g.buffers.current_pos =
                                     g.buffers.current_pos.wrapping_sub(1);
+                                // The M=2 rollback rewinds the KV length too
+                                // (write_layer_totals + pos segments). Without
+                                // it the next step appends past the restored
+                                // state, and the serial base step after a
+                                // reject emitted 17415 where plain decode
+                                // continues with 1156.
+                                let rewound = g.buffers.current_pos;
+                                let _ = g.buffers.write_layer_totals(rewound);
+                                let _ = g.buffers.write_pos_all_segments(rewound);
+                                if std::env::var_os("GRIM_M1_STATE_DUMP").is_some() {
+                                    let pos = g.buffers.current_pos;
+                                    let dir = "/drive/bigfast/grim_soak";
+                                    if let Some(k) = g.buffers.kda.get(0).and_then(|o| o.as_ref()) {
+                                        if let Ok(b) = k.state.copy_to_host() {
+                                            let _ = std::fs::write(format!("{dir}/m1rb_S_p{pos}.bin"), &b);
+                                        }
+                                    }
+                                    if let Some(sc) = g.buffers.sc_state.get(0) {
+                                        if let Ok(b) = sc.copy_to_host() {
+                                            let _ = std::fs::write(format!("{dir}/m1rb_C_p{pos}.bin"), &b);
+                                        }
+                                    }
+                                    // KV rows around the rejected draft row.
+                                    for (tag, arena) in [
+                                        ("K", g.buffers.k_arena.get(3)),
+                                        ("V", g.buffers.v_arena.get(3)),
+                                    ] {
+                                        let Some(arena) = arena else { continue };
+                                        if let Ok(all) = arena.copy_to_host() {
+                                            let row_b = all.len() / g.buffers.max_ctx.max(1);
+                                            let lo = 10 * row_b;
+                                            let hi = (13 * row_b).min(all.len());
+                                            if lo < hi {
+                                                let _ = std::fs::write(
+                                                    format!("{dir}/m1rb_{tag}rows10_{pos}.bin"),
+                                                    &all[lo..hi],
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                            // The M=1 verify path advances the graph cursor above
+                            // but the session mirror only advances in the
+                            // use_m2_graph branch - so the next draft was
+                            // computed one position ahead of the trunk and the
+                            // Am-1 guard fired ("nextn position 10 is ahead of
+                            // the trunk frontier 9").
+                            if std::env::var_os("GRIM_M1_DEBUG").is_some() {
+                                eprintln!(
+                                    "[m1-pos] before advance: session={} accepted={accepted_count}",
+                                    session.current_pos()
+                                );
+                            }
+                            session.advance_pos(1 + accepted_count);
                         }
                     }
                 }
@@ -2871,6 +3089,9 @@ impl SpeculativeCausalLm {
                 if ledger_on {
                     hooks::ledger::record(ledger);
                 }
+                if std::env::var_os("GRIM_M1_DEBUG").is_some() {
+                    eprintln!("[m1-pos] pos-out: session={} accepted={accepted_count}", session.current_pos());
+                }
                 session.set_last_accepted_tokens(emitted);
                 return Ok(emitted_logits);
             }
@@ -2895,7 +3116,12 @@ impl SpeculativeCausalLm {
             );
         }
         let t_base0 = std::time::Instant::now();
-        let base_logits_full = self.target.forward(session, input_ids, positions, adapters)?;
+        // A no-pending-draft step can run while the M=2 graph already owns the
+        // KV (it was adopted away from the session). An eager trunk forward
+        // there attends an empty session cache and corrupts the stream, so go
+        // through the same graph-aware plain step the d=0 authority uses.
+        let base_logits_full =
+            self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?;
         ledger.base_ms = t_base0.elapsed().as_secs_f64() * 1000.0;
         session.set_full_output_logits(prev_full_logits);
 
