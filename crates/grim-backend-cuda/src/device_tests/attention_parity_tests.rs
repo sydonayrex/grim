@@ -3,7 +3,7 @@ use super::common::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grim_tensor::dtype::DType;
+    use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
     use grim_tensor::{AttentionOps, CoreTensorOps, MemoryOps, RopeConfig, Shape};
 
     /// Deterministic pseudo-random f32 values in [-0.5, 0.5).
@@ -584,6 +584,478 @@ mod tests {
                 &got,
                 &want,
                 2e-5,
+            );
+        }
+    }
+
+    // ── Quantized-KV attention parity (CP-10) ────────────────────────────
+
+    fn u8_dtype() -> DType {
+        DType {
+            arith: ArithType::U8,
+            storage: DTypeStorage::Native,
+        }
+    }
+
+    /// Symmetric per-(row, kv_head) quantizer for a packed code width, plus an
+    /// independent decode of the bytes it wrote. Returns
+    /// (packed bytes, per-(row, head) scales, dequantized values).
+    fn quant_pack_rows(
+        x: &[f32],
+        rows: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        bits: u32,
+    ) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+        let level = ((1u32 << (bits - 1)) - 1) as f32; // 127 / 7 / 1
+        let per_byte = (8 / bits) as usize;
+        let bias = match bits {
+            8 => 128i32,
+            4 => 7,
+            2 => 1,
+            _ => unreachable!("packed width must be 8, 4 or 2"),
+        };
+        let n = x.len();
+        assert_eq!(n, rows * kv_heads * head_dim);
+
+        let mut scales = vec![0.0f32; rows * kv_heads];
+        let mut stored = vec![0i32; n];
+        for r in 0..rows {
+            for kh in 0..kv_heads {
+                let base = (r * kv_heads + kh) * head_dim;
+                let amax = x[base..base + head_dim]
+                    .iter()
+                    .fold(0.0f32, |m, v| m.max(v.abs()));
+                let scale = if amax > 0.0 { amax / level } else { 1.0 };
+                scales[r * kv_heads + kh] = scale;
+                for d in 0..head_dim {
+                    let qv = (x[base + d] / scale).round().clamp(-level, level) as i32;
+                    stored[base + d] = qv + bias;
+                }
+            }
+        }
+
+        let mut bytes = vec![0u8; n / per_byte];
+        for (i, &c) in stored.iter().enumerate() {
+            bytes[i / per_byte] |= (c as u8) << ((i % per_byte) * bits as usize);
+        }
+
+        // Decode from the written bytes, not from the intermediate codes.
+        let mut deq = vec![0.0f32; n];
+        for r in 0..rows {
+            for kh in 0..kv_heads {
+                let sc = scales[r * kv_heads + kh];
+                let base = (r * kv_heads + kh) * head_dim;
+                for d in 0..head_dim {
+                    let i = base + d;
+                    let raw = ((bytes[i / per_byte] as u32) >> ((i % per_byte) * bits as usize))
+                        & ((1u32 << bits) - 1);
+                    let centered = raw as f32 - bias as f32;
+                    let val = match bits {
+                        8 => centered / 127.0,
+                        4 => centered / 7.0,
+                        _ => centered,
+                    };
+                    deq[i] = val * sc;
+                }
+            }
+        }
+        (bytes, scales, deq)
+    }
+
+    /// Naive GQA attention in f64 over host-dequantized K/V. `abs_step` is
+    /// how the absolute query position advances per query row (1 for the
+    /// dense-prefill contract, 0 for the paged decode contract).
+    #[allow(clippy::too_many_arguments)]
+    fn naive_attention(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        steps: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        kv_len: usize,
+        cache_offset: usize,
+        abs_step: usize,
+        window: Option<usize>,
+    ) -> Vec<f32> {
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let group = heads / kv_heads;
+        let mut out = vec![0.0f32; steps * heads * head_dim];
+        for t in 0..steps {
+            let abs_i = cache_offset + t * abs_step;
+            let hi = (abs_i + 1).min(kv_len);
+            let lo = match window {
+                None => 0,
+                Some(w) => abs_i.saturating_sub(w.saturating_sub(1)),
+            };
+            for h in 0..heads {
+                let kvh = h / group;
+                let mut scores = Vec::new();
+                for j in lo..hi {
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += q[(t * heads + h) * head_dim + d] as f64
+                            * k[(j * kv_heads + kvh) * head_dim + d] as f64;
+                    }
+                    scores.push(dot * scale);
+                }
+                if scores.is_empty() {
+                    continue; // kernel leaves the row zero for an empty range
+                }
+                let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                for d in 0..head_dim {
+                    let mut acc = 0.0f64;
+                    for (idx, j) in (lo..hi).enumerate() {
+                        acc += exps[idx] / sum * v[(j * kv_heads + kvh) * head_dim + d] as f64;
+                    }
+                    out[(t * heads + h) * head_dim + d] = acc as f32;
+                }
+            }
+        }
+        out
+    }
+
+    /// GQA (4 query heads over 2 KV heads) in two geometries: a 3-token query
+    /// against a warm cache (the causal mask is non-trivial), and a decode
+    /// step with a sliding window (where the window lower bound is exact).
+    fn check_packed_kv_variant(
+        dev: &crate::device::cuda_device::CudaDevice,
+        variant: &str,
+        k_bits: u32,
+        v_bits: u32,
+    ) {
+        for (steps, kv_len, cache_offset, window) in [
+            (3usize, 17usize, 9u32, None),
+            (1usize, 13usize, 11u32, Some(5usize)),
+        ] {
+            let (heads, kv_heads, head_dim) = (4usize, 2usize, 64usize);
+
+            let q = pseudo_random(steps * heads * head_dim, 0x11);
+            let k = pseudo_random(kv_len * kv_heads * head_dim, 0x12);
+            let v = pseudo_random(kv_len * kv_heads * head_dim, 0x13);
+            let (k_bytes, k_scales, k_deq) =
+                quant_pack_rows(&k, kv_len, kv_heads, head_dim, k_bits);
+            let (v_bytes, v_scales, v_deq) =
+                quant_pack_rows(&v, kv_len, kv_heads, head_dim, v_bits);
+
+            let q_s = dev
+                .from_cpu(&q, &Shape::new(vec![steps, heads, head_dim]), DType::F32)
+                .unwrap();
+            let k_s = dev
+                .from_cpu_bytes(
+                    &k_bytes,
+                    &Shape::new(vec![kv_len, kv_heads, head_dim]),
+                    u8_dtype(),
+                )
+                .unwrap();
+            let ks_s = dev
+                .from_cpu(&k_scales, &Shape::new(vec![kv_len, kv_heads]), DType::F32)
+                .unwrap();
+            let v_s = dev
+                .from_cpu_bytes(
+                    &v_bytes,
+                    &Shape::new(vec![kv_len, kv_heads, head_dim]),
+                    u8_dtype(),
+                )
+                .unwrap();
+            let vs_s = dev
+                .from_cpu(&v_scales, &Shape::new(vec![kv_len, kv_heads]), DType::F32)
+                .unwrap();
+            let out_shape = Shape::new(vec![steps, heads * head_dim]);
+
+            let args = (
+                q_s.as_ref(),
+                k_s.as_ref(),
+                ks_s.as_ref(),
+                v_s.as_ref(),
+                vs_s.as_ref(),
+                kv_heads,
+                kv_len,
+                cache_offset,
+                window,
+                &out_shape,
+            );
+            let (out, _h) = match variant {
+                "i8" => dev.qkv_attention_i8(
+                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9,
+                ),
+                "i4" => dev.qkv_attention_i4(
+                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9,
+                ),
+                "i2v4" => dev.qkv_attention_i2v4(
+                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9,
+                ),
+                other => panic!("unknown packed variant {other}"),
+            }
+            .unwrap();
+            let got = out.to_cpu_vec_f32().unwrap();
+            let want = naive_attention(
+                &q,
+                &k_deq,
+                &v_deq,
+                steps,
+                heads,
+                kv_heads,
+                head_dim,
+                kv_len,
+                cache_offset as usize,
+                1,
+                window,
+            );
+            assert_close(
+                &format!("qkv_attention_{variant} steps={steps} window={window:?}"),
+                &got,
+                &want,
+                1e-4,
+            );
+        }
+    }
+
+    #[test]
+    fn test_cuda_qkv_attention_i8_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        check_packed_kv_variant(&dev, "i8", 8, 8);
+    }
+
+    #[test]
+    fn test_cuda_qkv_attention_i4_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        check_packed_kv_variant(&dev, "i4", 4, 4);
+    }
+
+    #[test]
+    fn test_cuda_qkv_attention_i2v4_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        check_packed_kv_variant(&dev, "i2v4", 2, 4);
+    }
+
+    /// WhiteCrow arena: the KV is quantized with `grim_quant::quant_whitecrow`
+    /// and the reference dequantizes the same bytes with
+    /// `grim_quant::dequant_whitecrow` before naive attention.
+    #[test]
+    fn test_cuda_qkv_attention_whitecrow_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (steps, heads, kv_heads, head_dim, kv_len) =
+            (3usize, 4usize, 2usize, 128usize, 13usize);
+        let cache_offset = 7u32;
+
+        let q = pseudo_random(steps * heads * head_dim, 0x21);
+        let k = pseudo_random(kv_len * kv_heads * head_dim, 0x22);
+        let v = pseudo_random(kv_len * kv_heads * head_dim, 0x23);
+        let k_bytes = grim_quant::quant_whitecrow(&k).unwrap();
+        let k_deq = grim_quant::dequant_whitecrow(&k_bytes, k.len()).unwrap();
+        let v_bytes = grim_quant::quant_whitecrow(&v).unwrap();
+        let v_deq = grim_quant::dequant_whitecrow(&v_bytes, v.len()).unwrap();
+
+        let q_s = dev
+            .from_cpu(&q, &Shape::new(vec![steps, heads, head_dim]), DType::F32)
+            .unwrap();
+        let blocks_per_head = head_dim / 128;
+        let k_s = dev
+            .from_cpu_bytes(
+                &k_bytes,
+                &Shape::new(vec![kv_len, kv_heads, blocks_per_head * 67]),
+                u8_dtype(),
+            )
+            .unwrap();
+        let v_s = dev
+            .from_cpu_bytes(
+                &v_bytes,
+                &Shape::new(vec![kv_len, kv_heads, blocks_per_head * 67]),
+                u8_dtype(),
+            )
+            .unwrap();
+        let out_shape = Shape::new(vec![steps, heads, head_dim]);
+        // (WhiteCrow requires the 3-D spelling: its arena byte axis cannot
+        // yield head_dim.)
+
+        let (out, _h) = dev
+            .qkv_attention_whitecrow(
+                q_s.as_ref(),
+                k_s.as_ref(),
+                v_s.as_ref(),
+                kv_heads,
+                kv_len,
+                cache_offset,
+                None,
+                &out_shape,
+            )
+            .unwrap();
+        let got = out.to_cpu_vec_f32().unwrap();
+        let want = naive_attention(
+            &q,
+            &k_deq,
+            &v_deq,
+            steps,
+            heads,
+            kv_heads,
+            head_dim,
+            kv_len,
+            cache_offset as usize,
+            1,
+            None,
+        );
+        assert_close("qkv_attention_whitecrow", &got, &want, 1e-4);
+    }
+
+    /// Paged quantized KV: a permuted block table makes the page indirection
+    /// observable, and each format is checked against the host dequant of the
+    /// same arena bytes (grim_quant where it has a decoder).
+    #[test]
+    fn test_cuda_qkv_attention_paged_quant_parity() {
+        use grim_tensor::PagedKvQuantFormat;
+
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (batch, heads, kv_heads, head_dim) = (2usize, 4usize, 2usize, 64usize);
+        let (page_size, max_blocks) = (4usize, 5usize);
+        let kv_seq_len = 18usize;
+        let cache_offset = 12u32;
+        let arena_rows = max_blocks * page_size;
+        let kv_dim = kv_heads * head_dim;
+
+        // Non-identity page map: logical page p lives in physical block
+        // block_of_page[p], so a kernel that ignored the table reads wrong rows.
+        let block_of_page = [3usize, 0, 4, 2, 1];
+        let phys_row = |p: usize| block_of_page[p / page_size] * page_size + (p % page_size);
+
+        let q = pseudo_random(batch * heads * head_dim, 0x31);
+        let k_arena = pseudo_random(arena_rows * kv_dim, 0x32);
+        let v_arena = pseudo_random(arena_rows * kv_dim, 0x33);
+
+        // Block table: (block_id, page_size) u32 pairs, one row per batch.
+        let mut table: Vec<u32> = Vec::new();
+        for _ in 0..batch {
+            for p in 0..max_blocks {
+                table.push(block_of_page[p] as u32);
+                table.push(page_size as u32);
+            }
+        }
+        let table_bytes: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let table_s = dev
+            .from_cpu_bytes(
+                &table_bytes,
+                &Shape::new(vec![table.len()]),
+                DType {
+                    arith: ArithType::U32,
+                    storage: DTypeStorage::Native,
+                },
+            )
+            .unwrap();
+        let q_s = dev
+            .from_cpu(&q, &Shape::new(vec![batch, heads, head_dim]), DType::F32)
+            .unwrap();
+
+        let cases = [
+            ("int8", PagedKvQuantFormat::Int8, 0.05f32),
+            ("fp8_e4m3", PagedKvQuantFormat::Fp8E4M3, 1.0),
+            ("whitecrow", PagedKvQuantFormat::WhiteCrow, 1.0),
+        ];
+        for (label, fmt, scale) in cases {
+            let (k_codes, k_deq, v_codes, v_deq) = match fmt {
+                PagedKvQuantFormat::Int8 => {
+                    let kc: Vec<u8> = k_arena
+                        .iter()
+                        .map(|&x| ((x / scale).round().clamp(-128.0, 127.0) as i32 as i8) as u8)
+                        .collect();
+                    let kd: Vec<f32> = kc.iter().map(|&c| (c as i8) as f32 * scale).collect();
+                    let vc: Vec<u8> = v_arena
+                        .iter()
+                        .map(|&x| ((x / scale).round().clamp(-128.0, 127.0) as i32 as i8) as u8)
+                        .collect();
+                    let vd: Vec<f32> = vc.iter().map(|&c| (c as i8) as f32 * scale).collect();
+                    (kc, kd, vc, vd)
+                }
+                PagedKvQuantFormat::Fp8E4M3 => {
+                    let kc: Vec<u8> = k_arena
+                        .iter()
+                        .map(|&x| grim_quant::f32_to_fp8_e4m3(x))
+                        .collect();
+                    let kd: Vec<f32> = kc.iter().map(|&c| grim_quant::fp8_e4m3_to_f32(c)).collect();
+                    let vc: Vec<u8> = v_arena
+                        .iter()
+                        .map(|&x| grim_quant::f32_to_fp8_e4m3(x))
+                        .collect();
+                    let vd: Vec<f32> = vc.iter().map(|&c| grim_quant::fp8_e4m3_to_f32(c)).collect();
+                    (kc, kd, vc, vd)
+                }
+                PagedKvQuantFormat::WhiteCrow => {
+                    let kc = grim_quant::quant_whitecrow(&k_arena).unwrap();
+                    let kd = grim_quant::dequant_whitecrow(&kc, k_arena.len()).unwrap();
+                    let vc = grim_quant::quant_whitecrow(&v_arena).unwrap();
+                    let vd = grim_quant::dequant_whitecrow(&vc, v_arena.len()).unwrap();
+                    (kc, kd, vc, vd)
+                }
+                other => panic!("no host oracle for {other:?}"),
+            };
+
+            let k_s = dev
+                .from_cpu_bytes(&k_codes, &Shape::new(vec![k_codes.len()]), u8_dtype())
+                .unwrap();
+            let v_s = dev
+                .from_cpu_bytes(&v_codes, &Shape::new(vec![v_codes.len()]), u8_dtype())
+                .unwrap();
+            let out_shape = Shape::new(vec![batch, heads, head_dim]);
+            let (out, _h) = dev
+                .qkv_attention_paged_quant(
+                    q_s.as_ref(),
+                    table_s.as_ref(),
+                    k_s.as_ref(),
+                    v_s.as_ref(),
+                    kv_heads,
+                    max_blocks,
+                    page_size,
+                    kv_seq_len,
+                    cache_offset,
+                    &out_shape,
+                    fmt,
+                    scale,
+                    scale,
+                )
+                .unwrap();
+            let got = out.to_cpu_vec_f32().unwrap();
+
+            // Logical row j reads physical row phys_row(j) of the arena.
+            let mut k_log = vec![0.0f32; kv_seq_len * kv_dim];
+            let mut v_log = vec![0.0f32; kv_seq_len * kv_dim];
+            for j in 0..kv_seq_len {
+                let src = phys_row(j) * kv_dim;
+                k_log[j * kv_dim..(j + 1) * kv_dim].copy_from_slice(&k_deq[src..src + kv_dim]);
+                v_log[j * kv_dim..(j + 1) * kv_dim].copy_from_slice(&v_deq[src..src + kv_dim]);
+            }
+            // Paged decode: every batch row is a query at the same absolute
+            // position (abs_step = 0).
+            let want = naive_attention(
+                &q,
+                &k_log,
+                &v_log,
+                batch,
+                heads,
+                kv_heads,
+                head_dim,
+                kv_seq_len,
+                cache_offset as usize,
+                0,
+                None,
+            );
+            assert_close(
+                &format!("qkv_attention_paged_quant({label})"),
+                &got,
+                &want,
+                1e-4,
             );
         }
     }

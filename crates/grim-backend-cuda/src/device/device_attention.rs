@@ -198,6 +198,172 @@ impl CudaDevice {
         });
         Ok((Box::new(out_storage), compute_handle))
     }
+
+    /// Shared geometry for the dense-arena quantized-KV attention variants:
+    /// resolves `[seq_len, num_heads, head_dim]` from the two accepted
+    /// out_shape spellings and validates the GQA / head-dim contract.
+    fn quantized_attention_geometry(
+        label: &str,
+        k_codes_shape: &Shape,
+        num_kv_heads: usize,
+        out_shape: &Shape,
+    ) -> Result<(usize, usize, usize)> {
+        let dims = out_shape.dims();
+        let (seq_len, num_heads, head_dim) = if dims.len() == 3 {
+            (dims[0], dims[1], dims[2])
+        } else if dims.len() == 2 {
+            // The flat spelling recovers head_dim from the K arena (its last
+            // axis is head_dim in 3-D, or num_kv_heads*head_dim in 2-D) -
+            // never from the query width, which under GQA is wider.
+            let k_dims = k_codes_shape.dims();
+            let head_dim = match k_dims.len() {
+                3 => k_dims[2],
+                2 if num_kv_heads > 0 => k_dims[1] / num_kv_heads,
+                _ => {
+                    return Err(Error::Shape(format!(
+                        "{label}: cannot derive head_dim from the K codes arena"
+                    )));
+                }
+            };
+            if head_dim == 0 || dims[1] % head_dim != 0 {
+                return Err(Error::Shape(format!(
+                    "{label}: out width {} is not a whole number of head_dim {head_dim}",
+                    dims[1]
+                )));
+            }
+            (dims[0], dims[1] / head_dim, head_dim)
+        } else {
+            return Err(Error::Shape(format!(
+                "{label}: out_shape must be [seq, heads, dim] or [seq, heads*dim], got {dims:?}"
+            )));
+        };
+        if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(format!(
+                "{label}: num_heads ({num_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(Error::Shape(format!(
+                "{label}: head_dim {head_dim} not in 1..=256"
+            )));
+        }
+        Ok((seq_len, num_heads, head_dim))
+    }
+
+    /// Downcasts a U8 arena argument and returns its device pointer.
+    fn u8_dev_ptr(name: &str, storage: &dyn BackendStorage) -> Result<*mut c_void> {
+        let st = storage
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend(format!("{name} is not CudaStorage")))?;
+        if st.dtype.arith != ArithType::U8 {
+            return Err(Error::DTypeMismatch(format!(
+                "{name}: expected U8 arena, got {:?}",
+                st.dtype
+            )));
+        }
+        Self::dev_ptr_or_err(name, st)
+    }
+
+    /// Downcasts an f32 argument, checks its dtype and returns its device pointer.
+    fn f32_dev_ptr(name: &str, storage: &dyn BackendStorage) -> Result<*mut c_void> {
+        let st = storage
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend(format!("{name} is not CudaStorage")))?;
+        Self::ensure_f32_input(name, st)?;
+        Self::dev_ptr_or_err(name, st)
+    }
+
+    /// Launches one of the packed-width dense KV readers (i8 / i4 / i2v4).
+    /// Returns the flat `[seq_len, num_heads*head_dim]` f32 output.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_packed_kv_attention(
+        &self,
+        label: &str,
+        kid: KernelId,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+        k_bits: i32,
+        v_bits: i32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let (seq_len, num_heads, head_dim) =
+            Self::quantized_attention_geometry(label, k_codes.shape(), num_kv_heads, out_shape)?;
+
+        for (side, bits) in [("k", k_bits), ("v", v_bits)] {
+            let elems_per_byte = (8 / bits) as usize;
+            if (num_kv_heads * head_dim) % elems_per_byte != 0 {
+                return Err(Error::Shape(format!(
+                    "{label}: {side} arena row width {} is not a whole number of \
+                     {elems_per_byte}-element packed bytes",
+                    num_kv_heads * head_dim
+                )));
+            }
+        }
+
+        let mut q_ptr = Self::f32_dev_ptr(&format!("{label} q"), q)?;
+        let mut k_ptr = Self::u8_dev_ptr(&format!("{label} k_codes"), k_codes)?;
+        let mut ks_ptr = Self::f32_dev_ptr(&format!("{label} k_scales"), k_scales)?;
+        let mut v_ptr = Self::u8_dev_ptr(&format!("{label} v_codes"), v_codes)?;
+        let mut vs_ptr = Self::f32_dev_ptr(&format!("{label} v_scales"), v_scales)?;
+
+        let out_storage = CudaStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            DType::F32,
+            self.ordinal,
+        )?;
+        let mut out_ptr = Self::dev_ptr_or_err(&format!("{label} out"), &out_storage)?;
+
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let mut wlo = match window {
+            None => 0i32,
+            Some(w) => (cache_offset as usize).saturating_sub(w.saturating_sub(1)) as i32,
+        };
+        let mut kb = k_bits;
+        let mut vb = v_bits;
+
+        let mut args: [*mut c_void; 16] = [
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut ks_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut vs_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut nkv as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+            &mut sl as *mut i32 as *mut c_void,
+            &mut ksl as *mut i32 as *mut c_void,
+            &mut co as *mut i32 as *mut c_void,
+            &mut isd as *mut f32 as *mut c_void,
+            &mut wlo as *mut i32 as *mut c_void,
+            &mut kb as *mut i32 as *mut c_void,
+            &mut vb as *mut i32 as *mut c_void,
+        ];
+
+        let handle = self.launch_kernel_config(
+            kid,
+            (seq_len as u32, num_heads as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+        Ok((Box::new(out_storage), handle))
+    }
 }
 
 impl AttentionOps for CudaDevice {
@@ -365,6 +531,274 @@ impl AttentionOps for CudaDevice {
             Box::new(out_storage),
             Box::new(CudaHandle::ready(self.ordinal)),
         ))
+    }
+
+    fn qkv_attention_i8(
+        &self,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.launch_packed_kv_attention(
+            "qkv_attention_i8",
+            KernelId::QKV_ATTENTION_I8,
+            q,
+            k_codes,
+            k_scales,
+            v_codes,
+            v_scales,
+            num_kv_heads,
+            kv_seq_len,
+            cache_offset,
+            window,
+            out_shape,
+            8,
+            8,
+        )
+    }
+
+    fn qkv_attention_i4(
+        &self,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.launch_packed_kv_attention(
+            "qkv_attention_i4",
+            KernelId::QKV_ATTENTION_I4,
+            q,
+            k_codes,
+            k_scales,
+            v_codes,
+            v_scales,
+            num_kv_heads,
+            kv_seq_len,
+            cache_offset,
+            window,
+            out_shape,
+            4,
+            4,
+        )
+    }
+
+    fn qkv_attention_i2v4(
+        &self,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.launch_packed_kv_attention(
+            "qkv_attention_i2v4",
+            KernelId::QKV_ATTENTION_I2V4,
+            q,
+            k_codes,
+            k_scales,
+            v_codes,
+            v_scales,
+            num_kv_heads,
+            kv_seq_len,
+            cache_offset,
+            window,
+            out_shape,
+            2,
+            4,
+        )
+    }
+
+    fn qkv_attention_whitecrow(
+        &self,
+        q: &dyn BackendStorage,
+        k_arena: &dyn BackendStorage,
+        v_arena: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        if out_shape.dims().len() != 3 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_whitecrow: out_shape must be [seq, heads, dim] (the WhiteCrow \
+                 byte axis cannot yield head_dim), got {:?}",
+                out_shape.dims()
+            )));
+        }
+        let (seq_len, num_heads, head_dim) = Self::quantized_attention_geometry(
+            "qkv_attention_whitecrow",
+            k_arena.shape(),
+            num_kv_heads,
+            out_shape,
+        )?;
+        if head_dim % 128 != 0 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_whitecrow: head_dim {head_dim} must be a multiple of 128 \
+                 (WhiteCrow groups are 128 values)"
+            )));
+        }
+
+        let mut q_ptr = Self::f32_dev_ptr("qkv_attention_whitecrow q", q)?;
+        let mut k_ptr = Self::u8_dev_ptr("qkv_attention_whitecrow k_arena", k_arena)?;
+        let mut v_ptr = Self::u8_dev_ptr("qkv_attention_whitecrow v_arena", v_arena)?;
+        let out_storage = CudaStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            DType::F32,
+            self.ordinal,
+        )?;
+        let mut out_ptr = Self::dev_ptr_or_err("qkv_attention_whitecrow out", &out_storage)?;
+
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let mut wlo = match window {
+            None => 0i32,
+            Some(w) => (cache_offset as usize).saturating_sub(w.saturating_sub(1)) as i32,
+        };
+
+        let mut args: [*mut c_void; 12] = [
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut nkv as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+            &mut sl as *mut i32 as *mut c_void,
+            &mut ksl as *mut i32 as *mut c_void,
+            &mut co as *mut i32 as *mut c_void,
+            &mut isd as *mut f32 as *mut c_void,
+            &mut wlo as *mut i32 as *mut c_void,
+        ];
+
+        let handle = self.launch_kernel_config(
+            KernelId::QKV_ATTENTION_WHITECROW,
+            (seq_len as u32, num_heads as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+        Ok((Box::new(out_storage), handle))
+    }
+
+    fn qkv_attention_paged_quant(
+        &self,
+        q: &dyn BackendStorage,
+        block_tables: &dyn BackendStorage,
+        k_pages: &dyn BackendStorage,
+        v_pages: &dyn BackendStorage,
+        num_kv_heads: usize,
+        max_blocks: usize,
+        page_size: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        out_shape: &Shape,
+        quant_format: grim_tensor::PagedKvQuantFormat,
+        k_scale: f32,
+        v_scale: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let out_dims = out_shape.dims();
+        if out_dims.len() != 3 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged_quant: out_shape must be [batch, heads, head_dim], got \
+                 {out_dims:?}"
+            )));
+        }
+        let (batch, num_heads, head_dim) = (out_dims[0], out_dims[1], out_dims[2]);
+        if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged_quant: num_heads ({num_heads}) must be a positive multiple \
+                 of num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged_quant: head_dim {head_dim} not in 1..=256"
+            )));
+        }
+        if page_size == 0 || max_blocks == 0 {
+            return Err(Error::Shape(
+                "qkv_attention_paged_quant: page_size and max_blocks must be non-zero".into(),
+            ));
+        }
+
+        let mut q_ptr = Self::f32_dev_ptr("qkv_attention_paged_quant q", q)?;
+        let bt_s = block_tables
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("qkv_attention_paged_quant: block_tables is not CudaStorage".into())
+            })?;
+        let mut bt_ptr = Self::dev_ptr_or_err("qkv_attention_paged_quant block_tables", bt_s)?;
+        let mut k_ptr = Self::u8_dev_ptr("qkv_attention_paged_quant k_pages", k_pages)?;
+        let mut v_ptr = Self::u8_dev_ptr("qkv_attention_paged_quant v_pages", v_pages)?;
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let mut out_ptr = Self::dev_ptr_or_err("qkv_attention_paged_quant out", &out_storage)?;
+
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut mb = max_blocks as i32;
+        let mut ps = page_size as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let mut wlo = 0i32;
+        let mut fmt = quant_format as i32;
+        let mut ks = k_scale;
+        let mut vs = v_scale;
+
+        let mut args: [*mut c_void; 17] = [
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut bt_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut nkv as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+            &mut mb as *mut i32 as *mut c_void,
+            &mut ps as *mut i32 as *mut c_void,
+            &mut ksl as *mut i32 as *mut c_void,
+            &mut co as *mut i32 as *mut c_void,
+            &mut isd as *mut f32 as *mut c_void,
+            &mut wlo as *mut i32 as *mut c_void,
+            &mut fmt as *mut i32 as *mut c_void,
+            &mut ks as *mut f32 as *mut c_void,
+            &mut vs as *mut f32 as *mut c_void,
+        ];
+
+        let handle = self.launch_kernel_config(
+            KernelId::QKV_ATTENTION_PAGED_QUANT,
+            (batch as u32, num_heads as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+        Ok((Box::new(out_storage), handle))
     }
 
     fn tree_attention(
