@@ -725,8 +725,14 @@ impl RecurrentOps for CudaDevice {
         let mut out_ptr = Self::dev_ptr_or_err("short_conv1d out", &out)?;
 
         let dims = out_shape.dims();
-        let mut batch = dims[0] as i32;
         let mut channels = *dims.last().unwrap_or(&1) as i32;
+        // A 1-D out_shape [channels] means one token row: batch is the product
+        // of the leading dims, NOT dims[0] (which is the channel count there).
+        // Taking dims[0] as batch launched `channels * channels` threads whose
+        // in-place conv_state writes ran far past the state buffer and
+        // corrupted neighbouring allocations (the reference CPU impl treats
+        // the input as a single row).
+        let mut batch = (out_shape.elem_count() / channels.max(1) as usize) as i32;
         let mut k_size = (w_s.bytes() / (channels as usize * 4)) as i32;
         let total = (batch * channels) as usize;
 
