@@ -160,3 +160,12 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   `verify_decision_exactness`: uniforms distinct and in range, and the prefix truth table
   (None / [0] / [0,1] true; [2] / [0,3] false). Mutation proof: `.all` -> `.any` turns the
   prefix gate red. Not gated end-to-end: the refusal itself needs a tree-capable model.
+- **T3 DONE 2026-12-12.** Argmax contract unified on the FIRST index for ties and
+  NaN-never-selected: CPU default (`grim-tensor/src/backend.rs`), the ROCm
+  `grim_argmax_stage1`/`stage2` kernels (cross-thread combine now prefers the smaller index),
+  both pinning tests, and the Qwen4 device-argmax test. New
+  `tests/mtp_primitives_batch_invariance.rs`: sampler vs CPU vs GPU argmax on ties and NaN;
+  RMS norm rows {2,3,4,8} x row_len {128,256,5120} bitwise vs per-row; fused_add_rms_norm
+  rows {2,3,4} bitwise; softmax rows {2,3,4} bitwise. All green on gfx1201. Sensitivity: an
+  eps mutation on the multi-row RMS launch turned the gate red (2.3e-5), reverted green.
+  Note: `grim_argmax_fused_u64` keeps its own `>=` combine - it is not on the argmax path.
