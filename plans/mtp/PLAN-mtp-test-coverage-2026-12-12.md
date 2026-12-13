@@ -222,3 +222,13 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   this proxy (no logged row sits exactly at the bonus in this scenario), so the truncation
   logic itself is covered by the pure `mtp_pos_log_tests` gate, not by the proxy. A
   sharper real-model probe would need a scenario with a row exactly at the bonus.
+- **T5 sub-vocab slice DONE 2026-12-12.** `tests/mtp_subvocab_parity.rs` compares
+  `grim_dot4_q6k_q81_gemv_sub_v4` against the full Q6K dot4 GEMV on the same Q6K weights for
+  sub-vocab ranges 64/100/101 at m=1 and m=2. Contract finding: the kernel has NO sub-vocab
+  offset - it is the full GEMV called with `N = draft_vocab_n` (prefix `[0,N)`), as the one
+  production caller does (qwen35.rs:2728). NOT bitwise by contract (8 lanes cooperate per
+  super-block and butterfly-reduce, a different accumulation order): 25-34% of elements
+  differ by 1-2 ulp, max relative 1.94e-7. The gate asserts the standard forward-error
+  bound gamma_64*sum|term| against an f64 oracle built from the same q8_1 codes and the host
+  Q6_K decoder - measured ~1e-7*A, ~40x inside - and separately asserts the bitwise
+  N-prefix property of both kernels. Independent rerun reproduces the numbers exactly.
