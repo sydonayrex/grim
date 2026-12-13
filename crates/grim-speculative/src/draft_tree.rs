@@ -186,6 +186,26 @@ impl DraftTree {
                 Some(p) => p < i && self.nodes[p].depth + 1 == n.depth,
             })
     }
+
+    /// True when the path from the root to `leaf` is exactly `0, 1, .., len-1`.
+    ///
+    /// The tree commit keeps the first `emitted-1` BFS rows, which is only the
+    /// accepted path when that path is a BFS prefix.
+    pub fn path_is_bfs_prefix(&self, leaf: Option<usize>) -> bool {
+        let Some(mut node) = leaf else {
+            return true;
+        };
+        let mut path = Vec::new();
+        loop {
+            path.push(node);
+            match self.nodes[node].parent {
+                Some(p) => node = p,
+                None => break,
+            }
+        }
+        path.reverse();
+        path.iter().enumerate().all(|(i, &n)| n == i)
+    }
 }
 
 /// Result of a greedy tree verification pass.
