@@ -134,6 +134,52 @@ impl HttpClient {
         }
     }
 
+    /// `resources/list`.
+    pub fn list_resources(&mut self) -> Result<Vec<types::McpResource>, McpError> {
+        let result = self.request("resources/list", serde_json::json!({}))?;
+        serde_json::from_value::<types::ResourcesListResult>(result)
+            .map(|r| r.resources)
+            .map_err(|e| McpError::Protocol(e.to_string()))
+    }
+
+    /// `resources/read`, text contents joined by newlines.
+    pub fn read_resource(&mut self, uri: &str) -> Result<String, McpError> {
+        let result = self.request("resources/read", serde_json::json!({"uri": uri}))?;
+        let parsed: types::ResourceReadResult =
+            serde_json::from_value(result).map_err(|e| McpError::Protocol(e.to_string()))?;
+        Ok(parsed
+            .contents
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// `prompts/list`.
+    pub fn list_prompts(&mut self) -> Result<Vec<types::McpPrompt>, McpError> {
+        let result = self.request("prompts/list", serde_json::json!({}))?;
+        serde_json::from_value::<types::PromptsListResult>(result)
+            .map(|r| r.prompts)
+            .map_err(|e| McpError::Protocol(e.to_string()))
+    }
+
+    /// `prompts/get`, returning `(role, text)` messages.
+    pub fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<Vec<(String, String)>, McpError> {
+        let result =
+            self.request("prompts/get", serde_json::json!({"name": name, "arguments": arguments}))?;
+        let parsed: types::PromptGetResult =
+            serde_json::from_value(result).map_err(|e| McpError::Protocol(e.to_string()))?;
+        Ok(parsed
+            .messages
+            .into_iter()
+            .map(|m| (m.role, m.content.text))
+            .collect())
+    }
+
     /// Release the session (best effort).
     pub fn shutdown(&mut self) {
         if let Some(sid) = self.session_id.take() {
@@ -413,6 +459,30 @@ mod tests {
         let mut c = HttpClient::new(&url, &BTreeMap::new(), Some(5_000)).unwrap();
         c.initialize().unwrap();
         assert!(c.list_tools().unwrap().is_empty());
+    }
+
+    #[test]
+    fn http_resources_list_over_sse() {
+        let init = json_result(
+            1,
+            serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"w","version":"1"}}),
+        );
+        let res = format!(
+            "event: message\ndata: {}\n\n",
+            json_result(2, serde_json::json!({"resources":[{"uri":"res://a","name":"A"}]}))
+        );
+        let (url, seen, _h) = fake_http_server(vec![
+            (200, "application/json", init),
+            (202, "application/json", String::new()),
+            (200, "text/event-stream", res),
+            (200, "application/json", String::new()), // DELETE
+        ]);
+        let mut c = HttpClient::new(&url, &BTreeMap::new(), Some(5_000)).unwrap();
+        c.initialize().unwrap();
+        assert_eq!(c.list_resources().unwrap()[0].uri, "res://a");
+        c.shutdown();
+        let reqs: Vec<SeenRequest> = seen.try_iter().collect();
+        assert!(reqs[2].body.contains("resources/list"));
     }
 
     #[test]
