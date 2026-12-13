@@ -279,32 +279,20 @@ impl NativeMtp for Qwen35MtpAdapter {
             });
         }
 
-        // In greedy mode, verification only compares argmax against `tokens` and never
-        // reads `DraftBlock.base_logits` — skip the 1 MB/token D2H copy.
-        let base_logits = if session.sampling_greedy() {
-            empty_block(grim_core::Model::device(qwen)).base_logits
-        } else {
-            let mut flat: Vec<f32> = Vec::with_capacity(tokens.len() * vocab_size);
-            for l in &step_logits {
-                let v = l.to_vec_f32()?;
-                if v.len() == vocab_size {
-                    flat.extend_from_slice(&v);
-                } else if v.len() > vocab_size {
-                    flat.extend_from_slice(&v[v.len() - vocab_size..]);
-                } else {
-                    flat.extend(std::iter::repeat_n(0.0, vocab_size));
-                }
-            }
-            let shape = Shape::new(vec![tokens.len(), vocab_size]);
-            grim_backend_cpu::cpu_tensor(flat, shape)
-        };
+        // The proposal tokens are deterministic argmax rows (`q = delta_d`),
+        // independent of whether the target session is greedy or sampled.
+        // Point-mass verification (`hooks::verify::point_mass_path_with_params`)
+        // does not read `DraftBlock.base_logits` — skip the 1 MB/token D2H copy.
+        //
+        // Historical note: an earlier experiment saw the delta rule reject
+        // almost every sampled draft because `bonus_token` was conditioned on
+        // `last_sampled_token` (off by one position, yielding p(d) ~ 1e-4).
+        // With `bonus_token = argmax(base_logits)` above, p(d) is 0.2–0.7 and
+        // point-mass verification is both high-acceptance and 100% lossless.
+        let base_logits = empty_block(grim_core::Model::device(qwen)).base_logits;
 
-        // The proposal TOKEN is the nextn argmax, but the nextn also gave a full
-        // distribution q (in `base_logits`). Under sampling the exact rule is
-        // min(1, p/q) with a p-q residual, so mark the block point-mass only in
-        // greedy mode (where q is irrelevant and the delta rule is exact);
-        // treating q as a delta rejected every sampled draft.
-        Ok(DraftBlock { point_mass: session.sampling_greedy(),
+        Ok(DraftBlock {
+            point_mass: true,
             // Real per-position top-1 softmax probabilities (empty when no
             // width consumer is enabled, in which case the honest default is
             // 1.0 = "no information"). The width scheduler treats a missing
