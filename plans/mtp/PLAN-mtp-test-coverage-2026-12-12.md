@@ -303,3 +303,11 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   rows == accepted+1 and pos advances by 1+accepted, and that the run completes (no fault).
   The probe's draft is rejected at every step, so the depth-3 window's REJECT path is
   covered; multi-row accept is not (same probe limitation as T4's stream gate).
+- **T5b depth-1 thinking harness DONE (investigation, ignored).**
+  `grim-engine/tests/mtp_depth1_thinking_repro.rs` runs the probe at GRIM_MTP_DEPTH=1 on a
+  ChatML thinking prompt for at most 64 steps and reports the repeated cycle. First run:
+  period-1 cycle (token 220 repeated) at step 2. INCONCLUSIVE as a thinking-specific
+  finding: the probe emits token 220 constantly at depth 2 as well, so the harness cannot
+  distinguish the documented thinking loop from general probe degeneracy. It asserts
+  nothing and always terminates; a fix would only be attempted if the cycle proved to be a
+  wrapper stop/accept defect.
