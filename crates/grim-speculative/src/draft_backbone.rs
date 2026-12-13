@@ -36,6 +36,13 @@ pub struct DraftBlock {
     pub base_logits: Tensor,
     /// Per-position acceptance probability estimate (one per token slot).
     pub confidence: Vec<f32>,
+    /// True when the drafter proposes a DETERMINISTIC token (argmax), i.e. the
+    /// proposal distribution is a point mass at `tokens[i]`. Verification must
+    /// then use `q = 1` at the draft token, not `softmax(base_logits)`: the
+    /// rejection-sampling identity is only lossless for the `q` the draft was
+    /// actually drawn from. Argmax MTP heads and argmax backbones set this;
+    /// samplers (n-gram/suffix, sampled drafters) leave it false.
+    pub point_mass: bool,
 }
 
 impl DraftBlock {

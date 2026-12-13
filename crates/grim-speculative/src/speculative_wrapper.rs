@@ -768,7 +768,7 @@ impl SpeculativeCausalLm {
     /// softmax loop otherwise (also the fallback on verifier error). The RNG
     /// is consumed by whichever arm runs; the caller passes a throwaway clone
     /// (session RNG state is unaffected either way).
-    fn verify_accepted_count(
+    pub(crate) fn verify_accepted_count(
         &self,
         target_logits: &Tensor,
         draft_logits: &Tensor,
@@ -776,6 +776,8 @@ impl SpeculativeCausalLm {
         vocab_size: usize,
         draft_tokens: &[u32],
         verify_len: usize,
+        // The drafter's proposal is a point mass at each draft token.
+        point_mass: bool,
         uniforms: &[f32],
         _rng: &mut grim_core::rng::SimpleRng,
         greedy: bool,
@@ -783,7 +785,10 @@ impl SpeculativeCausalLm {
         session: &dyn grim_core::session::SessionT,
         base_tok: u32,
     ) -> Result<VerificationOutcome> {
+        // The device verifier implements the sampled-q rule only; a point-mass
+        // proposal must take the CPU path until the kernel gains the mode.
         let gpu_ready = !greedy
+            && !point_mass
             && self.gpu_verifier.is_some()
             && matches!(target_logits.device(), Device::Rocm(_))
             && matches!(draft_logits.device(), Device::Rocm(_))
@@ -957,10 +962,24 @@ impl SpeculativeCausalLm {
             }
             let p = softmax_f32_row(row);
             let draft_row_start = i * vocab_size;
-            let q = draft_logits_cpu
-                .get(draft_row_start..draft_row_start + vocab_size)
-                .map(softmax_f32_row);
-            let q_tok = q.as_ref().and_then(|q| q.get(draft_tok).copied()).unwrap_or(0.0);
+            // A deterministic (argmax) drafter proposes a point mass: q(d) = 1.
+            // Using softmax(draft logits) here is only correct when the draft
+            // token was actually sampled from that distribution.
+            let q = if point_mass {
+                None
+            } else {
+                draft_logits_cpu
+                    .get(draft_row_start..draft_row_start + vocab_size)
+                    .map(softmax_f32_row)
+            };
+            let q_of = |v: usize| -> f32 {
+                if point_mass {
+                    if v == draft_tok { 1.0 } else { 0.0 }
+                } else {
+                    q.as_ref().and_then(|q| q.get(v).copied()).unwrap_or(0.0)
+                }
+            };
+            let q_tok = q_of(draft_tok);
             // Match the device kernel: q == 0 accepts, and the comparison is `<=`.
             let accept_prob = if q_tok > 0.0 {
                 (p[draft_tok] / q_tok).min(1.0)
@@ -979,17 +998,11 @@ impl SpeculativeCausalLm {
             let mut cum = 0.0f32;
             let mut sampled = 0usize;
             let residual_total: f32 = (0..vocab_size)
-                .map(|v| {
-                    let pv = p[v];
-                    let qv = q.as_ref().and_then(|q| q.get(v).copied()).unwrap_or(0.0);
-                    (pv - qv).max(0.0)
-                })
+                .map(|v| (p[v] - q_of(v)).max(0.0))
                 .sum();
             let threshold = bonus_uniform * residual_total;
             for v in 0..vocab_size {
-                let pv = p[v];
-                let qv = q.as_ref().and_then(|q| q.get(v).copied()).unwrap_or(0.0);
-                cum += (pv - qv).max(0.0);
+                cum += (p[v] - q_of(v)).max(0.0);
                 if cum >= threshold {
                     sampled = v;
                     break;
@@ -1218,6 +1231,7 @@ impl SpeculativeCausalLm {
                     vocab_size,
                     &scored.tokens[..verify_len],
                     verify_len,
+                    scored.point_mass,
                     &uniforms,
                     &mut rng,
                     session.sampling_greedy(),
@@ -1756,6 +1770,7 @@ impl SpeculativeCausalLm {
                 vocab_size,
                 &draft_tokens,
                 verify_len,
+                false,
                 &uniforms,
                 &mut rng,
                 greedy,
@@ -2134,6 +2149,7 @@ impl SpeculativeCausalLm {
                     vocab_size,
                     &draft_block.tokens[..verify_len],
                     verify_len,
+                    draft_block.point_mass,
                     &uniforms,
                     &mut rng,
                     greedy,
@@ -2687,6 +2703,7 @@ impl SpeculativeCausalLm {
             vocab_size,
             &draft_block.tokens[..verify_len],
             verify_len,
+            draft_block.point_mass,
             &uniforms,
             &mut rng,
             greedy,
@@ -3392,6 +3409,7 @@ mod tests {
                     Shape::new(vec![block_len, vocab]),
                 ),
                 confidence: vec![1.0; block_len],
+                point_mass: false,
             })
         }
         fn estimated_footprint_bytes(&self) -> usize {
@@ -3485,6 +3503,7 @@ mod tests {
                     Shape::new(vec![1, self.vocab]),
                 ),
                 confidence: Vec::new(),
+                point_mass: false,
             })
         }
 
@@ -3634,6 +3653,7 @@ mod tests {
                     vocab,
                     &[draft_tok],
                     1,
+                    false,
                     &uniforms,
                     &mut clone,
                     false,
@@ -3672,6 +3692,7 @@ mod tests {
                 vocab,
                 &[3],
                 1,
+                false,
                 &[0.0, 0.999],
                 &mut rng,
                 false,
@@ -3693,6 +3714,7 @@ mod tests {
                 vocab,
                 &[3],
                 1,
+                false,
                 &[0.999, 0.0],
                 &mut rng,
                 false,
@@ -3715,6 +3737,7 @@ mod tests {
             tokens: vec![2, 2],
             base_logits: grim_backend_cpu::cpu_tensor(logits.to_vec(), Shape::new(vec![2, 3])),
             confidence: vec![],
+            point_mass: false,
         };
         assert!(SpeculativeCausalLm::apply_tree_ranking(&mut block, 2, true));
         assert_eq!(block.tokens, vec![0, 1]);
@@ -3724,6 +3747,7 @@ mod tests {
             tokens: vec![2, 2],
             base_logits: grim_backend_cpu::cpu_tensor(logits.to_vec(), Shape::new(vec![2, 3])),
             confidence: vec![],
+            point_mass: false,
         };
         assert!(!SpeculativeCausalLm::apply_tree_ranking(&mut untouched, 2, false));
         assert_eq!(untouched.tokens, vec![2, 2]);

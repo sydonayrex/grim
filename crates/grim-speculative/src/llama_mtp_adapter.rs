@@ -89,6 +89,7 @@ impl NativeMtp for LlamaMtpAdapter {
                 tokens: vec![],
                 base_logits: empty_logits(),
                 confidence: vec![],
+                point_mass: false,
             });
         }
         let tokens = self.inner.predict_mtp_tokens_after_forward(session, base_logits)?;
@@ -98,6 +99,7 @@ impl NativeMtp for LlamaMtpAdapter {
                 tokens: vec![],
                 base_logits: empty_logits(),
                 confidence: vec![],
+                point_mass: false,
             });
         }
 
@@ -120,6 +122,7 @@ impl NativeMtp for LlamaMtpAdapter {
             tokens,
             base_logits: draft_logits,
             confidence: vec![1.0; self.mtp_depth()],
+            point_mass: false,
         })
     }
 }

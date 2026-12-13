@@ -318,5 +318,6 @@ fn make_block(tokens: Vec<u32>) -> DraftBlock {
         tokens,
         base_logits,
         confidence,
+        point_mass: false,
     }
 }

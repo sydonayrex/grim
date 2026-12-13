@@ -272,6 +272,7 @@ mod tests {
             tokens: vec![0u32; n],
             base_logits,
             confidence: conf,
+            point_mass: false,
         }
     }
 

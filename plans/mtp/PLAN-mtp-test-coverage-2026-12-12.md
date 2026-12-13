@@ -137,3 +137,18 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   and `--test k8v4_row_parity`
 - Regression: `scripts/check-mtp-semantic-gate.sh`; every gate shown failing
   under its mutation before tagging.
+
+## Implementation log
+
+- **T1 DONE 2026-12-12.** New in-crate gates `speculative_wrapper::verify_decision_exactness`
+  (module file `src/verify_decision_exactness.rs`): greedy accept chain (all / row 0 / mid /
+  tail), bonus row is row `verify_len`, residual uses `uniforms[verify_len]`, `q_tok == 0`
+  accepts, `residual_total == 0` falls back to token 0, and the point-mass marginal.
+  The point-mass gate was RED first (emitted marginal 0.400 vs target p(0) = 0.200), now
+  GREEN. Fix: `DraftBlock.point_mass` (true only on the Qwen35 MTP adapter's real drafts;
+  empty block and every other drafter keep false), the verify ratio and residual use
+  `q = 1` at the draft token when set, and the device verifier is bypassed for point-mass
+  (it has no such mode). Mutation proof: reading the bonus uniform from `uniforms[1]`
+  turns two gates red; reverted after. `cargo test -p grim-speculative`: 64 lib tests green;
+  the only failure is the pre-existing documented red
+  `speculative_e2e_integration::test_confidence_scheduler_dynamic_block_length_and_adaptation`.

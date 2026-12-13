@@ -203,6 +203,7 @@ impl NativeMtp for Qwen35MtpAdapter {
                 tokens: vec![],
                 base_logits: empty_block(grim_core::Model::device(qwen)).base_logits,
                 confidence: vec![],
+                point_mass: true,
             });
         }
 
@@ -238,6 +239,7 @@ impl NativeMtp for Qwen35MtpAdapter {
             },
             tokens,
             base_logits,
+            point_mass: true,
         })
     }
 
@@ -461,5 +463,6 @@ fn empty_block(device: &Device) -> DraftBlock {
             device.clone(),
         ),
         confidence: vec![],
+        point_mass: false,
     }
 }

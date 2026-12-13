@@ -131,6 +131,7 @@ impl DraftBackbone for TinyDraftBackbone {
             tokens,
             base_logits,
             confidence: conf,
+            point_mass: false,
         })
     }
 

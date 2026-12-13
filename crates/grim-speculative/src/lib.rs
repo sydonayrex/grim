@@ -58,3 +58,6 @@ pub use tiny_draft_backbone::TinyDraftBackbone;
 pub use uniform_markov_head::UniformMarkovHead;
 pub use verify_width::{WidthConfig, WidthController};
 pub use replay_state::ReplayRing;
+
+#[cfg(test)]
+mod verify_decision_exactness;
