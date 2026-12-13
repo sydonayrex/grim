@@ -17,10 +17,27 @@ using namespace rocwmma;
 #define QK_K 256
 
 // --- IQ2_XXS (66 bytes / 256 weights) ---
-__device__ __forceinline__ void dequant_iq_iq2xxs_chunk_fp16(
-    const unsigned char* block, int k_start, _Float16* out) {
-    for (int i = 0; i < 16; ++i) {
-        out[i] = (_Float16)dequant_iq2xxs(block, k_start + i);
+// Hoisted 8-weight group decode: reads d, aux32, grid64, and signs once per 8 weights
+// instead of 8x scalar calls to dequant_iq2xxs.
+__device__ __forceinline__ void dequant_iq_iq2xxs_group8_fp16(
+    const unsigned char* blk, int k_start8, _Float16* out) {
+    float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
+    const unsigned char* qs = blk + 2;
+    int ib32 = k_start8 >> 5;            // 0..7
+    int l = (k_start8 & 31) >> 3;        // 0..3
+    const unsigned char* aux8 = qs + 8 * ib32;
+    unsigned int aux32 = (unsigned int)aux8[4]
+                       | ((unsigned int)aux8[5] << 8)
+                       | ((unsigned int)aux8[6] << 16)
+                       | ((unsigned int)aux8[7] << 24);
+    float db = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
+    unsigned long long gv = IQ2XXS_GRID[aux8[l]];
+    unsigned int signs = KSIGNS_IQ2XS[(aux32 >> (7 * l)) & 127];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float g = (float)((gv >> (8 * j)) & 0xFF);
+        float sign = (signs & KMASK_IQ2XS[j]) ? -1.0f : 1.0f;
+        out[j] = (_Float16)(db * g * sign);
     }
 }
 
@@ -39,38 +56,48 @@ extern "C" __global__ void grim_wmma_fused_dequant_iq2xxs(
     const int row_base = tile_row * 16;
     const int col_base = tile_col * 16;
     const int n_blocks_per_row = K / QK_K;
-    _Float16 a_tile[16 * 16];
-    _Float16 b_tile[16 * 16];
+    const int lane = threadIdx.x;
+    __shared__ _Float16 a_tile[16 * 16];
+    __shared__ _Float16 b_tile[16 * 16];
+    // Each of the 32 lanes decodes one 8-weight group (16 cols x 2 halves = 32 groups).
+    const int b_col_local = lane >> 1;
+    const int b_k_half = (lane & 1) << 3;
+    const int b_col = col_base + b_col_local;
+    const unsigned char* b_row_ptr =
+        (b_col < N) ? (B_iq + (long long)b_col * n_blocks_per_row * 66) : nullptr;
     for (int k0 = 0; k0 < K; k0 += 16) {
-        for (int i = 0; i < 16; ++i) {
+        #pragma unroll
+        for (int idx = lane; idx < 256; idx += 32) {
+            int i = idx >> 4;
+            int j = idx & 15;
             int row = row_base + i;
-            for (int j = 0; j < 16; ++j) {
-                int kk = k0 + j;
-                a_tile[i * 16 + j] = (row < M && kk < K) ? (_Float16)A[row * K + kk] : (_Float16)0;
-            }
+            int kk = k0 + j;
+            a_tile[idx] = (row < M && kk < K) ? (_Float16)A[row * K + kk] : (_Float16)0;
         }
+        if (b_row_ptr != nullptr) {
+            int block_idx = k0 / QK_K;
+            int k_in_block = (k0 % QK_K) + b_k_half;
+            dequant_iq_iq2xxs_group8_fp16(
+                b_row_ptr + (long long)block_idx * 66,
+                k_in_block,
+                &b_tile[b_col_local * 16 + b_k_half]);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) b_tile[b_col_local * 16 + b_k_half + k] = (_Float16)0;
+        }
+        __builtin_amdgcn_wave_barrier();
         load_matrix_sync(frag_a, a_tile, 16);
-        for (int j = 0; j < 16; ++j) {
-            int col = col_base + j;
-            if (col < N) {
-                const unsigned char* row_ptr = B_iq + (long long)col * n_blocks_per_row * 66;
-                int block_idx = k0 / QK_K;
-                int k_in_block = k0 % QK_K;
-                dequant_iq_iq2xxs_chunk_fp16(row_ptr + (long long)block_idx * 66, k_in_block, &b_tile[j * 16]);
-            } else {
-                for (int k = 0; k < 16; ++k) b_tile[j * 16 + k] = (_Float16)0;
-            }
-        }
         load_matrix_sync(frag_b, b_tile, 16);
         mma_sync(frag_c, frag_a, frag_b, frag_c);
+        __builtin_amdgcn_wave_barrier();
     }
     float* c_tile_ptr = C + tile_row * 16 * N + tile_col * 16;
     __shared__ float c_tile_f32[16 * 16];
     store_matrix_sync(c_tile_f32, frag_c, 16, layout_t::mem_row_major);
     __builtin_amdgcn_wave_barrier();
-    for (int idx = threadIdx.x; idx < 256; idx += 32) {
-        int i = idx / 16;
-        int j = idx % 16;
+    for (int idx = lane; idx < 256; idx += 32) {
+        int i = idx >> 4;
+        int j = idx & 15;
         if (tile_row * 16 + i < M && tile_col * 16 + j < N) {
             c_tile_ptr[i * N + j] = c_tile_f32[idx];
         }
