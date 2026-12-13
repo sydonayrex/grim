@@ -54,9 +54,6 @@ pub mod markdown;
 /// Line-based diff for edit previews.
 pub mod diff;
 
-/// Persisted always-allow rules for tool approvals.
-pub mod permissions;
-
 /// Queue of user messages typed while the worker is generating.
 pub mod queue;
 
@@ -72,20 +69,8 @@ pub mod transcript;
 /// Agent task list panel for the sidebar.
 pub mod tasks;
 
-/// XDG base dirs for persisted TUI state.
-pub mod paths;
-
 /// Central session store: autosave, titles, listing.
 pub mod sessions;
-
-/// Context compaction planning (pure logic).
-pub mod compact;
-
-/// File-store checkpoints for agent edits.
-pub mod checkpoints;
-
-/// MCP (Model Context Protocol) client support.
-pub mod mcp;
 
 /// Keyboard-navigable selection menu.
 pub mod select_list;
@@ -96,17 +81,11 @@ pub mod layout;
 /// Toast notification system.
 pub mod toast;
 
-/// Coding tool definitions and sandboxed execution.
-pub mod tools;
-
 /// 16ms render-throttle scheduler.
 pub mod throttle;
 
 /// Generic bounded undo stack.
 pub mod undo_stack;
-
-/// Worker thread and channel protocol.
-pub mod worker;
 
 pub use commands::{CommandRegistry, CommandSpec, ParsedCommand};
 pub use composer::Composer;
@@ -126,7 +105,12 @@ pub use throttle::{MIN_FRAME_INTERVAL, RenderScheduler};
 pub use toast::{Toast, ToastVariant, render_toast};
 pub use transcript::{MessageNode, Role, Transcript};
 pub use undo_stack::UndoStack;
-pub use worker::{DiagnosticsSnapshot, TurnStats, WorkerCommand, WorkerEvent, WorkerParams};
+
+// The harness lives in grim-agent; these aliases keep the TUI's short module
+// paths readable.
+use grim_agent::{checkpoints, compact, mcp, permissions, runtime};
+pub use grim_agent::runtime::{AgentCommand, AgentConfig, AgentEvent, ToolDecision, TurnStats};
+pub use grim_agent::types::DiagnosticsSnapshot;
 
 /// Fraction of the context window that triggers auto-compaction.
 pub const COMPACT_THRESHOLD: f32 = 0.85;
@@ -134,7 +118,8 @@ pub const COMPACT_THRESHOLD: f32 = 0.85;
 pub const COMPACT_KEEP_TURNS: usize = 2;
 
 /// Re-export of the task list types for convenience.
-pub use tasks::{Task, TaskList, TaskStatus};
+pub use grim_agent::tools::TaskStatus;
+pub use tasks::{Task, TaskList};
 
 /// Slash commands parsed from the input line.
 #[derive(Debug, PartialEq)]
@@ -166,6 +151,8 @@ pub enum SlashCommand {
     Undo,
     /// List configured MCP servers and their status.
     Mcp,
+    /// List loaded memory files (AGENTS.md).
+    Memory,
     /// Select the inference backend (rocm, cuda, metal, cpu, auto).
     Backend(Option<String>),
     Exit,
@@ -218,6 +205,7 @@ pub fn parse_slash_command(input: &str) -> SlashCommand {
         "compact" => SlashCommand::Compact,
         "undo" => SlashCommand::Undo,
         "mcp" => SlashCommand::Mcp,
+        "memory" => SlashCommand::Memory,
         "plan" => SlashCommand::Plan(Some(after.trim().to_string())),
         "backend" if after.is_empty() => SlashCommand::Backend(None),
         "backend" => SlashCommand::Backend(Some(after.trim().to_string())),
@@ -306,7 +294,7 @@ pub struct App {
     pub registry: CommandRegistry,
     pub speed_history: SpeedHistory,
     pub snap: DiagnosticsSnapshot,
-    pub cmd_tx: Sender<WorkerCommand>,
+    pub cmd_tx: Sender<AgentCommand>,
     pub messages: Vec<grim_format::ChatMessage>,
     pub system_prompt: Option<String>,
     pub should_quit: bool,
@@ -338,12 +326,18 @@ pub struct App {
     pub skills: Vec<crate::tui::skills::Skill>,
     /// Name of the currently active skill (body injected into system prompt).
     pub active_skill_name: Option<String>,
+    /// The user's own system prompt (/system), kept across skill changes.
+    pub base_system_prompt: Option<String>,
+    /// Memory files injected into this session.
+    pub loaded_memory: Vec<grim_agent::memory::MemoryFile>,
     /// Project directory set by /project or /cd; defaults to current_dir.
     pub project_dir: PathBuf,
     /// Current thinking/reasoning effort level.
     pub thinking_level: grim_core::sampler::ThinkingLevel,
     /// Plan mode: mutating tools are blocked; the model presents a plan.
     pub plan_mode: bool,
+    /// A plan was presented and is waiting for Enter (implement) or Esc.
+    pub plan_ready: bool,
     /// Agent task list rendered in the sidebar.
     pub task_list: crate::tui::tasks::TaskList,
     /// Selected inference backend (rocm, cuda, metal, cpu). None = auto-detect.
@@ -377,10 +371,14 @@ pub struct App {
     pub checkpoints: checkpoints::CheckpointStore,
     /// MCP servers shared with the worker; routes `mcp_*` tool calls.
     pub mcp: mcp::manager::SharedMcp,
+    /// Monotonic turn id handed to each Generate.
+    pub turn_counter: u64,
+    /// The turn currently in flight (used for tool decisions).
+    pub current_turn_id: u64,
 }
 
 impl App {
-    pub fn new(cmd_tx: Sender<WorkerCommand>) -> Self {
+    pub fn new(cmd_tx: Sender<AgentCommand>) -> Self {
         let project_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         // Discover skills from the default skills directory.
         let skills = crate::tui::skills::default_skills_dir()
@@ -407,15 +405,18 @@ impl App {
             generation_complete_notified: false,
             pending_tool_call: None,
             pending_tool_diff: None,
-            tools: crate::tui::tools::coding_tools(),
+            tools: grim_agent::tools::coding_tools(),
             sandbox_root: project_dir.clone(),
             tool_approval_mode: false,
             frame_count: 0,
             skills,
             active_skill_name: None,
+            base_system_prompt: None,
+            loaded_memory: Vec::new(),
             project_dir: project_dir.clone(),
             thinking_level: grim_core::sampler::ThinkingLevel::Default,
             plan_mode: false,
+            plan_ready: false,
             task_list: crate::tui::tasks::TaskList::new(),
             backend: std::env::var("GRIM_BACKEND").ok(),
             was_at_bottom: true,
@@ -432,7 +433,16 @@ impl App {
             pending_compaction: None,
             checkpoints: checkpoints::CheckpointStore::open(&project_dir),
             mcp: std::sync::Arc::new(std::sync::Mutex::new(mcp::manager::McpManager::load())),
+            turn_counter: 0,
+            current_turn_id: 0,
         }
+    }
+
+    /// Assign the next turn id and remember it as current.
+    fn next_turn_id(&mut self) -> u64 {
+        self.turn_counter = self.turn_counter.saturating_add(1);
+        self.current_turn_id = self.turn_counter;
+        self.current_turn_id
     }
 
     /// Change the project (sandbox) directory and reopen its checkpoint store.
@@ -440,6 +450,33 @@ impl App {
         self.project_dir = dir;
         self.sandbox_root = self.project_dir.clone();
         self.checkpoints = checkpoints::CheckpointStore::open(&self.project_dir);
+        // The worker keeps its own sandbox root and checkpoint store.
+        let _ = self.cmd_tx.send(AgentCommand::SetSandboxRoot {
+            root: self.project_dir.clone(),
+        });
+        self.inject_memory();
+    }
+
+    /// Load the project's and user's AGENTS.md and inject them as system
+    /// context: full text into the model history, one line on screen.
+    pub fn inject_memory(&mut self) {
+        let files = grim_agent::memory::load_memory(&self.project_dir);
+        for f in &files {
+            self.messages.push(grim_format::ChatMessage {
+                role: "system".to_string(),
+                content: format!("[memory: {}]\n{}", f.source.display(), f.content),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            });
+            self.transcript.push_system(format!(
+                "memory loaded: {} ({} bytes{})",
+                f.source.display(),
+                f.content.len(),
+                if f.truncated { ", truncated" } else { "" }
+            ));
+        }
+        self.loaded_memory = files;
     }
 
     /// Show a toast notification, replacing any existing one.
@@ -506,7 +543,7 @@ impl App {
         self.compacting = true;
         self.transcript
             .push_system("context nearly full; compacting...".into());
-        let _ = self.cmd_tx.send(WorkerCommand::Compact { to_summarize });
+        let _ = self.cmd_tx.send(AgentCommand::Compact { to_summarize });
     }
 
     /// Auto-trigger compaction near the context limit.
@@ -521,9 +558,12 @@ impl App {
     }
 
     /// Apply a worker event to app state.
-    pub fn handle_event(&mut self, evt: WorkerEvent) {
+    pub fn handle_event(&mut self, evt: AgentEvent) {
         match evt {
-            WorkerEvent::Token { text } => {
+            AgentEvent::Thinking { text, .. } => {
+                self.transcript.append_thinking(&text);
+            }
+            AgentEvent::Token { text, .. } => {
                 // Auto-scroll lock: when at bottom keep pinned, otherwise queue pending.
                 let at_bottom = self.was_at_bottom || self.scroll_offset == 0;
                 self.transcript.append_token(&text);
@@ -537,7 +577,7 @@ impl App {
                     self.pending_new_lines = self.pending_new_lines.saturating_add(1);
                 }
             }
-            WorkerEvent::TurnComplete { stats } => {
+            AgentEvent::TurnComplete { stats, .. } => {
                 // Capture the final assistant segment into history so the next turn
                 // sees what the model said (and, across the loop, the tool exchanges).
                 self.close_stream_segment(None, None);
@@ -556,6 +596,14 @@ impl App {
                 );
                 self.transcript.finish_turn(summary);
                 self.generating = false;
+                // In plan mode the turn ending means a plan was presented:
+                // offer to implement it.
+                if self.plan_mode && stats.tokens_generated > 0 {
+                    self.plan_ready = true;
+                    self.transcript.push_system(
+                        "plan ready - Enter implements it, Esc stays in plan mode".into(),
+                    );
+                }
                 // Desktop notification on completion (once per turn).
                 if !self.generation_complete_notified {
                     self.generation_complete_notified = true;
@@ -580,7 +628,7 @@ impl App {
                     }
                 }
             }
-            WorkerEvent::CompactionDone { summary, .. } => {
+            AgentEvent::CompactionDone { summary, .. } => {
                 if let Some(plan) = self.pending_compaction.take() {
                     self.messages = compact::apply(&self.messages, &plan, &summary);
                 }
@@ -595,20 +643,23 @@ impl App {
                     }
                 }
             }
-            WorkerEvent::Diagnostics { snap } => {
+            AgentEvent::McpStatus { line } => {
+                self.transcript.push_system(format!("mcp: {line}"));
+            }
+            AgentEvent::Diagnostics { snap } => {
                 self.snap = snap;
             }
-            WorkerEvent::Error { message } => {
+            AgentEvent::Error { message } => {
                 self.transcript.push_error(message);
                 self.generating = false;
                 self.autosave_now();
             }
-            WorkerEvent::ModelLoadStarted { name } => {
+            AgentEvent::ModelLoadStarted { name } => {
                 self.snap.loading = true;
                 self.snap.model_name = Some(name.clone());
                 self.transcript.push_system(format!("loading {name}"));
             }
-            WorkerEvent::ModelLoadOk {
+            AgentEvent::ModelLoadOk {
                 name,
                 quant,
                 context_length: _,
@@ -622,15 +673,16 @@ impl App {
                     .push_system(format!("model loaded: {name} ({strategy})"));
                 self.messages.clear();
             }
-            WorkerEvent::ModelLoadFailed { name, error } => {
+            AgentEvent::ModelLoadFailed { name, error } => {
                 self.snap.loading = false;
                 self.transcript
                     .push_system(format!("model '{name}' failed to load: {error}"));
             }
-            WorkerEvent::ToolCall {
+            AgentEvent::ToolCall {
                 call_id,
                 name,
                 arguments,
+                ..
             } => {
                 // Close the current text segment so transcript and message
                 // history read: text → tool call → result → more text.
@@ -639,7 +691,7 @@ impl App {
                 let preview = crate::tui::diff::preview_edit(
                     &name,
                     &arguments,
-                    &crate::tui::tools::Sandbox::new(self.sandbox_root.clone()),
+                    &grim_agent::tools::Sandbox::new(self.sandbox_root.clone()),
                 );
                 self.transcript.push_tool_call_with_diff(
                     &name,
@@ -654,17 +706,25 @@ impl App {
                     "Tool: {name} — y: approve, a: always allow, n: deny"
                 )));
             }
-            WorkerEvent::ToolExec {
+            AgentEvent::ToolExec {
                 call_id,
                 name,
                 arguments,
                 output,
+                ..
             } => {
-                // A tool the worker auto-executed: mirror it into the
-                // transcript and the message history we own.
-                self.close_stream_segment(Some(&call_id), Some((&name, &arguments)));
-                self.transcript
-                    .push_tool_call_with_diff(&name, Some(&call_id), &arguments, None);
+                // The worker executed a tool. Approved calls were already
+                // recorded by the ToolCall arm; only auto-executed calls still
+                // need mirroring into the transcript and message history.
+                let already_shown = self.transcript.nodes.iter().any(|n| {
+                    n.role == Role::ToolCall
+                        && n.tool_call_id.as_deref() == Some(call_id.as_str())
+                });
+                if !already_shown {
+                    self.close_stream_segment(Some(&call_id), Some((&name, &arguments)));
+                    self.transcript
+                        .push_tool_call_with_diff(&name, Some(&call_id), &arguments, None);
+                }
                 self.transcript
                     .push_tool_result_for(output.clone(), Some(call_id.clone()));
                 self.messages.push(grim_format::ChatMessage {
@@ -675,7 +735,7 @@ impl App {
                     tool_calls: None,
                 });
             }
-            WorkerEvent::TaskSync { tasks } => {
+            AgentEvent::TaskSync { tasks } => {
                 let converted: Vec<Task> = tasks
                     .into_iter()
                     .map(|t| {
@@ -849,6 +909,28 @@ impl App {
             .map(|n| n.content.clone())
     }
 
+    /// True while the slash-command popup is showing (starts with `/`, no space yet).
+    fn command_popup_visible(&self) -> bool {
+        let text = self.composer.text();
+        text.starts_with('/') && !text.contains(' ')
+    }
+
+    /// Move the command-popup selection, clamped to the filtered list.
+    fn move_completion(&mut self, delta: isize) {
+        let n = self.palette_filtered_commands().len();
+        if n == 0 {
+            self.selected_completion = 0;
+            return;
+        }
+        let cur = self.selected_completion.min(n - 1) as isize;
+        self.selected_completion = (cur + delta).clamp(0, n as isize - 1) as usize;
+    }
+
+    /// Insert pasted text at the composer cursor.
+    pub fn handle_paste(&mut self, text: &str) {
+        self.composer.insert_text(text);
+    }
+
     fn handle_model_picker_key(&mut self, key: KeyEvent, selected: usize) {
         let models = grim_core::catalog::list_local_models();
         match key.code {
@@ -868,7 +950,7 @@ impl App {
             KeyCode::Enter => {
                 self.input_mode = InputMode::Chat;
                 if let Some(entry) = models.get(selected) {
-                    let _ = self.cmd_tx.send(WorkerCommand::LoadModel {
+                    let _ = self.cmd_tx.send(AgentCommand::LoadModel {
                         name: entry.name.clone(),
                     });
                 }
@@ -885,6 +967,25 @@ impl App {
         if self.tool_approval_mode {
             self.handle_tool_approval_key(key);
             return;
+        }
+
+        // A presented plan waits for a yes/no before normal input resumes.
+        if self.plan_ready {
+            match key.code {
+                KeyCode::Enter => {
+                    self.plan_ready = false;
+                    self.plan_mode = false;
+                    let _ = self.cmd_tx.send(AgentCommand::SetPlanMode { enabled: false });
+                    self.submit_chat("implement the plan above");
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.plan_ready = false;
+                    self.transcript.push_system("staying in plan mode".into());
+                    return;
+                }
+                _ => self.plan_ready = false,
+            }
         }
 
         let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -954,14 +1055,18 @@ impl App {
                 self.scroll_offset = 0;
             }
             KeyCode::Up => {
-                if self.composer.text().is_empty() && !self.task_list.is_empty() {
+                if self.command_popup_visible() {
+                    self.move_completion(-1);
+                } else if self.composer.text().is_empty() && !self.task_list.is_empty() {
                     self.task_list.move_up();
                 } else {
                     self.composer.move_cursor_up();
                 }
             }
             KeyCode::Down => {
-                if self.composer.text().is_empty() && !self.task_list.is_empty() {
+                if self.command_popup_visible() {
+                    self.move_completion(1);
+                } else if self.composer.text().is_empty() && !self.task_list.is_empty() {
                     self.task_list.move_down();
                 } else {
                     self.composer.move_cursor_down();
@@ -1085,7 +1190,9 @@ impl App {
                     self.transcript.push_user(trimmed.clone());
                     self.generating = true;
                     self.generation_complete_notified = false;
-                    let _ = self.cmd_tx.send(WorkerCommand::Generate {
+                    let turn_id = self.next_turn_id();
+                    let _ = self.cmd_tx.send(AgentCommand::Generate {
+                        turn_id,
                         messages: self.messages.clone(),
                     });
                 }
@@ -1134,7 +1241,7 @@ impl App {
                     ThinkingLevel::High => ThinkingLevel::Off,
                     ThinkingLevel::Custom(_) => ThinkingLevel::Default,
                 };
-                let _ = self.cmd_tx.send(WorkerCommand::SetThinking {
+                let _ = self.cmd_tx.send(AgentCommand::SetThinking {
                     level: self.thinking_level,
                 });
                 let level_label = thinking_level_label(&self.thinking_level);
@@ -1158,8 +1265,7 @@ impl App {
                 if let Some((start, prefix)) =
                     crate::tui::file_complete::extract_at_prefix(&text, cursor)
                 {
-                    let base =
-                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    let base = self.project_dir.clone();
                     let after_at = prefix.trim_start_matches('@');
                     let suggestions = crate::tui::file_complete::get_file_suggestions_ranked(
                         after_at,
@@ -1169,7 +1275,8 @@ impl App {
                     );
                     if !suggestions.is_empty() {
                         // Record frecency for the selected file.
-                        let selected = &suggestions[0];
+                        let selected = &suggestions
+                            [self.selected_completion.min(suggestions.len() - 1)];
                         self.frecency.record_open(&selected.value);
                         self.frecency.save();
                         crate::tui::file_complete::apply_file_completion(
@@ -1204,6 +1311,10 @@ impl App {
                         menu.set_filter(query);
                     }
                     if menu.filtered_len() > 0 {
+                        let sel = self.selected_completion.min(menu.filtered_len() - 1);
+                        for _ in 0..sel {
+                            menu.move_down();
+                        }
                         if let Some(item) = menu.selected() {
                             self.composer.set_text(&format!("/{} ", item.value));
                         }
@@ -1219,7 +1330,7 @@ impl App {
                     self.transcript
                         .push_system("cleared queued messages".into());
                 } else {
-                    let _ = self.cmd_tx.send(WorkerCommand::Cancel);
+                    let _ = self.cmd_tx.send(AgentCommand::Cancel);
                     // Immediate UI feedback: show cancelling state.
                     if self.generating {
                         self.transcript.push_system("cancelling...".into());
@@ -1540,11 +1651,11 @@ impl App {
         match crate::tui::skills::load_skill_body(skill) {
             Ok(body) => {
                 let body = body.trim().to_string();
-                // Build a system prompt that wraps the skill body.
-                let injected = if let Some(existing) = &self.system_prompt {
-                    format!("{existing}\n\n# Skill: {}\n{body}", skill.name)
-                } else {
-                    format!("# Skill: {}\n{}", skill.name, body)
+                // Build from the user's base prompt so activating a second
+                // skill replaces the first instead of stacking.
+                let injected = match &self.base_system_prompt {
+                    Some(base) => format!("{base}\n\n# Skill: {}\n{body}", skill.name),
+                    None => format!("# Skill: {}\n{body}", skill.name),
                 };
                 self.system_prompt = Some(injected.clone());
                 // Inject or replace the system message at the head of the conversation.
@@ -1732,10 +1843,10 @@ impl App {
                 }
             }
             SlashCommand::Model(Some(name)) => {
-                let _ = self.cmd_tx.send(WorkerCommand::LoadModel { name });
+                let _ = self.cmd_tx.send(AgentCommand::LoadModel { name });
             }
             SlashCommand::Temp(Some(val)) => {
-                let _ = self.cmd_tx.send(WorkerCommand::SetSamplingParams {
+                let _ = self.cmd_tx.send(AgentCommand::SetSamplingParams {
                     temperature: Some(val),
                     top_p: None,
                 });
@@ -1747,7 +1858,7 @@ impl App {
                     .push_error("invalid temperature: use /temp <float> (e.g. /temp 0.7)".into());
             }
             SlashCommand::TopP(Some(val)) => {
-                let _ = self.cmd_tx.send(WorkerCommand::SetSamplingParams {
+                let _ = self.cmd_tx.send(AgentCommand::SetSamplingParams {
                     temperature: None,
                     top_p: Some(val),
                 });
@@ -1761,7 +1872,7 @@ impl App {
             SlashCommand::Ctx(opt) => {
                 let _ = self
                     .cmd_tx
-                    .send(WorkerCommand::SetContextLimit { limit: opt });
+                    .send(AgentCommand::SetContextLimit { limit: opt });
                 match opt {
                     Some(n) => self.transcript.push_system(format!("ctx limit: {n}")),
                     None => self.transcript.push_system("ctx limit: auto".into()),
@@ -1769,6 +1880,7 @@ impl App {
             }
             SlashCommand::System(Some(prompt)) => {
                 self.system_prompt = Some(prompt.clone());
+                self.base_system_prompt = Some(prompt.clone());
                 // Prepend or replace system message at head of conversation
                 if let Some(first) = self.messages.first_mut() {
                     if first.role == "system" {
@@ -1816,6 +1928,9 @@ impl App {
                             let count = nodes.len();
                             self.transcript.nodes = nodes;
                             self.messages = chat_msgs;
+                            // Continue autosaving the loaded session instead
+                            // of starting a new file on the next prompt.
+                            self.session_path = Some(std::path::PathBuf::from(&path));
                             self.transcript
                                 .push_system(format!("loaded {count} message nodes from {path}"));
                         }
@@ -1870,13 +1985,30 @@ impl App {
             SlashCommand::Skill(Some(name)) => {
                 let name = name.trim();
                 if name.eq_ignore_ascii_case("off") || name.eq_ignore_ascii_case("clear") {
-                    // Deactivate the current skill.
+                    // Deactivate the current skill, restoring the user's own
+                    // system prompt instead of deleting it.
                     if self.active_skill_name.take().is_some() {
-                        // Remove the system message so the skill body is no longer injected.
-                        if let Some(pos) = self.messages.iter().position(|m| m.role == "system") {
-                            self.messages.remove(pos);
+                        self.system_prompt = self.base_system_prompt.clone();
+                        let pos = self.messages.iter().position(|m| m.role == "system");
+                        match (&self.base_system_prompt, pos) {
+                            (Some(base), Some(pos)) => {
+                                self.messages[pos].content = base.clone();
+                            }
+                            (Some(base), None) => self.messages.insert(
+                                0,
+                                grim_format::ChatMessage {
+                                    role: "system".to_string(),
+                                    content: base.clone(),
+                                    tool_calls: None,
+                                    tool_call_id: None,
+                                    name: None,
+                                },
+                            ),
+                            (None, Some(pos)) => {
+                                self.messages.remove(pos);
+                            }
+                            (None, None) => {}
                         }
-                        self.system_prompt = None;
                         self.transcript.push_system("skill deactivated".into());
                         self.show_toast(Toast::info("Skill deactivated"));
                     } else {
@@ -1945,7 +2077,7 @@ impl App {
                 use grim_core::sampler::ThinkingLevel;
                 let level = ThinkingLevel::parse(&level_str);
                 self.thinking_level = level;
-                let _ = self.cmd_tx.send(WorkerCommand::SetThinking { level });
+                let _ = self.cmd_tx.send(AgentCommand::SetThinking { level });
                 let label = thinking_level_label(&self.thinking_level);
                 self.transcript
                     .push_system(format!("thinking level: {label}"));
@@ -1982,7 +2114,7 @@ impl App {
                 self.plan_mode = enable;
                 let _ = self
                     .cmd_tx
-                    .send(WorkerCommand::SetPlanMode { enabled: enable });
+                    .send(AgentCommand::SetPlanMode { enabled: enable });
                 let state = if enable { "on" } else { "off" };
                 self.transcript.push_system(if enable {
                     "plan mode on — mutations blocked; the model will research and propose a plan"
@@ -2008,6 +2140,29 @@ impl App {
                     self.transcript.push_system("no checkpoints yet".into());
                 } else {
                     self.input_mode = InputMode::CheckpointPicker { selected: 0 };
+                }
+            }
+            SlashCommand::Memory => {
+                if self.loaded_memory.is_empty() {
+                    self.transcript.push_system(format!(
+                        "no memory files loaded (looked in {} and the grim config dir)",
+                        self.project_dir.display()
+                    ));
+                } else {
+                    let lines: Vec<String> = self
+                        .loaded_memory
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "  {} ({} bytes{})",
+                                f.source.display(),
+                                f.content.len(),
+                                if f.truncated { ", truncated" } else { "" }
+                            )
+                        })
+                        .collect();
+                    self.transcript
+                        .push_system(format!("memory files:\n{}", lines.join("\n")));
                 }
             }
             SlashCommand::Mcp => match self.mcp.lock() {
@@ -2068,7 +2223,9 @@ impl App {
                 });
                 self.transcript.push_user(trimmed.to_string());
                 self.generating = true;
-                let _ = self.cmd_tx.send(WorkerCommand::Generate {
+                let turn_id = self.next_turn_id();
+                let _ = self.cmd_tx.send(AgentCommand::Generate {
+                    turn_id,
                     messages: self.messages.clone(),
                 });
             }
@@ -2088,13 +2245,13 @@ impl App {
                     CtxOverride::Auto => {
                         let _ = self
                             .cmd_tx
-                            .send(WorkerCommand::SetContextLimit { limit: None });
+                            .send(AgentCommand::SetContextLimit { limit: None });
                         self.transcript.push_system("ctx limit: auto".into());
                     }
                     CtxOverride::Apply(n) => {
                         let _ = self
                             .cmd_tx
-                            .send(WorkerCommand::SetContextLimit { limit: Some(n) });
+                            .send(AgentCommand::SetContextLimit { limit: Some(n) });
                         self.transcript.push_system(format!("ctx limit: {n}"));
                     }
                     CtxOverride::Invalid => {
@@ -2117,40 +2274,18 @@ impl App {
         }
     }
 
-    /// Execute the pending tool call and forward the result to the worker.
-    fn approve_pending_tool(&mut self) {
+    /// Send the user's decision for the pending tool call. The worker
+    /// executes it and mirrors the result back as ToolExec.
+    fn approve_pending_tool(&mut self, decision: ToolDecision) {
         self.pending_tool_diff = None;
-        if let Some((call_id, name, arguments)) = self.pending_tool_call.take() {
-            let call = grim_format::ToolCallMsg {
-                id: call_id,
-                name: name.clone(),
-                arguments,
-            };
-            let result = crate::tui::tools::execute_tool_checked(
-                &call,
-                &crate::tui::tools::Sandbox::new(self.sandbox_root.clone()),
-                &self.checkpoints,
-                &self.mcp.clone(),
-            );
-            let output = match result {
-                Ok(s) => s,
-                Err(e) => format!("error: {e}"),
-            };
-            self.transcript
-                .push_tool_result_for(output.clone(), Some(call.id.clone()));
-            self.messages.push(grim_format::ChatMessage {
-                role: "tool".to_string(),
-                content: output.clone(),
-                tool_call_id: Some(call.id.clone()),
-                name: Some(name),
-                tool_calls: None,
-            });
-            let _ = self.cmd_tx.send(WorkerCommand::ToolResult {
-                call_id: call.id,
-                output,
+        self.tool_approval_mode = false;
+        if let Some((call_id, _name, _args)) = self.pending_tool_call.take() {
+            let _ = self.cmd_tx.send(AgentCommand::ToolDecision {
+                turn_id: self.current_turn_id,
+                call_id,
+                decision,
             });
         }
-        self.tool_approval_mode = false;
     }
 
     /// Handle key presses during tool-call approval mode.
@@ -2158,47 +2293,18 @@ impl App {
         match key.code {
             KeyCode::Enter | KeyCode::Char('y') => {
                 // Approve once.
-                self.approve_pending_tool();
+                self.approve_pending_tool(ToolDecision::AllowOnce);
             }
             KeyCode::Char('a') => {
-                // Always allow: persist a rule so future matching calls skip
-                // the prompt, then run this one.
-                if let Some((_, name, arguments)) = &self.pending_tool_call {
-                    let rule = permissions::rule_for_tool_call(name, arguments);
-                    let mut rules = self.permissions.lock().unwrap_or_else(|e| e.into_inner());
-                    rules.add(rule.clone());
-                    let summary = match &rule.command_prefix {
-                        Some(prefix) => format!("{} '{}…'", rule.tool, prefix),
-                        None => format!("'{}'", rule.tool),
-                    };
-                    match rules.save() {
-                        Ok(()) => self
-                            .transcript
-                            .push_system(format!("always allowing {summary}")),
-                        Err(e) => self
-                            .transcript
-                            .push_system(format!("rule kept for this session; save failed: {e}")),
-                    }
+                // Always allow: the worker persists the rule, then runs it.
+                if let Some((_, name, _)) = &self.pending_tool_call {
+                    self.transcript
+                        .push_system(format!("always allowing '{name}'"));
                 }
-                self.approve_pending_tool();
+                self.approve_pending_tool(ToolDecision::AllowAlways);
             }
             KeyCode::Esc | KeyCode::Char('n') => {
-                // Deny: send an error result so the model knows the tool was rejected.
-                self.pending_tool_diff = None;
-                if let Some((call_id, name, _arguments)) = self.pending_tool_call.take() {
-                    let output = "tool call denied by user".to_string();
-                    self.messages.push(grim_format::ChatMessage {
-                        role: "tool".to_string(),
-                        content: output.clone(),
-                        tool_call_id: Some(call_id.clone()),
-                        name: Some(name),
-                        tool_calls: None,
-                    });
-                    let _ = self
-                        .cmd_tx
-                        .send(WorkerCommand::ToolResult { call_id, output });
-                }
-                self.tool_approval_mode = false;
+                self.approve_pending_tool(ToolDecision::RejectOnce);
                 self.transcript.push_system("tool call denied".to_string());
             }
             _ => {}
@@ -2431,7 +2537,7 @@ pub(crate) fn export_transcript(transcript: &Transcript, path: &str) -> std::io:
 }
 
 /// Helper importing transcript nodes and chat messages from JSONL session file.
-fn import_transcript(
+pub(crate) fn import_transcript(
     path: &str,
 ) -> std::io::Result<(Vec<MessageNode>, Vec<grim_format::ChatMessage>)> {
     use std::io::BufRead;
@@ -2926,6 +3032,10 @@ fn ui(f: &mut Frame, app: &App) {
             };
             (c_cyan, label)
         }
+        InputMode::Chat if app.plan_ready => (
+            c_green,
+            " plan ready  Enter implements, Esc stays in plan mode ".into(),
+        ),
         InputMode::Chat => (
             c_purple_dim,
             " /  commands   @  files   Tab  autocomplete   F2  sidebar ".into(),
@@ -3177,9 +3287,9 @@ fn ui(f: &mut Frame, app: &App) {
             menu.set_filter("");
         } else {
             menu.set_filter(query);
-            for _ in 0..(app.selected_completion % 6) {
-                menu.move_down();
-            }
+        }
+        for _ in 0..app.selected_completion.min(menu.filtered_len().saturating_sub(1)) {
+            menu.move_down();
         }
         let filtered_count = menu.filtered_len();
         if filtered_count > 0 {
@@ -3208,7 +3318,7 @@ fn ui(f: &mut Frame, app: &App) {
             crate::tui::file_complete::extract_at_prefix(&input_text, cursor)
         {
             let after_at = prefix.trim_start_matches('@');
-            let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let base = app.project_dir.clone();
             let suggestions = crate::tui::file_complete::get_file_suggestions_ranked(
                 after_at,
                 &base,
@@ -3887,12 +3997,16 @@ pub async fn cmd_tui(
     if mouse_capture {
         let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     }
+    // Bracketed paste: pasted text arrives as one event instead of
+    // thousands of key presses.
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
 
     // Panic hook: restore the terminal so the panic message lands in the terminal scrollback (and the redirected log file).
     // The stderr redirect above already captures all eprintln!
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
         let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         let _ = ratatui::restore();
         eprintln!(
@@ -3907,6 +4021,7 @@ pub async fn cmd_tui(
     // Restore the terminal before re-raising so the user's shell isn't left in raw mode.
     unsafe extern "C" fn fatal_signal_handler(sig: libc::c_int) {
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
         let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         let _ = ratatui::restore();
         eprintln!(
@@ -3935,17 +4050,20 @@ pub async fn cmd_tui(
 
     let mut term = ratatui::init();
 
-    let (cmd_tx, cmd_rx): (Sender<WorkerCommand>, Receiver<WorkerCommand>) =
+    let (cmd_tx, cmd_rx): (Sender<AgentCommand>, Receiver<AgentCommand>) =
         std::sync::mpsc::channel();
-    let (evt_tx, evt_rx): (Sender<WorkerEvent>, Receiver<WorkerEvent>) = std::sync::mpsc::channel();
+    let (evt_tx, evt_rx): (Sender<AgentEvent>, Receiver<AgentEvent>) = std::sync::mpsc::channel();
 
-    let params = WorkerParams {
+    let params = AgentConfig {
         temperature,
         top_p,
         top_k,
         max_tokens,
         seed,
         repeat_penalty,
+        sandbox_root: None,
+        max_iters: 10,
+        approval_timeout_ms: 300_000,
     };
     // One permissions store shared by worker (checks before prompting) and
     // the App (adds rules on "always allow").
@@ -3953,35 +4071,21 @@ pub async fn cmd_tui(
     // One MCP manager shared by worker (tool routing) and the App (/mcp).
     let mcp: mcp::manager::SharedMcp =
         std::sync::Arc::new(std::sync::Mutex::new(mcp::manager::McpManager::load()));
-    let worker = worker::spawn_worker(params, cmd_rx, evt_tx, perms.clone(), mcp.clone());
+    {
+        let mut mgr = mcp.lock().unwrap_or_else(|e| e.into_inner());
+        mgr.set_lifecycle_senders(cmd_tx.clone(), evt_tx.clone());
+    }
+    let worker = runtime::spawn_agent(params, cmd_rx, evt_tx, perms.clone(), mcp.clone());
     if let Some(m) = &model {
-        let _ = cmd_tx.send(WorkerCommand::LoadModel { name: m.clone() });
+        let _ = cmd_tx.send(AgentCommand::LoadModel { name: m.clone() });
     }
 
     let mut app = App::new(cmd_tx.clone());
     app.permissions = perms;
 
-    // Connect configured MCP servers before the first frame; report status
-    // and extend the model's tool list with the prefixed MCP tools.
-    {
-        let status = match mcp.lock() {
-            Ok(mut mgr) => {
-                let status = mgr.connect_all();
-                // Worker and UI must agree on the SAME merged tool list:
-                // built-ins + prefixed MCP tools.
-                let mut all = crate::tui::tools::coding_tools();
-                all.extend(mgr.tool_defs());
-                drop(mgr);
-                let _ = cmd_tx.send(WorkerCommand::SetTools { tools: all.clone() });
-                app.tools = all;
-                status
-            }
-            Err(_) => Vec::new(),
-        };
-        for line in status {
-            app.transcript.push_system(format!("mcp: {line}"));
-        }
-    }
+    // Connect configured MCP servers in the background: the first frame is
+    // never blocked. Results arrive as McpStatus events and tool-list updates.
+    mcp::manager::McpManager::connect_all_async(&mcp);
     app.mcp = mcp;
 
     // Session resume: --resume <path> uses that file; --continue picks the most recently modified *.jsonl
@@ -3995,12 +4099,15 @@ pub async fn cmd_tui(
         }
         (None, false) => None,
     };
+    let resumed = resume_target.is_some();
     if let Some(path) = resume_target {
         match import_transcript(&path) {
             Ok((nodes, chat_msgs)) => {
                 let count = nodes.len();
                 app.transcript.nodes = nodes;
                 app.messages = chat_msgs;
+                // Keep autosaving into the resumed file.
+                app.session_path = Some(std::path::PathBuf::from(&path));
                 app.transcript
                     .push_system(format!("resumed session {path} ({count} nodes)"));
             }
@@ -4012,7 +4119,14 @@ pub async fn cmd_tui(
         app.transcript
             .push_system("no saved session found to continue (no *.jsonl in cwd)".into());
     }
+    // A resumed conversation already carries the memory injected when it was
+    // saved; a fresh one gets it now.
+    if !resumed {
+        app.inject_memory();
+    }
     let mut scheduler = RenderScheduler::new();
+    // Warn once (to the log) if the terminal reports a zero-sized area.
+    let mut warned_zero_area = false;
     // Initial frame should render immediately.
     scheduler.request_render();
     loop {
@@ -4057,6 +4171,10 @@ pub async fn cmd_tui(
                     app.handle_key(k);
                     scheduler.request_immediate();
                 }
+                crossterm::event::Event::Paste(text) => {
+                    app.handle_paste(&text);
+                    scheduler.request_immediate();
+                }
                 crossterm::event::Event::Mouse(m) => {
                     match m.kind {
                         MouseEventKind::Down(_) => {
@@ -4080,23 +4198,44 @@ pub async fn cmd_tui(
             }
         }
         if scheduler.should_render() {
-            app.frame_count = app.frame_count.wrapping_add(1);
-            term.draw(|f| ui(f, &app))
-                .map_err(|e| Error::Config(format!("render failed: {e}")))?;
+            // A PTY without a window size reports 0x0; ratatui would draw into
+            // an empty buffer and the screen stays blank with no explanation.
+            let size = term.size().unwrap_or_default();
+            if size.width == 0 || size.height == 0 {
+                if !warned_zero_area {
+                    warned_zero_area = true;
+                    eprintln!(
+                        "[grim-tui] terminal area is 0x0; set a window size (e.g. stty rows 40 cols 120)"
+                    );
+                }
+            } else {
+                app.frame_count = app.frame_count.wrapping_add(1);
+                term.draw(|f| ui(f, &app))
+                    .map_err(|e| Error::Config(format!("render failed: {e}")))?;
+            }
         }
         if app.should_quit {
             break;
         }
     }
 
-    let _ = cmd_tx.send(WorkerCommand::Quit);
+    let _ = cmd_tx.send(AgentCommand::Quit);
     let _ = worker.join();
     let _ = ratatui::restore();
     if std::env::var("GRIM_MOUSE").as_deref() == Ok("1") {
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     }
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     Ok(())
+}
+
+/// Serializes tests that mutate process-wide environment variables.
+/// (grim-agent has its own copy; a `#[cfg(test)]` item cannot cross crates.)
+#[cfg(test)]
+pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -4114,6 +4253,7 @@ mod tests {
             accepted_per_step: None,
             cancelled: false,
             context_used: 0,
+            stop_reason: grim_agent::types::StopReason::EndTurn,
         }
     }
 
@@ -4137,12 +4277,22 @@ mod tests {
         app.generating = true;
         app.submit_chat("queued msg");
         assert_eq!(app.queue.len(), 1);
-        app.handle_event(WorkerEvent::TurnComplete {
+        app.handle_event(AgentEvent::TurnComplete {
+            turn_id: 0,
             stats: zero_stats(),
         });
         assert!(app.generating, "queued submit restarts generation");
         assert!(app.queue.is_empty());
         assert!(app.messages.iter().any(|m| m.content == "queued msg"));
+    }
+
+    #[test]
+    fn exit_while_generating_sets_should_quit() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.generating = true;
+        app.submit_chat("/exit");
+        assert!(app.should_quit, "/exit is not queued behind generation");
     }
 
     #[test]
@@ -4161,10 +4311,134 @@ mod tests {
     /// Isolate App tests from the real `~/.local/share/grim` state: point
     /// XDG_DATA_HOME at a throwaway dir. Guard must be held for the test body.
     fn isolated_data_dir() -> (tempfile::TempDir, std::sync::MutexGuard<'static, ()>) {
-        let guard = crate::tui::paths::env_lock();
+        let guard = crate::tui::env_lock();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
         (dir, guard)
+    }
+
+    #[test]
+    fn project_dir_change_reaches_the_worker() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        let dir = tempfile::tempdir().unwrap();
+        app.set_project_dir(dir.path().to_path_buf());
+        match rx.try_recv().unwrap() {
+            AgentCommand::SetSandboxRoot { root } => assert_eq!(root, dir.path()),
+            other => panic!("expected SetSandboxRoot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_completion_uses_the_project_dir() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("projonly.txt"), "x").unwrap();
+        app.set_project_dir(dir.path().to_path_buf());
+        app.composer.set_text("@proj");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(app.composer.text(), "projonly.txt");
+    }
+
+    #[test]
+    fn command_popup_selection_moves_and_completes() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.composer.set_text("/m");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        assert_eq!(app.selected_completion, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(app.composer.text(), "/memory ");
+        // Up clamps at the top.
+        app.composer.set_text("/m");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        assert_eq!(app.selected_completion, 0);
+    }
+
+    #[test]
+    fn paste_inserts_whole_text_including_escapes() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.handle_paste("a\nb\u{1b}c");
+        assert_eq!(app.composer.text(), "a\nb\u{1b}c");
+    }
+
+    #[test]
+    fn skill_deactivation_keeps_the_user_system_prompt() {
+        let (_dir, _guard) = isolated_data_dir();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        let skill_dir = tempfile::tempdir().unwrap();
+        let skill_path = skill_dir.path().join("SKILL.md");
+        std::fs::write(&skill_path, "Demo body\n").unwrap();
+        app.skills.push(crate::tui::skills::Skill {
+            id: "demo".into(),
+            name: "Demo".into(),
+            description: String::new(),
+            path: skill_path,
+        });
+        app.submit_chat("/system be terse");
+        app.activate_skill("demo");
+        assert!(app.messages[0].content.contains("be terse"));
+        assert!(app.messages[0].content.contains("# Skill: Demo"));
+        app.submit_chat("/skill off");
+        assert_eq!(app.messages[0].content, "be terse");
+        assert_eq!(app.system_prompt.as_deref(), Some("be terse"));
+    }
+
+    #[test]
+    fn project_memory_is_injected_and_listed() {
+        let (_dir, _guard) = isolated_data_dir();
+        let cfg = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", cfg.path()) };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::write(proj.path().join("AGENTS.md"), "use tabs").unwrap();
+        app.set_project_dir(proj.path().to_path_buf());
+        assert_eq!(app.loaded_memory.len(), 1);
+        assert!(
+            app.messages
+                .iter()
+                .any(|m| m.role == "system" && m.content.contains("use tabs"))
+        );
+        app.submit_chat("/memory");
+        assert!(
+            app.transcript
+                .nodes
+                .iter()
+                .any(|n| n.content.contains("AGENTS.md"))
+        );
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+    }
+
+    #[test]
+    fn load_rebinds_autosave_to_the_loaded_file() {
+        let (_dir, _guard) = isolated_data_dir();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.snap.model_name = Some("test-model".into());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loaded.jsonl");
+        std::fs::write(&path, "{\"role\":\"user\",\"content\":\"old\"}\n").unwrap();
+        app.submit_chat(&format!("/load {}", path.display()));
+        assert_eq!(app.session_path.as_deref(), Some(path.as_path()));
+        let before = std::fs::metadata(&path).unwrap().len();
+        app.submit_chat("next message");
+        app.handle_event(AgentEvent::TurnComplete {
+            turn_id: 0,
+            stats: zero_stats(),
+        });
+        // The loaded file grew; no new autosave file was created.
+        assert!(std::fs::metadata(&path).unwrap().len() > before);
+        assert!(
+            !crate::tui::sessions::list_sessions()
+                .iter()
+                .any(|s| s.path != path && s.title.contains("next-message"))
+        );
     }
 
     #[test]
@@ -4242,7 +4516,7 @@ mod tests {
         assert!(app.compacting);
         let cut = app.pending_compaction.as_ref().unwrap().cut;
         assert_eq!(app.messages[cut].content, "t2"); // last 2 turns kept
-        app.handle_event(WorkerEvent::CompactionDone {
+        app.handle_event(AgentEvent::CompactionDone {
             summary: "the summary".into(),
             compacted_tokens: 900,
         });
@@ -4386,13 +4660,13 @@ mod tests {
         app.submit_chat("/plan");
         assert!(app.plan_mode);
         match rx.try_recv().unwrap() {
-            WorkerCommand::SetPlanMode { enabled } => assert!(enabled),
+            AgentCommand::SetPlanMode { enabled } => assert!(enabled),
             other => panic!("expected SetPlanMode, got {other:?}"),
         }
         app.submit_chat("/plan off");
         assert!(!app.plan_mode);
         match rx.try_recv().unwrap() {
-            WorkerCommand::SetPlanMode { enabled } => assert!(!enabled),
+            AgentCommand::SetPlanMode { enabled } => assert!(!enabled),
             other => panic!("expected SetPlanMode, got {other:?}"),
         }
     }
@@ -4482,6 +4756,38 @@ mod tests {
             SlashCommand::ProjectDir(p) if p == "/tmp"
         ));
         assert!(matches!(parse_slash_command("/pwd"), SlashCommand::Pwd));
+    }
+
+    #[test]
+    fn plan_ready_enter_implements_and_esc_stays() {
+        let (_dir, _guard) = isolated_data_dir();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.snap.model_name = Some("test-model".into());
+        app.plan_mode = true;
+        app.plan_ready = true;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(app.plan_mode, "Esc stays in plan mode");
+        assert!(!app.plan_ready);
+        assert!(rx.try_recv().is_err(), "Esc sends nothing");
+
+        app.plan_ready = true;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(!app.plan_mode);
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.content == "implement the plan above"));
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, AgentCommand::SetPlanMode { enabled: false })));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, AgentCommand::Generate { .. })));
     }
 
     #[test]
@@ -4673,8 +4979,9 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(tx);
 
-        // Simulate a WorkerEvent::ToolCall.
-        app.handle_event(WorkerEvent::ToolCall {
+        // Simulate a AgentEvent::ToolCall.
+        app.handle_event(AgentEvent::ToolCall {
+            turn_id: 1,
             call_id: "call_1".into(),
             name: "write_file".into(),
             arguments: r#"{"path": "a.txt", "content": "hello"}"#.into(),
@@ -4702,7 +5009,8 @@ mod tests {
         app.sandbox_root = dir.path().to_path_buf();
 
         // Enter approval mode with a read tool.
-        app.handle_event(WorkerEvent::ToolCall {
+        app.handle_event(AgentEvent::ToolCall {
+            turn_id: 1,
             call_id: "call_2".into(),
             name: "write_file".into(),
             arguments: serde_json::json!({"path": "test.txt", "content": "approved"}).to_string(),
@@ -4715,11 +5023,12 @@ mod tests {
         assert!(!app.tool_approval_mode);
         assert!(app.pending_tool_call.is_none());
 
-        // Verify a ToolResult was sent to the worker.
+        // Verify the approval decision was sent to the worker.
         let result = rx.try_recv();
         assert!(matches!(
             result,
-            Ok(WorkerCommand::ToolResult { call_id, .. }) if call_id == "call_2"
+            Ok(AgentCommand::ToolDecision { call_id, decision: ToolDecision::AllowOnce, .. })
+                if call_id == "call_2"
         ));
     }
 
@@ -4728,7 +5037,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = App::new(tx);
 
-        app.handle_event(WorkerEvent::ToolCall {
+        app.handle_event(AgentEvent::ToolCall {
+            turn_id: 1,
             call_id: "call_3".into(),
             name: "run_command".into(),
             arguments: r#"{"command": "rm -rf /"}"#.into(),
@@ -4740,12 +5050,67 @@ mod tests {
 
         assert!(!app.tool_approval_mode);
 
-        // Verify a ToolResult with denial was sent.
+        // Verify the denial decision was sent.
         let result = rx.try_recv();
         assert!(matches!(
             result,
-            Ok(WorkerCommand::ToolResult { call_id, output }) if call_id == "call_3" && output.contains("denied")
+            Ok(AgentCommand::ToolDecision { call_id, decision: ToolDecision::RejectOnce, .. })
+                if call_id == "call_3"
         ));
+    }
+
+    #[test]
+    fn tool_exec_does_not_duplicate_approved_call() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.handle_event(AgentEvent::ToolCall {
+            turn_id: 1,
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        });
+        app.handle_event(AgentEvent::ToolExec {
+            turn_id: 1,
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+            output: "ok".into(),
+        });
+        let calls = app
+            .transcript
+            .nodes
+            .iter()
+            .filter(|n| n.role == Role::ToolCall && n.tool_call_id.as_deref() == Some("c1"))
+            .count();
+        assert_eq!(calls, 1);
+        assert!(app.transcript.nodes.iter().any(|n| n.role == Role::ToolResult));
+        assert_eq!(
+            app.messages
+                .iter()
+                .filter(|m| m.role == "assistant" && m.tool_calls.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(app.messages.iter().filter(|m| m.role == "tool").count(), 1);
+    }
+
+    #[test]
+    fn tool_exec_alone_mirrors_auto_executed_call() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx);
+        app.handle_event(AgentEvent::ToolExec {
+            turn_id: 1,
+            call_id: "c2".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            output: "data".into(),
+        });
+        assert!(app
+            .transcript
+            .nodes
+            .iter()
+            .any(|n| n.role == Role::ToolCall && n.tool_call_id.as_deref() == Some("c2")));
+        assert_eq!(app.messages.iter().filter(|m| m.role == "tool").count(), 1);
     }
 
     #[test]
@@ -4915,7 +5280,7 @@ mod tests {
         let result = rx.try_recv();
         assert!(matches!(
             result,
-            Ok(WorkerCommand::SetThinking { level }) if level == grim_core::sampler::ThinkingLevel::High
+            Ok(AgentCommand::SetThinking { level }) if level == grim_core::sampler::ThinkingLevel::High
         ));
     }
 
