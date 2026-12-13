@@ -214,6 +214,9 @@ pub struct Engine {
     pub scheduler: grim_scheduler::Scheduler,
     pub block_pool: Arc<std::sync::Mutex<KvBlockPool>>,
     pub models: HashMap<String, LoadedModel>,
+    /// Load order of `models` (oldest first), used to evict idle models when
+    /// the loaded-model cap is reached.
+    pub model_load_order: Vec<String>,
     pub sessions: HashMap<u64, Box<dyn SessionT>>,
     pub adapters: HashMap<u32, LoadedAdapter>,
     /// Per-request last-emitted logs (cleared on `finish_request`).

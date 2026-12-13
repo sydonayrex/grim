@@ -93,6 +93,7 @@ fn test_engine_decode_sampling_interaction_pipeline() {
         adapter_ids: Vec::new(),
         input_ids: Some(prompt_tokens.clone()),
         session: None,
+        turn_boundaries: Vec::new(),
     };
 
     engine.enqueue_request(request).expect("enqueue request");

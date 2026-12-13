@@ -121,6 +121,9 @@ pub enum JobStatus {
     #[default]
     Pending,
     Running,
+    /// User requested a pause via `POST /api/train/pause/{id}`; the worker
+    /// stops stepping until `POST /api/train/resume/{id}`.
+    Paused,
     Completed,
     Failed,
     /// User requested cancellation via `POST /api/train/cancel/{id}`.
@@ -187,6 +190,10 @@ pub struct Metric {
     pub lr: f32,
     pub vram_used_mb: u32,
     pub samples_per_sec: f32,
+    /// Final no-grad evaluation loss, attached to one closing sample of an SFT
+    /// run (a fresh forward on a reopened batch, no backward, no updates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_loss: Option<f64>,
 }
 
 /// Per-rank diagnostics for data-parallel jobs.
@@ -237,6 +244,10 @@ pub struct TrainingJob {
     /// Minimum LR for cosine/polynomial/linear schedules.
     #[serde(default)]
     pub min_lr: f64,
+    /// Optimizer steps of linear LR warmup before the scheduler decay
+    /// (0 = no warmup). Mirrors the CLI train loop.
+    #[serde(default)]
+    pub warmup_steps: u32,
     /// Number of GPUs for data-parallel training. 0 or 1 = single GPU;
     /// >1 = RCCL all-reduce across N devices.
     #[serde(default)]
@@ -286,6 +297,11 @@ pub struct TrainingJob {
     /// observes it inside its step loop and exits cleanly.
     #[serde(skip)]
     pub cancel: CancellationToken,
+    /// Pause signal. `POST /api/train/pause/{id}` sets it and the worker waits
+    /// between steps; `resume` clears it. Shared through the `Arc` across the
+    /// registry's clones.
+    #[serde(skip)]
+    pub pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Per-mode knobs. One serde-defaulted struct keeps the wire format flat and
@@ -316,6 +332,10 @@ pub struct ModeOptions {
     /// TokenPrune: fraction of token rows kept.
     #[serde(default = "default_preservation")]
     pub prune_preservation_ratio: f32,
+    /// KvOmni: KV-OMNI modality profile (`text-shallow`, `text-deep`, `audio`,
+    /// `visual`, or their `k8v4`-style aliases). None = `text-shallow`.
+    #[serde(default)]
+    pub kv_omni_profile: Option<String>,
 }
 
 fn one_f32() -> f32 {
@@ -342,6 +362,7 @@ impl Default for ModeOptions {
             grpo_group_size: 4,
             lisa_interval: 50,
             prune_preservation_ratio: 0.2,
+            kv_omni_profile: None,
         }
     }
 }
@@ -386,6 +407,15 @@ impl ModeOptions {
             TrainingMode::OmniloPrune => {
                 if self.omnilo_rank_budget != 0 && self.omnilo_rank_budget < lora_rank {
                     return Err("omnilo_rank_budget must be 0 (auto) or >= lora_rank".into());
+                }
+            }
+            TrainingMode::KvOmni => {
+                if let Some(profile) = self.kv_omni_profile.as_deref() {
+                    if grim_autograd::KvOmniConfig::from_profile(profile).is_none() {
+                        return Err(format!(
+                            "unknown kv_omni_profile '{profile}' (expected text-shallow, text-deep, audio, visual, k8v4, k4v2, k2v2 or k8v16)"
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -446,6 +476,28 @@ fn default_accumulation_steps() -> u32 {
     1
 }
 
+/// Learning rate at an optimizer step: linear warmup over `warmup_steps`,
+/// then the configured scheduler decay on the remaining steps. Mirrors the
+/// CLI train loop so both entry points agree.
+fn scheduled_lr(
+    scheduler: grim_autograd::LRScheduler,
+    base_lr: f32,
+    min_lr: f32,
+    step: u64,
+    total_optimizer_steps: u64,
+    warmup_steps: u32,
+) -> f32 {
+    let warmup = warmup_steps as u64;
+    if step < warmup {
+        base_lr * ((step + 1) as f32 / warmup.max(1) as f32)
+    } else {
+        let decay_step = step.saturating_sub(warmup);
+        let decay_total = total_optimizer_steps.saturating_sub(warmup);
+        scheduler
+            .get_lr(base_lr, decay_step as usize, decay_total.max(1) as usize)
+            .max(min_lr)
+    }
+}
 fn default_batch_size() -> usize {
     1
 }
@@ -472,6 +524,7 @@ impl Default for TrainingJob {
             optimizer: grim_autograd::OptimizerKind::AdamW,
             scheduler: grim_autograd::LRScheduler::Cosine,
             min_lr: 2e-7, // 1% of default learning rate 2e-5
+            warmup_steps: 0,
             num_gpus: 0,
             batch_size: 1,
             seed: None,
@@ -487,6 +540,7 @@ impl Default for TrainingJob {
             metrics: Vec::new(),
             rank_metrics: Vec::new(),
             cancel: CancellationToken::new(),
+            pause: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -502,6 +556,7 @@ impl TrainingJob {
             lr: 0.0,
             vram_used_mb: 0,
             samples_per_sec: 0.0,
+            eval_loss: None,
         });
     }
 
@@ -549,6 +604,11 @@ pub struct JobRegistry {
     inner: Arc<RwLock<HashMap<JobId, TrainingJob>>>,
     metrics_tx: broadcast::Sender<MetricStreamEvent>,
     pub max_concurrent: usize,
+    /// Most terminal jobs kept in memory; the oldest finished jobs are evicted
+    /// when a new job is created. Running/paused/pending jobs are never evicted.
+    pub max_retained: usize,
+    /// Creation order, oldest first, used by the retention eviction.
+    order: Arc<std::sync::Mutex<std::collections::VecDeque<JobId>>>,
 }
 
 impl Default for JobRegistry {
@@ -572,6 +632,41 @@ impl JobRegistry {
             inner: Arc::new(RwLock::new(HashMap::new())),
             metrics_tx,
             max_concurrent,
+            max_retained: std::env::var("GRIM_MAX_RETAINED_JOBS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(100),
+            order: Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        }
+    }
+
+    /// Evict the oldest terminal jobs beyond `max_retained`. The caller must
+    /// hold the write lock on `inner`.
+    fn evict_retained_locked(&self, g: &mut HashMap<JobId, TrainingJob>) {
+        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scanned = 0usize;
+        while g.len() > self.max_retained && scanned < order.len() {
+            let Some(id) = order.pop_front() else {
+                break;
+            };
+            scanned += 1;
+            let terminal = g
+                .get(&id)
+                .map(|j| {
+                    matches!(
+                        j.status,
+                        JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+                    )
+                })
+                .unwrap_or(false);
+            if terminal {
+                g.remove(&id);
+            } else {
+                // Still live: keep it, and look at the next oldest.
+                order.push_back(id);
+            }
         }
     }
 
@@ -589,6 +684,11 @@ impl JobRegistry {
         let id = JobId::new();
         let mut g = self.inner.write().await;
         g.insert(id.clone(), job);
+        self.order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(id.clone());
+        self.evict_retained_locked(&mut g);
         Ok(id)
     }
 
@@ -599,6 +699,11 @@ impl JobRegistry {
             return Err(JobError::Duplicate);
         }
         g.insert(id.clone(), job);
+        self.order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(id.clone());
+        self.evict_retained_locked(&mut g);
         Ok(id)
     }
 
@@ -654,6 +759,7 @@ impl JobRegistry {
             lr: 0.0,
             vram_used_mb: 0,
             samples_per_sec: 0.0,
+            eval_loss: None,
         });
         // Best-effort broadcast; if there are no SSE subscribers this is Err and we ignore
         // - the next subscriber gets a snapshot via the initial metrics replay in `sse_metrics`.
@@ -694,6 +800,7 @@ impl JobRegistry {
                 lr: 0.0,
                 vram_used_mb: 0,
                 samples_per_sec: 0.0,
+                eval_loss: None,
             });
             let _ = self.metrics_tx.send(MetricStreamEvent {
                 job_id: id.0.clone(),
@@ -704,6 +811,71 @@ impl JobRegistry {
         } else {
             // Already terminal (Completed/Failed/Cancelled) — leave it.
             Ok(current)
+        }
+    }
+
+    /// Request a pause of a running worker: set the shared flag and move the
+    /// status to `Paused`. The worker stops between steps. Idempotent.
+    pub async fn request_pause(&self, id: &JobId) -> Result<JobStatus, JobError> {
+        let mut g = self.inner.write().await;
+        let job = g
+            .get_mut(id)
+            .ok_or_else(|| JobError::NotFound(id.0.clone()))?;
+        match job.status {
+            JobStatus::Running | JobStatus::Pending => {
+                job.pause
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                job.status = JobStatus::Paused;
+                let metric = job.metrics.last().cloned().unwrap_or(Metric {
+                    step: 0,
+                    loss: 0.0,
+                    tokens: 0,
+                    grad_norm: 0.0,
+                    lr: 0.0,
+                    vram_used_mb: 0,
+                    samples_per_sec: 0.0,
+                    eval_loss: None,
+                });
+                let _ = self.metrics_tx.send(MetricStreamEvent {
+                    job_id: id.0.clone(),
+                    metric,
+                    status: JobStatus::Paused,
+                });
+                Ok(JobStatus::Paused)
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Resume a paused worker: clear the shared flag and move the status back
+    /// to `Running`. Idempotent; a non-paused job keeps its status.
+    pub async fn request_resume(&self, id: &JobId) -> Result<JobStatus, JobError> {
+        let mut g = self.inner.write().await;
+        let job = g
+            .get_mut(id)
+            .ok_or_else(|| JobError::NotFound(id.0.clone()))?;
+        if job.status == JobStatus::Paused {
+            job.pause
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            job.status = JobStatus::Running;
+            let metric = job.metrics.last().cloned().unwrap_or(Metric {
+                step: 0,
+                loss: 0.0,
+                tokens: 0,
+                grad_norm: 0.0,
+                lr: 0.0,
+                vram_used_mb: 0,
+                samples_per_sec: 0.0,
+                eval_loss: None,
+            });
+            let _ = self.metrics_tx.send(MetricStreamEvent {
+                job_id: id.0.clone(),
+                metric,
+                status: JobStatus::Running,
+            });
+            Ok(JobStatus::Running)
+        } else {
+            Ok(job.status)
         }
     }
 
@@ -1009,13 +1181,15 @@ fn build_rank_replica(
     pissa_base_weights: Option<&grim_autograd::registry::BaseWeightMap>,
     optimizer_kind: grim_autograd::OptimizerKind,
     learning_rate: f32,
+    seed: u64,
 ) -> Result<RankReplica, String> {
     let model = load_rank_model(model_path, &context.backend, hparams)?;
-    let autograd = grim_autograd::AutogradRegistry::with_scope_and_base_weights(
+    let autograd = grim_autograd::AutogradRegistry::with_scope_base_weights_and_seed(
         inj_cfg,
         inj_reg,
         scope,
         pissa_base_weights,
+        seed,
     )
     .map_err(|e| format!("rank {} autograd init failed: {e}", context.rank.rank))?;
     let optimizer = grim_autograd::Optimizer::new(optimizer_kind, learning_rate)
@@ -1240,6 +1414,39 @@ fn run_rank_sft_forward(
             .map_err(|e| format!("layer {layer_idx} forward: {e}"))?;
         curr_x = next_h;
         curr_x_id = next_id;
+    }
+    // CONTRAST-OMNI: the objective is the differentiable InfoNCE over the final
+    // hidden states, each token id being its class (same token = positive).
+    // The exact gradient is seeded at the hidden-state id, so it flows back
+    // through every block into the adapters.
+    if mode == TrainingMode::ContrastOmni {
+        let hidden = curr_x
+            .to_vec_f32()
+            .map_err(|e| format!("hidden readback: {e}"))?;
+        let dim = curr_x.shape().dims()[1];
+        let labels: Vec<usize> = input_ids.iter().map(|&t| t as usize).collect();
+        let temperature = grim_autograd::ContrastOmniConfig::default().temperature;
+        let (loss, grad_vec) = grim_autograd::contrast_omni::contrastive_infonce_loss(
+            &hidden, &labels, dim, temperature,
+        )
+        .map_err(|e| format!("contrastive loss: {e}"))?;
+        if grad_vec.iter().all(|g| *g == 0.0) {
+            eprintln!(
+                "[grim-garage] worker: warning: contrastive batch has no repeated token, zero gradient"
+            );
+        }
+        let dev = grim_autograd::pick_device_for_tensor(&curr_x);
+        let storage = dev
+            .from_cpu(&grad_vec, curr_x.shape(), grim_tensor::DType::F32)
+            .map_err(|e| format!("contrastive grad upload: {e}"))?;
+        let grad = grim_tensor::Tensor::new(
+            std::sync::Arc::from(storage),
+            curr_x.shape().clone(),
+            grim_tensor::DType::F32,
+            curr_x.provenance().clone(),
+            curr_x.device().clone(),
+        );
+        return Ok((loss, grad, curr_x_id, layer_placements));
     }
     curr_x = output_norm
         .forward(&curr_x)
@@ -1550,10 +1757,44 @@ fn run_rank_preference_forward(
     curr_x = output_norm
         .forward(&curr_x)
         .map_err(|e| format!("output norm forward: {e}"))?;
+    // Record the final RMSNorm on the tape for the policy pass: without it the
+    // backward seed lands on a leaf and never reaches the blocks or adapters.
+    // The reference pass is not differentiated, so it only registers the value.
+    curr_x_id = if with_lora {
+        let norm_weight_id = tape.register(output_norm.weight.clone());
+        tape.record_rmsnorm(
+            curr_x_id,
+            norm_weight_id,
+            curr_x.clone(),
+            output_norm.eps,
+            None,
+        )
+    } else {
+        tape.register(curr_x.clone())
+    };
     let logits_base = lm_head
         .forward(&curr_x)
         .map_err(|e| format!("lm head forward: {e}"))?;
-    let logits_base_id = tape.register(logits_base.clone());
+    // Same for the lm_head matmul: the gradient must flow back into `curr_x_id`.
+    let logits_base_id = if with_lora {
+        let weight_id = tape.register(lm_head.weight.clone());
+        let dims = logits_base.shape().dims().to_vec();
+        let (m, n) = (dims[0], dims[1]);
+        let k = curr_x.shape().dims()[1];
+        tape.record_matmul(
+            curr_x_id,
+            weight_id,
+            logits_base.clone(),
+            false,
+            true,
+            m,
+            k,
+            n,
+            None,
+        )
+    } else {
+        tape.register(logits_base.clone())
+    };
     let (logits_id, logits) = if with_lora {
         grim_autograd::apply_and_record_lora(
             registry,
@@ -1594,6 +1835,69 @@ fn run_rank_preference_forward(
         }
     }
     Ok((sample_logps, logits_vec, logits_id))
+}
+
+/// CompressDistill step: student forward with adapters, frozen teacher forward
+/// without them, then the temperature-scaled KL over the logits. Returns the
+/// `(loss, logits gradient, student logits id, placements)` tuple the shared
+/// backward/optimizer path expects.
+fn run_rank_distill_forward(
+    student: &mut RankModel,
+    teacher: &mut RankModel,
+    student_hparams: &grim_core::hyperparams::ArchHyperparameters,
+    teacher_hparams: &grim_core::hyperparams::ArchHyperparameters,
+    registry: &grim_autograd::AutogradRegistry,
+    tape: &mut grim_autograd::Tape,
+    x_tensor: &grim_tensor::Tensor,
+    temperature: f32,
+) -> Result<
+    (
+        f32,
+        grim_tensor::Tensor,
+        grim_autograd::TensorId,
+        Vec<grim_tensor::backend::ScythePlacement>,
+    ),
+    String,
+> {
+    let ids_f32 = x_tensor.storage().to_cpu_vec_f32().unwrap_or_default();
+    let mut input_ids: Vec<u32> = ids_f32.iter().map(|&v| v as u32).collect();
+    for token in &mut input_ids {
+        if *token as usize >= student_hparams.vocab_size {
+            *token = (student_hparams.vocab_size as u32).saturating_sub(1);
+        }
+    }
+
+    let (_, student_logits_vec, logits_id) = run_rank_preference_forward(
+        student,
+        student_hparams,
+        registry,
+        tape,
+        &input_ids,
+        true,
+    )?;
+    // Frozen teacher: no adapters, no tape ops - just its own forward.
+    let (_, teacher_logits_vec, _) = run_rank_preference_forward(
+        teacher,
+        teacher_hparams,
+        registry,
+        tape,
+        &input_ids,
+        false,
+    )?;
+    if teacher_logits_vec.len() != student_logits_vec.len() {
+        return Err(format!(
+            "teacher/student logits mismatch ({} vs {} values): vocab or sequence differs",
+            teacher_logits_vec.len(),
+            student_logits_vec.len()
+        ));
+    }
+    let student_logits = tape
+        .get(logits_id)
+        .ok_or_else(|| "student logits missing from tape".to_string())?
+        .clone();
+    let (loss, grad) = grim_autograd::kd_kl_loss(&student_logits, &teacher_logits_vec, temperature)
+        .map_err(|e| format!("kd_kl_loss: {e}"))?;
+    Ok((loss, grad, logits_id, Vec::new()))
 }
 
 fn preference_log_softmax_vjp(
@@ -1686,6 +1990,7 @@ fn run_multi_rank_sft(
     scheduler: grim_autograd::LRScheduler,
     base_lr: f32,
     min_lr: f32,
+    warmup_steps: u32,
     initial_step: u64,
     rccl: &grim_backend_rocm::RcclAllReduce,
 ) -> Result<(Vec<f32>, Vec<RankReplica>, Vec<RankMetric>), String> {
@@ -1703,10 +2008,16 @@ fn run_multi_rank_sft(
     let mut rank_metrics = Vec::with_capacity(total_steps * rank_count);
     for offset in 0..total_steps {
         let step = initial_step.saturating_add(offset as u64) as usize;
-        let scheduled_lr = scheduler.get_lr(base_lr, step, schedule_total_steps.max(1));
-        let scheduled_lr = scheduled_lr.max(min_lr);
+        let lr = scheduled_lr(
+            scheduler,
+            base_lr,
+            min_lr,
+            step as u64,
+            schedule_total_steps as u64,
+            warmup_steps,
+        );
         for replica in &mut replicas {
-            replica.optimizer.set_lr(scheduled_lr);
+            replica.optimizer.set_lr(lr);
         }
         let mut jobs = Vec::with_capacity(replicas.len());
         for ((mut replica, mut dataloader), weight) in replicas
@@ -1780,6 +2091,7 @@ fn run_multi_rank_preference(
     scheduler: grim_autograd::LRScheduler,
     base_lr: f32,
     min_lr: f32,
+    warmup_steps: u32,
     initial_step: u64,
     rccl: &grim_backend_rocm::RcclAllReduce,
 ) -> Result<(Vec<f32>, Vec<RankReplica>, Vec<RankMetric>), String> {
@@ -1796,9 +2108,14 @@ fn run_multi_rank_preference(
     let mut rank_metrics = Vec::with_capacity(total_steps * rank_count);
     for offset in 0..total_steps {
         let step = initial_step.saturating_add(offset as u64) as usize;
-        let lr = scheduler
-            .get_lr(base_lr, step, total_steps.max(1))
-            .max(min_lr);
+        let lr = scheduled_lr(
+            scheduler,
+            base_lr,
+            min_lr,
+            step as u64,
+            total_steps as u64,
+            warmup_steps,
+        );
         for replica in &mut replicas {
             replica.optimizer.set_lr(lr);
         }
@@ -1912,6 +2229,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
     // Cancellation token shared with the registry's `cancel` API.
     // Cloned here so we don't need to re-read the job mid-run; `cancelled()` is satisfied when.
     let cancel = job.cancel.clone();
+    let pause = job.pause.clone();
 
     // Select the compute backend for this job from the user's preference, falling through the ROCm→CUDA→Vulkan→Metal→CPU priority chain.
     // This is the single source of truth for where steps actually run - tensors are.
@@ -1970,7 +2288,13 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
     };
 
     // Transition → Running (no broadcast: per-step events arrive shortly).
-    if let Err(e) = registry.update_status(&id, JobStatus::Running).await {
+    // A pause requested before the worker started must not be overwritten.
+    let initial_status = if pause.load(std::sync::atomic::Ordering::SeqCst) {
+        JobStatus::Paused
+    } else {
+        JobStatus::Running
+    };
+    if let Err(e) = registry.update_status(&id, initial_status).await {
         eprintln!("[grim-garage] worker: failed to mark {} Running: {e}", id);
         return;
     }
@@ -2049,6 +2373,49 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         }
     }
 
+    // CompressDistill: the frozen teacher is a second loaded model. Its own
+    // GGUF hyperparameters drive its forward; the vocab must match the student
+    // or the KL over logits is meaningless.
+    let mut teacher_base: Option<RankModel> = None;
+    let mut teacher_hparams = hparams.clone();
+    if mode == TrainingMode::CompressDistill {
+        let teacher_path = job
+            .mode_options
+            .teacher_model_path
+            .clone()
+            .unwrap_or_default();
+        teacher_hparams = read_model_hyperparams(&teacher_path).unwrap_or_else(|| hparams.clone());
+        if teacher_hparams.vocab_size != hparams.vocab_size {
+            eprintln!(
+                "[grim-garage] worker: {} teacher vocab {} != student vocab {}",
+                id, teacher_hparams.vocab_size, hparams.vocab_size
+            );
+            let _ = registry
+                .update_status_and_broadcast(&id, JobStatus::Failed)
+                .await;
+            return;
+        }
+        match load_rank_model(&teacher_path, &backend, &teacher_hparams) {
+            Ok(model) => {
+                teacher_base = Some(model);
+                eprintln!(
+                    "[grim-garage] worker: {} loaded teacher model from {}",
+                    id, teacher_path
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[grim-garage] worker: {} failed to load teacher model from {}: {e}",
+                    id, teacher_path
+                );
+                let _ = registry
+                    .update_status_and_broadcast(&id, JobStatus::Failed)
+                    .await;
+                return;
+            }
+        }
+    }
+
     let inj_cfg = InjectionConfig {
         hidden_size,
         num_heads: hparams.num_heads,
@@ -2056,8 +2423,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         head_dim: hparams.head_dim,
         intermediate_size: hparams.intermediate_size,
         vocab_size,
-    };
-    let mut inj_reg = LoRAInjectionRegistry::standard_qlora_with_flags(
+    };    let mut inj_reg = LoRAInjectionRegistry::standard_qlora_with_flags(
         num_layers,
         lora_rank,
         16.0,
@@ -2118,6 +2484,16 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
 
     // Real multi-rank path: each rank owns a model, registry, optimizer, and
     // sharded loader, and all ranks enter the RCCL collective together.
+    if rank_contexts.is_some() && mode == TrainingMode::CompressDistill {
+        eprintln!(
+            "[grim-garage] worker: CompressDistill does not support multi-GPU yet (rank replicas carry no teacher) for {}",
+            id
+        );
+        let _ = registry
+            .update_status_and_broadcast(&id, JobStatus::Failed)
+            .await;
+        return;
+    }
     if let Some(contexts) = rank_contexts.take() {
         let is_sft_mode = mode_capabilities(mode).is_sft;
         let rccl = match rccl_handle.as_ref() {
@@ -2185,6 +2561,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 pissa_base_weights,
                 effective_optimizer,
                 job.learning_rate as f32,
+                job.seed.unwrap_or(0),
             ) {
                 Ok(replica) => replicas.push(replica),
                 Err(e) => {
@@ -2273,6 +2650,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 job.scheduler,
                 job.learning_rate as f32,
                 job.min_lr as f32,
+                job.warmup_steps,
                 step_counter,
                 rccl,
             )
@@ -2286,6 +2664,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 job.scheduler,
                 job.learning_rate as f32,
                 job.min_lr as f32,
+                job.warmup_steps,
                 step_counter,
                 rccl,
             )
@@ -2311,13 +2690,17 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                                 loss: loss as f64,
                                 tokens: step * (64 * batch_size as u64),
                                 grad_norm: 0.0,
-                                lr: job.scheduler.get_lr(
+                                lr: scheduled_lr(
+                                    job.scheduler,
                                     job.learning_rate as f32,
-                                    step as usize,
-                                    total_steps as usize,
+                                    job.min_lr as f32,
+                                    step,
+                                    total_steps as u64,
+                                    job.warmup_steps,
                                 ),
                                 vram_used_mb: 0,
                                 samples_per_sec: 0.0,
+                                eval_loss: None,
                             },
                         )
                         .await;
@@ -2359,11 +2742,12 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         return;
     }
 
-    let mut autograd_reg = match AutogradRegistry::with_scope_and_base_weights(
+    let mut autograd_reg = match AutogradRegistry::with_scope_base_weights_and_seed(
         inj_cfg.clone(),
         inj_reg,
         scope,
         pissa_base_weights,
+        job.seed.unwrap_or(0),
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -2377,6 +2761,23 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
             return;
         }
     };
+
+    // KV-OMNI: train against the inference-time KV precision by fake-quantizing
+    // the K/V activations every forward with the selected modality profile.
+    if mode == TrainingMode::KvOmni {
+        let profile = job
+            .mode_options
+            .kv_omni_profile
+            .as_deref()
+            .unwrap_or("text-shallow");
+        let kv_cfg = grim_autograd::KvOmniConfig::from_profile(profile)
+            .unwrap_or_else(grim_autograd::KvOmniConfig::text_default);
+        eprintln!(
+            "[grim-garage] worker: {id} KV-OMNI profile '{profile}' (k{} v{} bits)",
+            kv_cfg.key_bits, kv_cfg.value_bits
+        );
+        autograd_reg.set_kv_omni(kv_cfg);
+    }
 
     let mut optimizer =
         match grim_autograd::Optimizer::new(effective_optimizer, job.learning_rate as f32) {
@@ -2553,22 +2954,55 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
     // OmniloPrune: measure salience for a quarter of the run, then reallocate once.
     let omnilo_warmup = (total_steps / 4).max(1);
     let mut omnilo_reallocated = false;
+    // TurboFinetune: one adapter stage spans the run; the stage's target layers
+    // bound where LISA may cycle, and the LISA interval drives freeze/unfreeze.
+    let mut turbo = if mode == TrainingMode::TurboFinetune {
+        Some(grim_autograd::TurboFinetuneScheduler::new(
+            grim_autograd::TurboFinetuneConfig {
+                stages: vec![grim_autograd::TurboStage {
+                    name: "adapter".into(),
+                    target_layers: (0..hparams.num_layers as usize).collect(),
+                    precision: grim_autograd::PrecisionKind::Bf16,
+                    duration_steps: total_optimizer_steps as usize,
+                }],
+                lisa_interval: job.mode_options.lisa_interval.max(1) as usize,
+                lisa_k: 0.5,
+            },
+        ))
+    } else {
+        None
+    };
     'step: for micro_step in 0..total_steps {
         // Honor a pending cancellation before computing the step; if a cancel has already been
         // requested while we were Running, we exit immediately rather than running one more iteration.
         if cancel.is_cancelled() {
             break;
         }
+        // Honor a pause request: hold between steps until resumed or cancelled.
+        if pause.load(std::sync::atomic::Ordering::SeqCst) {
+            // A pause that landed after the startup Running transition is
+            // re-asserted here so the status never lies while we wait.
+            let _ = registry.update_status(&id, JobStatus::Paused).await;
+            while pause.load(std::sync::atomic::Ordering::SeqCst) {
+                if cancel.is_cancelled() {
+                    break 'step;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
         micros_done = micro_step as u64 + 1;
         let step_start = std::time::Instant::now();
 
         // The schedule is evaluated on the OPTIMIZER-step index and applied BEFORE the
         // step (the old code set it after the step, one step late, on a micro-step index).
-        optimizer.set_lr(
-            job.scheduler
-                .get_lr(base_lr, step_counter as usize, total_optimizer_steps as usize)
-                .max(min_lr),
-        );
+        optimizer.set_lr(scheduled_lr(
+            job.scheduler,
+            base_lr,
+            min_lr,
+            step_counter,
+            total_optimizer_steps,
+            job.warmup_steps,
+        ));
 
         let mut tape = Tape::new();
 
@@ -2658,7 +3092,24 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
 
                 // Grim-Redux Issue 1: run the real frozen base model forward.
                 // token ids → embedding → per-layer StreamingBlockForward (which applies the LoRA adapters at every injection.
-                let forward_outcome = if let Some(model) = sft_base.as_mut() {
+                let forward_outcome = if mode == TrainingMode::CompressDistill {
+                    match (sft_base.as_mut(), teacher_base.as_mut()) {
+                        (Some(student), Some(teacher)) => run_rank_distill_forward(
+                            student,
+                            teacher,
+                            &hparams,
+                            &teacher_hparams,
+                            &autograd_reg,
+                            &mut tape,
+                            &x_tensor,
+                            job.mode_options.distill_temperature,
+                        ),
+                        _ => Err(
+                            "CompressDistill requires both the student and teacher models"
+                                .to_string(),
+                        ),
+                    }
+                } else if let Some(model) = sft_base.as_mut() {
                     run_rank_sft_forward(
                         model,
                         &hparams,
@@ -2756,11 +3207,12 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                                 Some(&salience),
                             );
                             let new_reg = heterogeneous_qlora_registry(&ranks, 16.0, 1);
-                            match grim_autograd::AutogradRegistry::with_scope_and_base_weights(
+                            match grim_autograd::AutogradRegistry::with_scope_base_weights_and_seed(
                                 inj_cfg.clone(),
                                 new_reg,
                                 scope,
                                 None,
+                                job.seed.unwrap_or(0),
                             ) {
                                 Ok(r) => autograd_reg = r,
                                 Err(e) => {
@@ -2795,6 +3247,34 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                             );
                         }
                         if (micro_step + 1) % accumulation_steps as usize == 0 {
+                            // TurboFinetune: advance the stage schedule and, on every LISA
+                            // interval, freeze the layers outside the active set so only the
+                            // selected layers take this window's update.
+                            if let Some(sched) = turbo.as_mut() {
+                                sched.advance(total_optimizer_steps as usize);
+                                if step_counter % sched.config.lisa_interval as u64 == 0 {
+                                    let eligible = sched
+                                        .config
+                                        .stages
+                                        .get(sched.current_stage_idx)
+                                        .map(|s| s.target_layers.clone())
+                                        .unwrap_or_default();
+                                    let active = sched.update_lisa(
+                                        step_counter as usize,
+                                        hparams.num_layers as usize,
+                                    );
+                                    for (pid, param) in autograd_reg.params.iter_mut() {
+                                        let in_stage = eligible.is_empty()
+                                            || eligible.contains(&pid.layer_idx);
+                                        param.set_frozen(
+                                            !(in_stage && active.contains(&pid.layer_idx)),
+                                        );
+                                    }
+                                    eprintln!(
+                                        "[grim-garage] worker: turbo lisa active layers {active:?} at optimizer step {step_counter}"
+                                    );
+                                }
+                            }
                             if num_gpus > 1 {
                                 let placement_struct = grim_tensor::backend::ScythePlacement {
                                     ranks: (0..num_gpus).collect(),
@@ -2877,6 +3357,219 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                         break 'step;
                     }
                 }
+            }
+            TrainingMode::Grpo => {
+                // GRPO groups `grpo_group_size` rollouts (group/2 preference
+                // pairs) and normalizes the advantages inside the group, so each
+                // update is relative to its own group instead of the batch.
+                let pairs_per_group = (job.mode_options.grpo_group_size as usize / 2).max(1);
+                let trainer = grim_autograd::PreferenceTrainer::with_default_config();
+                let beta = trainer.config.beta;
+                let epsilon = trainer.config.grpo_epsilon;
+
+                struct GrpoMember {
+                    chosen_ids: Vec<u32>,
+                    chosen_logps: Vec<f32>,
+                    chosen_logits: Vec<f32>,
+                    chosen_logits_id: grim_autograd::TensorId,
+                    ref_chosen: Vec<f32>,
+                    rewards: Vec<f32>,
+                }
+
+                let mut members: Vec<GrpoMember> = Vec::with_capacity(pairs_per_group);
+                for _ in 0..pairs_per_group {
+                    let Some(dl) = dataloader.as_mut() else { break };
+                    let (chosen_ids, rejected_ids) = match dl.next_preference_batch() {
+                        Ok(Some((chosen, rejected))) => {
+                            let chosen_f32 = chosen.storage().to_cpu_vec_f32().unwrap_or_default();
+                            let rejected_f32 =
+                                rejected.storage().to_cpu_vec_f32().unwrap_or_default();
+                            (
+                                chosen_f32.iter().map(|&v| v as u32).collect::<Vec<u32>>(),
+                                rejected_f32.iter().map(|&v| v as u32).collect::<Vec<u32>>(),
+                            )
+                        }
+                        _ => break,
+                    };
+
+                    let mut run_forward = |input_ids: &[u32],
+                                           tape: &mut Tape,
+                                           with_lora: bool|
+                     -> Result<
+                        (Vec<f32>, Vec<f32>, grim_autograd::TensorId),
+                        Box<dyn std::error::Error>,
+                    > {
+                        let sft = sft_base.as_mut().ok_or_else(|| {
+                            "RL mode requires the real base model (set during setup)".to_string()
+                        })?;
+                        run_rank_preference_forward(
+                            sft,
+                            &hparams,
+                            &autograd_reg,
+                            tape,
+                            input_ids,
+                            with_lora,
+                        )
+                        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+                    };
+
+                    let (chosen_logps, chosen_logits, chosen_logits_id) =
+                        match run_forward(&chosen_ids, &mut tape, true) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!(
+                                    "[grim-garage] worker: {} GRPO chosen forward failed: {e}",
+                                    id
+                                );
+                                break 'step;
+                            }
+                        };
+                    let (rejected_logps, _, _) =
+                        match run_forward(&rejected_ids, &mut tape, true) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!(
+                                    "[grim-garage] worker: {} GRPO rejected forward failed: {e}",
+                                    id
+                                );
+                                break 'step;
+                            }
+                        };
+                    let mut ref_tape = Tape::new();
+                    let ref_chosen = match run_forward(&chosen_ids, &mut ref_tape, false) {
+                        Ok((logps, _, _)) => logps,
+                        Err(e) => {
+                            eprintln!(
+                                "[grim-garage] worker: {} GRPO reference forward failed: {e}",
+                                id
+                            );
+                            break 'step;
+                        }
+                    };
+                    // Implicit preference reward: how much better the chosen
+                    // rollout scores than the rejected one at each position.
+                    let rewards: Vec<f32> = chosen_logps
+                        .iter()
+                        .zip(rejected_logps.iter())
+                        .map(|(&c, &r)| c - r)
+                        .collect();
+                    members.push(GrpoMember {
+                        chosen_ids,
+                        chosen_logps,
+                        chosen_logits,
+                        chosen_logits_id,
+                        ref_chosen,
+                        rewards,
+                    });
+                }
+                if members.is_empty() {
+                    break 'step;
+                }
+
+                let policy: Vec<f32> = members
+                    .iter()
+                    .flat_map(|m| m.chosen_logps.iter().copied())
+                    .collect();
+                let old_policy: Vec<f32> = members
+                    .iter()
+                    .flat_map(|m| m.ref_chosen.iter().copied())
+                    .collect();
+                let reference: Vec<f32> = members
+                    .iter()
+                    .flat_map(|m| m.ref_chosen.iter().copied())
+                    .collect();
+                let rewards: Vec<f32> = members
+                    .iter()
+                    .flat_map(|m| m.rewards.iter().copied())
+                    .collect();
+                let (loss_val, per_sample) = match grim_autograd::grpo_loss(
+                    &policy,
+                    &old_policy,
+                    &reference,
+                    &rewards,
+                    beta,
+                    epsilon,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("[grim-garage] worker: GRPO loss failed: {e}");
+                        let _ = registry
+                            .update_status_and_broadcast(&id, JobStatus::Failed)
+                            .await;
+                        step_failed = true;
+                        break 'step;
+                    }
+                };
+
+                let n_total = policy.len().max(1) as f32;
+                let mut offset = 0usize;
+                for member in &members {
+                    let len = member.chosen_logps.len();
+                    if offset + len > per_sample.len() {
+                        break;
+                    }
+                    let d_logps: Vec<f32> = per_sample[offset..offset + len]
+                        .iter()
+                        .map(|&l| -l / n_total)
+                        .collect();
+                    let grad_vec = preference_log_softmax_vjp_per_sample(
+                        &member.chosen_logits,
+                        &member.chosen_ids,
+                        vocab_size,
+                        &d_logps,
+                    );
+                    let dev = backend.device_impl();
+                    let shape = Shape::new(vec![member.chosen_ids.len(), vocab_size]);
+                    match dev.from_cpu(&grad_vec, &shape, DType::F32) {
+                        Ok(storage) => {
+                            let grad = Tensor::new(
+                                std::sync::Arc::from(storage),
+                                shape,
+                                DType::F32,
+                                QuantProvenance::GrimNative,
+                                backend.device.clone(),
+                            );
+                            if let Err(e) = backward(
+                                &tape,
+                                grad,
+                                member.chosen_logits_id,
+                                &mut autograd_reg.params,
+                            ) {
+                                eprintln!("[grim-garage] worker: GRPO backward failed: {e}");
+                                let _ = registry
+                                    .update_status_and_broadcast(&id, JobStatus::Failed)
+                                    .await;
+                                step_failed = true;
+                                break 'step;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[grim-garage] worker: GRPO grad upload failed: {e}");
+                            let _ = registry
+                                .update_status_and_broadcast(&id, JobStatus::Failed)
+                                .await;
+                            step_failed = true;
+                            break 'step;
+                        }
+                    }
+                    offset += len;
+                }
+
+                let loss_val = loss_val + olora_penalty_for_registry(&autograd_reg);
+                if (micro_step + 1) % accumulation_steps as usize == 0 {
+                    let step_res = optimizer.step(&mut autograd_reg.params);
+                    let zero_res = autograd_reg.params.zero_all_grads();
+                    if let Err(e) = step_res.and(zero_res) {
+                        eprintln!("[grim-garage] worker: optimizer step failed: {e}");
+                        let _ = registry
+                            .update_status_and_broadcast(&id, JobStatus::Failed)
+                            .await;
+                        step_failed = true;
+                        break 'step;
+                    }
+                    step_counter += 1;
+                }
+                loss_val as f64
             }
             _ if mode_capabilities(mode).is_preference => {
                 // Load a real preference pair from the dataloader instead of
@@ -3105,12 +3798,17 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
             loss: reported_loss,
             tokens: micros_done * (seq_len as u64) * batch_size as u64,
             grad_norm,
-            lr: job
-                .scheduler
-                .get_lr(base_lr, step_counter as usize, total_optimizer_steps as usize)
-                .max(min_lr),
+            lr: scheduled_lr(
+                job.scheduler,
+                base_lr,
+                min_lr,
+                step_counter,
+                total_optimizer_steps,
+                job.warmup_steps,
+            ),
             vram_used_mb,
             samples_per_sec,
+            eval_loss: None,
         };
         // Append the metric; wait for the append to complete (it's just a write lock + broadcast - microseconds).
         // The cancel check below is `select!`ed against the inter-step sleep so a cancel request issued.
@@ -3170,6 +3868,49 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
         step_counter += 1;
     }
 
+    // Final evaluation: one no-grad forward (fresh tape, no backward, no
+    // parameter updates) on a freshly reopened batch, attached as `eval_loss`
+    // to a closing metric sample. SFT arm only; rank jobs returned above.
+    if mode_capabilities(mode).is_sft && !job.dataset_path.is_empty() {
+        let eval_batch = crate::dataloader::JsonlBatchIterator::new(
+            &job.dataset_path,
+            tokenizer.clone(),
+            seq_len,
+            batch_size,
+        )
+        .ok()
+        .and_then(|mut dl| dl.next_batch().ok());
+        if let (Some((inputs, labels)), Some(model)) = (eval_batch, sft_base.as_mut()) {
+            let label_vec = labels.storage().to_cpu_vec_f32().unwrap_or_default();
+            let targets: Vec<usize> = label_vec.iter().map(|&v| v as usize).collect();
+            let mut eval_tape = Tape::new();
+            match run_rank_sft_forward(
+                model,
+                &hparams,
+                &autograd_reg,
+                &mut eval_tape,
+                &inputs,
+                &targets,
+                mode,
+                job.mode_options.prune_preservation_ratio,
+                None,
+            ) {
+                Ok((eval_loss, _, _, _)) => {
+                    if let Some(mut last) = registry
+                        .get(&id)
+                        .await
+                        .and_then(|j| j.metrics.last().cloned())
+                    {
+                        last.eval_loss = Some(eval_loss as f64);
+                        let _ = registry.append_metric(&id, last).await;
+                    }
+                    eprintln!("[grim-garage] worker: {} final eval loss {eval_loss}", id);
+                }
+                Err(e) => eprintln!("[grim-garage] worker: {} final eval failed: {e}", id),
+            }
+        }
+    }
+
     let mut train_state = optimizer.save_to_train_state(&autograd_reg.params);
     autograd_reg.params.aux.save_to_train_state(&mut train_state);
     // Persist the current optimizer step so resumed training
@@ -3201,26 +3942,92 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 .lora_alpha
                 .filter(|a| *a > 0.0)
                 .unwrap_or(2.0 * job.lora_rank as f32);
+            let scale = alpha / (job.lora_rank as f32);
+
+            // The model's tensor names, so an adapter prefix (`blk.0.attn_q`)
+            // resolves to the name the file actually stores.
+            let model_tensor_names: Vec<String> = std::fs::File::open(&job.model_path)
+                .ok()
+                .and_then(|mut f| grim_format::format::GrimFile::read(&mut f).ok())
+                .map(|gf| gf.tensors_by_name.keys().cloned().collect())
+                .unwrap_or_default();
+
+            // Both sidecar namings: grim's own `param_*_a/_b` slots and the
+            // external `{tensor}.lora_A/B.weight` convention.
+            let mut slots: Vec<(String, String, String)> = train_state
+                .adapter_pairs()
+                .into_iter()
+                .filter_map(|(layer, point_suffix, a_key, b_key)| {
+                    let point = grim_autograd::LoRAInjectionPoint::all_points()
+                        .iter()
+                        .find(|p| p.suffix() == point_suffix)?;
+                    Some((point.adapter_prefix(layer), a_key, b_key))
+                })
+                .collect();
             for tensor_name in train_state.lora_tensor_names() {
-                if let Some((a_data, a_shape, b_data, b_shape)) =
-                    train_state.lora_weights_for(&tensor_name)
-                {
-                    let shape_a = grim_tensor::shape::Shape::from_slice(a_shape);
-                    let shape_b = grim_tensor::shape::Shape::from_slice(b_shape);
-                    let a_tensor = grim_backend_cpu::cpu_tensor(a_data, shape_a);
-                    let b_tensor = grim_backend_cpu::cpu_tensor(b_data, shape_b);
-                    let scale = alpha / (job.lora_rank as f32);
-                    let _ = grim_format::bolt_on::merge_bolt_on(
-                        std::path::Path::new(&job.model_path),
-                        &tensor_name,
-                        &a_tensor,
-                        &b_tensor,
-                        scale,
+                slots.push((
+                    tensor_name.clone(),
+                    format!("{tensor_name}.lora_A.weight"),
+                    format!("{tensor_name}.lora_B.weight"),
+                ));
+            }
+
+            let mut merged = 0usize;
+            for (prefix, a_key, b_key) in &slots {
+                let Some(tensor_name) =
+                    grim_format::train::TrainState::resolve_adapter_tensor_name(
+                        &model_tensor_names,
+                        prefix,
+                    )
+                else {
+                    eprintln!(
+                        "[grim-garage] worker: bake: no model tensor matches adapter '{prefix}'"
                     );
+                    continue;
+                };
+                let Some((a_data, a_shape, b_data, b_shape)) =
+                    train_state.adapter_weights(a_key, b_key)
+                else {
+                    eprintln!("[grim-garage] worker: bake: adapter '{prefix}' has no A/B pair");
+                    continue;
+                };
+                let a_tensor = grim_backend_cpu::cpu_tensor(
+                    a_data,
+                    grim_tensor::shape::Shape::from_slice(a_shape),
+                );
+                let b_tensor = grim_backend_cpu::cpu_tensor(
+                    b_data,
+                    grim_tensor::shape::Shape::from_slice(b_shape),
+                );
+                match grim_format::bolt_on::merge_bolt_on(
+                    std::path::Path::new(&job.model_path),
+                    &tensor_name,
+                    &a_tensor,
+                    &b_tensor,
+                    scale,
+                ) {
+                    Ok(()) => merged += 1,
+                    Err(e) => eprintln!(
+                        "[grim-garage] worker: bake: merge of '{tensor_name}' failed: {e}"
+                    ),
                 }
             }
+            if merged == 0 && !slots.is_empty() {
+                // The user asked for the adapter to be baked in; claiming
+                // success while merging nothing would silently lose it.
+                eprintln!(
+                    "[grim-garage] worker: bake merged 0 of {} adapters into {}",
+                    slots.len(),
+                    job.model_path
+                );
+                let _ = registry
+                    .update_status_and_broadcast(&id, JobStatus::Failed)
+                    .await;
+                return;
+            }
             eprintln!(
-                "[grim-garage] worker: successfully baked adapter permanently into {}",
+                "[grim-garage] worker: baked {merged}/{} adapters permanently into {}",
+                slots.len(),
                 job.model_path
             );
         }
@@ -3320,6 +4127,22 @@ mod fallback_tests {
         let out = step_loss_fallback(TrainingMode::Grpo);
         assert!(out > 0.0);
         assert!(out <= 1e-2);
+    }
+
+    #[test]
+    fn scheduled_lr_warms_up_then_decays() {        let base = 1.0f32;
+        let sched = grim_autograd::LRScheduler::Cosine;
+        // Linear warmup over the first 10 steps (step+1)/10 of the base LR.
+        assert!((scheduled_lr(sched, base, 0.0, 0, 100, 10) - 0.1).abs() < 1e-6);
+        assert!((scheduled_lr(sched, base, 0.0, 5, 100, 10) - 0.6).abs() < 1e-6);
+        // The warmup hands over to a cosine that starts at the base LR.
+        assert!((scheduled_lr(sched, base, 0.0, 9, 100, 10) - 1.0).abs() < 1e-6);
+        assert!((scheduled_lr(sched, base, 0.0, 10, 100, 10) - 1.0).abs() < 1e-6);
+        // ...and decays towards the floor.
+        let late = scheduled_lr(sched, base, 0.01, 60, 100, 10);
+        assert!(late < 0.5 && late >= 0.01, "late lr = {late}");
+        // No warmup keeps the plain scheduler.
+        assert!((scheduled_lr(sched, base, 0.0, 0, 100, 0) - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -3706,5 +4529,32 @@ mod mode_options_tests {
         // The effective scale follows the per-layer rank.
         assert!((l0.scale() - 8.0).abs() < 1e-6);
         assert!((l1.scale() - 4.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn registry_evicts_oldest_terminal_jobs_beyond_retention() {
+        let mut reg = JobRegistry::with_max_concurrent(4);
+        reg.max_retained = 2;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let id = reg.create(TrainingJob::default()).await.unwrap();
+            reg.update_status(&id, JobStatus::Completed).await.unwrap();
+            ids.push(id);
+        }
+        let kept: Vec<String> = reg.snapshot().await.iter().map(|(id, ..)| id.0.clone()).collect();
+        assert_eq!(kept.len(), 2, "only max_retained jobs stay");
+        assert!(!kept.contains(&ids[0].0), "oldest terminal job must be evicted");
+        assert!(kept.contains(&ids[2].0), "newest job must stay");
+
+        // A live job is never evicted, however old.
+        let running = reg.create(TrainingJob::default()).await.unwrap();
+        reg.update_status(&running, JobStatus::Running).await.unwrap();
+        let _ = reg.create(TrainingJob::default()).await.unwrap();
+        let snap = reg.snapshot().await;
+        assert!(
+            snap.iter()
+                .any(|(id, status, _)| id == &running && *status == JobStatus::Running),
+            "a running job must survive retention eviction"
+        );
     }
 }

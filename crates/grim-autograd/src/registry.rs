@@ -21,6 +21,9 @@ pub struct AutogradRegistry {
     /// RNG seed used for non-PiSSA/non-Spectral Kaiming LoRA init
     /// (salamander.md P0.2). 0 = legacy flat-index init (pre-seed behavior).
     pub seed: u64,
+    /// KV-OMNI: when set, the forward fake-quantizes K/V activations to this
+    /// profile so the model trains against the inference-time KV precision.
+    pub kv_omni: Option<crate::kv_omni::KvOmniConfig>,
 }
 
 impl AutogradRegistry {
@@ -92,6 +95,25 @@ impl AutogradRegistry {
             scope,
             base_weights,
             0,
+            grim_tensor::DType::F32,
+        )
+    }
+
+    /// Seeded variant of [`Self::with_scope_and_base_weights`]: the training
+    /// job's seed reaches the LoRA init (0 keeps the legacy flat-index init).
+    pub fn with_scope_base_weights_and_seed(
+        model_config: InjectionConfig,
+        injection_registry: LoRAInjectionRegistry,
+        scope: AutogradScope,
+        base_weights: Option<&BaseWeightMap>,
+        seed: u64,
+    ) -> Result<Self> {
+        Self::with_scope_base_weights_seed_dtype(
+            model_config,
+            injection_registry,
+            scope,
+            base_weights,
+            seed,
             grim_tensor::DType::F32,
         )
     }
@@ -338,7 +360,13 @@ impl AutogradRegistry {
             params,
             scope,
             seed,
+            kv_omni: None,
         })
+    }
+
+    /// Enable KV-OMNI activation quantization for the next forward passes.
+    pub fn set_kv_omni(&mut self, config: crate::kv_omni::KvOmniConfig) {
+        self.kv_omni = Some(config);
     }
 
     /// Zero out all parameter gradients before starting a new step.

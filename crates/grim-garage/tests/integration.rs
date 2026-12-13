@@ -102,6 +102,19 @@ fn write_minimal_gguf(path: &Path, tensor_name: &str, payload_bytes: Vec<u8>) {
 /// `wo` = `[n_heads*head_dim, hidden]`, `w_gate/w_up` = `[ffn, hidden]`,
 /// `w_down` = `[hidden, ffn]`, `token_embd`/`output` = `[vocab, hidden]`.
 fn write_tiny_llama_gguf(path: &Path) {
+    write_tiny_llama_gguf_layers(path, 1)
+}
+
+/// Same fixture with `layers` decoder blocks, for gates that need more than
+/// one layer (LISA freeze/unfreeze never freezes anything on a 1-layer model).
+fn write_tiny_llama_gguf_layers(path: &Path, layers: u64) {
+    write_tiny_llama_gguf_scaled(path, layers, 1.0)
+}
+
+/// Same fixture with every weight fill scaled by `scale`; a teacher built with
+/// `scale != 1.0` is a genuinely different model (an identical teacher makes
+/// distillation's KL exactly zero, which trains nothing).
+fn write_tiny_llama_gguf_scaled(path: &Path, layers: u64, scale: f32) {
     use grim_format::gguf::GgufValue;
 
     const VOCAB: u64 = 64;
@@ -110,7 +123,6 @@ fn write_tiny_llama_gguf(path: &Path) {
     const KV_HEADS: u64 = 4;
     const HEAD_DIM: u64 = 4;
     const FFN: u64 = 32;
-    const LAYERS: u64 = 1;
 
     let metadata: HashMap<String, GgufValue> = HashMap::from([
         (
@@ -122,10 +134,31 @@ fn write_tiny_llama_gguf(path: &Path) {
             GgufValue::Uint32(VOCAB as u32),
         ),
         (
+            // A real (tiny) vocabulary so text encodes to distinct ids instead
+            // of every character collapsing to the unknown token.
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(
+                {
+                    let mut chars: Vec<char> = vec![' '];
+                    chars.extend('a'..='z');
+                    chars.extend('0'..='9');
+                    chars.extend([
+                        '.', ',', '!', '?', ':', ';', '"', '\'', '(', ')', '[', ']', '{', '}',
+                        '-', '_', '/', '\\', '|', '=', '+', '*', '&', '^', '%', '$', '#',
+                    ]);
+                    assert_eq!(chars.len(), VOCAB as usize);
+                    chars
+                }
+                .into_iter()
+                .map(|c| GgufValue::String(c.to_string()))
+                .collect(),
+            ),
+        ),
+        (
             "llama.embedding_length".into(),
             GgufValue::Uint32(HIDDEN as u32),
         ),
-        ("llama.block_count".into(), GgufValue::Uint32(LAYERS as u32)),
+        ("llama.block_count".into(), GgufValue::Uint32(layers as u32)),
         (
             "llama.attention.head_count".into(),
             GgufValue::Uint32(HEADS as u32),
@@ -153,36 +186,53 @@ fn write_tiny_llama_gguf(path: &Path) {
     // (name, row-major dims, fill value). Dims are reversed when written.
     // Non-trivial magnitudes: with tiny constant fills the LoRA delta lands below
     // one f32 ULP of the loss, which makes convergence assertions vacuous.
-    let tensors: Vec<(&str, Vec<u64>, f32)> = vec![
-        ("token_embd.weight", vec![VOCAB, HIDDEN], 0.1),
-        ("output_norm.weight", vec![HIDDEN], 1.0),
-        ("output.weight", vec![VOCAB, HIDDEN], 0.1),
-        ("layers.0.attn_norm.weight", vec![HIDDEN], 1.0),
-        (
-            "layers.0.attn.wq.weight",
-            vec![HIDDEN, HEADS * HEAD_DIM],
-            0.1,
-        ),
-        (
-            "layers.0.attn.wk.weight",
-            vec![HIDDEN, KV_HEADS * HEAD_DIM],
-            0.1,
-        ),
-        (
-            "layers.0.attn.wv.weight",
-            vec![HIDDEN, KV_HEADS * HEAD_DIM],
-            0.1,
-        ),
-        (
-            "layers.0.attn.wo.weight",
-            vec![HEADS * HEAD_DIM, HIDDEN],
-            0.1,
-        ),
-        ("layers.0.ffn_norm.weight", vec![HIDDEN], 1.0),
-        ("layers.0.ffn.w_gate.weight", vec![FFN, HIDDEN], 0.1),
-        ("layers.0.ffn.w_up.weight", vec![FFN, HIDDEN], 0.1),
-        ("layers.0.ffn.w_down.weight", vec![HIDDEN, FFN], 0.1),
+    let mut tensors: Vec<(String, Vec<u64>, f32)> = vec![
+        ("token_embd.weight".into(), vec![VOCAB, HIDDEN], 0.1 * scale),
+        ("output_norm.weight".into(), vec![HIDDEN], 1.0),
+        ("output.weight".into(), vec![VOCAB, HIDDEN], 0.1 * scale),
     ];
+    for layer in 0..layers {
+        // Per-layer fill variation: identical layers would hide a mode that
+        // updates the wrong layer.
+        let fill = (0.1 + 0.01 * layer as f32) * scale;
+        tensors.push((format!("layers.{layer}.attn_norm.weight"), vec![HIDDEN], 1.0));
+        tensors.push((
+            format!("layers.{layer}.attn.wq.weight"),
+            vec![HIDDEN, HEADS * HEAD_DIM],
+            fill,
+        ));
+        tensors.push((
+            format!("layers.{layer}.attn.wk.weight"),
+            vec![HIDDEN, KV_HEADS * HEAD_DIM],
+            fill,
+        ));
+        tensors.push((
+            format!("layers.{layer}.attn.wv.weight"),
+            vec![HIDDEN, KV_HEADS * HEAD_DIM],
+            fill,
+        ));
+        tensors.push((
+            format!("layers.{layer}.attn.wo.weight"),
+            vec![HEADS * HEAD_DIM, HIDDEN],
+            fill,
+        ));
+        tensors.push((format!("layers.{layer}.ffn_norm.weight"), vec![HIDDEN], 1.0));
+        tensors.push((
+            format!("layers.{layer}.ffn.w_gate.weight"),
+            vec![FFN, HIDDEN],
+            fill,
+        ));
+        tensors.push((
+            format!("layers.{layer}.ffn.w_up.weight"),
+            vec![FFN, HIDDEN],
+            fill,
+        ));
+        tensors.push((
+            format!("layers.{layer}.ffn.w_down.weight"),
+            vec![HIDDEN, FFN],
+            fill,
+        ));
+    }
 
     let align32 = |n: u64| (n + 31) & !31;
 
@@ -211,6 +261,23 @@ fn write_tiny_llama_gguf(path: &Path) {
             GgufValue::Float32(f) => {
                 buf.extend_from_slice(&6u32.to_le_bytes());
                 buf.extend_from_slice(&f.to_le_bytes());
+            }
+            GgufValue::Array(items) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                // Element type follows the array tag; the fixture only needs
+                // string arrays (the tokenizer vocabulary).
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    match item {
+                        GgufValue::String(s) => {
+                            let sb = s.as_bytes();
+                            buf.extend_from_slice(&(sb.len() as u64).to_le_bytes());
+                            buf.extend_from_slice(sb);
+                        }
+                        other => panic!("unsupported array element in fixture: {other:?}"),
+                    }
+                }
             }
             _ => panic!("unsupported metadata value in tiny-llama fixture"),
         }
@@ -476,11 +543,14 @@ async fn cancel_signals_worker_and_status_transitions_to_cancelled() {
     // (b) leave the terminal status as `Cancelled` — never resurrected to
     // `Completed` by the still-running worker's natural-completion path.
     // SFT modes open the real base model, so provide a readable tiny Llama GGUF.
-    write_tiny_llama_gguf(Path::new("/tmp/cancel-test.gguf"));
-    let dataset_file = "/tmp/cancel-test.jsonl";
+    // A per-test tempdir keeps parallel test binaries from sharing fixture files.
+    let dir = tempdir().unwrap();
+    let model_file = dir.path().join("cancel-test.gguf");
+    write_tiny_llama_gguf(&model_file);
+    let dataset_file = dir.path().join("cancel-test.jsonl");
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(dataset_file).expect("create test dataset");
+        let mut f = std::fs::File::create(&dataset_file).expect("create test dataset");
         for i in 0..150 {
             writeln!(
                 f,
@@ -494,8 +564,8 @@ async fn cancel_signals_worker_and_status_transitions_to_cancelled() {
     let reg = Arc::new(JobRegistry::new());
     let id = reg
         .create(TrainingJob {
-            model_path: "/tmp/cancel-test.gguf".into(),
-            dataset_path: dataset_file.into(),
+            model_path: model_file.to_string_lossy().to_string(),
+            dataset_path: dataset_file.to_string_lossy().to_string(),
             training_mode: grim_garage::jobs::TrainingMode::Lora,
             lora_rank: 8,
             learning_rate: 2e-5,
@@ -606,6 +676,7 @@ async fn update_status_and_broadcast_emits_terminal_completed_event() {
             lr: 0.0,
             vram_used_mb: 0,
             samples_per_sec: 0.0,
+            eval_loss: None,
         },
     )
     .await
@@ -889,20 +960,23 @@ async fn test_garage_worker_soul_eater_mode() {
     // Env is process-global and the convergence test toggles GRIM_FUSED_CE.
     let _env = WORKER_ENV_LOCK.lock().await;
 
-    let dataset_file = "/tmp/soul-eater-test.jsonl";
+    // Per-test tempdir: fixed /tmp fixture names collide across parallel binaries.
+    let dir = tempdir().unwrap();
+    let dataset_file = dir.path().join("soul-eater-test.jsonl");
     {
-        let mut f = std::fs::File::create(dataset_file).expect("create test dataset");
+        let mut f = std::fs::File::create(&dataset_file).expect("create test dataset");
         for i in 0..10 {
             writeln!(f, "{{\"text\": \"soul eater test prompt {}\"}}", i).unwrap();
         }
     }
-    write_tiny_llama_gguf(Path::new("/tmp/soul-eater-test.gguf"));
+    let model_file = dir.path().join("soul-eater-test.gguf");
+    write_tiny_llama_gguf(&model_file);
 
     let reg = Arc::new(JobRegistry::new());
     let id = reg
         .create(TrainingJob {
-            model_path: "/tmp/soul-eater-test.gguf".into(),
-            dataset_path: dataset_file.into(),
+            model_path: model_file.to_string_lossy().to_string(),
+            dataset_path: dataset_file.to_string_lossy().to_string(),
             training_mode: grim_garage::jobs::TrainingMode::SoulEater,
             lora_rank: 8,
             learning_rate: 1e-3,
@@ -1347,6 +1421,287 @@ async fn sft_worker_soul_eater_and_spectral_change_trajectories() {
     assert_ne!(soul, spectral, "the two special modes must differ");
 }
 
+/// Phase 3 (TurboFinetune) gate: the LISA freeze/unfreeze schedule on a
+/// 3-layer model must change the trajectory vs plain LoRA under identical
+/// data/seed/order, and the run must complete.
+#[tokio::test]
+async fn sft_worker_turbo_finetune_lisa_changes_trajectory() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let _env = WORKER_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let model_path = dir.path().join("tiny-turbo.gguf");
+    write_tiny_llama_gguf_layers(&model_path, 3);
+    let dataset_path = dir.path().join("data-turbo.jsonl");
+    {
+        let mut f = std::fs::File::create(&dataset_path).unwrap();
+        for i in 0..20 {
+            writeln!(f, "{{\"text\": \"turbo lisa probe {i} some words\"}}").unwrap();
+        }
+    }
+
+    let run = |mode: grim_garage::jobs::TrainingMode, lisa_interval: u32| {
+        let model_path = model_path.clone();
+        let dataset_path = dataset_path.clone();
+        async move {
+            let reg = Arc::new(JobRegistry::new());
+            let id = reg
+                .create(TrainingJob {
+                    model_path: model_path.to_string_lossy().to_string(),
+                    dataset_path: dataset_path.to_string_lossy().to_string(),
+                    training_mode: mode,
+                    lora_rank: 4,
+                    learning_rate: 0.05,
+                    epochs: 1,
+                    shuffle: false,
+                    seed: Some(0),
+                    mode_options: grim_garage::jobs::ModeOptions {
+                        lisa_interval,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await
+                .expect("create job");
+            grim_garage::jobs::run_training_worker(reg.clone(), id.clone()).await;
+            let job = reg.get(&id).await.expect("get job");
+            assert_eq!(job.status, JobStatus::Completed, "{mode:?}");
+            job.metrics.last().expect("metrics").loss.to_bits()
+        }
+    };
+
+    let lora = run(grim_garage::jobs::TrainingMode::Lora, 1).await;
+    let turbo = run(grim_garage::jobs::TrainingMode::TurboFinetune, 1).await;
+    assert_ne!(lora, turbo, "LISA freeze/unfreeze must change the math");
+}
+
+/// Phase 3 (CompressDistill) gate: the teacher forward and the temperature-
+/// scaled KL run end to end through the worker, the loss decreases, and the
+/// trajectory differs from plain cross-entropy LoRA under identical data.
+#[tokio::test]
+async fn sft_worker_compress_distill_trains_against_teacher() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let _env = WORKER_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let model_path = dir.path().join("tiny-distill.gguf");
+    write_tiny_llama_gguf(&model_path);
+    // A genuinely different teacher: same architecture, different weights.
+    let teacher_path = dir.path().join("tiny-distill-teacher.gguf");
+    write_tiny_llama_gguf_scaled(&teacher_path, 1, 1.5);
+    let dataset_path = dir.path().join("data-distill.jsonl");
+    {
+        let mut f = std::fs::File::create(&dataset_path).unwrap();
+        for i in 0..20 {
+            writeln!(f, "{{\"text\": \"distill probe {i} some words\"}}").unwrap();
+        }
+    }
+
+    let run = |mode: grim_garage::jobs::TrainingMode| {
+        let model_path = model_path.clone();
+        let teacher_path = teacher_path.clone();
+        let dataset_path = dataset_path.clone();
+        async move {
+            let reg = Arc::new(JobRegistry::new());
+            let id = reg
+                .create(TrainingJob {
+                    model_path: model_path.to_string_lossy().to_string(),
+                    dataset_path: dataset_path.to_string_lossy().to_string(),
+                    training_mode: mode,
+                    lora_rank: 4,
+                    learning_rate: 0.05,
+                    epochs: 1,
+                    shuffle: false,
+                    seed: Some(0),
+                    mode_options: grim_garage::jobs::ModeOptions {
+                        teacher_model_path: Some(teacher_path.to_string_lossy().to_string()),
+                        distill_temperature: 2.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await
+                .expect("create job");
+            grim_garage::jobs::run_training_worker(reg.clone(), id.clone()).await;
+            let job = reg.get(&id).await.expect("get job");
+            assert_eq!(job.status, JobStatus::Completed, "{mode:?}");
+            assert!(job.metrics.len() >= 2, "no metrics for {mode:?}");
+            let first = job.metrics.first().unwrap().loss as f32;
+            let last = job.metrics.last().unwrap().loss as f32;
+            assert!(last < first, "{mode:?} loss did not decrease ({first} -> {last})");
+            last.to_bits()
+        }
+    };
+
+    let lora = run(grim_garage::jobs::TrainingMode::Lora).await;
+    let distill = run(grim_garage::jobs::TrainingMode::CompressDistill).await;
+    assert_ne!(lora, distill, "distillation must change the math");
+}
+
+/// Phase 3 (GRPO) gate: `grpo_group_size` must actually group - the advantage
+/// normalization spans group/2 pairs, so the very first update differs between
+/// group sizes 2 and 4 on identical data (same init, same order).
+#[tokio::test]
+async fn grpo_worker_groups_advantages_by_group_size() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let _env = WORKER_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let model_path = dir.path().join("tiny-grpo.gguf");
+    write_tiny_llama_gguf(&model_path);
+    let dataset_path = dir.path().join("data-grpo.jsonl");
+    {
+        let mut f = std::fs::File::create(&dataset_path).unwrap();
+        for i in 0..20 {
+            writeln!(
+                f,
+                "{{\"prompt\": \"grpo probe {i}\", \"chosen\": \"grpo chosen answer {i} good words\", \"rejected\": \"grpo rejected answer {i} bad words\"}}"
+            )
+            .unwrap();
+        }
+    }
+
+    let run = |group_size: u32| {
+        let model_path = model_path.clone();
+        let dataset_path = dataset_path.clone();
+        async move {
+            let reg = Arc::new(JobRegistry::new());
+            let id = reg
+                .create(TrainingJob {
+                    model_path: model_path.to_string_lossy().to_string(),
+                    dataset_path: dataset_path.to_string_lossy().to_string(),
+                    training_mode: grim_garage::jobs::TrainingMode::Grpo,
+                    lora_rank: 4,
+                    learning_rate: 0.02,
+                    epochs: 1,
+                    shuffle: false,
+                    seed: Some(0),
+                    mode_options: grim_garage::jobs::ModeOptions {
+                        grpo_group_size: group_size,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await
+                .expect("create job");
+            grim_garage::jobs::run_training_worker(reg.clone(), id.clone()).await;
+            let job = reg.get(&id).await.expect("get job");
+            assert_eq!(job.status, JobStatus::Completed, "group {group_size}");
+            assert!(job.metrics.len() >= 2, "no metrics for group {group_size}");
+            job.metrics.first().unwrap().loss.to_bits()
+        }
+    };
+
+    let g2 = run(2).await;
+    let g4 = run(4).await;
+    assert_ne!(g2, g4, "group size must change the advantage baseline");
+}
+
+/// Phase 4 (KvOmni) gate: KV-activation QAT must change the forward (loss
+/// differs from plain LoRA) and a coarser KV-OMNI profile must quantize
+/// differently (text-deep k4v2 vs text-shallow k8v4).
+#[tokio::test]
+async fn sft_worker_kv_omni_quantizes_activations() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let _env = WORKER_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let model_path = dir.path().join("tiny-kvomni.gguf");
+    write_tiny_llama_gguf(&model_path);
+    let dataset_path = dir.path().join("data-kvomni.jsonl");
+    {
+        let mut f = std::fs::File::create(&dataset_path).unwrap();
+        for i in 0..20 {
+            writeln!(f, "{{\"text\": \"kv omni probe {i} some words\"}}").unwrap();
+        }
+    }
+
+    let run = |mode: grim_garage::jobs::TrainingMode, profile: Option<&'static str>| {
+        let model_path = model_path.clone();
+        let dataset_path = dataset_path.clone();
+        async move {
+            let reg = Arc::new(JobRegistry::new());
+            let id = reg
+                .create(TrainingJob {
+                    model_path: model_path.to_string_lossy().to_string(),
+                    dataset_path: dataset_path.to_string_lossy().to_string(),
+                    training_mode: mode,
+                    lora_rank: 4,
+                    learning_rate: 0.05,
+                    epochs: 1,
+                    shuffle: false,
+                    seed: Some(0),
+                    mode_options: grim_garage::jobs::ModeOptions {
+                        kv_omni_profile: profile.map(str::to_string),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await
+                .expect("create job");
+            grim_garage::jobs::run_training_worker(reg.clone(), id.clone()).await;
+            let job = reg.get(&id).await.expect("get job");
+            assert_eq!(job.status, JobStatus::Completed, "{mode:?} {profile:?}");
+            job.metrics.last().expect("metrics").loss.to_bits()
+        }
+    };
+
+    let lora = run(grim_garage::jobs::TrainingMode::Lora, None).await;
+    let shallow = run(grim_garage::jobs::TrainingMode::KvOmni, Some("text-shallow")).await;
+    let deep = run(grim_garage::jobs::TrainingMode::KvOmni, Some("text-deep")).await;
+    assert_ne!(lora, shallow, "KV QAT must change the forward");
+    assert_ne!(shallow, deep, "a coarser KV profile must quantize differently");
+}
+
+/// Phase 4 (ContrastOmni) gate: the differentiable InfoNCE over the hidden
+/// states runs end to end and the loss decreases (its exact gradient is
+/// finite-difference gated in grim-autograd).
+#[tokio::test]
+async fn sft_worker_contrast_omni_trains() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let _env = WORKER_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let model_path = dir.path().join("tiny-contrast.gguf");
+    write_tiny_llama_gguf(&model_path);
+    let dataset_path = dir.path().join("data-contrast.jsonl");
+    {
+        let mut f = std::fs::File::create(&dataset_path).unwrap();
+        for i in 0..20 {
+            writeln!(f, "{{\"text\": \"contrast omni probe {i} some words\"}}").unwrap();
+        }
+    }
+
+    let reg = Arc::new(JobRegistry::new());
+    let id = reg
+        .create(TrainingJob {
+            model_path: model_path.to_string_lossy().to_string(),
+            dataset_path: dataset_path.to_string_lossy().to_string(),
+            training_mode: grim_garage::jobs::TrainingMode::ContrastOmni,
+            lora_rank: 4,
+            learning_rate: 0.05,
+            epochs: 1,
+            shuffle: false,
+            ..Default::default()
+        })
+        .await
+        .expect("create job");
+
+    grim_garage::jobs::run_training_worker(reg.clone(), id.clone()).await;
+
+    let job = reg.get(&id).await.expect("get job");
+    assert_eq!(job.status, JobStatus::Completed);
+    assert!(job.metrics.len() >= 2, "no metrics");
+    let first = job.metrics.first().unwrap().loss as f32;
+    let last = job.metrics.last().unwrap().loss as f32;
+    assert!(last < first, "loss did not decrease ({first} -> {last})");
+}
+
 /// Phase 3 (Scythe1) gate: the U/V/Sigma structural adapter runs end to end
 /// through the worker and the loss decreases (aux params are stepped).
 #[tokio::test]
@@ -1564,4 +1919,131 @@ async fn sft_worker_loftq_mode_trains() {
     let first = job.metrics.first().unwrap().loss as f32;
     let last = job.metrics.last().unwrap().loss as f32;
     assert!(last < first, "loss did not decrease ({first} -> {last})");
+}
+
+/// Phase 5: a paused worker stops stepping and finishes after resume.
+#[tokio::test]
+async fn worker_pauses_and_resumes_mid_run() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let _env = WORKER_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let model_path = dir.path().join("tiny-pause.gguf");
+    write_tiny_llama_gguf(&model_path);
+    let dataset_path = dir.path().join("data-pause.jsonl");
+    {
+        let mut f = std::fs::File::create(&dataset_path).unwrap();
+        for i in 0..20 {
+            writeln!(f, "{{\"text\": \"pause probe {i} some words\"}}").unwrap();
+        }
+    }
+
+    let reg = Arc::new(JobRegistry::new());
+    let id = reg
+        .create(TrainingJob {
+            model_path: model_path.to_string_lossy().to_string(),
+            dataset_path: dataset_path.to_string_lossy().to_string(),
+            training_mode: grim_garage::jobs::TrainingMode::Lora,
+            lora_rank: 4,
+            learning_rate: 0.05,
+            epochs: 1,
+            shuffle: false,
+            ..Default::default()
+        })
+        .await
+        .expect("create job");
+
+    let worker = tokio::spawn({
+        let reg = reg.clone();
+        let id = id.clone();
+        async move { grim_garage::jobs::run_training_worker(reg, id).await }
+    });
+
+    // Pause immediately: the worker must hold at (or just after) the first step.
+    assert_eq!(
+        reg.request_pause(&id).await.unwrap(),
+        JobStatus::Paused
+    );
+    let metrics_at_pause = reg.get(&id).await.unwrap().metrics.len();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let metrics_while_paused = reg.get(&id).await.unwrap().metrics.len();
+    assert!(
+        metrics_while_paused <= metrics_at_pause + 1,
+        "worker kept stepping while paused ({} -> {})",
+        metrics_at_pause,
+        metrics_while_paused
+    );
+    assert_eq!(reg.get(&id).await.unwrap().status, JobStatus::Paused);
+
+    assert_eq!(
+        reg.request_resume(&id).await.unwrap(),
+        JobStatus::Running
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(120), worker)
+        .await
+        .expect("worker did not finish after resume")
+        .unwrap();
+    assert_eq!(reg.get(&id).await.unwrap().status, JobStatus::Completed);
+}
+
+/// Phase 6 gate: the job seed reaches the LoRA init (same seed reproduces,
+/// another seed diverges), warmup reshapes the LR schedule, and the closing
+/// metric carries a finite eval loss from a no-grad forward.
+#[tokio::test]
+async fn worker_seed_init_warmup_and_eval_metric() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let _env = WORKER_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let model_path = dir.path().join("tiny-seed.gguf");
+    write_tiny_llama_gguf(&model_path);
+    let dataset_path = dir.path().join("data-seed.jsonl");
+    {
+        let mut f = std::fs::File::create(&dataset_path).unwrap();
+        for i in 0..20 {
+            writeln!(f, "{{\"text\": \"seed probe {i} some words\"}}").unwrap();
+        }
+    }
+
+    let run = |seed: u64, warmup_steps: u32| {
+        let model_path = model_path.clone();
+        let dataset_path = dataset_path.clone();
+        async move {
+            let reg = Arc::new(JobRegistry::new());
+            let id = reg
+                .create(TrainingJob {
+                    model_path: model_path.to_string_lossy().to_string(),
+                    dataset_path: dataset_path.to_string_lossy().to_string(),
+                    training_mode: grim_garage::jobs::TrainingMode::Lora,
+                    lora_rank: 4,
+                    learning_rate: 0.05,
+                    epochs: 1,
+                    shuffle: false,
+                    seed: Some(seed),
+                    warmup_steps,
+                    ..Default::default()
+                })
+                .await
+                .expect("create job");
+            grim_garage::jobs::run_training_worker(reg.clone(), id.clone()).await;
+            let job = reg.get(&id).await.expect("get job");
+            assert_eq!(job.status, JobStatus::Completed, "seed {seed} warmup {warmup_steps}");
+            let last = job.metrics.last().expect("metrics");
+            let eval = last
+                .eval_loss
+                .expect("the closing metric must carry an eval loss");
+            assert!(eval.is_finite(), "eval loss must be finite, got {eval}");
+            (last.loss.to_bits(), eval.to_bits())
+        }
+    };
+
+    let a = run(7, 0).await;
+    let b = run(7, 0).await;
+    let c = run(8, 0).await;
+    let d = run(7, 5).await;
+    assert_eq!(a, b, "the same seed must reproduce the run");
+    assert_ne!(a, c, "the seed must reach the LoRA init");
+    assert_ne!(a, d, "warmup must change the LR schedule");
 }

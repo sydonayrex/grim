@@ -281,6 +281,93 @@ pub fn cross_entropy_loss(logits: &Tensor, targets: &[usize]) -> Result<(f32, Te
     Ok((avg_loss, grad_tensor))
 }
 
+/// Knowledge-distillation KL loss with temperature.
+///
+/// `student_logits` is `[n, vocab]` on any device; `teacher_logits` is the
+/// same shape as host f32 (the frozen teacher pass is not on the tape).
+/// Returns `mean_n(T^2 * KL(softmax(t/T) || softmax(s/T)))` and its gradient
+/// w.r.t. the student logits (`T * (p_s - p_t) / n`), ready to seed
+/// `backward` at the student logits id.
+pub fn kd_kl_loss(
+    student_logits: &Tensor,
+    teacher_logits: &[f32],
+    temperature: f32,
+) -> Result<(f32, Tensor)> {
+    let dims = student_logits.shape().dims();
+    if dims.len() != 2 {
+        return Err(Error::Backend("student logits must be 2D [n, vocab]".into()));
+    }
+    let (n, vocab_size) = (dims[0], dims[1]);
+    if n == 0 || vocab_size == 0 {
+        return Err(Error::Backend("kd_kl_loss: empty logits".into()));
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(Error::Backend(
+            "kd_kl_loss: temperature must be finite and > 0".into(),
+        ));
+    }
+    let student = student_logits.to_vec_f32()?;
+    if student.len() != n * vocab_size || teacher_logits.len() != student.len() {
+        return Err(Error::Backend(format!(
+            "kd_kl_loss: student {} / teacher {} values for [{}x{}]",
+            student.len(),
+            teacher_logits.len(),
+            n,
+            vocab_size
+        )));
+    }
+
+    let inv_t = 1.0 / temperature;
+    let mut total = 0.0f64;
+    let mut grad = vec![0.0f32; student.len()];
+    for row in 0..n {
+        let s = &student[row * vocab_size..(row + 1) * vocab_size];
+        let t = &teacher_logits[row * vocab_size..(row + 1) * vocab_size];
+
+        let s_max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max) * inv_t;
+        let t_max = t.iter().copied().fold(f32::NEG_INFINITY, f32::max) * inv_t;
+        if !s_max.is_finite() || !t_max.is_finite() {
+            return Err(Error::Backend("kd_kl_loss: non-finite logits".into()));
+        }
+        let s_sum: f32 = s.iter().map(|&v| (v * inv_t - s_max).exp()).sum();
+        let t_sum: f32 = t.iter().map(|&v| (v * inv_t - t_max).exp()).sum();
+        let s_lse = s_max + s_sum.ln();
+        let t_lse = t_max + t_sum.ln();
+
+        for v in 0..vocab_size {
+            let log_p_s = s[v] * inv_t - s_lse;
+            let log_p_t = t[v] * inv_t - t_lse;
+            let p_t = log_p_t.exp();
+            total += (p_t * (log_p_t - log_p_s)) as f64;
+            // dKL/ds = (p_s - p_t) / T; the T^2 loss scaling is applied below.
+            grad[row * vocab_size + v] = log_p_s.exp() - p_t;
+        }
+    }
+
+    // T^2 scaling on the loss; the same factor cancels one 1/T in the
+    // gradient, so the gradient ends up T * (p_s - p_t) / n.
+    let temperature_sq = temperature * temperature;
+    let loss = (total / n as f64) as f32 * temperature_sq;
+    let grad_scale = temperature_sq * inv_t / n as f32;
+    for g in &mut grad {
+        *g *= grad_scale;
+    }
+    if !loss.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+        return Err(Error::Backend("kd_kl_loss: non-finite result".into()));
+    }
+
+    let dev = crate::pick_device_for_tensor(student_logits);
+    let storage = dev.from_cpu(&grad, student_logits.shape(), DType::F32)?;
+    let grad_tensor = Tensor::new(
+        Arc::from(storage),
+        student_logits.shape().clone(),
+        DType::F32,
+        student_logits.provenance().clone(),
+        student_logits.device().clone(),
+    );
+    Ok((loss, grad_tensor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +464,63 @@ mod tests {
             "g[1] = {}, want -0.2689414",
             g[1]
         );
+    }
+
+    #[test]
+    fn kd_kl_loss_zero_when_student_matches_teacher() {
+        let logits = cpu_tensor(
+            vec![0.5f32, -1.0, 2.0, 0.25, 0.75, -0.5],
+            Shape::new(vec![2, 3]),
+        );
+        let teacher = logits.to_vec_f32().unwrap();
+        let (loss, grad) = kd_kl_loss(&logits, &teacher, 2.0).unwrap();
+        assert!(loss.abs() < 1e-6, "loss = {loss}, want 0");
+        for g in grad.to_vec_f32().unwrap() {
+            assert!(g.abs() < 1e-6, "grad = {g}, want 0");
+        }
+    }
+
+    /// The analytic gradient must match central finite differences of the
+    /// returned loss (which also pins the T^2 scaling on both sides).
+    #[test]
+    fn kd_kl_loss_gradient_matches_finite_difference() {
+        let student = cpu_tensor(
+            vec![0.3f32, -0.4, 1.1, 0.2, 0.9, -0.7],
+            Shape::new(vec![2, 3]),
+        );
+        let teacher = vec![0.1f32, 0.6, -0.2, -0.5, 0.4, 0.8];
+        let temperature = 1.7f32;
+        let (_, grad) = kd_kl_loss(&student, &teacher, temperature).unwrap();
+        let grad = grad.to_vec_f32().unwrap();
+
+        let mut base = student.to_vec_f32().unwrap();
+        let eps = 1e-3f32;
+        for i in 0..base.len() {
+            let orig = base[i];
+            base[i] = orig + eps;
+            let plus = kd_kl_loss(
+                &cpu_tensor(base.clone(), Shape::new(vec![2, 3])),
+                &teacher,
+                temperature,
+            )
+            .unwrap()
+            .0;
+            base[i] = orig - eps;
+            let minus = kd_kl_loss(
+                &cpu_tensor(base.clone(), Shape::new(vec![2, 3])),
+                &teacher,
+                temperature,
+            )
+            .unwrap()
+            .0;
+            base[i] = orig;
+            let fd = (plus - minus) / (2.0 * eps);
+            assert!(
+                (fd - grad[i]).abs() <= 1e-3 * (1.0 + fd.abs()),
+                "idx {i}: analytic {} vs finite-difference {}",
+                grad[i],
+                fd
+            );
+        }
     }
 }

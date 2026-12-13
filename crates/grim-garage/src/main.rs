@@ -24,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
 
+    let display_state = Arc::new(tokio::sync::Mutex::new(DisplayState::new()));
     let state = routes::AppState {
         registry: Arc::new(JobRegistry::new()),
         engine: Arc::new(std::sync::Mutex::new(grim_engine::Engine::new(
@@ -31,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))),
         tokenizer: Arc::new(std::sync::Mutex::new(None)),
         model_path: None,
+        display: Arc::clone(&display_state),
     };
     let router = routes::build_router(state);
 
@@ -49,7 +51,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("  api routes:    /api/*  /sse/metrics/*");
     tracing::info!("  web dashboard: http://{local}/");
 
-    let display_state = Arc::new(tokio::sync::Mutex::new(DisplayState::new()));
     let client = GarageClient::new(format!("http://{local}"));
     let mut poller = Poller::new(client, Arc::clone(&display_state));
     let _ = poller.with_interval(std::time::Duration::from_secs(5));

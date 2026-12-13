@@ -1097,6 +1097,7 @@ pub fn cmd_train(opts: TrainOptions) -> Result<()> {
                         logits_base_id,
                         hidden_state.clone(),
                         x_id,
+                        Some(&lm_head.weight),
                     )
                     .map_err(|e| Error::Session(format!("lm_head lora forward failed: {e}")))?;
 
@@ -1905,6 +1906,7 @@ mod tests {
                 logits_base_id,
                 h_norm,
                 h_norm_id,
+                Some(&lm.weight),
             )
             .unwrap();
 
