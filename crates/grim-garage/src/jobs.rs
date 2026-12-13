@@ -771,22 +771,34 @@ impl RankReplica {
         &mut self,
         placement: &grim_tensor::backend::ScythePlacement,
         rccl: Option<&grim_backend_rocm::RcclAllReduce>,
+        peer: Option<&PeerExchange>,
         contribution_weight: f32,
     ) -> Result<(), String> {
-        self.autograd
-            .params
-            .all_reduce_grads_weighted(
+        if let Some(exchange) = peer {
+            // In-process peer collective: both ranks exchange their exact
+            // weights and reduce over HIP peer memory instead of RCCL.
+            exchange.reduce_rank(
+                self.context.rank.rank,
                 self.context.backend.device_impl(),
-                placement,
-                rccl,
+                &mut self.autograd.params,
                 contribution_weight,
-            )
-            .map_err(|e| {
-                format!(
-                    "rank {} gradient synchronization: {e}",
-                    self.context.rank.rank
+            )?;
+        } else {
+            self.autograd
+                .params
+                .all_reduce_grads_weighted(
+                    self.context.backend.device_impl(),
+                    placement,
+                    rccl,
+                    contribution_weight,
                 )
-            })?;
+                .map_err(|e| {
+                    format!(
+                        "rank {} gradient synchronization: {e}",
+                        self.context.rank.rank
+                    )
+                })?;
+        }
         self.optimizer
             .step(&mut self.autograd.params)
             .map_err(|e| format!("rank {} optimizer step: {e}", self.context.rank.rank))?;
@@ -807,6 +819,313 @@ impl RankReplica {
     fn rank_share(&self) -> f32 {
         self.context.rank.weight_share
     }
+}
+
+// ---- peer collective (2-rank, in-process) ----
+
+/// Deadline for a peer-collective rendezvous.
+fn peer_collective_timeout() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var("GRIM_PEER_COLLECTIVE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60_000),
+    )
+}
+
+/// Bounded two-way rendezvous for the in-process peer collective: a rank that
+/// errors must unblock its peer immediately, and a missing peer must end in an
+/// error at the deadline instead of a hang.
+struct PeerRendezvous {
+    arrived: std::sync::atomic::AtomicUsize,
+    failed: std::sync::atomic::AtomicBool,
+    target: usize,
+    deadline: std::time::Duration,
+}
+
+impl PeerRendezvous {
+    fn new(target: usize, deadline: std::time::Duration) -> Self {
+        Self {
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+            failed: std::sync::atomic::AtomicBool::new(false),
+            target,
+            deadline,
+        }
+    }
+
+    fn arrive(&self) {
+        self.arrived
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn fail(&self) {
+        self.failed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let start = std::time::Instant::now();
+        loop {
+            // Check completion BEFORE failure: a rank that finished normally
+            // must not be turned into an error by a peer's Drop guard.
+            if self.arrived.load(Ordering::SeqCst) >= self.target {
+                return Ok(());
+            }
+            if self.failed.load(Ordering::SeqCst) {
+                return Err("peer rank failed before the collective rendezvous".into());
+            }
+            if start.elapsed() >= self.deadline {
+                return Err(format!(
+                    "peer collective rendezvous timed out after {:?}",
+                    self.deadline
+                ));
+            }
+            std::hint::spin_loop();
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Shared gradient exchange for the 2-rank peer collective: each rank
+/// publishes its post-backward gradients and its exact contribution weight,
+/// reduces against the peer, and only then steps.
+struct PeerExchange {
+    grads: Vec<std::sync::Mutex<HashMap<grim_autograd::ParamId, grim_tensor::Tensor>>>,
+    weights: Vec<std::sync::Mutex<f32>>,
+    published: PeerRendezvous,
+    consumed: PeerRendezvous,
+}
+
+impl PeerExchange {
+    fn new(rank_count: usize) -> Self {
+        let deadline = peer_collective_timeout();
+        Self {
+            grads: (0..rank_count)
+                .map(|_| std::sync::Mutex::new(HashMap::new()))
+                .collect(),
+            weights: (0..rank_count)
+                .map(|_| std::sync::Mutex::new(0.0))
+                .collect(),
+            published: PeerRendezvous::new(rank_count, deadline),
+            consumed: PeerRendezvous::new(rank_count, deadline),
+        }
+    }
+
+    fn publish_weight(&self, rank: usize, weight: f32) {
+        *self.weights[rank].lock().unwrap_or_else(|e| e.into_inner()) = weight;
+    }
+
+    /// The peer's own published weight - never derived (`1 - w` is inexact in
+    /// f32 and would make the two ranks compute different sums).
+    fn peer_weight(&self, rank: usize) -> f32 {
+        let peer = (rank + 1) % self.weights.len();
+        *self.weights[peer].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publish this rank's post-backward gradients and exact weight, reduce
+    /// `w_local * local + w_peer * peer` into every parameter, and hold every
+    /// rank off until all have finished reading.
+    fn reduce_rank(
+        &self,
+        my_rank: usize,
+        dev: &dyn grim_tensor::backend::BackendDevice,
+        params: &mut grim_autograd::TrainableParams,
+        weight: f32,
+    ) -> Result<(), String> {
+        // On any error or panic the peer must be released, so the guard fails
+        // both rendezvous unless the exchange completed.
+        struct Abort<'a> {
+            exchange: &'a PeerExchange,
+            armed: bool,
+        }
+        impl Drop for Abort<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.exchange.published.fail();
+                    self.exchange.consumed.fail();
+                }
+            }
+        }
+        let mut abort = Abort {
+            exchange: self,
+            armed: true,
+        };
+
+        // 1. Publish (the caller synchronized its stream before this point).
+        {
+            let mut grads = self.grads[my_rank]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (pid, p) in params.iter() {
+                grads.insert(*pid, p.grad().clone());
+            }
+        }
+        self.publish_weight(my_rank, weight);
+        self.published.arrive();
+        self.published.wait()?;
+
+        // 2. Reduce against the peer's published values.
+        let peer_rank = (my_rank + 1) % self.grads.len();
+        let peer_weight = self.peer_weight(my_rank);
+        let peer_grads = self.grads[peer_rank]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if peer_grads.len() != params.len() {
+            return Err(format!(
+                "peer collective: rank {my_rank} has {} params but the peer published {}",
+                params.len(),
+                peer_grads.len()
+            ));
+        }
+        let max_elems = params
+            .iter()
+            .map(|(_, p)| p.grad().shape().elem_count())
+            .max()
+            .unwrap_or(0);
+        // Allocated on first use: host-resident gradients need no device scratch.
+        let mut scratch_box: Option<Box<dyn grim_tensor::backend::BackendStorage>> = None;
+
+        for (pid, p) in params.iter_mut() {
+            let peer = peer_grads.get(pid).ok_or_else(|| {
+                format!("peer collective: param {pid:?} is missing on the peer rank")
+            })?;
+            let local_storage = p
+                .grad()
+                .storage()
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>();
+            let peer_storage = peer
+                .storage()
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>();
+            match (local_storage, peer_storage) {
+                (Some(local_storage), Some(peer_storage)) => {
+                    if scratch_box.is_none() {
+                        scratch_box = Some(
+                            dev.from_cpu(
+                                &vec![0.0f32; max_elems],
+                                &grim_tensor::Shape::new(vec![max_elems.max(1)]),
+                                grim_tensor::dtype::DType::F32,
+                            )
+                            .map_err(|e| {
+                                format!("peer collective: scratch allocation failed: {e}")
+                            })?,
+                        );
+                    }
+                    let scratch = scratch_box
+                        .as_mut()
+                        .expect("scratch was just allocated")
+                        .as_any_mut()
+                        .ok_or_else(|| {
+                            "peer collective: scratch has no mutable handle".to_string()
+                        })?
+                        .downcast_mut::<grim_backend_rocm::RocmStorage>()
+                        .ok_or_else(|| {
+                            "peer collective: scratch is not a ROCm storage".to_string()
+                        })?;
+                    let reduced = grim_backend_rocm::peer_collective::all_reduce_weighted_2rank(
+                        dev,
+                        local_storage,
+                        peer_storage,
+                        scratch,
+                        weight,
+                        peer_weight,
+                    )
+                    .map_err(|e| format!("peer collective: {e}"))?;
+                    *p.grad_mut() = grim_tensor::Tensor::new(
+                        std::sync::Arc::from(
+                            Box::new(reduced) as Box<dyn grim_tensor::backend::BackendStorage>,
+                        ),
+                        p.grad().shape().clone(),
+                        grim_tensor::dtype::DType::F32,
+                        p.grad().provenance().clone(),
+                        p.grad().device().clone(),
+                    );
+                }
+                (None, None) => {
+                    // Host-resident gradients: the shared exchange is the
+                    // transport. Same rounding sequence as the device path.
+                    let local_host = p.grad().to_vec_f32().map_err(|e| {
+                        format!("peer collective: gradient readback failed: {e}")
+                    })?;
+                    let peer_host = peer.to_vec_f32().map_err(|e| {
+                        format!("peer collective: peer gradient readback failed: {e}")
+                    })?;
+                    if local_host.len() != peer_host.len() {
+                        return Err(format!(
+                            "peer collective: param {pid:?} has {} values locally but {} on the peer",
+                            local_host.len(),
+                            peer_host.len()
+                        ));
+                    }
+                    let sum: Vec<f32> = local_host
+                        .iter()
+                        .zip(peer_host.iter())
+                        .map(|(&l, &pr)| {
+                            let t0 = weight * l;
+                            let t1 = peer_weight * pr;
+                            t0 + t1
+                        })
+                        .collect();
+                    *p.grad_mut() = grim_backend_cpu::cpu_tensor(sum, p.grad().shape().clone());
+                }
+                _ => {
+                    return Err(format!(
+                        "peer collective: param {pid:?} is device-resident on only one rank"
+                    ));
+                }
+            }
+        }
+        drop(peer_grads);
+
+        // 3. The peer must not zero its gradients before every rank has read.
+        self.consumed.arrive();
+        self.consumed.wait()?;
+        abort.armed = false;
+        PEER_COLLECTIVE_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Diagnostic: optimizer steps taken through the peer collective
+/// (precedent: `peer_access::boundary_host_sync_count`).
+pub static PEER_COLLECTIVE_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Which gradient collective a multi-rank job uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectivePlan {
+    Rccl,
+    Peer,
+}
+
+fn collective_plan(
+    rank_count: usize,
+    rccl_available: bool,
+    peer_requested: bool,
+    peer_available: bool,
+) -> Result<CollectivePlan, String> {
+    if peer_requested {
+        if rank_count != 2 {
+            return Err(format!(
+                "GRIM_COLLECTIVE=peer supports exactly 2 ranks, got {rank_count}"
+            ));
+        }
+        if !peer_available {
+            return Err(
+                "GRIM_COLLECTIVE=peer but peer access between the ranks is unavailable".into(),
+            );
+        }
+        return Ok(CollectivePlan::Peer);
+    }
+    if rccl_available {
+        return Ok(CollectivePlan::Rccl);
+    }
+    if rank_count == 2 && peer_available {
+        return Ok(CollectivePlan::Peer);
+    }
+    Err("multi-GPU gradient synchronization requires a live RCCL communicator".into())
 }
 
 #[allow(dead_code)]
@@ -1047,6 +1366,7 @@ fn run_one_rank_sft_step(
     total_ranks: usize,
     contribution_weight: f32,
     rccl: Option<&grim_backend_rocm::RcclAllReduce>,
+    peer: Option<&PeerExchange>,
 ) -> Result<f32, String> {
     replica
         .autograd
@@ -1075,7 +1395,7 @@ fn run_one_rank_sft_step(
         partition: vec![contribution_weight; total_ranks],
         routes: vec![grim_tensor::backend::ScytheLink::Host; total_ranks * total_ranks],
     };
-    replica.synchronize_and_step(&placement, rccl, contribution_weight)?;
+    replica.synchronize_and_step(&placement, rccl, peer, contribution_weight)?;
     Ok(loss)
 }
 
@@ -1087,6 +1407,7 @@ fn run_one_rank_preference_step(
     total_ranks: usize,
     contribution_weight: f32,
     rccl: Option<&grim_backend_rocm::RcclAllReduce>,
+    peer: Option<&PeerExchange>,
 ) -> Result<f32, String> {
     replica
         .autograd
@@ -1220,7 +1541,7 @@ fn run_one_rank_preference_step(
         partition: vec![contribution_weight; total_ranks],
         routes: vec![grim_tensor::backend::ScytheLink::Host; total_ranks * total_ranks],
     };
-    replica.synchronize_and_step(&placement, rccl, contribution_weight)?;
+    replica.synchronize_and_step(&placement, rccl, peer, contribution_weight)?;
     Ok(loss)
 }
 
@@ -1361,7 +1682,8 @@ fn run_multi_rank_sft(
     base_lr: f32,
     min_lr: f32,
     initial_step: u64,
-    rccl: &grim_backend_rocm::RcclAllReduce,
+    rccl: Option<&grim_backend_rocm::RcclAllReduce>,
+    peer: Option<&PeerExchange>,
 ) -> Result<(Vec<f32>, Vec<RankReplica>, Vec<RankMetric>), String> {
     if replicas.is_empty() || replicas.len() != dataloaders.len() {
         return Err("rank replicas and dataloaders must have equal non-zero length".into());
@@ -1382,6 +1704,10 @@ fn run_multi_rank_sft(
         for replica in &mut replicas {
             replica.optimizer.set_lr(scheduled_lr);
         }
+        // One exchange per optimizer step: its rendezvous counters and grad
+        // snapshots must never carry over into the next step.
+        let step_exchange = peer.map(|_| PeerExchange::new(rank_count));
+        let step_exchange_ref = step_exchange.as_ref();
         let mut jobs = Vec::with_capacity(replicas.len());
         for ((mut replica, mut dataloader), weight) in replicas
             .drain(..)
@@ -1397,7 +1723,8 @@ fn run_multi_rank_sft(
                     mode,
                     rank_count,
                     weight,
-                    Some(rccl_ref),
+                    rccl_ref,
+                    step_exchange_ref,
                 )?;
                 Ok((
                     replica,
@@ -1454,7 +1781,8 @@ fn run_multi_rank_preference(
     base_lr: f32,
     min_lr: f32,
     initial_step: u64,
-    rccl: &grim_backend_rocm::RcclAllReduce,
+    rccl: Option<&grim_backend_rocm::RcclAllReduce>,
+    peer: Option<&PeerExchange>,
 ) -> Result<(Vec<f32>, Vec<RankReplica>, Vec<RankMetric>), String> {
     if replicas.is_empty() || replicas.len() != dataloaders.len() {
         return Err("rank replicas and dataloaders must have equal non-zero length".into());
@@ -1475,6 +1803,9 @@ fn run_multi_rank_preference(
         for replica in &mut replicas {
             replica.optimizer.set_lr(lr);
         }
+        // One exchange per optimizer step (see the SFT runner).
+        let step_exchange = peer.map(|_| PeerExchange::new(rank_count));
+        let step_exchange_ref = step_exchange.as_ref();
         let mut jobs = Vec::with_capacity(rank_count);
         for ((mut replica, mut dataloader), weight) in replicas
             .drain(..)
@@ -1490,7 +1821,8 @@ fn run_multi_rank_preference(
                     mode,
                     rank_count,
                     weight,
-                    Some(rccl),
+                    rccl,
+                    step_exchange_ref,
                 )?;
                 Ok((
                     replica,
@@ -1654,16 +1986,38 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
 
     // SCYTHE-2 WI-6: RCCL all-reduce handle for multi-GPU gradient sync.
     // Constructed once per job; when num_gpus <= 1 the handle is None and all_reduce_grads falls.
+    // The in-process peer collective can replace it (GRIM_COLLECTIVE=peer, or no
+    // RCCL handle at 2 ranks) when both ranks are threads of this process.
+    let peer_requested = std::env::var("GRIM_COLLECTIVE")
+        .map(|v| v.eq_ignore_ascii_case("peer"))
+        .unwrap_or(false);
+    let mut peer_exchange: Option<PeerExchange> = None;
     let rccl_handle = if let Some(ref contexts) = rank_contexts {
         let ordinals: Vec<usize> = contexts
             .iter()
             .map(|context| context.rank.ordinal)
             .collect();
-        match grim_backend_rocm::RcclAllReduce::try_new(&ordinals) {
-            Ok(handle) => Some(handle),
+        // Peer access is a per-host fact the plan must know before choosing.
+        let peer_available = ordinals.len() == 2
+            && matches!(
+                grim_backend_rocm::peer_access::peer_status(
+                    ordinals[0] as i32,
+                    ordinals[1] as i32
+                ),
+                Ok(grim_backend_rocm::peer_access::P2PStatus::P2P)
+                    | Ok(grim_backend_rocm::peer_access::P2PStatus::Pcie)
+            );
+        let rccl_result = grim_backend_rocm::RcclAllReduce::try_new(&ordinals);
+        let plan = match collective_plan(
+            ordinals.len(),
+            rccl_result.is_ok(),
+            peer_requested,
+            peer_available,
+        ) {
+            Ok(plan) => plan,
             Err(e) => {
                 eprintln!(
-                    "[grim-garage] worker: RCCL initialization failed for {}: {e}",
+                    "[grim-garage] worker: collective selection failed for {}: {e}",
                     id
                 );
                 let _ = registry
@@ -1671,6 +2025,31 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                     .await;
                 return;
             }
+        };
+        match plan {
+            CollectivePlan::Peer => {
+                eprintln!(
+                    "[grim-garage] worker: {} using the in-process peer collective ({} ranks)",
+                    id,
+                    ordinals.len()
+                );
+                peer_exchange = Some(PeerExchange::new(ordinals.len()));
+                // The peer collective replaces RCCL for this job.
+                None
+            }
+            CollectivePlan::Rccl => match rccl_result {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    eprintln!(
+                        "[grim-garage] worker: RCCL initialization failed for {}: {e}",
+                        id
+                    );
+                    let _ = registry
+                        .update_status_and_broadcast(&id, JobStatus::Failed)
+                        .await;
+                    return;
+                }
+            },
         }
     } else {
         None
@@ -1821,16 +2200,8 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 // WI-E4: distillation loss is the SFT cross-entropy path.
                 | TrainingMode::CompressDistill
         );
-        let rccl = match rccl_handle.as_ref() {
-            Some(handle) => handle,
-            None => {
-                eprintln!("[grim-garage] worker: missing RCCL handle for {}", id);
-                let _ = registry
-                    .update_status_and_broadcast(&id, JobStatus::Failed)
-                    .await;
-                return;
-            }
-        };
+        let rccl = rccl_handle.as_ref();
+        let peer = peer_exchange.as_ref();
 
         let model_dir = std::path::Path::new(&job.model_path)
             .parent()
@@ -1975,6 +2346,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 job.min_lr as f32,
                 step_counter,
                 rccl,
+                peer,
             )
         } else {
             run_multi_rank_preference(
@@ -1988,6 +2360,7 @@ pub async fn run_training_worker(registry: Arc<JobRegistry>, id: JobId) {
                 job.min_lr as f32,
                 step_counter,
                 rccl,
+                peer,
             )
         };
         match run_result {
@@ -3064,5 +3437,62 @@ mod charon0_topology_tests {
             );
             assert!(valid, "invalid ScytheLink at {i}: {l:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_collective_tests {
+    use super::*;
+
+    #[test]
+    fn peer_rendezvous_arrives_fails_fast_and_times_out() {
+        use std::time::Duration;
+        // Both ranks arrive -> both waiters pass.
+        let rv = PeerRendezvous::new(2, Duration::from_secs(5));
+        rv.arrive();
+        rv.arrive();
+        assert!(rv.wait().is_ok());
+        // A failure unblocks the waiting peer immediately.
+        let rv = PeerRendezvous::new(2, Duration::from_secs(30));
+        rv.arrive();
+        rv.fail();
+        let start = std::time::Instant::now();
+        assert!(rv.wait().is_err());
+        assert!(start.elapsed() < Duration::from_secs(5), "must not wait for the deadline");
+        // No peer and no failure -> the deadline ends the wait.
+        let rv = PeerRendezvous::new(2, Duration::from_millis(50));
+        rv.arrive();
+        assert!(rv.wait().is_err());
+        // A peer that completed normally must not trip the failure flag:
+        // arrived is checked before failed.
+        let rv = PeerRendezvous::new(1, Duration::from_secs(5));
+        rv.arrive();
+        assert!(rv.wait().is_ok());
+    }
+
+    #[test]
+    fn peer_weight_is_the_published_value_never_one_minus_w() {
+        let ex = PeerExchange::new(2);
+        ex.publish_weight(0, 1.0f32 / 3.0);
+        ex.publish_weight(1, 2.0f32 / 3.0);
+        assert_eq!(ex.peer_weight(0).to_bits(), (2.0f32 / 3.0).to_bits());
+        assert_eq!(ex.peer_weight(1).to_bits(), (1.0f32 / 3.0).to_bits());
+        // The shortcut must be observably different, so a regression to it fails.
+        assert_ne!((1.0f32 - 1.0f32 / 3.0).to_bits(), (2.0f32 / 3.0).to_bits());
+    }
+
+    #[test]
+    fn collective_plan_matrix() {
+        // Peer explicitly requested.
+        assert_eq!(collective_plan(2, true, true, true).unwrap(), CollectivePlan::Peer);
+        assert!(collective_plan(3, true, true, true).is_err(), "peer is 2-rank only");
+        assert!(collective_plan(2, true, true, false).is_err(), "no silent fallback");
+        // Not requested: RCCL wins when available.
+        assert_eq!(collective_plan(2, true, false, true).unwrap(), CollectivePlan::Rccl);
+        assert_eq!(collective_plan(2, true, false, false).unwrap(), CollectivePlan::Rccl);
+        // No RCCL: the 2-rank peer path replaces the old hard error.
+        assert_eq!(collective_plan(2, false, false, true).unwrap(), CollectivePlan::Peer);
+        assert!(collective_plan(3, false, false, true).is_err());
+        assert!(collective_plan(2, false, false, false).is_err());
     }
 }

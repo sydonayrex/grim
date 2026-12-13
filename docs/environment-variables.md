@@ -190,8 +190,11 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | Variable | Polarity | Default | Owner(s) |
 |---|---|---|---|
 | `GRIM_DATASETS_DIR` | dataset search path | `~/.grim/datasets` | grim-garage |
+| `GRIM_COLLECTIVE` | `peer` forces the in-process 2-rank peer collective (HIP peer memory) instead of RCCL; anything else keeps RCCL when available, with the peer path at 2 ranks when no RCCL handle exists. Peer mode requires exactly 2 ranks and peer access between them | unset (RCCL) | grim-garage |
 | `GRIM_FUSED_CE` | on unless `== "0"` / `false` | on (ROCm) / off (CPU) | grim-garage |
 | `GRIM_MAX_CONCURRENT_JOBS` | integer | `4` | grim-garage |
+| `GRIM_MAX_RETAINED_JOBS` | integer; terminal jobs kept in memory (oldest evicted first, live jobs never evicted) | `100` | grim-garage |
+| `GRIM_PEER_COLLECTIVE_TIMEOUT_MS` | integer; deadline for one peer-collective rendezvous before it errors instead of waiting forever | `60000` | grim-garage |
 | `GRIM_ROCM_DEVICE_NAME` | device display-name override for garage probes | `AMD ROCm Accelerator #<ordinal>` | grim-garage |
 | `GRIM_ROCM_GCN_NAME` | GCN arch override for garage probes | `gfx1030` | grim-garage |
 

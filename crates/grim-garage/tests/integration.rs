@@ -900,3 +900,70 @@ async fn test_garage_worker_soul_eater_mode() {
     let job = reg.get(&id).await.expect("get job");
     assert_eq!(job.status, JobStatus::Completed);
 }
+
+/// Serializes tests that set process-global environment variables.
+static PEER_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Peer-collective gate: a 2-rank SFT job over HIP peer copies completes,
+/// and the peer path actually ran. Runs only on a 2-GPU host; the per-step
+/// rank adapter checksum assert inside the worker proves both ranks applied
+/// the identical reduced gradient.
+#[tokio::test]
+#[ignore]
+async fn worker_peer_collective_2rank() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    if grim_backend_rocm::enumerate_devices().unwrap_or(0) < 2 {
+        eprintln!("[SKIP] need 2 GPUs");
+        return;
+    }
+    let _env = PEER_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let model_path = dir.path().join("tiny-peer.gguf");
+    write_tiny_llama_gguf(&model_path);
+    let dataset_path = dir.path().join("data-peer.jsonl");
+    {
+        let mut f = std::fs::File::create(&dataset_path).unwrap();
+        // Long lines: the rank loaders stream 64-token sequences, so short
+        // lines would exhaust a rank before the scheduled steps finish.
+        for i in 0..40 {
+            writeln!(
+                f,
+                "{{\"text\": \"peer collective probe {i} with enough words to fill a whole sequence and then some more words after that so the token stream never runs dry before the last scheduled step\"}}"
+            )
+            .unwrap();
+        }
+    }
+
+    // SAFETY: serialized by PEER_ENV_LOCK; no other test reads this var.
+    unsafe { std::env::set_var("GRIM_COLLECTIVE", "peer"); }
+    let before = grim_garage::jobs::PEER_COLLECTIVE_STEPS.load(Ordering::Relaxed);
+
+    let reg = Arc::new(JobRegistry::new());
+    let id = reg
+        .create(TrainingJob {
+            model_path: model_path.to_string_lossy().to_string(),
+            dataset_path: dataset_path.to_string_lossy().to_string(),
+            training_mode: grim_garage::jobs::TrainingMode::Lora,
+            lora_rank: 4,
+            learning_rate: 0.05,
+            epochs: 1,
+            num_gpus: 2,
+            preferred_backend: Some("rocm".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("create job");
+
+    grim_garage::jobs::run_training_worker(reg.clone(), id.clone()).await;
+    // SAFETY: under PEER_ENV_LOCK, as above.
+    unsafe { std::env::remove_var("GRIM_COLLECTIVE"); }
+
+    let job = reg.get(&id).await.expect("get job");
+    assert_eq!(job.status, JobStatus::Completed, "peer collective job failed");
+    assert!(job.metrics.len() >= 2, "no metrics");
+    let after = grim_garage::jobs::PEER_COLLECTIVE_STEPS.load(Ordering::Relaxed);
+    assert!(after > before, "the peer collective must have run ({before} -> {after})");
+}
