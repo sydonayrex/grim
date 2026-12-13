@@ -44,6 +44,7 @@ pub mod multi_gpu_launch;
 pub mod p2p_route;
 
 pub mod peer_access;
+pub mod peer_collective;
 pub mod perf_gate;
 pub mod precision_ab;
 pub mod quantization;
