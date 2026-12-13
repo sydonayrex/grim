@@ -2624,6 +2624,20 @@ pub async fn cmd_run(
                 adapter,
             );
             wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+            // Stop ids inside a verify window: nothing past an accepted stop
+            // token may be committed. Same list the sampling loop checks.
+            if let Some(tok) = &tokenizer {
+                let stops: Vec<u32> = [
+                    tok.token_to_id.get("<|im_end|>").copied(),
+                    tok.token_to_id.get("<|endoftext|>").copied(),
+                    tok.token_to_id.get("</s>").copied(),
+                    tok.eos_token_id,
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                wrapped.set_stop_tokens(stops);
+            }
             Box::new(wrapped) as Box<dyn CausalLm>
         } else if wants_mtp && flash_mtp_depth > 0 {
             eprintln!(

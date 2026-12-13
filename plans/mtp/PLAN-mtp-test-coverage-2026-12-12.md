@@ -317,3 +317,13 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   run exceeded the 600 s practical budget and was stopped, so the outcome is INCONCLUSIVE -
   exactly the pin's defined non-repro outcome. The test doc carries the EXPIRY note: invert
   to "clean at 128k" when the crash is fixed. It is never counted as a pass.
+- **T4 stop tokens DONE.** `SpeculativeCausalLm::set_stop_tokens`; after the forced-count
+  override in BOTH the 1-pass and serial paths the accepted chain is truncated to include
+  the first stop token (`stop_truncated`) and the emitted ids are truncated with it; the
+  position is normalised by T1's accounting. Gates: fake (stop at row 0 -> accepted 1,
+  pos = base+2, KV ops `[tentative_append(2), commit(1)]`) and real probe (forced accept
+  with stop = {0}: pos_delta 2, accepted 2, vs the full window's 3/3). Mutation:
+  `stop_truncated` returning `accepted` turns the fake gate red. run.rs now supplies the
+  tokenizer stop ids at wrapper construction, but `grim-cli` could not be type-checked:
+  a peer's uncommitted main.rs (`AppState` missing `display`) breaks the bin; rustc
+  reported no error in run.rs.

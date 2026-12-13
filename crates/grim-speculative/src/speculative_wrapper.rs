@@ -283,6 +283,9 @@ pub struct SpeculativeCausalLm {
     graph_m1: std::sync::Arc<Mutex<Option<grim_backend_rocm::FullDecodeGraph>>>,
     /// Optional adaptive `may_verify` gate (`GRIM_SPEC_MAY_VERIFY=1`, default OFF).
     may_verify: Option<Mutex<crate::may_verify::MayVerifyGate>>,
+    /// Token ids that end generation. An accepted stop token is emitted and
+    /// committed; nothing after it is verified or committed.
+    stop_tokens: Mutex<Vec<u32>>,
 }
 
 /// Result of one lossless verification pass.
@@ -423,6 +426,7 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            stop_tokens: Mutex::new(Vec::new()),
         }
     }
 
@@ -477,6 +481,7 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            stop_tokens: Mutex::new(Vec::new()),
         }
     }
 
@@ -508,6 +513,7 @@ impl SpeculativeCausalLm {
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            stop_tokens: Mutex::new(Vec::new()),
         }
     }
 
@@ -1125,6 +1131,27 @@ impl SpeculativeCausalLm {
             } else {
                 None
             },
+        }
+    }
+
+    /// Stop generation at these token ids (EOS and friends). The stop token
+    /// itself is emitted and committed; rows after it are dropped.
+    pub fn set_stop_tokens(&self, tokens: Vec<u32>) {
+        *self.stop_tokens.lock().unwrap_or_else(|e| e.into_inner()) = tokens;
+    }
+
+    /// Accepted drafts up to and INCLUDING the first stop token.
+    fn stop_truncated(&self, draft_tokens: &[u32], accepted: usize) -> usize {
+        let stops = self.stop_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if stops.is_empty() {
+            return accepted;
+        }
+        match draft_tokens[..accepted.min(draft_tokens.len())]
+            .iter()
+            .position(|t| stops.contains(t))
+        {
+            Some(i) => i + 1,
+            None => accepted,
         }
     }
 
@@ -2197,6 +2224,18 @@ impl SpeculativeCausalLm {
                 } else {
                     accepted_count
                 };
+                // A stop token ends the window: keep it, drop everything after.
+                let accepted_before_stop = accepted_count;
+                let accepted_count =
+                    self.stop_truncated(&draft_block.tokens[..verify_len], accepted_count);
+                // Greedy verification emits no ids (the caller uses accepted+1).
+                if accepted_count < accepted_before_stop
+                    && !verification.emitted_tokens.is_empty()
+                {
+                    session.set_emitted_token_ids(
+                        verification.emitted_tokens[..accepted_count].to_vec(),
+                    );
+                }
                 if std::env::var_os("GRIM_M1_DEBUG").is_some() && Self::m1_verify_enabled() {
                     eprintln!(
                         "[m1] accept={accepted_count} emitted={:?}",
@@ -2759,6 +2798,12 @@ impl SpeculativeCausalLm {
             emitted_tokens.truncate(1);
         } else if std::env::var_os("GRIM_MTP_FORCE_ACCEPT").is_some() {
             accepted_count = verify_len;
+        }
+        // A stop token ends the window: keep it, drop everything after.
+        let accepted_before_stop = accepted_count;
+        accepted_count = self.stop_truncated(&draft_block.tokens[..verify_len], accepted_count);
+        if accepted_count < accepted_before_stop {
+            emitted_tokens.truncate(accepted_count);
         }
         session.set_emitted_token_ids(emitted_tokens);
         tr_stage(&format!("accept-count done (accepted={accepted_count})"));
