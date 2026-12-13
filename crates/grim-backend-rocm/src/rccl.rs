@@ -532,6 +532,7 @@ pub struct RcclAllReduce {
     #[allow(dead_code)] // read only inside #[cfg(feature = "rccl")]
     comms: Vec<NcclComm>,
     /// Set once the communicators were aborted; Drop must then not destroy them.
+    #[allow(dead_code)] // read only inside #[cfg(feature = "rccl")]
     aborted: std::sync::atomic::AtomicBool,
 }
 
