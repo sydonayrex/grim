@@ -97,7 +97,7 @@ impl CudaDevice {
 
     /// Launches a standalone dequant kernel of signature `(const u8* packed, float* out, int n_blocks)` - one thread per 256-weight super-block.
     /// Used by the Q5_K/Q6_K/IQ4/IQ3/IQ2 family.
-    fn launch_dequant_generic(
+    pub(crate) fn launch_dequant_generic(
         &self,
         kid: KernelId,
         packed_ptr: *const c_void,
