@@ -1567,7 +1567,7 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
     // Now mirrors `grim_quant::dequant_iq2xxs` and charon.rs's iq2xxs arm.
     __device__ inline float dequant_iq2xxs(const unsigned char* blk, int in_sb) {
         float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
-        const unsigned char* qs = blk + 2;
+        const unsigned char* qs = blk + 16;
         int ib32 = in_sb / 32;              // 0..7
         int l = (in_sb % 32) / 8;           // 0..3
         int j = in_sb % 8;                   // 0..7
@@ -1941,7 +1941,7 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
             float a_val = A[row * K + k];
             int sb_idx = k / 256;
             int in_sb = k % 256;
-            float w_val = dequant_iq2xxs(row_b_ptr + sb_idx * 66, in_sb);
+            float w_val = dequant_iq2xxs(row_b_ptr + sb_idx * 80, in_sb);
             acc += a_val * w_val;
         }
         C[row * N + col] = acc;
@@ -2004,7 +2004,7 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         float acc = 0.0f;
         for (int n = 0; n < N; ++n) {
             float dy_val = dY[row * N + n];
-            float w_val = dequant_iq2xxs(B_iq2xxs + n * row_bytes + sb_idx * 66, in_sb);
+            float w_val = dequant_iq2xxs(B_iq2xxs + n * row_bytes + sb_idx * 80, in_sb);
             acc += dy_val * w_val;
         }
         dX[row * K + k_idx] = acc;
@@ -3643,7 +3643,7 @@ GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq3xxs_ldstile_t64x64, dequant_iq3xx
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq3xxs_ldstile_t96x16, dequant_iq3xxs, 98, 96, 16, 1, 512)
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq3xxs_ldstile_t96x32, dequant_iq3xxs, 98, 96, 32, 1, 1024)
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq3xxs_ldstile_t96x64, dequant_iq3xxs, 98, 96, 64, 0, 1024)
-GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xxs_ldstile, dequant_iq2xxs, 66, 64, 16, 1, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xxs_ldstile, dequant_iq2xxs, 80, 64, 16, 1, 1024)
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xs_ldstile, dequant_iq2xs, 74, 64, 16, 1, 1024)
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2s_ldstile, dequant_iq2s, 82, 64, 16, 1, 1024)
 

@@ -16,13 +16,13 @@ using namespace rocwmma;
 
 #define QK_K 256
 
-// --- IQ2_XXS (66 bytes / 256 weights) ---
+// --- IQ2_XXS (80 bytes zero-padded / 256 weights: d@0, qs[64]@16) ---
 // Hoisted 8-weight group decode: reads d, aux32, grid64, and signs once per 8 weights
 // instead of 8x scalar calls to dequant_iq2xxs.
 __device__ __forceinline__ void dequant_iq_iq2xxs_group8_fp16(
     const unsigned char* blk, int k_start8, _Float16* out) {
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
-    const unsigned char* qs = blk + 2;
+    const unsigned char* qs = blk + 16;
     int ib32 = k_start8 >> 5;            // 0..7
     int l = (k_start8 & 31) >> 3;        // 0..3
     const unsigned char* aux8 = qs + 8 * ib32;
@@ -64,7 +64,7 @@ extern "C" __global__ void grim_wmma_fused_dequant_iq2xxs(
     const int b_k_half = (lane & 1) << 3;
     const int b_col = col_base + b_col_local;
     const unsigned char* b_row_ptr =
-        (b_col < N) ? (B_iq + (long long)b_col * n_blocks_per_row * 66) : nullptr;
+        (b_col < N) ? (B_iq + (long long)b_col * n_blocks_per_row * 80) : nullptr;
     for (int k0 = 0; k0 < K; k0 += 16) {
         #pragma unroll
         for (int idx = lane; idx < 256; idx += 32) {
@@ -78,7 +78,7 @@ extern "C" __global__ void grim_wmma_fused_dequant_iq2xxs(
             int block_idx = k0 / QK_K;
             int k_in_block = (k0 % QK_K) + b_k_half;
             dequant_iq_iq2xxs_group8_fp16(
-                b_row_ptr + (long long)block_idx * 66,
+                b_row_ptr + (long long)block_idx * 80,
                 k_in_block,
                 &b_tile[b_col_local * 16 + b_k_half]);
         } else {
