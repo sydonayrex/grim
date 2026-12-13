@@ -9,6 +9,7 @@
 
 pub mod checkpoints;
 pub mod compact;
+pub mod hooks;
 pub mod mcp;
 pub mod memory;
 pub mod paths;
