@@ -298,3 +298,8 @@ New `crates/grim-backend-rocm/tests/kv_spec_state_contracts.rs`.
   parallel. Also unblocked the shared tree: peer commit d8be38d9 left `RcclAllReduce.aborted`
   read only under the rccl feature, breaking the default build (9c4e6ed3 restores it with
   one allow attribute).
+- **T5a depth-3 DONE.** `grim-engine/tests/mtp_depth3_probe.rs`: 8 greedy steps at
+  GRIM_MTP_DEPTH=3 on the probe (eager; the M=2 graph does not fit), asserting per step
+  rows == accepted+1 and pos advances by 1+accepted, and that the run completes (no fault).
+  The probe's draft is rejected at every step, so the depth-3 window's REJECT path is
+  covered; multi-row accept is not (same probe limitation as T4's stream gate).
