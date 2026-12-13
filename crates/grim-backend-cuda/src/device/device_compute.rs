@@ -868,7 +868,106 @@ impl ElementwiseOps for CudaDevice {
     }
 }
 
+/// Clamps the caller's `top_k` into the kernel's int argument: 0 disables the
+/// filter (the kernel also disables it when `top_k >= vocab`).
+fn sampler_top_k(top_k: u32, vocab: usize) -> i32 {
+    if top_k > 0 && (top_k as usize) < vocab {
+        top_k as i32
+    } else {
+        0
+    }
+}
+
+/// Downcasts a trait-object storage argument to the CUDA storage, naming the
+/// argument in the error so a cross-backend mix-up is diagnosable.
+fn cuda_storage_arg<'a>(label: &str, s: &'a dyn BackendStorage) -> Result<&'a CudaStorage> {
+    s.as_any()
+        .downcast_ref::<CudaStorage>()
+        .ok_or_else(|| Error::Backend(format!("{label} is not CudaStorage")))
+}
+
 impl SamplingOps for CudaDevice {
+    fn sample_on_device(
+        &self,
+        logits: &dyn BackendStorage,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        seed: u64,
+    ) -> Result<u32> {
+        let logits_s = cuda_storage_arg("sample_on_device: logits", logits)?;
+        Self::ensure_f32_input("sample_on_device logits", logits_s)?;
+        let vocab = logits_s.shape.dims().last().copied().unwrap_or(0);
+        if vocab == 0 {
+            return Err(Error::Backend("sample_on_device: empty logits".into()));
+        }
+        // Trait semantics: greedy when temperature collapses the softmax, or
+        // when top_k leaves one candidate and top_p has no mass to cut.
+        if temperature <= 0.0 || (top_k == 1 && (top_p >= 1.0 || top_p <= 0.0)) {
+            return self.argmax(logits);
+        }
+        self.launch_sample_logits_stochastic(
+            logits_s,
+            vocab,
+            temperature,
+            sampler_top_k(top_k, vocab),
+            top_p,
+            seed as u32,
+            (seed >> 32) as i32,
+        )
+    }
+
+    /// Penalty pre-pass (`grim_repeat_penalty_apply`) followed by the sampler.
+    /// The pre-pass mutates the logits tail in place, exactly like the CPU
+    /// `apply_repeat_penalty`; an error never silently samples unpenalized.
+    fn sample_on_device_with_penalty(
+        &self,
+        logits: &dyn BackendStorage,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        seed: u64,
+        repeat_penalty: f32,
+        history: &[u32],
+    ) -> Result<u32> {
+        let logits_s = cuda_storage_arg("sample_on_device_with_penalty: logits", logits)?;
+        Self::ensure_f32_input("sample_on_device_with_penalty logits", logits_s)?;
+        let vocab = logits_s.shape.dims().last().copied().unwrap_or(0);
+        if vocab == 0 {
+            return Err(Error::Backend(
+                "sample_on_device_with_penalty: empty logits".into(),
+            ));
+        }
+        if repeat_penalty > 1.0 && !history.is_empty() {
+            // Host dedup mirrors the CPU HashSet: the kernel contract is
+            // UNIQUE ids so each logit has one writer.
+            let mut seen = std::collections::HashSet::with_capacity(history.len().min(1024));
+            let mut uniq = Vec::with_capacity(history.len().min(1024));
+            for &t in history {
+                if seen.insert(t) {
+                    uniq.push(t);
+                }
+            }
+            if !uniq.is_empty() {
+                self.launch_repeat_penalty_apply(logits_s, vocab, &uniq, repeat_penalty)?;
+            }
+        }
+        // Greedy over the penalty-modified logits, same rule the CPU path
+        // applies after its own penalty pass.
+        if temperature <= 0.0 || (top_k == 1 && (top_p >= 1.0 || top_p <= 0.0)) {
+            return self.argmax(logits);
+        }
+        self.launch_sample_logits_stochastic(
+            logits_s,
+            vocab,
+            temperature,
+            sampler_top_k(top_k, vocab),
+            top_p,
+            seed as u32,
+            (seed >> 32) as i32,
+        )
+    }
+
     fn speculative_rejection_sample(
         &self,
         target_probs: &dyn BackendStorage,
@@ -897,6 +996,31 @@ impl SamplingOps for CudaDevice {
             as_cuda("accepted_lens", accepted_lens)?,
             batch_size,
             num_draft_tokens,
+            vocab_size,
+        )
+    }
+
+    fn speculative_tree_verify(
+        &self,
+        candidate_paths: &dyn BackendStorage,
+        target_logits: &dyn BackendStorage,
+        path_lens: &dyn BackendStorage,
+        best_path_idx: &dyn BackendStorage,
+        best_accepted_len: &dyn BackendStorage,
+        num_paths: usize,
+        max_path_len: usize,
+        vocab_size: usize,
+    ) -> Result<()> {
+        let target_logits_s = cuda_storage_arg("speculative_tree_verify: target_logits", target_logits)?;
+        Self::ensure_f32_input("speculative_tree_verify target_logits", target_logits_s)?;
+        self.launch_speculative_tree_verify(
+            cuda_storage_arg("speculative_tree_verify: candidate_paths", candidate_paths)?,
+            target_logits_s,
+            cuda_storage_arg("speculative_tree_verify: path_lens", path_lens)?,
+            cuda_storage_arg("speculative_tree_verify: best_path_idx", best_path_idx)?,
+            cuda_storage_arg("speculative_tree_verify: best_accepted_len", best_accepted_len)?,
+            num_paths,
+            max_path_len,
             vocab_size,
         )
     }
