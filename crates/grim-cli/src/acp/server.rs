@@ -70,9 +70,13 @@ pub fn run_acp(
                     break;
                 }
                 Err(e) => {
+                    // Skip the malformed line and keep serving; the stream
+                    // ends only on EOF or a transport error.
                     eprintln!("[acp] {e}");
-                    let _ = in_tx.send(None);
-                    break;
+                    if matches!(e, AcpRpcError::Io(_)) {
+                        let _ = in_tx.send(None);
+                        break;
+                    }
                 }
             }
         }

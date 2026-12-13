@@ -356,3 +356,58 @@ Verify a .grim file: structure, compression, payload readability, and QLoRA adap
 |---|---|---|---|
 | `path` | - | (required) | Yes |
 | `--verbose` | `-v` | false | No |
+
+## `grim tui`
+
+Interactive terminal coding agent (ratatui): chat, tool calls with approval,
+checkpoints/`/undo`, context compaction, sessions (`--resume`/`--continue`), skills,
+MCP servers, and a diagnostics sidebar. Requires an interactive terminal.
+
+| Flag | Short | Default | Required |
+|---|---|---|---|
+| `model` (positional) | - | (none; `/model` loads later) | No |
+| `--temperature` | - | 0.7 | No |
+| `--top-p` | - | 0.9 | No |
+| `--top-k` | - | 40 | No |
+| `--max-tokens` | - | 512 | No |
+| `--seed` | - | 0 (random) | No |
+| `--repeat-penalty` | - | 1.1 | No |
+| `--resume` | - | (none) | No |
+| `--continue` | `-c` | false | No |
+
+Environment: `GRIM_TUI_STALL_TIMEOUT_MS` (default 10000) bounds how long a turn waits for the
+engine before giving up - raise it when prefill is slow (e.g. a long prompt on CPU).
+
+## `grim acp`
+
+Headless agent speaking ACP (Agent Client Protocol v2) over stdio: newline-delimited JSON-RPC on
+stdin/stdout, logs on stderr, no terminal required. This is how GUI orchestrators drive grim.
+
+| Flag | Short | Default | Required |
+|---|---|---|---|
+| `model` (positional) | - | (none; pick one with `session/set_config_option`) | No |
+| sampling flags | - | as `grim tui` | No |
+
+Implemented: `initialize`, `session/new` (injected stdio MCP servers are connected), `session/prompt`
+(streamed `session/update`, tool calls with `session/request_permission`), `session/cancel`,
+`session/list`, `session/load` (replays history), `session/resume`, and `session/set_config_option`
+(model).
+
+**T3 code:** Settings → Providers → Add provider → Local ACP command, with the executable set to
+`grim-cli` (or an alias named `grim`) and the single argument `acp`. No T3 changes are needed.
+
+## `grim agent`
+
+One headless agent turn with tools.
+
+| Flag | Short | Default | Required |
+|---|---|---|---|
+| `prompt` | `-p`/`--print` | - | Yes |
+| `model` (positional) | - | (none) | No |
+| `--project` | - | current directory | No - tool sandbox root |
+| `--json` | - | false | No - one JSON object instead of text |
+| sampling flags | - | as `grim tui` | No |
+
+Exit codes: `0` success, `2` a tool call was denied (no approval exists headlessly), `3` the
+iteration cap was reached, `1` an error. In `--json` mode stdout carries only the JSON object
+`{text, tool_calls, usage, stop_reason}`; logs go to stderr.
