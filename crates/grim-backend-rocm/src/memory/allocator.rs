@@ -92,13 +92,12 @@ impl RocmCachingAllocator {
     const SMALL_MAX: usize = 4 << 20;
     const SLOT_GRAN: usize = 4096;
 
-    /// Power-of-two slab slot class (min 4 KiB, max 4 MiB = 11 classes total).
-    /// Prevents growing per-step buffers (e.g. `kv_len = 24, 25, 26...`) from
-    /// creating 1,024 distinct un-reusable 4 KiB free-list buckets and leaking
-    /// 128 MiB slabs on every decode step.
+    /// 4 KiB-aligned slab slot class for `<= SMALL_MAX` allocations.
+    /// Avoids power-of-two inflation on 30k+ small quantized expert weight tensors
+    /// (which wasted 4.35 GiB on Qwen4-35B-A3B).
     #[inline]
     fn slab_slot_class(bytes: usize) -> usize {
-        bytes.max(Self::SLOT_GRAN).next_power_of_two()
+        bytes.max(1).div_ceil(Self::SLOT_GRAN) * Self::SLOT_GRAN
     }
 
     fn pooling_enabled() -> bool {
@@ -589,24 +588,17 @@ impl RocmCachingAllocator {
 #[cfg(test)]
 mod slab_class_tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
-    fn slab_slot_class_bounds_growing_decode_buffers() {
-        let mut classes = HashSet::new();
-        // Simulate 1,024 decode steps with growing kv_len buffers up to SMALL_MAX (4 MiB).
-        for step in 1..=1024usize {
-            let bytes = step * 4096;
-            let cls = RocmCachingAllocator::slab_slot_class(bytes);
-            assert!(cls >= bytes, "class {cls} < requested {bytes}");
-            assert!(cls <= RocmCachingAllocator::SMALL_MAX, "class {cls} > SMALL_MAX");
-            classes.insert(cls);
-        }
-        // Previously 1,024 distinct 4 KiB buckets (0% reuse across steps); now <= 11 power-of-two classes.
-        assert!(
-            classes.len() <= 11,
-            "expected <= 11 slab classes, got {}",
-            classes.len()
-        );
+    fn slab_slot_class_is_4kib_aligned_without_power_of_two_inflation() {
+        // 270,336 B (IQ2_XXS expert) must NOT round up to 524,288 B (+94% waste).
+        let iq2 = 270_336usize;
+        let cls = RocmCachingAllocator::slab_slot_class(iq2);
+        assert_eq!(cls, 270_336);
+        assert_eq!(cls % RocmCachingAllocator::SLOT_GRAN, 0);
+
+        let iq3 = 401_408usize;
+        assert_eq!(RocmCachingAllocator::slab_slot_class(iq3), 401_408);
+        assert_eq!(RocmCachingAllocator::slab_slot_class(1), 4096);
     }
 }
