@@ -480,25 +480,33 @@ fn argmax_first(v: &[f32]) -> u32 {
 /// re-export under the name the module has always used.
 use grim_tensor::apply_repeat_penalty;
 
-/// Pure, dependency-free token sampler. Pipeline: temperature-scale the logits → optional top-k truncation
-/// → softmax → top-p (nucleus) cumulative-mass cutoff → weighted choice driven by `rng`.
-pub fn sample_logits<F>(
+/// Transform raw logits into the exact sampling probability distribution:
+/// repeat penalty -> temperature scaling -> optional top-k truncation ->
+/// numerically stable softmax -> optional top-p (nucleus) truncation &
+/// renormalization.
+///
+/// Shared between `sample_logits` and speculative verification so `p` in the
+/// verifier matches the target sampler's distribution exactly.
+pub fn logits_to_probs(
     logits: &[f32],
     temperature: f32,
     top_p: f32,
     top_k: u32,
     repeat_penalty: f32,
     history: &[u32],
-    rng: &mut F,
-) -> u32
-where
-    F: FnMut() -> u32,
-{
+) -> Vec<f32> {
+    let n = logits.len();
+    if n == 0 {
+        return Vec::new();
+    }
     if temperature <= 0.0 {
-        // Greedy mode still benefits from repetition penalty — apply it before
-        // argmax so a token emitted once isn't immediately re-emitted forever.
         let scaled = apply_repeat_penalty(logits, repeat_penalty, history);
-        return argmax_first(&scaled);
+        let best = argmax_first(&scaled) as usize;
+        let mut one_hot = vec![0.0f32; n];
+        if best < n {
+            one_hot[best] = 1.0;
+        }
+        return one_hot;
     }
 
     // Apply repetition penalty first, before temperature scaling — CTRL paper.
@@ -552,13 +560,90 @@ where
     let sum: f32 = exps.iter().sum();
     if sum <= 0.0 || !max.is_finite() {
         // `INF - INF` is NaN, so a +INF-dominant logit makes `sum` NaN; in that case the softmax is a one-hot on the max-logit token(s).
-        // Delegate to argmax over the (already NaN-masked) scaled logits.
-        return argmax_first(&masked);
+        let best = argmax_first(&masked) as usize;
+        let mut one_hot = vec![0.0f32; n];
+        if best < n {
+            one_hot[best] = 1.0;
+        }
+        return one_hot;
     }
-    let probs: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
+    let mut probs: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
 
     // Top-p (nucleus): sort indices by descending probability, accumulate
     // mass, and cut once we cross `top_p`. A `top_p >= 1.0` keeps everything.
+    if top_p < 1.0 {
+        let mut order: Vec<usize> = (0..probs.len()).collect();
+        order.sort_by(|&a, &b| {
+            probs[b]
+                .partial_cmp(&probs[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut mass = 0.0f32;
+        let mut cutoff = 0usize;
+        for &idx in &order {
+            mass += probs[idx];
+            cutoff += 1;
+            if mass >= top_p {
+                break;
+            }
+        }
+        let cutoff = cutoff.max(1);
+        for &idx in order.iter().skip(cutoff) {
+            probs[idx] = 0.0;
+        }
+        let kept_mass: f32 = order.iter().take(cutoff).map(|&idx| probs[idx]).sum();
+        if kept_mass > 0.0 {
+            for &idx in order.iter().take(cutoff) {
+                probs[idx] /= kept_mass;
+            }
+        }
+    }
+
+    probs
+}
+
+/// Convenience wrapper around [`logits_to_probs`] taking [`SamplingParams`].
+pub fn logits_to_probs_with_params(
+    logits: &[f32],
+    params: &SamplingParams,
+    history: &[u32],
+) -> Vec<f32> {
+    logits_to_probs(
+        logits,
+        params.temperature,
+        params.top_p,
+        params.top_k,
+        params.repeat_penalty,
+        history,
+    )
+}
+
+/// Pure, dependency-free token sampler. Pipeline: temperature-scale the logits → optional top-k truncation
+/// → softmax → top-p (nucleus) cumulative-mass cutoff → weighted choice driven by `rng`.
+pub fn sample_logits<F>(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    repeat_penalty: f32,
+    history: &[u32],
+    rng: &mut F,
+) -> u32
+where
+    F: FnMut() -> u32,
+{
+    if temperature <= 0.0 {
+        // Greedy mode still benefits from repetition penalty — apply it before
+        // argmax so a token emitted once isn't immediately re-emitted forever.
+        let scaled = apply_repeat_penalty(logits, repeat_penalty, history);
+        return argmax_first(&scaled);
+    }
+
+    let probs = logits_to_probs(logits, temperature, top_p, top_k, repeat_penalty, history);
+    if probs.is_empty() {
+        return 0;
+    }
+
     let mut order: Vec<usize> = (0..probs.len()).collect();
     order.sort_by(|&a, &b| {
         probs[b]
@@ -566,29 +651,18 @@ where
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let cutoff = if top_p >= 1.0 {
-        probs.len()
-    } else {
-        let mut mass = 0.0f32;
-        let mut n = 0usize;
-        for &idx in &order {
-            mass += probs[idx];
-            n += 1;
-            if mass >= top_p {
-                break;
-            }
-        }
-        n.max(1)
-    };
-
-    // Weighted choice over the nucleus set using the supplied rng.
+    // Weighted choice over the active (non-zero) set using the supplied rng.
     let mut cumulative = 0.0f32;
-    let mut cdf: Vec<(usize, f32)> = Vec::with_capacity(cutoff);
-    for &idx in order.iter().take(cutoff) {
-        cumulative += probs[idx];
+    let mut cdf: Vec<(usize, f32)> = Vec::with_capacity(probs.len());
+    for &idx in &order {
+        let p = probs[idx];
+        if p <= 0.0 {
+            continue;
+        }
+        cumulative += p;
         cdf.push((idx, cumulative));
     }
-    if cumulative <= 0.0 {
+    if cumulative <= 0.0 || cdf.is_empty() {
         return argmax_first(logits);
     }
 

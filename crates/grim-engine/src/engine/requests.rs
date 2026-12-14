@@ -7,6 +7,32 @@ impl Engine {
         self.enqueue_request_with_kv(request)
     }
 
+    /// Enqueue a request and configure its session's sampling parameters
+    /// (deriving `sampling_greedy` from `sampling.temperature <= 0.0` at
+    /// session construction so greedy requests never default to non-greedy).
+    pub fn enqueue_request_with_sampling(
+        &mut self,
+        request: grim_scheduler::Request,
+        sampling: grim_core::sampler::SamplingParams,
+    ) -> Result<()> {
+        let req_id = request.id;
+        self.enqueue_request_with_kv(request)?;
+        self.configure_session_sampling(req_id, sampling);
+        Ok(())
+    }
+
+    /// Apply `SamplingParams` to an existing request session, deriving
+    /// `sampling_greedy` from `temperature <= 0.0` and mirroring `repeat_penalty`.
+    pub fn configure_session_sampling(
+        &mut self,
+        request_id: u64,
+        sampling: grim_core::sampler::SamplingParams,
+    ) {
+        if let Some(session) = self.sessions.get_mut(&request_id) {
+            session.set_sampling_params(sampling);
+        }
+    }
+
     /// Allocate a session with a paged KV cache wired in and prefix caching active (§5.1).
     pub fn enqueue_request_with_kv(&mut self, request: grim_scheduler::Request) -> Result<()> {
         // WI-HYBRID Layer 2: record the session hash (if any) so the decode
@@ -315,5 +341,61 @@ impl Engine {
         }
         // A cancelled request must not linger on the WI-SB2 VRAM waitlist.
         self.scythe_vram_waitlist.retain(|r| r.id != id);
+    }
+}
+
+#[cfg(test)]
+mod sampling_wiring_tests {
+    use super::*;
+    use grim_core::sampler::SamplingParams;
+
+    #[test]
+    fn enqueue_request_with_sampling_derives_greedy_from_temperature() {
+        let mut engine = Engine::new(EngineConfig::default());
+        let greedy_req = grim_scheduler::Request {
+            id: 101,
+            prompt_tokens: 4,
+            max_new_tokens: 8,
+            ..Default::default()
+        };
+        engine
+            .enqueue_request_with_sampling(
+                greedy_req,
+                SamplingParams {
+                    temperature: 0.0,
+                    repeat_penalty: 1.15,
+                    ..SamplingParams::default()
+                },
+            )
+            .expect("enqueue greedy request");
+        let s_greedy = engine.sessions.get(&101).expect("greedy session exists");
+        assert!(
+            s_greedy.sampling_greedy(),
+            "temperature == 0.0 must derive sampling_greedy = true"
+        );
+        assert!((s_greedy.repeat_penalty() - 1.15).abs() < 1e-6);
+
+        let sampled_req = grim_scheduler::Request {
+            id: 102,
+            prompt_tokens: 4,
+            max_new_tokens: 8,
+            ..Default::default()
+        };
+        let sp = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 40,
+            repeat_penalty: 1.1,
+            ..SamplingParams::default()
+        };
+        engine
+            .enqueue_request_with_sampling(sampled_req, sp)
+            .expect("enqueue sampled request");
+        let s_sampled = engine.sessions.get(&102).expect("sampled session exists");
+        assert!(
+            !s_sampled.sampling_greedy(),
+            "temperature > 0.0 must derive sampling_greedy = false"
+        );
+        assert_eq!(s_sampled.sampling_params(), sp);
     }
 }

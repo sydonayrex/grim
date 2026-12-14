@@ -829,7 +829,14 @@ impl SpeculativeCausalLm {
         session: &dyn grim_core::session::SessionT,
         base_tok: u32,
     ) -> Result<VerificationOutcome> {
+        let params = session.sampling_params();
+        let identity_transform = (params.temperature - 1.0).abs() <= 1e-6
+            && params.top_p >= 1.0
+            && params.top_k == 0
+            && params.repeat_penalty <= 1.0
+            && rp <= 1.0;
         let gpu_ready = !greedy
+            && identity_transform
             && self.gpu_verifier.is_some()
             && matches!(target_logits.device(), Device::Rocm(_))
             && matches!(draft_logits.device(), Device::Rocm(_))
@@ -1025,11 +1032,18 @@ impl SpeculativeCausalLm {
             if draft_tok >= vocab_size {
                 break;
             }
-            let p = softmax_f32_row(row);
+            let row_history = if params.repeat_penalty > 1.0 {
+                verify_row_history(session.generated_history(), base_tok, draft_tokens, i)
+            } else {
+                Vec::new()
+            };
+            let p = grim_core::sampler::logits_to_probs_with_params(row, &params, &row_history);
             let draft_row_start = i * vocab_size;
             let q = draft_logits_cpu
                 .get(draft_row_start..draft_row_start + vocab_size)
-                .map(softmax_f32_row);
+                .map(|drow| {
+                    grim_core::sampler::logits_to_probs_with_params(drow, &params, &row_history)
+                });
             let q_tok = q.as_ref().and_then(|q| q.get(draft_tok).copied()).unwrap_or(0.0);
             // Match the device kernel: q == 0 accepts, and the comparison is `<=`.
             let accept_prob = if q_tok > 0.0 {
@@ -1082,7 +1096,16 @@ impl SpeculativeCausalLm {
         // target distribution at the row after the last draft.
         let bonus_start = (base_row + verify_len) * vocab_size;
         if let Some(bonus_row) = target_probs.get(bonus_start..bonus_start + vocab_size) {
-            let p = softmax_f32_row(bonus_row);
+            let bonus_history = if params.repeat_penalty > 1.0 {
+                verify_row_history(session.generated_history(), base_tok, draft_tokens, verify_len)
+            } else {
+                Vec::new()
+            };
+            let p = grim_core::sampler::logits_to_probs_with_params(
+                bonus_row,
+                &params,
+                &bonus_history,
+            );
             let mut cum = 0.0f32;
             let mut sampled = p.len().saturating_sub(1);
             for (v, &pv) in p.iter().enumerate() {
@@ -1991,19 +2014,43 @@ impl SpeculativeCausalLm {
                 0
             };
             let t_accept0 = std::time::Instant::now();
-            let verification = self.verify_accepted_count(
-                &batched_logits,
-                &batched_logits,
-                0,
-                vocab_size,
-                &draft_tokens,
-                verify_len,
-                &uniforms,
-                greedy,
-            session.repeat_penalty(),
-            &*session,
-            input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
-            )?;
+            // Chained M=2 proposes a deterministic argmax token (`chained_tok`),
+            // never a stochastic draw from `batched_logits`. Passing
+            // `batched_logits` as both `p` and `q` would yield `p/q == 1.0`
+            // (vacuous 100% accept). Route sampled mode through point-mass
+            // verification (`q = delta_d`) so `q != p` is handled losslessly.
+            let base_tok_val = input_ids
+                .to_vec_f32()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0) as u32;
+            let verification = if !greedy {
+                hooks::verify::point_mass_path_with_params(
+                    &batched_logits,
+                    0,
+                    vocab_size,
+                    &draft_tokens,
+                    verify_len,
+                    &uniforms,
+                    &session.sampling_params(),
+                    session.generated_history(),
+                    Some(base_tok_val),
+                )?
+            } else {
+                self.verify_accepted_count(
+                    &batched_logits,
+                    &batched_logits,
+                    0,
+                    vocab_size,
+                    &draft_tokens,
+                    verify_len,
+                    &uniforms,
+                    greedy,
+                    session.repeat_penalty(),
+                    &*session,
+                    base_tok_val,
+                )?
+            };
             let accepted_count = verification.accepted_count;
             session.set_emitted_token_ids(verification.emitted_tokens);
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
@@ -2554,14 +2601,24 @@ impl SpeculativeCausalLm {
                         &*session,
                         input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
                     )?,
-                    hooks::verify::VerifyRoute::PointMass => hooks::verify::point_mass_path(
-                        &batched_logits,
-                        0,
-                        vocab_size,
-                        &draft_block.tokens[..verify_len],
-                        verify_len,
-                        &uniforms,
-                    )?,
+                    hooks::verify::VerifyRoute::PointMass => {
+                        let base_tok_val = input_ids
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0) as u32;
+                        hooks::verify::point_mass_path_with_params(
+                            &batched_logits,
+                            0,
+                            vocab_size,
+                            &draft_block.tokens[..verify_len],
+                            verify_len,
+                            &uniforms,
+                            &session.sampling_params(),
+                            session.generated_history(),
+                            Some(base_tok_val),
+                        )?
+                    }
                 };
                 let accepted_count = verification.accepted_count;
                 // Soak controls must reach THIS path too: the serial-path
@@ -3377,14 +3434,24 @@ impl SpeculativeCausalLm {
                 &*session,
                 input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
             )?,
-            hooks::verify::VerifyRoute::PointMass => hooks::verify::point_mass_path(
-                &combined,
-                0,
-                vocab_size,
-                &draft_block.tokens[..verify_len],
-                verify_len,
-                &uniforms,
-            )?,
+            hooks::verify::VerifyRoute::PointMass => {
+                let base_tok_val = input_ids
+                    .to_vec_f32()
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0.0) as u32;
+                hooks::verify::point_mass_path_with_params(
+                    &combined,
+                    0,
+                    vocab_size,
+                    &draft_block.tokens[..verify_len],
+                    verify_len,
+                    &uniforms,
+                    &session.sampling_params(),
+                    session.generated_history(),
+                    Some(base_tok_val),
+                )?
+            }
         };
         ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
         let t_commit0 = std::time::Instant::now();
@@ -3678,21 +3745,6 @@ impl CausalLm for SpeculativeCausalLm {
             adapters,
         )
     }
-}
-
-/// Row-wise softmax on an f32 slice in-place.
-fn softmax_f32_row(logits: &[f32]) -> Vec<f32> {
-    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut exp_sum = 0.0f32;
-    let exps: Vec<f32> = logits
-        .iter()
-        .map(|&x| {
-            let e = (x - max_val).exp();
-            exp_sum += e;
-            e
-        })
-        .collect();
-    exps.into_iter().map(|e| e / exp_sum).collect()
 }
 
 #[cfg(test)]
