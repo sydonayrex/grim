@@ -3460,6 +3460,8 @@ pub struct Qwen38FlashNext {
     /// PLE injection modules keyed by layer index (`ple_layer_ids`).
     pub ple_layers: Vec<(usize, Qwen38PleLayer)>,
     pub layers: Vec<Qwen38FlashNextBlock>,
+    /// Target device for each layer (supports dual-GPU pipeline split across rocm:0 + rocm:1).
+    pub layer_devices: Vec<Device>,
     pub norm: RmsNorm,
     /// Final hyper-connection mixer (`output_hc_{norm,down,up}`): narrows the
     /// `hc_count` residual streams back to `hidden_size` before the LM head.
@@ -3929,8 +3931,37 @@ impl Qwen38FlashNext {
         }
 
         let num_layers_to_load = cfg.num_layers;
+        let split_rocm = if matches!(root.device(), Device::Rocm(0))
+            && std::env::var("GRIM_QWEN4_DUAL_GPU").ok().as_deref() == Some("1")
+        {
+            #[cfg(target_os = "linux")]
+            {
+                grim_backend_rocm::enumerate_devices().unwrap_or(1) >= 2 && num_layers_to_load >= 4
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        } else {
+            false
+        };
+        let split_at = if split_rocm {
+            let s = num_layers_to_load / 2;
+            eprintln!(
+                "[qwen4exp] dual-GPU split enabled: rocm:0=layers 0..{s}, rocm:1=layers {s}..{num_layers_to_load}"
+            );
+            s
+        } else {
+            num_layers_to_load
+        };
         let mut layers = Vec::with_capacity(num_layers_to_load);
+        let mut layer_devices = Vec::with_capacity(num_layers_to_load);
         for i in 0..num_layers_to_load {
+            let ldev = if split_rocm && i >= split_at {
+                Device::Rocm(1)
+            } else {
+                root.device().clone()
+            };
             // safetensors nests blocks under `layers.N`, GGUF names them
             // `blk.N`. Probe both, so one loader serves either container.
             let layer_ws = root.scoped("layers").scoped(&i.to_string());
@@ -3939,8 +3970,10 @@ impl Qwen38FlashNext {
             } else {
                 root.scoped("blk").scoped(&i.to_string())
             };
+            let layer_ws = layer_ws.with_device(ldev.clone());
             let block = Qwen38FlashNextBlock::load(&layer_ws, &cfg, i, tp)?;
             layers.push(block);
+            layer_devices.push(ldev);
         }
 
         let norm = RmsNorm::load(&root.scoped("norm"), cfg.hidden_size, cfg.rms_norm_eps)
@@ -4009,6 +4042,7 @@ impl Qwen38FlashNext {
             ngram_embeddings,
             ple_layers,
             layers,
+            layer_devices,
             norm,
             final_mixer,
             output,
@@ -4095,6 +4129,7 @@ impl Qwen38FlashNext {
             ngram_embeddings,
             ple_layers: Vec::new(),
             layers: vec![],
+            layer_devices: Vec::new(),
             norm,
             final_mixer: None,
             output,
@@ -4615,6 +4650,11 @@ impl Qwen38FlashNext {
             ngram_hist.extend_from_slice(&ids_u32);
             let vram_trace = std::env::var_os("GRIM_VRAM_LAYER_TRACE").is_some();
             for (i, layer) in self.layers.iter().enumerate() {
+                if let Some(target_dev) = self.layer_devices.get(i) {
+                    if h.device() != target_dev {
+                        h = grim_nn::modules::move_to_device(&h, target_dev)?;
+                    }
+                }
                 if vram_trace {
                     #[cfg(target_os = "linux")]
                     {
@@ -4667,6 +4707,9 @@ impl Qwen38FlashNext {
             }
         }
 
+        if h.device() != &self.device {
+            h = grim_nn::modules::move_to_device(&h, &self.device)?;
+        }
         session.set_last_wide_hidden_state(h.clone());
         let normed = match &self.final_mixer {
             Some(mixer) => mixer.prepare(&h, &self.cfg)?.1,
