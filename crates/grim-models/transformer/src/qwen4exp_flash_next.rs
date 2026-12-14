@@ -1133,6 +1133,101 @@ enum Qwen38MoeExperts {
     Offloaded(grim_nn::ExpertOffloadBanks),
 }
 
+/// Run multiple decode (`m == 1`) `Linear` projections sharing the same input `x`
+/// with a single `grim_quantize_q8_1` launch on ROCm. Falls back to `Linear::forward`
+/// if `m != 1`, not on ROCm, `K % 32 != 0`, or any linear has a bias / different device.
+fn linear_decode_shared_q81(x: &Tensor, linears: &[&Linear]) -> Result<Vec<Tensor>> {
+    let dims = x.shape().dims();
+    let k = *dims.last().unwrap_or(&0);
+    let m = if k > 0 { x.shape().elem_count() / k } else { 0 };
+    if m == 1
+        && k >= 32
+        && k % 32 == 0
+        && x.dtype() == grim_tensor::DType::F32
+        && linears.len() >= 2
+        && linears.iter().all(|l| l.bias.is_none() && l.weight.device() == x.device())
+    {
+        if let Some(ord) = x.device().ordinal() {
+            if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                if let Some(x_rocm) = x.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                    // Only pre-quantize if at least 2 projections in this group actually consume q8_1.
+                    let q81_consumers = linears
+                        .iter()
+                        .filter(|lin| {
+                            lin.weight
+                                .storage()
+                                .as_any()
+                                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                                .map(|w| {
+                                    let n = lin.weight.shape().dims()[0];
+                                    rocm.linear_decode_quant_kind(w, 1, n, k).0
+                                })
+                                .unwrap_or(false)
+                        })
+                        .count();
+                    if q81_consumers < 2 {
+                        return linears
+                            .iter()
+                            .map(|l| l.forward(x).map_err(grim_core::Error::from))
+                            .collect();
+                    }
+                    let q81_bytes = (k / 32) * 36;
+                    use std::collections::HashMap;
+                    use std::sync::{Mutex, OnceLock};
+                    static Q81_CACHE: OnceLock<Mutex<HashMap<(usize, usize), grim_backend_rocm::RocmStorage>>> =
+                        OnceLock::new();
+                    let cache = Q81_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                    let mut guard = cache.lock().unwrap();
+                    if !guard.contains_key(&(ord, q81_bytes)) {
+                        let buf = rocm.alloc_u8_uninit(q81_bytes)?;
+                        guard.insert((ord, q81_bytes), buf);
+                    }
+                    let act_q81 = guard.get(&(ord, q81_bytes)).unwrap();
+                    rocm.launch_quantize_q8_1(x_rocm, act_q81, 1, k)?;
+                    let mut outs = Vec::with_capacity(linears.len());
+                    for lin in linears {
+                        let w_rocm = lin
+                            .weight
+                            .storage()
+                            .as_any()
+                            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                            .ok_or_else(|| {
+                                grim_core::Error::Backend(
+                                    "linear_decode_shared_q81: weight not RocmStorage".into(),
+                                )
+                            })?;
+                        let n = lin.weight.shape().dims()[0];
+                        let mut out_dims = dims.to_vec();
+                        *out_dims.last_mut().unwrap() = n;
+                        let out_shape = Shape::new(out_dims);
+                        let out_st = rocm.alloc_f32_uninit(&out_shape)?;
+                        rocm.linear_decode_into_prequant(
+                            x.storage().as_ref(),
+                            w_rocm,
+                            &out_st,
+                            act_q81,
+                            true,
+                            false,
+                        )?;
+                        outs.push(Tensor::new(
+                            std::sync::Arc::new(out_st),
+                            out_shape,
+                            grim_tensor::DType::F32,
+                            grim_tensor::QuantProvenance::default(),
+                            x.device().clone(),
+                        ));
+                    }
+                    return Ok(outs);
+                }
+            }
+        }
+    }
+    linears
+        .iter()
+        .map(|l| l.forward(x).map_err(grim_core::Error::from))
+        .collect()
+}
+
 enum Qwen38SharedExpert {
     Gated {
         gate_inp: Linear,
@@ -1421,17 +1516,20 @@ impl Qwen38MoeBlock {
             }) => {
                 let gate_logits = gate_inp.forward(x)?;
                 let gate_sig = grim_nn::modules::sigmoid_on_device(&gate_logits)?;
+                let mut gu = linear_decode_shared_q81(x, &[gate_proj, up_proj])?;
+                let u_raw = gu.pop().unwrap();
+                let g_raw = gu.pop().unwrap();
                 let g = apply_flash_loop_lora_if(
                     pass_loras,
                     grim_loops::LoopLoraTarget::SharedExpertGate,
                     x,
-                    gate_proj.forward(x)?,
+                    g_raw,
                 )?;
                 let u = apply_flash_loop_lora_if(
                     pass_loras,
                     grim_loops::LoopLoraTarget::SharedExpertUp,
                     x,
-                    up_proj.forward(x)?,
+                    u_raw,
                 )?;
                 let act = grim_nn::modules::silu_mul_on_device(&g, &u)?;
                 let down = apply_flash_loop_lora_if(
@@ -2513,29 +2611,37 @@ impl Qwen38FlashNextBlock {
                             Ok(())
                         };
                         match init_res.and_then(|_| {
+                            let mut projs = linear_decode_shared_q81(
+                                &branch_attn,
+                                &[attn_qkv, ssm_alpha, ssm_beta, attn_gate],
+                            )?;
+                            let gate_raw = projs.pop().unwrap();
+                            let beta_raw = projs.pop().unwrap();
+                            let alpha_raw = projs.pop().unwrap();
+                            let qkv_raw = projs.pop().unwrap();
                             let qkv = apply_flash_loop_lora_if(
                                 pass_loras,
                                 grim_loops::LoopLoraTarget::GdnInQkv,
                                 &branch_attn,
-                                attn_qkv.forward(&branch_attn)?,
+                                qkv_raw,
                             )?;
                             let alpha = apply_flash_loop_lora_if(
                                 pass_loras,
                                 grim_loops::LoopLoraTarget::GdnInA,
                                 &branch_attn,
-                                ssm_alpha.forward(&branch_attn)?,
+                                alpha_raw,
                             )?;
                             let beta = apply_flash_loop_lora_if(
                                 pass_loras,
                                 grim_loops::LoopLoraTarget::GdnInB,
                                 &branch_attn,
-                                ssm_beta.forward(&branch_attn)?,
+                                beta_raw,
                             )?;
                             let gate = apply_flash_loop_lora_if(
                                 pass_loras,
                                 grim_loops::LoopLoraTarget::GdnInZ,
                                 &branch_attn,
-                                attn_gate.forward(&branch_attn)?,
+                                gate_raw,
                             )?;
                             let dev_c = slot.as_mut().expect("initialized above");
                             if crate::qwen4exp_decode_graph::flash_decode_graph_enabled() {
@@ -2804,23 +2910,28 @@ impl Qwen38FlashNextBlock {
                         crate::shared_attention::fused_qkv_project_raw(&branch_attn, fused)?
                     }
                     _ => {
+                        let mut qkv_projs =
+                            linear_decode_shared_q81(&branch_attn, &[wq, wk, wv])?;
+                        let v_raw = qkv_projs.pop().unwrap();
+                        let k_raw = qkv_projs.pop().unwrap();
+                        let q_raw = qkv_projs.pop().unwrap();
                         let q = apply_flash_loop_lora_if(
                             pass_loras,
                             grim_loops::LoopLoraTarget::AttnQ,
                             &branch_attn,
-                            wq.forward(&branch_attn)?,
+                            q_raw,
                         )?;
                         let k = apply_flash_loop_lora_if(
                             pass_loras,
                             grim_loops::LoopLoraTarget::AttnK,
                             &branch_attn,
-                            wk.forward(&branch_attn)?,
+                            k_raw,
                         )?;
                         let v = apply_flash_loop_lora_if(
                             pass_loras,
                             grim_loops::LoopLoraTarget::AttnV,
                             &branch_attn,
-                            wv.forward(&branch_attn)?,
+                            v_raw,
                         )?;
                         (q, k, v)
                     }
