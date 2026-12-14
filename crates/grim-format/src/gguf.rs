@@ -3175,4 +3175,14 @@ mod tests {
         assert!(restored.rco_allocation_provenance.is_none());
         assert!(restored.calibration_scores.is_none());
     }
+
+    #[test]
+    fn as_u64_preserves_values_above_u32_max() {
+        let big: u64 = 20_000_000_000_000;
+        let v = GgufValue::Uint64(big);
+        assert_eq!(v.as_u64(), Some(big));
+        assert_eq!(v.as_u32(), None);
+        assert_eq!(GgufValue::Int64(big as i64).as_u64(), Some(big));
+        assert_eq!(GgufValue::Int64(-1).as_u64(), None);
+    }
 }
