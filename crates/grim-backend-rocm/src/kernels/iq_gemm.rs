@@ -1567,7 +1567,7 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
     // Now mirrors `grim_quant::dequant_iq2xxs` and charon.rs's iq2xxs arm.
     __device__ inline float dequant_iq2xxs(const unsigned char* blk, int in_sb) {
         float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
-        const unsigned char* qs = blk + 2;
+        const unsigned char* qs = blk + 16;
         int ib32 = in_sb / 32;              // 0..7
         int l = (in_sb % 32) / 8;           // 0..3
         int j = in_sb % 8;                   // 0..7
@@ -1934,14 +1934,14 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         const int row = (int)(idx / N);
         const int col = (int)(idx % N);
         const int blocks_per_row = K / 256;
-        const int row_bytes = blocks_per_row * 66;
+        const int row_bytes = blocks_per_row * 80;
         const unsigned char* row_b_ptr = B_iq2xxs + col * row_bytes;
         float acc = 0.0f;
         for (int k = 0; k < K; ++k) {
             float a_val = A[row * K + k];
             int sb_idx = k / 256;
             int in_sb = k % 256;
-            float w_val = dequant_iq2xxs(row_b_ptr + sb_idx * 66, in_sb);
+            float w_val = dequant_iq2xxs(row_b_ptr + sb_idx * 80, in_sb);
             acc += a_val * w_val;
         }
         C[row * N + col] = acc;
@@ -1961,12 +1961,12 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         const int row = (int)(idx / N);
         const int col = (int)(idx % N);
         const int blocks_per_row = K / 256;
-        const int row_bytes = blocks_per_row * 66;
+        const int row_bytes = blocks_per_row * 80;
         const unsigned char* row_b_ptr = B_iq2xxs + col * row_bytes;
         const float* a_row = A + (unsigned long long)row * K;
         float acc = 0.0f;
         for (int sb_idx = 0; sb_idx < blocks_per_row; ++sb_idx) {
-            const unsigned char* blk = row_b_ptr + sb_idx * 66;
+            const unsigned char* blk = row_b_ptr + sb_idx * 80;
             const int k0 = sb_idx * 256;
             // The per-block loop and the hoisted `a_row`/`blk` are what this
             // kernel exists for; the DECODE delegates to the helper, which is
@@ -1998,13 +1998,13 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         const int row = (int)(idx / K);
         const int k_idx = (int)(idx % K);
         const int blocks_per_row = K / 256;
-        const int row_bytes = blocks_per_row * 66;
+        const int row_bytes = blocks_per_row * 80;
         int sb_idx = k_idx / 256;
         int in_sb = k_idx % 256;
         float acc = 0.0f;
         for (int n = 0; n < N; ++n) {
             float dy_val = dY[row * N + n];
-            float w_val = dequant_iq2xxs(B_iq2xxs + n * row_bytes + sb_idx * 66, in_sb);
+            float w_val = dequant_iq2xxs(B_iq2xxs + n * row_bytes + sb_idx * 80, in_sb);
             acc += dy_val * w_val;
         }
         dX[row * K + k_idx] = acc;
@@ -3643,9 +3643,294 @@ GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq3xxs_ldstile_t64x64, dequant_iq3xx
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq3xxs_ldstile_t96x16, dequant_iq3xxs, 98, 96, 16, 1, 512)
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq3xxs_ldstile_t96x32, dequant_iq3xxs, 98, 96, 32, 1, 1024)
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq3xxs_ldstile_t96x64, dequant_iq3xxs, 98, 96, 64, 0, 1024)
-GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xxs_ldstile, dequant_iq2xxs, 66, 64, 16, 1, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xxs_ldstile, dequant_iq2xxs, 80, 64, 16, 1, 1024)
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xs_ldstile, dequant_iq2xs, 74, 64, 16, 1, 1024)
 GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2s_ldstile, dequant_iq2s, 82, 64, 16, 1, 1024)
+// Bake-off prototypes (2026-12-13, quest Q2): the same amortization tile
+// variants the IQ3_XXS instantiation already carries, for the other three
+// LDS-tiled IQ formats. RP = TM*TN/1024 rows per thread: 128x16 and 64x32 give
+// RP=2 (one LDS weight read feeds two FMAs), 64x64 gives RP=4. Selected only
+// by name (the bench drives them directly); no production route uses them.
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xxs_ldstile_t128x16, dequant_iq2xxs, 80, 128, 16, 1, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xxs_ldstile_t64x32, dequant_iq2xxs, 80, 64, 32, 1, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xxs_ldstile_t64x64, dequant_iq2xxs, 80, 64, 64, 0, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xs_ldstile_t128x16, dequant_iq2xs, 74, 128, 16, 1, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xs_ldstile_t64x32, dequant_iq2xs, 74, 64, 32, 1, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2xs_ldstile_t64x64, dequant_iq2xs, 74, 64, 64, 0, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2s_ldstile_t128x16, dequant_iq2s, 82, 128, 16, 1, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2s_ldstile_t64x32, dequant_iq2s, 82, 64, 32, 1, 1024)
+GRIM_IQ_TILE_KERNEL(grim_fused_dequant_gemm_iq2s_ldstile_t64x64, dequant_iq2s, 82, 64, 64, 0, 1024)
+
+// Bake-off prototypes (2026-12-13, quest Q2 follow-up): the SAME tile kernel
+// with the inner loops interchanged - k outer, rows inner - so ONE LDS weight
+// read feeds all RP row FMAs. The row-outer form above re-reads ws[kk][col] for
+// every row, which is why raising RP changed nothing in the tile matrix. Not
+// bitwise-equal to the row-outer kernels: the per-row summation order is
+// unchanged (kk ascending), only the interleaving differs, so f32
+// reassociation is the only difference.
+#define GRIM_IQ_TILE_KERNEL_KOUTER(NAME, DEQUANT, BLOCK_BYTES, TM, TN, PAD, THR) \
+extern "C" __global__ void __launch_bounds__(THR) NAME( \
+    const float* __restrict__ A, \
+    const unsigned char* __restrict__ B, \
+    const float* __restrict__ PARTNER, \
+    const float* __restrict__ NORM_W, \
+    const float* __restrict__ INV_RMS, \
+    const float* __restrict__ RESIDUAL, \
+    float* __restrict__ C, \
+    int M, int N, int K) \
+{ \
+    __shared__ float ws[256][TN + PAD]; \
+    constexpr int TILE_M = TM; \
+    constexpr int TILE_N = TN; \
+    constexpr int RP = (TM * TN) / THR; \
+    const int m0 = blockIdx.y * TILE_M; \
+    const int n0 = blockIdx.x * TILE_N; \
+    const int tid = threadIdx.x; \
+    const int col = tid % TILE_N; \
+    const int row0 = (tid / TILE_N) * RP; \
+    const int blocks_per_row = K / 256; \
+    const int row_bytes = blocks_per_row * BLOCK_BYTES; \
+    const bool do_norm = (NORM_W != 0) && (INV_RMS != 0); \
+    float acc[RP]; \
+    float invr[RP]; \
+    const float* a_ptr[RP]; \
+    bool live[RP]; \
+    _Pragma("unroll") \
+    for (int r = 0; r < RP; ++r) { \
+        const int gm = m0 + row0 + r; \
+        acc[r] = 0.0f; \
+        live[r] = gm < M; \
+        a_ptr[r] = A + (unsigned long long)gm * K; \
+        invr[r] = (do_norm && live[r]) ? INV_RMS[gm] : 1.0f; \
+    } \
+    for (int sb = 0; sb < blocks_per_row; ++sb) { \
+        for (int i = tid; i < TILE_N * 256; i += THR) { \
+            const int c = i >> 8; \
+            const int kk = i & 255; \
+            const int gn = n0 + c; \
+            ws[kk][c] = (gn < N) \
+                ? DEQUANT(B + gn * row_bytes + sb * BLOCK_BYTES, kk) \
+                : 0.0f; \
+        } \
+        __syncthreads(); \
+        const int kb = sb * 256; \
+        _Pragma("unroll 8") \
+        for (int kk = 0; kk < 256; ++kk) { \
+            const float wv = ws[kk][col]; \
+            _Pragma("unroll") \
+            for (int r = 0; r < RP; ++r) { \
+                if (!live[r]) continue; \
+                float av = a_ptr[r][kb + kk]; \
+                if (do_norm) av = (av * invr[r]) * NORM_W[kb + kk]; \
+                acc[r] += av * wv; \
+            } \
+        } \
+        __syncthreads(); \
+    } \
+    const int gn = n0 + col; \
+    if (gn < N) { \
+        _Pragma("unroll") \
+        for (int r = 0; r < RP; ++r) { \
+            const int gm = m0 + row0 + r; \
+            if (gm >= M) continue; \
+            const unsigned long long o = (unsigned long long)gm * N + gn; \
+            float v = acc[r]; \
+            if (PARTNER != 0) { \
+                const float g = PARTNER[o]; \
+                v = (g / (1.0f + expf(-g))) * v; \
+            } \
+            if (RESIDUAL != 0) v += RESIDUAL[o]; \
+            C[o] = v; \
+        } \
+    } \
+}
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq2s_ldstile_kouter_t64x16, dequant_iq2s, 82, 64, 16, 1, 1024)
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq2s_ldstile_kouter_t64x32, dequant_iq2s, 82, 64, 32, 1, 1024)
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq2s_ldstile_kouter_t64x64, dequant_iq2s, 82, 64, 64, 0, 1024)
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq2xs_ldstile_kouter_t64x32, dequant_iq2xs, 74, 64, 32, 1, 1024)
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq2xs_ldstile_kouter_t64x64, dequant_iq2xs, 74, 64, 64, 0, 1024)
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq2xxs_ldstile_kouter_t64x32, dequant_iq2xxs, 80, 64, 32, 1, 1024)
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq2xxs_ldstile_kouter_t64x64, dequant_iq2xxs, 80, 64, 64, 0, 1024)
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq3xxs_ldstile_kouter_t64x32, dequant_iq3xxs, 98, 64, 32, 1, 1024)
+GRIM_IQ_TILE_KERNEL_KOUTER(grim_fused_dequant_gemm_iq3xxs_ldstile_kouter_t64x64, dequant_iq3xxs, 98, 64, 64, 0, 1024)
+
+// Bake-off prototypes (2026-12-13, quest Q2): register blocking on both axes.
+// Each thread owns RP rows x CP columns and keeps them in registers, so one
+// global A load feeds CP FMAs and one LDS weight read feeds RP FMAs. This is
+// the axis the kouter regression points at (global A re-reads), unlike the
+// tile-shape variants which only moved the same per-thread work around.
+#define GRIM_IQ_TILE_KERNEL_RC(NAME, DEQUANT, BLOCK_BYTES, TM, TN, PAD, THR, RP, CP) \
+extern "C" __global__ void __launch_bounds__(THR) NAME( \
+    const float* __restrict__ A, \
+    const unsigned char* __restrict__ B, \
+    const float* __restrict__ PARTNER, \
+    const float* __restrict__ NORM_W, \
+    const float* __restrict__ INV_RMS, \
+    const float* __restrict__ RESIDUAL, \
+    float* __restrict__ C, \
+    int M, int N, int K) \
+{ \
+    __shared__ float ws[256][TN + PAD]; \
+    constexpr int TILE_M = TM; \
+    constexpr int TILE_N = TN; \
+    constexpr int COLS = TILE_N / (CP); \
+    const int m0 = blockIdx.y * TILE_M; \
+    const int n0 = blockIdx.x * TILE_N; \
+    const int tid = threadIdx.x; \
+    const int cg = (tid % COLS) * (CP); \
+    const int row0 = (tid / COLS) * (RP); \
+    const int blocks_per_row = K / 256; \
+    const int row_bytes = blocks_per_row * BLOCK_BYTES; \
+    const bool do_norm = (NORM_W != 0) && (INV_RMS != 0); \
+    float acc[RP][CP]; \
+    float invr[RP]; \
+    const float* a_ptr[RP]; \
+    bool live[RP]; \
+    _Pragma("unroll") \
+    for (int r = 0; r < (RP); ++r) { \
+        const int gm = m0 + row0 + r; \
+        live[r] = gm < M; \
+        a_ptr[r] = A + (unsigned long long)gm * K; \
+        invr[r] = (do_norm && live[r]) ? INV_RMS[gm] : 1.0f; \
+        _Pragma("unroll") \
+        for (int c = 0; c < (CP); ++c) acc[r][c] = 0.0f; \
+    } \
+    for (int sb = 0; sb < blocks_per_row; ++sb) { \
+        for (int i = tid; i < TILE_N * 256; i += THR) { \
+            const int c = i >> 8; \
+            const int kk = i & 255; \
+            const int gn = n0 + c; \
+            ws[kk][c] = (gn < N) \
+                ? DEQUANT(B + gn * row_bytes + sb * BLOCK_BYTES, kk) \
+                : 0.0f; \
+        } \
+        __syncthreads(); \
+        const int kb = sb * 256; \
+        _Pragma("unroll 4") \
+        for (int kk = 0; kk < 256; ++kk) { \
+            float wv[CP]; \
+            _Pragma("unroll") \
+            for (int c = 0; c < (CP); ++c) wv[c] = ws[kk][cg + c]; \
+            _Pragma("unroll") \
+            for (int r = 0; r < (RP); ++r) { \
+                if (!live[r]) continue; \
+                float av = a_ptr[r][kb + kk]; \
+                if (do_norm) av = (av * invr[r]) * NORM_W[kb + kk]; \
+                _Pragma("unroll") \
+                for (int c = 0; c < (CP); ++c) acc[r][c] += av * wv[c]; \
+            } \
+        } \
+        __syncthreads(); \
+    } \
+    _Pragma("unroll") \
+    for (int r = 0; r < (RP); ++r) { \
+        const int gm = m0 + row0 + r; \
+        if (gm >= M) continue; \
+        _Pragma("unroll") \
+        for (int c = 0; c < (CP); ++c) { \
+            const int gn = n0 + cg + c; \
+            if (gn >= N) continue; \
+            const unsigned long long o = (unsigned long long)gm * N + gn; \
+            float v = acc[r][c]; \
+            if (PARTNER != 0) { \
+                const float g = PARTNER[o]; \
+                v = (g / (1.0f + expf(-g))) * v; \
+            } \
+            if (RESIDUAL != 0) v += RESIDUAL[o]; \
+            C[o] = v; \
+        } \
+    } \
+}
+// rc2x2: 64x16 tile, 256 threads, 2 rows x 2 cols per thread.
+GRIM_IQ_TILE_KERNEL_RC(grim_fused_dequant_gemm_iq2s_ldstile_rc2x2, dequant_iq2s, 82, 64, 16, 1, 256, 2, 2)
+GRIM_IQ_TILE_KERNEL_RC(grim_fused_dequant_gemm_iq2xs_ldstile_rc2x2, dequant_iq2xs, 74, 64, 16, 1, 256, 2, 2)
+GRIM_IQ_TILE_KERNEL_RC(grim_fused_dequant_gemm_iq2xxs_ldstile_rc2x2, dequant_iq2xxs, 80, 64, 16, 1, 256, 2, 2)
+GRIM_IQ_TILE_KERNEL_RC(grim_fused_dequant_gemm_iq3xxs_ldstile_rc2x2, dequant_iq3xxs, 98, 64, 16, 1, 256, 2, 2)
+// rc4x4: 128x32 tile, 256 threads, 4 rows x 4 cols per thread (16 accumulators).
+GRIM_IQ_TILE_KERNEL_RC(grim_fused_dequant_gemm_iq2s_ldstile_rc4x4, dequant_iq2s, 82, 128, 32, 1, 256, 4, 4)
+GRIM_IQ_TILE_KERNEL_RC(grim_fused_dequant_gemm_iq2xs_ldstile_rc4x4, dequant_iq2xs, 74, 128, 32, 1, 256, 4, 4)
+GRIM_IQ_TILE_KERNEL_RC(grim_fused_dequant_gemm_iq2xxs_ldstile_rc4x4, dequant_iq2xxs, 80, 128, 32, 1, 256, 4, 4)
+GRIM_IQ_TILE_KERNEL_RC(grim_fused_dequant_gemm_iq3xxs_ldstile_rc4x4, dequant_iq3xxs, 98, 128, 32, 1, 256, 4, 4)
+
+// Bake-off prototype (2026-12-13, quest Q2): the default 64x16 tile kernel with
+// the RMS-norm prologue REMOVED from the inner loop. The SASS of the default
+// kernel shows the runtime `do_norm` check is not hoisted: per k element it
+// emits s_and/s_cselect/s_cmp/s_cbranch around the FMA, i.e. ~7 issued
+// instructions per MAC. NORM_W/INV_RMS are ignored here (kept in the signature
+// so the normal launcher drives it). Only valid when no norm is requested.
+#define GRIM_IQ_TILE_KERNEL_NONORM(NAME, DEQUANT, BLOCK_BYTES, TM, TN, PAD, THR) \
+extern "C" __global__ void __launch_bounds__(THR) NAME( \
+    const float* __restrict__ A, \
+    const unsigned char* __restrict__ B, \
+    const float* __restrict__ PARTNER, \
+    const float* __restrict__ NORM_W, \
+    const float* __restrict__ INV_RMS, \
+    const float* __restrict__ RESIDUAL, \
+    float* __restrict__ C, \
+    int M, int N, int K) \
+{ \
+    __shared__ float ws[256][TN + PAD]; \
+    constexpr int TILE_M = TM; \
+    constexpr int TILE_N = TN; \
+    constexpr int RP = (TM * TN) / THR; \
+    const int m0 = blockIdx.y * TILE_M; \
+    const int n0 = blockIdx.x * TILE_N; \
+    const int tid = threadIdx.x; \
+    const int col = tid % TILE_N; \
+    const int row0 = (tid / TILE_N) * RP; \
+    const int blocks_per_row = K / 256; \
+    const int row_bytes = blocks_per_row * BLOCK_BYTES; \
+    float acc[RP]; \
+    const float* a_ptr[RP]; \
+    bool live[RP]; \
+    _Pragma("unroll") \
+    for (int r = 0; r < RP; ++r) { \
+        const int gm = m0 + row0 + r; \
+        acc[r] = 0.0f; \
+        live[r] = gm < M; \
+        a_ptr[r] = A + (unsigned long long)gm * K; \
+    } \
+    for (int sb = 0; sb < blocks_per_row; ++sb) { \
+        for (int i = tid; i < TILE_N * 256; i += THR) { \
+            const int c = i >> 8; \
+            const int kk = i & 255; \
+            const int gn = n0 + c; \
+            ws[kk][c] = (gn < N) \
+                ? DEQUANT(B + gn * row_bytes + sb * BLOCK_BYTES, kk) \
+                : 0.0f; \
+        } \
+        __syncthreads(); \
+        const int kb = sb * 256; \
+        _Pragma("unroll") \
+        for (int r = 0; r < RP; ++r) { \
+            if (!live[r]) continue; \
+            const float* a_row = a_ptr[r] + kb; \
+            _Pragma("unroll 8") \
+            for (int kk = 0; kk < 256; ++kk) { \
+                acc[r] += a_row[kk] * ws[kk][col]; \
+            } \
+        } \
+        __syncthreads(); \
+    } \
+    const int gn = n0 + col; \
+    if (gn < N) { \
+        _Pragma("unroll") \
+        for (int r = 0; r < RP; ++r) { \
+            const int gm = m0 + row0 + r; \
+            if (gm >= M) continue; \
+            const unsigned long long o = (unsigned long long)gm * N + gn; \
+            float v = acc[r]; \
+            if (PARTNER != 0) { \
+                const float g = PARTNER[o]; \
+                v = (g / (1.0f + expf(-g))) * v; \
+            } \
+            if (RESIDUAL != 0) v += RESIDUAL[o]; \
+            C[o] = v; \
+        } \
+    } \
+}
+GRIM_IQ_TILE_KERNEL_NONORM(grim_fused_dequant_gemm_iq2s_ldstile_nonorm, dequant_iq2s, 82, 64, 16, 1, 1024)
+GRIM_IQ_TILE_KERNEL_NONORM(grim_fused_dequant_gemm_iq3xxs_ldstile_nonorm, dequant_iq3xxs, 98, 64, 16, 1, 1024)
 
 // WMMA + LDS IQ3_XXS GEMM: 64 rows x 16 cols per CTA, 128 threads (4 waves).
 // Each wave runs 16x16x16 f16 tensor-core MMAs for its 16 rows, while the packed

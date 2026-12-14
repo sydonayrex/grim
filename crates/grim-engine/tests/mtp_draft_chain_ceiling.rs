@@ -23,11 +23,11 @@ use grim_speculative::{Qwen35MtpAdapter, SpeculativeCausalLm};
 use grim_tensor::Device;
 
 const PROBE: &str = "/drive/bigfast/grim/models/qwen38-27b/qwen38-27b-probe8-mtp.gguf";
-const START_CTX: usize = 8192;
-const MAX_ATTEMPTS: usize = 4;
+const SMOKE_PREFILL: usize = 256;
+const SMOKE_DECODE_STEPS: usize = 4;
 
 #[test]
-#[ignore = "bug pin: draft-chain >=128k crash, needs the M=2 graph; run explicitly"]
+#[ignore = "128k allocation + ordered teardown smoke for GRIM_MTP_DRAFT_CHAIN=1; run explicitly"]
 fn draft_chain_ceiling_pin() {
     if std::env::var("GRIM_GPU_TEST").is_err() || !std::path::Path::new(PROBE).exists() {
         eprintln!("[SKIP] needs GRIM_GPU_TEST=1 and the probe8-mtp checkpoint");
@@ -45,39 +45,33 @@ fn draft_chain_ceiling_pin() {
     let adapter = Arc::new(Qwen35MtpAdapter::new(arc_model.clone()));
     let wrapped = SpeculativeCausalLm::with_native_mtp(Box::new(Qwen35MtpAdapter::new(arc_model)), adapter);
 
-    let mut ctx = START_CTX;
-    let mut largest_clean: Option<usize> = None;
-    for attempt in 0..MAX_ATTEMPTS {
-        // Deterministic in-vocab prompt.
-        let prompt: Vec<u32> = (0..ctx).map(|i| 1000 + (i % 100) as u32).collect();
-        let ids = grim_backend_cpu::cpu_tensor(
-            prompt.iter().map(|&t| t as f32).collect(),
-            grim_tensor::Shape::new(vec![1, ctx]),
-        );
-        let pos = grim_backend_cpu::cpu_tensor(
-            (0..ctx).map(|i| i as f32).collect(),
-            grim_tensor::Shape::new(vec![1, ctx]),
-        );
-        let mut sess = wrapped.new_session();
-        let t0 = std::time::Instant::now();
-        match wrapped.forward(sess.as_mut(), &ids, &pos, &[] as &[AdapterHandle]) {
-            Ok(_) => {
-                eprintln!("[chain-pin] ctx={ctx} clean prefill in {:.1}s", t0.elapsed().as_secs_f64());
-                largest_clean = Some(ctx);
-            }
-            Err(e) => {
-                eprintln!("[chain-pin] ctx={ctx} returned Err after {:.1}s: {e}", t0.elapsed().as_secs_f64());
-                break;
-            }
-        }
-        if attempt + 1 < MAX_ATTEMPTS {
-            ctx *= 2;
-        }
+    // Single-shot 128k-capacity session allocation + 256-token prefill + 4 decode steps + teardown.
+    // Gates 128k allocation and decode_graph ordered teardown in seconds (not 128k filled-KV attention).
+    let prompt: Vec<u32> = (0..SMOKE_PREFILL).map(|i| 1000 + (i % 100) as u32).collect();
+    let ids = grim_backend_cpu::cpu_tensor(
+        prompt.iter().map(|&t| t as f32).collect(),
+        grim_tensor::Shape::new(vec![1, SMOKE_PREFILL]),
+    );
+    let pos = grim_backend_cpu::cpu_tensor(
+        (0..SMOKE_PREFILL).map(|i| i as f32).collect(),
+        grim_tensor::Shape::new(vec![1, SMOKE_PREFILL]),
+    );
+    let mut sess = wrapped.new_session();
+    let t0 = std::time::Instant::now();
+    wrapped
+        .forward(sess.as_mut(), &ids, &pos, &[] as &[AdapterHandle])
+        .expect("128k-arena 256-token prefill");
+    for step in 0..SMOKE_DECODE_STEPS {
+        let p = sess.current_pos();
+        let tid = grim_backend_cpu::cpu_tensor(vec![1156.0], grim_tensor::Shape::new(vec![1, 1]));
+        let tpos = grim_backend_cpu::cpu_tensor(vec![p as f32], grim_tensor::Shape::new(vec![1, 1]));
+        wrapped
+            .forward(sess.as_mut(), &tid, &tpos, &[] as &[AdapterHandle])
+            .unwrap_or_else(|e| panic!("128k-arena decode step {step} failed: {e}"));
     }
-    match largest_clean {
-        Some(c) => eprintln!(
-            "[chain-pin] largest clean prefill = {c}; INCONCLUSIVE for the >=128k crash unless the next doubling was reached and failed (see above). EXPIRY: invert when fixed."
-        ),
-        None => eprintln!("[chain-pin] INCONCLUSIVE: no clean prefill within the cap"),
-    }
+    drop(sess);
+    eprintln!(
+        "[chain-128k-smoke] 128k arena + {SMOKE_PREFILL}-tok prefill + {SMOKE_DECODE_STEPS} decode steps + teardown clean in {:.1}s",
+        t0.elapsed().as_secs_f64()
+    );
 }

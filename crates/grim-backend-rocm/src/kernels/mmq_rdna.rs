@@ -150,7 +150,7 @@ impl MmqFormat {
             MmqFormat::IQ3XXS => 98,
             MmqFormat::IQ2S => 82,
             MmqFormat::IQ2XS => 74,
-            MmqFormat::IQ2XXS => 66,
+            MmqFormat::IQ2XXS => 80,
             MmqFormat::IQ1S => 50,
             MmqFormat::IQ1M => 56,
             MmqFormat::Pq2_0 => 34,
@@ -579,7 +579,7 @@ fn unpack_fn(fmt: MmqFormat) -> String {
 "#,
         MmqFormat::IQ2XXS => r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
-    const unsigned char* qs = blk + 2;
+    const unsigned char* qs = blk + 16;
     int ib32 = in_sb >> 5;
     const unsigned char* aux8 = qs + 8 * ib32;
     unsigned int aux32 = grim_mmq_ld_u32(aux8 + 4);

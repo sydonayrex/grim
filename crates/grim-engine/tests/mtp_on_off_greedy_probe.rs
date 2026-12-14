@@ -452,3 +452,98 @@ fn forced_accept_flattens_the_full_window() {
     assert_eq!(acc_stop, 2, "stop token accepted -> emitted 2");
     assert_eq!(pos_stop, 2, "position stops after the stop row");
 }
+
+/// Synthetic accept/reject state-invariance soak (16 steps alternating
+/// `GRIM_MTP_FORCE_ACCEPT`). Proves position/state invariants and finiteness
+/// across both accept-flatten and reject-rollback paths.
+#[test]
+#[ignore = "requires GRIM_GPU_TEST=1 and probe8-mtp on disk"]
+fn mtp_synthetic_accept_reject_soak() {
+    if std::env::var("GRIM_GPU_TEST").is_err() || !std::path::Path::new(PROBE).exists() {
+        eprintln!("[SKIP] needs GRIM_GPU_TEST=1 and the probe8-mtp checkpoint");
+        return;
+    }
+    unsafe {
+        std::env::set_var("GRIM_MTP", "on");
+    }
+    let device = Device::Rocm(0);
+    let model = grim_engine::model_loader::load_model_from_gguf(PROBE, device).expect("load probe8-mtp");
+    let arc_model: Arc<dyn CausalLm> = Arc::from(model);
+    let adapter = Arc::new(Qwen35MtpAdapter::new(arc_model.clone()));
+    let wrapped = SpeculativeCausalLm::with_native_mtp(
+        Box::new(Qwen35MtpAdapter::new(arc_model)),
+        adapter,
+    );
+
+    let prefill_ids = grim_backend_cpu::cpu_tensor(
+        PROMPT.iter().map(|&t| t as f32).collect(),
+        Shape::new(vec![1, PROMPT.len()]),
+    );
+    let prefill_pos = grim_backend_cpu::cpu_tensor(
+        (0..PROMPT.len()).map(|i| i as f32).collect(),
+        Shape::new(vec![1, PROMPT.len()]),
+    );
+
+    let mut s = wrapped.new_session();
+    s.set_sampling_greedy(true);
+    let _ = wrapped
+        .forward(s.as_mut(), &prefill_ids, &prefill_pos, &[] as &[AdapterHandle])
+        .expect("prefill");
+
+    let mut next_tok: u32 = 1156;
+    let mut forced_accepts = 0usize;
+    let mut forced_rejects = 0usize;
+    let mut emitted_tokens: Vec<u32> = Vec::new();
+
+    for step in 0..16usize {
+        let force = step % 2 == 0;
+        let pos_before = s.current_pos();
+        if force {
+            unsafe { std::env::set_var("GRIM_MTP_FORCE_ACCEPT", "1"); }
+        } else {
+            unsafe { std::env::remove_var("GRIM_MTP_FORCE_ACCEPT"); }
+        }
+        let out = wrapped
+            .forward(s.as_mut(), &tok_tensor(next_tok), &pos_tensor(pos_before), &[] as &[AdapterHandle])
+            .expect("soak step")
+            .to_vec_f32()
+            .expect("readback");
+        unsafe { std::env::remove_var("GRIM_MTP_FORCE_ACCEPT"); }
+
+        assert!(out.iter().all(|v| v.is_finite()), "step {step}: non-finite logit");
+        let emitted = s.last_accepted_tokens();
+        let pos_after = s.current_pos();
+        assert_eq!(
+            pos_after,
+            pos_before + emitted,
+            "step {step} (force={force}): pos mismatch"
+        );
+        if force && step > 0 {
+            assert!(emitted > 1, "step {step}: force-accept must accept >0 drafts");
+            forced_accepts += emitted - 1;
+        } else if !force {
+            assert_eq!(emitted, 1, "step {step}: reject path must emit 1 token");
+            forced_rejects += 1;
+        }
+        let vocab = out.len() / emitted.max(1);
+        let last_row = &out[out.len() - vocab..];
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in last_row.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        next_tok = best_i as u32;
+        emitted_tokens.push(next_tok);
+    }
+
+    assert!(forced_accepts > 0, "soak must exercise accepted drafts");
+    assert!(forced_rejects > 0, "soak must exercise rejected drafts");
+    eprintln!(
+        "[soak] 16 steps clean: forced_accepts={forced_accepts} forced_rejects={forced_rejects} final_pos={} unique_toks={}",
+        s.current_pos(),
+        emitted_tokens.iter().collect::<std::collections::HashSet<_>>().len()
+    );
+}

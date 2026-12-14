@@ -14,7 +14,7 @@ extern "C" {
     // does not have. Mirrors `grim_quant::dequant_iq2xxs` and charon.rs.
     __device__ inline float dequant_iq2xxs_device(const unsigned char* blk, int in_sb) {
         float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
-        const unsigned char* qs = blk + 2;
+        const unsigned char* qs = blk + 16;
         int ib32 = in_sb / 32;
         int l = (in_sb % 32) / 8;
         int j = in_sb % 8;
@@ -168,7 +168,7 @@ extern "C" {
     {
         const int b = blockIdx.x;
         if (b >= n_blocks) return;
-        const unsigned char* blk = packed + (size_t)b * 66;
+        const unsigned char* blk = packed + (size_t)b * 80;
         float* dst = out + (size_t)b * 256;
         const int base = threadIdx.x * 4;
         float4 v;

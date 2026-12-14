@@ -16004,7 +16004,7 @@ grim_dot4_iq2xxs_q81_gemv(
     const int n_sb = K / 256;
     const unsigned char* a_row = A_q81 + (long long)row * (K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
-    const long long col_stride = (long long)n_sb * 66;
+    const long long col_stride = (long long)n_sb * 80;
     const unsigned char* b0 = B_iq2xxs + (long long)col_base * col_stride;
 
     float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -16025,9 +16025,9 @@ grim_dot4_iq2xxs_q81_gemv(
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             if (sb_valid && j < active_cols) {
-                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 66;
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 80;
                 const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
-                const unsigned char* qs = b_sb + 2;
+                const unsigned char* qs = b_sb + 16;
                 raw_col[j] = ((const uint4*)(qs + sub * 8))[0];
                 const uint32_t aux32 = raw_col[j].y;
                 db_col[j] = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
@@ -16101,7 +16101,7 @@ grim_dot4_iq2xxs_q81_gemv_rows_r2(
     const unsigned char* a_row0 = A_q81 + (long long)row_base * a_row_stride;
     const unsigned char* a_row1 = A_q81 + (long long)(r1_valid ? (row_base + 1) : row_base) * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
-    const long long col_stride = (long long)n_sb * 66;
+    const long long col_stride = (long long)n_sb * 80;
     const unsigned char* b0 = B_iq2xxs + (long long)col_base * col_stride;
 
     float facc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -16129,9 +16129,9 @@ grim_dot4_iq2xxs_q81_gemv_rows_r2(
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             if (sb_valid && j < active_cols) {
-                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 66;
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 80;
                 const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
-                const unsigned char* qs = b_sb + 2;
+                const unsigned char* qs = b_sb + 16;
                 raw_col[j] = ((const uint4*)(qs + sub * 8))[0];
                 const uint32_t aux32 = raw_col[j].y;
                 db_col[j] = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
@@ -16843,7 +16843,7 @@ grim_dot4_iq2xxs_q81_gemv_rows_r4(
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
-    const long long col_stride = (long long)n_sb * 66;
+    const long long col_stride = (long long)n_sb * 80;
     const unsigned char* b0 = B_iq2xxs + (long long)col_base * col_stride;
 
     float facc[4][4];
@@ -16879,9 +16879,9 @@ grim_dot4_iq2xxs_q81_gemv_rows_r4(
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             if (sb_valid && j < active_cols) {
-                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 66;
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 80;
                 const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
-                const unsigned char* qs = b_sb + 2;
+                const unsigned char* qs = b_sb + 16;
                 raw_col[j] = ((const uint2*)(qs + sub * 8))[0];
                 const uint32_t aux32 = raw_col[j].y;
                 db_col[j] = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
@@ -16965,7 +16965,7 @@ grim_dot4_iq2xxs_q81_gemv_rows_r5(
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
-    const long long col_stride = (long long)n_sb * 66;
+    const long long col_stride = (long long)n_sb * 80;
     const unsigned char* b0 = B_iq2xxs + (long long)col_base * col_stride;
 
     float facc[5][4];
@@ -17001,9 +17001,9 @@ grim_dot4_iq2xxs_q81_gemv_rows_r5(
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             if (sb_valid && j < active_cols) {
-                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 66;
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 80;
                 const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
-                const unsigned char* qs = b_sb + 2;
+                const unsigned char* qs = b_sb + 16;
                 raw_col[j] = ((const uint2*)(qs + sub * 8))[0];
                 const uint32_t aux32 = raw_col[j].y;
                 db_col[j] = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
@@ -17088,7 +17088,7 @@ grim_dot4_iq2xxs_q81_gemv_rows_r8(
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
-    const long long col_stride = (long long)n_sb * 66;
+    const long long col_stride = (long long)n_sb * 80;
     const unsigned char* b0 = B_iq2xxs + (long long)col_base * col_stride;
 
     float facc[8][4];
@@ -17124,9 +17124,9 @@ grim_dot4_iq2xxs_q81_gemv_rows_r8(
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             if (sb_valid && j < active_cols) {
-                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 66;
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 80;
                 const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
-                const unsigned char* qs = b_sb + 2;
+                const unsigned char* qs = b_sb + 16;
                 raw_col[j] = ((const uint2*)(qs + sub * 8))[0];
                 const uint32_t aux32 = raw_col[j].y;
                 db_col[j] = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
