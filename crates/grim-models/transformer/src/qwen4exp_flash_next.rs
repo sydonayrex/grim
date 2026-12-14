@@ -2970,8 +2970,18 @@ impl Qwen38FlashNextBlock {
                 } else {
                     None
                 };
-                let qsa_masks: Option<Vec<(Vec<f32>, Vec<usize>)>> = match qsa_geom {
-                    Some(qcfg) => {
+                // Fast path for GPU decode when `kv_len <= indexer_top_k` (e.g. <= 2048):
+                // QSA selects all `0..kv_len` cells, so we skip host indexer D2H/H2D and
+                // gather entirely and run `qkv_attention` directly on `arena.k`/`arena.v`.
+                let qsa_direct_dense = seq_len == 1
+                    && dev_arena_ok
+                    && !force_host_fallback
+                    && qsa_geom.as_ref().map(|g| kv_len <= g.top_k).unwrap_or(true);
+                let qsa_masks: Option<Vec<(Vec<f32>, Vec<usize>)>> = if qsa_direct_dense {
+                    None
+                } else {
+                    match qsa_geom {
+                        Some(qcfg) => {
                         // Raw indexer keys for the NEW tokens are cached
                         // unpooled and un-normed; pooling, norm and rotation
                         // all happen on the pooled result.
@@ -3119,10 +3129,37 @@ impl Qwen38FlashNextBlock {
                         Some(row_masks)
                     }
                     None => None,
+                }
                 };
 
                 let out_shape = Shape::new(vec![seq_len, *num_heads * *head_dim]);
-                let dev_qsa_out: Option<Tensor> = if seq_len == 1
+                let dev_qsa_out: Option<Tensor> = if qsa_direct_dense {
+                    if let Some(arena) = dev_kv.as_deref().and_then(|s| s.as_ref()) {
+                        match dev.qkv_attention(
+                            q_rope.storage().as_ref(),
+                            arena.k.storage().as_ref(),
+                            arena.v.storage().as_ref(),
+                            *num_kv_heads,
+                            kv_len,
+                            (kv_len.saturating_sub(1)) as u32,
+                            None,
+                            &out_shape,
+                            None,
+                            None,
+                        ) {
+                            Ok((s, _h)) => Some(Tensor::new(
+                                std::sync::Arc::from(s),
+                                out_shape.clone(),
+                                grim_tensor::DType::F32,
+                                grim_tensor::dtype::QuantProvenance::default(),
+                                x.device().clone(),
+                            )),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else if seq_len == 1
                     && !x.device().is_cpu()
                     && !force_host_fallback
                 {
@@ -3910,7 +3947,11 @@ impl Qwen38DevKvArena {
             grim_core::error::Error::Backend("Qwen38DevKvArena::new_empty: non-GPU device".into())
         })?;
         let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
-        let cap = 512usize;
+        let cap = std::env::var("GRIM_KV_CACHE_LEN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4096)
+            .clamp(512, 8192);
         let shape = Shape::new(vec![cap, row_dim]);
         use grim_tensor::CoreTensorOps;
         let k_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
