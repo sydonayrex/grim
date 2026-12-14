@@ -1209,17 +1209,74 @@ impl RocmDevice {
         // Unguarded seam — jit_compile_or_cache releases its DeviceGuard on
         // return, leaving hipModuleLoad unguarded. Add guard.
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-        let (path, _lowered) = self.jit_compile_or_cache(source, entry, None)?;
-        let path_c = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|e| Error::Backend(format!("launch_from_source: bad path: {e}")))?;
-        let mut module: *mut c_void = std::ptr::null_mut();
-        let load_res = unsafe { hipModuleLoad(&mut module, path_c.as_ptr()) };
-        if load_res != hipSuccess {
-            return Err(Error::Backend(format!(
-                "launch_from_source: hipModuleLoad failed ({load_res}) for {entry}"
-            )));
-        }
-        let entry_c = CString::new(entry)
+        let (path, lowered) = self.jit_compile_or_cache(source, entry, None)?;
+
+        // Load each .hsaco exactly once and reuse the HIP module across launches.
+        //
+        // This is a correctness fix, not an optimisation. On this APU's driver,
+        // `hipModuleLoad` of a *new* module discards whatever is still pending on
+        // the stream: the queued kernel's body never runs (its debug writes never
+        // land and its output buffer reads back as zeros) while every HIP call
+        // returns success. `launch_from_source` used to reload the module on every
+        // call, so a second launch — a different entry or source — silently
+        // dropped the still-pending first kernel. Caching by hsaco path removes
+        // the per-launch load; the one remaining first-time load is preceded by a
+        // stream drain so it cannot discard a pending launch either.
+        //
+        // The key is the absolute hsaco path (a source+target identity), NOT the
+        // per-entry cache key: two entries compiled from the same source share one
+        // module and therefore must share one load.
+        let module_key = format!("path::{}", path.to_string_lossy());
+        let module = {
+            let cached = self
+                .module_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&module_key)
+                .map(|(m, _)| *m);
+            match cached {
+                Some(m) => m,
+                None => {
+                    // Drain pending work before a first-time load. A load of a new
+                    // module drops in-flight launches on this driver, so work
+                    // queued for a *different* module must finish first. Illegal
+                    // during stream capture (graph replay), where every module is
+                    // expected to be prewarmed anyway.
+                    if !self.default_stream.is_null() && !self.is_capturing() {
+                        let _ = unsafe { hipStreamSynchronize(self.default_stream) };
+                    }
+                    let path_c = CString::new(path.to_string_lossy().as_bytes())
+                        .map_err(|e| Error::Backend(format!("launch_from_source: bad path: {e}")))?;
+                    let mut module: *mut c_void = std::ptr::null_mut();
+                    let load_res = unsafe { hipModuleLoad(&mut module, path_c.as_ptr()) };
+                    if load_res != hipSuccess {
+                        return Err(Error::Backend(format!(
+                            "launch_from_source: hipModuleLoad failed ({load_res}) for {entry}"
+                        )));
+                    }
+                    let mut cache = self
+                        .module_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some((existing, _)) = cache.get(&module_key) {
+                        // Another thread loaded the same module first; keep it.
+                        let existing = *existing;
+                        drop(cache);
+                        unsafe {
+                            let _ = hipModuleUnload(module);
+                        }
+                        existing
+                    } else {
+                        cache.insert(module_key, (module, std::ptr::null_mut()));
+                        drop(cache);
+                        self.module_load_count.fetch_add(1, Ordering::SeqCst);
+                        module
+                    }
+                }
+            }
+        };
+
+        let entry_c = CString::new(lowered.as_str())
             .map_err(|e| Error::Backend(format!("launch_from_source: bad entry: {e}")))?;
         let mut func: *mut c_void = std::ptr::null_mut();
         let res = unsafe { hipModuleGetFunction(&mut func, module, entry_c.as_ptr()) };
@@ -1229,6 +1286,7 @@ impl RocmDevice {
                  is the entry point guarded out by an #if for this target?"
             )));
         }
+
         let stream = self.default_stream;
         let res = unsafe {
             hipModuleLaunchKernel(
@@ -1367,6 +1425,20 @@ impl RocmDevice {
             }
         }
 
+        // Slow path from here on: this launch is the first for (entry, grid,
+        // solution) on this device. Resolving it JIT-compiles a new code object
+        // (and later `hipModuleLoad`s it), and on this APU's driver the JIT/first
+        // load silently discards whatever is still queued on the stream -- a
+        // preceding launch's body never runs while every HIP call returns
+        // success. `HIP_LAUNCH_BLOCKING=1` hides it. Drain *before* the compile,
+        // not immediately before `hipModuleLoad`: the drop happens earlier, so a
+        // drain placed at the load site is already too late to save the pending
+        // work. Illegal during stream capture, where modules are expected to be
+        // prewarmed before `hipStreamBeginCapture`.
+        if !self.is_capturing() {
+            let _ = unsafe { hipStreamSynchronize(self.active_stream()) };
+        }
+
         // Build the kernel source. Under `jit-hw-adaptive`, inject hardware-specific #defines (wavefront/LDS/CU +
         // tile geometry) via `compute_kernel_source_with_spec` and route the compile through the fingerprinted `jit_compile_or_cache`.
         #[cfg(feature = "jit-hw-adaptive")]
@@ -1464,6 +1536,9 @@ impl RocmDevice {
                     path.display()
                 );
             }
+            // The pending-work drain lives at the top of the slow path, before
+            // the JIT compile — a drain here, immediately before `hipModuleLoad`,
+            // is too late because the drop already happened during the compile.
             let mut module: *mut c_void = std::ptr::null_mut();
             let load_res = unsafe { hipModuleLoad(&mut module, path_c.as_ptr()) };
             if load_res != hipSuccess {

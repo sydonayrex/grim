@@ -156,7 +156,15 @@ pub fn resolve_rocm_include_dir(workspace_root: &std::path::Path) -> Option<Path
             vec![dir.join("include"), dir.clone()]
         };
         for candidate in candidates {
-            if candidate.join("rocwmma").is_dir() {
+            // rocWMMA is the usual consumer, but the same search root is what
+            // resolves `<hip/hip_runtime.h>` for standalone JIT units. Accept
+            // it even when rocWMMA is not shipped (e.g. ROCm 7.x without the
+            // rocwmma package, observed on a gfx1036 APU), otherwise HIPRTC
+            // gets no `-I` at all and every standalone kernel that includes
+            // the HIP runtime header fails to compile.
+            if candidate.join("rocwmma").is_dir()
+                || candidate.join("hip/hip_runtime.h").is_file()
+            {
                 return Some(candidate);
             }
         }
