@@ -1322,6 +1322,129 @@ impl RocmDevice {
         Ok(out)
     }
 
+    /// Broadcast-multiply `[rows, cols]` by per-row scalars `[rows, 1]` on GPU (zero D2H).
+    pub fn mul_row_scalar(
+        &self,
+        x: &dyn BackendStorage,
+        row_scales: &dyn BackendStorage,
+        rows: usize,
+        cols: usize,
+        out_shape: &Shape,
+    ) -> Result<RocmStorage> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let x_s = as_rocm(x)?;
+        let sc_s = as_rocm(row_scales)?;
+        let out = RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
+        let total = rows * cols;
+        let mut x_ptr = dev_ptr(x_s)?;
+        let mut sc_ptr = dev_ptr(sc_s)?;
+        let mut out_ptr = dev_ptr(&out)?;
+        let mut rows_i = rows as i32;
+        let mut cols_i = cols as i32;
+        let (grid, block) = linear_launch(total);
+        self.launch_compute_kernel(
+            "grim_mul_row_scalar_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut x_ptr),
+                arg(&mut sc_ptr),
+                arg(&mut out_ptr),
+                arg(&mut rows_i),
+                arg(&mut cols_i),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Single-launch grouped RMSNorm over `[rows, num_groups * group_size]` with contiguous
+    /// weight `[num_groups * group_size]` (replaces 4 narrow + 4 rms_norm + 4 concat launches).
+    pub fn grouped_rms_norm(
+        &self,
+        x: &dyn BackendStorage,
+        w: &dyn BackendStorage,
+        rows: usize,
+        num_groups: usize,
+        group_size: usize,
+        eps: f32,
+        out_shape: &Shape,
+    ) -> Result<RocmStorage> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let x_s = as_rocm(x)?;
+        let w_s = as_rocm(w)?;
+        let out = RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
+        let mut x_ptr = dev_ptr(x_s)?;
+        let mut w_ptr = dev_ptr(w_s)?;
+        let mut out_ptr = dev_ptr(&out)?;
+        let mut ng_i = num_groups as i32;
+        let mut gs_i = group_size as i32;
+        let mut eps_f = eps;
+        let grid = crate::HipDim3 {
+            x: num_groups as u32,
+            y: rows as u32,
+            z: 1,
+        };
+        let block = crate::HipDim3 { x: 256, y: 1, z: 1 };
+        self.launch_compute_kernel(
+            "grim_grouped_rms_norm_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut x_ptr),
+                arg(&mut w_ptr),
+                arg(&mut out_ptr),
+                arg(&mut ng_i),
+                arg(&mut gs_i),
+                arg(&mut eps_f),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Fused `prev_residual + (2 * sigmoid(inject_proj / hc_count)) * branch` on GPU
+    /// (replaces 8 launches in `Qwen38HyperConnection::inject`: mul_scalar, sigmoid,
+    /// mul_scalar(2), 4x row_scale/concat, add).
+    pub fn hc_inject(
+        &self,
+        prev_residual: &dyn BackendStorage,
+        inject_proj: &dyn BackendStorage,
+        branch: &dyn BackendStorage,
+        seq_len: usize,
+        hc_count: usize,
+        hidden_size: usize,
+        out_shape: &Shape,
+    ) -> Result<RocmStorage> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let pr_s = as_rocm(prev_residual)?;
+        let ip_s = as_rocm(inject_proj)?;
+        let br_s = as_rocm(branch)?;
+        let out = RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
+        let total = seq_len * hc_count * hidden_size;
+        let mut pr_ptr = dev_ptr(pr_s)?;
+        let mut ip_ptr = dev_ptr(ip_s)?;
+        let mut br_ptr = dev_ptr(br_s)?;
+        let mut out_ptr = dev_ptr(&out)?;
+        let mut seq_i = seq_len as i32;
+        let mut hc_i = hc_count as i32;
+        let mut hid_i = hidden_size as i32;
+        let (grid, block) = linear_launch(total);
+        self.launch_compute_kernel(
+            "grim_hc_inject_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut pr_ptr),
+                arg(&mut ip_ptr),
+                arg(&mut br_ptr),
+                arg(&mut out_ptr),
+                arg(&mut seq_i),
+                arg(&mut hc_i),
+                arg(&mut hid_i),
+            ],
+        )?;
+        Ok(out)
+    }
+
     /// Quantize & append `n_rows` FP32 K/V rows (`[n_rows, kv_dim]`) into an E2M1 FP4
     /// KV arena (`dst_packed`: `[max_seq, kv_dim / 2]` u8, `dst_scales`: `[max_seq, kv_dim / 16]` f32).
     pub fn kv_append_fp4(

@@ -292,3 +292,227 @@ pub fn route_topk_flash_next_on_device(
     };
     Ok((ids, weights))
 }
+
+/// Maps `KQuantScheme` to `launch_dot4_moe_grouped`'s format id (0 = IQ3_S, 2 = IQ3_XXS).
+pub fn kq_native_fmt_id(dt: &grim_tensor::DType) -> Option<i32> {
+    use grim_tensor::dtype::{KQuantScheme, Storage};
+    match dt.storage {
+        Storage::KQuant(KQuantScheme::IQ3S) => Some(0),
+        Storage::KQuant(KQuantScheme::IQ3XXS) => Some(2),
+        Storage::KQuant(KQuantScheme::IQ2S) => Some(3),
+        Storage::KQuant(KQuantScheme::IQ2XS) => Some(4),
+        _ => None,
+    }
+}
+
+/// Pre-uploaded device pointer tables for single-launch `grim_moe_fused_dispatch_kq_native`.
+pub struct Qwen38FusedKqBank {
+    pub gate_ptrs: Box<dyn grim_tensor::BackendStorage>,
+    pub up_ptrs: Box<dyn grim_tensor::BackendStorage>,
+    pub down_ptrs: Box<dyn grim_tensor::BackendStorage>,
+    pub gate_row_bytes: u64,
+    pub down_row_bytes: u64,
+    pub fmt_packed: i32,
+    pub hidden: usize,
+    pub inter: usize,
+    pub ordinal: usize,
+}
+
+impl Qwen38FusedKqBank {
+    pub fn try_build(bank: &grim_nn::moe::ExpertBank) -> Option<Self> {
+        let n = bank.num_experts();
+        if n == 0 {
+            return None;
+        }
+        let ordinal = bank.gate[0].weight.device().ordinal()?;
+        let g_fmt = kq_native_fmt_id(&bank.gate[0].weight.dtype())?;
+        let u_fmt = kq_native_fmt_id(&bank.up[0].weight.dtype())?;
+        let d_fmt = kq_native_fmt_id(&bank.down[0].weight.dtype())?;
+        if g_fmt != u_fmt {
+            return None;
+        }
+        let g_shape = bank.gate[0].weight.shape().dims();
+        let d_shape = bank.down[0].weight.shape().dims();
+        if g_shape.len() != 2 || d_shape.len() != 2 {
+            return None;
+        }
+        let inter = g_shape[0];
+        let hidden = g_shape[1];
+        let mut g_u32 = Vec::with_capacity(n * 2);
+        let mut u_u32 = Vec::with_capacity(n * 2);
+        let mut d_u32 = Vec::with_capacity(n * 2);
+        let mut gate_row_bytes = 0u64;
+        let mut down_row_bytes = 0u64;
+        for i in 0..n {
+            let gs = bank.gate[i].weight.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()?;
+            let us = bank.up[i].weight.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()?;
+            let ds = bank.down[i].weight.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()?;
+            let gp = gs.device_ptr_checked().ok()?;
+            let up = us.device_ptr_checked().ok()?;
+            let dp = ds.device_ptr_checked().ok()?;
+            if i == 0 {
+                gate_row_bytes = (gs.bytes() / inter.max(1)) as u64;
+                down_row_bytes = (ds.bytes() / hidden.max(1)) as u64;
+            }
+            g_u32.push(gp as u32);
+            g_u32.push((gp >> 32) as u32);
+            u_u32.push(up as u32);
+            u_u32.push((up >> 32) as u32);
+            d_u32.push(dp as u32);
+            d_u32.push((dp >> 32) as u32);
+        }
+        let dev = grim_backend_rocm::RocmDevice::shared(ordinal);
+        let u32_dt = grim_tensor::DType {
+            arith: grim_tensor::ArithType::U32,
+            storage: grim_tensor::dtype::Storage::Native,
+        };
+        let upload_u32 = |v: &[u32]| -> Option<Box<dyn grim_tensor::BackendStorage>> {
+            use grim_tensor::CoreTensorOps;
+            let f_view: Vec<f32> = v.iter().map(|&x| f32::from_bits(x)).collect();
+            dev.from_cpu(&f_view, &Shape::new(vec![v.len()]), u32_dt.clone()).ok()
+        };
+        Some(Self {
+            gate_ptrs: upload_u32(&g_u32)?,
+            up_ptrs: upload_u32(&u_u32)?,
+            down_ptrs: upload_u32(&d_u32)?,
+            gate_row_bytes,
+            down_row_bytes,
+            fmt_packed: (d_fmt & 0xFFFF) | ((g_fmt & 0xFFFF) << 16),
+            hidden,
+            inter,
+            ordinal,
+        })
+    }
+}
+
+/// Fully D2D single-launch MoE (`grim_moe_route_topk` + `grim_moe_fused_dispatch_kq_native`)
+/// with zero `dev.synchronize()` and zero host readback.
+#[allow(clippy::too_many_arguments)]
+pub fn route_and_dispatch_fused_kq_native(
+    x: &Tensor,
+    router_logits: &Tensor,
+    fused: &Qwen38FusedKqBank,
+    num_experts: usize,
+    top_k: usize,
+    routed_scaling_factor: f32,
+    norm_topk: bool,
+) -> Result<Tensor> {
+    let ordinal = x.device().ordinal().ok_or_else(|| {
+        grim_core::error::Error::Backend("fused_kq_native: non-GPU tensor".into())
+    })?;
+    let dev = grim_backend_rocm::RocmDevice::shared(ordinal);
+    let x_rocm = x.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: x not RocmStorage".into()))?;
+    let l_rocm = router_logits.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: logits not RocmStorage".into()))?;
+    let k = top_k.min(num_experts);
+    let mut pool = router_scratch_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = match pool.entry((ordinal, k)) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let u32_dt = grim_tensor::DType {
+                arith: grim_tensor::ArithType::U32,
+                storage: grim_tensor::dtype::Storage::Native,
+            };
+            use grim_tensor::CoreTensorOps;
+            e.insert(RouterScratch {
+                tok_st: dev.zeros(&Shape::new(vec![k]), u32_dt.clone())?,
+                exp_st: dev.zeros(&Shape::new(vec![k]), u32_dt.clone())?,
+                w_st: dev.zeros(&Shape::new(vec![k]), grim_tensor::DType::F32)?,
+                packed_st: dev.zeros(&Shape::new(vec![2 * k]), u32_dt)?,
+            })
+        }
+    };
+    let tok_rocm = scratch.tok_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let exp_rocm = scratch.exp_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let w_rocm = scratch.w_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+
+    dev.moe_route_topk_on_device(
+        l_rocm,
+        None,
+        tok_rocm,
+        exp_rocm,
+        w_rocm,
+        1,
+        num_experts,
+        k,
+        0,
+        norm_topk,
+    )?;
+
+    let g_fmt = (fused.fmt_packed >> 16) & 0xFFFF;
+    let d_fmt = fused.fmt_packed & 0xFFFF;
+
+    struct Dot4MoeScratch {
+        x_q81: Box<dyn grim_tensor::BackendStorage>,
+        gate_out: Box<dyn grim_tensor::BackendStorage>,
+        up_out: Box<dyn grim_tensor::BackendStorage>,
+        act_q81: Box<dyn grim_tensor::BackendStorage>,
+        part_out: Box<dyn grim_tensor::BackendStorage>,
+    }
+    static DOT4_MOE_SCRATCH: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, usize, usize, usize), Dot4MoeScratch>>,
+    > = std::sync::OnceLock::new();
+
+    let mut smap = DOT4_MOE_SCRATCH
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ms = match smap.entry((ordinal, k, fused.hidden, fused.inter)) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            use grim_tensor::CoreTensorOps;
+            let u8_dt = grim_tensor::DType {
+                arith: grim_tensor::ArithType::U8,
+                storage: grim_tensor::dtype::Storage::Native,
+            };
+            let x_q81_bytes = (fused.hidden / 32) * 36;
+            let act_q81_bytes = k * (fused.inter / 32) * 36;
+            e.insert(Dot4MoeScratch {
+                x_q81: dev.zeros(&Shape::new(vec![x_q81_bytes]), u8_dt.clone())?,
+                gate_out: dev.zeros(&Shape::new(vec![k, fused.inter]), grim_tensor::DType::F32)?,
+                up_out: dev.zeros(&Shape::new(vec![k, fused.inter]), grim_tensor::DType::F32)?,
+                act_q81: dev.zeros(&Shape::new(vec![act_q81_bytes]), u8_dt)?,
+                part_out: dev.zeros(&Shape::new(vec![k, fused.hidden]), grim_tensor::DType::F32)?,
+            })
+        }
+    };
+
+    let x_q81_r = ms.x_q81.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let gate_r = ms.gate_out.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let up_r = ms.up_out.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let act_q81_r = ms.act_q81.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let part_r = ms.part_out.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+
+    let g_ptrs = fused.gate_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: gate_ptrs not RocmStorage".into()))?;
+    let u_ptrs = fused.up_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: up_ptrs not RocmStorage".into()))?;
+    let d_ptrs = fused.down_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: down_ptrs not RocmStorage".into()))?;
+
+    dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
+    dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, g_ptrs, exp_rocm, gate_r, k, fused.inter, fused.hidden, true)?;
+    dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, u_ptrs, exp_rocm, up_r, k, fused.inter, fused.hidden, true)?;
+
+    let act_shape = Shape::new(vec![k, fused.inter]);
+    let (act_st, _h) = grim_tensor::CoreTensorOps::silu_mul(dev.as_ref(), gate_r, up_r, &act_shape)?;
+    let act_r = act_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: act not RocmStorage".into()))?;
+    dev.launch_quantize_q8_1(act_r, act_q81_r, k, fused.inter)?;
+    dev.launch_dot4_moe_grouped(d_fmt, act_q81_r, d_ptrs, exp_rocm, part_r, k, fused.hidden, fused.inter, false)?;
+
+    let out_shape = Shape::new(vec![1, fused.hidden]);
+    use grim_tensor::CoreTensorOps;
+    let out_st = dev.zeros(&out_shape, grim_tensor::DType::F32)?;
+    let out_rocm = out_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: out not RocmStorage".into()))?;
+    dev.launch_dot4_moe_rows_reduce_w(part_r, w_rocm, out_rocm, fused.hidden, k, routed_scaling_factor)?;
+    Ok(Tensor::new(
+        std::sync::Arc::from(out_st),
+        out_shape,
+        grim_tensor::DType::F32,
+        grim_tensor::dtype::QuantProvenance::default(),
+        x.device().clone(),
+    ))
+}
