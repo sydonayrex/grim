@@ -115,13 +115,19 @@ impl<'a> WeightSource<'a> {
         }
     }
 
-    /// Parallel-prefetch every tensor the underlying provider can name.
-    /// Reads + per-tensor CPU passes (MXFP4 reframing, etc.) run concurrently across a rayon worker pool.
+    /// Parallel-prefetch every small/non-offloaded tensor the underlying provider can name.
+    /// Reads + per-tensor CPU passes (MXFP4 reframing, etc.) run concurrently across a rayon worker pool,
+    /// bounded by a per-tensor and total host RAM budget so offloaded PLE/engram tables and
+    /// file-backed MoE expert banks are never eagerly materialized into host RAM.
     pub fn prefetch_all(&self) {
+        const MAX_PREFETCH_TENSOR_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per tensor
+        const MAX_PREFETCH_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB total cap
+
         let names = self.tensors.tensor_names();
         if names.is_empty() {
             return;
         }
+        let has_file_backing = self.tensors.source_path().is_some();
         let cache = self.prefetch_cache.clone();
         // De-dupe against already-cached entries without holding the lock
         // across the (potentially slow) fetch.
@@ -129,7 +135,27 @@ impl<'a> WeightSource<'a> {
             let guard = cache.lock();
             names
                 .into_iter()
-                .filter(|n| !guard.contains_key(n))
+                .filter(|n| {
+                    if guard.contains_key(n) {
+                        return false;
+                    }
+                    // Never eagerly prefetch oversized PLE/engram tables.
+                    if n.contains("per_layer_token_embd")
+                        || n.contains("ple_ngram_embd")
+                        || n.contains("ngram_embeddings")
+                    {
+                        return false;
+                    }
+                    // File-backed MoE expert banks stay SSD/mmap-backed via ExpertOffloadBanks.
+                    if has_file_backing
+                        && (n.ends_with("ffn_gate_exps.weight")
+                            || n.ends_with("ffn_up_exps.weight")
+                            || n.ends_with("ffn_down_exps.weight"))
+                    {
+                        return false;
+                    }
+                    true
+                })
                 .collect()
         };
         if pending.is_empty() {
@@ -137,22 +163,34 @@ impl<'a> WeightSource<'a> {
         }
         use rayon::prelude::*;
         let dq_cache = self.dequant_cache.clone();
+        let prefetched_bytes = std::sync::atomic::AtomicU64::new(0);
         pending.par_iter().for_each(|name| {
+            // Check metadata size before reading bytes into host RAM.
+            if let Ok(meta) = self.tensors.meta(name) {
+                let elems: u64 = meta.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64));
+                let est_bytes = meta.dtype.expected_bytes(elems as usize) as u64;
+                if est_bytes > MAX_PREFETCH_TENSOR_BYTES {
+                    return;
+                }
+                let prev = prefetched_bytes.fetch_add(est_bytes, std::sync::atomic::Ordering::Relaxed);
+                if prev.saturating_add(est_bytes) > MAX_PREFETCH_TOTAL_BYTES {
+                    return;
+                }
+            }
             match self.tensors.get_packed(name) {
                 Ok(raw) => {
-                    cache
-                        .lock()
-                        .insert(name.clone(), std::sync::Arc::new(raw.clone()));
+                    let raw_arc = std::sync::Arc::new(raw);
+                    cache.lock().insert(name.clone(), std::sync::Arc::clone(&raw_arc));
                     // Move the CPU dequant into the worker so it overlaps the remaining disk I/O and device uploads (task: dequant in prefetch worker).
                     // Only formats that `materialize` always dequantizes to host f32 (native F32/BF16/F16, GroupInt, ResidualPacked) are pre-dequantized.
-                    let storage = &raw.dtype.storage;
+                    let storage = &raw_arc.dtype.storage;
                     let host_f32_route = matches!(
                         storage,
                         Storage::Native | Storage::GroupInt(_) | Storage::ResidualPacked(_)
                     );
                     if host_f32_route {
-                        let dtype = raw.dtype.clone();
-                        if let Ok(f32s) = dequant_to_f32(&raw, &dtype) {
+                        let dtype = raw_arc.dtype.clone();
+                        if let Ok(f32s) = dequant_to_f32(&raw_arc, &dtype) {
                             dq_cache
                                 .lock()
                                 .insert(name.clone(), std::sync::Arc::new(f32s));
@@ -1686,5 +1724,56 @@ mod tests {
         for (i, &v) in out.iter().enumerate() {
             close(v, (i as f32 - 8.0) * 0.5, &format!("groupint[{i}]"));
         }
+    }
+
+    #[test]
+    fn prefetch_all_skips_offloaded_and_oversized_tensors() {
+        use grim_tensor::provider::{TensorMeta, TensorProvider};
+
+        struct GuardedProvider;
+        impl TensorProvider for GuardedProvider {
+            fn get(&self, name: &str) -> Result<RawTensor> {
+                self.get_packed(name)
+            }
+            fn get_packed(&self, name: &str) -> Result<RawTensor> {
+                if name.contains("per_layer_token_embd") || name.contains("ffn_gate_exps") {
+                    panic!("prefetch_all must not eagerly fetch offloaded/oversized tensor '{name}'");
+                }
+                Ok(raw(vec![0u8; 16], vec![4], DType::F32))
+            }
+            fn meta(&self, name: &str) -> Result<TensorMeta> {
+                let shape = if name.contains("per_layer_token_embd") {
+                    vec![320_000_000, 160]
+                } else if name.contains("ffn_gate_exps") {
+                    vec![512, 1024, 2048]
+                } else {
+                    vec![4]
+                };
+                Ok(TensorMeta {
+                    shape,
+                    dtype: DType::F32,
+                    provenance: QuantProvenance::default(),
+                    fusion_mask: 0,
+                })
+            }
+            fn tensor_names(&self) -> Vec<String> {
+                vec![
+                    "per_layer_token_embd.weight".to_string(),
+                    "blk.0.ffn_gate_exps.weight".to_string(),
+                    "blk.0.attn_norm.weight".to_string(),
+                ]
+            }
+            fn source_path(&self) -> Option<&str> {
+                Some("/models/qwen4-00001-of-00002.gguf")
+            }
+        }
+
+        let provider = GuardedProvider;
+        let ws = WeightSource::new(&provider, DType::F32, QuantProvenance::default(), Device::Cpu);
+        ws.prefetch_all();
+        assert!(
+            ws.prefetch_cache.lock().contains_key("blk.0.attn_norm.weight"),
+            "small normal tensors should still be prefetched"
+        );
     }
 }
