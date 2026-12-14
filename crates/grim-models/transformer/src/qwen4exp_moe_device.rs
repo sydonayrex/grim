@@ -303,6 +303,7 @@ pub fn kq_native_fmt_id(dt: &grim_tensor::DType) -> Option<i32> {
         Storage::KQuant(KQuantScheme::IQ2S) => Some(3),
         Storage::KQuant(KQuantScheme::IQ2XS) => Some(4),
         Storage::KQuant(KQuantScheme::IQ2XXS) => Some(5),
+        Storage::KQuant(KQuantScheme::IQ1M) => Some(6),
         _ => None,
     }
 }

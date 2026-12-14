@@ -2976,6 +2976,87 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         C[row * N + col] = acc;
     }
 
+    // Grouped MoE decode GEMV for IQ1_M weights (56 B / 256 elems) against q8_1 activations
+    // (36 B / 32 elems: half d, half s, int8_t qs[32]).
+    // Grid: (ceil(N / 4), top_k, 1), Block: (32, 1, 1) — 4 rows/wave32, 8 lanes/row.
+    __global__ void grim_dot4_iq1m_q81_moe_ptrs(
+        const unsigned char* __restrict__ A_q81,
+        const unsigned long long* __restrict__ B_ptrs,
+        const unsigned int* __restrict__ router_experts,
+        float* __restrict__ C,
+        int top_k, int N, int K, int shared_a)
+    {
+        const int tid = (int)threadIdx.x;
+        const int row_in_cta = tid >> 3;
+        const int lane = tid & 7;
+        const int col = (int)blockIdx.x * 4 + row_in_cta;
+        const int k_idx = (int)blockIdx.y;
+        if (k_idx >= top_k || col >= N) return;
+        const unsigned int exp_id = router_experts[k_idx];
+        const unsigned char* B_iq1m = (const unsigned char*)B_ptrs[exp_id];
+        const int blocks_per_row = K / 256;
+        const unsigned char* row_b_ptr = B_iq1m + (unsigned long long)col * (blocks_per_row * 56);
+        const unsigned long long a_row_bytes = (unsigned long long)(K / 32) * 36;
+        const unsigned char* a_row = A_q81 + (shared_a ? 0ULL : (unsigned long long)k_idx * a_row_bytes);
+        float acc = 0.0f;
+        for (int sb_idx = lane; sb_idx < blocks_per_row; sb_idx += 8) {
+            const unsigned char* blk = row_b_ptr + sb_idx * 56;
+            const unsigned char* qs = blk;
+            const unsigned char* qh = blk + 32;
+            const unsigned char* sc = blk + 48;
+            const unsigned short sc0 = ((const unsigned short*)sc)[0];
+            const unsigned short sc1 = ((const unsigned short*)sc)[1];
+            const unsigned short sc2 = ((const unsigned short*)sc)[2];
+            const unsigned short sc3 = ((const unsigned short*)sc)[3];
+            const unsigned short scale_bits = (unsigned short)((sc0 >> 12) | ((sc1 >> 8) & 0x00f0)
+                | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
+            const float d = fp16_to_float_device(scale_bits);
+            for (int ib = 0; ib < 8; ++ib) {
+                const unsigned char* q8_blk = a_row + (unsigned long long)(sb_idx * 8 + ib) * 36;
+                const float d_a = fp16_to_float_device(*(const unsigned short*)q8_blk);
+                const signed char* a_qs = (const signed char*)(q8_blk + 4);
+                const int half = ib % 2;
+                const unsigned short scv = ((const unsigned short*)sc)[ib / 2];
+                const float dl1 = d * d_a * (2.0f * (float)((scv >> (6 * half)) & 7) + 1.0f);
+                const float dl2 = d * d_a * (2.0f * (float)((scv >> (6 * half + 3)) & 7) + 1.0f);
+                const unsigned char qh0 = qh[ib * 2];
+                const unsigned char qh1 = qh[ib * 2 + 1];
+                const int idxs[4] = {
+                    qs[ib * 4 + 0] | (((int)qh0 << 8) & 0x700),
+                    qs[ib * 4 + 1] | (((int)qh0 << 4) & 0x700),
+                    qs[ib * 4 + 2] | (((int)qh1 << 8) & 0x700),
+                    qs[ib * 4 + 3] | (((int)qh1 << 4) & 0x700),
+                };
+                const float delta[4] = {
+                    (qh0 & 0x08) ? -0.125f : 0.125f,
+                    (qh0 & 0x80) ? -0.125f : 0.125f,
+                    (qh1 & 0x08) ? -0.125f : 0.125f,
+                    (qh1 & 0x80) ? -0.125f : 0.125f,
+                };
+                for (int l = 0; l < 4; ++l) {
+                    const float dl = (l < 2) ? dl1 : dl2;
+                    const unsigned long long g = IQ1S_GRID[idxs[l]];
+                    int sum_ag = 0;
+                    int sum_a = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int av = (int)a_qs[l * 8 + j];
+                        const int gv = (int)(signed char)((g >> (8 * j)) & 0xff);
+                        sum_ag += av * gv;
+                        sum_a += av;
+                    }
+                    acc += dl * ((float)sum_ag + delta[l] * (float)sum_a);
+                }
+            }
+        }
+        acc += __shfl_xor(acc, 4);
+        acc += __shfl_xor(acc, 2);
+        acc += __shfl_xor(acc, 1);
+        if (lane == 0) {
+            C[(unsigned long long)k_idx * N + col] = acc;
+        }
+    }
+
     __global__ void grim_fused_dequant_backward_gemm_iq1m(
         const float* __restrict__ dY,
         const unsigned char* __restrict__ B_iq1m,
