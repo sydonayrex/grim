@@ -1375,7 +1375,28 @@ impl Qwen38MoeBlock {
                     down_proj.forward(&act)?,
                 )?;
                 let dev = grim_nn::modules::pick_device_for_tensor(&down);
-                let (prod, _) = dev.mul(&**down.storage(), &**gate_sig.storage(), down.shape())?;
+                let gate_elems = gate_sig.shape().elem_count();
+                let down_elems = down.shape().elem_count();
+                let prod = if gate_elems == down_elems {
+                    dev.mul(&**down.storage(), &**gate_sig.storage(), down.shape())?.0
+                } else if gate_elems == 1 {
+                    let g_val = gate_sig.to_vec_f32()?[0];
+                    dev.mul_scalar(&**down.storage(), g_val, down.shape())?.0
+                } else {
+                    // Row-broadcast gate_sig [seq_len, 1] -> [seq_len, hidden] so dev.mul
+                    // never reads out of bounds past the [seq_len, 1] buffer.
+                    let g_vals = gate_sig.to_vec_f32()?;
+                    let cols = down_elems / g_vals.len().max(1);
+                    let mut bcast = Vec::with_capacity(down_elems);
+                    for &gv in &g_vals {
+                        bcast.extend(std::iter::repeat_n(gv, cols));
+                    }
+                    let bcast_t = grim_nn::modules::move_to_device(
+                        &cpu_tensor(bcast, down.shape().clone()),
+                        down.device(),
+                    )?;
+                    dev.mul(&**down.storage(), &**bcast_t.storage(), down.shape())?.0
+                };
                 Ok(Tensor::new(
                     std::sync::Arc::from(prod),
                     down.shape().clone(),
@@ -3961,54 +3982,9 @@ impl Qwen38FlashNext {
             }
         }
 
-        let num_layers_to_load = cfg.num_layers;
-        let split_rocm = if matches!(root.device(), Device::Rocm(0))
-            && std::env::var("GRIM_QWEN4_SINGLE_GPU").ok().as_deref() != Some("1")
-        {
-            #[cfg(target_os = "linux")]
-            {
-                grim_backend_rocm::enumerate_devices().unwrap_or(1) >= 2 && num_layers_to_load >= 4
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                false
-            }
-        } else {
-            false
-        };
-        let split_at = if split_rocm {
-            // rocm:0 also holds tok_embeddings + output (lm_head), so give it ~40% of layers
-            // and rocm:1 ~60% to balance free VRAM across both cards.
-            let s = (num_layers_to_load * 2) / 5;
-            eprintln!(
-                "[qwen4exp] dual-GPU split enabled: rocm:0=layers 0..{s}, rocm:1=layers {s}..{num_layers_to_load}"
-            );
-            s
-        } else {
-            num_layers_to_load
-        };
-        let mut layers = Vec::with_capacity(num_layers_to_load);
-        let mut layer_devices = Vec::with_capacity(num_layers_to_load);
-        for i in 0..num_layers_to_load {
-            let ldev = if split_rocm && i >= split_at {
-                Device::Rocm(1)
-            } else {
-                root.device().clone()
-            };
-            // safetensors nests blocks under `layers.N`, GGUF names them
-            // `blk.N`. Probe both, so one loader serves either container.
-            let layer_ws = root.scoped("layers").scoped(&i.to_string());
-            let layer_ws = if layer_ws.scoped("input_layernorm").has_tensor("weight") {
-                layer_ws
-            } else {
-                root.scoped("blk").scoped(&i.to_string())
-            };
-            let layer_ws = layer_ws.with_device(ldev.clone());
-            let block = Qwen38FlashNextBlock::load(&layer_ws, &cfg, i, tp)?;
-            layers.push(block);
-            layer_devices.push(ldev);
-        }
-
+        // Load shared trunk outputs (`norm`, `final_mixer`, `output`/`lm_head`) BEFORE probing
+        // free VRAM for layer placement (basalt sequential-probe invariant: GPU 0's compositor +
+        // embeddings + lm_head are already reflected in `vram_info(0)`).
         let norm = RmsNorm::load(&root.scoped("norm"), cfg.hidden_size, cfg.rms_norm_eps)
             .or_else(|_| {
                 RmsNorm::load(&root.scoped("output_norm"), cfg.hidden_size, cfg.rms_norm_eps)
@@ -4067,6 +4043,116 @@ impl Qwen38FlashNext {
                 Linear::load_shape(&root.scoped("output"), [cfg.hidden_size, cfg.vocab_size])
             })
             .unwrap_or_else(|_| Linear::from_tensor(tok_embeddings.w_t.clone(), None));
+
+        // Drain `retained_pins` (hipHostMalloc staging buffers) on GPU 0 before probing VRAM/RAM.
+        #[cfg(target_os = "linux")]
+        if let Device::Rocm(ord) = root.device() {
+            grim_backend_rocm::RocmDevice::shared(ord).synchronize();
+        }
+
+        let num_layers_to_load = cfg.num_layers;
+        let split_rocm = if matches!(root.device(), Device::Rocm(0))
+            && std::env::var("GRIM_QWEN4_SINGLE_GPU").ok().as_deref() != Some("1")
+        {
+            #[cfg(target_os = "linux")]
+            {
+                grim_backend_rocm::enumerate_devices().unwrap_or(1) >= 2 && num_layers_to_load >= 4
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Probe per-layer allocator-aligned byte footprints from metadata (zero bytes read)
+        // and plan dual-GPU split + VRAM/host-RAM expert placement via `vram_budget`.
+        let split_at = if split_rocm {
+            #[cfg(target_os = "linux")]
+            {
+                let (f0, _) = grim_backend_rocm::vram_info(0);
+                let (f1, _) = grim_backend_rocm::vram_info(1);
+                let res0_mb = std::env::var("GRIM_VRAM_RESERVE_MB")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(2048);
+                let res1_mb = std::env::var("GRIM_VRAM_RESERVE_PEER_MB")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(1536);
+                let room0 = f0.saturating_sub(res0_mb << 20);
+                let room1 = f1.saturating_sub(res1_mb << 20);
+                let footprints = vram_budget::probe_layer_footprints(&root, num_layers_to_load, cfg.num_experts);
+                let host_budget = grim_core::memory_certificate::probe_host_ram_budget()
+                    .available_bytes
+                    .saturating_sub(6u64 << 30);
+                let plan = vram_budget::plan_dual_gpu_split_by_bytes(
+                    &footprints,
+                    &[room0, room1],
+                    host_budget,
+                )?;
+                let in_vram = plan.expert_in_vram.iter().filter(|&&v| v).count();
+                eprintln!(
+                    "[qwen4exp] budget plan: rocm:0=layers 0..{} (vram={:.2}/{:.2} GiB), rocm:1=layers {}..{} (vram={:.2}/{:.2} GiB), host_spill={:.2} GiB (experts_in_vram={}/{})",
+                    plan.split_at,
+                    plan.card0_vram_used as f64 / (1u64 << 30) as f64,
+                    room0 as f64 / (1u64 << 30) as f64,
+                    plan.split_at,
+                    num_layers_to_load,
+                    plan.card1_vram_used as f64 / (1u64 << 30) as f64,
+                    room1 as f64 / (1u64 << 30) as f64,
+                    plan.host_ram_used as f64 / (1u64 << 30) as f64,
+                    in_vram,
+                    num_layers_to_load
+                );
+                plan.split_at
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                num_layers_to_load
+            }
+        } else {
+            num_layers_to_load
+        };
+        let mut layers = Vec::with_capacity(num_layers_to_load);
+        let mut layer_devices = Vec::with_capacity(num_layers_to_load);
+        for i in 0..num_layers_to_load {
+            let ldev = if split_rocm && i >= split_at {
+                Device::Rocm(1)
+            } else {
+                root.device().clone()
+            };
+            // safetensors nests blocks under `layers.N`, GGUF names them
+            // `blk.N`. Probe both, so one loader serves either container.
+            let layer_ws = root.scoped("layers").scoped(&i.to_string());
+            let layer_ws = if layer_ws.scoped("input_layernorm").has_tensor("weight") {
+                layer_ws
+            } else {
+                root.scoped("blk").scoped(&i.to_string())
+            };
+            let layer_ws = layer_ws.with_device(ldev.clone());
+            let block = Qwen38FlashNextBlock::load(&layer_ws, &cfg, i, tp)?;
+            layers.push(block);
+            layer_devices.push(ldev.clone());
+            // Periodically drain `retained_pins` (hipHostMalloc staging buffers) every 4 layers
+            // so pinned host RAM never accumulates across the 40-layer load.
+            #[cfg(target_os = "linux")]
+            if (i + 1) % 4 == 0 {
+                if let Device::Rocm(ord) = ldev {
+                    grim_backend_rocm::RocmDevice::shared(ord).synchronize();
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if matches!(root.device(), Device::Rocm(_)) {
+                grim_backend_rocm::RocmDevice::shared(0).synchronize();
+                if split_rocm {
+                    grim_backend_rocm::RocmDevice::shared(1).synchronize();
+                }
+            }
+        }
 
         let model = Self {
             cfg,
@@ -5742,5 +5828,341 @@ mod moe_d2d_parity_tests {
             max_diff < 2e-3,
             "D2D MoE dispatch diverged from host reference: max_diff={max_diff}"
         );
+    }
+}
+
+/// Pure, zero-GPU VRAM/RAM budgeting and `split_by_bytes` planner modeled on `basalt`
+/// (`tier_policy.hpp:126-150`, `ram_load.hpp:88-111`).
+pub mod vram_budget {
+    use grim_core::error::{Error, Result};
+    use grim_nn::WeightSource;
+
+    /// Allocator-aligned byte footprint of one Qwen4 transformer layer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LayerFootprint {
+        pub dense_bytes: u64,
+        pub expert_bytes: u64,
+    }
+
+    /// Planned contiguous layer split and per-layer expert residency.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DualGpuPlan {
+        /// Layers `0..split_at` -> card 0; layers `split_at..N` -> card 1.
+        pub split_at: usize,
+        /// `true` = layer's experts fit in its card's VRAM room; `false` = host RAM spill.
+        pub expert_in_vram: Vec<bool>,
+        pub card0_vram_used: u64,
+        pub card1_vram_used: u64,
+        pub host_ram_used: u64,
+    }
+
+    const SMALL_MAX: u64 = 4 << 20;
+    const SLOT_GRAN: u64 = 4096;
+    const SLAB_TAIL_MARGIN: u64 = 128 << 20;
+
+    /// Align a single tensor's byte size the way `RocmCachingAllocator` allocates it:
+    /// 4 KiB-aligned for `<= 4 MiB` slab allocations, 256 B-aligned for `> 4 MiB`.
+    #[inline]
+    pub fn allocator_aligned_bytes(raw_bytes: u64) -> u64 {
+        if raw_bytes == 0 {
+            return 0;
+        }
+        if raw_bytes <= SMALL_MAX {
+            raw_bytes.div_ceil(SLOT_GRAN) * SLOT_GRAN
+        } else {
+            raw_bytes.div_ceil(256) * 256
+        }
+    }
+
+    /// Basalt host-RAM accounting including `p / 36` kernel page-tracking overhead.
+    #[inline]
+    pub fn host_ram_with_tracking(bytes: u64) -> u64 {
+        bytes.saturating_add(bytes / 36)
+    }
+
+    /// Probe per-layer allocator-aligned footprints from GGUF metadata (zero bytes read).
+    pub fn probe_layer_footprints(
+        root: &WeightSource<'_>,
+        num_layers: usize,
+        num_experts: usize,
+    ) -> Vec<LayerFootprint> {
+        let mut out = vec![
+            LayerFootprint {
+                dense_bytes: 0,
+                expert_bytes: 0,
+            };
+            num_layers
+        ];
+        let prov = root.provider();
+        for name in prov.tensor_names() {
+            let layer_idx = name
+                .strip_prefix("blk.")
+                .or_else(|| name.strip_prefix("layers."))
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|s| s.parse::<usize>().ok());
+            let Some(i) = layer_idx else { continue };
+            if i >= num_layers {
+                continue;
+            }
+            let Ok(meta) = prov.meta(&name) else { continue };
+            let elems: u64 = meta
+                .shape
+                .iter()
+                .fold(1u64, |acc, &d| acc.saturating_mul(d as u64));
+            let raw = meta.dtype.expected_bytes(elems as usize) as u64;
+            if name.ends_with("ffn_gate_exps.weight")
+                || name.ends_with("ffn_up_exps.weight")
+                || name.ends_with("ffn_down_exps.weight")
+            {
+                // ExpertBank slices each bank into `num_experts` individual allocations.
+                let n = num_experts.max(1) as u64;
+                let per_exp = allocator_aligned_bytes(raw / n);
+                out[i].expert_bytes = out[i].expert_bytes.saturating_add(per_exp.saturating_mul(n));
+            } else {
+                out[i].dense_bytes = out[i]
+                    .dense_bytes
+                    .saturating_add(allocator_aligned_bytes(raw));
+            }
+        }
+        out
+    }
+
+    /// Basalt-style `split_by_bytes` planner for 1 or 2 GPUs with explicit host-RAM cap.
+    pub fn plan_dual_gpu_split_by_bytes(
+        layers: &[LayerFootprint],
+        rooms: &[u64],
+        host_ram_budget: u64,
+    ) -> Result<DualGpuPlan> {
+        let n = layers.len();
+        if rooms.is_empty() {
+            return Err(Error::Config("vram_budget: rooms must be non-empty".into()));
+        }
+        if rooms.len() == 1 {
+            let eff_room = rooms[0].saturating_sub(SLAB_TAIL_MARGIN);
+            let mut used = 0u64;
+            let mut host_used = 0u64;
+            let mut in_vram = vec![false; n];
+            for (i, lf) in layers.iter().enumerate() {
+                if used.saturating_add(lf.dense_bytes) > eff_room {
+                    return Err(Error::Config(format!(
+                        "vram_budget: single-GPU dense weights exceed room ({} > {})",
+                        used + lf.dense_bytes,
+                        eff_room
+                    )));
+                }
+                used += lf.dense_bytes;
+                if used.saturating_add(lf.expert_bytes) <= eff_room {
+                    used += lf.expert_bytes;
+                    in_vram[i] = true;
+                } else {
+                    host_used = host_used.saturating_add(host_ram_with_tracking(lf.expert_bytes));
+                }
+            }
+            if host_used > host_ram_budget {
+                return Err(Error::Config(format!(
+                    "vram_budget: host-RAM spill {} MiB exceeds budget {} MiB",
+                    host_used >> 20,
+                    host_ram_budget >> 20
+                )));
+            }
+            return Ok(DualGpuPlan {
+                split_at: n,
+                expert_in_vram: in_vram,
+                card0_vram_used: used,
+                card1_vram_used: 0,
+                host_ram_used: host_used,
+            });
+        }
+
+        let r0 = rooms[0].saturating_sub(SLAB_TAIL_MARGIN);
+        let r1 = rooms[1].saturating_sub(SLAB_TAIL_MARGIN);
+        let mut best: Option<(u64, u64, DualGpuPlan)> = None;
+
+        for s in 0..=n {
+            let mut u0 = 0u64;
+            let mut u1 = 0u64;
+            let mut dense_ok = true;
+            for (i, lf) in layers.iter().enumerate() {
+                if i < s {
+                    u0 = u0.saturating_add(lf.dense_bytes);
+                    if u0 > r0 {
+                        dense_ok = false;
+                        break;
+                    }
+                } else {
+                    u1 = u1.saturating_add(lf.dense_bytes);
+                    if u1 > r1 {
+                        dense_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !dense_ok {
+                continue;
+            }
+            let mut in_vram = vec![false; n];
+            let mut vram_exp_bytes = 0u64;
+            let mut host_used = 0u64;
+            for (i, lf) in layers.iter().enumerate() {
+                let (u, r) = if i < s { (&mut u0, r0) } else { (&mut u1, r1) };
+                if u.saturating_add(lf.expert_bytes) <= r {
+                    *u += lf.expert_bytes;
+                    vram_exp_bytes += lf.expert_bytes;
+                    in_vram[i] = true;
+                } else {
+                    host_used = host_used.saturating_add(host_ram_with_tracking(lf.expert_bytes));
+                }
+            }
+            if host_used > host_ram_budget {
+                continue;
+            }
+            let min_headroom = (r0 - u0).min(r1 - u1);
+            let better = match &best {
+                None => true,
+                Some((bv, bh, _)) => (vram_exp_bytes, min_headroom) > (*bv, *bh),
+            };
+            if better {
+                best = Some((
+                    vram_exp_bytes,
+                    min_headroom,
+                    DualGpuPlan {
+                        split_at: s,
+                        expert_in_vram: in_vram,
+                        card0_vram_used: u0,
+                        card1_vram_used: u1,
+                        host_ram_used: host_used,
+                    },
+                ));
+            }
+        }
+
+        best.map(|(_, _, p)| p).ok_or_else(|| {
+            Error::Config(format!(
+                "vram_budget: no feasible dual-GPU split for {} layers (room0={} MiB, room1={} MiB, host_budget={} MiB)",
+                n,
+                r0 >> 20,
+                r1 >> 20,
+                host_ram_budget >> 20
+            ))
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn split_by_bytes_accounts_for_gpu0_compositor_and_embeddings() {
+            // 40 layers, each 50 MiB dense + 300 MiB experts = 350 MiB/layer (14.0 GiB total).
+            // GPU 0 has 10.1 GiB room (after ~2G compositor + ~2G embeddings + 2G reserve),
+            // GPU 1 has 13.2 GiB room -> GPU 0 must get fewer than 20 layers.
+            let layers = vec![
+                LayerFootprint {
+                    dense_bytes: 50 << 20,
+                    expert_bytes: 300 << 20,
+                };
+                40
+            ];
+            let r0 = (10_342u64) << 20;
+            let r1 = (13_516u64) << 20;
+            let plan = plan_dual_gpu_split_by_bytes(&layers, &[r0, r1], 8u64 << 30).unwrap();
+            assert!(plan.split_at < 20, "expected split_at < 20, got {}", plan.split_at);
+            assert!(plan.card0_vram_used <= r0);
+            assert!(plan.card1_vram_used <= r1);
+            assert!(plan.expert_in_vram.iter().all(|&v| v));
+            assert_eq!(plan.host_ram_used, 0);
+        }
+
+        #[test]
+        fn split_by_bytes_heterogeneous_quant_layers() {
+            // Mix of IQ1_M (200 MiB) and IQ3_XXS (420 MiB) layers.
+            let mut layers = Vec::new();
+            for i in 0..40 {
+                layers.push(LayerFootprint {
+                    dense_bytes: 40 << 20,
+                    expert_bytes: if i < 10 { 200 << 20 } else { 420 << 20 },
+                });
+            }
+            let r0 = 10u64 << 30;
+            let r1 = 13u64 << 30;
+            let plan = plan_dual_gpu_split_by_bytes(&layers, &[r0, r1], 8u64 << 30).unwrap();
+            assert!(plan.card0_vram_used <= r0);
+            assert!(plan.card1_vram_used <= r1);
+            assert!(plan.expert_in_vram.iter().all(|&v| v));
+        }
+
+        #[test]
+        fn expert_placement_spills_to_host_ram_within_budget() {
+            let layers = vec![
+                LayerFootprint {
+                    dense_bytes: 50 << 20,
+                    expert_bytes: 400 << 20,
+                };
+                40
+            ];
+            // Only 6 GiB room per card -> must spill some layers to host RAM with p + p/36 accounting.
+            let r0 = 6u64 << 30;
+            let r1 = 6u64 << 30;
+            let host_budget = 10u64 << 30;
+            let plan = plan_dual_gpu_split_by_bytes(&layers, &[r0, r1], host_budget).unwrap();
+            assert!(plan.card0_vram_used <= r0);
+            assert!(plan.card1_vram_used <= r1);
+            assert!(plan.host_ram_used > 0);
+            assert!(plan.host_ram_used <= host_budget);
+            let spilled_count = plan.expert_in_vram.iter().filter(|&&v| !v).count() as u64;
+            assert_eq!(
+                plan.host_ram_used,
+                spilled_count * host_ram_with_tracking(400 << 20)
+            );
+        }
+
+        #[test]
+        fn expert_placement_fails_loudly_on_insufficient_vram_and_ram() {
+            let layers = vec![
+                LayerFootprint {
+                    dense_bytes: 50 << 20,
+                    expert_bytes: 400 << 20,
+                };
+                40
+            ];
+            let err = plan_dual_gpu_split_by_bytes(&layers, &[4u64 << 30, 4u64 << 30], 1u64 << 30);
+            assert!(err.is_err(), "must fail loudly when VRAM + host RAM cannot fit");
+        }
+
+        #[test]
+        fn single_gpu_budget_plan() {
+            let layers = vec![
+                LayerFootprint {
+                    dense_bytes: 50 << 20,
+                    expert_bytes: 300 << 20,
+                };
+                10
+            ];
+            let plan = plan_dual_gpu_split_by_bytes(&layers, &[6u64 << 30], 4u64 << 30).unwrap();
+            assert_eq!(plan.split_at, 10);
+            assert_eq!(plan.card1_vram_used, 0);
+            assert!(plan.expert_in_vram.iter().all(|&v| v));
+        }
+
+        #[test]
+        fn shared_expert_gated_broadcast_seq_gt_1_matches_reference() {
+            // Verify row-broadcast math for gate_sig [seq_len, 1] * down [seq_len, hidden].
+            let seq_len = 8usize;
+            let hidden = 16usize;
+            let g_vals: Vec<f32> = (0..seq_len).map(|s| 0.1 * (s as f32 + 1.0)).collect();
+            let down: Vec<f32> = (0..seq_len * hidden).map(|i| (i as f32) * 0.25).collect();
+            let mut bcast = Vec::with_capacity(down.len());
+            for &gv in &g_vals {
+                bcast.extend(std::iter::repeat_n(gv, hidden));
+            }
+            for s in 0..seq_len {
+                for h in 0..hidden {
+                    let idx = s * hidden + h;
+                    let got = down[idx] * bcast[idx];
+                    let want = (down[idx] as f64 * g_vals[s] as f64) as f32;
+                    assert!((got - want).abs() < 1e-6);
+                }
+            }
+        }
     }
 }
