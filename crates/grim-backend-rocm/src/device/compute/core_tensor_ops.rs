@@ -906,3 +906,37 @@ impl CoreTensorOps for RocmDevice {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod dual_gpu_mul_tests {
+    use super::*;
+
+    #[test]
+    fn dual_gpu_mul_after_dev1_alloc_does_not_fault() {
+        if crate::enumerate_devices().unwrap_or(0) < 2 {
+            return;
+        }
+        let d0 = RocmDevice::shared(0);
+        let d1 = RocmDevice::shared(1);
+        let n = 61_440usize;
+        let shape = Shape::new(vec![n]);
+        let a_host = vec![2.0f32; n];
+        let b_host = vec![3.0f32; n];
+
+        // Allocate on dev0, then allocate & run on dev1 (mirroring dual-GPU layer load),
+        // then run grim_mul on dev0.
+        let a0 = d0.from_cpu(&a_host, &shape, dtype_f32()).expect("a0");
+        let b0 = d0.from_cpu(&b_host, &shape, dtype_f32()).expect("b0");
+        let a1 = d1.from_cpu(&a_host, &shape, dtype_f32()).expect("a1");
+        let b1 = d1.from_cpu(&b_host, &shape, dtype_f32()).expect("b1");
+        let (out1, _) = d1.mul(a1.as_ref(), b1.as_ref(), &shape).expect("mul d1");
+        d1.synchronize();
+        let got1 = out1.to_cpu_vec_f32().expect("to_cpu_vec_f32 d1");
+        assert!((got1[0] - 6.0).abs() < 1e-5);
+
+        let (out0, _) = d0.mul(a0.as_ref(), b0.as_ref(), &shape).expect("mul d0");
+        d0.synchronize();
+        let got0 = out0.to_cpu_vec_f32().expect("to_cpu_vec_f32 d0");
+        assert!((got0[0] - 6.0).abs() < 1e-5);
+    }
+}
