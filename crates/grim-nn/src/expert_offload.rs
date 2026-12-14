@@ -286,8 +286,8 @@ impl ExpertOffloadBanks {
         let dynamic_cap = std::env::var("GRIM_MOE_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(64)
-            .clamp(8, 256);
+            .unwrap_or(8)
+            .clamp(4, 256);
         let evict_mode = std::env::var("GRIM_MOE_EVICT")
             .unwrap_or_else(|_| if use_victim { "use_cap".to_string() } else { "class_lru".to_string() });
         let dynamic_count = cache.keys().filter(|k| !pinned_guard.contains(k)).count();
