@@ -3935,6 +3935,7 @@ impl RocmDevice {
             3 => "grim_dot4_iq2s_q81_moe_grouped",
             4 => "grim_dot4_iq2xs_q81_moe_grouped",
             5 => "grim_dot4_iq2xxs_q81_moe_grouped",
+            6 => "grim_dot4_iq1m_q81_moe_ptrs",
             _ => {
                 return Err(Error::Backend(format!(
                     "launch_dot4_moe_grouped: unsupported fmt {fmt}"
