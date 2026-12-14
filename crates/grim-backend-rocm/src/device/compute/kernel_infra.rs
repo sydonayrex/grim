@@ -674,35 +674,22 @@ impl RocmDevice {
                 stream
             );
         }
-        // DIAGNOSTIC (GRIM_KERNEL_TIMES=1): per-entry event timing for the
-        // stream-bound walk launches (same accumulation as the cached path).
-        let timed_on_stream = std::env::var("GRIM_KERNEL_TIMES").is_ok();
+        // DIAGNOSTIC (GRIM_KERNEL_TIMES=1): non-serializing per-entry event
+        // timing (D1). Skipped during graph capture (`is_capturing()`).
+        let timed_on_stream =
+            !self.is_capturing() && std::env::var_os("GRIM_KERNEL_TIMES").is_some();
         let (tev0, tev1) = if timed_on_stream {
-            use crate::device::handles::hipEventCreate;
-            let d = self.ordinal as usize;
-            let pair = kernel_time_events()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(d)
-                .or_insert_with(|| {
-                    let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
-                    unsafe {
-                        let _ = hipEventCreate(&mut a);
-                        let _ = hipEventCreate(&mut b);
-                    }
-                    (a as usize, b as usize)
-                })
-                .clone();
+            let (a, b) = acquire_kernel_time_pair(self.ordinal as usize);
             unsafe {
-                let _ = crate::device::handles::hipEventRecord(pair.0 as *mut c_void, stream);
+                let _ = crate::device::handles::hipEventRecord(a as *mut c_void, stream);
             }
-            (pair.0 as *mut c_void, pair.1 as *mut c_void)
+            (a, b)
         } else {
-            (std::ptr::null_mut(), std::ptr::null_mut())
+            (0usize, 0usize)
         };
         let args_ptr = args.as_mut_ptr();
         crate::device::util::report_rocm_progress("hipModuleLaunchKernel:in-flight");
-        check_hip("hipModuleLaunchKernel (stream)", unsafe {
+        let launch_res = check_hip("hipModuleLaunchKernel (stream)", unsafe {
             hipModuleLaunchKernel(
                 cached_func,
                 grid.x,
@@ -716,23 +703,24 @@ impl RocmDevice {
                 args_ptr,
                 std::ptr::null_mut(),
             )
-        })?;
+        });
+        if let Err(e) = launch_res {
+            if timed_on_stream {
+                return_kernel_time_pair(self.ordinal as usize, (tev0, tev1));
+            }
+            return Err(e);
+        }
         if timed_on_stream {
-            use crate::device::handles::{hipEventElapsedTime, hipEventRecord, hipEventSynchronize};
-            let mut ms = 0.0f32;
             unsafe {
-                let _ = hipEventRecord(tev1, stream);
-                let _ = hipEventSynchronize(tev1);
-                let _ = hipEventElapsedTime(&mut ms, tev0, tev1);
+                let _ = crate::device::handles::hipEventRecord(tev1 as *mut c_void, stream);
             }
-            if let Ok(mut acc) = kernel_time_map().lock() {
-                let e = acc.entry(entry.to_string()).or_insert((0, 0));
-                e.0 += 1;
-                e.1 += (ms * 1000.0) as u64;
-                let de = acc.entry(format!("__dev{}_total__", self.ordinal)).or_insert((0, 0));
-                de.0 += 1;
-                de.1 += (ms * 1000.0) as u64;
-            }
+            enqueue_kernel_time_pending(
+                self.ordinal as usize,
+                stream as usize,
+                entry.to_string(),
+                tev0,
+                tev1,
+            );
         }
         crate::device::util::report_rocm_progress("hipModuleLaunchKernel:done");
         Ok(stream)
@@ -1298,36 +1286,22 @@ impl RocmDevice {
                         stream
                     );
                 }
-                // DIAGNOSTIC (GRIM_KERNEL_TIMES=1): per-entry event timing.
-                // Serializes each launch (event sync after) — inflates the
-                // wall; the per-entry totals are the output, not the wall.
-                let timed = std::env::var("GRIM_KERNEL_TIMES").is_ok();
+                // DIAGNOSTIC (GRIM_KERNEL_TIMES=1): non-serializing per-entry
+                // event timing (D1). Skipped during graph capture.
+                let timed =
+                    !self.is_capturing() && std::env::var_os("GRIM_KERNEL_TIMES").is_some();
                 let (ev0, ev1) = if timed {
-                    use crate::device::handles::{hipEventCreate, hipEventRecord};
-                    let d = self.ordinal as usize;
-                    let pair = kernel_time_events()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .entry(d)
-                        .or_insert_with(|| {
-                            let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
-                            unsafe {
-                                let _ = hipEventCreate(&mut a);
-                                let _ = hipEventCreate(&mut b);
-                            }
-                            (a as usize, b as usize)
-                        })
-                        .clone();
+                    let (a, b) = acquire_kernel_time_pair(self.ordinal as usize);
                     unsafe {
-                        let _ = hipEventRecord(pair.0 as *mut c_void, stream);
+                        let _ = crate::device::handles::hipEventRecord(a as *mut c_void, stream);
                     }
-                    (pair.0 as *mut c_void, pair.1 as *mut c_void)
+                    (a, b)
                 } else {
-                    (std::ptr::null_mut(), std::ptr::null_mut())
+                    (0usize, 0usize)
                 };
                 let args_ptr = args.as_mut_ptr();
                 trace_capture_state("pre-launch (cached)", stream);
-                check_hip("hipModuleLaunchKernel (cached)", unsafe {
+                let launch_res = check_hip("hipModuleLaunchKernel (cached)", unsafe {
                     hipModuleLaunchKernel(
                         func,
                         grid.x,
@@ -1341,26 +1315,27 @@ impl RocmDevice {
                         args_ptr,
                         std::ptr::null_mut(),
                     )
-                })?;
+                });
+                if let Err(e) = launch_res {
+                    if timed {
+                        return_kernel_time_pair(self.ordinal as usize, (ev0, ev1));
+                    }
+                    return Err(e);
+                }
                 trace_capture_state("post-launch (cached)", stream);
                 self.launch_counter.fetch_add(1, Ordering::Relaxed);
                 record_kernel_route(entry);
                 if timed {
-                    use crate::device::handles::{hipEventElapsedTime, hipEventRecord, hipEventSynchronize};
-                    let mut ms = 0.0f32;
                     unsafe {
-                        let _ = hipEventRecord(ev1, stream);
-                        let _ = hipEventSynchronize(ev1);
-                        let _ = hipEventElapsedTime(&mut ms, ev0, ev1);
+                        let _ = crate::device::handles::hipEventRecord(ev1 as *mut c_void, stream);
                     }
-                    if let Ok(mut acc) = kernel_time_map().lock() {
-                        let e = acc.entry(entry.to_string()).or_insert((0, 0));
-                        e.0 += 1;
-                        e.1 += (ms * 1000.0) as u64;
-                        let de = acc.entry(format!("__dev{}_total__", self.ordinal)).or_insert((0, 0));
-                        de.0 += 1;
-                        de.1 += (ms * 1000.0) as u64;
-                    }
+                    enqueue_kernel_time_pending(
+                        self.ordinal as usize,
+                        stream as usize,
+                        entry.to_string(),
+                        ev0,
+                        ev1,
+                    );
                 }
                 drop(_dev_guard);
                 return Ok(stream);
@@ -1645,6 +1620,7 @@ fn kernel_time_map() -> &'static std::sync::Mutex<std::collections::HashMap<Stri
 }
 
 pub fn kernel_times_snapshot() -> Vec<(String, u64, u64)> {
+    drain_kernel_time_events(None);
     let m = kernel_time_map();
     let mut v: Vec<(String, u64, u64)> = m
         .lock()
@@ -1656,10 +1632,270 @@ pub fn kernel_times_snapshot() -> Vec<(String, u64, u64)> {
     v
 }
 
-fn kernel_time_events() -> &'static std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>> {
-    static EV: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>> =
+const KERNEL_TIME_POOL_INIT_CAP: usize = 256;
+const KERNEL_TIME_POOL_MAX_CAP: usize = 4096;
+
+trait KernelTimeEventOps {
+    fn create_pair(&mut self, device: usize) -> (usize, usize);
+    fn sync_event(&mut self, device: usize, ev: usize);
+    fn elapsed_ms(&mut self, device: usize, ev0: usize, ev1: usize) -> f32;
+}
+
+struct HipKernelTimeEventOps;
+
+impl KernelTimeEventOps for HipKernelTimeEventOps {
+    fn create_pair(&mut self, device: usize) -> (usize, usize) {
+        let _guard = crate::device::util::DeviceGuard::set(device as i32);
+        let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
+        unsafe {
+            let _ = crate::device::handles::hipEventCreate(&mut a);
+            let _ = crate::device::handles::hipEventCreate(&mut b);
+        }
+        (a as usize, b as usize)
+    }
+
+    fn sync_event(&mut self, device: usize, ev: usize) {
+        let _guard = crate::device::util::DeviceGuard::set(device as i32);
+        unsafe {
+            let _ = crate::device::handles::hipEventSynchronize(ev as *mut c_void);
+        }
+    }
+
+    fn elapsed_ms(&mut self, device: usize, ev0: usize, ev1: usize) -> f32 {
+        let _guard = crate::device::util::DeviceGuard::set(device as i32);
+        let mut ms = 0.0f32;
+        unsafe {
+            let _ = crate::device::handles::hipEventElapsedTime(
+                &mut ms,
+                ev0 as *mut c_void,
+                ev1 as *mut c_void,
+            );
+        }
+        ms
+    }
+}
+
+#[derive(Default)]
+struct DeviceEventPool {
+    free: std::collections::VecDeque<(usize, usize)>,
+    allocated: usize,
+}
+
+struct KernelTimeEventState {
+    init_cap: usize,
+    max_cap: usize,
+    pools: std::collections::HashMap<usize, DeviceEventPool>,
+    /// Pending timed launches keyed by `(device_ordinal, stream_ptr)`.
+    pending: std::collections::HashMap<(usize, usize), std::collections::VecDeque<(String, usize, usize)>>,
+}
+
+impl KernelTimeEventState {
+    fn new(init_cap: usize, max_cap: usize) -> Self {
+        Self {
+            init_cap,
+            max_cap,
+            pools: std::collections::HashMap::new(),
+            pending: std::collections::HashMap::new(),
+        }
+    }
+
+    fn acquire_pair(
+        &mut self,
+        device: usize,
+        ops: &mut impl KernelTimeEventOps,
+        acc: &mut std::collections::HashMap<String, (u64, u64)>,
+    ) -> (usize, usize) {
+        let needs_drain = {
+            let pool = self.pools.entry(device).or_default();
+            if let Some(pair) = pool.free.pop_front() {
+                return pair;
+            }
+            if pool.allocated < self.max_cap {
+                let target_grow = if pool.allocated == 0 {
+                    self.init_cap.min(self.max_cap)
+                } else {
+                    pool.allocated.min(self.max_cap - pool.allocated)
+                };
+                for _ in 0..target_grow {
+                    let pair = ops.create_pair(device);
+                    pool.free.push_back(pair);
+                    pool.allocated += 1;
+                }
+                if let Some(pair) = pool.free.pop_front() {
+                    return pair;
+                }
+            }
+            true
+        };
+
+        if needs_drain {
+            self.drain_oldest_half(device, ops, acc);
+        }
+
+        let pool = self.pools.entry(device).or_default();
+        if let Some(pair) = pool.free.pop_front() {
+            pair
+        } else {
+            // Fallback if all pairs were somehow held outside `pending`.
+            let pair = ops.create_pair(device);
+            pool.allocated += 1;
+            pair
+        }
+    }
+
+    fn return_pair(&mut self, device: usize, pair: (usize, usize)) {
+        self.pools.entry(device).or_default().free.push_back(pair);
+    }
+
+    fn enqueue_pending(
+        &mut self,
+        device: usize,
+        stream: usize,
+        entry: String,
+        ev0: usize,
+        ev1: usize,
+    ) {
+        self.pending
+            .entry((device, stream))
+            .or_default()
+            .push_back((entry, ev0, ev1));
+    }
+
+    fn drain_oldest_half(
+        &mut self,
+        device: usize,
+        ops: &mut impl KernelTimeEventOps,
+        acc: &mut std::collections::HashMap<String, (u64, u64)>,
+    ) {
+        let mut keys: Vec<(usize, usize)> = self
+            .pending
+            .iter()
+            .filter(|((d, _), q)| *d == device && !q.is_empty())
+            .map(|(k, _)| *k)
+            .collect();
+        keys.sort_unstable();
+
+        for key in keys {
+            let mut batch = Vec::new();
+            if let Some(q) = self.pending.get_mut(&key) {
+                let take = q.len().div_ceil(2);
+                batch.reserve(take);
+                for _ in 0..take {
+                    if let Some(item) = q.pop_front() {
+                        batch.push(item);
+                    }
+                }
+            }
+            self.resolve_batch(key.0, batch, ops, acc);
+        }
+    }
+
+    fn drain(
+        &mut self,
+        device: Option<usize>,
+        ops: &mut impl KernelTimeEventOps,
+        acc: &mut std::collections::HashMap<String, (u64, u64)>,
+    ) {
+        let mut keys: Vec<(usize, usize)> = self
+            .pending
+            .iter()
+            .filter(|((d, _), q)| device.is_none_or(|target| *d == target) && !q.is_empty())
+            .map(|(k, _)| *k)
+            .collect();
+        keys.sort_unstable();
+
+        for key in keys {
+            if let Some(q) = self.pending.remove(&key) {
+                let batch: Vec<(String, usize, usize)> = q.into_iter().collect();
+                self.resolve_batch(key.0, batch, ops, acc);
+            }
+        }
+    }
+
+    fn resolve_batch(
+        &mut self,
+        device: usize,
+        batch: Vec<(String, usize, usize)>,
+        ops: &mut impl KernelTimeEventOps,
+        acc: &mut std::collections::HashMap<String, (u64, u64)>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        // Synchronize ONCE on the newest pending ev1 for this (device, stream).
+        let newest_ev1 = batch.last().expect("non-empty batch").2;
+        ops.sync_event(device, newest_ev1);
+
+        let dev_key = format!("__dev{device}_total__");
+        let pool = self.pools.entry(device).or_default();
+        for (entry, ev0, ev1) in batch {
+            let ms = ops.elapsed_ms(device, ev0, ev1);
+            let us = (ms.max(0.0) * 1000.0) as u64;
+            let e = acc.entry(entry).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += us;
+            let de = acc.entry(dev_key.clone()).or_insert((0, 0));
+            de.0 += 1;
+            de.1 += us;
+            pool.free.push_back((ev0, ev1));
+        }
+    }
+}
+
+fn kernel_time_event_state() -> &'static std::sync::Mutex<KernelTimeEventState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<KernelTimeEventState>> =
         std::sync::OnceLock::new();
-    EV.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(KernelTimeEventState::new(
+            KERNEL_TIME_POOL_INIT_CAP,
+            KERNEL_TIME_POOL_MAX_CAP,
+        ))
+    })
+}
+
+fn acquire_kernel_time_pair(device: usize) -> (usize, usize) {
+    let mut state = kernel_time_event_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut acc = kernel_time_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ops = HipKernelTimeEventOps;
+    state.acquire_pair(device, &mut ops, &mut acc)
+}
+
+fn return_kernel_time_pair(device: usize, pair: (usize, usize)) {
+    let mut state = kernel_time_event_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.return_pair(device, pair);
+}
+
+fn enqueue_kernel_time_pending(
+    device: usize,
+    stream: usize,
+    entry: String,
+    ev0: usize,
+    ev1: usize,
+) {
+    let mut state = kernel_time_event_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.enqueue_pending(device, stream, entry, ev0, ev1);
+}
+
+/// Drain pending non-serializing kernel-time events for `device` (or all
+/// devices when `None`), synchronizing once on the newest `ev1` per matching
+/// `(device, stream)` and accumulating elapsed times into `kernel_time_map()`.
+pub(crate) fn drain_kernel_time_events(device: Option<usize>) {
+    let mut state = kernel_time_event_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut acc = kernel_time_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ops = HipKernelTimeEventOps;
+    state.drain(device, &mut ops, &mut acc);
 }
 
 pub fn kernel_route_snapshot() -> Vec<(String, u64)> {
@@ -1678,5 +1914,235 @@ pub fn kernel_route_snapshot() -> Vec<(String, u64)> {
 pub fn reset_kernel_route_counters() {
     if let Ok(mut m) = route_counters().write() {
         m.clear();
+    }
+}
+
+#[cfg(test)]
+mod kernel_time_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    struct MockEventOps {
+        next_id: usize,
+        sync_calls: Vec<(usize, usize)>,
+        elapsed_calls: Vec<(usize, usize, usize)>,
+    }
+
+    impl MockEventOps {
+        fn new() -> Self {
+            Self {
+                next_id: 1,
+                sync_calls: Vec::new(),
+                elapsed_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl KernelTimeEventOps for MockEventOps {
+        fn create_pair(&mut self, _device: usize) -> (usize, usize) {
+            let a = self.next_id;
+            let b = self.next_id + 1;
+            self.next_id += 2;
+            (a, b)
+        }
+
+        fn sync_event(&mut self, device: usize, ev: usize) {
+            self.sync_calls.push((device, ev));
+        }
+
+        fn elapsed_ms(&mut self, device: usize, ev0: usize, ev1: usize) -> f32 {
+            self.elapsed_calls.push((device, ev0, ev1));
+            // Deterministic 0.010 ms = 10 us per pair.
+            0.010
+        }
+    }
+
+    #[test]
+    fn d1_pool_no_pair_reused_before_resolved() {
+        let mut state = KernelTimeEventState::new(KERNEL_TIME_POOL_INIT_CAP, KERNEL_TIME_POOL_MAX_CAP);
+        let mut ops = MockEventOps::new();
+        let mut acc: HashMap<String, (u64, u64)> = HashMap::new();
+
+        let mut in_flight = HashSet::new();
+        let mut pairs = Vec::new();
+        // Acquire 256 + 1 pairs without draining: no pair may be reused while pending,
+        // and the 257th must trigger pool growth (256 -> 512).
+        for i in 0..(KERNEL_TIME_POOL_INIT_CAP + 1) {
+            let pair = state.acquire_pair(0, &mut ops, &mut acc);
+            assert!(
+                in_flight.insert(pair),
+                "event pair {pair:?} reused before being resolved at launch {i}"
+            );
+            state.enqueue_pending(0, 0x1000, format!("k_{i}"), pair.0, pair.1);
+            pairs.push(pair);
+        }
+
+        let pool = state.pools.get(&0).expect("device 0 pool");
+        assert_eq!(pool.allocated, 512);
+        assert_eq!(ops.sync_calls.len(), 0, "no sync during non-serializing launches");
+
+        // Drain device 0: must sync ONCE on the newest ev1 and resolve in launch order.
+        state.drain(Some(0), &mut ops, &mut acc);
+        assert_eq!(ops.sync_calls, vec![(0, pairs.last().unwrap().1)]);
+        assert_eq!(ops.elapsed_calls.len(), 257);
+        for (i, &(ev0, ev1)) in pairs.iter().enumerate() {
+            assert_eq!(ops.elapsed_calls[i], (0, ev0, ev1));
+        }
+
+        let pool = state.pools.get(&0).expect("device 0 pool");
+        assert_eq!(pool.free.len(), pool.allocated, "no leaked events after drain");
+        assert_eq!(acc.get("__dev0_total__"), Some(&(257, 257 * 10)));
+    }
+
+    #[test]
+    fn d1_pool_growth_and_oldest_half_drain_on_exhaustion() {
+        let mut state = KernelTimeEventState::new(4, 8);
+        let mut ops = MockEventOps::new();
+        let mut acc: HashMap<String, (u64, u64)> = HashMap::new();
+
+        let mut pairs = Vec::new();
+        for _ in 0..8 {
+            let pair = state.acquire_pair(0, &mut ops, &mut acc);
+            state.enqueue_pending(0, 0x2000, "kern".to_string(), pair.0, pair.1);
+            pairs.push(pair);
+        }
+        assert_eq!(state.pools[&0].allocated, 8);
+        assert_eq!(state.pools[&0].free.len(), 0);
+        assert_eq!(ops.sync_calls.len(), 0);
+
+        // 9th acquire hits max_cap=8 -> must drain oldest half (4 pairs),
+        // syncing once on the 4th pair's ev1, and return one of the freed pairs.
+        let p9 = state.acquire_pair(0, &mut ops, &mut acc);
+        assert_eq!(state.pools[&0].allocated, 8, "must not exceed max_cap");
+        assert_eq!(ops.sync_calls, vec![(0, pairs[3].1)]);
+        assert_eq!(ops.elapsed_calls.len(), 4);
+        assert_eq!(acc.get("kern"), Some(&(4, 40)));
+        assert_eq!(p9, pairs[0], "oldest drained pair is recycled first");
+        assert_eq!(state.pools[&0].free.len(), 3);
+        assert_eq!(state.pending[&(0, 0x2000)].len(), 4);
+
+        // Enqueue p9 and drain remaining 5.
+        state.enqueue_pending(0, 0x2000, "kern".to_string(), p9.0, p9.1);
+        state.drain(None, &mut ops, &mut acc);
+        assert_eq!(acc.get("kern"), Some(&(9, 90)));
+        assert_eq!(state.pools[&0].free.len(), state.pools[&0].allocated);
+    }
+
+    #[test]
+    fn d1_gpu_non_serializing_timing_accuracy_leak_and_capture() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        use grim_tensor::CoreTensorOps;
+        let dev = RocmDevice::new(0);
+        let n = 4 * 1024 * 1024usize; // 4M f32 elements (~16 MB)
+        let host = vec![1.25f32; n];
+        let shape = Shape::new(vec![n]);
+        let a = dev.from_cpu(&host, &shape, dtype_f32()).expect("upload a");
+        let b = dev.from_cpu(&host, &shape, dtype_f32()).expect("upload b");
+
+        // Warm up JIT + resolved_kernel_cache so we hit the cached fast path.
+        for _ in 0..10 {
+            let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("warmup add");
+        }
+        dev.synchronize();
+
+        // Enable dynamic GRIM_KERNEL_TIMES=1.
+        unsafe { std::env::set_var("GRIM_KERNEL_TIMES", "1") };
+
+        // 1. Serialized mode baseline (sync after every launch).
+        drain_kernel_time_events(None);
+        kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        const N_BENCH: usize = 80;
+        for _ in 0..N_BENCH {
+            let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("serialized add");
+            dev.synchronize();
+        }
+        let ser_snap = kernel_times_snapshot();
+        let ser_us = ser_snap
+            .iter()
+            .find(|(k, _, _)| k == "__dev0_total__")
+            .map(|(_, c, us)| (*c, *us))
+            .expect("serialized __dev0_total__");
+        assert!(ser_us.0 >= N_BENCH as u64, "expected at least {N_BENCH} launches, got {}", ser_us.0);
+
+        // 2. Non-serializing mode (all launches queued without per-launch sync).
+        drain_kernel_time_events(None);
+        kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for _ in 0..N_BENCH {
+            let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("async add");
+        }
+        let async_snap = kernel_times_snapshot();
+        let async_us = async_snap
+            .iter()
+            .find(|(k, _, _)| k == "__dev0_total__")
+            .map(|(_, c, us)| (*c, *us))
+            .expect("async __dev0_total__");
+        assert_eq!(async_us.0, ser_us.0, "launch count mismatch");
+        let diff_pct = ((async_us.1 as f64 - ser_us.1 as f64).abs() / (ser_us.1.max(1) as f64)) * 100.0;
+        eprintln!(
+            "[D1 GPU] serialized={}us async={}us diff={:.2}%",
+            ser_us.1, async_us.1, diff_pct
+        );
+        assert!(
+            diff_pct <= 5.0,
+            "non-serializing total {}us drifted {:.2}% (>5%) from serialized {}us",
+            async_us.1,
+            diff_pct,
+            ser_us.1
+        );
+
+        // 3. No leaked events across 1,000 launches.
+        let small_shape = Shape::new(vec![1024]);
+        let small = dev
+            .from_cpu(&vec![1.0f32; 1024], &small_shape, dtype_f32())
+            .expect("upload small");
+        for _ in 0..1000 {
+            let _ = dev
+                .add(small.as_ref(), small.as_ref(), &small_shape)
+                .expect("1000x add");
+        }
+        dev.synchronize();
+        {
+            let st = kernel_time_event_state().lock().unwrap_or_else(|e| e.into_inner());
+            let pending_cnt: usize = st.pending.values().map(|q| q.len()).sum();
+            assert_eq!(pending_cnt, 0, "all pending events must be drained on synchronize()");
+            let pool = st.pools.get(&0).expect("device 0 pool");
+            assert_eq!(
+                pool.free.len(),
+                pool.allocated,
+                "leaked events: free={} allocated={}",
+                pool.free.len(),
+                pool.allocated
+            );
+            assert!(
+                pool.allocated <= KERNEL_TIME_POOL_MAX_CAP,
+                "pool exceeded max cap: {}",
+                pool.allocated
+            );
+        }
+
+        // 4. Timing is skipped during graph capture (`is_capturing()`).
+        drain_kernel_time_events(None);
+        kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        dev.begin_graph_capture_force("d1_capture_skip_test")
+            .expect("begin_graph_capture_force");
+        assert!(dev.is_capturing());
+        let _ = dev
+            .add(small.as_ref(), small.as_ref(), &small_shape)
+            .expect("captured add");
+        {
+            let st = kernel_time_event_state().lock().unwrap_or_else(|e| e.into_inner());
+            let pending_cnt: usize = st.pending.values().map(|q| q.len()).sum();
+            assert_eq!(pending_cnt, 0, "no timing events may be recorded during graph capture");
+        }
+        let _ = dev.end_graph_capture("d1_capture_skip_test");
+        let cap_snap = kernel_times_snapshot();
+        assert!(
+            cap_snap.is_empty(),
+            "no kernel times should be accumulated during graph capture, got {cap_snap:?}"
+        );
+
+        unsafe { std::env::remove_var("GRIM_KERNEL_TIMES") };
     }
 }
