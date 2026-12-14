@@ -2,6 +2,7 @@
 //! and the exact point-mass verify used by deterministic drafters.
 
 use grim_core::error::{Error, Result};
+use grim_core::sampler::{logits_to_probs_with_params, SamplingParams};
 use grim_tensor::Tensor;
 
 use crate::draft_backbone::DraftBlock;
@@ -68,11 +69,8 @@ pub fn point_mass_verify(
     (k, emitted)
 }
 
-/// Point-mass verify over a `[rows, vocab]` logits tensor.
-///
-/// `target_logits` is row-major `[rows, vocab]`; row `target_row_offset + i`
-/// scores draft position `i`, and row `target_row_offset + verify_len` is the
-/// bonus row.
+/// Point-mass verify over a `[rows, vocab]` logits tensor using default
+/// `T=1.0, top_p=1.0, top_k=0, repeat_penalty=1.0` sampling parameters.
 pub fn point_mass_path(
     target_logits: &Tensor,
     target_row_offset: usize,
@@ -80,6 +78,43 @@ pub fn point_mass_path(
     draft_tokens: &[u32],
     verify_len: usize,
     uniforms: &[f32],
+) -> Result<VerificationOutcome> {
+    point_mass_path_with_params(
+        target_logits,
+        target_row_offset,
+        vocab_size,
+        draft_tokens,
+        verify_len,
+        uniforms,
+        &SamplingParams::default(),
+        &[],
+        None,
+    )
+}
+
+/// Point-mass verify over a `[rows, vocab]` logits tensor using the caller's
+/// exact [`SamplingParams`] (temperature, top-k, top-p, repeat penalty) so `p`
+/// matches the target sampler's distribution.
+///
+/// `target_logits` is row-major `[rows, vocab]`; row `target_row_offset + i`
+/// scores draft position `i`, and row `target_row_offset + verify_len` is the
+/// bonus row.
+///
+/// Note on host copy cost: `target_logits.to_vec_f32()` copies
+/// `rows * vocab_size * 4` bytes (~1 MB/row at 256K vocab) once per verify
+/// step. When `target_logits` is already on CPU this is a slice clone; on ROCm
+/// it is a single D2H transfer (measured <0.2 ms for M=2 at 248K vocab).
+#[allow(clippy::too_many_arguments)]
+pub fn point_mass_path_with_params(
+    target_logits: &Tensor,
+    target_row_offset: usize,
+    vocab_size: usize,
+    draft_tokens: &[u32],
+    verify_len: usize,
+    uniforms: &[f32],
+    params: &SamplingParams,
+    generated_history: &[u32],
+    base_tok: Option<u32>,
 ) -> Result<VerificationOutcome> {
     if vocab_size == 0 {
         return Err(Error::Shape("point-mass verify: zero vocab".into()));
@@ -92,13 +127,24 @@ pub fn point_mass_path(
             flat.len()
         )));
     }
+    let draft = &draft_tokens[..verify_len.min(draft_tokens.len())];
     let p_rows: Vec<Vec<f32>> = (0..=verify_len)
         .map(|i| {
             let start = (target_row_offset + i) * vocab_size;
-            softmax_row(&flat[start..start + vocab_size])
+            let row = &flat[start..start + vocab_size];
+            if params.repeat_penalty > 1.0 {
+                let mut hist = Vec::with_capacity(generated_history.len() + 1 + i);
+                hist.extend_from_slice(generated_history);
+                if let Some(bt) = base_tok {
+                    hist.push(bt);
+                }
+                hist.extend_from_slice(&draft[..i.min(draft.len())]);
+                logits_to_probs_with_params(row, params, &hist)
+            } else {
+                logits_to_probs_with_params(row, params, &[])
+            }
         })
         .collect();
-    let draft = &draft_tokens[..verify_len.min(draft_tokens.len())];
     if std::env::var_os("GRIM_MTP_DEBUG").is_some() && !draft.is_empty() {
         let row = &p_rows[0];
         let (am, ap) = row.iter().enumerate().fold(
@@ -166,16 +212,4 @@ fn sample_cdf(p: &[f32], u: f32) -> u32 {
     last_positive as u32
 }
 
-fn softmax_row(row: &[f32]) -> Vec<f32> {
-    if row.is_empty() {
-        return Vec::new();
-    }
-    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let exps: Vec<f32> = row.iter().map(|&v| (v - max).exp()).collect();
-    let sum: f32 = exps.iter().sum();
-    if sum.is_finite() && sum > 0.0 {
-        exps.into_iter().map(|v| v / sum).collect()
-    } else {
-        vec![1.0 / row.len() as f32; row.len()]
-    }
-}
+
