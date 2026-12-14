@@ -1466,6 +1466,15 @@ impl<'a> TensorProvider for RemappingTensorProvider<'a> {
         self.inner.meta(&mapped)
     }
 
+    fn source_path(&self) -> Option<&str> {
+        self.inner.source_path()
+    }
+
+    fn get_range(&self, name: &str, start: u64, len: u64) -> Result<Vec<u8>> {
+        let mapped = (self.remap)(name);
+        self.inner.get_range(&mapped, start, len)
+    }
+
     fn tensor_names(&self) -> Vec<String> {
         // Enumerate under the remapped (loader-side) names so a `WeightSource` prefetch keyed by
         // those names lines up with the `full_name` keys the loader actually requests.
@@ -2167,6 +2176,54 @@ mod tests {
         assert!(
             provider_bare.get("w.weight").is_err(),
             "F8_E4M3 without weight_scale_inv must fail loudly, not dequant unscaled"
+        );
+    }
+
+    #[test]
+    fn remapping_tensor_provider_forwards_source_path_and_get_range() {
+        struct StubProvider {
+            path: String,
+        }
+        impl TensorProvider for StubProvider {
+            fn get(&self, _name: &str) -> Result<RawTensor> {
+                unreachable!()
+            }
+            fn meta(&self, _name: &str) -> Result<TensorMeta> {
+                unreachable!()
+            }
+            fn tensor_names(&self) -> Vec<String> {
+                vec!["inner.weight".to_string()]
+            }
+            fn source_path(&self) -> Option<&str> {
+                Some(&self.path)
+            }
+            fn get_range(&self, name: &str, start: u64, len: u64) -> Result<Vec<u8>> {
+                assert_eq!(name, "inner.weight");
+                assert_eq!(start, 4);
+                assert_eq!(len, 3);
+                Ok(vec![10, 20, 30])
+            }
+        }
+
+        let inner = StubProvider {
+            path: "/models/qwen4-00001-of-00002.gguf".to_string(),
+        };
+        let remapped = RemappingTensorProvider::new(&inner, |n| {
+            if n == "outer.weight" {
+                "inner.weight".to_string()
+            } else {
+                n.to_string()
+            }
+        });
+        assert_eq!(
+            remapped.source_path(),
+            Some("/models/qwen4-00001-of-00002.gguf"),
+            "RemappingTensorProvider must forward source_path() so OffloadedPleTable and ExpertOffloadBanks stay SSD/mmap-backed"
+        );
+        assert_eq!(
+            remapped.get_range("outer.weight", 4, 3).unwrap(),
+            vec![10, 20, 30],
+            "RemappingTensorProvider must forward get_range() with remapped tensor name"
         );
     }
 }
