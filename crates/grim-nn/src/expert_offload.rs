@@ -283,9 +283,41 @@ impl ExpertOffloadBanks {
         );
         let pinned_guard = self.pinned.lock().unwrap();
         let mut cache = self.cache.lock().unwrap();
+        let dynamic_cap = std::env::var("GRIM_MOE_CACHE_CAP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(64)
+            .clamp(8, 256);
+        let evict_mode = std::env::var("GRIM_MOE_EVICT")
+            .unwrap_or_else(|_| if use_victim { "use_cap".to_string() } else { "class_lru".to_string() });
         let dynamic_count = cache.keys().filter(|k| !pinned_guard.contains(k)).count();
-        if dynamic_count >= 8 {
-            if use_victim {
+        if dynamic_count >= dynamic_cap {
+            if evict_mode.eq_ignore_ascii_case("class_lru") {
+                // llama1-inspired ClassLRU (CRF) eviction: pick the single coldest victim
+                // maximizing `age / 2^class`, avoiding full-cache flushes.
+                if let Ok(mut st) = self.use_stats.lock() {
+                    st.2 = st.2.wrapping_add(1);
+                    let now = st.2;
+                    let victim = cache
+                        .keys()
+                        .copied()
+                        .filter(|k| !pinned_guard.contains(k))
+                        .max_by(|&a, &b| {
+                            let score = |id: usize| -> f64 {
+                                let freq = st.0.get(id).copied().unwrap_or(0).min(7) as u32;
+                                let last = st.1.get(id).copied().unwrap_or(0);
+                                let age = now.saturating_sub(last) as f64;
+                                age / (1u64 << freq) as f64
+                            };
+                            score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    if let Some(v) = victim {
+                        cache.remove(&v);
+                    }
+                } else {
+                    cache.retain(|k, _| pinned_guard.contains(k));
+                }
+            } else if use_victim {
                 if let Ok(st) = self.use_stats.lock() {
                     let mut ids: Vec<usize> = cache
                         .keys()
@@ -304,13 +336,24 @@ impl ExpertOffloadBanks {
                                     .cmp(&st.1.get(*a).copied().unwrap_or(0))
                             })
                     });
-                    let keep: HashSet<usize> = ids.into_iter().take(7).collect();
+                    let keep: HashSet<usize> = ids.into_iter().take(dynamic_cap.saturating_sub(1)).collect();
                     cache.retain(|k, _| pinned_guard.contains(k) || keep.contains(k));
                 } else {
                     cache.retain(|k, _| pinned_guard.contains(k));
                 }
             } else {
                 cache.retain(|k, _| pinned_guard.contains(k));
+            }
+        }
+        // Always update frequency & recency stats so ClassLRU tracks accesses even on hits.
+        if let Ok(mut st) = self.use_stats.lock() {
+            st.2 = st.2.wrapping_add(1);
+            let seq = st.2;
+            if let Some(c) = st.0.get_mut(idx) {
+                *c = c.saturating_add(1).min(15);
+            }
+            if let Some(t) = st.1.get_mut(idx) {
+                *t = seq;
             }
         }
         cache.insert(idx, lins.clone());
