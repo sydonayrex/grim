@@ -141,9 +141,39 @@ impl RocmCachingAllocator {
                     None => {
                         let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
                         let mut p: *mut c_void = std::ptr::null_mut();
-                        check_hip("hipMalloc(slab)", unsafe {
+                        let res = check_hip("hipMalloc(slab)", unsafe {
                             hipMalloc(&mut p, Self::SLAB_SIZE)
-                        })?;
+                        });
+                        if res.is_err() {
+                            drop(slabs);
+                            self.empty_cache();
+                            let mut slabs2 = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+                            let retry = check_hip("hipMalloc(slab)", unsafe {
+                                hipMalloc(&mut p, Self::SLAB_SIZE)
+                            });
+                            if retry.is_ok() {
+                                self.malloc_count.fetch_add(1, Ordering::Relaxed);
+                                let base = p as u64;
+                                slabs2.push(Slab {
+                                    base,
+                                    size: Self::SLAB_SIZE,
+                                    bump: need,
+                                });
+                                self.audit_trace("SALLOC", base, slot_cls);
+                                self.audit_insert(base, slot_cls);
+                                return Ok(p);
+                            }
+                            // Fall through to exact-size hipMalloc below.
+                            drop(slabs2);
+                            let mut exact_p: *mut c_void = std::ptr::null_mut();
+                            check_hip("hipMalloc(slab-fallback)", unsafe {
+                                hipMalloc(&mut exact_p, slot_cls)
+                            })?;
+                            self.malloc_count.fetch_add(1, Ordering::Relaxed);
+                            self.audit_trace("MALLOC", exact_p as u64, slot_cls);
+                            self.audit_insert(exact_p as u64, slot_cls);
+                            return Ok(exact_p);
+                        }
                         drop(_guard);
                         self.malloc_count.fetch_add(1, Ordering::Relaxed);
                         (p as u64, Some(Self::SLAB_SIZE))

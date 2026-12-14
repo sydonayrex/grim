@@ -214,16 +214,15 @@ impl<'a> WeightSource<'a> {
         self.dequant_cache.lock().get(name).cloned()
     }
 
-    /// Fetch a raw tensor, consulting the prefetch cache first.
+    /// Fetch a raw tensor, consuming from the prefetch cache if present.
+    /// On a miss, reads directly from the underlying provider without inserting
+    /// into `prefetch_cache` so large on-demand tensors (e.g., MoE expert banks)
+    /// are never hoarded in host RAM across all layers.
     fn cached_raw(&self, name: &str) -> Result<grim_tensor::provider::RawTensor> {
-        if let Some(arc) = self.prefetch_cache.lock().get(name) {
-            return Ok((**arc).clone());
+        if let Some(arc) = self.prefetch_cache.lock().remove(name) {
+            return Ok(std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()));
         }
-        let raw = self.tensors.get_packed(name)?;
-        self.prefetch_cache
-            .lock()
-            .insert(name.to_string(), std::sync::Arc::new(raw.clone()));
-        Ok(raw)
+        self.tensors.get_packed(name)
     }
 
     /// Read-only access to the current TP config.
@@ -1774,6 +1773,18 @@ mod tests {
         assert!(
             ws.prefetch_cache.lock().contains_key("blk.0.attn_norm.weight"),
             "small normal tensors should still be prefetched"
+        );
+        // Consuming a prefetched tensor via cached_raw releases it from prefetch_cache.
+        let _ = ws.cached_raw("blk.0.attn_norm.weight").unwrap();
+        assert!(
+            !ws.prefetch_cache.lock().contains_key("blk.0.attn_norm.weight"),
+            "cached_raw must consume (pop) prefetched entries to free host RAM"
+        );
+        // On-demand misses must NOT be hoarded in prefetch_cache.
+        let _ = ws.cached_raw("blk.1.attn_norm.weight").unwrap();
+        assert!(
+            !ws.prefetch_cache.lock().contains_key("blk.1.attn_norm.weight"),
+            "cached_raw misses must not insert into prefetch_cache"
         );
     }
 }
