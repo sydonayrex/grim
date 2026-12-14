@@ -3191,6 +3191,61 @@ impl RocmDevice {
         )
     }
 
+    /// Prototype hv row-sharing launcher for IQ4_NL (quest Q11): `rows` in
+    /// {2,4,8} selects `grim_dot4_iq4nl_q81_gemv_rows_hv{rows}`. Same grid and
+    /// block as the IQ4_XS hv wrappers (16 columns x `rows` per CTA, 128 thr).
+    pub fn launch_dot4_iq4nl_q81_gemv_rows_hv_proto_for_ab(
+        &self,
+        rows: usize,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let name = match rows {
+            2 => "grim_dot4_iq4nl_q81_gemv_rows_hv2",
+            4 => "grim_dot4_iq4nl_q81_gemv_rows_hv4",
+            8 => "grim_dot4_iq4nl_q81_gemv_rows_hv8",
+            other => {
+                return Err(Error::Backend(format!(
+                    "iq4nl hv prototype: rows={other} not in {{2,4,8}}"
+                )))
+            }
+        };
+        self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
+            act_q81, b_storage, out_storage, m, n, k, rows, name,
+        )
+    }
+
+    /// Prototype hv row-sharing launcher for Q4_K (quest Q11): `rows` in
+    /// {2,4,8} selects `grim_dot4_q4k_q81_gemv_rows_hv{rows}`.
+    pub fn launch_dot4_q4k_q81_gemv_rows_hv_proto_for_ab(
+        &self,
+        rows: usize,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let name = match rows {
+            2 => "grim_dot4_q4k_q81_gemv_rows_hv2",
+            4 => "grim_dot4_q4k_q81_gemv_rows_hv4",
+            8 => "grim_dot4_q4k_q81_gemv_rows_hv8",
+            other => {
+                return Err(Error::Backend(format!(
+                    "q4k hv prototype: rows={other} not in {{2,4,8}}"
+                )))
+            }
+        };
+        self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
+            act_q81, b_storage, out_storage, m, n, k, rows, name,
+        )
+    }
+
     fn launch_dot4_iq4xs_q81_gemv_rows_hv_with(
         &self,
         act_q81: &RocmStorage,
@@ -3855,6 +3910,95 @@ impl RocmDevice {
             n,
             k,
             "grim_dot4_iq3s_q81_gemv_v2_lds",
+        )
+    }
+
+    /// High-occupancy grouped MoE `dot4` GEMV (`grid = (ceil(N/4), top_k, 1)` wave32 CTAs).
+    /// `fmt`: `0 = IQ3_S`, `2 = IQ3_XXS`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dot4_moe_grouped(
+        &self,
+        fmt: i32,
+        act_q81: &RocmStorage,
+        b_ptrs: &RocmStorage,
+        router_experts: &RocmStorage,
+        out_storage: &RocmStorage,
+        top_k: usize,
+        n: usize,
+        k: usize,
+        shared_a: bool,
+    ) -> Result<*mut c_void> {
+        let entry = match fmt {
+            0 => "grim_dot4_iq3s_q81_moe_grouped",
+            2 => "grim_dot4_iq3xxs_q81_moe_grouped",
+            3 => "grim_dot4_iq2s_q81_moe_grouped",
+            4 => "grim_dot4_iq2xs_q81_moe_grouped",
+            5 => "grim_dot4_iq2xxs_q81_moe_grouped",
+            _ => {
+                return Err(Error::Backend(format!(
+                    "launch_dot4_moe_grouped: unsupported fmt {fmt}"
+                )))
+            }
+        };
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let mut a = act_q81.device_ptr_checked()? as *mut c_void;
+        let mut b = b_ptrs.device_ptr_checked()? as *mut c_void;
+        let mut exp = router_experts.device_ptr_checked()? as *mut c_void;
+        let mut c = out_storage.device_ptr_checked()? as *mut c_void;
+        let mut tk_i = top_k as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut sa_i = if shared_a { 1i32 } else { 0i32 };
+        let grid = HipDim3::new(n.div_ceil(4) as u32, top_k as u32, 1);
+        let block = HipDim3::new(32, 1, 1);
+        self.launch_compute_kernel(
+            entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut a),
+                arg(&mut b),
+                arg(&mut exp),
+                arg(&mut c),
+                arg(&mut tk_i),
+                arg(&mut n_i),
+                arg(&mut k_i),
+                arg(&mut sa_i),
+            ],
+        )
+    }
+
+    /// Weighted reduction of `[top_k, hidden]` MoE expert outputs into `[1, hidden]`.
+    pub fn launch_dot4_moe_rows_reduce_w(
+        &self,
+        rows: &RocmStorage,
+        weights: &RocmStorage,
+        out: &RocmStorage,
+        hidden: usize,
+        top_k: usize,
+        scale: f32,
+    ) -> Result<*mut c_void> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let mut r_p = rows.device_ptr_checked()? as *mut c_void;
+        let mut w_p = weights.device_ptr_checked()? as *mut c_void;
+        let mut o_p = out.device_ptr_checked()? as *mut c_void;
+        let mut h_i = hidden as i32;
+        let mut nr_i = top_k as i32;
+        let mut sc_f = scale;
+        let grid = HipDim3::new(hidden.div_ceil(256) as u32, 1, 1);
+        let block = HipDim3::new(256, 1, 1);
+        self.launch_compute_kernel(
+            "grim_dot4_moe_rows_reduce_w_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut r_p),
+                arg(&mut w_p),
+                arg(&mut o_p),
+                arg(&mut h_i),
+                arg(&mut nr_i),
+                arg(&mut sc_f),
+            ],
         )
     }
 
@@ -7109,6 +7253,78 @@ impl RocmDevice {
         crate::device::compute::kernel_infra::record_kernel_route("grim_dot8_w4a4_gemv");
         self.launch_compute_kernel(
             "grim_dot8_w4a4_gemv_rows_r2",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut a_c_),
+                arg(&mut a_s_),
+                arg(&mut a_sum_),
+                arg(&mut b_qw_),
+                arg(&mut b_sc_),
+                arg(&mut b_zr_),
+                arg(&mut optr_),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// Prototype multi-row u4-lane launcher (quest Q9): `rows` in {2,4,8}
+    /// selects `grim_dot8_w4a4_gemv_rows_r{2,4,8}`, grid.y = ceil(M/rows).
+    /// rows=2 is the shipped kernel, reachable here so the r-space is driven
+    /// through one code path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dot8_w4a4_gemv_rows_proto_for_ab(
+        &self,
+        rows: usize,
+        a_codes: &RocmStorage,
+        a_scales: &RocmStorage,
+        a_sums: &RocmStorage,
+        b_qweight: &RocmStorage,
+        b_scales: &RocmStorage,
+        b_zeros: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let entry = match rows {
+            2 => "grim_dot8_w4a4_gemv_rows_r2",
+            4 => "grim_dot8_w4a4_gemv_rows_r4",
+            8 => "grim_dot8_w4a4_gemv_rows_r8",
+            other => {
+                return Err(Error::Backend(format!(
+                    "u4 rows prototype: rows={other} not in {{2,4,8}}"
+                )))
+            }
+        };
+        let a_c = a_codes.device_ptr.ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
+        let a_s = a_scales.device_ptr.ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
+        let a_sum = a_sums.device_ptr.ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
+        let b_qw = b_qweight.device_ptr.ok_or_else(|| Error::Backend("b_qweight has no dev ptr".into()))?;
+        let b_sc = b_scales.device_ptr.ok_or_else(|| Error::Backend("b_scales has no dev ptr".into()))?;
+        let b_zr = b_zeros.device_ptr.ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
+        let optr = out_storage.device_ptr.ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
+        let grid_dim = HipDim3::new(
+            (n as u32).div_ceil(16),
+            (m as u32).div_ceil(rows as u32),
+            1,
+        );
+        let block_dim = HipDim3::new(128, 1, 1);
+        let mut a_c_ = a_c;
+        let mut a_s_ = a_s;
+        let mut a_sum_ = a_sum;
+        let mut b_qw_ = b_qw;
+        let mut b_sc_ = b_sc;
+        let mut b_zr_ = b_zr;
+        let mut optr_ = optr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        crate::device::compute::kernel_infra::record_kernel_route(entry);
+        self.launch_compute_kernel(
+            entry,
             grid_dim,
             block_dim,
             &mut [

@@ -795,8 +795,11 @@ fn tile_streams(x: &Tensor, count: usize) -> Result<Tensor> {
 /// over the whole row would mix the streams.
 #[derive(Clone)]
 pub struct GroupedRmsNorm {
-    /// One `[group_size]` gamma per stream.
+    /// One `[group_size]` gamma per stream (CPU / fallback).
     groups: Vec<RmsNorm>,
+    /// Contiguous `[groups * group_size]` gamma on device for single-launch `grim_grouped_rms_norm_f32`.
+    flat_weight: Option<Tensor>,
+    eps: f32,
     group_size: usize,
 }
 
@@ -821,6 +824,12 @@ impl GroupedRmsNorm {
             )));
         }
         let device = weight.device().clone();
+        let flat_weight = if device != Device::Cpu {
+            let w_all = cpu_tensor(flat.clone(), Shape::new(vec![groups * group_size]));
+            Some(grim_nn::modules::move_to_device(&w_all, &device)?)
+        } else {
+            None
+        };
         let mut gs = Vec::with_capacity(groups);
         for g in 0..groups {
             let w = cpu_tensor(
@@ -836,6 +845,8 @@ impl GroupedRmsNorm {
         }
         Ok(Self {
             groups: gs,
+            flat_weight,
+            eps,
             group_size,
         })
     }
@@ -852,6 +863,28 @@ impl GroupedRmsNorm {
             )));
         }
         let rows = x.shape().elem_count() / total;
+        if let (Some(ord), Some(fw)) = (x.device().ordinal(), self.flat_weight.as_ref()) {
+            if fw.device() == x.device() {
+                if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                    let out_st = rocm.grouped_rms_norm(
+                        x.storage().as_ref(),
+                        fw.storage().as_ref(),
+                        rows,
+                        self.groups.len(),
+                        self.group_size,
+                        self.eps,
+                        x.shape(),
+                    )?;
+                    return Ok(Tensor::new(
+                        std::sync::Arc::from(out_st),
+                        x.shape().clone(),
+                        grim_tensor::DType::F32,
+                        x.provenance().clone(),
+                        x.device().clone(),
+                    ));
+                }
+            }
+        }
         let mut parts = Vec::with_capacity(self.groups.len());
         for (g, norm) in self.groups.iter().enumerate() {
             let xg = narrow_cols_tensor(x, total, g * self.group_size, rows, self.group_size)?;
@@ -1006,6 +1039,31 @@ impl Qwen38HyperConnection {
     ) -> Result<Tensor> {
         if let Some(ref inject_lin) = self.block_inject {
             let inject_proj = inject_lin.forward(x_norm)?;
+            if let Some(ord) = prev_residual.device().ordinal() {
+                if inject_proj.device() == prev_residual.device()
+                    && branch.device() == prev_residual.device()
+                {
+                    if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                        let seq_len = prev_residual.shape().dims()[0];
+                        let out_st = rocm.hc_inject(
+                            prev_residual.storage().as_ref(),
+                            inject_proj.storage().as_ref(),
+                            branch.storage().as_ref(),
+                            seq_len,
+                            cfg.hc_count,
+                            cfg.hidden_size,
+                            prev_residual.shape(),
+                        )?;
+                        return Ok(Tensor::new(
+                            std::sync::Arc::from(out_st),
+                            prev_residual.shape().clone(),
+                            prev_residual.dtype(),
+                            prev_residual.provenance().clone(),
+                            prev_residual.device().clone(),
+                        ));
+                    }
+                }
+            }
             let inject_scaled =
                 grim_nn::modules::mul_scalar_on_device(&inject_proj, 1.0 / cfg.hc_count as f32)?;
             let raw_sig = grim_nn::modules::sigmoid_on_device(&inject_scaled)?;
@@ -1093,6 +1151,7 @@ struct Qwen38MoeBlock {
     routed_scaling_factor: f32,
     norm_topk_prob: bool,
     _charon_cache: crate::shared_moe::CharonCache,
+    fused_kq: Option<crate::qwen4exp_moe_device::Qwen38FusedKqBank>,
     /// Host-tiered expert staging cache: expert weights are materialized on
     /// CPU (SSD/mmap-backed packed GGUF pages) and the active experts are
     /// staged to the compute device on demand, keyed by expert index.
@@ -1232,6 +1291,12 @@ impl Qwen38MoeBlock {
             None
         };
 
+        let fused_kq = match &experts {
+            Qwen38MoeExperts::Bank(bank) => {
+                crate::qwen4exp_moe_device::Qwen38FusedKqBank::try_build(bank)
+            }
+            _ => None,
+        };
         Ok(Self {
             gate,
             experts,
@@ -1240,6 +1305,7 @@ impl Qwen38MoeBlock {
             routed_scaling_factor: cfg.routed_scaling_factor,
             norm_topk_prob: cfg.norm_topk_prob,
             _charon_cache: crate::shared_moe::CharonCache::new(),
+            fused_kq,
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(
                 512, 256,
@@ -1377,24 +1443,40 @@ impl Qwen38MoeBlock {
                 let dev = grim_nn::modules::pick_device_for_tensor(&down);
                 let gate_elems = gate_sig.shape().elem_count();
                 let down_elems = down.shape().elem_count();
-                let prod = if gate_elems == down_elems {
+                let prod: Box<dyn grim_tensor::BackendStorage> = if gate_elems == down_elems {
                     dev.mul(&**down.storage(), &**gate_sig.storage(), down.shape())?.0
+                } else if let Some(ord) = down.device().ordinal() {
+                    if gate_sig.device() == down.device() {
+                        if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                            let rows = gate_elems.max(1);
+                            let cols = down_elems / rows;
+                            Box::new(rocm.mul_row_scalar(
+                                down.storage().as_ref(),
+                                gate_sig.storage().as_ref(),
+                                rows,
+                                cols,
+                                down.shape(),
+                            )?)
+                        } else {
+                            let g_val = gate_sig.to_vec_f32()?[0];
+                            dev.mul_scalar(&**down.storage(), g_val, down.shape())?.0
+                        }
+                    } else {
+                        let g_val = gate_sig.to_vec_f32()?[0];
+                        dev.mul_scalar(&**down.storage(), g_val, down.shape())?.0
+                    }
                 } else if gate_elems == 1 {
                     let g_val = gate_sig.to_vec_f32()?[0];
                     dev.mul_scalar(&**down.storage(), g_val, down.shape())?.0
                 } else {
-                    // Row-broadcast gate_sig [seq_len, 1] -> [seq_len, hidden] so dev.mul
-                    // never reads out of bounds past the [seq_len, 1] buffer.
+                    // Row-broadcast gate_sig [seq_len, 1] -> [seq_len, hidden] on CPU.
                     let g_vals = gate_sig.to_vec_f32()?;
                     let cols = down_elems / g_vals.len().max(1);
                     let mut bcast = Vec::with_capacity(down_elems);
                     for &gv in &g_vals {
                         bcast.extend(std::iter::repeat_n(gv, cols));
                     }
-                    let bcast_t = grim_nn::modules::move_to_device(
-                        &cpu_tensor(bcast, down.shape().clone()),
-                        down.device(),
-                    )?;
+                    let bcast_t = cpu_tensor(bcast, down.shape().clone());
                     dev.mul(&**down.storage(), &**bcast_t.storage(), down.shape())?.0
                 };
                 Ok(Tensor::new(
@@ -1446,6 +1528,29 @@ impl Qwen38MoeBlock {
         })?;
 
         if x.device() != &Device::Cpu && seq_len == 1 {
+            if matches!(
+                std::env::var("GRIM_QWEN4_FUSED_MOE").as_deref(),
+                Ok("1" | "true" | "on")
+            ) {
+                if let Some(fused) = self.fused_kq.as_ref() {
+                    if x.device().ordinal() == Some(fused.ordinal) {
+                        let routed_out = crate::qwen4exp_moe_device::route_and_dispatch_fused_kq_native(
+                            x,
+                            &router_logits,
+                            fused,
+                            num_exp,
+                            self.num_experts_per_tok,
+                            self.routed_scaling_factor,
+                            self.norm_topk_prob,
+                        )?;
+                        if self.shared_expert.is_some() {
+                            let sh = self.forward_shared(x, pass_loras)?;
+                            return Ok(grim_nn::modules::add_on_device(&routed_out, &sh)?);
+                        }
+                        return Ok(routed_out);
+                    }
+                }
+            }
             let (topk_ids, weights) = probe::span(ProbeStage::Router, || -> Result<(Vec<usize>, Vec<f32>)> {
                 if crate::qwen4exp_moe_device::moe_device_router_enabled() {
                     match crate::qwen4exp_moe_device::route_topk_flash_next_on_device(
@@ -5873,6 +5978,7 @@ mod moe_d2d_parity_tests {
             routed_scaling_factor: 1.0,
             norm_topk_prob: true,
             _charon_cache: crate::shared_moe::CharonCache::new(),
+            fused_kq: None,
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(
                 512, 256,

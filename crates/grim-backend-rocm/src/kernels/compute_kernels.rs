@@ -3412,6 +3412,77 @@ extern "C" __global__ void grim_sigmoid_weighted_stream_reduce_f32(
     out[idx] = acc / (float)hc_count;
 }
 
+extern "C" __global__ void grim_mul_row_scalar_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ row_scales,
+    float* __restrict__ out,
+    int rows,
+    int cols)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * cols;
+    if (idx < total) {
+        int r = idx / cols;
+        out[idx] = x[idx] * row_scales[r];
+    }
+}
+
+extern "C" __global__ void grim_grouped_rms_norm_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int num_groups,
+    int group_size,
+    float eps)
+{
+    int g = blockIdx.x;
+    int r = blockIdx.y;
+    int tid = threadIdx.x;
+    int total = num_groups * group_size;
+    const float* x_row = x + r * total + g * group_size;
+    const float* w_grp = w + g * group_size;
+    float* out_row = out + r * total + g * group_size;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < group_size; i += blockDim.x) {
+        float v = x_row[i];
+        sum_sq += v * v;
+    }
+    __shared__ float smem[256];
+    smem[tid] = sum_sq;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) smem[tid] += smem[tid + s];
+        __syncthreads();
+    }
+    float inv_rms = rsqrtf(smem[0] / (float)group_size + eps);
+    for (int i = tid; i < group_size; i += blockDim.x) {
+        out_row[i] = x_row[i] * inv_rms * w_grp[i];
+    }
+}
+
+extern "C" __global__ void grim_hc_inject_f32(
+    const float* __restrict__ prev_residual,
+    const float* __restrict__ inject_proj,
+    const float* __restrict__ branch,
+    float* __restrict__ out,
+    int seq_len,
+    int hc_count,
+    int hidden_size)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int wide = hc_count * hidden_size;
+    int total = seq_len * wide;
+    if (idx >= total) return;
+    int t = idx / wide;
+    int rem = idx - t * wide;
+    int c = rem / hidden_size;
+    int d = rem - c * hidden_size;
+    float s = inject_proj[t * hc_count + c] / (float)hc_count;
+    float w = 2.0f / (1.0f + expf(-s));
+    out[idx] = prev_residual[idx] + w * branch[t * hidden_size + d];
+}
+
 extern "C" __global__ void grim_gdn_chunk64_prep_cumsum(
     const float* __restrict__ alpha_seq,
     const float* __restrict__ beta_seq,

@@ -11757,6 +11757,112 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot8_w4a4_gemv_rows_r2(
     }
 }
 
+// Bake-off prototypes (2026-12-13, quest Q9): the R=2 kernel above generalized
+// to any row count. The B words for the group are loaded ONCE, then each row
+// loads only its own A words and runs the dots against the shared B registers.
+// Same math and accumulation order as rows_r2 per row, so r4/r8 outputs must
+// agree with the shipped kernels to f32 association noise.
+#define GRIM_W4A4_ROWS_KERNEL(NAME, R) \
+extern "C" __global__ void __launch_bounds__(128) NAME( \
+    const unsigned int* __restrict__ A_codes, \
+    const float* __restrict__ A_scales, \
+    const int* __restrict__ A_sums, \
+    const unsigned int* __restrict__ B_qweight, \
+    const unsigned short* __restrict__ B_scales, \
+    const unsigned char* __restrict__ B_zeros, \
+    float* __restrict__ C, int M, int N, int K) \
+{ \
+    const int wave     = threadIdx.x >> 5; \
+    const int lane     = threadIdx.x & 31; \
+    const int col_base = blockIdx.x * 16 + wave * 4; \
+    const int row_base = blockIdx.y * (R); \
+    if (row_base >= M || col_base >= N) return; \
+    const int n_groups = K / 128; \
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base); \
+    const int words_per_col = K / 8; \
+    const unsigned int* b_cols[4]; \
+    const unsigned short* b_scales_col[4]; \
+    const unsigned char* b_zeros_col[4]; \
+    _Pragma("unroll") \
+    for (int j = 0; j < 4; j++) { \
+        int col = col_base + ((j < active_cols) ? j : 0); \
+        b_cols[j] = B_qweight + (long long)col * words_per_col; \
+        b_scales_col[j] = B_scales + (long long)col * n_groups; \
+        b_zeros_col[j] = B_zeros + (long long)col * n_groups; \
+    } \
+    float facc[R][4]; \
+    _Pragma("unroll") \
+    for (int r = 0; r < (R); ++r) \
+        _Pragma("unroll") \
+        for (int j = 0; j < 4; ++j) facc[r][j] = 0.0f; \
+    for (int g = lane; g < n_groups; g += 128) { \
+        _Pragma("unroll") \
+        for (int u = 0; u < 4; u++) { \
+            const int gu = g + u * 32; \
+            if (gu >= n_groups) break; \
+            unsigned short b_sc_raw[4]; \
+            unsigned char b_zr_raw[4]; \
+            uint2 bv[4][8]; \
+            _Pragma("unroll") \
+            for (int j = 0; j < 4; j++) { \
+                b_sc_raw[j] = b_scales_col[j][gu]; \
+                b_zr_raw[j] = b_zeros_col[j][gu]; \
+                const uint2* b_v2 = (const uint2*)(b_cols[j] + gu * 16); \
+                _Pragma("unroll") \
+                for (int v = 0; v < 8; v++) bv[j][v] = b_v2[v]; \
+            } \
+            _Pragma("unroll") \
+            for (int r = 0; r < (R); ++r) { \
+                const int row = row_base + r; \
+                if (row >= M) continue; \
+                const float d_a = A_scales[(long long)row * n_groups + gu]; \
+                const int sum_qa = A_sums[(long long)row * n_groups + gu]; \
+                const uint4* a_v4 = (const uint4*)(A_codes \
+                    + (long long)row * n_groups * 16 + gu * 16); \
+                const uint4 av0 = a_v4[0], av1 = a_v4[1]; \
+                const uint4 av2 = a_v4[2], av3 = a_v4[3]; \
+                const unsigned int aw[16] = { \
+                    av0.x, av0.y, av0.z, av0.w, av1.x, av1.y, av1.z, av1.w, \
+                    av2.x, av2.y, av2.z, av2.w, av3.x, av3.y, av3.z, av3.w \
+                }; \
+                _Pragma("unroll") \
+                for (int j = 0; j < 4; j++) { \
+                    if (j >= active_cols) break; \
+                    const float d_b = grim_bf16_to_float(b_sc_raw[j]); \
+                    const int z_b = (int)b_zr_raw[j]; \
+                    int iacc = 0; \
+                    _Pragma("unroll") \
+                    for (int v = 0; v < 8; v++) { \
+                        iacc = grim_w4a4_dot8(aw[v * 2 + 0], bv[j][v].x, iacc); \
+                        iacc = grim_w4a4_dot8(aw[v * 2 + 1], bv[j][v].y, iacc); \
+                    } \
+                    facc[r][j] += d_a * d_b * (float)(iacc - z_b * sum_qa); \
+                } \
+            } \
+        } \
+    } \
+    _Pragma("unroll") \
+    for (int r = 0; r < (R); ++r) { \
+        _Pragma("unroll") \
+        for (int j = 0; j < 4; j++) { \
+            _Pragma("unroll") \
+            for (int off = 16; off > 0; off >>= 1) facc[r][j] += __shfl_xor(facc[r][j], off); \
+        } \
+    } \
+    if (lane == 0) { \
+        _Pragma("unroll") \
+        for (int r = 0; r < (R); ++r) { \
+            const int row = row_base + r; \
+            if (row >= M) continue; \
+            _Pragma("unroll") \
+            for (int j = 0; j < active_cols; j++) \
+                C[(long long)row * N + col_base + j] = facc[r][j]; \
+        } \
+    } \
+}
+GRIM_W4A4_ROWS_KERNEL(grim_dot8_w4a4_gemv_rows_r4, 4)
+GRIM_W4A4_ROWS_KERNEL(grim_dot8_w4a4_gemv_rows_r8, 8)
+
 #endif // RDNA2 (udot8 decomposition) or gfx12 (native sudot8)
 
 // Harness probes for the true-cold W4A4 A/B (corvid_w4a4_true_cold_ab):
@@ -14970,6 +15076,226 @@ GRIM_ROWS_HV_KERNEL(grim_dot4_iq4xs_q81_gemv_rows_hv2, 2)
 GRIM_ROWS_HV_KERNEL(grim_dot4_iq4xs_q81_gemv_rows_hv4, 4)
 GRIM_ROWS_HV_KERNEL(grim_dot4_iq4xs_q81_gemv_rows_hv8, 8)
 #undef GRIM_ROWS_HV_KERNEL
+
+// Quest Q11 (2026-12-13): the same hv row-sharing structure for IQ4_NL. Only
+// the B decode differs - IQ4_NL is 18 B per 32 weights with ONE f16 scale per
+// block (no per-sub 6-bit scale), and shares the IQ4 codebook helper. Lane
+// `sub` still owns one 32-weight block and `slot` strides 256-weight
+// super-blocks, so the A-side and reduction are identical to the IQ4_XS form.
+#define GRIM_ROWS_HV_IQ4NL_KERNEL(FNAME, R)                                    \
+extern "C" __global__ void __launch_bounds__(128)                               \
+FNAME(                                                                         \
+    const unsigned char* __restrict__ A_q81,                                    \
+    const unsigned char* __restrict__ B_iq4nl,                                  \
+    float* __restrict__ C, int M, int N, int K)                                 \
+{                                                                              \
+    const int wave = threadIdx.x >> 5;                                          \
+    const int lane = threadIdx.x & 31;                                          \
+    const int col_base = blockIdx.x * 16 + wave * 4;                            \
+    const int row_base = blockIdx.y * R;                                        \
+    if (col_base >= N || row_base >= M) return;                                 \
+    const int sub  = lane & 7;                                                  \
+    const int slot = lane >> 3;                                                 \
+    const int n_sb = K / 256;                                                   \
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);           \
+    const long long col_stride = (long long)n_sb * 144;                         \
+    const unsigned char* b0 = B_iq4nl + (long long)col_base * col_stride;       \
+    float facc[R][4];                                                          \
+    _Pragma("unroll")                                                          \
+    for (int r = 0; r < R; r++)                                                \
+        _Pragma("unroll")                                                      \
+        for (int j = 0; j < 4; j++) facc[r][j] = 0.0f;                         \
+    for (int sb = slot; sb < n_sb; sb += 4) {                                  \
+        float dl_col[4];                                                       \
+        int kv_lo[4][4];                                                       \
+        int kv_hi[4][4];                                                       \
+        _Pragma("unroll")                                                      \
+        for (int j = 0; j < 4; j++) {                                          \
+            if (j < active_cols) {                                             \
+                const unsigned char* b_blk = b0 + j * col_stride              \
+                    + (long long)sb * 144 + sub * 18;                          \
+                dl_col[j] = fp16_to_float_device(                              \
+                    *(const unsigned short*)b_blk);                           \
+                const grim_u128_a2 qv = *(const grim_u128_a2*)(b_blk + 2);    \
+                const unsigned qw[4] = {qv.x, qv.y, qv.z, qv.w};              \
+                _Pragma("unroll")                                              \
+                for (int w = 0; w < 4; w++) {                                  \
+                    kv_lo[j][w] = grim_kv4_iq4xs_valu_fast(qw[w]);             \
+                    kv_hi[j][w] = grim_kv4_iq4xs_valu_fast(qw[w] >> 4);        \
+                }                                                              \
+            } else {                                                          \
+                dl_col[j] = 0.0f;                                             \
+                _Pragma("unroll")                                              \
+                for (int w = 0; w < 4; w++) { kv_lo[j][w] = 0; kv_hi[j][w] = 0; } \
+            }                                                                  \
+        }                                                                      \
+        _Pragma("unroll")                                                      \
+        for (int r = 0; r < R; r++) {                                           \
+            const int row = row_base + r;                                      \
+            if (row < M) {                                                     \
+                const unsigned char* a_row = A_q81                            \
+                    + (long long)row * (K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES; \
+                const unsigned char* a_blk = a_row                           \
+                    + (sb * 8 + sub) * GRIM_Q8_1_BYTES;                         \
+                const float d_a = fp16_to_float_device(                        \
+                    ((const unsigned short*)a_blk)[0]);                        \
+                int a4[8];                                                     \
+                __builtin_memcpy(a4, a_blk + 4, 32);                           \
+                _Pragma("unroll")                                              \
+                for (int j = 0; j < 4; j++) {                                  \
+                    int pos = 0;                                               \
+                    _Pragma("unroll")                                          \
+                    for (int w = 0; w < 4; w++) {                              \
+                        pos = grim_sdot4(a4[w], kv_lo[j][w], pos);             \
+                        pos = grim_sdot4(a4[w + 4], kv_hi[j][w], pos);         \
+                    }                                                          \
+                    facc[r][j] += dl_col[j] * d_a * (float)pos;                \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    _Pragma("unroll")                                                          \
+    for (int r = 0; r < R; r++) {                                               \
+        _Pragma("unroll")                                                      \
+        for (int j = 0; j < 4; j++) {                                          \
+            _Pragma("unroll")                                                  \
+            for (int off = 16; off > 0; off >>= 1)                             \
+                facc[r][j] += __shfl_xor(facc[r][j], off);                     \
+        }                                                                      \
+    }                                                                          \
+    if (lane == 0) {                                                           \
+        _Pragma("unroll")                                                      \
+        for (int r = 0; r < R; r++) {                                           \
+            const int row = row_base + r;                                      \
+            _Pragma("unroll")                                                  \
+            for (int j = 0; j < 4; j++)                                        \
+                if (j < active_cols && row < M)                                \
+                    C[(long long)row * N + col_base + j] = facc[r][j];         \
+        }                                                                      \
+    }                                                                          \
+}
+GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv2, 2)
+GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv4, 4)
+GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv8, 8)
+#undef GRIM_ROWS_HV_IQ4NL_KERNEL
+
+// Quest Q11 (2026-12-13): the hv row-sharing structure for Q4_K. Lane `sub`
+// owns one 32-weight sub-block (16 B of qs, low nibble for even sub, high for
+// odd), and each sub-block has its own 6-bit scale and min, so the epilogue is
+// facc += d_a * (d*sc*pos - dmin*min*sum_a) with sum_a the Q8_1 block sum.
+#define GRIM_ROWS_HV_Q4K_KERNEL(FNAME, R)                                       \
+extern "C" __global__ void __launch_bounds__(128)                               \
+FNAME(                                                                         \
+    const unsigned char* __restrict__ A_q81,                                    \
+    const unsigned char* __restrict__ B_q4k,                                    \
+    float* __restrict__ C, int M, int N, int K)                                 \
+{                                                                              \
+    const int wave = threadIdx.x >> 5;                                          \
+    const int lane = threadIdx.x & 31;                                          \
+    const int col_base = blockIdx.x * 16 + wave * 4;                            \
+    const int row_base = blockIdx.y * R;                                        \
+    if (col_base >= N || row_base >= M) return;                                 \
+    const int sub  = lane & 7;                                                  \
+    const int slot = lane >> 3;                                                 \
+    const int n_sb = K / 256;                                                   \
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);           \
+    const long long col_stride = (long long)n_sb * 144;                         \
+    const unsigned char* b0 = B_q4k + (long long)col_base * col_stride;         \
+    float facc[R][4];                                                          \
+    _Pragma("unroll")                                                          \
+    for (int r = 0; r < R; r++)                                                \
+        _Pragma("unroll")                                                      \
+        for (int j = 0; j < 4; j++) facc[r][j] = 0.0f;                         \
+    for (int sb = slot; sb < n_sb; sb += 4) {                                  \
+        float ds_col[4];                                                       \
+        float dm_col[4];                                                       \
+        int kw[4][8];                                                          \
+        _Pragma("unroll")                                                      \
+        for (int j = 0; j < 4; j++) {                                          \
+            if (j < active_cols) {                                             \
+                const unsigned char* b_sb = b0 + j * col_stride               \
+                    + (long long)sb * 144;                                     \
+                const float d = fp16_to_float_device(                          \
+                    *(const unsigned short*)(b_sb));                           \
+                const float dmin = fp16_to_float_device(                       \
+                    *(const unsigned short*)(b_sb + 2));                       \
+                const unsigned char* scales = b_sb + 4;                        \
+                int sc, mn;                                                    \
+                if (sub < 4) {                                                 \
+                    sc = scales[sub] & 63;                                     \
+                    mn = scales[sub + 4] & 63;                                 \
+                } else {                                                       \
+                    sc = (scales[sub + 4] & 0x0F) | ((scales[sub - 4] >> 6) << 4); \
+                    mn = (scales[sub + 4] >> 4) | ((scales[sub] >> 6) << 4);    \
+                }                                                              \
+                ds_col[j] = d * (float)sc;                                     \
+                dm_col[j] = dmin * (float)mn;                                   \
+                const unsigned int* qs = (const unsigned int*)(b_sb + 16 + (sub / 2) * 32); \
+                _Pragma("unroll")                                              \
+                for (int w = 0; w < 8; w++) {                                   \
+                    const unsigned int qword = qs[w];                          \
+                    kw[j][w] = (sub & 1) ? (int)((qword >> 4) & 0x0F0F0F0Fu)   \
+                                        : (int)(qword & 0x0F0F0F0Fu);          \
+                }                                                              \
+            } else {                                                           \
+                ds_col[j] = 0.0f;                                              \
+                dm_col[j] = 0.0f;                                              \
+                _Pragma("unroll")                                              \
+                for (int w = 0; w < 8; w++) kw[j][w] = 0;                       \
+            }                                                                  \
+        }                                                                      \
+        _Pragma("unroll")                                                      \
+        for (int r = 0; r < R; r++) {                                           \
+            const int row = row_base + r;                                      \
+            if (row < M) {                                                     \
+                const unsigned char* a_row = A_q81                            \
+                    + (long long)row * (K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES; \
+                const unsigned char* a_blk = a_row                           \
+                    + (sb * 8 + sub) * GRIM_Q8_1_BYTES;                         \
+                const float d_a = fp16_to_float_device(                        \
+                    ((const unsigned short*)a_blk)[0]);                        \
+                int a4[8];                                                     \
+                __builtin_memcpy(a4, a_blk + 4, 32);                           \
+                int sum_i = 0;                                                 \
+                _Pragma("unroll") for (int w = 0; w < 8; w++)                   \
+                    _Pragma("unroll") for (int t = 0; t < 4; t++)               \
+                        sum_i += (int)(signed char)((a4[w] >> (8 * t)) & 0xFF); \
+                const float sum_a = (float)sum_i;                               \
+                _Pragma("unroll")                                              \
+                for (int j = 0; j < 4; j++) {                                  \
+                    int pos = 0;                                               \
+                    _Pragma("unroll")                                          \
+                    for (int w = 0; w < 8; w++) pos = grim_sdot4(a4[w], kw[j][w], pos); \
+                    facc[r][j] += d_a * (ds_col[j] * (float)pos                  \
+                                        - dm_col[j] * sum_a);                  \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    _Pragma("unroll")                                                          \
+    for (int r = 0; r < R; r++) {                                               \
+        _Pragma("unroll")                                                      \
+        for (int j = 0; j < 4; j++) {                                          \
+            _Pragma("unroll")                                                  \
+            for (int off = 16; off > 0; off >>= 1)                             \
+                facc[r][j] += __shfl_xor(facc[r][j], off);                     \
+        }                                                                      \
+    }                                                                          \
+    if (lane == 0) {                                                           \
+        _Pragma("unroll")                                                      \
+        for (int r = 0; r < R; r++) {                                           \
+            const int row = row_base + r;                                      \
+            _Pragma("unroll")                                                  \
+            for (int j = 0; j < 4; j++)                                        \
+                if (j < active_cols && row < M)                                \
+                    C[(long long)row * N + col_base + j] = facc[r][j];         \
+        }                                                                      \
+    }                                                                          \
+}
+GRIM_ROWS_HV_Q4K_KERNEL(grim_dot4_q4k_q81_gemv_rows_hv2, 2)
+GRIM_ROWS_HV_Q4K_KERNEL(grim_dot4_q4k_q81_gemv_rows_hv4, 4)
+GRIM_ROWS_HV_Q4K_KERNEL(grim_dot4_q4k_q81_gemv_rows_hv8, 8)
+#undef GRIM_ROWS_HV_Q4K_KERNEL
 
 // ============================================================================
 // IQ3 Family dot4 INT8 GEMV (Wave32 sub-block-per-lane)
@@ -19065,5 +19391,540 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3s_q81_gemv_rows_r
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int top_k, int N, int K, int shared_a)
+{
+    __shared__ uint32_t s_grid[512];
+    #pragma unroll
+    for (int i = threadIdx.x; i < 512; i += 32) {
+        s_grid[i] = IQ3S_GRID[i];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= top_k || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_iq3s = (const unsigned char*)B_ptrs[exp];
+
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / 256;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 110;
+    const unsigned char* b0 = B_iq3s + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (sb_valid) {
+            const unsigned char* a_blk = a_row + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float db_col[4];
+        uint2 q_col[4];
+        uint32_t signs_col[4];
+        uint8_t qh_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 110;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* scales = b_sb + 106;
+                const uint8_t sc = scales[sub / 2];
+                const int sc_val = (sub & 1) ? (sc >> 4) : (sc & 0x0Fu);
+                db_col[j] = d * (1.0f + 2.0f * (float)sc_val);
+                const unsigned char* qs = b_sb + 2;
+                q_col[j] = ((const uint2*)(qs + sub * 8))[0];
+                const unsigned char* qh = b_sb + 66;
+                qh_col[j] = qh[sub];
+                const unsigned char* signs = b_sb + 74;
+                signs_col[j] = ((const uint32_t*)(signs + sub * 4))[0];
+            } else {
+                db_col[j] = 0.0f;
+                q_col[j] = make_uint2(0u, 0u);
+                qh_col[j] = 0;
+                signs_col[j] = 0u;
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const uint8_t* q_sub = (const uint8_t*)&q_col[j];
+            const uint32_t signs32 = signs_col[j];
+            const uint32_t qh = qh_col[j];
+            int sumi = 0;
+            #pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const uint32_t idx0 = (uint32_t)q_sub[2 * l + 0] | (((qh >> (2 * l)) & 1u) << 8);
+                const uint32_t idx1 = (uint32_t)q_sub[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8);
+                const uint32_t g0 = s_grid[idx0];
+                const uint32_t g1 = s_grid[idx1];
+                const uint32_t s = (signs32 >> (8 * l)) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi = grim_sdot4(a4[2 * l + 0], grid_l, sumi);
+                sumi = grim_sdot4(a4[2 * l + 1], grid_h, sumi);
+            }
+            facc[j] += db_col[j] * d_a * (float)sumi;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3xxs_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int top_k, int N, int K, int shared_a)
+{
+    __shared__ uint32_t s_grid[256];
+    #pragma unroll
+    for (int i = threadIdx.x; i < 256; i += 32) {
+        s_grid[i] = IQ3XXS_GRID[i];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= top_k || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_iq3xxs = (const unsigned char*)B_ptrs[exp];
+
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / 256;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 98;
+    const unsigned char* b0 = B_iq3xxs + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (sb_valid) {
+            const unsigned char* a_blk = a_row + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float db_col[4];
+        uint2 q_col[4];
+        uint32_t aux_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 98;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* ss = b_sb + 66;
+                const uint32_t aux = ((const uint32_t*)ss)[sub];
+                db_col[j] = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                aux_col[j] = aux;
+                const unsigned char* qs = b_sb + 2;
+                q_col[j] = ((const uint2*)(qs + sub * 8))[0];
+            } else {
+                db_col[j] = 0.0f;
+                aux_col[j] = 0u;
+                q_col[j] = make_uint2(0u, 0u);
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const uint8_t* q_sub = (const uint8_t*)&q_col[j];
+            const uint32_t aux = aux_col[j];
+            int sumi = 0;
+            #pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const uint32_t g0 = s_grid[q_sub[2 * l + 0]];
+                const uint32_t g1 = s_grid[q_sub[2 * l + 1]];
+                const uint32_t s = grim_unpack_ksigns((uint8_t)(aux >> (7 * l))) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi = grim_sdot4(a4[2 * l + 0], grid_l, sumi);
+                sumi = grim_sdot4(a4[2 * l + 1], grid_h, sumi);
+            }
+            facc[j] += db_col[j] * d_a * (float)sumi;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2s_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int top_k, int N, int K, int shared_a)
+{
+    __shared__ unsigned long long s_grid[1024];
+    const int lane = threadIdx.x;
+    for (int i = lane; i < 1024; i += 32) {
+        s_grid[i] = IQ2S_GRID[i];
+    }
+    __syncthreads();
+
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= top_k || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_iq2s = (const unsigned char*)B_ptrs[exp];
+
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / 256;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 82;
+    const unsigned char* b0 = B_iq2s + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (sb_valid) {
+            const unsigned char* a_blk = a_row + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float db0_col[4], db1_col[4];
+        uint32_t qs_col[4];
+        uint32_t signs_col[4];
+        uint32_t qh_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 82;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* scales = b_sb + 74;
+                const uint8_t sc = scales[sub];
+                db0_col[j] = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f;
+                db1_col[j] = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+                const unsigned char* qs = b_sb + 2;
+                qs_col[j] = ((const uint32_t*)(qs + sub * 4))[0];
+                const unsigned char* signs = b_sb + 34;
+                signs_col[j] = ((const uint32_t*)(signs + sub * 4))[0];
+                const unsigned char* qh = b_sb + 66;
+                qh_col[j] = (uint32_t)qh[sub];
+            } else {
+                db0_col[j] = 0.0f;
+                db1_col[j] = 0.0f;
+                qs_col[j] = 0u;
+                signs_col[j] = 0u;
+                qh_col[j] = 0u;
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const uint8_t* qs_bytes = (const uint8_t*)&qs_col[j];
+            const uint8_t* s_bytes  = (const uint8_t*)&signs_col[j];
+            const uint32_t qh_val   = qh_col[j];
+            int sumi_lo = 0;
+            #pragma unroll
+            for (int l = 0; l < 2; l++) {
+                const int grid_idx = (int)qs_bytes[l] | (((int)(qh_val << (8 - 2 * l))) & 0x300);
+                const unsigned long long gv = s_grid[grid_idx];
+                const uint32_t g0 = (uint32_t)gv;
+                const uint32_t g1 = (uint32_t)(gv >> 32);
+                const uint32_t s = (uint32_t)s_bytes[l];
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi_lo = grim_sdot4(a4[2 * l + 0], grid_l, sumi_lo);
+                sumi_lo = grim_sdot4(a4[2 * l + 1], grid_h, sumi_lo);
+            }
+            int sumi_hi = 0;
+            #pragma unroll
+            for (int l = 2; l < 4; l++) {
+                const int grid_idx = (int)qs_bytes[l] | (((int)(qh_val << (8 - 2 * l))) & 0x300);
+                const unsigned long long gv = s_grid[grid_idx];
+                const uint32_t g0 = (uint32_t)gv;
+                const uint32_t g1 = (uint32_t)(gv >> 32);
+                const uint32_t s = (uint32_t)s_bytes[l];
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi_hi = grim_sdot4(a4[2 * l + 0], grid_l, sumi_hi);
+                sumi_hi = grim_sdot4(a4[2 * l + 1], grid_h, sumi_hi);
+            }
+            facc[j] += (db0_col[j] * (float)sumi_lo + db1_col[j] * (float)sumi_hi) * d_a;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2xs_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int top_k, int N, int K, int shared_a)
+{
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= top_k || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_iq2xs = (const unsigned char*)B_ptrs[exp];
+
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / 256;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 74;
+    const unsigned char* b0 = B_iq2xs + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (sb_valid) {
+            const unsigned char* a_blk = a_row + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float db0_col[4], db1_col[4];
+        uint4 raw_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 74;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* scales = b_sb + 66;
+                const uint8_t sc = scales[sub];
+                db0_col[j] = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f;
+                db1_col[j] = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+                const unsigned char* qs = b_sb + 2;
+                raw_col[j] = ((const uint4*)(qs + sub * 8))[0];
+            } else {
+                db0_col[j] = 0.0f;
+                db1_col[j] = 0.0f;
+                raw_col[j] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const uint16_t* q16 = (const uint16_t*)&raw_col[j];
+            int sumi_lo = 0;
+            #pragma unroll
+            for (int l = 0; l < 2; l++) {
+                const uint16_t q_val = q16[l];
+                const unsigned long long gv = IQ2XS_GRID[q_val & 511u];
+                const uint32_t g0 = (uint32_t)gv;
+                const uint32_t g1 = (uint32_t)(gv >> 32);
+                const uint32_t s = grim_unpack_ksigns((uint8_t)(q_val >> 9)) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi_lo = grim_sdot4(a4[2 * l + 0], grid_l, sumi_lo);
+                sumi_lo = grim_sdot4(a4[2 * l + 1], grid_h, sumi_lo);
+            }
+            int sumi_hi = 0;
+            #pragma unroll
+            for (int l = 2; l < 4; l++) {
+                const uint16_t q_val = q16[l];
+                const unsigned long long gv = IQ2XS_GRID[q_val & 511u];
+                const uint32_t g0 = (uint32_t)gv;
+                const uint32_t g1 = (uint32_t)(gv >> 32);
+                const uint32_t s = grim_unpack_ksigns((uint8_t)(q_val >> 9)) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi_hi = grim_sdot4(a4[2 * l + 0], grid_l, sumi_hi);
+                sumi_hi = grim_sdot4(a4[2 * l + 1], grid_h, sumi_hi);
+            }
+            facc[j] += (db0_col[j] * (float)sumi_lo + db1_col[j] * (float)sumi_hi) * d_a;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2xxs_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int top_k, int N, int K, int shared_a)
+{
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= top_k || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_iq2xxs = (const unsigned char*)B_ptrs[exp];
+
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / 256;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 80;
+    const unsigned char* b0 = B_iq2xxs + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (sb_valid) {
+            const unsigned char* a_blk = a_row + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float db_col[4];
+        uint4 raw_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 80;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* qs = b_sb + 16;
+                raw_col[j] = ((const uint4*)(qs + sub * 8))[0];
+                const uint32_t aux32 = raw_col[j].y;
+                db_col[j] = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
+            } else {
+                db_col[j] = 0.0f;
+                raw_col[j] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const uint32_t aux8_u32 = raw_col[j].x;
+            const uint32_t aux32    = raw_col[j].y;
+            const uint8_t* aux8     = (const uint8_t*)&aux8_u32;
+            int sumi = 0;
+            #pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const unsigned long long gv = IQ2XXS_GRID[aux8[l]];
+                const uint32_t g0 = (uint32_t)gv;
+                const uint32_t g1 = (uint32_t)(gv >> 32);
+                const uint32_t s = grim_unpack_ksigns((uint8_t)((aux32 >> (7 * l)) & 127)) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                sumi = grim_sdot4(a4[2 * l + 0], grid_l, sumi);
+                sumi = grim_sdot4(a4[2 * l + 1], grid_h, sumi);
+            }
+            facc[j] += db_col[j] * d_a * (float)sumi;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
+extern "C" __global__ void grim_dot4_moe_rows_reduce_w_f32(
+    const float* __restrict__ rows,
+    const float* __restrict__ wts,
+    float* __restrict__ out,
+    int hidden,
+    int nrows,
+    float scale)
+{
+    const int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= hidden) return;
+    float acc = 0.0f;
+    for (int r = 0; r < nrows; ++r) {
+        acc += wts[r] * rows[(long long)r * hidden + h];
+    }
+    out[h] = acc * scale;
 }
 "#;

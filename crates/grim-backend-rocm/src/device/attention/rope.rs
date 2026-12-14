@@ -100,16 +100,80 @@ impl RocmDevice {
             ));
         }
 
-        // Build the YaRN-ramp-corrected inv_freq[] on the host — O(rotary_half) work,
-        // negligible vs kernel launch overhead. This avoids storing per-layer buffers.
-        // The ramp/mscale math lives in `yarn_inv_freq_and_mscale` so the
-        // graph's capture-safe launcher cannot drift from it.
-        let (inv_freq, mscale) = Self::yarn_inv_freq_and_mscale(cfg);
+        // Cache YaRN inv_freq[] per (ordinal, config) so steady-state decode does zero
+        // hipMalloc/hipFreeAsync/sync hipMemcpy per Q/K RoPE call.
+        type FreqKey = (usize, usize, u32, u32, u32, u32, u32);
+        static YARN_FREQ_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<FreqKey, (usize, f32)>>,
+        > = std::sync::OnceLock::new();
+        let (yf, ybf, ybs, yoc) = match cfg.yarn {
+            Some(ref y) => (
+                y.factor.to_bits(),
+                y.beta_fast.to_bits(),
+                y.beta_slow.to_bits(),
+                y.original_max_pos as u32,
+            ),
+            None => (0, 0, 0, 0),
+        };
+        let freq_key: FreqKey = (
+            self.ordinal,
+            rotary_half,
+            cfg.base.to_bits(),
+            yf,
+            ybf,
+            ybs,
+            yoc,
+        );
+        let (mut freq_ptr, mscale) = {
+            let mut cache = YARN_FREQ_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&(ptr, ms)) = cache.get(&freq_key) {
+                (ptr as *mut std::ffi::c_void, ms)
+            } else {
+                let (inv_freq, ms) = Self::yarn_inv_freq_and_mscale(cfg);
+                let ptr = upload_device_buffer(self.ordinal, &inv_freq)?;
+                cache.insert(freq_key, (ptr as usize, ms));
+                (ptr, ms)
+            }
+        };
 
-        // Upload positions and inv_freq to device-resident scratch buffers.
-        // These are temporary allocations freed after the stream synchronises.
-        let mut pos_ptr = upload_device_buffer(self.ordinal, positions)?;
-        let mut freq_ptr = upload_device_buffer(self.ordinal, &inv_freq)?;
+        // Reuse a per-device positions scratch buffer updated async on the active stream.
+        static POS_SCRATCH: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
+        > = std::sync::OnceLock::new();
+        let mut pos_ptr = {
+            let mut cache = POS_SCRATCH
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = cache.entry(self.ordinal).or_insert((0, 0));
+            if entry.1 < positions.len() {
+                if entry.0 != 0 {
+                    unsafe {
+                        let _ = hipFreeAsync(entry.0 as *mut std::ffi::c_void, self.active_stream());
+                    }
+                }
+                let new_cap = positions.len().next_power_of_two().max(64);
+                let mut new_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                crate::check_hip("rope_launch_yarn hipMalloc(pos_scratch)", unsafe {
+                    crate::hipMalloc(&mut new_ptr, new_cap * std::mem::size_of::<u32>())
+                })?;
+                *entry = (new_ptr as usize, new_cap);
+            }
+            let ptr = entry.0 as *mut std::ffi::c_void;
+            crate::check_hip("rope_launch_yarn hipMemcpyAsync(pos)", unsafe {
+                crate::device::handles::hipMemcpyAsync(
+                    ptr,
+                    positions.as_ptr() as *const std::ffi::c_void,
+                    std::mem::size_of_val(positions),
+                    crate::HipMemcpyKind::HostToDevice,
+                    self.active_stream(),
+                )
+            })?;
+            ptr
+        };
 
         let storage =
             RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
@@ -148,20 +212,7 @@ impl RocmDevice {
                 arg(&mut ms_f),
                 arg(&mut inter_i),
             ],
-        );
-
-        // Free scratch device buffers stream-ordered (after the kernel's
-        // reads); graph-capturable and no host stall.
-        unsafe {
-            let free_stream = stream
-                .as_ref()
-                .map(|_| self.active_stream())
-                .unwrap_or(std::ptr::null_mut());
-            let _ = hipFreeAsync(pos_ptr, free_stream);
-            let _ = hipFreeAsync(freq_ptr, free_stream);
-        }
-
-        let stream = stream?;
+        )?;
 
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
