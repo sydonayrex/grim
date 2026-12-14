@@ -366,6 +366,28 @@ unsafe impl Send for RocmDevice {}
 unsafe impl Sync for RocmDevice {}
 
 impl RocmDevice {
+    /// Allocate uninitialized F32 device storage (capture-safe: no hipMemset).
+    pub fn alloc_f32_uninit(&self, shape: &Shape) -> Result<RocmStorage> {
+        RocmStorage::alloc_gpu_with_bytes(
+            shape,
+            dtype_f32(),
+            shape.elem_count().saturating_mul(4),
+            &self.allocator,
+            self.ordinal,
+        )
+    }
+
+    /// Allocate uninitialized U8 device storage (capture-safe: no hipMemset).
+    pub fn alloc_u8_uninit(&self, bytes: usize) -> Result<RocmStorage> {
+        RocmStorage::alloc_gpu_with_bytes(
+            &Shape::from_slice(&[bytes]),
+            grim_tensor::DType::U8,
+            bytes,
+            &self.allocator,
+            self.ordinal,
+        )
+    }
+
     /// Allocate raw device bytes for an engine-owned persistent dispatch ring.
     pub fn alloc_scythe_ring_bytes(&self, bytes: usize) -> Result<RocmStorage> {
         let storage = RocmStorage::alloc_gpu_with_bytes(
