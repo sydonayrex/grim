@@ -450,6 +450,7 @@ pub fn route_and_dispatch_fused_kq_native(
         up_out: Box<dyn grim_tensor::BackendStorage>,
         act_q81: Box<dyn grim_tensor::BackendStorage>,
         part_out: Box<dyn grim_tensor::BackendStorage>,
+        out_buf: std::sync::Arc<dyn grim_tensor::BackendStorage>,
     }
     static DOT4_MOE_SCRATCH: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<(usize, usize, usize, usize), Dot4MoeScratch>>,
@@ -475,6 +476,9 @@ pub fn route_and_dispatch_fused_kq_native(
                 up_out: dev.zeros(&Shape::new(vec![k, fused.inter]), grim_tensor::DType::F32)?,
                 act_q81: dev.zeros(&Shape::new(vec![act_q81_bytes]), u8_dt)?,
                 part_out: dev.zeros(&Shape::new(vec![k, fused.hidden]), grim_tensor::DType::F32)?,
+                out_buf: std::sync::Arc::from(
+                    dev.zeros(&Shape::new(vec![1, fused.hidden]), grim_tensor::DType::F32)?,
+                ),
             })
         }
     };
@@ -504,14 +508,12 @@ pub fn route_and_dispatch_fused_kq_native(
     dev.launch_dot4_moe_grouped(d_fmt, act_q81_r, d_ptrs, exp_rocm, part_r, k, fused.hidden, fused.inter, false)?;
 
     let out_shape = Shape::new(vec![1, fused.hidden]);
-    use grim_tensor::CoreTensorOps;
-    let out_st = dev.zeros(&out_shape, grim_tensor::DType::F32)?;
-    let out_rocm = out_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+    let out_rocm = ms.out_buf.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
         .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: out not RocmStorage".into()))?;
     let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
     dev.launch_dot4_moe_rows_reduce_w(part_r, w_rocm, out_rocm, fused.hidden, k, reduce_scale)?;
     Ok(Tensor::new(
-        std::sync::Arc::from(out_st),
+        std::sync::Arc::clone(&ms.out_buf),
         out_shape,
         grim_tensor::DType::F32,
         grim_tensor::dtype::QuantProvenance::default(),

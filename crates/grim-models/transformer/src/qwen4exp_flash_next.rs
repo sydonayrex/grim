@@ -4002,6 +4002,10 @@ pub struct Qwen38GdnSession {
     pub kv_v: Vec<Vec<f32>>,
     /// Device-resident K/V history arena per full-attention layer on GPU.
     pub dev_kv: Vec<Option<Qwen38DevKvArena>>,
+    /// Number of `seq_len == 1` decode steps completed in this session (step 0 warms pools/caches before graph capture).
+    pub decode_steps_seen: usize,
+    /// Static `[1, hc*hidden]` input/output buffers per captured GDN+MoE layer group (keyed by start layer index).
+    pub grp_io: std::collections::HashMap<usize, (Tensor, Tensor)>,
     /// Last `ngram_size - 1` token ids seen, for PLE hashing across calls
     /// (EOS-initialized; HF keeps the same history in its conv-state slot 2).
     pub ngram_ctx: Vec<u32>,
@@ -5074,7 +5078,132 @@ impl Qwen38FlashNext {
             let mut ngram_hist = gdn_state.ngram_ctx.clone();
             ngram_hist.extend_from_slice(&ids_u32);
             let vram_trace = std::env::var_os("GRIM_VRAM_LAYER_TRACE").is_some();
-            for (i, layer) in self.layers.iter().enumerate() {
+            let use_block_graph = seq_len == 1
+                && wide_stream
+                && matches!(
+                    std::env::var("GRIM_QWEN4_DECODE_GRAPH").as_deref(),
+                    Ok("1" | "true" | "on")
+                )
+                && matches!(
+                    std::env::var("GRIM_QWEN4_FUSED_MOE").as_deref(),
+                    Ok("1" | "true" | "on")
+                );
+            let is_graphable_gdn = |idx: usize| -> Option<usize> {
+                let layer = self.layers.get(idx)?;
+                if !matches!(layer.attn, Qwen38Attention::Linear { .. }) {
+                    return None;
+                }
+                if self.ple_layers.iter().any(|(pid, _)| *pid == idx) {
+                    return None;
+                }
+                let fused = layer.moe_block.fused_kq.as_ref()?;
+                let ord = self.layer_devices.get(idx)?.ordinal()?;
+                if ord != fused.ordinal {
+                    return None;
+                }
+                Some(ord)
+            };
+            let mut i = 0usize;
+            while i < self.layers.len() {
+                // Attempt HIP Graph capture/replay for contiguous GDN+MoE layer groups on the same GPU.
+                if use_block_graph && gdn_state.decode_steps_seen >= 1 {
+                    if let Some(ord) = is_graphable_gdn(i) {
+                        let mut j = i + 1;
+                        while j < self.layers.len() && is_graphable_gdn(j) == Some(ord) {
+                            j += 1;
+                        }
+                        if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                            let target_dev = Device::Rocm(ord);
+                            if h.device() != &target_dev {
+                                h = grim_nn::modules::move_to_device(&h, &target_dev)?;
+                            }
+                            let key = format!("qwen4_gdn_grp_{i}_{j}_dev{ord}");
+                            let (in_buf, out_buf) = match gdn_state.grp_io.entry(i) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    use grim_tensor::CoreTensorOps;
+                                    let s_in = rocm.zeros(h.shape(), grim_tensor::DType::F32)?;
+                                    let s_out = rocm.zeros(h.shape(), grim_tensor::DType::F32)?;
+                                    let pair = (
+                                        Tensor::new(
+                                            std::sync::Arc::from(s_in),
+                                            h.shape().clone(),
+                                            grim_tensor::DType::F32,
+                                            grim_tensor::dtype::QuantProvenance::default(),
+                                            target_dev.clone(),
+                                        ),
+                                        Tensor::new(
+                                            std::sync::Arc::from(s_out),
+                                            h.shape().clone(),
+                                            grim_tensor::DType::F32,
+                                            grim_tensor::dtype::QuantProvenance::default(),
+                                            target_dev.clone(),
+                                        ),
+                                    );
+                                    e.insert(pair.clone());
+                                    pair
+                                }
+                            };
+                            let h_r = h.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            let in_r = in_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            let out_r = out_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            if let (Some(h_r), Some(in_r), Some(out_r)) = (h_r, in_r, out_r) {
+                                let bytes = h.shape().elem_count() * std::mem::size_of::<f32>();
+                                rocm.launch_memcpy_d2d(in_r, h_r, 0, bytes)?;
+                                if !rocm.has_captured_graph(&key) {
+                                    if rocm.begin_graph_capture_force(&key).is_ok() {
+                                        let mut cur = in_buf.clone();
+                                        let mut cap_ok = true;
+                                        for k in i..j {
+                                            let cache = gdn_state.caches.get_mut(k).expect("cache");
+                                            let dev_cache = gdn_state.device_caches.get_mut(k);
+                                            let keys = gdn_state.qsa_keys.get_mut(k).expect("qsa_keys");
+                                            let kv_k = gdn_state.kv_k.get_mut(k).expect("kv_k");
+                                            let kv_v = gdn_state.kv_v.get_mut(k).expect("kv_v");
+                                            let dev_kv = gdn_state.dev_kv.get_mut(k);
+                                            match self.layers[k].forward_with_dev_gdn(
+                                                &cur,
+                                                &pos_u32,
+                                                pos3.as_deref(),
+                                                &self.cfg,
+                                                cache,
+                                                dev_cache,
+                                                Some(&mut gdn_state.decode_graph),
+                                                keys,
+                                                kv_k,
+                                                kv_v,
+                                                dev_kv,
+                                            ) {
+                                                Ok(next_h) => cur = next_h,
+                                                Err(e) => {
+                                                    eprintln!("[qwen4-graph] capture failed at layer {k}: {e}");
+                                                    cap_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if cap_ok {
+                                            if let Some(cur_r) = cur.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                                                let _ = rocm.launch_memcpy_d2d(out_r, cur_r, 0, bytes);
+                                            }
+                                        }
+                                        if let Err(e) = rocm.end_graph_capture_force(&key) {
+                                            eprintln!("[qwen4-graph] end_capture({key}) failed: {e}");
+                                        }
+                                    }
+                                }
+                                if rocm.has_captured_graph(&key)
+                                    && rocm.replay_graph_force(&key).unwrap_or(false)
+                                {
+                                    h = out_buf;
+                                    i = j;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                let layer = &self.layers[i];
                 if let Some(target_dev) = self.layer_devices.get(i) {
                     if h.device() != target_dev {
                         h = grim_nn::modules::move_to_device(&h, target_dev)?;
@@ -5120,6 +5249,10 @@ impl Qwen38FlashNext {
                     kv_v,
                     dev_kv,
                 )?;
+                i += 1;
+            }
+            if seq_len == 1 {
+                gdn_state.decode_steps_seen += 1;
             }
             gdn_state.ngram_ctx =
                 ngram_hist[ngram_hist.len().saturating_sub(n_prev)..].to_vec();
