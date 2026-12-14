@@ -43,7 +43,9 @@
   cargo test -p grim-backend-rocm --lib kernel_time_tests -- --nocapture
   flock /tmp/grim-gpu.lock env GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --lib d1_gpu_non_serializing_timing_accuracy_leak_and_capture -- --nocapture
   ```
-- **Result**: `serialized=5371us async=5295us diff=1.42%` (<= 5%), 0 leaked events across 1,000 launches, 0 events recorded while `is_capturing()`.
+- **Result**:
+  - Accuracy/leak/capture GPU gate: `serialized=5371us async=5295us diff=1.42%` (<= 5%), 0 leaked events across 1,000 launches, 0 events recorded while `is_capturing()`.
+  - Idle-GPU warm wall-time (`Qwen3.5-9B-Q4_K_M`, 64 tok): `OFF = 5258 ms`, `ON = 6207 ms` (includes model load, prefill, 64-tok decode, and report print).
 
 ### Lane B (B1)
 - **Commands**:
@@ -51,6 +53,9 @@
   flock /tmp/grim-gpu.lock env GRIM_B1_GPU=0 cargo test -p grim-backend-rocm --features rocm --test b1_q4k_arm_ladder -- --nocapture --test-threads=1
   flock /tmp/grim-gpu.lock env GRIM_B1_GPU=1 cargo test -p grim-backend-rocm --features rocm --test b1_q4k_arm_ladder -- --nocapture --test-threads=1
   ```
+- **Post-merge Integration re-run (idle GPU)**:
+  - **RX 9070 XT (`gfx1201`)**: `m=1` `sub_v3` `88.7 µs` vs `4row_u4` `105.0 µs` (**+15.5%**) at `14336x4096`; 3/3 PASS.
+  - **RX 9060 XT (`gfx1200`)**: `m=1` `sub_v3` `101.6 µs` vs `4row_u4` `121.1 µs` (**+16.1%**) at `14336x4096` (`+20.9%` at `4096x4096`); 3/3 PASS.
 - **Full tables**: See [b1_q4k_baseline_2026-12-13.md](file:///drive/bigfast/grim/docs/benchmarks/b1_q4k_baseline_2026-12-13.md).
 
 ### Lane A (A1a + A1b + A2)
@@ -60,8 +65,14 @@
   cargo test -p grim-engine --lib enqueue_request_with_sampling_derives_greedy_from_temperature
   cargo test -p grim-cli --bin grim-cli a1a_ -- --nocapture
   cargo test --release -p grim-speculative --test point_mass_verify
+  cargo test --release -p grim-speculative --test tree_verify_exactness
   cargo test -p grim-speculative --lib
   flock /tmp/grim-gpu.lock env GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test gdn_commit_parity -- --test-threads=1
   flock /tmp/grim-gpu.lock env GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test conv_commit_parity -- --test-threads=1
   ```
-- **A2 Soak**: Qwen3.5-27B-MTP-Q4_K_M (`GRIM_KV_ARENA=k8v4`, `GRIM_PLANE_M3_EXPERIMENT=1`), 8-run reference slice (`GRIM_MTP=off`): **8/8 PASS** at `m = 3, 4, 5, 6, 7, 8` (0 divergences, 0 near-ties, 0 hard).
+- **Integration Soaks (`Qwen3.5-27B-MTP-Q4_K_M`, `GRIM_KV_ARENA=k8v4`, idle GPU)**:
+  - **Greedy parity soak (default `m=2`)**: `runs=4 divergences=0 near_tie=0 hard=0` — **PASS**.
+  - **Sampled soak (`GRIM_MTP_SAMPLED=1`, `temp=0.7`, `seed=42`)**: **PASS** (`decode-graph: active`).
+  - **A2 `N=3` 16-run soak (`GRIM_PLANE_M3_EXPERIMENT=1`, `GRIM_MTP_DEPTH=2`)**: `runs=16 divergences=0 near_tie=0 hard=0` — **PASS (16/16)** (plus 8/8 PASS at `m = 3..8`).
+  - **Qwen4 e2e smoke**: N/A — no Qwen4 GGUF checkpoint present in `/home/nelson/.grim/models/`.
+  - **Pre-existing unrelated unit test failures in `grim-backend-rocm --lib`**: 2/638 (`wmma_routing::block_size_tests::tiled_quant_block_sizes_match_llama_cpp` on `iq2xxs` and `jit_cache::tests::hsaco_kernel_cache_insert_and_get`); `grim-models-transformer --lib` 373/373 PASS.

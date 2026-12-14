@@ -74,3 +74,42 @@ fn non_prefix_commit_is_refused_and_rolled_back() {
     hooks::tree::commit_tree(&mut session, &t, &ok).unwrap();
     assert_eq!(session.kv_mut().unwrap().len(), 3);
 }
+
+#[test]
+fn a1b_tree_point_mass_marginal_exact_200k() {
+    use grim_speculative::draft_tree::verify_tree_stochastic_point_mass;
+
+    let tree = DraftTree {
+        nodes: vec![DraftTreeNode {
+            token: 1,
+            parent: None,
+            depth: 0,
+            log_mass: 0.0,
+        }],
+    };
+    let target_logits = vec![1.2f32, 0.7, -0.3, -1.1];
+    let vocab = target_logits.len();
+    let max_l = target_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f64> = target_logits.iter().map(|&x| ((x - max_l) as f64).exp()).collect();
+    let sum: f64 = exps.iter().sum();
+    let p_true: Vec<f64> = exps.iter().map(|&e| e / sum).collect();
+
+    let n_draws = 200_000usize;
+    let mut counts = vec![0usize; vocab];
+    let mut rng = SimpleRng::new(20261213);
+    for _ in 0..n_draws {
+        let u0 = rng.next_f32();
+        let u1 = rng.next_f32();
+        let v = verify_tree_stochastic_point_mass(&tree, &target_logits, &target_logits, vocab, &[u0, u1]);
+        counts[v.emitted_tokens[0] as usize] += 1;
+    }
+
+    for (tok, &pt) in p_true.iter().enumerate() {
+        let emp = counts[tok] as f64 / n_draws as f64;
+        let se = (pt * (1.0 - pt) / n_draws as f64).sqrt();
+        assert!(
+            (emp - pt).abs() <= 5.0 * se,
+            "tree point_mass marginal mismatch for tok {tok}: emp={emp:.5} true={pt:.5} se={se:.5}"
+        );
+    }
+}
