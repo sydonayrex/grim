@@ -13,7 +13,48 @@ use crate::{
     upload_device_buffer,
 };
 
+static YARN_POS_SCRATCH: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
+> = std::sync::OnceLock::new();
+
 impl RocmDevice {
+    /// Pre-upload `count` copies of `pos` into the per-device YaRN RoPE positions scratch
+    /// buffer on the active stream (called outside HIP graph capture before replaying a
+    /// graph that contains `rope_launch_yarn` calls).
+    pub fn set_yarn_pos_scratch(&self, pos: u32, count: usize) -> Result<()> {
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let count = count.max(64);
+        let vals = vec![pos; count];
+        let mut cache = YARN_POS_SCRATCH
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(self.ordinal).or_insert((0, 0));
+        if entry.1 < count {
+            if entry.0 != 0 {
+                unsafe {
+                    let _ = hipFreeAsync(entry.0 as *mut std::ffi::c_void, self.active_stream());
+                }
+            }
+            let new_cap = count.next_power_of_two().max(64);
+            let mut new_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            crate::check_hip("set_yarn_pos_scratch hipMalloc", unsafe {
+                crate::hipMalloc(&mut new_ptr, new_cap * std::mem::size_of::<u32>())
+            })?;
+            *entry = (new_ptr as usize, new_cap);
+        }
+        let ptr = entry.0 as *mut std::ffi::c_void;
+        crate::check_hip("set_yarn_pos_scratch hipMemcpyAsync", unsafe {
+            crate::device::handles::hipMemcpyAsync(
+                ptr,
+                vals.as_ptr() as *const std::ffi::c_void,
+                vals.len() * std::mem::size_of::<u32>(),
+                crate::HipMemcpyKind::HostToDevice,
+                self.active_stream(),
+            )
+        })
+    }
+
     /// Host-side YaRN frequency ramp and rope mscale — the ONE definition,
     /// shared by the eager `grim_rope_yarn` launch and the graph's
     /// capture-safe `rope_dev_yarn_pos0_into` (a frequency table computed
@@ -140,11 +181,10 @@ impl RocmDevice {
         };
 
         // Reuse a per-device positions scratch buffer updated async on the active stream.
-        static POS_SCRATCH: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
-        > = std::sync::OnceLock::new();
+        // During HIP graph capture, the caller pre-updates YARN_POS_SCRATCH via
+        // `set_yarn_pos_scratch` before replay so no host stack pointer is baked into the graph.
         let mut pos_ptr = {
-            let mut cache = POS_SCRATCH
+            let mut cache = YARN_POS_SCRATCH
                 .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -163,15 +203,17 @@ impl RocmDevice {
                 *entry = (new_ptr as usize, new_cap);
             }
             let ptr = entry.0 as *mut std::ffi::c_void;
-            crate::check_hip("rope_launch_yarn hipMemcpyAsync(pos)", unsafe {
-                crate::device::handles::hipMemcpyAsync(
-                    ptr,
-                    positions.as_ptr() as *const std::ffi::c_void,
-                    std::mem::size_of_val(positions),
-                    crate::HipMemcpyKind::HostToDevice,
-                    self.active_stream(),
-                )
-            })?;
+            if !self.is_capturing() {
+                crate::check_hip("rope_launch_yarn hipMemcpyAsync(pos)", unsafe {
+                    crate::device::handles::hipMemcpyAsync(
+                        ptr,
+                        positions.as_ptr() as *const std::ffi::c_void,
+                        std::mem::size_of_val(positions),
+                        crate::HipMemcpyKind::HostToDevice,
+                        self.active_stream(),
+                    )
+                })?;
+            }
             ptr
         };
 
