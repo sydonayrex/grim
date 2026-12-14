@@ -33,6 +33,9 @@ extern "C" __global__ void grim_rho_fp32_fma(float* out, int iters) {
 }
 
 // 4 rotating WMMA accumulators x ITERS, fragments loaded once: ~pure TC rate.
+// RDNA3/RDNA4 only: the `rocwmma` namespace is only available under the guard
+// at the top of this TU.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__)
 extern "C" __global__ void grim_rho_wmma_f16(float* out, int iters) {
     using namespace rocwmma;
     const int wave = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
@@ -86,4 +89,5 @@ extern "C" __global__ void grim_rho_wmma_i8(float* out, int iters) {
     for (int e = 0; e < c0.num_elements; ++e) s += c0.x[e] + c1.x[e] + c2.x[e] + c3.x[e];
     if (lane == 0 && wave == (blockIdx.x & 1023)) out[wave & 4095] = (float)s;
 }
+#endif // RDNA3/RDNA4-only rocwmma rho kernels
 "#;
