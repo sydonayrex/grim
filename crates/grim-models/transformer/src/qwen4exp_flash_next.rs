@@ -1978,6 +1978,7 @@ impl Qwen38FlashNextBlock {
                         Shape::new(vec![cfg.ssm_dt_rank]),
                     )
                 });
+            let ssm_dt = grim_nn::modules::move_to_device(&ssm_dt, &ws.device())?;
             let ssm_a = ws
                 .get_raw_packed("ssm_a")
                 .map(|raw| {
@@ -1994,6 +1995,7 @@ impl Qwen38FlashNextBlock {
                         Shape::new(vec![cfg.ssm_dt_rank]),
                     )
                 });
+            let ssm_a = grim_nn::modules::move_to_device(&ssm_a, &ws.device())?;
             // ssm_alpha / ssm_beta are [hidden, time_step_rank], NOT [hidden, value_heads].
             // These coincide at 48 for the released checkpoint but are separate
             // quantities; sizing by head count silently mis-loads other geometry.
@@ -4611,7 +4613,15 @@ impl Qwen38FlashNext {
             }
             let mut ngram_hist = gdn_state.ngram_ctx.clone();
             ngram_hist.extend_from_slice(&ids_u32);
+            let vram_trace = std::env::var_os("GRIM_VRAM_LAYER_TRACE").is_some();
             for (i, layer) in self.layers.iter().enumerate() {
+                if vram_trace {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let (f0, _) = grim_backend_rocm::vram_info(0);
+                        eprintln!("[vram-layer] before layer {i:2}: rocm0_free={} MiB", f0 >> 20);
+                    }
+                }
                 // PLE injects n-gram features into the wide stream before this
                 // layer's attention (HF `Qwen4MoeTextDecoderLayer`).
                 if wide_stream {
