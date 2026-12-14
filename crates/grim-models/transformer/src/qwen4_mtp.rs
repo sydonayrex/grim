@@ -164,6 +164,7 @@ impl Qwen4MtpHead {
             qsa_keys,
             kv_k,
             kv_v,
+            None,
         )?;
         // The head mixer has no inject: `combine_and_mix` is the mixed stream.
         let sample = self.mixer.prepare(&multi, cfg)?.1;
