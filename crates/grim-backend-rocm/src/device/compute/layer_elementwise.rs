@@ -1445,6 +1445,90 @@ impl RocmDevice {
         Ok(out)
     }
 
+    /// Single-row (decode) PLE gate on GPU: `gated[c*H + i] = sigmoid(sqrt(|dot(k,q)/sqrt(H)|)*sign) * v[i]`.
+    pub fn ple_gate_f32(
+        &self,
+        key: &dyn BackendStorage,
+        query: &dyn BackendStorage,
+        value: &dyn BackendStorage,
+        hc_count: usize,
+        hidden_size: usize,
+    ) -> Result<RocmStorage> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let k_s = as_rocm(key)?;
+        let q_s = as_rocm(query)?;
+        let v_s = as_rocm(value)?;
+        let out_shape = Shape::new(vec![1, hc_count * hidden_size]);
+        let out = self.alloc_f32_uninit(&out_shape)?;
+        let mut k_ptr = dev_ptr(k_s)?;
+        let mut q_ptr = dev_ptr(q_s)?;
+        let mut v_ptr = dev_ptr(v_s)?;
+        let mut out_ptr = dev_ptr(&out)?;
+        let mut hc_i = hc_count as i32;
+        let mut hid_i = hidden_size as i32;
+        let grid = crate::HipDim3::new(hc_count as u32, 1, 1);
+        let block = crate::HipDim3::new(256, 1, 1);
+        self.launch_compute_kernel(
+            "grim_ple_gate_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut k_ptr),
+                arg(&mut q_ptr),
+                arg(&mut v_ptr),
+                arg(&mut out_ptr),
+                arg(&mut hc_i),
+                arg(&mut hid_i),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Single-row (decode) PLE dilated conv + residual add on GPU, updating `state` in place.
+    pub fn ple_dilated_conv_step_f32(
+        &self,
+        gated: &dyn BackendStorage,
+        conv_in: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        conv_w: &dyn BackendStorage,
+        hc_dim: usize,
+        conv_kernel: usize,
+        conv_dilation: usize,
+    ) -> Result<RocmStorage> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let g_s = as_rocm(gated)?;
+        let ci_s = as_rocm(conv_in)?;
+        let st_s = as_rocm(state)?;
+        let cw_s = as_rocm(conv_w)?;
+        let out_shape = Shape::new(vec![1, hc_dim]);
+        let out = self.alloc_f32_uninit(&out_shape)?;
+        let mut g_ptr = dev_ptr(g_s)?;
+        let mut ci_ptr = dev_ptr(ci_s)?;
+        let mut st_ptr = dev_ptr(st_s)?;
+        let mut cw_ptr = dev_ptr(cw_s)?;
+        let mut out_ptr = dev_ptr(&out)?;
+        let mut hd_i = hc_dim as i32;
+        let mut ck_i = conv_kernel as i32;
+        let mut cd_i = conv_dilation as i32;
+        let (grid, block) = linear_launch(hc_dim);
+        self.launch_compute_kernel(
+            "grim_ple_dilated_conv_step_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut g_ptr),
+                arg(&mut ci_ptr),
+                arg(&mut st_ptr),
+                arg(&mut cw_ptr),
+                arg(&mut out_ptr),
+                arg(&mut hd_i),
+                arg(&mut ck_i),
+                arg(&mut cd_i),
+            ],
+        )?;
+        Ok(out)
+    }
+
     /// Quantize & append `n_rows` FP32 K/V rows (`[n_rows, kv_dim]`) into an E2M1 FP4
     /// KV arena (`dst_packed`: `[max_seq, kv_dim / 2]` u8, `dst_scales`: `[max_seq, kv_dim / 16]` f32).
     pub fn kv_append_fp4(
