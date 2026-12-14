@@ -2041,8 +2041,8 @@ mod kernel_time_tests {
         let a = dev.from_cpu(&host, &shape, dtype_f32()).expect("upload a");
         let b = dev.from_cpu(&host, &shape, dtype_f32()).expect("upload b");
 
-        // Warm up JIT + resolved_kernel_cache so we hit the cached fast path.
-        for _ in 0..10 {
+        // Warm up JIT + resolved_kernel_cache + GPU boost clocks so both phases run at steady state.
+        for _ in 0..200 {
             let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("warmup add");
         }
         dev.synchronize();
@@ -2050,34 +2050,47 @@ mod kernel_time_tests {
         // Enable dynamic GRIM_KERNEL_TIMES=1.
         unsafe { std::env::set_var("GRIM_KERNEL_TIMES", "1") };
 
-        // 1. Serialized mode baseline (sync after every launch).
-        drain_kernel_time_events(None);
-        kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // 1 & 2. Compare serialized (sync per launch) vs non-serializing (queued) totals.
+        // Run 3 interleaved rounds and take the minimum (steady-state boosted clock) of each
+        // so cold-GPU P-state transitions do not skew the comparison.
         const N_BENCH: usize = 80;
-        for _ in 0..N_BENCH {
-            let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("serialized add");
-            dev.synchronize();
-        }
-        let ser_snap = kernel_times_snapshot();
-        let ser_us = ser_snap
-            .iter()
-            .find(|(k, _, _)| k == "__dev0_total__")
-            .map(|(_, c, us)| (*c, *us))
-            .expect("serialized __dev0_total__");
-        assert!(ser_us.0 >= N_BENCH as u64, "expected at least {N_BENCH} launches, got {}", ser_us.0);
+        let mut ser_best: Option<(u64, u64)> = None;
+        let mut async_best: Option<(u64, u64)> = None;
+        for _ in 0..3 {
+            drain_kernel_time_events(None);
+            kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for _ in 0..N_BENCH {
+                let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("async add");
+            }
+            let async_snap = kernel_times_snapshot();
+            let a_us = async_snap
+                .iter()
+                .find(|(k, _, _)| k == "__dev0_total__")
+                .map(|(_, c, us)| (*c, *us))
+                .expect("async __dev0_total__");
+            if async_best.map_or(true, |b| a_us.1 < b.1) {
+                async_best = Some(a_us);
+            }
 
-        // 2. Non-serializing mode (all launches queued without per-launch sync).
-        drain_kernel_time_events(None);
-        kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        for _ in 0..N_BENCH {
-            let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("async add");
+            drain_kernel_time_events(None);
+            kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for _ in 0..N_BENCH {
+                let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("serialized add");
+                dev.synchronize();
+            }
+            let ser_snap = kernel_times_snapshot();
+            let s_us = ser_snap
+                .iter()
+                .find(|(k, _, _)| k == "__dev0_total__")
+                .map(|(_, c, us)| (*c, *us))
+                .expect("serialized __dev0_total__");
+            if ser_best.map_or(true, |b| s_us.1 < b.1) {
+                ser_best = Some(s_us);
+            }
         }
-        let async_snap = kernel_times_snapshot();
-        let async_us = async_snap
-            .iter()
-            .find(|(k, _, _)| k == "__dev0_total__")
-            .map(|(_, c, us)| (*c, *us))
-            .expect("async __dev0_total__");
+        let ser_us = ser_best.unwrap();
+        let async_us = async_best.unwrap();
+        assert!(ser_us.0 >= N_BENCH as u64, "expected at least {N_BENCH} launches, got {}", ser_us.0);
         assert_eq!(async_us.0, ser_us.0, "launch count mismatch");
         let diff_pct = ((async_us.1 as f64 - ser_us.1 as f64).abs() / (ser_us.1.max(1) as f64)) * 100.0;
         eprintln!(
