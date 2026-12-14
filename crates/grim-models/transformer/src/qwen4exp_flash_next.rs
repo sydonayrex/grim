@@ -1110,12 +1110,27 @@ impl Qwen38MoeBlock {
         .or_else(|_| Linear::load_shape(&ws.scoped("gate"), [cfg.hidden_size, cfg.num_experts]))?;
 
         let experts = if ws.has_tensor("ffn_gate_exps.weight") {
+            const VRAM_RESERVE_BYTES: u64 = 2560 << 20; // 2.5 GiB reserve for KV + activations
+            const HOST_RAM_RESERVE_BYTES: u64 = 4 << 30; // 4 GiB host-RAM safety floor
+            let est_bank_bytes: u64 = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+                .iter()
+                .map(|leaf| {
+                    let full = ws.full_name(leaf);
+                    ws.provider()
+                        .meta(&full)
+                        .map(|m| {
+                            let elems: u64 = m.shape.iter().fold(1u64, |a, &d| a.saturating_mul(d as u64));
+                            m.dtype.expected_bytes(elems as usize) as u64
+                        })
+                        .unwrap_or(0)
+                })
+                .sum();
             let vram_has_room = match ws.device() {
                 Device::Rocm(ord) => {
                     #[cfg(target_os = "linux")]
                     {
                         let (free, _) = grim_backend_rocm::vram_info(ord);
-                        free > (1536u64 << 20)
+                        free >= est_bank_bytes.saturating_add(VRAM_RESERVE_BYTES)
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
@@ -1127,7 +1142,12 @@ impl Qwen38MoeBlock {
             let bank_dev = if vram_has_room || ws.device().is_cpu() {
                 ws.device().clone()
             } else {
-                // Spill to host RAM (not SSD) only when VRAM is full.
+                // Spill to host RAM (not SSD) only when VRAM is below reserve; enforce host-RAM budget.
+                grim_core::memory_certificate::check_host_alloc_budget(
+                    est_bank_bytes,
+                    HOST_RAM_RESERVE_BYTES,
+                    "Qwen38Moe ExpertBank host-RAM spill",
+                )?;
                 Device::Cpu
             };
             let bank_ws = ws.with_device(bank_dev);
@@ -3957,7 +3977,9 @@ impl Qwen38FlashNext {
             false
         };
         let split_at = if split_rocm {
-            let s = num_layers_to_load / 2;
+            // rocm:0 also holds tok_embeddings + output (lm_head), so give it ~40% of layers
+            // and rocm:1 ~60% to balance free VRAM across both cards.
+            let s = (num_layers_to_load * 2) / 5;
             eprintln!(
                 "[qwen4exp] dual-GPU split enabled: rocm:0=layers 0..{s}, rocm:1=layers {s}..{num_layers_to_load}"
             );
