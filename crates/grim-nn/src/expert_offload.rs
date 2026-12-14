@@ -35,8 +35,11 @@ pub struct ExpertOffloadBanks {
     cache: Mutex<HashMap<usize, (Linear, Linear, Linear)>>,
     /// Statically pinned hot experts (never evicted by dynamic residency policy).
     pinned: Mutex<HashSet<usize>>,
-    /// Use-capped residency state (cap 15, MRU tie-break) behind `GRIM_MOE_USE_VICTIM=1`.
+    /// Use-capped / ClassLRU residency state (freq, last_seq, global_seq).
     use_stats: Mutex<(Vec<u16>, Vec<u64>, u64)>,
+    /// M2 Exclusive host-RAM arena: stores packed raw `(gate, up, down)` bytes for experts
+    /// evicted from VRAM so they never hit SSD again and are never duplicated in VRAM + RAM.
+    ram_arena: Mutex<HashMap<usize, (Vec<u8>, Vec<u8>, Vec<u8>)>>,
 }
 
 /// Static per-layer expert frequency profile (Basalt `.prof` or JSON sidecar)
@@ -175,6 +178,7 @@ impl ExpertOffloadBanks {
             cache: Mutex::new(HashMap::new()),
             pinned: Mutex::new(HashSet::new()),
             use_stats: Mutex::new((vec![0u16; num_experts], vec![0u64; num_experts], 0u64)),
+            ram_arena: Mutex::new(HashMap::new()),
         })
     }
 
@@ -223,13 +227,10 @@ impl ExpertOffloadBanks {
         ))
     }
 
-    fn staged_bank_tensor(&self, bank: &BankSpec, idx: usize) -> Result<Tensor> {
-        let bytes = self
-            .provider
-            .get_range(&bank.name, (idx * bank.stride) as u64, bank.stride as u64)?;
+    fn tensor_from_raw_bytes(&self, bank: &BankSpec, bytes: &[u8]) -> Result<Tensor> {
         let dev = CpuDevice::new();
         let storage = dev.from_cpu_bytes(
-            &bytes[..],
+            bytes,
             &Shape::new(vec![bank.shape[0], bank.shape[1]]),
             bank.dtype.clone(),
         )?;
@@ -240,6 +241,13 @@ impl ExpertOffloadBanks {
             bank.provenance.clone(),
             Device::Cpu,
         ))
+    }
+
+    fn staged_bank_tensor(&self, bank: &BankSpec, idx: usize) -> Result<Tensor> {
+        let bytes = self
+            .provider
+            .get_range(&bank.name, (idx * bank.stride) as u64, bank.stride as u64)?;
+        self.tensor_from_raw_bytes(bank, &bytes)
     }
 
     /// Fetch expert `idx`'s gate/up/down as staged device Linears.
@@ -271,11 +279,26 @@ impl ExpertOffloadBanks {
                 }
             }
         }
-        let triple = (
-            self.staged_bank_tensor(&self.gate, idx)?,
-            self.staged_bank_tensor(&self.up, idx)?,
-            self.staged_bank_tensor(&self.down, idx)?,
-        );
+        // M2 Exclusive VRAM + RAM Arena: check ram_arena first (popping it so it is never
+        // duplicated in both VRAM and RAM); only read from SSD on a double-miss.
+        let raw_triple = self
+            .ram_arena
+            .lock()
+            .ok()
+            .and_then(|mut arena| arena.remove(&idx));
+        let triple = if let Some((gb, ub, db)) = raw_triple {
+            (
+                self.tensor_from_raw_bytes(&self.gate, &gb)?,
+                self.tensor_from_raw_bytes(&self.up, &ub)?,
+                self.tensor_from_raw_bytes(&self.down, &db)?,
+            )
+        } else {
+            (
+                self.staged_bank_tensor(&self.gate, idx)?,
+                self.staged_bank_tensor(&self.up, idx)?,
+                self.staged_bank_tensor(&self.down, idx)?,
+            )
+        };
         let lins = (
             Linear::from_tensor(triple.0, None).staged_to(target)?,
             Linear::from_tensor(triple.1, None).staged_to(target)?,
