@@ -334,6 +334,29 @@ pub fn verify_tree_stochastic(
     vocab: usize,
     uniforms: &[f32],
 ) -> TreeVerification {
+    verify_tree_stochastic_with_mode(tree, target_logits, base_row, draft_logits, vocab, uniforms, false)
+}
+
+/// Lossless stochastic tree verification for argmax / point-mass draft proposals (`q = delta_d`).
+pub fn verify_tree_stochastic_point_mass(
+    tree: &DraftTree,
+    target_logits: &[f32],
+    base_row: &[f32],
+    vocab: usize,
+    uniforms: &[f32],
+) -> TreeVerification {
+    verify_tree_stochastic_with_mode(tree, target_logits, base_row, &[], vocab, uniforms, true)
+}
+
+fn verify_tree_stochastic_with_mode(
+    tree: &DraftTree,
+    target_logits: &[f32],
+    base_row: &[f32],
+    draft_logits: &[f32],
+    vocab: usize,
+    uniforms: &[f32],
+    point_mass: bool,
+) -> TreeVerification {
     if vocab == 0 || tree.nodes.is_empty() {
         return TreeVerification {
             best_node: None,
@@ -356,16 +379,20 @@ pub fn verify_tree_stochastic(
             break;
         };
         let p = softmax_vec(target_row);
-        let q_row = draft_logits
-            .get(node.depth * vocab..node.depth * vocab + vocab)
-            .map(softmax_vec)
-            .unwrap_or_default();
-        let q = q_row.get(node.token as usize).copied().unwrap_or(0.0);
         let p_tok = p.get(node.token as usize).copied().unwrap_or(0.0);
-        let accept_prob = if q > 0.0 {
-            (p_tok / q).min(1.0)
+        let accept_prob = if point_mass {
+            p_tok.clamp(0.0, 1.0)
         } else {
-            1.0
+            let q_row = draft_logits
+                .get(node.depth * vocab..node.depth * vocab + vocab)
+                .map(softmax_vec)
+                .unwrap_or_default();
+            let q = q_row.get(node.token as usize).copied().unwrap_or(0.0);
+            if q > 0.0 {
+                (p_tok / q).min(1.0)
+            } else {
+                1.0
+            }
         };
         let u = uniforms.get(i).copied().unwrap_or(1.0);
         if u <= accept_prob {
@@ -385,23 +412,38 @@ pub fn verify_tree_stochastic(
             .get(i * vocab..i * vocab + vocab)
             .unwrap_or(base_row);
         let p = softmax_vec(target_row);
-        let q = draft_logits
-            .get(node.depth * vocab..node.depth * vocab + vocab)
-            .map(softmax_vec)
-            .unwrap_or_default();
-        let residual_total: f32 = p
-            .iter()
-            .zip(q.iter())
-            .map(|(&pv, &qv)| (pv - qv).max(0.0))
-            .sum();
+        let q = if point_mass {
+            Vec::new()
+        } else {
+            draft_logits
+                .get(node.depth * vocab..node.depth * vocab + vocab)
+                .map(softmax_vec)
+                .unwrap_or_default()
+        };
+        let residual_total: f32 = if point_mass {
+            p.iter()
+                .enumerate()
+                .map(|(v, &pv)| if v == node.token as usize { 0.0 } else { pv })
+                .sum()
+        } else {
+            p.iter()
+                .zip(q.iter())
+                .map(|(&pv, &qv)| (pv - qv).max(0.0))
+                .sum()
+        };
         let threshold = uniforms.get(tree.nodes.len()).copied().unwrap_or(0.5)
             * residual_total;
         let mut cum = 0.0f32;
         let mut sampled = 0usize;
         for v in 0..vocab {
             let pv = p.get(v).copied().unwrap_or(0.0);
-            let qv = q.get(v).copied().unwrap_or(0.0);
-            cum += (pv - qv).max(0.0);
+            let rv = if point_mass {
+                if v == node.token as usize { 0.0 } else { pv }
+            } else {
+                let qv = q.get(v).copied().unwrap_or(0.0);
+                (pv - qv).max(0.0)
+            };
+            cum += rv;
             if cum >= threshold {
                 sampled = v;
                 break;
