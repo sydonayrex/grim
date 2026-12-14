@@ -2300,10 +2300,11 @@ impl Qwen38FlashNextBlock {
         kv_v: &mut Vec<f32>,
     ) -> Result<Tensor> {
         self.forward_with_dev_gdn(
-            x, positions, None, cfg, gdn_cache, None, None, qsa_keys, kv_k, kv_v,
+            x, positions, None, cfg, gdn_cache, None, None, qsa_keys, kv_k, kv_v, None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_with_dev_gdn(
         &self,
         x: &Tensor,
@@ -2316,6 +2317,7 @@ impl Qwen38FlashNextBlock {
         qsa_keys: &mut Vec<f32>,
         kv_k: &mut Vec<f32>,
         kv_v: &mut Vec<f32>,
+        dev_kv: Option<&mut Option<Qwen38DevKvArena>>,
     ) -> Result<Tensor> {
         self.forward_with_dev_gdn_and_loras(
             x,
@@ -2328,6 +2330,7 @@ impl Qwen38FlashNextBlock {
             qsa_keys,
             kv_k,
             kv_v,
+            dev_kv,
             None,
         )
     }
@@ -2345,6 +2348,7 @@ impl Qwen38FlashNextBlock {
         qsa_keys: &mut Vec<f32>,
         kv_k: &mut Vec<f32>,
         kv_v: &mut Vec<f32>,
+        mut dev_kv: Option<&mut Option<Qwen38DevKvArena>>,
         pass_loras: Option<&grim_loops::LayerLoraBank>,
     ) -> Result<Tensor> {
         let seq_len = x.shape().dims()[0];
@@ -2803,11 +2807,41 @@ impl Qwen38FlashNextBlock {
                 // token alone. Host-resident f32 for now (a device/quantized
                 // cache is a later optimization).
                 let kv_row = (*num_kv_heads * *head_dim).max(1);
-                let k_cur = k_rope.to_vec_f32()?;
-                let v_cur = v.to_vec_f32()?;
-                kv_k.extend_from_slice(&k_cur);
-                kv_v.extend_from_slice(&v_cur);
-                let kv_len = kv_k.len() / kv_row;
+                let force_host_fallback = matches!(
+                    std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
+                    Ok("1" | "true" | "on")
+                );
+                let dev_arena_ok = if !x.device().is_cpu() && !force_host_fallback {
+                    if let Some(slot) = dev_kv.as_deref_mut() {
+                        if slot.is_none() {
+                            *slot = Qwen38DevKvArena::new_empty(x.device(), kv_row).ok();
+                        }
+                        if let Some(arena) = slot.as_mut() {
+                            arena.append(&k_rope, &v, seq_len).is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !dev_arena_ok || seq_len > 1 {
+                    let k_cur = k_rope.to_vec_f32()?;
+                    let v_cur = v.to_vec_f32()?;
+                    kv_k.extend_from_slice(&k_cur);
+                    kv_v.extend_from_slice(&v_cur);
+                }
+                let kv_len = if dev_arena_ok {
+                    dev_kv
+                        .as_deref()
+                        .and_then(|s| s.as_ref())
+                        .map(|a| a.len)
+                        .unwrap_or(kv_k.len() / kv_row)
+                } else {
+                    kv_k.len() / kv_row
+                };
                 let has_history = kv_len > seq_len;
 
                 // --- Qwen Sparse Attention indexer (plan 4d) ---
@@ -2983,17 +3017,31 @@ impl Qwen38FlashNextBlock {
                 };
 
                 let out_shape = Shape::new(vec![seq_len, *num_heads * *head_dim]);
-                let force_host_fallback = matches!(
-                    std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
-                    Ok("1" | "true" | "on")
-                );
                 let dev_qsa_out: Option<Tensor> = if seq_len == 1
                     && !x.device().is_cpu()
                     && !force_host_fallback
                 {
                     if let Some((_, sel)) = qsa_masks.as_ref().and_then(|m| m.first()) {
                         if !sel.is_empty() {
-                            if !has_history {
+                            if let Some(arena) = dev_kv.as_deref().and_then(|s| s.as_ref()) {
+                                match qsa_device_gather_attention(
+                                    &q_rope,
+                                    &arena.k,
+                                    &arena.v,
+                                    sel,
+                                    *num_heads,
+                                    *num_kv_heads,
+                                    *head_dim,
+                                ) {
+                                    Ok(t) => Some(t),
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[qsa-d2d] FAILOVER to host D2H/H2D: device gather failed ({err})"
+                                        );
+                                        None
+                                    }
+                                }
+                            } else if !has_history {
                                 match qsa_device_gather_attention(
                                     &q_rope,
                                     &k_rope,
@@ -3680,6 +3728,110 @@ impl Qwen38PleLayer {
 /// rather than on the model: `CausalLm::forward` takes `&self`, so a
 /// model-owned cache could not be advanced in place and decode would be
 /// stateless across steps. The slot is typed `Any + Send`, so this needs no
+/// Device-resident f32 K/V history arena for a single full-attention QSA layer.
+///
+/// Grows in 512-row chunks via `launch_memcpy_d2d` so decode steps gather
+/// selected QSA cells directly on-device with zero host D2H/H2D roundtrips.
+#[derive(Debug, Clone)]
+pub struct Qwen38DevKvArena {
+    pub k: Tensor,
+    pub v: Tensor,
+    pub len: usize,
+    pub cap: usize,
+    pub row_dim: usize,
+}
+
+impl Qwen38DevKvArena {
+    pub fn append(&mut self, k_new: &Tensor, v_new: &Tensor, seq_len: usize) -> Result<()> {
+        let ordinal = k_new.device().ordinal().ok_or_else(|| {
+            grim_core::error::Error::Backend("Qwen38DevKvArena::append: non-GPU device".into())
+        })?;
+        let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+        let needed = self.len + seq_len;
+        let row_bytes = self.row_dim * std::mem::size_of::<f32>();
+        if needed > self.cap {
+            let new_cap = needed.next_multiple_of(512).max(512);
+            let shape = Shape::new(vec![new_cap, self.row_dim]);
+            use grim_tensor::CoreTensorOps;
+            let new_k_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+            let new_v_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+            if self.len > 0 {
+                let old_bytes = self.len * row_bytes;
+                let old_k = self.k.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                    .ok_or_else(|| grim_core::error::Error::Backend("dev_kv old_k not RocmStorage".into()))?;
+                let old_v = self.v.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                    .ok_or_else(|| grim_core::error::Error::Backend("dev_kv old_v not RocmStorage".into()))?;
+                let nk = new_k_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                    .ok_or_else(|| grim_core::error::Error::Backend("dev_kv new_k not RocmStorage".into()))?;
+                let nv = new_v_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                    .ok_or_else(|| grim_core::error::Error::Backend("dev_kv new_v not RocmStorage".into()))?;
+                rocm.launch_memcpy_d2d(nk, old_k, 0, old_bytes)?;
+                rocm.launch_memcpy_d2d(nv, old_v, 0, old_bytes)?;
+            }
+            self.k = Tensor::new(
+                std::sync::Arc::from(new_k_st),
+                shape.clone(),
+                grim_tensor::DType::F32,
+                grim_tensor::dtype::QuantProvenance::default(),
+                k_new.device().clone(),
+            );
+            self.v = Tensor::new(
+                std::sync::Arc::from(new_v_st),
+                shape,
+                grim_tensor::DType::F32,
+                grim_tensor::dtype::QuantProvenance::default(),
+                v_new.device().clone(),
+            );
+            self.cap = new_cap;
+        }
+        let dst_k = self.k.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| grim_core::error::Error::Backend("dev_kv dst_k not RocmStorage".into()))?;
+        let dst_v = self.v.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| grim_core::error::Error::Backend("dev_kv dst_v not RocmStorage".into()))?;
+        let src_k = k_new.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| grim_core::error::Error::Backend("dev_kv src_k not RocmStorage".into()))?;
+        let src_v = v_new.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| grim_core::error::Error::Backend("dev_kv src_v not RocmStorage".into()))?;
+        let offset = self.len * row_bytes;
+        let bytes = seq_len * row_bytes;
+        rocm.launch_memcpy_d2d(dst_k, src_k, offset, bytes)?;
+        rocm.launch_memcpy_d2d(dst_v, src_v, offset, bytes)?;
+        self.len += seq_len;
+        Ok(())
+    }
+
+    pub fn new_empty(device: &Device, row_dim: usize) -> Result<Self> {
+        let ordinal = device.ordinal().ok_or_else(|| {
+            grim_core::error::Error::Backend("Qwen38DevKvArena::new_empty: non-GPU device".into())
+        })?;
+        let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+        let cap = 512usize;
+        let shape = Shape::new(vec![cap, row_dim]);
+        use grim_tensor::CoreTensorOps;
+        let k_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+        let v_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+        Ok(Self {
+            k: Tensor::new(
+                std::sync::Arc::from(k_st),
+                shape.clone(),
+                grim_tensor::DType::F32,
+                grim_tensor::dtype::QuantProvenance::default(),
+                device.clone(),
+            ),
+            v: Tensor::new(
+                std::sync::Arc::from(v_st),
+                shape,
+                grim_tensor::DType::F32,
+                grim_tensor::dtype::QuantProvenance::default(),
+                device.clone(),
+            ),
+            len: 0,
+            cap,
+            row_dim,
+        })
+    }
+}
+
 /// change to the core session contract.
 #[derive(Debug, Clone, Default)]
 pub struct Qwen38GdnSession {
@@ -3697,10 +3849,11 @@ pub struct Qwen38GdnSession {
     /// K/V history per layer for full attention, flat `[kv_len, n_kv * head_dim]`.
     ///
     /// Without it a decode step attends to the current token alone. Host-resident
-    /// and f32 for now: 10 full-attention layers at 1M tokens is ~40 GB, so a
-    /// device/quantized cache is a later optimization.
+    /// and f32 for CPU / fallback paths; GPU decode uses `dev_kv`.
     pub kv_k: Vec<Vec<f32>>,
     pub kv_v: Vec<Vec<f32>>,
+    /// Device-resident K/V history arena per full-attention layer on GPU.
+    pub dev_kv: Vec<Option<Qwen38DevKvArena>>,
     /// Last `ngram_size - 1` token ids seen, for PLE hashing across calls
     /// (EOS-initialized; HF keeps the same history in its conv-state slot 2).
     pub ngram_ctx: Vec<u32>,
@@ -3722,6 +3875,9 @@ impl Qwen38GdnSession {
         if self.kv_k.len() < layers.len() {
             self.kv_k.resize(layers.len(), Vec::new());
             self.kv_v.resize(layers.len(), Vec::new());
+        }
+        if self.dev_kv.len() < layers.len() {
+            self.dev_kv.resize(layers.len(), None);
         }
         for (i, layer) in layers.iter().enumerate() {
             if !self.caches[i].ssm_state.is_empty() {
@@ -4554,6 +4710,7 @@ impl grim_loops::LoopableBackbone for Qwen38FlashNext {
                 "qwen38_flash_next: missing kv slot {cache_slot}"
             ))
         })?;
+        let dev_kv = gdn_state.dev_kv.get_mut(cache_slot);
         let out = self.layers[phys_layer].forward_with_dev_gdn_and_loras(
             h,
             positions,
@@ -4565,6 +4722,7 @@ impl grim_loops::LoopableBackbone for Qwen38FlashNext {
             keys,
             kv_k,
             kv_v,
+            dev_kv,
             pass_loras,
         )?;
         session.set_model_state(Box::new(gdn_state));
@@ -4800,6 +4958,7 @@ impl Qwen38FlashNext {
                 let keys = gdn_state.qsa_keys.get_mut(i).expect("qsa_keys sized above");
                 let kv_k = gdn_state.kv_k.get_mut(i).expect("kv sized above");
                 let kv_v = gdn_state.kv_v.get_mut(i).expect("kv sized above");
+                let dev_kv = gdn_state.dev_kv.get_mut(i);
                 h = layer.forward_with_dev_gdn(
                     &h,
                     &pos_u32,
@@ -4811,6 +4970,7 @@ impl Qwen38FlashNext {
                     keys,
                     kv_k,
                     kv_v,
+                    dev_kv,
                 )?;
             }
             gdn_state.ngram_ctx =

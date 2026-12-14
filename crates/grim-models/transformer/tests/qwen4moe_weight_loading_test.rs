@@ -156,3 +156,78 @@ fn qwen4_tokenizer_matches_hf_on_a_corpus() {
         assert_eq!(&tok.encode(text)[..], *want, "tokenization of {text:?}");
     }
 }
+
+#[test]
+#[ignore = "GPU parity diagnostic: run with GRIM_GPU_TEST=1"]
+fn qwen4moe_4layer_cpu_vs_gpu_parity() {
+    let path = "/home/nelson/.grim/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+    if !Path::new(path).exists() {
+        eprintln!("skipping: {path} not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(path).expect("open split checkpoint");
+    let lookup = ProviderLookup(&provider);
+    let mut cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
+    cfg.num_layers = 4;
+
+    use grim_core::CausalLm;
+    let ids: Vec<u32> = vec![248045, 8678, 198, 24342];
+    let ids_t = grim_backend_cpu::cpu_tensor(
+        ids.iter().map(|&x| x as f32).collect(),
+        grim_tensor::Shape::new(vec![ids.len()]),
+    );
+    let pos_t = grim_backend_cpu::cpu_tensor(
+        (0..ids.len()).map(|i| i as f32).collect(),
+        grim_tensor::Shape::new(vec![ids.len()]),
+    );
+
+    // GPU forward (4 layers on rocm:0)
+    let ws_gpu = WeightSource::root(&provider, Device::Rocm(0));
+    let gpu_model = Qwen38FlashNext::load(Device::Rocm(0), &ws_gpu, cfg.clone()).expect("gpu load");
+    let mut gpu_sess = gpu_model.new_session();
+    let gpu_logits = gpu_model
+        .forward(gpu_sess.as_mut(), &ids_t, &pos_t, &[])
+        .expect("gpu forward")
+        .to_vec_f32()
+        .expect("gpu logits");
+    let gpu_wide = gpu_sess
+        .get_last_wide_hidden_state()
+        .expect("gpu wide")
+        .to_vec_f32()
+        .expect("gpu wide f32");
+    drop(gpu_model);
+
+    // CPU forward (4 layers on Cpu)
+    let ws_cpu = WeightSource::root(&provider, Device::Cpu);
+    let cpu_model = Qwen38FlashNext::load(Device::Cpu, &ws_cpu, cfg).expect("cpu load");
+    let mut cpu_sess = cpu_model.new_session();
+    let cpu_logits = cpu_model
+        .forward(cpu_sess.as_mut(), &ids_t, &pos_t, &[])
+        .expect("cpu forward")
+        .to_vec_f32()
+        .expect("cpu logits");
+    let cpu_wide = cpu_sess
+        .get_last_wide_hidden_state()
+        .expect("cpu wide")
+        .to_vec_f32()
+        .expect("cpu wide f32");
+
+    let diff_stats = |name: &str, a: &[f32], b: &[f32]| {
+        let mut max_abs = 0.0f32;
+        let mut sum_sq_diff = 0.0f64;
+        let mut sum_sq_ref = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = (x - y).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            sum_sq_diff += (d as f64) * (d as f64);
+            sum_sq_ref += (y as f64) * (y as f64);
+        }
+        let rel_l2 = (sum_sq_diff / sum_sq_ref.max(1e-30)).sqrt();
+        eprintln!("[4layer-parity] {name}: len={} max_abs={max_abs:.6} rel_l2={rel_l2:.6}", a.len());
+        assert!(rel_l2 < 0.05, "{name} GPU vs CPU rel_l2={rel_l2:.6} exceeds 0.05");
+    };
+    diff_stats("wide_hidden", &gpu_wide, &cpu_wide);
+    diff_stats("logits", &gpu_logits, &cpu_logits);
+}

@@ -3409,7 +3409,7 @@ extern "C" __global__ void grim_sigmoid_weighted_stream_reduce_f32(
         float w = 1.0f / (1.0f + expf(-mix[off]));
         acc += w * x_norm[off];
     }
-    out[idx] = acc;
+    out[idx] = acc / (float)hc_count;
 }
 
 extern "C" __global__ void grim_gdn_chunk64_prep_cumsum(
