@@ -301,6 +301,7 @@ pub fn kq_native_fmt_id(dt: &grim_tensor::DType) -> Option<i32> {
         Storage::KQuant(KQuantScheme::IQ3XXS) => Some(2),
         Storage::KQuant(KQuantScheme::IQ2S) => Some(3),
         Storage::KQuant(KQuantScheme::IQ2XS) => Some(4),
+        Storage::KQuant(KQuantScheme::IQ2XXS) => Some(5),
         _ => None,
     }
 }
@@ -507,7 +508,8 @@ pub fn route_and_dispatch_fused_kq_native(
     let out_st = dev.zeros(&out_shape, grim_tensor::DType::F32)?;
     let out_rocm = out_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
         .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: out not RocmStorage".into()))?;
-    dev.launch_dot4_moe_rows_reduce_w(part_r, w_rocm, out_rocm, fused.hidden, k, routed_scaling_factor)?;
+    let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
+    dev.launch_dot4_moe_rows_reduce_w(part_r, w_rocm, out_rocm, fused.hidden, k, reduce_scale)?;
     Ok(Tensor::new(
         std::sync::Arc::from(out_st),
         out_shape,

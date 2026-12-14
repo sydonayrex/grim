@@ -3739,10 +3739,7 @@ pub struct Qwen38PleLayer {
 
 impl Qwen38PleLayer {
     pub fn load(ws: &WeightSource<'_>, cfg: &Qwen38FlashNextConfig, ple_dim: usize) -> Result<Self> {
-        // PLE runs on the host (the n-gram table is host-resident and the
-        // gates are host math), so its weights must be host-resident too:
-        // a CPU activation against a device weight fails in the CPU backend.
-        let ws = ws.with_device(Device::Cpu);
+        let cpu_ws = ws.with_device(Device::Cpu);
         let hc_dim = cfg.hc_count * cfg.hidden_size;
         // GGUF names first, then the HF safetensors names.
         let key = Linear::load_shape(&ws.scoped("ple_key"), [ple_dim, hc_dim])
@@ -3755,14 +3752,14 @@ impl Qwen38PleLayer {
                     GroupedRmsNorm::load(&ws.scoped(hf), cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps)
                 })
         };
-        let norm_key = norm(&ws, "ple_norm_key", "norm_key")?;
-        let norm_query = norm(&ws, "ple_norm_query", "norm_query")?;
-        let norm_conv = norm(&ws, "ple_norm_conv", "norm_conv")?;
-        let conv_weight = ws
+        let norm_key = norm(ws, "ple_norm_key", "norm_key")?;
+        let norm_query = norm(ws, "ple_norm_query", "norm_query")?;
+        let norm_conv = norm(&cpu_ws, "ple_norm_conv", "norm_conv")?;
+        let conv_weight = cpu_ws
             .scoped("ple_conv1d")
             .get([hc_dim, cfg.ple_conv_kernel_size], "weight")
             .or_else(|_| {
-                ws.scoped("conv1d")
+                cpu_ws.scoped("conv1d")
                     .get([hc_dim, cfg.ple_conv_kernel_size], "weight")
             })?
             .to_vec_f32()?;
@@ -3803,14 +3800,19 @@ impl Qwen38PleLayer {
             conv_state.resize(hist_rows * hc_dim, 0.0);
         }
 
-        let key = self.norm_key.forward(&self.key.forward(emb)?)?;
-        let value = self.value.forward(emb)?;
-        let hidden_cpu = if hidden.device().is_cpu() {
+        let emb_dev = if emb.device() == self.key.weight.device() {
+            emb.clone()
+        } else {
+            grim_nn::modules::move_to_device(emb, self.key.weight.device())?
+        };
+        let key = self.norm_key.forward(&self.key.forward(&emb_dev)?)?;
+        let value = self.value.forward(&emb_dev)?;
+        let hidden_for_q = if hidden.device() == self.key.weight.device() {
             hidden.clone()
         } else {
-            cpu_tensor(hidden.to_vec_f32()?, hidden.shape().clone())
+            grim_nn::modules::move_to_device(hidden, self.key.weight.device())?
         };
-        let query = self.norm_query.forward(&hidden_cpu)?;
+        let query = self.norm_query.forward(&hidden_for_q)?;
 
         let kv = key.to_vec_f32()?;
         let qv = query.to_vec_f32()?;

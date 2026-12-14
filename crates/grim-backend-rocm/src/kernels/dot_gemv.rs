@@ -19844,6 +19844,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2xxs_q81_moe_groupe
     const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
     const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    // RocmStorage repacks IQ2_XXS to 80-byte super-blocks at upload (2-byte f16 d @0, 14B pad, 64B qs @16).
     const long long col_stride = (long long)n_sb * 80;
     const unsigned char* b0 = B_iq2xxs + (long long)col_base * col_stride;
 
@@ -19861,19 +19862,21 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2xxs_q81_moe_groupe
         }
 
         float db_col[4];
-        uint4 raw_col[4];
+        uint2 raw_col[4];
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             if (sb_valid && j < active_cols) {
                 const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 80;
                 const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
-                const unsigned char* qs = b_sb + 16;
-                raw_col[j] = ((const uint4*)(qs + sub * 8))[0];
-                const uint32_t aux32 = raw_col[j].y;
+                const unsigned char* qs = b_sb + 16 + sub * 8;
+                uint2 q2;
+                __builtin_memcpy(&q2, qs, 8);
+                raw_col[j] = q2;
+                const uint32_t aux32 = q2.y;
                 db_col[j] = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
             } else {
                 db_col[j] = 0.0f;
-                raw_col[j] = make_uint4(0u, 0u, 0u, 0u);
+                raw_col[j] = make_uint2(0u, 0u);
             }
         }
 
@@ -19921,10 +19924,20 @@ extern "C" __global__ void grim_dot4_moe_rows_reduce_w_f32(
 {
     const int h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= hidden) return;
+    // Positive scale = renormalize top-k weights (`norm_topk_prob = true`);
+    // negative scale = unnormalized (`-scale`).
+    float inv;
+    if (scale < 0.0f) {
+        inv = -scale;
+    } else {
+        float wsum = 0.0f;
+        for (int r = 0; r < nrows; ++r) wsum += wts[r];
+        inv = (wsum > 0.0f) ? (scale / wsum) : 0.0f;
+    }
     float acc = 0.0f;
     for (int r = 0; r < nrows; ++r) {
-        acc += wts[r] * rows[(long long)r * hidden + h];
+        acc += (wts[r] * inv) * rows[(long long)r * hidden + h];
     }
-    out[h] = acc * scale;
+    out[h] = acc;
 }
 "#;
