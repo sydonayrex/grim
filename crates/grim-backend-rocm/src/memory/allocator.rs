@@ -92,6 +92,15 @@ impl RocmCachingAllocator {
     const SMALL_MAX: usize = 4 << 20;
     const SLOT_GRAN: usize = 4096;
 
+    /// Power-of-two slab slot class (min 4 KiB, max 4 MiB = 11 classes total).
+    /// Prevents growing per-step buffers (e.g. `kv_len = 24, 25, 26...`) from
+    /// creating 1,024 distinct un-reusable 4 KiB free-list buckets and leaking
+    /// 128 MiB slabs on every decode step.
+    #[inline]
+    fn slab_slot_class(bytes: usize) -> usize {
+        bytes.max(Self::SLOT_GRAN).next_power_of_two()
+    }
+
     fn pooling_enabled() -> bool {
         std::env::var("GRIM_ALLOC_POOL").as_deref() == Ok("1")
     }
@@ -121,7 +130,7 @@ impl RocmCachingAllocator {
         // exhausted the card (probe: 11.39 GiB requested -> 15.40 GiB
         // resident). Slab slots are 4 KiB-granular; freed slots recycle.
         if !Self::pooling_enabled() && bytes <= Self::SMALL_MAX {
-            let slot_cls = bytes.div_ceil(Self::SLOT_GRAN) * Self::SLOT_GRAN;
+            let slot_cls = Self::slab_slot_class(bytes);
             if let Ok(mut frees) = self.slab_free.lock() {
                 if let Some(ptr) = frees.get_mut(&slot_cls).and_then(|v| v.pop()) {
                     self.audit_trace("SPOP ", ptr, slot_cls);
@@ -395,27 +404,21 @@ impl RocmCachingAllocator {
                 .lock()
                 .map(|slabs| {
                     let p = ptr as u64;
-                    slabs.iter().any(|s| {
-                        p >= s.base
-                            && p + (bytes.div_ceil(Self::SLOT_GRAN) * Self::SLOT_GRAN) as u64
-                                <= s.base + s.size as u64
-                    })
+                    let sc = Self::slab_slot_class(bytes) as u64;
+                    slabs.iter().any(|s| p >= s.base && p + sc <= s.base + s.size as u64)
                 })
                 .unwrap_or(false)
         {
-            bytes.div_ceil(Self::SLOT_GRAN) * Self::SLOT_GRAN
+            Self::slab_slot_class(bytes)
         } else {
             Self::size_class(bytes)
         };
         self.audit_trace("FREE ", ptr as u64, cls);
         self.audit_remove(ptr as u64, cls);
         if std::env::var("GRIM_ALLOC_POOL").as_deref() != Ok("1") {
-            // Small slab slot: recycle in place (no driver work). The slot
-            // class is recoverable from the request size only if the caller
-            // frees what it allocated — true for every RocmStorage — and the
-            // range check guards against foreign pointers.
+            // Small slab slot: recycle in place (no driver work).
             if bytes <= Self::SMALL_MAX {
-                let slot_cls = bytes.div_ceil(Self::SLOT_GRAN) * Self::SLOT_GRAN;
+                let slot_cls = Self::slab_slot_class(bytes);
                 if let Ok(slabs) = self.slabs.lock() {
                     let p = ptr as u64;
                     if slabs
@@ -580,5 +583,30 @@ impl RocmCachingAllocator {
             self.malloc_count.load(Ordering::Relaxed),
             self.free_count.load(Ordering::Relaxed),
         )
+    }
+}
+
+#[cfg(test)]
+mod slab_class_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn slab_slot_class_bounds_growing_decode_buffers() {
+        let mut classes = HashSet::new();
+        // Simulate 1,024 decode steps with growing kv_len buffers up to SMALL_MAX (4 MiB).
+        for step in 1..=1024usize {
+            let bytes = step * 4096;
+            let cls = RocmCachingAllocator::slab_slot_class(bytes);
+            assert!(cls >= bytes, "class {cls} < requested {bytes}");
+            assert!(cls <= RocmCachingAllocator::SMALL_MAX, "class {cls} > SMALL_MAX");
+            classes.insert(cls);
+        }
+        // Previously 1,024 distinct 4 KiB buckets (0% reuse across steps); now <= 11 power-of-two classes.
+        assert!(
+            classes.len() <= 11,
+            "expected <= 11 slab classes, got {}",
+            classes.len()
+        );
     }
 }
