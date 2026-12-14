@@ -3894,10 +3894,12 @@ pub struct Qwen38PleLayer {
     norm_key: GroupedRmsNorm,
     norm_query: GroupedRmsNorm,
     norm_conv: GroupedRmsNorm,
+    norm_conv_dev: Option<GroupedRmsNorm>,
     conv_kernel: usize,
     conv_dilation: usize,
     /// Depthwise taps, row-major `[hc * hidden, kernel]`.
     conv_weight: Vec<f32>,
+    conv_weight_dev: Option<Tensor>,
     hidden_size: usize,
     hc_count: usize,
 }
@@ -3920,6 +3922,11 @@ impl Qwen38PleLayer {
         let norm_key = norm(ws, "ple_norm_key", "norm_key")?;
         let norm_query = norm(ws, "ple_norm_query", "norm_query")?;
         let norm_conv = norm(&cpu_ws, "ple_norm_conv", "norm_conv")?;
+        let norm_conv_dev = if !key.weight.device().is_cpu() {
+            norm(ws, "ple_norm_conv", "norm_conv").ok()
+        } else {
+            None
+        };
         let conv_weight = cpu_ws
             .scoped("ple_conv1d")
             .get([hc_dim, cfg.ple_conv_kernel_size], "weight")
@@ -3928,15 +3935,26 @@ impl Qwen38PleLayer {
                     .get([hc_dim, cfg.ple_conv_kernel_size], "weight")
             })?
             .to_vec_f32()?;
+        let conv_weight_dev = if !key.weight.device().is_cpu() {
+            let cw_cpu = cpu_tensor(
+                conv_weight.clone(),
+                Shape::new(vec![hc_dim, cfg.ple_conv_kernel_size]),
+            );
+            grim_nn::modules::move_to_device(&cw_cpu, key.weight.device()).ok()
+        } else {
+            None
+        };
         Ok(Self {
             key,
             value,
             norm_key,
             norm_query,
             norm_conv,
+            norm_conv_dev,
             conv_kernel: cfg.ple_conv_kernel_size,
             conv_dilation: cfg.ngram_size.max(1),
             conv_weight,
+            conv_weight_dev,
             hidden_size: cfg.hidden_size,
             hc_count: cfg.hc_count,
         })
@@ -3958,6 +3976,16 @@ impl Qwen38PleLayer {
         emb: &Tensor,
         conv_state: &mut Vec<f32>,
     ) -> Result<Tensor> {
+        self.forward_with_dev_state(hidden, emb, conv_state, None)
+    }
+
+    pub fn forward_with_dev_state(
+        &self,
+        hidden: &Tensor,
+        emb: &Tensor,
+        conv_state: &mut Vec<f32>,
+        conv_state_dev: Option<&mut Option<Tensor>>,
+    ) -> Result<Tensor> {
         let hc_dim = self.hc_count * self.hidden_size;
         let rows = hidden.shape().elem_count() / hc_dim;
         let hist_rows = (self.conv_kernel - 1) * self.conv_dilation;
@@ -3978,6 +4006,69 @@ impl Qwen38PleLayer {
             grim_nn::modules::move_to_device(hidden, self.key.weight.device())?
         };
         let query = self.norm_query.forward(&hidden_for_q)?;
+
+        // Fast GPU decode path (rows == 1): zero D2H/H2D syncs for gate + norm_conv + dilated conv.
+        if rows == 1 {
+            if let (Some(norm_conv_dev), Some(conv_w_dev), Some(state_slot), Some(ord)) = (
+                self.norm_conv_dev.as_ref(),
+                self.conv_weight_dev.as_ref(),
+                conv_state_dev,
+                self.key.weight.device().ordinal(),
+            ) {
+                if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                    if state_slot.is_none() {
+                        let st_cpu = cpu_tensor(
+                            conv_state.clone(),
+                            Shape::new(vec![hist_rows, hc_dim]),
+                        );
+                        *state_slot = Some(grim_nn::modules::move_to_device(
+                            &st_cpu,
+                            self.key.weight.device(),
+                        )?);
+                    }
+                    let state_dev = state_slot.as_ref().unwrap();
+                    let gated_st = rocm.ple_gate_f32(
+                        key.storage().as_ref(),
+                        query.storage().as_ref(),
+                        value.storage().as_ref(),
+                        self.hc_count,
+                        self.hidden_size,
+                    )?;
+                    let gated_t = Tensor::new(
+                        std::sync::Arc::new(gated_st),
+                        Shape::new(vec![1, hc_dim]),
+                        grim_tensor::DType::F32,
+                        grim_tensor::dtype::QuantProvenance::default(),
+                        self.key.weight.device().clone(),
+                    );
+                    let conv_in = norm_conv_dev.forward(&gated_t)?;
+                    let out_st = rocm.ple_dilated_conv_step_f32(
+                        gated_t.storage().as_ref(),
+                        conv_in.storage().as_ref(),
+                        state_dev.storage().as_ref(),
+                        conv_w_dev.storage().as_ref(),
+                        hc_dim,
+                        self.conv_kernel,
+                        self.conv_dilation,
+                    )?;
+                    let out_t = Tensor::new(
+                        std::sync::Arc::new(out_st),
+                        Shape::new(vec![1, hc_dim]),
+                        grim_tensor::DType::F32,
+                        grim_tensor::dtype::QuantProvenance::default(),
+                        self.key.weight.device().clone(),
+                    );
+                    return if out_t.device() == hidden.device() {
+                        Ok(out_t)
+                    } else {
+                        Ok(grim_nn::modules::move_to_device(&out_t, hidden.device())?)
+                    };
+                }
+            }
+        } else if let Some(state_slot) = conv_state_dev {
+            // Prefill updated host `conv_state`; invalidate device copy so next decode re-uploads it.
+            *state_slot = None;
+        }
 
         let kv = key.to_vec_f32()?;
         let qv = query.to_vec_f32()?;
@@ -4233,6 +4324,7 @@ pub struct Qwen38GdnSession {
     pub qsa_keys: Vec<Vec<f32>>,
     /// Dilated short-conv history per PLE layer (`ple_layer_ids`), otherwise empty.
     pub ple_conv: Vec<Vec<f32>>,
+    pub ple_conv_dev: Vec<Option<Tensor>>,
     /// K/V history per layer for full attention, flat `[kv_len, n_kv * head_dim]`.
     ///
     /// Without it a decode step attends to the current token alone. Host-resident
@@ -4262,6 +4354,9 @@ impl Qwen38GdnSession {
         }
         if self.ple_conv.len() < layers.len() {
             self.ple_conv.resize(layers.len(), Vec::new());
+        }
+        if self.ple_conv_dev.len() < layers.len() {
+            self.ple_conv_dev.resize(layers.len(), None);
         }
         if self.kv_k.len() < layers.len() {
             self.kv_k.resize(layers.len(), Vec::new());
@@ -5480,7 +5575,12 @@ impl Qwen38FlashNext {
                     if let Some((_, ple)) = self.ple_layers.iter().find(|(idx, _)| *idx == i) {
                         if let Some(ngram_emb) = self.ngram_embeddings.as_ref() {
                             let emb = ngram_emb.lookup(&ngram_hist, ids_u32.len())?;
-                            let ple_out = ple.forward(&h, &emb, &mut gdn_state.ple_conv[i])?;
+                            let ple_out = ple.forward_with_dev_state(
+                                &h,
+                                &emb,
+                                &mut gdn_state.ple_conv[i],
+                                gdn_state.ple_conv_dev.get_mut(i),
+                            )?;
                             h = grim_nn::modules::add_on_device(&h, &ple_out)?;
                         }
                     }
@@ -5529,6 +5629,118 @@ impl Qwen38FlashNext {
             h = grim_nn::modules::move_to_device(&h, &self.device)?;
         }
         session.set_last_wide_hidden_state(h.clone());
+        let use_tail_graph = seq_len == 1
+            && matches!(
+                std::env::var("GRIM_QWEN4_DECODE_GRAPH").as_deref(),
+                Ok("1" | "true" | "on")
+            )
+            && matches!(
+                std::env::var("GRIM_QWEN4_FUSED_MOE").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+        if use_tail_graph {
+            if let Some(ord) = self.device.ordinal() {
+                if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                    use std::collections::HashMap;
+                    use std::sync::{Mutex, OnceLock};
+                    static TAIL_IO: OnceLock<Mutex<HashMap<usize, (Tensor, Tensor, Tensor)>>> =
+                        OnceLock::new();
+                    let key = format!("qwen4_tail_dev{ord}");
+                    let (in_buf, norm_buf, out_buf) = {
+                        let mut map = TAIL_IO
+                            .get_or_init(|| Mutex::new(HashMap::new()))
+                            .lock()
+                            .unwrap();
+                        if !map.contains_key(&ord) {
+                            use grim_tensor::CoreTensorOps;
+                            let s_in = rocm.zeros(h.shape(), grim_tensor::DType::F32)?;
+                            let norm_shape = Shape::new(vec![1, self.cfg.hidden_size]);
+                            let s_norm = rocm.zeros(&norm_shape, grim_tensor::DType::F32)?;
+                            let out_shape = Shape::new(vec![1, self.cfg.vocab_size]);
+                            let s_out = rocm.zeros(&out_shape, grim_tensor::DType::F32)?;
+                            map.insert(
+                                ord,
+                                (
+                                    Tensor::new(
+                                        std::sync::Arc::from(s_in),
+                                        h.shape().clone(),
+                                        grim_tensor::DType::F32,
+                                        grim_tensor::dtype::QuantProvenance::default(),
+                                        self.device.clone(),
+                                    ),
+                                    Tensor::new(
+                                        std::sync::Arc::from(s_norm),
+                                        norm_shape,
+                                        grim_tensor::DType::F32,
+                                        grim_tensor::dtype::QuantProvenance::default(),
+                                        self.device.clone(),
+                                    ),
+                                    Tensor::new(
+                                        std::sync::Arc::from(s_out),
+                                        out_shape,
+                                        grim_tensor::DType::F32,
+                                        grim_tensor::dtype::QuantProvenance::default(),
+                                        self.device.clone(),
+                                    ),
+                                ),
+                            );
+                        }
+                        map.get(&ord).unwrap().clone()
+                    };
+                    let h_r = h.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                    let in_r = in_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                    let norm_r = norm_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                    let out_r = out_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                    if let (Some(h_r), Some(in_r), Some(norm_r), Some(out_r)) =
+                        (h_r, in_r, norm_r, out_r)
+                    {
+                        let in_bytes = h.shape().elem_count() * std::mem::size_of::<f32>();
+                        let norm_bytes = self.cfg.hidden_size * std::mem::size_of::<f32>();
+                        let out_bytes = self.cfg.vocab_size * std::mem::size_of::<f32>();
+                        rocm.launch_memcpy_d2d(in_r, h_r, 0, in_bytes)?;
+                        if !rocm.has_captured_graph(&key) {
+                            if rocm.begin_graph_capture_force(&key).is_ok() {
+                                let normed_cap = match &self.final_mixer {
+                                    Some(mixer) => mixer.prepare(&in_buf, &self.cfg).map(|p| p.1),
+                                    None => self.norm.forward(&in_buf).map_err(grim_core::Error::from),
+                                };
+                                if let Ok(nc) = normed_cap {
+                                    if let Some(nc_r) = nc.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                                        let _ = rocm.launch_memcpy_d2d(norm_r, nc_r, 0, norm_bytes);
+                                    }
+                                    if let Ok(lc) = self.output.forward(&nc) {
+                                        if let Some(lc_r) = lc.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                                            let _ = rocm.launch_memcpy_d2d(out_r, lc_r, 0, out_bytes);
+                                        }
+                                    }
+                                }
+                                if let Err(e) = rocm.end_graph_capture_force(&key) {
+                                    eprintln!("[qwen4-graph] end_capture({key}) failed: {e}");
+                                }
+                            }
+                        }
+                        if rocm.has_captured_graph(&key)
+                            && rocm.replay_graph_force(&key).unwrap_or(false)
+                        {
+                            session.set_last_hidden_state(norm_buf);
+                            session.set_device_argmax(None);
+                            let full_logits = session.full_output_logits()
+                                || std::env::var_os("GRIM_FULL_PREFILL_LOGITS").is_some()
+                                || std::env::var_os("GRIM_SCORE_FILE").is_some();
+                            if session.sampling_greedy()
+                                && qwen4_device_argmax_enabled()
+                                && !full_logits
+                            {
+                                if let Ok(tok) = argmax_last_row_on_device(&out_buf) {
+                                    session.set_device_argmax(Some(tok));
+                                }
+                            }
+                            return Ok(out_buf);
+                        }
+                    }
+                }
+            }
+        }
         let normed = match &self.final_mixer {
             Some(mixer) => mixer.prepare(&h, &self.cfg)?.1,
             None => self.norm.forward(&h)?,
@@ -5576,9 +5788,11 @@ mod tests {
                 1e-6,
             )
             .unwrap(),
+            norm_conv_dev: None,
             conv_kernel: 2,
             conv_dilation: 1,
             conv_weight: conv_w,
+            conv_weight_dev: None,
             hidden_size: hidden,
             hc_count: hc,
         };

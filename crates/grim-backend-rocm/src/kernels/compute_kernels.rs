@@ -3483,6 +3483,76 @@ extern "C" __global__ void grim_hc_inject_f32(
     out[idx] = prev_residual[idx] + w * branch[t * hidden_size + d];
 }
 
+// Single-row (decode) PLE gate: for each hc stream c in [0, hc_count),
+// s = dot(key[c], query[c]) / sqrt(hidden_size),
+// gate = sqrt(max(|s|, 1e-6)) * sign(s), sig = 1 / (1 + exp(-gate)),
+// gated[c * hidden_size + i] = sig * value[i].
+// Grid: (hc_count, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void grim_ple_gate_f32(
+    const float* __restrict__ key,
+    const float* __restrict__ query,
+    const float* __restrict__ value,
+    float* __restrict__ gated,
+    int hc_count,
+    int hidden_size)
+{
+    int c = blockIdx.x;
+    if (c >= hc_count) return;
+    int tid = threadIdx.x;
+    int off = c * hidden_size;
+    float acc = 0.0f;
+    for (int i = tid; i < hidden_size; i += blockDim.x) {
+        acc += key[off + i] * query[off + i];
+    }
+    __shared__ float smem[256];
+    smem[tid] = acc;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        __syncthreads();
+    }
+    float s = smem[0] * rsqrtf((float)hidden_size);
+    float sign = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+    float gate = sqrtf(fmaxf(fabsf(s), 1e-6f)) * sign;
+    float sig = 1.0f / (1.0f + expf(-gate));
+    for (int i = tid; i < hidden_size; i += blockDim.x) {
+        gated[off + i] = sig * value[i];
+    }
+}
+
+// Single-row (decode) PLE dilated conv + residual add:
+// state has shape [hist_rows, hc_dim] where hist_rows = (conv_kernel - 1) * conv_dilation.
+// Computes silu(sum_{j=0..K-2} w[c*K+j] * state[(j*dilation)*hc_dim + c] + w[c*K+(K-1)] * conv_in[c])
+// + gated[c], writes to out[c], and shifts state left by 1 row with conv_in[c] at the end.
+extern "C" __global__ void grim_ple_dilated_conv_step_f32(
+    const float* __restrict__ gated,
+    const float* __restrict__ conv_in,
+    float* __restrict__ state,
+    const float* __restrict__ conv_w,
+    float* __restrict__ out,
+    int hc_dim,
+    int conv_kernel,
+    int conv_dilation)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= hc_dim) return;
+    int hist_rows = (conv_kernel - 1) * conv_dilation;
+    float acc = 0.0f;
+    for (int j = 0; j < conv_kernel - 1; ++j) {
+        acc += conv_w[c * conv_kernel + j] * state[(j * conv_dilation) * hc_dim + c];
+    }
+    float cur = conv_in[c];
+    acc += conv_w[c * conv_kernel + (conv_kernel - 1)] * cur;
+    float silu_acc = acc / (1.0f + expf(-acc));
+    out[c] = gated[c] + silu_acc;
+    for (int r = 0; r < hist_rows - 1; ++r) {
+        state[r * hc_dim + c] = state[(r + 1) * hc_dim + c];
+    }
+    if (hist_rows > 0) {
+        state[(hist_rows - 1) * hc_dim + c] = cur;
+    }
+}
+
 extern "C" __global__ void grim_gdn_chunk64_prep_cumsum(
     const float* __restrict__ alpha_seq,
     const float* __restrict__ beta_seq,
