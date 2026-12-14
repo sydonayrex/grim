@@ -298,6 +298,7 @@ pub fn kq_native_fmt_id(dt: &grim_tensor::DType) -> Option<i32> {
     use grim_tensor::dtype::{KQuantScheme, Storage};
     match dt.storage {
         Storage::KQuant(KQuantScheme::IQ3S) => Some(0),
+        Storage::KQuant(KQuantScheme::Q4K) => Some(1),
         Storage::KQuant(KQuantScheme::IQ3XXS) => Some(2),
         Storage::KQuant(KQuantScheme::IQ2S) => Some(3),
         Storage::KQuant(KQuantScheme::IQ2XS) => Some(4),

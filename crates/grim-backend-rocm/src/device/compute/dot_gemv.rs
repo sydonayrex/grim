@@ -3930,6 +3930,7 @@ impl RocmDevice {
     ) -> Result<*mut c_void> {
         let entry = match fmt {
             0 => "grim_dot4_iq3s_q81_moe_grouped",
+            1 => "grim_dot4_q4k_q81_moe_ptrs",
             2 => "grim_dot4_iq3xxs_q81_moe_grouped",
             3 => "grim_dot4_iq2s_q81_moe_grouped",
             4 => "grim_dot4_iq2xs_q81_moe_grouped",
