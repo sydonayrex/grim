@@ -2241,7 +2241,6 @@ fn gpu_device_helper_returns_none_without_env_gate() {
 /// Q2: Flash-Next geometry (512 experts, top_k=10, route_mode=0 global softmax,
 /// norm_weights=false) with adjacent ties and an all-equal uniform row.
 #[test]
-#[ignore]
 fn route_topk_flash_next_512_top10_ties_and_uniform_matches_host() {
     let _guard = gpu_lock();
     let Some(dev) = gpu_device() else { return };
@@ -2330,5 +2329,551 @@ fn route_topk_flash_next_512_top10_ties_and_uniform_matches_host() {
                 host_w[i]
             );
         }
+    }
+}
+
+// ============================================================================
+// C1: Pin tie behavior & edge rows across all route modes (0, 1, 2, 3)
+// ============================================================================
+
+/// Exact mirror of the current serial insertion-sort top-k loop in
+/// `grim_moe_route_topk` (`charon.rs`). Used to pin exact tie-breaking
+/// (lower index wins) and NaN/Inf edge behavior with zero semantic drift.
+fn host_current_kernel_insert_topk(scores: &[f32], top_k: usize) -> (Vec<u32>, Vec<f32>) {
+    let k = top_k.min(scores.len());
+    let mut chosen = vec![-1i32; k];
+    let mut chosen_v = vec![-1e30f32; k];
+    for (v, &val) in scores.iter().enumerate() {
+        let mut pos = k - 1;
+        if val <= chosen_v[pos] && chosen[pos] >= 0 {
+            continue;
+        }
+        while pos > 0 && (chosen[pos - 1] < 0 || val > chosen_v[pos - 1]) {
+            chosen[pos] = chosen[pos - 1];
+            chosen_v[pos] = chosen_v[pos - 1];
+            pos -= 1;
+        }
+        chosen[pos] = v as i32;
+        chosen_v[pos] = val;
+    }
+    let ids = chosen.into_iter().map(|c| c.max(0) as u32).collect();
+    (ids, chosen_v)
+}
+
+/// Host reference for mode 0 (global softmax top-k, lower index wins ties).
+fn host_c1_mode0(row: &[f32], top_k: usize) -> (Vec<u32>, Vec<f32>) {
+    let (ids, vals) = host_current_kernel_insert_topk(row, top_k);
+    let mut max_l = -1e30f32;
+    for &x in row {
+        if x > max_l {
+            max_l = x;
+        }
+    }
+    let denom: f32 = row.iter().map(|&x| (x - max_l).exp()).sum();
+    let inv_z = 1.0f32 / denom.max(1e-30f32);
+    let weights = vals.iter().map(|&v| (v - max_l).exp() * inv_z).collect();
+    (ids, weights)
+}
+
+/// Host reference for mode 1 (sqrt-softplus top-k, lower index wins ties).
+fn host_c1_mode1(row: &[f32], top_k: usize) -> (Vec<u32>, Vec<f32>) {
+    let scores: Vec<f32> = row
+        .iter()
+        .map(|&l| {
+            let sp = if l > 20.0 { l } else { (1.0 + l.exp()).ln() };
+            sp.max(0.0).sqrt()
+        })
+        .collect();
+    let (ids, vals) = host_current_kernel_insert_topk(&scores, top_k);
+    let denom: f32 = scores.iter().sum();
+    let inv_z = 1.0f32 / denom.max(1e-30f32);
+    let weights = vals.iter().map(|&v| v * inv_z).collect();
+    (ids, weights)
+}
+
+/// Host reference for mode 2 (sigmoid + bias selection, unbiased sigmoid weight,
+/// renorm iff `norm_weights`, lower index wins ties).
+fn host_c1_mode2(
+    row: &[f32],
+    bias: Option<&[f32]>,
+    top_k: usize,
+    norm_weights: bool,
+) -> (Vec<u32>, Vec<f32>) {
+    let scores: Vec<f32> = row
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| {
+            let sig = 1.0f32 / (1.0f32 + (-l).exp());
+            sig + bias.map_or(0.0f32, |b| b[i])
+        })
+        .collect();
+    let (ids, _) = host_current_kernel_insert_topk(&scores, top_k);
+    let raw_w: Vec<f32> = ids
+        .iter()
+        .map(|&id| 1.0f32 / (1.0f32 + (-row[id as usize]).exp()))
+        .collect();
+    let wsum: f32 = raw_w.iter().sum();
+    let wden = if norm_weights {
+        wsum.max(6.103515625e-5f32)
+    } else {
+        1.0f32
+    };
+    let weights = raw_w.iter().map(|&w| w / wden).collect();
+    (ids, weights)
+}
+
+/// Host reference for mode 3 (top-k softmax renormalized over top-k, lower index wins ties).
+fn host_c1_mode3(row: &[f32], top_k: usize) -> (Vec<u32>, Vec<f32>) {
+    let (ids, vals) = host_current_kernel_insert_topk(row, top_k);
+    let mut topk_max = -1e30f32;
+    for &v in &vals {
+        if v > topk_max {
+            topk_max = v;
+        }
+    }
+    let sum_exp: f32 = vals.iter().map(|&v| (v - topk_max).exp()).sum();
+    let inv_sum = 1.0f32 / sum_exp.max(1e-12f32);
+    let weights = vals.iter().map(|&v| (v - topk_max).exp() * inv_sum).collect();
+    (ids, weights)
+}
+
+fn run_gpu_route_topk(
+    dev: &RocmDevice,
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    seq_len: usize,
+    num_experts: usize,
+    top_k: usize,
+    route_mode: i32,
+    norm_weights: bool,
+) -> (Vec<u32>, Vec<f32>) {
+    let num_pairs = seq_len * top_k;
+    let l_st = dev
+        .from_cpu(logits, &Shape::new(vec![seq_len, num_experts]), DType::F32)
+        .unwrap();
+    let l_rocm = l_st
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .unwrap();
+    let b_st = bias.map(|b| {
+        dev.from_cpu(b, &Shape::new(vec![num_experts]), DType::F32)
+            .unwrap()
+    });
+    let b_rocm = b_st.as_ref().map(|s| {
+        s.as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .unwrap()
+    });
+    let u32_dt = DType {
+        arith: grim_tensor::ArithType::U32,
+        storage: Storage::Native,
+    };
+    let tok_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt.clone()).unwrap();
+    let exp_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt).unwrap();
+    let w_st = dev.zeros(&Shape::new(vec![num_pairs]), DType::F32).unwrap();
+    let tok_rocm = tok_st
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .unwrap();
+    let exp_rocm = exp_st
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .unwrap();
+    let w_rocm = w_st
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .unwrap();
+
+    dev.moe_route_topk_on_device(
+        l_rocm,
+        b_rocm,
+        tok_rocm,
+        exp_rocm,
+        w_rocm,
+        seq_len,
+        num_experts,
+        top_k,
+        route_mode,
+        norm_weights,
+    )
+    .unwrap();
+    dev.synchronize();
+
+    let experts = decode_u32(&exp_rocm.copy_to_host().unwrap());
+    let weights = w_rocm.to_cpu_vec_f32().unwrap();
+    (experts, weights)
+}
+
+fn assert_c1_row_parity(
+    label: &str,
+    got_ids: &[u32],
+    got_w: &[f32],
+    want_ids: &[u32],
+    want_w: &[f32],
+) {
+    assert_eq!(
+        got_ids, want_ids,
+        "{label}: expert IDs mismatch (got={got_ids:?}, want={want_ids:?})"
+    );
+    for (i, (&g, &w)) in got_w.iter().zip(want_w.iter()).enumerate() {
+        if w.is_nan() {
+            assert!(g.is_nan(), "{label} slot {i}: expected NaN weight, got {g}");
+        } else {
+            let diff = (g - w).abs();
+            assert!(
+                diff < 1e-4,
+                "{label} slot {i}: weight diff={diff} (got={g}, want={w})"
+            );
+        }
+    }
+}
+
+/// Host-only unit test pinning the C1 reference tie/edge semantics (runs on CPU CI).
+#[test]
+fn c1_host_goldens_tie_and_edge_semantics() {
+    // 1) Boundary tie: indices 2, 3, 4, 5 all tie at k=4 -> lower indices 2, 3 win
+    let mut row = vec![-1.0f32; 16];
+    row[0] = 5.0;
+    row[1] = 4.0;
+    row[2] = 2.0;
+    row[3] = 2.0;
+    row[4] = 2.0;
+    row[5] = 2.0;
+    for mode in 0..=3 {
+        let (ids, _) = match mode {
+            0 => host_c1_mode0(&row, 4),
+            1 => host_c1_mode1(&row, 4),
+            2 => host_c1_mode2(&row, None, 4, true),
+            _ => host_c1_mode3(&row, 4),
+        };
+        assert_eq!(ids, vec![0, 1, 2, 3], "mode {mode} boundary tie");
+    }
+
+    // 2) +0.0 vs -0.0 at equal rank: lower index wins regardless of sign of zero
+    let mut zero_row = vec![-5.0f32; 16];
+    zero_row[3] = -0.0f32;
+    zero_row[7] = 0.0f32;
+    zero_row[11] = -0.0f32;
+    zero_row[12] = 0.0f32;
+    for mode in 0..=3 {
+        let (ids, _) = match mode {
+            0 => host_c1_mode0(&zero_row, 4),
+            1 => host_c1_mode1(&zero_row, 4),
+            2 => host_c1_mode2(&zero_row, None, 4, false),
+            _ => host_c1_mode3(&zero_row, 4),
+        };
+        assert_eq!(ids, vec![3, 7, 11, 12], "mode {mode} +0.0/-0.0 tie");
+    }
+
+    // 3) +Inf / -Inf: +Inf beats finite, lower index wins +Inf tie
+    let mut inf_row = vec![0.0f32; 8];
+    inf_row[1] = f32::NEG_INFINITY;
+    inf_row[3] = f32::INFINITY;
+    inf_row[6] = f32::INFINITY;
+    for mode in 0..=3 {
+        let (ids, _) = match mode {
+            0 => host_c1_mode0(&inf_row, 4),
+            1 => host_c1_mode1(&inf_row, 4),
+            2 => host_c1_mode2(&inf_row, None, 4, true),
+            _ => host_c1_mode3(&inf_row, 4),
+        };
+        assert_eq!(ids, vec![3, 6, 0, 2], "mode {mode} +Inf/-Inf");
+    }
+}
+
+/// C1 GPU parity test: pins tie behavior and edge rows across all modes (0, 1, 2-norm, 2-unnorm, 3).
+#[test]
+fn c1_route_topk_all_modes_ties_and_edges_match_host() {
+    let _guard = gpu_lock();
+    let Some(dev) = gpu_device() else { return };
+
+    // Case A: Small E=16, K=4 covering boundary ties, all-equal, negative/zero, +0/-0, NaN, +Inf/-Inf
+    const E_SMALL: usize = 16;
+    const K_SMALL: usize = 4;
+    let mut rows_small: Vec<(&str, Vec<f32>)> = Vec::new();
+
+    // Row 0: tie at k boundary (indices 2,3,4,5 all equal)
+    let mut r_tie = vec![-2.0f32; E_SMALL];
+    r_tie[10] = 3.0;
+    r_tie[1] = 2.5;
+    r_tie[2] = 1.5;
+    r_tie[3] = 1.5;
+    r_tie[4] = 1.5;
+    r_tie[5] = 1.5;
+    rows_small.push(("boundary_tie", r_tie));
+
+    // Row 1: all-equal
+    rows_small.push(("all_equal", vec![0.75f32; E_SMALL]));
+
+    // Row 2: negative & zero scores with ties
+    let mut r_neg = vec![-5.0f32; E_SMALL];
+    r_neg[4] = -1.0;
+    r_neg[9] = -1.0;
+    r_neg[14] = -1.0;
+    r_neg[0] = -0.5;
+    rows_small.push(("negative_scores", r_neg));
+
+    // Row 3: all zero
+    rows_small.push(("all_zero", vec![0.0f32; E_SMALL]));
+
+    // Row 4: +0.0 vs -0.0 at equal rank (lower index wins)
+    let mut r_signed_zero = vec![-5.0f32; E_SMALL];
+    r_signed_zero[3] = -0.0f32;
+    r_signed_zero[7] = 0.0f32;
+    r_signed_zero[11] = -0.0f32;
+    r_signed_zero[12] = 0.0f32;
+    rows_small.push(("signed_zero", r_signed_zero));
+
+    // Row 5: NaN at early & middle indices (pins current kernel behavior)
+    let mut r_nan = vec![0.0f32; E_SMALL];
+    for e in 0..E_SMALL {
+        r_nan[e] = (e as f32) * 0.1;
+    }
+    r_nan[1] = f32::NAN;
+    r_nan[8] = f32::NAN;
+    rows_small.push(("nan_scores", r_nan));
+
+    // Row 6: +Inf / -Inf
+    let mut r_inf = vec![0.0f32; E_SMALL];
+    r_inf[2] = f32::NEG_INFINITY;
+    r_inf[5] = f32::INFINITY;
+    r_inf[9] = f32::INFINITY;
+    r_inf[13] = f32::NEG_INFINITY;
+    rows_small.push(("inf_scores", r_inf));
+
+    let seq_small = rows_small.len();
+    let logits_small: Vec<f32> = rows_small.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+    let bias_small: Vec<f32> = (0..E_SMALL)
+        .map(|e| if e % 4 == 0 { 0.05 } else { 0.0 })
+        .collect();
+
+    let mode_configs: [(i32, bool, bool, &str); 5] = [
+        (0, false, false, "mode0"),
+        (1, false, false, "mode1"),
+        (2, false, false, "mode2_nobias_unnorm"),
+        (2, true, true, "mode2_bias_norm"),
+        (3, false, false, "mode3"),
+    ];
+
+    for &(mode, use_bias, norm_w, mlabel) in &mode_configs {
+        let bias_opt = if use_bias {
+            Some(bias_small.as_slice())
+        } else {
+            None
+        };
+        let (got_ids, got_w) = run_gpu_route_topk(
+            &dev,
+            &logits_small,
+            bias_opt,
+            seq_small,
+            E_SMALL,
+            K_SMALL,
+            mode,
+            norm_w,
+        );
+        for (s, (rlabel, row)) in rows_small.iter().enumerate() {
+            let (want_ids, want_w) = match mode {
+                0 => host_c1_mode0(row, K_SMALL),
+                1 => host_c1_mode1(row, K_SMALL),
+                2 => host_c1_mode2(row, bias_opt, K_SMALL, norm_w),
+                _ => host_c1_mode3(row, K_SMALL),
+            };
+            assert_c1_row_parity(
+                &format!("{mlabel}/{rlabel}"),
+                &got_ids[s * K_SMALL..(s + 1) * K_SMALL],
+                &got_w[s * K_SMALL..(s + 1) * K_SMALL],
+                &want_ids,
+                &want_w,
+            );
+        }
+    }
+
+    // Case B: top_k == num_experts (E=8, K=8) with ties across all modes
+    const E_FULL: usize = 8;
+    let r_full = vec![1.0f32, 2.0, 2.0, 0.0, -0.0, -3.0, -3.0, 1.0];
+    let bias_full = vec![0.0f32; E_FULL];
+    for &(mode, use_bias, norm_w, mlabel) in &mode_configs {
+        let bias_opt = if use_bias {
+            Some(bias_full.as_slice())
+        } else {
+            None
+        };
+        let (got_ids, got_w) = run_gpu_route_topk(
+            &dev, &r_full, bias_opt, 1, E_FULL, E_FULL, mode, norm_w,
+        );
+        let (want_ids, want_w) = match mode {
+            0 => host_c1_mode0(&r_full, E_FULL),
+            1 => host_c1_mode1(&r_full, E_FULL),
+            2 => host_c1_mode2(&r_full, bias_opt, E_FULL, norm_w),
+            _ => host_c1_mode3(&r_full, E_FULL),
+        };
+        assert_c1_row_parity(
+            &format!("{mlabel}/top_k_eq_num_experts"),
+            &got_ids,
+            &got_w,
+            &want_ids,
+            &want_w,
+        );
+    }
+
+    // Case C: 128, 256, and 512 experts, top_k=8 with ties at k boundary and uniform row across all modes
+    const K_LARGE: usize = 8;
+    for &e_large in &[128usize, 256usize, 512usize] {
+        let mut r_tie = vec![0.0f32; e_large];
+        for e in 0..e_large {
+            r_tie[e] = ((e as f32) * 0.23).sin() * 2.0 - 1.0;
+        }
+        r_tie[10] = 5.0;
+        r_tie[11] = 5.0;
+        r_tie[100] = 4.0;
+        r_tie[101] = 4.0;
+        r_tie[102] = 4.0;
+        r_tie[103] = 4.0;
+        r_tie[104] = 4.0;
+        r_tie[105] = 4.0;
+        r_tie[106] = 4.0; // ties right across the k=8 boundary
+        let r_uniform = vec![0.5f32; e_large];
+        let mut logits_large = Vec::with_capacity(2 * e_large);
+        logits_large.extend_from_slice(&r_tie);
+        logits_large.extend_from_slice(&r_uniform);
+        let bias_large = vec![0.0f32; e_large];
+
+        for &(mode, use_bias, norm_w, mlabel) in &mode_configs {
+            let bias_opt = if use_bias {
+                Some(bias_large.as_slice())
+            } else {
+                None
+            };
+            let (got_ids, got_w) = run_gpu_route_topk(
+                &dev,
+                &logits_large,
+                bias_opt,
+                2,
+                e_large,
+                K_LARGE,
+                mode,
+                norm_w,
+            );
+            for (s, (rlabel, row)) in [
+                (format!("{e_large}_boundary_tie"), &r_tie),
+                (format!("{e_large}_uniform"), &r_uniform),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let (want_ids, want_w) = match mode {
+                    0 => host_c1_mode0(row, K_LARGE),
+                    1 => host_c1_mode1(row, K_LARGE),
+                    2 => host_c1_mode2(row, bias_opt, K_LARGE, norm_w),
+                    _ => host_c1_mode3(row, K_LARGE),
+                };
+                assert_c1_row_parity(
+                    &format!("{mlabel}/{rlabel}"),
+                    &got_ids[s * K_LARGE..(s + 1) * K_LARGE],
+                    &got_w[s * K_LARGE..(s + 1) * K_LARGE],
+                    &want_ids,
+                    &want_w,
+                );
+            }
+        }
+    }
+}
+
+/// C2 cost-gate benchmark: standalone HIP-event timing (median of 100 launches)
+/// for `grim_moe_route_topk` (512 experts, top-8, mode 0) at seq 1 and 512.
+#[test]
+#[ignore]
+fn bench_c2_router_cost_gate() {
+    let _guard = gpu_lock();
+    let dev = required_gpu_device();
+    const E: usize = 512;
+    const K: usize = 8;
+    const WARMUP: usize = 10;
+    const ITERS: usize = 100;
+
+    for &seq in &[1usize, 512usize] {
+        let mut logits = vec![0.0f32; seq * E];
+        for i in 0..logits.len() {
+            logits[i] = ((i as f32) * 0.17).sin() * 2.0;
+        }
+        let num_pairs = seq * K;
+        let l_st = dev
+            .from_cpu(&logits, &Shape::new(vec![seq, E]), DType::F32)
+            .unwrap();
+        let l_rocm = l_st
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .unwrap();
+        let u32_dt = DType {
+            arith: grim_tensor::ArithType::U32,
+            storage: Storage::Native,
+        };
+        let tok_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt.clone()).unwrap();
+        let exp_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt).unwrap();
+        let w_st = dev.zeros(&Shape::new(vec![num_pairs]), DType::F32).unwrap();
+        let tok_rocm = tok_st
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .unwrap();
+        let exp_rocm = exp_st
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .unwrap();
+        let w_rocm = w_st
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .unwrap();
+
+        for _ in 0..WARMUP {
+            dev.moe_route_topk_on_device(
+                l_rocm, None, tok_rocm, exp_rocm, w_rocm, seq, E, K, 0, false,
+            )
+            .unwrap();
+        }
+        dev.synchronize();
+
+        let mut start_ev: grim_hip_sys::hipEvent_t = std::ptr::null_mut();
+        let mut stop_ev: grim_hip_sys::hipEvent_t = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(grim_hip_sys::hipEventCreate(&mut start_ev), 0);
+            assert_eq!(grim_hip_sys::hipEventCreate(&mut stop_ev), 0);
+        }
+
+        let mut samples_ms = Vec::with_capacity(ITERS);
+        for _ in 0..ITERS {
+            unsafe {
+                assert_eq!(grim_hip_sys::hipEventRecord(start_ev, std::ptr::null_mut()), 0);
+            }
+            dev.moe_route_topk_on_device(
+                l_rocm, None, tok_rocm, exp_rocm, w_rocm, seq, E, K, 0, false,
+            )
+            .unwrap();
+            unsafe {
+                assert_eq!(grim_hip_sys::hipEventRecord(stop_ev, std::ptr::null_mut()), 0);
+                assert_eq!(grim_hip_sys::hipEventSynchronize(stop_ev), 0);
+                let mut ms = 0.0f32;
+                assert_eq!(grim_hip_sys::hipEventElapsedTime(&mut ms, start_ev, stop_ev), 0);
+                samples_ms.push(ms as f64);
+            }
+        }
+        unsafe {
+            grim_hip_sys::hipEventDestroy(start_ev);
+            grim_hip_sys::hipEventDestroy(stop_ev);
+        }
+
+        samples_ms.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = samples_ms[ITERS / 2];
+        let min_ms = samples_ms[0];
+        let p95_ms = samples_ms[(ITERS * 95) / 100];
+        let mean_ms = samples_ms.iter().sum::<f64>() / (ITERS as f64);
+        eprintln!(
+            "[C2-COST-GATE] seq={seq} E={E} K={K} (100 launches): median={:.4} ms ({:.2} us), min={:.4} ms, p95={:.4} ms, mean={:.4} ms | 48-layer={:.4} ms",
+            median_ms,
+            median_ms * 1e3,
+            min_ms,
+            p95_ms,
+            mean_ms,
+            median_ms * 48.0
+        );
     }
 }
