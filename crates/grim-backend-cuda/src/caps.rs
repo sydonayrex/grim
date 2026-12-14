@@ -1,8 +1,45 @@
 //! `CudaCaps`: CUDA hardware capability probe, resource limits, capability gating, and cache key fingerprinting.
 
-use grim_tensor::dtype::QuantFormat;
+use grim_tensor::dtype::{ArithType, QuantFormat};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Every [`QuantFormat`] the CUDA backend can be asked to serve, in
+/// `grim-tensor` declaration order. Kept next to the capability gate so the
+/// declared capability set and the hardware probe iterate the same list.
+pub const ALL_QUANT_FORMATS: &[QuantFormat] = &[
+    QuantFormat::Q8_0,
+    QuantFormat::Q2K,
+    QuantFormat::Q3K,
+    QuantFormat::TreePie,
+    QuantFormat::Q4K,
+    QuantFormat::Q5K,
+    QuantFormat::Q6K,
+    QuantFormat::Fp4,
+    QuantFormat::Nf4,
+    QuantFormat::Fp8,
+    QuantFormat::Fp4Block16,
+    QuantFormat::Fp8Block16,
+    QuantFormat::Fp8Block128,
+    QuantFormat::Fp8Sparse24,
+    QuantFormat::Fp8Blocked16,
+    QuantFormat::W4A4OstQuant,
+    QuantFormat::W4A16,
+    QuantFormat::Int8PerChannel,
+    QuantFormat::Fp8Sparse24Hw,
+    QuantFormat::Iq4Nl,
+    QuantFormat::Iq4Xs,
+    QuantFormat::Iq3Xxs,
+    QuantFormat::Iq3S,
+    QuantFormat::Iq2Xxs,
+    QuantFormat::Iq2Xs,
+    QuantFormat::Iq2S,
+    QuantFormat::Q2_0,
+    QuantFormat::GsqRco3p5,
+    QuantFormat::Iq1S,
+    QuantFormat::Iq1M,
+    QuantFormat::NvFp4,
+];
 
 static CAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 static CACHED_FINGERPRINT: Mutex<Option<String>> = Mutex::new(None);
@@ -90,6 +127,34 @@ impl CudaCaps {
     /// Returns true if native FP8 matrix cores are supported (Compute Capability >= 8.9 / Ada/Hopper).
     pub fn supports_fp8_native(&self) -> bool {
         self.compute_major > 8 || (self.compute_major == 8 && self.compute_minor >= 9)
+    }
+
+    /// CUDA target architecture string, e.g. `"sm_89"` for Ada.
+    pub fn arch_str(&self) -> String {
+        format!("sm_{}{}", self.compute_major, self.compute_minor)
+    }
+
+    /// Hopper-class warpgroup MMA (`wgmma`, sm_90a). Ada (sm_89) does not
+    /// have it - its FP8 path is `mma.sync` - so kernels shaped for `wgmma`
+    /// must not be declared on this device.
+    pub fn supports_wgmma(&self) -> bool {
+        self.compute_major >= 9
+    }
+
+    /// Blackwell block-scaled tensor cores (MXFP8/MXFP4/NVFP4 with E8M0
+    /// scale factors, sm_100+). Absent on Ada: its FP8 `mma.sync` takes a
+    /// per-tensor or per-16 inline scale, not the block-scaled `mx` form.
+    pub fn supports_block_scaled_mxfp8(&self) -> bool {
+        self.compute_major >= 10
+    }
+
+    /// Arithmetic dtypes the CUDA backend accepts as storage/compute element
+    /// types. F32 is the compute type of every kernel; F16/BF16 are served by
+    /// the storage and collective/transport paths. FP8 is not an
+    /// [`ArithType`] - it is a storage encoding gated by
+    /// [`Self::supports_fp8_native`].
+    pub fn supported_arith_dtypes(&self) -> &'static [ArithType] {
+        &[ArithType::F32, ArithType::F16, ArithType::BF16]
     }
 
     /// Capability gate checking if a quantization format is supported on device.

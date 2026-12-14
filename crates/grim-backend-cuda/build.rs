@@ -20,12 +20,26 @@ fn main() {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", path);
         }
     }
-    // Ensure libcuda.so.1 is present in OUT_DIR if only libcuda.so stub exists
+    // Ensure libcuda.so.1 is present in OUT_DIR if only libcuda.so stub exists.
+    // A real driver library takes precedence: linking the stub in its place makes
+    // every CUDA call fail at runtime with CUDA_ERROR_STUB_LIBRARY.
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let compat_dir = std::path::Path::new(&out_dir).join("cuda_compat");
     let _ = std::fs::create_dir_all(&compat_dir);
     let target_so = compat_dir.join("libcuda.so.1");
-    if !target_so.exists() {
+    let real_driver = [
+        "/usr/lib/libcuda.so.1",
+        "/usr/lib64/libcuda.so.1",
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+        "/lib/x86_64-linux-gnu/libcuda.so.1",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).exists());
+    if real_driver && target_so.is_symlink() {
+        // Drop a stub symlink left by an earlier build.
+        let _ = std::fs::remove_file(&target_so);
+    }
+    if !target_so.exists() && !real_driver {
         for stub_candidate in &[
             "/opt/cuda/lib64/stubs/libcuda.so",
             "/usr/local/cuda/lib64/stubs/libcuda.so",

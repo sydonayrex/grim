@@ -13,6 +13,11 @@ use crate::{
     cudaStreamEndCapture, cudaStreamSynchronize, cudaSuccess,
 };
 
+/// `cudaStreamCaptureModeThreadLocal`: unsafe host calls made by other threads
+/// do not invalidate this thread's capture. Work enqueued to the capturing
+/// stream is still recorded no matter which thread submits it.
+const CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
+
 /// Key for the cached graph: every captured kernel sequence is keyed by
 /// the runtime shape of the decoder.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -70,11 +75,36 @@ struct GraphCacheState {
     lru: Vec<DecodeGraphKey>,
 }
 
-/// Cache of captured decode-step CUDA graphs, keyed by DecodeGraphKey.
+/// One capture session opened by [`GraphCaptureManager::begin_named_capture`].
+#[derive(Debug)]
+struct CaptureSession {
+    key: String,
+    stream: CUstream,
+}
+
+// SAFETY: `CUstream` is an opaque handle to driver-owned state; the CUDA
+// driver serializes work submitted to it from multiple threads.
+unsafe impl Send for CaptureSession {}
+
+/// Named capture session plus the graphs it produced, for the
+/// `GraphCaptureOps` begin/end/replay API.
+#[derive(Debug, Default)]
+struct NamedGraphState {
+    session: Option<CaptureSession>,
+    graphs: HashMap<String, Arc<DecodeGraph>>,
+}
+
+/// Cache of captured CUDA graphs.
+///
+/// Two key spaces share this manager: shape-keyed decode graphs
+/// ([`DecodeGraphKey`], captured through [`Self::get_or_capture`]) and
+/// caller-named graphs captured by an explicit begin/end bracket
+/// ([`Self::begin_named_capture`] / [`Self::end_named_capture`]).
 #[derive(Debug)]
 pub struct GraphCaptureManager {
     capture_stream: Mutex<Option<CUstream>>,
     state: Mutex<GraphCacheState>,
+    named: Mutex<NamedGraphState>,
     pub max_entries: usize,
 }
 
@@ -89,6 +119,7 @@ impl GraphCaptureManager {
         Self {
             capture_stream: Mutex::new(None),
             state: Mutex::new(GraphCacheState::default()),
+            named: Mutex::new(NamedGraphState::default()),
             max_entries,
         }
     }
@@ -230,6 +261,150 @@ impl GraphCaptureManager {
             )));
         }
         Ok(())
+    }
+
+    /// Begin capturing the work submitted to `stream` under `key`.
+    ///
+    /// `stream` must be the stream every kernel launch and captured copy of the
+    /// device is issued on, otherwise that work is not recorded. Capture runs
+    /// in thread-local mode so unsafe host calls from other threads do not
+    /// invalidate this thread's capture.
+    pub fn begin_named_capture(&self, key: &str, stream: CUstream) -> Result<()> {
+        let mut named = self
+            .named
+            .lock()
+            .map_err(|_| Error::Backend("GraphCaptureManager: named mutex poisoned".into()))?;
+        if let Some(session) = &named.session {
+            return Err(Error::Backend(format!(
+                "begin_graph_capture: capture session for {:?} is already active",
+                session.key
+            )));
+        }
+        if stream.is_null() {
+            return Err(Error::Backend(
+                "begin_graph_capture: device stream is null".into(),
+            ));
+        }
+        let status =
+            unsafe { cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+        if status != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "begin_graph_capture: cudaStreamBeginCapture failed ({status})"
+            )));
+        }
+        named.session = Some(CaptureSession {
+            key: key.to_string(),
+            stream,
+        });
+        Ok(())
+    }
+
+    /// End the capture opened under `key`, instantiate it, and store the
+    /// executable graph under that key (replacing an older one).
+    pub fn end_named_capture(&self, key: &str) -> Result<()> {
+        let mut named = self
+            .named
+            .lock()
+            .map_err(|_| Error::Backend("GraphCaptureManager: named mutex poisoned".into()))?;
+        let session = match named.session.take() {
+            Some(session) if session.key == key => session,
+            Some(session) => {
+                // Keep the session active so the caller can still end it with
+                // the right key; the stream stays in capture mode until then.
+                let active = session.key.clone();
+                named.session = Some(session);
+                return Err(Error::Backend(format!(
+                    "end_graph_capture: active session is for {active:?}, not {key:?}"
+                )));
+            }
+            None => {
+                return Err(Error::Backend(
+                    "end_graph_capture: no capture session is active".into(),
+                ));
+            }
+        };
+
+        let mut graph: *mut c_void = std::ptr::null_mut();
+        let status = unsafe { cudaStreamEndCapture(session.stream, &mut graph) };
+        if status != cudaSuccess || graph.is_null() {
+            if !graph.is_null() {
+                unsafe {
+                    let _ = cudaGraphDestroy(graph);
+                }
+            }
+            return Err(Error::Backend(format!(
+                "end_graph_capture: cudaStreamEndCapture failed ({status})"
+            )));
+        }
+
+        let mut exec: *mut c_void = std::ptr::null_mut();
+        let status = unsafe {
+            cudaGraphInstantiate(
+                &mut exec,
+                graph,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != cudaSuccess || exec.is_null() {
+            unsafe {
+                let _ = cudaGraphDestroy(graph);
+            }
+            return Err(Error::Backend(format!(
+                "end_graph_capture: cudaGraphInstantiate failed ({status})"
+            )));
+        }
+
+        named
+            .graphs
+            .insert(key.to_string(), Arc::new(DecodeGraph { graph, exec }));
+        Ok(())
+    }
+
+    /// Launch the graph captured under `key` on `stream` and wait for it to
+    /// finish. Returns `Ok(false)` when no graph is stored under the key.
+    ///
+    /// The wait mirrors `CudaHandle::synchronize`: replay returns no handle, so
+    /// it blocks on the stream itself before reporting success.
+    pub fn replay_named(&self, key: &str, stream: CUstream) -> Result<bool> {
+        let graph = {
+            let named = self
+                .named
+                .lock()
+                .map_err(|_| Error::Backend("GraphCaptureManager: named mutex poisoned".into()))?;
+            if named.session.is_some() {
+                return Err(Error::Backend(
+                    "replay_graph: a capture session is active".into(),
+                ));
+            }
+            match named.graphs.get(key) {
+                Some(graph) => graph.clone(),
+                None => return Ok(false),
+            }
+        };
+
+        let status = unsafe { cudaGraphLaunch(graph.exec, stream) };
+        if status != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "replay_graph: cudaGraphLaunch failed ({status})"
+            )));
+        }
+        let status = unsafe { cudaStreamSynchronize(stream) };
+        if status != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "replay_graph: cudaStreamSynchronize failed ({status})"
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Whether an instantiated graph is stored under `key`.
+    pub fn has_named(&self, key: &str) -> bool {
+        self.named
+            .lock()
+            .map(|named| named.graphs.contains_key(key))
+            .unwrap_or(false)
     }
 }
 
@@ -514,5 +689,14 @@ mod tests {
         let pool = DecodeBucketGraphPool::new();
         assert!(!pool.contains_bucket(DecodeBatchBucket::B1));
         assert!(!pool.contains_bucket(DecodeBatchBucket::B8));
+    }
+
+    #[test]
+    fn test_named_capture_misses_without_a_device() {
+        let manager = GraphCaptureManager::new(4);
+        assert!(!manager.has_named("missing"));
+        // A miss returns before touching CUDA, so it is safe without a device.
+        assert!(!manager.replay_named("missing", std::ptr::null_mut()).unwrap());
+        assert!(manager.end_named_capture("missing").is_err());
     }
 }

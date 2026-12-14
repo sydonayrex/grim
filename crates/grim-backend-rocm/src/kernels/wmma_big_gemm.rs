@@ -33,6 +33,10 @@
 /// LDS/workgroup budget at 128x128 (sA 20 KB + sB 10 KB + 8 quadrants 32 KB
 /// = 62 KB for 128x64; 104 KB for 128x128 — does not fit).
 pub const TEMPLATE: &str = r#"
+// RDNA3/RDNA4/CDNA-only: uses rocwmma fragments. Keep the instantiation behind
+// the arch guard so the aggregate JIT unit still compiles on RDNA2 (gfx1036),
+// where dispatch already excludes these kernels (is_rdna34 in device/quant/mod.rs).
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)
 #define BIG_BM __BM__
 #define BIG_BN __BN__
 #define BIG_BK 32
@@ -377,6 +381,7 @@ extern "C" __global__ void BIG_NAME(
 #undef BIG_NAME
 #undef BIG_FILL
 #undef BIG_BBLK
+#endif // RDNA3/RDNA4/CDNA-only rocwmma WMMA big GEMM
 "#;
 
 pub fn kernel_source(
