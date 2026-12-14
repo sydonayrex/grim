@@ -2461,28 +2461,14 @@ pub async fn cmd_run(
         let attn_layers_per_card = 8u64;
         let elems_per_token_row = attn_layers_per_card * 4 * 256 * 2; // 16384 elements
 
-        // Format selection if not explicitly set:
+        // Format selection if not explicitly set: keep `k8v4` as the default KV arena format.
         if std::env::var("GRIM_KV_ARENA").is_err() {
-            // Q8_1 Dot4: 36 bytes per 32 elems (1.125 B/elem, no scale sidecar) = 18,432 bytes/row
-            let q81_row_bytes = (elems_per_token_row * 36) / 32;
-            // INT8: 1 byte/elem + scale sidecars (8 layers * 4 heads * 4 bytes * 2 (K+V) = 256 bytes) = 16,640 bytes/row
-            let int8_row_bytes = elems_per_token_row * 1 + (attn_layers_per_card * 4 * 4 * 2);
-            // INT4: 0.5 bytes/elem + scale sidecars = 8,448 bytes/row
-            let _int4_row_bytes = (elems_per_token_row / 2) + (attn_layers_per_card * 4 * 4 * 2);
-
-            let chosen_format =
-                if (total_budget_needed as u64) * q81_row_bytes <= min_headroom_bytes {
-                    "q8_1"
-                } else if (total_budget_needed as u64) * int8_row_bytes <= min_headroom_bytes {
-                    "int8"
-                } else {
-                    "int4"
-                };
+            let chosen_format = "k8v4";
             unsafe {
                 std::env::set_var("GRIM_KV_ARENA", chosen_format);
             }
             eprintln!(
-                "[dynamic-kv] Probed min free VRAM {} MB (safety floor 512 MB). Target budget {} tokens -> promoted GRIM_KV_ARENA={}",
+                "[dynamic-kv] Probed min free VRAM {} MB (safety floor 512 MB). Target budget {} tokens -> default GRIM_KV_ARENA={}",
                 min_headroom_bytes / (1024 * 1024),
                 total_budget_needed,
                 chosen_format
