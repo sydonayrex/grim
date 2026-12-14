@@ -1,0 +1,1094 @@
+//! IQ1 kernel benchmark: latency, weight bandwidth and compute for every
+//! IQ1 kernel variant in the ROCm backend.
+//!
+//! Kernels covered (IQ1_S and IQ1_M):
+//!   - scalar per-weight GEMM (the parity oracle)
+//!   - grouped (group-hoisted) GEMM - the decode default
+//!   - prompt-tiled GEMM (IQ1_S only; opt-in via `GRIM_IQ_TILED_M_MIN`)
+//!   - MMQ WMMA engine (`MmqFormat::IQ1S/IQ1M`) - prefill, opt-in via
+//!     `GRIM_IQ_MMQ_PREFILL=1`, plus the Q8_1 activation quantize it needs
+//!   - backward GEMM (dX = dY @ B)
+//!
+//! Metrics per cell: ms/launch (latency), packed-weight GB/s (bandwidth,
+//! single pass over the bank), TFLOP/s (compute, 2*M*N*K / time).
+//!
+//! Shapes: N=16384, K=4096 (packed banks 13-15 MB, above Infinity Cache) for
+//! the M ladder; a 256x256 tiny cell exposes fixed launch overhead; a
+//! production-shape cell uses the 27B's [17408, 5120] at M=1.
+//!
+//! Run (one process, one GPU):
+//!   GRIM_RUN_GPU_TESTS=1 HIP_VISIBLE_DEVICES=0 cargo test --release \
+//!     -p grim-backend-rocm --lib iq1_kernel_bench -- --nocapture --test-threads=1
+
+use crate::RocmDevice;
+use grim_tensor::{
+    ArithType, BackendStorage, CoreTensorOps, DType, KQuantScheme, MemoryOps, QuantOps, Shape,
+    Storage,
+};
+use std::time::Instant;
+
+const LADDER_N: usize = 16384;
+const LADDER_K: usize = 4096;
+
+fn pack_iq1s(n: usize, k: usize) -> Vec<u8> {
+    // block_iq1_s = d(2) + qs(32) + qh(16) = 50 B / 256 weights.
+    const BLK: usize = 50;
+    let row_bytes = (k / 256) * BLK;
+    let mut b = vec![0u8; n * row_bytes];
+    for row in 0..n {
+        for blk in 0..(k / 256) {
+            let off = row * row_bytes + blk * BLK;
+            b[off] = 0x00;
+            b[off + 1] = 0x3C; // d = 1.0f16
+            for i in 2..BLK {
+                b[off + i] = ((row * 131 + blk * 17 + i * 7) & 0xFF) as u8;
+            }
+        }
+    }
+    b
+}
+
+fn pack_iq1m(n: usize, k: usize) -> Vec<u8> {
+    // block_iq1_m = qs(32) + qh(16) + scales(8) = 56 B / 256 weights.
+    // The 8 scale bytes carry d (f16) spread over their high nibbles plus the
+    // per-sub-block dl multipliers; the pattern below decodes to d = 1.0 and
+    // dl = 1.0 so the kernel produces finite values (arbitrary bytes can
+    // decode a NaN f16 exponent and poison the checksum).
+    const BLK: usize = 56;
+    const SCALES: [u8; 8] = [0x00, 0x30, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00];
+    let row_bytes = (k / 256) * BLK;
+    let mut b = vec![0u8; n * row_bytes];
+    for row in 0..n {
+        for blk in 0..(k / 256) {
+            let off = row * row_bytes + blk * BLK;
+            for i in 0..48 {
+                b[off + i] = ((row * 37 + blk * 23 + i * 5) & 0xFF) as u8;
+            }
+            b[off + 48..off + BLK].copy_from_slice(&SCALES);
+        }
+    }
+    b
+}
+
+fn pack(scheme: KQuantScheme, n: usize, k: usize) -> Vec<u8> {
+    match scheme {
+        KQuantScheme::IQ1S => pack_iq1s(n, k),
+        KQuantScheme::IQ1M => pack_iq1m(n, k),
+        // The rest of the IQ family packs through its host quantizer.
+        other => {
+            let (be, q): (usize, fn(&[f32]) -> grim_tensor::Result<Vec<u8>>) = match other {
+                KQuantScheme::IQ2S => (256, grim_quant::quant_iq2s),
+                KQuantScheme::IQ2XS => (256, grim_quant::quant_iq2xs),
+                KQuantScheme::IQ2XXS => (256, grim_quant::quant_iq2xxs),
+                KQuantScheme::IQ3S => (256, grim_quant::quant_iq3s),
+                KQuantScheme::IQ3XXS => (256, grim_quant::quant_iq3xxs),
+                KQuantScheme::IQ4XS => (256, grim_quant::quant_iq4xs),
+                KQuantScheme::IQ4NL => (32, grim_quant::quant_iq4nl),
+                KQuantScheme::Q2K => (256, grim_quant::quant_q2k),
+                KQuantScheme::Q3K => (256, grim_quant::quant_q3k),
+                KQuantScheme::Q4K => (256, grim_quant::quant_q4k),
+                KQuantScheme::Q5K => (256, grim_quant::quant_q5k),
+                KQuantScheme::Q6K => (256, grim_quant::quant_q6k),
+                KQuantScheme::Q80 => (32, grim_quant::quant_q80),
+                s => panic!("iq bench: unsupported scheme {s:?}"),
+            };
+            let mut out = Vec::new();
+            for r in 0..n {
+                for b in 0..k / be {
+                    let vals: Vec<f32> = (0..be)
+                        .map(|i| (((r * k + b * be + i) % 29) as f32 - 14.0) * 0.01)
+                        .collect();
+                    out.extend_from_slice(&q(&vals).expect("iq bench: quant"));
+                }
+            }
+            out
+        }
+    }
+}
+
+fn weight_dtype(scheme: KQuantScheme) -> DType {
+    DType {
+        arith: ArithType::F32,
+        storage: Storage::KQuant(scheme),
+    }
+}
+
+fn pack_legacy_q4_0(n: usize, k: usize) -> Vec<u8> {
+    // Legacy GGUF Q4_0: 18 B / 32 weights = f16 d + 16 B nibbles.
+    let mut out = vec![0u8; n * (k / 32) * 18];
+    for r in 0..n {
+        for b in 0..k / 32 {
+            let off = (r * (k / 32) + b) * 18;
+            out[off] = 0x00;
+            out[off + 1] = 0x3C; // d = 1.0 f16
+            for i in 0..16 {
+                out[off + 2 + i] = ((r * 131 + b * 17 + i * 7) & 0xFF) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn pack_legacy_q4_1(n: usize, k: usize) -> Vec<u8> {
+    // Legacy GGUF Q4_1: 20 B / 32 weights = f16 d + f16 m + 16 B nibbles.
+    let mut out = vec![0u8; n * (k / 32) * 20];
+    for r in 0..n {
+        for b in 0..k / 32 {
+            let off = (r * (k / 32) + b) * 20;
+            out[off] = 0x00;
+            out[off + 1] = 0x3C; // d = 1.0 f16
+            out[off + 2] = 0x00;
+            out[off + 3] = 0x00; // m = 0.0 f16
+            for i in 0..16 {
+                out[off + 4 + i] = ((r * 131 + b * 17 + i * 7) & 0xFF) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn pack_dtype(dt: &DType, n: usize, k: usize) -> Vec<u8> {
+    match &dt.storage {
+        Storage::KQuant(s) => pack(*s, n, k),
+        Storage::Block(grim_tensor::BlockDtype::Q4_0) => pack_legacy_q4_0(n, k),
+        Storage::Block(grim_tensor::BlockDtype::Q4_1) => pack_legacy_q4_1(n, k),
+        other => panic!("iq bench: unsupported storage {other:?}"),
+    }
+}
+
+/// Upload a bank for any storage type and return (storage box, packed byte count).
+fn upload_weight_dt(
+    dev: &RocmDevice,
+    dt: &DType,
+    n: usize,
+    k: usize,
+) -> (Box<dyn BackendStorage>, usize) {
+    let bytes = pack_dtype(dt, n, k);
+    let len = bytes.len();
+    let w = dev
+        .from_cpu_bytes(&bytes, &Shape::new(vec![n, k]), dt.clone())
+        .expect("iq1 bench: weight upload");
+    (w, len)
+}
+
+/// Upload the packed bank once and return (storage box, packed byte count).
+fn upload_weight(
+    dev: &RocmDevice,
+    scheme: KQuantScheme,
+    n: usize,
+    k: usize,
+) -> (Box<dyn BackendStorage>, usize) {
+    upload_weight_dt(dev, &weight_dtype(scheme), n, k)
+}
+
+fn upload_act(dev: &RocmDevice, m: usize, k: usize) -> Box<dyn BackendStorage> {
+    let act: Vec<f32> = (0..m * k)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.01)
+        .collect();
+    dev.from_cpu(&act, &Shape::new(vec![m, k]), DType::F32)
+        .expect("iq1 bench: act upload")
+}
+
+fn alloc_out(dev: &RocmDevice, m: usize, n: usize) -> Box<dyn BackendStorage> {
+    dev.zeros(&Shape::new(vec![m, n]), DType::F32)
+        .expect("iq1 bench: out alloc")
+}
+
+fn as_rocm<'a>(s: &'a dyn BackendStorage) -> &'a crate::RocmStorage {
+    s.as_any()
+        .downcast_ref::<crate::RocmStorage>()
+        .expect("iq1 bench: RocmStorage")
+}
+
+/// Time `launch` at one cell: 1 JIT/residency warmup, 1 calibration launch,
+/// then an adaptive iteration count inside a ~0.3 s budget (min 3, max 200).
+/// Reports latency (ms), packed-weight bandwidth (GB/s) and compute (TF/s).
+fn time_cell(
+    dev: &RocmDevice,
+    label: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    w_bytes: usize,
+    mut launch: impl FnMut(),
+) {
+    launch();
+    dev.synchronize();
+    let t0 = Instant::now();
+    launch();
+    dev.synchronize();
+    let one = t0.elapsed().as_secs_f64().max(1e-9);
+    let iters = ((0.30 / one) as usize).clamp(3, 200);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        launch();
+    }
+    dev.synchronize();
+    let per = t0.elapsed().as_secs_f64() / iters as f64;
+    let ms = per * 1e3;
+    let gbs = w_bytes as f64 / per / 1e9;
+    let tf = 2.0 * (m as f64) * (n as f64) * (k as f64) / per / 1e12;
+    eprintln!(
+        "[iq1-bench] {label:<24} m={m:<4} n={n:<6} k={k:<5} {ms:>10.3} ms  \
+         w={gbs:>8.1} GB/s  {tf:>7.3} TF/s  x{iters}"
+    );
+}
+
+/// Run an M ladder for one kernel: the packed bank is uploaded once, then each
+/// M gets its own activation and output.
+fn ladder(
+    dev: &RocmDevice,
+    label: &str,
+    scheme: KQuantScheme,
+    ms: &[usize],
+    n: usize,
+    k: usize,
+    mut launch: impl FnMut(&crate::RocmStorage, &crate::RocmStorage, &crate::RocmStorage, usize, usize, usize),
+) {
+    let (w_box, w_bytes) = upload_weight(dev, scheme, n, k);
+    let w = as_rocm(w_box.as_ref());
+    for &m in ms {
+        let a_box = upload_act(dev, m, k);
+        let a = as_rocm(a_box.as_ref());
+        let o_box = alloc_out(dev, m, n);
+        let o = as_rocm(o_box.as_ref());
+        time_cell(dev, label, m, n, k, w_bytes, || launch(a, w, o, m, n, k));
+        // Consume the output so a broken kernel shows a value, not just timing.
+        let sum: f32 = o.to_cpu_vec_f32().unwrap_or_default().iter().sum();
+        eprintln!("[iq1-bench] {label:<24} m={m:<4} checksum={sum:.6e}");
+    }
+}
+
+fn dev_or_skip() -> Option<RocmDevice> {
+    if !crate::gpu_test_enabled() {
+        eprintln!("[iq1-bench] skipping: set GRIM_RUN_GPU_TESTS=1");
+        return None;
+    }
+    let Ok(dev) = crate::RocmDevice::try_new(0) else {
+        eprintln!("[iq1-bench] skipping: device 0 unavailable");
+        return None;
+    };
+    eprintln!("[iq1-bench] device 0: {}", dev.gpu_target);
+    Some(dev)
+}
+
+#[test]
+fn iq1_kernel_bench_scalar_oracles() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    // The oracle is the slowest kernel; two Ms are enough to expose it.
+    ladder(
+        &dev,
+        "iq1s_scalar",
+        KQuantScheme::IQ1S,
+        &[1, 2, 8],
+        LADDER_N,
+        LADDER_K,
+        |a, w, o, m, n, k| {
+            dev.launch_fused_dequant_gemm_iq1s_scalar(a, w, o, m, n, k)
+                .expect("iq1s scalar");
+        },
+    );
+    ladder(
+        &dev,
+        "iq1m_scalar",
+        KQuantScheme::IQ1M,
+        &[1, 2, 8],
+        LADDER_N,
+        LADDER_K,
+        |a, w, o, m, n, k| {
+            dev.launch_fused_dequant_gemm_iq1m_scalar(a, w, o, m, n, k)
+                .expect("iq1m scalar");
+        },
+    );
+}
+
+#[test]
+fn iq1_kernel_bench_grouped() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    ladder(
+        &dev,
+        "iq1s_grouped",
+        KQuantScheme::IQ1S,
+        &[1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+        LADDER_N,
+        LADDER_K,
+        |a, w, o, m, n, k| {
+            dev.launch_fused_deq_gemm_simple(
+                "grim_fused_dequant_gemm_iq1s_grouped",
+                a,
+                w,
+                o,
+                m,
+                n,
+                k,
+                1,
+            )
+            .expect("iq1s grouped");
+        },
+    );
+    ladder(
+        &dev,
+        "iq1m_grouped",
+        KQuantScheme::IQ1M,
+        &[1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+        LADDER_N,
+        LADDER_K,
+        |a, w, o, m, n, k| {
+            dev.launch_fused_deq_gemm_simple(
+                "grim_fused_dequant_gemm_iq1m_grouped",
+                a,
+                w,
+                o,
+                m,
+                n,
+                k,
+                1,
+            )
+            .expect("iq1m grouped");
+        },
+    );
+    // Production 27B shape, decode cell.
+    ladder(
+        &dev,
+        "iq1s_grouped@27B",
+        KQuantScheme::IQ1S,
+        &[1],
+        17408,
+        5120,
+        |a, w, o, m, n, k| {
+            dev.launch_fused_deq_gemm_simple(
+                "grim_fused_dequant_gemm_iq1s_grouped",
+                a,
+                w,
+                o,
+                m,
+                n,
+                k,
+                1,
+            )
+            .expect("iq1s grouped 27B");
+        },
+    );
+    // Tiny cell: fixed launch overhead.
+    ladder(
+        &dev,
+        "iq1s_grouped@tiny",
+        KQuantScheme::IQ1S,
+        &[1],
+        256,
+        256,
+        |a, w, o, m, n, k| {
+            dev.launch_fused_deq_gemm_simple(
+                "grim_fused_dequant_gemm_iq1s_grouped",
+                a,
+                w,
+                o,
+                m,
+                n,
+                k,
+                1,
+            )
+            .expect("iq1s grouped tiny");
+        },
+    );
+}
+
+#[test]
+fn iq1_kernel_bench_tiled() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    ladder(
+        &dev,
+        "iq1s_tiled",
+        KQuantScheme::IQ1S,
+        &[16, 32, 64, 128, 256],
+        LADDER_N,
+        LADDER_K,
+        |a, w, o, m, n, k| {
+            dev.launch_fused_dequant_gemm_iq1s_tiled(a, w, o, m, n, k)
+                .expect("iq1s tiled");
+        },
+    );
+    // Row-coverage check at m=128 against the grouped kernel. The tiled
+    // launcher provisions grid.y = ceil(m/64) blocks of 1024 threads, while the
+    // kernel's own TILE_M is 16 (m0 = blockIdx.y * 16), so blocks cover far
+    // fewer rows than the grid assumes and high rows are never written.
+    {
+        let (m, n, k) = (128usize, LADDER_N, LADDER_K);
+        let (w_box, _) = upload_weight(&dev, KQuantScheme::IQ1S, n, k);
+        let w = as_rocm(w_box.as_ref());
+        let a_box = upload_act(&dev, m, k);
+        let a = as_rocm(a_box.as_ref());
+        let g_box = alloc_out(&dev, m, n);
+        let t_box = alloc_out(&dev, m, n);
+        let g = as_rocm(g_box.as_ref());
+        let t = as_rocm(t_box.as_ref());
+        dev.launch_fused_deq_gemm_simple(
+            "grim_fused_dequant_gemm_iq1s_grouped",
+            a,
+            w,
+            g,
+            m,
+            n,
+            k,
+            1,
+        )
+        .expect("grouped ref");
+        dev.launch_fused_dequant_gemm_iq1s_tiled(a, w, t, m, n, k)
+            .expect("tiled");
+        dev.synchronize();
+        let gv = g.to_cpu_vec_f32().expect("grouped readback");
+        let tv = t.to_cpu_vec_f32().expect("tiled readback");
+        let mut bad_rows = 0usize;
+        let mut first_bad = usize::MAX;
+        for row in 0..m {
+            let bad = (0..n).any(|c| {
+                let (x, y) = (gv[row * n + c], tv[row * n + c]);
+                (x - y).abs() > 1e-3 * (1.0 + x.abs())
+            });
+            if bad {
+                bad_rows += 1;
+                first_bad = first_bad.min(row);
+            }
+        }
+        eprintln!(
+            "[iq1-bench] tiled-coverage m={m}: {bad_rows}/{m} rows diverge from grouped, \
+             first bad row {first_bad}"
+        );
+    }
+}
+
+#[test]
+fn iq1_kernel_bench_mmq() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let arch = crate::quantization::gcn_arch(&dev.gpu_target);
+    for (scheme, fmt, label) in [
+        (
+            KQuantScheme::IQ1S,
+            crate::kernels::mmq_rdna::MmqFormat::IQ1S,
+            "iq1s_mmq",
+        ),
+        (
+            KQuantScheme::IQ1M,
+            crate::kernels::mmq_rdna::MmqFormat::IQ1M,
+            "iq1m_mmq",
+        ),
+    ] {
+        let (w_box, w_bytes) = upload_weight(&dev, scheme, LADDER_N, LADDER_K);
+        let w = as_rocm(w_box.as_ref());
+        for m in [8usize, 16, 32, 64, 128, 256, 512] {
+            let a_box = upload_act(&dev, m, LADDER_K);
+            let a = as_rocm(a_box.as_ref());
+            let o_box = alloc_out(&dev, m, LADDER_N);
+            let o = as_rocm(o_box.as_ref());
+            let q81_bytes = (LADDER_K / 32) * 36 * m;
+            let q81_box = MemoryOps::alloc_storage(
+                &dev,
+                &Shape::new(vec![q81_bytes]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
+            )
+            .expect("iq1 bench: q81 alloc");
+            let q81 = as_rocm(q81_box.as_ref());
+            let (tm, tn) = crate::kernels::mmq_rdna::mmq_tile(arch, m, LADDER_N);
+            let entry = crate::kernels::mmq_rdna::mmq_entry(fmt, arch, m, LADDER_N);
+            // The activation quantize is a fixed cost of every MMQ prefill; it
+            // is reported once (it does not depend on the weight format).
+            if matches!(scheme, KQuantScheme::IQ1S) {
+                let a_bytes = (LADDER_K / 32) * 36 * m;
+                time_cell(&dev, "q81_quant", m, LADDER_N, LADDER_K, a_bytes, || {
+                    dev.launch_quantize_q8_1(a, q81, m, LADDER_K)
+                        .expect("q81 quant");
+                });
+            } else {
+                dev.launch_quantize_q8_1(a, q81, m, LADDER_K)
+                    .expect("q81 quant");
+            }
+            dev.synchronize();
+            time_cell(&dev, label, m, LADDER_N, LADDER_K, w_bytes, || {
+                dev.launch_mmq_wmma_for_ab(&entry, q81, w, o, m, LADDER_N, LADDER_K, tm, tn)
+                    .expect("mmq gemm");
+            });
+            let sum: f32 = o.to_cpu_vec_f32().unwrap_or_default().iter().sum();
+            eprintln!("[iq1-bench] {label:<24} m={m:<4} checksum={sum:.6e} (tile {tm}x{tn})");
+        }
+        // The engine's unified decode GEMV (`grim_mmq_<tag>_gemv`): one thread
+        // per output column, 128-thread blocks, grid (N, M). No production call
+        // site launches it today; it is part of the IQ1 kernel surface, so it is
+        // timed here alongside the WMMA tiles.
+        let gemv_label = format!("{label}_gemv");
+        for m in [1usize, 2, 4, 8] {
+            let a_box = upload_act(&dev, m, LADDER_K);
+            let a = as_rocm(a_box.as_ref());
+            let o_box = alloc_out(&dev, m, LADDER_N);
+            let o = as_rocm(o_box.as_ref());
+            let q81_bytes = (LADDER_K / 32) * 36 * m;
+            let q81_box = MemoryOps::alloc_storage(
+                &dev,
+                &Shape::new(vec![q81_bytes]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
+            )
+            .expect("iq1 bench: q81 alloc");
+            let q81 = as_rocm(q81_box.as_ref());
+            dev.launch_quantize_q8_1(a, q81, m, LADDER_K)
+                .expect("q81 quant");
+            dev.synchronize();
+            let entry = fmt.gemv_entry();
+            time_cell(&dev, &gemv_label, m, LADDER_N, LADDER_K, w_bytes, || {
+                let mut aptr = q81.device_ptr.expect("q81 ptr");
+                let mut bptr = w.device_ptr.expect("w ptr");
+                let mut cptr = o.device_ptr.expect("o ptr");
+                let mut mm = m as i32;
+                let mut nn = LADDER_N as i32;
+                let mut kk = LADDER_K as i32;
+                dev.launch_compute_kernel(
+                    &entry,
+                    crate::HipDim3::new(LADDER_N as u32, m as u32, 1),
+                    crate::HipDim3::new(128, 1, 1),
+                    &mut [
+                        crate::arg(&mut aptr),
+                        crate::arg(&mut bptr),
+                        crate::arg(&mut cptr),
+                        crate::arg(&mut mm),
+                        crate::arg(&mut nn),
+                        crate::arg(&mut kk),
+                    ],
+                )
+                .expect("mmq gemv");
+            });
+            let sum: f32 = o.to_cpu_vec_f32().unwrap_or_default().iter().sum();
+            eprintln!("[iq1-bench] {gemv_label:<24} m={m:<4} checksum={sum:.6e}");
+        }
+        // The DP4A tile (`grim_mmq_<tag>_dp4a_64x64`): the RDNA 1/2 entry,
+        // unreachable on gfx12 in production (mmq_entry picks WMMA) but part of
+        // the IQ1 kernel surface. Same q8_1 operand as the WMMA arms.
+        {
+            let m = 64usize;
+            let a_box = upload_act(&dev, m, LADDER_K);
+            let a = as_rocm(a_box.as_ref());
+            let o_box = alloc_out(&dev, m, LADDER_N);
+            let o = as_rocm(o_box.as_ref());
+            let q81_bytes = (LADDER_K / 32) * 36 * m;
+            let q81_box = MemoryOps::alloc_storage(
+                &dev,
+                &Shape::new(vec![q81_bytes]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
+            )
+            .expect("iq1 bench: q81 alloc");
+            let q81 = as_rocm(q81_box.as_ref());
+            dev.launch_quantize_q8_1(a, q81, m, LADDER_K)
+                .expect("q81 quant");
+            dev.synchronize();
+            let entry = fmt.dp4a_entry();
+            time_cell(
+                &dev,
+                &format!("{label}_dp4a"),
+                m,
+                LADDER_N,
+                LADDER_K,
+                w_bytes,
+                || {
+                    dev.launch_mmq_wmma_for_ab(&entry, q81, w, o, m, LADDER_N, LADDER_K, 64, 64)
+                        .expect("mmq dp4a");
+                },
+            );
+            let sum: f32 = o.to_cpu_vec_f32().unwrap_or_default().iter().sum();
+            eprintln!("[iq1-bench] {label}_dp4a m={m:<4} checksum={sum:.6e}");
+        }
+    }
+}
+
+#[test]
+fn iq1_kernel_bench_backward() {    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    // dX[m,k] = dY[m,n] @ B[n,k]; every output element walks N, so the cost is
+    // m*k*n inner steps - use a narrower N than the forward ladder.
+    const BN: usize = 4096;
+    const BK: usize = 4096;
+    for (scheme, label) in [
+        (KQuantScheme::IQ1S, "iq1s_backward"),
+        (KQuantScheme::IQ1M, "iq1m_backward"),
+    ] {
+        let (w_box, w_bytes) = upload_weight(&dev, scheme, BN, BK);
+        let w = as_rocm(w_box.as_ref());
+        for m in [1usize, 2, 4, 8, 16] {
+            let dy_box = upload_act(&dev, m, BN);
+            let dy = as_rocm(dy_box.as_ref());
+            let dx_box = alloc_out(&dev, m, BK);
+            let dx = as_rocm(dx_box.as_ref());
+            time_cell(&dev, label, m, BN, BK, w_bytes, || match scheme {
+                KQuantScheme::IQ1S => {
+                    dev.launch_fused_dequant_backward_gemm_iq1s(dy, w, dx, m, BN, BK)
+                        .expect("iq1s backward");
+                }
+                KQuantScheme::IQ1M => {
+                    dev.launch_fused_dequant_backward_gemm_iq1m(dy, w, dx, m, BN, BK)
+                        .expect("iq1m backward");
+                }
+                _ => unreachable!(),
+            });
+            let sum: f32 = dx.to_cpu_vec_f32().unwrap_or_default().iter().sum();
+            eprintln!("[iq1-bench] {label:<24} m={m:<4} checksum={sum:.6e}");
+        }
+    }
+}
+
+/// Pack an n x k bank for one MMQ engine format: the host quantizer when
+/// grim-quant has one AND it produces the engine's block size, else
+/// deterministic fabricated bytes of exactly `block_bytes()` (the stride the
+/// kernel itself computes with).
+fn pack_mmq(
+    fmt: crate::kernels::mmq_rdna::MmqFormat,
+    vals: &[f32],
+    n: usize,
+    k: usize,
+) -> Vec<u8> {
+    use crate::kernels::mmq_rdna::MmqFormat as F;
+    let be = fmt.block_elems();
+    let bb = fmt.block_bytes();
+    let quant: Option<fn(&[f32]) -> grim_tensor::Result<Vec<u8>>> = match fmt {
+        F::Q8_0 => Some(grim_quant::quant_q80),
+        F::Q2K => Some(grim_quant::quant_q2k),
+        F::Q3K => Some(grim_quant::quant_q3k),
+        F::Q4K => Some(grim_quant::quant_q4k),
+        F::Q5K => Some(grim_quant::quant_q5k),
+        F::Q6K => Some(grim_quant::quant_q6k),
+        F::IQ4NL => Some(grim_quant::quant_iq4nl),
+        F::IQ4XS => Some(grim_quant::quant_iq4xs),
+        F::IQ3S => Some(grim_quant::quant_iq3s),
+        F::IQ3XXS => Some(grim_quant::quant_iq3xxs),
+        F::IQ2S => Some(grim_quant::quant_iq2s),
+        F::IQ2XS => Some(grim_quant::quant_iq2xs),
+        F::IQ2XXS => Some(grim_quant::quant_iq2xxs),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(n * (k / be) * bb);
+    for r in 0..n {
+        for b in 0..k / be {
+            let src = &vals[r * k + b * be..r * k + (b + 1) * be];
+            let q = quant
+                .and_then(|q| q(src).ok())
+                .filter(|v| v.len() == bb);
+            match q {
+                Some(v) => out.extend_from_slice(&v),
+                None => {
+                    let mut blk = vec![0u8; bb];
+                    if bb >= 2 {
+                        blk[0] = 0x00;
+                        blk[1] = 0x3C; // d = 1.0 f16 for the common layouts
+                    }
+                    for i in 2..bb {
+                        blk[i] = ((r * 131 + b * 17 + i * 7) & 0xFF) as u8;
+                    }
+                    out.extend_from_slice(&blk);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Engine-format sweep: every launchable MMQ format at the same shape and M
+/// ladder. Q5_0/Q5_1 are skipped - grim-tensor carries no BlockDtype for them,
+/// so no tensor can reach those engine entries (MmqFormat::storage panics).
+#[test]
+fn quant_all_formats_mmq_bench() {
+    use crate::kernels::mmq_rdna::MmqFormat;
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let arch = crate::quantization::gcn_arch(&dev.gpu_target);
+    let (n, k) = (LADDER_N, LADDER_K);
+    let vals: Vec<f32> = (0..n * k).map(|i| ((i % 251) as f32 - 125.0) / 125.0).collect();
+    for fmt in MmqFormat::ALL {
+        if matches!(fmt, MmqFormat::Q5_0 | MmqFormat::Q5_1) {
+            eprintln!("[fmt-bench] {:<10} SKIP: no BlockDtype storage", fmt.tag());
+            continue;
+        }
+        let packed = pack_mmq(fmt, &vals, n, k);
+        let w_bytes = packed.len();
+        let dt = DType {
+            arith: ArithType::F32,
+            storage: fmt.storage(),
+        };
+        let w_box = match dev.from_cpu_bytes(&packed, &Shape::new(vec![n, k]), dt) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[fmt-bench] {:<10} SKIP upload: {e}", fmt.tag());
+                continue;
+            }
+        };
+        let w = as_rocm(w_box.as_ref());
+        for m in [8usize, 32, 128, 512] {
+            let a_box = upload_act(&dev, m, k);
+            let a = as_rocm(a_box.as_ref());
+            let o_box = alloc_out(&dev, m, n);
+            let o = as_rocm(o_box.as_ref());
+            let q81_bytes = (k / 32) * 36 * m;
+            let q81_box = MemoryOps::alloc_storage(
+                &dev,
+                &Shape::new(vec![q81_bytes]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
+            )
+            .expect("fmt bench: q81 alloc");
+            let q81 = as_rocm(q81_box.as_ref());
+            dev.launch_quantize_q8_1(a, q81, m, k)
+                .expect("fmt bench: q81 quant");
+            dev.synchronize();
+            let (tm, tn) = crate::kernels::mmq_rdna::mmq_tile(arch, m, n);
+            let entry = crate::kernels::mmq_rdna::mmq_entry(fmt, arch, m, n);
+            time_cell(&dev, fmt.tag(), m, n, k, w_bytes, || {
+                dev.launch_mmq_wmma_for_ab(&entry, q81, w, o, m, n, k, tm, tn)
+                    .expect("fmt bench: mmq");
+            });
+        }
+    }
+}
+
+/// The rest of the IQ family through its production fused-dequant entries
+/// (the same ladder as IQ1: latency, weight bandwidth, compute).
+#[test]
+fn iq_family_grouped_bench() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    for (scheme, label) in [
+        (KQuantScheme::IQ2S, "iq2s"),
+        (KQuantScheme::IQ2XS, "iq2xs"),
+        (KQuantScheme::IQ2XXS, "iq2xxs"),
+        (KQuantScheme::IQ3S, "iq3s"),
+        (KQuantScheme::IQ3XXS, "iq3xxs"),
+        (KQuantScheme::IQ4XS, "iq4xs"),
+        (KQuantScheme::IQ4NL, "iq4nl"),
+    ] {
+        ladder(
+            &dev,
+            label,
+            scheme,
+            &[1, 8, 64, 256],
+            LADDER_N,
+            LADDER_K,
+            |a, w, o, m, n, k| {
+                let r = match scheme {
+                    KQuantScheme::IQ2S => dev.launch_fused_dequant_gemm_iq2s(a, w, o, m, n, k),
+                    KQuantScheme::IQ2XS => dev.launch_fused_dequant_gemm_iq2xs(a, w, o, m, n, k),
+                    KQuantScheme::IQ2XXS => dev.launch_fused_dequant_gemm_iq2xxs(a, w, o, m, n, k),
+                    KQuantScheme::IQ3S => dev.launch_fused_dequant_gemm_iq3s(a, w, o, m, n, k),
+                    KQuantScheme::IQ3XXS => dev.launch_fused_dequant_gemm_iq3xxs(a, w, o, m, n, k),
+                    KQuantScheme::IQ4XS => dev.launch_fused_dequant_gemm_iq4xs(a, w, o, m, n, k),
+                    KQuantScheme::IQ4NL => dev.launch_fused_dequant_gemm_iq4nl(a, w, o, m, n, k),
+                    _ => unreachable!(),
+                };
+                r.expect("fused iq gemm");
+            },
+        );
+    }
+}
+
+/// Production decode GEMV at M=1..8 through `linear_decode_into` - whatever
+/// kernel the real dispatch selects for each format (dot4/Q8_1 for the
+/// K-quants, the fused-dequant grouped IQ kernel for IQ1, ...), including the
+/// activation quantization the path performs. This is the per-token cost, so
+/// latency and effective bandwidth are the numbers that matter.
+#[test]
+fn decode_gemv_bench() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let mut dts: Vec<(DType, &str)> = [
+        (KQuantScheme::Q4K, "q4k"),
+        (KQuantScheme::Q5K, "q5k"),
+        (KQuantScheme::Q6K, "q6k"),
+        (KQuantScheme::Q2K, "q2k"),
+        (KQuantScheme::Q3K, "q3k"),
+        (KQuantScheme::Q80, "q8_0"),
+        (KQuantScheme::IQ1S, "iq1s"),
+        (KQuantScheme::IQ1M, "iq1m"),
+        (KQuantScheme::IQ2S, "iq2s"),
+        (KQuantScheme::IQ2XS, "iq2xs"),
+        (KQuantScheme::IQ2XXS, "iq2xxs"),
+        (KQuantScheme::IQ3S, "iq3s"),
+        (KQuantScheme::IQ3XXS, "iq3xxs"),
+        (KQuantScheme::IQ4XS, "iq4xs"),
+        (KQuantScheme::IQ4NL, "iq4nl"),
+    ]
+    .into_iter()
+    .map(|(s, l)| (weight_dtype(s), l))
+    .collect();
+    // Legacy GGUF block formats ride only the decode/engine paths (the
+    // generic prefill entry rejects them - see prefill_selected_kernel_bench).
+    dts.push((
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Block(grim_tensor::BlockDtype::Q4_0),
+        },
+        "q4_0_legacy",
+    ));
+    dts.push((
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Block(grim_tensor::BlockDtype::Q4_1),
+        },
+        "q4_1_legacy",
+    ));
+    for (dt, label) in dts {
+        let (w_box, w_bytes) = upload_weight_dt(&dev, &dt, n, k);
+        let w = as_rocm(w_box.as_ref());
+        for m in [1usize, 2, 4, 8] {
+            let a_box = upload_act(&dev, m, k);
+            let a = a_box.as_ref();
+            let o_box = alloc_out(&dev, m, n);
+            let o = as_rocm(o_box.as_ref());
+            let q81_bytes = (k / 32) * 36 * m;
+            let q81_box = MemoryOps::alloc_storage(
+                &dev,
+                &Shape::new(vec![q81_bytes]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
+            )
+            .expect("decode bench: q81 alloc");
+            let q81 = as_rocm(q81_box.as_ref());
+            // Trial launch: some formats have no decode leg at this m (or at
+            // all) - print that cell instead of failing the sweep.
+            if let Err(e) = dev.linear_decode_into(a, w, o, q81) {
+                eprintln!("[iq1-bench] {label:<10} m={m:<3} decode unsupported: {e}");
+                continue;
+            }
+            dev.synchronize();
+            time_cell(&dev, label, m, n, k, w_bytes, || {
+                dev.linear_decode_into(a, w, o, q81)
+                    .expect("decode launch");
+            });
+        }
+    }
+}
+
+/// Prefill-path sweep: every KQuant format plus the legacy Q4_0/Q4_1 block
+/// formats through the production `quantized_matmul` entry, which selects the
+/// WMMA / K-quant / fused-dequant kernel per shape. The selected kernel(s) are
+/// read back from the dispatch route counter, so each row names what ran.
+#[test]
+fn prefill_selected_kernel_bench() {
+    use grim_tensor::{BlockDtype, QuantFormat};
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let mut dts: Vec<(DType, &str)> = [
+        (KQuantScheme::Q4K, "q4k"),
+        (KQuantScheme::Q5K, "q5k"),
+        (KQuantScheme::Q6K, "q6k"),
+        (KQuantScheme::Q2K, "q2k"),
+        (KQuantScheme::Q3K, "q3k"),
+        (KQuantScheme::Q80, "q8_0"),
+        (KQuantScheme::IQ1S, "iq1s"),
+        (KQuantScheme::IQ1M, "iq1m"),
+        (KQuantScheme::IQ2S, "iq2s"),
+        (KQuantScheme::IQ2XS, "iq2xs"),
+        (KQuantScheme::IQ2XXS, "iq2xxs"),
+        (KQuantScheme::IQ3S, "iq3s"),
+        (KQuantScheme::IQ3XXS, "iq3xxs"),
+        (KQuantScheme::IQ4XS, "iq4xs"),
+        (KQuantScheme::IQ4NL, "iq4nl"),
+    ]
+    .into_iter()
+    .map(|(s, l)| (weight_dtype(s), l))
+    .collect();
+    dts.push((
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Block(BlockDtype::Q4_0),
+        },
+        "q4_0_legacy",
+    ));
+    dts.push((
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Block(BlockDtype::Q4_1),
+        },
+        "q4_1_legacy",
+    ));
+    for (dt, label) in dts {
+        let (w_box, w_bytes) = upload_weight_dt(&dev, &dt, n, k);
+        let w = as_rocm(w_box.as_ref());
+        let qf = QuantFormat::try_from(&dt.storage).unwrap_or(QuantFormat::Q8_0);
+        for m in [8usize, 64, 256] {
+            let a_box = upload_act(&dev, m, k);
+            let a = a_box.as_ref();
+            let shape = Shape::new(vec![m, n]);
+            crate::device::compute::kernel_infra::reset_kernel_route_counters();
+            match dev.quantized_matmul(a, w, &[], qf, &shape) {
+                Ok((o, _h)) => drop(o),
+                Err(e) => {
+                    eprintln!("[iq1-bench] {label:<12} m={m:<3} SELECT FAILED: {e}");
+                    continue;
+                }
+            }
+            dev.synchronize();
+            let routes: Vec<String> =
+                crate::device::compute::kernel_infra::kernel_route_snapshot()
+                    .into_iter()
+                    .filter(|(_, c)| *c > 0)
+                    .map(|(name, _)| name)
+                    .collect();
+            eprintln!(
+                "[iq1-bench] {label:<12} m={m:<3} route={}",
+                routes.join("+")
+            );
+            time_cell(&dev, label, m, n, k, w_bytes, || {
+                let (o, _h) = dev
+                    .quantized_matmul(a, w, &[], qf, &shape)
+                    .expect("prefill");
+                drop(o);
+            });
+        }
+    }
+}
+
+/// LDS-tiled IQ amortization bake-off (quest Q2): every tile shape per format
+/// over an M ladder. `RP = TM*TN/1024` is the rows each thread owns, i.e. how
+/// many FMAs one LDS weight read feeds; the flat-3.4-TF/s finding asks whether
+/// more RP (or more rows per CTA) lifts throughput. The tile shapes are the
+/// existing IQ3_XXS bakeoff set plus the same shapes instantiated for the
+/// other three formats. Kernel names are driven directly, so no env is set.
+#[test]
+fn iq_ldstile_tile_bakeoff() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    for (scheme, fname, shapes) in [
+        (
+            KQuantScheme::IQ2S,
+            "iq2s",
+            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x16", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm"][..],
+        ),
+        (
+            KQuantScheme::IQ2XS,
+            "iq2xs",
+            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4"][..],
+        ),
+        (
+            KQuantScheme::IQ2XXS,
+            "iq2xxs",
+            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4"][..],
+        ),
+        (
+            KQuantScheme::IQ3XXS,
+            "iq3xxs",
+            &["", "_t128x16", "_t64x32", "_t128x32", "_t64x64", "_t96x16", "_t96x32", "_t96x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm"][..],
+        ),
+    ] {
+        let (w_box, w_bytes) = upload_weight(&dev, scheme, n, k);
+        let w = as_rocm(w_box.as_ref());
+        for shape in shapes {
+            let kernel = format!("grim_fused_dequant_gemm_{fname}_ldstile{shape}");
+            for m in [16usize, 64, 128, 256] {
+                let a_box = upload_act(&dev, m, k);
+                let a = as_rocm(a_box.as_ref());
+                let o_box = alloc_out(&dev, m, n);
+                let o = as_rocm(o_box.as_ref());
+                time_cell(
+                    &dev,
+                    &format!("{fname}{shape}"),
+                    m,
+                    n,
+                    k,
+                    w_bytes,
+                    || {
+                        dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+                            &kernel, a, w, None, o, m, n, k,
+                        )
+                        .expect("ldstile bakeoff");
+                    },
+                );
+            }
+        }
+        // Parity: every tile shape must produce the same output as the
+        // default kernel at M=64 (same dequant, same ascending accumulation
+        // order per row) - a tile variant that is fast but wrong is worthless.
+        {
+            let run = |kernel: &str| -> Vec<f32> {
+                let a_box = upload_act(&dev, 64, k);
+                let a = as_rocm(a_box.as_ref());
+                let o_box = alloc_out(&dev, 64, n);
+                let o = as_rocm(o_box.as_ref());
+                dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(kernel, a, w, None, o, 64, n, k)
+                    .expect("ldstile parity launch");
+                dev.synchronize();
+                o.to_cpu_vec_f32().expect("ldstile parity readback")
+            };
+            let base = run(&format!("grim_fused_dequant_gemm_{fname}_ldstile"));
+            for shape in &shapes[1..] {
+                let v = run(&format!("grim_fused_dequant_gemm_{fname}_ldstile{shape}"));
+                let mut worst = 0.0f32;
+                let mut scale = 1e-30f32;
+                for (x, y) in base.iter().zip(v.iter()) {
+                    worst = worst.max((x - y).abs());
+                    scale = scale.max(x.abs());
+                }
+                eprintln!(
+                    "[iq1-bench] {fname}{shape} parity m=64 maxabs {worst:.3e} maxrel {:.3e}",
+                    worst / scale
+                );
+            }
+        }
+        // The tensor-core arm for the one format that has one: shared 64-row
+        // dequant into LDS + f16 WMMA MACs (f16 dequant, not bitwise vs scalar).
+        if matches!(scheme, KQuantScheme::IQ3XXS) {
+            for m in [16usize, 64, 128, 256] {
+                let a_box = upload_act(&dev, m, k);
+                let a = as_rocm(a_box.as_ref());
+                let o_box = alloc_out(&dev, m, n);
+                let o = as_rocm(o_box.as_ref());
+                time_cell(&dev, "iq3xxs_wmma_lds", m, n, k, w_bytes, || {
+                    dev.launch_fused_dequant_gemm_iq3xxs_wmma_lds_for_ab(a, w, o, m, n, k)
+                        .expect("iq3xxs wmma lds");
+                });
+            }
+        }
+    }
+}
+
+/// Profiling probe (quest Q2): a few launches of the DEFAULT IQ2_S ldstile
+/// kernel at M=256 so rocprofv3 can attribute counters to one kernel without
+/// the two-minute tile sweep. Not a benchmark - no timing is printed.
+#[test]
+fn iq_ldstile_profile_probe() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let (w_box, _) = upload_weight(&dev, KQuantScheme::IQ2S, n, k);
+    let w = as_rocm(w_box.as_ref());
+    let m = 256usize;
+    let a_box = upload_act(&dev, m, k);
+    let a = as_rocm(a_box.as_ref());
+    let o_box = alloc_out(&dev, m, n);
+    let o = as_rocm(o_box.as_ref());
+    for _ in 0..5 {
+        dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+            "grim_fused_dequant_gemm_iq2s_ldstile",
+            a,
+            w,
+            None,
+            o,
+            m,
+            n,
+            k,
+        )
+        .expect("profile probe launch");
+    }
+    dev.synchronize();
+}

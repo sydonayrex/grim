@@ -564,53 +564,6 @@ enum Commands {
         #[arg(long)]
         write_reference: Option<String>,
     },
-    /// Greedy lossless soak: compare MTP-on decode against an MTP-off reference
-    /// trace and classify each divergence (NearTie = numeric row variance,
-    /// Hard = state/rollback bug).
-    ParitySoak {
-        /// Path to a model file (.gguf, .grim, .safetensors). If omitted,
-        /// a small random Llama is used for smoke testing.
-        #[arg(short, long)]
-        model: Option<String>,
-        /// Runs to execute (prompts are cycled). Ignored with --reference.
-        #[arg(long, default_value_t = 100)]
-        runs: usize,
-        /// Tokens generated per run.
-        #[arg(long, default_value_t = 256)]
-        tokens: usize,
-        /// Prompt: text, or comma-separated token ids. Repeatable.
-        #[arg(long)]
-        prompt: Vec<String>,
-        /// Read a soak prompt from a UTF-8 text file (repeatable; appended
-        /// after --prompt). Long prompts exceed the exec arg limit.
-        #[arg(long)]
-        prompt_file: Vec<std::path::PathBuf>,
-        /// NearTie/Hard threshold on the reference top-2 margin.
-        #[arg(long, default_value_t = 0.05)]
-        margin_eps: f32,
-        /// Stop a run after this token id (EOS inside a draft window).
-        #[arg(long)]
-        eos: Option<u32>,
-        /// Repeat penalty for both arms (1.0 = off; != 1.0 exercises the
-        /// verify penalty path).
-        #[arg(long)]
-        repeat_penalty: Option<f32>,
-        /// Sampling temperature. Omit/0 = greedy (the parity arms). A positive
-        /// value makes the arm sampled: INFORMATIONAL for parity (the arms
-        /// consume different RNG streams); set GRIM_MTP_SAMPLED=1 so the
-        /// wrapper drafts under sampling.
-        #[arg(long)]
-        temperature: Option<f32>,
-        /// Divergence JSONL output.
-        #[arg(long, default_value = "soak_divergences.jsonl")]
-        out: String,
-        /// Compare against a reference JSONL written by a GRIM_MTP=off run.
-        #[arg(long)]
-        reference: Option<String>,
-        /// Write this run's traces as the reference JSONL (run with GRIM_MTP=off).
-        #[arg(long)]
-        write_reference: Option<String>,
-    },
     /// Evaluate model on benchmark datasets (PPL, GSM8k).
     Eval {
         /// Model name or path to evaluate.
@@ -1566,6 +1519,9 @@ async fn main() -> Result<()> {
                 ))),
                 tokenizer: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 model_path: None,
+                display: std::sync::Arc::new(tokio::sync::Mutex::new(
+                    grim_garage::ui_state::DisplayState::new(),
+                )),
             };
             let router = grim_garage::routes::build_router(state);
             let listener = tokio::net::TcpListener::bind(&bind)

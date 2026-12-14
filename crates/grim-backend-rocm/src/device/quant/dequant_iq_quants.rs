@@ -746,6 +746,13 @@ self.launch_fused_deq_gemm_simple(
             (96, 32, 1024)
         } else if kernel.ends_with("_t96x64") {
             (96, 64, 1024)
+        } else if kernel.ends_with("_rc2x2") {
+            // Register-blocked bakeoff prototypes: RP=2 rows x CP=2 cols per
+            // thread, 64x16 tile, 256 threads.
+            (64, 16, 256)
+        } else if kernel.ends_with("_rc4x4") {
+            // RP=4 x CP=4, 128x32 tile, 256 threads.
+            (128, 32, 256)
         } else {
             (64, 16, 1024)
         }

@@ -1687,6 +1687,9 @@ pub enum Qwen38Attention {
         indexer_k: Option<Linear>,
         indexer_q_norm: Option<RmsNorm>,
         indexer_k_norm: Option<RmsNorm>,
+        /// Host-cached copies of static indexer norm weights (avoids 2 blocking D2H/layer/token).
+        indexer_q_norm_host: Option<Vec<f32>>,
+        indexer_k_norm_host: Option<Vec<f32>>,
         rope: Rope,
         num_heads: usize,
         num_kv_heads: usize,
@@ -2104,6 +2107,12 @@ impl Qwen38FlashNextBlock {
                 RmsNorm::load(&ws.scoped("indexer.q_norm"), idx_k_dim, cfg.rms_norm_eps).ok();
             let indexer_k_norm =
                 RmsNorm::load(&ws.scoped("indexer.k_norm"), idx_k_dim, cfg.rms_norm_eps).ok();
+            let indexer_q_norm_host = indexer_q_norm
+                .as_ref()
+                .and_then(|n| n.weight.to_vec_f32().ok());
+            let indexer_k_norm_host = indexer_k_norm
+                .as_ref()
+                .and_then(|n| n.weight.to_vec_f32().ok());
 
             let mut rope_cfg = grim_tensor::RopeConfig::new(cfg.head_dim, cfg.rope_theta);
             rope_cfg.rotary_dim =
@@ -2124,6 +2133,8 @@ impl Qwen38FlashNextBlock {
                 indexer_k,
                 indexer_q_norm,
                 indexer_k_norm,
+                indexer_q_norm_host,
+                indexer_k_norm_host,
                 rope,
                 num_heads: cfg.num_heads,
                 num_kv_heads: cfg.num_kv_heads,
@@ -2613,8 +2624,10 @@ impl Qwen38FlashNextBlock {
                 k_norm,
                 indexer_q,
                 indexer_k,
-                indexer_q_norm,
-                indexer_k_norm,
+                indexer_q_norm: _,
+                indexer_k_norm: _,
+                indexer_q_norm_host,
+                indexer_k_norm_host,
                 rope: _,
                 num_heads,
                 num_kv_heads,
@@ -2816,17 +2829,13 @@ impl Qwen38FlashNextBlock {
                             probe::record_d2h(ProbeStage::Qsa, q_idx.len() * std::mem::size_of::<f32>());
                         }
                         let mut q_normed = q_idx.clone();
-                        if let Some(n) = indexer_q_norm.as_ref() {
-                            let w = n.weight.to_vec_f32()?;
-                            if !n.weight.device().is_cpu() {
-                                probe::record_d2h(ProbeStage::Qsa, w.len() * std::mem::size_of::<f32>());
-                            }
+                        if let Some(w) = indexer_q_norm_host.as_deref() {
                             // Per HEAD, not one scale across all heads:
                             // HF normalizes each index head separately.
                             crate::qwen4exp_qsa::rms_norm_rows(
                                 &mut q_normed,
                                 idx_dim,
-                                &w,
+                                w,
                                 cfg.rms_norm_eps,
                             );
                         }
@@ -2835,15 +2844,11 @@ impl Qwen38FlashNextBlock {
                         // the pooled rows.
                         let mut pooled =
                             layout.pooled(&keys, n_kv, idx_dim, qcfg.compress_ratio)?;
-                        if let Some(n) = indexer_k_norm.as_ref() {
-                            let w = n.weight.to_vec_f32()?;
-                            if !n.weight.device().is_cpu() {
-                                probe::record_d2h(ProbeStage::Qsa, w.len() * std::mem::size_of::<f32>());
-                            }
+                        if let Some(w) = indexer_k_norm_host.as_deref() {
                             crate::qwen4exp_qsa::rms_norm_rows(
                                 &mut pooled,
                                 idx_dim,
-                                &w,
+                                w,
                                 cfg.rms_norm_eps,
                             );
                         }
@@ -2897,7 +2902,7 @@ impl Qwen38FlashNextBlock {
                             let r = qcfg.compress_ratio.max(1);
                             let row_q = &q_normed
                                 [row * qcfg.n_idx_h * idx_dim..(row + 1) * qcfg.n_idx_h * idx_dim];
-                            let mut scores = crate::qwen4exp_qsa::indexer_block_scores(
+                            let scores = crate::qwen4exp_qsa::indexer_block_scores(
                                 &pooled,
                                 row_q,
                                 layout.n_bid,
@@ -2905,47 +2910,15 @@ impl Qwen38FlashNextBlock {
                                 idx_dim,
                                 1,
                             )?;
-                            // HF `select_compression_indices`: only COMPLETE
-                            // groups are candidates for the top-k; the
-                            // unfinished group's tokens up to this query are
-                            // appended outside the budget.
-                            let complete = (q_pos as usize + 1) / r;
-                            for (b, sc) in scores.iter_mut().enumerate() {
-                                if b >= complete {
-                                    *sc = f32::NEG_INFINITY;
-                                }
-                            }
-                            // HF `group_budget = budget // group_size` has no
-                            // floor: a budget under one group selects none.
-                            let block_budget = cfg.indexer_top_k / r;
-                            let mut order: Vec<usize> = (0..scores.len()).collect();
-                            // Ties are common (ReLU clamps negatives to 0).
-                            // `torch.topk`'s tie order is arbitrary, so mirror
-                            // HF's DETERMINISTIC path: a stable descending
-                            // sort, i.e. earlier block id first on ties.
-                            order.sort_by(|a, b| {
-                                scores[*b].total_cmp(&scores[*a]).then(a.cmp(b))
-                            });
-                            let mut sel: Vec<usize> = Vec::new();
-                            for &b in order.iter().take(block_budget) {
-                                if !scores[b].is_finite() {
-                                    continue;
-                                }
-                                for (cell, &blk) in layout.blk_of.iter().enumerate() {
-                                    if blk == b as i32 {
-                                        sel.push(cell);
-                                    }
-                                }
-                            }
-                            for cell in complete * r..=q_pos as usize {
-                                if cell < n_kv {
-                                    sel.push(cell);
-                                }
-                            }
-                            sel.sort_unstable();
-                            sel.dedup();
-                            let sel =
-                                sel.into_iter().filter(|c| *c < kv_len).collect::<Vec<_>>();
+                            let sel = crate::qwen4exp_qsa::select_compression_indices(
+                                &scores,
+                                &layout.blk_of,
+                                q_pos as usize,
+                                n_kv,
+                                kv_len,
+                                r,
+                                cfg.indexer_top_k,
+                            );
                             let mask =
                                 crate::qwen4exp_qsa::build_top_k_mask(kv_len, &sel, None)?;
                             row_masks.push((mask, sel));
@@ -2956,27 +2929,43 @@ impl Qwen38FlashNextBlock {
                 };
 
                 let out_shape = Shape::new(vec![seq_len, *num_heads * *head_dim]);
+                let force_host_fallback = matches!(
+                    std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
+                    Ok("1" | "true" | "on")
+                );
                 let dev_qsa_out: Option<Tensor> = if seq_len == 1
-                    && !has_history
                     && !x.device().is_cpu()
-                    && qsa_device_gather_enabled()
+                    && !force_host_fallback
                 {
                     if let Some((_, sel)) = qsa_masks.as_ref().and_then(|m| m.first()) {
                         if !sel.is_empty() {
-                            match qsa_device_gather_attention(
-                                &q_rope,
-                                &k_rope,
-                                &v,
-                                sel,
-                                *num_heads,
-                                *num_kv_heads,
-                                *head_dim,
-                            ) {
-                                Ok(t) => Some(t),
-                                Err(err) => {
-                                    eprintln!("[qsa-device-gather] fallback: {err}");
-                                    None
+                            if !has_history {
+                                match qsa_device_gather_attention(
+                                    &q_rope,
+                                    &k_rope,
+                                    &v,
+                                    sel,
+                                    *num_heads,
+                                    *num_kv_heads,
+                                    *head_dim,
+                                ) {
+                                    Ok(t) => Some(t),
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[qsa-d2d] FAILOVER to host D2H/H2D: device gather failed ({err})"
+                                        );
+                                        None
+                                    }
                                 }
+                            } else {
+                                static LOGGED_HISTORY_FAILOVER: std::sync::OnceLock<()> =
+                                    std::sync::OnceLock::new();
+                                LOGGED_HISTORY_FAILOVER.get_or_init(|| {
+                                    eprintln!(
+                                        "[qsa-d2d] FAILOVER to host D2H/H2D: device-resident KV history arena not attached (kv_len={kv_len}); falling back to host D2H/H2D"
+                                    );
+                                });
+                                None
                             }
                         } else {
                             None

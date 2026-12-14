@@ -1660,12 +1660,12 @@ __device__ __forceinline__ float iqk_weight(int fmt, const unsigned char* b, int
         float g = (float)((gv >> (8 * jj)) & 0xFF);
         float sign = (lane & KMASK_IQ2XS[jj + (hi ? 4 : 0)]) ? -1.0f : 1.0f;
         return db * g * sign;
-    } else if (fmt == 4) { // iq2xxs -- 66 bytes per 256 weights
-        // d f16 @0..2, qs[64] @2..66. Per 32-weight sub-block the first 4 bytes
+    } else if (fmt == 4) { // iq2xxs -- 80 bytes zero-padded per 256 weights (d@0, qs[64]@16)
+        // d f16 @0..2, pad[14] @2..16, qs[64] @16..80. Per 32-weight sub-block the first 4 bytes
         // are 4 grid indices and the next 4 are one LE u32 holding a 4-bit scale
         // (bits 28..31) plus four 7-bit KSIGNS_IQ2XS indices.
         float scale_d = f16_to_f32(*(const unsigned short*)(d + 0));
-        const unsigned char* qs = d + 2;
+        const unsigned char* qs = d + 16;
         int ib32 = local / 32;
         int l = (local - ib32 * 32) / 8;
         int j = local - ib32 * 32 - l * 8;    // 0..7

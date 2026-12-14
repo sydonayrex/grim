@@ -7233,6 +7233,193 @@ extern "C" __global__ void grim_kv_gather_f32(
     v_dst[(long long)row * dst_stride + rem] = v_src[(long long)src_row * stride + rem];
 }
 
+// QSA D2D KV append: copy one token's f32 K and V rows into device-resident
+// arenas at `pos`, avoiding per-token D2H.
+extern "C" __global__ void grim_qsa_kv_append(
+    const float* __restrict__ k_src,
+    const float* __restrict__ v_src,
+    float* __restrict__ k_arena,
+    float* __restrict__ v_arena,
+    int pos,
+    int stride
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= stride) return;
+    const long long dst_off = (long long)pos * stride + i;
+    k_arena[dst_off] = k_src[i];
+    v_arena[dst_off] = v_src[i];
+}
+
+// QSA D2D indexer key append + block-completion pool + RMSNorm + partial NeoX RoPE.
+// Single block of 256 threads; supports idx_dim <= 256 (Qwen4 uses idx_dim = 128).
+// Pooled keys are rotated at their block's first token position `block_id * r` (HF `cos_groups[:, :, 0]`).
+extern "C" __global__ void grim_qsa_indexer_append_pool(
+    const float* __restrict__ k_new,    // [idx_dim]
+    float* __restrict__ k_tail,         // [r, idx_dim]
+    float* __restrict__ k_pooled,       // [max_blocks, idx_dim]
+    const float* __restrict__ k_norm_w, // [idx_dim] or nullptr
+    int pos,
+    int r,
+    int idx_dim,
+    int rotary_dim,
+    float rms_eps,
+    float rope_theta
+) {
+    const int tid = threadIdx.x;
+    const int slot = pos % r;
+    if (tid < idx_dim) {
+        k_tail[(long long)slot * idx_dim + tid] = k_new[tid];
+    }
+    __syncthreads();
+    if ((pos + 1) % r != 0) return;
+
+    __shared__ float s_vec[256];
+    __shared__ float s_sq[256];
+    float val = 0.0f;
+    if (tid < idx_dim) {
+        for (int t = 0; t < r; ++t) {
+            val += k_tail[(long long)t * idx_dim + tid];
+        }
+        val /= (float)r;
+        s_vec[tid] = val;
+        s_sq[tid] = val * val;
+    } else {
+        s_sq[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    if (k_norm_w != nullptr) {
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) s_sq[tid] += s_sq[tid + off];
+            __syncthreads();
+        }
+        float inv_rms = rsqrtf(s_sq[0] / (float)idx_dim + rms_eps);
+        if (tid < idx_dim) {
+            s_vec[tid] = s_vec[tid] * inv_rms * k_norm_w[tid];
+        }
+        __syncthreads();
+    }
+
+    const int block_id = pos / r;
+    const float blk_pos = (float)(block_id * r);
+    const int half = rotary_dim / 2;
+    if (tid < half) {
+        float freq = powf(rope_theta, -2.0f * (float)tid / (float)rotary_dim);
+        float angle = blk_pos * freq;
+        float c = cosf(angle);
+        float s = sinf(angle);
+        float x0 = s_vec[tid];
+        float x1 = s_vec[tid + half];
+        s_vec[tid] = x0 * c - x1 * s;
+        s_vec[tid + half] = x1 * c + x0 * s;
+    }
+    __syncthreads();
+    if (tid < idx_dim) {
+        k_pooled[(long long)block_id * idx_dim + tid] = s_vec[tid];
+    }
+}
+
+// QSA D2D block-level top-k matching HF `select_compression_indices`:
+//   - Only complete blocks `0..complete` compete for `block_budget = top_k / r`.
+//   - Deterministic tie-breaking: higher score first, lower block_id first.
+//   - Unconditional tail `[complete * r ..= q_pos]` (clamped `< n_kv`) appended.
+//   - Output `out_cells[0..n_sel]` sorted ascending; `out_count[0] = n_sel`.
+// Single block of 256 threads; uses 2 KiB LDS bitset (up to 16384 blocks = 64K ctx at r=4).
+extern "C" __global__ void grim_qsa_block_topk(
+    const float* __restrict__ scores,
+    int complete,
+    int block_budget,
+    int q_pos,
+    int n_kv,
+    int r,
+    int* __restrict__ out_cells,
+    int* __restrict__ out_count
+) {
+    const int tid = threadIdx.x;
+    const int n_blocks = (complete > 16384) ? 16384 : complete;
+    const int k_sel = (block_budget < n_blocks) ? block_budget : n_blocks;
+    __shared__ unsigned int picked[512]; // 512 * 32 = 16384 block bits
+    __shared__ float s_val[256];
+    __shared__ int s_idx[256];
+    __shared__ int s_sel_blocks[512];    // up to 512 selected blocks
+
+    for (int i = tid; i < 512; i += 256) {
+        picked[i] = 0u;
+    }
+    __syncthreads();
+
+    const int k_cap = (k_sel > 512) ? 512 : k_sel;
+    int actual_blocks = 0;
+    for (int step = 0; step < k_cap; ++step) {
+        float best_v = -3.402823466e+38f;
+        int best_i = 0x7fffffff;
+        bool has_any = false;
+        for (int b = tid; b < n_blocks; b += 256) {
+            if ((picked[b >> 5] >> (b & 31)) & 1u) continue;
+            float v = scores[b];
+            if (!isfinite(v)) continue;
+            if (!has_any || v > best_v || (v == best_v && b < best_i)) {
+                best_v = v;
+                best_i = b;
+                has_any = true;
+            }
+        }
+        s_val[tid] = has_any ? best_v : -3.402823466e+38f;
+        s_idx[tid] = has_any ? best_i : 0x7fffffff;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) {
+                int oi = s_idx[tid + off];
+                if (oi != 0x7fffffff) {
+                    float ov = s_val[tid + off];
+                    int ci = s_idx[tid];
+                    float cv = s_val[tid];
+                    if (ci == 0x7fffffff || ov > cv || (ov == cv && oi < ci)) {
+                        s_val[tid] = ov;
+                        s_idx[tid] = oi;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        int winner = s_idx[0];
+        if (winner == 0x7fffffff) break;
+        if (tid == 0) {
+            picked[winner >> 5] |= (1u << (winner & 31));
+            s_sel_blocks[actual_blocks] = winner;
+        }
+        actual_blocks += 1;
+        __syncthreads();
+    }
+
+    // Sort selected block ids ascending (insertion sort on <= 512 ints by thread 0).
+    if (tid == 0) {
+        for (int i = 1; i < actual_blocks; ++i) {
+            int key = s_sel_blocks[i];
+            int j = i - 1;
+            while (j >= 0 && s_sel_blocks[j] > key) {
+                s_sel_blocks[j + 1] = s_sel_blocks[j];
+                --j;
+            }
+            s_sel_blocks[j + 1] = key;
+        }
+        int n_out = 0;
+        for (int i = 0; i < actual_blocks; ++i) {
+            int base = s_sel_blocks[i] * r;
+            for (int j = 0; j < r; ++j) {
+                int c = base + j;
+                if (c < n_kv) out_cells[n_out++] = c;
+            }
+        }
+        int tail_start = complete * r;
+        int tail_end = (q_pos + 1 < n_kv) ? (q_pos + 1) : n_kv;
+        for (int c = tail_start; c < tail_end; ++c) {
+            out_cells[n_out++] = c;
+        }
+        out_count[0] = n_out;
+    }
+}
+
 #if defined(__gfx1200__) || defined(__gfx1201__)
 // Phase 1A: GQA-shared WMMA prefill attention (F16 KV).
 // 1 workgroup per (16 Q-rows, kv_head) with `q_per_kv` waves (2 <= q_per_kv <= 8).
@@ -12604,6 +12791,123 @@ pub fn launch_qsa_index_score(
             crate::arg(&mut nc),
             crate::arg(&mut dim),
             crate::arg(&mut nh),
+        ],
+    )
+}
+
+/// QSA D2D KV append launcher.
+pub fn launch_qsa_kv_append(
+    dev: &crate::RocmDevice,
+    k_src: &crate::memory::storage::RocmStorage,
+    v_src: &crate::memory::storage::RocmStorage,
+    k_arena: &crate::memory::storage::RocmStorage,
+    v_arena: &crate::memory::storage::RocmStorage,
+    pos: usize,
+    stride: usize,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    let mut ksp = k_src.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_kv_append: k_src ptr".into()))?;
+    let mut vsp = v_src.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_kv_append: v_src ptr".into()))?;
+    let mut kap = k_arena.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_kv_append: k_arena ptr".into()))?;
+    let mut vap = v_arena.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_kv_append: v_arena ptr".into()))?;
+    let mut p = pos as i32;
+    let mut st = stride as i32;
+    let grid_x = stride.div_ceil(256) as u32;
+    dev.launch_compute_kernel(
+        "grim_qsa_kv_append",
+        crate::HipDim3::new(grid_x, 1, 1),
+        crate::HipDim3::new(256, 1, 1),
+        &mut [
+            crate::arg(&mut ksp),
+            crate::arg(&mut vsp),
+            crate::arg(&mut kap),
+            crate::arg(&mut vap),
+            crate::arg(&mut p),
+            crate::arg(&mut st),
+        ],
+    )
+}
+
+/// QSA D2D indexer key append + block-completion pool + RMSNorm + NeoX RoPE launcher.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_qsa_indexer_append_pool(
+    dev: &crate::RocmDevice,
+    k_new: &crate::memory::storage::RocmStorage,
+    k_tail: &crate::memory::storage::RocmStorage,
+    k_pooled: &crate::memory::storage::RocmStorage,
+    k_norm_w: Option<&crate::memory::storage::RocmStorage>,
+    pos: usize,
+    r: usize,
+    idx_dim: usize,
+    rotary_dim: usize,
+    rms_eps: f32,
+    rope_theta: f32,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    let mut knp = k_new.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_new ptr".into()))?;
+    let mut ktp = k_tail.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_tail ptr".into()))?;
+    let mut kpp = k_pooled.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_pooled ptr".into()))?;
+    let mut nwp: u64 = match k_norm_w {
+        Some(w) => w.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_norm_w ptr".into()))?,
+        None => 0u64,
+    };
+    let mut p = pos as i32;
+    let mut rr = r as i32;
+    let mut dim = idx_dim as i32;
+    let mut rdim = rotary_dim as i32;
+    let mut eps = rms_eps;
+    let mut theta = rope_theta;
+    dev.launch_compute_kernel(
+        "grim_qsa_indexer_append_pool",
+        crate::HipDim3::new(1, 1, 1),
+        crate::HipDim3::new(256, 1, 1),
+        &mut [
+            crate::arg(&mut knp),
+            crate::arg(&mut ktp),
+            crate::arg(&mut kpp),
+            crate::arg(&mut nwp),
+            crate::arg(&mut p),
+            crate::arg(&mut rr),
+            crate::arg(&mut dim),
+            crate::arg(&mut rdim),
+            crate::arg(&mut eps),
+            crate::arg(&mut theta),
+        ],
+    )
+}
+
+/// QSA D2D block-level top-k launcher (exact HF `select_compression_indices` semantics).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_qsa_block_topk(
+    dev: &crate::RocmDevice,
+    scores: &crate::memory::storage::RocmStorage,
+    complete: usize,
+    block_budget: usize,
+    q_pos: usize,
+    n_kv: usize,
+    r: usize,
+    out_cells: &crate::memory::storage::RocmStorage,
+    out_count: &crate::memory::storage::RocmStorage,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    let mut sp = scores.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_block_topk: scores ptr".into()))?;
+    let mut cp = out_cells.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_block_topk: out_cells ptr".into()))?;
+    let mut np = out_count.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_block_topk: out_count ptr".into()))?;
+    let mut comp = complete as i32;
+    let mut bud = block_budget as i32;
+    let mut qp = q_pos as i32;
+    let mut nkv = n_kv as i32;
+    let mut rr = r as i32;
+    dev.launch_compute_kernel(
+        "grim_qsa_block_topk",
+        crate::HipDim3::new(1, 1, 1),
+        crate::HipDim3::new(256, 1, 1),
+        &mut [
+            crate::arg(&mut sp),
+            crate::arg(&mut comp),
+            crate::arg(&mut bud),
+            crate::arg(&mut qp),
+            crate::arg(&mut nkv),
+            crate::arg(&mut rr),
+            crate::arg(&mut cp),
+            crate::arg(&mut np),
         ],
     )
 }

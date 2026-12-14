@@ -614,6 +614,27 @@ impl RocmStorage {
         allocator: &Arc<RocmCachingAllocator>,
         ordinal: usize,
     ) -> Result<Self> {
+        // IQ2_XXS zero-padding repack: convert 66B/block (d@0, qs[64]@2) to
+        // 80B/block (d@0, pad[14]@2, qs[64]@16) at ROCm upload so every qs load
+        // is 16-byte aligned across all ROCm IQ2_XXS kernels.
+        let repacked_iq2xxs: Option<Vec<u8>> =
+            if dtype.storage == grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS)
+                && shape.elem_count() % 256 == 0
+                && host_bytes.len() == (shape.elem_count() / 256) * 66
+            {
+                let n_blocks = shape.elem_count() / 256;
+                let mut dst = vec![0u8; n_blocks * 80];
+                for b in 0..n_blocks {
+                    let s = &host_bytes[b * 66..(b + 1) * 66];
+                    let d = &mut dst[b * 80..(b + 1) * 80];
+                    d[0..2].copy_from_slice(&s[0..2]);
+                    d[16..80].copy_from_slice(&s[2..66]);
+                }
+                Some(dst)
+            } else {
+                None
+            };
+        let host_bytes: &[u8] = repacked_iq2xxs.as_deref().unwrap_or(host_bytes);
         if std::env::var("GRIM_ALLOC_TRACE").is_ok() {
             eprintln!(
                 "[alloc-trace] raw_bytes len={} shape={:?}",
@@ -1147,7 +1168,21 @@ pub(crate) fn dequant_cpu(raw: &[u8], elem_count: usize, dtype: &DType) -> Resul
         DTypeStorage::KQuant(KQuantScheme::IQ4XS) => grim_quant::dequant_iq4xs(raw, elem_count),
         DTypeStorage::KQuant(KQuantScheme::IQ3XXS) => grim_quant::dequant_iq3xxs(raw, elem_count),
         DTypeStorage::KQuant(KQuantScheme::IQ3S) => grim_quant::dequant_iq3s(raw, elem_count),
-        DTypeStorage::KQuant(KQuantScheme::IQ2XXS) => grim_quant::dequant_iq2xxs(raw, elem_count),
+        DTypeStorage::KQuant(KQuantScheme::IQ2XXS) => {
+            if elem_count % 256 == 0 && raw.len() == (elem_count / 256) * 80 {
+                let n_blocks = elem_count / 256;
+                let mut unpacked = vec![0u8; n_blocks * 66];
+                for b in 0..n_blocks {
+                    let s = &raw[b * 80..(b + 1) * 80];
+                    let d = &mut unpacked[b * 66..(b + 1) * 66];
+                    d[0..2].copy_from_slice(&s[0..2]);
+                    d[2..66].copy_from_slice(&s[16..80]);
+                }
+                grim_quant::dequant_iq2xxs(&unpacked, elem_count)
+            } else {
+                grim_quant::dequant_iq2xxs(raw, elem_count)
+            }
+        }
         DTypeStorage::KQuant(KQuantScheme::IQ2XS) => grim_quant::dequant_iq2xs(raw, elem_count),
         DTypeStorage::KQuant(KQuantScheme::IQ2S) => grim_quant::dequant_iq2s(raw, elem_count),
         DTypeStorage::FloatPack(grim_tensor::FloatPackScheme::Fp8) => {
@@ -1291,5 +1326,35 @@ mod capture_scratch_tests {
         assert!(capture_scratch_carve(64, 5).is_none());
         assert!(capture_scratch_carve_peek(64, 0).is_none());
         capture_scratch_disarm();
+    }
+
+    #[test]
+    fn iq2xxs_repack_80b_roundtrip_matches_cpu_dequant() {
+        let n_blocks = 4usize;
+        let elem_count = n_blocks * 256;
+        let mut raw66 = vec![0u8; n_blocks * 66];
+        for b in 0..n_blocks {
+            let s = &mut raw66[b * 66..(b + 1) * 66];
+            s[0] = 0x00;
+            s[1] = 0x3C; // d = 1.0 f16
+            for i in 2..66 {
+                s[i] = ((b * 37 + i * 13) & 0xFF) as u8;
+            }
+        }
+        let mut repacked80 = vec![0u8; n_blocks * 80];
+        for b in 0..n_blocks {
+            let s = &raw66[b * 66..(b + 1) * 66];
+            let d = &mut repacked80[b * 80..(b + 1) * 80];
+            d[0..2].copy_from_slice(&s[0..2]);
+            d[16..80].copy_from_slice(&s[2..66]);
+            assert!(d[2..16].iter().all(|&x| x == 0), "padding must be zero");
+        }
+        let ref_f32 = grim_quant::dequant_iq2xxs(&raw66, elem_count).expect("ref dequant");
+        let dt = DType {
+            arith: grim_tensor::ArithType::F32,
+            storage: grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS),
+        };
+        let got_f32 = dequant_cpu(&repacked80, elem_count, &dt).expect("repacked dequant");
+        assert_eq!(got_f32, ref_f32, "80B repacked IQ2_XXS must unpack bit-identically to 66B");
     }
 }
