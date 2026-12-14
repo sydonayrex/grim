@@ -386,6 +386,15 @@ impl CoreTensorOps for RocmDevice {
                 "mul: inputs lack a valid device pointer".into(),
             ));
         }
+        if a_s.device_ordinal() != self.ordinal || b_s.device_ordinal() != self.ordinal {
+            return Err(Error::Backend(format!(
+                "mul: cross-device operand mismatch (dev={} a={} b={} total={})",
+                self.ordinal,
+                a_s.device_ordinal(),
+                b_s.device_ordinal(),
+                out.elem_count()
+            )));
+        }
         let total = out.elem_count();
         let storage = RocmStorage::alloc_gpu(out, dtype_f32(), &self.allocator, self.ordinal)?;
         let mut out_ptr = dev_ptr(&storage)?;

@@ -1071,6 +1071,7 @@ enum Qwen38MoeExperts {
     Bank(grim_nn::moe::ExpertBank),
     Individual(Vec<Qwen38MoeExpert>),
     /// SSD-tiered: per-expert byte ranges fetched from the mmap at activation.
+    #[allow(dead_code)]
     Offloaded(grim_nn::ExpertOffloadBanks),
 }
 
@@ -1108,45 +1109,47 @@ impl Qwen38MoeBlock {
         )
         .or_else(|_| Linear::load_shape(&ws.scoped("gate"), [cfg.hidden_size, cfg.num_experts]))?;
 
-        let eager_experts =
-            std::env::var("GRIM_EXPERTS_EAGER_LOAD").ok().as_deref() == Some("1");
-        let experts = if ws.has_tensor("ffn_gate_exps.weight")
-            && !eager_experts
-            && ws.provider().source_path().is_some()
-        {
-            // File-backed GGUF (both CPU and GPU): keep 512-expert banks as
-            // SSD/mmap-backed byte ranges and stage active experts only.
-            let path = ws.provider().source_path().expect("checked is_some above");
-            let stores = grim_nn::ExpertOffloadBanks::open(
-                path,
-                &ws.full_name("ffn_gate_exps.weight"),
-                &ws.full_name("ffn_up_exps.weight"),
-                &ws.full_name("ffn_down_exps.weight"),
+        let experts = if ws.has_tensor("ffn_gate_exps.weight") {
+            let vram_has_room = match ws.device() {
+                Device::Rocm(ord) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let (free, _) = grim_backend_rocm::vram_info(ord);
+                        free > (1536u64 << 20)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            let bank_dev = if vram_has_room || ws.device().is_cpu() {
+                ws.device().clone()
+            } else {
+                // Spill to host RAM (not SSD) only when VRAM is full.
+                Device::Cpu
+            };
+            let bank_ws = ws.with_device(bank_dev);
+            let bank = grim_nn::moe::ExpertBank::load(
+                &bank_ws,
                 cfg.num_experts,
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                false,
             )?;
-            Qwen38MoeExperts::Offloaded(stores)
+            Qwen38MoeExperts::Bank(bank)
         } else if ws.device().is_cpu() {
-            if ws.has_tensor("ffn_gate_exps.weight") {
-                let bank = grim_nn::moe::ExpertBank::load(
-                    ws,
-                    cfg.num_experts,
+            let mut exp_vec = Vec::with_capacity(cfg.num_experts);
+            for i in 0..cfg.num_experts {
+                let expert_ws = ws.scoped("experts").scoped(&i.to_string());
+                exp_vec.push(Qwen38MoeExpert::load(
+                    &expert_ws,
                     cfg.hidden_size,
                     cfg.intermediate_size,
-                    false,
-                )?;
-                Qwen38MoeExperts::Bank(bank)
-            } else {
-                let mut exp_vec = Vec::with_capacity(cfg.num_experts);
-                for i in 0..cfg.num_experts {
-                    let expert_ws = ws.scoped("experts").scoped(&i.to_string());
-                    exp_vec.push(Qwen38MoeExpert::load(
-                        &expert_ws,
-                        cfg.hidden_size,
-                        cfg.intermediate_size,
-                    )?);
-                }
-                Qwen38MoeExperts::Individual(exp_vec)
+                )?);
             }
+            Qwen38MoeExperts::Individual(exp_vec)
         } else {
             let expert_ws = ws.with_device(Device::Cpu);
             let mut exp_vec = Vec::with_capacity(cfg.num_experts);
@@ -1226,6 +1229,14 @@ impl Qwen38MoeBlock {
 
     fn forward_expert(&self, idx: usize, x: &Tensor) -> Result<Tensor> {
         let target = x.device().clone();
+        if let Qwen38MoeExperts::Bank(bank) = &self.experts {
+            if bank.gate[idx].weight.device() == &target {
+                let g_out = bank.gate[idx].forward(x)?;
+                let u_out = bank.up[idx].forward(x)?;
+                let act = grim_nn::modules::silu_mul_on_device(&g_out, &u_out)?;
+                return Ok(bank.down[idx].forward(&act)?);
+            }
+        }
         if let Qwen38MoeExperts::Offloaded(store) = &self.experts {
             let (g, u, d) = store.get(idx, &target)?;
             let g_out = g.forward(x)?;
@@ -3932,7 +3943,7 @@ impl Qwen38FlashNext {
 
         let num_layers_to_load = cfg.num_layers;
         let split_rocm = if matches!(root.device(), Device::Rocm(0))
-            && std::env::var("GRIM_QWEN4_DUAL_GPU").ok().as_deref() == Some("1")
+            && std::env::var("GRIM_QWEN4_SINGLE_GPU").ok().as_deref() != Some("1")
         {
             #[cfg(target_os = "linux")]
             {
