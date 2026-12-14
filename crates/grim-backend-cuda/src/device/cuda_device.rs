@@ -17,14 +17,18 @@ use crate::autotune::{CudaAutotuner, CudaTileConfig, GemmOp};
 use crate::caps::CudaCaps;
 use crate::device::cublas::CublasHandle;
 use crate::device::handles::{
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT,
-    CUBLAS_STATUS_SUCCESS, CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction,
-    cublasCreate_v2, cudaDeviceGetAttribute, cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice,
+    CUBLAS_STATUS_SUCCESS, CUfunction, CUstream, CudaHandle, cuFuncSetAttribute, cuLaunchKernel,
+    cuModuleGetFunction, cublasCreate_v2, cublasDestroy_v2, cublasSetStream, cudaDeviceGetAttribute,
+    cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice, cudaStreamCreate, cudaStreamDestroy,
     cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::device::parallel_comm::ParallelCommunicator;
+use crate::graph_capture::GraphCaptureManager;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
 /// Lazily-initialized pool of one `CudaDevice` per ordinal, so every caller - in particular `to_cpu_vec_f32` on quantized
@@ -32,15 +36,48 @@ use crate::memory::storage::CudaStorage;
 static DEVICE_POOL: LazyLock<Mutex<HashMap<usize, CudaDevice>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Owns a device `CUstream` shared by every clone of a pooled `CudaDevice`.
+/// The stream is destroyed exactly once, when the last `CudaDevice` clone
+/// holding this `Arc` is dropped.
+#[derive(Debug)]
+pub(crate) struct OwnedStream(pub(crate) CUstream);
+
+// SAFETY: a `CUstream` is an opaque handle to driver-owned state; the CUDA
+// driver serializes work submitted to it from multiple threads.
+unsafe impl Send for OwnedStream {}
+unsafe impl Sync for OwnedStream {}
+
+impl Drop for OwnedStream {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `cudaStreamCreate` and is destroyed
+            // exactly once here, after all work on it has been ordered by the
+            // blocking-stream semantics.
+            unsafe {
+                let _ = cudaStreamDestroy(self.0);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CudaDevice {
     pub(crate) ordinal: usize,
     pub caps: CudaCaps,
     pub autotuner: CudaAutotuner,
     pub(crate) cublas_handle: Arc<Mutex<Option<CublasHandle>>>,
+    /// The owned stream every kernel launch, cuBLAS call and captured copy on
+    /// this device is issued on. Shared across clones of the pooled device.
+    pub(crate) stream: Arc<OwnedStream>,
+    /// Named graph capture sessions and their instantiated graphs, shared
+    /// across clones of the pooled device.
+    pub(crate) graph_capture: Arc<GraphCaptureManager>,
+    /// Tensor-parallel communicator attached after construction
+    /// (`set_parallel_comm`), shared across clones of the pooled device.
+    pub(crate) parallel_comm: Arc<Mutex<Option<Arc<ParallelCommunicator>>>>,
 }
 
-// SAFETY: `CudaDevice` contains `usize`, `CudaCaps`, `CudaAutotuner` (Mutex-guarded HashMap), and `Arc<Mutex<Option<CublasHandle>>>`.
+// SAFETY: `CudaDevice` contains `usize`, `CudaCaps`, `CudaAutotuner` (Mutex-guarded HashMap), `Arc<Mutex<Option<CublasHandle>>>`, `Arc<OwnedStream>`, `Arc<GraphCaptureManager>` and `Arc<Mutex<Option<Arc<ParallelCommunicator>>>>`.
 // All fields are `Send + Sync` by construction; the CUDA driver serializes concurrent use.
 unsafe impl Send for CudaDevice {}
 unsafe impl Sync for CudaDevice {}
@@ -59,10 +96,26 @@ impl CudaDevice {
                 "cudaSetDevice failed for device {ordinal} (code {set_res})"
             )));
         }
+        // One blocking (default-flag) stream per pooled device: blocking-stream
+        // semantics keep ordering correct with legacy-default-stream work such
+        // as synchronous cudaMemcpy calls elsewhere in the crate.
+        let mut raw_stream: CUstream = std::ptr::null_mut();
+        let stream_res = unsafe { cudaStreamCreate(&mut raw_stream) };
+        if stream_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "cudaStreamCreate failed for device {ordinal} (code {stream_res})"
+            )));
+        }
+        let stream = Arc::new(OwnedStream(raw_stream));
         let mut handle_ptr: *mut c_void = std::ptr::null_mut();
         let cublas_handle = unsafe {
             if cublasCreate_v2(&mut handle_ptr) == CUBLAS_STATUS_SUCCESS {
-                Some(CublasHandle(handle_ptr))
+                if cublasSetStream(handle_ptr, stream.0) == CUBLAS_STATUS_SUCCESS {
+                    Some(CublasHandle(handle_ptr))
+                } else {
+                    let _ = cublasDestroy_v2(handle_ptr);
+                    None
+                }
             } else {
                 None
             }
@@ -135,9 +188,50 @@ impl CudaDevice {
             caps,
             autotuner,
             cublas_handle: Arc::new(Mutex::new(cublas_handle)),
+            stream,
+            graph_capture: Arc::new(GraphCaptureManager::default()),
+            parallel_comm: Arc::new(Mutex::new(None)),
         };
         pool.insert(ordinal, dev.clone());
         Ok(dev)
+    }
+
+    /// Test-only: a device for `ordinal` whose stream is a private,
+    /// non-blocking `CUstream` instead of the pooled one.
+    ///
+    /// Stream capture applies to the whole stream, so a test that captures
+    /// must not share the pooled stream with tests running in parallel. A
+    /// non-blocking stream also stays out of the legacy default stream's
+    /// implicit synchronization, so concurrent synchronous copies elsewhere
+    /// are unaffected while capture is active.
+    #[cfg(test)]
+    pub(crate) fn with_private_stream(ordinal: usize) -> Result<Self> {
+        use crate::device::handles::{cudaStreamCreateWithFlags, cudaStreamNonBlocking};
+
+        let base = Self::new(ordinal)?;
+        let set_res = unsafe { cudaSetDevice(ordinal as i32) };
+        if set_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "cudaSetDevice failed for device {ordinal} (code {set_res})"
+            )));
+        }
+        let mut raw_stream: CUstream = std::ptr::null_mut();
+        let stream_res =
+            unsafe { cudaStreamCreateWithFlags(&mut raw_stream, cudaStreamNonBlocking) };
+        if stream_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "cudaStreamCreateWithFlags failed for device {ordinal} (code {stream_res})"
+            )));
+        }
+        Ok(Self {
+            ordinal,
+            caps: base.caps.clone(),
+            autotuner: base.autotuner.clone(),
+            cublas_handle: Arc::new(Mutex::new(None)),
+            stream: Arc::new(OwnedStream(raw_stream)),
+            graph_capture: Arc::new(GraphCaptureManager::default()),
+            parallel_comm: Arc::new(Mutex::new(None)),
+        })
     }
 
     pub fn caps(&self) -> &CudaCaps {
@@ -215,6 +309,16 @@ impl CudaDevice {
         }
         let res = unsafe { cublasCreate_v2(&mut handle_ptr) };
         if res == CUBLAS_STATUS_SUCCESS {
+            // Serialize cuBLAS work (GEMM, backward-dx) on the device stream.
+            let set_res = unsafe { cublasSetStream(handle_ptr, self.stream()) };
+            if set_res != CUBLAS_STATUS_SUCCESS {
+                unsafe {
+                    let _ = cublasDestroy_v2(handle_ptr);
+                }
+                return Err(Error::Backend(format!(
+                    "cublasSetStream failed with status {set_res}"
+                )));
+            }
             *handle = Some(CublasHandle(handle_ptr));
             Ok(handle_ptr)
         } else {
@@ -228,6 +332,27 @@ impl CudaDevice {
     /// Returns the device ordinal.
     pub fn ordinal(&self) -> usize {
         self.ordinal
+    }
+
+    /// Returns the owned stream every launch, cuBLAS call and captured copy on
+    /// this device is issued on.
+    pub(crate) fn stream(&self) -> CUstream {
+        self.stream.0
+    }
+
+    /// Attaches (or clears) the tensor-parallel communicator used by
+    /// `CollectiveOps::all_reduce` and `CollectiveOps::comm_fuse_reduce`.
+    /// The slot is shared across clones of the pooled device.
+    pub fn set_parallel_comm(&self, comm: Option<Arc<ParallelCommunicator>>) {
+        *self.parallel_comm.lock().unwrap_or_else(|e| e.into_inner()) = comm;
+    }
+
+    /// Returns the attached tensor-parallel communicator, if any.
+    pub fn parallel_comm(&self) -> Option<Arc<ParallelCommunicator>> {
+        self.parallel_comm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Rejects non-F32 input early; all kernels are float* and would silently miscompute on F16/BF16.
@@ -249,31 +374,61 @@ impl CudaDevice {
             .map(|p| p as *mut c_void)
     }
 
-    /// Launches a 1-D grid kernel from KERNELS_SOURCE with signature (ptr*, int n).
-    /// Args are *mut c_void slots in declaration order; grid = ceil(n/256), block = (256,1,1).
-    pub(crate) fn launch_rank1_kernel(
-        &self,
-        kernel_name: &str,
-        args: &mut [*mut c_void],
-        n: usize,
-    ) -> Result<Box<dyn ComputeHandle>> {
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+    /// Opts a kernel into more than the 48 KB default dynamic shared memory.
+    /// Exercised by `test_cuda_dynamic_shared_memory_over_48k` and by the
+    /// LDS-heavy selective-scan launches.
+    pub(crate) fn set_max_dynamic_shared_mem(&self, func: CUfunction, bytes: usize) -> Result<()> {
+        // SAFETY: `func` was resolved from a loaded module; the attribute is a byte count.
+        unsafe {
+            let res = cuFuncSetAttribute(
+                func,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes as i32,
+            );
+            if res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuFuncSetAttribute(max dynamic shared memory = {bytes}) failed: {res}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves a registered kernel to a loaded-function handle, compiling the
+    /// source unit that owns it on first use.
+    pub(crate) fn resolve_kernel(&self, kid: KernelId) -> Result<CUfunction> {
+        let module = compile_and_load_kernel(kid.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         // SAFETY: `cuModuleGetFunction` resolves a PTX kernel name to a callable function handle within the loaded module.
         // `func` is initialized to null and checked on error; the module was loaded for this.
         unsafe {
-            let func_name = std::ffi::CString::new(kernel_name)
-                .map_err(|e| Error::Backend(format!("invalid kernel name {kernel_name:?}: {e}")))?;
+            let func_name = std::ffi::CString::new(kid.name())
+                .map_err(|e| Error::Backend(format!("invalid kernel name {:?}: {e}", kid.name())))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
-            if res != 0 {
+            if res != 0 || func.is_null() {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction({kernel_name}) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    kid.name()
                 )));
             }
+        }
+        Ok(func)
+    }
 
-            let block_size: usize = 256;
-            let grid_size = (n + block_size - 1) / block_size;
-
+    /// Launches a 1-D grid kernel from the registry with signature (ptr*, int n).
+    /// Args are *mut c_void slots in declaration order; grid = ceil(n/256), block = (256,1,1).
+    pub(crate) fn launch_rank1_kernel(
+        &self,
+        kid: KernelId,
+        args: &mut [*mut c_void],
+        n: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let func = self.resolve_kernel(kid)?;
+        let block_size: usize = 256;
+        let grid_size = (n + block_size - 1) / block_size;
+        // SAFETY: `func` was resolved from a loaded module, `args` holds one pointer per kernel parameter
+        // in declaration order, and the grid covers `n` elements.
+        unsafe {
             let launch_res = cuLaunchKernel(
                 func,
                 grid_size as u32,
@@ -283,13 +438,59 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel({kernel_name}) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    kid.name()
+                )));
+            }
+        }
+        Ok(Box::new(CudaHandle {
+            completed: Arc::new(Mutex::new(false)),
+        }))
+    }
+
+    /// Launches a registered kernel with an explicit grid/block and a dynamic
+    /// shared-memory request. Requests above the 48 KB static cap are opted in
+    /// through `cuFuncSetAttribute` first (CP-0.2), so LDS-heavy scan kernels
+    /// launch instead of failing with `CUDA_ERROR_INVALID_VALUE`.
+    pub(crate) fn launch_kernel_config(
+        &self,
+        kid: KernelId,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_bytes: usize,
+        args: &mut [*mut c_void],
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let func = self.resolve_kernel(kid)?;
+        if shared_bytes > 48 * 1024 {
+            self.set_max_dynamic_shared_mem(func, shared_bytes)?;
+        }
+        // SAFETY: `func` was resolved from a loaded module, `args` holds one
+        // pointer per kernel parameter in declaration order, and the
+        // grid/block/shared-memory geometry is the caller's launch contract.
+        unsafe {
+            let launch_res = cuLaunchKernel(
+                func,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                shared_bytes as u32,
+                self.stream(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if launch_res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    kid.name()
                 )));
             }
         }
@@ -301,7 +502,74 @@ impl CudaDevice {
 
 ///
 /// Ties together all granular sub-traits to allow `Arc<dyn BackendDevice>` dispatch across the engine.
-impl grim_tensor::BackendDevice for CudaDevice {}
+impl grim_tensor::BackendDevice for CudaDevice {
+    /// CUDA target string from the probed compute capability, e.g. `"sm_89"`.
+    fn gpu_target_str(&self) -> String {
+        self.caps.arch_str()
+    }
+
+    /// The CUDA backend's declared capability surface, derived from the
+    /// probed [`CudaCaps`] rather than hard-coded:
+    ///
+    /// - Element types: F32 is the compute type of every kernel; F16/BF16 are
+    ///   served by storage and the collective/transport paths
+    ///   (`CudaCaps::supported_arith_dtypes`). FP8 is a storage encoding, not
+    ///   an arithmetic type, and is gated by `CudaCaps::supports_fp8_native`.
+    /// - Quantized GEMM: a format is declared exactly when
+    ///   `CudaCaps::supports_quant_format` accepts it, so FP8 (and its block
+    ///   forms) appear only on devices with native FP8 `mma.sync` (`sm_89`+).
+    /// - Not declared: Hopper `wgmma` and Blackwell block-scaled MXFP8 paths.
+    ///   `CudaCaps::supports_wgmma` / `supports_block_scaled_mxfp8` are false
+    ///   on Ada, and no capability entry claims those shapes.
+    fn capabilities(&self) -> grim_tensor::CapabilitySet {
+        use grim_tensor::{AttentionKind, OpCapability, RecurrentKind};
+        let mut set = grim_tensor::CapabilitySet::none();
+        for cap in [
+            OpCapability::CoreTensor,
+            OpCapability::Elementwise,
+            OpCapability::Sampling,
+            OpCapability::Fusion,
+            OpCapability::Autograd,
+            OpCapability::Optimizer,
+            OpCapability::Collective,
+            OpCapability::Memory,
+            OpCapability::GraphCapture,
+        ] {
+            set.insert(cap);
+        }
+        for kind in [
+            AttentionKind::Dense,
+            AttentionKind::Flash,
+            AttentionKind::Tree,
+            AttentionKind::Cross,
+            AttentionKind::MlaAbsorbed,
+            AttentionKind::Sage,
+            AttentionKind::Paged,
+            AttentionKind::QuantizedKv,
+        ] {
+            set.insert(OpCapability::Attention(kind));
+        }
+        for kind in [
+            RecurrentKind::ShortConv,
+            RecurrentKind::Kda,
+            RecurrentKind::SelectiveScan,
+            RecurrentKind::SelectiveScanHeaded,
+            RecurrentKind::RwkvTimeMix,
+            RecurrentKind::RwkvChannelMix,
+            RecurrentKind::DeltaRule,
+        ] {
+            set.insert(OpCapability::Recurrent(kind));
+        }
+        // Hardware-gated quant formats: `supports_quant_format` is the single
+        // source of truth (FP8 only where `mma.sync` exists).
+        for fmt in crate::caps::ALL_QUANT_FORMATS {
+            if self.caps.supports_quant_format(*fmt) {
+                set.insert(OpCapability::QuantGemm(*fmt));
+            }
+        }
+        set
+    }
+}
 
 /// Returns (free_bytes, total_bytes) VRAM via cudaMemGetInfo.
 pub fn vram_info(ordinal: usize) -> Option<(u64, u64)> {

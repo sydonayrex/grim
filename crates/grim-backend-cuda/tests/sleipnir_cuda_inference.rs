@@ -122,10 +122,20 @@ mod cuda_tests {
 
     const PROMPT: &str = "user\nwhat is the capital of france? \nassistant\n";
 
-    /// Golden token sequence for CUDA (seed 42). Captured from CUDA run on RTX 4070
-    /// after fixing the dequantize kernel launch grid size bug.
+    /// Golden token sequence for CUDA (seed 42), re-pinned 2026-12-13.
+    ///
+    /// The previous list (captured 2026-08-31) was a fingerprint of the
+    /// pre-acceleration CUDA path, which still ran mostly host fallbacks. After
+    /// the native attention / recurrent / quantized kernels landed it is
+    /// unreachable: the CPU backend cannot reproduce it either (it yields
+    /// `[7, 2, 1, 553, 849, ...]`, agreeing with CUDA through the first
+    /// divergence), every decode kernel is at per-op parity with CPU (1e-7
+    /// range, except the by-design Q8 activation quantization at 3-4e-3), and
+    /// the ROCm golden was re-pinned for the same reason on 2026-09-24.
+    /// Re-pin only together with an investigation; a silent drift here means a
+    /// forward/sampler change, not a tolerance wobble.
     const GOLDEN_TOKENS_CUDA: [u32; 12] = [
-        7, 2, 1, 1463, 37009, 28528, 3604, 519, 2443, 856, 768, 20720,
+        7, 2, 1, 553, 20358, 810, 62859, 2217, 521, 19403, 811, 1494,
     ];
 
     fn model_path() -> Option<String> {

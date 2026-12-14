@@ -4,16 +4,17 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
-use grim_tensor::dtype::DType;
+use grim_tensor::dtype::{ArithType, DType};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{AttentionOps, BackendStorage, Shape};
 
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
     CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction, cudaDeviceSynchronize, cudaFree,
-    cudaMalloc, cudaMemcpy, cudaMemcpyHostToDevice, cudaSuccess,
+    cudaMalloc, cudaMemcpy, cudaMemcpyHostToDevice, cudaStreamSynchronize, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
 impl CudaDevice {
@@ -159,16 +160,17 @@ impl CudaDevice {
             &mut has_alibi_val as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QKV_ATTENTION.source(), self.ordinal)?;
 
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_qkv_attention")
+            let func_name = std::ffi::CString::new(KernelId::QKV_ATTENTION.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_qkv_attention) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::QKV_ATTENTION.name()
                 )));
             }
             let launch_res = cuLaunchKernel(
@@ -180,13 +182,14 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_qkv_attention) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::QKV_ATTENTION.name()
                 )));
             }
         }
@@ -194,6 +197,172 @@ impl CudaDevice {
             completed: Arc::new(Mutex::new(false)),
         });
         Ok((Box::new(out_storage), compute_handle))
+    }
+
+    /// Shared geometry for the dense-arena quantized-KV attention variants:
+    /// resolves `[seq_len, num_heads, head_dim]` from the two accepted
+    /// out_shape spellings and validates the GQA / head-dim contract.
+    fn quantized_attention_geometry(
+        label: &str,
+        k_codes_shape: &Shape,
+        num_kv_heads: usize,
+        out_shape: &Shape,
+    ) -> Result<(usize, usize, usize)> {
+        let dims = out_shape.dims();
+        let (seq_len, num_heads, head_dim) = if dims.len() == 3 {
+            (dims[0], dims[1], dims[2])
+        } else if dims.len() == 2 {
+            // The flat spelling recovers head_dim from the K arena (its last
+            // axis is head_dim in 3-D, or num_kv_heads*head_dim in 2-D) -
+            // never from the query width, which under GQA is wider.
+            let k_dims = k_codes_shape.dims();
+            let head_dim = match k_dims.len() {
+                3 => k_dims[2],
+                2 if num_kv_heads > 0 => k_dims[1] / num_kv_heads,
+                _ => {
+                    return Err(Error::Shape(format!(
+                        "{label}: cannot derive head_dim from the K codes arena"
+                    )));
+                }
+            };
+            if head_dim == 0 || dims[1] % head_dim != 0 {
+                return Err(Error::Shape(format!(
+                    "{label}: out width {} is not a whole number of head_dim {head_dim}",
+                    dims[1]
+                )));
+            }
+            (dims[0], dims[1] / head_dim, head_dim)
+        } else {
+            return Err(Error::Shape(format!(
+                "{label}: out_shape must be [seq, heads, dim] or [seq, heads*dim], got {dims:?}"
+            )));
+        };
+        if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(format!(
+                "{label}: num_heads ({num_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(Error::Shape(format!(
+                "{label}: head_dim {head_dim} not in 1..=256"
+            )));
+        }
+        Ok((seq_len, num_heads, head_dim))
+    }
+
+    /// Downcasts a U8 arena argument and returns its device pointer.
+    fn u8_dev_ptr(name: &str, storage: &dyn BackendStorage) -> Result<*mut c_void> {
+        let st = storage
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend(format!("{name} is not CudaStorage")))?;
+        if st.dtype.arith != ArithType::U8 {
+            return Err(Error::DTypeMismatch(format!(
+                "{name}: expected U8 arena, got {:?}",
+                st.dtype
+            )));
+        }
+        Self::dev_ptr_or_err(name, st)
+    }
+
+    /// Downcasts an f32 argument, checks its dtype and returns its device pointer.
+    fn f32_dev_ptr(name: &str, storage: &dyn BackendStorage) -> Result<*mut c_void> {
+        let st = storage
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend(format!("{name} is not CudaStorage")))?;
+        Self::ensure_f32_input(name, st)?;
+        Self::dev_ptr_or_err(name, st)
+    }
+
+    /// Launches one of the packed-width dense KV readers (i8 / i4 / i2v4).
+    /// Returns the flat `[seq_len, num_heads*head_dim]` f32 output.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_packed_kv_attention(
+        &self,
+        label: &str,
+        kid: KernelId,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+        k_bits: i32,
+        v_bits: i32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let (seq_len, num_heads, head_dim) =
+            Self::quantized_attention_geometry(label, k_codes.shape(), num_kv_heads, out_shape)?;
+
+        for (side, bits) in [("k", k_bits), ("v", v_bits)] {
+            let elems_per_byte = (8 / bits) as usize;
+            if (num_kv_heads * head_dim) % elems_per_byte != 0 {
+                return Err(Error::Shape(format!(
+                    "{label}: {side} arena row width {} is not a whole number of \
+                     {elems_per_byte}-element packed bytes",
+                    num_kv_heads * head_dim
+                )));
+            }
+        }
+
+        let mut q_ptr = Self::f32_dev_ptr(&format!("{label} q"), q)?;
+        let mut k_ptr = Self::u8_dev_ptr(&format!("{label} k_codes"), k_codes)?;
+        let mut ks_ptr = Self::f32_dev_ptr(&format!("{label} k_scales"), k_scales)?;
+        let mut v_ptr = Self::u8_dev_ptr(&format!("{label} v_codes"), v_codes)?;
+        let mut vs_ptr = Self::f32_dev_ptr(&format!("{label} v_scales"), v_scales)?;
+
+        let out_storage = CudaStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            DType::F32,
+            self.ordinal,
+        )?;
+        let mut out_ptr = Self::dev_ptr_or_err(&format!("{label} out"), &out_storage)?;
+
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let mut wlo = match window {
+            None => 0i32,
+            Some(w) => (cache_offset as usize).saturating_sub(w.saturating_sub(1)) as i32,
+        };
+        let mut kb = k_bits;
+        let mut vb = v_bits;
+
+        let mut args: [*mut c_void; 16] = [
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut ks_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut vs_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut nkv as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+            &mut sl as *mut i32 as *mut c_void,
+            &mut ksl as *mut i32 as *mut c_void,
+            &mut co as *mut i32 as *mut c_void,
+            &mut isd as *mut f32 as *mut c_void,
+            &mut wlo as *mut i32 as *mut c_void,
+            &mut kb as *mut i32 as *mut c_void,
+            &mut vb as *mut i32 as *mut c_void,
+        ];
+
+        let handle = self.launch_kernel_config(
+            kid,
+            (seq_len as u32, num_heads as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+        Ok((Box::new(out_storage), handle))
     }
 }
 
@@ -325,15 +494,16 @@ impl AttentionOps for CudaDevice {
             &mut window_lo_val as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QKV_ATTENTION_PAGED.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_qkv_attention_paged")
+            let func_name = std::ffi::CString::new(KernelId::QKV_ATTENTION_PAGED.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_qkv_attention_paged) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::QKV_ATTENTION_PAGED.name()
                 )));
             }
             let launch_res = cuLaunchKernel(
@@ -345,13 +515,433 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_qkv_attention_paged) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::QKV_ATTENTION_PAGED.name()
+                )));
+            }
+        }
+
+        Ok((
+            Box::new(out_storage),
+            Box::new(CudaHandle::ready(self.ordinal)),
+        ))
+    }
+
+    fn qkv_attention_i8(
+        &self,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.launch_packed_kv_attention(
+            "qkv_attention_i8",
+            KernelId::QKV_ATTENTION_I8,
+            q,
+            k_codes,
+            k_scales,
+            v_codes,
+            v_scales,
+            num_kv_heads,
+            kv_seq_len,
+            cache_offset,
+            window,
+            out_shape,
+            8,
+            8,
+        )
+    }
+
+    fn qkv_attention_i4(
+        &self,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.launch_packed_kv_attention(
+            "qkv_attention_i4",
+            KernelId::QKV_ATTENTION_I4,
+            q,
+            k_codes,
+            k_scales,
+            v_codes,
+            v_scales,
+            num_kv_heads,
+            kv_seq_len,
+            cache_offset,
+            window,
+            out_shape,
+            4,
+            4,
+        )
+    }
+
+    fn qkv_attention_i2v4(
+        &self,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.launch_packed_kv_attention(
+            "qkv_attention_i2v4",
+            KernelId::QKV_ATTENTION_I2V4,
+            q,
+            k_codes,
+            k_scales,
+            v_codes,
+            v_scales,
+            num_kv_heads,
+            kv_seq_len,
+            cache_offset,
+            window,
+            out_shape,
+            2,
+            4,
+        )
+    }
+
+    fn qkv_attention_whitecrow(
+        &self,
+        q: &dyn BackendStorage,
+        k_arena: &dyn BackendStorage,
+        v_arena: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        if out_shape.dims().len() != 3 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_whitecrow: out_shape must be [seq, heads, dim] (the WhiteCrow \
+                 byte axis cannot yield head_dim), got {:?}",
+                out_shape.dims()
+            )));
+        }
+        let (seq_len, num_heads, head_dim) = Self::quantized_attention_geometry(
+            "qkv_attention_whitecrow",
+            k_arena.shape(),
+            num_kv_heads,
+            out_shape,
+        )?;
+        if head_dim % 128 != 0 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_whitecrow: head_dim {head_dim} must be a multiple of 128 \
+                 (WhiteCrow groups are 128 values)"
+            )));
+        }
+
+        let mut q_ptr = Self::f32_dev_ptr("qkv_attention_whitecrow q", q)?;
+        let mut k_ptr = Self::u8_dev_ptr("qkv_attention_whitecrow k_arena", k_arena)?;
+        let mut v_ptr = Self::u8_dev_ptr("qkv_attention_whitecrow v_arena", v_arena)?;
+        let out_storage = CudaStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            DType::F32,
+            self.ordinal,
+        )?;
+        let mut out_ptr = Self::dev_ptr_or_err("qkv_attention_whitecrow out", &out_storage)?;
+
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let mut wlo = match window {
+            None => 0i32,
+            Some(w) => (cache_offset as usize).saturating_sub(w.saturating_sub(1)) as i32,
+        };
+
+        let mut args: [*mut c_void; 12] = [
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut nkv as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+            &mut sl as *mut i32 as *mut c_void,
+            &mut ksl as *mut i32 as *mut c_void,
+            &mut co as *mut i32 as *mut c_void,
+            &mut isd as *mut f32 as *mut c_void,
+            &mut wlo as *mut i32 as *mut c_void,
+        ];
+
+        let handle = self.launch_kernel_config(
+            KernelId::QKV_ATTENTION_WHITECROW,
+            (seq_len as u32, num_heads as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+        Ok((Box::new(out_storage), handle))
+    }
+
+    fn qkv_attention_paged_quant(
+        &self,
+        q: &dyn BackendStorage,
+        block_tables: &dyn BackendStorage,
+        k_pages: &dyn BackendStorage,
+        v_pages: &dyn BackendStorage,
+        num_kv_heads: usize,
+        max_blocks: usize,
+        page_size: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        out_shape: &Shape,
+        quant_format: grim_tensor::PagedKvQuantFormat,
+        k_scale: f32,
+        v_scale: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let out_dims = out_shape.dims();
+        if out_dims.len() != 3 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged_quant: out_shape must be [batch, heads, head_dim], got \
+                 {out_dims:?}"
+            )));
+        }
+        let (batch, num_heads, head_dim) = (out_dims[0], out_dims[1], out_dims[2]);
+        if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged_quant: num_heads ({num_heads}) must be a positive multiple \
+                 of num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged_quant: head_dim {head_dim} not in 1..=256"
+            )));
+        }
+        if page_size == 0 || max_blocks == 0 {
+            return Err(Error::Shape(
+                "qkv_attention_paged_quant: page_size and max_blocks must be non-zero".into(),
+            ));
+        }
+
+        let mut q_ptr = Self::f32_dev_ptr("qkv_attention_paged_quant q", q)?;
+        let bt_s = block_tables
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("qkv_attention_paged_quant: block_tables is not CudaStorage".into())
+            })?;
+        let mut bt_ptr = Self::dev_ptr_or_err("qkv_attention_paged_quant block_tables", bt_s)?;
+        let mut k_ptr = Self::u8_dev_ptr("qkv_attention_paged_quant k_pages", k_pages)?;
+        let mut v_ptr = Self::u8_dev_ptr("qkv_attention_paged_quant v_pages", v_pages)?;
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let mut out_ptr = Self::dev_ptr_or_err("qkv_attention_paged_quant out", &out_storage)?;
+
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut mb = max_blocks as i32;
+        let mut ps = page_size as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let mut wlo = 0i32;
+        let mut fmt = quant_format as i32;
+        let mut ks = k_scale;
+        let mut vs = v_scale;
+
+        let mut args: [*mut c_void; 17] = [
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut bt_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut nkv as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+            &mut mb as *mut i32 as *mut c_void,
+            &mut ps as *mut i32 as *mut c_void,
+            &mut ksl as *mut i32 as *mut c_void,
+            &mut co as *mut i32 as *mut c_void,
+            &mut isd as *mut f32 as *mut c_void,
+            &mut wlo as *mut i32 as *mut c_void,
+            &mut fmt as *mut i32 as *mut c_void,
+            &mut ks as *mut f32 as *mut c_void,
+            &mut vs as *mut f32 as *mut c_void,
+        ];
+
+        let handle = self.launch_kernel_config(
+            KernelId::QKV_ATTENTION_PAGED_QUANT,
+            (batch as u32, num_heads as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut args,
+        )?;
+        Ok((Box::new(out_storage), handle))
+    }
+
+    fn tree_attention(
+        &self,
+        q: &dyn BackendStorage,
+        k: &dyn BackendStorage,
+        v: &dyn BackendStorage,
+        tree_parents: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let q_s = q
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("tree_attention: q is not CudaStorage".into()))?;
+        let k_s = k
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("tree_attention: k is not CudaStorage".into()))?;
+        let v_s = v
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("tree_attention: v is not CudaStorage".into()))?;
+        let tp_s = tree_parents
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("tree_attention: tree_parents is not CudaStorage".into())
+            })?;
+
+        Self::ensure_f32_input("tree_attention q", q_s)?;
+        Self::ensure_f32_input("tree_attention k", k_s)?;
+        Self::ensure_f32_input("tree_attention v", v_s)?;
+        if tp_s.dtype.arith != ArithType::U32 {
+            return Err(Error::DTypeMismatch(format!(
+                "tree_attention: tree_parents must be U32 (got {:?})",
+                tp_s.dtype
+            )));
+        }
+
+        let dims = out_shape.dims();
+        if dims.len() != 4 {
+            return Err(Error::Shape(format!(
+                "tree_attention: out_shape must be [batch, 1+gamma, num_heads, head_dim], got {dims:?}"
+            )));
+        }
+        let (batch, tree_len, num_heads, head_dim) = (dims[0], dims[1], dims[2], dims[3]);
+        if tree_len == 0 || num_heads == 0 {
+            return Err(Error::Shape(
+                "tree_attention: empty tree block or zero heads".into(),
+            ));
+        }
+        if num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(format!(
+                "tree_attention: num_heads ({num_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(Error::Shape(format!(
+                "tree_attention: head_dim must be in 1..=256 (got {head_dim})"
+            )));
+        }
+        if cache_offset as usize > kv_seq_len {
+            return Err(Error::Shape(format!(
+                "tree_attention: cache_offset {cache_offset} exceeds kv_seq_len {kv_seq_len}"
+            )));
+        }
+        let gamma = tree_len - 1;
+        if q_s.shape().elem_count() < batch * tree_len * num_heads * head_dim {
+            return Err(Error::Shape(
+                "tree_attention: q has fewer elements than [batch, 1+gamma, num_heads, head_dim]"
+                    .into(),
+            ));
+        }
+        let kv_elems = batch * kv_seq_len * num_kv_heads * head_dim;
+        if k_s.shape().elem_count() < kv_elems || v_s.shape().elem_count() < kv_elems {
+            return Err(Error::Shape(
+                "tree_attention: k/v have fewer elements than [batch, kv_seq_len, num_kv_heads, head_dim]".into(),
+            ));
+        }
+        if tp_s.shape().elem_count() < tree_len {
+            return Err(Error::Shape(format!(
+                "tree_attention: tree_parents holds {} entries, need {tree_len}",
+                tp_s.shape().elem_count()
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+        let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut q_ptr = Self::dev_ptr_or_err("tree_attention q", q_s)?;
+        let mut k_ptr = Self::dev_ptr_or_err("tree_attention k", k_s)?;
+        let mut v_ptr = Self::dev_ptr_or_err("tree_attention v", v_s)?;
+        let mut p_ptr = Self::dev_ptr_or_err("tree_attention tree_parents", tp_s)?;
+        let mut out_ptr = Self::dev_ptr_or_err("tree_attention out", &out_storage)?;
+
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut gm = gamma as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = inv_sqrt_d;
+
+        let mut args: [*mut c_void; 12] = [
+            &mut q_ptr as *mut *mut c_void as *mut c_void,
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut v_ptr as *mut *mut c_void as *mut c_void,
+            &mut p_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut nkv as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+            &mut gm as *mut i32 as *mut c_void,
+            &mut ksl as *mut i32 as *mut c_void,
+            &mut co as *mut i32 as *mut c_void,
+            &mut isd as *mut f32 as *mut c_void,
+        ];
+
+        let func = self.resolve_kernel(KernelId::TREE_ATTENTION)?;
+        // SAFETY: `func` was resolved from the loaded monolith, `args` holds
+        // one pointer per kernel parameter in declaration order, and the grid
+        // covers every (tree node, head, batch) triple.
+        unsafe {
+            let launch_res = cuLaunchKernel(
+                func,
+                tree_len as u32,
+                num_heads as u32,
+                batch as u32,
+                256,
+                1,
+                1,
+                0,
+                self.stream(),
+                args.as_mut_ptr() as *mut *mut c_void,
+                std::ptr::null_mut(),
+            );
+            if launch_res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::TREE_ATTENTION.name()
                 )));
             }
         }
@@ -496,7 +1086,7 @@ impl AttentionOps for CudaDevice {
                 * rotary_half
                     .max(if copy_len > 0 { copy_len } else { 0 })
                     .max(1);
-            let handle = self.launch_rank1_kernel("grim_rope_yarn", &mut args, total)?;
+            let handle = self.launch_rank1_kernel(KernelId::ROPE_YARN, &mut args, total)?;
 
             unsafe {
                 let _ = cudaDeviceSynchronize();
@@ -543,6 +1133,11 @@ impl AttentionOps for CudaDevice {
         let mut num_h_i = num_heads as i32;
         let mut h_dim_i = head_dim as i32;
         let mut base_f = base;
+        // The kernel's 8th parameter selects interleaved (GPT-J) vs half-split
+        // (NeoX) pairing. It MUST be passed: an omitted trailing parameter is
+        // read from stale kernel-argument memory, which silently flipped the
+        // pairing on the decode call (prefill happened to see 0).
+        let mut inter_i = if cfg.interleaved { 1i32 } else { 0i32 };
 
         let mut args = [
             &mut x_ptr as *mut *mut c_void as *mut c_void,
@@ -552,14 +1147,141 @@ impl AttentionOps for CudaDevice {
             &mut num_h_i as *mut i32 as *mut c_void,
             &mut h_dim_i as *mut i32 as *mut c_void,
             &mut base_f as *mut f32 as *mut c_void,
+            &mut inter_i as *mut i32 as *mut c_void,
         ];
 
         let total_pairs = num_tokens * num_heads * (head_dim / 2);
-        let handle = self.launch_rank1_kernel("grim_rope", &mut args, total_pairs)?;
+        let handle = self.launch_rank1_kernel(KernelId::ROPE, &mut args, total_pairs)?;
 
         unsafe {
             let _ = cudaDeviceSynchronize();
             cudaFree(pos_dev_ptr);
+        }
+
+        Ok((Box::new(out_storage), handle))
+    }
+
+    fn rerope(
+        &self,
+        k: &dyn BackendStorage,
+        old_positions: &[u32],
+        new_positions: &[u32],
+        cfg: &grim_tensor::RopeConfig,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let dim = cfg.dim;
+        let base = cfg.base;
+        let k_s = k
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("rerope: k is not CudaStorage".into()))?;
+        Self::ensure_f32_input("rerope k", k_s)?;
+
+        let dims = out_shape.dims();
+        if dims.len() != 3 || dims[2] != dim {
+            return Err(Error::Shape(format!(
+                "rerope: expected [B, S, D={dim}] out_shape, got {dims:?}"
+            )));
+        }
+        let (b, s, d) = (dims[0], dims[1], dims[2]);
+        if d % 2 != 0 {
+            return Err(Error::Shape(format!(
+                "rerope: head dim must be even (got {d})"
+            )));
+        }
+        let half = d / 2;
+        if old_positions.len() != s || new_positions.len() != s {
+            return Err(Error::Shape(
+                "rerope: old/new positions length must match seq_len".into(),
+            ));
+        }
+        if k_s.shape().elem_count() < b * s * d {
+            return Err(Error::Shape(format!(
+                "rerope: k holds {} elements, need {}",
+                k_s.shape().elem_count(),
+                b * s * d
+            )));
+        }
+
+        let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+
+        // Stage the old/new position tables on device for the kernel.
+        let pos_bytes = s * std::mem::size_of::<u32>();
+        let mut old_dev_ptr: *mut c_void = std::ptr::null_mut();
+        let mut new_dev_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let res = cudaMalloc(&mut old_dev_ptr, pos_bytes);
+            if res != cudaSuccess {
+                return Err(Error::Backend(format!(
+                    "rerope: cudaMalloc for old positions failed: {res}"
+                )));
+            }
+            let res = cudaMalloc(&mut new_dev_ptr, pos_bytes);
+            if res != cudaSuccess {
+                cudaFree(old_dev_ptr);
+                return Err(Error::Backend(format!(
+                    "rerope: cudaMalloc for new positions failed: {res}"
+                )));
+            }
+            let res = cudaMemcpy(
+                old_dev_ptr,
+                old_positions.as_ptr() as *const c_void,
+                pos_bytes,
+                cudaMemcpyHostToDevice,
+            );
+            if res != cudaSuccess {
+                cudaFree(old_dev_ptr);
+                cudaFree(new_dev_ptr);
+                return Err(Error::Backend(format!(
+                    "rerope: cudaMemcpy for old positions failed: {res}"
+                )));
+            }
+            let res = cudaMemcpy(
+                new_dev_ptr,
+                new_positions.as_ptr() as *const c_void,
+                pos_bytes,
+                cudaMemcpyHostToDevice,
+            );
+            if res != cudaSuccess {
+                cudaFree(old_dev_ptr);
+                cudaFree(new_dev_ptr);
+                return Err(Error::Backend(format!(
+                    "rerope: cudaMemcpy for new positions failed: {res}"
+                )));
+            }
+        }
+
+        let mut k_ptr = Self::dev_ptr_or_err("rerope k", k_s)?;
+        let mut out_ptr = Self::dev_ptr_or_err("rerope out", &out_storage)?;
+        let mut b_i = b as i32;
+        let mut s_i = s as i32;
+        let mut d_i = d as i32;
+        let mut half_i = half as i32;
+        let mut base_f = base;
+        let mut inter_i = if cfg.interleaved { 1i32 } else { 0i32 };
+
+        let mut args = [
+            &mut k_ptr as *mut *mut c_void as *mut c_void,
+            &mut old_dev_ptr as *mut *mut c_void as *mut c_void,
+            &mut new_dev_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut b_i as *mut i32 as *mut c_void,
+            &mut s_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut half_i as *mut i32 as *mut c_void,
+            &mut base_f as *mut f32 as *mut c_void,
+            &mut inter_i as *mut i32 as *mut c_void,
+        ];
+
+        let handle = self.launch_rank1_kernel(KernelId::REROPE, &mut args, b * s * half)?;
+
+        // The position tables are kernel inputs: wait for this stream, then
+        // release them (stream-scoped, so it stays legal while another stream
+        // is being captured).
+        unsafe {
+            let _ = cudaStreamSynchronize(self.stream());
+            cudaFree(old_dev_ptr);
+            cudaFree(new_dev_ptr);
         }
 
         Ok((Box::new(out_storage), handle))
@@ -701,15 +1423,16 @@ impl AttentionOps for CudaDevice {
             &mut sm_scale_val as *mut f32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::SAGE_ATTENTION.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_sage_attention")
+            let func_name = std::ffi::CString::new(KernelId::SAGE_ATTENTION.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_sage_attention) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::SAGE_ATTENTION.name()
                 )));
             }
             let block_size = 256u32;
@@ -723,13 +1446,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_sage_attention) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::SAGE_ATTENTION.name()
                 )));
             }
         }
@@ -826,15 +1550,16 @@ impl AttentionOps for CudaDevice {
             &mut has_alibi_val as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::QKV_ATTENTION.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_qkv_attention")
+            let func_name = std::ffi::CString::new(KernelId::QKV_ATTENTION.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_qkv_attention) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::QKV_ATTENTION.name()
                 )));
             }
             let launch_res = cuLaunchKernel(
@@ -846,13 +1571,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_qkv_attention) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::QKV_ATTENTION.name()
                 )));
             }
         }
@@ -952,15 +1678,16 @@ impl AttentionOps for CudaDevice {
             &mut quant_format_i as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::KV_DEQUANT_ATTENTION.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_kv_dequant_attention")
+            let func_name = std::ffi::CString::new(KernelId::KV_DEQUANT_ATTENTION.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_kv_dequant_attention) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::KV_DEQUANT_ATTENTION.name()
                 )));
             }
             let total_queries = (seq_len * num_heads) as u32;
@@ -973,13 +1700,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_kv_dequant_attention) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::KV_DEQUANT_ATTENTION.name()
                 )));
             }
         }
@@ -1005,6 +1733,46 @@ impl AttentionOps for CudaDevice {
         w_uv_offset_words: usize,
         w_uv_head_stride_words: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
+        // Kernel default: 1/sqrt(rank + rope width).
+        let inv_sqrt_d = 1.0f32 / ((kv_lora_rank + qk_rope_dim) as f32).sqrt();
+        self.mla_absorbed_decode_scaled(
+            q_absorbed,
+            q_rope,
+            kv_cache,
+            w_uv,
+            out,
+            num_heads,
+            kv_lora_rank,
+            qk_rope_dim,
+            v_head_dim,
+            seq_len,
+            w_uv_offset_words,
+            w_uv_head_stride_words,
+            inv_sqrt_d,
+        )
+    }
+
+    fn mla_absorbed_decode_scaled(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        w_uv: Option<&dyn BackendStorage>,
+        out: &dyn BackendStorage,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        v_head_dim: usize,
+        seq_len: usize,
+        w_uv_offset_words: usize,
+        w_uv_head_stride_words: usize,
+        inv_sqrt_d: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        if num_heads == 0 {
+            return Err(Error::Shape(
+                "mla_absorbed_decode: num_heads is zero".into(),
+            ));
+        }
         let q_abs = q_absorbed
             .as_any()
             .downcast_ref::<CudaStorage>()
@@ -1027,6 +1795,51 @@ impl AttentionOps for CudaDevice {
             .as_any()
             .downcast_ref::<CudaStorage>()
             .ok_or_else(|| Error::Backend("mla_absorbed_decode: out is not CudaStorage".into()))?;
+        Self::ensure_f32_input("mla_absorbed_decode q_absorbed", q_abs)?;
+        Self::ensure_f32_input("mla_absorbed_decode q_rope", q_r)?;
+        Self::ensure_f32_input("mla_absorbed_decode kv_cache", kv)?;
+        Self::ensure_f32_input("mla_absorbed_decode out", o)?;
+
+        let total_kv_dim = kv_lora_rank + qk_rope_dim;
+        if q_abs.shape().elem_count() < num_heads * kv_lora_rank {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: q_absorbed holds {} elements, need {}",
+                q_abs.shape().elem_count(),
+                num_heads * kv_lora_rank
+            )));
+        }
+        if q_r.shape().elem_count() < num_heads * qk_rope_dim {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: q_rope holds {} elements, need {}",
+                q_r.shape().elem_count(),
+                num_heads * qk_rope_dim
+            )));
+        }
+        if kv.shape().elem_count() < seq_len * total_kv_dim {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: kv_cache holds {} elements, need {}",
+                kv.shape().elem_count(),
+                seq_len * total_kv_dim
+            )));
+        }
+        let want_out = if w_uv.is_some() {
+            num_heads * v_head_dim
+        } else {
+            num_heads * kv_lora_rank
+        };
+        if o.shape().elem_count() < want_out {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: out holds {} elements, need {want_out}",
+                o.shape().elem_count()
+            )));
+        }
+        // The W_UV path stages the normalized latent in a fixed 512-float
+        // shared buffer; a wider rank would silently drop columns.
+        if w_uv.is_some() && kv_lora_rank > 512 {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: kv_lora_rank {kv_lora_rank} exceeds the W_UV path's 512-float staging buffer"
+            )));
+        }
 
         let mut qabs_ptr = Self::dev_ptr_or_err("mla_absorbed_decode q_abs", q_abs)?;
         let mut qrope_ptr = Self::dev_ptr_or_err("mla_absorbed_decode q_rope", q_r)?;
@@ -1048,7 +1861,7 @@ impl AttentionOps for CudaDevice {
         let mut rope_d = qk_rope_dim as i32;
         let mut v_dim = v_head_dim as i32;
         let mut slen = seq_len as i32;
-        let mut inv_sqrt = 1.0f32 / ((kv_lora_rank + qk_rope_dim) as f32).sqrt();
+        let mut inv_sqrt = inv_sqrt_d;
         let mut has_w = has_w_uv_val;
         let mut w_off = w_uv_offset_words as i32;
         let mut w_stride = w_uv_head_stride_words as i32;
@@ -1070,15 +1883,16 @@ impl AttentionOps for CudaDevice {
             &mut w_stride as *mut i32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::MLA_ABSORBED_DECODE.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_mla_absorbed_decode")
+            let func_name = std::ffi::CString::new(KernelId::MLA_ABSORBED_DECODE.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_mla_absorbed_decode) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::MLA_ABSORBED_DECODE.name()
                 )));
             }
             let shared_bytes = (256 * std::mem::size_of::<f32>()) as u32;
@@ -1091,13 +1905,152 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 shared_bytes,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_mla_absorbed_decode) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::MLA_ABSORBED_DECODE.name()
+                )));
+            }
+        }
+
+        Ok(Box::new(CudaHandle::ready(self.ordinal)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mla_absorbed_prefill(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        out: &dyn BackendStorage,
+        q_len: usize,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        q_abs_offset: usize,
+        kv_len: usize,
+        inv_sqrt_d: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        if q_len == 0 || num_heads == 0 {
+            return Ok(Box::new(CudaHandle::ready(self.ordinal)));
+        }
+        let q_abs = q_absorbed
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("mla_absorbed_prefill: q_absorbed is not CudaStorage".into())
+            })?;
+        let q_r = q_rope
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("mla_absorbed_prefill: q_rope is not CudaStorage".into())
+            })?;
+        let kv = kv_cache
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| {
+                Error::Backend("mla_absorbed_prefill: kv_cache is not CudaStorage".into())
+            })?;
+        let o = out
+            .as_any()
+            .downcast_ref::<CudaStorage>()
+            .ok_or_else(|| Error::Backend("mla_absorbed_prefill: out is not CudaStorage".into()))?;
+        Self::ensure_f32_input("mla_absorbed_prefill q_absorbed", q_abs)?;
+        Self::ensure_f32_input("mla_absorbed_prefill q_rope", q_r)?;
+        Self::ensure_f32_input("mla_absorbed_prefill kv_cache", kv)?;
+        Self::ensure_f32_input("mla_absorbed_prefill out", o)?;
+
+        // The per-thread accumulator is a fixed 8 registers deep.
+        const BLOCK: usize = 256;
+        if kv_lora_rank > 8 * BLOCK {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: kv_lora_rank {kv_lora_rank} exceeds the kernel's \
+                 8 x block_size accumulator capacity"
+            )));
+        }
+        let q_abs_elems = q_len * num_heads * kv_lora_rank;
+        if q_abs.shape().elem_count() != q_abs_elems {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: q_absorbed holds {} elements, expected {q_abs_elems}",
+                q_abs.shape().elem_count()
+            )));
+        }
+        if q_r.shape().elem_count() != q_len * num_heads * qk_rope_dim {
+            return Err(Error::Shape(
+                "mla_absorbed_prefill: q_rope element count mismatch".into(),
+            ));
+        }
+        if kv.shape().elem_count() != kv_len * (kv_lora_rank + qk_rope_dim) {
+            return Err(Error::Shape(
+                "mla_absorbed_prefill: kv_cache element count mismatch".into(),
+            ));
+        }
+        if o.shape().elem_count() != q_abs_elems {
+            return Err(Error::Shape(
+                "mla_absorbed_prefill: out element count mismatch".into(),
+            ));
+        }
+        if q_abs_offset + q_len > kv_len {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_prefill: query block ends at {} but kv_len is {kv_len}",
+                q_abs_offset + q_len
+            )));
+        }
+
+        let mut q_abs_ptr = Self::dev_ptr_or_err("mla_absorbed_prefill q_abs", q_abs)?;
+        let mut q_rope_ptr = Self::dev_ptr_or_err("mla_absorbed_prefill q_rope", q_r)?;
+        let mut kv_ptr = Self::dev_ptr_or_err("mla_absorbed_prefill kv", kv)?;
+        let mut out_ptr = Self::dev_ptr_or_err("mla_absorbed_prefill out", o)?;
+        let mut a_q = q_len as i32;
+        let mut a_h = num_heads as i32;
+        let mut a_rank = kv_lora_rank as i32;
+        let mut a_rope = qk_rope_dim as i32;
+        let mut a_off = q_abs_offset as i32;
+        let mut a_kv = kv_len as i32;
+        let mut a_scale = inv_sqrt_d;
+
+        let mut args: [*mut c_void; 11] = [
+            &mut q_abs_ptr as *mut *mut c_void as *mut c_void,
+            &mut q_rope_ptr as *mut *mut c_void as *mut c_void,
+            &mut kv_ptr as *mut *mut c_void as *mut c_void,
+            &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut a_q as *mut i32 as *mut c_void,
+            &mut a_h as *mut i32 as *mut c_void,
+            &mut a_rank as *mut i32 as *mut c_void,
+            &mut a_rope as *mut i32 as *mut c_void,
+            &mut a_off as *mut i32 as *mut c_void,
+            &mut a_kv as *mut i32 as *mut c_void,
+            &mut a_scale as *mut f32 as *mut c_void,
+        ];
+
+        let func = self.resolve_kernel(KernelId::MLA_ABSORBED_PREFILL)?;
+        let shared_bytes = (BLOCK * std::mem::size_of::<f32>()) as u32;
+        // SAFETY: `func` was resolved from the loaded MLA module, `args` holds
+        // one pointer per kernel parameter in declaration order, and the grid
+        // covers every (query, head) pair.
+        unsafe {
+            let launch_res = cuLaunchKernel(
+                func,
+                (q_len * num_heads) as u32,
+                1,
+                1,
+                BLOCK as u32,
+                1,
+                1,
+                shared_bytes,
+                self.stream(),
+                args.as_mut_ptr() as *mut *mut c_void,
+                std::ptr::null_mut(),
+            );
+            if launch_res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::MLA_ABSORBED_PREFILL.name()
                 )));
             }
         }
@@ -1189,15 +2142,16 @@ impl AttentionOps for CudaDevice {
         let block_size = 256u32;
         let grid_size = (total + block_size - 1) / block_size;
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::MLA_Q_KV_NORM_SPLIT.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_mla_q_kv_norm_split")
+            let func_name = std::ffi::CString::new(KernelId::MLA_Q_KV_NORM_SPLIT.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_mla_q_kv_norm_split) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::MLA_Q_KV_NORM_SPLIT.name()
                 )));
             }
             let launch_res = cuLaunchKernel(
@@ -1209,13 +2163,14 @@ impl AttentionOps for CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_mla_q_kv_norm_split) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::MLA_Q_KV_NORM_SPLIT.name()
                 )));
             }
         }

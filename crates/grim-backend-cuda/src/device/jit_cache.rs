@@ -47,8 +47,21 @@ pub fn compile_and_load_kernel(src: &str, device_ordinal: usize) -> Result<CUmod
     let cu_path = cache_dir.join(format!("{}.cu", hash));
     let ptx_path = cache_dir.join(format!("{}.ptx", hash));
 
-    fs::write(&cu_path, src)
+    // Atomic publish: parallel cargo test binaries share this cache dir, so a
+    // half-written PTX must never be visible under the final name.
+    let tmp = |ext: &str| {
+        cache_dir.join(format!(
+            "{}.{}.{}.tmp.{}",
+            hash,
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t"),
+            ext
+        ))
+    };
+    let cu_tmp = tmp("cu");
+    fs::write(&cu_tmp, src)
         .map_err(|e| Error::Backend(format!("Failed to write CUDA source: {e}")))?;
+    fs::rename(&cu_tmp, &cu_path).ok();
 
     /// Resolves the path to the `nvcc` executable.
     fn resolve_nvcc_path() -> std::path::PathBuf {
@@ -83,38 +96,68 @@ pub fn compile_and_load_kernel(src: &str, device_ordinal: usize) -> Result<CUmod
 
     let nvcc = resolve_nvcc_path();
 
-    let status = Command::new(&nvcc)
-        .arg("-ptx")
-        .arg("-O3")
-        .arg("--gpu-architecture=sm_80")
-        .arg(&cu_path)
-        .arg("-o")
-        .arg(&ptx_path)
-        .status();
-
-    let success = match status {
-        Ok(s) => s.success(),
-        Err(_) => false,
+    // Target the device's real compute capability; sm_80 PTX loses
+    // arch-specific instructions (e.g. Ada FP8 mma.sync).
+    let arch = unsafe {
+        use crate::device::handles::{
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+            cudaDeviceGetAttribute, cudaSetDevice,
+        };
+        let mut major = 0i32;
+        let mut minor = 0i32;
+        let ok = cudaSetDevice(device_ordinal as i32) == 0
+            && cudaDeviceGetAttribute(
+                &mut major,
+                CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                device_ordinal as i32,
+            ) == 0
+            && cudaDeviceGetAttribute(
+                &mut minor,
+                CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                device_ordinal as i32,
+            ) == 0;
+        if ok { format!("sm_{major}{minor}") } else { "sm_80".to_string() }
     };
 
-    if !success {
-        let status2 = Command::new(&nvcc)
+    // Compile to a private path, then publish atomically.
+    let ptx_tmp = tmp("ptx");
+    let ptx_ready = fs::metadata(&ptx_path).map(|m| m.len() > 0).unwrap_or(false);
+    if !ptx_ready {
+        let status = Command::new(&nvcc)
             .arg("-ptx")
             .arg("-O3")
+            .arg(format!("--gpu-architecture={arch}"))
             .arg(&cu_path)
             .arg("-o")
-            .arg(&ptx_path)
+            .arg(&ptx_tmp)
             .status();
-        let success2 = match status2 {
+
+        let success = match status {
             Ok(s) => s.success(),
             Err(_) => false,
         };
-        if !success2 {
-            return Err(Error::Backend(format!(
-                "nvcc failed to compile CUDA kernel for device {}",
-                device_ordinal
-            )));
+
+        if !success {
+            let status2 = Command::new(&nvcc)
+                .arg("-ptx")
+                .arg("-O3")
+                .arg(&cu_path)
+                .arg("-o")
+                .arg(&ptx_tmp)
+                .status();
+            let success2 = match status2 {
+                Ok(s) => s.success(),
+                Err(_) => false,
+            };
+            if !success2 {
+                return Err(Error::Backend(format!(
+                    "nvcc failed to compile CUDA kernel for device {}",
+                    device_ordinal
+                )));
+            }
         }
+        fs::rename(&ptx_tmp, &ptx_path)
+            .map_err(|e| Error::Backend(format!("Failed to publish compiled PTX: {e}")))?;
     }
 
     let ptx_code = fs::read_to_string(&ptx_path)

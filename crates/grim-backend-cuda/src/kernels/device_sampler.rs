@@ -24,6 +24,7 @@ __device__ float grim_sampler_uniform(unsigned int seed, int position, int tid, 
 extern "C" __global__ void grim_sample_logits_stochastic(
     const float* __restrict__ logits,    // [vocab_size]
     unsigned int* __restrict__ out_token,// [1]
+    int* __restrict__ status,            // [1]: 0 = ok, 1 = non-finite scaled maximum
     int vocab_size,
     float temperature,                   // <= 0 -> greedy argmax
     int top_k,                           // 0 = disabled
@@ -35,9 +36,11 @@ extern "C" __global__ void grim_sample_logits_stochastic(
     __shared__ float s_val[GRIM_SAMPLER_BLOCK];
     __shared__ int   s_idx[GRIM_SAMPLER_BLOCK];
 
+    if (tid == 0) status[0] = 0;
+
     if (temperature <= 0.0f) {
         // Greedy: T->0 collapses softmax to point mass; avoid divide-by-zero.
-        float lmax = -1e30f; int lidx = -1;
+        float lmax = -INFINITY; int lidx = -1;
         for (int v = tid; v < vocab_size; v += block) {
             if (logits[v] > lmax) { lmax = logits[v]; lidx = v; }
         }
@@ -56,7 +59,7 @@ extern "C" __global__ void grim_sample_logits_stochastic(
     const float inv_t = 1.0f / temperature;
 
     // Pass 1: global max and min of scaled logits
-    float lmax = -1e30f, lmin = 1e30f;
+    float lmax = -INFINITY, lmin = INFINITY;
     for (int v = tid; v < vocab_size; v += block) {
         float s = logits[v] * inv_t;
         if (s > lmax) lmax = s; if (s < lmin) lmin = s;
@@ -67,6 +70,13 @@ extern "C" __global__ void grim_sample_logits_stochastic(
         __syncthreads();
     }
     const float s_max = s_val[0]; __syncthreads();
+    // `(x - x) == 0` holds exactly for finite x and is NaN for both infinities
+    // and NaN. A non-finite maximum would make every later exp() a NaN and the
+    // draw silently return token 0, so report it to the host instead.
+    if (!((s_max - s_max) == 0.0f)) {
+        if (tid == 0) status[0] = 1;
+        return;
+    }
     s_val[tid] = lmin; __syncthreads();
     for (int stride = block >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) s_val[tid] = fminf(s_val[tid], s_val[tid + stride]);
@@ -151,6 +161,30 @@ extern "C" __global__ void grim_sample_logits_stochastic(
     }
     if (tid == 0) out_token[0] = (s_idx[0] >= 0) ? (unsigned int)s_idx[0] : 0u;
 }
+
+// Repeat-penalty pre-pass: applies the CPU-identical rule
+// (`logit < 0 ? logit * p : logit / p`) in place to UNIQUE history ids. The
+// host dedups (mirror of the CPU HashSet) so each logit has exactly one writer
+// - no races, no atomics. The unsigned bound check matches the CPU
+// `tok as usize < len` for every u32, including ids that would go negative as
+// i32. NaN: `(NaN < 0)` is false, so `NaN / p = NaN`, identical to the CPU.
+extern "C" __global__ void grim_repeat_penalty_apply(
+    float* __restrict__ logits,                // [vocab], modified in place
+    const unsigned int* __restrict__ hist_ids, // [hist_len] UNIQUE token ids
+    int hist_len,
+    int vocab_size,
+    float penalty
+) {
+    const int tid = threadIdx.x, block = blockDim.x;
+    const unsigned int vocab_u = (unsigned int)vocab_size;
+    for (int i = tid; i < hist_len; i += block) {
+        const unsigned int u = hist_ids[i];
+        if (u < vocab_u) {
+            const float l = logits[u];
+            logits[u] = (l < 0.0f) ? l * penalty : l / penalty;
+        }
+    }
+}
 "#;
 
 /// Largest vocabulary the single-block design handles. Above this, caller should
@@ -171,6 +205,13 @@ mod tests {
         assert!(DEVICE_SAMPLER_SOURCE.contains("grim_sampler_uniform"));
         assert!(DEVICE_SAMPLER_SOURCE.contains("top_k"));
         assert!(DEVICE_SAMPLER_SOURCE.contains("top_p"));
+    }
+
+    #[test]
+    fn source_contains_repeat_penalty_prepass() {
+        assert!(DEVICE_SAMPLER_SOURCE.contains("grim_repeat_penalty_apply"));
+        assert!(DEVICE_SAMPLER_SOURCE.contains("hist_ids"));
+        assert!(DEVICE_SAMPLER_SOURCE.contains("(l < 0.0f) ? l * penalty : l / penalty"));
     }
 
     #[test]

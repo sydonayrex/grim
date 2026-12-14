@@ -16,6 +16,7 @@ pub mod mxfp_gemm;
 pub mod nutcracker_gemm;
 pub mod preshuffled_attention;
 pub mod q_gemm;
+pub mod registry;
 pub mod sage_attention;
 pub mod scythe_persistent;
 pub mod source;

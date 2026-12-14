@@ -11,6 +11,7 @@ use grim_tensor::{BackendStorage, Shape};
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction};
 use crate::device::jit_cache::compile_and_load_kernel;
+use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
 impl CudaDevice {
@@ -90,11 +91,16 @@ impl CudaDevice {
         let mut wt_ptr = wt_s.device_ptr.unwrap();
         let mut hidden_i = hidden as i32;
         let mut inter_i = inter as i32;
-        let mut num_experts_i = num_experts as i32;
-        let mut batch_i = batch as i32;
+        // The registered Charon kernel takes the flattened routed-pair count
+        // (`num_pairs`), not the expert or batch counts: it derives everything
+        // per pair from router_tokens/router_experts. `num_experts` and `batch`
+        // stay in this method's signature for cross-backend API parity but are
+        // not kernel arguments.
+        let _ = (num_experts, batch);
+        let mut num_pairs_i = tok_s.shape.elem_count() as i32;
         let mut rsf = routed_scaling_factor;
 
-        let mut args: [*mut c_void; 13] = [
+        let mut args: [*mut c_void; 12] = [
             &mut x_ptr as *mut u64 as *mut c_void,
             &mut gw_ptr as *mut u64 as *mut c_void,
             &mut uw_ptr as *mut u64 as *mut c_void,
@@ -105,20 +111,20 @@ impl CudaDevice {
             &mut out_ptr as *mut u64 as *mut c_void,
             &mut hidden_i as *mut i32 as *mut c_void,
             &mut inter_i as *mut i32 as *mut c_void,
-            &mut num_experts_i as *mut i32 as *mut c_void,
-            &mut batch_i as *mut i32 as *mut c_void,
+            &mut num_pairs_i as *mut i32 as *mut c_void,
             &mut rsf as *mut f32 as *mut c_void,
         ];
 
-        let module = compile_and_load_kernel(crate::kernels::KERNELS_SOURCE, self.ordinal)?;
+        let module = compile_and_load_kernel(KernelId::MOE_FUSED_DISPATCH.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let func_name = std::ffi::CString::new("grim_moe_fused_dispatch")
+            let func_name = std::ffi::CString::new(KernelId::MOE_FUSED_DISPATCH.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuModuleGetFunction(grim_moe_fused_dispatch) failed: {res}"
+                    "cuModuleGetFunction({}) failed: {res}",
+                    KernelId::MOE_FUSED_DISPATCH.name()
                 )));
             }
             // grid_x = number of routed pairs (one block per pair).
@@ -132,13 +138,14 @@ impl CudaDevice {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
                 return Err(Error::Backend(format!(
-                    "cuLaunchKernel(grim_moe_fused_dispatch) failed: {launch_res}"
+                    "cuLaunchKernel({}) failed: {launch_res}",
+                    KernelId::MOE_FUSED_DISPATCH.name()
                 )));
             }
         }
