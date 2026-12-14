@@ -74,6 +74,20 @@ impl GgufValue {
             }
         }
     }
+    pub fn as_u64(&self) -> Option<u64> {
+        let wide: i128 = match self {
+            GgufValue::Uint8(v) => *v as i128,
+            GgufValue::Uint16(v) => *v as i128,
+            GgufValue::Uint32(v) => *v as i128,
+            GgufValue::Uint64(v) => *v as i128,
+            GgufValue::Int8(v) => *v as i128,
+            GgufValue::Int16(v) => *v as i128,
+            GgufValue::Int32(v) => *v as i128,
+            GgufValue::Int64(v) => *v as i128,
+            _ => return None,
+        };
+        u64::try_from(wide).ok()
+    }
     pub fn as_f32(&self) -> Option<f32> {
         match self {
             GgufValue::Float32(v) => Some(*v),

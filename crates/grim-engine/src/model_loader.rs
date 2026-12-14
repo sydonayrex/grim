@@ -901,13 +901,14 @@ impl<'a> MetadataLookup for GgufMetadataLookup<'a> {
         self.0.metadata(key)?.as_u32().map(|u| u as u64)
     }
     fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
-        // `GgufValue::as_u32` widens every integer variant via i128 and returns
-        // None on overflow, which is what we want for the ~2.0e13 PLE
-        // multipliers: no silent truncation.
-        self.0
-            .metadata(key)?
-            .as_u32_array()
-            .map(|v| v.into_iter().map(|u| u as u64).collect())
+        // Read full u64 values directly (e.g. ~2.0e13 PLE layer_multipliers) without
+        // truncating or overflowing through `as_u32`.
+        let arr = self.0.metadata(key)?.as_array()?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            out.push(item.as_u64()?);
+        }
+        Some(out)
     }
     fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
         let v = self.0.metadata(key)?;
