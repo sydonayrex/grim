@@ -1140,10 +1140,70 @@ enum Qwen38MoeExperts {
     Offloaded(grim_nn::ExpertOffloadBanks),
 }
 
+/// Per-site counters for [`linear_decode_shared_q81`], used to find the hottest
+/// `quantize_q8_1` producer. Recorded only when `GRIM_FLASH_PROFILE=1`.
+#[derive(Default, Clone, Copy)]
+struct Q81SiteStats {
+    calls: u64,
+    /// Groups that shared one quantize across >= 2 consumers.
+    shared: u64,
+    /// Groups that failed the >= 2 q8_1-consumer test.
+    quantize_alone: u64,
+    /// Separate quantize launches those misses imply (one per linear).
+    alone_launches: u64,
+    /// Calls that fell through for another reason (m != 1, dtype, bias, device).
+    other: u64,
+    /// OR of `1 << i` for each linear i that reported as a q8_1 consumer.
+    consumer_mask: u64,
+}
+
+fn q81_record(site: &'static str, f: impl FnOnce(&mut Q81SiteStats)) {
+    // Cache the env flag: this runs on the decode hot path.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(crate::qwen4exp_baseline_probe::flash_profile_enabled) {
+        return;
+    }
+    let mut map = q81_record_map().lock().unwrap_or_else(|e| e.into_inner());
+    f(map.entry(site).or_default());
+}
+
+/// Render the per-site q8_1 sharing table (empty when nothing was recorded).
+pub fn format_q81_site_report() -> String {
+    let map = q81_record_map().lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() {
+        return String::new();
+    }
+    let mut rows: Vec<(&'static str, Q81SiteStats)> = map.iter().map(|(k, v)| (*k, *v)).collect();
+    rows.sort_by_key(|(_, s)| std::cmp::Reverse(s.alone_launches));
+    let mut out = String::from(
+        "site                      | calls | shared | alone_groups | alone_launches | other | mask\n",
+    );
+    for (site, s) in rows {
+        out.push_str(&format!(
+            "{:<25} | {:>5} | {:>6} | {:>12} | {:>14} | {:>5} | 0x{:x}\n",
+            site, s.calls, s.shared, s.quantize_alone, s.alone_launches, s.other, s.consumer_mask
+        ));
+    }
+    out
+}
+
+fn q81_record_map() -> &'static std::sync::Mutex<
+    std::collections::HashMap<&'static str, Q81SiteStats>,
+> {
+    static SITES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<&'static str, Q81SiteStats>>,
+    > = std::sync::OnceLock::new();
+    SITES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Run multiple decode (`m == 1`) `Linear` projections sharing the same input `x`
 /// with a single `grim_quantize_q8_1` launch on ROCm. Falls back to `Linear::forward`
 /// if `m != 1`, not on ROCm, `K % 32 != 0`, or any linear has a bias / different device.
-fn linear_decode_shared_q81(x: &Tensor, linears: &[&Linear]) -> Result<Vec<Tensor>> {
+fn linear_decode_shared_q81(
+    site: &'static str,
+    x: &Tensor,
+    linears: &[&Linear],
+) -> Result<Vec<Tensor>> {
     let dims = x.shape().dims();
     let k = *dims.last().unwrap_or(&0);
     let m = if k > 0 { x.shape().elem_count() / k } else { 0 };
@@ -1158,9 +1218,10 @@ fn linear_decode_shared_q81(x: &Tensor, linears: &[&Linear]) -> Result<Vec<Tenso
             if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
                 if let Some(x_rocm) = x.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
                     // Only pre-quantize if at least 2 projections in this group actually consume q8_1.
-                    let q81_consumers = linears
+                    let consumer_mask = linears
                         .iter()
-                        .filter(|lin| {
+                        .enumerate()
+                        .filter(|(_, lin)| {
                             lin.weight
                                 .storage()
                                 .as_any()
@@ -1171,8 +1232,15 @@ fn linear_decode_shared_q81(x: &Tensor, linears: &[&Linear]) -> Result<Vec<Tenso
                                 })
                                 .unwrap_or(false)
                         })
-                        .count();
+                        .fold(0u64, |acc, (i, _)| acc | (1u64 << i));
+                    let q81_consumers = consumer_mask.count_ones() as usize;
                     if q81_consumers < 2 {
+                        q81_record(site, |s| {
+                            s.calls += 1;
+                            s.quantize_alone += 1;
+                            s.alone_launches += linears.len() as u64;
+                            s.consumer_mask |= consumer_mask;
+                        });
                         return linears
                             .iter()
                             .map(|l| l.forward(x).map_err(grim_core::Error::from))
@@ -1190,6 +1258,10 @@ fn linear_decode_shared_q81(x: &Tensor, linears: &[&Linear]) -> Result<Vec<Tenso
                         guard.insert((ord, q81_bytes), buf);
                     }
                     let act_q81 = guard.get(&(ord, q81_bytes)).unwrap();
+                    q81_record(site, |s| {
+                        s.calls += 1;
+                        s.shared += 1;
+                    });
                     rocm.launch_quantize_q8_1(x_rocm, act_q81, 1, k)?;
                     let mut outs = Vec::with_capacity(linears.len());
                     for lin in linears {
@@ -1229,6 +1301,7 @@ fn linear_decode_shared_q81(x: &Tensor, linears: &[&Linear]) -> Result<Vec<Tenso
             }
         }
     }
+    q81_record(site, |s| s.other += 1);
     linears
         .iter()
         .map(|l| l.forward(x).map_err(grim_core::Error::from))
@@ -1523,7 +1596,7 @@ impl Qwen38MoeBlock {
             }) => {
                 let gate_logits = gate_inp.forward(x)?;
                 let gate_sig = grim_nn::modules::sigmoid_on_device(&gate_logits)?;
-                let mut gu = linear_decode_shared_q81(x, &[gate_proj, up_proj])?;
+                let mut gu = linear_decode_shared_q81("moe_gate_up", x, &[gate_proj, up_proj])?;
                 let u_raw = gu.pop().unwrap();
                 let g_raw = gu.pop().unwrap();
                 let g = apply_flash_loop_lora_if(
@@ -2615,6 +2688,7 @@ impl Qwen38FlashNextBlock {
                         };
                         match init_res.and_then(|_| {
                             let mut projs = linear_decode_shared_q81(
+                                "gdn_qkv_ab_gate",
                                 &branch_attn,
                                 &[attn_qkv, ssm_alpha, ssm_beta, attn_gate],
                             )?;
@@ -2915,7 +2989,7 @@ impl Qwen38FlashNextBlock {
                     }
                     _ => {
                         let mut qkv_projs =
-                            linear_decode_shared_q81(&branch_attn, &[wq, wk, wv])?;
+                            linear_decode_shared_q81("qsa_qkv", &branch_attn, &[wq, wk, wv])?;
                         let v_raw = qkv_projs.pop().unwrap();
                         let k_raw = qkv_projs.pop().unwrap();
                         let q_raw = qkv_projs.pop().unwrap();
@@ -3053,7 +3127,7 @@ impl Qwen38FlashNextBlock {
                 } else {
                     false
                 };
-                if !dev_arena_ok || seq_len > 1 {
+                if !dev_arena_ok || seq_len > 8 {
                     let k_cur = k_rope.to_vec_f32()?;
                     let v_cur = v.to_vec_f32()?;
                     kv_k.extend_from_slice(&k_cur);
@@ -5753,7 +5827,7 @@ impl Qwen38FlashNext {
             let mut ngram_hist = gdn_state.ngram_ctx.clone();
             ngram_hist.extend_from_slice(&ids_u32);
             let vram_trace = std::env::var_os("GRIM_VRAM_LAYER_TRACE").is_some();
-            let use_block_graph = seq_len == 1
+            let use_block_graph = (seq_len == 1 || seq_len == 2)
                 && wide_stream
                 && qwen4_decode_graph_enabled()
                 && qwen4_fused_moe_enabled();
@@ -5864,8 +5938,9 @@ impl Qwen38FlashNext {
                             if h.device() != &target_dev {
                                 h = grim_nn::modules::move_to_device(&h, &target_dev)?;
                             }
-                            let key = format!("qwen4_blk_grp_{i}_{j}_dev{ord}");
-                            let (in_buf, out_buf) = match gdn_state.grp_io.entry(i) {
+                            let key = format!("qwen4_blk_grp_{i}_{j}_m{seq_len}_dev{ord}");
+                            let io_key = i * 4 + seq_len;
+                            let (in_buf, out_buf) = match gdn_state.grp_io.entry(io_key) {
                                 std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                                 std::collections::hash_map::Entry::Vacant(e) => {
                                     use grim_tensor::CoreTensorOps;
@@ -5897,9 +5972,8 @@ impl Qwen38FlashNext {
                             if let (Some(h_r), Some(in_r), Some(out_r)) = (h_r, in_r, out_r) {
                                 let bytes = h.shape().elem_count() * std::mem::size_of::<f32>();
                                 rocm.launch_memcpy_d2d(in_r, h_r, 0, bytes)?;
-                                if let Some(&p0) = pos_u32.first() {
-                                    let _ = rocm.set_yarn_pos_scratch(p0, 64);
-                                }
+                                let _ = rocm.set_yarn_pos_scratch_rows(&pos_u32, self.cfg.num_heads);
+                                let _ = rocm.set_yarn_pos_scratch_rows(&pos_u32, self.cfg.num_kv_heads);
                                 let mut just_captured = false;
                                 if !rocm.has_captured_graph(&key) {
                                     if rocm.begin_graph_capture_force(&key).is_ok() {
@@ -5951,7 +6025,7 @@ impl Qwen38FlashNext {
                                     if !just_captured {
                                         for k in i..j {
                                             if let Some(Some(arena)) = gdn_state.dev_kv.get_mut(k) {
-                                                arena.len += 1;
+                                                arena.len += seq_len;
                                             }
                                         }
                                     }

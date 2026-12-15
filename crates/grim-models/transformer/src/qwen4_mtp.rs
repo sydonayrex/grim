@@ -424,11 +424,7 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             state.caches.resize(slot + 1, Default::default());
             state.dev_kv.resize(slot + 1, None);
         }
-        let kv_row = (self.cfg.num_kv_heads * self.cfg.head_dim).max(1);
-        let pos = state.dev_kv[slot]
-            .as_ref()
-            .map(|a| a.len as u32)
-            .unwrap_or_else(|| (state.kv_k[slot].len() / kv_row) as u32);
+        let pos = session.current_pos().saturating_sub(1) as u32;
 
         let draft = self.head.draft_step(
             &embed,

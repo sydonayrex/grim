@@ -14,37 +14,42 @@ use crate::{
 };
 
 static YARN_POS_SCRATCH: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
+    std::sync::Mutex<std::collections::HashMap<(usize, usize), (usize, usize)>>,
 > = std::sync::OnceLock::new();
 
 impl RocmDevice {
-    /// Pre-upload `count` copies of `pos` into the per-device YaRN RoPE positions scratch
-    /// buffer on the active stream (called outside HIP graph capture before replaying a
-    /// graph that contains `rope_launch_yarn` calls).
-    pub fn set_yarn_pos_scratch(&self, pos: u32, count: usize) -> Result<()> {
+    /// Pre-upload `positions` repeated `heads` times per row (`[p0 x heads, p1 x heads, ...]`)
+    /// into the per-`(ordinal, total_len)` YaRN RoPE positions scratch buffer on the active stream
+    /// (called outside HIP graph capture before replaying a graph containing `rope_launch_yarn`).
+    pub fn set_yarn_pos_scratch_rows(&self, positions: &[u32], heads: usize) -> Result<()> {
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-        let count = count.max(64);
-        let vals = vec![pos; count];
+        let total = positions.len() * heads;
+        let mut vals = Vec::with_capacity(total);
+        for &p in positions {
+            for _ in 0..heads {
+                vals.push(p);
+            }
+        }
         let mut cache = YARN_POS_SCRATCH
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = cache.entry(self.ordinal).or_insert((0, 0));
-        if entry.1 < count {
+        let entry = cache.entry((self.ordinal, total)).or_insert((0, 0));
+        if entry.1 < total {
             if entry.0 != 0 {
                 unsafe {
                     let _ = hipFreeAsync(entry.0 as *mut std::ffi::c_void, self.active_stream());
                 }
             }
-            let new_cap = count.next_power_of_two().max(64);
+            let new_cap = total.next_power_of_two().max(64);
             let mut new_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-            crate::check_hip("set_yarn_pos_scratch hipMalloc", unsafe {
+            crate::check_hip("set_yarn_pos_scratch_rows hipMalloc", unsafe {
                 crate::hipMalloc(&mut new_ptr, new_cap * std::mem::size_of::<u32>())
             })?;
             *entry = (new_ptr as usize, new_cap);
         }
         let ptr = entry.0 as *mut std::ffi::c_void;
-        crate::check_hip("set_yarn_pos_scratch hipMemcpyAsync", unsafe {
+        crate::check_hip("set_yarn_pos_scratch_rows hipMemcpyAsync", unsafe {
             crate::device::handles::hipMemcpyAsync(
                 ptr,
                 vals.as_ptr() as *const std::ffi::c_void,
@@ -53,6 +58,12 @@ impl RocmDevice {
                 self.active_stream(),
             )
         })
+    }
+
+    /// Pre-upload `count` copies of `pos` into the per-device YaRN RoPE positions scratch
+    /// buffer on the active stream (legacy single-row helper).
+    pub fn set_yarn_pos_scratch(&self, pos: u32, count: usize) -> Result<()> {
+        self.set_yarn_pos_scratch_rows(&[pos], count)
     }
 
     /// Host-side YaRN frequency ramp and rope mscale — the ONE definition,
@@ -188,7 +199,7 @@ impl RocmDevice {
                 .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let entry = cache.entry(self.ordinal).or_insert((0, 0));
+            let entry = cache.entry((self.ordinal, positions.len())).or_insert((0, 0));
             if entry.1 < positions.len() {
                 if entry.0 != 0 {
                     unsafe {
