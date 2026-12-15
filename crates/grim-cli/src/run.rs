@@ -2630,7 +2630,7 @@ pub async fn cmd_run(
         }
     } else {
         // M3/M4: in-model native MTP (Qwen35 nextn), not routed through --draft-model.
-        let wants_mtp = matches!(mtp_mode.as_str(), "auto" | "on");
+        let wants_mtp = matches!(mtp_mode.as_str(), "auto" | "on" | "1" | "true");
         let qwen_has_mtp = model
             .as_any()
             .downcast_ref::<grim_models_transformer::Qwen35>()

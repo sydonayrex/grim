@@ -71,8 +71,18 @@ impl Qwen4MtpHead {
             w_e.extend_from_slice(&eh[row * 2 * h..row * 2 * h + h]);
             w_h.extend_from_slice(&eh[row * 2 * h + h..(row + 1) * 2 * h]);
         }
-        let fc_embedding = Linear::from_tensor(cpu_tensor(w_e, Shape::new(vec![h, h])), None);
-        let fc_hidden = Linear::from_tensor(cpu_tensor(w_h, Shape::new(vec![h, h])), None);
+        let w_e_t = cpu_tensor(w_e, Shape::new(vec![h, h]));
+        let w_h_t = cpu_tensor(w_h, Shape::new(vec![h, h]));
+        let (w_e_dev, w_h_dev) = if ws.device().is_cpu() {
+            (w_e_t, w_h_t)
+        } else {
+            (
+                grim_nn::modules::move_to_device(&w_e_t, &ws.device())?,
+                grim_nn::modules::move_to_device(&w_h_t, &ws.device())?,
+            )
+        };
+        let fc_embedding = Linear::from_tensor(w_e_dev, None);
+        let fc_hidden = Linear::from_tensor(w_h_dev, None);
 
         let mixer = Qwen38HyperConnection {
             hc_norm: GroupedRmsNorm::load(
@@ -132,7 +142,15 @@ impl Qwen4MtpHead {
                 }
             }
         }
-        Ok(cpu_tensor(out, Shape::new(vec![rows, hc * h])))
+        let out_cpu = cpu_tensor(out, Shape::new(vec![rows, hc * h]));
+        if token_embedding.device().is_cpu() {
+            Ok(out_cpu)
+        } else {
+            Ok(grim_nn::modules::move_to_device(
+                &out_cpu,
+                token_embedding.device(),
+            )?)
+        }
     }
 
     /// Runs one draft step: fuse, decode through the MTP layer, then split the
@@ -321,10 +339,15 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
         let rows = wide.shape().elem_count() / hc_dim.max(1);
         let wide_last = if rows > 1 {
             let v = wide.to_vec_f32()?;
-            cpu_tensor(
+            let t = cpu_tensor(
                 v[(rows - 1) * hc_dim..].to_vec(),
                 Shape::new(vec![1, hc_dim]),
-            )
+            );
+            if self.base.device().is_cpu() {
+                t
+            } else {
+                grim_nn::modules::move_to_device(&t, self.base.device())?
+            }
         } else {
             wide
         };
