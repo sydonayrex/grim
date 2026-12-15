@@ -499,8 +499,12 @@ pub fn route_and_dispatch_fused_kq_native(
         .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: down_ptrs not RocmStorage".into()))?;
 
     dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
-    dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, g_ptrs, exp_rocm, gate_r, k, fused.inter, fused.hidden, true)?;
-    dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, u_ptrs, exp_rocm, up_r, k, fused.inter, fused.hidden, true)?;
+    if g_fmt == 0 {
+        dev.launch_dot4_moe_gate_up_grouped(g_fmt, x_q81_r, g_ptrs, u_ptrs, exp_rocm, gate_r, up_r, k, fused.inter, fused.hidden)?;
+    } else {
+        dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, g_ptrs, exp_rocm, gate_r, k, fused.inter, fused.hidden, true)?;
+        dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, u_ptrs, exp_rocm, up_r, k, fused.inter, fused.hidden, true)?;
+    }
 
     let use_fused_silu_q81 = !matches!(
         std::env::var("GRIM_QWEN4_FUSED_GATE_UP").as_deref(),

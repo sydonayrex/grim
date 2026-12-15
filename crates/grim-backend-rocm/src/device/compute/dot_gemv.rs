@@ -3970,6 +3970,58 @@ impl RocmDevice {
         )
     }
 
+    /// Fused gate + up grouped MoE decode GEMV (currently IQ3_S, `fmt == 0`).
+    pub fn launch_dot4_moe_gate_up_grouped(
+        &self,
+        fmt: i32,
+        act_q81: &RocmStorage,
+        b_gate_ptrs: &RocmStorage,
+        b_up_ptrs: &RocmStorage,
+        router_experts: &RocmStorage,
+        out_gate: &RocmStorage,
+        out_up: &RocmStorage,
+        top_k: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let entry = match fmt {
+            0 => "grim_dot4_iq3s_q81_moe_gate_up",
+            _ => {
+                return Err(Error::Backend(format!(
+                    "launch_dot4_moe_gate_up_grouped: unsupported fmt {fmt}"
+                )))
+            }
+        };
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let mut a = act_q81.device_ptr_checked()? as *mut c_void;
+        let mut bg = b_gate_ptrs.device_ptr_checked()? as *mut c_void;
+        let mut bu = b_up_ptrs.device_ptr_checked()? as *mut c_void;
+        let mut exp = router_experts.device_ptr_checked()? as *mut c_void;
+        let mut cg = out_gate.device_ptr_checked()? as *mut c_void;
+        let mut cu = out_up.device_ptr_checked()? as *mut c_void;
+        let mut tk_i = top_k as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let grid = HipDim3::new(n.div_ceil(4) as u32, top_k as u32, 1);
+        let block = HipDim3::new(32, 1, 1);
+        self.launch_compute_kernel(
+            entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut a),
+                arg(&mut bg),
+                arg(&mut bu),
+                arg(&mut exp),
+                arg(&mut cg),
+                arg(&mut cu),
+                arg(&mut tk_i),
+                arg(&mut n_i),
+                arg(&mut k_i),
+            ],
+        )
+    }
+
     /// Weighted reduction of `[top_k, hidden]` MoE expert outputs into `[1, hidden]`.
     pub fn launch_dot4_moe_rows_reduce_w(
         &self,
