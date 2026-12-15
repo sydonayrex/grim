@@ -1632,11 +1632,11 @@ impl Qwen38MoeBlock {
             )
         })?;
 
-        if x.device() != &Device::Cpu && seq_len == 1 {
+        if x.device() != &Device::Cpu {
             if qwen4_fused_moe_enabled() {
                 if let Some(fused) = self.fused_kq.as_ref() {
                     if x.device().ordinal() == Some(fused.ordinal) {
-                        let routed_out = crate::qwen4exp_moe_device::route_and_dispatch_fused_kq_native(
+                        let routed_out = crate::qwen4exp_moe_device::route_and_dispatch_fused_kq_multi_row(
                             x,
                             &router_logits,
                             fused,

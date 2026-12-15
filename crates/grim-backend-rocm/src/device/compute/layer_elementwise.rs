@@ -1529,6 +1529,38 @@ impl RocmDevice {
         Ok(out)
     }
 
+    /// Fused `silu(gate) * up -> q8_1` quantization directly into `dst_q81` (`rows * (cols/32) * 36` B).
+    pub fn launch_silu_mul_quantize_q8_1(
+        &self,
+        gate: &RocmStorage,
+        up: &RocmStorage,
+        dst_q81: &RocmStorage,
+        rows: usize,
+        cols: usize,
+    ) -> Result<*mut c_void> {
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let mut g_ptr = dev_ptr(gate)?;
+        let mut u_ptr = dev_ptr(up)?;
+        let mut d_ptr = dev_ptr(dst_q81)?;
+        let mut r_i = rows as i32;
+        let mut c_i = cols as i32;
+        let n_blocks = rows * (cols / 32);
+        let grid = crate::HipDim3::new(n_blocks as u32, 1, 1);
+        let block = crate::HipDim3::new(32, 1, 1);
+        self.launch_compute_kernel(
+            "grim_silu_mul_quantize_q8_1_f32",
+            grid,
+            block,
+            &mut [
+                arg(&mut g_ptr),
+                arg(&mut u_ptr),
+                arg(&mut d_ptr),
+                arg(&mut r_i),
+                arg(&mut c_i),
+            ],
+        )
+    }
+
     /// Quantize & append `n_rows` FP32 K/V rows (`[n_rows, kv_dim]`) into an E2M1 FP4
     /// KV arena (`dst_packed`: `[max_seq, kv_dim / 2]` u8, `dst_scales`: `[max_seq, kv_dim / 16]` f32).
     pub fn kv_append_fp4(
