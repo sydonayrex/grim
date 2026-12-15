@@ -3881,7 +3881,7 @@ impl RocmDevice {
                 // carries — so the launcher and the ring cannot disagree
                 // about which path a Q8_0 projection takes.
                 let path = self.q8_0_path_contract(k);
-                if path == crate::task_graph::q8_0_path::DOT4_F32ACT && k_aligned >= 32 {
+                if path == crate::task_graph::q8_0_path::DOT4_F32ACT && k_aligned >= 32 && m < 8 {
                     let a_rocm = a.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
                         Error::Backend("linear_decode_into: a not RocmStorage".into())
                     })?;

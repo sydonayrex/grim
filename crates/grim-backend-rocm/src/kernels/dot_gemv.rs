@@ -19500,6 +19500,107 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_grouped(
     }
 }
 
+// Fused gate + up grouped MoE decode GEMV for IQ3_S: shares s_grid[512] LDS load
+// and x_q81 register load across both gate and up projections.
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_gate_up(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_gate_ptrs,
+    const unsigned long long* __restrict__ B_up_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C_gate,
+    float* __restrict__ C_up,
+    int top_k, int N, int K)
+{
+    __shared__ uint32_t s_grid[512];
+    #pragma unroll
+    for (int i = threadIdx.x; i < 512; i += 32) {
+        s_grid[i] = IQ3S_GRID[i];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= top_k || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* Bg = (const unsigned char*)B_gate_ptrs[exp];
+    const unsigned char* Bu = (const unsigned char*)B_up_ptrs[exp];
+
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / 256;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 110;
+    const unsigned char* bg0 = Bg + (long long)col_base * col_stride;
+    const unsigned char* bu0 = Bu + (long long)col_base * col_stride;
+
+    float facc_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float facc_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (sb_valid) {
+            const unsigned char* a_blk = A_q81 + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        #pragma unroll
+        for (int which = 0; which < 2; which++) {
+            const unsigned char* b0 = (which == 0) ? bg0 : bu0;
+            float* facc = (which == 0) ? facc_g : facc_u;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (!sb_valid || j >= active_cols) continue;
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 110;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* scales = b_sb + 106;
+                const uint8_t sc = scales[sub / 2];
+                const int sc_val = (sub & 1) ? (sc >> 4) : (sc & 0x0Fu);
+                const float db = d * (1.0f + 2.0f * (float)sc_val);
+                const uint2 qv = ((const uint2*)(b_sb + 2 + sub * 8))[0];
+                const uint8_t* q_sub = (const uint8_t*)&qv;
+                const uint32_t qh = b_sb[66 + sub];
+                const uint32_t signs32 = ((const uint32_t*)(b_sb + 74 + sub * 4))[0];
+                int sumi = 0;
+                #pragma unroll
+                for (int l = 0; l < 4; l++) {
+                    const uint32_t idx0 = (uint32_t)q_sub[2 * l + 0] | (((qh >> (2 * l)) & 1u) << 8);
+                    const uint32_t idx1 = (uint32_t)q_sub[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8);
+                    const uint32_t g0 = s_grid[idx0];
+                    const uint32_t g1 = s_grid[idx1];
+                    const uint32_t s = (signs32 >> (8 * l)) & 0xFFu;
+                    const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                    const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                    sumi = grim_sdot4(a4[2 * l + 0], grid_l, sumi);
+                    sumi = grim_sdot4(a4[2 * l + 1], grid_h, sumi);
+                }
+                facc[j] += db * d_a * (float)sumi;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            facc_g[j] += __shfl_xor(facc_g[j], off);
+            facc_u[j] += __shfl_xor(facc_u[j], off);
+        }
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++) {
+            C_gate[(long long)row * N + col_base + j] = facc_g[j];
+            C_up[(long long)row * N + col_base + j] = facc_u[j];
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3xxs_q81_moe_grouped(
     const unsigned char* __restrict__ A_q81,
     const unsigned long long* __restrict__ B_ptrs,
