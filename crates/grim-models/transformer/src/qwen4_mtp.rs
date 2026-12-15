@@ -278,7 +278,60 @@ impl CausalLm for Qwen4MtpProvider {
         positions: &Tensor,
         adapters: &[AdapterHandle],
     ) -> Result<Tensor> {
-        self.base.forward(session, input_ids, positions, adapters)
+        let logits = self.base.forward(session, input_ids, positions, adapters)?;
+        let seq_len = input_ids.shape().elem_count();
+        // Prefill blk.40's QSA KV cache on (ids[1..T], wide[0..T-1], pos[0..T-1])
+        // so subsequent draft steps have the full prompt context.
+        if seq_len > 1 {
+            if let Some(wide) = session.get_last_wide_hidden_state() {
+                let hc_dim = self.cfg.hc_count * self.cfg.hidden_size;
+                let wide_rows = wide.shape().elem_count() / hc_dim.max(1);
+                if wide_rows == seq_len {
+                    let ids_u32 = input_ids.to_vec_u32()?;
+                    let pos_u32 = positions.to_vec_u32()?;
+                    let pre_len = seq_len - 1;
+                    let embed_pre = self.base.embed_token_ids(&ids_u32[1..seq_len])?;
+                    let wide_v = wide.to_vec_f32()?;
+                    let wide_pre_cpu = cpu_tensor(
+                        wide_v[..pre_len * hc_dim].to_vec(),
+                        Shape::new(vec![pre_len, hc_dim]),
+                    );
+                    let wide_pre = if self.base.device().is_cpu() {
+                        wide_pre_cpu
+                    } else {
+                        grim_nn::modules::move_to_device(&wide_pre_cpu, self.base.device())?
+                    };
+                    let mut state: crate::qwen4exp_flash_next::Qwen38GdnSession = match session
+                        .model_state_mut()
+                        .and_then(|s| s.downcast_mut())
+                    {
+                        Some(s) => std::mem::take(s),
+                        None => Default::default(),
+                    };
+                    let slot = self.cfg.num_layers;
+                    if state.kv_k.len() <= slot {
+                        state.kv_k.resize(slot + 1, Vec::new());
+                        state.kv_v.resize(slot + 1, Vec::new());
+                        state.qsa_keys.resize(slot + 1, Vec::new());
+                        state.caches.resize(slot + 1, Default::default());
+                        state.dev_kv.resize(slot + 1, None);
+                    }
+                    let _ = self.head.draft_step(
+                        &embed_pre,
+                        &wide_pre,
+                        &pos_u32[..pre_len],
+                        &self.cfg,
+                        &mut state.caches[slot],
+                        &mut state.qsa_keys[slot],
+                        &mut state.kv_k[slot],
+                        &mut state.kv_v[slot],
+                        state.dev_kv.get_mut(slot),
+                    );
+                    session.set_model_state(Box::new(state));
+                }
+            }
+        }
+        Ok(logits)
     }
     fn has_recurrent_state(&self) -> bool {
         self.base.has_recurrent_state()

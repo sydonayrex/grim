@@ -5359,6 +5359,21 @@ impl Qwen38FlashNext {
     /// `[seq_len, hidden]` to `[1, hidden]` when `GRIM_FLASH_LAST_ROW_LMHEAD=1`
     /// and full per-position logits are not requested. Keeps full `normed`
     /// stored in `session.set_last_hidden_state`.
+    /// Embed a slice of token ids using the trunk's `tok_embeddings`.
+    pub fn embed_token_ids(&self, token_ids: &[u32]) -> Result<Tensor> {
+        let emb = grim_nn::modules::embedding_gather_on_device(
+            &self.tok_embeddings.weight,
+            token_ids,
+            token_ids.len(),
+            self.cfg.hidden_size,
+        )?;
+        if emb.device() == &self.device {
+            Ok(emb)
+        } else {
+            Ok(grim_nn::modules::move_to_device(&emb, &self.device)?)
+        }
+    }
+
     /// Embed a single token id using the trunk's `tok_embeddings` (shared by `Qwen4MtpProvider`
     /// to avoid duplicating 248K-vocab embeddings in VRAM).
     pub fn embed_single_token(&self, token_id: u32) -> Result<Tensor> {
@@ -5936,6 +5951,9 @@ impl Qwen38FlashNext {
                 ngram_hist[ngram_hist.len().saturating_sub(n_prev)..].to_vec();
             session.set_recurrent_hooks(std::sync::Arc::new(Qwen38RecurrentHooks));
             session.set_model_state(Box::new(gdn_state));
+            if let Some(&last_pos) = pos_u32.last() {
+                session.set_pos(last_pos as usize + 1);
+            }
         }
 
         if flash_last_row_lmhead_enabled() {
