@@ -4888,11 +4888,31 @@ impl Qwen38FlashNext {
                 let host_budget = grim_core::memory_certificate::probe_host_ram_budget()
                     .available_bytes
                     .saturating_sub(6u64 << 30);
-                let plan = vram_budget::plan_dual_gpu_split_by_bytes(
-                    &footprints,
-                    &[room0, room1],
-                    host_budget,
-                )?;
+                let forced_split: Option<usize> = std::env::var("GRIM_QWEN4_SPLIT_AT")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .or(Some(22));
+                let plan = if let Some(s) = forced_split.filter(|&s| s > 0 && s < footprints.len()) {
+                    vram_budget::plan_dual_gpu_split_at(
+                        &footprints,
+                        &[room0, room1],
+                        host_budget,
+                        s,
+                    )
+                    .or_else(|_| {
+                        vram_budget::plan_dual_gpu_split_by_bytes(
+                            &footprints,
+                            &[room0, room1],
+                            host_budget,
+                        )
+                    })?
+                } else {
+                    vram_budget::plan_dual_gpu_split_by_bytes(
+                        &footprints,
+                        &[room0, room1],
+                        host_budget,
+                    )?
+                };
                 let in_vram = plan.expert_in_vram.iter().filter(|&&v| v).count();
                 eprintln!(
                     "[qwen4exp] budget plan: rocm:0=layers 0..{} (vram={:.2}/{:.2} GiB), rocm:1=layers {}..{} (vram={:.2}/{:.2} GiB), host_spill={:.2} GiB (experts_in_vram={}/{})",
@@ -7032,6 +7052,54 @@ pub mod vram_budget {
     }
 
     /// Basalt-style `split_by_bytes` planner for 1 or 2 GPUs with explicit host-RAM cap.
+    pub fn plan_dual_gpu_split_at(
+        layers: &[LayerFootprint],
+        rooms: &[u64],
+        host_ram_budget: u64,
+        s: usize,
+    ) -> Result<DualGpuPlan> {
+        let n = layers.len();
+        if rooms.len() < 2 || s == 0 || s >= n {
+            return Err(Error::Config("vram_budget: invalid forced split".into()));
+        }
+        let (r0, r1) = (rooms[0], rooms[1]);
+        let (mut u0, mut u1) = (0u64, 0u64);
+        for (i, lf) in layers.iter().enumerate() {
+            if i < s {
+                u0 = u0.saturating_add(lf.dense_bytes);
+                if u0 > r0 {
+                    return Err(Error::Config("vram_budget: forced split exceeds room0".into()));
+                }
+            } else {
+                u1 = u1.saturating_add(lf.dense_bytes);
+                if u1 > r1 {
+                    return Err(Error::Config("vram_budget: forced split exceeds room1".into()));
+                }
+            }
+        }
+        let mut in_vram = vec![false; n];
+        let mut host_used = 0u64;
+        for (i, lf) in layers.iter().enumerate() {
+            let (u, r) = if i < s { (&mut u0, r0) } else { (&mut u1, r1) };
+            if u.saturating_add(lf.expert_bytes) <= r {
+                *u += lf.expert_bytes;
+                in_vram[i] = true;
+            } else {
+                host_used = host_used.saturating_add(host_ram_with_tracking(lf.expert_bytes));
+            }
+        }
+        if host_used > host_ram_budget {
+            return Err(Error::Config("vram_budget: forced split exceeds host budget".into()));
+        }
+        Ok(DualGpuPlan {
+            split_at: s,
+            expert_in_vram: in_vram,
+            card0_vram_used: u0,
+            card1_vram_used: u1,
+            host_ram_used: host_used,
+        })
+    }
+
     pub fn plan_dual_gpu_split_by_bytes(
         layers: &[LayerFootprint],
         rooms: &[u64],
