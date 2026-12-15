@@ -33,3 +33,23 @@
 - **Net speedup**: `95.92 ms/tok → 49.01 ms/tok` (**1.96×**, `10.4 → 20.4 tok/s`, `317.1 GB/s` achieved GEMV bandwidth across dual RDNA4 cards).
 - **Correctness**: Exact token-for-token parity against greedy baseline across all 36 decode steps; zero `[qwen4-graph]` errors.
 - **Flags**: `GRIM_QWEN4_FUSED_MOE=1` and `GRIM_QWEN4_DECODE_GRAPH=1` remain opt-in.
+
+## Task 0: Hardware Kernel-Times Attribution (`2527cc41`, `GRIM_KERNEL_TIMES=1`)
+
+- **Command**: `GRIM_MAX_FORWARD_PASSES=128 GRIM_KERNEL_TIMES=1 GRIM_FLASH_PROFILE=1 GRIM_QWEN4_FUSED_MOE=1 GRIM_QWEN4_DECODE_GRAPH=0`
+- **True Active-Bytes Bandwidth** (at `49.01 ms/tok` graph baseline, ~1.70 GB active/token): **`34.7 GB/s`** (vs `317.1 GB/s` total-weight GEMV BW).
+- **Per-GPU Split**:
+  - `rocm:0` (RX 9070 XT, 640 GB/s): `28,592` launches, `679.2 ms` total (`31%` of GPU time, `6.4 GiB` VRAM free)
+  - `rocm:1` (RX 9060 XT, 320 GB/s): `63,643` launches, `1,512.5 ms` total (`69%` of GPU time, `5.6 GiB` VRAM free)
+- **Top Kernels by Device Time** (36 decode steps + 23-token prefill):
+  - `grim_dot4_q80_f32act_gemv_v2`: `266.7 ms` (13,300 launches)
+  - `grim_quantize_q8_1`: `230.1 ms` (16,015 launches)
+  - `grim_wmma_fused_dequant_q8_0`: `192.9 ms` (700 launches, prefill)
+  - `grim_fp32_gemv_4wave_1row`: `119.0 ms` (6,065 launches)
+  - `grim_qkv_attention`: `113.9 ms` (358 launches)
+  - `grim_dot4_iq3s_q81_moe_grouped`: `100.9 ms` (2,372 launches)
+  - `grim_dot4_q5k_q81_gemv_4row_u4`: `91.3 ms` (1,938 launches)
+  - `grim_kda_gated_delta_rule_batched`: `80.5 ms` (1,078 launches)
+  - `grim_silu_mul`: `64.2 ms` (6,705 launches)
+  - `grim_dot4_iq2s_q81_moe_grouped`: `54.5 ms` (788 launches)
+  - `grim_dot4_q6k_f32act_gemv` (`lm_head`): `31.0 ms` (35 launches, `0.89 ms/tok`)
