@@ -179,11 +179,11 @@ impl Qwen4MtpHead {
 /// step sees the whole draft context.
 pub struct Qwen4MtpProvider {
     /// The trunk this draft extends. Owning it is what lets the provider
-    /// satisfy `MtpProviderAdapter`'s `CausalLm + MtpDepthProvider` bound.
+    /// satisfy `MtpProviderAdapter`'s `CausalLm + MtpDepthProvider` bound
+    /// and reuse the trunk's `tok_embeddings` + `output` (`lm_head`) with
+    /// zero duplicate VRAM allocation.
     pub base: std::sync::Arc<crate::qwen4exp_flash_next::Qwen38FlashNext>,
     pub head: Qwen4MtpHead,
-    pub tok_embeddings: Linear,
-    pub lm_head: Linear,
     pub cfg: Qwen38FlashNextConfig,
 }
 
@@ -202,7 +202,7 @@ impl Qwen4MtpProvider {
         Self::load(ws, cfg, tp, base).map(Some)
     }
 
-    /// Loads the MTP head plus the embedding and LM head it shares with the trunk.
+    /// Loads the MTP head, reusing the trunk's embedding and LM head (zero duplicate VRAM).
     pub fn load(
         ws: &WeightSource<'_>,
         cfg: &Qwen38FlashNextConfig,
@@ -217,17 +217,9 @@ impl Qwen4MtpProvider {
             )));
         }
         let head = Qwen4MtpHead::load(ws, cfg, tp)?;
-        let tok_embeddings =
-            Linear::load_shape(&ws.scoped("token_embd"), [cfg.hidden_size, cfg.vocab_size])?;
-        let lm_head = Linear::load_shape(&ws.scoped("lm_head"), [cfg.hidden_size, cfg.vocab_size])
-            .or_else(|_| {
-                Linear::load_shape(&ws.scoped("output"), [cfg.hidden_size, cfg.vocab_size])
-            })?;
         Ok(Self {
             base,
             head,
-            tok_embeddings,
-            lm_head,
             cfg: cfg.clone(),
         })
     }
@@ -306,15 +298,21 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
         session: &mut dyn SessionT,
         base_logits: &Tensor,
     ) -> Result<Vec<u32>> {
-        let logits = base_logits.to_vec_f32()?;
         let vocab = self.cfg.vocab_size;
-        if logits.len() < vocab {
-            return Err(Error::Session(format!(
-                "MTP draft: base logits hold {} values, need {vocab}",
-                logits.len()
-            )));
-        }
-        let next_id = argmax(&logits[logits.len() - vocab..]) as u32;
+        let next_id = if !base_logits.device().is_cpu()
+            && crate::qwen4exp_flash_next::qwen4_device_argmax_enabled()
+        {
+            crate::qwen4exp_flash_next::argmax_last_row_on_device(base_logits)?
+        } else {
+            let logits = base_logits.to_vec_f32()?;
+            if logits.len() < vocab {
+                return Err(Error::Session(format!(
+                    "MTP draft: base logits hold {} values, need {vocab}",
+                    logits.len()
+                )));
+            }
+            argmax(&logits[logits.len() - vocab..]) as u32
+        };
 
         let wide = session
             .get_last_wide_hidden_state()
@@ -331,12 +329,7 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             wide
         };
 
-        let embed = grim_nn::modules::embedding_gather_on_device(
-            &self.tok_embeddings.weight,
-            &[next_id],
-            1,
-            self.cfg.hidden_size,
-        )?;
+        let embed = self.base.embed_single_token(next_id)?;
 
         let mut state: crate::qwen4exp_flash_next::Qwen38GdnSession = match session
             .model_state_mut()
@@ -369,7 +362,15 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
         session.set_model_state(Box::new(state));
         let (sample, _multi) = draft?;
 
-        let logits = self.lm_head.forward(&sample)?.to_vec_f32()?;
-        Ok(vec![argmax(&logits[logits.len() - vocab..]) as u32])
+        let draft_logits = self.base.lm_head_forward(&sample)?;
+        let draft_id = if !draft_logits.device().is_cpu()
+            && crate::qwen4exp_flash_next::qwen4_device_argmax_enabled()
+        {
+            crate::qwen4exp_flash_next::argmax_last_row_on_device(&draft_logits)?
+        } else {
+            let logits = draft_logits.to_vec_f32()?;
+            argmax(&logits[logits.len() - vocab..]) as u32
+        };
+        Ok(vec![draft_id])
     }
 }

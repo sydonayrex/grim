@@ -53,3 +53,18 @@
   - `grim_silu_mul`: `64.2 ms` (6,705 launches)
   - `grim_dot4_iq2s_q81_moe_grouped`: `54.5 ms` (788 launches)
   - `grim_dot4_q6k_f32act_gemv` (`lm_head`): `31.0 ms` (35 launches, `0.89 ms/tok`)
+
+## Rev 2 Plan Progression (Tasks 1–5, Default-On, Zero Env Flags)
+
+| Task | Commit | Change | TTFT | ms/tok | tok/s | GEMV BW | Active BW (~1.7 GB/tok) | Parity |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| Baseline | `2527cc41` | Opt-in `FUSED_MOE=1 DECODE_GRAPH=1` | 2683.81 ms | 49.01 | 20.4 | 317.1 GB/s | 34.7 GB/s | Exact |
+| Task 1 | `3bfba24f` | Default-on fast paths + in-graph `gpu_argmax_into_dev` (GPU 0 contention) | 2776.64 ms | 51.13 | 19.6 | 303.9 GB/s | 33.2 GB/s | Exact |
+| Task 2 | `e6fd24b2` | Fused `grim_silu_mul_quantize_q8_1_f32` + zero-D2H multi-row MoE (`rows >= 1`) | 2314.36 ms | 40.53 | 24.7 | 383.3 GB/s | 41.9 GB/s | Exact |
+| Task 3 | `1faaeee5` | Device GDN prefill (`gdn_sequence_on_device`) + `M = 2` device GDN | **629.11 ms** | 38.25 | 26.1 | 406.3 GB/s | 44.4 GB/s | Exact |
+| Task 4 | `08c6e1a2` | Graph-safe `K8V4` `Qwen38DevKvArena` (~4.5× smaller QSA KV) | 634.20 ms | **35.41** | **28.2** | **438.9 GB/s** | **48.0 GB/s** | Exact |
+| Task 5 | HEAD | OOM-safe `Qwen4MtpProvider` (shared `tok_embeddings`/`output`, device argmax) | 716.30 ms | 37.52 | 26.7 | 414.2 GB/s | 45.3 GB/s | Exact (`GRIM_FLASH_MTP=1`) |
+
+- **Total improvement from initial dual-GPU baseline (`c1aa6f9d`)**:
+  - **Decode**: `95.92 ms/tok → 35.41 ms/tok` (**2.71× faster**, `10.4 → 28.2 tok/s`)
+  - **TTFT (23 tokens)**: `2,683.81 ms → 629.11 ms` (**4.27× faster**, sub-second)
