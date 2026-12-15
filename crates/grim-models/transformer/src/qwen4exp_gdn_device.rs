@@ -280,11 +280,55 @@ pub fn gdn_sequence_on_device(
     let conv_dim = qkv.shape().elem_count() / seq_len;
     let val_dim = n_v_heads * head_dim;
     let row_qkv_st = dev.alloc_f32_uninit(&Shape::new(vec![1, conv_dim]))?;
+    let qkv_row_bytes = conv_dim * std::mem::size_of::<f32>();
+
+    if seq_len >= 4 {
+        // Prefill path: run causal conv1d to produce [seq_len, conv_dim], then 1 chunked
+        // `kda_gated_delta_rule_scan` (`grim_gdn_chunk64_fwd_wmma12` on RDNA4) instead of
+        // `seq_len` per-step KDA launches.
+        let all_conv_st = dev.alloc_f32_uninit(&Shape::new(vec![seq_len, conv_dim]))?;
+        for t in 0..seq_len {
+            dev.launch_memcpy_d2d_offset(&row_qkv_st, 0, qkv_r, t * qkv_row_bytes, qkv_row_bytes)?;
+            dev.short_conv1d_causal_step_into(&row_qkv_st, conv_w_r, None, conv_state_r, conv_out_r)?;
+            dev.launch_memcpy_d2d(&all_conv_st, conv_out_r, t * qkv_row_bytes, qkv_row_bytes)?;
+        }
+        let out_shape = Shape::new(vec![seq_len, val_dim]);
+        let (normed_st, _h) = grim_tensor::backend::RecurrentOps::kda_gated_delta_rule_scan(
+            dev.as_ref(),
+            &all_conv_st,
+            alpha_r,
+            beta_r,
+            dt_r,
+            a_r,
+            as_rocm_storage(ssm_norm_w, "ssm_norm_w")?,
+            None,
+            ssm_state_r,
+            seq_len,
+            n_v_heads,
+            n_k_heads,
+            head_dim,
+            eps,
+            &out_shape,
+        )?;
+        let gate_sig = grim_nn::modules::sigmoid_on_device(gate)?;
+        let (gated_st, _) = dev.mul(
+            normed_st.as_ref(),
+            gate_sig.storage().as_ref(),
+            &out_shape,
+        )?;
+        return Ok(Tensor::new(
+            Arc::from(gated_st),
+            out_shape,
+            DType::F32,
+            QuantProvenance::default(),
+            qkv.device().clone(),
+        ));
+    }
+
     let row_alpha_st = dev.alloc_f32_uninit(&Shape::new(vec![1, n_v_heads]))?;
     let row_beta_st = dev.alloc_f32_uninit(&Shape::new(vec![1, n_v_heads]))?;
     let all_acc_st = dev.alloc_f32_uninit(&Shape::new(vec![seq_len, val_dim]))?;
 
-    let qkv_row_bytes = conv_dim * std::mem::size_of::<f32>();
     let ab_row_bytes = n_v_heads * std::mem::size_of::<f32>();
     let acc_row_bytes = val_dim * std::mem::size_of::<f32>();
 
