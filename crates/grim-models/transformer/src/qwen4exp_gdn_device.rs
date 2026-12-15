@@ -218,3 +218,128 @@ pub fn gdn_decode_step_on_device(
         qkv.device().clone(),
     ))
 }
+
+/// Runs a Flash-Next GDN sequence (`seq_len >= 1`, `KdaHeadPairing::Interleaved`)
+/// entirely on ROCm with zero D2H/H2D roundtrips, updating `cache` in place.
+/// Used for both prefill (`seq_len > 1`, eliminating host GDN TTFT) and `M = 2` MTP verify.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_sequence_on_device(
+    qkv: &Tensor,
+    conv_w: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    dt_bias: &Tensor,
+    ssm_a: &Tensor,
+    ssm_norm_w: &Tensor,
+    gate: &Tensor,
+    eps: f32,
+    n_v_heads: usize,
+    n_k_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    cache: &mut Qwen38GdnDeviceCache,
+) -> Result<Tensor> {
+    if seq_len <= 1 {
+        return gdn_decode_step_on_device(
+            qkv,
+            conv_w,
+            alpha,
+            beta,
+            dt_bias,
+            ssm_a,
+            ssm_norm_w,
+            gate,
+            eps,
+            n_v_heads,
+            n_k_heads,
+            head_dim,
+            cache,
+        );
+    }
+    let ordinal = qkv
+        .device()
+        .ordinal()
+        .ok_or_else(|| Error::Backend("gdn_sequence_on_device: non-GPU tensor".into()))?;
+    let dev = grim_backend_rocm::RocmDevice::shared_if_alive(ordinal).ok_or_else(|| {
+        Error::Backend(format!(
+            "gdn_sequence_on_device: no live ROCm device {ordinal}"
+        ))
+    })?;
+
+    let qkv_r = as_rocm_storage(qkv, "qkv")?;
+    let conv_w_r = as_rocm_storage(conv_w, "conv_w")?;
+    let alpha_r = as_rocm_storage(alpha, "alpha")?;
+    let beta_r = as_rocm_storage(beta, "beta")?;
+    let dt_r = as_rocm_storage(dt_bias, "dt_bias")?;
+    let a_r = as_rocm_storage(ssm_a, "ssm_a")?;
+    let conv_state_r = as_rocm_storage(&cache.conv_state, "conv_state")?;
+    let conv_out_r = as_rocm_storage(&cache.conv_out_buf, "conv_out_buf")?;
+    let ssm_state_r = as_rocm_storage(&cache.ssm_state, "ssm_state")?;
+    let acc_r = as_rocm_storage(&cache.acc_buf, "acc_buf")?;
+
+    let conv_dim = qkv.shape().elem_count() / seq_len;
+    let val_dim = n_v_heads * head_dim;
+    let row_qkv_st = dev.alloc_f32_uninit(&Shape::new(vec![1, conv_dim]))?;
+    let row_alpha_st = dev.alloc_f32_uninit(&Shape::new(vec![1, n_v_heads]))?;
+    let row_beta_st = dev.alloc_f32_uninit(&Shape::new(vec![1, n_v_heads]))?;
+    let all_acc_st = dev.alloc_f32_uninit(&Shape::new(vec![seq_len, val_dim]))?;
+
+    let qkv_row_bytes = conv_dim * std::mem::size_of::<f32>();
+    let ab_row_bytes = n_v_heads * std::mem::size_of::<f32>();
+    let acc_row_bytes = val_dim * std::mem::size_of::<f32>();
+
+    for t in 0..seq_len {
+        dev.launch_memcpy_d2d_offset(&row_qkv_st, 0, qkv_r, t * qkv_row_bytes, qkv_row_bytes)?;
+        dev.launch_memcpy_d2d_offset(&row_alpha_st, 0, alpha_r, t * ab_row_bytes, ab_row_bytes)?;
+        dev.launch_memcpy_d2d_offset(&row_beta_st, 0, beta_r, t * ab_row_bytes, ab_row_bytes)?;
+        dev.short_conv1d_causal_step_into(&row_qkv_st, conv_w_r, None, conv_state_r, conv_out_r)?;
+        dev.launch_kda_delta_rule_raw_into(
+            conv_out_r,
+            &row_alpha_st,
+            &row_beta_st,
+            dt_r,
+            a_r,
+            ssm_state_r,
+            acc_r,
+            n_v_heads,
+            n_k_heads,
+            head_dim,
+            eps * head_dim as f32,
+        )?;
+        dev.launch_memcpy_d2d(&all_acc_st, acc_r, t * acc_row_bytes, acc_row_bytes)?;
+    }
+
+    let out_shape = Shape::new(vec![seq_len, val_dim]);
+    let acc2d = Tensor::new(
+        Arc::new(all_acc_st),
+        Shape::new(vec![seq_len * n_v_heads, head_dim]),
+        DType::F32,
+        QuantProvenance::default(),
+        qkv.device().clone(),
+    );
+    let norm = grim_nn::RmsNorm {
+        weight: ssm_norm_w.clone(),
+        eps,
+    };
+    let normed = norm.forward(&acc2d)?;
+    let normed_flat = Tensor::new(
+        normed.storage().clone(),
+        out_shape.clone(),
+        DType::F32,
+        QuantProvenance::default(),
+        qkv.device().clone(),
+    );
+    let gate_sig = grim_nn::modules::sigmoid_on_device(gate)?;
+    let (gated_st, _) = dev.mul(
+        normed_flat.storage().as_ref(),
+        gate_sig.storage().as_ref(),
+        &out_shape,
+    )?;
+    Ok(Tensor::new(
+        Arc::from(gated_st),
+        out_shape,
+        DType::F32,
+        QuantProvenance::default(),
+        qkv.device().clone(),
+    ))
+}

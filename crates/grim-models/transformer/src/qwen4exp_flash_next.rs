@@ -2590,7 +2590,6 @@ impl Qwen38FlashNextBlock {
                 let pairing = *pairing;
                 probe::span(ProbeStage::Gdn, || -> Result<Tensor> {
                 if !branch_attn.device().is_cpu()
-                    && seq_len == 1
                     && pairing == crate::qwen4exp_gdn::KdaHeadPairing::Interleaved
                     // The device readout applies a sigmoid gate; `silu` takes
                     // the host path until the kernel grows the variant.
@@ -2648,7 +2647,7 @@ impl Qwen38FlashNextBlock {
                                 gate_raw,
                             )?;
                             let dev_c = slot.as_mut().expect("initialized above");
-                            if crate::qwen4exp_decode_graph::flash_decode_graph_enabled() {
+                            if seq_len == 1 && crate::qwen4exp_decode_graph::flash_decode_graph_enabled() {
                                 if let Some(dg_slot) = decode_graph {
                                     if dg_slot.is_none() {
                                         *dg_slot = Some(
@@ -2681,7 +2680,7 @@ impl Qwen38FlashNextBlock {
                                     }
                                 }
                             }
-                            crate::qwen4exp_gdn_device::gdn_decode_step_on_device(
+                            crate::qwen4exp_gdn_device::gdn_sequence_on_device(
                                 &qkv,
                                 &ssm_conv1d.weight,
                                 &alpha,
@@ -2694,6 +2693,7 @@ impl Qwen38FlashNextBlock {
                                 n_v_heads,
                                 n_k_heads,
                                 head_dim,
+                                seq_len,
                                 dev_c,
                             )
                         }) {
