@@ -169,6 +169,7 @@ impl Qwen4MtpHead {
         qsa_keys: &mut Vec<f32>,
         kv_k: &mut Vec<f32>,
         kv_v: &mut Vec<f32>,
+        dev_kv: Option<&mut Option<crate::qwen4exp_flash_next::Qwen38DevKvArena>>,
     ) -> Result<(Tensor, Tensor)> {
         let x = self.fuse(token_embedding, wide_hidden)?;
         let multi = self.layer.forward_with_dev_gdn(
@@ -182,7 +183,7 @@ impl Qwen4MtpHead {
             qsa_keys,
             kv_k,
             kv_v,
-            None,
+            dev_kv,
         )?;
         // The head mixer has no inject: `combine_and_mix` is the mixed stream.
         let sample = self.mixer.prepare(&multi, cfg)?.1;
@@ -368,9 +369,13 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             state.kv_v.resize(slot + 1, Vec::new());
             state.qsa_keys.resize(slot + 1, Vec::new());
             state.caches.resize(slot + 1, Default::default());
+            state.dev_kv.resize(slot + 1, None);
         }
         let kv_row = (self.cfg.num_kv_heads * self.cfg.head_dim).max(1);
-        let pos = (state.kv_k[slot].len() / kv_row) as u32;
+        let pos = state.dev_kv[slot]
+            .as_ref()
+            .map(|a| a.len as u32)
+            .unwrap_or_else(|| (state.kv_k[slot].len() / kv_row) as u32);
 
         let draft = self.head.draft_step(
             &embed,
@@ -381,6 +386,7 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             &mut state.qsa_keys[slot],
             &mut state.kv_k[slot],
             &mut state.kv_v[slot],
+            state.dev_kv.get_mut(slot),
         );
         session.set_model_state(Box::new(state));
         let (sample, _multi) = draft?;

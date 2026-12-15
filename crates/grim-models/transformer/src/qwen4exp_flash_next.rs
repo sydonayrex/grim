@@ -4469,6 +4469,126 @@ impl Qwen38DevKvArena {
     }
 }
 
+/// GPU-resident snapshot of `Qwen38GdnSession` recurrent + KV state for speculative rollback.
+struct Qwen38RecurrentSnapshot {
+    pos: usize,
+    dev_gdn: Vec<Option<(usize, grim_backend_rocm::RocmStorage, grim_backend_rocm::RocmStorage)>>,
+    dev_kv_lens: Vec<Option<usize>>,
+    ple_conv_dev: Vec<Option<(usize, grim_backend_rocm::RocmStorage)>>,
+    ngram_ctx: Vec<u32>,
+}
+
+/// Installs D2D snapshot/restore hooks for `Qwen38FlashNext` so `SpeculativeCausalLm`
+/// can verify `M = 2` MTP drafts and cleanly roll back GDN/QSA/PLE state on rejection.
+pub struct Qwen38RecurrentHooks;
+
+impl grim_core::session::RecurrentHooks for Qwen38RecurrentHooks {
+    fn snapshot_recurrent(
+        &self,
+        state: &(dyn std::any::Any + Send),
+        current_pos: usize,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        let Some(s) = state.downcast_ref::<Qwen38GdnSession>() else {
+            return Ok(None);
+        };
+        let mut dev_gdn = Vec::with_capacity(s.device_caches.len());
+        for dc_opt in &s.device_caches {
+            if let Some(dc) = dc_opt {
+                if let (Some(ord), Some(cs_r), Some(ss_r)) = (
+                    dc.conv_state.device().ordinal(),
+                    dc.conv_state.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                    dc.ssm_state.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                ) {
+                    if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                        let cs_copy = rocm.alloc_f32_uninit(dc.conv_state.shape())?;
+                        let ss_copy = rocm.alloc_f32_uninit(dc.ssm_state.shape())?;
+                        rocm.launch_memcpy_d2d(&cs_copy, cs_r, 0, dc.conv_state.shape().elem_count() * 4)?;
+                        rocm.launch_memcpy_d2d(&ss_copy, ss_r, 0, dc.ssm_state.shape().elem_count() * 4)?;
+                        dev_gdn.push(Some((ord, cs_copy, ss_copy)));
+                        continue;
+                    }
+                }
+            }
+            dev_gdn.push(None);
+        }
+        let dev_kv_lens = s.dev_kv.iter().map(|a| a.as_ref().map(|x| x.len)).collect();
+        let mut ple_conv_dev = Vec::with_capacity(s.ple_conv_dev.len());
+        for p_opt in &s.ple_conv_dev {
+            if let Some(p) = p_opt {
+                if let (Some(ord), Some(p_r)) = (
+                    p.device().ordinal(),
+                    p.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                ) {
+                    if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                        let p_copy = rocm.alloc_f32_uninit(p.shape())?;
+                        rocm.launch_memcpy_d2d(&p_copy, p_r, 0, p.shape().elem_count() * 4)?;
+                        ple_conv_dev.push(Some((ord, p_copy)));
+                        continue;
+                    }
+                }
+            }
+            ple_conv_dev.push(None);
+        }
+        Ok(Some(Box::new(Qwen38RecurrentSnapshot {
+            pos: current_pos,
+            dev_gdn,
+            dev_kv_lens,
+            ple_conv_dev,
+            ngram_ctx: s.ngram_ctx.clone(),
+        })))
+    }
+
+    fn restore_recurrent(
+        &self,
+        state: &mut (dyn std::any::Any + Send),
+        snap: &dyn std::any::Any,
+    ) -> Result<usize> {
+        let Some(s) = state.downcast_mut::<Qwen38GdnSession>() else {
+            return Ok(0);
+        };
+        let Some(sn) = snap.downcast_ref::<Qwen38RecurrentSnapshot>() else {
+            return Ok(0);
+        };
+        for (dc_opt, sn_opt) in s.device_caches.iter_mut().zip(sn.dev_gdn.iter()) {
+            if let (Some(dc), Some((ord, cs_copy, ss_copy))) = (dc_opt, sn_opt) {
+                if let (Some(rocm), Some(cs_r), Some(ss_r)) = (
+                    grim_backend_rocm::RocmDevice::shared_if_alive(*ord),
+                    dc.conv_state.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                    dc.ssm_state.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                ) {
+                    rocm.launch_memcpy_d2d(cs_r, cs_copy, 0, dc.conv_state.shape().elem_count() * 4)?;
+                    rocm.launch_memcpy_d2d(ss_r, ss_copy, 0, dc.ssm_state.shape().elem_count() * 4)?;
+                }
+            }
+        }
+        for (kv_opt, len_opt) in s.dev_kv.iter_mut().zip(sn.dev_kv_lens.iter()) {
+            if let (Some(arena), Some(old_len)) = (kv_opt, len_opt) {
+                arena.len = *old_len;
+                if let (Some(ord), Some(len_r)) = (
+                    arena.len_dev.device().ordinal(),
+                    arena.len_dev.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                ) {
+                    if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                        let _ = rocm.write_i32_scalar(len_r, *old_len as i32);
+                    }
+                }
+            }
+        }
+        for (p_opt, sn_opt) in s.ple_conv_dev.iter_mut().zip(sn.ple_conv_dev.iter()) {
+            if let (Some(p), Some((ord, p_copy))) = (p_opt, sn_opt) {
+                if let (Some(rocm), Some(p_r)) = (
+                    grim_backend_rocm::RocmDevice::shared_if_alive(*ord),
+                    p.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                ) {
+                    rocm.launch_memcpy_d2d(p_r, p_copy, 0, p.shape().elem_count() * 4)?;
+                }
+            }
+        }
+        s.ngram_ctx = sn.ngram_ctx.clone();
+        Ok(sn.pos)
+    }
+}
+
 /// change to the core session contract.
 #[derive(Debug, Clone, Default)]
 pub struct Qwen38GdnSession {
@@ -5814,6 +5934,7 @@ impl Qwen38FlashNext {
             }
             gdn_state.ngram_ctx =
                 ngram_hist[ngram_hist.len().saturating_sub(n_prev)..].to_vec();
+            session.set_recurrent_hooks(std::sync::Arc::new(Qwen38RecurrentHooks));
             session.set_model_state(Box::new(gdn_state));
         }
 
