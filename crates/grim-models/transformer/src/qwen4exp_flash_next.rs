@@ -5082,10 +5082,11 @@ impl Qwen38FlashNext {
                 let host_budget = grim_core::memory_certificate::probe_host_ram_budget()
                     .available_bytes
                     .saturating_sub(6u64 << 30);
+                let default_split = if crate::native_mtp::flash_mtp_enabled() { 18 } else { 22 };
                 let forced_split: Option<usize> = std::env::var("GRIM_QWEN4_SPLIT_AT")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .or(Some(22));
+                    .or(Some(default_split));
                 let plan = if let Some(s) = forced_split.filter(|&s| s > 0 && s < footprints.len()) {
                     vram_budget::plan_dual_gpu_split_at(
                         &footprints,
