@@ -566,40 +566,63 @@ pub fn route_and_dispatch_fused_kq_multi_row(
         .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_multi_row: router_logits not RocmStorage".into()))?;
     let out_shape = Shape::new(vec![rows, fused.hidden]);
     let out_st = dev.alloc_f32_uninit(&out_shape)?;
-    let row_x_st = dev.alloc_f32_uninit(&Shape::new(vec![1, fused.hidden]))?;
-    let row_rl_st = dev.alloc_f32_uninit(&Shape::new(vec![1, num_experts]))?;
-    let row_x = Tensor::new(
-        std::sync::Arc::new(row_x_st),
-        Shape::new(vec![1, fused.hidden]),
-        grim_tensor::DType::F32,
-        grim_tensor::dtype::QuantProvenance::default(),
-        x.device().clone(),
-    );
-    let row_rl = Tensor::new(
-        std::sync::Arc::new(row_rl_st),
-        Shape::new(vec![1, num_experts]),
-        grim_tensor::DType::F32,
-        grim_tensor::dtype::QuantProvenance::default(),
-        router_logits.device().clone(),
-    );
-    let row_x_r = row_x.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
-    let row_rl_r = row_rl.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let g_fmt = (fused.fmt_packed >> 16) & 0xFFFF;
+    let d_fmt = fused.fmt_packed & 0xFFFF;
+    let g_ptrs = fused.gate_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_multi_row: gate_ptrs not RocmStorage".into()))?;
+    let u_ptrs = fused.up_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_multi_row: up_ptrs not RocmStorage".into()))?;
+    let d_ptrs = fused.down_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_multi_row: down_ptrs not RocmStorage".into()))?;
+
+    // Batch router top-k and x -> q8_1 quantization ONCE across all `rows` (1 launch each instead of `rows`).
+    let all_tok = dev.alloc_f32_uninit(&Shape::new(vec![rows * k]))?;
+    let all_exp = dev.alloc_f32_uninit(&Shape::new(vec![rows * k]))?;
+    let all_w = dev.alloc_f32_uninit(&Shape::new(vec![rows * k]))?;
+    dev.moe_route_topk_on_device(
+        rl_r,
+        None,
+        &all_tok,
+        &all_exp,
+        &all_w,
+        rows,
+        num_experts,
+        k,
+        0,
+        norm_topk,
+    )?;
+    let x_q81_row_bytes = (fused.hidden / 32) * 36;
+    let all_x_q81 = dev.alloc_u8_uninit(rows * x_q81_row_bytes)?;
+    dev.launch_quantize_q8_1(x_r, &all_x_q81, rows, fused.hidden)?;
+
+    // Per-row scratch buffers reused across all `rows`.
+    let row_x_q81 = dev.alloc_u8_uninit(x_q81_row_bytes)?;
+    let row_exp = dev.alloc_f32_uninit(&Shape::new(vec![k]))?;
+    let row_w = dev.alloc_f32_uninit(&Shape::new(vec![k]))?;
+    let gate_r = dev.alloc_f32_uninit(&Shape::new(vec![k, fused.inter]))?;
+    let up_r = dev.alloc_f32_uninit(&Shape::new(vec![k, fused.inter]))?;
+    let act_q81_r = dev.alloc_u8_uninit(k * (fused.inter / 32) * 36)?;
+    let part_r = dev.alloc_f32_uninit(&Shape::new(vec![k, fused.hidden]))?;
+    let row_out_r = dev.alloc_f32_uninit(&Shape::new(vec![1, fused.hidden]))?;
+
     let hid_bytes = fused.hidden * std::mem::size_of::<f32>();
-    let rl_bytes = num_experts * std::mem::size_of::<f32>();
+    let k_bytes = k * std::mem::size_of::<u32>();
+    let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
+
     for r in 0..rows {
-        dev.launch_memcpy_d2d_offset(row_x_r, 0, x_r, r * hid_bytes, hid_bytes)?;
-        dev.launch_memcpy_d2d_offset(row_rl_r, 0, rl_r, r * rl_bytes, rl_bytes)?;
-        let row_out = route_and_dispatch_fused_kq_native(
-            &row_x,
-            &row_rl,
-            fused,
-            num_experts,
-            k,
-            routed_scaling_factor,
-            norm_topk,
-        )?;
-        let row_out_r = row_out.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
-        dev.launch_memcpy_d2d(&out_st, row_out_r, r * hid_bytes, hid_bytes)?;
+        dev.launch_memcpy_d2d_offset(&row_x_q81, 0, &all_x_q81, r * x_q81_row_bytes, x_q81_row_bytes)?;
+        dev.launch_memcpy_d2d_offset(&row_exp, 0, &all_exp, r * k_bytes, k_bytes)?;
+        dev.launch_memcpy_d2d_offset(&row_w, 0, &all_w, r * k_bytes, k_bytes)?;
+        if g_fmt == 0 {
+            dev.launch_dot4_moe_gate_up_grouped(g_fmt, &row_x_q81, g_ptrs, u_ptrs, &row_exp, &gate_r, &up_r, k, fused.inter, fused.hidden)?;
+        } else {
+            dev.launch_dot4_moe_grouped(g_fmt, &row_x_q81, g_ptrs, &row_exp, &gate_r, k, fused.inter, fused.hidden, true)?;
+            dev.launch_dot4_moe_grouped(g_fmt, &row_x_q81, u_ptrs, &row_exp, &up_r, k, fused.inter, fused.hidden, true)?;
+        }
+        dev.launch_silu_mul_quantize_q8_1(&gate_r, &up_r, &act_q81_r, k, fused.inter)?;
+        dev.launch_dot4_moe_grouped(d_fmt, &act_q81_r, d_ptrs, &row_exp, &part_r, k, fused.hidden, fused.inter, false)?;
+        dev.launch_dot4_moe_rows_reduce_w(&part_r, &row_w, &row_out_r, fused.hidden, k, reduce_scale)?;
+        dev.launch_memcpy_d2d(&out_st, &row_out_r, r * hid_bytes, hid_bytes)?;
     }
     Ok(Tensor::new(
         std::sync::Arc::new(out_st),
