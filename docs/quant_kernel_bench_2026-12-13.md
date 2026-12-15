@@ -364,6 +364,6 @@ section 2c/2d already measure whichever variant the dispatch selects, and
 A/B'ing the rest is only worth it when a specific variant needs it.
 
 The non-amortizing and missing spaces from this pass are collected in
-`prototypes/legacy-quants-20261213/QUEST.md`. The first prototype batch is
+`plans/prototypes/legacy-quants-20261213/QUEST.md`. The first prototype batch is
 there too: 32 legacy Q4_0/Q4_1 kernels (mmqv / dot4 / dot8 / wmma x rows
 1/2/4/8) with a validated bake-off - see its `FINDINGS.md`.

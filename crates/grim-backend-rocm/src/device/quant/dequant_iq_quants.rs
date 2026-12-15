@@ -1072,7 +1072,14 @@ self.launch_fused_deq_gemm_simple(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        const TILE_M: usize = 64;
+        // TILE_M must equal the KERNEL's GRIM_IQ1S_TILE_M (16), not an
+        // independently chosen number: the kernel derives m0 from
+        // blockIdx.y * TILE_M and assigns row = tid / TILE_N, so a launcher
+        // that advances grid.y by 64 while the kernel advances 16 covers only
+        // a quarter of the rows it thinks it covers (m=128 wrote rows 0..79 and
+        // silently left 80..127 zero) and computes 4x redundant rows. Measured
+        // 2026-12-13 (quest Q5). Block = TILE_M * TILE_N = 256 threads.
+        const TILE_M: usize = 16;
         const TILE_N: usize = 16;
         let mut aptr = a
             .device_ptr
@@ -1172,6 +1179,63 @@ self.launch_fused_deq_gemm_simple(
             m,
             n,
             k,
+        )
+    }
+
+    /// Prototype N-split IQ1_S backward (quest Q7): `split` in {1,2,4,8}
+    /// selects `grim_fused_dequant_backward_gemm_iq1s_split{split}` with
+    /// grid.z = split. dX must be zeroed before a split > 1 launch (the
+    /// chunks accumulate with atomicAdd); split = 1 is a plain store.
+    #[cfg(test)]
+    pub(crate) fn launch_fused_dequant_backward_gemm_iq1s_split_for_ab(
+        &self,
+        split: usize,
+        dy: &RocmStorage,
+        b: &RocmStorage,
+        dx: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let name = match split {
+            1 => "grim_fused_dequant_backward_gemm_iq1s_split1",
+            2 => "grim_fused_dequant_backward_gemm_iq1s_split2",
+            4 => "grim_fused_dequant_backward_gemm_iq1s_split4",
+            8 => "grim_fused_dequant_backward_gemm_iq1s_split8",
+            other => {
+                return Err(crate::Error::Backend(format!(
+                    "iq1s bwd split: split={other} not in {{1,2,4,8}}"
+                )))
+            }
+        };
+        let mut dyp = dy
+            .device_ptr
+            .ok_or_else(|| crate::Error::Backend("iq1s bwd split: dy has no ptr".into()))?;
+        let mut bp = b
+            .device_ptr
+            .ok_or_else(|| crate::Error::Backend("iq1s bwd split: b has no ptr".into()))?;
+        let mut dxp = dx
+            .device_ptr
+            .ok_or_else(|| crate::Error::Backend("iq1s bwd split: dx has no ptr".into()))?;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        const BLOCK: usize = 256;
+        let total = (m as u64) * (k as u64);
+        let grid = HipDim3::new(total.div_ceil(BLOCK as u64) as u32, 1, split as u32);
+        let block = HipDim3::new(BLOCK as u32, 1, 1);
+        self.launch_compute_kernel(
+            name,
+            grid,
+            block,
+            &mut [
+                arg(&mut dyp),
+                arg(&mut bp),
+                arg(&mut dxp),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
         )
     }
 

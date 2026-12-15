@@ -1841,7 +1841,12 @@ impl QuantOps for RocmDevice {
                     let dot4_max_m: usize = std::env::var("GRIM_PREFILL_DOT4_M_MAX")
                         .ok()
                         .and_then(|v| v.parse().ok())
-                        .unwrap_or(64);
+                        // Measured 2026-12-13 (gfx1201, N=16384 K=4096, quest Q4):
+                        // the dot4 GEMV only wins for m <= 4. dot4 vs WMMA TF/s:
+                        // m=1 2.34 vs 0.55, m=2 2.88 vs 1.36, m=4 3.08 vs 2.68,
+                        // m=8 3.07 vs 5.17, m=64 3.08 vs 41.1, m=256 40.7 vs 40.9.
+                        // The old default of 64 kept m=8..64 on a 13x slower kernel.
+                        .unwrap_or(4);
                     // Q8_0 codes are SIGNED (-128..127). `grim_sdot4` now emits
                     // the dot with BOTH packed operands sign-extended (the
                     // RDNA3/4 fallback used to read B as unsigned, which made

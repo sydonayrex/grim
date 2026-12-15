@@ -925,7 +925,7 @@ fn prefill_selected_kernel_bench() {
         let (w_box, w_bytes) = upload_weight_dt(&dev, &dt, n, k);
         let w = as_rocm(w_box.as_ref());
         let qf = QuantFormat::try_from(&dt.storage).unwrap_or(QuantFormat::Q8_0);
-        for m in [8usize, 64, 256] {
+        for m in [1usize, 2, 4, 8, 64, 256] {
             let a_box = upload_act(&dev, m, k);
             let a = a_box.as_ref();
             let shape = Shape::new(vec![m, n]);
@@ -973,7 +973,7 @@ fn iq_ldstile_tile_bakeoff() {
         (
             KQuantScheme::IQ2S,
             "iq2s",
-            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x16", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm"][..],
+            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x16", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm", "_vec"][..],
         ),
         (
             KQuantScheme::IQ2XS,
@@ -988,7 +988,7 @@ fn iq_ldstile_tile_bakeoff() {
         (
             KQuantScheme::IQ3XXS,
             "iq3xxs",
-            &["", "_t128x16", "_t64x32", "_t128x32", "_t64x64", "_t96x16", "_t96x32", "_t96x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm"][..],
+            &["", "_t128x16", "_t64x32", "_t128x32", "_t64x64", "_t96x16", "_t96x32", "_t96x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm", "_vec"][..],
         ),
     ] {
         let (w_box, w_bytes) = upload_weight(&dev, scheme, n, k);
@@ -1091,4 +1091,296 @@ fn iq_ldstile_profile_probe() {
         .expect("profile probe launch");
     }
     dev.synchronize();
+}
+
+/// Raw byte buffer as a U32-native storage (the dtype only drives the size).
+fn alloc_raw(dev: &RocmDevice, bytes: usize) -> Box<dyn BackendStorage> {
+    MemoryOps::alloc_storage(
+        dev,
+        &Shape::new(vec![bytes.div_ceil(4)]),
+        DType {
+            arith: ArithType::U32,
+            storage: Storage::Native,
+        },
+    )
+    .expect("iq bench: raw alloc")
+}
+
+/// u4-lane mid-M bake-off (quest Q9): the W4A4 GEMV (r1 = shipped v1, r2 =
+/// multi-row) at M=1..64, where production never selects u4 lanes today (it is
+/// only chosen for m<=4, and gfx12 m<=8 bypasses it), against the dot4 decode
+/// kernels at the same shape. Weights go through the real WhiteCrow requant
+/// (`u4_lane_weights`), activations through `grim_quantize_u4_group128` /
+/// `grim_quantize_q8_1`, so this is the production data path at every M.
+#[test]
+fn u4_lane_mid_m_bench() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let n_groups = k / 128;
+    for (scheme, label) in [
+        (KQuantScheme::Q4K, "q4k"),
+        (KQuantScheme::Q5K, "q5k"),
+        (KQuantScheme::Q6K, "q6k"),
+    ] {
+        let (w_box, w_bytes) = upload_weight(&dev, scheme, n, k);
+        let w = as_rocm(w_box.as_ref());
+        // The one-time weight permutation (requant to the u4-lane operand
+        // layout) is the cost side of quest Q10: time the cache-miss call.
+        let t0 = std::time::Instant::now();
+        let wc = dev.u4_lane_weights(w, n, k, scheme).expect("u4 weights");
+        let convert_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!("[iq1-bench] {label}_u4_convert {convert_ms:.3} ms (one-time per tensor)");
+        let wq = as_rocm(wc.qweight.as_ref());
+        let ws = as_rocm(wc.scales.as_ref());
+        let wz = as_rocm(wc.zeros.as_ref());
+        for m in [1usize, 2, 4, 8, 16, 32, 64] {
+            let a_box = upload_act(&dev, m, k);
+            let a = as_rocm(a_box.as_ref());
+            let codes_box = alloc_raw(&dev, m * n_groups * 16 * 4);
+            let codes = as_rocm(codes_box.as_ref());
+            let asc_box = alloc_raw(&dev, m * n_groups * 4);
+            let asc = as_rocm(asc_box.as_ref());
+            let asum_box = alloc_raw(&dev, m * n_groups * 4);
+            let asum = as_rocm(asum_box.as_ref());
+            dev.launch_quantize_u4_group128(a, codes, asc, asum, m, k)
+                .expect("u4 act quant");
+            let o_box = alloc_out(&dev, m, n);
+            let o = as_rocm(o_box.as_ref());
+            time_cell(&dev, &format!("{label}_u4_r1"), m, n, k, w_bytes, || {
+                dev.launch_dot8_w4a4_gemv_v1_for_ab(codes, asc, asum, wq, ws, wz, o, m, n, k)
+                    .expect("u4 r1");
+            });
+            for rows in [2usize, 4, 8] {
+                time_cell(&dev, &format!("{label}_u4_r{rows}"), m, n, k, w_bytes, || {
+                    dev.launch_dot8_w4a4_gemv_rows_proto_for_ab(
+                        rows, codes, asc, asum, wq, ws, wz, o, m, n, k,
+                    )
+                    .expect("u4 rows");
+                });
+            }
+            // The r4/r8 kernels must agree with the shipped r2 kernel.
+            if m == 8 {
+                let o2_box = alloc_out(&dev, m, n);
+                let o2 = as_rocm(o2_box.as_ref());
+                dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(
+                    codes, asc, asum, wq, ws, wz, o2, m, n, k,
+                )
+                .expect("u4 r2 ref");
+                dev.synchronize();
+                let ref_v = o2.to_cpu_vec_f32().expect("r2 readback");
+                for rows in [4usize, 8] {
+                    dev.launch_dot8_w4a4_gemv_rows_proto_for_ab(
+                        rows, codes, asc, asum, wq, ws, wz, o, m, n, k,
+                    )
+                    .expect("u4 rows parity");
+                    dev.synchronize();
+                    let v = o.to_cpu_vec_f32().expect("rows readback");
+                    let mut worst = 0.0f32;
+                    let mut scale = 1e-30f32;
+                    for (x, y) in ref_v.iter().zip(v.iter()) {
+                        worst = worst.max((x - y).abs());
+                        scale = scale.max(x.abs());
+                    }
+                    eprintln!(
+                        "[iq1-bench] {label}_u4_r{rows} parity vs r2 maxabs {worst:.3e} maxrel {:.3e}",
+                        worst / scale
+                    );
+                }
+            }
+            let q81_box = alloc_raw(&dev, (k / 32) * 36 * m);
+            let q81 = as_rocm(q81_box.as_ref());
+            dev.launch_quantize_q8_1(a, q81, m, k).expect("q81");
+            dev.synchronize();
+            time_cell(&dev, &format!("{label}_dot4"), m, n, k, w_bytes, || {
+                let r = match scheme {
+                    KQuantScheme::Q4K => dev.launch_dot4_q4k_q81_gemv_for_ab(q81, w, o, m, n, k),
+                    KQuantScheme::Q5K => dev.launch_dot4_q5k_q81_gemv_for_ab(q81, w, o, m, n, k),
+                    KQuantScheme::Q6K => dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k),
+                    _ => unreachable!(),
+                };
+                r.expect("dot4");
+            });
+        }
+    }
+}
+
+/// hv row-sharing port (quest Q11): IQ4_NL hv2/hv4/hv8 against the existing
+/// rows_r2 kernel, with an output parity check at M=8.
+#[test]
+fn rows_hv_port_bench() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let (w_box, w_bytes) = upload_weight(&dev, KQuantScheme::IQ4NL, n, k);
+    let w = as_rocm(w_box.as_ref());
+    for m in [2usize, 4, 8] {
+        let a_box = upload_act(&dev, m, k);
+        let a = as_rocm(a_box.as_ref());
+        let q81_box = alloc_raw(&dev, (k / 32) * 36 * m);
+        let q81 = as_rocm(q81_box.as_ref());
+        dev.launch_quantize_q8_1(a, q81, m, k).expect("q81");
+        dev.synchronize();
+        let o_box = alloc_out(&dev, m, n);
+        let o = as_rocm(o_box.as_ref());
+        time_cell(&dev, "iq4nl_rows_r2", m, n, k, w_bytes, || {
+            dev.launch_dot4_iq4nl_q81_gemv_rows_r2_for_ab(q81, w, o, m, n, k)
+                .expect("iq4nl rows_r2");
+        });
+        for rows in [2usize, 4, 8] {
+            time_cell(&dev, &format!("iq4nl_hv{rows}"), m, n, k, w_bytes, || {
+                dev.launch_dot4_iq4nl_q81_gemv_rows_hv_proto_for_ab(rows, q81, w, o, m, n, k)
+                    .expect("iq4nl hv");
+            });
+        }
+        if m == 8 {
+            let o2_box = alloc_out(&dev, m, n);
+            let o2 = as_rocm(o2_box.as_ref());
+            dev.launch_dot4_iq4nl_q81_gemv_rows_r2_for_ab(q81, w, o2, m, n, k)
+                .expect("ref");
+            dev.synchronize();
+            let rv = o2.to_cpu_vec_f32().expect("ref readback");
+            for rows in [2usize, 4, 8] {
+                dev.launch_dot4_iq4nl_q81_gemv_rows_hv_proto_for_ab(rows, q81, w, o, m, n, k)
+                    .expect("hv");
+                dev.synchronize();
+                let v = o.to_cpu_vec_f32().expect("hv readback");
+                let mut worst = 0.0f32;
+                let mut scale = 1e-30f32;
+                for (x, y) in rv.iter().zip(v.iter()) {
+                    worst = worst.max((x - y).abs());
+                    scale = scale.max(x.abs());
+                }
+                eprintln!(
+                    "[iq1-bench] iq4nl_hv{rows} parity vs rows_r2 maxabs {worst:.3e} maxrel {:.3e}",
+                    worst / scale
+                );
+            }
+        }
+    }
+}
+
+/// hv row-sharing port for Q4_K (quest Q11): hv2/hv4/hv8 against the shipped
+/// rows_r4 kernel, parity-checked at M=8. Q4_K's sub-blocks carry a 6-bit
+/// scale AND min, so the kernel also applies the additive-min term.
+#[test]
+fn rows_hv_q4k_bench() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let (w_box, w_bytes) = upload_weight(&dev, KQuantScheme::Q4K, n, k);
+    let w = as_rocm(w_box.as_ref());
+    for m in [2usize, 4, 8] {
+        let a_box = upload_act(&dev, m, k);
+        let a = as_rocm(a_box.as_ref());
+        let q81_box = alloc_raw(&dev, (k / 32) * 36 * m);
+        let q81 = as_rocm(q81_box.as_ref());
+        dev.launch_quantize_q8_1(a, q81, m, k).expect("q81");
+        dev.synchronize();
+        let o_box = alloc_out(&dev, m, n);
+        let o = as_rocm(o_box.as_ref());
+        time_cell(&dev, "q4k_rows_r4", m, n, k, w_bytes, || {
+            dev.launch_dot4_q4k_q81_gemv_rows_r4_for_ab(q81, w, o, m, n, k)
+                .expect("q4k rows_r4");
+        });
+        for rows in [2usize, 4, 8] {
+            time_cell(&dev, &format!("q4k_hv{rows}"), m, n, k, w_bytes, || {
+                dev.launch_dot4_q4k_q81_gemv_rows_hv_proto_for_ab(rows, q81, w, o, m, n, k)
+                    .expect("q4k hv");
+            });
+        }
+        if m == 8 {
+            let o2_box = alloc_out(&dev, m, n);
+            let o2 = as_rocm(o2_box.as_ref());
+            dev.launch_dot4_q4k_q81_gemv_rows_r4_for_ab(q81, w, o2, m, n, k)
+                .expect("ref");
+            dev.synchronize();
+            let rv = o2.to_cpu_vec_f32().expect("ref readback");
+            for rows in [2usize, 4, 8] {
+                dev.launch_dot4_q4k_q81_gemv_rows_hv_proto_for_ab(rows, q81, w, o, m, n, k)
+                    .expect("hv");
+                dev.synchronize();
+                let v = o.to_cpu_vec_f32().expect("hv readback");
+                let mut worst = 0.0f32;
+                let mut scale = 1e-30f32;
+                for (x, y) in rv.iter().zip(v.iter()) {
+                    worst = worst.max((x - y).abs());
+                    scale = scale.max(x.abs());
+                }
+                eprintln!(
+                    "[iq1-bench] q4k_hv{rows} parity vs rows_r4 maxabs {worst:.3e} maxrel {:.3e}",
+                    worst / scale
+                );
+            }
+        }
+    }
+}
+
+/// Q2_K prefill A/B (quest Q3): the production route declines from 7.05 to
+/// 5.47 TF/s between M=64 and 256; the group-hoisted kernel is measured here
+/// at the same shapes so the routing can be decided on evidence.
+#[test]
+fn q2k_prefill_ab() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let (w_box, w_bytes) = upload_weight(&dev, KQuantScheme::Q2K, n, k);
+    let w = as_rocm(w_box.as_ref());
+    for m in [64usize, 128, 256] {
+        let a_box = upload_act(&dev, m, k);
+        let a = as_rocm(a_box.as_ref());
+        let o_box = alloc_out(&dev, m, n);
+        let o = as_rocm(o_box.as_ref());
+        time_cell(&dev, "q2k_grouped", m, n, k, w_bytes, || {
+            dev.launch_fused_dequant_gemm_q2k_grouped_for_ab(a, w, o, m, n, k)
+                .expect("q2k grouped");
+        });
+    }
+}
+
+/// IQ1_S backward N-split bakeoff (quest Q7): the shipped backward kernel is
+/// flat in M (latency-bound), so the N reduction is split across blockIdx.z.
+/// dX is allocated zeroed per cell; split>1 accumulates with atomics (later
+/// timed launches accumulate into the same buffer, which does not change cost).
+#[test]
+fn iq1_backward_split_bench() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (4096usize, 4096usize);
+    let (w_box, w_bytes) = upload_weight(&dev, KQuantScheme::IQ1S, n, k);
+    let w = as_rocm(w_box.as_ref());
+    for m in [1usize, 2, 4, 8, 16, 32] {
+        let dy_box = upload_act(&dev, m, n);
+        let dy = as_rocm(dy_box.as_ref());
+        // split1 (plain store) vs split8 (atomics), fresh zeroed dX each.
+        let c1_box = alloc_out(&dev, m, k);
+        let c1 = as_rocm(c1_box.as_ref());
+        dev.launch_fused_dequant_backward_gemm_iq1s_split_for_ab(1, dy, w, c1, m, n, k)
+            .expect("split1");
+        let c8_box = alloc_out(&dev, m, k);
+        let c8 = as_rocm(c8_box.as_ref());
+        dev.launch_fused_dequant_backward_gemm_iq1s_split_for_ab(8, dy, w, c8, m, n, k)
+            .expect("split8");
+        dev.synchronize();
+        let v1 = c1.to_cpu_vec_f32().expect("split1 readback");
+        let v8 = c8.to_cpu_vec_f32().expect("split8 readback");
+        let mut worst = 0.0f32;
+        let mut scale = 1e-30f32;
+        for (x, y) in v1.iter().zip(v8.iter()) {
+            worst = worst.max((x - y).abs());
+            scale = scale.max(x.abs());
+        }
+        eprintln!(
+            "[iq1-bench] iq1s_bwd_split8 parity vs split1 maxabs {worst:.3e} maxrel {:.3e}",
+            worst / scale
+        );
+        for split in [1usize, 2, 4, 8] {
+            let o_box = alloc_out(&dev, m, k);
+            let o = as_rocm(o_box.as_ref());
+            time_cell(&dev, &format!("iq1s_bwd_split{split}"), m, n, k, w_bytes, || {
+                dev.launch_fused_dequant_backward_gemm_iq1s_split_for_ab(split, dy, w, o, m, n, k)
+                    .expect("bwd split");
+            });
+        }
+    }
 }
