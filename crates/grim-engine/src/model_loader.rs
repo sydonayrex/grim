@@ -2066,6 +2066,9 @@ fn load_model_from_config(
             let n_layers = qwen38_cfg.num_layers;
             let mut m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
             maybe_attach_qwen38_flash_next_loop_adapter(&mut m)?;
+            if grim_models_transformer::native_mtp::flash_mtp_enabled() {
+                return maybe_wrap_qwen4_mtp(m, &ws, tp);
+            }
             if grim_nn::mtp_hc_enabled() {
                 let mtp_ws = ws.scoped("mtp");
                 let blk_ws = ws.scoped("blk").scoped(&n_layers.to_string());
