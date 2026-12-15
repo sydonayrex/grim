@@ -10,29 +10,36 @@ use grim_core::session::SessionT;
 use grim_nn::{Linear, RmsNorm, Rope, TensorParallelConfig, WeightSource};
 use grim_tensor::{ArithType, Device, Shape, Tensor, YaRNParams};
 
-/// Returns `true` when `GRIM_FLASH_LAST_ROW_LMHEAD` is truthy (`1` or `true`),
+fn env_default_on(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true)
+}
+
+/// Returns `true` unless `GRIM_FLASH_LAST_ROW_LMHEAD` is explicitly disabled (`0`/`false`/`off`/`no`),
 /// slicing prefill `[seq_len, hidden]` to the last row before the LM head unless
 /// full logits are requested via `SessionT::full_output_logits()`.
 pub fn flash_last_row_lmhead_enabled() -> bool {
-    std::env::var("GRIM_FLASH_LAST_ROW_LMHEAD")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    env_default_on("GRIM_FLASH_LAST_ROW_LMHEAD")
 }
 
-/// Returns `true` when `GRIM_QWEN4_DEVICE_ARGMAX` is truthy (`1` or `true`),
+/// Returns `true` unless `GRIM_QWEN4_DEVICE_ARGMAX` is explicitly disabled (`0`/`false`/`off`/`no`),
 /// running greedy argmax on ROCm via `gpu_argmax_into_dev` with a 4-byte D2H.
 pub fn qwen4_device_argmax_enabled() -> bool {
-    std::env::var("GRIM_QWEN4_DEVICE_ARGMAX")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    env_default_on("GRIM_QWEN4_DEVICE_ARGMAX")
+}
+
+/// Returns `true` unless `GRIM_QWEN4_FUSED_MOE` is explicitly disabled (`0`/`false`/`off`/`no`),
+/// dispatching all 40/40 MoE layers via zero-D2H grouped `dot4` kernels on ROCm.
+pub fn qwen4_fused_moe_enabled() -> bool {
+    env_default_on("GRIM_QWEN4_FUSED_MOE")
+}
+
+/// Returns `true` unless `GRIM_QWEN4_DECODE_GRAPH` is explicitly disabled (`0`/`false`/`off`/`no`),
+/// capturing contiguous GDN+QSA+MoE spans and the LM-head tail into HIP decode graphs.
+pub fn qwen4_decode_graph_enabled() -> bool {
+    env_default_on("GRIM_QWEN4_DECODE_GRAPH")
 }
 
 /// Runs ROCm device argmax over the last row of `logits` (`[seq_len, vocab]` or `[vocab]`)
@@ -1626,10 +1633,7 @@ impl Qwen38MoeBlock {
         })?;
 
         if x.device() != &Device::Cpu && seq_len == 1 {
-            if matches!(
-                std::env::var("GRIM_QWEN4_FUSED_MOE").as_deref(),
-                Ok("1" | "true" | "on")
-            ) {
+            if qwen4_fused_moe_enabled() {
                 if let Some(fused) = self.fused_kq.as_ref() {
                     if x.device().ordinal() == Some(fused.ordinal) {
                         let routed_out = crate::qwen4exp_moe_device::route_and_dispatch_fused_kq_native(
@@ -5414,14 +5418,8 @@ impl Qwen38FlashNext {
             let vram_trace = std::env::var_os("GRIM_VRAM_LAYER_TRACE").is_some();
             let use_block_graph = seq_len == 1
                 && wide_stream
-                && matches!(
-                    std::env::var("GRIM_QWEN4_DECODE_GRAPH").as_deref(),
-                    Ok("1" | "true" | "on")
-                )
-                && matches!(
-                    std::env::var("GRIM_QWEN4_FUSED_MOE").as_deref(),
-                    Ok("1" | "true" | "on")
-                );
+                && qwen4_decode_graph_enabled()
+                && qwen4_fused_moe_enabled();
             let is_graphable_layer = |idx: usize, dev_kv_slice: &[Option<Qwen38DevKvArena>]| -> Option<usize> {
                 let layer = self.layers.get(idx)?;
                 if self.ple_layers.iter().any(|(pid, _)| *pid == idx) {
@@ -5630,23 +5628,17 @@ impl Qwen38FlashNext {
         }
         session.set_last_wide_hidden_state(h.clone());
         let use_tail_graph = seq_len == 1
-            && matches!(
-                std::env::var("GRIM_QWEN4_DECODE_GRAPH").as_deref(),
-                Ok("1" | "true" | "on")
-            )
-            && matches!(
-                std::env::var("GRIM_QWEN4_FUSED_MOE").as_deref(),
-                Ok("1" | "true" | "on")
-            );
+            && qwen4_decode_graph_enabled()
+            && qwen4_fused_moe_enabled();
         if use_tail_graph {
             if let Some(ord) = self.device.ordinal() {
                 if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
                     use std::collections::HashMap;
                     use std::sync::{Mutex, OnceLock};
-                    static TAIL_IO: OnceLock<Mutex<HashMap<usize, (Tensor, Tensor, Tensor)>>> =
+                    static TAIL_IO: OnceLock<Mutex<HashMap<usize, (Tensor, Tensor, Tensor, Tensor)>>> =
                         OnceLock::new();
                     let key = format!("qwen4_tail_dev{ord}");
-                    let (in_buf, norm_buf, out_buf) = {
+                    let (in_buf, norm_buf, out_buf, argmax_buf) = {
                         let mut map = TAIL_IO
                             .get_or_init(|| Mutex::new(HashMap::new()))
                             .lock()
@@ -5658,6 +5650,8 @@ impl Qwen38FlashNext {
                             let s_norm = rocm.zeros(&norm_shape, grim_tensor::DType::F32)?;
                             let out_shape = Shape::new(vec![1, self.cfg.vocab_size]);
                             let s_out = rocm.zeros(&out_shape, grim_tensor::DType::F32)?;
+                            let arg_shape = Shape::new(vec![1]);
+                            let s_arg = rocm.zeros(&arg_shape, grim_tensor::DType::F32)?;
                             map.insert(
                                 ord,
                                 (
@@ -5682,6 +5676,13 @@ impl Qwen38FlashNext {
                                         grim_tensor::dtype::QuantProvenance::default(),
                                         self.device.clone(),
                                     ),
+                                    Tensor::new(
+                                        std::sync::Arc::from(s_arg),
+                                        arg_shape,
+                                        grim_tensor::DType::F32,
+                                        grim_tensor::dtype::QuantProvenance::default(),
+                                        self.device.clone(),
+                                    ),
                                 ),
                             );
                         }
@@ -5691,8 +5692,9 @@ impl Qwen38FlashNext {
                     let in_r = in_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
                     let norm_r = norm_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
                     let out_r = out_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
-                    if let (Some(h_r), Some(in_r), Some(norm_r), Some(out_r)) =
-                        (h_r, in_r, norm_r, out_r)
+                    let arg_r = argmax_buf.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                    if let (Some(h_r), Some(in_r), Some(norm_r), Some(out_r), Some(arg_r)) =
+                        (h_r, in_r, norm_r, out_r, arg_r)
                     {
                         let in_bytes = h.shape().elem_count() * std::mem::size_of::<f32>();
                         let norm_bytes = self.cfg.hidden_size * std::mem::size_of::<f32>();
@@ -5711,6 +5713,9 @@ impl Qwen38FlashNext {
                                     if let Ok(lc) = self.output.forward(&nc) {
                                         if let Some(lc_r) = lc.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
                                             let _ = rocm.launch_memcpy_d2d(out_r, lc_r, 0, out_bytes);
+                                        }
+                                        if let (Some(op), Some(ap)) = (out_r.device_ptr_u64(), arg_r.device_ptr_u64()) {
+                                            let _ = rocm.gpu_argmax_into_dev(op, self.cfg.vocab_size, ap);
                                         }
                                     }
                                 }
@@ -5731,8 +5736,11 @@ impl Qwen38FlashNext {
                                 && qwen4_device_argmax_enabled()
                                 && !full_logits
                             {
-                                if let Ok(tok) = argmax_last_row_on_device(&out_buf) {
-                                    session.set_device_argmax(Some(tok));
+                                if let Ok(bytes) = arg_r.copy_to_host() {
+                                    if bytes.len() >= 4 {
+                                        let tok = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                                        session.set_device_argmax(Some(tok));
+                                    }
                                 }
                             }
                             return Ok(out_buf);
