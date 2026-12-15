@@ -575,80 +575,129 @@ pub fn route_and_dispatch_fused_kq_multi_row(
     let d_ptrs = fused.down_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
         .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_multi_row: down_ptrs not RocmStorage".into()))?;
 
-    // Static scratch buffers keyed by (ordinal, rows, k, hidden, inter) so M=2 HIP graph
-    // capture holds permanent device pointers (never freed/reused by the caching allocator).
+    // Static scratch buffers keyed by (ordinal, rows, k, hidden, inter) for rows <= 8
+    // so M=2..8 HIP graph capture holds permanent device pointers. Prefill (rows > 8)
+    // allocates transient buffers so large prefill scratch is freed immediately.
     struct MultiRowMoeScratch {
         all_tok: grim_backend_rocm::RocmStorage,
         all_exp: grim_backend_rocm::RocmStorage,
         all_w: grim_backend_rocm::RocmStorage,
         all_x_q81: grim_backend_rocm::RocmStorage,
-        row_x_q81: grim_backend_rocm::RocmStorage,
-        row_exp: grim_backend_rocm::RocmStorage,
-        row_w: grim_backend_rocm::RocmStorage,
         gate_r: grim_backend_rocm::RocmStorage,
         up_r: grim_backend_rocm::RocmStorage,
         act_q81_r: grim_backend_rocm::RocmStorage,
         part_r: grim_backend_rocm::RocmStorage,
-        row_out_r: grim_backend_rocm::RocmStorage,
     }
-    static MULTI_MOE_SCRATCH: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(usize, usize, usize, usize, usize), MultiRowMoeScratch>>,
-    > = std::sync::OnceLock::new();
+    let total_slots = rows * k;
     let x_q81_row_bytes = (fused.hidden / 32) * 36;
-    let mut smap = MULTI_MOE_SCRATCH
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let sc = match smap.entry((ordinal, rows, k, fused.hidden, fused.inter)) {
-        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-        std::collections::hash_map::Entry::Vacant(e) => e.insert(MultiRowMoeScratch {
-            all_tok: dev.alloc_f32_uninit(&Shape::new(vec![rows * k]))?,
-            all_exp: dev.alloc_f32_uninit(&Shape::new(vec![rows * k]))?,
-            all_w: dev.alloc_f32_uninit(&Shape::new(vec![rows * k]))?,
+    let alloc_scratch = || -> Result<MultiRowMoeScratch> {
+        Ok(MultiRowMoeScratch {
+            all_tok: dev.alloc_f32_uninit(&Shape::new(vec![total_slots]))?,
+            all_exp: dev.alloc_f32_uninit(&Shape::new(vec![total_slots]))?,
+            all_w: dev.alloc_f32_uninit(&Shape::new(vec![total_slots]))?,
             all_x_q81: dev.alloc_u8_uninit(rows * x_q81_row_bytes)?,
-            row_x_q81: dev.alloc_u8_uninit(x_q81_row_bytes)?,
-            row_exp: dev.alloc_f32_uninit(&Shape::new(vec![k]))?,
-            row_w: dev.alloc_f32_uninit(&Shape::new(vec![k]))?,
-            gate_r: dev.alloc_f32_uninit(&Shape::new(vec![k, fused.inter]))?,
-            up_r: dev.alloc_f32_uninit(&Shape::new(vec![k, fused.inter]))?,
-            act_q81_r: dev.alloc_u8_uninit(k * (fused.inter / 32) * 36)?,
-            part_r: dev.alloc_f32_uninit(&Shape::new(vec![k, fused.hidden]))?,
-            row_out_r: dev.alloc_f32_uninit(&Shape::new(vec![1, fused.hidden]))?,
-        }),
+            gate_r: dev.alloc_f32_uninit(&Shape::new(vec![total_slots, fused.inter]))?,
+            up_r: dev.alloc_f32_uninit(&Shape::new(vec![total_slots, fused.inter]))?,
+            act_q81_r: dev.alloc_u8_uninit(total_slots * (fused.inter / 32) * 36)?,
+            part_r: dev.alloc_f32_uninit(&Shape::new(vec![total_slots, fused.hidden]))?,
+        })
+    };
+    let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
+    let run_batched = |sc: &MultiRowMoeScratch| -> Result<()> {
+        dev.moe_route_topk_on_device(
+            rl_r,
+            None,
+            &sc.all_tok,
+            &sc.all_exp,
+            &sc.all_w,
+            rows,
+            num_experts,
+            k,
+            0,
+            norm_topk,
+        )?;
+        dev.launch_quantize_q8_1(x_r, &sc.all_x_q81, rows, fused.hidden)?;
+        if g_fmt == 0 {
+            dev.launch_dot4_moe_gate_up_grouped_batched(
+                g_fmt,
+                &sc.all_x_q81,
+                g_ptrs,
+                u_ptrs,
+                &sc.all_exp,
+                &sc.gate_r,
+                &sc.up_r,
+                rows,
+                k,
+                fused.inter,
+                fused.hidden,
+            )?;
+        } else {
+            dev.launch_dot4_moe_grouped_batched(
+                g_fmt,
+                &sc.all_x_q81,
+                g_ptrs,
+                &sc.all_exp,
+                &sc.gate_r,
+                rows,
+                k,
+                fused.inter,
+                fused.hidden,
+                true,
+            )?;
+            dev.launch_dot4_moe_grouped_batched(
+                g_fmt,
+                &sc.all_x_q81,
+                u_ptrs,
+                &sc.all_exp,
+                &sc.up_r,
+                rows,
+                k,
+                fused.inter,
+                fused.hidden,
+                true,
+            )?;
+        }
+        dev.launch_silu_mul_quantize_q8_1(&sc.gate_r, &sc.up_r, &sc.act_q81_r, total_slots, fused.inter)?;
+        dev.launch_dot4_moe_grouped_batched(
+            d_fmt,
+            &sc.act_q81_r,
+            d_ptrs,
+            &sc.all_exp,
+            &sc.part_r,
+            rows,
+            k,
+            fused.hidden,
+            fused.inter,
+            false,
+        )?;
+        dev.launch_dot4_moe_rows_reduce_w_batched(
+            &sc.part_r,
+            &sc.all_w,
+            &out_st,
+            rows,
+            fused.hidden,
+            k,
+            reduce_scale,
+        )?;
+        Ok(())
     };
 
-    dev.moe_route_topk_on_device(
-        rl_r,
-        None,
-        &sc.all_tok,
-        &sc.all_exp,
-        &sc.all_w,
-        rows,
-        num_experts,
-        k,
-        0,
-        norm_topk,
-    )?;
-    dev.launch_quantize_q8_1(x_r, &sc.all_x_q81, rows, fused.hidden)?;
-
-    let hid_bytes = fused.hidden * std::mem::size_of::<f32>();
-    let k_bytes = k * std::mem::size_of::<u32>();
-    let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
-
-    for r in 0..rows {
-        dev.launch_memcpy_d2d_offset(&sc.row_x_q81, 0, &sc.all_x_q81, r * x_q81_row_bytes, x_q81_row_bytes)?;
-        dev.launch_memcpy_d2d_offset(&sc.row_exp, 0, &sc.all_exp, r * k_bytes, k_bytes)?;
-        dev.launch_memcpy_d2d_offset(&sc.row_w, 0, &sc.all_w, r * k_bytes, k_bytes)?;
-        if g_fmt == 0 {
-            dev.launch_dot4_moe_gate_up_grouped(g_fmt, &sc.row_x_q81, g_ptrs, u_ptrs, &sc.row_exp, &sc.gate_r, &sc.up_r, k, fused.inter, fused.hidden)?;
-        } else {
-            dev.launch_dot4_moe_grouped(g_fmt, &sc.row_x_q81, g_ptrs, &sc.row_exp, &sc.gate_r, k, fused.inter, fused.hidden, true)?;
-            dev.launch_dot4_moe_grouped(g_fmt, &sc.row_x_q81, u_ptrs, &sc.row_exp, &sc.up_r, k, fused.inter, fused.hidden, true)?;
-        }
-        dev.launch_silu_mul_quantize_q8_1(&sc.gate_r, &sc.up_r, &sc.act_q81_r, k, fused.inter)?;
-        dev.launch_dot4_moe_grouped(d_fmt, &sc.act_q81_r, d_ptrs, &sc.row_exp, &sc.part_r, k, fused.hidden, fused.inter, false)?;
-        dev.launch_dot4_moe_rows_reduce_w(&sc.part_r, &sc.row_w, &sc.row_out_r, fused.hidden, k, reduce_scale)?;
-        dev.launch_memcpy_d2d(&out_st, &sc.row_out_r, r * hid_bytes, hid_bytes)?;
+    if rows <= 8 {
+        static MULTI_MOE_SCRATCH: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<(usize, usize, usize, usize, usize), MultiRowMoeScratch>>,
+        > = std::sync::OnceLock::new();
+        let mut smap = MULTI_MOE_SCRATCH
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sc = match smap.entry((ordinal, rows, k, fused.hidden, fused.inter)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(alloc_scratch()?),
+        };
+        run_batched(sc)?;
+    } else {
+        let sc = alloc_scratch()?;
+        run_batched(&sc)?;
     }
     Ok(Tensor::new(
         std::sync::Arc::new(out_st),

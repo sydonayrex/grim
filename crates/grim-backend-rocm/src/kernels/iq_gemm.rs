@@ -3039,7 +3039,10 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         const int blocks_per_row = K / 256;
         const unsigned char* row_b_ptr = B_iq1m + (unsigned long long)col * (blocks_per_row * 56);
         const unsigned long long a_row_bytes = (unsigned long long)(K / 32) * 36;
-        const unsigned char* a_row = A_q81 + (shared_a ? 0ULL : (unsigned long long)k_idx * a_row_bytes);
+        const unsigned long long a_idx = (shared_a > 1)
+            ? ((unsigned long long)k_idx / (unsigned long long)shared_a)
+            : (shared_a ? 0ULL : (unsigned long long)k_idx);
+        const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
         float acc = 0.0f;
         for (int sb_idx = lane; sb_idx < blocks_per_row; sb_idx += 8) {
             const unsigned char* blk = row_b_ptr + sb_idx * 56;
