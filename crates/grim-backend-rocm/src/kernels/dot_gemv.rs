@@ -23,6 +23,37 @@ __device__ __forceinline__ int grim_sdot4(int a, int b, int c) {
 #endif
 }
 
+// Wave32 sum, xor butterfly over lanes 16, 8, 4, 2, 1.
+__device__ __forceinline__ float grim_wave_sum_shfl(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
+    return v;
+}
+
+// The same butterfly without the LDS crossbar: on gfx12 __shfl_xor lowers to
+// ds_bpermute, while permlanex16 (the xor-16 step, swaps the 16-lane halves)
+// and DPP row_xmask adds execute in the VALU. The lane pairing is identical at
+// every step, so the result must be BITWISE equal to grim_wave_sum_shfl - that
+// equality is the parity gate, not an assumption. Wave32 only (row_xor works
+// within 16-lane rows); other targets keep the shfl tree.
+#define GRIM_DPP_XOR(v, MASK) \
+    (v += __uint_as_float((unsigned int)__builtin_amdgcn_update_dpp( \
+         0, (int)__float_as_uint(v), (MASK), 0xf, 0xf, true)))
+__device__ __forceinline__ float grim_wave_sum_dpp(float v) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int vi = (int)__float_as_uint(v);
+    v += __uint_as_float((unsigned int)__builtin_amdgcn_permlanex16(
+        vi, vi, 0x76543210u, 0xFEDCBA98u, false, false));
+    GRIM_DPP_XOR(v, 0x168);  // xor 8
+    GRIM_DPP_XOR(v, 0x164);  // xor 4
+    GRIM_DPP_XOR(v, 0x162);  // xor 2
+    GRIM_DPP_XOR(v, 0x161);  // xor 1
+    return v;
+#else
+    return grim_wave_sum_shfl(v);
+#endif
+}
+
 #define GRIM_Q8_1_BLOCK_SIZE 32
 #define GRIM_Q8_1_BYTES      36
 #define GRIM_Q8_0_BLOCK_SIZE 32
@@ -15082,7 +15113,7 @@ GRIM_ROWS_HV_KERNEL(grim_dot4_iq4xs_q81_gemv_rows_hv8, 8)
 // block (no per-sub 6-bit scale), and shares the IQ4 codebook helper. Lane
 // `sub` still owns one 32-weight block and `slot` strides 256-weight
 // super-blocks, so the A-side and reduction are identical to the IQ4_XS form.
-#define GRIM_ROWS_HV_IQ4NL_KERNEL(FNAME, R)                                    \
+#define GRIM_ROWS_HV_IQ4NL_KERNEL(FNAME, R, RED)                                    \
 extern "C" __global__ void __launch_bounds__(128)                               \
 FNAME(                                                                         \
     const unsigned char* __restrict__ A_q81,                                    \
@@ -15154,15 +15185,11 @@ FNAME(                                                                         \
             }                                                                  \
         }                                                                      \
     }                                                                          \
-    _Pragma("unroll")                                                          \
-    for (int r = 0; r < R; r++) {                                               \
-        _Pragma("unroll")                                                      \
-        for (int j = 0; j < 4; j++) {                                          \
-            _Pragma("unroll")                                                  \
-            for (int off = 16; off > 0; off >>= 1)                             \
-                facc[r][j] += __shfl_xor(facc[r][j], off);                     \
-        }                                                                      \
-    }                                                                          \
+    _Pragma("unroll") \
+    for (int r = 0; r < R; r++) { \
+        _Pragma("unroll") \
+        for (int j = 0; j < 4; j++) facc[r][j] = RED(facc[r][j]); \
+    } \
     if (lane == 0) {                                                           \
         _Pragma("unroll")                                                      \
         for (int r = 0; r < R; r++) {                                           \
@@ -15174,9 +15201,11 @@ FNAME(                                                                         \
         }                                                                      \
     }                                                                          \
 }
-GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv2, 2)
-GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv4, 4)
-GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv8, 8)
+GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv2, 2, grim_wave_sum_shfl)
+GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv4, 4, grim_wave_sum_shfl)
+GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv8, 8, grim_wave_sum_shfl)
+GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv4_dpp, 4, grim_wave_sum_dpp)
+GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv8_dpp, 8, grim_wave_sum_dpp)
 #undef GRIM_ROWS_HV_IQ4NL_KERNEL
 
 // Quest Q11 (2026-12-13): the hv row-sharing structure for Q4_K. Lane `sub`
@@ -19187,6 +19216,118 @@ extern "C" __global__ void __launch_bounds__(128) grim_q6k_head_proxy(
     }
 }
 
+// Q6_K head MONOTONE-BOUND pass (bakeoff T2, 2026-12-14). Reads only the 2-bit
+// high plane (82 of 210 bytes per super-block, the same bytes as the proxy) and
+// emits a GUARANTEED interval per (row, column) instead of a point estimate:
+//   w = sc*d_b*(16*qh2 + ql4 - 32), ql4 in [0,15]
+//   dot_h = sum (16*qh2 - 32)*a, sum_pos_a = sum max(a,0), sum_neg_a = sum min(a,0)
+//   block term interval = [sc*dot_h + 15*min(sc*sum_neg, sc*sum_pos),
+//                          sc*dot_h + 15*max(sc*sum_neg, sc*sum_pos)]
+// The exact dot lies inside [lower, upper] for every token, so a shortlist of
+// all tokens with upper >= (k-th best lower) has ZERO false negatives.
+// C is [M][N][2] as (lower, upper).
+extern "C" __global__ void __launch_bounds__(128) grim_q6k_head_bounds(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_q6k,
+    float* __restrict__ C,
+    int M, int N, int K, int mut)
+{
+    const int wave   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int col    = blockIdx.x * 4 + wave;
+    if (col >= N || M > 8) return;
+    // Mutation control (bakeoff gate only): mut=1 drops the lower bound's
+    // min term, mut=2 shrinks the upper bound's coefficient. Both must break
+    // the lower <= exact <= upper invariant.
+    const float q15 = (mut == 2) ? 14.0f : 15.0f;
+    const float mul_lo = (mut == 1) ? 0.0f : 1.0f;
+
+    const int n_sb   = K / 256;
+    const long long a_stride = (long long)(K / 32) * 36;
+    const unsigned char* b_col = B_q6k + (long long)col * n_sb * 210;
+
+    const int sb_g     = lane >> 3;
+    const int sb_idx   = lane & 7;
+    const int half     = sb_idx >> 2;
+    const int quad     = sb_idx & 3;
+    const int qh_shift = quad * 2;
+    const int sc_base  = half * 8 + quad * 2;
+
+    float lo[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float hi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int sb = sb_g; sb < n_sb; sb += 4) {
+        const unsigned char* b_sb = b_col + (long long)sb * 210;
+        const unsigned char* qh_p = b_sb + 128 + half * 32;
+        const signed char*   sc_p = (const signed char*)(b_sb + 192);
+        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 208));
+        const float sc0 = (float)sc_p[sc_base];
+        const float sc1 = (float)sc_p[sc_base + 1];
+
+        int q0[4], q1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned char* h0 = qh_p + i * 4;
+            const unsigned char* h1 = qh_p + 16 + i * 4;
+            unsigned int qh0 = (unsigned int)h0[0] | ((unsigned int)h0[1] << 8) | ((unsigned int)h0[2] << 16) | ((unsigned int)h0[3] << 24);
+            unsigned int qh1 = (unsigned int)h1[0] | ((unsigned int)h1[1] << 8) | ((unsigned int)h1[2] << 16) | ((unsigned int)h1[3] << 24);
+            unsigned int u0 = ((qh0 >> qh_shift) & 0x03030303u) << 4;
+            unsigned int u1 = ((qh1 >> qh_shift) & 0x03030303u) << 4;
+            q0[i] = (int)(((u0 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            q1[i] = (int)(((u1 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+
+        const long long blk_off = (long long)(sb * 8 + sb_idx) * 36;
+        for (int r = 0; r < M; ++r) {
+            const unsigned char* a_blk = A_q81 + (long long)r * a_stride + blk_off;
+            const float d_a = fp16_to_float_device(*(const unsigned short*)(a_blk + 0));
+            const uint4 a_lo = *(const uint4*)(a_blk + 4);
+            const uint4 a_hi = *(const uint4*)(a_blk + 20);
+            const int aw[8] = {(int)a_lo.x, (int)a_lo.y, (int)a_lo.z, (int)a_lo.w,
+                               (int)a_hi.x, (int)a_hi.y, (int)a_hi.z, (int)a_hi.w};
+            // The ql4 range applies per dot half: dot0 covers aw[0..4],
+            // dot1 covers aw[4..8], so each half needs its own sum.
+            int sum_pos0 = 0, sum_neg0 = 0, sum_pos1 = 0, sum_neg1 = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const signed char ab = (signed char)((aw[w] >> (8 * t)) & 0xFF);
+                    if (w < 4) { if (ab > 0) sum_pos0 += (int)ab; else sum_neg0 += (int)ab; }
+                    else       { if (ab > 0) sum_pos1 += (int)ab; else sum_neg1 += (int)ab; }
+                }
+            }
+            int dot0 = 0, dot1 = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dot0 = __builtin_amdgcn_sudot4(true, aw[i], true, q0[i], dot0, false);
+                dot1 = __builtin_amdgcn_sudot4(true, aw[i + 4], true, q1[i], dot1, false);
+            }
+            const float fbase = d_a * d_b;
+            const float c0 = sc0 * (float)dot0;
+            const float c1 = sc1 * (float)dot1;
+            const float l0 = mul_lo * q15 * fminf(sc0 * (float)sum_neg0, sc0 * (float)sum_pos0);
+            const float h0 = q15 * fmaxf(sc0 * (float)sum_neg0, sc0 * (float)sum_pos0);
+            const float l1 = mul_lo * q15 * fminf(sc1 * (float)sum_neg1, sc1 * (float)sum_pos1);
+            const float h1 = q15 * fmaxf(sc1 * (float)sum_neg1, sc1 * (float)sum_pos1);
+            lo[r] += fbase * (c0 + c1 + l0 + l1);
+            hi[r] += fbase * (c0 + c1 + h0 + h1);
+        }
+    }
+    for (int r = 0; r < M; ++r) {
+        float a = lo[r];
+        float b = hi[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_xor(a, off);
+            b += __shfl_xor(b, off);
+        }
+        if (lane == 0) {
+            C[((long long)r * N + col) * 2] = a;
+            C[((long long)r * N + col) * 2 + 1] = b;
+        }
+    }
+}
+
 // Exact rescoring of a candidate list (Path B/D stage 2). One warp per
 // (row, candidate): the lane mapping, the super-block split and the per-row
 // expression are exactly the m=1 kernel's, so a reranked value is BITWISE the
@@ -19420,7 +19561,8 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_grouped(
 
     const int n_sb = K / 256;
     const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 110;
     const unsigned char* b0 = B_iq3s + (long long)col_base * col_stride;
@@ -19520,8 +19662,10 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_gate_up(
 
     const int lane = threadIdx.x;
     const int col_base = blockIdx.x * 4;
-    const int row = blockIdx.y;
-    if (row >= top_k || col_base >= N) return;
+    const int tok_row = blockIdx.z;
+    const int k_slot = blockIdx.y;
+    if (k_slot >= top_k || col_base >= N) return;
+    const int row = tok_row * top_k + k_slot;
 
     const int exp = (int)router_experts[row];
     const unsigned char* Bg = (const unsigned char*)B_gate_ptrs[exp];
@@ -19531,6 +19675,8 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_gate_up(
     const int slot = lane >> 3;
 
     const int n_sb = K / 256;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const unsigned char* a_row = A_q81 + (long long)tok_row * a_row_bytes;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 110;
     const unsigned char* bg0 = Bg + (long long)col_base * col_stride;
@@ -19545,7 +19691,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_gate_up(
         float d_a = 0.0f;
         int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         if (sb_valid) {
-            const unsigned char* a_blk = A_q81 + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            const unsigned char* a_blk = a_row + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
             d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
             __builtin_memcpy(a4, a_blk + 4, 32);
         }
@@ -19628,7 +19774,8 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3xxs_q81_moe_groupe
 
     const int n_sb = K / 256;
     const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 98;
     const unsigned char* b0 = B_iq3xxs + (long long)col_base * col_stride;
@@ -19725,7 +19872,8 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2s_q81_moe_grouped(
 
     const int n_sb = K / 256;
     const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 82;
     const unsigned char* b0 = B_iq2s + (long long)col_base * col_stride;
@@ -19839,7 +19987,8 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2xs_q81_moe_grouped
 
     const int n_sb = K / 256;
     const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 74;
     const unsigned char* b0 = B_iq2xs + (long long)col_base * col_stride;
@@ -19943,7 +20092,8 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq2xxs_q81_moe_groupe
 
     const int n_sb = K / 256;
     const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     // RocmStorage repacks IQ2_XXS to 80-byte super-blocks at upload (2-byte f16 d @0, 14B pad, 64B qs @16).
     const long long col_stride = (long long)n_sb * 80;
@@ -20033,7 +20183,8 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q4k_q81_moe_ptrs(
     const int n_q81_blocks = K / GRIM_Q8_1_BLOCK_SIZE;
     const int n_q4k_superblocks = K / GRIM_Q4K_SUPERBLOCK_SIZE;
     const long long a_row_bytes = (long long)n_q81_blocks * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = shared_a ? A_q81 : (A_q81 + (long long)row * a_row_bytes);
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
 
     const unsigned char* b_col[4];
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
@@ -20114,6 +20265,9 @@ extern "C" __global__ void grim_dot4_moe_rows_reduce_w_f32(
 {
     const int h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= hidden) return;
+    const int tok = blockIdx.y;
+    const float* w_row = wts + (long long)tok * nrows;
+    const float* r_base = rows + (long long)tok * nrows * hidden;
     // Positive scale = renormalize top-k weights (`norm_topk_prob = true`);
     // negative scale = unnormalized (`-scale`).
     float inv;
@@ -20121,13 +20275,13 @@ extern "C" __global__ void grim_dot4_moe_rows_reduce_w_f32(
         inv = -scale;
     } else {
         float wsum = 0.0f;
-        for (int r = 0; r < nrows; ++r) wsum += wts[r];
+        for (int r = 0; r < nrows; ++r) wsum += w_row[r];
         inv = (wsum > 0.0f) ? (scale / wsum) : 0.0f;
     }
     float acc = 0.0f;
     for (int r = 0; r < nrows; ++r) {
-        acc += (wts[r] * inv) * rows[(long long)r * hidden + h];
+        acc += (w_row[r] * inv) * r_base[(long long)r * hidden + h];
     }
-    out[h] = acc;
+    out[(long long)tok * hidden + h] = acc;
 }
 "#;

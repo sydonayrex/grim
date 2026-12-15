@@ -3219,6 +3219,33 @@ impl RocmDevice {
         )
     }
 
+    /// Prototype DPP-reduction hv launcher (bakeoff T4): `rows` in {4,8}
+    /// selects `grim_dot4_iq4nl_q81_gemv_rows_hv{rows}_dpp`, the same kernel
+    /// with the wave sum done by permlanex16 + DPP instead of `__shfl_xor`.
+    pub fn launch_dot4_iq4nl_q81_gemv_rows_hv_dpp_proto_for_ab(
+        &self,
+        rows: usize,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let name = match rows {
+            4 => "grim_dot4_iq4nl_q81_gemv_rows_hv4_dpp",
+            8 => "grim_dot4_iq4nl_q81_gemv_rows_hv8_dpp",
+            other => {
+                return Err(Error::Backend(format!(
+                    "iq4nl hv dpp prototype: rows={other} not in {{4,8}}"
+                )))
+            }
+        };
+        self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
+            act_q81, b_storage, out_storage, m, n, k, rows, name,
+        )
+    }
+
     /// Prototype hv row-sharing launcher for Q4_K (quest Q11): `rows` in
     /// {2,4,8} selects `grim_dot4_q4k_q81_gemv_rows_hv{rows}`.
     pub fn launch_dot4_q4k_q81_gemv_rows_hv_proto_for_ab(
@@ -3928,6 +3955,34 @@ impl RocmDevice {
         k: usize,
         shared_a: bool,
     ) -> Result<*mut c_void> {
+        self.launch_dot4_moe_grouped_batched(
+            fmt,
+            act_q81,
+            b_ptrs,
+            router_experts,
+            out_storage,
+            1,
+            top_k,
+            n,
+            k,
+            shared_a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dot4_moe_grouped_batched(
+        &self,
+        fmt: i32,
+        act_q81: &RocmStorage,
+        b_ptrs: &RocmStorage,
+        router_experts: &RocmStorage,
+        out_storage: &RocmStorage,
+        rows: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+        shared_a: bool,
+    ) -> Result<*mut c_void> {
         let entry = match fmt {
             0 => "grim_dot4_iq3s_q81_moe_grouped",
             1 => "grim_dot4_q4k_q81_moe_ptrs",
@@ -3943,15 +3998,24 @@ impl RocmDevice {
             }
         };
         let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let total_slots = rows * top_k;
         let mut a = act_q81.device_ptr_checked()? as *mut c_void;
         let mut b = b_ptrs.device_ptr_checked()? as *mut c_void;
         let mut exp = router_experts.device_ptr_checked()? as *mut c_void;
         let mut c = out_storage.device_ptr_checked()? as *mut c_void;
-        let mut tk_i = top_k as i32;
+        let mut tk_i = total_slots as i32;
         let mut n_i = n as i32;
         let mut k_i = k as i32;
-        let mut sa_i = if shared_a { 1i32 } else { 0i32 };
-        let grid = HipDim3::new(n.div_ceil(4) as u32, top_k as u32, 1);
+        let mut sa_i = if shared_a {
+            if rows > 1 {
+                top_k as i32
+            } else {
+                1i32
+            }
+        } else {
+            0i32
+        };
+        let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
         let block = HipDim3::new(32, 1, 1);
         self.launch_compute_kernel(
             entry,
@@ -3971,6 +4035,7 @@ impl RocmDevice {
     }
 
     /// Fused gate + up grouped MoE decode GEMV (currently IQ3_S, `fmt == 0`).
+    #[allow(clippy::too_many_arguments)]
     pub fn launch_dot4_moe_gate_up_grouped(
         &self,
         fmt: i32,
@@ -3980,6 +4045,37 @@ impl RocmDevice {
         router_experts: &RocmStorage,
         out_gate: &RocmStorage,
         out_up: &RocmStorage,
+        top_k: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_moe_gate_up_grouped_batched(
+            fmt,
+            act_q81,
+            b_gate_ptrs,
+            b_up_ptrs,
+            router_experts,
+            out_gate,
+            out_up,
+            1,
+            top_k,
+            n,
+            k,
+        )
+    }
+
+    /// Batched fused gate + up grouped MoE GEMV (`grid.z = rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dot4_moe_gate_up_grouped_batched(
+        &self,
+        fmt: i32,
+        act_q81: &RocmStorage,
+        b_gate_ptrs: &RocmStorage,
+        b_up_ptrs: &RocmStorage,
+        router_experts: &RocmStorage,
+        out_gate: &RocmStorage,
+        out_up: &RocmStorage,
+        rows: usize,
         top_k: usize,
         n: usize,
         k: usize,
@@ -4002,7 +4098,7 @@ impl RocmDevice {
         let mut tk_i = top_k as i32;
         let mut n_i = n as i32;
         let mut k_i = k as i32;
-        let grid = HipDim3::new(n.div_ceil(4) as u32, top_k as u32, 1);
+        let grid = HipDim3::new(n.div_ceil(4) as u32, top_k as u32, rows as u32);
         let block = HipDim3::new(32, 1, 1);
         self.launch_compute_kernel(
             entry,
@@ -4032,6 +4128,20 @@ impl RocmDevice {
         top_k: usize,
         scale: f32,
     ) -> Result<*mut c_void> {
+        self.launch_dot4_moe_rows_reduce_w_batched(rows, weights, out, 1, hidden, top_k, scale)
+    }
+
+    /// Batched weighted reduction of `[batch_rows, top_k, hidden]` MoE expert outputs into `[batch_rows, hidden]`.
+    pub fn launch_dot4_moe_rows_reduce_w_batched(
+        &self,
+        rows: &RocmStorage,
+        weights: &RocmStorage,
+        out: &RocmStorage,
+        batch_rows: usize,
+        hidden: usize,
+        top_k: usize,
+        scale: f32,
+    ) -> Result<*mut c_void> {
         let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
         let mut r_p = rows.device_ptr_checked()? as *mut c_void;
         let mut w_p = weights.device_ptr_checked()? as *mut c_void;
@@ -4039,7 +4149,7 @@ impl RocmDevice {
         let mut h_i = hidden as i32;
         let mut nr_i = top_k as i32;
         let mut sc_f = scale;
-        let grid = HipDim3::new(hidden.div_ceil(256) as u32, 1, 1);
+        let grid = HipDim3::new(hidden.div_ceil(256) as u32, batch_rows as u32, 1);
         let block = HipDim3::new(256, 1, 1);
         self.launch_compute_kernel(
             "grim_dot4_moe_rows_reduce_w_f32",
@@ -5538,6 +5648,14 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        // m == 1 only: sub_v3 wins at m=1 (+16.3% gfx1201 / +18.7% gfx1200) but LOSES at
+        // m >= 2 (docs/benchmarks/2026-12-13-perf-transfers.md:19,57), so a verify or
+        // multi-row call must never reach it.
+        if m != 1 {
+            return Err(Error::Backend(format!(
+                "dot4_q4k_q81_gemv_sub_v3_prefetch is m==1-only, got m={m}"
+            )));
+        }
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_q4k_q81_gemv_sub_v3_prefetch: act_q81 has no device ptr".into())
         })?;
@@ -6661,6 +6779,47 @@ impl RocmDevice {
                 arg(&mut nn),
                 arg(&mut kk),
                 arg(&mut nc),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Q6_K head monotone-bound pass (bakeoff T2): writes (lower, upper) per
+    /// (row, column) into `out` ([M][N][2] f32). Same grid/block as the head
+    /// GEMV (4 columns per 128-thread block).
+    pub fn launch_q6k_head_bounds_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+        mut_ctl: usize,
+    ) -> Result<()> {
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("bounds: act_q81 has no ptr".into()))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("bounds: w has no ptr".into()))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("bounds: out has no ptr".into()))?;
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk, mut mc) = (m as i32, n as i32, k as i32, mut_ctl as i32);
+        self.launch_compute_kernel(
+            "grim_q6k_head_bounds",
+            HipDim3::new((n as u32).div_ceil(4), 1, 1),
+            HipDim3::new(128, 1, 1),
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+                arg(&mut mc),
             ],
         )?;
         Ok(())
