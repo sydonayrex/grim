@@ -325,22 +325,41 @@ pub fn gdn_sequence_on_device(
         ));
     }
 
-    let row_alpha_st = dev.alloc_f32_uninit(&Shape::new(vec![1, n_v_heads]))?;
-    let row_beta_st = dev.alloc_f32_uninit(&Shape::new(vec![1, n_v_heads]))?;
+    // Static scratch buffers for M=2..3 so captured M=2 HIP graphs hold permanent pointers.
+    struct GdnSeqScratch {
+        row_qkv: grim_backend_rocm::RocmStorage,
+        row_alpha: grim_backend_rocm::RocmStorage,
+        row_beta: grim_backend_rocm::RocmStorage,
+    }
+    static GDN_SEQ_SCRATCH: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, usize, usize), GdnSeqScratch>>,
+    > = std::sync::OnceLock::new();
+    let mut gmap = GDN_SEQ_SCRATCH
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let gsc = match gmap.entry((ordinal, conv_dim, n_v_heads)) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(GdnSeqScratch {
+            row_qkv: dev.alloc_f32_uninit(&Shape::new(vec![1, conv_dim]))?,
+            row_alpha: dev.alloc_f32_uninit(&Shape::new(vec![1, n_v_heads]))?,
+            row_beta: dev.alloc_f32_uninit(&Shape::new(vec![1, n_v_heads]))?,
+        }),
+    };
     let all_acc_st = dev.alloc_f32_uninit(&Shape::new(vec![seq_len, val_dim]))?;
 
     let ab_row_bytes = n_v_heads * std::mem::size_of::<f32>();
     let acc_row_bytes = val_dim * std::mem::size_of::<f32>();
 
     for t in 0..seq_len {
-        dev.launch_memcpy_d2d_offset(&row_qkv_st, 0, qkv_r, t * qkv_row_bytes, qkv_row_bytes)?;
-        dev.launch_memcpy_d2d_offset(&row_alpha_st, 0, alpha_r, t * ab_row_bytes, ab_row_bytes)?;
-        dev.launch_memcpy_d2d_offset(&row_beta_st, 0, beta_r, t * ab_row_bytes, ab_row_bytes)?;
-        dev.short_conv1d_causal_step_into(&row_qkv_st, conv_w_r, None, conv_state_r, conv_out_r)?;
+        dev.launch_memcpy_d2d_offset(&gsc.row_qkv, 0, qkv_r, t * qkv_row_bytes, qkv_row_bytes)?;
+        dev.launch_memcpy_d2d_offset(&gsc.row_alpha, 0, alpha_r, t * ab_row_bytes, ab_row_bytes)?;
+        dev.launch_memcpy_d2d_offset(&gsc.row_beta, 0, beta_r, t * ab_row_bytes, ab_row_bytes)?;
+        dev.short_conv1d_causal_step_into(&gsc.row_qkv, conv_w_r, None, conv_state_r, conv_out_r)?;
         dev.launch_kda_delta_rule_raw_into(
             conv_out_r,
-            &row_alpha_st,
-            &row_beta_st,
+            &gsc.row_alpha,
+            &gsc.row_beta,
             dt_r,
             a_r,
             ssm_state_r,
