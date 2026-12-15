@@ -3094,7 +3094,7 @@ impl Qwen38FlashNextBlock {
                 // Fast path for GPU decode when `kv_len <= indexer_top_k` (e.g. <= 2048):
                 // QSA selects all `0..kv_len` cells, so we skip host indexer D2H/H2D and
                 // gather entirely and run `qkv_attention` directly on `arena.k`/`arena.v`.
-                let qsa_direct_dense = seq_len == 1
+                let qsa_direct_dense = seq_len <= 8
                     && dev_arena_ok
                     && !force_host_fallback
                     && qsa_geom.as_ref().map(|g| kv_len <= g.top_k).unwrap_or(true);
@@ -3285,8 +3285,8 @@ impl Qwen38FlashNextBlock {
                                     *num_heads as u32,
                                     *num_kv_heads as u32,
                                     *head_dim as u32,
-                                    1,
-                                    1,
+                                    seq_len as u32,
+                                    seq_len as u32,
                                     1.0 / (*head_dim as f32).sqrt(),
                                 )
                                 .map_err(|e| grim_core::error::Error::Backend(format!("qsa k8v4 attn: {e}")))?;
@@ -3325,8 +3325,8 @@ impl Qwen38FlashNextBlock {
                                     *num_heads as u32,
                                     *num_kv_heads as u32,
                                     *head_dim as u32,
-                                    1,
-                                    1,
+                                    seq_len as u32,
+                                    seq_len as u32,
                                     1.0 / (*head_dim as f32).sqrt(),
                                     0,
                                     0.0,
@@ -5757,34 +5757,106 @@ impl Qwen38FlashNext {
                 && wide_stream
                 && qwen4_decode_graph_enabled()
                 && qwen4_fused_moe_enabled();
+            let graph_trace = std::env::var_os("GRIM_QWEN4_GRAPH_TRACE").is_some();
             let is_graphable_layer = |idx: usize, dev_kv_slice: &[Option<Qwen38DevKvArena>]| -> Option<usize> {
-                let layer = self.layers.get(idx)?;
-                if self.ple_layers.iter().any(|(pid, _)| *pid == idx) {
-                    return None;
+                let layer = match self.layers.get(idx) {
+                    Some(l) => l,
+                    None => {
+                        if graph_trace {
+                            eprintln!("[qwen4-graph] layer {idx}: no layer");
+                        }
+                        return None;
+                    }
+                };
+                if self.ple_layers.iter().any(|(pid, _)| *pid == idx) && graph_trace {
+                    eprintln!("[qwen4-graph] layer {idx}: PLE layer (captured as group start)");
                 }
                 match &layer.attn {
                     Qwen38Attention::Linear { .. } => {}
                     Qwen38Attention::Full { .. } => {
-                        let arena = dev_kv_slice.get(idx).and_then(|s| s.as_ref())?;
+                        let arena = match dev_kv_slice.get(idx).and_then(|s| s.as_ref()) {
+                            Some(a) => a,
+                            None => {
+                                if graph_trace {
+                                    eprintln!("[qwen4-graph] layer {idx}: full-attn no dev arena");
+                                }
+                                return None;
+                            }
+                        };
                         if arena.len + 1 >= self.cfg.indexer_top_k || arena.len + 1 >= arena.cap {
+                            if graph_trace {
+                                eprintln!(
+                                    "[qwen4-graph] layer {idx}: arena len {} cap {}",
+                                    arena.len, arena.cap
+                                );
+                            }
                             return None;
                         }
                     }
                 }
-                let fused = layer.moe_block.fused_kq.as_ref()?;
-                let ord = self.layer_devices.get(idx)?.ordinal()?;
+                let fused = match layer.moe_block.fused_kq.as_ref() {
+                    Some(f) => f,
+                    None => {
+                        if graph_trace {
+                            eprintln!("[qwen4-graph] layer {idx}: no fused_kq");
+                        }
+                        return None;
+                    }
+                };
+                let ord = match self.layer_devices.get(idx).and_then(|d| d.ordinal()) {
+                    Some(o) => o,
+                    None => {
+                        if graph_trace {
+                            eprintln!("[qwen4-graph] layer {idx}: no ordinal");
+                        }
+                        return None;
+                    }
+                };
                 if ord != fused.ordinal {
+                    if graph_trace {
+                        eprintln!(
+                            "[qwen4-graph] layer {idx}: ordinal {ord} != fused {}",
+                            fused.ordinal
+                        );
+                    }
                     return None;
                 }
                 Some(ord)
             };
             let mut i = 0usize;
             while i < self.layers.len() {
+                // Cross-device hop and PLE injection run BEFORE any capture attempt for
+                // this layer: the n-gram lookup/conv is host work that cannot be captured,
+                // so it runs eagerly and this layer's forward is captured around it. A
+                // captured group may START at a PLE layer but never SPANS one (see the
+                // group scan below), so no PLE injection is ever skipped inside a graph.
+                if let Some(target_dev) = self.layer_devices.get(i) {
+                    if h.device() != target_dev {
+                        h = grim_nn::modules::move_to_device(&h, target_dev)?;
+                    }
+                }
+                if wide_stream {
+                    if let Some((_, ple)) = self.ple_layers.iter().find(|(idx, _)| *idx == i) {
+                        if let Some(ngram_emb) = self.ngram_embeddings.as_ref() {
+                            let emb = ngram_emb.lookup(&ngram_hist, ids_u32.len())?;
+                            let ple_out = ple.forward_with_dev_state(
+                                &h,
+                                &emb,
+                                &mut gdn_state.ple_conv[i],
+                                gdn_state.ple_conv_dev.get_mut(i),
+                            )?;
+                            h = grim_nn::modules::add_on_device(&h, &ple_out)?;
+                        }
+                    }
+                }
                 // Attempt HIP Graph capture/replay for contiguous GDN+QSA+MoE layer groups on the same GPU.
                 if use_block_graph && gdn_state.decode_steps_seen >= 1 {
                     if let Some(ord) = is_graphable_layer(i, &gdn_state.dev_kv) {
                         let mut j = i + 1;
-                        while j < self.layers.len() && is_graphable_layer(j, &gdn_state.dev_kv) == Some(ord) {
+                        while j < self.layers.len()
+                            && !self.ple_layers.iter().any(|(pid, _)| *pid == j)
+                            && is_graphable_layer(j, &gdn_state.dev_kv) == Some(ord)
+                        {
                             j += 1;
                         }
                         if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
@@ -5892,32 +5964,11 @@ impl Qwen38FlashNext {
                     }
                 }
                 let layer = &self.layers[i];
-                if let Some(target_dev) = self.layer_devices.get(i) {
-                    if h.device() != target_dev {
-                        h = grim_nn::modules::move_to_device(&h, target_dev)?;
-                    }
-                }
                 if vram_trace {
                     #[cfg(target_os = "linux")]
                     {
                         let (f0, _) = grim_backend_rocm::vram_info(0);
                         eprintln!("[vram-layer] before layer {i:2}: rocm0_free={} MiB", f0 >> 20);
-                    }
-                }
-                // PLE injects n-gram features into the wide stream before this
-                // layer's attention (HF `Qwen4MoeTextDecoderLayer`).
-                if wide_stream {
-                    if let Some((_, ple)) = self.ple_layers.iter().find(|(idx, _)| *idx == i) {
-                        if let Some(ngram_emb) = self.ngram_embeddings.as_ref() {
-                            let emb = ngram_emb.lookup(&ngram_hist, ids_u32.len())?;
-                            let ple_out = ple.forward_with_dev_state(
-                                &h,
-                                &emb,
-                                &mut gdn_state.ple_conv[i],
-                                gdn_state.ple_conv_dev.get_mut(i),
-                            )?;
-                            h = grim_nn::modules::add_on_device(&h, &ple_out)?;
-                        }
                     }
                 }
                 let cache = gdn_state
