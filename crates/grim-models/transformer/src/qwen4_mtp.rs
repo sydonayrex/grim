@@ -33,7 +33,7 @@ pub struct Qwen4MtpHead {
     /// `nextn.hnorm` - pre-fusion RMSNorm over the whole flattened stream
     /// (vLLM `GemmRMSNorm(hidden_size * hc_count)`); the head mixer's norm is
     /// the grouped one.
-    pub hnorm: RmsNorm,
+    pub hnorm: GroupedRmsNorm,
     /// First half of `nextn.eh_proj` (input dim): embedding -> hidden.
     pub fc_embedding: Linear,
     /// Second half of `nextn.eh_proj`: each HC stream -> hidden.
@@ -60,7 +60,7 @@ impl Qwen4MtpHead {
         let nextn = mtp_ws.scoped("nextn");
 
         let enorm = RmsNorm::load(&nextn.scoped("enorm"), h, cfg.rms_norm_eps)?;
-        let hnorm = RmsNorm::load(&nextn.scoped("hnorm"), hc_dim, cfg.rms_norm_eps)?;
+        let hnorm = GroupedRmsNorm::load(&nextn.scoped("hnorm"), hc, h, cfg.rms_norm_eps)?;
 
         // eh_proj is quantized, and splitting the INPUT dimension cuts inside
         // a row, so it cannot stay packed: dequantize once (32 MB at H=2048)
@@ -453,6 +453,9 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             let logits = draft_logits.to_vec_f32()?;
             argmax(&logits[logits.len() - vocab..]) as u32
         };
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!("[qwen4-mtp-draft] pos={pos} next_id={next_id} draft_id={draft_id}");
+        }
         Ok(vec![draft_id])
     }
 }
