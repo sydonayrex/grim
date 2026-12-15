@@ -3034,7 +3034,13 @@ impl Qwen38FlashNextBlock {
                 let dev_arena_ok = if !x.device().is_cpu() && !force_host_fallback {
                     if let Some(slot) = dev_kv.as_deref_mut() {
                         if slot.is_none() {
-                            *slot = Qwen38DevKvArena::new_empty(x.device(), kv_row).ok();
+                            *slot = Qwen38DevKvArena::new_empty(
+                                x.device(),
+                                kv_row,
+                                *num_kv_heads,
+                                *head_dim,
+                            )
+                            .ok();
                         }
                         if let Some(arena) = slot.as_mut() {
                             arena.append(&k_rope, &v, seq_len).is_ok()
@@ -3252,7 +3258,49 @@ impl Qwen38FlashNextBlock {
                     if let Some(arena) = dev_kv.as_deref().and_then(|s| s.as_ref()) {
                         let ord = x.device().ordinal();
                         let rocm_opt = ord.and_then(grim_backend_rocm::RocmDevice::shared_if_alive);
-                        if let Some(rocm) = rocm_opt.as_ref().filter(|r| r.is_capturing()) {
+                        if let (Some(rocm), Some(k_k8), Some(v_v4)) = (
+                            rocm_opt.as_ref(),
+                            arena.k_k8.as_ref(),
+                            arena.v_v4.as_ref(),
+                        ) {
+                            let q_r = q_rope.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            let kk_r = k_k8.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            let vv_r = v_v4.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            let len_r = arena.len_dev.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            let max_r = arena.attn_max.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            let sum_r = arena.attn_sum.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
+                            if let (Some(q_r), Some(kk_r), Some(vv_r), Some(len_r), Some(max_r), Some(sum_r)) =
+                                (q_r, kk_r, vv_r, len_r, max_r, sum_r)
+                            {
+                                let out_st = rocm.alloc_f32_uninit(&out_shape)?;
+                                grim_backend_rocm::launch_qkv_attention_dev_batch_k8v4(
+                                    rocm,
+                                    q_r,
+                                    kk_r,
+                                    vv_r,
+                                    &out_st,
+                                    max_r,
+                                    sum_r,
+                                    len_r,
+                                    *num_heads as u32,
+                                    *num_kv_heads as u32,
+                                    *head_dim as u32,
+                                    1,
+                                    1,
+                                    1.0 / (*head_dim as f32).sqrt(),
+                                )
+                                .map_err(|e| grim_core::error::Error::Backend(format!("qsa k8v4 attn: {e}")))?;
+                                Some(Tensor::new(
+                                    std::sync::Arc::new(out_st),
+                                    out_shape.clone(),
+                                    grim_tensor::DType::F32,
+                                    grim_tensor::dtype::QuantProvenance::default(),
+                                    x.device().clone(),
+                                ))
+                            } else {
+                                None
+                            }
+                        } else if let Some(rocm) = rocm_opt.as_ref().filter(|r| r.is_capturing()) {
                             let q_r = q_rope.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
                             let k_r = arena.k.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
                             let v_r = arena.v.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>();
@@ -4140,6 +4188,8 @@ impl Qwen38PleLayer {
 pub struct Qwen38DevKvArena {
     pub k: Tensor,
     pub v: Tensor,
+    pub k_k8: Option<Tensor>,
+    pub v_v4: Option<Tensor>,
     pub len_dev: Tensor,
     pub attn_max: Tensor,
     pub attn_sum: Tensor,
@@ -4147,6 +4197,8 @@ pub struct Qwen38DevKvArena {
     pub len: usize,
     pub cap: usize,
     pub row_dim: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
 }
 
 impl Qwen38DevKvArena {
@@ -4200,6 +4252,49 @@ impl Qwen38DevKvArena {
             .ok_or_else(|| grim_core::error::Error::Backend("dev_kv src_k not RocmStorage".into()))?;
         let src_v = v_new.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
             .ok_or_else(|| grim_core::error::Error::Backend("dev_kv src_v not RocmStorage".into()))?;
+        if let (Some(k_k8), Some(v_v4)) = (self.k_k8.as_ref(), self.v_v4.as_ref()) {
+            let kk_r = k_k8.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| grim_core::error::Error::Backend("dev_kv k_k8 not RocmStorage".into()))?;
+            let vv_r = v_v4.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| grim_core::error::Error::Backend("dev_kv v_v4 not RocmStorage".into()))?;
+            let len_r = self.len_dev.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| grim_core::error::Error::Backend("dev_kv len_dev not RocmStorage".into()))?;
+            let k_slot_stride = self.cap * self.num_kv_heads * (self.head_dim / 32) * 36;
+            let v_slot_stride = self.cap * self.num_kv_heads * (self.head_dim / 32) * 20;
+            let ring = grim_backend_rocm::KvRingPolicy::new(self.cap, 0);
+            grim_backend_rocm::launch_kv_append_q81(
+                &rocm,
+                src_k,
+                len_r,
+                kk_r,
+                self.row_dim,
+                self.num_kv_heads,
+                self.head_dim,
+                seq_len,
+                1,
+                k_slot_stride,
+                ring,
+            )
+            .map_err(|e| grim_core::error::Error::Backend(format!("dev_kv k8v4 append k: {e}")))?;
+            grim_backend_rocm::launch_kv_append_q41(
+                &rocm,
+                src_v,
+                len_r,
+                vv_r,
+                self.row_dim,
+                self.num_kv_heads,
+                self.head_dim,
+                seq_len,
+                1,
+                v_slot_stride,
+                ring,
+            )
+            .map_err(|e| grim_core::error::Error::Backend(format!("dev_kv k8v4 append v: {e}")))?;
+            grim_backend_rocm::launch_bump_i32_slots(&rocm, len_r, seq_len, 1)
+                .map_err(|e| grim_core::error::Error::Backend(format!("dev_kv k8v4 bump: {e}")))?;
+            self.len += seq_len;
+            return Ok(());
+        }
         if rocm.is_capturing() && seq_len == 1 {
             let len_r = self.len_dev.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
                 .ok_or_else(|| grim_core::error::Error::Backend("dev_kv len_dev not RocmStorage".into()))?;
@@ -4244,7 +4339,12 @@ impl Qwen38DevKvArena {
         Ok(())
     }
 
-    pub fn new_empty(device: &Device, row_dim: usize) -> Result<Self> {
+    pub fn new_empty(
+        device: &Device,
+        row_dim: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<Self> {
         let ordinal = device.ordinal().ok_or_else(|| {
             grim_core::error::Error::Backend("Qwen38DevKvArena::new_empty: non-GPU device".into())
         })?;
@@ -4254,10 +4354,73 @@ impl Qwen38DevKvArena {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(4096)
             .clamp(512, 8192);
-        let shape = Shape::new(vec![cap, row_dim]);
+        let use_k8v4 = head_dim == 256
+            && !matches!(
+                std::env::var("GRIM_QSA_KV_F32").as_deref(),
+                Ok("1" | "true" | "on")
+            );
         use grim_tensor::CoreTensorOps;
-        let k_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
-        let v_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+        let (k, v, k_k8, v_v4) = if use_k8v4 {
+            let dummy_shape = Shape::new(vec![1, 1]);
+            let dk = rocm.zeros(&dummy_shape, grim_tensor::DType::F32)?;
+            let dv = rocm.zeros(&dummy_shape, grim_tensor::DType::F32)?;
+            let k_bytes = cap * num_kv_heads * (head_dim / 32) * 36;
+            let v_bytes = cap * num_kv_heads * (head_dim / 32) * 20;
+            let kk_st = rocm.zeros(&Shape::new(vec![k_bytes]), grim_tensor::DType::U8)?;
+            let vv_st = rocm.zeros(&Shape::new(vec![v_bytes]), grim_tensor::DType::U8)?;
+            (
+                Tensor::new(
+                    std::sync::Arc::from(dk),
+                    dummy_shape.clone(),
+                    grim_tensor::DType::F32,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    device.clone(),
+                ),
+                Tensor::new(
+                    std::sync::Arc::from(dv),
+                    dummy_shape,
+                    grim_tensor::DType::F32,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    device.clone(),
+                ),
+                Some(Tensor::new(
+                    std::sync::Arc::from(kk_st),
+                    Shape::new(vec![k_bytes]),
+                    grim_tensor::DType::U8,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    device.clone(),
+                )),
+                Some(Tensor::new(
+                    std::sync::Arc::from(vv_st),
+                    Shape::new(vec![v_bytes]),
+                    grim_tensor::DType::U8,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    device.clone(),
+                )),
+            )
+        } else {
+            let shape = Shape::new(vec![cap, row_dim]);
+            let k_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+            let v_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+            (
+                Tensor::new(
+                    std::sync::Arc::from(k_st),
+                    shape.clone(),
+                    grim_tensor::DType::F32,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    device.clone(),
+                ),
+                Tensor::new(
+                    std::sync::Arc::from(v_st),
+                    shape,
+                    grim_tensor::DType::F32,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    device.clone(),
+                ),
+                None,
+                None,
+            )
+        };
         let len_shape = Shape::new(vec![1]);
         let len_st = rocm.zeros(&len_shape, grim_tensor::DType::F32)?;
         let head_shape = Shape::new(vec![64]);
@@ -4265,20 +4428,10 @@ impl Qwen38DevKvArena {
         let sum_st = rocm.zeros(&head_shape, grim_tensor::DType::F32)?;
         let dum_st = rocm.zeros(&len_shape, grim_tensor::DType::F32)?;
         Ok(Self {
-            k: Tensor::new(
-                std::sync::Arc::from(k_st),
-                shape.clone(),
-                grim_tensor::DType::F32,
-                grim_tensor::dtype::QuantProvenance::default(),
-                device.clone(),
-            ),
-            v: Tensor::new(
-                std::sync::Arc::from(v_st),
-                shape,
-                grim_tensor::DType::F32,
-                grim_tensor::dtype::QuantProvenance::default(),
-                device.clone(),
-            ),
+            k,
+            v,
+            k_k8,
+            v_v4,
             len_dev: Tensor::new(
                 std::sync::Arc::from(len_st),
                 len_shape.clone(),
@@ -4310,6 +4463,8 @@ impl Qwen38DevKvArena {
             len: 0,
             cap,
             row_dim,
+            num_kv_heads,
+            head_dim,
         })
     }
 }
