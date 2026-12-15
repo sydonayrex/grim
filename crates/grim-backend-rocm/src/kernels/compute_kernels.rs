@@ -3553,6 +3553,47 @@ extern "C" __global__ void grim_ple_dilated_conv_step_f32(
     }
 }
 
+// Fused SiLU(gate) * up -> Q8_1 quantization (36 B per 32 elements: half d, half s, int8_t qs[32]).
+// Grid: (rows * (cols / 32), 1, 1), Block: (32, 1, 1).
+extern "C" __global__ void __launch_bounds__(32) grim_silu_mul_quantize_q8_1_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    unsigned char* __restrict__ dst_q81,
+    int rows,
+    int cols)
+{
+    const int blk = (int)blockIdx.x;
+    const int lane = (int)threadIdx.x;
+    const int blocks_per_row = cols >> 5;
+    const int total_blocks = rows * blocks_per_row;
+    if (blk >= total_blocks) return;
+    const int idx = (blk << 5) + lane;
+    const float g = gate[idx];
+    const float val = (g / (1.0f + expf(-g))) * up[idx];
+    float amax = fabsf(val);
+    amax = fmaxf(amax, __shfl_xor(amax, 16));
+    amax = fmaxf(amax, __shfl_xor(amax, 8));
+    amax = fmaxf(amax, __shfl_xor(amax, 4));
+    amax = fmaxf(amax, __shfl_xor(amax, 2));
+    amax = fmaxf(amax, __shfl_xor(amax, 1));
+    const float d = amax / 127.0f;
+    const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * id);
+    q = max(-127, min(127, q));
+    float sum = (float)q;
+    sum += __shfl_xor(sum, 16);
+    sum += __shfl_xor(sum, 8);
+    sum += __shfl_xor(sum, 4);
+    sum += __shfl_xor(sum, 2);
+    sum += __shfl_xor(sum, 1);
+    unsigned char* out = dst_q81 + (unsigned long long)blk * 36ULL;
+    if (lane == 0) {
+        *(__half*)(out) = __float2half(d);
+        *(__half*)(out + 2) = __float2half(d * sum);
+    }
+    ((signed char*)(out + 4))[lane] = (signed char)q;
+}
+
 extern "C" __global__ void grim_gdn_chunk64_prep_cumsum(
     const float* __restrict__ alpha_seq,
     const float* __restrict__ beta_seq,

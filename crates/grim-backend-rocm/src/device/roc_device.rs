@@ -388,6 +388,38 @@ impl RocmDevice {
         )
     }
 
+    /// Copy `bytes` from `src + src_offset` to `dst + dst_offset` asynchronously on the active stream.
+    pub fn launch_memcpy_d2d_offset(
+        &self,
+        dst: &RocmStorage,
+        dst_offset: usize,
+        src: &RocmStorage,
+        src_offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let d_ptr = dst
+            .device_ptr_u64()
+            .ok_or_else(|| Error::Backend("launch_memcpy_d2d_offset: dst has no ptr".into()))?
+            .wrapping_add(dst_offset as u64) as *mut c_void;
+        let s_ptr = src
+            .device_ptr_u64()
+            .ok_or_else(|| Error::Backend("launch_memcpy_d2d_offset: src has no ptr".into()))?
+            .wrapping_add(src_offset as u64) as *const c_void;
+        crate::check_hip("launch_memcpy_d2d_offset hipMemcpyAsync", unsafe {
+            crate::device::handles::hipMemcpyAsync(
+                d_ptr,
+                s_ptr,
+                bytes,
+                crate::HipMemcpyKind::DeviceToDevice,
+                self.active_stream(),
+            )
+        })
+    }
+
     /// Write a single `i32` scalar to device storage asynchronously on the active stream.
     pub fn write_i32_scalar(&self, dst: &RocmStorage, val: i32) -> Result<()> {
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
