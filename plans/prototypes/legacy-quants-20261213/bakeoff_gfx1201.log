@@ -1,0 +1,34 @@
+device: AMD Radeon RX 9070 XT (gfx1201)
+q4_0_mmqv_r1                0.932 ms    0.576 TF/s  maxrel 1.40e-06 ok
+q4_0_mmqv_r2                0.457 ms    1.174 TF/s  maxrel 1.40e-06 ok
+q4_0_mmqv_r4                0.713 ms    0.753 TF/s  maxrel 1.40e-06 ok
+q4_0_mmqv_r8                1.348 ms    0.398 TF/s  maxrel 1.40e-06 ok
+q4_0_dot4_r1                0.471 ms    1.141 TF/s  vs_f32 3.67e-03  vs_int 3.63e-07 ok
+q4_0_dot4_r2                0.135 ms    3.985 TF/s  vs_f32 3.67e-03  vs_int 3.63e-07 ok
+q4_0_dot4_r4                0.255 ms    2.107 TF/s  vs_f32 3.67e-03  vs_int 3.63e-07 ok
+q4_0_dot4_r8                0.383 ms    1.401 TF/s  vs_f32 3.67e-03  vs_int 3.63e-07 ok
+q4_0_dot8_r1                0.079 ms    6.768 TF/s  vs_f32 7.14e-02  vs_int 4.38e-07 ok
+q4_0_dot8_r2                0.079 ms    6.776 TF/s  vs_f32 7.14e-02  vs_int 4.38e-07 ok
+q4_0_dot8_r4                0.112 ms    4.791 TF/s  vs_f32 7.14e-02  vs_int 4.38e-07 ok
+q4_0_dot8_r8                0.193 ms    2.780 TF/s  vs_f32 7.14e-02  vs_int 4.38e-07 ok
+q4_0_wmma_r1                2.465 ms    3.485 TF/s  maxrel 2.46e-04 ok
+q4_0_wmma_r2                1.992 ms    4.313 TF/s  maxrel 2.46e-04 ok
+q4_0_wmma_r4                1.764 ms    4.871 TF/s  maxrel 2.46e-04 ok
+q4_0_wmma_r8                2.984 ms    2.878 TF/s  maxrel 2.46e-04 ok
+q4_1_mmqv_r1                0.526 ms    1.020 TF/s  maxrel 1.71e-06 ok
+q4_1_mmqv_r2                0.266 ms    2.018 TF/s  maxrel 1.71e-06 ok
+q4_1_mmqv_r4                0.467 ms    1.149 TF/s  maxrel 1.71e-06 ok
+q4_1_mmqv_r8                1.040 ms    0.516 TF/s  maxrel 1.71e-06 ok
+q4_1_dot4_r1                1.805 ms    0.297 TF/s  vs_f32 3.47e-03  vs_int 3.52e-07 ok
+q4_1_dot4_r2                0.196 ms    2.734 TF/s  vs_f32 3.47e-03  vs_int 3.52e-07 ok
+q4_1_dot4_r4                0.242 ms    2.214 TF/s  vs_f32 3.47e-03  vs_int 3.52e-07 ok
+q4_1_dot4_r8                0.432 ms    1.242 TF/s  vs_f32 3.47e-03  vs_int 3.52e-07 ok
+q4_1_dot8_r1                0.294 ms    1.823 TF/s  vs_f32 7.17e-02  vs_int 3.32e-07 ok
+q4_1_dot8_r2                0.123 ms    4.381 TF/s  vs_f32 7.17e-02  vs_int 3.32e-07 ok
+q4_1_dot8_r4                0.129 ms    4.148 TF/s  vs_f32 7.17e-02  vs_int 3.32e-07 ok
+q4_1_dot8_r8                0.208 ms    2.584 TF/s  vs_f32 7.17e-02  vs_int 3.32e-07 ok
+q4_1_wmma_r1                1.653 ms    5.196 TF/s  maxrel 2.44e-04 ok
+q4_1_wmma_r2                1.597 ms    5.378 TF/s  maxrel 2.44e-04 ok
+q4_1_wmma_r4                1.432 ms    5.998 TF/s  maxrel 2.44e-04 ok
+q4_1_wmma_r8                2.709 ms    3.171 TF/s  maxrel 2.44e-04 ok
+RESULT: PASS (all prototypes match the f32 reference)

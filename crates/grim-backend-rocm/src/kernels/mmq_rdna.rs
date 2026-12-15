@@ -1810,7 +1810,13 @@ pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
         // unbounded because the default arm collapses at large m while the
         // engine holds (m=512 unmeasured — the next thing to re-check).
         MmqFormat::IQ4XS => m >= 8,
-        MmqFormat::IQ4NL => false,
+        // Re-measured 2026-12-13 (gfx1201, n=16384 k=4096): the fused-dequant
+        // IQ4_NL kernel is the slowest kernel measured (0.038-0.086 TF/s at
+        // M=1..256) while the engine does 1.66 / 6.81 / 8.90 / 26.9 TF/s at
+        // M=8 / 32 / 128 / 512 - it wins at every M. Only consulted by
+        // try_mmq_prefill (m >= 64, GRIM_IQ_MMQ_PREFILL=1), so this does not
+        // move the decode path.
+        MmqFormat::IQ4NL => true,
         MmqFormat::Pq2_0 => true,
         // M <= 4 keeps dedicated `grim_dot4_q2_0_q80_gemv`; M > 4 routes to MMQ/panel.
         MmqFormat::Q2_0 | MmqFormat::GsqRco3p5 => m > 4,

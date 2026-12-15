@@ -1,0 +1,18 @@
+device: AMD Radeon RX 9070 XT (gfx1201)
+base_r1        maxabs vs int reference 0.000e+00 ok
+base_r2        maxabs vs int reference 0.000e+00 ok
+base_r4        maxabs vs int reference 0.000e+00 ok
+base_r8        maxabs vs int reference 0.000e+00 ok
+perm_r1        maxabs vs int reference 0.000e+00 ok
+perm_r2        maxabs vs int reference 0.000e+00 ok
+perm_r4        maxabs vs int reference 0.000e+00 ok
+perm_r8        maxabs vs int reference 0.000e+00 ok
+r1  base    6.906 ms (  1.24 TF/s)   perm    0.116 ms ( 74.30 TF/s)   gain 59.73x
+r2  base    2.188 ms (  3.93 TF/s)   perm    0.111 ms ( 77.44 TF/s)   gain 19.73x
+r4  base    1.399 ms (  6.14 TF/s)   perm    0.121 ms ( 71.22 TF/s)   gain 11.60x
+r8  base    1.221 ms (  7.03 TF/s)   perm    0.118 ms ( 72.58 TF/s)   gain 10.32x
+permute_r1     0.492 ms once for the whole bank
+permute_r2     0.278 ms once for the whole bank
+permute_r4     0.159 ms once for the whole bank
+permute_r8     0.109 ms once for the whole bank
+RESULT: PASS (permuted and baseline GEMMs match the integer reference)

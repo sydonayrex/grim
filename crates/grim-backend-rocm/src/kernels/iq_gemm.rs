@@ -2884,6 +2884,48 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         dX[row * K + k_idx] = acc;
     }
 
+    // Bake-off prototypes (2026-12-13, quest Q7): the backward kernel above is
+    // latency-bound at low M - one thread per (row, k) output leaves only M*K
+    // threads, and each walks the whole N reduction. These split the N
+    // reduction across blockIdx.z chunks so the grid scales with SPLIT, with
+    // SPLIT=1 keeping the exact single-pass form (plain store, no atomics).
+    // dX must be zeroed before a SPLIT>1 launch.
+    #define GRIM_IQ1S_BWD_SPLIT(NAME, SPLIT) \
+    __global__ void NAME( \
+        const float* __restrict__ dY, \
+        const unsigned char* __restrict__ B_iq1s, \
+        float* __restrict__ dX, \
+        int M, int N, int K) \
+    { \
+        const unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; \
+        const unsigned long long total = (unsigned long long)M * K; \
+        if (idx >= total) return; \
+        const int row = (int)(idx / K); \
+        const int k_idx = (int)(idx % K); \
+        const int blocks_per_row = K / 256; \
+        const int row_bytes = blocks_per_row * 50; \
+        const int sb_idx = k_idx / 256; \
+        const int in_sb = k_idx % 256; \
+        const int chunk = (N + (SPLIT) - 1) / (SPLIT); \
+        const int n0 = blockIdx.z * chunk; \
+        const int n_end = (n0 + chunk < N) ? (n0 + chunk) : N; \
+        float acc = 0.0f; \
+        for (int n = n0; n < n_end; ++n) { \
+            acc += dY[(long long)row * N + n] \
+                * dequant_iq1s(B_iq1s + (long long)n * row_bytes + sb_idx * 50, in_sb); \
+        } \
+        if ((SPLIT) == 1) { \
+            dX[(long long)row * K + k_idx] = acc; \
+        } else { \
+            atomicAdd(&dX[(long long)row * K + k_idx], acc); \
+        } \
+    }
+    GRIM_IQ1S_BWD_SPLIT(grim_fused_dequant_backward_gemm_iq1s_split1, 1)
+    GRIM_IQ1S_BWD_SPLIT(grim_fused_dequant_backward_gemm_iq1s_split2, 2)
+    GRIM_IQ1S_BWD_SPLIT(grim_fused_dequant_backward_gemm_iq1s_split4, 4)
+    GRIM_IQ1S_BWD_SPLIT(grim_fused_dequant_backward_gemm_iq1s_split8, 8)
+    #undef GRIM_IQ1S_BWD_SPLIT
+
     __global__ void grim_fused_dequant_gemm_iq1m(
         const float* __restrict__ A,
         const unsigned char* __restrict__ B_iq1m,

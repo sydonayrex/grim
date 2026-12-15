@@ -4,7 +4,7 @@ Source: `old/amd-isa/rdna4-instruction-set-architecture.pdf` ("RDNA4"
 Instruction Set Architecture Reference Guide, April 2025). RDNA1/2/3 guides
 are in the same folder for comparison. This note keeps only what is
 actionable for grim's ROCm quant kernels and the prototype quest
-(`prototypes/legacy-quants-20261213/QUEST.md`).
+(`plans/prototypes/legacy-quants-20261213/QUEST.md`).
 
 ## Integer dot products
 
@@ -70,11 +70,25 @@ is the only way to reduce issue pressure.
 - `V_WMMA_I32_16X16X16_IU8` with IU operands: NEG[0] = A signedness,
   NEG[1] = B signedness (same repurpose as the dot instructions).
 
+## Machine-readable ISA spec (checked 2026-12-13)
+
+`/opt/radeon-gpu-profiler/utils/isa_spec/amdgpu_isa_rdna4.xml` (12.5 MB,
+Radeon GPU Profiler) is the RDNA4 ISA in XML: 1264 instructions with
+encodings, operand types/sizes, aliases and functional groups. It has **no
+throughput, latency, cycle or bandwidth fields** and no hardware constants
+(no LDS size, bank count or wave size), so it cannot explain a kernel's
+limiter. It does corroborate details used above: `DS_LOAD_B128` (alias
+`DS_READ_B128`), `V_DOT8_I32_IU4` with both sources as `FMT_NUM_PK8_IU4`
+(packed 8 x int-or-unsigned 4-bit, i.e. per-operand signedness), and
+`V_WMMA_I32_16X16X32_IU4`.
+
 ## Ranked leads from this review
 
 1. Hoist the `do_norm` branch in the ldstile kernel - already prototyped at
    1.45x (FINDINGS batch 2e).
 2. Vectorize the inner loop with `DS_LOAD_B128` + `GLOBAL_LOAD_B128`, 4 MACs
-   per load pair (quest Q2 next).
+   per load pair (quest Q2) - **tried**: ~1% at M>=64 once the transposed LDS
+   row stride is bank-padded (without padding it is 6.5x slower). The no-norm
+   hoist is the worthwhile change; see FINDINGS batch 2f.
 3. Try `V_WMMA_I32_16X16X32_IU4` for the 4-bit MMA paths (quest Q9/Q10).
 4. Signed-B dot8 for signed codebooks if a dot8 arm is revisited.
