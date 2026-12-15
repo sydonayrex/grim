@@ -5219,6 +5219,33 @@ impl Qwen38FlashNext {
     /// `[seq_len, hidden]` to `[1, hidden]` when `GRIM_FLASH_LAST_ROW_LMHEAD=1`
     /// and full per-position logits are not requested. Keeps full `normed`
     /// stored in `session.set_last_hidden_state`.
+    /// Embed a single token id using the trunk's `tok_embeddings` (shared by `Qwen4MtpProvider`
+    /// to avoid duplicating 248K-vocab embeddings in VRAM).
+    pub fn embed_single_token(&self, token_id: u32) -> Result<Tensor> {
+        let emb = grim_nn::modules::embedding_gather_on_device(
+            &self.tok_embeddings.weight,
+            &[token_id],
+            1,
+            self.cfg.hidden_size,
+        )?;
+        if emb.device() == &self.device {
+            Ok(emb)
+        } else {
+            Ok(grim_nn::modules::move_to_device(&emb, &self.device)?)
+        }
+    }
+
+    /// Project a normalized hidden state `[rows, hidden]` through the trunk's `output` (`lm_head`)
+    /// (shared by `Qwen4MtpProvider` to avoid duplicating the 248K-vocab LM head in VRAM).
+    pub fn lm_head_forward(&self, normed: &Tensor) -> Result<Tensor> {
+        let x = if normed.device() == self.output.weight.device() {
+            normed.clone()
+        } else {
+            grim_nn::modules::move_to_device(normed, self.output.weight.device())?
+        };
+        Ok(self.output.forward(&x)?)
+    }
+
     pub fn project_lm_head(&self, session: &mut dyn SessionT, normed: &Tensor) -> Result<Tensor> {
         session.set_last_hidden_state(normed.clone());
         session.set_device_argmax(None);
