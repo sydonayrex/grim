@@ -3442,6 +3442,32 @@ pub async fn cmd_run(
         .unwrap_or(2048);
     let mut thinking_passes = 0usize;
 
+    // Small-M policy: resolve for this model's flavor (seed < toml < sidecar <
+    // env) and keep it on the decode thread for the whole loop, so kernel
+    // dispatch reads it. `None` (model reports no flavor) keeps today's
+    // behavior. The guard is a thread-local push/pop; the CLI process exits
+    // right after the loop, so a cross-thread drop cannot leak into anything.
+    let _small_m_guard = match model.small_m_flavor() {
+        Some(flavor) => {
+            let dev0 = grim_backend_rocm::RocmDevice::shared(0);
+            let gpu_target = dev0.gpu_target_str().to_string();
+            let cache_dir = std::path::PathBuf::from(".autotune_cache");
+            let sidecar = grim_core::small_m::SmallMSidecar::load(
+                &grim_core::small_m::SmallMSidecar::path(&cache_dir, &gpu_target, flavor),
+            )?;
+            let policy = grim_core::small_m::resolve_layered(
+                flavor,
+                None,
+                sidecar.as_ref(),
+                |k| std::env::var(k).ok(),
+            )?;
+            let handle = std::sync::Arc::new(grim_core::small_m::SmallMPolicyCell::new(policy));
+            dev0.install_small_m_policy(handle.clone());
+            Some(grim_core::small_m::enter_small_m_policy(&handle))
+        }
+        None => None,
+    };
+
     while generated < max_tokens {
         if let Some(budget) = max_forward_passes {
             if forward_passes >= budget {
