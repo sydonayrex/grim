@@ -19,6 +19,9 @@ serde = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 grim-backend-cpu = { workspace = true }
+grim-format = { workspace = true }
+grim-nn = { workspace = true }
+serde_json = { workspace = true }
 
 [features]
 default = []
