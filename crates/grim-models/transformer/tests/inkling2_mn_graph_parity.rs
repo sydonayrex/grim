@@ -456,10 +456,13 @@ fn inkling2_mn_graph_capture8_replay76() -> std::result::Result<(), Box<dyn std:
 #[test]
 #[ignore]
 fn inkling2_eager_multi_row_matches_chain() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
-        eprintln!("[skipped: set GRIM_GPU_TEST=1]");
-        return Ok(());
-    }
+    // Fail loud instead of skipping: a GPU gate that returns Ok without the
+    // GPU is a vacuous green (the exact failure this file exists to prevent).
+    assert_eq!(
+        std::env::var("GRIM_GPU_TEST").as_deref(),
+        Ok("1"),
+        "set GRIM_GPU_TEST=1 to run this GPU gate"
+    );
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
     let prompt: Vec<u32> = vec![
