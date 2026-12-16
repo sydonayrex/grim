@@ -489,17 +489,27 @@ thread_local! {
 /// Run `f` with `handle` as the calling context's policy. Nested calls stack,
 /// and the previous handle is restored on exit (including on panic).
 pub fn with_small_m_policy<R>(handle: &SmallMPolicyHandle, f: impl FnOnce() -> R) -> R {
-    POLICY_STACK.with(|s| s.borrow_mut().push(handle.clone()));
-    struct Pop;
-    impl Drop for Pop {
-        fn drop(&mut self) {
-            POLICY_STACK.with(|s| {
-                s.borrow_mut().pop();
-            });
-        }
-    }
-    let _pop = Pop;
+    let _guard = enter_small_m_policy(handle);
     f()
+}
+
+/// Guard keeping a policy on this thread's stack until dropped.
+pub struct SmallMPolicyGuard;
+
+impl Drop for SmallMPolicyGuard {
+    fn drop(&mut self) {
+        POLICY_STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+/// Push `handle` for the current thread; the returned guard pops it on drop.
+/// Use this instead of [`with_small_m_policy`] when the scope is a long-running
+/// loop rather than a closure (e.g. the CLI decode loop).
+pub fn enter_small_m_policy(handle: &SmallMPolicyHandle) -> SmallMPolicyGuard {
+    POLICY_STACK.with(|s| s.borrow_mut().push(handle.clone()));
+    SmallMPolicyGuard
 }
 
 /// The calling context's policy handle, or `None` outside a model forward.
@@ -783,6 +793,29 @@ mod tests {
         assert_eq!(t.join().unwrap(), ModelFlavor::Qwen4);
         assert_eq!(u.join().unwrap(), ModelFlavor::Inkling2Mini);
         // The main thread never saw a handle.
+        assert!(current_small_m_policy().is_none());
+    }
+}
+
+#[cfg(test)]
+mod policy_guard_tests {
+    use super::{
+        current_format_params, current_small_m_policy, enter_small_m_policy, ModelFlavor,
+        SmallMPolicy, SmallMPolicyCell,
+    };
+
+    /// The guard is what the CLI decode loop relies on: dispatch reads the
+    /// thread-local stack, and dropping the guard restores the previous scope.
+    #[test]
+    fn enter_small_m_policy_scopes_the_thread_stack() {
+        assert!(current_small_m_policy().is_none());
+        let mut p = SmallMPolicy::seed(ModelFlavor::Inkling2Mini);
+        p.format.dot4 = false;
+        let handle = std::sync::Arc::new(SmallMPolicyCell::new(p));
+        {
+            let _g = enter_small_m_policy(&handle);
+            assert!(!current_format_params().unwrap().dot4);
+        }
         assert!(current_small_m_policy().is_none());
     }
 }
