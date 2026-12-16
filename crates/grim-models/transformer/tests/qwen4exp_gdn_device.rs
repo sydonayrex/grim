@@ -11,7 +11,7 @@ use grim_models_transformer::qwen4exp_gdn::{
     gated_delta_net_forward, GdnParams, KdaHeadPairing, Qwen38GdnCache,
 };
 use grim_models_transformer::qwen4exp_gdn_device::{
-    gdn_decode_step_on_device, gdn_device_enabled, Qwen38GdnDeviceCache,
+    gdn_decode_step_on_device, gdn_device_enabled, gdn_sequence_on_device, Qwen38GdnDeviceCache,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -57,20 +57,149 @@ fn lcg_signed(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 }
 
 #[test]
-fn env_flag_defaults_off_and_parses_truthy() {
+fn env_flag_defaults_on_and_ignores_the_dead_grim_gdn_device_flag() {
+    // `gdn_device_enabled()` reads only `GdnDebugFlags::force_host`
+    // (GRIM_GDN_DEBUG=force_host); GRIM_GDN_DEVICE is dead - nothing reads it.
+    // GdnDebugFlags is a OnceLock, so the force_host arm cannot be observed in
+    // the same process as the default; it needs a fresh process (no test sets
+    // it today).
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     {
         let _e = EnvGuard::unset("GRIM_GDN_DEVICE");
-        assert!(!gdn_device_enabled());
+        assert!(gdn_device_enabled());
     }
     for v in ["0", "false", ""] {
         let _e = EnvGuard::set("GRIM_GDN_DEVICE", v);
-        assert!(!gdn_device_enabled(), "value={v}");
+        assert!(gdn_device_enabled(), "GRIM_GDN_DEVICE={v} must not disable device GDN");
     }
-    for v in ["1", "true", "TRUE"] {
-        let _e = EnvGuard::set("GRIM_GDN_DEVICE", v);
-        assert!(gdn_device_enabled(), "value={v}");
+}
+
+/// M-row parity at the GDN sequence entry: the m=2..3 per-step band must be
+/// bitwise equal to m sequential M=1 calls; m>=4 uses the chunked scan and is
+/// held to a numeric tolerance. A fresh cache per arm (Tensor clones share
+/// storage, so cloning a cache would cross-contaminate the arms).
+#[ignore = "ROCm Qwen4 GDN sequence M-row parity (m=2..4 vs sequential M=1)"]
+#[test]
+fn gdn_sequence_rows_match_sequential_m1() -> GrimResult<()> {
+    let dev = Device::Rocm(0);
+    let n_v_heads = 32usize;
+    let n_k_heads = 16usize;
+    let head_dim = 128usize;
+    let key_dim = n_k_heads * head_dim;
+    let val_dim = n_v_heads * head_dim;
+    let conv_dim = 2 * key_dim + val_dim;
+    let taps = 4usize;
+    let eps = 1e-6f32;
+
+    let conv_w_dev = grim_nn::modules::move_to_device(
+        &cpu_tensor(lcg_signed(11, conv_dim * taps, 0.2), Shape::new(vec![conv_dim, taps])),
+        &dev,
+    )?;
+    let dt_bias_dev = grim_nn::modules::move_to_device(
+        &cpu_tensor(lcg_signed(22, n_v_heads, 0.3), Shape::new(vec![n_v_heads])),
+        &dev,
+    )?;
+    let ssm_a_dev = grim_nn::modules::move_to_device(
+        &cpu_tensor(
+            lcg_signed(33, n_v_heads, 0.25)
+                .into_iter()
+                .map(|v| -v.abs() - 0.1)
+                .collect::<Vec<_>>(),
+            Shape::new(vec![n_v_heads]),
+        ),
+        &dev,
+    )?;
+    let norm_w_dev = grim_nn::modules::move_to_device(
+        &cpu_tensor(
+            lcg_signed(44, head_dim, 0.5)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect::<Vec<_>>(),
+            Shape::new(vec![head_dim]),
+        ),
+        &dev,
+    )?;
+
+    for m in [2usize, 3, 4] {
+        let qkv_rows: Vec<Vec<f32>> =
+            (0..m).map(|t| lcg_signed(1000 + t as u64, conv_dim, 0.3)).collect();
+        let alpha_rows: Vec<Vec<f32>> =
+            (0..m).map(|t| lcg_signed(2000 + t as u64, n_v_heads, 0.4)).collect();
+        let beta_rows: Vec<Vec<f32>> =
+            (0..m).map(|t| lcg_signed(3000 + t as u64, n_v_heads, 0.4)).collect();
+        let gate_rows: Vec<Vec<f32>> =
+            (0..m).map(|t| lcg_signed(4000 + t as u64, val_dim, 0.4)).collect();
+
+        // Sequential M=1 arm.
+        let mut seq_cache = Qwen38GdnDeviceCache::new(&dev, conv_dim, taps, n_v_heads, head_dim)?;
+        let mut seq_out: Vec<f32> = Vec::new();
+        for t in 0..m {
+            let qkv = grim_nn::modules::move_to_device(
+                &cpu_tensor(qkv_rows[t].clone(), Shape::new(vec![1, conv_dim])),
+                &dev,
+            )?;
+            let alpha = grim_nn::modules::move_to_device(
+                &cpu_tensor(alpha_rows[t].clone(), Shape::new(vec![1, n_v_heads])),
+                &dev,
+            )?;
+            let beta = grim_nn::modules::move_to_device(
+                &cpu_tensor(beta_rows[t].clone(), Shape::new(vec![1, n_v_heads])),
+                &dev,
+            )?;
+            let gate = grim_nn::modules::move_to_device(
+                &cpu_tensor(gate_rows[t].clone(), Shape::new(vec![1, val_dim])),
+                &dev,
+            )?;
+            let o = gdn_sequence_on_device(
+                &qkv, &conv_w_dev, &alpha, &beta, &dt_bias_dev, &ssm_a_dev, &norm_w_dev,
+                &gate, eps, n_v_heads, n_k_heads, head_dim, 1, &mut seq_cache,
+            )?;
+            seq_out.extend(o.to_vec_f32()?);
+        }
+
+        // Single M-row arm.
+        let mut row_cache = Qwen38GdnDeviceCache::new(&dev, conv_dim, taps, n_v_heads, head_dim)?;
+        let qkv = grim_nn::modules::move_to_device(
+            &cpu_tensor(qkv_rows.concat(), Shape::new(vec![m, conv_dim])),
+            &dev,
+        )?;
+        let alpha = grim_nn::modules::move_to_device(
+            &cpu_tensor(alpha_rows.concat(), Shape::new(vec![m, n_v_heads])),
+            &dev,
+        )?;
+        let beta = grim_nn::modules::move_to_device(
+            &cpu_tensor(beta_rows.concat(), Shape::new(vec![m, n_v_heads])),
+            &dev,
+        )?;
+        let gate = grim_nn::modules::move_to_device(
+            &cpu_tensor(gate_rows.concat(), Shape::new(vec![m, val_dim])),
+            &dev,
+        )?;
+        let got = gdn_sequence_on_device(
+            &qkv, &conv_w_dev, &alpha, &beta, &dt_bias_dev, &ssm_a_dev, &norm_w_dev, &gate,
+            eps, n_v_heads, n_k_heads, head_dim, m, &mut row_cache,
+        )?
+        .to_vec_f32()?;
+
+        let maxd = got
+            .iter()
+            .zip(seq_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let amax = seq_out.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        let rel = maxd / amax.max(1e-6);
+        eprintln!(
+            "[gdn-mrow] m={m} max_abs_diff={maxd:.3e} amax={amax:.3e} rel={rel:.3e}"
+        );
+        if m <= 3 {
+            assert_eq!(maxd, 0.0, "m={m}: per-step band must be bitwise vs sequential M=1");
+        } else {
+            // m>=4 runs the chunked WMMA scan: a different reduction order,
+            // so the gate is relative, not bitwise.
+            assert!(rel <= 1e-2, "m={m}: chunked scan rel drift {rel} (abs {maxd})");
+        }
     }
+    Ok(())
 }
 
 #[ignore = "ROCm Card 1 GDN device step oracle parity (1-step & 10-step drift) + 36-layer A/B"]

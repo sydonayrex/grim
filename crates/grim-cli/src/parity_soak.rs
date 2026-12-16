@@ -12,10 +12,10 @@
 #![allow(dead_code)]
 
 use std::io::Write;
-use crate::run::ids_tensor;
 
 use grim_core::error::{Error, Result};
 use grim_core::model::CausalLm;
+use grim_core::session::SessionT;
 use serde::{Deserialize, Serialize};
 
 /// One MTP-vs-reference mismatch.
@@ -162,6 +162,54 @@ impl Default for SoakConfig {
     }
 }
 
+/// `ids` as an f32 `[1, len]` tensor on `device` (local copy: this file must
+/// stay self-contained so `tests/parity_soak_classify.rs` can include it).
+fn ids_tensor(ids: &[u32], device: &grim_tensor::Device) -> Result<grim_tensor::Tensor> {
+    let data: Vec<f32> = ids.iter().map(|&t| t as f32).collect();
+    use grim_tensor::backend::CoreTensorOps as _;
+    let shape = grim_tensor::Shape::new(vec![1, ids.len()]);
+    let storage = grim_backend_cpu::CpuDevice::new().from_cpu(
+        &data,
+        &shape,
+        grim_tensor::dtype::DType::F32,
+    )?;
+    Ok(grim_tensor::Tensor::new(
+        std::sync::Arc::from(storage),
+        shape,
+        grim_tensor::dtype::DType::F32,
+        grim_tensor::dtype::QuantProvenance::default(),
+        device.clone(),
+    ))
+}
+
+/// Prefill `prompt` in fixed 4096-token chunks (the same idea as `run`'s
+/// VRAM-aware chunking, with a conservative constant), returning the logits of
+/// the last chunk. Only the last chunk runs the output projection.
+fn prefill_chunked(
+    model: &dyn CausalLm,
+    session: &mut dyn SessionT,
+    prompt: &[u32],
+) -> Result<grim_tensor::Tensor> {
+    const CHUNK: usize = 4096;
+    let mut final_out = None;
+    let mut start = 0usize;
+    while start < prompt.len() {
+        let end = (start + CHUNK).min(prompt.len());
+        let is_last = end == prompt.len();
+        session.set_skip_output_projection(!is_last);
+        let sub = &prompt[start..end];
+        let sub_pos: Vec<u32> = (start..end).map(|i| i as u32).collect();
+        let inp = ids_tensor(sub, model.device())?;
+        let pos = ids_tensor(&sub_pos, model.device())?;
+        let out = model.forward(session, &inp, &pos, &[])?;
+        if is_last {
+            final_out = Some(out);
+        }
+        start = end;
+    }
+    final_out.ok_or_else(|| Error::Config("empty prefill".into()))
+}
+
 /// Aggregate over a soak.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SoakSummary {
@@ -241,7 +289,7 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
 
     // Chunked like `run`: a 32k prompt in one forward asked for an 806 MB
     // attention workspace the 16 GB cards do not have spare.
-    let logits = crate::run::prefill_chunked(model, &mut *session, prompt, cfg.max_new)?;
+    let logits = prefill_chunked(model, &mut *session, prompt)?;
     let flat = logits.to_vec_f32()?;
     let vocab = logits
         .shape()

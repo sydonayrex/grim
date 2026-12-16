@@ -81,6 +81,7 @@ fn report_embeds_ledger_summary_and_old_json_still_parses() {
         wall_ms_mean: 22.25,
         verify_ms_mean: 17.0,
         covered_frac_p50: 30.0 / 30.5,
+        base_pct: 0.5,
         draft_pct: 1.0,
         verify_pct: 2.0,
         accept_pct: 3.0,
@@ -109,6 +110,7 @@ fn ledger_report_mirrors_summary() {
         wall_ms_mean: 10.0,
         verify_ms_mean: 6.0,
         covered_frac_p50: 0.95,
+        base_pct: 8.0,
         draft_pct: 10.0,
         verify_pct: 60.0,
         accept_pct: 15.0,
@@ -149,7 +151,7 @@ fn tiny_llama_decode_bench_smoke() {
     };
     let model = grim_models_transformer::Llama::random(Device::Cpu, cfg);
     let prompts = vec![vec![1, 2, 3, 4], vec![5, 6]];
-    let reports = bench_decode::run_decode_bench(&model, &prompts, 5).unwrap();
+    let reports = bench_decode::run_decode_bench(&model, &prompts, 5, None).unwrap();
     assert_eq!(reports.len(), 2);
     for (r, p) in reports.iter().zip(&prompts) {
         assert_eq!(r.ctx_tokens, p.len());
@@ -166,10 +168,10 @@ fn tiny_llama_decode_bench_smoke() {
         assert_eq!(r.depth, 0);
     }
     // Greedy decode is deterministic: repeating a prompt reproduces its hash.
-    let again = bench_decode::run_decode_bench(&model, &[prompts[0].clone()], 5).unwrap();
+    let again = bench_decode::run_decode_bench(&model, &[prompts[0].clone()], 5, None).unwrap();
     assert_eq!(again[0].output_sha256, reports[0].output_sha256);
     // max_new = 0 touches nothing and hashes the empty stream.
-    let zero = bench_decode::run_decode_bench(&model, &[prompts[0].clone()], 0).unwrap();
+    let zero = bench_decode::run_decode_bench(&model, &[prompts[0].clone()], 0, None).unwrap();
     assert_eq!(zero[0].new_tokens, 0);
     assert_eq!(
         zero[0].output_sha256,

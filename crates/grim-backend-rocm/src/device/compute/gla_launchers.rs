@@ -248,4 +248,66 @@ impl RocmDevice {
         )?;
         Ok(())
     }
+
+    /// One-launch 2-row (or N-row) raw KDA window: runs the decode core
+    /// token-serial in one CTA per value head (bit-identical to N sequential
+    /// [`Self::launch_kda_delta_rule_raw_into`] calls), writes raw acc for every
+    /// row, and snapshots S after row 0 into `s_out` (base row of a verify
+    /// window). S is updated in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_kda_step_window_raw_into(
+        &self,
+        conv_out_seq: &RocmStorage,
+        alpha_seq: &RocmStorage,
+        beta_seq: &RocmStorage,
+        dt_bias: &RocmStorage,
+        ssm_a: &RocmStorage,
+        state: &RocmStorage,
+        acc_seq: &RocmStorage,
+        s_out: &RocmStorage,
+        seq_len: usize,
+        num_v: usize,
+        num_k: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        if num_v == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let mut conv_ptr = dev_ptr(conv_out_seq)?;
+        let mut alpha_ptr = dev_ptr(alpha_seq)?;
+        let mut beta_ptr = dev_ptr(beta_seq)?;
+        let mut dt_ptr = dev_ptr(dt_bias)?;
+        let mut a_ptr = dev_ptr(ssm_a)?;
+        let mut state_ptr = dev_ptr(state)?;
+        let mut acc_ptr = dev_ptr(acc_seq)?;
+        let mut sout_ptr = dev_ptr(s_out)?;
+        let mut t = seq_len as i32;
+        let mut nv = num_v as i32;
+        let mut nk = num_k as i32;
+        let mut hd = head_dim as i32;
+        let mut eps_v = eps;
+        self.launch_compute_kernel(
+            "grim_kda_step_window_raw",
+            HipDim3 { x: num_v as u32, y: 1, z: 1 },
+            HipDim3 { x: head_dim as u32, y: 1, z: 1 },
+            &mut [
+                arg(&mut conv_ptr),
+                arg(&mut alpha_ptr),
+                arg(&mut beta_ptr),
+                arg(&mut dt_ptr),
+                arg(&mut a_ptr),
+                arg(&mut state_ptr),
+                arg(&mut acc_ptr),
+                arg(&mut sout_ptr),
+                arg(&mut t),
+                arg(&mut nv),
+                arg(&mut nk),
+                arg(&mut hd),
+                arg(&mut eps_v),
+            ],
+        )?;
+        Ok(())
+    }
 }

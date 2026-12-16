@@ -1502,6 +1502,55 @@ mod tests {
     }
 
     #[test]
+    fn measured_m_cut_overrides_the_static_window() {
+        // Q4_K's static window starts at m=64.
+        assert!(!mmq_auto_preferred(MmqFormat::Q4K, 32));
+        assert!(mmq_auto_preferred_with(Some(8), MmqFormat::Q4K, 32));
+        assert!(!mmq_auto_preferred_with(Some(64), MmqFormat::Q4K, 32));
+        assert!(!mmq_auto_preferred_with(None, MmqFormat::Q4K, 32));
+    }
+
+    #[test]
+    fn m_cut_is_the_last_gemv_winning_m() {
+        let s = [(2, 10.0, 20.0), (4, 10.0, 15.0), (8, 10.0, 9.0), (16, 10.0, 5.0)];
+        assert_eq!(m_cut_from_samples(&s), Some(7));
+        // Order independent.
+        let s2 = [(16, 10.0, 5.0), (8, 10.0, 9.0), (2, 10.0, 20.0), (4, 10.0, 15.0)];
+        assert_eq!(m_cut_from_samples(&s2), Some(7));
+        // MMQ never wins -> no entry.
+        assert_eq!(m_cut_from_samples(&[(2, 1.0, 2.0), (8, 1.0, 3.0)]), None);
+        assert_eq!(m_cut_from_samples(&[]), None);
+    }
+
+    #[test]
+    fn record_m_cut_from_samples_persists_the_measured_crossover() {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("HOME");
+        let dir = std::env::temp_dir().join(format!("grim-mcut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("HOME", &dir) };
+
+        let samples = [(2usize, 10.0, 20.0), (4, 10.0, 15.0), (8, 10.0, 9.0)];
+        let cut = record_m_cut_from_samples("gfx1201", MmqFormat::Q4K, 4096, 4096, &samples);
+        assert_eq!(cut, Some(7));
+        // Assert on the uncached loader: mmq_m_cut's table is OnceLock-latched.
+        let table = load_mcut_table();
+        assert_eq!(
+            table.get(&mcut_key("gfx1201", MmqFormat::Q4K, 4096, 4096)),
+            Some(&7)
+        );
+
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn auto_preference_follows_the_measured_sweep() {
         // Re-measured 2026-12-05 (event-timed, interleaved): the GEMV/rows_r2
         // path owns the MTP window below these cutoffs.
@@ -1823,6 +1872,26 @@ pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
     }
 }
 
+/// Pure policy: a measured crossover fully overrides the static window.
+pub fn mmq_auto_preferred_with(cut: Option<usize>, fmt: MmqFormat, m: usize) -> bool {
+    match cut {
+        Some(c) => m > c,
+        None => mmq_auto_preferred(fmt, m),
+    }
+}
+
+/// Shape-aware choice used by the prefill dispatcher: the persisted measured
+/// `m_cut` for this `(arch, format, N, K)` wins over the static format window.
+pub fn mmq_auto_preferred_for_shape(
+    gpu_target: &str,
+    fmt: MmqFormat,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> bool {
+    mmq_auto_preferred_with(mcut_table_entry(gpu_target, fmt, n, k), fmt, m)
+}
+
 /// Static GEMV/MMQ crossover (plan §2.3): 8 on RDNA 2, 4 on RDNA 3/4.
 pub fn default_m_cut(arch: GcnArch) -> usize {
     if matches!(arch, GcnArch::RDNA2) {
@@ -1873,13 +1942,18 @@ fn load_mcut_table() -> std::collections::HashMap<String, usize> {
 /// measured value (`GRIM_AUTOTUNE_MCUT=1`, table at
 /// `~/.cache/grim/rocm_mcut_table.json`, loaded once via `OnceLock`).
 pub fn mmq_m_cut(gpu_target: &str, fmt: MmqFormat, n: usize, k: usize) -> usize {
+    mcut_table_entry(gpu_target, fmt, n, k)
+        .unwrap_or_else(|| default_m_cut(crate::quantization::gcn_arch(gpu_target)))
+}
+
+/// The persisted measured crossover for this exact shape, if any.
+fn mcut_table_entry(gpu_target: &str, fmt: MmqFormat, n: usize, k: usize) -> Option<usize> {
     static TABLE: std::sync::OnceLock<std::collections::HashMap<String, usize>> =
         std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(load_mcut_table);
-    table
+    TABLE
+        .get_or_init(load_mcut_table)
         .get(&mcut_key(gpu_target, fmt, n, k))
         .copied()
-        .unwrap_or_else(|| default_m_cut(crate::quantization::gcn_arch(gpu_target)))
 }
 
 /// Persist one measured crossover so later sessions reuse it.
@@ -1906,6 +1980,33 @@ pub fn record_m_cut(
         &path,
         serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_default(),
     )
+}
+
+/// Crossover from measured samples `(m, t_gemv_us, t_mmq_us)`.
+///
+/// Rule (plan §2.3): the last m where GEMV still wins - the smallest m minus
+/// one at which `t_mmq < t_gemv`. `None` when MMQ never wins.
+pub fn m_cut_from_samples(samples: &[(usize, f64, f64)]) -> Option<usize> {
+    let mut sorted: Vec<(usize, f64, f64)> = samples.to_vec();
+    sorted.sort_by_key(|s| s.0);
+    sorted
+        .into_iter()
+        .find(|(_, t_gemv, t_mmq)| t_mmq < t_gemv)
+        .map(|(m, _, _)| m.saturating_sub(1))
+}
+
+/// `record_m_cut` caller for the tuning driver: derive the crossover from
+/// measured samples and persist it.
+pub fn record_m_cut_from_samples(
+    gpu_target: &str,
+    fmt: MmqFormat,
+    n: usize,
+    k: usize,
+    samples: &[(usize, f64, f64)],
+) -> Option<usize> {
+    let cut = m_cut_from_samples(samples)?;
+    let _ = record_m_cut(gpu_target, fmt, n, k, cut);
+    Some(cut)
 }
 
 /// Map a tensor storage description onto an engine format, if covered.

@@ -136,3 +136,24 @@ per-row GDN loop's 3 D2D row copies per layer, per-layer graph units, launch cou
 With every draft rejected (the fp32 bug run) generation ran 2,235 steps and did not stop
 at --max-tokens 200; the healthy arms stopped on EOS at 225. max-tokens enforcement on
 the MTP-disabled fallback path was not investigated.
+
+## CAMPAIGN 2 (approved 2026-12-15, judge-approved after 3 rounds)
+
+Built: `grim_kda_step_window_raw` kernel (kernels/compute_kernels.rs) + `launch_kda_step_window_raw_into`
+(gla_launchers.rs) + gate tests/kda_step_window_raw_parity.rs:
+`step_window_raw_is_bitwise_two_sequential` asserts (production nv=32 and nv=48 geometry) that a
+2-row window is BITWISE equal to two sequential raw KDA launches for acc row0, acc row1, the
+row-0 S snapshot and the final S, with a non-vacuity check. Both mutation proofs go red
+(reversed token order -> acc row 0; S snapshot after row 1 -> "S snapshot is not the ROW-0 state").
+GATE: GREEN, RDNA4-only.
+
+Wiring trial (M=2 GDN branch uses the window kernel, GRIM_KDA_WINDOW_ROWS gate) measured
+against the pre-registered rule (median of 4 paired diffs >= 1.0 ms improvement on both prompts):
+Hi pairs (on - off ms/step): -4.61, +1.87, -6.69, -1.60 => median ~ -3.1 => REVERTED.
+Token traces were identical in every pair (window on/off and vs MTP-off), so the kernel is
+correct - it is simply not faster in the graph-captured production path, as the judge predicted.
+The kernel + gate stay in tree; the model-side wiring is reverted.
+
+Also in this campaign's Task 0: fixed the pre-existing incomplete `Qwen38PleLayer` test
+initializer (unit-test build), corrected the env-flag test to the documented always-on default
+(GRIM_GDN_DEVICE is dead), and made `grim bench` accept GRIM_MTP=1/true.

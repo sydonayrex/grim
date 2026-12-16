@@ -66,7 +66,7 @@ fn try_mmq_prefill(
                 std::env::var("GRIM_IQ_MMQ_PREFILL").as_deref(),
                 Ok("1" | "true" | "on")
             )
-            || !eng::mmq_auto_preferred(fmt, m)
+            || !eng::mmq_auto_preferred_for_shape(&dev.gpu_target, fmt, m, n, k)
         {
             return Ok(false);
         }
@@ -1824,20 +1824,10 @@ impl QuantOps for RocmDevice {
                     // utilization with the Q8_0 scale hoisted out of the loop.
                     // SPEED-DOT: Q8_0 x Q8_1 GEMV via V_DOT4_I32_IU8 (__builtin_amdgcn_sudot4).
                     // Active by default for m <= wmma_max_m unless disabled via GRIM_DOT_GEMV=0.
-                    static DOT_GEMV_CFG: std::sync::OnceLock<(bool, bool)> =
-                        std::sync::OnceLock::new();
-                    let (dot_disabled, use_legacy_dot2) = *DOT_GEMV_CFG.get_or_init(|| {
-                        (
-                            matches!(
-                                std::env::var("GRIM_DOT_GEMV").as_deref(),
-                                Ok("0" | "false" | "off")
-                            ),
-                            matches!(
-                                std::env::var("GRIM_DOT_GEMV_LEGACY").as_deref(),
-                                Ok("1" | "true" | "on")
-                            ),
-                        )
-                    });
+                    // Small-M policy (T2): resettable, no OnceLock, so a
+                    // per-model handle or a test can change it between calls.
+                    let (dot_disabled, use_legacy_dot2) =
+                        crate::device::compute::small_m_policy::dot_gemv_cfg();
                     let dot4_max_m: usize = std::env::var("GRIM_PREFILL_DOT4_M_MAX")
                         .ok()
                         .and_then(|v| v.parse().ok())
@@ -3461,13 +3451,8 @@ pub(crate) fn decode_w4a4_enabled() -> bool {
 }
 
 pub(crate) fn exact_decode_gemv() -> bool {
-    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *EXACT.get_or_init(|| {
-        matches!(
-            std::env::var("GRIM_DECODE_EXACT_GEMV").as_deref(),
-            Ok("1" | "true" | "on")
-        )
-    })
+    // Small-M policy (T2): resettable, no OnceLock.
+    crate::device::compute::small_m_policy::exact_decode_gemv()
 }
 
 #[cfg(test)]

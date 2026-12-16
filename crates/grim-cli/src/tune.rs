@@ -6,7 +6,10 @@ use std::path::PathBuf;
 
 /// Run hardware-tuned JIT compilation and empirical FCP tile search for canonical shapes.
 /// Sweeps inference GEMM shapes on the selected ROCm device and saves the resulting autotune configs.
-pub fn cmd_tune(device_ordinal: usize, output_dir: Option<String>) -> Result<()> {
+pub fn cmd_tune(device_ordinal: usize, output_dir: Option<String>, small_m: bool) -> Result<()> {
+    if small_m {
+        return cmd_tune_small_m(device_ordinal);
+    }
     println!("=== Grim Hardware-Adaptive Kernel Tuner ===");
     println!("Targeting GPU device ordinal: {}", device_ordinal);
 
@@ -83,6 +86,178 @@ fn dirs_next() -> Option<PathBuf> {
     std::env::var("HOME")
         .ok()
         .map(|h| PathBuf::from(h).join(".cache").join("grim").join("hsaco"))
+}
+
+/// Child-process marker for one arm of the small-M sweep.
+const CHILD_ENV: &str = "GRIM_SMALL_M_CHILD";
+
+#[cfg(feature = "rocm")]
+const SWEEP_N: usize = 4096;
+#[cfg(feature = "rocm")]
+const SWEEP_K: usize = 4096;
+/// The MMQ-engine consumer (`try_mmq_prefill`) only runs at m >= 64.
+#[cfg(feature = "rocm")]
+const SWEEP_MS: [usize; 3] = [64, 128, 256];
+
+/// `(label, scheme, block_elems, block_bytes, MmqFormat)` for the formats with
+/// an MMQ-engine entry in `mmq_auto_preferred`.
+#[cfg(feature = "rocm")]
+type SweepFormat = (
+    &'static str,
+    grim_tensor::dtype::KQuantScheme,
+    usize,
+    usize,
+    grim_backend_rocm::kernels::mmq_rdna::MmqFormat,
+);
+
+#[cfg(feature = "rocm")]
+fn sweep_formats() -> Vec<SweepFormat> {
+    use grim_backend_rocm::kernels::mmq_rdna::MmqFormat as F;
+    use grim_tensor::dtype::KQuantScheme as S;
+    vec![
+        ("q4k", S::Q4K, 256, 144, F::Q4K),
+        ("q5k", S::Q5K, 256, 176, F::Q5K),
+        ("q6k", S::Q6K, 256, 210, F::Q6K),
+        ("q8_0", S::Q80, 32, 34, F::Q8_0),
+        ("iq4xs", S::IQ4XS, 256, 136, F::IQ4XS),
+        ("iq3s", S::IQ3S, 256, 110, F::IQ3S),
+        ("iq2xxs", S::IQ2XXS, 256, 66, F::IQ2XXS),
+    ]
+}
+
+/// Sweep the MMQ-engine crossover at m >= 64 and persist it.
+///
+/// The arms are selected by `OnceLock`-latched env flags, so the parent runs
+/// two child processes (one per arm) and merges their timings into the
+/// measured `M_cut` table. A sample is kept only when the two arms actually
+/// took different kernels.
+fn cmd_tune_small_m(device_ordinal: usize) -> Result<()> {
+    #[cfg(not(feature = "rocm"))]
+    {
+        let _ = device_ordinal;
+        println!("[small-m-sweep] ROCm feature is not enabled in this build.");
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    {
+        use std::collections::HashMap;
+
+        if let Ok(arm) = std::env::var(CHILD_ENV) {
+            let device = grim_backend_rocm::RocmDevice::try_new(device_ordinal)
+                .map_err(|e| grim_tensor::error::Error::Backend(format!("tune: device: {e}")))?;
+            for (label, scheme, be, bb, _fmt) in sweep_formats() {
+                for m in SWEEP_MS {
+                    match grim_backend_rocm::device::compute::mcut_sweep::time_matmul(
+                        &device, scheme, be, bb, SWEEP_N, SWEEP_K, m, 5,
+                    ) {
+                        Ok((us, route)) => println!(
+                            "[small-m-sweep] fmt={label} arm={arm} m={m} us={us:.1} route={route}"
+                        ),
+                        Err(e) => {
+                            eprintln!("[small-m-sweep] fmt={label} arm={arm} m={m} failed: {e}")
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe()
+            .map_err(|e| grim_tensor::error::Error::Backend(format!("tune: current_exe: {e}")))?;
+        // per arm -> per format -> per m -> (us, route)
+        let mut times: HashMap<String, HashMap<String, HashMap<usize, (f64, String)>>> =
+            HashMap::new();
+        for (arm, prefill) in [("default", "0"), ("mmq", "1")] {
+            println!("[small-m-sweep] arm {arm} (GRIM_IQ_MMQ_PREFILL={prefill}) in a child process...");
+            let out = std::process::Command::new(&exe)
+                .args(["tune", "--device", &device_ordinal.to_string(), "--small-m"])
+                .env(CHILD_ENV, arm)
+                .env("GRIM_IQ_MMQ_PREFILL", prefill)
+                .output()
+                .map_err(|e| {
+                    grim_tensor::error::Error::Backend(format!("tune: spawn {arm}: {e}"))
+                })?;
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let Some(rest) = line.strip_prefix("[small-m-sweep] ") else {
+                    continue;
+                };
+                let (mut fmt, mut m, mut us, mut route) =
+                    (None, None, None, String::new());
+                for field in rest.split_whitespace() {
+                    if let Some(v) = field.strip_prefix("fmt=") {
+                        fmt = Some(v.to_string());
+                    }
+                    if let Some(v) = field.strip_prefix("m=") {
+                        m = v.parse::<usize>().ok();
+                    }
+                    if let Some(v) = field.strip_prefix("us=") {
+                        us = v.parse::<f64>().ok();
+                    }
+                    if let Some(v) = field.strip_prefix("route=") {
+                        route = v.to_string();
+                    }
+                }
+                if let (Some(f), Some(m), Some(us)) = (fmt, m, us) {
+                    times
+                        .entry(arm.to_string())
+                        .or_default()
+                        .entry(f)
+                        .or_default()
+                        .insert(m, (us, route));
+                }
+            }
+            if !out.status.success() {
+                eprintln!(
+                    "[small-m-sweep] arm {arm} child exited {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+
+        let device = grim_backend_rocm::RocmDevice::try_new(device_ordinal)
+            .map_err(|e| grim_tensor::error::Error::Backend(format!("tune: device: {e}")))?;
+        let arch = device.gpu_target_str();
+        for (label, _scheme, _be, _bb, fmt) in sweep_formats() {
+            let empty = HashMap::new();
+            let gemv = times.get("default").and_then(|t| t.get(label)).unwrap_or(&empty);
+            let mmq = times.get("mmq").and_then(|t| t.get(label)).unwrap_or(&empty);
+            let samples: Vec<(usize, f64, f64)> = SWEEP_MS
+                .iter()
+                .filter_map(|m| {
+                    let (g, gr) = gemv.get(m)?;
+                    let (u, ur) = mmq.get(m)?;
+                    if gr == ur {
+                        println!("[small-m-sweep] {label} m={m}: both arms took {gr} - skipped");
+                        return None;
+                    }
+                    Some((*m, *g, *u))
+                })
+                .collect();
+            for (m, g, u) in &samples {
+                println!("[small-m-sweep] {label} m={m}: default={g:.1}us mmq={u:.1}us");
+            }
+            // Only record when the paired protocol accepts at least one width:
+            // >=3% median improvement with parity assumed green (the route
+            // guard above already rejected non-distinct arms).
+            let mut accepted = false;
+            for (m, g, u) in &samples {
+                let verdict = grim_core::small_m::judge_seed_change(&[*g], &[*u], true);
+                println!("[small-m-sweep] {label} m={m}: verdict {verdict:?}");
+                accepted |= verdict == grim_core::small_m::SeedVerdict::Accept;
+            }
+            if !accepted {
+                println!("[small-m-sweep] {label}: no accepted width - keeping the static window");
+                continue;
+            }
+            let cut = grim_backend_rocm::kernels::mmq_rdna::record_m_cut_from_samples(
+                arch, fmt, SWEEP_N, SWEEP_K, &samples,
+            );
+            println!("[small-m-sweep] {label}: recorded m_cut={cut:?} for n={SWEEP_N} k={SWEEP_K} on {arch}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

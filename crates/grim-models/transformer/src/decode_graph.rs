@@ -19227,10 +19227,19 @@ impl crate::inkling2_loop::Inkling2Loop {
                  (recapture unsupported)"
             )));
         }
-        // Shorter real steps (e.g. plain M=1 after the bandit disables drafting)
-        // pad to the captured batch: the captured append always writes
-        // `batch` rows at cache_offset=pos and the causal dist<0 mask keeps
-        // the real rows' attention exact; the next replay overwrites the pad rows.
+        // MEASURED WRONG for interior rows at EVERY width >= 2 (2026-12-16):
+        // a 4-row capture's row-0 anchor disagrees with a standalone 1-row
+        // eager forward by 2.14e-1; padded replays are worse (8->7 2.77e-1 with
+        // an argmax flip, 7->6 2.1e-1). Only the block's LAST row is exact,
+        // which is all the legacy gates ever checked. Refuse multi-row windows
+        // by default so the MTP adapter falls back to eager verify (correct,
+        // slower); opt in only for debugging.
+        if seq > 1 && std::env::var("GRIM_INKLING2_PAD_REPLAY").as_deref() != Ok("1") {
+            return Err(grim_core::error::Error::Backend(format!(
+                "inkling2 m=n: multi-row verify ({seq} rows) is known-wrong for interior rows; \
+                 set GRIM_INKLING2_PAD_REPLAY=1 to force"
+            )));
+        }
         let mut stage_tokens = tokens.to_vec();
         stage_tokens.resize(captured_batch, *tokens.last().unwrap_or(&0));
         g.buffers.current_pos = pos;
@@ -19259,26 +19268,41 @@ impl crate::inkling2_loop::Inkling2Loop {
             for ord in 0..warm_dbg.len() {
                 let Some(w) = warm_dbg[ord].as_ref() else { continue };
                 let Some(r) = self.inkling2_read_dbg(ord) else { continue };
-                if rows == 0 || w.len() != r.len() {
-                    eprintln!("[mn-dbg] gpu{ord}: bank len {} vs {} - skip", w.len(), r.len());
+                let napp = self.total_slots();
+                if rows == 0 || w.len() != r.len() || w.len() < (napp + 4) * rows {
+                    eprintln!(
+                        "[mn-dbg] gpu{ord}: bank len {} vs {} (need {}) - skip",
+                        w.len(),
+                        r.len(),
+                        (napp + 4) * rows
+                    );
                     continue;
                 }
-                let napp = w.len() / rows;
                 let mut first: Option<(usize, usize, f32)> = None;
                 let mut bad_apps = 0usize;
                 for a in 0..napp {
                     let mut app_bad = false;
+                    let mut app_max = 0.0f32;
+                    let mut app_row = 0usize;
+                    let mut d0 = 0.0f32;
                     for row in 0..captured_batch {
                         let off = a * rows + row * hidden;
                         let mut d = 0.0f32;
                         for i in 0..hidden {
                             d = d.max((w[off + i] - r[off + i]).abs());
                         }
+                        if row == 0 {
+                            d0 = d;
+                        }
                         if !d.is_finite() {
                             eprintln!("[mn-dbg] gpu{ord} app {a} row {row}: NON-FINITE diff");
                             app_bad = true;
                         } else if d > 1e-3 {
                             app_bad = true;
+                            if d > app_max {
+                                app_max = d;
+                                app_row = row;
+                            }
                             if first.is_none() {
                                 first = Some((a, row, d));
                             }
@@ -19286,6 +19310,12 @@ impl crate::inkling2_loop::Inkling2Loop {
                     }
                     if app_bad {
                         bad_apps += 1;
+                        if std::env::var_os("GRIM_INKLING2_GRAPH_PERAPP").is_some() {
+                            eprintln!(
+                                "[mn-dbg] gpu{ord} app {a}: row0={d0:.2e} max={app_max:.2e} row {app_row} r0=[{:.5} {:.5}]",
+                                r[a * rows], r[a * rows + 1]
+                            );
+                        }
                     }
                 }
                 match first {
@@ -19293,6 +19323,37 @@ impl crate::inkling2_loop::Inkling2Loop {
                         "[mn-dbg] gpu{ord}: FIRST DIVERGENT app {a} row {row}: max|warmup-replay| = {d:.3e} ({bad_apps}/{napp} apps diverge)"
                     ),
                     None => eprintln!("[mn-dbg] gpu{ord}: all {napp} apps match (<=1e-3)"),
+                }
+                // Sub-stage taps of layer 0 (spare app slots napp..napp+4):
+                // 0 = attention+conv out, 1 = MoE raw out.
+                for sub in 0..4 {
+                    let off0 = (napp + sub) * rows;
+                    let mut worst = 0.0f32;
+                    let mut worst_row = 0usize;
+                    for row in 0..captured_batch {
+                        for i in 0..hidden {
+                            let off = off0 + row * hidden + i;
+                            let d = (w[off] - r[off]).abs();
+                            if d > worst {
+                                worst = d;
+                                worst_row = row;
+                            }
+                        }
+                    }
+                    if worst > 1e-3 {
+                        let mut rowd = String::new();
+                        for row in 0..captured_batch {
+                            let mut d = 0.0f32;
+                            for i in 0..hidden {
+                                let off = off0 + row * hidden + i;
+                                d = d.max((w[off] - r[off]).abs());
+                            }
+                            rowd.push_str(&format!("{d:.2e} "));
+                        }
+                        eprintln!(
+                            "[mn-dbg] gpu{ord} sub{sub} (worst row {worst_row}) per-row max|warmup-replay| = [{rowd}]"
+                        );
+                    }
                 }
             }
         }

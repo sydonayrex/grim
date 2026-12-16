@@ -4688,6 +4688,41 @@ impl Qwen38DevKvArena {
                 grim_tensor::dtype::QuantProvenance::default(),
                 v_new.device().clone(),
             );
+            // The quantized K8/V4 arenas are indexed by this same cap (ring rows
+            // and slot strides at append time). Growing only the f32 mirrors left
+            // them at the initial (clamped) size, so a context past it wrote out
+            // of bounds (HSA memory fault in grim_kv_append_q41). Growth always
+            // happens before the ring wraps (first row index >= cap is in this
+            // append), so the used rows are a straight prefix and copy exactly.
+            if let (Some(kk), Some(vv)) = (self.k_k8.as_ref(), self.v_v4.as_ref()) {
+                let nkb = self.num_kv_heads * (self.head_dim / 32);
+                let new_kk = rocm.alloc_u8_uninit(new_cap * nkb * 36)?;
+                let new_vv = rocm.alloc_u8_uninit(new_cap * nkb * 20)?;
+                if self.len > 0 {
+                    let old_kk = kk.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                        .ok_or_else(|| grim_core::error::Error::Backend("dev_kv old k_k8 not RocmStorage".into()))?;
+                    let old_vv = vv.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                        .ok_or_else(|| grim_core::error::Error::Backend("dev_kv old v_v4 not RocmStorage".into()))?;
+                    let used_k = self.len * nkb * 36;
+                    let used_v = self.len * nkb * 20;
+                    rocm.launch_memcpy_d2d(&new_kk, old_kk, 0, used_k)?;
+                    rocm.launch_memcpy_d2d(&new_vv, old_vv, 0, used_v)?;
+                }
+                self.k_k8 = Some(Tensor::new(
+                    std::sync::Arc::from(new_kk),
+                    Shape::new(vec![new_cap * nkb * 36]),
+                    grim_tensor::DType::U8,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    k_new.device().clone(),
+                ));
+                self.v_v4 = Some(Tensor::new(
+                    std::sync::Arc::from(new_vv),
+                    Shape::new(vec![new_cap * nkb * 20]),
+                    grim_tensor::DType::U8,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    k_new.device().clone(),
+                ));
+            }
             self.cap = new_cap;
         }
         let dst_k = self.k.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
@@ -7056,9 +7091,11 @@ mod tests {
                 1e-6,
             )
             .unwrap(),
+            norm_conv_dev: None,
             conv_kernel: 4,
             conv_dilation: 3,
             conv_weight: w(hc_dim * 4),
+            conv_weight_dev: None,
             hidden_size: hidden,
             hc_count: hc,
         };

@@ -20,6 +20,37 @@ pub fn gdn_device_enabled() -> bool {
     !grim_backend_rocm::device::device_recurrent::GdnDebugFlags::get().force_host
 }
 
+/// Rows at which GDN switches from the per-step KDA loop to the chunked scan.
+///
+/// The small-M family policy wins when installed; otherwise the measured
+/// default is 4 (a `0` policy value - a family without GDN - clamps to 1).
+pub(crate) fn gdn_chunk_min_m() -> usize {
+    grim_core::small_m::current_family_params()
+        .map(|f| usize::from(f.gdn_chunk_min_m).max(1))
+        .unwrap_or(4)
+}
+
+#[cfg(test)]
+mod gdn_chunk_min_tests {
+    use super::gdn_chunk_min_m;
+    use grim_core::small_m::{
+        with_small_m_policy, ModelFlavor, SmallMPolicy, SmallMPolicyCell,
+    };
+
+    #[test]
+    fn chunk_min_follows_policy_with_default_4() {
+        assert_eq!(gdn_chunk_min_m(), 4);
+        for (flavor, want) in [
+            (ModelFlavor::Qwen35Dense, 3usize),
+            (ModelFlavor::Qwen4, 4),
+            (ModelFlavor::Qwen35Moe, 1), // 0 clamps to 1
+        ] {
+            let handle = std::sync::Arc::new(SmallMPolicyCell::new(SmallMPolicy::seed(flavor)));
+            assert_eq!(with_small_m_policy(&handle, gdn_chunk_min_m), want, "{flavor}");
+        }
+    }
+}
+
 /// Per-layer device-resident GDN recurrent state and scratch buffers.
 #[derive(Debug, Clone)]
 pub struct Qwen38GdnDeviceCache {
@@ -361,7 +392,7 @@ pub fn gdn_sequence_on_device(
     let row_qkv_st = dev.alloc_f32_uninit(&Shape::new(vec![1, conv_dim]))?;
     let qkv_row_bytes = conv_dim * std::mem::size_of::<f32>();
 
-    if seq_len >= 4 {
+    if seq_len >= gdn_chunk_min_m() {
         // Prefill path: run causal conv1d to produce [seq_len, conv_dim], then 1 chunked
         // `kda_gated_delta_rule_scan` (`grim_gdn_chunk64_fwd_wmma12` on RDNA4) instead of
         // `seq_len` per-step KDA launches.

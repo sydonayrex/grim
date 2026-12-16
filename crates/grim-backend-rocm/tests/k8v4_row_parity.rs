@@ -37,7 +37,6 @@ fn k8v4_multi_row_rows_match_single_row_launches(
     };
     let (num_heads, num_kv_heads, head_dim) = (4usize, 2usize, 256usize);
     let kv_seq_len = 64usize;
-    let m = 4usize;
 
     // K/V arena bytes: arbitrary but deterministic. Every arm reads the same
     // bytes, so the layout only has to be large enough, not semantically right.
@@ -76,10 +75,6 @@ fn k8v4_multi_row_rows_match_single_row_launches(
         &Shape::new(vec![v_host.len()]),
         DType { arith: ArithType::U8, storage: Storage::Native },
     )?;
-
-    let q_all: Vec<f32> = (0..m * num_heads * head_dim)
-        .map(|i| (i as f32 * 0.017).sin())
-        .collect();
 
     // One launch of the production launcher; returns the combined output.
     let call = |q_host: &[f32], total: usize, rows: usize| -> Result<Vec<f32>, String> {
@@ -146,28 +141,34 @@ fn k8v4_multi_row_rows_match_single_row_launches(
             .collect())
     };
 
-    let multi = call(&q_all, kv_seq_len, m)?;
-    let w = num_heads * head_dim;
     // Bit patterns, not float equality: the synthetic codes can drive a few
     // elements to NaN, and NaN == NaN is false under `==` but true bitwise.
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
-    let multi_bits = bits(&multi);
-    let nonzero = multi_bits.iter().filter(|b| **b != 0).count();
-    eprintln!(
-        "[k8v4] m={m} len={} nonzero={nonzero} nonfinite={}",
-        multi.len(),
-        multi.iter().filter(|v| !v.is_finite()).count()
-    );
-    assert!(nonzero > 0, "m={m}: k8v4 output is all zeros");
-    for r in 0..m {
-        let q_row = &q_all[r * w..(r + 1) * w];
-        let total = kv_seq_len - (m - 1 - r);
-        let single = call(q_row, total, 1)?;
-        assert_eq!(
-            &multi_bits[r * w..(r + 1) * w],
-            &bits(&single)[..],
-            "m={m} row {r} must equal a 1-row launch at total={total} (bitwise)"
+    let w = num_heads * head_dim;
+    // Every verify width the decode path can use, not just one.
+    for m in [2usize, 3, 4, 8] {
+        let q_all: Vec<f32> = (0..m * num_heads * head_dim)
+            .map(|i| (i as f32 * 0.017).sin())
+            .collect();
+        let multi = call(&q_all, kv_seq_len, m)?;
+        let multi_bits = bits(&multi);
+        let nonzero = multi_bits.iter().filter(|b| **b != 0).count();
+        eprintln!(
+            "[k8v4] m={m} len={} nonzero={nonzero} nonfinite={}",
+            multi.len(),
+            multi.iter().filter(|v| !v.is_finite()).count()
         );
+        assert!(nonzero > 0, "m={m}: k8v4 output is all zeros");
+        for r in 0..m {
+            let q_row = &q_all[r * w..(r + 1) * w];
+            let total = kv_seq_len - (m - 1 - r);
+            let single = call(q_row, total, 1)?;
+            assert_eq!(
+                &multi_bits[r * w..(r + 1) * w],
+                &bits(&single)[..],
+                "m={m} row {r} must equal a 1-row launch at total={total} (bitwise)"
+            );
+        }
     }
     Ok(())
 }

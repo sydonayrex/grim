@@ -48,8 +48,13 @@ fn gpu_available() -> bool {
     get_test_device().is_some()
 }
 
-/// Arch string for the system GPU (detected at compile time for the test binary).
-const GPU_ARCH: &str = "gfx1036";
+/// Arch string for the system GPU, resolved from the live device so the sweep
+/// runs on whatever card it is launched on (RDNA4 here, not a fixed gfx1036).
+fn gpu_arch() -> &'static str {
+    get_test_device()
+        .map(|d| d.gpu_target_str())
+        .unwrap_or("gfx1036")
+}
 
 // ---------------------------------------------------------------------------
 // Layer 2 benchmark shapes: a sweep of representative MoE configs covering
@@ -206,7 +211,7 @@ fn benchmark_moe_shape(
 /// Verified: passed on gfx1036 (AMD Radeon 610M) — 2026-08-12.
 #[test]
 fn moe_autotune_cache_hit_avoids_rebenchmark() {
-    let arch: &'static str = GPU_ARCH;
+    let arch: &'static str = gpu_arch();
     let mut tuner = Autotuner::for_device(0, arch);
 
     let key = MoeKernelKey {
@@ -256,7 +261,7 @@ fn moe_autotune_cache_hit_avoids_rebenchmark() {
 /// Verified: passed on gfx1036 (AMD Radeon 610M) — 2026-08-12.
 #[test]
 fn moe_autotune_all_skew_buckets_populate() {
-    let arch: &'static str = GPU_ARCH;
+    let arch: &'static str = gpu_arch();
     let mut tuner = Autotuner::for_device(0, arch);
 
     let shapes = [
@@ -327,7 +332,7 @@ fn moe_autotune_all_skew_buckets_populate() {
 /// Verified: passed on gfx1036 (AMD Radeon 610M) — 2026-08-12.
 #[test]
 fn moe_autotune_json_round_trip_preserves_all_entries() {
-    let arch: &'static str = GPU_ARCH;
+    let arch: &'static str = gpu_arch();
     let mut tuner = Autotuner::for_device(0, arch);
 
     // Populate 3 MoE buckets.
@@ -394,7 +399,7 @@ fn moe_autotune_json_round_trip_preserves_all_entries() {
 /// Verified: passed on gfx1036 (AMD Radeon 610M) — 2026-08-12.
 #[test]
 fn bridge_build_variant_table_from_measured_autotuner() {
-    let arch: &'static str = GPU_ARCH;
+    let arch: &'static str = gpu_arch();
     let mut tuner = Autotuner::for_device(0, arch);
 
     // Populate all 8 skew buckets with a meaningful cycle cost that should
@@ -479,7 +484,7 @@ fn quantize_routing_skew_boundary_correctness() {
 /// Verified: passed on gfx1036 (AMD Radeon 610M) — 2026-08-12.
 #[test]
 fn moe_autotune_disk_persist_to_cache_dir() {
-    let arch: &'static str = GPU_ARCH;
+    let arch: &'static str = gpu_arch();
     let mut tuner = Autotuner::for_device(0, arch);
 
     // Populate one MoE key.
@@ -552,7 +557,7 @@ fn moe_autotune_full_gpu_sweep_and_selector_build() {
         return;
     }
 
-    let arch: &'static str = GPU_ARCH;
+    let arch: &'static str = gpu_arch();
 
     // Load existing cache if available (§2 constraint: from_json_bytes once).
     let cache_dir = std::env::var("GRIM_AUTOTUNE_CACHE_DIR")

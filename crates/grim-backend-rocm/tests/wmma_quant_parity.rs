@@ -1038,7 +1038,8 @@ fn kquant_scheme_sweep() {
     ];
 
     const BLOCK_ELEMS: usize = 256;
-    let (m, n, k) = (1usize, 256usize, 512usize);
+    // M=8: the verify-width band, where graph rows beyond the first run.
+    let (m, n, k) = (8usize, 256usize, 512usize);
     let need_blocks = (n * k) / BLOCK_ELEMS;
     let a_host: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.05).sin()).collect();
     let (q81_bytes, a_eff_q81) = q8_1_pack(&a_host);
@@ -1138,7 +1139,7 @@ fn kquant_scheme_sweep() {
             .downcast_ref::<grim_backend_rocm::memory::storage::RocmStorage>()
             .expect("B is RocmStorage");
         let out = dev
-            .from_cpu(&vec![0.0f32; n], &Shape::new(vec![n]), DType::F32)
+            .from_cpu(&vec![0.0f32; m * n], &Shape::new(vec![m, n]), DType::F32)
             .expect("out");
         let out_r = out
             .as_any()
@@ -1146,10 +1147,12 @@ fn kquant_scheme_sweep() {
             .expect("out is RocmStorage");
         // Scratch: must be >= need_q81 = m*(k/32)*36 BYTES and hold real Q8_1
         // blocks for the dot4 legs.
+        // Size for the worst leg: at M>1 the route snapshot can select a dot4
+        // kernel even for a scheme declared f32-act, and dot4 needs m Q8_1 rows.
         let act_scratch = if *uses_q81 {
             q81_bytes.clone()
         } else {
-            vec![0u8; (k / 32) * 64]
+            vec![0u8; m * (k / 32) * 36]
         };
         let act = MemoryOps::from_cpu_bytes(
             &dev,
@@ -1198,9 +1201,13 @@ fn kquant_scheme_sweep() {
         // scale-relative one this file grants the K-quant dot4 rows.
         let tol_eff: f32 = if dot4_ran && !*uses_q81 { 2e-2 } else { *tol };
 
-        let mut want = vec![0.0f32; n];
-        for col in 0..n {
-            want[col] = (0..k).map(|kk| a_ref[kk] * w_f32[col * k + kk]).sum();
+        let mut want = vec![0.0f32; m * n];
+        for row in 0..m {
+            for col in 0..n {
+                want[row * n + col] = (0..k)
+                    .map(|kk| a_ref[row * k + kk] * w_f32[col * k + kk])
+                    .sum();
+            }
         }
         let scale = want.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-6);
         let mut max_diff = 0.0f32;
