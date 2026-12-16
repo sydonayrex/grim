@@ -130,7 +130,7 @@ def main():
     for stem in only_multi + only_chain:
         stage = summarize(stem)[5]
         side = "multi" if stem in only_multi else "chain"
-        if stage in ("logits", "ring_attn", "ring_mlp"):
+        if stage in ("logits", "ring_attn", "ring_mlp", "ring_k_pre", "ring_v_pre"):
             print(f"[info] one-sided {stage}: {stem} ({side} only; not observable per row in the spanning arm)")
         else:
             errors.append(f"one-sided key: {stem} ({side} only)")

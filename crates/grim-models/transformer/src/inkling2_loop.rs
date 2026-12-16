@@ -371,7 +371,10 @@ fn dump_pass() -> usize {
 }
 
 /// The dump directory when `GRIM_INKLING2_SUB_DUMP` is set and not capturing
-/// (capture would bake the D2H copies into the graph).
+/// (capture would bake the D2H copies into the graph). Fully synchronizes the
+/// device first: the D2H read is not ordered with every compute stream, and an
+/// unsynchronized read produced 1-3 ulp garbage that looked like a real
+/// divergence (the sconv kernel is bitwise row-exact in isolation).
 fn sub_dump_dir(rocm: &grim_backend_rocm::RocmDevice) -> Option<std::path::PathBuf> {
     if rocm.is_capturing() {
         return None;
@@ -379,6 +382,7 @@ fn sub_dump_dir(rocm: &grim_backend_rocm::RocmDevice) -> Option<std::path::PathB
     let dir = std::env::var("GRIM_INKLING2_SUB_DUMP")
         .ok()
         .map(std::path::PathBuf::from)?;
+    let _ = rocm.synchronize();
     let _ = std::fs::create_dir_all(&dir);
     Some(dir)
 }
@@ -4599,10 +4603,10 @@ impl Inkling2Loop {
         let k_lin = layer.wk.forward(k_in_dev)?;
         let v_lin = layer.wv.forward(v_in_dev)?;
         #[cfg_attr(not(test), allow(unused))]
-        if layer.is_full {
-            if let Some(dir) = sub_dump_dir(&rocm0) {
-                dump_seq(k_lin.storage().as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_klin", dump_pass()), positions);
-            }
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            let p = dump_pass();
+            dump_seq(k_lin.storage().as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_klin"), positions);
+            dump_seq(v_lin.storage().as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_vlin"), positions);
         }
 
         let ks_w = layer.k_conv_static_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_static_dev".into()))?;
@@ -4612,6 +4616,16 @@ impl Inkling2Loop {
         if seq > 1 && !rocm0.is_capturing() {
             let _ = SconvRollbackBuf::save_into(&mut slot.k_sconv_rb, rocm0, k_st, k_lin.storage().as_ref(), slot.k_sconv_len, seq, kv_dim, hist);
             let _ = SconvRollbackBuf::save_into(&mut slot.v_sconv_rb, rocm0, v_st, v_lin.storage().as_ref(), slot.v_sconv_len, seq, kv_dim, hist);
+        }
+        // A1: pre-conv ring state, keyed by the call's first position (multi's
+        // pre state at p equals chain's row call at p).
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            let p = dump_pass();
+            let first = positions.first().copied().unwrap_or(0);
+            dump_whole(k_st, &dir, &format!("p{p}_l{layer_idx}_ring_k_pre_pos{first}_len{}", slot.k_sconv_len));
+            dump_whole(v_st, &dir, &format!("p{p}_l{layer_idx}_ring_v_pre_pos{first}_len{}", slot.v_sconv_len));
+            dump_whole(ks_w, &dir, &format!("p{p}_l{layer_idx}_w_k"));
+            dump_whole(vs_w, &dir, &format!("p{p}_l{layer_idx}_w_v"));
         }
         let (k_conv, v_conv) = if layer.is_full {
             let kp_w = layer.k_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_proj_dev".into()))?;
@@ -4630,7 +4644,12 @@ impl Inkling2Loop {
         slot.v_sconv_len = (slot.v_sconv_len + seq).min(hist);
         #[cfg_attr(not(test), allow(unused))]
         if let Some(dir) = sub_dump_dir(&rocm0) {
-            dump_seq(k_conv.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_ksconv", dump_pass()), positions);
+            let p = dump_pass();
+            let last = positions.last().copied().unwrap_or(0);
+            dump_seq(k_conv.as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_ksconv"), positions);
+            dump_seq(v_conv.as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_vsconv"), positions);
+            dump_whole(k_st, &dir, &format!("p{p}_l{layer_idx}_ring_k_post_pos{last}"));
+            dump_whole(v_st, &dir, &format!("p{p}_l{layer_idx}_ring_v_post_pos{last}"));
         }
 
         rocm0.inkling2_l2_clip_inplace(k_conv.as_ref(), None, None, self.cfg.qk_l2_clip_threshold, seq, nkv, hd)?;
