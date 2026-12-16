@@ -1233,6 +1233,35 @@ fn rows_hv_port_bench() {
                     .expect("iq4nl hv");
             });
         }
+        // T4: DPP-only wave reduction vs the shfl tree in the same kernel.
+        for rows in [4usize, 8] {
+            time_cell(&dev, &format!("iq4nl_hv{rows}_dpp"), m, n, k, w_bytes, || {
+                dev.launch_dot4_iq4nl_q81_gemv_rows_hv_dpp_proto_for_ab(rows, q81, w, o, m, n, k)
+                    .expect("iq4nl hv dpp");
+            });
+        }
+        if m == 8 {
+            // The DPP tree pairs lanes exactly like the shfl tree, so the two
+            // must agree BITWISE - report the worst absolute difference.
+            for rows in [4usize, 8] {
+                let os_box = alloc_out(&dev, m, n);
+                let os = as_rocm(os_box.as_ref());
+                dev.launch_dot4_iq4nl_q81_gemv_rows_hv_proto_for_ab(rows, q81, w, os, m, n, k)
+                    .expect("shfl arm");
+                let od_box = alloc_out(&dev, m, n);
+                let od = as_rocm(od_box.as_ref());
+                dev.launch_dot4_iq4nl_q81_gemv_rows_hv_dpp_proto_for_ab(rows, q81, w, od, m, n, k)
+                    .expect("dpp arm");
+                dev.synchronize();
+                let sv = os.to_cpu_vec_f32().expect("shfl readback");
+                let dv = od.to_cpu_vec_f32().expect("dpp readback");
+                let mut worst = 0.0f32;
+                for (x, y) in sv.iter().zip(dv.iter()) {
+                    worst = worst.max((x - y).abs());
+                }
+                eprintln!("[iq1-bench] iq4nl_hv{rows}_dpp parity vs shfl maxabs {worst:.3e}");
+            }
+        }
         if m == 8 {
             let o2_box = alloc_out(&dev, m, n);
             let o2 = as_rocm(o2_box.as_ref());
@@ -1383,4 +1412,215 @@ fn iq1_backward_split_bench() {
             });
         }
     }
+}
+
+/// T2 bakeoff: exact bounded Q6_K LM-head argmax.
+/// V0 exact = the production Q8_1 Q6_K GEMV over all columns, host argmax.
+/// V2 bound = grim_q6k_head_bounds, [M][N][2] (lower, upper) from the qh plane.
+/// Gate: (a) lower <= exact <= upper for every token; (b) the exact argmax is
+/// among the survivors (upper >= the 64th best lower). Mutation controls
+/// mut=1 (lower without its min term) and mut=2 (upper at 14 instead of 15)
+/// must break (a) - otherwise the control is vacuous and is reported as such.
+#[test]
+fn q6k_bounded_argmax_bench() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let (w_box, w_bytes) = upload_weight(&dev, KQuantScheme::Q6K, n, k);
+    let w = as_rocm(w_box.as_ref());
+    let m = 3usize;
+    let a_box = upload_act(&dev, m, k);
+    let a = as_rocm(a_box.as_ref());
+    let q81_box = alloc_raw(&dev, (k / 32) * 36 * m);
+    let q81 = as_rocm(q81_box.as_ref());
+    dev.launch_quantize_q8_1(a, q81, m, k).expect("q81");
+    let o_box = alloc_out(&dev, m, n);
+    let o = as_rocm(o_box.as_ref());
+    dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k)
+        .expect("exact");
+    let b_box = alloc_raw(&dev, m * n * 2 * 4);
+    let b = as_rocm(b_box.as_ref());
+    dev.synchronize();
+    let exact = o.to_cpu_vec_f32().expect("exact readback");
+    for mut_ctl in [0usize, 1, 2] {
+        dev.launch_q6k_head_bounds_for_ab(q81, w, b, m, n, k, mut_ctl)
+            .expect("bounds");
+        dev.synchronize();
+        let bd = b.to_cpu_vec_f32().expect("bounds readback");
+        let mut worst_over = 0.0f32; // lower above exact
+        let mut worst_under = 0.0f32; // exact above upper
+        let mut windows = Vec::new();
+        let mut argmax_kept = true;
+        for r in 0..m {
+            let ex = &exact[r * n..(r + 1) * n];
+            let mut lows = Vec::with_capacity(n);
+            let mut amax = 0usize;
+            for c in 0..n {
+                let lo = bd[(r * n + c) * 2];
+                let hi = bd[(r * n + c) * 2 + 1];
+                worst_over = worst_over.max(lo - ex[c]);
+                worst_under = worst_under.max(ex[c] - hi);
+                if ex[c] > ex[amax] {
+                    amax = c;
+                }
+                lows.push(lo);
+            }
+            lows.sort_by(|x, y| y.partial_cmp(x).unwrap());
+            let thr = lows[63];
+            let window = (0..n).filter(|&c| bd[(r * n + c) * 2 + 1] >= thr).count();
+            windows.push(window);
+            argmax_kept &= bd[(r * n + amax) * 2 + 1] >= thr;
+        }
+        eprintln!(
+            "[iq1-bench] q6k_bound mut={mut_ctl}: lower>exact {worst_over:.2e}, \
+             exact>upper {worst_under:.2e}, windows {windows:?}, argmax_kept {argmax_kept}"
+        );
+    }
+    time_cell(&dev, "q6k_exact_gemv", m, n, k, w_bytes, || {
+        dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k)
+            .expect("exact");
+    });
+    time_cell(&dev, "q6k_bounds", m, n, k, w_bytes, || {
+        dev.launch_q6k_head_bounds_for_ab(q81, w, b, m, n, k, 0)
+            .expect("bounds");
+    });
+}
+
+/// T2 mutation-control discriminator: with weights whose low plane is all 15
+/// (ql4 = 15) and an all-positive activation, the upper bound at 14 instead of
+/// 15 MUST be exceeded by the exact dot - proving the mut=2 control can fail.
+#[test]
+fn q6k_upper_bound_mutation_discriminates() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (1024usize, 4096usize); // small bank; the property is per-super-block
+    let blk = 210usize;
+    let n_sb = k / 256;
+    let mut adv = vec![0u8; n * n_sb * blk];
+    for row in 0..n {
+        for sb in 0..n_sb {
+            let off = (row * n_sb + sb) * blk;
+            for i in 0..192 {
+                adv[off + i] = 0xFF; // ql = 15, qh2 = 3
+            }
+            for i in 192..208 {
+                adv[off + i] = 0x01; // signed scale = 1
+            }
+            adv[off + 208] = 0x00;
+            adv[off + 209] = 0x3C; // d_b = 1.0
+        }
+    }
+    let w_box = dev
+        .from_cpu_bytes(&adv, &Shape::new(vec![n, k]), weight_dtype(KQuantScheme::Q6K))
+        .expect("adv weight");
+    let w = as_rocm(w_box.as_ref());
+    let act = vec![1.0f32; k];
+    let a_box = dev.from_cpu(&act, &Shape::new(vec![1, k]), DType::F32).expect("act");
+    let a = as_rocm(a_box.as_ref());
+    let q81_box = alloc_raw(&dev, (k / 32) * 36);
+    let q81 = as_rocm(q81_box.as_ref());
+    dev.launch_quantize_q8_1(a, q81, 1, k).expect("q81");
+    let o_box = alloc_out(&dev, 1, n);
+    let o = as_rocm(o_box.as_ref());
+    dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, 1, n, k).expect("exact");
+    let b_box = alloc_raw(&dev, n * 2 * 4);
+    let b = as_rocm(b_box.as_ref());
+    for mut_ctl in [0usize, 2] {
+        dev.launch_q6k_head_bounds_for_ab(q81, w, b, 1, n, k, mut_ctl).expect("bounds");
+        dev.synchronize();
+        let exact = o.to_cpu_vec_f32().expect("exact readback");
+        let bd = b.to_cpu_vec_f32().expect("bounds readback");
+        let mut worst_over = 0.0f32;
+        let mut worst_under = 0.0f32;
+        for c in 0..n {
+            worst_over = worst_over.max(bd[c * 2] - exact[c]);
+            worst_under = worst_under.max(exact[c] - bd[c * 2 + 1]);
+        }
+        eprintln!(
+            "[iq1-bench] q6k_adv mut={mut_ctl}: lower>exact {worst_over:.3e}, exact>upper {worst_under:.3e}"
+        );
+    }
+}
+
+/// T2 full pipeline: qh-plane bounds -> survivor shortlist -> exact rerank,
+/// timed end to end against the exact head GEMV, and the final argmax checked
+/// against the exact one.
+#[test]
+fn q6k_bounded_pipeline_bench() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (n, k) = (LADDER_N, LADDER_K);
+    let (w_box, w_bytes) = upload_weight(&dev, KQuantScheme::Q6K, n, k);
+    let w = as_rocm(w_box.as_ref());
+    let m = 3usize;
+    let a_box = upload_act(&dev, m, k);
+    let a = as_rocm(a_box.as_ref());
+    let q81_box = alloc_raw(&dev, (k / 32) * 36 * m);
+    let q81 = as_rocm(q81_box.as_ref());
+    dev.launch_quantize_q8_1(a, q81, m, k).expect("q81");
+    let o_box = alloc_out(&dev, m, n);
+    let o = as_rocm(o_box.as_ref());
+    dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k).expect("exact");
+    let b_box = alloc_raw(&dev, m * n * 2 * 4);
+    let b = as_rocm(b_box.as_ref());
+    dev.launch_q6k_head_bounds_for_ab(q81, w, b, m, n, k, 0).expect("bounds");
+    dev.synchronize();
+    let exact = o.to_cpu_vec_f32().expect("exact readback");
+    let bd = b.to_cpu_vec_f32().expect("bounds readback");
+    // Survivor shortlist per row: upper >= 64th best lower.
+    let mut lists: Vec<Vec<u32>> = Vec::new();
+    for r in 0..m {
+        let mut lows: Vec<f32> = (0..n).map(|c| bd[(r * n + c) * 2]).collect();
+        lows.sort_by(|x, y| y.partial_cmp(x).unwrap());
+        let thr = lows[63];
+        lists.push((0..n).filter(|&c| bd[(r * n + c) * 2 + 1] >= thr).map(|c| c as u32).collect());
+    }
+    let nc = lists.iter().map(|v| v.len()).max().unwrap();
+    let mut toks = vec![u32::MAX; m * nc];
+    for (r, l) in lists.iter().enumerate() {
+        toks[r * nc..r * nc + l.len()].copy_from_slice(l);
+    }
+    let tok_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+    let ct_box = dev
+        .from_cpu_bytes(&tok_bytes, &Shape::new(vec![m * nc]), DType { arith: ArithType::U32, storage: Storage::Native })
+        .expect("cand tok");
+    let ct = as_rocm(ct_box.as_ref());
+    let cv_box = alloc_out(&dev, m, nc);
+    let cv = as_rocm(cv_box.as_ref());
+    dev.launch_q6k_rerank_candidates_for_ab(q81, w, ct, cv, m, n, k, nc)
+        .expect("rerank");
+    dev.synchronize();
+    let vals = cv.to_cpu_vec_f32().expect("cand vals");
+    eprintln!(
+        "[iq1-bench] dbg vals[0..4]={:?} toks[0..4]={:?} exact_at_tok0={:.4} exact_at_amax={:.4}",
+        &vals[..4],
+        &toks[..4],
+        exact[toks[0] as usize],
+        exact[(0..n).max_by(|&x, &y| exact[x].partial_cmp(&exact[y]).unwrap()).unwrap()]
+    );
+    let mut ok = true;
+    for r in 0..m {
+        let ex = &exact[r * n..(r + 1) * n];
+        let (mut best, mut bt) = (f32::NEG_INFINITY, u32::MAX);
+        for c in 0..nc {
+            let v = vals[r * nc + c];
+            if v > best { best = v; bt = toks[r * nc + c]; }
+        }
+        let amax = (0..n).max_by(|&x, &y| ex[x].partial_cmp(&ex[y]).unwrap()).unwrap() as u32;
+        // Ties are exact-equal columns in this synthetic bank; compare VALUES,
+        // not indices (first-max vs last-max conventions differ).
+        let tied = (exact[r * n + bt as usize] - ex[amax as usize]).abs()
+            <= 1e-6 * (1.0 + ex[amax as usize].abs());
+        ok &= tied;
+        eprintln!("[iq1-bench] q6k_pipeline row {r}: reranked argmax {bt} vs exact {amax} ({})", if tied { "value match" } else { "MISMATCH" });
+    }
+    assert!(ok, "bounded shortlist lost the exact argmax");
+    eprintln!("[iq1-bench] q6k_pipeline: nc={nc} of {n} ({:.1}%)", 100.0 * nc as f64 / n as f64);
+    time_cell(&dev, "q6k_exact_only", m, n, k, w_bytes, || {
+        dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k).expect("exact");
+    });
+    time_cell(&dev, "q6k_bounds_rerank", m, n, k, w_bytes, || {
+        dev.launch_q6k_head_bounds_for_ab(q81, w, b, m, n, k, 0).expect("bounds");
+        dev.launch_q6k_rerank_candidates_for_ab(q81, w, ct, cv, m, n, k, nc).expect("rerank");
+    });
 }

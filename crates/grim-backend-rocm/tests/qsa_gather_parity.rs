@@ -684,3 +684,142 @@ fn qsa_end_to_end_d2d_decode_zero_d2h_parity() -> grim_core::error::Result<()> {
     );
     Ok(())
 }
+
+/// Host oracle for one query row: online-softmax GQA over the selected cells, f64.
+fn host_qsa_attend(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    ids: &[usize],
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+) -> Vec<f32> {
+    let q_per_kv = n_heads / n_kv;
+    let stride = n_kv * hd;
+    let mut out = vec![0.0f32; n_heads * hd];
+    for h in 0..n_heads {
+        let kvh = h / q_per_kv;
+        let mut m = f64::NEG_INFINITY;
+        let mut l = 0.0f64;
+        let mut acc = vec![0.0f64; hd];
+        for &id in ids {
+            let mut dot = 0.0f64;
+            for d in 0..hd {
+                dot += q[h * hd + d] as f64 * k[id * stride + kvh * hd + d] as f64;
+            }
+            dot /= (hd as f64).sqrt();
+            let mn = m.max(dot);
+            let alpha = (m - mn).exp();
+            let p = (dot - mn).exp();
+            l = l * alpha + p;
+            m = mn;
+            for d in 0..hd {
+                acc[d] = acc[d] * alpha + p * v[id * stride + kvh * hd + d] as f64;
+            }
+        }
+        for d in 0..hd {
+            out[h * hd + d] = (acc[d] / l) as f32;
+        }
+    }
+    out
+}
+
+/// Batched per-row gather-and-attend at seq_len > 1: every row has its own
+/// causal selection table, and the kernel must match the host oracle without
+/// ever materializing a [rows x top_k x head_dim] gather buffer.
+#[test]
+#[ignore = "needs a ROCm device; run with GRIM_GPU_TEST=1"]
+fn qsa_prefill_gather_attend_matches_host_oracle() -> TestResult {
+    let dev = match gpu_device() {
+        Some(d) => d,
+        None => return Ok(()),
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    let (n_heads, n_kv, hd) = (16usize, 2usize, 256usize);
+    let (seq, cap, max_sel) = (12usize, 96usize, 64usize);
+    let q_stride = n_heads * hd;
+    let kv_stride = n_kv * hd;
+    let mut rng = Lcg(0x5A11);
+    let q: Vec<f32> = (0..seq * q_stride).map(|_| rng.f32() * 0.3).collect();
+    let k: Vec<f32> = (0..cap * kv_stride).map(|_| rng.f32() * 0.3).collect();
+    let v: Vec<f32> = (0..cap * kv_stride).map(|_| rng.f32() * 0.3).collect();
+
+    // Per-row causal selection, capped at max_sel (latest cells win).
+    let mut sel = vec![-1i32; seq * max_sel];
+    let mut sel_n = vec![0i32; seq];
+    for row in 0..seq {
+        let mut ids: Vec<usize> = (0..=row).collect();
+        if ids.len() > max_sel {
+            ids.drain(0..ids.len() - max_sel);
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            sel[row * max_sel + i] = id as i32;
+        }
+        sel_n[row] = ids.len() as i32;
+    }
+
+    let q_t = CoreTensorOps::from_cpu(&dev, &q, &Shape::new(vec![seq, q_stride]), f32ty())?;
+    let k_t = CoreTensorOps::from_cpu(&dev, &k, &Shape::new(vec![cap, kv_stride]), f32ty())?;
+    let v_t = CoreTensorOps::from_cpu(&dev, &v, &Shape::new(vec![cap, kv_stride]), f32ty())?;
+    let sel_bits: Vec<f32> = sel.iter().map(|&x| f32::from_bits(x as u32)).collect();
+    let sel_t = CoreTensorOps::from_cpu(&dev, &sel_bits, &Shape::new(vec![seq * max_sel]), f32ty())?;
+    let seln_bits: Vec<f32> = sel_n.iter().map(|&x| f32::from_bits(x as u32)).collect();
+    let seln_t = CoreTensorOps::from_cpu(&dev, &seln_bits, &Shape::new(vec![seq]), f32ty())?;
+    let out_t = dev.zeros(&Shape::new(vec![seq * q_stride]), f32ty())?;
+
+    grim_backend_rocm::launch_qsa_prefill_gather_attend(
+        &dev,
+        q_t.as_ref(),
+        k_t.as_ref(),
+        v_t.as_ref(),
+        sel_t.as_ref(),
+        seln_t.as_ref(),
+        out_t.as_ref(),
+        n_heads,
+        n_kv,
+        seq,
+        max_sel,
+        hd,
+    )?;
+    dev.synchronize();
+    let raw = as_rocm(out_t.as_ref()).unwrap().copy_to_host().unwrap();
+    let got: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let mut worst = 0.0f32;
+    let mut worst_at = 0usize;
+    for row in 0..seq {
+        let ids: Vec<usize> = sel[row * max_sel..row * max_sel + sel_n[row] as usize]
+            .iter()
+            .map(|&x| x as usize)
+            .collect();
+        let want = host_qsa_attend(
+            &q[row * q_stride..(row + 1) * q_stride],
+            &k,
+            &v,
+            &ids,
+            n_heads,
+            n_kv,
+            hd,
+        );
+        for (i, (g, w)) in got[row * q_stride..(row + 1) * q_stride]
+            .iter()
+            .zip(want.iter())
+            .enumerate()
+        {
+            let d = (g - w).abs();
+            if d > worst {
+                worst = d;
+                worst_at = row * q_stride + i;
+            }
+        }
+    }
+    eprintln!(
+        "[qsa-prefill-attend] seq={seq} rows_with_own_sel={seq} max_abs_diff={worst:.3e} at {worst_at}"
+    );
+    assert!(worst <= 2e-4, "max_abs_diff {worst} > 2e-4 at {worst_at}");
+    Ok(())
+}

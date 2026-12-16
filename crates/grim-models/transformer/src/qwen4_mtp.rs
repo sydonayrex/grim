@@ -282,7 +282,13 @@ impl CausalLm for Qwen4MtpProvider {
         let seq_len = input_ids.shape().elem_count();
         // Prefill blk.40's QSA KV cache on (ids[1..T], wide[0..T-1], pos[0..T-1])
         // so subsequent draft steps have the full prompt context.
-        if seq_len > 1 {
+        // GRIM_QWEN4_SKIP_DRAFT_PREFILL=1: parity diagnostic - skip it entirely
+        // (draft quality degrades; the trunk stream must still match a plain
+        // decode if this prefill is what corrupts it).
+        if seq_len > 1 && !matches!(
+            std::env::var("GRIM_QWEN4_SKIP_DRAFT_PREFILL").as_deref(),
+            Ok("1" | "true" | "on")
+        ) {
             if let Some(wide) = session.get_last_wide_hidden_state() {
                 let hc_dim = self.cfg.hc_count * self.cfg.hidden_size;
                 let wide_rows = wide.shape().elem_count() / hc_dim.max(1);

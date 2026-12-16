@@ -5041,14 +5041,15 @@ impl CausalLm for Qwen35 {
         // model confidently wrong from the first real position on.
         if std::env::var("GRIM_DEBUG_POSITIONS").is_ok() {
             eprintln!(
-                "[positions] seq_len={} positions={:?} ids_len={}",
+                "[positions] seq_len={} positions={:?} ids_len={} ids={:?}",
                 positions_vec.len(),
                 if positions_vec.len() <= 16 {
                     positions_vec.clone()
                 } else {
                     positions_vec[..16].to_vec()
                 },
-                ids.len()
+                ids.len(),
+                if ids.len() <= 80 { ids.clone() } else { ids[..80].to_vec() }
             );
         }
 

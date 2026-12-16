@@ -639,8 +639,14 @@ impl CoreTensorOps for RocmDevice {
             }
             let rows = dims[0];
             if let Some(bad) = indices.iter().find(|&&t| t as usize >= rows) {
+                let at = indices.iter().position(|&t| t == *bad).unwrap_or(0);
+                let lo = at.saturating_sub(4);
+                let hi = (at + 5).min(indices.len());
                 return Err(Error::Backend(format!(
-                    "embedding: token id {bad} is out of range for a {rows}-row table"
+                    "embedding: token id {bad} is out of range for a {rows}-row table \
+                     (index {at} of {}, neighbours {:?})",
+                    indices.len(),
+                    &indices[lo..hi]
                 )));
             }
         }

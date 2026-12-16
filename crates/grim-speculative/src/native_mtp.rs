@@ -53,6 +53,15 @@ pub trait NativeMtp: grim_core::CausalLm {
         Ok(None)
     }
 
+    /// Whether this MTP actually implements the m=2 decode graph (capture/replay
+    /// plus the in-graph rollback). Only then may the caller skip the recurrent
+    /// pre-window snapshot: the graph's own checkpoint restores state on reject.
+    /// A model without the graph (eager window) MUST keep the snapshot, or a
+    /// rejected window leaves the recurrent state advanced past the base row.
+    fn supports_m2_graph(&self) -> bool {
+        false
+    }
+
     /// Restore the recurrent state inside `graph_slot` to the pre-step D2D snapshot
     /// when a speculative verification step rejects one or more draft tokens.
     fn restore_m2_graph_recurrent(
