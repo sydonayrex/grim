@@ -797,9 +797,8 @@ impl AttentionOps for RocmDevice {
             // seq_len up to 4 (n_q=24) is covered across at most two CTAs.
             && seq_len <= 8
             && kv_seq_len >= 64
-            && !matches!(
-                std::env::var("GRIM_F16_ATTN_SPLITK").as_deref(),
-                Ok("0" | "false" | "off")
+            && crate::device::compute::small_m_policy::attn_splitk(
+                crate::device::compute::small_m_policy::SplitkArm::F16,
             )
         {
             let stream = crate::kernels::qkv_attention::launch_qkv_attention_eager_f16_splitk(
@@ -2453,19 +2452,22 @@ impl RocmDevice {
             // waves) and the split-K scratch is pre-sized for 8 rows, so every
             // verify width up to 8 is covered; the graph path already allows 8.
             && seq_len <= 8
+            // The split-K kernel is wrong for the second verify row (host
+            // reference: row 0 exact, row 1 off by 0.0887 at m=2; causal
+            // ranges verified correct), so it serves single-row decode only
+            // until the multi-slot path is fixed.
+            && seq_len == 1
             && kv_seq_len >= 64
             && head_dim == 256
             && num_kv_heads > 0
             && num_heads % num_kv_heads == 0
             && (num_heads / num_kv_heads) <= 6
             && window.is_none()
-            && !matches!(
-                std::env::var("GRIM_GQA_SPLITK").as_deref(),
-                Ok("0" | "false" | "off")
+            && crate::device::compute::small_m_policy::attn_splitk(
+                crate::device::compute::small_m_policy::SplitkArm::Gqa,
             )
-            && !matches!(
-                std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
-                Ok("0" | "false" | "off")
+            && crate::device::compute::small_m_policy::attn_splitk(
+                crate::device::compute::small_m_policy::SplitkArm::Q81,
             );
         if q81_gqa_splitk_ok {
             let stream = crate::kernels::qkv_attention::launch_qkv_attention_eager_q81_gqa_splitk(

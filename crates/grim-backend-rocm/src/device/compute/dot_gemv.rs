@@ -2550,14 +2550,8 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        static ROWS_R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let rows_r2 = *ROWS_R2.get_or_init(|| {
-            !matches!(
-                std::env::var("GRIM_Q2K_ROWS_R2").as_deref(),
-                Ok("0" | "false" | "off")
-            )
-        });
-        if m >= 2 && rows_r2 {
+        // Small-M policy (T2): resettable; the policy min-m wins over the env.
+        if m >= crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_Q2K_ROWS_R2") {
             return self.launch_dot4_q2k_q81_gemv_rows_r2_for_ab(
                 act_q81,
                 b_storage,
@@ -2670,14 +2664,8 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        static ROWS_R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let rows_r2 = *ROWS_R2.get_or_init(|| {
-            !matches!(
-                std::env::var("GRIM_IQ4NL_ROWS_R2").as_deref(),
-                Ok("0" | "false" | "off")
-            )
-        });
-        if m >= 2 && rows_r2 {
+        // Small-M policy (T2): resettable; the policy min-m wins over the env.
+        if m >= crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_IQ4NL_ROWS_R2") {
             return self.launch_dot4_iq4nl_q81_gemv_rows_r2_for_ab(
                 act_q81,
                 b_storage,
@@ -3435,10 +3423,8 @@ impl RocmDevice {
         // of the rows_hv ladder. Only bitwise-equal arms are wired here;
         // tests/mtp_window_kernel_parity.rs::window_shared_rows_bitwise_equal_m1
         // is the gate. Default off: without the flag this path is unchanged.
-        let window_shared = matches!(
-            std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
-            Ok("1" | "true" | "on")
-        );
+        let window_shared = crate::device::compute::small_m_policy::mtp_window_mode()
+            == grim_core::small_m::MtpWindowMode::Shared;
         if m >= 2 && m <= 8 && window_shared && k % 256 == 0 && self.gpu_target.starts_with("gfx12")
         {
             return self.launch_dot4_4row_u4_multi_for_ab(
@@ -4868,11 +4854,16 @@ impl RocmDevice {
         }
         // Explicit GRIM_MTP_WINDOW_MULTI=0 forces the bitwise per-row window
         // for Q4_K too, so the exact-window arm can be measured per kernel
-        // class instead of only via GRIM_MTP_ROWWISE_BLOCK.
-        let force_perrow = matches!(
-            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
-            Ok("0" | "false" | "off")
-        );
+        // class instead of only via GRIM_MTP_ROWWISE_BLOCK. The small-M policy
+        // resolves the mode first (resettable, no OnceLock).
+        let window_mode = crate::device::compute::small_m_policy::mtp_window_mode();
+        use grim_core::small_m::MtpWindowMode;
+        let force_perrow = window_mode == MtpWindowMode::Rowwise
+            || (window_mode == MtpWindowMode::Auto
+                && matches!(
+                    std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
+                    Ok("0" | "false" | "off")
+                ));
         // m=2 prefers the 32-thread rows_r2 arm: its float tail is now the
         // m=1 tree, and it is bitwise at both the body and head shapes
         // (tests/mtp_window_kernel_parity.rs::
@@ -4880,10 +4871,12 @@ impl RocmDevice {
         // 0.72-0.90x an m=1 call - two independent dot chains per lane hide
         // the GEMV latency - versus 1.24 for the 2-row specialization.
         // GRIM_Q4K_WINDOW_ROWS=0 restores the old window at m=2.
-        let window_shared = matches!(
-            std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
-            Ok("1" | "true" | "on")
-        );
+        let window_shared = window_mode == MtpWindowMode::Shared
+            || (window_mode == MtpWindowMode::Auto
+                && matches!(
+                    std::env::var("GRIM_MTP_WINDOW_SHARED").as_deref(),
+                    Ok("1" | "true" | "on")
+                ));
         let prefer_rows = match std::env::var("GRIM_Q4K_WINDOW_ROWS").as_deref() {
             Ok("0" | "false" | "off") => false,
             // Bakeoff arm: the whole rows family (rows_r2 at m=2, rows_r4 above).
@@ -4975,14 +4968,8 @@ impl RocmDevice {
                 k,
             );
         }
-        static ROWS_R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let rows_r2 = *ROWS_R2.get_or_init(|| {
-            !matches!(
-                std::env::var("GRIM_Q4K_ROWS_R2").as_deref(),
-                Ok("0" | "false" | "off")
-            )
-        });
-        if m >= 3 && rows_r2 {
+        // Small-M policy (T2): resettable; the policy min-m wins over the env.
+        if m >= crate::device::compute::small_m_policy::rows_r4_min_m("GRIM_Q4K_ROWS_R2") {
             return self.launch_dot4_q4k_q81_gemv_rows_r4_for_ab(
                 act_q81,
                 b_storage,
@@ -4992,7 +4979,7 @@ impl RocmDevice {
                 k,
             );
         }
-        if m >= 2 && rows_r2 {
+        if m >= crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_Q4K_ROWS_R2") {
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 eprintln!("[q4k-rows] rows_r2 m={m} n={n}");
             }
@@ -5101,13 +5088,8 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        static ROWS_R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let rows_r2 = *ROWS_R2.get_or_init(|| {
-            !matches!(
-                std::env::var("GRIM_Q5K_ROWS_R2").as_deref(),
-                Ok("0" | "false" | "off")
-            )
-        });
+        // Small-M policy (T2): ROWS_R2 is resettable and policy-backed at
+        // each use below, so no OnceLock is latched here.
         // BITWISE MTP WINDOW (default): m=1..8 all run the m=1 kernel with
         // grid.y = m (independent per-row CTAs, identical code), because
         // tests/mtp_window_kernel_parity.rs requires M=2 row A to be bitwise
@@ -5119,10 +5101,8 @@ impl RocmDevice {
         // the Q5_K `_multi` kernel. It is not bitwise equal to M=1 (1.5e-5
         // measured), and the lane rule is to reject such a kernel, never to
         // ship an "almost equal" variant under the lossless flag.
-        let window_multi = matches!(
-            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
-            Ok("1" | "true" | "on")
-        );
+        let window_multi = crate::device::compute::small_m_policy::mtp_window_mode()
+            == grim_core::small_m::MtpWindowMode::Multi;
         // m=2 prefers rows_r2: its float tail now matches the m=1 tree, the
         // parity gate proves the rows bitwise, and it measures 1.062 vs 1.805
         // on ssm_out (window summary 0.950 with the rows family).
@@ -5154,7 +5134,7 @@ impl RocmDevice {
                 k,
             );
         }
-        if m >= 3 && rows_r2 {
+        if m >= crate::device::compute::small_m_policy::rows_r4_min_m("GRIM_Q5K_ROWS_R2") {
             return self.launch_dot4_q5k_q81_gemv_rows_r4_for_ab(
                 act_q81,
                 b_storage,
@@ -5164,7 +5144,7 @@ impl RocmDevice {
                 k,
             );
         }
-        if m >= 2 && rows_r2 {
+        if m >= crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_Q5K_ROWS_R2") {
             return self.launch_dot4_q5k_q81_gemv_rows_r2_for_ab(
                 act_q81,
                 b_storage,
@@ -6082,14 +6062,8 @@ impl RocmDevice {
                 k,
             );
         }
-        static ROWS_R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let rows_r2 = *ROWS_R2.get_or_init(|| {
-            !matches!(
-                std::env::var("GRIM_Q6K_ROWS_R2").as_deref(),
-                Ok("0" | "false" | "off")
-            )
-        });
-        if m >= 3 && rows_r2 {
+        // Small-M policy (T2): resettable; the policy min-m wins over the env.
+        if m >= crate::device::compute::small_m_policy::rows_r4_min_m("GRIM_Q6K_ROWS_R2") {
             static Q6K_R4_V4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let q6k_r4_v4 = *Q6K_R4_V4.get_or_init(|| {
                 !matches!(
@@ -6116,7 +6090,9 @@ impl RocmDevice {
                 k,
             );
         }
-        if m == 2 && rows_r2 {
+        if m == 2
+            && crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_Q6K_ROWS_R2") <= 2
+        {
             static Q6K_R2_V4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let q6k_r2_v4 = *Q6K_R2_V4.get_or_init(|| {
                 !matches!(
@@ -6553,10 +6529,8 @@ impl RocmDevice {
         // rows must equal standalone M=1 calls bitwise (the multi arm rounds
         // differently - it pre-scales the sub-block scales). The multi arm is
         // opt-in: it saves ~5.5 ms/step at M=3..5 but is not bitwise.
-        let window_multi = matches!(
-            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
-            Ok("1" | "true" | "on")
-        );
+        let window_multi = crate::device::compute::small_m_policy::mtp_window_mode()
+            == grim_core::small_m::MtpWindowMode::Multi;
         if m >= 2 && m <= 8 && window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             let grid_dim = HipDim3::new(grid_x, 1, 1);
             let block_dim = HipDim3::new(128, 1, 1);
@@ -6664,10 +6638,8 @@ impl RocmDevice {
         // (tests/mtp_window_kernel_parity.rs requires exactly that for
         // lossless MTP). The wmma12/mm-tile arms below round differently
         // (measured max_diff 4.53e-6). GRIM_MTP_WINDOW_MULTI=1 restores them.
-        let window_multi = matches!(
-            std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
-            Ok("1" | "true" | "on")
-        );
+        let window_multi = crate::device::compute::small_m_policy::mtp_window_mode()
+            == grim_core::small_m::MtpWindowMode::Multi;
         // m=1 ALWAYS keeps the dedicated 4-wave streaming GEMV (608 GB/s hot
         // path), whatever the window policy: the bitwise requirement is only
         // about M=2..8 vs 2x M=1. For m=2..8 the same kernel with grid.y=m is
@@ -7327,14 +7299,8 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        static ROWS_R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let rows_r2 = *ROWS_R2.get_or_init(|| {
-            !matches!(
-                std::env::var("GRIM_WHITECROW_ROWS_R2").as_deref(),
-                Ok("0" | "false" | "off")
-            )
-        });
-        if m >= 2 && rows_r2 {
+        // Small-M policy (T2): resettable; the policy min-m wins over the env.
+        if m >= crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_WHITECROW_ROWS_R2") {
             return self.launch_dot8_w4a4_gemv_rows_r2_for_ab(
                 a_codes,
                 a_scales,
@@ -9813,6 +9779,20 @@ pub(crate) enum Q6kHeadPath {
 /// `GRIM_MTP_WINDOW_MULTI=0` forces the per-row window, `=1` or
 /// `GRIM_MTP_WINDOW_SHARED=1` selects the shared read.
 fn q6k_head_path() -> Q6kHeadPath {
+    // Small-M policy (T2): an installed family policy wins over env.
+    if let Some(f) = grim_core::small_m::current_family_params() {
+        use grim_core::small_m::Q6kHeadPath as P;
+        match f.q6k_head_path {
+            P::Auto => {}
+            P::Table => return Q6kHeadPath::Table,
+            P::Rowwise => return Q6kHeadPath::Rowwise,
+            P::Shared => return Q6kHeadPath::Shared,
+            P::SharedArgmax => return Q6kHeadPath::SharedArgmax,
+            P::Screen => return Q6kHeadPath::Screen,
+            P::Plane => return Q6kHeadPath::Plane,
+            P::Unified => return Q6kHeadPath::Unified,
+        }
+    }
     if matches!(
         std::env::var("GRIM_MTP_WINDOW_MULTI").as_deref(),
         Ok("0" | "false" | "off")

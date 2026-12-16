@@ -239,8 +239,15 @@ fn qsa_arena_gather_matches_host_past_2048_cells() -> GrimResult<()> {
     let q_stride = num_heads * head_dim;
     let rows = 2304usize; // past indexer_top_k = 2048
     unsafe { std::env::remove_var("GRIM_QSA_KV_F32") };
-
+    // Force the smallest initial arena cap so the appends below GROW it: the
+    // quantized K8/V4 arenas used to keep the initial allocation while `cap`
+    // grew, writing out of bounds (HSA fault at long-context prefill). The
+    // round-trip oracle over every row is what detects that. Env is read only
+    // by `new_empty`; run with --test-threads=1.
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
     let mut arena = Qwen38DevKvArena::new_empty(&dev, kv_stride, num_kv_heads, head_dim)?;
+    unsafe { std::env::remove_var("GRIM_KV_CACHE_LEN") };
+    assert_eq!(arena.cap, 512, "fixture must start at the smallest cap so appends grow it");
     assert!(
         arena.k_k8.is_some(),
         "this gate requires the K8V4 arena (default at head_dim 256)"
@@ -260,6 +267,11 @@ fn qsa_arena_gather_matches_host_past_2048_cells() -> GrimResult<()> {
     arena.append(&up(k_a.clone(), rows_a)?, &up(v_a.clone(), rows_a)?, rows_a)?;
     arena.append(&up(k_b.clone(), rows_b)?, &up(v_b.clone(), rows_b)?, rows_b)?;
     grim_backend_rocm::RocmDevice::shared(0).synchronize();
+    assert!(
+        arena.cap >= rows,
+        "the appends must have grown the arena past its initial cap (cap={})",
+        arena.cap
+    );
 
     let k_all: Vec<f32> = [k_a, k_b].concat();
     let v_all: Vec<f32> = [v_a, v_b].concat();

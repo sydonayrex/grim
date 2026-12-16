@@ -86,6 +86,7 @@ impl Engine {
                 device: dev,
                 tp_config: self.tp_config(),
                 arch_hyperparams,
+                small_m_policy: None,
             },
         );
     }
@@ -133,6 +134,7 @@ impl Engine {
                 device: dev,
                 tp_config: self.tp_config(),
                 arch_hyperparams,
+                small_m_policy: None,
             },
         );
     }
@@ -187,6 +189,7 @@ impl Engine {
                         device: dev,
                         tp_config: self.tp_config(),
                         arch_hyperparams: hyper,
+                        small_m_policy: None,
                     },
                 );
             }

@@ -123,6 +123,7 @@ fn tiny_llama_soak_has_no_divergences() {
         margin_eps: 0.05,
         stop_at_eos: None,
         repeat_penalty: None,
+        temperature: None,
     };
     let mut out = Vec::new();
     let summary = parity_soak::run_parity_soak(&model, &model, &prompts, &cfg, &mut out).unwrap();
@@ -168,6 +169,7 @@ fn reference_jsonl_roundtrip_and_compare() {
         margin_eps: 0.05,
         stop_at_eos: None,
         repeat_penalty: None,
+        temperature: None,
     };
     let refs = parity_soak::collect_references(&model, &prompts, 5, &cfg).unwrap();
     assert_eq!(refs.len(), 5);

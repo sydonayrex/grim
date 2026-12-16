@@ -4967,6 +4967,48 @@ extern "C" __global__ void grim_kda_step_window(
         __syncthreads();
     }
 }
+// Raw-output variant of grim_kda_step_window for the Qwen4 MTP verify window:
+// same token-serial loop (bit-identical to that many sequential decode steps by
+// the same one-head-per-block argument), but it writes each row's RAW acc (the
+// caller applies its own head norm + gate) and copies the row-0 S snapshot into
+// S_out at t == 0 (the base row of a verify window is always committed). S is
+// always updated in place - the core is called with S_out = null - so the live
+// state never goes stale and S_out is a pure read-only snapshot.
+extern "C" __global__ void grim_kda_step_window_raw(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ alpha_seq,
+    const float* __restrict__ beta_seq,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    float* __restrict__ S,
+    float* __restrict__ acc_seq,
+    float* __restrict__ S_out,
+    int seq_len, int num_v, int num_k, int head_dim, float eps)
+{
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    const int idx = h * head_dim + j;
+    const int key_dim = num_k * head_dim;
+    const int value_dim = num_v * head_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+
+    for (int t = 0; t < seq_len; ++t) {
+        kda_delta_rule_batched_dev(
+            conv_out_seq + (long long)t * conv_dim,
+            alpha_seq + (long long)t * num_v,
+            beta_seq + (long long)t * num_v,
+            dt_bias, ssm_a, S, acc_seq + (long long)t * value_dim,
+            idx, num_v, num_k, head_dim, eps,
+            nullptr, nullptr, nullptr, nullptr, nullptr);
+        __syncthreads();
+        if (t == 0 && S_out) {
+            // This thread owns S row idx (updated in place just above): a
+            // straight copy is bit-identical to the live row.
+            const long long row = (long long)idx * head_dim;
+            for (int i = 0; i < head_dim; ++i) S_out[row + i] = S[row + i];
+        }
+    }
+}
 #endif
 // Fused GDN window with a COLLECTIVE head norm+gate. Same delta-rule core and
 // same norm+gate formula as grim_kda_step_window, but the norm reduction runs

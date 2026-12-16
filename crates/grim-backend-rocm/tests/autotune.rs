@@ -396,4 +396,112 @@ fn autotuner_lookup_returns_none_for_unknown_keys() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn lookup_falls_back_to_flavorless_entry() -> TestResult {
+    use grim_core::small_m::{with_small_m_policy, ModelFlavor, SmallMPolicy, SmallMPolicyCell};
+    let mut tuner = Autotuner::for_device(0, "gfx1201");
+    let key = KernelKey {
+        kernel: "grim_flash_decode",
+        gpu_arch: "gfx1201",
+        m: 8,
+        n: 64,
+        k: 4096,
+    };
+    // Preseeded (flavor-less) entry is reachable with no policy installed.
+    let bare = tuner.lookup(key).expect("preseeded entry");
+
+    let qwen4 = std::sync::Arc::new(SmallMPolicyCell::new(SmallMPolicy::seed(
+        ModelFlavor::Qwen4,
+    )));
+    with_small_m_policy(&qwen4, || {
+        // No flavor-specific entry yet -> fall back to the preseed.
+        assert_eq!(tuner.lookup(key), Some(bare));
+        let mine = AutotuneConfig {
+            block_dim: 128,
+            ..bare
+        };
+        tuner.record(key, mine).expect("record");
+        // Exact flavor key wins now.
+        assert_eq!(tuner.lookup(key), Some(mine));
+    });
+
+    let inkling = std::sync::Arc::new(SmallMPolicyCell::new(SmallMPolicy::seed(
+        ModelFlavor::Inkling2Mini,
+    )));
+    with_small_m_policy(&inkling, || {
+        // Another flavor still sees the flavor-less entry.
+        assert_eq!(tuner.lookup(key), Some(bare));
+    });
+    Ok(())
+}
+
+#[test]
+fn flavored_persistence_keeps_families_separate() -> TestResult {
+    use grim_core::small_m::{with_small_m_policy, ModelFlavor, SmallMPolicy, SmallMPolicyCell};
+    let dir = std::env::temp_dir().join(format!("grim-flavored-autotune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut t = Autotuner::for_device(0, "gfx1201");
+    let key = KernelKey {
+        kernel: "grim_flash_decode",
+        gpu_arch: "gfx1201",
+        m: 8,
+        n: 64,
+        k: 4096,
+    };
+    let bare = t.lookup(key).unwrap();
+    let qwen4 = std::sync::Arc::new(SmallMPolicyCell::new(SmallMPolicy::seed(
+        ModelFlavor::Qwen4,
+    )));
+    let inkling = std::sync::Arc::new(SmallMPolicyCell::new(SmallMPolicy::seed(
+        ModelFlavor::Inkling2Mini,
+    )));
+    let cfg_q = AutotuneConfig {
+        block_dim: 128,
+        ..bare
+    };
+    let cfg_i = AutotuneConfig {
+        block_dim: 64,
+        ..bare
+    };
+    with_small_m_policy(&qwen4, || t.record(key, cfg_q).unwrap());
+    with_small_m_policy(&inkling, || t.record(key, cfg_i).unwrap());
+
+    t.save_flavored(&dir)?;
+    assert!(dir.join("gfx1201-qwen4.json").exists());
+    assert!(dir.join("gfx1201-inkling2_mini.json").exists());
+
+    let t_q = Autotuner::load_flavored(0, "gfx1201", &dir, ModelFlavor::Qwen4)?;
+    let t_i = Autotuner::load_flavored(0, "gfx1201", &dir, ModelFlavor::Inkling2Mini)?;
+    with_small_m_policy(&qwen4, || assert_eq!(t_q.lookup(key), Some(cfg_q)));
+    with_small_m_policy(&inkling, || assert_eq!(t_i.lookup(key), Some(cfg_i)));
+    // The Inkling tuner still falls back to the shared bare entry for Qwen4.
+    with_small_m_policy(&qwen4, || assert_eq!(t_i.lookup(key), Some(bare)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn merge_from_keeps_existing_entries_and_adds_new_ones() -> TestResult {
+    let mut a = Autotuner::for_device(0, "gfx1201");
+    let key = KernelKey {
+        kernel: "merge_probe",
+        gpu_arch: "gfx1201",
+        m: 1,
+        n: 2,
+        k: 3,
+    };
+    let cfg = AutotuneConfig {
+        block_dim: 128,
+        ..Default::default()
+    };
+    a.record(key, cfg)?;
+
+    let mut b = Autotuner::for_device(0, "gfx1201");
+    b.merge_from(a);
+    assert_eq!(b.lookup(key), Some(cfg));
+    Ok(())
+}
+
 // Silence unused import when Error is only referenced inside gated test arms.

@@ -94,7 +94,7 @@ fn oracle(
     out
 }
 
-fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool) {
+fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool, devlen: bool) {
     let dev = match RocmDevice::try_new(0) {
         Ok(d) => d,
         Err(e) => {
@@ -132,8 +132,20 @@ fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool) 
     let sinks = mk(seq * nh, 6);
 
     let q_t = f32s(&q, &[seq, nh, hd]);
-    let k_t = f16s(&k, &[seq, nkv * hd]);
-    let v_t = f16s(&v, &[seq, nkv * hd]);
+    // The devlen kernel reads an f32 K/V arena; the f16 kernel reads halves.
+    // The walk passes arena.cap.max(kv_len) as max_kv_len, so the devlen case
+    // pads the arena to 512 rows with only `seq` rows live - exactly the
+    // condition the graph runs under.
+    let devlen_cap = 512usize;
+    let (k_t, v_t) = if devlen {
+        let mut kb = k.clone();
+        kb.resize(devlen_cap * nkv * hd, 0.0);
+        let mut vb = v.clone();
+        vb.resize(devlen_cap * nkv * hd, 0.0);
+        (f32s(&kb, &[devlen_cap, nkv * hd]), f32s(&vb, &[devlen_cap, nkv * hd]))
+    } else {
+        (f16s(&k, &[seq, nkv * hd]), f16s(&v, &[seq, nkv * hd]))
+    };
     let rq_t = f32s(&rel_q, &[seq, nh, d_rel]);
     let rp_t = f32s(&rel_proj_t, &[extent, d_rel]);
     let sk_t = f32s(&sinks, &[seq, nh]);
@@ -145,8 +157,38 @@ fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool) 
     let rpd = grim_nn::modules::move_to_device(&rp_t, &grim_tensor::Device::Rocm(0)).unwrap();
     let skd = grim_nn::modules::move_to_device(&sk_t, &grim_tensor::Device::Rocm(0)).unwrap();
 
-    let (out, _) = dev
-        .qkv_attention_inkling2_f16(
+    let out: Box<dyn grim_tensor::BackendStorage> = if devlen {
+        // Same geometry through the graph-mode devlen variant: kv_len and
+        // cache_offset come from a device scalar pair instead of host args.
+        use grim_tensor::CoreTensorOps;
+        let scal_host = [f32::from_bits(seq as u32), f32::from_bits(0u32)];
+        let scal = f32s(&scal_host, &[2]);
+        let scal_d = grim_nn::modules::move_to_device(&scal, &grim_tensor::Device::Rocm(0)).unwrap();
+        let sptr = grim_backend_rocm::as_rocm(scal_d.storage().as_ref())
+            .ok()
+            .and_then(|r| r.device_ptr_u64())
+            .unwrap_or(0);
+        let mut out_st = dev.zeros(&Shape::new(vec![seq, nh, hd]), DType::F32).unwrap();
+        dev.qkv_attention_inkling2_f32_devlen(
+            qd.storage().as_ref(),
+            kd.storage().as_ref(),
+            vd.storage().as_ref(),
+            use_rel.then(|| rqd.storage().as_ref()),
+            use_rel.then(|| rpd.storage().as_ref()),
+            use_sinks.then(|| skd.storage().as_ref()),
+            sptr,
+            out_st.as_mut(),
+            nkv,
+            devlen_cap,
+            window,
+            d_rel,
+            extent,
+            &Shape::new(vec![seq, nh, hd]),
+        )
+        .unwrap();
+        out_st
+    } else {
+        dev.qkv_attention_inkling2_f16(
             qd.storage().as_ref(),
             kd.storage().as_ref(),
             vd.storage().as_ref(),
@@ -161,7 +203,9 @@ fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool) 
             extent,
             &Shape::new(vec![seq, nh, hd]),
         )
-        .unwrap();
+        .unwrap()
+        .0
+    };
     dev.synchronize();
     let got = out.to_cpu_vec_f32().unwrap();
     let expect = oracle(
@@ -181,22 +225,121 @@ fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool) 
     assert!(max < 5e-3, "{label}: kernel diverged from CPU oracle: {max}");
 }
 
+/// Repro-from-real-data: replays the walk's own layer-0 attention inputs
+/// (`GRIM_INKLING2_SUB_DUMP` of an 8-row eager block) through this kernel.
+/// If the kernel reproduces the walk's attention output from those inputs,
+/// the residual divergence is downstream of attention.
+#[test]
+fn wmma_inkling2_f16_replays_walk_dump() {
+    let dev = match RocmDevice::try_new(0) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[skipped: no ROCm device: {e:?}]");
+            return;
+        }
+    };
+    if !grim_backend_rocm::gpu_test_enabled() {
+        eprintln!("[skipped: GRIM_GPU_TEST not set]");
+        return;
+    }
+    let Ok(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP") else {
+        eprintln!("[skipped: set GRIM_INKLING2_SUB_DUMP to the 8-row dump dir]");
+        return;
+    };
+    // The block's layer-0 attention call (prefill runs layers 0..N first).
+    let call: usize = std::env::var("INKLING_DUMP_CALL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
+    let read = |nm: &str| -> Vec<f32> {
+        let p = format!("{dir}/c{call:03}_l0_{nm}.f32");
+        let b = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let q = read("qclip");
+    let rel_q = read("relclip");
+    let sinks = read("sinks");
+    let k = read("kclip");
+    let v = read("vnorm");
+    let rp = read("relproj");
+    let golden: Vec<f32> = std::fs::read(format!("{dir}/l0_attn.f32"))
+        .expect("l0_attn.f32")
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let (seq, nh, nkv, hd) = (8usize, 24usize, 8usize, 128usize);
+    let (d_rel, extent, cache_offset) = (16usize, 1024usize, 20u32);
+    assert_eq!(q.len(), seq * nh * hd);
+    assert_eq!(k.len(), seq * nkv * hd);
+    assert_eq!(golden.len(), seq * nh * hd);
+
+    let dev_t = grim_tensor::Device::Rocm(0);
+    let up = |vals: &[f32], shape: &[usize]| {
+        grim_nn::modules::move_to_device(&f32s(vals, shape), &dev_t).unwrap()
+    };
+    let qd = up(&q, &[seq, nh * hd]);
+    let kd = up(&k, &[seq, nkv * hd]);
+    let vd = up(&v, &[seq, nkv * hd]);
+    let rqd = up(&rel_q, &[seq, nh, d_rel]);
+    let rpd = up(&rp, &[extent, d_rel]);
+    let skd = up(&sinks, &[seq, nh]);
+
+    for window in [None, Some(1024usize)] {
+        let (out, _) = dev
+            .qkv_attention_inkling2_f16(
+                qd.storage().as_ref(),
+                kd.storage().as_ref(),
+                vd.storage().as_ref(),
+                Some(rqd.storage().as_ref()),
+                Some(rpd.storage().as_ref()),
+                Some(skd.storage().as_ref()),
+                nkv,
+                seq,
+                cache_offset,
+                window,
+                d_rel,
+                extent,
+                &Shape::new(vec![seq, nh, hd]),
+            )
+            .unwrap();
+        dev.synchronize();
+        let got = out.to_cpu_vec_f32().unwrap();
+        let maxd = got
+            .iter()
+            .zip(golden.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let rms = golden.iter().map(|x| x * x).sum::<f32>().sqrt();
+        eprintln!("[replay] window={window:?}: maxdiff={maxd:.3e} (golden rms {rms:.3e})");
+    }
+}
+
 #[test]
 fn wmma_inkling2_f16_full_rel_sinks() {
-    run_case("full+rel+sinks", None, true, true);
+    run_case("full+rel+sinks", None, true, true, false);
 }
 
 #[test]
 fn wmma_inkling2_f16_full_no_rel_no_sinks() {
-    run_case("full bare", None, false, false);
+    run_case("full bare", None, false, false, false);
 }
 
 #[test]
 fn wmma_inkling2_f16_sliding_rel_sinks() {
-    run_case("sliding+rel+sinks", Some(1024), true, true);
+    run_case("sliding+rel+sinks", Some(1024), true, true, false);
 }
 
 #[test]
 fn wmma_inkling2_f16_sliding_bare() {
-    run_case("sliding bare", Some(1024), false, false);
+    run_case("sliding bare", Some(1024), false, false, false);
+}
+
+/// The graph-mode devlen variant must match the same CPU oracle for EVERY
+/// row, not just the last one.
+#[test]
+fn wmma_inkling2_f32_devlen_full_rel_sinks() {
+    run_case("devlen full+rel+sinks", None, true, true, true);
 }

@@ -13635,13 +13635,9 @@ pub fn launch_qkv_attention_dev_batch(
     let block_dim = crate::HipDim3::new(128, 1, 1);
     // Phase 3 ring (cap_rows <= 0 disables eviction).
     let mut cap_rows_i = ring.cap_rows;
-    static F16_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let f16_splitk_enabled = *F16_ATTN_SPLITK_ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_F16_ATTN_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    });
+    let f16_splitk_enabled = crate::device::compute::small_m_policy::attn_splitk(
+        crate::device::compute::small_m_policy::SplitkArm::F16,
+    );
     if k_f16 && seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && f16_splitk_enabled {
         const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let total_h = (seq_len as usize) * (num_heads as usize);
@@ -13866,13 +13862,9 @@ pub fn launch_qkv_attention_dev_batch_i8(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    });
+    let q81_splitk_enabled = crate::device::compute::small_m_policy::attn_splitk(
+        crate::device::compute::small_m_policy::SplitkArm::Q81,
+    );
     if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
         const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let total_h = (seq_len as usize) * (num_heads as usize);
@@ -14102,13 +14094,9 @@ pub fn launch_qkv_attention_dev_batch_i4(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    });
+    let q81_splitk_enabled = crate::device::compute::small_m_policy::attn_splitk(
+        crate::device::compute::small_m_policy::SplitkArm::Q81,
+    );
     if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
         const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let total_h = (seq_len as usize) * (num_heads as usize);
@@ -14776,13 +14764,9 @@ pub fn launch_qkv_attention_dev_batch_q81(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    });
+    let q81_splitk_enabled = crate::device::compute::small_m_policy::attn_splitk(
+        crate::device::compute::small_m_policy::SplitkArm::Q81,
+    );
     // Opt-in (GRIM_Q81_TILED): long-context Q8_1 KV through dequant-once + the
     // query-tiled WMMA attention. Q8_1 has no tiled kernel, so the plain kernel
     // re-reads the whole KV range per query (measured 135-829 ms at M=64..512,
@@ -14870,9 +14854,8 @@ pub fn launch_qkv_attention_dev_batch_q81(
             && softcap <= 0.0
             && has_alibi == 0
             && cap_rows_i == 0
-            && !matches!(
-                std::env::var("GRIM_GQA_SPLITK").as_deref(),
-                Ok("0" | "false" | "off")
+            && crate::device::compute::small_m_policy::attn_splitk(
+                crate::device::compute::small_m_policy::SplitkArm::Gqa,
             );
         let split_k: usize = if gqa_ok { 64 } else { 8 };
         let total_h = (seq_len as usize) * (num_heads as usize);
@@ -15131,13 +15114,9 @@ pub fn launch_qkv_attention_dev_batch_whitecrow(
     let mut opptr = oproj_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("o_proj_w has no ptr".into()))?;
-    static Q81_ATTN_SPLITK_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let q81_splitk_enabled = *Q81_ATTN_SPLITK_ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_Q81_ATTN_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
-        )
-    });
+    let q81_splitk_enabled = crate::device::compute::small_m_policy::attn_splitk(
+        crate::device::compute::small_m_policy::SplitkArm::Q81,
+    );
     if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
         const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let total_h = (seq_len as usize) * (num_heads as usize);
@@ -16860,9 +16839,8 @@ pub fn launch_qkv_attention_eager_f16_splitk(
         && window_lo <= 0
         && softcap <= 0.0
         && has_alibi == 0
-        && !matches!(
-            std::env::var("GRIM_GQA_SPLITK").as_deref(),
-            Ok("0" | "false" | "off")
+        && crate::device::compute::small_m_policy::attn_splitk(
+            crate::device::compute::small_m_policy::SplitkArm::Gqa,
         );
     let split_k: usize = if gqa_ok { 64 } else { SPLIT_K };
     let mut split_k_i = split_k as i32;

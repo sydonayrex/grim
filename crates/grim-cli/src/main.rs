@@ -246,7 +246,8 @@ enum Commands {
         /// Top-k sampling limit (0 = disabled). Sets server default; overridable per request.
         #[arg(long, default_value = "40")]
         top_k: u32,
-        /// Maximum tokens to generate.
+        /// Maximum tokens to generate. Reasoning (think) tokens are not counted;
+        /// they are capped separately by GRIM_MAX_THINK_TOKENS (default 2048).
         #[arg(long, default_value = "256")]
         max_tokens: usize,
         /// Print the top-N token logprobs at each step (Ollama's `top_logprobs`
@@ -643,6 +644,10 @@ enum Commands {
         /// Output directory for persisted .json and .hsaco caches.
         #[arg(short, long)]
         output_dir: Option<String>,
+        /// Sweep the small-M GEMV/MMQ crossover for this device and persist
+        /// the measured M_cut table (two child processes, one per arm).
+        #[arg(long)]
+        small_m: bool,
     },
     /// Train / fine-tune LoRA adapters on a dataset (SFT QLoRA).
     Train {
@@ -2062,8 +2067,8 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Commands::Tune { device, output_dir } => {
-            if let Err(e) = tune::cmd_tune(device, output_dir) {
+        Commands::Tune { device, output_dir, small_m } => {
+            if let Err(e) = tune::cmd_tune(device, output_dir, small_m) {
                 eprintln!("[grim tune] Error during hardware kernel tuning: {e}");
                 std::process::exit(1);
             }

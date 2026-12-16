@@ -173,6 +173,9 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     ];
     // Window 1: full captured batch (4 rows). Window 2: shorter (2 rows) at a
     // later position -> exercises the pad-to-captured-batch replay path.
+    // Padded replay is refused by default (interior rows measured wrong at
+    // captured >= 7); this test covers the measured-good 4 -> 2 case.
+    unsafe { std::env::set_var("GRIM_INKLING2_PAD_REPLAY", "1") };
     let w1: Vec<u32> = vec![152717, 149917, 371, 151451];
     let w2: Vec<u32> = vec![149879, 149884];
     let p1 = prompt.len();
@@ -231,6 +234,509 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     check_window("w2 (padded replay, last row)", &last_row(&g2, vocab), &eager2_multi, vocab)?;
 
     eprintln!("[mn-gate] PASS: verify graph matches eager on 2 windows (capture + padded replay)");
+    Ok(())
+}
+
+/// M=5..7 gate: the graph slot captures at the WIDEST window (7 rows) and
+/// replays the narrower 6- and 5-row windows through the pad-to-captured path.
+/// Each replay's last row must match the eager multi-row forward at the same
+/// position (the eager forward returns exactly that row).
+#[test]
+#[ignore]
+fn inkling2_mn_graph_m567_matches_eager() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    if std::env::var("GRIM_KV_ARENA").is_err() {
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    }
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let vocab = model.cfg.unpadded_vocab_size;
+
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w7: Vec<u32> = vec![152717, 149917, 371, 151451, 149879, 151194, 149884];
+    let w6: Vec<u32> = w7[..6].to_vec();
+    let w5: Vec<u32> = w7[..5].to_vec();
+    let p1 = prompt.len();
+    let p2 = p1 + w6.len();
+    let p3 = p2 + w5.len();
+
+    // Eager reference: multi-row forward per window (returns the last row).
+    let mut sess_b = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("B prefill");
+    let eager7 = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w7), &pos_tensor(p1, w7.len()), &[])
+        .expect("B w7 multi")
+        .to_vec_f32()
+        .expect("B w7 logits");
+    let eager6 = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w6), &pos_tensor(p2, w6.len()), &[])
+        .expect("B w6 multi")
+        .to_vec_f32()
+        .expect("B w6 logits");
+    let eager5 = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w5), &pos_tensor(p3, w5.len()), &[])
+        .expect("B w5 multi")
+        .to_vec_f32()
+        .expect("B w5 logits");
+    drop(sess_b);
+
+    // Graph session A: capture at 7 rows, then replay 6 and 5 (padded).
+    let mut failures: Vec<String> = Vec::new();
+    let mut sess_a = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_a, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("A prefill");
+    let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+
+    sess_a.set_pos(p1);
+    let g7 = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w7, p1 as u32)
+        .map_err(|e| format!("graph window 7 (capture): {e}"))?;
+    if let Err(e) = check_window("w7 (captured batch, last row)", &last_row(&g7, vocab), &eager7, vocab) {
+        failures.push(e);
+    }
+
+    sess_a.set_pos(p2);
+    let g6 = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w6, p2 as u32)
+        .map_err(|e| format!("graph window 6 (padded replay): {e}"))?;
+    if let Err(e) = check_window("w6 (padded replay, last row)", &last_row(&g6, vocab), &eager6, vocab) {
+        failures.push(e);
+    }
+
+    // Row-by-row chain: which rows does the pad row contaminate? Run w6 one
+    // row at a time in a fresh session so each row has an exact reference.
+    let mut sess_chain = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_chain, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("chain prefill");
+    let _ = CausalLm::forward(&model, &mut *sess_chain, &ids_tensor(&w7), &pos_tensor(p1, w7.len()), &[])
+        .expect("chain w7");
+    let g6_v = g6.to_vec_f32()?;
+    // Run one row past the window so each graph row can be compared both at its
+    // own position and one position later (a row-mapping shift would show up as
+    // the shifted column matching instead).
+    let mut chain_rows: Vec<Vec<f32>> = Vec::new();
+    for r in 0..=w6.len() {
+        let tok = w6.get(r).copied().unwrap_or(*w6.last().unwrap());
+        let c = CausalLm::forward(&model, &mut *sess_chain, &ids_tensor(&[tok]), &pos_tensor(p2 + r, 1), &[])
+            .expect("chain row")
+            .to_vec_f32()
+            .expect("chain row logits");
+        chain_rows.push(c);
+    }
+    let rel = |g: &[f32], c: &[f32]| -> f32 {
+        let num: f32 = g.iter().zip(c.iter()).map(|(a, b)| (a - b) * (a - b)).sum();
+        let den: f32 = c.iter().map(|b| b * b).sum();
+        (num / den.max(1e-12)).sqrt()
+    };
+    for r in 0..w6.len() {
+        let g = &g6_v[r * vocab..(r + 1) * vocab];
+        eprintln!(
+            "[mn-gate] w6 row {r}: rel_at_pos={:.3e} rel_shifted={:.3e}",
+            rel(g, &chain_rows[r]),
+            rel(g, &chain_rows[r + 1])
+        );
+    }
+    drop(sess_chain);
+
+    // NOTE: a second live M=n graph in the same process is NOT supported - it
+    // faulted `grim_kv_append_f32_devidx` and hung. The width-6 direct-capture
+    // discriminator lives in its own test (`inkling2_mn_graph_m6_direct_capture`)
+    // so it runs in a process with exactly one graph.
+
+    sess_a.set_pos(p3);
+    let g5 = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w5, p3 as u32)
+        .map_err(|e| format!("graph window 5 (padded replay): {e}"))?;
+    if let Err(e) = check_window("w5 (padded replay, last row)", &last_row(&g5, vocab), &eager5, vocab) {
+        failures.push(e);
+    }
+
+    if failures.is_empty() {
+        eprintln!("[mn-gate] PASS: m=5..7 (capture at 7, padded replay at 6 and 5, direct capture at 6)");
+        Ok(())
+    } else {
+        eprintln!("[mn-gate] FAIL: {}", failures.join(" | "));
+        Err(failures.join(" | ").into())
+    }
+}
+
+/// Pad-count discriminator: capture at 8 rows, then replay 7 and 6. If 8 -> 7
+/// also fails, padding is generally broken; if it passes, the 7-capture defect
+/// is width-specific. One graph per process.
+#[test]
+#[ignore]
+fn inkling2_mn_graph_capture8_replay76() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    if std::env::var("GRIM_KV_ARENA").is_err() {
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    }
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let vocab = model.cfg.unpadded_vocab_size;
+
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w8: Vec<u32> = vec![152717, 149917, 371, 151451, 149879, 151194, 149884, 149917];
+    let w7: Vec<u32> = w8[..7].to_vec();
+    let w6: Vec<u32> = w8[..6].to_vec();
+    let p1 = prompt.len();
+    let p2 = p1 + w7.len();
+    let p3 = p2 + w6.len();
+
+    let mut sess_b = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("B prefill");
+    let eager8 = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w8), &pos_tensor(p1, w8.len()), &[])
+        .expect("B w8").to_vec_f32().expect("B w8 logits");
+    let eager7 = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w7), &pos_tensor(p2, w7.len()), &[])
+        .expect("B w7").to_vec_f32().expect("B w7 logits");
+    let eager6 = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w6), &pos_tensor(p3, w6.len()), &[])
+        .expect("B w6").to_vec_f32().expect("B w6 logits");
+    drop(sess_b);
+
+    let mut sess_a = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_a, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("A prefill");
+    let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+    let mut failures: Vec<String> = Vec::new();
+
+    sess_a.set_pos(p1);
+    let g8 = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w8, p1 as u32)
+        .map_err(|e| format!("graph w8 (capture): {e}"))?;
+    if let Err(e) = check_window("w8 (capture)", &last_row(&g8, vocab), &eager8, vocab) {
+        failures.push(e);
+    }
+
+    sess_a.set_pos(p2);
+    let g7 = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w7, p2 as u32)
+        .map_err(|e| format!("graph w7 (8->7 replay): {e}"))?;
+    if let Err(e) = check_window("w7 (8->7 replay)", &last_row(&g7, vocab), &eager7, vocab) {
+        failures.push(e);
+    }
+
+    sess_a.set_pos(p3);
+    let g6 = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w6, p3 as u32)
+        .map_err(|e| format!("graph w6 (8->6 replay): {e}"))?;
+    if let Err(e) = check_window("w6 (8->6 replay)", &last_row(&g6, vocab), &eager6, vocab) {
+        failures.push(e);
+    }
+
+    if failures.is_empty() {
+        eprintln!("[mn-gate] PASS: capture at 8, padded replays at 7 and 6");
+        Ok(())
+    } else {
+        eprintln!("[mn-gate] FAIL: {}", failures.join(" | "));
+        Err(failures.join(" | ").into())
+    }
+}
+
+/// Minimal repro WITHOUT the graph: a 2-row eager forward's last row must
+/// equal two sequential 1-row forwards. If this is red, the defect is in the
+/// model's multi-row path itself, not in graph capture.
+#[test]
+#[ignore]
+fn inkling2_eager_multi_row_matches_chain() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1]");
+        return Ok(());
+    }
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w2: Vec<u32> = vec![152717, 149917];
+    let p1 = prompt.len();
+
+    // Stage dumps for both arms (the env is read live per call):
+    // multi's layer-0 call is c000; the chain's second row is the LAST
+    // layer-0 call in its dir.
+    unsafe { std::env::set_var("GRIM_INKLING2_SUB_DUMP", "/tmp/deq_multi") };
+    let mut s_multi = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *s_multi, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("multi prefill");
+    let multi = CausalLm::forward(&model, &mut *s_multi, &ids_tensor(&w2), &pos_tensor(p1, w2.len()), &[])
+        .expect("multi w2")
+        .to_vec_f32()
+        .expect("multi logits");
+
+    unsafe { std::env::set_var("GRIM_INKLING2_SUB_DUMP", "/tmp/deq_chain") };
+    let mut s_chain = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *s_chain, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("chain prefill");
+    let _ = CausalLm::forward(&model, &mut *s_chain, &ids_tensor(&w2[..1]), &pos_tensor(p1, 1), &[])
+        .expect("chain row0");
+    let chain = CausalLm::forward(&model, &mut *s_chain, &ids_tensor(&w2[1..]), &pos_tensor(p1 + 1, 1), &[])
+        .expect("chain row1")
+        .to_vec_f32()
+        .expect("chain logits");
+    unsafe { std::env::remove_var("GRIM_INKLING2_SUB_DUMP") };
+
+    let num: f32 = multi.iter().zip(chain.iter()).map(|(a, b)| (a - b) * (a - b)).sum();
+    let den: f32 = chain.iter().map(|b| b * b).sum();
+    let rel = (num / den.max(1e-12)).sqrt();
+    eprintln!("[eager-deq] m=2 last row: rel={rel:.3e}");
+    assert!(rel <= 5e-2, "eager multi-row is not decode-equivalent: {rel}");
+    Ok(())
+}
+
+/// Eager 8-row layer-0 dump for the kernel replay: with
+/// `GRIM_INKLING2_SUB_DUMP=<dir>` this writes the walk's own qclip / relclip /
+/// sinks / kclip / vnorm / attn for an 8-row block.
+#[test]
+#[ignore]
+fn inkling2_eager_block8_dump() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1]");
+        return Ok(());
+    }
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    if let Ok(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP") {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(format!("{dir}/geom.txt"), format!("{:?}\n", model.cfg));
+    }
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w8: Vec<u32> = vec![152717, 149917, 371, 151451, 149879, 151194, 149884, 149917];
+    let mut sess = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("prefill");
+    let _ = CausalLm::forward(&model, &mut *sess, &ids_tensor(&w8), &pos_tensor(prompt.len(), w8.len()), &[])
+        .expect("w8 block");
+    Ok(())
+}
+
+/// Eager 1-row layer-0 reference for the M=n anchor: writes
+/// `GRIM_INKLING2_SUB_DUMP` files (l0_attn / l0_attnconv / l0_mlpin / l0_mlpout)
+/// for a single row at p1 in a process with no graph. The last write wins, and
+/// the 1-row forward runs after the prefill, so the files hold exactly one row.
+#[test]
+#[ignore]
+fn inkling2_eager_row0_reference_dump() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1]");
+        return Ok(());
+    }
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w1: Vec<u32> = vec![152717, 149917, 371, 151451];
+    let mut sess = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("prefill");
+    let _ = CausalLm::forward(&model, &mut *sess, &ids_tensor(&w1[..1]), &pos_tensor(prompt.len(), 1), &[])
+        .expect("row0");
+    Ok(())
+}
+
+/// Same-width replay at a NEW position: isolates position staging from
+/// padding. If this fails, the defect is in what the replay stages per row
+/// (positions/RoPE, rel_q, sinks), not in the pad path. One graph per process.
+#[test]
+#[ignore]
+fn inkling2_mn_graph_same_width_new_pos() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    if std::env::var("GRIM_KV_ARENA").is_err() {
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    }
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let vocab = model.cfg.unpadded_vocab_size;
+
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w8: Vec<u32> = vec![152717, 149917, 371, 151451, 149879, 151194, 149884, 149917];
+    let w8b: Vec<u32> = vec![149884, 151194, 152717, 371, 151451, 149917, 149879, 149884];
+    let p1 = prompt.len();
+    let p2 = p1 + w8.len();
+
+    let mut sess_b = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("B prefill");
+    let eager8 = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w8), &pos_tensor(p1, w8.len()), &[])
+        .expect("B w8").to_vec_f32().expect("B w8 logits");
+    let eager8b = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&w8b), &pos_tensor(p2, w8b.len()), &[])
+        .expect("B w8b").to_vec_f32().expect("B w8b logits");
+    drop(sess_b);
+
+    let mut sess_a = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_a, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("A prefill");
+    let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+
+    sess_a.set_pos(p1);
+    let g8 = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w8, p1 as u32)
+        .map_err(|e| format!("graph w8 (capture): {e}"))?;
+    check_window("w8 (capture)", &last_row(&g8, vocab), &eager8, vocab)?;
+
+    sess_a.set_pos(p2);
+    let g8b = model
+        .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w8b, p2 as u32)
+        .map_err(|e| format!("graph w8b (same width, new pos): {e}"))?;
+    check_window("w8b (same width, new pos)", &last_row(&g8b, vocab), &eager8b, vocab)?;
+
+    eprintln!("[mn-gate] PASS: same-width replay at a new position");
+    Ok(())
+}
+
+/// Width-6 discriminator: is width 6 itself wrong, or only the 7 -> 6 padded
+/// replay? Runs in its own process (`--exact`) so exactly one M=n graph exists;
+/// two live graphs in one process fault `grim_kv_append_f32_devidx`.
+#[test]
+#[ignore]
+fn inkling2_mn_graph_m6_direct_capture() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    if std::env::var("GRIM_KV_ARENA").is_err() {
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    }
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let vocab = model.cfg.unpadded_vocab_size;
+
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w6: Vec<u32> = vec![152717, 149917, 371, 151451, 149879, 151194];
+    let p1 = prompt.len();
+
+    let mut sess_ref = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_ref, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("ref prefill");
+    let eager6 = CausalLm::forward(&model, &mut *sess_ref, &ids_tensor(&w6), &pos_tensor(p1, w6.len()), &[])
+        .expect("ref w6")
+        .to_vec_f32()
+        .expect("ref w6 logits");
+    drop(sess_ref);
+
+    let mut sess = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("graph prefill");
+    let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+    sess.set_pos(p1);
+    let g6 = model
+        .inkling2_run_mn_graph_step(&mut *sess, &mut slot, &w6, p1 as u32)
+        .map_err(|e| format!("graph window 6 (direct capture): {e}"))?;
+    check_window("w6 (direct capture at 6)", &last_row(&g6, vocab), &eager6, vocab)?;
+    eprintln!("[mn-gate] PASS: direct capture at width 6");
+    Ok(())
+}
+
+/// Decode-equivalence gate: every row of a captured M=n window must equal the
+/// eager decode chain (row r = a plain forward of tokens[..=r] at p1). The
+/// graph is detached first (an eager forward on adopted state would drop it
+/// anyway); the reference restores the post-prefill state between prefixes.
+#[test]
+#[ignore]
+fn inkling2_mn_graph_decode_equivalence() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    if std::env::var("GRIM_KV_ARENA").is_err() {
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+    }
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+    // Multi-row M=n is refused by default (interior rows measured wrong).
+    unsafe { std::env::set_var("GRIM_INKLING2_PAD_REPLAY", "1") };
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let vocab = model.cfg.unpadded_vocab_size;
+
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    // Smallest useful repro is 2 rows: row 0 is interior, row 1 is the last.
+    let n_rows: usize = std::env::var("INKLING_EQ_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4)
+        .clamp(1, 4);
+    let w_all: Vec<u32> = vec![152717, 149917, 371, 151451];
+    let w: Vec<u32> = w_all[..n_rows].to_vec();
+    let p1 = prompt.len();
+
+    let mut sess = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("prefill");
+    let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+    sess.set_pos(p1);
+    let g = model
+        .inkling2_run_mn_graph_step(&mut *sess, &mut slot, &w, p1 as u32)
+        .map_err(|e| format!("graph window: {e}"))?;
+    let graph_rows = g.to_vec_f32()?;
+
+    // Isolated eager reference: detach hands the slots back at the
+    // post-prefill state.
+    model.inkling2_dbg_detach(&mut *sess);
+    let snap = model.inkling2_dbg_snapshot(&mut *sess).expect("snapshot");
+    let mut worst = 0.0f32;
+    for r in 0..w.len() {
+        model.inkling2_dbg_restore(&mut *sess, &snap);
+        let o = CausalLm::forward(&model, &mut *sess, &ids_tensor(&w[..=r]), &pos_tensor(p1, r + 1), &[])
+            .expect("prefix")
+            .to_vec_f32()
+            .expect("prefix logits");
+        let g_row = &graph_rows[r * vocab..(r + 1) * vocab];
+        let num: f32 = g_row.iter().zip(o.iter()).map(|(a, b)| (a - b) * (a - b)).sum();
+        let den: f32 = o.iter().map(|b| b * b).sum();
+        let rel = (num / den.max(1e-12)).sqrt();
+        eprintln!("[decode-equiv] row {r}: rel={rel:.3e}");
+        worst = worst.max(rel);
+    }
+    model.inkling2_dbg_restore(&mut *sess, &snap);
+    assert!(
+        worst <= 5e-2,
+        "multi-row is not decode-equivalent: worst rel {worst}"
+    );
     Ok(())
 }
 

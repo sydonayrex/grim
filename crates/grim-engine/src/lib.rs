@@ -93,6 +93,9 @@ pub struct LoadedModel {
     /// Architecture hyperparameters, when the model reports them (R4).
     /// The admission gate re-certifies the request footprint against *current* free device memory using these.
     pub arch_hyperparams: Option<grim_core::hyperparams::ArchHyperparameters>,
+    /// Small-M dispatch policy for this model. Owned by the registry entry, so
+    /// unloading or idle eviction drops it (and with it the device install).
+    pub small_m_policy: Option<grim_core::small_m::SmallMPolicyHandle>,
 }
 
 /// A loaded adapter bundle (one LoRA's A/B matrices + scaling). LoRA batches
@@ -639,6 +642,91 @@ mod tests {
         engine.register_with_dspark("spec-journey", small_llama(), draft, markov, confidence);
         let loaded = engine.models.get("spec-journey").expect("registered");
         assert_eq!(loaded.model.strategy(), Strategy::DSpark);
+    }
+
+    /// Journey: the small-M policy handle is owned by the registry entry:
+    /// installing attaches it, unload and idle eviction DROP it (proved with a
+    /// weak reference), and a later model load starts with no stale policy.
+    #[test]
+    fn small_m_policy_handle_owned_by_registry_entry() {
+        let mut engine = Engine::new(EngineConfig::default());
+
+        let handle = Arc::new(grim_core::small_m::SmallMPolicyCell::new(
+            grim_core::small_m::SmallMPolicy::seed(grim_core::small_m::ModelFlavor::Qwen4),
+        ));
+        let weak = Arc::downgrade(&handle);
+        engine.register_model("m-a", small_llama());
+        assert!(engine.install_model_small_m_policy("m-a", handle.clone()));
+        assert!(engine.models.get("m-a").unwrap().small_m_policy.is_some());
+        drop(handle);
+        assert!(
+            weak.upgrade().is_some(),
+            "the registry entry must own the handle"
+        );
+
+        // Unload drops the entry and with it the handle.
+        assert!(engine.unload_model("m-a"));
+        assert!(
+            weak.upgrade().is_none(),
+            "unload must drop the small-M policy handle"
+        );
+
+        // Idle eviction drops it too.
+        let handle = Arc::new(grim_core::small_m::SmallMPolicyCell::new(
+            grim_core::small_m::SmallMPolicy::seed(grim_core::small_m::ModelFlavor::Inkling2Mini),
+        ));
+        let weak = Arc::downgrade(&handle);
+        engine.register_model("m-b", small_llama());
+        assert!(engine.install_model_small_m_policy("m-b", handle));
+        let evicted = engine.evict_idle_models(0);
+        assert!(evicted.contains(&"m-b".to_string()), "evicted {evicted:?}");
+        assert!(
+            weak.upgrade().is_none(),
+            "idle eviction must drop the small-M policy handle"
+        );
+
+        // A later load starts with no stale policy.
+        engine.register_model("m-c", small_llama());
+        assert!(engine.models.get("m-c").unwrap().small_m_policy.is_none());
+        // Unknown ids are rejected, not silently accepted.
+        let h = Arc::new(grim_core::small_m::SmallMPolicyCell::new(
+            grim_core::small_m::SmallMPolicy::seed(grim_core::small_m::ModelFlavor::Qwen4),
+        ));
+        assert!(!engine.install_model_small_m_policy("nope", h));
+    }
+
+    /// Journey: a draft model inherits the target's handle (same Arc) instead
+    /// of resolving one independently.
+    #[test]
+    fn draft_inherits_target_small_m_policy() {
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.register_model("target", small_llama());
+        engine.register_model("draft", small_llama());
+        // Nothing to inherit before the target has a policy.
+        assert!(!engine.inherit_model_small_m_policy("draft", "target"));
+
+        let handle = Arc::new(grim_core::small_m::SmallMPolicyCell::new(
+            grim_core::small_m::SmallMPolicy::seed(grim_core::small_m::ModelFlavor::Qwen4),
+        ));
+        assert!(engine.install_model_small_m_policy("target", handle));
+        assert!(engine.inherit_model_small_m_policy("draft", "target"));
+        let t = engine
+            .models
+            .get("target")
+            .unwrap()
+            .small_m_policy
+            .clone()
+            .unwrap();
+        let d = engine
+            .models
+            .get("draft")
+            .unwrap()
+            .small_m_policy
+            .clone()
+            .unwrap();
+        assert!(Arc::ptr_eq(&t, &d), "draft must share the target's handle");
+        // Unknown draft is rejected.
+        assert!(!engine.inherit_model_small_m_policy("nope", "target"));
     }
 
     fn small_llama() -> Box<dyn CausalLm> {

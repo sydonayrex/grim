@@ -301,6 +301,9 @@ pub struct RocmDevice {
     pub(crate) is_rdna34: bool,
     pub(crate) is_dot4_arch: bool,
     pub(crate) wmma_max_m: usize,
+    /// Installed small-M policy for the loaded model. Two-phase: unset until a
+    /// model loads, and reads fall back to the per-arch seed while unset.
+    small_m_policy: RwLock<Option<grim_core::small_m::SmallMPolicyHandle>>,
     /// Whether graph capture/replay is enabled. Keyed off the `GRIM_CAPTURE_GRAPH`
     capture_enabled: bool,
     /// The dedicated capture stream, owned for the device's lifetime. Created lazily on [see: `begin_graph_capture`, `Drop`]
@@ -598,6 +601,40 @@ impl RocmDevice {
     }
 
     /// Create a new ROCm device instance and initialize its handle caches and stream pool. [see: `RocmDevice::try_new`, `hipSetDevice`]
+    /// Install the small-M policy for the model that just loaded (phase two of
+    /// the two-phase install; before this, dispatch reads use the arch seed).
+    ///
+    /// Also merges the family's persisted autotuner layer over the arch seeds.
+    pub fn install_small_m_policy(&self, handle: grim_core::small_m::SmallMPolicyHandle) {
+        let flavor = handle.read().flavor;
+        *self.small_m_policy.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        // Phase two: merge this family's measured layer (another family's
+        // entries are never cleared).
+        let arch: &'static str = Box::leak(self.gpu_target.clone().into_boxed_str());
+        let mut au = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(loaded) = crate::autotune::Autotuner::load_flavored(
+            self.ordinal,
+            arch,
+            std::path::Path::new(".autotune_cache"),
+            flavor,
+        ) {
+            au.merge_from(loaded);
+        }
+    }
+
+    /// The installed policy, if a model has loaded on this device.
+    pub fn small_m_policy(&self) -> Option<grim_core::small_m::SmallMPolicyHandle> {
+        self.small_m_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Drop the installed policy (model unload or idle eviction).
+    pub fn clear_small_m_policy(&self) {
+        *self.small_m_policy.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     pub fn new(ordinal: usize) -> Self {
         crate::device::util::ensure_rocm_watchdog_started();
         match Self::try_new(ordinal) {
@@ -1109,6 +1146,7 @@ impl RocmDevice {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(16384),
+            small_m_policy: RwLock::new(None),
             // Graph capture/replay bakes device pointers into the captured
             // graph. When the caching allocator recycles those buffers the
             // replay reads/writes freed memory (wrong GEMM results, GPU page

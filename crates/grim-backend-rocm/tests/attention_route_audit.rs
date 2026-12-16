@@ -4,8 +4,13 @@
 //! the only evidence of which kernel served a shape. `grim_qkv_attention_dev_q81_gqa_splitk`
 //! is the row-sharing kernel: one CTA holds up to `MAX_Q_PER_WAVE * waves` query
 //! slots and reads each KV tile once for all of them. The per-row
-//! `grim_qkv_attention_q81kv` reads the KV range once per row. Every verify
-//! width the decode path can use (m=2..8) must reach the sharing kernel.
+//! `grim_qkv_attention_q81kv` reads the KV range once per row.
+//!
+//! The row-sharing kernel was measured WRONG for the second verify row
+//! (host-reference: row 0 exact, row 1 off by 0.0887 at m=2), so it is now gated
+//! to `seq_len == 1` and verify widths must use the per-row leg until the
+//! multi-slot path is fixed. The numeric test judges both legs against a host
+//! reference so a failure names the wrong leg.
 //!
 //! Run: GRIM_GPU_TEST=1 HIP_VISIBLE_DEVICES=0 cargo test -p grim-backend-rocm \
 //!      --test attention_route_audit -- --nocapture --test-threads=1
@@ -47,6 +52,18 @@ fn q8_1_pack(a: &[f32]) -> Vec<u8> {
         let hs = half::f16::from_f32(sum * d);
         out.extend_from_slice(&hs.to_bits().to_le_bytes());
         out.extend(q.iter().map(|&x| x as u8));
+    }
+    out
+}
+
+/// Inverse of [`q8_1_pack`] for the host reference.
+fn q8_1_unpack(bytes: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(bytes.len() / 36 * 32);
+    for b in bytes.chunks_exact(36) {
+        let d = half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+        for i in 0..32 {
+            out.push(b[4 + i] as i8 as f32 * d);
+        }
     }
     out
 }
@@ -117,10 +134,13 @@ fn verify_widths_reach_the_row_sharing_kernel(
             .collect();
         eprintln!("[attn-route] m={m} gqa={gqa} per_row={per_row} routes={routes:?}");
         assert_eq!(
-            gqa, 1,
-            "m={m}: verify width must reach the row-sharing gqa_splitk kernel (per_row={per_row})"
+            gqa, 0,
+            "m={m}: split-K is gated to seq_len==1 until its multi-slot path is fixed"
         );
-        assert_eq!(per_row, 0, "m={m}: the per-row kernel must not serve a verify width");
+        assert!(
+            per_row > 0,
+            "m={m}: verify widths must use the per-row leg (routes={routes:?})"
+        );
     }
     Ok(())
 }
@@ -162,7 +182,8 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
             DType { arith: ArithType::U8, storage: Storage::Native },
         )?;
         let out_shape = Shape::new(vec![m, num_heads, head_dim]);
-        let run = || -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+        let run = || -> Result<(Vec<f32>, u64), Box<dyn std::error::Error + Send + Sync>> {
+            grim_backend_rocm::reset_kernel_route_counters();
             let (out, h) = dev.qkv_attention_q81(
                 as_rocm(q_st.as_ref()).unwrap(),
                 as_rocm(k_st.as_ref()).unwrap(),
@@ -174,12 +195,20 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
                 num_kv_heads, kv_seq_len, (kv_seq_len - m) as u32, None, &out_shape, false,
             )?;
             h.synchronize()?;
+            let splitk = grim_backend_rocm::rocm_kernel_route_counter(
+                "grim_qkv_attention_dev_q81_gqa_splitk",
+            );
             let vals = as_rocm(out.as_ref()).unwrap().copy_to_host()?;
-            Ok(vals.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+            Ok((
+                vals.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+                splitk,
+            ))
         };
 
         // default: the row-sharing kernel (asserted by the route test above)
-        let got = run()?;
+        let (got, got_splitk) = run()?;
         // oracle: force the per-row leg (read per launch)
         let prev = std::env::var("GRIM_GQA_SPLITK").ok();
         unsafe { std::env::set_var("GRIM_GQA_SPLITK", "0") };
@@ -190,7 +219,97 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
                 None => std::env::remove_var("GRIM_GQA_SPLITK"),
             }
         }
-        let want = want?;
+        let (want, want_splitk) = want?;
+        // The split-K kernel is correct for one row only: it must be gated off
+        // for every verify width, and the per-row oracle never uses it.
+        if m == 1 {
+            assert!(got_splitk > 0, "m=1 default must take split-K");
+        } else {
+            assert_eq!(
+                got_splitk, 0,
+                "m={m}: split-K must be gated off for verify rows"
+            );
+        }
+        assert_eq!(want_splitk, 0, "per-row oracle must never take split-K");
+
+        // Third reference: host attention over the DEQUANTIZED Q8_1 K/V, so a
+        // disagreement tells us which leg is wrong instead of assuming.
+        let k_deq = q8_1_unpack(&k_bytes);
+        let v_deq = q8_1_unpack(&v_bytes);
+        let q_per_kv = num_heads / num_kv_heads;
+        let offset = kv_seq_len - m;
+        let mut host_ref = vec![0.0f32; m * num_heads * head_dim];
+        for row in 0..m {
+            let pos = (offset + row).min(kv_seq_len - 1);
+            for h in 0..num_heads {
+                let kvh = h / q_per_kv;
+                let mut mx = f64::NEG_INFINITY;
+                let mut sum = 0.0f64;
+                let mut acc = vec![0.0f64; head_dim];
+                for j in 0..=pos {
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += q_host[row * num_heads * head_dim + h * head_dim + d] as f64
+                            * k_deq[j * num_kv_heads * head_dim + kvh * head_dim + d] as f64;
+                    }
+                    dot /= (head_dim as f64).sqrt();
+                    let mn = mx.max(dot);
+                    let alpha = (mx - mn).exp();
+                    let p = (dot - mn).exp();
+                    sum = sum * alpha + p;
+                    mx = mn;
+                    for d in 0..head_dim {
+                        acc[d] = acc[d] * alpha
+                            + p * v_deq[j * num_kv_heads * head_dim + kvh * head_dim + d] as f64;
+                    }
+                }
+                for d in 0..head_dim {
+                    host_ref[row * num_heads * head_dim + h * head_dim + d] =
+                        (acc[d] / sum) as f32;
+                }
+            }
+        }
+        let err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let got_vs_ref = err(&got, &host_ref);
+        let want_vs_ref = err(&want, &host_ref);
+        let row = |a: &[f32], b: &[f32], r: usize| -> f32 {
+            let s = r * num_heads * head_dim..(r + 1) * num_heads * head_dim;
+            a[s.clone()].iter().zip(b[s].iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        let per_row: Vec<(f32, f32)> = (0..m).map(|r| (row(&got, &host_ref, r), row(&want, &host_ref, r))).collect();
+        eprintln!(
+            "[attn-parity] m={m} splitk_vs_host={got_vs_ref} perrow_vs_host={want_vs_ref} rows(splitk,perrow)={per_row:?}"
+        );
+
+        // Policy arm: the same per-row oracle through the small-M policy
+        // handle (no env), proving the knob is policy-backed.
+        let policy_off = std::sync::Arc::new(grim_core::small_m::SmallMPolicyCell::new({
+            let mut p =
+                grim_core::small_m::SmallMPolicy::seed(grim_core::small_m::ModelFlavor::Qwen4);
+            p.family.attn_splitk = false;
+            p
+        }));
+        let (policy_want, policy_splitk) =
+            grim_core::small_m::with_small_m_policy(&policy_off, run)?;
+        assert_eq!(
+            policy_splitk, 0,
+            "m={m}: policy attn_splitk=false must not take split-K"
+        );
+        let policy_diff = policy_want
+            .iter()
+            .zip(want.iter())
+            .map(|(p, w)| (p - w).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[attn-parity] m={m} policy_vs_env_oracle max_diff={policy_diff}");
+        assert!(
+            policy_diff <= 1e-4,
+            "m={m}: policy arm diverged from the per-row oracle ({policy_diff})"
+        );
 
         assert!(
             want.iter().all(|v| v.is_finite()) && want.iter().any(|v| *v != 0.0),
@@ -203,12 +322,17 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
             .fold(0.0f32, f32::max);
         let amax = want.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
         eprintln!("[attn-parity] m={m} max_diff={max_diff} amax={amax}");
-        // Measured ~1e-7; the bar is 1e-4 so a reduction-order change or a
-        // dropped row cannot hide inside it.
+        // Both legs are judged against the host reference, so a failure names
+        // the wrong leg instead of just "they disagree".
         assert!(
-            max_diff <= 1e-4,
-            "m={m}: gqa_splitk diverges from the per-row oracle (max_diff={max_diff} amax={amax})"
+            want_vs_ref <= 1e-4,
+            "m={m}: per-row oracle disagrees with the host reference ({want_vs_ref})"
         );
+        assert!(
+            got_vs_ref <= 1e-4,
+            "m={m}: gqa_splitk disagrees with the host reference ({got_vs_ref})"
+        );
+        let _ = max_diff;
     }
     Ok(())
 }

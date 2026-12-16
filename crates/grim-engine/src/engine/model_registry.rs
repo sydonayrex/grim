@@ -25,10 +25,51 @@ impl Engine {
         }
     }
 
+    /// Install the small-M policy for a loaded model.
+    ///
+    /// The handle is stored on the registry entry, so unloading or idle
+    /// eviction drops it, and it is installed on the model's device so
+    /// process-level dispatch reads see it. Returns false for an unknown id.
+    pub fn install_model_small_m_policy(
+        &mut self,
+        id: &str,
+        handle: grim_core::small_m::SmallMPolicyHandle,
+    ) -> bool {
+        let Some(entry) = self.models.get_mut(id) else {
+            return false;
+        };
+        if let grim_tensor::Device::Rocm(ord) = entry.device {
+            if let Some(dev) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                dev.install_small_m_policy(handle.clone());
+            }
+        }
+        entry.small_m_policy = Some(handle);
+        true
+    }
+
+    /// Make `draft_id` inherit `target_id`'s small-M policy instead of
+    /// resolving one of its own. The draft shares the target's handle (same
+    /// `Arc`), so per-handle reads agree; re-installing on the target later
+    /// requires re-inheriting. Returns false if either is missing or the
+    /// target has no policy yet.
+    pub fn inherit_model_small_m_policy(&mut self, draft_id: &str, target_id: &str) -> bool {
+        let Some(handle) = self
+            .models
+            .get(target_id)
+            .and_then(|e| e.small_m_policy.clone())
+        else {
+            return false;
+        };
+        let Some(draft) = self.models.get_mut(draft_id) else {
+            return false;
+        };
+        draft.small_m_policy = Some(handle);
+        true
+    }
+
     /// Unload least-recently-loaded models that no active request uses until at
     /// most `keep` models stay loaded. Returns the evicted names.
-    pub fn evict_idle_models(&mut self, keep: usize) -> Vec<String> {
-        let busy: std::collections::HashSet<String> =
+    pub fn evict_idle_models(&mut self, keep: usize) -> Vec<String> {        let busy: std::collections::HashSet<String> =
             self.request_model_ids.values().cloned().collect();
         let mut evicted = Vec::new();
         let mut kept = Vec::new();

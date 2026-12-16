@@ -109,8 +109,10 @@ pub mod gla_launchers;
 pub mod gla_mega_launchers;
 pub mod kernel_infra;
 pub mod layer_elementwise;
+pub mod mcut_sweep;
 pub mod optimizer_ops;
 pub mod sampling_ops;
+pub mod small_m_policy;
 pub mod xing_graph_ops;
 
 #[allow(unused_imports)] // flat public API: `device::compute::<method>`

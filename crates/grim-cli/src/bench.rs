@@ -114,11 +114,18 @@ pub async fn cmd_bench(
 /// Measurement commands must go through this: with the raw model, MTP on and
 /// off produce identical output (the nextn block alone drives no drafting), so
 /// a bench or soak would be vacuously green.
+/// MTP values that enable drafting on the bench path. `run` already accepts
+/// `1`/`true`; bench matched only `auto`/`on`, so `GRIM_MTP=1` silently measured
+/// the non-drafting arm.
+fn mtp_mode_wants_mtp(mtp_mode: &str) -> bool {
+    matches!(mtp_mode, "auto" | "on" | "1" | "true")
+}
+
 fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
     let mtp_mode = std::env::var("GRIM_MTP")
         .unwrap_or_else(|_| "off".to_string())
         .to_ascii_lowercase();
-    let wants_mtp = matches!(mtp_mode.as_str(), "auto" | "on");
+    let wants_mtp = mtp_mode_wants_mtp(&mtp_mode);
     let qwen_has_mtp = model
         .as_any()
         .downcast_ref::<grim_models_transformer::Qwen35>()
@@ -687,5 +694,20 @@ mod tests {
         // The plan pins a fixed 20-prompt list.
         assert_eq!(SERVE_PROMPTS.len(), 20);
         assert!(SERVE_PROMPTS.iter().all(|p| p.len() > 40));
+    }
+}
+
+#[cfg(test)]
+mod bench_mtp_mode_tests {
+    use super::mtp_mode_wants_mtp;
+
+    #[test]
+    fn mtp_mode_parsing_matches_the_run_path() {
+        for v in ["auto", "on", "1", "true"] {
+            assert!(mtp_mode_wants_mtp(v), "{v} must enable drafting");
+        }
+        for v in ["off", "0", "false", "", "no"] {
+            assert!(!mtp_mode_wants_mtp(v), "{v} must not enable drafting");
+        }
     }
 }

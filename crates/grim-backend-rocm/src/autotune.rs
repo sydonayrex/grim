@@ -600,6 +600,8 @@ pub struct Autotuner {
     gpu_arch: &'static str,
     /// In-memory cache for dense GEMM keys.
     cache: HashMap<KernelKey, AutotuneConfig>,
+    /// Flavor-specific overrides: consulted before `cache` (preseed/legacy).
+    flavored: HashMap<(KernelKey, grim_core::small_m::ModelFlavor), AutotuneConfig>,
     /// In-memory cache for MoE keys (`MoeKernelKey`).
     moe_cache: HashMap<MoeKernelKey, AutotuneConfig>,
     /// Optional on-disk shadow. `None` means "in-memory only".
@@ -613,6 +615,7 @@ impl Autotuner {
             device_ordinal,
             gpu_arch,
             cache: HashMap::new(),
+            flavored: HashMap::new(),
             moe_cache: HashMap::new(),
             cache_dir: None,
         };
@@ -710,7 +713,7 @@ impl Autotuner {
 
     /// Number of cached entries (in-memory).
     pub fn len(&self) -> usize {
-        self.cache.len() + self.moe_cache.len()
+        self.cache.len() + self.flavored.len() + self.moe_cache.len()
     }
 
     /// True when no cached entries are present (in-memory).
@@ -719,7 +722,16 @@ impl Autotuner {
     }
 
     /// Look up a recorded config. Returns `None` if absent.
+    ///
+    /// Resolution is exact-flavor first, then the flavor-less preseed/legacy
+    /// entry, so installing a flavor never hides the built-in defaults.
     pub fn lookup(&self, key: KernelKey) -> Option<AutotuneConfig> {
+        if let Some(flavor) = grim_core::small_m::current_small_m_policy().map(|h| h.read().flavor)
+        {
+            if let Some(cfg) = self.flavored.get(&(key, flavor)) {
+                return Some(*cfg);
+            }
+        }
         self.cache.get(&key).copied()
     }
 
@@ -730,7 +742,13 @@ impl Autotuner {
 
     /// List of keys currently cached (in arbitrary HashMap order).
     pub fn list_keys(&self) -> Vec<KernelKey> {
-        self.cache.keys().copied().collect()
+        let mut keys: Vec<KernelKey> = self.cache.keys().copied().collect();
+        for (k, _) in self.flavored.keys() {
+            if !self.cache.contains_key(k) {
+                keys.push(*k);
+            }
+        }
+        keys
     }
 
     /// List of MoE keys currently cached.
@@ -747,7 +765,16 @@ impl Autotuner {
                 key.gpu_arch, self.gpu_arch
             )));
         }
-        self.cache.insert(key, config);
+        // A flavor installed for the calling context records into its own
+        // layer; otherwise the entry is flavor-less (preseed/legacy).
+        match grim_core::small_m::current_small_m_policy().map(|h| h.read().flavor) {
+            Some(flavor) => {
+                self.flavored.insert((key, flavor), config);
+            }
+            None => {
+                self.cache.insert(key, config);
+            }
+        }
         Ok(())
     }
 
@@ -806,6 +833,15 @@ struct AutotuneSnapshotOwned {
     entries: Vec<EntrySnapshotOwned>,
     #[serde(default)]
     moe_entries: Vec<MoeEntrySnapshotOwned>,
+    #[serde(default)]
+    flavor_entries: Vec<FlavorEntrySnapshotOwned>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FlavorEntrySnapshotOwned {
+    key: KernelKeyOwned,
+    flavor: grim_core::small_m::ModelFlavor,
+    config: AutotuneConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -862,6 +898,15 @@ impl Autotuner {
                     config: *v,
                 })
                 .collect(),
+            flavor_entries: self
+                .flavored
+                .iter()
+                .map(|((k, flavor), v)| FlavorEntrySnapshotOwned {
+                    key: KernelKeyOwned::from(*k),
+                    flavor: *flavor,
+                    config: *v,
+                })
+                .collect(),
         };
         serde_json::to_vec_pretty(&snap).map_err(|e| {
             Error::Backend(format!("Autotuner::to_json_bytes: serde_json error: {}", e))
@@ -908,6 +953,121 @@ impl Autotuner {
         for e in snap.moe_entries {
             if e.key.gpu_arch == gpu_arch {
                 t.moe_cache.insert(e.key, e.config);
+            }
+        }
+        for e in snap.flavor_entries {
+            if e.key.gpu_arch == gpu_arch {
+                let kernel_str: &'static str = Box::leak(e.key.kernel.into_boxed_str());
+                let arch_str: &'static str = Box::leak(e.key.gpu_arch.into_boxed_str());
+                let key = KernelKey {
+                    kernel: kernel_str,
+                    gpu_arch: arch_str,
+                    m: e.key.m,
+                    n: e.key.n,
+                    k: e.key.k,
+                };
+                t.flavored.insert((key, e.flavor), e.config);
+            }
+        }
+        Ok(t)
+    }
+
+    /// Merge another tuner into this one (used when a family layer is
+    /// reloaded at policy install). Existing entries win; flavor entries are
+    /// replaced by the incoming ones.
+    pub fn merge_from(&mut self, other: Autotuner) {
+        for (k, v) in other.cache {
+            self.cache.entry(k).or_insert(v);
+        }
+        for (k, v) in other.flavored {
+            self.flavored.insert(k, v);
+        }
+        for (k, v) in other.moe_cache {
+            self.moe_cache.entry(k).or_insert(v);
+        }
+    }
+
+    /// Persist flavor-less entries to `{dir}/{arch}.json` and one file per
+    /// family to `{dir}/{arch}-{flavor}.json`, each holding only that flavor's
+    /// measured layer, so two resident families never overwrite each other.
+    pub fn save_flavored(&self, dir: &std::path::Path) -> Result<()> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| Error::Backend(format!("Autotuner::save_flavored: {e}")))?;
+        let write = |name: String, snap: &AutotuneSnapshotOwned| -> Result<()> {
+            let bytes = serde_json::to_vec_pretty(snap)
+                .map_err(|e| Error::Backend(format!("Autotuner::save_flavored: {e}")))?;
+            std::fs::write(dir.join(name), bytes)
+                .map_err(|e| Error::Backend(format!("Autotuner::save_flavored: {e}")))
+        };
+        write(
+            format!("{}.json", self.gpu_arch),
+            &AutotuneSnapshotOwned {
+                gpu_arch: self.gpu_arch.to_string(),
+                entries: self
+                    .cache
+                    .iter()
+                    .map(|(k, v)| EntrySnapshotOwned {
+                        key: KernelKeyOwned::from(*k),
+                        config: *v,
+                    })
+                    .collect(),
+                moe_entries: self
+                    .moe_cache
+                    .iter()
+                    .map(|(k, v)| MoeEntrySnapshotOwned {
+                        key: k.clone(),
+                        config: *v,
+                    })
+                    .collect(),
+                flavor_entries: Vec::new(),
+            },
+        )?;
+        let mut flavors: Vec<grim_core::small_m::ModelFlavor> =
+            self.flavored.keys().map(|(_, f)| *f).collect();
+        flavors.sort_by_key(|f| f.name());
+        flavors.dedup();
+        for flavor in flavors {
+            write(
+                format!("{}-{}.json", self.gpu_arch, flavor),
+                &AutotuneSnapshotOwned {
+                    gpu_arch: self.gpu_arch.to_string(),
+                    entries: Vec::new(),
+                    moe_entries: Vec::new(),
+                    flavor_entries: self
+                        .flavored
+                        .iter()
+                        .filter(|((_, f), _)| *f == flavor)
+                        .map(|((k, f), v)| FlavorEntrySnapshotOwned {
+                            key: KernelKeyOwned::from(*k),
+                            flavor: *f,
+                            config: *v,
+                        })
+                        .collect(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Load `{dir}/{arch}.json` (shared seeds) and then
+    /// `{dir}/{arch}-{flavor}.json` (that family's measured layer).
+    pub fn load_flavored(
+        device_ordinal: usize,
+        gpu_arch: &'static str,
+        dir: &std::path::Path,
+        flavor: grim_core::small_m::ModelFlavor,
+    ) -> Result<Self> {
+        let mut t = match std::fs::read(dir.join(format!("{gpu_arch}.json"))) {
+            Ok(bytes) => Self::from_json_bytes(device_ordinal, gpu_arch, &bytes)?,
+            Err(_) => Self::for_device(device_ordinal, gpu_arch),
+        };
+        if let Ok(bytes) = std::fs::read(dir.join(format!("{gpu_arch}-{flavor}.json"))) {
+            let f = Self::from_json_bytes(device_ordinal, gpu_arch, &bytes)?;
+            for (k, v) in f.cache {
+                t.cache.entry(k).or_insert(v);
+            }
+            for (k, v) in f.flavored {
+                t.flavored.insert(k, v);
             }
         }
         Ok(t)

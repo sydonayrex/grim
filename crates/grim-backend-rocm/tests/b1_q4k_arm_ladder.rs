@@ -203,7 +203,10 @@ fn b1_baseline_m_ladder() {
     };
 
     let shapes: &[(usize, usize)] = &[(4096, 4096), (14336, 4096)];
-    let ms: &[usize] = &[1, 2, 4, 8, 16, 32, 64];
+    // Every arm boundary of the gfx12 ladder: 1 (sub_v3), 2 (rows_r2),
+    // 3..=8 (window multi), 9..=15 (rows_r4), >=16 (WMMA IU8). m=5 and 7 fill
+    // the previously ungated band inside the window arm.
+    let ms: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 32, 64];
     let check_n = 128usize;
 
     eprintln!(

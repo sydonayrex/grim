@@ -23,6 +23,25 @@ pub(crate) fn attn_deterministic_from(explicit: Option<&str>, mtp: Option<&str>)
     explicit_on || mtp_on
 }
 
+/// Policy-aware core: a `Some(det_under_mtp)` comes from the installed
+/// small-M family policy, `None` falls back to the historical env rule.
+pub(crate) fn attn_deterministic_with(
+    policy: Option<bool>,
+    explicit: Option<&str>,
+    mtp: Option<&str>,
+) -> bool {
+    let explicit_on = explicit
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mtp_on = mtp
+        .map(|v| !v.eq_ignore_ascii_case("off"))
+        .unwrap_or(false);
+    match policy {
+        Some(det_under_mtp) => explicit_on || (det_under_mtp && mtp_on),
+        None => attn_deterministic_from(explicit, mtp),
+    }
+}
+
 /// Whether FlashDecoding must use the static split heuristic.
 ///
 /// The autotune cache is keyed by a KV bucket, not the exact KV length, so a
@@ -31,23 +50,33 @@ pub(crate) fn attn_deterministic_from(explicit: Option<&str>, mtp: Option<&str>)
 /// same position, which requires the split count (and therefore the merge
 /// reduction order) to be a pure function of the KV length.
 ///
-/// Cached for the process: this is on the per-layer decode path. Tests bypass
-/// the cache so flipping the env var cannot depend on test order.
+/// Small-M policy (T2): resettable, no `OnceLock`; the family policy decides
+/// whether determinism applies under MTP, and an explicit env still forces it.
 fn attn_deterministic() -> bool {
-    fn from_env() -> bool {
-        attn_deterministic_from(
-            std::env::var("GRIM_ATTN_DETERMINISTIC").ok().as_deref(),
-            std::env::var("GRIM_MTP").ok().as_deref(),
-        )
-    }
-    #[cfg(test)]
-    {
-        from_env()
-    }
-    #[cfg(not(test))]
-    {
-        static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *FLAG.get_or_init(from_env)
+    attn_deterministic_with(
+        grim_core::small_m::current_family_params().map(|f| f.attn_deterministic_under_mtp),
+        std::env::var("GRIM_ATTN_DETERMINISTIC").ok().as_deref(),
+        std::env::var("GRIM_MTP").ok().as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod small_m_attn_tests {
+    use super::attn_deterministic_with;
+
+    #[test]
+    fn policy_decides_determinism_under_mtp() {
+        // Policy on + MTP on -> deterministic; policy on + no MTP -> not.
+        assert!(attn_deterministic_with(Some(true), None, Some("on")));
+        assert!(!attn_deterministic_with(Some(true), None, None));
+        // Policy off disables it even under MTP.
+        assert!(!attn_deterministic_with(Some(false), None, Some("on")));
+        // An explicit env still forces it.
+        assert!(attn_deterministic_with(Some(false), Some("1"), None));
+        // No policy -> historical env rule.
+        assert!(attn_deterministic_with(None, None, Some("2")));
+        assert!(!attn_deterministic_with(None, None, Some("off")));
+        assert!(attn_deterministic_with(None, Some("true"), None));
     }
 }
 
