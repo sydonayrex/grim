@@ -341,6 +341,127 @@ fn rms_norm(x: &[f32], weight: Option<&[f32]>, eps: f32, dim: usize) -> Vec<f32>
     rms_norm_flat(x, weight, eps, dim)
 }
 
+// ─── A1 aligned differential dumps (test instrumentation) ──────────────────
+// Keys are semantic - `p{pass}_l{layer}_{stage}_pos{position}` - never call
+// counters: the multi-row and chain arms must align by construction. The
+// previous occurrence-keyed dumps misaligned across arms (different call
+// counts) and produced two false leads.
+
+thread_local! {
+    static DUMP_PASS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Scope guard setting the loop-pass label read by the dump helpers.
+struct DumpPassScope(usize);
+
+impl DumpPassScope {
+    fn enter(pass: usize) -> Self {
+        Self(DUMP_PASS.with(|c| c.replace(pass)))
+    }
+}
+
+impl Drop for DumpPassScope {
+    fn drop(&mut self) {
+        DUMP_PASS.with(|c| c.set(self.0));
+    }
+}
+
+fn dump_pass() -> usize {
+    DUMP_PASS.with(|c| c.get())
+}
+
+/// The dump directory when `GRIM_INKLING2_SUB_DUMP` is set and not capturing
+/// (capture would bake the D2H copies into the graph).
+fn sub_dump_dir(rocm: &grim_backend_rocm::RocmDevice) -> Option<std::path::PathBuf> {
+    if rocm.is_capturing() {
+        return None;
+    }
+    let dir = std::env::var("GRIM_INKLING2_SUB_DUMP")
+        .ok()
+        .map(std::path::PathBuf::from)?;
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+/// Write `rows` consecutive `dim`-wide f32 rows of `host`, starting at
+/// `first_row`, one file per row: `{tag}_pos{pos}.f32`. `pos_v` is indexed by
+/// row-within-call, so both arms key a row by its true position.
+fn dump_host_rows(
+    host: &[f32],
+    dir: &std::path::Path,
+    first_row: usize,
+    rows: usize,
+    dim: usize,
+    tag: &str,
+    pos_v: &[u32],
+) {
+    for r in 0..rows {
+        let lo = (first_row + r) * dim;
+        if dim == 0 || lo + dim > host.len() {
+            break;
+        }
+        let pos = pos_v.get(r).copied().unwrap_or(r as u32);
+        let bytes: Vec<u8> = host[lo..lo + dim].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let _ = std::fs::write(dir.join(format!("{tag}_pos{pos}.f32")), bytes);
+    }
+}
+
+/// Read `st` once and dump `rows` rows of width `dim` starting at `first_row`.
+fn dump_rows(
+    st: &dyn grim_tensor::BackendStorage,
+    dir: &std::path::Path,
+    first_row: usize,
+    rows: usize,
+    dim: usize,
+    tag: &str,
+    pos_v: &[u32],
+) {
+    if rows == 0 {
+        return;
+    }
+    if let Ok(v) = st.to_cpu_vec_f32() {
+        dump_host_rows(&v, dir, first_row, rows, dim, tag, pos_v);
+    }
+}
+
+/// Dump a `[seq, ...]`-shaped buffer as one file per row (row width inferred).
+fn dump_seq(
+    st: &dyn grim_tensor::BackendStorage,
+    dir: &std::path::Path,
+    seq: usize,
+    tag: &str,
+    pos_v: &[u32],
+) {
+    if seq == 0 {
+        return;
+    }
+    if let Ok(v) = st.to_cpu_vec_f32() {
+        if v.len() % seq == 0 {
+            dump_host_rows(&v, dir, 0, seq, v.len() / seq, tag, pos_v);
+        }
+    }
+}
+
+/// Dump a whole buffer under one key (state, weights).
+fn dump_whole(st: &dyn grim_tensor::BackendStorage, dir: &std::path::Path, tag: &str) {
+    if let Ok(v) = st.to_cpu_vec_f32() {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let _ = std::fs::write(dir.join(format!("{tag}.f32")), bytes);
+    }
+}
+
+/// Append one line to the per-run scalar log (`scalars.log`).
+fn dump_scalar_line(dir: &std::path::Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("scalars.log"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// torch `F.linear`: W stored [out, in], returns out.
 fn linear(x: &[f32], w: &[f32], out_dim: usize) -> Vec<f32> {
     let in_dim = x.len();
@@ -4479,12 +4600,8 @@ impl Inkling2Loop {
         let v_lin = layer.wv.forward(v_in_dev)?;
         #[cfg_attr(not(test), allow(unused))]
         if layer.is_full {
-            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-            if let Ok(v) = k_lin.to_vec_f32() {
-                    let _ = std::fs::create_dir_all(&dir);
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    let _ = std::fs::write(dir.join(format!("l{layer_idx}_klin.f32")), bytes);
-                }
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                dump_seq(k_lin.storage().as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_klin", dump_pass()), positions);
             }
         }
 
@@ -4512,12 +4629,8 @@ impl Inkling2Loop {
         slot.k_sconv_len = (slot.k_sconv_len + seq).min(hist);
         slot.v_sconv_len = (slot.v_sconv_len + seq).min(hist);
         #[cfg_attr(not(test), allow(unused))]
-        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-            if let Ok(v) = k_conv.to_cpu_vec_f32() {
-                let _ = std::fs::create_dir_all(&dir);
-                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join(format!("l{layer_idx}_ksconv.f32")), bytes);
-            }
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            dump_seq(k_conv.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_ksconv", dump_pass()), positions);
         }
 
         rocm0.inkling2_l2_clip_inplace(k_conv.as_ref(), None, None, self.cfg.qk_l2_clip_threshold, seq, nkv, hd)?;
@@ -4582,43 +4695,43 @@ impl Inkling2Loop {
         if !appended {
             return Err(grim_tensor::error::Error::Backend("gpu_kv append failed".into()));
         }
-        // Arena-row probe (GRIM_INKLING2_SUB_DUMP): dump the last seq+2 K/V rows
-        // right after the append so a multi-row run can be compared against a
-        // single-row one row by row. Answers "did row r overwrite row r'" vs
-        // "does attention read the wrong row" directly.
-        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP")
-            .ok()
-            .map(std::path::PathBuf::from)
-            .filter(|_| !rocm0.is_capturing() && arena.is_f32)
-        {
-            use grim_tensor::MemoryOps;
-            rocm0.synchronize();
-            let row_elems = arena.nkv * arena.hd;
-            let row_b = row_elems * 4;
-            let keep = (seq + 2).min(arena.len);
-            let start = arena.len - keep;
-            let shape = Shape::new(vec![keep * row_elems]);
-            if let (Ok(tk), Ok(tv)) = (
-                rocm0.zeros(&shape, grim_tensor::DType::F32),
-                rocm0.zeros(&shape, grim_tensor::DType::F32),
-            ) {
-                let kk = rocm0
-                    .copy_bytes_into(tk.as_ref(), 0, arena.k_buf.as_ref(), start * row_b, keep * row_b)
-                    .and_then(|_| {
-                        rocm0.copy_bytes_into(tv.as_ref(), 0, arena.v_buf.as_ref(), start * row_b, keep * row_b)
-                    });
-                if kk.is_ok() {
-                    let mut out: Vec<u8> = Vec::with_capacity(keep * row_b * 2);
-                    for t in [&tk, &tv] {
-                        if let Ok(v) = t.to_cpu_vec_f32() {
-                            out.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        // A1 aligned KV-row probe: one file per window row, keyed by position,
+        // holding that row's K and V. The old probe dumped the last seq+2 rows
+        // in one file, which cannot align across arms (multi writes one file
+        // for the whole window, chain one file per call).
+        if arena.is_f32 {
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                use grim_tensor::MemoryOps;
+                rocm0.synchronize();
+                let row_elems = arena.nkv * arena.hd;
+                let row_b = row_elems * 4;
+                let shape = Shape::new(vec![row_elems]);
+                let p = dump_pass();
+                for r in 0..seq {
+                    let idx = arena.len - seq + r;
+                    let pos = positions.get(r).copied().unwrap_or(r as u32);
+                    if let (Ok(tk), Ok(tv)) = (
+                        rocm0.zeros(&shape, grim_tensor::DType::F32),
+                        rocm0.zeros(&shape, grim_tensor::DType::F32),
+                    ) {
+                        let copied = rocm0
+                            .copy_bytes_into(tk.as_ref(), 0, arena.k_buf.as_ref(), idx * row_b, row_b)
+                            .and_then(|_| {
+                                rocm0.copy_bytes_into(tv.as_ref(), 0, arena.v_buf.as_ref(), idx * row_b, row_b)
+                            });
+                        if copied.is_ok() {
+                            let mut out: Vec<u8> = Vec::with_capacity(row_b * 2);
+                            for t in [&tk, &tv] {
+                                if let Ok(v) = t.to_cpu_vec_f32() {
+                                    out.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+                                }
+                            }
+                            let _ = std::fs::write(
+                                dir.join(format!("p{p}_l{layer_idx}_kvrow_pos{pos}.f32")),
+                                out,
+                            );
                         }
                     }
-                    let p0 = positions.first().copied().unwrap_or(0);
-                    let _ = std::fs::write(
-                        dir.join(format!("l{layer_idx}_arenaKV_pos{p0}_start{start}_n{keep}.f32")),
-                        out,
-                    );
                 }
             }
         }
@@ -4648,30 +4761,22 @@ impl Inkling2Loop {
         rocm0.inkling2_l2_clip_inplace(wr_dev.storage().as_ref(), layer.rel_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.rel_l2_clip_threshold, seq, nq, layer.d_rel)?;
         let rel_proj_t_ref = layer.rel_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("rel_proj_dev".into()))?;
         #[cfg_attr(not(test), allow(unused))]
-        let sub_dump_call = if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-            let _ = std::fs::create_dir_all(&dir);
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static SUB_CALL: AtomicUsize = AtomicUsize::new(0);
-            let call = SUB_CALL.fetch_add(1, Ordering::Relaxed);
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            let p = dump_pass();
             for (nm, t) in [("qclip", &q_dev), ("relclip", &wr_dev), ("sinks", &sinks_dev), ("gate", &gate_dev)] {
                 match t.to_vec_f32() {
-                    Ok(v) => {
-                        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                        let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
-                    }
+                    Ok(v) => dump_host_rows(&v, &dir, 0, seq, v.len() / seq.max(1), &format!("p{p}_l{layer_idx}_{nm}"), positions),
                     Err(e) => eprintln!("[subdump-fail] l{layer_idx} {nm}: {e}"),
                 }
             }
-            for (nm, st) in [("kclip", k_conv.as_ref()), ("vnorm", v_normed.as_ref()), ("relproj", rel_proj_t_ref)] {
-                if let Ok(v) = st.to_cpu_vec_f32() {
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
-                }
+            for (nm, st) in [("kclip", k_conv.as_ref()), ("vnorm", v_normed.as_ref())] {
+                dump_seq(st, &dir, seq, &format!("p{p}_l{layer_idx}_{nm}"), positions);
             }
-            Some((dir, call))
-        } else {
-            None
-        };
+            // Static per-layer weight: same in every arm, dumped once per layer.
+            if layer_idx == 0 {
+                dump_whole(rel_proj_t_ref, &dir, "relproj_weight");
+            }
+        }
 
         let kv_len = arena.len;
         let cache_offset = (kv_len - seq) as u32;
@@ -4786,21 +4891,14 @@ impl Inkling2Loop {
         };
 
         #[cfg_attr(not(test), allow(unused))]
-        if let Some((ref dir, call)) = sub_dump_call {
+        if let Some(dir) = sub_dump_dir(&rocm0) {
             rocm0.synchronize();
-            if let Ok(v) = attn_st.to_cpu_vec_f32() {
-                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_attnraw.f32")), bytes);
-            }
+            dump_seq(attn_st.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_attn_pre_gate", dump_pass()), positions);
         }
         #[cfg_attr(not(test), allow(unused))]
         if layer.is_full {
-            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-                let _ = std::fs::create_dir_all(&dir);
-                if let Ok(v) = attn_st.to_cpu_vec_f32() {
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    let _ = std::fs::write(dir.join(format!("l{layer_idx}_attnvals.f32")), bytes);
-                }
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                dump_seq(attn_st.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_attnvals", dump_pass()), positions);
             }
         }
         rocm0.inkling2_gated_sigmoid_mul_inplace(attn_st.as_ref(), gate_dev.storage().as_ref(), seq * nq * hd)?;
@@ -5334,37 +5432,27 @@ impl Inkling2Loop {
                 (pooled, None, None)
             }
         };
-        // call-indexed dump: the layer input hidden (partial key) + block states row 0
+        // A1 aligned dump: layer input hidden, one file per row, keyed by
+        // (pass, layer, position) so the multi-row and chain arms align.
         #[cfg_attr(not(test), allow(unused))]
         if layer_idx > 0 {
-            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-                use std::sync::atomic::{AtomicUsize, Ordering};
-                static HID_CALL: AtomicUsize = AtomicUsize::new(0);
-                let call = HID_CALL.fetch_add(1, Ordering::Relaxed);
-                let _ = std::fs::create_dir_all(&dir);
-                if let Ok(v) = hidden_dev.to_cpu_vec_f32() {
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_hid.f32")), bytes);
-                }
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                dump_seq(hidden_dev, &dir, seq, &format!("p{}_l{layer_idx}_hid", dump_pass()), positions);
             }
         }
 
-        // call-indexed dump: pooled attention_input (q_raw/k_raw/v_raw, pre-norm)
+        // A1 aligned dump: pooled attention_input (q_raw/k_raw/v_raw, pre-norm).
         #[cfg_attr(not(test), allow(unused))]
         if layer_idx > 0 {
-            if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-                use std::sync::atomic::{AtomicUsize, Ordering};
-                static ATTN_CALL: AtomicUsize = AtomicUsize::new(0);
-                let call = ATTN_CALL.fetch_add(1, Ordering::Relaxed);
-                let _ = std::fs::create_dir_all(&dir);
-                let dump_one = |nm: &str, t: &dyn grim_tensor::BackendStorage| {
-                    let v = t.to_cpu_vec_f32().unwrap_or_default();
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    let _ = std::fs::write(dir.join(format!("c{call:03}_l{layer_idx}_{nm}.f32")), bytes);
-                };
-                dump_one("poolq", q_raw.as_ref());
-                if let Some(k) = k_raw.as_ref() { dump_one("poolk", k.as_ref()); }
-                if let Some(vv) = v_raw.as_ref() { dump_one("poolv", vv.as_ref()); }
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                let p = dump_pass();
+                dump_seq(q_raw.as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_poolq"), positions);
+                if let Some(k) = k_raw.as_ref() {
+                    dump_seq(k.as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_poolk"), positions);
+                }
+                if let Some(vv) = v_raw.as_ref() {
+                    dump_seq(vv.as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_poolv"), positions);
+                }
             }
         }
 
@@ -5384,6 +5472,12 @@ impl Inkling2Loop {
             let v_src = v_normed.as_deref().unwrap_or(q_normed.as_ref());
             let k_in = gates[1].apply_gpu(&rocm0, k_src, msgs[1].as_ref(), eps, seq, hdim)?;
             let v_in = gates[2].apply_gpu(&rocm0, v_src, msgs[2].as_ref(), eps, seq, hdim)?;
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                let p = dump_pass();
+                dump_seq(q_in.as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_gate0"), positions);
+                dump_seq(k_in.as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_gate1"), positions);
+                dump_seq(v_in.as_ref(), &dir, seq, &format!("p{p}_l{layer_idx}_gate2"), positions);
+            }
             q_normed = q_in;
             k_normed = Some(k_in);
             v_normed = Some(v_in);
@@ -5417,12 +5511,8 @@ impl Inkling2Loop {
             }
         }
         #[cfg_attr(not(test), allow(unused))]
-        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-            if let Ok(v) = h_attn.to_cpu_vec_f32() {
-                let _ = std::fs::create_dir_all(&dir);
-                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join(format!("l{layer_idx}_attn.f32")), bytes);
-            }
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            dump_seq(h_attn.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_attnraw", dump_pass()), positions);
         }
 
         let hist = layer.k.saturating_sub(1).max(1);
@@ -5440,6 +5530,13 @@ impl Inkling2Loop {
             seq, hdim, layer.k, slot.attn_sconv_len,
         )?;
         slot.attn_sconv_len = (slot.attn_sconv_len + seq).min(hist);
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            let p = dump_pass();
+            let last = positions.last().copied().unwrap_or(0);
+            if let Some(ring) = slot.attn_sconv_dev.as_deref() {
+                dump_whole(ring, &dir, &format!("p{p}_l{layer_idx}_ring_attn_pos{last}"));
+            }
+        }
         // Sub-tap 0: attention + short-conv output of layer 0.
         if layer_idx == 0 {
             if let Some(bank) = dbg_bank.as_ref() {
@@ -5448,12 +5545,8 @@ impl Inkling2Loop {
             }
         }
         #[cfg_attr(not(test), allow(unused))]
-        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-            if let Ok(v) = h_conv.to_cpu_vec_f32() {
-                let _ = std::fs::create_dir_all(&dir);
-                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join(format!("l{layer_idx}_attnconv.f32")), bytes);
-            }
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            dump_seq(h_conv.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_attnconv", dump_pass()), positions);
         }
 
 
@@ -5482,6 +5575,9 @@ impl Inkling2Loop {
         if let Some(msgs) = messages_dev {
             let gates = layer.gates.as_ref().unwrap();
             mlp_in = gates[3].apply_gpu(&rocm0, mlp_in.as_ref(), msgs[3].as_ref(), eps, seq, hdim)?;
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_gate3", dump_pass()), positions);
+            }
         }
         // Sub-tap 3: layer-0 pooled MLP input (compare with l0_mlpin).
         if layer_idx == 0 {
@@ -5491,12 +5587,8 @@ impl Inkling2Loop {
             }
         }
         #[cfg_attr(not(test), allow(unused))]
-        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-            if let Ok(v) = mlp_in.to_cpu_vec_f32() {
-                let _ = std::fs::create_dir_all(&dir);
-                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join(format!("l{layer_idx}_mlpin.f32")), bytes);
-            }
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlpin", dump_pass()), positions);
         }
 
         let (mlp_normed, _) = rocm0.inkling2_rmsnorm(mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps)?;
@@ -5511,12 +5603,8 @@ impl Inkling2Loop {
             }
         }
         #[cfg_attr(not(test), allow(unused))]
-        if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP").ok().map(std::path::PathBuf::from).filter(|_| !rocm0.is_capturing()) {
-            if let Ok(v) = mlp_raw.to_cpu_vec_f32() {
-                let _ = std::fs::create_dir_all(&dir);
-                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join(format!("l{layer_idx}_mlpout.f32")), bytes);
-            }
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            dump_seq(mlp_raw.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlpout", dump_pass()), positions);
         }
 
         if slot.mlp_sconv_dev.is_none() {
@@ -5534,6 +5622,22 @@ impl Inkling2Loop {
         )?;
         slot.mlp_sconv_len = (slot.mlp_sconv_len + seq).min(hist);
         rocm0.inkling2_add_inplace(mlp_out.as_ref(), h_conv.as_ref(), seq * hdim)?;
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            let p = dump_pass();
+            let last = positions.last().copied().unwrap_or(0);
+            if let Some(ring) = slot.mlp_sconv_dev.as_deref() {
+                dump_whole(ring, &dir, &format!("p{p}_l{layer_idx}_ring_mlp_pos{last}"));
+            }
+            dump_scalar_line(
+                &dir,
+                &format!(
+                    "p{p} l{layer_idx} pos{}..{last} attn_len={} mlp_len={} n_blocks={new_n_blocks}",
+                    positions.first().copied().unwrap_or(0),
+                    slot.attn_sconv_len,
+                    slot.mlp_sconv_len
+                ),
+            );
+        }
         // GRIM_INKLING2_STAGE_DUMP=<dir>: per-call hidden-state dump (call order)
         if let Some(dir) = std::env::var("GRIM_INKLING2_STAGE_DUMP").ok().map(std::path::PathBuf::from) {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5760,7 +5864,8 @@ impl Inkling2Loop {
             }
         };
 
-        // Pre-loop layers
+        // Pre-loop layers (dump pass 0)
+        let _dp = DumpPassScope::enter(0);
         for i in 0..loop_start {
             let (nx, nb) = self.run_layer_gpu(
                 &rocm_cur, cur_ord, i, x_dev.as_ref(), block_states_dev.as_ref(), n_blocks,
@@ -5809,6 +5914,7 @@ impl Inkling2Loop {
         let n_pre_blocks = n_blocks;
 
         // Loop pass 1
+        let _dp = DumpPassScope::enter(1);
         for i in loop_start..loop_end {
             let (nx, nb) = self.run_layer_gpu(
                 &rocm_cur, cur_ord, i, x_dev.as_ref(), block_states_dev.as_ref(), n_blocks,
@@ -5823,6 +5929,7 @@ impl Inkling2Loop {
         // Loop passes 2..N (message-gated, 100% GPU-resident)
         let msg_blocks_dev = rocm_cur.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
         for _pass in 1..self.cfg.loop_num_passes {
+            let _dp = DumpPassScope::enter(_pass + 1);
             let msg_drop = n_pre_blocks + 1;
             let n_msg_blocks = n_blocks.saturating_sub(msg_drop);
             if n_msg_blocks > 0 {
@@ -5862,27 +5969,16 @@ impl Inkling2Loop {
                 rocm_cur.copy_bytes_into(m3.as_ref(), 0, m_pooled.as_ref(), 3 * row_bytes, row_bytes)?;
                 let msgs = [m0, m1, m2, m3];
                 #[cfg_attr(not(test), allow(unused))]
-                if let Some(dir) = std::env::var("GRIM_INKLING2_SUB_DUMP")
-                    .ok()
-                    .map(std::path::PathBuf::from)
-                    .filter(|_| !rocm_cur.is_capturing())
-                {
-                    use std::sync::atomic::{AtomicUsize, Ordering};
-                    static MSG_CALL_E: AtomicUsize = AtomicUsize::new(0);
-                    let c = MSG_CALL_E.fetch_add(1, Ordering::Relaxed);
-                    let _ = std::fs::create_dir_all(&dir);
+                if let Some(dir) = sub_dump_dir(&rocm_cur) {
+                    let p = dump_pass();
+                    dump_rows(prev_hidden_dev.as_ref(), &dir, 0, seq, hidden, &format!("p{p}_msgprev"), pos_v);
                     if let Ok(v) = msg_blocks_dev.to_cpu_vec_f32() {
-                        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                        let _ = std::fs::write(
-                            dir.join(format!("msgblocks_c{c:03}_n{n_msg_blocks}.f32")),
-                            bytes,
-                        );
-                    }
-                    for (k, mt) in msgs.iter().enumerate() {
-                        if let Ok(v) = mt.to_cpu_vec_f32() {
-                            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                            let _ = std::fs::write(dir.join(format!("msgs_c{c:03}_m{k}.f32")), bytes);
+                        for o in 0..n_msg_blocks {
+                            dump_host_rows(&v, &dir, o * seq, seq, hidden, &format!("p{p}_msgblk_o{o}"), pos_v);
                         }
+                    }
+                    for q in 0..4 {
+                        dump_rows(m_pooled.as_ref(), &dir, q * seq, seq, hidden, &format!("p{p}_m_pooled_q{q}"), pos_v);
                     }
                 }
                 let (nx, nb) = self.run_layer_gpu(
@@ -5922,6 +6018,7 @@ impl Inkling2Loop {
         }
 
         // Post-loop layers
+        let _dp = DumpPassScope::enter(self.cfg.loop_num_passes + 1);
         for i in loop_end..self.cfg.num_hidden_layers {
             let (nx, nb) = self.run_layer_gpu(
                 &rocm_cur, cur_ord, i, x_dev.as_ref(), block_states_dev.as_ref(), n_blocks,
@@ -6001,6 +6098,19 @@ impl Inkling2Loop {
         )?;
         rocm0.synchronize();
         let logits = capped_st.to_cpu_vec_f32()?;
+        // A1 aligned dump: the returned logits rows, keyed by position, so the
+        // end-to-end rel is computable from dumps alone.
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            let vw = self.cfg.unpadded_vocab_size;
+            for r in 0..out_seq {
+                let pos = pos_v.get(seq - out_seq + r).copied().unwrap_or(r as u32);
+                let lo = r * vw;
+                if lo + vw <= logits.len() {
+                    let bytes: Vec<u8> = logits[lo..lo + vw].iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(dir.join(format!("logits_pos{pos}.f32")), bytes);
+                }
+            }
+        }
         // GRIM_INKLING2_PROBE=1: print last-row top-5 (compare against the HF
         // reference: top-1 should be <|message_model|> = 200001 on the templated
         // "capital of France" prompt)
@@ -6824,6 +6934,7 @@ impl Inkling2Loop {
             let _ = slots_n;
 
             // Pre-loop layers 0..loop_start
+            let _dp = DumpPassScope::enter(0);
             for i in 0..loop_start {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
@@ -6884,6 +6995,7 @@ impl Inkling2Loop {
             }
 
             // Loop pass 1 (no message gates)
+            let _dp = DumpPassScope::enter(1);
             for i in loop_start..loop_end {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
@@ -6899,6 +7011,7 @@ impl Inkling2Loop {
             // Loop passes 2..N (message-gated, mirrors forward_rocm exactly)
             let msg_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
             for _pass in 1..self.cfg.loop_num_passes {
+                let _dp = DumpPassScope::enter(_pass + 1);
                 let msg_drop = n_pre_blocks + 1;
                 let n_msg_blocks = n_blocks.saturating_sub(msg_drop);
                 if n_msg_blocks > 0 {
@@ -6993,6 +7106,7 @@ impl Inkling2Loop {
             }
 
             // Post-loop layers
+            let _dp = DumpPassScope::enter(self.cfg.loop_num_passes + 1);
             for i in loop_end..self.cfg.num_hidden_layers {
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
