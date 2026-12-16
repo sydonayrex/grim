@@ -82,3 +82,56 @@ fn multi_row_sconv_matches_single_row_chain() {
     eprintln!("[sconv-row] ring after: non-bitwise {ring_bad}/{ring_elems}");
     assert_eq!(ring_bad, 0, "ring state after multi-row differs from the chain");
 }
+
+/// Replay the model's OWN dumped short-conv inputs (x rows, ring, weights,
+/// prev_len) through the kernel and compare against the model's dumped
+/// outputs for both arms. Decides which arm's dump is inconsistent with its
+/// own inputs. Needs GRIM_SCONV_REPLAY_DIR=<dump dir> (files from
+/// GRIM_INKLING2_SUB_DUMP) plus GRIM_SCONV_REPLAY_CHAIN_DIR for the chain arm.
+#[test]
+fn replay_model_dumped_sconv_inputs() {
+    let Ok(dir) = std::env::var("GRIM_SCONV_REPLAY_DIR") else {
+        eprintln!("[sconv-replay] skipped: set GRIM_SCONV_REPLAY_DIR");
+        return;
+    };
+    let chain_dir = std::env::var("GRIM_SCONV_REPLAY_CHAIN_DIR").expect("GRIM_SCONV_REPLAY_CHAIN_DIR");
+    let read = |d: &str, n: &str| -> Vec<f32> {
+        let b = std::fs::read(std::path::Path::new(d).join(format!("{n}.f32"))).unwrap_or_else(|e| panic!("{d}/{n}: {e}"));
+        b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
+    let dev = gpu();
+    let dim = 1024usize;
+    let k = 4usize;
+    let prev_len = 3usize;
+    let w = read(&dir, "p0_l5_w_k");
+    let ring = read(&dir, "p0_l5_ring_k_pre_pos20_len3");
+    let x0 = read(&dir, "p0_l5_klin_pos20");
+    let x1 = read(&dir, "p0_l5_klin_pos21");
+    let multi0 = read(&dir, "p0_l5_ksconv_pos20");
+    let multi1 = read(&dir, "p0_l5_ksconv_pos21");
+    let chain0 = read(&chain_dir, "p0_l5_ksconv_pos20");
+    let chain1 = read(&chain_dir, "p0_l5_ksconv_pos21");
+
+    let w_dev = upload(&dev, &w, k, dim);
+    let ring_dev = upload(&dev, &ring, prev_len, dim);
+    let x2 = upload(&dev, &[x0.clone(), x1.clone()].concat(), 2, dim);
+    let (out_a, _) = dev.inkling2_sconv_static(x2.as_ref(), w_dev.as_ref(), ring_dev.as_ref(), 2, dim, k, prev_len).expect("seq2");
+    let out_a = download(out_a.as_ref());
+    let xr0 = upload(&dev, &x0, 1, dim);
+    let (o0, _) = dev.inkling2_sconv_static(xr0.as_ref(), w_dev.as_ref(), ring_dev.as_ref(), 1, dim, k, prev_len).expect("seq1 a");
+    let o0 = download(o0.as_ref());
+    let xr1 = upload(&dev, &x1, 1, dim);
+    let (o1, _) = dev.inkling2_sconv_static(xr1.as_ref(), w_dev.as_ref(), ring_dev.as_ref(), 1, dim, k, prev_len).expect("seq1 b");
+    let o1 = download(o1.as_ref());
+
+    for (tag, replay, dump, arm) in [
+        ("row0", &out_a[..dim], &multi0[..], "multi"),
+        ("row1", &out_a[dim..], &multi1[..], "multi"),
+        ("row0", &o0[..], &chain0[..], "chain"),
+        ("row1", &o1[..], &chain1[..], "chain"),
+    ] {
+        let bad = replay.iter().zip(dump).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let md = replay.iter().zip(dump).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("[sconv-replay] {arm} {tag}: non-bitwise {bad}/{dim}, max|d| = {md:.3e}");
+    }
+}
