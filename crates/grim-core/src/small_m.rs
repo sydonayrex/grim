@@ -7,7 +7,8 @@
 //!   `(format, m, n, k)`; the family table only seeds the defaults.
 //!
 //! [`ModelFlavor`] identifies the family from the architecture plus checkpoint
-//! geometry. See `plans/PLAN-small-m-autotune-knobs.md`.
+//! geometry. See `plans/PLAN-small-m-remaining.md` (the surviving record; the
+//! earlier `PLAN-small-m-autotune-knobs.md` was never written to disk).
 
 use serde::{Deserialize, Serialize};
 
