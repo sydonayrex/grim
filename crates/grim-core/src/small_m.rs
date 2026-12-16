@@ -797,12 +797,107 @@ mod tests {
     }
 }
 
+/// Independent paired verdict for the C2 A/B: per-pair relative deltas,
+/// an exact two-sided sign test and a bootstrap 95% CI on the median delta.
+///
+/// Accept only when parity is green, the sign test rejects the no-effect
+/// hypothesis at 0.05 in the improving direction, AND the CI's lower bound is
+/// above zero. This deliberately does not reuse [`judge_seed_change`]'s 3%
+/// median rule - it is the independent cross-check of it (arms are chosen far
+/// from the 3% threshold, since near it the two legitimately disagree).
+pub fn paired_seed_verdict(
+    baseline_ms: &[f64],
+    candidate_ms: &[f64],
+    parity_green: bool,
+) -> SeedVerdict {
+    if !parity_green || baseline_ms.is_empty() || baseline_ms.len() != candidate_ms.len() {
+        return SeedVerdict::Rollback;
+    }
+    // Positive delta = candidate faster.
+    let deltas: Vec<f64> = baseline_ms
+        .iter()
+        .zip(candidate_ms)
+        .filter_map(|(b, c)| (b.is_finite() && c.is_finite() && *b > 0.0).then(|| (b - c) / b))
+        .collect();
+    if deltas.len() < 6 {
+        return SeedVerdict::Rollback; // a two-sided sign test needs >= 6 pairs
+    }
+    let wins = deltas.iter().filter(|d| **d > 0.0).count();
+    let losses = deltas.iter().filter(|d| **d < 0.0).count();
+    let n = wins + losses;
+    if n == 0 || wins <= losses {
+        return SeedVerdict::Rollback;
+    }
+    // Exact two-sided binomial tail at p = 0.5.
+    let tail: f64 = (wins..=n)
+        .map(|i| {
+            let mut c = 1.0f64;
+            for j in 0..(i.min(n - i)) {
+                c = c * (n - j) as f64 / (j + 1) as f64;
+            }
+            c / (2f64).powi(n as i32)
+        })
+        .sum::<f64>();
+    if (2.0 * tail).min(1.0) >= 0.05 {
+        return SeedVerdict::Rollback;
+    }
+    // Deterministic bootstrap of the median delta (xorshift, fixed seed).
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let median = |xs: &mut Vec<f64>| {
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        xs[xs.len() / 2]
+    };
+    let mut meds = Vec::with_capacity(2000);
+    for _ in 0..2000 {
+        let mut sample = Vec::with_capacity(n);
+        for _ in 0..n {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            sample.push(deltas[(state % n as u64) as usize]);
+        }
+        meds.push(median(&mut sample));
+    }
+    meds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let lo = meds[(0.025 * meds.len() as f64) as usize];
+    if lo > 0.0 {
+        SeedVerdict::Accept
+    } else {
+        SeedVerdict::Rollback
+    }
+}
+
 #[cfg(test)]
 mod policy_guard_tests {
     use super::{
         current_format_params, current_small_m_policy, enter_small_m_policy, ModelFlavor,
         SmallMPolicy, SmallMPolicyCell,
     };
+
+    /// C2: the independent verdict must separate known-better from
+    /// known-worse arms, refuse no-effect / mixed / parity-red / short input,
+    /// and never depend on judge_seed_change's 3% rule.
+    #[test]
+    fn paired_verdict_is_an_independent_cross_check() {
+        use super::{paired_seed_verdict, SeedVerdict};
+        let base = [10.0f64; 12];
+        let better = [8.0f64; 12]; // 20% faster, every pair
+        let worse = [12.0f64; 12];
+        let same = [10.0f64; 12];
+        let mixed = [8.0, 12.0, 8.0, 12.0, 8.0, 12.0, 8.0, 12.0, 8.0, 12.0, 8.0, 12.0];
+        assert_eq!(paired_seed_verdict(&base, &better, true), SeedVerdict::Accept);
+        assert_eq!(paired_seed_verdict(&base, &worse, true), SeedVerdict::Rollback);
+        assert_eq!(paired_seed_verdict(&base, &same, true), SeedVerdict::Rollback);
+        assert_eq!(paired_seed_verdict(&base, &mixed, true), SeedVerdict::Rollback);
+        assert_eq!(paired_seed_verdict(&base, &better, false), SeedVerdict::Rollback);
+        assert_eq!(paired_seed_verdict(&base[..5], &better[..5], true), SeedVerdict::Rollback);
+        assert_eq!(paired_seed_verdict(&base, &better[..10], true), SeedVerdict::Rollback);
+        assert_eq!(paired_seed_verdict(&[], &[], true), SeedVerdict::Rollback);
+        // A 2% consistent gain is accepted by the independent test (it is not
+        // the 3% rule) - which is why the A/B harness picks arms far from 3%.
+        let slight = [9.8f64; 12];
+        assert_eq!(paired_seed_verdict(&base, &slight, true), SeedVerdict::Accept);
+    }
 
     /// The guard is what the CLI decode loop relies on: dispatch reads the
     /// thread-local stack, and dropping the guard restores the previous scope.
