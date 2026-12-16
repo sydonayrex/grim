@@ -1108,6 +1108,18 @@ impl Engine {
             .ok_or_else(|| Error::Backend("graph input buffer missing after creation".into()))
     }
 
+    /// Push the Small-M policy of the registry entry serving `model_id` onto
+    /// this thread for the duration of a forward; the guard pops it on drop.
+    /// Dispatch reads the thread-local stack, so this is what makes a served
+    /// forward see the policy the run path installed.
+    pub(crate) fn enter_model_small_m_policy(
+        &self,
+        model_id: &str,
+    ) -> Option<grim_core::small_m::SmallMPolicyGuard> {
+        let handle = self.models.get(model_id).and_then(|m| m.small_m_policy.clone())?;
+        Some(grim_core::small_m::enter_small_m_policy(&handle))
+    }
+
     pub(crate) fn drive_forward(
         &mut self,
         model_id: &str,
@@ -1142,10 +1154,7 @@ impl Engine {
         // Small-M policy: kernel dispatch reads the thread-local stack, so the
         // per-model handle from the registry entry is pushed around this
         // forward and popped on the way out (including `?` early returns).
-        let small_m_policy = self.models.get(model_id).and_then(|m| m.small_m_policy.clone());
-        let _small_m_guard = small_m_policy
-            .as_ref()
-            .map(|h| grim_core::small_m::enter_small_m_policy(h));
+        let _small_m_guard = self.enter_model_small_m_policy(model_id);
         let was_speculative_path = match self.models.get(model_id) {
             Some(m) => m.model.strategy() != Strategy::Plain,
             None => return Err(Error::Config(format!("unknown model {model_id}"))),
@@ -2115,6 +2124,29 @@ mod scheduler_fallback_tests {
             &grim_tensor::Device::Cpu,
             true
         ));
+    }
+
+    /// C1 route-assertion link: the scheduler pushes the registry entry's
+    /// Small-M policy around a served forward, so the dispatch-facing
+    /// accessors read it inside the forward and the stack is clean after.
+    #[test]
+    fn served_forward_pushes_the_registry_small_m_policy() {
+        let mut engine = prefilled_engine();
+        assert!(
+            engine.enter_model_small_m_policy("small").is_none(),
+            "no policy installed yet"
+        );
+        let mut p = grim_core::small_m::SmallMPolicy::seed(grim_core::small_m::ModelFlavor::Inkling2Mini);
+        p.format.dot4 = false;
+        let handle = std::sync::Arc::new(grim_core::small_m::SmallMPolicyCell::new(p));
+        assert!(engine.install_model_small_m_policy("small", handle));
+        {
+            let _g = engine
+                .enter_model_small_m_policy("small")
+                .expect("policy guard for an installed handle");
+            assert!(!grim_core::small_m::current_format_params().unwrap().dot4);
+        }
+        assert!(grim_core::small_m::current_small_m_policy().is_none());
     }
 
     /// M6: on a non-ROCm device the graph-capture path must degrade to the
