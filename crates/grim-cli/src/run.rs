@@ -2183,7 +2183,24 @@ pub async fn cmd_run(
         };
 
         let model_id = "default";
+        let serve_flavor = model.small_m_flavor();
         engine.register_model(model_id, model);
+        // Small-M policy for the served model: same resolution as the
+        // one-shot path (seed < toml=None < sidecar < env). The engine stores
+        // the handle per model and installs it on the model's device; request
+        // forwards read it from the thread-local stack.
+        if let Some(flavor) = serve_flavor {
+            let gpu_target = grim_backend_rocm::RocmDevice::shared(0).gpu_target_str().to_string();
+            let cache_dir = std::path::PathBuf::from(".autotune_cache");
+            let sidecar = grim_core::small_m::SmallMSidecar::load(
+                &grim_core::small_m::SmallMSidecar::path(&cache_dir, &gpu_target, flavor),
+            )?;
+            let policy = grim_core::small_m::resolve_layered(
+                flavor, None, sidecar.as_ref(), |k| std::env::var(k).ok(),
+            )?;
+            let handle = std::sync::Arc::new(grim_core::small_m::SmallMPolicyCell::new(policy));
+            let _ = engine.install_model_small_m_policy(model_id, handle);
+        }
         eprintln!("[grim] Starting HTTP server on {address}...");
         let serve_model_path = Some(std::path::PathBuf::from(&model_path_str));
         grim_server::serve(&address, engine, serve_model_path, None).await?;
