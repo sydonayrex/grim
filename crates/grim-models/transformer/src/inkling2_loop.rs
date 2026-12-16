@@ -7644,6 +7644,14 @@ impl CausalLm for Inkling2Loop {
         Box::new(grim_core::session::Session::new(self.device.clone()))
     }
 
+    fn small_m_flavor(&self) -> Option<grim_core::small_m::ModelFlavor> {
+        grim_core::small_m::ModelFlavor::resolve(
+            grim_core::ModelArchitecture::Inkling2Loop,
+            self.cfg.num_hidden_layers,
+            self.cfg.n_routed_experts,
+        )
+    }
+
     fn forward(
         &self,
         session: &mut dyn SessionT,

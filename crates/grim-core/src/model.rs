@@ -173,6 +173,13 @@ pub trait CausalLm: Model {
     fn hidden_size_hint(&self) -> Option<usize> {
         None
     }
+    /// Small-M dispatch flavor of this model, when it can report one. The run
+    /// path resolves the per-flavor policy from it (seed < toml < sidecar <
+    /// env) and installs it around inference; the default keeps today's
+    /// behavior (no policy installed).
+    fn small_m_flavor(&self) -> Option<crate::small_m::ModelFlavor> {
+        None
+    }
     /// True when the model carries recurrent/SSM/conv state that a paged-KV
     /// prefix seed cannot reconstruct (hybrid GDN, short-conv, Mamba/SSM, RWKV).
     /// Radix prefix reuse must be blocked for such models unless recurrent
