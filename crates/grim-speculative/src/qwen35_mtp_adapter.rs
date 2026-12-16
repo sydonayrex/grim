@@ -307,6 +307,10 @@ impl NativeMtp for Qwen35MtpAdapter {
         })
     }
 
+    fn supports_m2_graph(&self) -> bool {
+        true
+    }
+
     fn forward_m2_graph(
         &self,
         graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,

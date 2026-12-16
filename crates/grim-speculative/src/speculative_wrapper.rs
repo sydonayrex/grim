@@ -2166,6 +2166,7 @@ impl SpeculativeCausalLm {
                     .unwrap_or(false);
                 let use_m2_graph = verify_len >= 1
                     && decode_graph_m2_enabled()
+                    && mtp.supports_m2_graph()
                     && !replay_flush
                     && !Self::m1_verify_enabled();
                 if let Some(ring) = self.replay_ring.as_ref() {
@@ -3024,6 +3025,7 @@ impl SpeculativeCausalLm {
                             }
                         }
                     }
+                    let had_snap = pre_batch_snapshot.is_some();
                     if let Some(snap) = pre_batch_snapshot {
                         session.restore_recurrent_state(snap)?;
                     }
@@ -3041,11 +3043,11 @@ impl SpeculativeCausalLm {
                     let reject_dump = std::env::var_os("GRIM_REJECT_DUMP").is_some();
                     if reject_dump {
                         eprintln!(
-                            "[reject-dump] session before rollback: pos={} kv_len={:?} kv_len_before={kv_len_before:?} base={base_pos_rec} accepted={accepted_count}",
+                            "[reject-dump] session before rollback: pos={} kv_len={:?} kv_len_before={kv_len_before:?} base={base_pos_rec} accepted={accepted_count} snap={}",
                             session.current_pos(),
                             session.kv_mut().map(|kv| kv.len()),
-                        );
-                        // The eager fallback (after the EMA disables drafting) reads
+                            had_snap,
+                        );                        // The eager fallback (after the EMA disables drafting) reads
                         // these caches. If k_device was adopted into the graph, the
                         // eager path has no KV at all.
                         if let Some(caches) = session.model_state().and_then(|s| {
@@ -3134,6 +3136,12 @@ impl SpeculativeCausalLm {
                     } else {
                         false
                     };
+                    // Base-row fast path (models whose window saves the state right
+                    // after row 0, e.g. Qwen4exp). The snapshot is already restored
+                    // above, so on a miss the session is exactly what the replay expects.
+                    let base_committed = had_snap
+                        && accepted_count == 0
+                        && self.commit_window_base_row(session).unwrap_or(false);
                     let (last_rec_logits, last_rec_input, last_rec_pos) = if fast_recovered {
                         session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
                         if reject_dump {
@@ -3150,6 +3158,10 @@ impl SpeculativeCausalLm {
                             self.scalar_token_tensor(last_tok),
                             self.scalar_position_tensor(positions, last_abs_pos)?,
                         )
+                    } else if base_committed {
+                        // Row 0's logits/hidden are already in the verify pass.
+                        session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
+                        (emitted_logits.clone(), input_ids.clone(), positions.clone())
                     } else {
                         let mut l_logits = self.target.forward(session, input_ids, positions, adapters)?;
                         let mut l_input = input_ids.clone();
@@ -3687,6 +3699,36 @@ impl SpeculativeCausalLm {
             num_rows,
             vocab_size,
         )
+    }
+}
+
+impl SpeculativeCausalLm {
+    /// Reject fast path, run AFTER the pre-window snapshot restore: let the model
+    /// make the state right after the window's BASE row live (`accepted_count ==
+    /// 0` means only row 0 is committed). Returns `false` when the model does not
+    /// support it; the session then still holds the restored snapshot.
+    fn commit_window_base_row(&self, session: &mut dyn SessionT) -> Result<bool> {
+        let mut base_hidden = None;
+        let committed = match session
+            .model_state_mut()
+            .and_then(|s| s.downcast_mut::<grim_models_transformer::qwen4exp_flash_next::Qwen38GdnSession>())
+        {
+            Some(s) => {
+                let ok = s.commit_window_base_row()?;
+                if ok {
+                    base_hidden = s.window_base_hidden.clone();
+                }
+                ok
+            }
+            None => false,
+        };
+        match base_hidden {
+            Some(h) if committed => {
+                session.set_last_wide_hidden_state(h);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 }
 

@@ -353,16 +353,41 @@ fn b1_ab_sub_v3_vs_gfx12_arms() {
                 (actual, med_us, rel_l2)
             };
 
-            let (_sub_name, sub_us, sub_l2) = run_arm("sub_v3");
+            // sub_v3 is m == 1 only: at m >= 2 the launcher must reject it and the
+            // route table must never show it, even when explicitly forced.
+            let sub_arm = if m == 1 {
+                Some(run_arm("sub_v3"))
+            } else {
+                unsafe { std::env::set_var("GRIM_Q4K_FORCE_ARM", "sub_v3") };
+                reset_kernel_route_counters();
+                let res = dev.linear_decode_into(&a, &w, &out, &act_q81);
+                assert!(
+                    res.is_err(),
+                    "GPU[{ord}] N={n} K={k} m={m}: sub_v3 must be rejected at m >= 2"
+                );
+                assert!(
+                    !dispatched_q4k_arm().contains("sub_v3"),
+                    "GPU[{ord}] N={n} K={k} m={m}: sub_v3 must never be dispatched at m >= 2"
+                );
+                None
+            };
             let (u4_name, u4_us, _u4_l2) = run_arm("u4");
             let (rows_name, rows_us, _rows_l2) = run_arm("rows");
 
-            let vs_u4_pct = (u4_us - sub_us) / u4_us * 100.0;
-            let vs_rows_pct = (rows_us - sub_us) / rows_us * 100.0;
-
-            eprintln!(
-                "| {m} | {sub_us:.1} | `{u4_name}` | {u4_us:.1} | `{rows_name}` | {rows_us:.1} | {vs_u4_pct:+.1}% | {vs_rows_pct:+.1}% | {sub_l2:.3e} |"
-            );
+            match sub_arm {
+                Some((_sub_name, sub_us, sub_l2)) => {
+                    let vs_u4_pct = (u4_us - sub_us) / u4_us * 100.0;
+                    let vs_rows_pct = (rows_us - sub_us) / rows_us * 100.0;
+                    eprintln!(
+                        "| {m} | {sub_us:.1} | `{u4_name}` | {u4_us:.1} | `{rows_name}` | {rows_us:.1} | {vs_u4_pct:+.1}% | {vs_rows_pct:+.1}% | {sub_l2:.3e} |"
+                    );
+                }
+                None => {
+                    eprintln!(
+                        "| {m} | n/a (m==1 only) | `{u4_name}` | {u4_us:.1} | `{rows_name}` | {rows_us:.1} | n/a | n/a | n/a |"
+                    );
+                }
+            }
         }
     }
     unsafe { std::env::remove_var("GRIM_Q4K_FORCE_ARM") };
@@ -461,6 +486,33 @@ fn b1_sub_rows_opt_in_accuracy_and_mutation_proof() {
         mut_v[1], sub_v[1],
         "mutation proof failed: col 1 changed unexpectedly"
     );
+
+    // 4. m >= 2 must never take sub_v3 even with GRIM_SUB_ROWS=1.
+    let m2 = 2usize;
+    let a2_host: Vec<f32> = (0..m2 * k)
+        .map(|i| (((i * 19 + 5) % 251) as f32 - 125.0) * 0.01)
+        .collect();
+    let a2 = RocmStorage::copy_from_host(
+        &a2_host,
+        &Shape::new(vec![m2, k]),
+        DType::F32,
+        &alloc,
+        ord,
+    )
+    .unwrap();
+    let q81_bytes2 = m2 * (k / 32) * 36;
+    let act2 =
+        RocmStorage::alloc_gpu(&Shape::new(vec![q81_bytes2]), DType::U8, &alloc, ord).unwrap();
+    let out2 = RocmStorage::alloc_gpu(&Shape::new(vec![m2, n]), DType::F32, &alloc, ord).unwrap();
+    reset_kernel_route_counters();
+    dev.linear_decode_into(&a2, &w, &out2, &act2).unwrap();
+    dev.synchronize();
+    let arm2 = dispatched_q4k_arm();
+    assert_ne!(
+        arm2, "grim_dot4_q4k_q81_gemv_sub_v3_prefetch",
+        "sub_v3 must never be dispatched at m = 2"
+    );
+    assert_eq!(arm2, "grim_dot4_q4k_q81_gemv_rows_r2");
 
     unsafe { std::env::remove_var("GRIM_SUB_ROWS") };
 }

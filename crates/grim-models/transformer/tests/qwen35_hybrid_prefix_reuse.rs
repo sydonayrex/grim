@@ -67,10 +67,17 @@ fn run(engine: &mut Engine, id: u64, prompt: &[u32], ticks: usize) -> Vec<f32> {
     let mut logits: Vec<f32> = Vec::new();
     for _ in 0..ticks {
         engine.tick().expect("tick");
-        if let Some(outcome) = engine.last_outcome(id) {
-            if let Some(l) = &outcome.logits {
-                logits = l.to_vec_f32().expect("logits readback");
-            }
+        // Feed the sampled token back, as the server does. Without this the
+        // engine falls back to embedding the POSITION as the next token
+        // (scheduler.rs `unwrap_or(start_pos as u32)`), which is silent while
+        // the position is below the vocabulary and an OOB embedding above it.
+        let l = engine
+            .last_outcome(id)
+            .and_then(|o| o.logits.as_ref())
+            .map(|t| t.to_vec_f32().expect("logits readback"));
+        if let Some(v) = l {
+            engine.record_generated_token(id, greedy(&v));
+            logits = v;
         }
     }
     logits
@@ -269,4 +276,72 @@ fn d2d_snapshot_restore_48l_under_100ms() {
     );
     assert_eq!(max_err, 0.0, "D2D snapshot/restore not bit-exact: {max_err}");
     assert!(total_ms < 100.0, "48L D2D snapshot+restore exceeded 100 ms: {total_ms:.2} ms");
+}
+
+/// T3 diagnostic (bakeoff 2026-12-14): measure, rather than assert, the
+/// warm-vs-cold logit difference and a cold-vs-cold control, at two tail
+/// offsets. Prints maxabs and the count of differing logits; asserts nothing
+/// beyond the existing reuse gate.
+#[test]
+fn hybrid_prefix_parity_diag() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, _dev)) = gpu_device() else {
+        return;
+    };
+    let prev = std::env::var("GRIM_HYBRID_PREFIX").ok();
+    unsafe {
+        std::env::set_var("GRIM_HYBRID_PREFIX", "1");
+    }
+    let report = |tag: &str, a: &[f32], b: &[f32]| {
+        let n = a.len().min(b.len());
+        let mut worst = 0.0f32;
+        let mut diff = 0usize;
+        for i in 0..n {
+            let d = (a[i] - b[i]).abs();
+            if d != 0.0 {
+                diff += 1;
+            }
+            worst = worst.max(d);
+        }
+        eprintln!(
+            "[t3-diag] {tag}: maxabs {worst:.3e}, differing {diff}/{n}, greedy {} vs {}",
+            greedy(a),
+            greedy(b)
+        );
+    };
+
+    let p32 = prompt32();
+    let mut engine = fresh_engine(Box::new(build_model(&device)));
+    // Cold run populates the cache, then the same prompt warms it (tail 16:
+    // the seed is capped at len-1 and rounded to blocks).
+    let cold32 = run(&mut engine, 1, &p32, 4);
+    engine.finish_request(1);
+    let warm32 = run(&mut engine, 2, &p32, 4);
+    engine.finish_request(2);
+    report("tail16 warm-vs-cold", &cold32, &warm32);
+
+    // Tail 32: the engine has 32 tokens cached, the new prompt is 64 tokens
+    // sharing the first 32.
+    let p64: Vec<u32> = (0..80).map(|i| (i % 50 + 1) as u32).collect();
+    let mut cold_engine = fresh_engine(Box::new(build_model(&device)));
+    eprintln!("[t3-diag] step cold64 start");
+    let cold64 = run(&mut cold_engine, 3, &p64, 4);
+    eprintln!("[t3-diag] step cold64 done");
+    cold_engine.finish_request(3);
+    eprintln!("[t3-diag] step warm64 start");
+    let warm64 = run(&mut engine, 4, &p64, 4);
+    eprintln!("[t3-diag] step warm64 done");
+    engine.finish_request(4);
+    report("tail32 warm-vs-cold", &cold64, &warm64);
+
+    // Control: cold-vs-cold on two fresh engines, the nondeterminism floor.
+    let mut cold_engine_b = fresh_engine(Box::new(build_model(&device)));
+    let cold64b = run(&mut cold_engine_b, 5, &p64, 4);
+    cold_engine_b.finish_request(5);
+    report("tail32 cold-vs-cold control", &cold64, &cold64b);
+
+    match prev {
+        Some(v) => unsafe { std::env::set_var("GRIM_HYBRID_PREFIX", v) },
+        None => unsafe { std::env::remove_var("GRIM_HYBRID_PREFIX") },
+    }
 }

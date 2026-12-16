@@ -131,6 +131,10 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
         Ok(self.inner.inkling2_rollback_mn(target, 1 + accepted_tokens))
     }
 
+    fn supports_m2_graph(&self) -> bool {
+        true
+    }
+
     fn forward_m2_graph(
         &self,
         graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,

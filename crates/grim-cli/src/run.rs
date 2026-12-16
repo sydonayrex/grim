@@ -3923,7 +3923,18 @@ pub async fn cmd_run(
                     }
                     step_timing!(step_us, "eager");
                 } else {
+                    let first_prefill = prefill_us == 0;
                     prefill_us = step_us;
+                    if grim_models_transformer::qwen4exp_baseline_probe::flash_profile_enabled() {
+                        if first_prefill {
+                            eprintln!(
+                                "[flash-profile:prefill]\n{}",
+                                grim_models_transformer::qwen4exp_baseline_probe::format_profile_report()
+                            );
+                        }
+                        // Decode-only attribution: drop prefill (and any capture) time.
+                        grim_models_transformer::qwen4exp_baseline_probe::reset_profile();
+                    }
                     if phase_trace_on {
                         phase_steps.push((step_us, "prefill"));
                     }
@@ -4263,6 +4274,16 @@ pub async fn cmd_run(
             tps,
             bw_str
         );
+    }
+    if grim_models_transformer::qwen4exp_baseline_probe::flash_profile_enabled() {
+        eprintln!(
+            "[flash-profile]\n{}",
+            grim_models_transformer::qwen4exp_baseline_probe::format_profile_report()
+        );
+        let q81 = grim_models_transformer::qwen4exp_flash_next::format_q81_site_report();
+        if !q81.is_empty() {
+            eprintln!("[q81-sites]\n{q81}");
+        }
     }
     let final_launches = if let Device::Rocm(ord) = device {
         grim_backend_rocm::RocmDevice::new(ord)

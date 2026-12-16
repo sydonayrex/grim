@@ -5546,7 +5546,6 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
                 for (int c = 0; c < 8; ++c) acc[m][c] = acc[m][c] * sa + sb * kv_v[c];
             }
         }
-        __syncthreads();
     }
 
     if (j_hi < j_lo) {
@@ -7233,6 +7232,142 @@ extern "C" __global__ void grim_kv_gather_f32(
     v_dst[(long long)row * dst_stride + rem] = v_src[(long long)src_row * stride + rem];
 }
 
+// QSA K8V4 row gather: grim_kv_gather_f32 over the quantized arena. Decodes
+// the same blocks grim_kv_append_q81 / grim_kv_append_q41 wrote:
+//   K: 36 B / 32 elems - fp16 d at [0], int8 code per elem at [4 + e].
+//   V: 20 B / 32 elems - fp16 d at [0], fp16 min at [2], byte [4 + (e & 15)]
+//      holds elem e in the low nibble (e < 16) or elem e in the high nibble.
+// One thread per output element; row ids are logical rows (ring 0 convention
+// shared with the f32 gather and the splitk attention).
+extern "C" __global__ void grim_kv_gather_k8v4(
+    const unsigned char* __restrict__ k_src,
+    const unsigned char* __restrict__ v_src,
+    const int* __restrict__ row_ids,
+    int n_ids,
+    int nkv_heads,
+    int head_dim,
+    int k_row_bytes,
+    int v_row_bytes,
+    float* __restrict__ k_dst,
+    float* __restrict__ v_dst,
+    int dst_stride
+) {
+    const int stride = nkv_heads * head_dim;
+    const int total = n_ids * stride;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int row = i / stride;
+    const int rem = i - row * stride;
+    const int src_row = row_ids[row];
+    const int kh = rem / head_dim;
+    const int dim = rem - kh * head_dim;
+    const int blk = dim >> 5;
+    const int e = dim & 31;
+    const int nblk = head_dim / 32;
+    const unsigned char* kbp = k_src + (long long)src_row * k_row_bytes
+                             + (long long)kh * nblk * 36 + (long long)blk * 36;
+    const float dk = __half2float(*reinterpret_cast<const __half*>(kbp));
+    const float kq = (float)(*reinterpret_cast<const signed char*>(kbp + 4 + e));
+    k_dst[(long long)row * dst_stride + rem] = dk * kq;
+    const unsigned char* vbp = v_src + (long long)src_row * v_row_bytes
+                             + (long long)kh * nblk * 20 + (long long)blk * 20;
+    const float dv = __half2float(*reinterpret_cast<const __half*>(vbp));
+    const float mv = __half2float(*reinterpret_cast<const __half*>(vbp + 2));
+    const unsigned char packed = vbp[4 + (e & 15)];
+    const int nib = (e < 16) ? (int)(packed & 0x0F) : (int)((packed >> 4) & 0x0F);
+    v_dst[(long long)row * dst_stride + rem] = dv * (float)nib + mv;
+}
+
+// QSA batched per-row gather-and-attend for PREFILL: one CTA per
+// (query row, KV head). The CTA gathers its row's selected cells into LDS in
+// tiles and runs an online-softmax GQA attention over them, so no
+// [rows x top_k x head_dim] materialized gather buffer is ever allocated.
+// HD is fixed at 256; one warp per query head (q_per_kv <= 8 required).
+extern "C" __global__ void grim_qsa_prefill_gather_attend(
+    const float* __restrict__ q,       // [seq_len, n_heads*256]
+    const float* __restrict__ k_src,   // [cap, n_kv_heads*256] (f32 mirror)
+    const float* __restrict__ v_src,
+    const int* __restrict__ sel,       // [seq_len, max_sel], -1 = pad
+    const int* __restrict__ sel_n,     // [seq_len]
+    float* __restrict__ out,           // [seq_len, n_heads*256]
+    int n_heads,
+    int n_kv_heads,
+    int max_sel,
+    float inv_sqrt_d
+) {
+    constexpr int HD = 256;
+    constexpr int TT = 8;
+    const int row = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int q_per_kv = n_heads / n_kv_heads;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const bool active = warp < q_per_kv;
+    const int h = kvh * q_per_kv + warp;
+    const long long kv_stride = (long long)n_kv_heads * HD;
+    const long long q_stride = (long long)n_heads * HD;
+
+    float qv[8];
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        qv[e] = active ? q[(long long)row * q_stride + (long long)h * HD + lane * 8 + e] : 0.0f;
+    }
+
+    __shared__ float sK[TT][HD];
+    __shared__ float sV[TT][HD];
+
+    float acc[8];
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+    float m = -1e30f;
+    float l = 0.0f;
+
+    const int n = sel_n[row];
+    const int* my_sel = sel + (long long)row * max_sel;
+    for (int t0 = 0; t0 < n; t0 += TT) {
+        __syncthreads();
+        const int tv = (t0 + TT <= n) ? TT : (n - t0);
+        for (int idx = threadIdx.x; idx < TT * HD; idx += blockDim.x) {
+            const int t = idx / HD;
+            const int d = idx - t * HD;
+            float kv = 0.0f;
+            float vv = 0.0f;
+            if (t < tv) {
+                const int cell = my_sel[t0 + t];
+                if (cell >= 0) {
+                    kv = k_src[(long long)cell * kv_stride + kvh * HD + d];
+                    vv = v_src[(long long)cell * kv_stride + kvh * HD + d];
+                }
+            }
+            sK[t][d] = kv;
+            sV[t][d] = vv;
+        }
+        __syncthreads();
+        if (!active) continue;
+        for (int t = 0; t < tv; ++t) {
+            float dot = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) dot += qv[e] * sK[t][lane * 8 + e];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off);
+            dot *= inv_sqrt_d;
+            const float m_new = fmaxf(m, dot);
+            const float alpha = __expf(m - m_new);
+            const float p = __expf(dot - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = acc[e] * alpha + p * sV[t][lane * 8 + e];
+        }
+    }
+    if (!active) return;
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        out[(long long)row * q_stride + (long long)h * HD + lane * 8 + e] = acc[e] * inv_l;
+    }
+}
+
 // QSA D2D KV append: copy one token's f32 K and V rows into device-resident
 // arenas at `pos`, avoiding per-token D2H.
 extern "C" __global__ void grim_qsa_kv_append(
@@ -8777,35 +8912,19 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
         j_hi = 0;
     }
 
-    __shared__ alignas(16) unsigned char sK[JT][K_HEAD_BYTES];
-    // JT=8 * 18 uint4 = 144 uint4 loads across 128 threads (pass 0: 0..127, pass 1: 128..143).
-    const int ld_kt0 = tid / 18;
-    const int ld_kb0 = (tid % 18) * 16;
-    const int tid1 = tid + 128;
-    const int ld_kt1 = tid1 / 18;
-    const int ld_kb1 = (tid1 % 18) * 16;
-
+    // K rows are read straight from the arena: LDS staging (both uint4 and
+    // 32-bit word stores) was measured reading bytes that did not match what
+    // it had staged - a fixed (split, row) slot produced different scores
+    // across identical launches even under __syncthreads - so the shared
+    // memory hop is removed rather than debugged around.
     for (int j0 = j_lo; j0 < j_hi; j0 += JT) {
-        {
-            const int j = j0 + ld_kt0;
-            if (j < j_hi) {
-                const long long off = (long long)j * k_row_bytes + (long long)kv_head * K_HEAD_BYTES + ld_kb0;
-                *reinterpret_cast<uint4*>(&sK[ld_kt0][ld_kb0]) = *reinterpret_cast<const uint4*>(&k_arena[off]);
-            }
-        }
-        if (tid < 16) {
-            const int j = j0 + ld_kt1;
-            if (j < j_hi) {
-                const long long off = (long long)j * k_row_bytes + (long long)kv_head * K_HEAD_BYTES + ld_kb1;
-                *reinterpret_cast<uint4*>(&sK[ld_kt1][ld_kb1]) = *reinterpret_cast<const uint4*>(&k_arena[off]);
-            }
-        }
-        __syncthreads();
-
         const int jt_cnt = (j0 + JT <= j_hi) ? JT : (j_hi - j0);
         for (int t = 0; t < jt_cnt; ++t) {
             const int cur_j = j0 + t;
-            const unsigned char* kb = &sK[t][blk * 36];
+            const unsigned char* kb = k_arena
+                + (long long)cur_j * k_row_bytes
+                + (long long)kv_head * K_HEAD_BYTES
+                + blk * 36;
             const float dk = __half2float(*reinterpret_cast<const __half*>(kb));
             const int k0 = *reinterpret_cast<const int*>(kb + 4 + sub);
             const int k1 = *reinterpret_cast<const int*>(kb + 8 + sub);
@@ -8862,7 +8981,6 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
                 }
             }
         }
-        __syncthreads();
     }
 
     if (j_hi < j_lo) {
@@ -12748,6 +12866,144 @@ pub fn launch_kv_gather_f32(
     )
 }
 
+/// K8V4 variant of [`launch_kv_gather_f32`]: gathers the selected rows of the
+/// quantized K (`K8`) / V (`V4`) arenas and dequantizes them into the compact
+/// f32 buffers the dense attention tail consumes. Row strides follow the
+/// append kernels: `nkv * (head_dim/32) * 36` bytes for K, `* 20` for V.
+pub fn launch_kv_gather_k8v4(
+    dev: &crate::RocmDevice,
+    k_src: &dyn BackendStorage,
+    v_src: &dyn BackendStorage,
+    row_ids: &dyn BackendStorage,
+    n_ids: usize,
+    nkv_heads: usize,
+    head_dim: usize,
+    k_dst: &crate::memory::storage::RocmStorage,
+    v_dst: &crate::memory::storage::RocmStorage,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    use crate::memory::storage::RocmStorage;
+    let ks = k_src
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: k_src must be RocmStorage".into()))?;
+    let vs = v_src
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: v_src must be RocmStorage".into()))?;
+    let ids = row_ids
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: row_ids must be RocmStorage".into()))?;
+    let mut kp = ks
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: k_src has no device ptr".into()))?;
+    let mut vp = vs
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: v_src has no device ptr".into()))?;
+    let mut idp = ids
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: row_ids has no device ptr".into()))?;
+    let mut kd = k_dst
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: k_dst has no device ptr".into()))?;
+    let mut vd = v_dst
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: v_dst has no device ptr".into()))?;
+    let nblk = head_dim / 32;
+    let mut n_i = n_ids as i32;
+    let mut nkv = nkv_heads as i32;
+    let mut hd = head_dim as i32;
+    let mut k_row = (nkv_heads * nblk * 36) as i32;
+    let mut v_row = (nkv_heads * nblk * 20) as i32;
+    let mut dst_stride_i = (nkv_heads * head_dim) as i32;
+    let total = n_ids * nkv_heads * head_dim;
+    dev.launch_compute_kernel(
+        "grim_kv_gather_k8v4",
+        crate::HipDim3::new((total as u32).div_ceil(256), 1, 1),
+        crate::HipDim3::new(256, 1, 1),
+        &mut [
+            crate::arg(&mut kp),
+            crate::arg(&mut vp),
+            crate::arg(&mut idp),
+            crate::arg(&mut n_i),
+            crate::arg(&mut nkv),
+            crate::arg(&mut hd),
+            crate::arg(&mut k_row),
+            crate::arg(&mut v_row),
+            crate::arg(&mut kd),
+            crate::arg(&mut vd),
+            crate::arg(&mut dst_stride_i),
+        ],
+    )
+}
+
+/// Batched per-row QSA gather-and-attend for prefill: one CTA per
+/// (query row, KV head) gathers that row's selected cells into LDS and attends
+/// them, so no `[rows x top_k x head_dim]` gather buffer is ever materialized.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_qsa_prefill_gather_attend(
+    dev: &crate::RocmDevice,
+    q: &dyn BackendStorage,
+    k_src: &dyn BackendStorage,
+    v_src: &dyn BackendStorage,
+    sel: &dyn BackendStorage,
+    sel_n: &dyn BackendStorage,
+    out: &dyn BackendStorage,
+    n_heads: usize,
+    n_kv_heads: usize,
+    seq_len: usize,
+    max_sel: usize,
+    head_dim: usize,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    use crate::memory::storage::RocmStorage;
+    if head_dim != 256 {
+        return Err(crate::Error::Backend(format!(
+            "qsa_prefill_gather_attend: head_dim must be 256, got {head_dim}"
+        )));
+    }
+    if n_kv_heads == 0 || n_heads % n_kv_heads != 0 || n_heads / n_kv_heads > 8 {
+        return Err(crate::Error::Backend(format!(
+            "qsa_prefill_gather_attend: needs 1..=8 query heads per KV head, got {n_heads}/{n_kv_heads}"
+        )));
+    }
+    let ptr = |t: &dyn BackendStorage, what: &str| -> Result<*mut std::ffi::c_void, crate::Error> {
+        t.as_any()
+            .downcast_ref::<RocmStorage>()
+            .and_then(|s| s.device_ptr)
+            .map(|p| p as *mut std::ffi::c_void)
+            .ok_or_else(|| crate::Error::Backend(format!("qsa_prefill_gather_attend: {what} has no device ptr")))
+    };
+    let mut qp = ptr(q, "q")?;
+    let mut kp = ptr(k_src, "k_src")?;
+    let mut vp = ptr(v_src, "v_src")?;
+    let mut sp = ptr(sel, "sel")?;
+    let mut snp = ptr(sel_n, "sel_n")?;
+    let mut op = ptr(out, "out")?;
+    let mut nh = n_heads as i32;
+    let mut nkv = n_kv_heads as i32;
+    let mut ms = max_sel as i32;
+    let mut inv = 1.0f32 / (head_dim as f32).sqrt();
+    let grid = crate::HipDim3::new(seq_len as u32, n_kv_heads as u32, 1);
+    let block = crate::HipDim3::new(256, 1, 1);
+    dev.launch_compute_kernel(
+        "grim_qsa_prefill_gather_attend",
+        grid,
+        block,
+        &mut [
+            crate::arg(&mut qp),
+            crate::arg(&mut kp),
+            crate::arg(&mut vp),
+            crate::arg(&mut sp),
+            crate::arg(&mut snp),
+            crate::arg(&mut op),
+            crate::arg(&mut nh),
+            crate::arg(&mut nkv),
+            crate::arg(&mut ms),
+            crate::arg(&mut inv),
+        ],
+    )
+}
+
 /// QSA indexer score launcher (plans/PLAN-qsa-dequant-on-gather.md):
 /// one block per cell, warp-reduced per-head dots, rectified sum.
 pub fn launch_qsa_index_score(
@@ -15216,6 +15472,31 @@ pub fn launch_bump_i32_slots(
     dev.launch_compute_kernel(
         "grim_bump_i32",
         crate::HipDim3::new(b, 1, 1),
+        crate::HipDim3::new(1, 1, 1),
+        &mut [arg(&mut past_ptr), arg(&mut steps_i)],
+    )
+}
+
+/// `grim_bump_i32` with a signed delta (negative decrements). Stream-ordered
+/// like [`launch_bump_i32_slots`], so a caller can temporarily restore a
+/// pre-append device length around an attention launch and re-apply the bump
+/// afterwards without any host<->device synchronization.
+pub fn launch_bump_i32_slots_signed(
+    dev: &crate::RocmDevice,
+    past_dev: &dyn BackendStorage,
+    delta: i32,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    let past_s = past_dev
+        .as_any()
+        .downcast_ref::<crate::memory::storage::RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend("bump_i32: past_dev must be RocmStorage".into()))?;
+    let mut past_ptr = past_s
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("bump_i32: past_dev has no device ptr".into()))?;
+    let mut steps_i = delta;
+    dev.launch_compute_kernel(
+        "grim_bump_i32",
+        crate::HipDim3::new(1, 1, 1),
         crate::HipDim3::new(1, 1, 1),
         &mut [arg(&mut past_ptr), arg(&mut steps_i)],
     )

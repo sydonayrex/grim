@@ -18,9 +18,14 @@ fn generic_mtp_provider_adapter_drives_flash_next_hc_draft1_draft2_and_may_verif
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev_hc = std::env::var("GRIM_MTP_HC").ok();
     let prev_mv = std::env::var("GRIM_SPEC_MAY_VERIFY").ok();
+    // The prefill assertion below checks ALL prompt rows; the default-on
+    // last-row lm-head would trim them to `[1, vocab]`. This test is about the
+    // MTP provider wiring, not the head, so pin the full-logits behaviour.
+    let prev_lastrow = std::env::var("GRIM_FLASH_LAST_ROW_LMHEAD").ok();
     unsafe {
         std::env::set_var("GRIM_MTP_HC", "1");
         std::env::set_var("GRIM_SPEC_MAY_VERIFY", "1");
+        std::env::set_var("GRIM_FLASH_LAST_ROW_LMHEAD", "0");
     }
 
     let mut cfg = Qwen38FlashNextConfig::default();
@@ -70,6 +75,10 @@ fn generic_mtp_provider_adapter_drives_flash_next_hc_draft1_draft2_and_may_verif
         match prev_mv {
             Some(v) => std::env::set_var("GRIM_SPEC_MAY_VERIFY", v),
             None => std::env::remove_var("GRIM_SPEC_MAY_VERIFY"),
+        }
+        match prev_lastrow {
+            Some(v) => std::env::set_var("GRIM_FLASH_LAST_ROW_LMHEAD", v),
+            None => std::env::remove_var("GRIM_FLASH_LAST_ROW_LMHEAD"),
         }
     }
 }

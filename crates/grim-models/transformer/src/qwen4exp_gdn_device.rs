@@ -27,6 +27,65 @@ pub struct Qwen38GdnDeviceCache {
     pub ssm_state: Tensor,
     pub(crate) conv_out_buf: Tensor,
     pub(crate) acc_buf: Tensor,
+    /// `[conv, ssm]` copy of the recurrent state right after the BASE (row 0)
+    /// step of a 2-row MTP verify window. Row 0 is always committed, so a
+    /// rejected window restores this instead of replaying the row
+    /// (`Qwen38GdnSession::commit_window_base_row`).
+    pub base_row: Option<(Tensor, Tensor)>,
+}
+
+impl Qwen38GdnDeviceCache {
+    /// Copies `cache.{conv,ssm}_state` into `cache.base_row` (stream-ordered).
+    /// No-op when the cache has no base-row slot.
+    pub(crate) fn save_base_row(cache: &Qwen38GdnDeviceCache) -> Result<()> {
+        let Some((conv0, ssm0)) = cache.base_row.as_ref() else {
+            return Ok(());
+        };
+        let Some(ord) = cache.conv_state.device().ordinal() else {
+            return Ok(());
+        };
+        let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) else {
+            return Ok(());
+        };
+        rocm.launch_memcpy_d2d(
+            as_rocm_storage(conv0, "base_row conv")?,
+            as_rocm_storage(&cache.conv_state, "conv_state")?,
+            0,
+            cache.conv_state.shape().elem_count() * 4,
+        )?;
+        rocm.launch_memcpy_d2d(
+            as_rocm_storage(ssm0, "base_row ssm")?,
+            as_rocm_storage(&cache.ssm_state, "ssm_state")?,
+            0,
+            cache.ssm_state.shape().elem_count() * 4,
+        )?;
+        Ok(())
+    }
+
+    /// Inverse of [`Self::save_base_row`]: makes the base-row copy the live state.
+    pub(crate) fn restore_base_row(cache: &mut Qwen38GdnDeviceCache) -> Result<()> {
+        let Some((conv0, ssm0)) = cache.base_row.as_ref() else {
+            return Ok(());
+        };
+        let Some(ord) = cache.conv_state.device().ordinal() else {
+            return Err(Error::Backend("restore_base_row: no device ordinal".into()));
+        };
+        let rocm = grim_backend_rocm::RocmDevice::shared_if_alive(ord)
+            .ok_or_else(|| Error::Backend(format!("restore_base_row: no live ROCm device {ord}")))?;
+        rocm.launch_memcpy_d2d(
+            as_rocm_storage(&cache.conv_state, "conv_state")?,
+            as_rocm_storage(conv0, "base_row conv")?,
+            0,
+            cache.conv_state.shape().elem_count() * 4,
+        )?;
+        rocm.launch_memcpy_d2d(
+            as_rocm_storage(&cache.ssm_state, "ssm_state")?,
+            as_rocm_storage(ssm0, "base_row ssm")?,
+            0,
+            cache.ssm_state.shape().elem_count() * 4,
+        )?;
+        Ok(())
+    }
 }
 
 impl Qwen38GdnDeviceCache {
@@ -62,12 +121,8 @@ impl Qwen38GdnDeviceCache {
             &cpu_tensor(vec![0.0f32; val_dim], Shape::new(vec![1, val_dim])),
             device,
         )?;
-        Ok(Self {
-            conv_state,
-            ssm_state,
-            conv_out_buf,
-            acc_buf,
-        })
+        Self::with_buffers(conv_state, ssm_state, conv_out_buf, acc_buf, device)
+
     }
 
     /// Uploads an existing host `Qwen38GdnCache` to device once (e.g., after prefill).
@@ -104,11 +159,35 @@ impl Qwen38GdnDeviceCache {
             &cpu_tensor(vec![0.0f32; val_dim], Shape::new(vec![1, val_dim])),
             device,
         )?;
+        Self::with_buffers(conv_state, ssm_state, conv_out_buf, acc_buf, device)
+
+    }
+}
+
+impl Qwen38GdnDeviceCache {
+    fn with_buffers(
+        conv_state: Tensor,
+        ssm_state: Tensor,
+        conv_out_buf: Tensor,
+        acc_buf: Tensor,
+        device: &Device,
+    ) -> Result<Self> {
+        let base_row = Some((
+            grim_nn::modules::move_to_device(
+                &cpu_tensor(vec![0.0f32; conv_state.shape().elem_count()], conv_state.shape().clone()),
+                device,
+            )?,
+            grim_nn::modules::move_to_device(
+                &cpu_tensor(vec![0.0f32; ssm_state.shape().elem_count()], ssm_state.shape().clone()),
+                device,
+            )?,
+        ));
         Ok(Self {
             conv_state,
             ssm_state,
             conv_out_buf,
             acc_buf,
+            base_row,
         })
     }
 }
@@ -370,6 +449,10 @@ pub fn gdn_sequence_on_device(
             eps * head_dim as f32,
         )?;
         dev.launch_memcpy_d2d(&all_acc_st, acc_r, t * acc_row_bytes, acc_row_bytes)?;
+        if t == 0 && seq_len == 2 {
+            // MTP verify window: the base row is always committed; keep its state.
+            Qwen38GdnDeviceCache::save_base_row(cache)?;
+        }
     }
 
     let out_shape = Shape::new(vec![seq_len, val_dim]);
