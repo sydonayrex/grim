@@ -823,3 +823,158 @@ fn qsa_prefill_gather_attend_matches_host_oracle() -> TestResult {
     assert!(worst <= 2e-4, "max_abs_diff {worst} > 2e-4 at {worst_at}");
     Ok(())
 }
+
+// ── gather-attend straight from the K8V4 blocks ─────────────────────────────
+
+/// K8 pack of one flat row: per 32 values `[fp16 d][32 int8]` (d = amax/127).
+fn pack_k8_row(row: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let mut bytes = Vec::with_capacity(row.len() / 32 * 36);
+    let mut deq = Vec::with_capacity(row.len());
+    for c in row.chunks(32) {
+        let amax = c.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        let d = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
+        let d16 = f16_bits_to_f32(f32_to_f16_bits(d));
+        bytes.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 2]); // [2..4) pad to 4, as the kernel reads codes at [4+e]
+        for &x in c {
+            let q = (x / d).round_ties_even().clamp(-127.0, 127.0) as i8;
+            bytes.push(q as u8);
+            deq.push(d16 * q as f32);
+        }
+    }
+    (bytes, deq)
+}
+
+/// V4 pack of one flat row: per 32 values `[fp16 d][fp16 min][16 B nibbles]`.
+fn pack_v4_row(row: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let mut bytes = Vec::with_capacity(row.len() / 32 * 20);
+    let mut deq = Vec::with_capacity(row.len());
+    for c in row.chunks(32) {
+        let vmin = c.iter().copied().fold(f32::INFINITY, f32::min);
+        let vmax = c.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let d = (vmax - vmin) / 15.0;
+        let d16 = f16_bits_to_f32(f32_to_f16_bits(d));
+        let m16 = f16_bits_to_f32(f32_to_f16_bits(vmin));
+        bytes.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+        bytes.extend_from_slice(&f32_to_f16_bits(vmin).to_le_bytes());
+        let mut nib = [0u8; 16];
+        for (e, &x) in c.iter().enumerate() {
+            let q = if d > 1e-30 { ((x - vmin) / d).round_ties_even().clamp(0.0, 15.0) } else { 0.0 };
+            if e < 16 {
+                nib[e] = q as u8;
+            } else {
+                nib[e - 16] |= (q as u8) << 4;
+            }
+            deq.push(d16 * q + m16);
+        }
+        bytes.extend_from_slice(&nib);
+    }
+    (bytes, deq)
+}
+
+/// `grim_qsa_prefill_gather_attend_k8v4` must reproduce the f32-source gather
+/// BITWISE when the f32 source is the exact dequantization of the K8V4 blocks.
+#[test]
+#[ignore = "needs a ROCm device; run with GRIM_GPU_TEST=1"]
+fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
+    let dev = match gpu_device() {
+        Some(d) => d,
+        None => return Ok(()),
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    let (n_heads, n_kv, hd) = (16usize, 2usize, 256usize);
+    let (seq, cap, max_sel) = (12usize, 96usize, 64usize);
+    let q_stride = n_heads * hd;
+    let kv_stride = n_kv * hd;
+    let mut rng = Lcg(0x5A12);
+    let q: Vec<f32> = (0..seq * q_stride).map(|_| rng.f32() * 0.3).collect();
+    let k: Vec<f32> = (0..cap * kv_stride).map(|_| rng.f32() * 0.3).collect();
+    let v: Vec<f32> = (0..cap * kv_stride).map(|_| rng.f32() * 0.3).collect();
+
+    let mut sel = vec![-1i32; seq * max_sel];
+    let mut sel_n = vec![0i32; seq];
+    for row in 0..seq {
+        let mut ids: Vec<usize> = (0..=row).collect();
+        if ids.len() > max_sel {
+            ids.drain(0..ids.len() - max_sel);
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            sel[row * max_sel + i] = id as i32;
+        }
+        sel_n[row] = ids.len() as i32;
+    }
+
+    // K8V4 bytes and their exact dequantization, per flat row.
+    let mut k8 = Vec::new();
+    let mut v4 = Vec::new();
+    let mut k_dq = Vec::new();
+    let mut v_dq = Vec::new();
+    for c in 0..cap {
+        let (kb, kd) = pack_k8_row(&k[c * kv_stride..(c + 1) * kv_stride]);
+        let (vb, vd) = pack_v4_row(&v[c * kv_stride..(c + 1) * kv_stride]);
+        k8.extend_from_slice(&kb);
+        v4.extend_from_slice(&vb);
+        k_dq.extend_from_slice(&kd);
+        v_dq.extend_from_slice(&vd);
+    }
+
+    let q_t = CoreTensorOps::from_cpu(&dev, &q, &Shape::new(vec![seq, q_stride]), f32ty())?;
+    let sel_bits: Vec<f32> = sel.iter().map(|&x| f32::from_bits(x as u32)).collect();
+    let sel_t = CoreTensorOps::from_cpu(&dev, &sel_bits, &Shape::new(vec![seq * max_sel]), f32ty())?;
+    let seln_bits: Vec<f32> = sel_n.iter().map(|&x| f32::from_bits(x as u32)).collect();
+    let seln_t = CoreTensorOps::from_cpu(&dev, &seln_bits, &Shape::new(vec![seq]), f32ty())?;
+    let out_ref = dev.zeros(&Shape::new(vec![seq * q_stride]), f32ty())?;
+    let out_new = dev.zeros(&Shape::new(vec![seq * q_stride]), f32ty())?;
+
+    let k_t = CoreTensorOps::from_cpu(&dev, &k_dq, &Shape::new(vec![cap, kv_stride]), f32ty())?;
+    let v_t = CoreTensorOps::from_cpu(&dev, &v_dq, &Shape::new(vec![cap, kv_stride]), f32ty())?;
+    grim_backend_rocm::launch_qsa_prefill_gather_attend(
+        &dev,
+        q_t.as_ref(),
+        k_t.as_ref(),
+        v_t.as_ref(),
+        sel_t.as_ref(),
+        seln_t.as_ref(),
+        out_ref.as_ref(),
+        n_heads,
+        n_kv,
+        seq,
+        max_sel,
+        hd,
+    )?;
+
+    let k8_t = MemoryOps::from_cpu_bytes(&dev, &k8, &Shape::new(vec![k8.len()]), u8ty())?;
+    let v4_t = MemoryOps::from_cpu_bytes(&dev, &v4, &Shape::new(vec![v4.len()]), u8ty())?;
+    grim_backend_rocm::launch_qsa_prefill_gather_attend_k8v4(
+        &dev,
+        q_t.as_ref(),
+        k8_t.as_ref(),
+        v4_t.as_ref(),
+        sel_t.as_ref(),
+        seln_t.as_ref(),
+        out_new.as_ref(),
+        n_heads,
+        n_kv,
+        seq,
+        max_sel,
+        hd,
+    )?;
+    dev.synchronize();
+
+    let read = |s: &grim_backend_rocm::RocmStorage| -> Vec<f32> {
+        s.copy_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let (a, b) = (
+        read(as_rocm(out_ref.as_ref()).unwrap()),
+        read(as_rocm(out_new.as_ref()).unwrap()),
+    );
+    let nd = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let md = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    eprintln!("[qsa-k8v4-attend] n={} diffs={nd} max|d|={md:.3e}", a.len());
+    assert_eq!(nd, 0, "k8v4 gather-attend != f32 source over the same dequantized values (max {md:.3e})");
+    Ok(())
+}

@@ -7368,6 +7368,109 @@ extern "C" __global__ void grim_qsa_prefill_gather_attend(
     }
 }
 
+// Quantized-source form of grim_qsa_prefill_gather_attend: gathers K/V
+// straight from the K8V4 arena instead of an f32 mirror, so the caller needs no
+// host staging (which lagged the arena and read out of bounds at the MTP
+// window). K = Q8_1 blocks [fp16 d][32 int8], V = Q4_1 blocks
+// [fp16 d][fp16 min][16 B nibbles]. The dequantized values are exactly what the
+// append kernels stored, and the attention math keeps the f32 kernel's order.
+extern "C" __global__ void grim_qsa_prefill_gather_attend_k8v4(
+    const float* __restrict__ q,          // [seq_len, n_heads*256]
+    const unsigned char* __restrict__ k_src, // [cap, n_kv_heads*(256/32)*36]
+    const unsigned char* __restrict__ v_src, // [cap, n_kv_heads*(256/32)*20]
+    const int* __restrict__ sel,          // [seq_len, max_sel], -1 = pad
+    const int* __restrict__ sel_n,        // [seq_len]
+    float* __restrict__ out,              // [seq_len, n_heads*256]
+    int n_heads,
+    int n_kv_heads,
+    int max_sel,
+    float inv_sqrt_d
+) {
+    constexpr int HD = 256;
+    constexpr int TT = 8;
+    const int row = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int q_per_kv = n_heads / n_kv_heads;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const bool active = warp < q_per_kv;
+    const int h = kvh * q_per_kv + warp;
+    const int nblk = HD / 32;
+    const long long k_row_bytes = (long long)n_kv_heads * nblk * 36;
+    const long long v_row_bytes = (long long)n_kv_heads * nblk * 20;
+    const long long q_stride = (long long)n_heads * HD;
+
+    float qv[8];
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        qv[e] = active ? q[(long long)row * q_stride + (long long)h * HD + lane * 8 + e] : 0.0f;
+    }
+
+    __shared__ float sK[TT][HD];
+    __shared__ float sV[TT][HD];
+
+    float acc[8];
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+    float m = -1e30f;
+    float l = 0.0f;
+
+    const int n = sel_n[row];
+    const int* my_sel = sel + (long long)row * max_sel;
+    for (int t0 = 0; t0 < n; t0 += TT) {
+        __syncthreads();
+        const int tv = (t0 + TT <= n) ? TT : (n - t0);
+        for (int idx = threadIdx.x; idx < TT * HD; idx += blockDim.x) {
+            const int t = idx / HD;
+            const int d = idx - t * HD;
+            float kv = 0.0f;
+            float vv = 0.0f;
+            if (t < tv) {
+                const int cell = my_sel[t0 + t];
+                if (cell >= 0) {
+                    const int blk = d >> 5;
+                    const int e = d & 31;
+                    const unsigned char* kb = k_src + (long long)cell * k_row_bytes
+                                            + (long long)kvh * nblk * 36 + blk * 36;
+                    const float kd = __half2float(*reinterpret_cast<const __half*>(kb));
+                    kv = kd * (float)((signed char)kb[4 + e]);
+                    const unsigned char* vb = v_src + (long long)cell * v_row_bytes
+                                            + (long long)kvh * nblk * 20 + blk * 20;
+                    const float vd = __half2float(*reinterpret_cast<const __half*>(vb));
+                    const float vm = __half2float(*reinterpret_cast<const __half*>(vb + 2));
+                    const int nib = (e < 16) ? (vb[4 + e] & 0xF) : (vb[4 + (e - 16)] >> 4);
+                    vv = vd * (float)nib + vm;
+                }
+            }
+            sK[t][d] = kv;
+            sV[t][d] = vv;
+        }
+        __syncthreads();
+        if (!active) continue;
+        for (int t = 0; t < tv; ++t) {
+            float dot = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) dot += qv[e] * sK[t][lane * 8 + e];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off);
+            dot *= inv_sqrt_d;
+            const float m_new = fmaxf(m, dot);
+            const float alpha = __expf(m - m_new);
+            const float p = __expf(dot - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = acc[e] * alpha + p * sV[t][lane * 8 + e];
+        }
+    }
+    if (!active) return;
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        out[(long long)row * q_stride + (long long)h * HD + lane * 8 + e] = acc[e] * inv_l;
+    }
+}
+
 // QSA D2D KV append: copy one token's f32 K and V rows into device-resident
 // arenas at `pos`, avoiding per-token D2H.
 extern "C" __global__ void grim_qsa_kv_append(
@@ -12987,6 +13090,72 @@ pub fn launch_qsa_prefill_gather_attend(
     let block = crate::HipDim3::new(256, 1, 1);
     dev.launch_compute_kernel(
         "grim_qsa_prefill_gather_attend",
+        grid,
+        block,
+        &mut [
+            crate::arg(&mut qp),
+            crate::arg(&mut kp),
+            crate::arg(&mut vp),
+            crate::arg(&mut sp),
+            crate::arg(&mut snp),
+            crate::arg(&mut op),
+            crate::arg(&mut nh),
+            crate::arg(&mut nkv),
+            crate::arg(&mut ms),
+            crate::arg(&mut inv),
+        ],
+    )
+}
+
+/// Quantized-source variant of [`launch_qsa_prefill_gather_attend`]: K/V come
+/// straight from the K8V4 arena (`k_k8`/`v_v4`), no f32 staging.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_qsa_prefill_gather_attend_k8v4(
+    dev: &crate::RocmDevice,
+    q: &dyn BackendStorage,
+    k_src: &dyn BackendStorage,
+    v_src: &dyn BackendStorage,
+    sel: &dyn BackendStorage,
+    sel_n: &dyn BackendStorage,
+    out: &crate::memory::storage::RocmStorage,
+    n_heads: usize,
+    n_kv_heads: usize,
+    seq_len: usize,
+    max_sel: usize,
+    head_dim: usize,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    use crate::memory::storage::RocmStorage;
+    if head_dim != 256 {
+        return Err(crate::Error::Backend(format!(
+            "qsa_prefill_gather_attend_k8v4: head_dim must be 256, got {head_dim}"
+        )));
+    }
+    if n_kv_heads == 0 || n_heads % n_kv_heads != 0 || n_heads / n_kv_heads > 8 {
+        return Err(crate::Error::Backend(format!(
+            "qsa_prefill_gather_attend_k8v4: needs 1..=8 query heads per KV head, got {n_heads}/{n_kv_heads}"
+        )));
+    }
+    let ptr = |t: &dyn BackendStorage, what: &str| -> Result<*mut std::ffi::c_void, crate::Error> {
+        t.as_any()
+            .downcast_ref::<RocmStorage>()
+            .and_then(|s| s.device_ptr)
+            .map(|p| p as *mut std::ffi::c_void)
+            .ok_or_else(|| crate::Error::Backend(format!("qsa_prefill_gather_attend_k8v4: {what} has no device ptr")))
+    };
+    let mut qp = ptr(q, "q")?;
+    let mut kp = ptr(k_src, "k_src")?;
+    let mut vp = ptr(v_src, "v_src")?;
+    let mut sp = ptr(sel, "sel")?;
+    let mut snp = ptr(sel_n, "sel_n")?;
+    let mut op = ptr(out, "out")?;
+    let mut nh = n_heads as i32;
+    let mut nkv = n_kv_heads as i32;
+    let mut ms = max_sel as i32;
+    let mut inv = 1.0f32 / (head_dim as f32).sqrt();
+    let grid = crate::HipDim3::new(seq_len as u32, n_kv_heads as u32, 1);
+    let block = crate::HipDim3::new(256, 1, 1);
+    dev.launch_compute_kernel(
+        "grim_qsa_prefill_gather_attend_k8v4",
         grid,
         block,
         &mut [

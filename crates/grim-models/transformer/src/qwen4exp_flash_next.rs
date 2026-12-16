@@ -3764,6 +3764,22 @@ impl Qwen38FlashNextBlock {
                                         table[row * max_sel + i] = id as i32;
                                     }
                                 }
+                                if std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some() {
+                                    let max_id = table.iter().copied().max().unwrap_or(-1);
+                                    // The staged gather source is the history PLUS
+                                    // this forward's own rows (see stage_rows).
+                                    let kv_rows = kv_k.len() / (*num_kv_heads * *head_dim).max(1)
+                                        + seq_len;
+                                    let keys_rows = qsa_keys.len() / 1; // flat f32 history
+                                    eprintln!(
+                                        "[qsa-bounds] rows={n_rows} max_sel={max_sel} max_id={max_id} kv_k_rows={kv_rows} qsa_keys_flat={keys_rows} kv_stride={}",
+                                        *num_kv_heads * *head_dim
+                                    );
+                                    assert!(
+                                        (max_id as usize) < kv_rows.max(1),
+                                        "QSA selection cell {max_id} >= kv history rows {kv_rows}"
+                                    );
+                                }
                                 let table_bits: Vec<f32> =
                                     table.iter().map(|&v| f32::from_bits(v as u32)).collect();
                                 let count_bits: Vec<f32> =
@@ -3790,46 +3806,47 @@ impl Qwen38FlashNextBlock {
                                 // this layer's real f32 history from the
                                 // host mirror (maintained for seq_len > 8,
                                 // which is the only place this gather runs).
-                                let k_stage = if arena.k_k8.is_some() {
-                                    Some(rocm.from_cpu(
-                                        kv_k,
-                                        &Shape::new(vec![kv_k.len()]),
-                                        grim_tensor::DType::F32,
-                                    )?)
+                                // K8V4 mode gathers straight from the quantized
+                                // arena (K = Q8_1, V = Q4_1 blocks): no f32
+                                // staging, so the source can never lag the
+                                // selection. The f32 arena path is unchanged.
+                                let (k_src, v_src): (&dyn grim_tensor::BackendStorage, &dyn grim_tensor::BackendStorage) =
+                                    match (arena.k_k8.as_ref(), arena.v_v4.as_ref()) {
+                                        (Some(kk), Some(vv)) => (kk.storage().as_ref(), vv.storage().as_ref()),
+                                        _ => (arena.k.storage().as_ref(), arena.v.storage().as_ref()),
+                                    };
+                                let gather_res = if arena.k_k8.is_some() {
+                                    grim_backend_rocm::launch_qsa_prefill_gather_attend_k8v4(
+                                        &rocm,
+                                        q_rope.storage().as_ref(),
+                                        k_src,
+                                        v_src,
+                                        table_st.as_ref(),
+                                        count_st.as_ref(),
+                                        &out_st,
+                                        *num_heads,
+                                        *num_kv_heads,
+                                        seq_len,
+                                        max_sel,
+                                        *head_dim,
+                                    )
                                 } else {
-                                    None
+                                    grim_backend_rocm::launch_qsa_prefill_gather_attend(
+                                        &rocm,
+                                        q_rope.storage().as_ref(),
+                                        k_src,
+                                        v_src,
+                                        table_st.as_ref(),
+                                        count_st.as_ref(),
+                                        &out_st,
+                                        *num_heads,
+                                        *num_kv_heads,
+                                        seq_len,
+                                        max_sel,
+                                        *head_dim,
+                                    )
                                 };
-                                let v_stage = if arena.k_k8.is_some() {
-                                    Some(rocm.from_cpu(
-                                        kv_v,
-                                        &Shape::new(vec![kv_v.len()]),
-                                        grim_tensor::DType::F32,
-                                    )?)
-                                } else {
-                                    None
-                                };
-                                let k_src: &dyn grim_tensor::BackendStorage = match &k_stage {
-                                    Some(st) => st.as_ref(),
-                                    None => arena.k.storage().as_ref(),
-                                };
-                                let v_src: &dyn grim_tensor::BackendStorage = match &v_stage {
-                                    Some(st) => st.as_ref(),
-                                    None => arena.v.storage().as_ref(),
-                                };
-                                grim_backend_rocm::launch_qsa_prefill_gather_attend(
-                                    &rocm,
-                                    q_rope.storage().as_ref(),
-                                    k_src,
-                                    v_src,
-                                    table_st.as_ref(),
-                                    count_st.as_ref(),
-                                    &out_st,
-                                    *num_heads,
-                                    *num_kv_heads,
-                                    seq_len,
-                                    max_sel,
-                                    *head_dim,
-                                )
+                                gather_res
                                 .map_err(|e| {
                                     grim_core::error::Error::Backend(format!(
                                         "qsa prefill gather-attend: {e}"

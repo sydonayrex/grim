@@ -558,7 +558,11 @@ pub(crate) fn compute_auto_chunk_size(prompt_len: usize, _max_tokens: usize) -> 
             let kv_mb = planned_kv_arena_per_card_mb(prompt_len);
             let residual_mb = mb.saturating_sub(kv_mb);
             let arch = grim_backend_rocm::device::util::detect_gpu_arch(0);
-            let chunk = compute_auto_chunk_size_for_vram_after_kv(mb, kv_mb, &arch);
+            // Cap at 4096 even when VRAM is plentiful: the GDN chunk64 scan
+            // allocates four [T, ssm_d_inner] f32 workspaces (~4 x T x 4096 x 4 B),
+            // i.e. ~1.1 GB at T=16843, which OOM'd a 16.8k prefill that fit the
+            // VRAM heuristic. 4096 rows is ~268 MB.
+            let chunk = compute_auto_chunk_size_for_vram_after_kv(mb, kv_mb, &arch).min(4096);
             if chunk < 4096 && prompt_len > chunk {
                 eprintln!(
                     "[prefill-chunk] clamped chunk_size 4096 -> {chunk} (min_free_vram={mb} MiB, planned_kv={kv_mb} MiB, residual={residual_mb} MiB, prompt_len={prompt_len})"
