@@ -1139,6 +1139,13 @@ impl Engine {
         // the base registration (same weights, different device).
         let model_id = self.effective_model_id(request_id, model_id);
         let model_id = model_id.as_str();
+        // Small-M policy: kernel dispatch reads the thread-local stack, so the
+        // per-model handle from the registry entry is pushed around this
+        // forward and popped on the way out (including `?` early returns).
+        let small_m_policy = self.models.get(model_id).and_then(|m| m.small_m_policy.clone());
+        let _small_m_guard = small_m_policy
+            .as_ref()
+            .map(|h| grim_core::small_m::enter_small_m_policy(h));
         let was_speculative_path = match self.models.get(model_id) {
             Some(m) => m.model.strategy() != Strategy::Plain,
             None => return Err(Error::Config(format!("unknown model {model_id}"))),
