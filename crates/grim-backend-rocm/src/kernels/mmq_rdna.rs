@@ -1938,9 +1938,10 @@ fn load_mcut_table() -> std::collections::HashMap<String, usize> {
 
 /// Runtime GEMV/MMQ crossover for `(gpu_target, format, N, K)`.
 ///
-/// Falls back to [`default_m_cut`] unless the opt-in autotuner persisted a
-/// measured value (`GRIM_AUTOTUNE_MCUT=1`, table at
-/// `~/.cache/grim/rocm_mcut_table.json`, loaded once via `OnceLock`).
+/// Consumption is always-on: a value persisted by the opt-in tuner
+/// (`grim tune --small-m`) in `~/.cache/grim/rocm_mcut_table.json` is used by
+/// every process (loaded once via `OnceLock`); [`default_m_cut`] applies only
+/// when no measured value exists for the shape.
 pub fn mmq_m_cut(gpu_target: &str, fmt: MmqFormat, n: usize, k: usize) -> usize {
     mcut_table_entry(gpu_target, fmt, n, k)
         .unwrap_or_else(|| default_m_cut(crate::quantization::gcn_arch(gpu_target)))
