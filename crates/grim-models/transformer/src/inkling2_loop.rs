@@ -4613,6 +4613,19 @@ impl Inkling2Loop {
         let vs_w = layer.v_conv_static_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_static_dev".into()))?;
         let k_st = slot.k_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_sconv_dev".into()))?;
         let v_st = slot.v_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_sconv_dev".into()))?;
+        // A1 self-consistency probe (debug only): snapshot the ring and the
+        // pre-call length, then after the conv re-run the exact same kernel on
+        // the exact same arguments into a fresh buffer. Disagreement means the
+        // in-situ call is not self-consistent (aliasing or a concurrent
+        // writer); agreement means the dumped files are what is inconsistent.
+        let sconv_probe = if sub_dump_dir(&rocm0).is_some() {
+            use grim_tensor::MemoryOps;
+            let snap = rocm0.zeros(&Shape::new(vec![hist, kv_dim]), grim_tensor::DType::F32)?;
+            rocm0.copy_bytes_into(snap.as_ref(), 0, k_st, 0, hist * kv_dim * 4)?;
+            Some((snap, slot.k_sconv_len))
+        } else {
+            None
+        };
         if seq > 1 && !rocm0.is_capturing() {
             let _ = SconvRollbackBuf::save_into(&mut slot.k_sconv_rb, rocm0, k_st, k_lin.storage().as_ref(), slot.k_sconv_len, seq, kv_dim, hist);
             let _ = SconvRollbackBuf::save_into(&mut slot.v_sconv_rb, rocm0, v_st, v_lin.storage().as_ref(), slot.v_sconv_len, seq, kv_dim, hist);
@@ -4642,6 +4655,28 @@ impl Inkling2Loop {
         };
         slot.k_sconv_len = (slot.k_sconv_len + seq).min(hist);
         slot.v_sconv_len = (slot.v_sconv_len + seq).min(hist);
+        // A1: replay the exact in-situ conv on the snapshot and compare.
+        if let Some((snap, prev_len)) = sconv_probe.as_ref() {
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                let (kc2, _) = rocm0.inkling2_sconv_static(
+                    k_lin.storage().as_ref(), ks_w, snap.as_ref(), seq, kv_dim, layer.k, *prev_len,
+                )?;
+                if let (Ok(v1), Ok(v2)) = (k_conv.to_cpu_vec_f32(), kc2.to_cpu_vec_f32()) {
+                    let bad = v1.iter().zip(&v2).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    let md = v1.iter().zip(&v2).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    let first = positions.first().copied().unwrap_or(0);
+                    dump_scalar_line(
+                        &dir,
+                        &format!(
+                            "p{} l{layer_idx} pos{first} sconv_selfcheck full={} bad={bad}/{} max={md:.3e}",
+                            dump_pass(),
+                            layer.is_full,
+                            v1.len()
+                        ),
+                    );
+                }
+            }
+        }
         #[cfg_attr(not(test), allow(unused))]
         if let Some(dir) = sub_dump_dir(&rocm0) {
             let p = dump_pass();
