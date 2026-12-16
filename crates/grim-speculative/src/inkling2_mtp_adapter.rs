@@ -163,6 +163,38 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
                 if !LOGGED.swap(true, Ordering::Relaxed) {
                     eprintln!("[inkling2 m=n graph: {e}; eager verify fallback]");
                 }
+                // Verify guard (T3): while multi-row verify is refused (the
+                // default - the multi-row path is not bitwise decode-equivalent
+                // and the model amplifies ulp seeds to O(1e-1)), serve the
+                // window one row at a time instead of letting the caller run
+                // the multi-row eager forward. Each row is a plain 1-row decode
+                // forward on the state left by the previous rows, i.e. exactly
+                // the chain the decode path is defined by.
+                if tokens.len() > 1
+                    && grim_models_transformer::decode_graph::inkling2_multi_row_verify_refused()
+                {
+                    let mut rows: Vec<f32> = Vec::new();
+                    let mut vocab = 0usize;
+                    for r in 0..tokens.len() {
+                        let ids = grim_backend_cpu::cpu_tensor(
+                            vec![tokens[r] as f32],
+                            Shape::new(vec![1]),
+                        );
+                        let posr = grim_backend_cpu::cpu_tensor(
+                            vec![(pos + r as u32) as f32],
+                            Shape::new(vec![1]),
+                        );
+                        let t = self.inner.forward(session, &ids, &posr, &[])?;
+                        let v = t.to_vec_f32()?;
+                        vocab = *t.shape().dims().last().unwrap_or(&v.len());
+                        rows.extend_from_slice(&v);
+                    }
+                    let n = rows.len() / vocab.max(1);
+                    return Ok(Some(grim_backend_cpu::cpu_tensor(
+                        rows,
+                        Shape::new(vec![n, vocab]),
+                    )));
+                }
                 Ok(None)
             }
         }

@@ -19234,7 +19234,7 @@ impl crate::inkling2_loop::Inkling2Loop {
         // which is all the legacy gates ever checked. Refuse multi-row windows
         // by default so the MTP adapter falls back to eager verify (correct,
         // slower); opt in only for debugging.
-        if seq > 1 && std::env::var("GRIM_INKLING2_PAD_REPLAY").as_deref() != Ok("1") {
+        if seq > 1 && inkling2_multi_row_verify_refused() {
             return Err(grim_core::error::Error::Backend(format!(
                 "inkling2 m=n: multi-row verify ({seq} rows) is known-wrong for interior rows; \
                  set GRIM_INKLING2_PAD_REPLAY=1 to force"
@@ -19376,4 +19376,36 @@ impl crate::inkling2_loop::Inkling2Loop {
         Ok(logits)
     }
 
+}
+
+/// True when multi-row Inkling verify is refused (the default): the M=n graph
+/// is known-wrong for interior rows until the multi-row path is bitwise
+/// decode-equivalent to the 1-row chain. The refusal and the MTP per-row
+/// verify guard read this one predicate so they cannot drift apart;
+/// `GRIM_INKLING2_PAD_REPLAY=1` opts back into the measured-wrong path.
+pub fn inkling2_multi_row_verify_refused() -> bool {
+    inkling2_multi_row_verify_refused_for(
+        std::env::var("GRIM_INKLING2_PAD_REPLAY").ok().as_deref(),
+    )
+}
+
+/// Pure form of the refusal predicate (testable without mutating the
+/// process environment): only `GRIM_INKLING2_PAD_REPLAY=1` opts back in.
+pub fn inkling2_multi_row_verify_refused_for(pad_replay: Option<&str>) -> bool {
+    pad_replay != Some("1")
+}
+
+#[cfg(test)]
+mod multi_row_verify_refusal_tests {
+    use super::inkling2_multi_row_verify_refused_for;
+
+    /// The M=n refusal and the MTP per-row verify guard both read this
+    /// predicate; this pins its contract.
+    #[test]
+    fn pad_replay_is_the_only_opt_out() {
+        assert!(inkling2_multi_row_verify_refused_for(None));
+        assert!(inkling2_multi_row_verify_refused_for(Some("0")));
+        assert!(inkling2_multi_row_verify_refused_for(Some("true")));
+        assert!(!inkling2_multi_row_verify_refused_for(Some("1")));
+    }
 }
