@@ -19231,9 +19231,13 @@ impl crate::inkling2_loop::Inkling2Loop {
         // a 4-row capture's row-0 anchor disagrees with a standalone 1-row
         // eager forward by 2.14e-1; padded replays are worse (8->7 2.77e-1 with
         // an argmax flip, 7->6 2.1e-1). Only the block's LAST row is exact,
-        // which is all the legacy gates ever checked. Refuse multi-row windows
-        // by default so the MTP adapter falls back to eager verify (correct,
-        // slower); opt in only for debugging.
+        // which is all the legacy gates ever checked.
+        // Attribution (T3 A2): every divergence traces to m-dependent GEMM arms
+        // (MoE at m=2; dynamic short-conv tap projection at the full layers) and
+        // the model amplifies ulp seeds to O(1e-1) - so re-enabling needs
+        // bitwise row equality, not kernel polish. Refuse multi-row windows by
+        // default; the MTP adapter serves verify rows one at a time instead
+        // (A4 guard). Opt in only for debugging.
         if seq > 1 && inkling2_multi_row_verify_refused() {
             return Err(grim_core::error::Error::Backend(format!(
                 "inkling2 m=n: multi-row verify ({seq} rows) is known-wrong for interior rows; \
