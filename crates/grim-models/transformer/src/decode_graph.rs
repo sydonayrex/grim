@@ -11948,6 +11948,41 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
                 .push((ord, Box::new(arena) as Box<dyn grim_tensor::BackendStorage>));
         }
 
+        // M3: charge what this graph pool actually holds per card into an
+        // explicit ledger and refuse deterministically on overcommit
+        // (GRIM_VRAM_ATTRIB=1 prints the per-card report).
+        if std::env::var("GRIM_VRAM_ATTRIB").as_deref() == Ok("1") {
+            let mut per_dev: std::collections::BTreeMap<
+                usize,
+                grim_backend_rocm::memory::vram_ledger::VramLedger,
+            > = std::collections::BTreeMap::new();
+            for d in layer_devices.iter().copied() {
+                let total = grim_backend_rocm::device::capability_profiler::vram_info_detailed(d).2;
+                per_dev.entry(d).or_insert_with(|| {
+                    grim_backend_rocm::memory::vram_ledger::VramLedger::new(format!("rocm:{d}"), total)
+                });
+            }
+            if let Some(st) = buffers.inkling_step_scratch.as_ref() {
+                if let Some(l) = per_dev.get_mut(&ord) {
+                    l.charge("step_scratch", st.bytes() as u64);
+                }
+            }
+            for (o, st) in self.capture_scratch.lock().unwrap().iter() {
+                let bytes = grim_backend_rocm::as_rocm(st.as_ref())
+                    .map(|s| s.bytes() as u64)
+                    .unwrap_or(0);
+                if let Some(l) = per_dev.get_mut(o) {
+                    l.charge("capture_scratch", bytes);
+                }
+            }
+            for l in per_dev.values() {
+                eprintln!("{}", l.report());
+                if let Err(e) = l.check() {
+                    return Err(grim_core::error::Error::Backend(e.to_string()));
+                }
+            }
+        }
+
         // Block-state stack must cross segment boundaries alongside the
         // activation residual; Qwen35's boundary_out only carries one tensor.
         //
