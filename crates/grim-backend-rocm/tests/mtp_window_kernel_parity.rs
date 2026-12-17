@@ -1296,3 +1296,56 @@ fn default_window_rows_bitwise_matches_m1() {
         }
     }
 }
+
+/// The batch short-conv scan (used by GDN prefill for seq_len >= 4) must be
+/// BITWISE the per-token step kernel for every row AND for the final ring
+/// state - the prefill path can then drop its per-token conv loop and two row
+/// copies per token without changing a bit.
+#[test]
+fn conv1d_batch_scan_bitwise_matches_single_steps() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (conv_dim, taps, seq) = (256usize, 4usize, 16usize);
+    let mut seed = 0xC0FFEEu64;
+    let x: Vec<f32> = (0..seq * conv_dim).map(|_| rand_f32(&mut seed)).collect();
+    let w: Vec<f32> = (0..conv_dim * taps).map(|_| rand_f32(&mut seed)).collect();
+    let w_dev = CoreTensorOps::from_cpu(&dev, &w, &Shape::new(vec![conv_dim, taps]), DType::F32).expect("w");
+    let state_shape = Shape::new(vec![1, taps - 1, conv_dim]);
+
+    // Reference: seq single-token calls with the carried ring.
+    let mut st = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; (taps - 1) * conv_dim], &state_shape, DType::F32).expect("st");
+    let mut ref_out = Vec::with_capacity(seq * conv_dim);
+    for t in 0..seq {
+        let row = a_tok_dev(&dev, &x[t * conv_dim..(t + 1) * conv_dim]);
+        let (o, h) = dev
+            .short_conv1d_causal_step(row.as_ref(), w_dev.as_ref(), None, st.as_ref(), &Shape::new(vec![1, conv_dim]))
+            .expect("conv step");
+        h.synchronize().expect("sync");
+        ref_out.extend_from_slice(&o.to_cpu_vec_f32().expect("d2h out"));
+        st = CoreTensorOps::from_cpu(&dev, &st.to_cpu_vec_f32().expect("d2h ring"), &state_shape, DType::F32).expect("st next");
+    }
+    let ref_state = st.to_cpu_vec_f32().expect("d2h final ring");
+
+    // One batched call (the scan kernel).
+    let st2 = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; (taps - 1) * conv_dim], &state_shape, DType::F32).expect("st2");
+    let x_dev = CoreTensorOps::from_cpu(&dev, &x, &Shape::new(vec![seq, conv_dim]), DType::F32).expect("x");
+    let (o, h) = dev
+        .short_conv1d_causal_step(x_dev.as_ref(), w_dev.as_ref(), None, st2.as_ref(), &Shape::new(vec![seq, conv_dim]))
+        .expect("conv batch");
+    h.synchronize().expect("sync");
+    let batch_out = o.to_cpu_vec_f32().expect("d2h batch");
+    let batch_state = st2.to_cpu_vec_f32().expect("d2h batch ring");
+
+    let nd = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let md = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    eprintln!(
+        "[conv1d-scan] seq={seq} outputs {} diffs (max {:.3e}), ring state {} diffs (max {:.3e})",
+        nd(&batch_out, &ref_out), md(&batch_out, &ref_out),
+        nd(&batch_state, &ref_state), md(&batch_state, &ref_state)
+    );
+    assert_eq!(nd(&batch_out, &ref_out), 0, "scan outputs != single steps (bitwise)");
+    assert_eq!(nd(&batch_state, &ref_state), 0, "scan ring state != single steps (bitwise)");
+}

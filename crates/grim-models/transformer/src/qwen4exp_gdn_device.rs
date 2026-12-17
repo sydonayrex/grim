@@ -389,19 +389,19 @@ pub fn gdn_sequence_on_device(
 
     let conv_dim = qkv.shape().elem_count() / seq_len;
     let val_dim = n_v_heads * head_dim;
-    let row_qkv_st = dev.alloc_f32_uninit(&Shape::new(vec![1, conv_dim]))?;
     let qkv_row_bytes = conv_dim * std::mem::size_of::<f32>();
 
     if seq_len >= gdn_chunk_min_m() {
         // Prefill path: run causal conv1d to produce [seq_len, conv_dim], then 1 chunked
         // `kda_gated_delta_rule_scan` (`grim_gdn_chunk64_fwd_wmma12` on RDNA4) instead of
         // `seq_len` per-step KDA launches.
+        // One batched causal conv over all rows: the scan kernel runs the
+        // step kernel's exact per-token arithmetic in order (outputs AND ring
+        // state bitwise, tests/mtp_window_kernel_parity.rs
+        // conv1d_batch_scan_bitwise_matches_single_steps), replacing the
+        // per-token loop of 3 launches (conv + 2 row copies).
         let all_conv_st = dev.alloc_f32_uninit(&Shape::new(vec![seq_len, conv_dim]))?;
-        for t in 0..seq_len {
-            dev.launch_memcpy_d2d_offset(&row_qkv_st, 0, qkv_r, t * qkv_row_bytes, qkv_row_bytes)?;
-            dev.short_conv1d_causal_step_into(&row_qkv_st, conv_w_r, None, conv_state_r, conv_out_r)?;
-            dev.launch_memcpy_d2d(&all_conv_st, conv_out_r, t * qkv_row_bytes, qkv_row_bytes)?;
-        }
+        dev.short_conv1d_causal_step_into(qkv_r, conv_w_r, None, conv_state_r, &all_conv_st)?;
         let out_shape = Shape::new(vec![seq_len, val_dim]);
         let (normed_st, _h) = grim_tensor::backend::RecurrentOps::kda_gated_delta_rule_scan(
             dev.as_ref(),
