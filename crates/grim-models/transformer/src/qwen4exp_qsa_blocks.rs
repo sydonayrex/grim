@@ -243,6 +243,23 @@ pub fn allocate_blocks(cells: &[CellInfo], n_blocks: usize, r: usize) -> Result<
     let mut cell_grp = vec![-1i32; n_kv];
     let mut out_of_range = false;
 
+    // `one_seq` is "the cache as a whole holds at most one sequence", NOT
+    // "every cell names at most one sequence": the latter is true for a cache
+    // holding three different sequences and would pool them together, which is
+    // the exact bug this module exists to prevent. Upstream computes it by
+    // counting sequences present and comparing to 1. It depends only on
+    // `cells`, so it is computed ONCE - inside the loop it was O(n_kv^2) with a
+    // Vec allocation per cell, which dominated long-context decode
+    // (~100 ms per layer per step at 8.6k cells).
+    let one_seq = {
+        let mut distinct: Vec<&Vec<u32>> = Vec::new();
+        for c in cells.iter() {
+            if !c.seqs.is_empty() && !distinct.iter().any(|d| **d == c.seqs) {
+                distinct.push(&c.seqs);
+            }
+        }
+        distinct.len() <= 1
+    };
     for j in 0..n_kv {
         let Some(idx) = cells[j].pos else {
             continue; // empty cell
@@ -252,22 +269,6 @@ pub fn allocate_blocks(cells: &[CellInfo], n_blocks: usize, r: usize) -> Result<
             out_of_range = true;
             continue;
         }
-        // Find an existing group in this bucket with the same sequence set.
-        //
-        // `one_seq` is "the cache as a whole holds at most one sequence", NOT
-        // "every cell names at most one sequence": the latter is true for a
-        // cache holding three different sequences and would pool them together,
-        // which is the exact bug this module exists to prevent. Upstream
-        // computes it by counting sequences present and comparing to 1.
-        let one_seq = {
-            let mut distinct: Vec<&Vec<u32>> = Vec::new();
-            for c in cells.iter() {
-                if !c.seqs.is_empty() && !distinct.iter().any(|d| **d == c.seqs) {
-                    distinct.push(&c.seqs);
-                }
-            }
-            distinct.len() <= 1
-        };
         let mut g: i32 = -1;
         let mut cur = group_head[bucket];
         while cur >= 0 {

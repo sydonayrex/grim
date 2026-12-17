@@ -228,6 +228,36 @@ fn v4_round_trip(v: &[f32]) -> Vec<f32> {
 /// the append kernels' quantize: per-32 block, fp16 scale with RNE rounding,
 /// int8 K codes, 4-bit V codes with min). Comparing against the raw f32 K/V
 /// would only measure the quantization error, not gather correctness.
+/// Growth at the size where the 16.8k prefill failed: cap 8192 (initial clamp)
+/// then appending past it. Guards the f32-mirror growth copy.
+#[ignore = "ROCm K8V4 arena growth at the long-context size"]
+#[test]
+fn arena_growth_past_the_initial_clamp_is_copyable() -> GrimResult<()> {
+    // Both cards: the long-context fault was observed on GPU index 1.
+    for dev in [Device::Rocm(0), Device::Rocm(1)] {
+    let (num_kv_heads, head_dim) = (2usize, 256usize);
+    let kv_stride = num_kv_heads * head_dim;
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "8192") };
+    let mut arena = Qwen38DevKvArena::new_empty(&dev, kv_stride, num_kv_heads, head_dim)?;
+    unsafe { std::env::remove_var("GRIM_KV_CACHE_LEN") };
+    assert_eq!(arena.cap, 8192);
+    let up = |buf: Vec<f32>, n: usize| -> GrimResult<grim_tensor::Tensor> {
+        Ok(grim_nn::modules::move_to_device(&cpu_tensor(buf, Shape::new(vec![n, kv_stride])), &dev)?)
+    };
+    let r1 = 6738usize;
+    let k1 = lcg_signed(211, r1 * kv_stride, 0.25);
+    let v1 = lcg_signed(212, r1 * kv_stride, 0.25);
+    arena.append(&up(k1, r1)?, &up(v1, r1)?, r1)?;
+    let r2 = 3369usize;
+    let k2 = lcg_signed(213, r2 * kv_stride, 0.25);
+    let v2 = lcg_signed(214, r2 * kv_stride, 0.25);
+    arena.append(&up(k2, r2)?, &up(v2, r2)?, r2)?;
+    grim_backend_rocm::RocmDevice::shared(0).synchronize();
+    assert_eq!(arena.len, r1 + r2);
+    } // for dev
+    Ok(())
+}
+
 #[ignore = "ROCm QSA gather parity over the K8V4 device KV arena"]
 #[test]
 fn qsa_arena_gather_matches_host_past_2048_cells() -> GrimResult<()> {
