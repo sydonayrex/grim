@@ -2546,6 +2546,16 @@ impl Inkling2Loop {
             provenance: grim_tensor::QuantProvenance::GrimNative,
         };
 
+        // M4: name the VRAM the expert banks are planned against, once, before
+        // the per-layer uploads; the per-layer warnings then say what actually
+        // failed to fit.
+        let (free0, _q0, _t0) = grim_backend_rocm::vram_info_detailed(0);
+        let (free1, _q1, _t1) = grim_backend_rocm::vram_info_detailed(1);
+        eprintln!(
+            "[inkling2] expert banks: gpu0 {} MiB free, gpu1 {} MiB free before upload",
+            free0 / (1 << 20),
+            free1 / (1 << 20)
+        );
         for i in 0..cfg.num_hidden_layers {
             let ews = root
                 .scoped("layers")
