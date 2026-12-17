@@ -39,11 +39,18 @@ include!("common/qwen35_synth.rs");
 
 #[test]
 fn qwen35_packed_graph_replay_matches_eager() {
-    // Both formats with a DEVICE-TOTAL kernel pair get the same capture-level
+    // Every format with a DEVICE-TOTAL kernel pair gets the same capture-level
     // gate: replayed logits must match the same-format eager path step for
-    // step. int8 is the production default; int4's pair landed with WS-3B and
-    // needs the same evidence at the capture layer, not just kernel level.
-    for (format, bits) in [("int8", 8u32), ("int4", 4u32)] {
+    // step. int8 is the production default; int4's pair landed with WS-3B, and
+    // k6v4's pair landed 2026-12-16 (its graph sentinel is 48) - each needs the
+    // same evidence at the capture layer, not just kernel level.
+    // GRIM_GRAPH_REPLAY_ONLY=<format> runs one arm (used to gate a format
+    // whose siblings are red for unrelated, pre-existing reasons).
+    let only = std::env::var("GRIM_GRAPH_REPLAY_ONLY").ok();
+    for (format, bits) in [("int8", 8u32), ("int4", 4u32), ("k6v4", 48u32)] {
+        if only.as_deref().map_or(false, |o| o != format) {
+            continue;
+        }
         let Some((device, dev)) = gpu_device() else {
             return;
         };

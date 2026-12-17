@@ -69,3 +69,23 @@ this data.
 - Host-query K6V4 attention has no CPU implementation (fails closed).
 - Speed and quality numbers are single-session measurements on a card that
   had another 13.4 GB process resident; the two arms ran back to back.
+
+## Follow-up: graph kernel generalized beyond head_dim 256
+
+The split-K graph kernel was hd=256-specialized (4 lanes per 32-block x 8
+blocks = one full wave; K8V4 has the same constraint). The K6V4 kernel is now
+instantiated for hd 64/128/256 (`..._hd64`, `_hd128`, `_hd256`, selected by
+head_dim; other dims fail loud) with idle lanes clamped and zeroed in the Q
+read, K decode, V decode and the partial-output store. WhiteCrow's graph
+kernel was already head_dim-generic (runtime parameter), so it needed nothing.
+
+New gates:
+| gate | result |
+|---|---|
+| row parity at hd 64 / 128 / 256 | bitwise, m=2/3/4/8 each |
+| model-level graph replay (`qwen35_packed_graph_replay_matches_eager`, k6v4 arm, hd 64) | capture + replay match eager, logits finite |
+
+Note: the graph replay test's int8/int4 arms are RED on this tree for
+pre-existing reasons unrelated to this work (reproduced at HEAD with the
+changes reverted: "int8: replay logits non-finite"), so the k6v4 arm is gated
+in isolation via a GRIM_GRAPH_REPLAY_ONLY=<format> filter added to that test.

@@ -35,7 +35,8 @@ fn k6v4_multi_row_rows_match_single_row_launches(
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
     };
-    let (num_heads, num_kv_heads, head_dim) = (4usize, 2usize, 256usize);
+    let (num_heads, num_kv_heads) = (4usize, 2usize);
+    for head_dim in [64usize, 128, 256] {
     let kv_seq_len = 64usize;
 
     // K/V arena bytes: arbitrary but deterministic. Every arm reads the same
@@ -169,6 +170,7 @@ fn k6v4_multi_row_rows_match_single_row_launches(
                 "m={m} row {r} must equal a 1-row launch at total={total} (bitwise)"
             );
         }
+    }
     }
     Ok(())
 }
