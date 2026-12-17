@@ -9301,7 +9301,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
 // Phase 3: Build per-page (BC=32) int8 K min/max + f16 page scale from Q8_1 k_arena once at adoption.
 // Halves Quest decode metadata VRAM (16 MiB/layer vs 32 MiB/layer, -128 MiB/card at 262k).
 // Grid: (n_blocks, num_kv_heads, 1), Block: (256, 1, 1).
-extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
+extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd64(
     const float* __restrict__ q,
     const unsigned char* __restrict__ k_arena,
     const unsigned char* __restrict__ v_arena,
@@ -9316,9 +9316,9 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
     float inv_sqrt_d,
     int split_k
 ) {
-    constexpr int HD = 256;
-    constexpr int K_HEAD_BYTES = 224; // (256 / 32) * 28 (K6V4)
-    constexpr int V_HEAD_BYTES = 160; // (256 / 32) * 20
+    constexpr int HD = 64;
+    constexpr int K_HEAD_BYTES = 56; // (64 / 32) * 28 (K6V4)
+    constexpr int V_HEAD_BYTES = 40; // (64 / 32) * 20
     constexpr int JT = 8;
     constexpr int MAX_Q_PER_WAVE = 3;
 
@@ -9328,6 +9328,10 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int blk = lane >> 2;        // 0..7 (8 blocks of 32)
+    // head_dim < 256 leaves lanes past the last 32-block idle: they must
+    // contribute zero and never address (or store) past the head.
+    const bool blk_live = blk < (HD / 32);
+    const int blk_c = blk_live ? blk : 0;
     const int sub = (lane & 3) * 8;   // 0, 8, 16, 24 (8 elems per lane)
 
     const int q_per_kv = num_heads / num_kv_heads;
@@ -9374,7 +9378,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
                 if (js[m] < j_lo) j_lo = js[m];
                 if (je[m] > j_hi) j_hi = je[m];
             }
-            const float* q_row = q + ((long long)qr * num_heads + h) * HD + blk * 32 + sub;
+            const float* q_row = q + ((long long)qr * num_heads + h) * HD + blk_c * 32 + sub;
             float qv[8];
             float amax = 0.0f;
             #pragma unroll
@@ -9388,6 +9392,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
             const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
             const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
             qd[m] = d;
+            if (!blk_live) { qpack0[m] = 0; qpack1[m] = 0; qd[m] = 0.0f; }
             unsigned int p0 = 0u, p1 = 0u;
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -9427,8 +9432,8 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
             const unsigned char* kb = k_arena
                 + (long long)cur_j * k_row_bytes
                 + (long long)kv_head * K_HEAD_BYTES
-                + blk * 28;
-            const float dk = __half2float(*reinterpret_cast<const __half*>(kb));
+                + blk_c * 28;
+            float dk = __half2float(*reinterpret_cast<const __half*>(kb));
             // K6V4: lane's 8 codes are 6 bytes at +4+6*(sub/8); expand to the
             // two int8 words the sudot4 sequence below consumes.
             const unsigned char* cp = kb + 4 + 6 * (sub >> 3);
@@ -9445,8 +9450,9 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
                 if (i < 4) w0 |= ((unsigned int)(unsigned char)(signed char)c) << (8 * i);
                 else       w1 |= ((unsigned int)(unsigned char)(signed char)c) << (8 * (i - 4));
             }
-            const int k0 = (int)w0;
-            const int k1 = (int)w1;
+            int k0 = (int)w0;
+            int k1 = (int)w1;
+            if (!blk_live) { dk = 0.0f; k0 = 0; k1 = 0; }
 
             float scores[MAX_Q_PER_WAVE];
             bool wave_need_v = false;
@@ -9468,7 +9474,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
 
             if (wave_need_v) {
                 const unsigned char* vb = v_arena + (long long)cur_j * v_row_bytes
-                                        + (long long)kv_head * V_HEAD_BYTES + blk * 20;
+                                        + (long long)kv_head * V_HEAD_BYTES + blk_c * 20;
                 const float dv = __half2float(*reinterpret_cast<const __half*>(vb));
                 const float mv = __half2float(*reinterpret_cast<const __half*>(vb + 2));
                 const int byte_off = sub & 15;
@@ -9484,6 +9490,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
                 vv[5] = dv * (float)((w1 >> (8 + sh)) & 0xFu) + mv;
                 vv[6] = dv * (float)((w1 >> (16 + sh)) & 0xFu) + mv;
                 vv[7] = dv * (float)((w1 >> (24 + sh)) & 0xFu) + mv;
+                if (!blk_live) { for (int e = 0; e < 8; ++e) vv[e] = 0.0f; }
 
                 #pragma unroll
                 for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
@@ -9514,9 +9521,483 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk(
         const int h = kv_head * q_per_kv + (qi % q_per_kv);
         const int g_h = qr * num_heads + h;
         const int slot_idx = split_id * total_h + g_h;
-        float* po = partial_out + (long long)slot_idx * HD + blk * 32 + sub;
+        float* po = partial_out + (long long)slot_idx * HD + blk_c * 32 + sub;
+        if (blk_live) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) po[e] = acc[m][e];
+        }
+        if (lane == 0) {
+            partial_max[slot_idx] = rmax[m];
+            partial_sum[slot_idx] = rsum[m];
+        }
+    }
+}
+
+// Phase 3: Build per-page (BC=32) int8 K min/max + f16 page scale from Q8_1 k_arena once at adoption.
+// Halves Quest decode metadata VRAM (16 MiB/layer vs 32 MiB/layer, -128 MiB/card at 262k).
+// Grid: (n_blocks, num_kv_heads, 1), Block: (256, 1, 1).
+
+extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd128(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_arena,
+    const unsigned char* __restrict__ v_arena,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_max,
+    float* __restrict__ partial_sum,
+    int num_heads,
+    int num_kv_heads,
+    int seq_len,
+    const int* __restrict__ total_dev,
+    int steps,
+    float inv_sqrt_d,
+    int split_k
+) {
+    constexpr int HD = 128;
+    constexpr int K_HEAD_BYTES = 112; // (128 / 32) * 28 (K6V4)
+    constexpr int V_HEAD_BYTES = 80; // (128 / 32) * 20
+    constexpr int JT = 8;
+    constexpr int MAX_Q_PER_WAVE = 3;
+
+    const int split_id = blockIdx.x;
+    const int kv_head = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int blk = lane >> 2;        // 0..7 (8 blocks of 32)
+    // head_dim < 256 leaves lanes past the last 32-block idle: they must
+    // contribute zero and never address (or store) past the head.
+    const bool blk_live = blk < (HD / 32);
+    const int blk_c = blk_live ? blk : 0;
+    const int sub = (lane & 3) * 8;   // 0, 8, 16, 24 (8 elems per lane)
+
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int n_q = q_per_kv * seq_len;
+    const int total = *total_dev + steps;
+    const long long k_row_bytes = (long long)num_kv_heads * K_HEAD_BYTES;
+    const long long v_row_bytes = (long long)num_kv_heads * V_HEAD_BYTES;
+    const int total_h = seq_len * num_heads;
+
+    int qpack0[MAX_Q_PER_WAVE];
+    int qpack1[MAX_Q_PER_WAVE];
+    float qd[MAX_Q_PER_WAVE];
+    float acc[MAX_Q_PER_WAVE][8];
+    float rmax[MAX_Q_PER_WAVE];
+    float rsum[MAX_Q_PER_WAVE];
+    int q_hi[MAX_Q_PER_WAVE];
+    // Per-row KV bounds. Row qr is causally at kv_len = q_hi[m], so its split
+    // partition is derived from ITS OWN length: the partial-softmax triple this
+    // row produces in split s is then exactly the one an M=1 launch at
+    // q_hi[m] produces in split s, and the combine reproduces the M=1 row
+    // bitwise. A partition shared over `total` (the LAST row's length) shifts
+    // every earlier row's split boundaries, so only row M-1 matched M=1.
+    int js[MAX_Q_PER_WAVE];
+    int je[MAX_Q_PER_WAVE];
+    int j_lo = total;
+    int j_hi = 0;
+
+    #pragma unroll
+    for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
+        rmax[m] = -1e30f;
+        rsum[m] = 0.0f;
         #pragma unroll
-        for (int e = 0; e < 8; ++e) po[e] = acc[m][e];
+        for (int e = 0; e < 8; ++e) acc[m][e] = 0.0f;
+        if (qi < n_q) {
+            const int qr = qi / q_per_kv;
+            const int h = kv_head * q_per_kv + (qi % q_per_kv);
+            q_hi[m] = total - (seq_len - 1 - qr);
+            {
+                const int b_r = q_hi[m] / split_k;
+                const int r_r = q_hi[m] % split_k;
+                js[m] = split_id * b_r + (split_id < r_r ? split_id : r_r);
+                je[m] = js[m] + b_r + (split_id < r_r ? 1 : 0);
+                if (js[m] < j_lo) j_lo = js[m];
+                if (je[m] > j_hi) j_hi = je[m];
+            }
+            const float* q_row = q + ((long long)qr * num_heads + h) * HD + blk_c * 32 + sub;
+            float qv[8];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                qv[e] = q_row[e];
+                amax = fmaxf(amax, fabsf(qv[e]));
+            }
+            // Reduce amax across the 4 lanes owning this 32-element block.
+            amax = fmaxf(amax, __shfl_xor(amax, 1));
+            amax = fmaxf(amax, __shfl_xor(amax, 2));
+            const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            qd[m] = d;
+            if (!blk_live) { qpack0[m] = 0; qpack1[m] = 0; qd[m] = 0.0f; }
+            unsigned int p0 = 0u, p1 = 0u;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                int q0 = __float2int_rn(qv[e] * inv_d);
+                q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+                p0 |= ((unsigned int)(q0 & 0xFF)) << (e * 8);
+                int q1 = __float2int_rn(qv[e + 4] * inv_d);
+                q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+                p1 |= ((unsigned int)(q1 & 0xFF)) << (e * 8);
+            }
+            qpack0[m] = (int)p0;
+            qpack1[m] = (int)p1;
+        } else {
+            q_hi[m] = -1;
+            js[m] = 0;
+            je[m] = 0;
+            qpack0[m] = 0;
+            qpack1[m] = 0;
+            qd[m] = 0.0f;
+        }
+    }
+
+    if (j_hi < j_lo) {
+        j_lo = 0;
+        j_hi = 0;
+    }
+
+    // K rows are read straight from the arena: LDS staging (both uint4 and
+    // 32-bit word stores) was measured reading bytes that did not match what
+    // it had staged - a fixed (split, row) slot produced different scores
+    // across identical launches even under __syncthreads - so the shared
+    // memory hop is removed rather than debugged around.
+    for (int j0 = j_lo; j0 < j_hi; j0 += JT) {
+        const int jt_cnt = (j0 + JT <= j_hi) ? JT : (j_hi - j0);
+        for (int t = 0; t < jt_cnt; ++t) {
+            const int cur_j = j0 + t;
+            const unsigned char* kb = k_arena
+                + (long long)cur_j * k_row_bytes
+                + (long long)kv_head * K_HEAD_BYTES
+                + blk_c * 28;
+            float dk = __half2float(*reinterpret_cast<const __half*>(kb));
+            // K6V4: lane's 8 codes are 6 bytes at +4+6*(sub/8); expand to the
+            // two int8 words the sudot4 sequence below consumes.
+            const unsigned char* cp = kb + 4 + 6 * (sub >> 3);
+            unsigned int w0 = 0u, w1 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int bit = 6 * i;
+                const int bi = bit >> 3;
+                const int sh = bit & 7;
+                unsigned int raw = ((unsigned int)cp[bi]) >> sh;
+                if (sh > 2) raw |= ((unsigned int)cp[bi + 1]) << (8 - sh);
+                const int c6 = (int)(raw & 0x3Fu);
+                const int c = (c6 >= 32) ? (c6 - 64) : c6;
+                if (i < 4) w0 |= ((unsigned int)(unsigned char)(signed char)c) << (8 * i);
+                else       w1 |= ((unsigned int)(unsigned char)(signed char)c) << (8 * (i - 4));
+            }
+            int k0 = (int)w0;
+            int k1 = (int)w1;
+            if (!blk_live) { dk = 0.0f; k0 = 0; k1 = 0; }
+
+            float scores[MAX_Q_PER_WAVE];
+            bool wave_need_v = false;
+            #pragma unroll
+            for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
+                if (cur_j < js[m] || cur_j >= je[m]) {
+                    scores[m] = -1e30f;
+                    continue;
+                }
+                int idot = __builtin_amdgcn_sudot4(true, qpack0[m], true, k0, 0, false);
+                idot = __builtin_amdgcn_sudot4(true, qpack1[m], true, k1, idot, false);
+                float partial = (float)idot * (qd[m] * dk);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) partial += __shfl_xor(partial, off);
+                const float sc = partial * inv_sqrt_d;
+                scores[m] = sc;
+                if (sc - rmax[m] > -12.0f) wave_need_v = true;
+            }
+
+            if (wave_need_v) {
+                const unsigned char* vb = v_arena + (long long)cur_j * v_row_bytes
+                                        + (long long)kv_head * V_HEAD_BYTES + blk_c * 20;
+                const float dv = __half2float(*reinterpret_cast<const __half*>(vb));
+                const float mv = __half2float(*reinterpret_cast<const __half*>(vb + 2));
+                const int byte_off = sub & 15;
+                const int sh = (sub >= 16) ? 4 : 0;
+                const unsigned int w0 = *reinterpret_cast<const unsigned int*>(vb + 4 + byte_off);
+                const unsigned int w1 = *reinterpret_cast<const unsigned int*>(vb + 8 + byte_off);
+                float vv[8];
+                vv[0] = dv * (float)((w0 >> (0 + sh)) & 0xFu) + mv;
+                vv[1] = dv * (float)((w0 >> (8 + sh)) & 0xFu) + mv;
+                vv[2] = dv * (float)((w0 >> (16 + sh)) & 0xFu) + mv;
+                vv[3] = dv * (float)((w0 >> (24 + sh)) & 0xFu) + mv;
+                vv[4] = dv * (float)((w1 >> (0 + sh)) & 0xFu) + mv;
+                vv[5] = dv * (float)((w1 >> (8 + sh)) & 0xFu) + mv;
+                vv[6] = dv * (float)((w1 >> (16 + sh)) & 0xFu) + mv;
+                vv[7] = dv * (float)((w1 >> (24 + sh)) & 0xFu) + mv;
+                if (!blk_live) { for (int e = 0; e < 8; ++e) vv[e] = 0.0f; }
+
+                #pragma unroll
+                for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
+                    if (cur_j < js[m] || cur_j >= je[m]) continue;
+                    const float sc = scores[m];
+                    if (sc - rmax[m] <= -12.0f) continue;
+                    const float m_new = fmaxf(rmax[m], sc);
+                    const float sa = expf(rmax[m] - m_new);
+                    const float sb = expf(sc - m_new);
+                    rmax[m] = m_new;
+                    rsum[m] = rsum[m] * sa + sb;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[m][e] = acc[m][e] * sa + sb * vv[e];
+                }
+            }
+        }
+    }
+
+    if (j_hi < j_lo) {
+        j_lo = 0;
+        j_hi = 0;
+    }
+    #pragma unroll
+    for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
+        if (qi >= n_q) continue;
+        const int qr = qi / q_per_kv;
+        const int h = kv_head * q_per_kv + (qi % q_per_kv);
+        const int g_h = qr * num_heads + h;
+        const int slot_idx = split_id * total_h + g_h;
+        float* po = partial_out + (long long)slot_idx * HD + blk_c * 32 + sub;
+        if (blk_live) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) po[e] = acc[m][e];
+        }
+        if (lane == 0) {
+            partial_max[slot_idx] = rmax[m];
+            partial_sum[slot_idx] = rsum[m];
+        }
+    }
+}
+
+// Phase 3: Build per-page (BC=32) int8 K min/max + f16 page scale from Q8_1 k_arena once at adoption.
+// Halves Quest decode metadata VRAM (16 MiB/layer vs 32 MiB/layer, -128 MiB/card at 262k).
+// Grid: (n_blocks, num_kv_heads, 1), Block: (256, 1, 1).
+
+extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd256(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_arena,
+    const unsigned char* __restrict__ v_arena,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_max,
+    float* __restrict__ partial_sum,
+    int num_heads,
+    int num_kv_heads,
+    int seq_len,
+    const int* __restrict__ total_dev,
+    int steps,
+    float inv_sqrt_d,
+    int split_k
+) {
+    constexpr int HD = 256;
+    constexpr int K_HEAD_BYTES = 224; // (256 / 32) * 28 (K6V4)
+    constexpr int V_HEAD_BYTES = 160; // (256 / 32) * 20
+    constexpr int JT = 8;
+    constexpr int MAX_Q_PER_WAVE = 3;
+
+    const int split_id = blockIdx.x;
+    const int kv_head = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int blk = lane >> 2;        // 0..7 (8 blocks of 32)
+    // head_dim < 256 leaves lanes past the last 32-block idle: they must
+    // contribute zero and never address (or store) past the head.
+    const bool blk_live = blk < (HD / 32);
+    const int blk_c = blk_live ? blk : 0;
+    const int sub = (lane & 3) * 8;   // 0, 8, 16, 24 (8 elems per lane)
+
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int n_q = q_per_kv * seq_len;
+    const int total = *total_dev + steps;
+    const long long k_row_bytes = (long long)num_kv_heads * K_HEAD_BYTES;
+    const long long v_row_bytes = (long long)num_kv_heads * V_HEAD_BYTES;
+    const int total_h = seq_len * num_heads;
+
+    int qpack0[MAX_Q_PER_WAVE];
+    int qpack1[MAX_Q_PER_WAVE];
+    float qd[MAX_Q_PER_WAVE];
+    float acc[MAX_Q_PER_WAVE][8];
+    float rmax[MAX_Q_PER_WAVE];
+    float rsum[MAX_Q_PER_WAVE];
+    int q_hi[MAX_Q_PER_WAVE];
+    // Per-row KV bounds. Row qr is causally at kv_len = q_hi[m], so its split
+    // partition is derived from ITS OWN length: the partial-softmax triple this
+    // row produces in split s is then exactly the one an M=1 launch at
+    // q_hi[m] produces in split s, and the combine reproduces the M=1 row
+    // bitwise. A partition shared over `total` (the LAST row's length) shifts
+    // every earlier row's split boundaries, so only row M-1 matched M=1.
+    int js[MAX_Q_PER_WAVE];
+    int je[MAX_Q_PER_WAVE];
+    int j_lo = total;
+    int j_hi = 0;
+
+    #pragma unroll
+    for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
+        rmax[m] = -1e30f;
+        rsum[m] = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) acc[m][e] = 0.0f;
+        if (qi < n_q) {
+            const int qr = qi / q_per_kv;
+            const int h = kv_head * q_per_kv + (qi % q_per_kv);
+            q_hi[m] = total - (seq_len - 1 - qr);
+            {
+                const int b_r = q_hi[m] / split_k;
+                const int r_r = q_hi[m] % split_k;
+                js[m] = split_id * b_r + (split_id < r_r ? split_id : r_r);
+                je[m] = js[m] + b_r + (split_id < r_r ? 1 : 0);
+                if (js[m] < j_lo) j_lo = js[m];
+                if (je[m] > j_hi) j_hi = je[m];
+            }
+            const float* q_row = q + ((long long)qr * num_heads + h) * HD + blk_c * 32 + sub;
+            float qv[8];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                qv[e] = q_row[e];
+                amax = fmaxf(amax, fabsf(qv[e]));
+            }
+            // Reduce amax across the 4 lanes owning this 32-element block.
+            amax = fmaxf(amax, __shfl_xor(amax, 1));
+            amax = fmaxf(amax, __shfl_xor(amax, 2));
+            const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            qd[m] = d;
+            if (!blk_live) { qpack0[m] = 0; qpack1[m] = 0; qd[m] = 0.0f; }
+            unsigned int p0 = 0u, p1 = 0u;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                int q0 = __float2int_rn(qv[e] * inv_d);
+                q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+                p0 |= ((unsigned int)(q0 & 0xFF)) << (e * 8);
+                int q1 = __float2int_rn(qv[e + 4] * inv_d);
+                q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+                p1 |= ((unsigned int)(q1 & 0xFF)) << (e * 8);
+            }
+            qpack0[m] = (int)p0;
+            qpack1[m] = (int)p1;
+        } else {
+            q_hi[m] = -1;
+            js[m] = 0;
+            je[m] = 0;
+            qpack0[m] = 0;
+            qpack1[m] = 0;
+            qd[m] = 0.0f;
+        }
+    }
+
+    if (j_hi < j_lo) {
+        j_lo = 0;
+        j_hi = 0;
+    }
+
+    // K rows are read straight from the arena: LDS staging (both uint4 and
+    // 32-bit word stores) was measured reading bytes that did not match what
+    // it had staged - a fixed (split, row) slot produced different scores
+    // across identical launches even under __syncthreads - so the shared
+    // memory hop is removed rather than debugged around.
+    for (int j0 = j_lo; j0 < j_hi; j0 += JT) {
+        const int jt_cnt = (j0 + JT <= j_hi) ? JT : (j_hi - j0);
+        for (int t = 0; t < jt_cnt; ++t) {
+            const int cur_j = j0 + t;
+            const unsigned char* kb = k_arena
+                + (long long)cur_j * k_row_bytes
+                + (long long)kv_head * K_HEAD_BYTES
+                + blk_c * 28;
+            float dk = __half2float(*reinterpret_cast<const __half*>(kb));
+            // K6V4: lane's 8 codes are 6 bytes at +4+6*(sub/8); expand to the
+            // two int8 words the sudot4 sequence below consumes.
+            const unsigned char* cp = kb + 4 + 6 * (sub >> 3);
+            unsigned int w0 = 0u, w1 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int bit = 6 * i;
+                const int bi = bit >> 3;
+                const int sh = bit & 7;
+                unsigned int raw = ((unsigned int)cp[bi]) >> sh;
+                if (sh > 2) raw |= ((unsigned int)cp[bi + 1]) << (8 - sh);
+                const int c6 = (int)(raw & 0x3Fu);
+                const int c = (c6 >= 32) ? (c6 - 64) : c6;
+                if (i < 4) w0 |= ((unsigned int)(unsigned char)(signed char)c) << (8 * i);
+                else       w1 |= ((unsigned int)(unsigned char)(signed char)c) << (8 * (i - 4));
+            }
+            int k0 = (int)w0;
+            int k1 = (int)w1;
+            if (!blk_live) { dk = 0.0f; k0 = 0; k1 = 0; }
+
+            float scores[MAX_Q_PER_WAVE];
+            bool wave_need_v = false;
+            #pragma unroll
+            for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
+                if (cur_j < js[m] || cur_j >= je[m]) {
+                    scores[m] = -1e30f;
+                    continue;
+                }
+                int idot = __builtin_amdgcn_sudot4(true, qpack0[m], true, k0, 0, false);
+                idot = __builtin_amdgcn_sudot4(true, qpack1[m], true, k1, idot, false);
+                float partial = (float)idot * (qd[m] * dk);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) partial += __shfl_xor(partial, off);
+                const float sc = partial * inv_sqrt_d;
+                scores[m] = sc;
+                if (sc - rmax[m] > -12.0f) wave_need_v = true;
+            }
+
+            if (wave_need_v) {
+                const unsigned char* vb = v_arena + (long long)cur_j * v_row_bytes
+                                        + (long long)kv_head * V_HEAD_BYTES + blk_c * 20;
+                const float dv = __half2float(*reinterpret_cast<const __half*>(vb));
+                const float mv = __half2float(*reinterpret_cast<const __half*>(vb + 2));
+                const int byte_off = sub & 15;
+                const int sh = (sub >= 16) ? 4 : 0;
+                const unsigned int w0 = *reinterpret_cast<const unsigned int*>(vb + 4 + byte_off);
+                const unsigned int w1 = *reinterpret_cast<const unsigned int*>(vb + 8 + byte_off);
+                float vv[8];
+                vv[0] = dv * (float)((w0 >> (0 + sh)) & 0xFu) + mv;
+                vv[1] = dv * (float)((w0 >> (8 + sh)) & 0xFu) + mv;
+                vv[2] = dv * (float)((w0 >> (16 + sh)) & 0xFu) + mv;
+                vv[3] = dv * (float)((w0 >> (24 + sh)) & 0xFu) + mv;
+                vv[4] = dv * (float)((w1 >> (0 + sh)) & 0xFu) + mv;
+                vv[5] = dv * (float)((w1 >> (8 + sh)) & 0xFu) + mv;
+                vv[6] = dv * (float)((w1 >> (16 + sh)) & 0xFu) + mv;
+                vv[7] = dv * (float)((w1 >> (24 + sh)) & 0xFu) + mv;
+                if (!blk_live) { for (int e = 0; e < 8; ++e) vv[e] = 0.0f; }
+
+                #pragma unroll
+                for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
+                    if (cur_j < js[m] || cur_j >= je[m]) continue;
+                    const float sc = scores[m];
+                    if (sc - rmax[m] <= -12.0f) continue;
+                    const float m_new = fmaxf(rmax[m], sc);
+                    const float sa = expf(rmax[m] - m_new);
+                    const float sb = expf(sc - m_new);
+                    rmax[m] = m_new;
+                    rsum[m] = rsum[m] * sa + sb;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[m][e] = acc[m][e] * sa + sb * vv[e];
+                }
+            }
+        }
+    }
+
+    if (j_hi < j_lo) {
+        j_lo = 0;
+        j_hi = 0;
+    }
+    #pragma unroll
+    for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
+        const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
+        if (qi >= n_q) continue;
+        const int qr = qi / q_per_kv;
+        const int h = kv_head * q_per_kv + (qi % q_per_kv);
+        const int g_h = qr * num_heads + h;
+        const int slot_idx = split_id * total_h + g_h;
+        float* po = partial_out + (long long)slot_idx * HD + blk_c * 32 + sub;
+        if (blk_live) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) po[e] = acc[m][e];
+        }
         if (lane == 0) {
             partial_max[slot_idx] = rmax[m];
             partial_sum[slot_idx] = rsum[m];
@@ -15290,8 +15771,18 @@ pub fn launch_qkv_attention_dev_batch_k6v4(
     steps: u32,
     inv_sqrt_d: f32,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
+    let kernel = match head_dim {
+        64 => "grim_qkv_attention_dev_k6v4_gqa_splitk_hd64",
+        128 => "grim_qkv_attention_dev_k6v4_gqa_splitk_hd128",
+        256 => "grim_qkv_attention_dev_k6v4_gqa_splitk_hd256",
+        other => {
+            return Err(crate::Error::Backend(format!(
+                "k6v4 splitk: head_dim {other} not in {{64,128,256}}"
+            )))
+        }
+    };
     launch_qkv_attention_dev_batch_splitk_named(
-        "grim_qkv_attention_dev_k6v4_gqa_splitk",
+        kernel,
         None,
         dev, q, k_arena, v_arena, out, out_max, out_sum, total_dev,
         num_heads, num_kv_heads, head_dim, seq_len, steps, inv_sqrt_d,

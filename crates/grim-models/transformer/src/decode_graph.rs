@@ -4270,7 +4270,8 @@ impl Qwen35Block {
                 | Some(4)
                 | Some(grim_backend_rocm::KV_ARENA_BITS_WHITECROW)
                 | Some(grim_backend_rocm::KV_ARENA_BITS_Q8_1)
-                | Some(grim_backend_rocm::KV_ARENA_BITS_K8V4) => {}
+                | Some(grim_backend_rocm::KV_ARENA_BITS_K8V4)
+                | Some(grim_backend_rocm::KV_ARENA_BITS_K6V4) => {}
                 Some(bits) => {
                     return Err(grim_core::error::Error::Backend(format!(
                         "graph KV append: no device-total kernel pair for {bits}-bit KV codes (eager fallback)"
