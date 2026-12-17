@@ -12028,7 +12028,10 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         // M3: charge what this graph pool actually holds per card into an
         // explicit ledger and refuse deterministically on overcommit
         // (GRIM_VRAM_ATTRIB=1 prints the per-card report).
-        if std::env::var("GRIM_VRAM_ATTRIB").as_deref() == Ok("1") {
+        // M3: the ledger and its overcommit check always run (they are pure
+        // arithmetic over the allocations just made); the report is opt-in.
+        let show_vram_ledger = std::env::var("GRIM_VRAM_ATTRIB").as_deref() == Ok("1");
+        {
             let mut per_dev: std::collections::BTreeMap<
                 usize,
                 grim_backend_rocm::memory::vram_ledger::VramLedger,
@@ -12064,7 +12067,9 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
                 l.charge("model_or_external", held.saturating_sub(l.total()));
             }
             for l in per_dev.values() {
-                eprintln!("{}", l.report());
+                if show_vram_ledger {
+                    eprintln!("{}", l.report());
+                }
                 if let Err(e) = l.check() {
                     return Err(grim_core::error::Error::Backend(e.to_string()));
                 }
