@@ -6975,7 +6975,8 @@ impl Qwen35 {
                 0,
                 0,
                 0,
-            )
+                        false,   // skip_kv_arenas
+        )
             .map_err(|e| grim_core::error::Error::Backend(format!("nextn graph alloc: {e}")))?;
 
             let embed_in = RocmStorage::alloc_gpu(&Shape::new(vec![1, hidden]), DType::F32, &dev.allocator_handle(), dev_ord)
@@ -8997,6 +8998,7 @@ impl DecodeGraphModel for Qwen35 {
             sc_h_dim,
             sc_l_cache,
             0,
+                    false,   // skip_kv_arenas
         )
         .map_err(|e| grim_core::error::Error::Backend(format!("graph pool alloc: {e}")))?;
         buffers.max_ctx = ctx;
@@ -11888,8 +11890,17 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
             0,
             0,
             0,
+                    true,   // skip_kv_arenas
         )
         .map_err(|e| grim_core::error::Error::Backend(format!("graph pool alloc: {e}")))?;
+
+        // M1: Inkling 2 keeps its own KV arenas (`Inkling2GpuKvArena`); the
+        // graph pool's per-slot KV arenas are never read by this model, so
+        // hand them back to the caching allocator instead of pinning
+        // ~1.5 GiB at 4096 ctx (scales with the verify batch). The later pool
+        // allocations (step scratch, scalars) reuse the freed blocks.
+        buffers.k_arena.clear();
+        buffers.v_arena.clear();
 
         // Step carve arena: every allocation made inside the capture bracket
         // (launcher outputs, pooled messages, hidden states) carves from here

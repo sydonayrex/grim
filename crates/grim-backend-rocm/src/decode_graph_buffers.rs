@@ -956,6 +956,7 @@ impl DecodeGraphBuffers {
             sc_h_dim,
             sc_l_cache,
             latent_kv_dim,
+                    false,   // skip_kv_arenas
         )
     }
 
@@ -980,6 +981,7 @@ impl DecodeGraphBuffers {
         sc_h_dim: usize,
         sc_l_cache: usize,
         latent_kv_dim: usize,
+        skip_kv_arenas: bool,
     ) -> Result<Self> {
         if num_layers == 0 || hidden_size == 0 || max_ctx == 0 || vocab_size == 0 || batch == 0 {
             return Err(Error::Backend(
@@ -1377,38 +1379,40 @@ impl DecodeGraphBuffers {
             } else {
                 dt.clone()
             };
-            let k_arena_s = RocmStorage::alloc_gpu(
-                &Shape::new(vec![batch * max_ctx, nkk]),
-                kv_dt.clone(),
-                &l_dev.allocator,
-                l_dev.ordinal,
-            )?;
-            let v_arena_s = RocmStorage::alloc_gpu(
-                &Shape::new(vec![batch * max_ctx, nvk]),
-                kv_dt,
-                &l_dev.allocator,
-                l_dev.ordinal,
-            )?;
-            v_arena.push(v_arena_s);
-            k_arena.push(k_arena_s);
-            // Zero the KV arenas at allocation (same rationale as `pos_dev`
-            // above): `alloc_gpu` recycles pool blocks, and a replay that
-            // reads any V byte the fresh graph has not written inherits the
-            // PREVIOUS graph's values — deterministic per allocation history
-            // (bit-stable 1.3529 vs -1.3476 in the lfm2_graph_moe suite run,
-            // clean in isolation where first-touch pages are driver-zeroed).
-            // One memset per arena at graph construction, off the hot path.
-            let arenas_to_zero = k_arena.last().into_iter().chain(v_arena.last().into_iter());
-            for arena in arenas_to_zero {
-                let _zg = crate::device::util::DeviceGuard::set(arena.device_ordinal() as i32);
-                let zp = arena
-                    .device_ptr
-                    .ok_or_else(|| Error::Backend("kv arena zero: no ptr".into()))?;
-                let res: crate::HipErrorT = unsafe {
-                    crate::device::handles::hipMemset(zp as *mut std::ffi::c_void, 0, arena.bytes)
-                };
-                if res != crate::hipSuccess {
-                    return Err(Error::Backend(format!("zero kv arena: {res}")));
+            if !skip_kv_arenas {
+                let k_arena_s = RocmStorage::alloc_gpu(
+                    &Shape::new(vec![batch * max_ctx, nkk]),
+                    kv_dt.clone(),
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?;
+                let v_arena_s = RocmStorage::alloc_gpu(
+                    &Shape::new(vec![batch * max_ctx, nvk]),
+                    kv_dt,
+                    &l_dev.allocator,
+                    l_dev.ordinal,
+                )?;
+                v_arena.push(v_arena_s);
+                k_arena.push(k_arena_s);
+                // Zero the KV arenas at allocation (same rationale as `pos_dev`
+                // above): `alloc_gpu` recycles pool blocks, and a replay that
+                // reads any V byte the fresh graph has not written inherits the
+                // PREVIOUS graph's values — deterministic per allocation history
+                // (bit-stable 1.3529 vs -1.3476 in the lfm2_graph_moe suite run,
+                // clean in isolation where first-touch pages are driver-zeroed).
+                // One memset per arena at graph construction, off the hot path.
+                let arenas_to_zero = k_arena.last().into_iter().chain(v_arena.last().into_iter());
+                for arena in arenas_to_zero {
+                    let _zg = crate::device::util::DeviceGuard::set(arena.device_ordinal() as i32);
+                    let zp = arena
+                        .device_ptr
+                        .ok_or_else(|| Error::Backend("kv arena zero: no ptr".into()))?;
+                    let res: crate::HipErrorT = unsafe {
+                        crate::device::handles::hipMemset(zp as *mut std::ffi::c_void, 0, arena.bytes)
+                    };
+                    if res != crate::hipSuccess {
+                        return Err(Error::Backend(format!("zero kv arena: {res}")));
+                    }
                 }
             }
             // Tiered side arenas are allocated up front when `GRIM_KV_TIER=1`
@@ -4978,6 +4982,7 @@ mod tests {
             0,
             0,
             0,
+                    false,   // skip_kv_arenas
         )
         .expect("allocate");
         // Exactly one boundary (between layer 1 and layer 2).
@@ -5010,6 +5015,7 @@ mod tests {
             0,
             0,
             0,
+                    false,   // skip_kv_arenas
         )
         .expect("allocate same-device");
         assert!(same.boundary_out.is_empty());
