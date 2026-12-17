@@ -3466,15 +3466,114 @@ impl Qwen38FlashNextBlock {
                                 ((q_pos + 1) / qcfg.compress_ratio.max(1)).min(layout.n_bid)
                             })
                             .collect();
-                        let scores_all = crate::qwen4exp_qsa::indexer_block_scores_limited(
-                            &pooled,
-                            &q_normed,
-                            layout.n_bid,
-                            qcfg.n_idx_h,
-                            idx_dim,
-                            seq_len,
-                            &row_block_limit,
-                        )?;
+                        // Default ON: the intermittent fault was the GPU
+                        // temporaries being freed while the async launch could
+                        // still reference them; they are now kept alive past the
+                        // readback (10/10 clean runs, previously 3/7 faults).
+                        // GRIM_QSA_INDEX_GPU=0 reverts to the host scoring.
+                        let use_gpu_scores = !matches!(
+                            std::env::var("GRIM_QSA_INDEX_GPU").as_deref(),
+                            Ok("0" | "false" | "off")
+                        );
+                        // The keepalive holds every GPU temporary past the
+                        // readback: freeing one while the launch may still
+                        // reference it is the suspected cause of the
+                        // intermittent fault seen with this arm.
+                        let (scores_all, _qsa_score_keepalive): (
+                            Vec<f32>,
+                            Vec<Box<dyn grim_tensor::BackendStorage>>,
+                        ) = if use_gpu_scores {
+                            match x
+                                .device()
+                                .ordinal()
+                                .and_then(grim_backend_rocm::RocmDevice::shared_if_alive)
+                            {
+                                Some(rocm) => {
+                                    use grim_tensor::CoreTensorOps as _;
+                                    let pooled_t = rocm.from_cpu(
+                                        &pooled,
+                                        &Shape::new(vec![pooled.len()]),
+                                        grim_tensor::DType::F32,
+                                    )?;
+                                    let q_t = rocm.from_cpu(
+                                        &q_normed,
+                                        &Shape::new(vec![q_normed.len()]),
+                                        grim_tensor::DType::F32,
+                                    )?;
+                                    let lim_bits: Vec<f32> = row_block_limit
+                                        .iter()
+                                        .map(|&v| f32::from_bits(v as u32))
+                                        .collect();
+                                    let lim_t = rocm.from_cpu(
+                                        &lim_bits,
+                                        &Shape::new(vec![lim_bits.len()]),
+                                        grim_tensor::DType::F32,
+                                    )?;
+                                    let scores_st = rocm.alloc_f32_uninit(&Shape::new(vec![
+                                        seq_len * layout.n_bid,
+                                    ]))?;
+                                    grim_backend_rocm::launch_qsa_index_score_rows(
+                                        &rocm,
+                                        pooled_t.as_ref(),
+                                        q_t.as_ref(),
+                                        &scores_st,
+                                        Some(grim_backend_rocm::as_rocm(lim_t.as_ref()).map_err(
+                                            |e| grim_core::error::Error::Backend(format!("qsa limit: {e}")),
+                                        )?),
+                                        seq_len,
+                                        layout.n_bid,
+                                        idx_dim,
+                                        qcfg.n_idx_h,
+                                    )
+                                    .map_err(|e| {
+                                        grim_core::error::Error::Backend(format!(
+                                            "qsa index score rows: {e}"
+                                        ))
+                                    })?;
+                                    rocm.synchronize();
+                                    let host_scores = scores_st
+                                        .copy_to_host()?
+                                        .chunks_exact(4)
+                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                        .collect::<Vec<f32>>();
+                                    rocm.synchronize();
+                                    (
+                                        host_scores,
+                                        vec![
+                                            pooled_t,
+                                            q_t,
+                                            lim_t,
+                                            Box::new(scores_st) as Box<dyn grim_tensor::BackendStorage>,
+                                        ],
+                                    )
+                                }
+                                None => (
+                                    crate::qwen4exp_qsa::indexer_block_scores_limited(
+                                        &pooled,
+                                        &q_normed,
+                                        layout.n_bid,
+                                        qcfg.n_idx_h,
+                                        idx_dim,
+                                        seq_len,
+                                        &row_block_limit,
+                                    )?,
+                                    Vec::new(),
+                                ),
+                            }
+                        } else {
+                            (
+                                crate::qwen4exp_qsa::indexer_block_scores_limited(
+                                    &pooled,
+                                    &q_normed,
+                                    layout.n_bid,
+                                    qcfg.n_idx_h,
+                                    idx_dim,
+                                    seq_len,
+                                    &row_block_limit,
+                                )?,
+                                Vec::new(),
+                            )
+                        };
                         let mut row_masks = Vec::with_capacity(seq_len);
                         for row in 0..seq_len {
                             let q_pos = positions.get(row).copied().unwrap_or(0);

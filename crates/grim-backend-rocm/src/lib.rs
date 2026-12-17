@@ -218,7 +218,7 @@ pub use crate::device::roc_device::{
 
 pub use crate::decode_graph_buffers::DecodeGraph as FullDecodeGraph;
 pub use crate::decode_graph_buffers::{
-    DecodeGraphBuffers, EagerKvSource, KV_ARENA_BITS_WHITECROW, KV_ARENA_BITS_Q8_1, KV_ARENA_BITS_K8V4, check_layer_topology,
+    DecodeGraphBuffers, EagerKvSource, KV_ARENA_BITS_WHITECROW, KV_ARENA_BITS_Q8_1, KV_ARENA_BITS_K8V4, KV_ARENA_BITS_K6V4, check_layer_topology,
     decode_graph_enabled, launch_attention, launch_attention_ring, launch_qkv_gemv,
     launch_qkv_gemv_ring, write_embedding_to_buffer, write_embeddings_to_buffer_batch,
 };
@@ -243,15 +243,16 @@ pub use kernels::qkv_attention::{
     launch_bump_i32, launch_bump_i32_slots, launch_bump_i32_slots_signed, launch_clamp_layer_total,
     launch_kv_append,
     launch_kv_append_batch, launch_kv_append_i4, launch_kv_append_i8, launch_kv_append_q41, launch_kv_append_q81,
-    launch_kv_gather_q81, launch_kv_gather_f32, launch_kv_gather_k8v4, launch_qsa_index_score,
+    launch_kv_append_k6,
+    launch_kv_gather_q81, launch_kv_gather_f32, launch_kv_gather_k8v4, launch_qsa_index_score, launch_qsa_index_score_rows,
     launch_qsa_prefill_gather_attend, launch_qsa_prefill_gather_attend_k8v4,
     launch_kv_append_whitecrow, launch_kv_quantize_rows_i2,
     launch_kv_quantize_rows_i4, launch_kv_quantize_rows_i8, launch_kv_quantize_rows_q41,
-    launch_kv_quantize_rows_q81, launch_kv_quantize_rows_whitecrow,
+    launch_kv_quantize_rows_q81, launch_kv_quantize_rows_whitecrow, launch_kv_quantize_rows_k6,
     launch_paged_attention, launch_paged_attention_quant, launch_paged_attention_quant_split,
     launch_qkv_attention_dev,
     launch_qkv_attention_dev_batch, launch_qkv_attention_dev_batch_i4,
-    launch_qkv_attention_dev_batch_i8, build_k8v4_quest_minmax, launch_qkv_attention_dev_batch_k8v4, launch_qkv_attention_dev_batch_q81, launch_qkv_attention_dev_batch_whitecrow,
+    launch_qkv_attention_dev_batch_i8, build_k8v4_quest_minmax, launch_qkv_attention_dev_batch_k8v4, launch_qkv_attention_dev_batch_k6v4, launch_qkv_attention_dev_batch_q81, launch_qkv_attention_dev_batch_whitecrow,
     launch_qkv_attention_dev_batch_whitecrow_split,
     launch_rope_append_whitecrow_k,
     launch_qkv_attention_wmma, launch_tree_attention, parse_f16_kv_env, parse_kv_arena_env,

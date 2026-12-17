@@ -978,3 +978,77 @@ fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
     assert_eq!(nd, 0, "k8v4 gather-attend != f32 source over the same dequantized values (max {md:.3e})");
     Ok(())
 }
+
+// ── batched indexer scoring ─────────────────────────────────────────────────
+
+/// `grim_qsa_index_score_rows` must reproduce the host reference
+/// (`indexer_block_scores`) for every row within f32 tolerance (the warp
+/// shfl reduction reassociates the dot, so this is not a bitwise gate), and
+/// honour the per-row causal block limit.
+#[test]
+#[ignore = "needs a ROCm device; run with GRIM_GPU_TEST=1"]
+fn qsa_index_score_rows_match_the_host_reference() -> TestResult {
+    let dev = match gpu_device() {
+        Some(d) => d,
+        None => return Ok(()),
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    let (rows, n_cells, dim, n_h) = (7usize, 53usize, 128usize, 4usize);
+    let mut rng = Lcg(0x1D0E);
+    let keys: Vec<f32> = (0..n_cells * dim).map(|_| rng.f32()).collect();
+    let q: Vec<f32> = (0..rows * n_h * dim).map(|_| rng.f32()).collect();
+    let limit: Vec<usize> = (0..rows).map(|t| (t * 11) % (n_cells + 1)).collect();
+
+    let keys_t = CoreTensorOps::from_cpu(&dev, &keys, &Shape::new(vec![n_cells, dim]), f32ty())?;
+    let q_t = CoreTensorOps::from_cpu(&dev, &q, &Shape::new(vec![rows * n_h * dim]), f32ty())?;
+    let lim_bits: Vec<f32> = limit.iter().map(|&v| f32::from_bits(v as u32)).collect();
+    let lim_t = CoreTensorOps::from_cpu(&dev, &lim_bits, &Shape::new(vec![rows]), f32ty())?;
+    let scores = dev.zeros(&Shape::new(vec![rows * n_cells]), f32ty())?;
+    grim_backend_rocm::launch_qsa_index_score_rows(
+        &dev,
+        keys_t.as_ref(),
+        q_t.as_ref(),
+        as_rocm(scores.as_ref()).unwrap(),
+        Some(as_rocm(lim_t.as_ref()).unwrap()),
+        rows,
+        n_cells,
+        dim,
+        n_h,
+    )?;
+    dev.synchronize();
+    let got_raw = as_rocm(scores.as_ref()).unwrap().copy_to_host().unwrap();
+    let got: Vec<f32> = got_raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let mut worst = 0.0f32;
+    for t in 0..rows {
+        // Host reference: the per-row form of indexer_block_scores.
+        let want: Vec<f32> = (0..n_cells)
+            .map(|b| {
+                let mut acc = 0.0f32;
+                for h in 0..n_h {
+                    let mut dot = 0.0f32;
+                    for d in 0..dim {
+                        dot += q[t * n_h * dim + h * dim + d] * keys[b * dim + d];
+                    }
+                    acc += dot.max(0.0);
+                }
+                acc
+            })
+            .collect();
+        for b in 0..n_cells {
+            let g = got[t * n_cells + b];
+            if b >= limit[t] {
+                assert_eq!(g, 0.0, "row {t} block {b} is past the limit but was scored");
+                continue;
+            }
+            let d = (g - want[b]).abs() / want[b].abs().max(1e-3);
+            worst = worst.max(d);
+        }
+    }
+    eprintln!("[qsa-idx-rows] rows={rows} cells={n_cells} worst rel diff vs host = {worst:.3e}");
+    assert!(worst < 1e-4, "batched index scores diverge from the host reference: {worst:.3e}");
+    Ok(())
+}
