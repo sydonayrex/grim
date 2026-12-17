@@ -19328,6 +19328,19 @@ impl crate::inkling2_loop::Inkling2Loop {
             }
             self.inkling2_forward_capture_step_n(&mut g, tokens, true)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            // M0 phase markers (GRIM_VRAM_PHASES=1): free VRAM at each graph
+            // phase, so a peak can be attributed without sampling.
+            let vram_phase = |tag: &str| {
+                if std::env::var("GRIM_VRAM_PHASES").as_deref() == Ok("1") {
+                    let (f0, _q0, t0) = grim_backend_rocm::vram_info_detailed(0);
+                    let (f1, _q1, t1) = grim_backend_rocm::vram_info_detailed(1);
+                    eprintln!(
+                        "[vram-phase] {tag}: free gpu0 {} MiB / {} MiB, gpu1 {} MiB / {} MiB",
+                        f0 / (1 << 20), t0 / (1 << 20), f1 / (1 << 20), t1 / (1 << 20)
+                    );
+                }
+            };
+            vram_phase("warmups done");
             if let Err(e) = g.begin_capture() {
                 let _ = g.abort_capture();
                 return Err(grim_core::error::Error::Backend(format!(
@@ -19349,6 +19362,7 @@ impl crate::inkling2_loop::Inkling2Loop {
                 )));
             }
             g.buffers.current_pos = pos;
+            vram_phase("captured");
             *graph_slot = Some(Box::new(g));
         }
         let g = graph_slot
