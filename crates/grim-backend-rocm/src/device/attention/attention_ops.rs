@@ -2746,6 +2746,54 @@ impl RocmDevice {
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
+    /// K6V4 attention (6-bit K, 28 B/32, + Q4_1 V, 20 B/32). Eager decode only
+    /// for now - the graph split-K pair is a later stage, so
+    /// `KvArenaFormat::graph_kernel_pair()` stays false for it.
+    pub fn qkv_attention_k6v4(
+        &self,
+        q: &dyn BackendStorage,
+        k_arena: &dyn BackendStorage,
+        v_arena: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let q_s = as_rocm(q)?;
+        let k_s = as_rocm(k_arena)?;
+        let v_s = as_rocm(v_arena)?;
+        let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("k6v4: q ptr".into()))?;
+        let mut kptr = k_s.device_ptr.ok_or_else(|| Error::Backend("k6v4: k ptr".into()))?;
+        let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("k6v4: v ptr".into()))?;
+        let dims = out_shape.dims();
+        let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
+        let storage = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads * head_dim]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("k6v4: out ptr".into()))?;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut ksl = kv_seq_len as i32;
+        let mut co = cache_offset as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        let stream = self.launch_compute_kernel(
+            "grim_qkv_attention_k6v4_decode_v2",
+            crate::HipDim3::new(num_heads as u32, seq_len as u32, 1),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut optr),
+                arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co), arg(&mut isd),
+            ],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
     /// Copy `n_rows` f32 `[n_rows, kv_stride]` into an f16 (`U8` byte-backed or `F16`) device KV arena at `dst_row_off`.
     pub fn kv_copy_f32_to_f16_rows(
         &self,

@@ -4231,6 +4231,11 @@ impl Qwen35Block {
                 | Some(grim_backend_rocm::KV_ARENA_BITS_K8V4) => {
                     buffers.max_ctx * nkv * (hd / 32) * 36
                 }
+                // K6V4: K is 28 B per 32 values (the wider side, matching
+                // `kv_arena_head_extent`).
+                Some(grim_backend_rocm::KV_ARENA_BITS_K6V4) => {
+                    buffers.max_ctx * nkv * (hd / 32) * 28
+                }
                 _ => buffers.max_ctx * kv_stride,
             };
             let max_ctx = buffers.max_ctx;
@@ -4277,6 +4282,7 @@ impl Qwen35Block {
             let arena_whitecrow = packed_bits == Some(grim_backend_rocm::KV_ARENA_BITS_WHITECROW);
             let arena_q81 = packed_bits == Some(grim_backend_rocm::KV_ARENA_BITS_Q8_1);
             let arena_k8v4 = packed_bits == Some(grim_backend_rocm::KV_ARENA_BITS_K8V4);
+            let arena_k6v4 = packed_bits == Some(grim_backend_rocm::KV_ARENA_BITS_K6V4);
             // The i4 kernels' per-row and per-head code terms are PACKED BYTES
             // (`kv_stride/2`, `head_dim/2`), so the slot stride they receive
             // must be the arena's BYTE extent. `arena_slot_stride` is ALREADY
@@ -4443,9 +4449,39 @@ impl Qwen35Block {
                         })?;
                     }
                 }
-            } else if arena_k8v4 {
-                grim_backend_rocm::launch_kv_append_q81(
+            } else if arena_k6v4 {
+                // K6V4 (2026-12-16): 6-bit K append + Q4_1 V append.
+                grim_backend_rocm::launch_kv_append_k6(
                     dev,
+                    &buffers.k_buf[layer_idx],
+                    &buffers.layer_totals[layer_idx],
+                    &buffers.k_arena[layer_idx],
+                    kv_stride,
+                    nkv,
+                    hd,
+                    steps,
+                    eff_batch,
+                    arena_slot_stride,
+                    buffers.kv_ring,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("kv_append_k6 k: {e}")))?;
+                let v_slot_stride = buffers.max_ctx * nkv * (hd / 32) * 20;
+                grim_backend_rocm::launch_kv_append_q41(
+                    dev,
+                    &buffers.v_buf[layer_idx],
+                    &buffers.layer_totals[layer_idx],
+                    &buffers.v_arena[layer_idx],
+                    kv_stride,
+                    nkv,
+                    hd,
+                    steps,
+                    eff_batch,
+                    v_slot_stride,
+                    buffers.kv_ring,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("kv_append_q41 v: {e}")))?;
+            } else if arena_k8v4 {
+                grim_backend_rocm::launch_kv_append_q81(                    dev,
                     &buffers.k_buf[layer_idx],
                     &buffers.layer_totals[layer_idx],
                     &buffers.k_arena[layer_idx],
@@ -4699,6 +4735,26 @@ impl Qwen35Block {
                         ))
                     })?;
                 }
+            } else if arena_k6v4 {
+                grim_backend_rocm::launch_qkv_attention_dev_batch_k6v4(
+                    dev,
+                    &buffers.q_head_buf[layer_idx],
+                    &buffers.k_arena[layer_idx],
+                    &buffers.v_arena[layer_idx],
+                    &buffers.attn_out_buf[layer_idx],
+                    &buffers.attn_max_buf[layer_idx],
+                    &buffers.attn_sum_buf[layer_idx],
+                    &buffers.layer_totals[layer_idx],
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    steps as u32,
+                    steps as u32,
+                    1.0 / (hd as f32).sqrt(),
+                )
+                .map_err(|e| {
+                    grim_core::error::Error::Backend(format!("qkv_attention_dev_k6v4: {e}"))
+                })?;
             } else if arena_k8v4 {
                 grim_backend_rocm::launch_qkv_attention_dev_batch_k8v4(
                     dev,
@@ -7566,8 +7622,13 @@ impl Qwen35 {
         else {
             return (out, 0);
         };
-        let k_row_bytes = self.cfg.num_kv_heads * (self.cfg.head_dim / 32) * 36;
-        let v_row_bytes = if fmt == grim_backend_rocm::KvArenaFormat::K8V4 {
+        let k_row_bytes = self.cfg.num_kv_heads
+            * (self.cfg.head_dim / 32)
+            * if fmt == grim_backend_rocm::KvArenaFormat::K6V4 { 28 } else { 36 };
+        let v_row_bytes = if matches!(
+            fmt,
+            grim_backend_rocm::KvArenaFormat::K8V4 | grim_backend_rocm::KvArenaFormat::K6V4
+        ) {
             self.cfg.num_kv_heads * (self.cfg.head_dim / 32) * 20
         } else {
             k_row_bytes
@@ -8170,8 +8231,18 @@ impl Qwen35 {
             }
             QWEN35_PENDING_ADOPTED_KV.with(|cell| *cell.borrow_mut() = None);
             let mut g = g_res?;
-            let k_row_bytes = self.cfg.num_kv_heads * (self.cfg.head_dim / 32) * 36;
-            let v_row_bytes = if g.buffers.kv_arena_bits == Some(grim_backend_rocm::KV_ARENA_BITS_K8V4) {
+            let k_row_bytes = self.cfg.num_kv_heads
+                * (self.cfg.head_dim / 32)
+                * if g.buffers.kv_arena_bits == Some(grim_backend_rocm::KV_ARENA_BITS_K6V4) {
+                    28
+                } else {
+                    36
+                };
+            let v_row_bytes = if matches!(
+                g.buffers.kv_arena_bits,
+                Some(grim_backend_rocm::KV_ARENA_BITS_K8V4)
+                    | Some(grim_backend_rocm::KV_ARENA_BITS_K6V4)
+            ) {
                 self.cfg.num_kv_heads * (self.cfg.head_dim / 32) * 20
             } else {
                 k_row_bytes
@@ -9032,6 +9103,9 @@ impl DecodeGraphModel for Qwen35 {
                 grim_backend_rocm::KvArenaFormat::K8V4 => {
                     Some(grim_backend_rocm::KV_ARENA_BITS_K8V4)
                 }
+                grim_backend_rocm::KvArenaFormat::K6V4 => {
+                    Some(grim_backend_rocm::KV_ARENA_BITS_K6V4)
+                }
                 _ => None,
             };
             if kv_dt.arith != grim_tensor::ArithType::F32 {
@@ -9049,6 +9123,8 @@ impl DecodeGraphModel for Qwen35 {
                     grim_backend_rocm::KvArenaFormat::WhiteCrow => 67.0 / 128.0,
                     grim_backend_rocm::KvArenaFormat::Q8_1
                     | grim_backend_rocm::KvArenaFormat::K8V4 => 36.0 / 32.0,
+                    // K6V4 allocates the K-side extent: 28 B per 32 values.
+                    grim_backend_rocm::KvArenaFormat::K6V4 => 28.0 / 32.0,
                     _ => 1.0,
                 };
                 let mut pending_adopted =

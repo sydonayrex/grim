@@ -101,6 +101,11 @@ pub fn capture_fp8_pad_scratch() -> Option<&'static RocmStorage> {
 pub const KV_ARENA_BITS_WHITECROW: u32 = 67;
 pub const KV_ARENA_BITS_Q8_1: u32 = 36;
 pub const KV_ARENA_BITS_K8V4: u32 = 84;
+/// `DecodeGraphBuffers::kv_arena_bits` marker for the K6V4 arena: 28 B of
+/// 6-bit K plus 20 B of Q4_1 V per 32 values = 48. Distinct from every other
+/// marker (36, 67, 84) and not a code width, so no consumer can mistake it for
+/// a plain bit count.
+pub const KV_ARENA_BITS_K6V4: u32 = 48;
 
 /// Slots per layer in `DecodeGraphBuffers::m2_dump` (M=2 bisect copies).
 /// Order is fixed by the writer in `decode_graph.rs` (forward_graph_...):
@@ -2658,6 +2663,7 @@ impl DecodeGraphBuffers {
                 && self.kv_arena_bits != Some(KV_ARENA_BITS_WHITECROW)
                 && self.kv_arena_bits != Some(KV_ARENA_BITS_Q8_1)
                 && self.kv_arena_bits != Some(KV_ARENA_BITS_K8V4)
+                && self.kv_arena_bits != Some(KV_ARENA_BITS_K6V4)
             {
                 if src.src_elem_bytes != 1 {
                     return Err(Error::Backend(format!(
