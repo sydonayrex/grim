@@ -1899,6 +1899,17 @@ impl Qwen35Block {
                             &device,
                         )?
                     }
+                    // K6V4 (2026-12-16): no host-query arm yet. Fail closed -
+                    // the `_` arm below would hand the byte arena to the f32
+                    // reader and silently reinterpret 6-bit codes as floats.
+                    _ if format == grim_backend_rocm::KvArenaFormat::K6V4 => {
+                        return Err(grim_tensor::Error::Unimplemented(
+                            "K6V4 arena: host-query attention is not implemented; \
+                             keep the query on the device"
+                                .into(),
+                        )
+                        .into());
+                    }
                     _ => {
                         if seq_len == 1 && std::env::var_os("GRIM_I8_PROBE_DIR").is_some() {
                             eprintln!("[i8-probe] layer {} F32-FALLBACK arm (sidecar missing or format mismatch!) total_kv={}", self.layer_idx, total_kv);
@@ -8498,6 +8509,19 @@ fn attention_layer_d2d(
                 &device,
             )?
         }
+        _ if format == grim_backend_rocm::KvArenaFormat::K6V4 => {
+            crate::shared_attention::fused_or_scalar_attention_k6v4_arena_device(
+                q_rope.storage().as_ref(),
+                k_arena.as_ref(),
+                v_arena.as_ref(),
+                total_kv,
+                blk.num_heads,
+                blk.num_kv_heads,
+                blk.head_dim,
+                seq_len,
+                &device,
+            )?
+        }
         _ if format == grim_backend_rocm::KvArenaFormat::Q8_1 => {
             crate::shared_attention::fused_or_scalar_attention_q81_arena_device(
                 q_rope.storage().as_ref(),
@@ -9806,6 +9830,7 @@ pub(crate) fn kv_arena_dtype_for(format: grim_backend_rocm::KvArenaFormat) -> DT
         | F::WhiteCrow
         | F::Q8_1
         | F::K8V4
+        | F::K6V4
         | F::Kv4
         | F::Kv5
         | F::Kv6
@@ -9844,6 +9869,9 @@ pub(crate) fn kv_arena_head_extent(
     match format {
         F::F32 | F::F16 | F::Int8 => head_dim,
         F::Q8_1 | F::K8V4 => (head_dim.div_ceil(32)) * 36,
+        // K6V4: K is 28 B per 32 values, V is 20 B per 32; one arena shape
+        // serves both sides, so take the wider (K) extent.
+        F::K6V4 => (head_dim.div_ceil(32)) * 28,
         F::Int4 => head_dim / 2,
         F::Int2V4 => head_dim / 2,
         // WhiteCrow: one 67-byte block per 128 values of the head vector, so a
@@ -9902,6 +9930,8 @@ pub(crate) fn kv_arena_bytes_per_kv_elem(format: grim_backend_rocm::KvArenaForma
         F::Int8 => 1.0,
         F::Q8_1 => 36.0 / 32.0,
         F::K8V4 => (36.0 + 20.0) / 64.0,
+        // K6V4: 6-bit K (28 B/32) + Q4_1 V (20 B/32).
+        F::K6V4 => (28.0 + 20.0) / 64.0,
         // Key 0.25, value 0.5; the reservation takes the wider side.
         F::Int4 | F::Int2V4 => 0.5,
         // WhiteCrow: the amortized width of its interleaved blocks — 67 bytes
@@ -9931,6 +9961,7 @@ pub(crate) fn kv_arena_row_scale_bytes(
         | F::WhiteCrow
         | F::Q8_1
         | F::K8V4
+        | F::K6V4
         | F::Kv4
         | F::Kv5
         | F::Kv6
@@ -10098,6 +10129,39 @@ fn arena_append_kv_rows<'a>(
         let k_row_bytes = nkv * num_blocks * 36;
         let v_row_bytes = nkv * num_blocks * 20;
         grim_backend_rocm::launch_kv_quantize_rows_q81(
+            rocm.as_ref(),
+            k_src,
+            src_elem_off,
+            k_dst,
+            row_off * k_row_bytes,
+            n_tok_rows,
+            stride,
+            nkv,
+            head_dim,
+        )
+        .map(|_| ())?;
+        grim_backend_rocm::launch_kv_quantize_rows_q41(
+            rocm.as_ref(),
+            v_src,
+            src_elem_off,
+            v_dst,
+            row_off * v_row_bytes,
+            n_tok_rows,
+            stride,
+            nkv,
+            head_dim,
+        )
+        .map(|_| ())?;
+        return Ok(());
+    }
+    if matches!(format, F::K6V4) {
+        // K6V4 (2026-12-16): 6-bit K (28 B/32) + Q4_1 V (20 B/32).
+        let ordinal = k_dst.device_ordinal() as usize;
+        let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+        let num_blocks = head_dim / 32;
+        let k_row_bytes = nkv * num_blocks * 28;
+        let v_row_bytes = nkv * num_blocks * 20;
+        grim_backend_rocm::launch_kv_quantize_rows_k6(
             rocm.as_ref(),
             k_src,
             src_elem_off,

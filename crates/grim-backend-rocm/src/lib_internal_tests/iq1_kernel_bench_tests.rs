@@ -1624,3 +1624,344 @@ fn q6k_bounded_pipeline_bench() {
         dev.launch_q6k_rerank_candidates_for_ab(q81, w, ct, cv, m, n, k, nc).expect("rerank");
     });
 }
+
+/// K6V4 pack round-trip (B4 checkpoint): `grim_kv_quantize_rows_k6` writes
+/// [d f16][pad][24 B of 32 x 6-bit codes]. One element is 32*d so the block
+/// scale is exactly d; every other element is c*d with |c| <= 31, so the codes
+/// must recover them EXACTLY (the packing is checked at bit level, not just
+/// approximately).
+#[test]
+fn k6_pack_roundtrip() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (rows, nkv, hd) = (2usize, 1usize, 64usize);
+    let k = nkv * hd;
+    let nb = hd / 32;
+    let row_bytes = nkv * nb * 28;
+    // Per block: d = 2^-5; element 0 = 31*d, element 1 = -32*d (amax = 32*d -> d_kernel = d),
+    // the rest c*d for c cycling in [-31, 31].
+    let d_exact = 1.0f32 / 32.0;
+    let mut act = vec![0.0f32; rows * k];
+    for r in 0..rows {
+        for i in 0..k {
+            let e = i % 32;
+            let c: i32 = match e {
+                0 => 31,
+                1 => -32,
+                _ => ((e as i32 * 7 + r as i32) % 63) - 31,
+            };
+            act[r * k + i] = c as f32 * d_exact;
+        }
+    }
+    let a_box = dev.from_cpu(&act, &Shape::new(vec![rows, k]), DType::F32).expect("act");
+    let a = as_rocm(a_box.as_ref());
+    let dst_box = MemoryOps::alloc_storage(
+        &dev,
+        &Shape::new(vec![rows * row_bytes]),
+        DType { arith: ArithType::U8, storage: Storage::Native },
+    )
+    .expect("dst alloc");
+    let dst = as_rocm(dst_box.as_ref());
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_k6(
+        &dev, a, 0, dst, 0, rows, k, nkv, hd,
+    )
+    .expect("k6 pack");
+    dev.synchronize();
+    let bytes: Vec<u8> = dst.copy_to_host().expect("readback");
+    let mut worst = 0.0f32;
+    for r in 0..rows {
+        for kh in 0..nkv {
+            for b in 0..nb {
+                let off = (r * row_bytes) + (kh * nb + b) * 28;
+                // Header: d = 2^-5 as f16 = 0x2800 (little-endian 00 28), pad 0.
+                assert_eq!(
+                    [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]],
+                    [0x00, 0x28, 0x00, 0x00],
+                    "K6 block header at {off}"
+                );
+                let codes_bytes = &bytes[off + 4..off + 28];
+                for i in 0..32 {
+                    let bit = 6 * i;
+                    let byte_i = bit / 8;
+                    let shift = bit % 8;
+                    let mut raw = (codes_bytes[byte_i] as u32) >> shift;
+                    if shift > 2 && byte_i + 1 < 24 {
+                        raw |= (codes_bytes[byte_i + 1] as u32) << (8 - shift);
+                    }
+                    let c6 = (raw & 0x3F) as i32;
+                    let c = if c6 >= 32 { c6 - 64 } else { c6 };
+                    let got = c as f32 * d_exact;
+                    worst = worst.max((got - act[r * k + kh * hd + b * 32 + i]).abs());
+                }
+            }
+        }
+    }
+    eprintln!("[iq1-bench] k6_roundtrip: worst |dequant - exact| = {worst:.3e} (must be 0)");
+    assert_eq!(worst, 0.0, "6-bit pack/unpack is not exact for in-range codes");
+}
+
+/// K6V4 eager attention parity (B4): grim_qkv_attention_k6v4_decode_v2 against
+/// a host reference built by dequantizing the same K6 K arena and Q4_1 V arena
+/// and running f32 softmax attention. One odd kv length to exercise tails.
+#[test]
+fn k6v4_attention_parity() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (nkv, nh, hd, kv) = (2usize, 4usize, 128usize, 37usize);
+    let stride = nkv * hd;
+    let nb = hd / 32;
+    let k_row_bytes = nkv * nb * 28;
+    let v_row_bytes = nkv * nb * 20;
+    let ksrc: Vec<f32> = (0..kv * stride).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
+    let vsrc: Vec<f32> = (0..kv * stride).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+    let k_src_box = dev.from_cpu(&ksrc, &Shape::new(vec![kv, stride]), DType::F32).unwrap();
+    let v_src_box = dev.from_cpu(&vsrc, &Shape::new(vec![kv, stride]), DType::F32).unwrap();
+    let k_src = as_rocm(k_src_box.as_ref());
+    let v_src = as_rocm(v_src_box.as_ref());
+    let alloc_u8 = |bytes: usize| {
+        MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![bytes]),
+            DType { arith: ArithType::U8, storage: Storage::Native },
+        )
+        .expect("arena alloc")
+    };
+    let k_box = alloc_u8(kv * k_row_bytes);
+    let v_box = alloc_u8(kv * v_row_bytes);
+    let k_arena = as_rocm(k_box.as_ref());
+    let v_arena = as_rocm(v_box.as_ref());
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_k6(
+        &dev, k_src, 0, k_arena, 0, kv, stride, nkv, hd,
+    )
+    .expect("k6 pack");
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_q41(
+        &dev, v_src, 0, v_arena, 0, kv, stride, nkv, hd,
+    )
+    .expect("q41 pack");
+    let q: Vec<f32> = (0..nh * hd).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
+    let q_box = dev.from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32).unwrap();
+    let q_st = q_box.as_ref();
+    let out_shape = Shape::new(vec![1, nh, hd]);
+    let (out_box, _h) = dev
+        .qkv_attention_k6v4(q_st, k_arena, v_arena, nkv, kv, (kv - 1) as u32, &out_shape)
+        .expect("k6v4 attention");
+    dev.synchronize();
+    let got = out_box.to_cpu_vec_f32().expect("out readback");
+    // Host reference from the same arenas.
+    let kb = k_arena.copy_to_host().expect("k bytes");
+    let vb = v_arena.copy_to_host().expect("v bytes");
+    let kf = |t: usize, kh: usize, dd: usize| -> f32 {
+        let blk = dd / 32;
+        let lane = dd % 32;
+        let off = t * k_row_bytes + kh * nb * 28 + blk * 28;
+        let d = {
+            let h = u16::from_le_bytes([kb[off], kb[off + 1]]);
+            let e = ((h >> 10) & 0x1F) as i32;
+            let man = (h & 0x3FF) as u32;
+            f32::from_bits((((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13))
+        };
+        let bit = 6 * lane;
+        let bi = bit / 8;
+        let sh = bit % 8;
+        let mut raw = (kb[off + 4 + bi] as u32) >> sh;
+        if sh > 2 {
+            raw |= (kb[off + 5 + bi] as u32) << (8 - sh);
+        }
+        let c6 = (raw & 0x3F) as i32;
+        let c = if c6 >= 32 { c6 - 64 } else { c6 };
+        c as f32 * d
+    };
+    let vf = |t: usize, kh: usize, dd: usize| -> f32 {
+        let blk = dd / 32;
+        let lane = dd % 32;
+        let off = t * v_row_bytes + kh * nb * 20 + blk * 20;
+        let d = {
+            let h = u16::from_le_bytes([vb[off], vb[off + 1]]);
+            let e = ((h >> 10) & 0x1F) as i32;
+            let man = (h & 0x3FF) as u32;
+            f32::from_bits((((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13))
+        };
+        let m = {
+            let h = u16::from_le_bytes([vb[off + 2], vb[off + 3]]);
+            let e = ((h >> 10) & 0x1F) as i32;
+            let man = (h & 0x3FF) as u32;
+            f32::from_bits((((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13))
+        };
+        let byte = vb[off + 4 + (lane & 15)];
+        let nib = if lane < 16 { byte & 0xF } else { byte >> 4 };
+        d * nib as f32 + m
+    };
+    let inv_sqrt = 1.0f32 / (hd as f32).sqrt();
+    let mut worst = 0.0f32;
+    let mut scale = 1e-30f32;
+    for h in 0..nh {
+        let kvh = h / (nh / nkv);
+        let mut sc = vec![0.0f32; kv];
+        for t in 0..kv {
+            let mut dot = 0.0f32;
+            for dd in 0..hd {
+                dot += q[h * hd + dd] * kf(t, kvh, dd);
+            }
+            sc[t] = dot * inv_sqrt;
+        }
+        let mx = sc.iter().cloned().fold(-1e30f32, f32::max);
+        let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+        let sum: f32 = ex.iter().sum();
+        for dd in 0..hd {
+            let mut acc = 0.0f32;
+            for t in 0..kv {
+                acc += ex[t] / sum * vf(t, kvh, dd);
+            }
+            worst = worst.max((acc - got[h * hd + dd]).abs());
+            scale = scale.max(acc.abs());
+        }
+    }
+    eprintln!("[iq1-bench] k6v4_attention parity: maxabs {worst:.3e} maxrel {:.3e}", worst / scale);
+    assert!(worst / scale < 5e-3, "K6V4 eager attention diverges from the host reference: {}", worst / scale);
+}
+
+/// K6V4 vs K8V4 eager attention speed at 16k context (B4 speed gate: K6V4
+/// must be >= 1.0x K8V4 - it reads 14% fewer K bytes per element). Single
+/// query at the end of the cache, hd 256, 32 heads / 8 KV heads.
+#[test]
+fn k6v4_vs_k8v4_speed_16k() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (nh, nkv, hd, kv) = (32usize, 8usize, 256usize, 16384usize);
+    let d_one = [0x00u8, 0x3Cu8]; // f16 1.0
+    let k8_head = (hd / 32) * 36;
+    let k6_head = (hd / 32) * 28;
+    let v_head = (hd / 32) * 20;
+    let fill = |head_bytes: usize, skip: usize, seed: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(kv * nkv * head_bytes);
+        for blk in 0..kv * nkv {
+            let mut b = vec![0u8; head_bytes];
+            b[0] = d_one[0];
+            b[1] = d_one[1];
+            if head_bytes % 20 == 0 && skip == 2 {
+                b[2] = d_one[0];
+                b[3] = d_one[1];
+            }
+            for i in skip..head_bytes {
+                b[i] = ((blk * seed + i * 7) & 0x0F) as u8;
+            }
+            out.extend_from_slice(&b);
+        }
+        out
+    };
+    let up = |bytes: &[u8]| {
+        MemoryOps::from_cpu_bytes(
+            &dev,
+            bytes,
+            &Shape::new(vec![bytes.len()]),
+            DType { arith: ArithType::U8, storage: Storage::Native },
+        )
+        .expect("upload")
+    };
+    let k8_box = up(&fill(k8_head, 4, 37));
+    let k6_box = up(&fill(k6_head, 4, 37));
+    let v_box = up(&fill(v_head, 2, 53));
+    let k8 = as_rocm(k8_box.as_ref());
+    let k6 = as_rocm(k6_box.as_ref());
+    let va = as_rocm(v_box.as_ref());
+    let q: Vec<f32> = (0..nh * hd).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
+    let q_box = dev.from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32).expect("q");
+    let q_st = q_box.as_ref();
+    let out_shape = Shape::new(vec![1, nh, hd]);
+    let total_bytes = kv * nkv * (k8_head + v_head);
+    time_cell(&dev, "k8v4_16k", 1, nh, hd, total_bytes, || {
+        let _ = dev
+            .qkv_attention_k8v4(q_st, k8, va, nkv, kv, (kv - 1) as u32, &out_shape)
+            .expect("k8v4");
+    });
+    time_cell(&dev, "k6v4_16k", 1, nh, hd, total_bytes, || {
+        let _ = dev
+            .qkv_attention_k6v4(q_st, k6, va, nkv, kv, (kv - 1) as u32, &out_shape)
+            .expect("k6v4");
+    });
+}
+
+/// Quality gate (B4): K6V4 and K8V4 attention against the f32 ground truth
+/// (attention on the ORIGINAL f32 K/V, before any arena quantization).
+/// Reports cosine and max abs error for each, plus K6V4 vs K8V4.
+#[test]
+fn k6v4_vs_k8v4_quality() {
+    let Some(dev) = dev_or_skip() else { return };
+    let _lock = crate::device::util::gpu_test_lock();
+    let (nkv, nh, hd, kv) = (2usize, 4usize, 128usize, 37usize);
+    let stride = nkv * hd;
+    let nb = hd / 32;
+    let ksrc: Vec<f32> = (0..kv * stride).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
+    let vsrc: Vec<f32> = (0..kv * stride).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+    let up_f32 = |v: &[f32], shape: Vec<usize>| {
+        dev.from_cpu(v, &Shape::new(shape), DType::F32).expect("upload")
+    };
+    let k_src_box = up_f32(&ksrc, vec![kv, stride]);
+    let v_src_box = up_f32(&vsrc, vec![kv, stride]);
+    let k_src = as_rocm(k_src_box.as_ref());
+    let v_src = as_rocm(v_src_box.as_ref());
+    let alloc_u8 = |bytes: usize| {
+        MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![bytes]),
+            DType { arith: ArithType::U8, storage: Storage::Native },
+        )
+        .expect("arena alloc")
+    };
+    let k6_box = alloc_u8(kv * nkv * nb * 28);
+    let k8_box = alloc_u8(kv * nkv * nb * 36);
+    let v_box = alloc_u8(kv * nkv * nb * 20);
+    let k6 = as_rocm(k6_box.as_ref());
+    let k8 = as_rocm(k8_box.as_ref());
+    let va = as_rocm(v_box.as_ref());
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_k6(&dev, k_src, 0, k6, 0, kv, stride, nkv, hd).expect("k6");
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_q81(&dev, k_src, 0, k8, 0, kv, stride, nkv, hd).expect("k8");
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_q41(&dev, v_src, 0, va, 0, kv, stride, nkv, hd).expect("v4");
+    let q: Vec<f32> = (0..nh * hd).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
+    let q_box = dev.from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32).expect("q");
+    let q_st = q_box.as_ref();
+    let out_shape = Shape::new(vec![1, nh, hd]);
+    let (o6, _) = dev.qkv_attention_k6v4(q_st, k6, va, nkv, kv, (kv - 1) as u32, &out_shape).expect("k6v4");
+    let (o8, _) = dev.qkv_attention_k8v4(q_st, k8, va, nkv, kv, (kv - 1) as u32, &out_shape).expect("k8v4");
+    dev.synchronize();
+    let g6 = o6.to_cpu_vec_f32().expect("k6 out");
+    let g8 = o8.to_cpu_vec_f32().expect("k8 out");
+    // f32 ground truth from the ORIGINAL K/V.
+    let inv_sqrt = 1.0f32 / (hd as f32).sqrt();
+    let mut rf = vec![0.0f32; nh * hd];
+    for h in 0..nh {
+        let kvh = h / (nh / nkv);
+        let mut sc = vec![0.0f32; kv];
+        for t in 0..kv {
+            let mut dot = 0.0f32;
+            for dd in 0..hd {
+                dot += q[h * hd + dd] * ksrc[t * stride + kvh * hd + dd];
+            }
+            sc[t] = dot * inv_sqrt;
+        }
+        let mx = sc.iter().cloned().fold(-1e30f32, f32::max);
+        let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+        let sum: f32 = ex.iter().sum();
+        for dd in 0..hd {
+            let mut acc = 0.0f32;
+            for t in 0..kv {
+                acc += ex[t] / sum * vsrc[t * stride + kvh * hd + dd];
+            }
+            rf[h * hd + dd] = acc;
+        }
+    }
+    let cos = |a: &[f32], b: &[f32]| {
+        let (mut d, mut na, mut nb2) = (0.0f64, 0.0f64, 0.0f64);
+        for (x, y) in a.iter().zip(b.iter()) {
+            d += (*x as f64) * (*y as f64);
+            na += (*x as f64) * (*x as f64);
+            nb2 += (*y as f64) * (*y as f64);
+        }
+        d / (na.sqrt() * nb2.sqrt())
+    };
+    let maxabs = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    eprintln!(
+        "[iq1-bench] quality: k6v4 cos {:.6} maxabs {:.3e} | k8v4 cos {:.6} maxabs {:.3e} | k6 vs k8 cos {:.6}",
+        cos(&g6, &rf), maxabs(&g6, &rf), cos(&g8, &rf), maxabs(&g8, &rf), cos(&g6, &g8)
+    );
+}
