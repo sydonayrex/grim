@@ -11,3 +11,4 @@ pub mod pool;
 pub mod storage;
 pub mod view;
 pub mod vmm_slab;
+pub mod vram_ledger;
