@@ -3242,7 +3242,18 @@ impl Qwen38FlashNextBlock {
                             .ok();
                         }
                         if let Some(arena) = slot.as_mut() {
-                            arena.append(&k_rope, &v, seq_len).is_ok()
+                            match arena.append(&k_rope, &v, seq_len) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    // Silent fallback to host mirrors hides an
+                                    // arena that stopped growing: the QSA
+                                    // selection then outruns it (OOB gather).
+                                    if std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some() {
+                                        eprintln!("[qsa-bounds] dev_kv append failed: {e}");
+                                    }
+                                    false
+                                }
+                            }
                         } else {
                             false
                         }
@@ -3302,6 +3313,23 @@ impl Qwen38FlashNextBlock {
                 } else {
                     match qsa_geom {
                         Some(qcfg) => {
+                        // GRIM_QSA_STAGE_TIMES=1: per-sub-stage host timings of
+                        // the indexer/selection path (it dominates long-context
+                        // decode: 125 ms per layer per step at 10k rows).
+                        let mut t_last = std::time::Instant::now();
+                        macro_rules! qmark {
+                            ($name:expr) => {
+                                if std::env::var_os("GRIM_QSA_STAGE_TIMES").is_some() {
+                                    eprintln!(
+                                        "[qsa-stage] {:28} {:9.3} ms",
+                                        $name,
+                                        t_last.elapsed().as_secs_f64() * 1000.0
+                                    );
+                                }
+                                let _ = &mut t_last;
+                                t_last = std::time::Instant::now();
+                            };
+                        }
                         // Raw indexer keys for the NEW tokens are cached
                         // unpooled and un-normed; pooling, norm and rotation
                         // all happen on the pooled result.
@@ -3313,10 +3341,12 @@ impl Qwen38FlashNextBlock {
                         if !branch_attn.device().is_cpu() {
                             probe::record_d2h(ProbeStage::Qsa, k_new.len() * std::mem::size_of::<f32>());
                         }
+                        qmark!("indexer_k_d2h");
                         let idx_dim = qcfg.idx_dim;
                         // `qsa_keys` is this layer's flat raw-key history.
                         qsa_keys.extend_from_slice(&k_new);
                         let n_kv = qsa_keys.len() / idx_dim.max(1);
+                        qmark!("qsa_keys_extend");
 
                         // QSA block allocation is keyed on (sequence set, index bucket), not on
                         // cell index. Grim's Qwen3.8 session is single-sequence today, so every
@@ -3339,7 +3369,9 @@ impl Qwen38FlashNextBlock {
                                 qcfg.compress_ratio
                             )));
                         }
+                        qmark!("allocate_blocks");
                         let keys = qsa_keys.clone();
+                        qmark!("keys_clone");
                         // Indexer query: project, norm per head, then reuse the
                         // block's rope so the two are on the same frequency
                         // schedule.
@@ -3351,6 +3383,7 @@ impl Qwen38FlashNextBlock {
                         if !branch_attn.device().is_cpu() {
                             probe::record_d2h(ProbeStage::Qsa, q_idx.len() * std::mem::size_of::<f32>());
                         }
+                        qmark!("indexer_q_d2h");
                         let mut q_normed = q_idx.clone();
                         if let Some(w) = indexer_q_norm_host.as_deref() {
                             // Per HEAD, not one scale across all heads:
@@ -3365,8 +3398,10 @@ impl Qwen38FlashNextBlock {
                         // Pool + norm the keys, over the ALLOCATED blocks
                         // rather than cell/r. Upstream pools first, then norms
                         // the pooled rows.
+                        qmark!("q_norm");
                         let mut pooled =
                             layout.pooled(&keys, n_kv, idx_dim, qcfg.compress_ratio)?;
+                        qmark!("pooled");
                         if let Some(w) = indexer_k_norm_host.as_deref() {
                             crate::qwen4exp_qsa::rms_norm_rows(
                                 &mut pooled,
@@ -3417,24 +3452,37 @@ impl Qwen38FlashNextBlock {
                             rotary_dim,
                             cfg.rope_theta,
                         );
+                        qmark!("pooled_norm_rope");
                         // Score, expand and select PER QUERY ROW: HF builds one
                         // mask per token (`build_attention_mask_from_topk`).
+                        // One batched scoring pass for every row (bitwise equal to
+                        // the per-row calls: same per-(row, block) loops and order -
+                        // qwen4exp_qsa::tests::batched_block_scores_are_bitwise_the_per_row_calls).
+                        // Causal limit: row t can only select complete blocks
+                        // `<= (pos[t]+1)/r`, so later blocks are not scored.
+                        let row_block_limit: Vec<usize> = (0..seq_len)
+                            .map(|row| {
+                                let q_pos = positions.get(row).copied().unwrap_or(0) as usize;
+                                ((q_pos + 1) / qcfg.compress_ratio.max(1)).min(layout.n_bid)
+                            })
+                            .collect();
+                        let scores_all = crate::qwen4exp_qsa::indexer_block_scores_limited(
+                            &pooled,
+                            &q_normed,
+                            layout.n_bid,
+                            qcfg.n_idx_h,
+                            idx_dim,
+                            seq_len,
+                            &row_block_limit,
+                        )?;
                         let mut row_masks = Vec::with_capacity(seq_len);
                         for row in 0..seq_len {
                             let q_pos = positions.get(row).copied().unwrap_or(0);
                             let r = qcfg.compress_ratio.max(1);
-                            let row_q = &q_normed
-                                [row * qcfg.n_idx_h * idx_dim..(row + 1) * qcfg.n_idx_h * idx_dim];
-                            let scores = crate::qwen4exp_qsa::indexer_block_scores(
-                                &pooled,
-                                row_q,
-                                layout.n_bid,
-                                qcfg.n_idx_h,
-                                idx_dim,
-                                1,
-                            )?;
+                            let scores = &scores_all
+                                [row * layout.n_bid..(row + 1) * layout.n_bid];
                             let sel = crate::qwen4exp_qsa::select_compression_indices(
-                                &scores,
+                                scores,
                                 &layout.blk_of,
                                 q_pos as usize,
                                 n_kv,
@@ -3446,6 +3494,8 @@ impl Qwen38FlashNextBlock {
                                 crate::qwen4exp_qsa::build_top_k_mask(kv_len, &sel, None)?;
                             row_masks.push((mask, sel));
                         }
+                        qmark!("row_scores_select_mask");
+                        let _ = t_last;
                         Some(row_masks)
                     }
                     None => None,
@@ -3766,14 +3816,24 @@ impl Qwen38FlashNextBlock {
                                 }
                                 if std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some() {
                                     let max_id = table.iter().copied().max().unwrap_or(-1);
-                                    // The staged gather source is the history PLUS
-                                    // this forward's own rows (see stage_rows).
-                                    let kv_rows = kv_k.len() / (*num_kv_heads * *head_dim).max(1)
-                                        + seq_len;
-                                    let keys_rows = qsa_keys.len() / 1; // flat f32 history
+                                    // The gather source is the quantized arena: its
+                                    // row count is `arena.len` (ring-mapped when it
+                                    // exceeds the cap).
+                                    let kv_rows = arena.len;
+                                    let idx_dim = 128usize; // indexer key length
+                                    let keys_rows = qsa_keys.len() / idx_dim;
                                     eprintln!(
-                                        "[qsa-bounds] rows={n_rows} max_sel={max_sel} max_id={max_id} kv_k_rows={kv_rows} qsa_keys_flat={keys_rows} kv_stride={}",
-                                        *num_kv_heads * *head_dim
+                                        "[qsa-bounds] rows={n_rows} max_sel={max_sel} max_id={max_id} arena_len={kv_rows} qsa_keys_rows={keys_rows} cap={}",
+                                        arena.cap
+                                    );
+                                    // Required: every selected cell has a KV row. The
+                                    // reverse direction (keys lagging the arena) is
+                                    // harmless - the selection only indexes keys - and
+                                    // is expected when host code doesn't rerun under
+                                    // graph replay.
+                                    assert!(
+                                        (max_id as usize) < kv_rows.max(1),
+                                        "QSA selection cell {max_id} >= KV arena rows {kv_rows} (qsa_keys {keys_rows})"
                                     );
                                     assert!(
                                         (max_id as usize) < kv_rows.max(1),
@@ -4674,43 +4734,47 @@ impl Qwen38DevKvArena {
         let row_bytes = self.row_dim * std::mem::size_of::<f32>();
         if needed > self.cap {
             let new_cap = needed.next_multiple_of(512).max(512);
-            let shape = Shape::new(vec![new_cap, self.row_dim]);
-            use grim_tensor::CoreTensorOps;
-            let new_k_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
-            let new_v_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
-            if self.len > 0 {
-                let old_bytes = self.len * row_bytes;
-                let old_k = self.k.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
-                    .ok_or_else(|| grim_core::error::Error::Backend("dev_kv old_k not RocmStorage".into()))?;
-                let old_v = self.v.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
-                    .ok_or_else(|| grim_core::error::Error::Backend("dev_kv old_v not RocmStorage".into()))?;
-                let nk = new_k_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
-                    .ok_or_else(|| grim_core::error::Error::Backend("dev_kv new_k not RocmStorage".into()))?;
-                let nv = new_v_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
-                    .ok_or_else(|| grim_core::error::Error::Backend("dev_kv new_v not RocmStorage".into()))?;
-                rocm.launch_memcpy_d2d(nk, old_k, 0, old_bytes)?;
-                rocm.launch_memcpy_d2d(nv, old_v, 0, old_bytes)?;
+            // The f32 mirrors are only read when they ARE the arena (no K8V4):
+            // in K8V4 mode they are [1,1] dummies and `append` returns before
+            // writing them, so growing them is a copy of dead data (and it was
+            // the hipMemcpyDtoDAsync that failed at long context).
+            if self.k_k8.is_none() {
+                let shape = Shape::new(vec![new_cap, self.row_dim]);
+                use grim_tensor::CoreTensorOps;
+                let new_k_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+                let new_v_st = rocm.zeros(&shape, grim_tensor::DType::F32)?;
+                if self.len > 0 {
+                    let old_bytes = self.len * row_bytes;
+                    let old_k = self.k.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                        .ok_or_else(|| grim_core::error::Error::Backend("dev_kv old_k not RocmStorage".into()))?;
+                    let old_v = self.v.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                        .ok_or_else(|| grim_core::error::Error::Backend("dev_kv old_v not RocmStorage".into()))?;
+                    let nk = new_k_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                        .ok_or_else(|| grim_core::error::Error::Backend("dev_kv new_k not RocmStorage".into()))?;
+                    let nv = new_v_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                        .ok_or_else(|| grim_core::error::Error::Backend("dev_kv new_v not RocmStorage".into()))?;
+                    rocm.launch_memcpy_d2d(nk, old_k, 0, old_bytes)?;
+                    rocm.launch_memcpy_d2d(nv, old_v, 0, old_bytes)?;
+                }
+                self.k = Tensor::new(
+                    std::sync::Arc::from(new_k_st),
+                    shape.clone(),
+                    grim_tensor::DType::F32,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    k_new.device().clone(),
+                );
+                self.v = Tensor::new(
+                    std::sync::Arc::from(new_v_st),
+                    shape,
+                    grim_tensor::DType::F32,
+                    grim_tensor::dtype::QuantProvenance::default(),
+                    v_new.device().clone(),
+                );
             }
-            self.k = Tensor::new(
-                std::sync::Arc::from(new_k_st),
-                shape.clone(),
-                grim_tensor::DType::F32,
-                grim_tensor::dtype::QuantProvenance::default(),
-                k_new.device().clone(),
-            );
-            self.v = Tensor::new(
-                std::sync::Arc::from(new_v_st),
-                shape,
-                grim_tensor::DType::F32,
-                grim_tensor::dtype::QuantProvenance::default(),
-                v_new.device().clone(),
-            );
             // The quantized K8/V4 arenas are indexed by this same cap (ring rows
-            // and slot strides at append time). Growing only the f32 mirrors left
-            // them at the initial (clamped) size, so a context past it wrote out
-            // of bounds (HSA memory fault in grim_kv_append_q41). Growth always
-            // happens before the ring wraps (first row index >= cap is in this
-            // append), so the used rows are a straight prefix and copy exactly.
+            // and slot strides at append time). Growth always happens before
+            // the ring wraps (first row index >= cap is in this append), so the
+            // used rows are a straight prefix and copy exactly.
             if let (Some(kk), Some(vv)) = (self.k_k8.as_ref(), self.v_v4.as_ref()) {
                 let nkb = self.num_kv_heads * (self.head_dim / 32);
                 let new_kk = rocm.alloc_u8_uninit(new_cap * nkb * 36)?;
@@ -4975,6 +5039,13 @@ struct Qwen38RecurrentSnapshot {
     ple_conv: Vec<Vec<f32>>,
     ple_conv_dev: Vec<Option<(usize, grim_backend_rocm::RocmStorage)>>,
     ngram_ctx: Vec<u32>,
+    /// Row counts of the host-side KV mirrors at snapshot time. The indexer
+    /// key history (`qsa_keys`) and the f32 K/V mirrors advance with every
+    /// window row but the device KV cursor is rolled back on reject, so they
+    /// must be truncated too or the QSA selection outruns the KV it indexes.
+    qsa_key_lens: Vec<usize>,
+    kv_k_lens: Vec<usize>,
+    kv_v_lens: Vec<usize>,
 }
 
 /// PLE conv state right after the BASE (row 0) of a 2-row MTP verify window,
@@ -5098,6 +5169,9 @@ impl grim_core::session::RecurrentHooks for Qwen38RecurrentHooks {
             ple_conv: s.ple_conv.clone(),
             ple_conv_dev,
             ngram_ctx: s.ngram_ctx.clone(),
+            qsa_key_lens: s.qsa_keys.iter().map(|k| k.len()).collect(),
+            kv_k_lens: s.kv_k.iter().map(|k| k.len()).collect(),
+            kv_v_lens: s.kv_v.iter().map(|k| k.len()).collect(),
         })))
     }
 
@@ -5152,6 +5226,15 @@ impl grim_core::session::RecurrentHooks for Qwen38RecurrentHooks {
                     rocm.launch_memcpy_d2d(p_r, p_copy, 0, p.shape().elem_count() * 4)?;
                 }
             }
+        }
+        for (keys, len) in s.qsa_keys.iter_mut().zip(sn.qsa_key_lens.iter()) {
+            keys.truncate(*len);
+        }
+        for (m, len) in s.kv_k.iter_mut().zip(sn.kv_k_lens.iter()) {
+            m.truncate(*len);
+        }
+        for (m, len) in s.kv_v.iter_mut().zip(sn.kv_v_lens.iter()) {
+            m.truncate(*len);
         }
         s.ple_conv = sn.ple_conv.clone();
         s.ngram_ctx = sn.ngram_ctx.clone();

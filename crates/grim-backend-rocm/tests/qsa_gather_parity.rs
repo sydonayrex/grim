@@ -952,7 +952,7 @@ fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
         v4_t.as_ref(),
         sel_t.as_ref(),
         seln_t.as_ref(),
-        out_new.as_ref(),
+        as_rocm(out_new.as_ref()).unwrap(),
         n_heads,
         n_kv,
         seq,

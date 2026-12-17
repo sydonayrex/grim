@@ -3007,10 +3007,13 @@ dependencies = [
  "grim-backend-cpu",
  "grim-backend-rocm",
  "grim-core",
+ "grim-format",
  "grim-models-transformer",
+ "grim-nn",
  "grim-tensor",
  "rand 0.10.3",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "tracing",
 ]

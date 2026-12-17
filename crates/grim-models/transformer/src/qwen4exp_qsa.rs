@@ -211,6 +211,51 @@ pub fn indexer_block_scores(
     Ok(scores)
 }
 
+/// [`indexer_block_scores`] with a per-row causal limit: blocks `>= limit[t]`
+/// can never be selected for row `t` (`select_compression_indices` cuts at the
+/// complete-block count), so they are not scored. Entries below the limit are
+/// bitwise identical to the unlimited call.
+pub fn indexer_block_scores_limited(
+    pooled_k: &[f32],
+    q: &[f32],
+    n_blocks: usize,
+    n_idx_h: usize,
+    idx_dim: usize,
+    n_tps: usize,
+    limit: &[usize],
+) -> Result<Vec<f32>> {
+    let need_k = n_blocks * idx_dim;
+    if pooled_k.len() < need_k {
+        return Err(Error::Shape(format!(
+            "qsa: pooled keys hold {}, need {need_k}",
+            pooled_k.len()
+        )));
+    }
+    let need_q = n_tps * n_idx_h * idx_dim;
+    if q.len() < need_q {
+        return Err(Error::Shape(format!(
+            "qsa: indexer queries hold {}, need {need_q}",
+            q.len()
+        )));
+    }
+    let mut scores = vec![0.0f32; n_tps * n_blocks];
+    for t in 0..n_tps {
+        let nb = limit.get(t).copied().unwrap_or(n_blocks).min(n_blocks);
+        for b in 0..nb {
+            let krow = &pooled_k[b * idx_dim..(b + 1) * idx_dim];
+            let mut acc = 0.0f32;
+            for h in 0..n_idx_h {
+                let qrow = &q[t * n_idx_h * idx_dim + h * idx_dim
+                    ..t * n_idx_h * idx_dim + (h + 1) * idx_dim];
+                let dot: f32 = qrow.iter().zip(krow.iter()).map(|(a, b)| a * b).sum();
+                acc += dot.max(0.0);
+            }
+            scores[t * n_blocks + b] = acc;
+        }
+    }
+    Ok(scores)
+}
+
 /// Broadcast per-block scores back onto every cell.
 ///
 /// `block_scores` is `[n_tps, n_blocks]`; returns `[n_tps, n_kv]` where each
@@ -315,15 +360,20 @@ pub fn select_compression_indices(
     let block_budget = top_k / r;
     let mut order: Vec<usize> = (0..scores.len().min(complete)).collect();
     order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
-    let mut sel: Vec<usize> = Vec::new();
+    // One pass over the cells against a block keep-set, not a full scan of
+    // `blk_of` per selected block: the old shape was
+    // O(block_budget * n_kv) per row (at prefill: 512 blocks x 10k+ cells x
+    // thousands of rows), which dominated long-context time.
+    let mut keep = vec![false; order.len().min(complete)];
     for &b in order.iter().take(block_budget) {
-        if !scores[b].is_finite() {
-            continue;
+        if scores[b].is_finite() {
+            keep[b] = true;
         }
-        for (cell, &blk) in blk_of.iter().enumerate() {
-            if blk == b as i32 {
-                sel.push(cell);
-            }
+    }
+    let mut sel: Vec<usize> = Vec::new();
+    for (cell, &blk) in blk_of.iter().enumerate() {
+        if blk >= 0 && (blk as usize) < keep.len() && keep[blk as usize] {
+            sel.push(cell);
         }
     }
     for cell in complete * r..=q_pos {
@@ -929,6 +979,127 @@ mod tests {
         let q = vec![1.0];
         let sel = qsa_select_cells(&c, &k, &q, 10, 1).expect("select");
         assert_eq!(sel.len(), 10, "all 10 cells fit in the budget");
+    }
+
+    /// The pre-fix shape, kept as the oracle: for each selected block, scan
+    /// every cell. Answers must match the single-pass implementation exactly.
+    fn select_naive(
+        scores: &[f32],
+        blk_of: &[i32],
+        q_pos: usize,
+        n_kv: usize,
+        kv_len: usize,
+        r: usize,
+        top_k: usize,
+    ) -> Vec<usize> {
+        let r = r.max(1);
+        let complete = (q_pos + 1) / r;
+        let block_budget = top_k / r;
+        let mut order: Vec<usize> = (0..scores.len().min(complete)).collect();
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+        let mut sel: Vec<usize> = Vec::new();
+        for &b in order.iter().take(block_budget) {
+            if !scores[b].is_finite() {
+                continue;
+            }
+            for (cell, &blk) in blk_of.iter().enumerate() {
+                if blk == b as i32 {
+                    sel.push(cell);
+                }
+            }
+        }
+        for cell in complete * r..=q_pos {
+            if cell < n_kv {
+                sel.push(cell);
+            }
+        }
+        sel.sort_unstable();
+        sel.dedup();
+        sel.into_iter().filter(|c| *c < kv_len).collect()
+    }
+
+    #[test]
+    fn limited_block_scores_match_the_unlimited_prefix() {
+        let (n_bid, n_h, dim, rows) = (41usize, 4usize, 128usize, 6usize);
+        let mut seed = 0x11A17u64;
+        let mut rnd = |n: usize| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 33) as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0) * n as f32
+        };
+        let pooled: Vec<f32> = (0..n_bid * dim).map(|_| rnd(1)).collect();
+        let q: Vec<f32> = (0..rows * n_h * dim).map(|_| rnd(1)).collect();
+        let limit: Vec<usize> = (0..rows).map(|t| (t * 7) % (n_bid + 1)).collect();
+        let all = indexer_block_scores(&pooled, &q, n_bid, n_h, dim, rows).unwrap();
+        let lim = indexer_block_scores_limited(&pooled, &q, n_bid, n_h, dim, rows, &limit).unwrap();
+        for t in 0..rows {
+            let nb = limit[t].min(n_bid);
+            assert_eq!(
+                &lim[t * n_bid..t * n_bid + nb],
+                &all[t * n_bid..t * n_bid + nb],
+                "row {t}: limited prefix differs (limit {nb})"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_block_scores_are_bitwise_the_per_row_calls() {
+        let (n_bid, n_h, dim) = (37usize, 4usize, 128usize);
+        let mut seed = 0x5C0A5u64;
+        let mut rnd = |n: usize| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 33) as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0) * n as f32
+        };
+        let pooled: Vec<f32> = (0..n_bid * dim).map(|_| rnd(1)).collect();
+        let q: Vec<f32> = (0..5 * n_h * dim).map(|_| rnd(1)).collect();
+        let all = indexer_block_scores(&pooled, &q, n_bid, n_h, dim, 5).unwrap();
+        for t in 0..5 {
+            let one = indexer_block_scores(
+                &pooled,
+                &q[t * n_h * dim..(t + 1) * n_h * dim],
+                n_bid,
+                n_h,
+                dim,
+                1,
+            )
+            .unwrap();
+            assert_eq!(
+                &all[t * n_bid..(t + 1) * n_bid],
+                &one[..],
+                "row {t}: batched scores differ from the per-row call"
+            );
+        }
+    }
+
+    #[test]
+    fn select_single_pass_matches_the_naive_scan() {
+        let mut seed = 0x5E1EC7u64;
+        let mut rnd = |n: usize| -> usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        for case in 0..20 {
+            let n_kv = 200 + rnd(300);
+            let r = 1 + rnd(4);
+            let q_pos = rnd(n_kv);
+            let kv_len = n_kv.min(q_pos + 1 + rnd(2));
+            let n_blocks = n_kv.div_ceil(r) + 1;
+            // Block ids with gaps (NO_BLOCK) and repeated scores (ties).
+            let blk_of: Vec<i32> = (0..n_kv)
+                .map(|c| if rnd(7) == 0 { -1 } else { (c / r) as i32 })
+                .collect();
+            let scores: Vec<f32> = (0..n_blocks)
+                .map(|_| match rnd(5) {
+                    0 => f32::NEG_INFINITY,
+                    _ => (rnd(100) as f32) * 0.01,
+                })
+                .collect();
+            let top_k = 4 * (1 + rnd(6));
+            assert_eq!(
+                select_compression_indices(&scores, &blk_of, q_pos, n_kv, kv_len, r, top_k),
+                select_naive(&scores, &blk_of, q_pos, n_kv, kv_len, r, top_k),
+                "case {case}: n_kv={n_kv} r={r} q_pos={q_pos} kv_len={kv_len} top_k={top_k}"
+            );
+        }
     }
 
     #[test]
