@@ -2260,7 +2260,7 @@ extern "C" __global__ void grim_short_conv1d_scan(
         for (int k = 0; k < kernel_size - 1; ++k) {
             sum += lring[k] * weight[c * kernel_size + k];
         }
-        sum += b_val;
+        if (bias) sum += b_val; // same expression as the step kernel: no +0.0 on -0.0
         out_seq[t * channels + c] = sum;
 
         for (int k = 0; k < kernel_size - 2; ++k) {
