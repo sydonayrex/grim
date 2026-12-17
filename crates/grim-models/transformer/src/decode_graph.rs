@@ -7031,7 +7031,8 @@ impl Qwen35 {
                 0,
                 0,
                 0,
-            )
+                        false,   // skip_kv_arenas
+        )
             .map_err(|e| grim_core::error::Error::Backend(format!("nextn graph alloc: {e}")))?;
 
             let embed_in = RocmStorage::alloc_gpu(&Shape::new(vec![1, hidden]), DType::F32, &dev.allocator_handle(), dev_ord)
@@ -9068,6 +9069,7 @@ impl DecodeGraphModel for Qwen35 {
             sc_h_dim,
             sc_l_cache,
             0,
+                    false,   // skip_kv_arenas
         )
         .map_err(|e| grim_core::error::Error::Backend(format!("graph pool alloc: {e}")))?;
         buffers.max_ctx = ctx;
@@ -11964,8 +11966,17 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
             0,
             0,
             0,
+                    true,   // skip_kv_arenas
         )
         .map_err(|e| grim_core::error::Error::Backend(format!("graph pool alloc: {e}")))?;
+
+        // M1: Inkling 2 keeps its own KV arenas (`Inkling2GpuKvArena`); the
+        // graph pool's per-slot KV arenas are never read by this model, so
+        // hand them back to the caching allocator instead of pinning
+        // ~1.5 GiB at 4096 ctx (scales with the verify batch). The later pool
+        // allocations (step scratch, scalars) reuse the freed blocks.
+        buffers.k_arena.clear();
+        buffers.v_arena.clear();
 
         // Step carve arena: every allocation made inside the capture bracket
         // (launcher outputs, pooled messages, hidden states) carves from here
@@ -12011,6 +12022,41 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
                 .lock()
                 .unwrap()
                 .push((ord, Box::new(arena) as Box<dyn grim_tensor::BackendStorage>));
+        }
+
+        // M3: charge what this graph pool actually holds per card into an
+        // explicit ledger and refuse deterministically on overcommit
+        // (GRIM_VRAM_ATTRIB=1 prints the per-card report).
+        if std::env::var("GRIM_VRAM_ATTRIB").as_deref() == Ok("1") {
+            let mut per_dev: std::collections::BTreeMap<
+                usize,
+                grim_backend_rocm::memory::vram_ledger::VramLedger,
+            > = std::collections::BTreeMap::new();
+            for d in layer_devices.iter().copied() {
+                let total = grim_backend_rocm::device::capability_profiler::vram_info_detailed(d).2;
+                per_dev.entry(d).or_insert_with(|| {
+                    grim_backend_rocm::memory::vram_ledger::VramLedger::new(format!("rocm:{d}"), total)
+                });
+            }
+            if let Some(st) = buffers.inkling_step_scratch.as_ref() {
+                if let Some(l) = per_dev.get_mut(&ord) {
+                    l.charge("step_scratch", st.bytes() as u64);
+                }
+            }
+            for (o, st) in self.capture_scratch.lock().unwrap().iter() {
+                let bytes = grim_backend_rocm::as_rocm(st.as_ref())
+                    .map(|s| s.bytes() as u64)
+                    .unwrap_or(0);
+                if let Some(l) = per_dev.get_mut(o) {
+                    l.charge("capture_scratch", bytes);
+                }
+            }
+            for l in per_dev.values() {
+                eprintln!("{}", l.report());
+                if let Err(e) = l.check() {
+                    return Err(grim_core::error::Error::Backend(e.to_string()));
+                }
+            }
         }
 
         // Block-state stack must cross segment boundaries alongside the
