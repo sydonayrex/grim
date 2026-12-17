@@ -12033,8 +12033,11 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
                 usize,
                 grim_backend_rocm::memory::vram_ledger::VramLedger,
             > = std::collections::BTreeMap::new();
+            let mut free_now = std::collections::BTreeMap::new();
             for d in layer_devices.iter().copied() {
-                let total = grim_backend_rocm::device::capability_profiler::vram_info_detailed(d).2;
+                let (free, _quantized, total) =
+                    grim_backend_rocm::device::capability_profiler::vram_info_detailed(d);
+                free_now.insert(d, free as u64);
                 per_dev.entry(d).or_insert_with(|| {
                     grim_backend_rocm::memory::vram_ledger::VramLedger::new(format!("rocm:{d}"), total)
                 });
@@ -12051,6 +12054,14 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
                 if let Some(l) = per_dev.get_mut(o) {
                     l.charge("capture_scratch", bytes);
                 }
+            }
+            // Reconcile: everything not free and not charged to this pool is
+            // the model (weights, its own KV) or another process. The ledger
+            // then accounts for the whole card, not just the graph pool.
+            for (d, l) in per_dev.iter_mut() {
+                let free = free_now.get(d).copied().unwrap_or(0);
+                let held = l.capacity().saturating_sub(free);
+                l.charge("model_or_external", held.saturating_sub(l.total()));
             }
             for l in per_dev.values() {
                 eprintln!("{}", l.report());
