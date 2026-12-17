@@ -2969,9 +2969,9 @@ impl Inkling2Loop {
             } else {
                 layer_experts.resize_with(cfg.n_routed_experts, || None);
             }
+            let banked_n = layer_experts.iter().filter(|e| e.is_some()).count();
             if std::env::var("GRIM_INKLING2_BANK_PROBE").as_deref() == Ok("1") {
-                let banked = layer_experts.iter().filter(|e| e.is_some()).count();
-                eprintln!("[bank-probe] layer {i}: banked {banked}/{}", cfg.n_routed_experts);
+                eprintln!("[bank-probe] layer {i}: banked {banked_n}/{}", cfg.n_routed_experts);
             }
             expert_gpu_banks.push(LayerGpuExpertBank {
                 experts: layer_experts,
@@ -2992,8 +2992,10 @@ impl Inkling2Loop {
                 // token bounces through DRAM (the "experts in host ram" cliff —
                 // usually VRAM exhaustion from a zombie process holding the cards).
                 eprintln!(
-                    "[inkling2] WARNING layer {i}: expert bank upload FAILED — {} experts host-resident (MoE will spill to system memory; check free VRAM / zombie processes)",
-                    cfg.n_routed_experts
+                    "[inkling2] WARNING layer {i}: expert bank upload FAILED — {}/{} experts banked, {} host-resident (MoE will spill to system memory; check free VRAM / zombie processes)",
+                    banked_n,
+                    cfg.n_routed_experts,
+                    cfg.n_routed_experts - banked_n
                 );
                 expert_w13.push(w13);
                 expert_w13_scale.push(w13s);
