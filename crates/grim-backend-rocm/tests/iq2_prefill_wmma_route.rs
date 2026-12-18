@@ -48,6 +48,8 @@ fn block_shape(fmt: &str) -> (usize, usize) {
         "iq4nl" => (32, 18),
         "iq4xs" => (256, 136),
         "iq3s" => (256, 110),
+        "iq2s" => (256, 82),
+        "iq3xxs" => (256, 98),
         other => panic!("unknown format {other}"),
     }
 }
@@ -61,6 +63,8 @@ fn baseline(fmt: &str) -> (&'static str, bool) {
         "iq4nl" => ("grim_fused_dequant_gemm_iq4nl_v2", false),
         "iq4xs" => ("grim_fused_dequant_gemm_iq4xs_grouped", false),
         "iq3s" => ("grim_fused_dequant_gemm_iq3s_grouped", false),
+        "iq2s" => ("grim_fused_dequant_gemm_iq2s_ldstile", true),
+        "iq3xxs" => ("grim_fused_dequant_gemm_iq3xxs_ldstile", true),
         other => panic!("unknown format {other}"),
     }
 }
@@ -84,7 +88,7 @@ fn iq_prefill_route_bakeoff() {
     let _lock = gpu_test_lock();
     let dev = RocmDevice::try_new(0).expect("device 0");
     let (k, n) = (4096usize, 16384usize);
-    for fmt in ["iq2xs", "iq2xxs", "iq4nl", "iq4xs", "iq3s"] {
+    for fmt in ["iq2xs", "iq2xxs", "iq4nl", "iq4xs", "iq3s", "iq2s", "iq3xxs"] {
         let b_st = upload(&dev, &bank(fmt, n, k, 11), ArithType::U8, Shape::new(vec![n * k]));
         let b_r = as_rocm(b_st.as_ref()).expect("rocm");
         let (base_kernel, base_is_tile) = baseline(fmt);
