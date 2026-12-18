@@ -252,6 +252,9 @@ pub use kernels::qkv_attention::{
     launch_paged_attention, launch_paged_attention_quant, launch_paged_attention_quant_split,
     launch_qkv_attention_dev,
     launch_qkv_attention_dev_batch, launch_qkv_attention_dev_batch_i4,
+    // CR lane: re-exported so grim-models-transformer's decode_graph.rs (another
+    // lane's in-flight call) resolves; the function itself is in qkv_attention.rs.
+    launch_qkv_attention_dev_batch_gated,
     launch_qkv_attention_dev_batch_i8, build_k8v4_quest_minmax, launch_qkv_attention_dev_batch_k8v4, launch_qkv_attention_dev_batch_k6v4, launch_qkv_attention_dev_batch_q81, launch_qkv_attention_dev_batch_whitecrow,
     launch_qkv_attention_dev_batch_whitecrow_split,
     launch_rope_append_whitecrow_k,

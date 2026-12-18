@@ -29,6 +29,49 @@ fn weight_bytes(n: usize, k: usize, block_elems: usize, block_bytes: usize) -> V
     buf
 }
 
+/// Run one quantized matmul at the production entry and return the output as
+/// host f32 values. Shares the setup with [`time_matmul`], so a checksum taken
+/// here and a timing taken there describe the same computation. Used by parity
+/// tests that must compare two arms in separate processes (the arm flags are
+/// `OnceLock`-latched).
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_output(
+    dev: &RocmDevice,
+    scheme: KQuantScheme,
+    block_elems: usize,
+    block_bytes: usize,
+    n: usize,
+    k: usize,
+    m: usize,
+) -> Result<Vec<f32>, crate::Error> {
+    use grim_tensor::QuantOps;
+    let ord = dev.ordinal();
+    let alloc = dev.allocator_handle();
+    let w = RocmStorage::copy_from_host_raw_bytes(
+        &weight_bytes(n, k, block_elems, block_bytes),
+        &Shape::new(vec![n, k]),
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::KQuant(scheme),
+        },
+        &alloc,
+        ord,
+    )?;
+    let a_host: Vec<f32> = (0..m * k)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
+        .collect();
+    let a = RocmStorage::copy_from_host(&a_host, &Shape::new(vec![m, k]), DType::F32, &alloc, ord)?;
+    let out_shape = Shape::new(vec![m, n]);
+    let (out, _handle) =
+        dev.quantized_matmul(&a, &w, &[], grim_tensor::QuantFormat::Q8_0, &out_shape)?;
+    dev.synchronize();
+    let bytes = crate::as_rocm(&*out)?.copy_to_host()?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
 /// Median microseconds of one quantized matmul over `m` rows, plus the route
 /// the last launch actually took (the caller keeps a sample only when the two
 /// arms' routes differ, so an unreachable arm cannot record noise as a win).

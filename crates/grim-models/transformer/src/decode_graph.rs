@@ -3758,6 +3758,15 @@ impl Qwen35Block {
                 .as_ref()
                 .filter(|_| dot_fused_ok(dev, self.hidden_size) && current_hadamard_plan().is_none() && _hadamard.is_none());
 
+            // T2.2: when the fused GEMV writes q/gate/k/v directly there is no
+            // staging row, no slice copies and no Q|gate split for this layer.
+            // The AttnQ loop-LoRA reads `q_buf` after the projection, so its
+            // presence keeps the staged path.
+            let attnq_lora = pass_loras
+                .and_then(|bank| bank.get(grim_loops::LoopLoraTarget::AttnQ))
+                .is_some();
+            let mut qkv_direct = false;
+
             if let Some(fused) = fused_qkv {
                 let norm_rocm = dst_downcast(normed)?;
                 let m = buffers.batch.max(1);
@@ -3803,27 +3812,47 @@ impl Qwen35Block {
                         let ar = as_rocm(&buffers.fused_qkv_act_scratch[base + t]).unwrap();
                         dev.launch_quantize_q8_1(nr, ar, 1, hidden)
                             .map_err(|e| grim_core::error::Error::Backend(format!("fused qkv rowwise quant: {e}")))?;
-                        dev.launch_fused_qkv_dot4_into(
-                            ar,
-                            &fused.storage,
-                            &buffers.fused_qkv_out_scratch[base + t],
-                            fused.n_q,
-                            fused.n_k,
-                            hidden,
-                        )
-                        .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 fused qkv rowwise: {e}")))?;
-                        dev.copy_slice_range(
-                            &buffers.fused_qkv_out[layer_idx],
-                            t * n_out,
-                            &buffers.fused_qkv_out_scratch[base + t],
-                            0,
-                            n_out,
-                        )
-                        .map_err(|e| grim_core::error::Error::Backend(format!("fused qkv rowwise out copy: {e}")))?;
+                        if attnq_lora {
+                            dev.launch_fused_qkv_dot4_into(
+                                ar,
+                                &fused.storage,
+                                &buffers.fused_qkv_out_scratch[base + t],
+                                fused.n_q,
+                                fused.n_k,
+                                hidden,
+                            )
+                            .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 fused qkv rowwise: {e}")))?;
+                            dev.copy_slice_range(
+                                &buffers.fused_qkv_out[layer_idx],
+                                t * n_out,
+                                &buffers.fused_qkv_out_scratch[base + t],
+                                0,
+                                n_out,
+                            )
+                            .map_err(|e| grim_core::error::Error::Backend(format!("fused qkv rowwise out copy: {e}")))?;
+                        } else {
+                            grim_backend_rocm::kernels::qkv_attention::launch_dot4_q80_q81_gemv_qkv4(
+                                dev,
+                                ar,
+                                &fused.storage,
+                                &buffers.q_head_buf[layer_idx],
+                                &buffers.q_gate_buf[layer_idx],
+                                &buffers.k_buf[layer_idx],
+                                &buffers.v_buf[layer_idx],
+                                1,
+                                n_out,
+                                hidden,
+                                fused.n_q,
+                                fused.n_k,
+                                t,
+                            )
+                            .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 fused qkv rowwise direct: {e}")))?;
+                        }
                         launches += 1;
                     }
-                    eprintln!("[rowwise-graph] fused_qkv layer {layer_idx} rows={batch} launches={launches}");
-                } else {
+                    qkv_direct = !attnq_lora;
+                    eprintln!("[rowwise-graph] fused_qkv layer {layer_idx} rows={batch} launches={launches} direct={qkv_direct}");
+                } else if attnq_lora {
                 dev.launch_fused_qkv_dot4_into(
                     act,
                     &fused.storage,
@@ -3833,6 +3862,28 @@ impl Qwen35Block {
                     self.hidden_size,
                 )
                 .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 fused qkv: {e}")))?;
+                } else {
+                    // T2.2: one GEMV writes q/gate/k/v straight into their
+                    // buffers (the epilogue scatter replaces 3 slice copies
+                    // per row and the Q|gate split).
+                    let n_out = fused.n_q + fused.n_k + fused.n_v;
+                    grim_backend_rocm::kernels::qkv_attention::launch_dot4_q80_q81_gemv_qkv4(
+                        dev,
+                        act,
+                        &fused.storage,
+                        &buffers.q_head_buf[layer_idx],
+                        &buffers.q_gate_buf[layer_idx],
+                        &buffers.k_buf[layer_idx],
+                        &buffers.v_buf[layer_idx],
+                        m,
+                        n_out,
+                        self.hidden_size,
+                        fused.n_q,
+                        fused.n_k,
+                        0,
+                    )
+                    .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 fused qkv direct: {e}")))?;
+                    qkv_direct = true;
                 }
                 // M7.1: the fused QKV dot4 is a Q8_0_DOT4_F32ACT node — the
                 // ring's arm for the f32-activation Q8_0 GEMV, which is the
@@ -3843,7 +3894,14 @@ impl Qwen35Block {
                 // output columns, k the reduction width — and the fused
                 // projection's n is `n_q + n_k + n_v` (the whole fused
                 // output), which is what the launch computes.
-                if let Some(e) = emit.as_deref_mut() {
+                if qkv_direct {
+                    // T2.2: the four-output epilogue is not the ring's
+                    // single-output Q8_0_DOT4_F32ACT arm, so the captured
+                    // launch is the fallback for this node.
+                    if let Some(e) = emit.as_deref_mut() {
+                        e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
+                    }
+                } else if let Some(e) = emit.as_deref_mut() {
                     let n_out = (fused.n_q + fused.n_k + fused.n_v) as u32;
                     // M7.4: the node carries the Q8_0 PATH CONTRACT — the
                     // decision made ONCE (by the device) and read from the
@@ -3881,40 +3939,42 @@ impl Qwen35Block {
                     );
                 }
 
-                let staged: &Storage = &buffers.fused_qkv_out[layer_idx];
-                let row_stride = fused.n_q + fused.n_k + fused.n_v;
-                for t in 0..batch {
-                    let src_base = t * row_stride;
-                    dev.copy_slice_range(
-                        &buffers.q_buf[layer_idx],
-                        t * fused.n_q,
-                        staged,
-                        src_base,
-                        fused.n_q,
-                    )
-                    .map_err(grim_core::error::Error::Tensor)?;
-                    dev.copy_slice_range(
-                        &buffers.k_buf[layer_idx],
-                        t * fused.n_k,
-                        staged,
-                        src_base + fused.n_q,
-                        fused.n_k,
-                    )
-                    .map_err(grim_core::error::Error::Tensor)?;
-                    dev.copy_slice_range(
-                        &buffers.v_buf[layer_idx],
-                        t * fused.n_v,
-                        staged,
-                        src_base + fused.n_q + fused.n_k,
-                        fused.n_v,
-                    )
-                    .map_err(grim_core::error::Error::Tensor)?;
-                }
-                // M7.1: the three slices are three FALLBACK nodes (the ring
-                // has no COPY arm; its OP_ADD is `out = a + b`, not a copy).
-                if let Some(e) = emit.as_deref_mut() {
-                    for _ in 0..(3 * batch) {
-                        e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
+                if !qkv_direct {
+                    let staged: &Storage = &buffers.fused_qkv_out[layer_idx];
+                    let row_stride = fused.n_q + fused.n_k + fused.n_v;
+                    for t in 0..batch {
+                        let src_base = t * row_stride;
+                        dev.copy_slice_range(
+                            &buffers.q_buf[layer_idx],
+                            t * fused.n_q,
+                            staged,
+                            src_base,
+                            fused.n_q,
+                        )
+                        .map_err(grim_core::error::Error::Tensor)?;
+                        dev.copy_slice_range(
+                            &buffers.k_buf[layer_idx],
+                            t * fused.n_k,
+                            staged,
+                            src_base + fused.n_q,
+                            fused.n_k,
+                        )
+                        .map_err(grim_core::error::Error::Tensor)?;
+                        dev.copy_slice_range(
+                            &buffers.v_buf[layer_idx],
+                            t * fused.n_v,
+                            staged,
+                            src_base + fused.n_q + fused.n_k,
+                            fused.n_v,
+                        )
+                        .map_err(grim_core::error::Error::Tensor)?;
+                    }
+                    // M7.1: the three slices are three FALLBACK nodes (the ring
+                    // has no COPY arm; its OP_ADD is `out = a + b`, not a copy).
+                    if let Some(e) = emit.as_deref_mut() {
+                        for _ in 0..(3 * batch) {
+                            e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
+                        }
                     }
                 }
             } else {
@@ -4044,19 +4104,22 @@ impl Qwen35Block {
             // row `t` is `[Q_t (q_dim) | gate_t (q_dim)]`; the norm and RoPE below
             // apply to Q alone, and the gate is needed later to scale the attention
             // output. Split row-by-row for `batch >= 1`.
+            // T2.2: skipped when the fused GEMV already wrote q_head/q_gate.
             let q_dim = nh * hd;
-            dev.launch_split_2d_halves(
-                &buffers.q_buf[layer_idx],
-                &buffers.q_head_buf[layer_idx],
-                &buffers.q_gate_buf[layer_idx],
-                batch,
-                q_dim,
-            )
-            .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 split Q|gate: {e}")))?;
-            // M7.1: the two halves are two FALLBACK nodes per row (no COPY arm).
-            if let Some(e) = emit.as_deref_mut() {
-                for _ in 0..(2 * batch) {
-                    e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
+            if !qkv_direct {
+                dev.launch_split_2d_halves(
+                    &buffers.q_buf[layer_idx],
+                    &buffers.q_head_buf[layer_idx],
+                    &buffers.q_gate_buf[layer_idx],
+                    batch,
+                    q_dim,
+                )
+                .map_err(|e| grim_core::error::Error::Backend(format!("qwen35 split Q|gate: {e}")))?;
+                // M7.1: the two halves are two FALLBACK nodes per row (no COPY arm).
+                if let Some(e) = emit.as_deref_mut() {
+                    for _ in 0..(2 * batch) {
+                        e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
+                    }
                 }
             }
             m2_dump_slot(1, &buffers.q_head_buf[layer_idx], batch * q_dim)?;
@@ -4291,6 +4354,8 @@ impl Qwen35Block {
             // passed through unchanged — dividing by 2 here would halve it a
             // second time and mis-place every non-zero batch slot.
             let arena_slot_stride_packed = arena_slot_stride;
+            // T2.3: set when the attention kernel folded the output gate.
+            let mut gate_fused = false;
             if arena_i8 {
                 let scale_slot_stride = buffers.max_ctx * nkv;
                 for (src, dst, scales, tag) in [
@@ -4905,7 +4970,7 @@ impl Qwen35Block {
                 m2_dump_slot(13, &buffers.attn_sum_buf[layer_idx], nh)?;
                 }
             } else {
-                grim_backend_rocm::launch_qkv_attention_dev_batch(
+                gate_fused = grim_backend_rocm::launch_qkv_attention_dev_batch_gated(
                     dev,
                     &buffers.q_head_buf[layer_idx],
                     &buffers.k_arena[layer_idx],
@@ -4914,6 +4979,7 @@ impl Qwen35Block {
                     &buffers.attn_max_buf[layer_idx],
                     &buffers.attn_sum_buf[layer_idx],
                     &buffers.layer_totals[layer_idx],
+                    &buffers.q_gate_buf[layer_idx],
                     nh as u32,
                     nkv as u32,
                     hd as u32,
@@ -4947,48 +5013,39 @@ impl Qwen35Block {
             }
             m2_dump_slot(7, &buffers.attn_out_buf[layer_idx], batch * nh * hd)?;
 
-            // Bump pos_dev
-            grim_backend_rocm::launch_bump_i32_slots(
+            // T2.1: one node advances pos_dev, this layer's OWN KV total, and
+            // the ring clamp (formerly two grim_bump_i32 launches plus
+            // grim_kv_clamp_total). D1-2a: the layer total is separate from the
+            // shared rope position so a per-layer CurDKV compaction can reset
+            // it without touching pos_dev; D1: the clamp reproduces the eager
+            // path reset of current_pos at the eviction boundary (identity
+            // when the ring is unlimited).
+            grim_backend_rocm::kernels::qkv_attention::launch_advance_pos_kv(
                 dev,
                 buffers.pos_dev_for(dev.ordinal()),
-                steps,
-                eff_batch,
-            )
-            .map_err(|e| grim_core::error::Error::Backend(format!("bump: {e}")))?;
-            // D1-2a: the layer OWN total -- the append row index and the
-            // attention live-row count come from here, so a per-layer CurDKV
-            // compaction can reset it without touching the shared rope position.
-            grim_backend_rocm::launch_bump_i32_slots(
-                dev,
                 &buffers.layer_totals[layer_idx],
                 steps,
-                eff_batch,
-            )
-            .map_err(|e| grim_core::error::Error::Backend(format!("bump layer total: {e}")))?;
-            // D1: clamp the layer total to the ring capacity, reproducing the
-            // eager path reset of current_pos at the eviction boundary (no-op
-            // when the ring is unlimited).
-            grim_backend_rocm::launch_clamp_layer_total(
-                dev,
-                &buffers.layer_totals[layer_idx],
                 buffers.kv_ring.cap_rows,
                 eff_batch,
             )
-            .map_err(|e| grim_core::error::Error::Backend(format!("clamp total: {e}")))?;
+            .map_err(|e| grim_core::error::Error::Backend(format!("advance pos/kv: {e}")))?;
 
             // 6b. Attention OUTPUT GATE — `out = out * sigmoid(gate)`.
-            dev.sigmoid_mul_into(
-                &buffers.q_gate_buf[layer_idx],
-                &buffers.attn_out_buf[layer_idx],
-            )
-            .map_err(|e| {
-                grim_core::error::Error::Backend(format!("qwen35 attn gate sigmoid_mul: {e}"))
-            })?;
-            // M7.1: the output gate is its own node — a FALLBACK node, since
-            // the ring's OP_ADD is `out = a + b` and this is
-            // `out = out * sigmoid(gate)`.
-            if let Some(e) = emit.as_deref_mut() {
-                e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
+            // T2.3: skipped when the attention kernel already folded it.
+            if !gate_fused {
+                dev.sigmoid_mul_into(
+                    &buffers.q_gate_buf[layer_idx],
+                    &buffers.attn_out_buf[layer_idx],
+                )
+                .map_err(|e| {
+                    grim_core::error::Error::Backend(format!("qwen35 attn gate sigmoid_mul: {e}"))
+                })?;
+                // M7.1: the output gate is its own node — a FALLBACK node, since
+                // the ring's OP_ADD is `out = a + b` and this is
+                // `out = out * sigmoid(gate)`.
+                if let Some(e) = emit.as_deref_mut() {
+                    e.launch(grim_backend_rocm::task_graph::op::FALLBACK, [0u32; 16], &[]);
+                }
             }
 
             // 7. Output projection (wo)

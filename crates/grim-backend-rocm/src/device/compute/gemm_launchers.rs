@@ -2647,6 +2647,89 @@ impl RocmDevice {
         )
     }
 
+    /// WhiteRaven grouped MoE dispatch (`grim_moe_fused_dispatch_whiteraven`):
+    /// one block per (token, expert) pair over expert-strided blocked-FP8
+    /// expert banks, `nwaves` waves per block. Writes UNWEIGHTED per-pair rows
+    /// into `pair_out` (`[num_pairs, hidden]`); the caller applies the routing
+    /// weight in its fixed-order reduce, exactly like the grouped dot4 path.
+    ///
+    /// Requires the gfx12 FP8 WMMA instruction (the kernel is compiled only
+    /// for gfx1200/gfx1201) and `hidden % 16 == 0`, `inter % 16 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_fused_dispatch_whiteraven_into(
+        &self,
+        activations: &RocmStorage,
+        gate_blob: &RocmStorage,
+        up_blob: &RocmStorage,
+        down_blob: &RocmStorage,
+        routing_tokens: &RocmStorage,
+        routing_experts: &RocmStorage,
+        routing_weights: &RocmStorage,
+        num_pairs: usize,
+        pair_out: &RocmStorage,
+        hidden: usize,
+        inter: usize,
+        gate_stride: u64,
+        down_stride: u64,
+    ) -> Result<*mut c_void> {
+        use crate::quantization::{gcn_arch, GcnArch};
+        if !matches!(gcn_arch(self.gcn_arch()), GcnArch::RDNA4) {
+            return Err(Error::Backend(format!(
+                "whiteraven moe: FP8 WMMA needs gfx1200/gfx1201, got {}",
+                self.gcn_arch()
+            )));
+        }
+        if hidden % 16 != 0 || inter % 16 != 0 {
+            return Err(Error::Backend(format!(
+                "whiteraven moe: hidden={hidden} inter={inter} must be multiples of 16"
+            )));
+        }
+        if num_pairs == 0 {
+            return Ok(self.active_stream());
+        }
+        const NWAVES: usize = 4;
+        let smem = NWAVES * 256          // per-wave A tiles (16x16 fp8)
+            + NWAVES * 256 * 4          // per-wave C tiles (16x16 f32)
+            + hidden                    // x codes
+            + inter * 4                 // act f32
+            + inter;                    // act fp8
+        let mut a = activations.device_ptr_checked()? as *mut c_void;
+        let mut gw = gate_blob.device_ptr_checked()? as *mut c_void;
+        let mut uw = up_blob.device_ptr_checked()? as *mut c_void;
+        let mut dw = down_blob.device_ptr_checked()? as *mut c_void;
+        let mut tok_ptr = routing_tokens.device_ptr_checked()? as *mut c_void;
+        let mut exp_ptr = routing_experts.device_ptr_checked()? as *mut c_void;
+        let mut w_ptr = routing_weights.device_ptr_checked()? as *mut c_void;
+        let mut optr = pair_out.device_ptr_checked()? as *mut c_void;
+        let mut hidden_i = hidden as i32;
+        let mut inter_i = inter as i32;
+        let mut num_pairs_i = num_pairs as i32;
+        let mut gs = gate_stride;
+        let mut ds = down_stride;
+        self.launch_compute_kernel_with_solution(
+            "grim_moe_fused_dispatch_whiteraven",
+            HipDim3::new(num_pairs as u32, 1, 1),
+            HipDim3::new((NWAVES * 32) as u32, 1, 1),
+            &mut [
+                arg(&mut a),
+                arg(&mut gw),
+                arg(&mut uw),
+                arg(&mut dw),
+                arg(&mut tok_ptr),
+                arg(&mut exp_ptr),
+                arg(&mut w_ptr),
+                arg(&mut optr),
+                arg(&mut hidden_i),
+                arg(&mut inter_i),
+                arg(&mut num_pairs_i),
+                arg(&mut gs),
+                arg(&mut ds),
+            ],
+            None,
+            smem,
+        )
+    }
+
     fn launch_wmma_gemm_fp8_e4m3_blocked_named(
         &self,
         kernel: &str,
@@ -4751,6 +4834,20 @@ impl U4LaneConverter {
         ext: "cc",
         encoder_version: grim_quant::citycrow::CITYCROW_ENCODER_VERSION,
     };
+
+    /// `f32_to_fp8_e4m3` + `block_fp8_16x16`, the WhiteRaven MoE arm's requant.
+    const WHITERAVEN: Self = Self {
+        magic: 0x57_52_00_01,
+        ext: "wrv",
+        encoder_version: grim_quant::FP8_BLOCK16_ENCODER_VERSION,
+    };
+
+    /// `quant_forest_per_channel`, the ForestRaven MoE arm's requant.
+    const FORESTRAVEN: Self = Self {
+        magic: 0x46_52_00_01,
+        ext: "frv",
+        encoder_version: 1,
+    };
 }
 
 /// Fixed-size header ahead of the three segments: magic, encoder version, n, k,
@@ -5543,6 +5640,133 @@ impl RocmDevice {
             scales,
             zeros,
         })
+    }
+
+    /// Host encode of one packed K-quant weight as WhiteRaven blocked FP8 E4M3.
+    ///
+    /// The exact bytes `--format whiteraven` writes (`convert.rs`: per-element
+    /// `f32_to_fp8_e4m3`, then `block_fp8_16x16`) and the exact layout the dense
+    /// [`Self::launch_wmma_gemm_fp8_e4m3_blocked`] consumes: tile `(nt, kb)` of
+    /// 16x16 codes at `(nt * k/16 + kb) * 256`. Pure (no device), so a resident
+    /// stack and a converted GGUF hold the same bytes for the same weights.
+    ///
+    /// Requires `n % 16 == 0` and `k % 16 == 0` (the blocked geometry). IQ2_XXS
+    /// device storage is 80-byte repacked and is un-repacked first, exactly as
+    /// in [`Self::encode_u4_lanes`].
+    pub fn encode_whiteraven_blocked(
+        packed: &[u8],
+        n: usize,
+        k: usize,
+        scheme: grim_tensor::KQuantScheme,
+    ) -> Result<Vec<u8>> {
+        if n % 16 != 0 || k % 16 != 0 {
+            return Err(Error::Backend(format!(
+                "encode_whiteraven_blocked: need n % 16 == 0 and k % 16 == 0, got n={n} k={k}"
+            )));
+        }
+        let unrepacked;
+        let packed: &[u8] = if matches!(scheme, grim_tensor::KQuantScheme::IQ2XXS)
+            && n * k / 256 * 80 == packed.len()
+        {
+            unrepacked = unrepack_iq2xxs_80_to_66(packed)
+                .ok_or_else(|| Error::Backend("requant: IQ2_XXS un-repack failed".into()))?;
+            &unrepacked
+        } else {
+            packed
+        };
+        let f = dequant_kquant_slice(scheme, packed, n * k)?;
+        let codes: Vec<u8> = f.iter().map(|&v| grim_quant::f32_to_fp8_e4m3(v)).collect();
+        grim_quant::block_fp8_16x16(&codes, n, k)
+    }
+
+    /// Host encode of one packed K-quant weight as ForestRaven int8 with
+    /// per-output-row f32 absmax scales (`grim_quant::quant_forest_per_channel`,
+    /// the same encoder `--format forestraven` uses). Returns `(codes, scales)`.
+    /// Pure (no device). IQ2_XXS is un-repacked first, as above.
+    pub fn encode_forest_raven(
+        packed: &[u8],
+        n: usize,
+        k: usize,
+        scheme: grim_tensor::KQuantScheme,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let unrepacked;
+        let packed: &[u8] = if matches!(scheme, grim_tensor::KQuantScheme::IQ2XXS)
+            && n * k / 256 * 80 == packed.len()
+        {
+            unrepacked = unrepack_iq2xxs_80_to_66(packed)
+                .ok_or_else(|| Error::Backend("requant: IQ2_XXS un-repack failed".into()))?;
+            &unrepacked
+        } else {
+            packed
+        };
+        let f = dequant_kquant_slice(scheme, packed, n * k)?;
+        grim_quant::quant_forest_per_channel(&f, n, k)
+    }
+
+    /// Cached host requant of one packed K-quant weight for a corvid converter.
+    /// The on-disk cache is the same `u4_lane_cache_*` store the dense paths
+    /// use, keyed by the source bytes, geometry, scheme and converter identity,
+    /// so a WhiteRaven entry can never be served to a ForestRaven lookup.
+    fn requant_kquant_corvid_cached(
+        &self,
+        w: &RocmStorage,
+        n: usize,
+        k: usize,
+        scheme: grim_tensor::KQuantScheme,
+        converter: U4LaneConverter,
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let packed = w.copy_to_host()?;
+        let cache_key =
+            u4_lane_cache_enabled().then(|| u4_lane_cache_key(&packed, n, k, scheme, converter));
+        if let (Some(key), Some(dir)) = (cache_key, u4_lane_cache_dir()) {
+            if let Some(t) = u4_lane_cache_read(&dir, key, converter, n, k) {
+                return Ok(t);
+            }
+        }
+        let (seg0, seg1): (Vec<u8>, Vec<u8>) = match converter {
+            U4LaneConverter::WHITERAVEN => {
+                (Self::encode_whiteraven_blocked(&packed, n, k, scheme)?, Vec::new())
+            }
+            U4LaneConverter::FORESTRAVEN => {
+                let (c, s) = Self::encode_forest_raven(&packed, n, k, scheme)?;
+                (c, s)
+            }
+            _ => {
+                return Err(Error::Backend(format!(
+                    "requant_kquant_corvid_cached: converter {converter:?} is not a corvid MoE arm"
+                )))
+            }
+        };
+        let seg2 = Vec::new();
+        if let (Some(key), Some(dir)) = (cache_key, u4_lane_cache_dir()) {
+            u4_lane_cache_write(&dir, key, converter, n, k, &seg0, &seg1, &seg2);
+        }
+        Ok((seg0, seg1, seg2))
+    }
+
+    /// Requantize one Qwen4 expert weight to the WhiteRaven blocked FP8 layout.
+    pub fn requant_kquant_to_whiteraven(
+        &self,
+        w: &RocmStorage,
+        n: usize,
+        k: usize,
+        scheme: grim_tensor::KQuantScheme,
+    ) -> Result<Vec<u8>> {
+        self.requant_kquant_corvid_cached(w, n, k, scheme, U4LaneConverter::WHITERAVEN)
+            .map(|(blocked, _, _)| blocked)
+    }
+
+    /// Requantize one Qwen4 expert weight to ForestRaven int8 + per-row f32
+    /// scales. Returns `(codes, scales)`.
+    pub fn requant_kquant_to_forest_raven(
+        &self,
+        w: &RocmStorage,
+        n: usize,
+        k: usize,
+        scheme: grim_tensor::KQuantScheme,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.requant_kquant_corvid_cached(w, n, k, scheme, U4LaneConverter::FORESTRAVEN)
+            .map(|(codes, scales, _)| (codes, scales))
     }
     /// As [`Self::launch_grey_raven_probe`], but with a **per-lane** sparsity index
     /// buffer of 32 u32s, which is the form the ISA actually defines.

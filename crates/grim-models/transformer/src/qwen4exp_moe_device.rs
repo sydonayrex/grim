@@ -600,6 +600,20 @@ pub struct Qwen38FusedKqBank {
     whitecrow: std::sync::Mutex<Option<Qwen38WhiteCrowStacks>>,
     /// Latched so a failed/refused stack build prints once, not per step.
     whitecrow_build_failed: std::sync::atomic::AtomicBool,
+    /// The same handles for the corvid arms (WhiteRaven / ForestRaven). Empty
+    /// unless one of `GRIM_MOE_WHITERAVEN_QWEN4` / `GRIM_MOE_FORESTRAVEN_QWEN4`
+    /// is enabled at build time.
+    corvid_sources: Vec<(
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+    )>,
+    /// Lazy WhiteRaven blocked-FP8 expert stacks (`GRIM_MOE_WHITERAVEN_QWEN4=1`).
+    whiteraven: std::sync::Mutex<Option<Qwen38WhiteRavenStacks>>,
+    whiteraven_build_failed: std::sync::atomic::AtomicBool,
+    /// Lazy ForestRaven int8-per-row expert stacks (`GRIM_MOE_FORESTRAVEN_QWEN4=1`).
+    forest_raven: std::sync::Mutex<Option<Qwen38ForestRavenStacks>>,
+    forest_raven_build_failed: std::sync::atomic::AtomicBool,
 }
 
 impl Qwen38FusedKqBank {
@@ -682,6 +696,19 @@ impl Qwen38FusedKqBank {
         } else {
             Vec::new()
         };
+        let corvid_sources = if qwen4_whiteraven_enabled() || qwen4_forest_raven_enabled() {
+            (0..n)
+                .map(|i| {
+                    (
+                        bank.gate[i].weight.clone(),
+                        bank.up[i].weight.clone(),
+                        bank.down[i].weight.clone(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             gate_ptrs: upload_u32(&g_u32)?,
             up_ptrs: upload_u32(&u_u32)?,
@@ -695,6 +722,11 @@ impl Qwen38FusedKqBank {
             whitecrow_sources,
             whitecrow: std::sync::Mutex::new(None),
             whitecrow_build_failed: std::sync::atomic::AtomicBool::new(false),
+            corvid_sources,
+            whiteraven: std::sync::Mutex::new(None),
+            whiteraven_build_failed: std::sync::atomic::AtomicBool::new(false),
+            forest_raven: std::sync::Mutex::new(None),
+            forest_raven_build_failed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -985,6 +1017,534 @@ fn try_qwen4_whitecrow(
     Ok(true)
 }
 
+// ─── corvid arms: WhiteRaven FP8 WMMA + ForestRaven int8 dot4 ───────────────
+//
+// Both arms requantize the Qwen4 expert banks into a resident per-layer stack
+// (one expert-strided blob per projection), charged against a budget env, and
+// write UNWEIGHTED per-pair rows into the grouped path's `part` buffer; the
+// caller's existing fixed-order reduce applies the routing weight, so the arms
+// differ from the grouped dot4 path only in the expert math.
+//
+// They are decode-shaped grouped forms: one block per (token, expert) pair.
+// A mixed arm (some layers converted, the rest grouped) is a MEASUREMENT
+// configuration, not a production one - the budget env decides how many layers
+// fit beside the model.
+
+/// Stacked WhiteRaven blocked-FP8 expert blobs for one Qwen4 MoE layer.
+/// Expert `e` at `e * stride`; each blob is `block_fp8_16x16` codes of
+/// `[inter, hidden]` (gate/up) or `[hidden, inter]` (down).
+pub struct Qwen38WhiteRavenStacks {
+    pub gate: Box<dyn grim_tensor::BackendStorage>,
+    pub up: Box<dyn grim_tensor::BackendStorage>,
+    pub down: Box<dyn grim_tensor::BackendStorage>,
+    pub gate_stride: u64,
+    pub down_stride: u64,
+}
+
+/// Stacked ForestRaven int8-per-row expert blobs for one Qwen4 MoE layer.
+/// Expert `e` at `e * stride`; each blob is the framed
+/// `[u64 codes_len][i8 codes][u64 scales_len][f32 row scales]` layout.
+pub struct Qwen38ForestRavenStacks {
+    pub gate: Box<dyn grim_tensor::BackendStorage>,
+    pub up: Box<dyn grim_tensor::BackendStorage>,
+    pub down: Box<dyn grim_tensor::BackendStorage>,
+    pub gate_stride: u64,
+    pub down_stride: u64,
+}
+
+static WR_QWEN4_COMMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FR_QWEN4_COMMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// VRAM committed so far by the Qwen4 WhiteRaven stacks (test observable: it
+/// only grows when the arm actually built a layer's stacks).
+pub fn qwen4_whiteraven_committed_bytes() -> u64 {
+    WR_QWEN4_COMMITTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// VRAM committed so far by the Qwen4 ForestRaven stacks.
+pub fn qwen4_forest_raven_committed_bytes() -> u64 {
+    FR_QWEN4_COMMITTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `GRIM_MOE_WHITERAVEN_QWEN4=1` selects the WhiteRaven FP8 WMMA arm (default off).
+pub fn qwen4_whiteraven_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MOE_WHITERAVEN_QWEN4").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
+/// `GRIM_MOE_FORESTRAVEN_QWEN4=1` selects the ForestRaven int8 dot4 arm
+/// (default off). When both are set WhiteRaven wins (it is the narrower format).
+pub fn qwen4_forest_raven_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MOE_FORESTRAVEN_QWEN4").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
+fn qwen4_arm_budget_bytes(key: &str) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|m| m.saturating_mul(1024 * 1024))
+        .unwrap_or(0)
+}
+
+fn qwen4_arm_reserve_bytes(key: &str) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1024)
+        .saturating_mul(1024 * 1024)
+}
+
+fn trace_corvid_once(tag: &str, msg: &str) {
+    use std::sync::OnceLock;
+    static WR_ONCE: OnceLock<()> = OnceLock::new();
+    static FR_ONCE: OnceLock<()> = OnceLock::new();
+    let once = if tag == "whiteraven" { &WR_ONCE } else { &FR_ONCE };
+    if once.set(()).is_ok() {
+        eprintln!("[qwen4-{tag}] {msg}");
+    }
+}
+
+/// The K-quant scheme behind one expert weight, or a named error.
+fn corvid_weight_scheme(w: &grim_tensor::Tensor) -> Result<grim_tensor::KQuantScheme> {
+    match &w.dtype().storage {
+        grim_tensor::Storage::KQuant(s) => Ok(*s),
+        other => Err(grim_core::error::Error::Backend(format!(
+            "qwen4 corvid: unsupported expert weight storage {other:?}"
+        ))),
+    }
+}
+
+/// One expert-strided blob from per-expert segments (already framed).
+fn corvid_stack(
+    rocm: &grim_backend_rocm::RocmDevice,
+    blob: Vec<u8>,
+    n: usize,
+) -> Result<(Box<dyn grim_tensor::BackendStorage>, u64)> {
+    use grim_tensor::MemoryOps;
+    if n == 0 || blob.is_empty() || blob.len() % n != 0 {
+        return Err(grim_core::error::Error::Backend(format!(
+            "qwen4 corvid: stack of {} bytes does not divide into {n} experts",
+            blob.len()
+        )));
+    }
+    let stride = (blob.len() / n) as u64;
+    let st = rocm.from_cpu_bytes(
+        &blob,
+        &Shape::new(vec![blob.len()]),
+        grim_tensor::DType {
+            arith: grim_tensor::ArithType::U8,
+            storage: grim_tensor::dtype::Storage::Native,
+        },
+    )?;
+    Ok((st, stride))
+}
+
+/// Requantize one Qwen4 layer's expert banks into WhiteRaven stacks under the
+/// budget and free-VRAM checks. `Ok(None)` = refused (traced); the caller keeps
+/// the grouped path for this layer.
+fn build_qwen4_whiteraven_stacks(
+    sources: &[(
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+    )],
+    ordinal: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<Qwen38WhiteRavenStacks>> {
+    use std::sync::atomic::Ordering;
+    let n = sources.len();
+    if n == 0 || hidden == 0 || inter == 0 || hidden % 16 != 0 || inter % 16 != 0 {
+        trace_corvid_once("whiteraven", "stacks refused: degenerate geometry");
+        return Ok(None);
+    }
+    // FP8 is 1 B/weight: gate+up+down = 3 * hidden * inter bytes per expert.
+    let per_layer = (3 * hidden * inter * n) as u64;
+    let budget = qwen4_arm_budget_bytes("GRIM_MOE_WHITERAVEN_BUDGET_MB");
+    let committed = WR_QWEN4_COMMITTED.load(Ordering::Relaxed);
+    if budget == 0 || committed.saturating_add(per_layer) > budget {
+        trace_corvid_once(
+            "whiteraven",
+            &format!(
+                "stacks refused: layer needs {:.1} MiB, committed {:.1} / budget {:.1} MiB \
+                 (GRIM_MOE_WHITERAVEN_BUDGET_MB) - remaining layers keep the grouped path",
+                per_layer as f64 / 1048576.0,
+                committed as f64 / 1048576.0,
+                budget as f64 / 1048576.0,
+            ),
+        );
+        return Ok(None);
+    }
+    let (free, _total) = grim_backend_rocm::vram_info(ordinal);
+    let reserve = qwen4_arm_reserve_bytes("GRIM_MOE_WHITERAVEN_RESERVE_MB");
+    if free < per_layer + reserve {
+        trace_corvid_once(
+            "whiteraven",
+            &format!(
+                "stacks refused: rocm:{ordinal} free {:.1} MiB < layer {:.1} + reserve {:.1} MiB",
+                free as f64 / 1048576.0,
+                per_layer as f64 / 1048576.0,
+                reserve as f64 / 1048576.0,
+            ),
+        );
+        return Ok(None);
+    }
+    let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+    let mut g_blob: Vec<u8> = Vec::new();
+    let mut u_blob: Vec<u8> = Vec::new();
+    let mut d_blob: Vec<u8> = Vec::new();
+    for (g, u, d) in sources {
+        let g_rs = g
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend("qwen4 whiteraven: gate not RocmStorage".into())
+            })?;
+        let u_rs = u
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend("qwen4 whiteraven: up not RocmStorage".into())
+            })?;
+        let d_rs = d
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend("qwen4 whiteraven: down not RocmStorage".into())
+            })?;
+        g_blob.extend_from_slice(&rocm.requant_kquant_to_whiteraven(
+            g_rs,
+            inter,
+            hidden,
+            corvid_weight_scheme(g)?,
+        )?);
+        u_blob.extend_from_slice(&rocm.requant_kquant_to_whiteraven(
+            u_rs,
+            inter,
+            hidden,
+            corvid_weight_scheme(u)?,
+        )?);
+        d_blob.extend_from_slice(&rocm.requant_kquant_to_whiteraven(
+            d_rs,
+            hidden,
+            inter,
+            corvid_weight_scheme(d)?,
+        )?);
+    }
+    let (gate, gate_stride) = corvid_stack(&rocm, g_blob, n)?;
+    let (up, up_stride) = corvid_stack(&rocm, u_blob, n)?;
+    if up_stride != gate_stride {
+        return Err(grim_core::error::Error::Backend(
+            "qwen4 whiteraven: gate/up stride mismatch".into(),
+        ));
+    }
+    let (down, down_stride) = corvid_stack(&rocm, d_blob, n)?;
+    WR_QWEN4_COMMITTED.fetch_add(per_layer, Ordering::Relaxed);
+    eprintln!(
+        "[qwen4-whiteraven] rocm:{ordinal} stacks: {n} experts, gate/up {:.1} MiB, down {:.1} MiB \
+         (committed {:.1} / budget {:.1} MiB)",
+        (gate_stride * n as u64) as f64 / 1048576.0,
+        (down_stride * n as u64) as f64 / 1048576.0,
+        (committed + per_layer) as f64 / 1048576.0,
+        budget as f64 / 1048576.0,
+    );
+    Ok(Some(Qwen38WhiteRavenStacks {
+        gate,
+        up,
+        down,
+        gate_stride,
+        down_stride,
+    }))
+}
+
+/// Requantize one Qwen4 layer's expert banks into ForestRaven stacks under the
+/// budget and free-VRAM checks. `Ok(None)` = refused (traced).
+fn build_qwen4_forest_raven_stacks(
+    sources: &[(
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+    )],
+    ordinal: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<Qwen38ForestRavenStacks>> {
+    use std::sync::atomic::Ordering;
+    let n = sources.len();
+    if n == 0 || hidden == 0 || inter == 0 || hidden % 32 != 0 || inter % 32 != 0 {
+        trace_corvid_once("forest-raven", "stacks refused: degenerate geometry");
+        return Ok(None);
+    }
+    // int8 codes + one f32 per output row, framed with two u64 lengths.
+    let per_expert = 2 * (16 + inter * hidden + 4 * inter) + (16 + hidden * inter + 4 * hidden);
+    let per_layer = (per_expert * n) as u64;
+    let budget = qwen4_arm_budget_bytes("GRIM_MOE_FORESTRAVEN_BUDGET_MB");
+    let committed = FR_QWEN4_COMMITTED.load(Ordering::Relaxed);
+    if budget == 0 || committed.saturating_add(per_layer) > budget {
+        trace_corvid_once(
+            "forest-raven",
+            &format!(
+                "stacks refused: layer needs {:.1} MiB, committed {:.1} / budget {:.1} MiB \
+                 (GRIM_MOE_FORESTRAVEN_BUDGET_MB) - remaining layers keep the grouped path",
+                per_layer as f64 / 1048576.0,
+                committed as f64 / 1048576.0,
+                budget as f64 / 1048576.0,
+            ),
+        );
+        return Ok(None);
+    }
+    let (free, _total) = grim_backend_rocm::vram_info(ordinal);
+    let reserve = qwen4_arm_reserve_bytes("GRIM_MOE_FORESTRAVEN_RESERVE_MB");
+    if free < per_layer + reserve {
+        trace_corvid_once(
+            "forest-raven",
+            &format!(
+                "stacks refused: rocm:{ordinal} free {:.1} MiB < layer {:.1} + reserve {:.1} MiB",
+                free as f64 / 1048576.0,
+                per_layer as f64 / 1048576.0,
+                reserve as f64 / 1048576.0,
+            ),
+        );
+        return Ok(None);
+    }
+    let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+    let mut g_blob: Vec<u8> = Vec::new();
+    let mut u_blob: Vec<u8> = Vec::new();
+    let mut d_blob: Vec<u8> = Vec::new();
+    for (g, u, d) in sources {
+        let g_rs = g
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend("qwen4 forest: gate not RocmStorage".into())
+            })?;
+        let u_rs = u
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend("qwen4 forest: up not RocmStorage".into())
+            })?;
+        let d_rs = d
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend("qwen4 forest: down not RocmStorage".into())
+            })?;
+        let frame = |dst: &mut Vec<u8>, codes: Vec<u8>, scales: Vec<u8>| {
+            dst.reserve(16 + codes.len() + scales.len());
+            dst.extend_from_slice(&(codes.len() as u64).to_le_bytes());
+            dst.extend_from_slice(&codes);
+            dst.extend_from_slice(&(scales.len() as u64).to_le_bytes());
+            dst.extend_from_slice(&scales);
+        };
+        let (gc, gs) = rocm.requant_kquant_to_forest_raven(
+            g_rs,
+            inter,
+            hidden,
+            corvid_weight_scheme(g)?,
+        )?;
+        frame(&mut g_blob, gc, gs);
+        let (uc, us) = rocm.requant_kquant_to_forest_raven(
+            u_rs,
+            inter,
+            hidden,
+            corvid_weight_scheme(u)?,
+        )?;
+        frame(&mut u_blob, uc, us);
+        let (dc, ds) = rocm.requant_kquant_to_forest_raven(
+            d_rs,
+            hidden,
+            inter,
+            corvid_weight_scheme(d)?,
+        )?;
+        frame(&mut d_blob, dc, ds);
+    }
+    let (gate, gate_stride) = corvid_stack(&rocm, g_blob, n)?;
+    let (up, up_stride) = corvid_stack(&rocm, u_blob, n)?;
+    if up_stride != gate_stride {
+        return Err(grim_core::error::Error::Backend(
+            "qwen4 forest: gate/up stride mismatch".into(),
+        ));
+    }
+    let (down, down_stride) = corvid_stack(&rocm, d_blob, n)?;
+    FR_QWEN4_COMMITTED.fetch_add(per_layer, Ordering::Relaxed);
+    eprintln!(
+        "[qwen4-forest-raven] rocm:{ordinal} stacks: {n} experts, gate/up {:.1} MiB, down {:.1} MiB \
+         (committed {:.1} / budget {:.1} MiB)",
+        (gate_stride * n as u64) as f64 / 1048576.0,
+        (down_stride * n as u64) as f64 / 1048576.0,
+        (committed + per_layer) as f64 / 1048576.0,
+        budget as f64 / 1048576.0,
+    );
+    Ok(Some(Qwen38ForestRavenStacks {
+        gate,
+        up,
+        down,
+        gate_stride,
+        down_stride,
+    }))
+}
+
+/// Dispatch one routed batch through the WhiteRaven FP8 WMMA kernel when the
+/// arm is on, this layer's stacks fit, and the GPU is gfx12. Returns `false`
+/// (caller continues with the grouped path) otherwise.
+#[allow(clippy::too_many_arguments)]
+fn try_qwen4_whiteraven(
+    dev: &grim_backend_rocm::RocmDevice,
+    fused: &Qwen38FusedKqBank,
+    x_r: &grim_backend_rocm::RocmStorage,
+    tok_r: &grim_backend_rocm::RocmStorage,
+    exp_r: &grim_backend_rocm::RocmStorage,
+    w_r: &grim_backend_rocm::RocmStorage,
+    num_pairs: usize,
+    pair_out: &grim_backend_rocm::RocmStorage,
+) -> Result<bool> {
+    use std::sync::atomic::Ordering;
+    if num_pairs == 0 || !qwen4_whiteraven_enabled() {
+        return Ok(false);
+    }
+    // FP8 WMMA is gfx1200/gfx1201 only - a non-RDNA4 device keeps grouped.
+    if !matches!(
+        grim_backend_rocm::quantization::gcn_arch(dev.gcn_arch()),
+        grim_backend_rocm::quantization::GcnArch::RDNA4
+    ) {
+        trace_corvid_once("whiteraven", "arm skipped: FP8 WMMA needs gfx1200/gfx1201");
+        return Ok(false);
+    }
+    let mut guard = fused.whiteraven.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        if dev.is_capturing() {
+            return Ok(false);
+        }
+        match build_qwen4_whiteraven_stacks(
+            &fused.corvid_sources,
+            fused.ordinal,
+            fused.hidden,
+            fused.inter,
+        ) {
+            Ok(Some(s)) => *guard = Some(s),
+            Ok(None) => {}
+            Err(e) => {
+                if !fused.whiteraven_build_failed.swap(true, Ordering::Relaxed) {
+                    eprintln!("[qwen4-whiteraven] stacks unavailable, grouped path stays: {e}");
+                }
+            }
+        }
+    }
+    let Some(st) = guard.as_ref() else {
+        return Ok(false);
+    };
+    let gate_r = st.gate.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().ok_or_else(
+        || grim_core::error::Error::Backend("whiteraven gate blob not RocmStorage".into()),
+    )?;
+    let up_r = st.up.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().ok_or_else(
+        || grim_core::error::Error::Backend("whiteraven up blob not RocmStorage".into()),
+    )?;
+    let down_r = st.down.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().ok_or_else(
+        || grim_core::error::Error::Backend("whiteraven down blob not RocmStorage".into()),
+    )?;
+    dev.moe_fused_dispatch_whiteraven_into(
+        x_r,
+        gate_r,
+        up_r,
+        down_r,
+        tok_r,
+        exp_r,
+        w_r,
+        num_pairs,
+        pair_out,
+        fused.hidden,
+        fused.inter,
+        st.gate_stride,
+        st.down_stride,
+    )?;
+    Ok(true)
+}
+
+/// Dispatch one routed batch through the ForestRaven int8 dot4 kernel when the
+/// arm is on and this layer's stacks fit. Returns `false` otherwise.
+#[allow(clippy::too_many_arguments)]
+fn try_qwen4_forest_raven(
+    dev: &grim_backend_rocm::RocmDevice,
+    fused: &Qwen38FusedKqBank,
+    x_r: &grim_backend_rocm::RocmStorage,
+    tok_r: &grim_backend_rocm::RocmStorage,
+    exp_r: &grim_backend_rocm::RocmStorage,
+    w_r: &grim_backend_rocm::RocmStorage,
+    num_pairs: usize,
+    pair_out: &grim_backend_rocm::RocmStorage,
+) -> Result<bool> {
+    use std::sync::atomic::Ordering;
+    // WhiteRaven is tried first (narrower format); ForestRaven only runs when
+    // the WhiteRaven arm declined this dispatch.
+    if num_pairs == 0 || !qwen4_forest_raven_enabled() {
+        return Ok(false);
+    }
+    if !grim_backend_rocm::kernels::charon::dot4_supported(dev.gcn_arch()) {
+        trace_corvid_once("forest-raven", "arm skipped: no dot4 on this GPU");
+        return Ok(false);
+    }
+    let mut guard = fused.forest_raven.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        if dev.is_capturing() {
+            return Ok(false);
+        }
+        match build_qwen4_forest_raven_stacks(
+            &fused.corvid_sources,
+            fused.ordinal,
+            fused.hidden,
+            fused.inter,
+        ) {
+            Ok(Some(s)) => *guard = Some(s),
+            Ok(None) => {}
+            Err(e) => {
+                if !fused.forest_raven_build_failed.swap(true, Ordering::Relaxed) {
+                    eprintln!("[qwen4-forest-raven] stacks unavailable, grouped path stays: {e}");
+                }
+            }
+        }
+    }
+    let Some(st) = guard.as_ref() else {
+        return Ok(false);
+    };
+    let gate_r = st.gate.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().ok_or_else(
+        || grim_core::error::Error::Backend("forest-raven gate blob not RocmStorage".into()),
+    )?;
+    let up_r = st.up.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().ok_or_else(
+        || grim_core::error::Error::Backend("forest-raven up blob not RocmStorage".into()),
+    )?;
+    let down_r = st.down.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().ok_or_else(
+        || grim_core::error::Error::Backend("forest-raven down blob not RocmStorage".into()),
+    )?;
+    dev.launch_moe_forest_raven_into(
+        x_r,
+        gate_r,
+        up_r,
+        down_r,
+        tok_r,
+        exp_r,
+        w_r,
+        num_pairs,
+        pair_out,
+        fused.hidden,
+        fused.inter,
+        st.gate_stride,
+        st.down_stride,
+    )?;
+    Ok(true)
+}
+
 /// Fully D2D single-launch MoE (`grim_moe_route_topk` + `grim_moe_fused_dispatch_kq_native`)
 /// with zero `dev.synchronize()` and zero host readback.
 #[allow(clippy::too_many_arguments)]
@@ -1122,28 +1682,52 @@ pub fn route_and_dispatch_fused_kq_native(
         ));
     }
 
-    dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
-    if g_fmt == 0 {
-        dev.launch_dot4_moe_gate_up_grouped(g_fmt, x_q81_r, g_ptrs, u_ptrs, exp_rocm, gate_r, up_r, k, fused.inter, fused.hidden)?;
-    } else {
-        dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, g_ptrs, exp_rocm, gate_r, k, fused.inter, fused.hidden, true)?;
-        dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, u_ptrs, exp_rocm, up_r, k, fused.inter, fused.hidden, true)?;
-    }
+    // Corvid arms (WhiteRaven / ForestRaven): decode-shaped grouped forms that
+    // write UNWEIGHTED pair rows into `part_r`; the fixed-order reduce below
+    // finishes them exactly like the grouped dot4 path.
+    let corvid_ran = try_qwen4_whiteraven(
+        &dev,
+        fused,
+        x_rocm,
+        tok_rocm,
+        exp_rocm,
+        w_rocm,
+        k,
+        part_r,
+    )? || try_qwen4_forest_raven(
+        &dev,
+        fused,
+        x_rocm,
+        tok_rocm,
+        exp_rocm,
+        w_rocm,
+        k,
+        part_r,
+    )?;
+    if !corvid_ran {
+        dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
+        if g_fmt == 0 {
+            dev.launch_dot4_moe_gate_up_grouped(g_fmt, x_q81_r, g_ptrs, u_ptrs, exp_rocm, gate_r, up_r, k, fused.inter, fused.hidden)?;
+        } else {
+            dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, g_ptrs, exp_rocm, gate_r, k, fused.inter, fused.hidden, true)?;
+            dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, u_ptrs, exp_rocm, up_r, k, fused.inter, fused.hidden, true)?;
+        }
 
-    let use_fused_silu_q81 = !matches!(
-        std::env::var("GRIM_QWEN4_FUSED_GATE_UP").as_deref(),
-        Ok("0" | "false" | "off")
-    );
-    if use_fused_silu_q81 {
-        dev.launch_silu_mul_quantize_q8_1(gate_r, up_r, act_q81_r, k, fused.inter)?;
-    } else {
-        let act_shape = Shape::new(vec![k, fused.inter]);
-        let (act_st, _h) = grim_tensor::CoreTensorOps::silu_mul(dev.as_ref(), gate_r, up_r, &act_shape)?;
-        let act_r = act_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
-            .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: act not RocmStorage".into()))?;
-        dev.launch_quantize_q8_1(act_r, act_q81_r, k, fused.inter)?;
+        let use_fused_silu_q81 = !matches!(
+            std::env::var("GRIM_QWEN4_FUSED_GATE_UP").as_deref(),
+            Ok("0" | "false" | "off")
+        );
+        if use_fused_silu_q81 {
+            dev.launch_silu_mul_quantize_q8_1(gate_r, up_r, act_q81_r, k, fused.inter)?;
+        } else {
+            let act_shape = Shape::new(vec![k, fused.inter]);
+            let (act_st, _h) = grim_tensor::CoreTensorOps::silu_mul(dev.as_ref(), gate_r, up_r, &act_shape)?;
+            let act_r = act_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: act not RocmStorage".into()))?;
+            dev.launch_quantize_q8_1(act_r, act_q81_r, k, fused.inter)?;
+        }
+        dev.launch_dot4_moe_grouped(d_fmt, act_q81_r, d_ptrs, exp_rocm, part_r, k, fused.hidden, fused.inter, false)?;
     }
-    dev.launch_dot4_moe_grouped(d_fmt, act_q81_r, d_ptrs, exp_rocm, part_r, k, fused.hidden, fused.inter, false)?;
 
     let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
     dev.launch_dot4_moe_rows_reduce_w(part_r, w_rocm, out_rocm, fused.hidden, k, reduce_scale)?;
@@ -1253,60 +1837,83 @@ pub fn route_and_dispatch_fused_kq_multi_row(
         )? {
             return Ok(());
         }
-        dev.launch_quantize_q8_1(x_r, &sc.all_x_q81, rows, fused.hidden)?;
-        if g_fmt == 0 {
-            dev.launch_dot4_moe_gate_up_grouped_batched(
-                g_fmt,
-                &sc.all_x_q81,
-                g_ptrs,
-                u_ptrs,
-                &sc.all_exp,
-                &sc.gate_r,
-                &sc.up_r,
-                rows,
-                k,
-                fused.inter,
-                fused.hidden,
-            )?;
-        } else {
+        // Corvid arms (WhiteRaven / ForestRaven): UNWEIGHTED pair rows into
+        // `sc.part_r`; the fixed-order batched reduce below finishes them.
+        let corvid_ran = try_qwen4_whiteraven(
+            &dev,
+            fused,
+            x_r,
+            &sc.all_tok,
+            &sc.all_exp,
+            &sc.all_w,
+            total_slots,
+            &sc.part_r,
+        )? || try_qwen4_forest_raven(
+            &dev,
+            fused,
+            x_r,
+            &sc.all_tok,
+            &sc.all_exp,
+            &sc.all_w,
+            total_slots,
+            &sc.part_r,
+        )?;
+        if !corvid_ran {
+            dev.launch_quantize_q8_1(x_r, &sc.all_x_q81, rows, fused.hidden)?;
+            if g_fmt == 0 {
+                dev.launch_dot4_moe_gate_up_grouped_batched(
+                    g_fmt,
+                    &sc.all_x_q81,
+                    g_ptrs,
+                    u_ptrs,
+                    &sc.all_exp,
+                    &sc.gate_r,
+                    &sc.up_r,
+                    rows,
+                    k,
+                    fused.inter,
+                    fused.hidden,
+                )?;
+            } else {
+                dev.launch_dot4_moe_grouped_batched(
+                    g_fmt,
+                    &sc.all_x_q81,
+                    g_ptrs,
+                    &sc.all_exp,
+                    &sc.gate_r,
+                    rows,
+                    k,
+                    fused.inter,
+                    fused.hidden,
+                    true,
+                )?;
+                dev.launch_dot4_moe_grouped_batched(
+                    g_fmt,
+                    &sc.all_x_q81,
+                    u_ptrs,
+                    &sc.all_exp,
+                    &sc.up_r,
+                    rows,
+                    k,
+                    fused.inter,
+                    fused.hidden,
+                    true,
+                )?;
+            }
+            dev.launch_silu_mul_quantize_q8_1(&sc.gate_r, &sc.up_r, &sc.act_q81_r, total_slots, fused.inter)?;
             dev.launch_dot4_moe_grouped_batched(
-                g_fmt,
-                &sc.all_x_q81,
-                g_ptrs,
+                d_fmt,
+                &sc.act_q81_r,
+                d_ptrs,
                 &sc.all_exp,
-                &sc.gate_r,
+                &sc.part_r,
                 rows,
                 k,
-                fused.inter,
                 fused.hidden,
-                true,
-            )?;
-            dev.launch_dot4_moe_grouped_batched(
-                g_fmt,
-                &sc.all_x_q81,
-                u_ptrs,
-                &sc.all_exp,
-                &sc.up_r,
-                rows,
-                k,
                 fused.inter,
-                fused.hidden,
-                true,
+                false,
             )?;
         }
-        dev.launch_silu_mul_quantize_q8_1(&sc.gate_r, &sc.up_r, &sc.act_q81_r, total_slots, fused.inter)?;
-        dev.launch_dot4_moe_grouped_batched(
-            d_fmt,
-            &sc.act_q81_r,
-            d_ptrs,
-            &sc.all_exp,
-            &sc.part_r,
-            rows,
-            k,
-            fused.hidden,
-            fused.inter,
-            false,
-        )?;
         dev.launch_dot4_moe_rows_reduce_w_batched(
             &sc.part_r,
             &sc.all_w,

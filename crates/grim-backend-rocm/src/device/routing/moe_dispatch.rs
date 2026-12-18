@@ -117,6 +117,24 @@ pub fn astrum_expert_resident_slots_from_env() -> usize {
         .unwrap_or(0)
 }
 
+/// Device scratch for the deterministic per-pair MoE combine, cached per
+/// (ordinal, num_pairs, hidden, has_ascale) - see
+/// `RocmDevice::moe_det_scratch`.
+struct MoeDetScratch {
+    ordinal: usize,
+    num_pairs: usize,
+    hidden: usize,
+    has_ascale: bool,
+    /// [num_pairs, hidden] f32: each pair's gathered activation row.
+    gathered: RocmStorage,
+    /// [num_pairs] u32: pair index used as the kernel's token id.
+    ids: RocmStorage,
+    /// [num_pairs, hidden] f32: each pair's weighted down row.
+    rows: RocmStorage,
+    /// [num_pairs] f32: each pair's gathered activation scale.
+    ascale: RocmStorage,
+}
+
 impl RocmDevice {
     /// Fused MoE dispatch helper: allocates output buffer, uploads flat expert weights,
     /// and launches `grim_moe_fused_dispatch`.
@@ -498,6 +516,53 @@ impl RocmDevice {
             moe_arm::fmt::F32,
             num_pairs,
         );
+        // DETERMINISM: the kernel accumulates each pair's down row into the
+        // token row with atomicAdd; on a single-token batch run it over
+        // per-pair rows (pair-index token ids) and sum those in fixed order.
+        if self.moe_combine_deterministic(
+            activations,
+            routing_tokens,
+            None,
+            num_pairs,
+            hidden,
+            out_storage,
+            |gathered, ids, _ascale, rows| {
+                let mut a = gathered as *mut c_void;
+                let mut gw = gate_r.device_ptr_checked()? as *mut c_void;
+                let mut uw = up_r.device_ptr_checked()? as *mut c_void;
+                let mut dw = down_r.device_ptr_checked()? as *mut c_void;
+                let mut tok_ptr = ids as *mut c_void;
+                let mut exp_ptr = routing_experts.device_ptr_checked()? as *mut c_void;
+                let mut w_ptr = routing_weights.device_ptr_checked()? as *mut c_void;
+                let mut optr = rows as *mut c_void;
+                let mut hidden_i = hidden as i32;
+                let mut inter_i = inter as i32;
+                let mut num_pairs_i = num_pairs as i32;
+                let mut rsf = routed_scaling_factor;
+                self.launch_compute_kernel(
+                    "grim_moe_fused_dispatch",
+                    HipDim3::new(grid_x, 1, 1),
+                    HipDim3::new(block_x, 1, 1),
+                    &mut [
+                        arg(&mut a),
+                        arg(&mut gw),
+                        arg(&mut uw),
+                        arg(&mut dw),
+                        arg(&mut tok_ptr),
+                        arg(&mut exp_ptr),
+                        arg(&mut w_ptr),
+                        arg(&mut optr),
+                        arg(&mut hidden_i),
+                        arg(&mut inter_i),
+                        arg(&mut num_pairs_i),
+                        arg(&mut rsf),
+                    ],
+                )?;
+                Ok(())
+            },
+        )? {
+            return Ok(self.active_stream());
+        }
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch",
             HipDim3::new(grid_x, 1, 1),
@@ -1218,6 +1283,57 @@ impl RocmDevice {
             moe_arm::fmt::W8A8_INT8,
             num_pairs,
         );
+        // DETERMINISM: the kernel accumulates each pair's down row into the
+        // token row with atomicAdd; on a single-token batch run it over
+        // per-pair rows (pair-index token ids) and sum those in fixed order.
+        if self.moe_combine_deterministic(
+            activations,
+            routing_tokens,
+            Some(ascale_r),
+            num_pairs,
+            hidden,
+            out_storage,
+            |gathered, ids, ascale, rows| {
+                let mut a = gathered as *mut c_void;
+                let mut gw = gate_r.device_ptr_checked()? as *mut c_void;
+                let mut uw = up_r.device_ptr_checked()? as *mut c_void;
+                let mut dw = down_r.device_ptr_checked()? as *mut c_void;
+                let mut asc = ascale.ok_or_else(|| {
+                    Error::Backend("w8a8_dot4 det combine: no gathered a_scale".into())
+                })? as *mut c_void;
+                let mut tok_ptr = ids as *mut c_void;
+                let mut exp_ptr = routing_experts.device_ptr_checked()? as *mut c_void;
+                let mut w_ptr = routing_weights.device_ptr_checked()? as *mut c_void;
+                let mut optr = rows as *mut c_void;
+                let mut hidden_i = hidden as i32;
+                let mut inter_i = inter as i32;
+                let mut num_pairs_i = num_pairs as i32;
+                let mut rsf = routed_scaling_factor;
+                self.launch_compute_kernel(
+                    "grim_moe_fused_dispatch_w8a8_int8_dot4",
+                    HipDim3::new(grid_x, 1, 1),
+                    HipDim3::new(block_x, 1, 1),
+                    &mut [
+                        arg(&mut a),
+                        arg(&mut gw),
+                        arg(&mut uw),
+                        arg(&mut dw),
+                        arg(&mut asc),
+                        arg(&mut tok_ptr),
+                        arg(&mut exp_ptr),
+                        arg(&mut w_ptr),
+                        arg(&mut optr),
+                        arg(&mut hidden_i),
+                        arg(&mut inter_i),
+                        arg(&mut num_pairs_i),
+                        arg(&mut rsf),
+                    ],
+                )?;
+                Ok(())
+            },
+        )? {
+            return Ok(self.active_stream());
+        }
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_w8a8_int8_dot4",
             HipDim3::new(grid_x, 1, 1),
@@ -1378,6 +1494,57 @@ impl RocmDevice {
             moe_arm::fmt::W8A8_FP8,
             num_pairs,
         );
+        // DETERMINISM: the kernel accumulates each pair's down row into the
+        // token row with atomicAdd; on a single-token batch run it over
+        // per-pair rows (pair-index token ids) and sum those in fixed order.
+        if self.moe_combine_deterministic(
+            activations,
+            routing_tokens,
+            Some(ascale_r),
+            num_pairs,
+            hidden,
+            out_storage,
+            |gathered, ids, ascale, rows| {
+                let mut a = gathered as *mut c_void;
+                let mut gw = gate_r.device_ptr_checked()? as *mut c_void;
+                let mut uw = up_r.device_ptr_checked()? as *mut c_void;
+                let mut dw = down_r.device_ptr_checked()? as *mut c_void;
+                let mut asc = ascale.ok_or_else(|| {
+                    Error::Backend("w8a8_fp8 det combine: no gathered a_scale".into())
+                })? as *mut c_void;
+                let mut tok_ptr = ids as *mut c_void;
+                let mut exp_ptr = routing_experts.device_ptr_checked()? as *mut c_void;
+                let mut w_ptr = routing_weights.device_ptr_checked()? as *mut c_void;
+                let mut optr = rows as *mut c_void;
+                let mut hidden_i = hidden as i32;
+                let mut inter_i = inter as i32;
+                let mut num_pairs_i = num_pairs as i32;
+                let mut rsf = routed_scaling_factor;
+                self.launch_compute_kernel(
+                    "grim_moe_fused_dispatch_w8a8_fp8",
+                    HipDim3::new(grid_x, 1, 1),
+                    HipDim3::new(block_x, 1, 1),
+                    &mut [
+                        arg(&mut a),
+                        arg(&mut gw),
+                        arg(&mut uw),
+                        arg(&mut dw),
+                        arg(&mut asc),
+                        arg(&mut tok_ptr),
+                        arg(&mut exp_ptr),
+                        arg(&mut w_ptr),
+                        arg(&mut optr),
+                        arg(&mut hidden_i),
+                        arg(&mut inter_i),
+                        arg(&mut num_pairs_i),
+                        arg(&mut rsf),
+                    ],
+                )?;
+                Ok(())
+            },
+        )? {
+            return Ok(self.active_stream());
+        }
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_w8a8_fp8",
             HipDim3::new(grid_x, 1, 1),
@@ -1584,6 +1751,77 @@ impl RocmDevice {
             moe_arm::fmt::AWQ,
             num_pairs,
         );
+        // DETERMINISM: the kernel accumulates each pair's down row into the
+        // token row with atomicAdd; on a single-token batch run it over
+        // per-pair rows (pair-index token ids) and sum those in fixed order.
+        if self.moe_combine_deterministic(
+            activations,
+            routing_tokens,
+            Some(ascale_r),
+            num_pairs,
+            hidden,
+            out_storage,
+            |gathered, ids, ascale, rows| {
+                let mut a = gathered as *mut c_void;
+                let mut gw = gate_r.device_ptr_checked()? as *mut c_void;
+                let mut uw = up_r.device_ptr_checked()? as *mut c_void;
+                let mut dw = down_r.device_ptr_checked()? as *mut c_void;
+                let mut asc = ascale.ok_or_else(|| {
+                    Error::Backend("awq det combine: no gathered a_scale".into())
+                })? as *mut c_void;
+                let mut tok_ptr = ids as *mut c_void;
+                let mut exp_ptr = routing_experts.device_ptr_checked()? as *mut c_void;
+                let mut w_ptr = routing_weights.device_ptr_checked()? as *mut c_void;
+                let mut optr = rows as *mut c_void;
+                let mut hidden_i = hidden as i32;
+                let mut inter_i = inter as i32;
+                let mut num_pairs_i = num_pairs as i32;
+                let mut bits_i = bits as i32;
+                let mut group_i = group_size as i32;
+                let mut g_qw_o = g_qw;
+                let mut g_qz_o = g_qz;
+                let mut g_sc_o = g_sc;
+                let mut g_stride = g_stride;
+                let mut d_qw_o = d_qw;
+                let mut d_qz_o = d_qz;
+                let mut d_sc_o = d_sc;
+                let mut d_stride = d_stride;
+                let mut rsf = routed_scaling_factor;
+                self.launch_compute_kernel(
+                    "grim_moe_fused_dispatch_awq",
+                    HipDim3::new(grid_x, 1, 1),
+                    HipDim3::new(block_x, 1, 1),
+                    &mut [
+                        arg(&mut a),
+                        arg(&mut gw),
+                        arg(&mut uw),
+                        arg(&mut dw),
+                        arg(&mut asc),
+                        arg(&mut tok_ptr),
+                        arg(&mut exp_ptr),
+                        arg(&mut w_ptr),
+                        arg(&mut optr),
+                        arg(&mut hidden_i),
+                        arg(&mut inter_i),
+                        arg(&mut num_pairs_i),
+                        arg(&mut bits_i),
+                        arg(&mut group_i),
+                        arg(&mut g_qw_o),
+                        arg(&mut g_qz_o),
+                        arg(&mut g_sc_o),
+                        arg(&mut g_stride),
+                        arg(&mut d_qw_o),
+                        arg(&mut d_qz_o),
+                        arg(&mut d_sc_o),
+                        arg(&mut d_stride),
+                        arg(&mut rsf),
+                    ],
+                )?;
+                Ok(())
+            },
+        )? {
+            return Ok(self.active_stream());
+        }
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_awq",
             HipDim3::new(grid_x, 1, 1),
@@ -1792,6 +2030,63 @@ impl RocmDevice {
             moe_arm::fmt::MXFP4,
             num_pairs,
         );
+        // DETERMINISM: the kernel accumulates each pair's down row into the
+        // token row with atomicAdd; on a single-token batch run it over
+        // per-pair rows (pair-index token ids) and sum those in fixed order.
+        if self.moe_combine_deterministic(
+            activations,
+            routing_tokens,
+            Some(ascale_r),
+            num_pairs,
+            hidden,
+            out_storage,
+            |gathered, ids, ascale, rows| {
+                let mut a = gathered as *mut c_void;
+                let mut gw = gw_c.device_ptr_checked()? as *mut c_void;
+                let mut uw = uw_c.device_ptr_checked()? as *mut c_void;
+                let mut dw = dw_c.device_ptr_checked()? as *mut c_void;
+                let mut ge = gw_e.device_ptr_checked()? as *mut c_void;
+                let mut ue = uw_e.device_ptr_checked()? as *mut c_void;
+                let mut de = dw_e.device_ptr_checked()? as *mut c_void;
+                let mut asc = ascale.ok_or_else(|| {
+                    Error::Backend("mxfp4 det combine: no gathered a_scale".into())
+                })? as *mut c_void;
+                let mut tok_ptr = ids as *mut c_void;
+                let mut exp_ptr = routing_experts.device_ptr_checked()? as *mut c_void;
+                let mut w_ptr = routing_weights.device_ptr_checked()? as *mut c_void;
+                let mut optr = rows as *mut c_void;
+                let mut hidden_i = hidden as i32;
+                let mut inter_i = inter as i32;
+                let mut num_pairs_i = num_pairs as i32;
+                let mut rsf = routed_scaling_factor;
+                self.launch_compute_kernel(
+                    "grim_moe_fused_dispatch_mxfp4",
+                    HipDim3::new(grid_x, 1, 1),
+                    HipDim3::new(block_x, 1, 1),
+                    &mut [
+                        arg(&mut a),
+                        arg(&mut gw),
+                        arg(&mut uw),
+                        arg(&mut dw),
+                        arg(&mut ge),
+                        arg(&mut ue),
+                        arg(&mut de),
+                        arg(&mut asc),
+                        arg(&mut tok_ptr),
+                        arg(&mut exp_ptr),
+                        arg(&mut w_ptr),
+                        arg(&mut optr),
+                        arg(&mut hidden_i),
+                        arg(&mut inter_i),
+                        arg(&mut num_pairs_i),
+                        arg(&mut rsf),
+                    ],
+                )?;
+                Ok(())
+            },
+        )? {
+            return Ok(self.active_stream());
+        }
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_mxfp4",
             HipDim3::new(grid_x, 1, 1),
@@ -2116,6 +2411,62 @@ impl RocmDevice {
             moe_arm::fmt::WHITECROW_U4,
             num_pairs,
         );
+
+        // DETERMINISM: the kernel below sums each pair's down row into the
+        // token row with atomicAdd, so the float order is the CTA completion
+        // order. On a single-token batch, run it over per-pair rows instead
+        // (pair-index token ids) and sum those in fixed index order.
+        if self.moe_combine_deterministic(
+            activations,
+            routing_tokens,
+            None,
+            num_pairs,
+            hidden,
+            out_storage,
+            |gathered, ids, _ascale, rows| {
+                let mut a = gathered as *mut c_void;
+                let mut gw = gate_blob.device_ptr_checked()? as *mut c_void;
+                let mut uw = up_blob.device_ptr_checked()? as *mut c_void;
+                let mut dw = down_blob.device_ptr_checked()? as *mut c_void;
+                let mut tok_ptr = ids as *mut c_void;
+                let mut exp_ptr = routing_experts.device_ptr_checked()? as *mut c_void;
+                let mut w_ptr = routing_weights.device_ptr_checked()? as *mut c_void;
+                let mut optr = rows as *mut c_void;
+                let mut hidden_i = hidden as i32;
+                let mut inter_i = inter as i32;
+                let mut num_pairs_i = num_pairs as i32;
+                let mut rsf = routed_scaling_factor;
+                let mut gs = gate_stride;
+                let mut ds = down_stride;
+                self.launch_compute_kernel_with_solution(
+                    "grim_moe_fused_dispatch_whitecrow",
+                    HipDim3::new(num_pairs as u32, 1, 1),
+                    HipDim3::new(256, 1, 1),
+                    &mut [
+                        arg(&mut a),
+                        arg(&mut gw),
+                        arg(&mut uw),
+                        arg(&mut dw),
+                        arg(&mut tok_ptr),
+                        arg(&mut exp_ptr),
+                        arg(&mut w_ptr),
+                        arg(&mut optr),
+                        arg(&mut hidden_i),
+                        arg(&mut inter_i),
+                        arg(&mut num_pairs_i),
+                        arg(&mut rsf),
+                        arg(&mut gs),
+                        arg(&mut ds),
+                    ],
+                    None,
+                    inter * std::mem::size_of::<f32>(),
+                )?;
+                Ok(())
+            },
+        )? {
+            return Ok(self.active_stream());
+        }
+
         let stream = self.launch_compute_kernel_with_solution(
             "grim_moe_fused_dispatch_whitecrow",
             HipDim3::new(num_pairs as u32, 1, 1),
@@ -2350,12 +2701,24 @@ impl RocmDevice {
         hidden: usize,
         rows: usize,
     ) -> Result<()> {
-        let mut po = pair_out
+        let po = pair_out
             .device_ptr
             .ok_or_else(|| Error::Backend("moe_pairs_reduce: pair_out has no ptr".into()))?;
-        let mut op = out
+        let op = out
             .device_ptr
             .ok_or_else(|| Error::Backend("moe_pairs_reduce: out has no ptr".into()))?;
+        self.launch_moe_pairs_reduce_ptr(po, op, hidden, rows)
+    }
+
+    fn launch_moe_pairs_reduce_ptr(
+        &self,
+        pair_out: u64,
+        out: u64,
+        hidden: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let mut po = pair_out;
+        let mut op = out;
         let mut hi = hidden as i32;
         let mut np = rows as i32;
         self.launch_compute_kernel(
@@ -2365,6 +2728,133 @@ impl RocmDevice {
             &mut [arg(&mut po), arg(&mut op), arg(&mut hi), arg(&mut np)],
         )?;
         Ok(())
+    }
+
+    /// Deterministic combine for a per-pair scatter MoE arm on a single-token
+    /// batch.
+    ///
+    /// The resident MoE kernels accumulate each pair's down row into the
+    /// token row with `atomicAdd`, so the float sum order is the CTA
+    /// completion order. This gathers each pair's activation row (and the
+    /// per-token act scale, when the arm takes one) into its own row, runs
+    /// the arm's kernel with pair-index token ids - every `(pair, h)` is then
+    /// written exactly once - and sums the weighted per-pair rows in fixed
+    /// index order (`grim_moe_pairs_reduce`). Same terms as the atomic path,
+    /// fixed summation order; bitwise reproducible across runs.
+    ///
+    /// `launch(gathered_act, pair_ids, gathered_ascale, rows)` must launch the
+    /// arm's kernel over exactly `num_pairs` blocks, writing its usual
+    /// weighted value `routed_scaling_factor * w * acc` into
+    /// `rows[pair * hidden + h]` (the same value the atomic path adds).
+    ///
+    /// Returns `Ok(false)` - caller keeps the atomic path - for multi-token
+    /// batches (the reduce writes one token row) and empty routing.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_combine_deterministic(
+        &self,
+        activations: &RocmStorage,
+        routing_tokens: &RocmStorage,
+        a_scale: Option<&RocmStorage>,
+        num_pairs: usize,
+        hidden: usize,
+        out_storage: &RocmStorage,
+        launch: impl FnOnce(u64, u64, Option<u64>, u64) -> Result<()>,
+    ) -> Result<bool> {
+        if num_pairs == 0 || out_storage.shape().dims()[0] != 1 {
+            return Ok(false);
+        }
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe det combine: out has no device ptr".into()))?;
+        let (gathered, ids, rows, ascale) =
+            self.moe_det_scratch(num_pairs, hidden, a_scale.is_some())?;
+        let mut xp = activations
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe det combine: activations has no ptr".into()))?;
+        let mut tp = routing_tokens
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe det combine: routing tokens has no ptr".into()))?;
+        let mut gp = gathered;
+        let mut ip = ids;
+        let mut hi = hidden as i32;
+        self.launch_compute_kernel(
+            "grim_moe_gather_rows_ids",
+            HipDim3::new(num_pairs as u32, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [arg(&mut xp), arg(&mut tp), arg(&mut gp), arg(&mut ip), arg(&mut hi)],
+        )?;
+        let ascale_arg = match a_scale {
+            Some(asc) => {
+                let mut ap = asc.device_ptr.ok_or_else(|| {
+                    Error::Backend("moe det combine: a_scale has no ptr".into())
+                })?;
+                let mut agp = ascale;
+                let mut one = 1i32;
+                self.launch_compute_kernel(
+                    "grim_moe_gather_rows",
+                    HipDim3::new(num_pairs as u32, 1, 1),
+                    HipDim3::new(32, 1, 1),
+                    &mut [arg(&mut ap), arg(&mut tp), arg(&mut agp), arg(&mut one)],
+                )?;
+                Some(ascale)
+            }
+            None => None,
+        };
+        launch(gathered, ids, ascale_arg, rows)?;
+        self.launch_moe_pairs_reduce_ptr(rows, out_ptr, hidden, num_pairs)?;
+        Ok(true)
+    }
+
+    /// Device scratch for [`Self::moe_combine_deterministic`], cached by
+    /// (ordinal, num_pairs, hidden, has_ascale) and never evicted: entries
+    /// live for the process so a captured graph keeps stable addresses.
+    fn moe_det_scratch(
+        &self,
+        num_pairs: usize,
+        hidden: usize,
+        has_ascale: bool,
+    ) -> Result<(u64, u64, u64, u64)> {
+        use grim_tensor::dtype::{ArithType, Storage};
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<MoeDetScratch>>> =
+            std::sync::OnceLock::new();
+        let cell = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let ptrs = |e: &MoeDetScratch| -> Result<(u64, u64, u64, u64)> {
+            Ok((
+                e.gathered.device_ptr.ok_or_else(|| Error::Backend("moe det scratch: gathered".into()))?,
+                e.ids.device_ptr.ok_or_else(|| Error::Backend("moe det scratch: ids".into()))?,
+                e.rows.device_ptr.ok_or_else(|| Error::Backend("moe det scratch: rows".into()))?,
+                e.ascale.device_ptr.ok_or_else(|| Error::Backend("moe det scratch: ascale".into()))?,
+            ))
+        };
+        if let Some(e) = guard.iter().find(|e| {
+            e.ordinal == self.ordinal
+                && e.num_pairs == num_pairs
+                && e.hidden == hidden
+                && e.has_ascale == has_ascale
+        }) {
+            return ptrs(e);
+        }
+        let f32d = || DType { arith: ArithType::F32, storage: Storage::Native };
+        let u32d = || DType { arith: ArithType::U32, storage: Storage::Native };
+        let n = (num_pairs * hidden).max(1);
+        let entry = MoeDetScratch {
+            ordinal: self.ordinal,
+            num_pairs,
+            hidden,
+            has_ascale,
+            gathered: RocmStorage::alloc_gpu(
+                &Shape::new(vec![n]), f32d(), &self.allocator, self.ordinal)?,
+            ids: RocmStorage::alloc_gpu(
+                &Shape::new(vec![num_pairs.max(1)]), u32d(), &self.allocator, self.ordinal)?,
+            rows: RocmStorage::alloc_gpu(
+                &Shape::new(vec![n]), f32d(), &self.allocator, self.ordinal)?,
+            ascale: RocmStorage::alloc_gpu(
+                &Shape::new(vec![num_pairs.max(1)]), f32d(), &self.allocator, self.ordinal)?,
+        };
+        let out = ptrs(&entry)?;
+        guard.push(entry);
+        Ok(out)
     }
 }
 

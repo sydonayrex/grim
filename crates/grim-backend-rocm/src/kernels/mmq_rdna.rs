@@ -844,9 +844,9 @@ fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize, add_resid: bool) ->
     let nt_width = nt_count * 16;
     let sub16 = fmt.sub_width() == 16;
     let sidecar_decl = if sub16 {
-        format!("__shared__ float sSc[{tile_n}][2];\n    __shared__ float sMin[{tile_n}][2];")
+        format!("__shared__ float sSc2[2][{tile_n}][2];\n    __shared__ float sMin2[2][{tile_n}][2];")
     } else {
-        format!("__shared__ float sSc[{tile_n}];\n    __shared__ float sMin[{tile_n}];")
+        format!("__shared__ float sSc2[2][{tile_n}];\n    __shared__ float sMin2[2][{tile_n}];")
     };
     let scale_store = if sub16 {
         "if ((k_off & 15) == 0) { sSc[r_idx][k_off >> 4] = sc; sMin[r_idx][k_off >> 4] = mn; }"
@@ -960,7 +960,7 @@ fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize, add_resid: bool) ->
             .to_string()
     };
     let sum_decl = if fmt.has_min16() {
-        format!("__shared__ int sSum16[{tile_m}][2];")
+        format!("__shared__ int sSum162[2][{tile_m}][2];")
     } else {
         String::new()
     };
@@ -982,6 +982,91 @@ fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize, add_resid: bool) ->
         "if (row < M) C[(long long)row * N + col] = f_acc[mt][nt][e];"
     };
 
+    // Unprefixed aliases into one half of the double-buffered ring, so the
+    // staging and epilogue text below needs no per-buffer edits.
+    let aliases = |b: &str| {
+        let mut a = format!(
+            "signed char (*sA)[36] = sA2[{b}];\n            signed char (*sB)[36] = sB2[{b}];\n            float* sDa = sDa2[{b}];\n            float* sSa = sSa2[{b}];",
+            b = b
+        );
+        if sub16 {
+            a.push_str(&format!(
+                "\n            float (*sSc)[2] = sSc2[{b}];\n            float (*sMin)[2] = sMin2[{b}];",
+                b = b
+            ));
+        } else {
+            a.push_str(&format!(
+                "\n            float* sSc = sSc2[{b}];\n            float* sMin = sMin2[{b}];",
+                b = b
+            ));
+        }
+        if fmt.has_min16() {
+            a.push_str(&format!("\n            int (*sSum16)[2] = sSum162[{b}];", b = b));
+        }
+        a
+    };
+    // One staging group for the ring: `b` is the C++ buffer expression and
+    // `ks` the K-block index being staged.
+    let stage = |b: &str, ks: &str| {
+        format!(
+            r#"
+        {{
+            {aliases}
+            if (r_idx < {tile_m}) {{
+                const int gm = cta_m + r_idx;
+                if (gm < M) {{
+                    const unsigned char* ap = A_q81 + (long long)gm * a_row_bytes + (long long)({ks}) * 36;
+                    if (k_seg == 0) {{
+                        const unsigned int hdr = *(const unsigned int*)ap;
+                        sDa[r_idx] = fp16_to_float_device((unsigned short)(hdr & 0xFFFFu));
+                        sSa[r_idx] = fp16_to_float_device((unsigned short)(hdr >> 16));
+                    }}
+                    const unsigned int* qp = (const unsigned int*)(ap + 4 + k_off);
+                    unsigned int* sp = (unsigned int*)&sA[r_idx][k_off];
+                    {a_stage_words}
+                    {sum_stage}
+                }} else {{
+                    if (k_seg == 0) {{ sDa[r_idx] = 0.0f; sSa[r_idx] = 0.0f; }}
+                    unsigned int* sp = (unsigned int*)&sA[r_idx][k_off];
+                    {a_stage_zero}
+                    {sum_zero}
+                }}
+            }}
+            {{
+                const int gn = cta_n + r_idx;
+                if (gn < N) {{
+                    const unsigned char* bp = B_q + (long long)gn * b_row_bytes
+                        + (long long)(({ks}) / {blks_per_block}) * {blk_bytes};
+                    const int in_sb = (({ks}) % {blks_per_block}) * 32 + k_off;
+                    signed char codes[16]; float sc, mn;
+                    grim_mmq_unpack_{tag}(bp, in_sb, codes, &sc, &mn);
+                    {b_scale_guard}
+                    unsigned int* sb = (unsigned int*)&sB[r_idx][k_off];
+                    {b_stage_words}
+                }} else {{
+                    {scale_zero}
+                    unsigned int* sb = (unsigned int*)&sB[r_idx][k_off];
+                    {b_stage_zero}
+                }}
+            }}
+        }}"#,
+            aliases = aliases(b),
+            ks = ks,
+            tile_m = tile_m,
+            tag = fmt.tag(),
+            blks_per_block = fmt.block_elems() / 32,
+            blk_bytes = fmt.block_bytes(),
+            a_stage_words = a_stage_words,
+            a_stage_zero = a_stage_zero,
+            sum_stage = sum_stage,
+            sum_zero = sum_zero,
+            b_stage_words = b_stage_words,
+            b_stage_zero = b_stage_zero,
+            scale_zero = scale_zero,
+            b_scale_guard = b_scale_guard,
+        )
+    };
+
     format!(
         r#"
 extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{tile_m}x{tile_n}{suffix}(
@@ -1000,10 +1085,10 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
     const int wm = (wave / {wc}) * 32;
     const int wn = (wave % {wc}) * {nt_width};
 
-    __shared__ __align__(4) signed char sA[{tile_m}][36];
-    __shared__ __align__(4) signed char sB[{tile_n}][36];
-    __shared__ float sDa[{tile_m}];
-    __shared__ float sSa[{tile_m}];
+    __shared__ __align__(4) signed char sA2[2][{tile_m}][36];
+    __shared__ __align__(4) signed char sB2[2][{tile_n}][36];
+    __shared__ float sDa2[2][{tile_m}];
+    __shared__ float sSa2[2][{tile_m}];
     {sidecar_decl}
     {sum_decl}
 
@@ -1024,78 +1109,66 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
     const int k_seg = tid % {tpr};
     const int k_off = k_seg * {bytes_per_thr};
 
-    for (int kb = 0; kb < n_blocks; ++kb) {{
-        if (r_idx < {tile_m}) {{
-            const int gm = cta_m + r_idx;
-            if (gm < M) {{
-                const unsigned char* ap = A_q81 + (long long)gm * a_row_bytes + (long long)kb * 36;
-                if (k_seg == 0) {{
-                    const unsigned int hdr = *(const unsigned int*)ap;
-                    sDa[r_idx] = fp16_to_float_device((unsigned short)(hdr & 0xFFFFu));
-                    sSa[r_idx] = fp16_to_float_device((unsigned short)(hdr >> 16));
-                }}
-                const unsigned int* qp = (const unsigned int*)(ap + 4 + k_off);
-                unsigned int* sp = (unsigned int*)&sA[r_idx][k_off];
-{a_stage_words}
-                {sum_stage}
-            }} else {{
-                if (k_seg == 0) {{ sDa[r_idx] = 0.0f; sSa[r_idx] = 0.0f; }}
-                unsigned int* sp = (unsigned int*)&sA[r_idx][k_off];
-{a_stage_zero}
-                {sum_zero}
-            }}
+    if (n_blocks > 0) {{
+{stage_prime}
+    }}
+    __syncthreads();
+
+    for (int kb = 0, buf = 0; kb < n_blocks; ++kb, buf ^= 1) {{
+        if (kb + 1 < n_blocks) {{
+{stage_next}
         }}
         {{
-            const int gn = cta_n + r_idx;
-            if (gn < N) {{
-                const unsigned char* bp = B_q + (long long)gn * b_row_bytes
-                    + (long long)(kb / {blks_per_block}) * {blk_bytes};
-                const int in_sb = (kb % {blks_per_block}) * 32 + k_off;
-                signed char codes[16]; float sc, mn;
-                grim_mmq_unpack_{tag}(bp, in_sb, codes, &sc, &mn);
-                {b_scale_guard}
-                unsigned int* sb = (unsigned int*)&sB[r_idx][k_off];
-{b_stage_words}
-            }} else {{
-                {scale_zero}
-                unsigned int* sb = (unsigned int*)&sB[r_idx][k_off];
-{b_stage_zero}
-            }}
-        }}
-        __syncthreads();
+            {aliases_buf}
 
+        // One B fragment per N tile, reused by both M tiles.
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        grim_mmq_v2i bfrag[{nt_count}];
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
+        grim_mmq_v4i bfrag[{nt_count}];
+#endif
+        #pragma unroll
+        for (int nt = 0; nt < {nt_count}; ++nt) {{
+            const int n_off = wn + nt * 16 + lane_r;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            const int* b0p = (const int*)&sB[n_off][lane_h * 8];
+            bfrag[nt] = {{b0p[0], b0p[1]}};
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
+            const int* b0p = (const int*)&sB[n_off][0];
+            bfrag[nt] = {{b0p[0], b0p[1], b0p[2], b0p[3]}};
+#else
+            (void)n_off;
+#endif
+        }}
         #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {{
             const int m_off = wm + mt * 16 + lane_r;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            const int* a0p = (const int*)&sA[m_off][lane_h * 8];
+            grim_mmq_v2i a0 = {{a0p[0], a0p[1]}};
+            const int row_base = wm + mt * 16 + lane_h * 8;
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
+            const int* a0p = (const int*)&sA[m_off][0];
+            grim_mmq_v4i a0 = {{a0p[0], a0p[1], a0p[2], a0p[3]}};
+            const int row_base = wm + mt * 16;
+#else
+            const int row_base = wm + mt * 16;
+            (void)m_off;
+#endif
             #pragma unroll
             for (int nt = 0; nt < {nt_count}; ++nt) {{
                 const int n_off = wn + nt * 16 + lane_r;
-#if defined(__gfx1200__) || defined(__gfx1201__)
-                const int* a0p = (const int*)&sA[m_off][lane_h * 8];
-                const int* b0p = (const int*)&sB[n_off][lane_h * 8];
-                grim_mmq_v2i a0 = {{a0p[0], a0p[1]}};
-                grim_mmq_v2i b0 = {{b0p[0], b0p[1]}};
-                const int row_base = wm + mt * 16 + lane_h * 8;
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
-                const int* a0p = (const int*)&sA[m_off][0];
-                const int* b0p = (const int*)&sB[n_off][0];
-                grim_mmq_v4i a0 = {{a0p[0], a0p[1], a0p[2], a0p[3]}};
-                grim_mmq_v4i b0 = {{b0p[0], b0p[1], b0p[2], b0p[3]}};
-                const int row_base = wm + mt * 16;
-#else
-                const int row_base = wm + mt * 16;
-                (void)m_off; (void)n_off;
-#endif
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
                 grim_mmq_v8i iacc = {{0, 0, 0, 0, 0, 0, 0, 0}};
 #if defined(__gfx1200__) || defined(__gfx1201__)
-                iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, iacc, false);
+                iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, bfrag[nt], iacc, false);
 #else
-                iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc, false);
+                iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, bfrag[nt], iacc, false);
 #endif
 {epilogue}
 #endif
             }}
+        }}
         }}
         __syncthreads();
     }}
@@ -1129,10 +1202,6 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
         tile_m = tile_m,
         tpr = tpr,
         bytes_per_thr = 32 / tpr,
-        a_stage_words = a_stage_words,
-        a_stage_zero = a_stage_zero,
-        b_stage_words = b_stage_words,
-        b_stage_zero = b_stage_zero,
         nt_count = nt_count,
         wc = wc,
         nt_width = nt_width,
@@ -1140,12 +1209,10 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
         sum_decl = sum_decl,
         blk_elems = fmt.block_elems(),
         blk_bytes = fmt.block_bytes(),
-        blks_per_block = fmt.block_elems() / 32,
-        b_scale_guard = b_scale_guard,
-        scale_zero = scale_zero,
-        sum_stage = sum_stage,
-        sum_zero = sum_zero,
         epilogue = epilogue,
+        stage_prime = stage("0", "0"),
+        stage_next = stage("buf ^ 1", "kb + 1"),
+        aliases_buf = aliases("buf"),
     )
 }
 
