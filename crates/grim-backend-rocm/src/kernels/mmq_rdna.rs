@@ -1573,7 +1573,9 @@ mod tests {
         assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 8));
         assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 64));
         assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 256));
-        assert!(!mmq_auto_preferred(MmqFormat::IQ4NL, 1024));
+        // IQ4_NL re-measured 2026-12-13: the engine wins at every M, so the
+        // auto table says true everywhere (see mmq_auto_preferred).
+        assert!(mmq_auto_preferred(MmqFormat::IQ4NL, 1024));
         assert!(mmq_auto_preferred(MmqFormat::IQ1M, 16));
         assert!(!mmq_auto_preferred(MmqFormat::IQ2XS, 8));
         assert!(mmq_auto_preferred(MmqFormat::IQ2XS, 32));

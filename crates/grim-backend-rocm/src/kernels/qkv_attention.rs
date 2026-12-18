@@ -18753,6 +18753,9 @@ mod kv_arena_dtype_tests {
             eprintln!("[SKIP] requires GPU");
             return;
         };
+        // Serialize with the other GPU tests in this binary: without it this
+        // test failed only under the parallel suite and passed alone.
+        let _lock = crate::device::util::gpu_test_lock();
         use grim_tensor::dtype::{ArithType, DType, Storage};
         use grim_tensor::Shape;
 

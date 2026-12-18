@@ -2110,6 +2110,9 @@ mod kernel_time_tests {
         }
         use grim_tensor::CoreTensorOps;
         let dev = RocmDevice::new(0);
+        // A timing-accuracy test: serialize with the other GPU tests so no
+        // concurrent kernel skews the event deltas.
+        let _lock = crate::device::util::gpu_test_lock();
         let n = 4 * 1024 * 1024usize; // 4M f32 elements (~16 MB)
         let host = vec![1.25f32; n];
         let shape = Shape::new(vec![n]);

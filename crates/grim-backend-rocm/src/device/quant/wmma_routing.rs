@@ -800,7 +800,11 @@ mod block_size_tests {
             ("q8_0", 32, 34),
             ("q5k", qk, 176),
             ("q6k", qk, 210),
-            ("iq2xxs", qk, 2 + qk / 8 * 2),
+            // iq2xxs is the one row that does NOT match the file format: the
+            // tiled table reads device buffers, and the upload repacks the
+            // 66 B ggml block (d@0, qs@2) to 80 B (d@0, pad@2, qs@16) in
+            // `RocmStorage::copy_from_host_raw_bytes` (memory/storage.rs:617-637).
+            ("iq2xxs", qk, 80),
             ("iq2xs", qk, 2 + qk / 8 * 2 + qk / 32),
             ("iq2s", qk, 2 + qk / 4 + qk / 16),
             ("iq3xxs", qk, 2 + 3 * (qk / 8)),
