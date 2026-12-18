@@ -2250,6 +2250,12 @@ impl RocmDevice {
         drop(pguard);
         let mut pair_out_p = pair_out_p;
         let mut det_i: i32 = if batch_i == 1 { 1 } else { 0 };
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchKqNativeInto,
+            moe_arm::Arm::KqNative,
+            moe_arm::fmt::kq(moe_arm::fmt::KQ_UNKNOWN, down_fmt.clamp(0, 255) as u8),
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel_with_solution(
             "grim_moe_fused_dispatch_kq_native",
             HipDim3::new(num_pairs as u32, 1, 1),
@@ -2437,20 +2443,94 @@ impl RocmDevice {
         routed_scaling_factor: f32,
         gate_row_bytes: u64,
         down_row_bytes: u64,
-        down_q4k: bool,
+        gate_fmt: i32,
+        down_fmt: i32,
+    ) -> Result<()> {
+        self.moe_dequant_gemm_prefill_range_into(
+            x_rocm,
+            g_ptrs,
+            u_ptrs,
+            d_ptrs,
+            tokens_rocm,
+            experts_rocm,
+            weights_rocm,
+            0,
+            num_pairs,
+            num_pairs,
+            out,
+            0,
+            hidden,
+            inter,
+            routed_scaling_factor,
+            gate_row_bytes,
+            down_row_bytes,
+            gate_fmt,
+            down_fmt,
+            false,
+            false,
+        )
+    }
+
+    /// Windowed form of [`Self::moe_dequant_gemm_prefill_into`]: processes the
+    /// pairs `[pair_base, pair_base + pair_count)` of the full routing buffers.
+    ///
+    /// - Token ids stay ABSOLUTE: `offs` is indexed by the absolute token row and
+    ///   the token reduce writes absolute rows of `out` (`[tokens_total, hidden]`,
+    ///   zero-filled by the caller). Token rows outside the window keep
+    ///   `lo == hi` and are left untouched (`reduce_skip_empty`), so consecutive
+    ///   windows never clobber each other.
+    /// - `pair_capacity` keys the scratch, so every window of one sweep reuses the
+    ///   same buffers; a smaller tail window is processed as-is (no padding).
+    /// - `reduce_after_loop` runs the per-token reduce once after all expert
+    ///   segments instead of after every segment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dequant_gemm_prefill_range_into(
+        &self,
+        x_rocm: &RocmStorage,
+        g_ptrs: &RocmStorage,
+        u_ptrs: &RocmStorage,
+        d_ptrs: &RocmStorage,
+        tokens_rocm: &RocmStorage,
+        experts_rocm: &RocmStorage,
+        weights_rocm: &RocmStorage,
+        pair_base: usize,
+        pair_count: usize,
+        pair_capacity: usize,
+        out: &RocmStorage,
+        tokens_total: usize,
+        hidden: usize,
+        inter: usize,
+        routed_scaling_factor: f32,
+        gate_row_bytes: u64,
+        down_row_bytes: u64,
+        gate_fmt: i32,
+        down_fmt: i32,
+        reduce_skip_empty: bool,
+        reduce_after_loop: bool,
     ) -> Result<()> {
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         use grim_tensor::{ArithType, MemoryOps, Storage};
         if std::env::var_os("GRIM_MOE_PREFILL_GEMM_TRACE").is_some() {
             eprintln!(
-                "[dg-entry] arm entered: num_pairs={num_pairs} hidden={hidden} inter={inter}"
+                "[dg-entry] arm entered: pair_base={pair_base} pair_count={pair_count} tokens_total={tokens_total} hidden={hidden} inter={inter}"
             );
         }
-        if num_pairs == 0 {
+        if pair_count == 0 {
             return Ok(());
         }
 
-        // 1. Routing readback (tiny; prefill is not capture-bound).
+        moe_arm::note_arm(
+            moe_arm::Launcher::PrefillDequantGemmInto,
+            moe_arm::Arm::PrefillDequantGemm,
+            moe_arm::fmt::kq(
+                u8::try_from(gate_fmt).unwrap_or(moe_arm::fmt::KQ_UNKNOWN),
+                u8::try_from(down_fmt).unwrap_or(moe_arm::fmt::KQ_UNKNOWN),
+            ),
+            pair_count,
+        );
+
+        // 1. Routing readback (tiny; prefill is not capture-bound). The buffers
+        //    hold the FULL routing table; this call owns [pair_base, pair_end).
         let tok_host = tokens_rocm
             .copy_to_host()
             .map_err(|e| Error::Backend(e.to_string()))?;
@@ -2747,7 +2827,8 @@ impl RocmDevice {
             let mut expert_i = e as i32;
             let mut grb_i = gate_row_bytes as i32;
             let mut drb_i = down_row_bytes as i32;
-            let mut dfmt_i = down_q4k as i32;
+            let mut gfmt_i = gate_fmt;
+            let mut dfmt_i = down_fmt;
             self.launch_compute_kernel(
                 "grim_dequant_expert_banks_f32",
                 HipDim3::new(hidden.max(inter) as u32, 3, 1),
@@ -2764,6 +2845,7 @@ impl RocmDevice {
                     arg(&mut expert_i),
                     arg(&mut grb_i),
                     arg(&mut drb_i),
+                    arg(&mut gfmt_i),
                     arg(&mut dfmt_i),
                 ],
             )?;

@@ -161,6 +161,275 @@ pub const fn moe_device_router_enabled() -> bool {
     true
 }
 
+/// Default rows per window for [`route_and_dispatch_prefill_gemm`].
+///
+/// From the T6 sweep (production shape, rows 4096, one layer): 256/1024/2048/4096
+/// rows = 1300/353/226/161 ms and 171/459/843/1611 MiB of scratch. The
+/// production chunk is clamped to 2048 rows (`min_free_vram`), where 2048
+/// already runs as a single window at 843 MiB - so 2048 is the default and
+/// 4096 only pays off for 4096-row chunks at about twice the scratch.
+const DEFAULT_PREFILL_GEMM_WINDOW_ROWS: usize = 2048;
+
+/// Rows per window of the Qwen4 prefill GEMM arm (`GRIM_MOE_PREFILL_GEMM_WINDOW`).
+pub fn moe_prefill_gemm_window_rows() -> usize {
+    std::env::var("GRIM_MOE_PREFILL_GEMM_WINDOW")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_PREFILL_GEMM_WINDOW_ROWS)
+}
+
+/// Whether the Qwen4 prefill MoE GEMM arm is selected by the env fallback.
+///
+/// `GRIM_MOE_PREFILL_GEMM=1` picks the dequant-once GEMM arm; unset or "0"
+/// keeps the grouped path.
+///
+/// History: the W4 keep decision left it OFF on a parity failure; the owner
+/// turned it ON on 2026-12-17 and the eval that followed found the real cause
+/// (the device router ignored `norm_weights` in mode 0, which only this arm
+/// trusted). After the router fix the arms agree in quality (PPL 6.1438 vs
+/// 6.1478, token parity holds) but the GEMM arm is ~19% SLOWER on the
+/// production entry (TTFT 35.72 s mean vs 29.01 s grouped, 3 pairs), so the
+/// plan's keep rule (parity AND tok/s) still fails and it is OFF by default.
+/// A matrix row with a specific arm still overrides this fallback (see
+/// [`prefill_gemm_selected`]).
+pub fn moe_prefill_gemm_arm_enabled() -> bool {
+    std::env::var("GRIM_MOE_PREFILL_GEMM")
+        .map(|v| v != "0")
+        .unwrap_or(false)
+}
+
+/// Arm-matrix row identity of this dispatch (T6 W4).
+///
+/// A Prefill row keyed by the model geometry, the packed `(gate, down)` expert
+/// bank formats and the Prefill M band (see [`moe_arm::qwen4_moe_row_key`]).
+pub fn prefill_gemm_row_key(
+    dev: &grim_backend_rocm::RocmDevice,
+    fused: &Qwen38FusedKqBank,
+    num_experts: usize,
+    top_k: usize,
+) -> grim_backend_rocm::autotune::MoeKernelKey {
+    use grim_backend_rocm::device::routing::moe_arm;
+    let fmt = moe_arm::fmt::kq(
+        u8::try_from(fused.gate_fmt()).unwrap_or(moe_arm::fmt::KQ_UNKNOWN),
+        u8::try_from(fused.down_fmt()).unwrap_or(moe_arm::fmt::KQ_UNKNOWN),
+    );
+    moe_arm::qwen4_moe_row_key(
+        dev.gpu_target_str(),
+        fused.hidden,
+        fused.inter,
+        num_experts,
+        top_k,
+        fmt,
+    )
+}
+
+/// The specific arm an installed matrix resolves for this dispatch's row.
+///
+/// `None` when the matrix is uninstalled for the row or resolves to Default
+/// (`Arm::Unspecified`). Read under the Prefill guard at the call site.
+pub fn prefill_gemm_matrix_arm(
+    dev: &grim_backend_rocm::RocmDevice,
+    fused: &Qwen38FusedKqBank,
+    num_experts: usize,
+    top_k: usize,
+) -> Option<grim_backend_rocm::device::routing::moe_arm::Arm> {
+    let key = prefill_gemm_row_key(dev, fused, num_experts, top_k);
+    grim_backend_rocm::device::routing::moe_arm::matrix_arm(dev, &key)
+}
+
+/// Arm precedence for the Qwen4 prefill MoE (T6): matrix first, env fallback.
+///
+/// - A specific matrix arm wins ONLY on the Prefill path (the row is a Prefill
+///   row; the guard must already be active when this runs - that is what makes
+///   the guard's position before the arm decision observable). The Prefill GEMM
+///   arm is selected only when that arm is [`moe_arm::Arm::PrefillDequantGemm`];
+///   any other specific arm keeps the grouped path, the only other arm
+///   implemented at this site.
+/// - With no matrix row, or a row resolving to Default, the env decides:
+///   `GRIM_MOE_PREFILL_GEMM=1` is ON, unset or "0" is the grouped path (the W4
+///   keep decision; `shared_moe.rs:1185` keeps its own unset-means-ON
+///   convention for the shared arm).
+pub fn prefill_gemm_selected(
+    matrix_arm: Option<grim_backend_rocm::device::routing::moe_arm::Arm>,
+) -> bool {
+    use grim_backend_rocm::device::routing::moe_arm::{self, Arm, MoeArmMode};
+    match matrix_arm {
+        Some(arm) if moe_arm::current_mode() == Some(MoeArmMode::Prefill) => {
+            arm == Arm::PrefillDequantGemm
+        }
+        _ => moe_prefill_gemm_arm_enabled(),
+    }
+}
+
+/// Prefill dequant-once MoE GEMM over whole token-row windows.
+///
+/// Routes top-k on device into `[rows * k]` routing buffers, then runs
+/// `moe_dequant_gemm_prefill_range_into` once per window of
+/// [`moe_prefill_gemm_window_rows`] rows: each window dequantizes an expert's
+/// three banks once and runs bucketed f32 GEMMs, with the token reduce writing
+/// only that window's rows. ROUTED-ONLY: the caller adds the shared expert.
+/// Not capture-safe (the arm reads the routing back on the host).
+///
+/// The combine weight is `routing_weight * routed_scaling_factor` (the same
+/// convention as the `shared_moe.rs` prefill arm).
+#[allow(clippy::too_many_arguments)]
+pub fn route_and_dispatch_prefill_gemm(
+    x: &Tensor,
+    router_logits: &Tensor,
+    fused: &Qwen38FusedKqBank,
+    num_experts: usize,
+    top_k: usize,
+    routed_scaling_factor: f32,
+    norm_topk: bool,
+) -> Result<Tensor> {
+    let ordinal = fused.ordinal;
+    let dev = grim_backend_rocm::RocmDevice::shared(ordinal);
+    if dev.is_capturing() {
+        return Err(grim_core::error::Error::Backend(
+            "route_and_dispatch_prefill_gemm: not capture-safe (host routing readback)".into(),
+        ));
+    }
+    let rows = x.shape().elem_count() / fused.hidden.max(1);
+    let k = top_k.min(num_experts);
+    let out_shape = Shape::new(vec![rows, fused.hidden]);
+    use grim_tensor::CoreTensorOps;
+    let out_st = dev.zeros(&out_shape, grim_tensor::DType::F32)?;
+    let finish = |out_st: Box<dyn grim_tensor::BackendStorage>| -> Tensor {
+        Tensor::new(
+            std::sync::Arc::from(out_st),
+            out_shape.clone(),
+            grim_tensor::DType::F32,
+            grim_tensor::dtype::QuantProvenance::default(),
+            x.device().clone(),
+        )
+    };
+    if rows == 0 || k == 0 {
+        return Ok(finish(out_st));
+    }
+    let x_r = x
+        .storage()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("prefill_gemm: x not RocmStorage".into()))?;
+    let rl_r = router_logits
+        .storage()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| {
+            grim_core::error::Error::Backend("prefill_gemm: router_logits not RocmStorage".into())
+        })?;
+    let g_ptrs = fused
+        .gate_ptrs
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("prefill_gemm: gate_ptrs not RocmStorage".into()))?;
+    let u_ptrs = fused
+        .up_ptrs
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("prefill_gemm: up_ptrs not RocmStorage".into()))?;
+    let d_ptrs = fused
+        .down_ptrs
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("prefill_gemm: down_ptrs not RocmStorage".into()))?;
+    let out_r = out_st
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("prefill_gemm: out not RocmStorage".into()))?;
+
+    // Device routing - the same kernel the grouped arm uses. Its weights are the
+    // raw softmax probabilities; the combine scale is applied by the GEMM.
+    let mut pool = prefill_route_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let sc = match pool.entry((ordinal, rows, k)) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let u32_dt = grim_tensor::DType {
+                arith: grim_tensor::ArithType::U32,
+                storage: grim_tensor::dtype::Storage::Native,
+            };
+            let n = rows * k;
+            e.insert(PrefillRouteScratch {
+                tokens: dev.zeros(&Shape::new(vec![n]), u32_dt.clone())?,
+                experts: dev.zeros(&Shape::new(vec![n]), u32_dt)?,
+                weights: dev.zeros(&Shape::new(vec![n]), grim_tensor::DType::F32)?,
+            })
+        }
+    };
+    let tok_r = sc.tokens.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let exp_r = sc.experts.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let w_r = sc.weights.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    dev.moe_route_topk_on_device(
+        rl_r,
+        None,
+        tok_r,
+        exp_r,
+        w_r,
+        rows,
+        num_experts,
+        k,
+        0,
+        norm_topk,
+    )?;
+
+    let window_rows = moe_prefill_gemm_window_rows().min(rows);
+    let pair_capacity = window_rows * k;
+    if std::env::var_os("GRIM_MOE_PREFILL_GEMM_TRACE").is_some() {
+        eprintln!(
+            "[qwen4-prefill-gemm] rows={rows} k={k} window={window_rows} windows={} pairs={} capacity={pair_capacity}",
+            rows.div_ceil(window_rows),
+            rows * k
+        );
+    }
+    let mut a = 0usize;
+    while a < rows {
+        let b = (a + window_rows).min(rows);
+        dev.moe_dequant_gemm_prefill_range_into(
+            x_r,
+            g_ptrs,
+            u_ptrs,
+            d_ptrs,
+            tok_r,
+            exp_r,
+            w_r,
+            a * k,
+            (b - a) * k,
+            pair_capacity,
+            out_r,
+            rows,
+            fused.hidden,
+            fused.inter,
+            routed_scaling_factor,
+            fused.gate_row_bytes,
+            fused.down_row_bytes,
+            fused.gate_fmt(),
+            fused.down_fmt(),
+            true,
+            true,
+        )?;
+        a = b;
+    }
+    Ok(finish(out_st))
+}
+
+/// Routing buffers of the prefill GEMM arm, keyed by `(ordinal, rows, k)` so
+/// every layer of a chunk reuses one allocation.
+struct PrefillRouteScratch {
+    tokens: Box<dyn grim_tensor::BackendStorage>,
+    experts: Box<dyn grim_tensor::BackendStorage>,
+    weights: Box<dyn grim_tensor::BackendStorage>,
+}
+
+fn prefill_route_pool() -> &'static std::sync::Mutex<
+    std::collections::HashMap<(usize, usize, usize), PrefillRouteScratch>,
+> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, usize, usize), PrefillRouteScratch>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 struct RouterScratch {
     tok_st: Box<dyn grim_tensor::BackendStorage>,
     exp_st: Box<dyn grim_tensor::BackendStorage>,
@@ -322,6 +591,20 @@ pub struct Qwen38FusedKqBank {
 }
 
 impl Qwen38FusedKqBank {
+    /// Gate/up format id (`kq_native_fmt_id`): the HIGH half of `fmt_packed`.
+    /// The prefill dequant arm passes this straight to
+    /// `grim_dequant_expert_banks_f32` as `gate_fmt`.
+    #[inline]
+    pub fn gate_fmt(&self) -> i32 {
+        (self.fmt_packed >> 16) & 0xFFFF
+    }
+
+    /// Down format id (`kq_native_fmt_id`): the LOW half of `fmt_packed`.
+    #[inline]
+    pub fn down_fmt(&self) -> i32 {
+        self.fmt_packed & 0xFFFF
+    }
+
     pub fn try_build(bank: &grim_nn::moe::ExpertBank) -> Option<Self> {
         let n = bank.num_experts();
         if n == 0 {
@@ -443,8 +726,8 @@ pub fn route_and_dispatch_fused_kq_native(
         norm_topk,
     )?;
 
-    let g_fmt = (fused.fmt_packed >> 16) & 0xFFFF;
-    let d_fmt = fused.fmt_packed & 0xFFFF;
+    let g_fmt = fused.gate_fmt();
+    let d_fmt = fused.down_fmt();
 
     struct Dot4MoeScratch {
         x_q81: Box<dyn grim_tensor::BackendStorage>,
@@ -566,8 +849,8 @@ pub fn route_and_dispatch_fused_kq_multi_row(
         .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_multi_row: router_logits not RocmStorage".into()))?;
     let out_shape = Shape::new(vec![rows, fused.hidden]);
     let out_st = dev.alloc_f32_uninit(&out_shape)?;
-    let g_fmt = (fused.fmt_packed >> 16) & 0xFFFF;
-    let d_fmt = fused.fmt_packed & 0xFFFF;
+    let g_fmt = fused.gate_fmt();
+    let d_fmt = fused.down_fmt();
     let g_ptrs = fused.gate_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
         .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_multi_row: gate_ptrs not RocmStorage".into()))?;
     let u_ptrs = fused.up_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
