@@ -302,6 +302,14 @@ impl RocmDevice {
                 let n_blocks = n_elements / 256;
                 self.launch_dequant_iq3s_f16(b_storage, w_f16, n_blocks)?;
             }
+            "iq2xs" => {
+                let n_blocks = n_elements / 256;
+                self.launch_dequant_iq2xs_f16(b_storage, w_f16, n_blocks)?;
+            }
+            "iq2xxs" => {
+                let n_blocks = n_elements / 256;
+                self.launch_dequant_iq2xxs_f16(b_storage, w_f16, n_blocks)?;
+            }
             "q4k" | "q5k" | "q3k" => {
                 let n_blocks = n_elements / 256;
                 let kname = match format_tag {
@@ -402,6 +410,22 @@ impl RocmDevice {
             self.launch_rocblas_gemm_f16_f32(a_act, w_f16, out_storage, m, n, k)?;
         }
         Ok(())
+    }
+
+    /// Thin A/B wrapper around [`Self::launch_iq_prefill_dequant_rocblas_f16`]
+    /// so an integration test can time the prefill dequant + F16 GEMM route for
+    /// a format against the LDS-tiled fused kernel. No behaviour of its own.
+    pub fn launch_iq_prefill_dequant_f16_gemm_for_ab(
+        &self,
+        a_storage: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+        format_tag: &str,
+    ) -> Result<()> {
+        self.launch_iq_prefill_dequant_rocblas_f16(a_storage, b_storage, out_storage, m, n, k, format_tag)
     }
 
     /// Launch the Q8_1 activation quantizer with an optional f16 mirror.
