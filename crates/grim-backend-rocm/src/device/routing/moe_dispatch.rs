@@ -2800,6 +2800,17 @@ impl RocmDevice {
             }
             None => None,
         };
+        // The arm kernels accumulate into their out argument with atomicAdd;
+        // per-pair rows are unique addresses, but the buffer is reused across
+        // calls and must start at zero for the value to be exactly the pair's.
+        check_hip("moe det combine hipMemset(rows, 0)", unsafe {
+            hipMemsetAsync(
+                rows as *mut c_void,
+                0,
+                num_pairs * hidden * std::mem::size_of::<f32>(),
+                self.active_stream(),
+            )
+        })?;
         launch(gathered, ids, ascale_arg, rows)?;
         self.launch_moe_pairs_reduce_ptr(rows, out_ptr, hidden, num_pairs)?;
         Ok(true)

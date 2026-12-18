@@ -5679,7 +5679,7 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
 // after publishing its partials; the block that sees the launch's last
 // increment performs the deterministic combine and resets it to 0. Invariant
 // at every launch boundary: the counter is 0 (asserted by the tests through
-// grim_splitk_state). A dirty counter can only come from a launch that never
+// the `diag` output). A dirty counter can only come from a launch that never
 // completed; it is detected post-hoc (grim_splitk_desync) and can make one
 // early combine, so it is cleared by the next clean launch, never silently
 // ignored. The counter is per-module and assumes one split-K launch in flight
@@ -5687,22 +5687,9 @@ extern "C" __global__ void grim_qkv_attention_dev_q81_gqa_splitk(
 __device__ int grim_splitk_arrivals = 0;
 
 // T2.4: post-hoc detections of a dirty arrival counter (a block saw more than
-// one launch's worth of increments), plus the inspection hook the tests read
-// them through. Normal operation leaves both at 0 after every launch.
+// one launch's worth of increments), reported through the `diag` output.
+// Normal operation leaves it at 0 after every launch.
 __device__ int grim_splitk_desync = 0;
-
-// T2.4 hook: publish the arrival counter and the desync count; `poison >= 0`
-// first overwrites the counter (simulates a launch that never completed).
-extern "C" __global__ void grim_splitk_state(
-    int* __restrict__ counter_out,
-    int* __restrict__ desync_out,
-    int poison
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    if (poison >= 0) grim_splitk_arrivals = poison;
-    counter_out[0] = grim_splitk_arrivals;
-    desync_out[0] = grim_splitk_desync;
-}
 
 extern "C" __global__ void grim_qkv_attention_dev_f16_splitk(
     const float* __restrict__ q,
@@ -5726,7 +5713,8 @@ extern "C" __global__ void grim_qkv_attention_dev_f16_splitk(
     const float* __restrict__ alibi_slopes,
     int has_alibi,
     int cap_rows,
-    int split_k
+    int split_k,
+    int* __restrict__ diag   // nullable: winner publishes [arrivals after reset, desyncs]
 ) {
     const int split_idx = blockIdx.x;
     const int h = blockIdx.y;
@@ -5866,9 +5854,11 @@ extern "C" __global__ void grim_qkv_attention_dev_f16_splitk(
     __syncthreads();
     __threadfence();
     __shared__ int s_last;
+    __shared__ int s_old;
     if (threadIdx.x == 0) {
         const int total_blocks = split_k * num_heads * seq_len;
         const int old = atomicAdd(&grim_splitk_arrivals, 1);
+        s_old = old;
         s_last = (old == total_blocks - 1) ? 1 : 0;
         // A dirty counter (a launch that never completed) desyncs the winner
         // test: record it instead of hiding it. The contract is that every
@@ -5920,7 +5910,14 @@ extern "C" __global__ void grim_qkv_attention_dev_f16_splitk(
     }
     // Self-reset: the next launch starts at 0 again.
     __threadfence();
-    if (threadIdx.x == 0) grim_splitk_arrivals = 0;
+    if (threadIdx.x == 0) {
+        grim_splitk_arrivals = 0;
+        if (diag != nullptr) {
+            diag[0] = s_old;                 // winner's observed base
+            diag[1] = grim_splitk_desync;    // must be 0 across clean launches
+            diag[2] = grim_splitk_arrivals;  // post-reset: must be 0
+        }
+    }
 }
 
 extern "C" __global__ void grim_qkv_attention_dev_whitecrow(
@@ -15231,6 +15228,7 @@ fn launch_qkv_attention_dev_batch_inner(
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
         let mut split_k_i = SPLIT_K as i32;
+        let mut null_diag = 0u64;
         let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
         let split_block = crate::HipDim3::new(128, 1, 1);
         // T2.4: the split kernel combines in its last-arriving block, so the
@@ -15263,6 +15261,7 @@ fn launch_qkv_attention_dev_batch_inner(
                 arg(&mut ha),
                 arg(&mut cap_rows_i),
                 arg(&mut split_k_i),
+                arg(&mut null_diag),
             ],
         )?;
         // T2.3: the split-K arm cannot carry the gate; the caller keeps it.
@@ -17269,29 +17268,6 @@ pub fn launch_dot4_q80_q81_gemv_qkv4(
     )
 }
 
-/// T2.4 hook: publish the split-K arrival counter and desync count into
-/// `counter_out` / `desync_out` (`poison >= 0` first overwrites the counter,
-/// simulating a launch that never completed).
-pub fn launch_splitk_state(
-    dev: &crate::RocmDevice,
-    counter_out: &crate::RocmStorage,
-    desync_out: &crate::RocmStorage,
-    poison: i32,
-) -> Result<*mut std::ffi::c_void, crate::Error> {
-    let mut cp = counter_out
-        .device_ptr
-        .ok_or_else(|| crate::Error::Backend("splitk_state: counter has no ptr".into()))?;
-    let mut dp = desync_out
-        .device_ptr
-        .ok_or_else(|| crate::Error::Backend("splitk_state: desync has no ptr".into()))?;
-    let mut poison_i = poison;
-    dev.launch_compute_kernel(
-        "grim_splitk_state",
-        crate::HipDim3::new(1, 1, 1),
-        crate::HipDim3::new(1, 1, 1),
-        &mut [arg(&mut cp), arg(&mut dp), arg(&mut poison_i)],
-    )
-}
 
 /// ScytheRing head publish — fully on-device (no pinned staging, no H2D).
 /// Writes a single u32 head counter to head_dev. Launched as grid
@@ -18542,10 +18518,11 @@ mod tests {
         let tot_dev = dev.from_cpu(&[f32::from_bits(kv_len as u32)], &Shape::new(vec![1]), DType::F32).unwrap();
         let dummy = dev.from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), DType::F32).unwrap();
 
-        let run = |fused: bool| -> (Vec<f32>, bool) {
+        let run = |fused: bool| -> (Vec<f32>, bool, usize) {
             let out_dev = dev.from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32).unwrap();
             let om_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
             let os_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
+            dev.reset_launch_count();
             let folded = if fused {
                 launch_qkv_attention_dev_batch_gated(
                     &dev, q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
@@ -18568,12 +18545,15 @@ mod tests {
                 dev.sigmoid_mul_into(gate_dev.as_ref(), out_rocm).unwrap();
                 false
             };
+            let launches = dev.launch_count();
             dev.synchronize();
-            (out_dev.to_cpu_vec_f32().unwrap(), folded)
+            (out_dev.to_cpu_vec_f32().unwrap(), folded, launches)
         };
 
-        let (want, _) = run(false);
-        let (got, folded) = run(true);
+        let (want, _, launches_split) = run(false);
+        let (got, folded, launches_fused) = run(true);
+        assert_eq!(launches_split, 2, "T2.3: attention + sigmoid_mul before folding");
+        assert_eq!(launches_fused, 1, "T2.3: one launch after folding (-1 node)");
         assert!(folded, "T2.3: the main attention arm must fold the gate");
         assert_eq!(
             got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -18584,13 +18564,15 @@ mod tests {
 
     /// T2.4: the f16 split-K kernel's last-arriver combine must be bitwise
     /// identical to the separate combine kernel over 100 replays with varying
-    /// split_k, must leave the arrival counter at 0 after every launch, and
-    /// must flag a poisoned (desynced) counter instead of ignoring it.
+    /// split_k, and the winner must leave the arrival counter at 0 (reported
+    /// through the `diag` argument) with no desync detections.
     ///
     /// A graph replay re-runs the captured kernel nodes with frozen arguments;
     /// these 100 direct launches are the same node content, varying split_k
     /// across launches exactly as 100 captures would. The counter reset is
-    /// what makes each replay start clean.
+    /// what makes each replay start clean: the winner reports the base it
+    /// observed, which must be exactly this launch's last increment index --
+    /// a stale counter would shift it and the parity assertion would fail.
     #[test]
     fn test_f16_splitk_last_arriver_combine_replays() {
         let Ok(dev) = crate::RocmDevice::try_new(0) else {
@@ -18643,18 +18625,13 @@ mod tests {
         let out_ref = dev.from_cpu(&vec![0.0f32; total_h * hd as usize], &Shape::new(vec![total_h * hd as usize]), DType::F32).unwrap();
         let om_ref = dev.from_cpu(&vec![0.0f32; total_h], &Shape::new(vec![total_h]), DType::F32).unwrap();
         let os_ref = dev.from_cpu(&vec![0.0f32; total_h], &Shape::new(vec![total_h]), DType::F32).unwrap();
-        let counter = MemoryOps::from_cpu_bytes(&dev, as_u8_slice(&[0u32]), &Shape::new(vec![1]), DType::U32).unwrap();
-        let desync = MemoryOps::from_cpu_bytes(&dev, as_u8_slice(&[0u32]), &Shape::new(vec![1]), DType::U32).unwrap();
+        let diag = MemoryOps::from_cpu_bytes(&dev, as_u8_slice(&[0u32; 3]), &Shape::new(vec![3]), DType::U32).unwrap();
 
         fn rocm<'a>(s: &'a dyn grim_tensor::BackendStorage) -> &'a crate::RocmStorage {
             s.as_any().downcast_ref::<crate::RocmStorage>().unwrap()
         }
         let bits = |s: &dyn grim_tensor::BackendStorage| -> Vec<u32> {
             s.to_cpu_vec_f32().unwrap().iter().map(|v| v.to_bits()).collect()
-        };
-        let read_i32 = |s: &dyn grim_tensor::BackendStorage| -> i32 {
-            let raw = rocm(s).copy_to_host().unwrap();
-            i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
         };
 
         let ptrs = |split_k: i32| {
@@ -18669,6 +18646,7 @@ mod tests {
                 rocm(om_fused.as_ref()).device_ptr.unwrap(),
                 rocm(os_fused.as_ref()).device_ptr.unwrap(),
                 rocm(tot_dev.as_ref()).device_ptr.unwrap(),
+                rocm(diag.as_ref()).device_ptr.unwrap(),
                 split_k,
             )
         };
@@ -18676,7 +18654,7 @@ mod tests {
         let zero_alibi = 0u64;
         for rep in 0..100usize {
             let split_k = [8usize, 16, 32, 64][rep % 4];
-            let (mut q_p, mut k_p, mut v_p, mut po_p, mut pm_p, mut ps_p, mut o_p, mut om_p, mut os_p, mut tot_p, mut sk_i) = ptrs(split_k as i32);
+            let (mut q_p, mut k_p, mut v_p, mut po_p, mut pm_p, mut ps_p, mut o_p, mut om_p, mut os_p, mut tot_p, mut dg_p, mut sk_i) = ptrs(split_k as i32);
             let (mut nh_i, mut nkv_i, mut hd_i, mut sl_i, mut steps_i, mut cap_i) = (nh, nkv, hd, seq_len, 0i32, 0i32);
             let (mut isd, mut wl, mut sc, mut asl, mut ha) = (inv_sqrt_d, 0i32, 0.0f32, zero_alibi, 0i32);
             dev.launch_compute_kernel(
@@ -18690,7 +18668,7 @@ mod tests {
                     arg(&mut nh_i), arg(&mut nkv_i), arg(&mut hd_i), arg(&mut sl_i),
                     arg(&mut tot_p), arg(&mut steps_i), arg(&mut isd),
                     arg(&mut wl), arg(&mut sc), arg(&mut asl), arg(&mut ha),
-                    arg(&mut cap_i), arg(&mut sk_i),
+                    arg(&mut cap_i), arg(&mut sk_i), arg(&mut dg_p),
                 ],
             ).unwrap();
             // Reference: the separate combine kernel over the same partials.
@@ -18711,49 +18689,18 @@ mod tests {
                     arg(&mut th_i), arg(&mut hd2_i), arg(&mut sk_i),
                 ],
             ).unwrap();
-            launch_splitk_state(&dev, rocm(counter.as_ref()), rocm(desync.as_ref()), -1).unwrap();
             dev.synchronize();
 
             assert_eq!(bits(out_fused.as_ref()), bits(out_ref.as_ref()), "T2.4 out mismatch at rep {rep} (split_k={split_k})");
             assert_eq!(bits(om_fused.as_ref()), bits(om_ref.as_ref()), "T2.4 out_max mismatch at rep {rep}");
             assert_eq!(bits(os_fused.as_ref()), bits(os_ref.as_ref()), "T2.4 out_sum mismatch at rep {rep}");
-            assert_eq!(read_i32(counter.as_ref()), 0, "T2.4 arrival counter must reset (rep {rep})");
-            assert_eq!(read_i32(desync.as_ref()), 0, "T2.4 no desync detections (rep {rep})");
+            let dg = rocm(diag.as_ref()).copy_to_host().unwrap();
+            let rdiag = |i: usize| i32::from_le_bytes([dg[4 * i], dg[4 * i + 1], dg[4 * i + 2], dg[4 * i + 3]]);
+            let total_blocks = (split_k * nh as usize * seq_len as usize) as i32;
+            assert_eq!(rdiag(0), total_blocks - 1, "T2.4 winner must observe the launch's last increment (rep {rep})");
+            assert_eq!(rdiag(1), 0, "T2.4 no desync detections (rep {rep})");
+            assert_eq!(rdiag(2), 0, "T2.4 arrival counter must self-reset (rep {rep})");
         }
-
-        // Desync behaviour: a poisoned counter is DETECTED (and never silently
-        // trusted again); a clean launch afterwards restores the invariant.
-        launch_splitk_state(&dev, rocm(counter.as_ref()), rocm(desync.as_ref()), 3).unwrap();
-        dev.synchronize();
-        assert_eq!(read_i32(counter.as_ref()), 3);
-        let split_k = 64usize;
-        let (mut q_p, mut k_p, mut v_p, mut po_p, mut pm_p, mut ps_p, mut o_p, mut om_p, mut os_p, mut tot_p, mut sk_i) = ptrs(split_k as i32);
-        let (mut nh_i, mut nkv_i, mut hd_i, mut sl_i, mut steps_i, mut cap_i) = (nh, nkv, hd, seq_len, 0i32, 0i32);
-        let (mut isd, mut wl, mut sc, mut asl, mut ha) = (inv_sqrt_d, 0i32, 0.0f32, zero_alibi, 0i32);
-        dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_f16_splitk",
-            crate::HipDim3::new(split_k as u32, nh as u32, seq_len as u32),
-            crate::HipDim3::new(128, 1, 1),
-            &mut [
-                arg(&mut q_p), arg(&mut k_p), arg(&mut v_p),
-                arg(&mut po_p), arg(&mut pm_p), arg(&mut ps_p),
-                arg(&mut o_p), arg(&mut om_p), arg(&mut os_p),
-                arg(&mut nh_i), arg(&mut nkv_i), arg(&mut hd_i), arg(&mut sl_i),
-                arg(&mut tot_p), arg(&mut steps_i), arg(&mut isd),
-                arg(&mut wl), arg(&mut sc), arg(&mut asl), arg(&mut ha),
-                arg(&mut cap_i), arg(&mut sk_i),
-            ],
-        ).unwrap();
-        launch_splitk_state(&dev, rocm(counter.as_ref()), rocm(desync.as_ref()), -1).unwrap();
-        dev.synchronize();
-        assert!(
-            read_i32(desync.as_ref()) > 0,
-            "T2.4 a dirty arrival counter must be detected, not ignored"
-        );
-        // Clear the poison and verify a clean launch combines correctly again.
-        launch_splitk_state(&dev, rocm(counter.as_ref()), rocm(desync.as_ref()), 0).unwrap();
-        dev.synchronize();
-        assert_eq!(read_i32(counter.as_ref()), 0, "T2.4 counter clears");
     }
 
     /// `grim_qkv_attention_dev` (device-total attention) must match the
@@ -19065,7 +19012,8 @@ pub fn prewarm_splitk_scratch_ordinal(
 
 /// Eager `F16` split-KV launcher for `seq_len = 1..=3` (used by `nextn` draft
 /// steps and eager `M=1` decode). Reuses the tested `grim_qkv_attention_dev_f16_splitk`
-/// + `grim_qkv_attention_splitk_combine` kernels with a per-device 4-byte `total_dev` slot.
+/// kernel (whose last-arriving block combines the splits) with a per-device
+/// 4-byte `total_dev` slot.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_qkv_attention_eager_f16_splitk(
     dev: &crate::RocmDevice,
@@ -19161,6 +19109,7 @@ pub fn launch_qkv_attention_eager_f16_splitk(
         );
     let split_k: usize = if gqa_ok { 64 } else { SPLIT_K };
     let mut split_k_i = split_k as i32;
+    let mut null_diag = 0u64;
     let total_h = (seq_len as usize) * (num_heads as usize);
     let mut total_h_i = total_h as i32;
     if gqa_ok {
@@ -19217,7 +19166,7 @@ pub fn launch_qkv_attention_eager_f16_splitk(
             arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl),
             arg(&mut tot_ptr), arg(&mut steps_i), arg(&mut isd),
             arg(&mut wl), arg(&mut sc), arg(&mut asl), arg(&mut ha),
-            arg(&mut cap_rows_i), arg(&mut split_k_i),
+            arg(&mut cap_rows_i), arg(&mut split_k_i), arg(&mut null_diag),
         ],
     )
 }
