@@ -483,6 +483,15 @@ fn qsa_block_topk_matches_hf_reference() -> grim_core::error::Result<()> {
     Ok(())
 }
 
+/// T8 device indexer pool gates:
+///  1. the pooled MEAN is bitwise the host mean (r = 4 is exact, no norm/rope);
+///  2. the device chain (`append_pool` -> `index_score_rows` straight from the
+///     pooled buffer) performs ZERO blocking D2H, and mirroring the pooled keys
+///     to the host is exactly ONE blocking D2H;
+///  3. the full chain (mean -> RMSNorm -> NeoX partial RoPE) matches the host
+///     reference within tolerance (NOT bitwise: the device RMS sum is a tree
+///     reduction and the kernel uses rsqrtf/powf/sinf where the host uses
+///     sequential sum / sqrt / sin_cos).
 #[test]
 fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
     if !grim_backend_rocm::gpu_test_enabled() {
@@ -499,8 +508,6 @@ fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
 
     let norm_w: Vec<f32> = (0..idx_dim).map(|d| 0.5 + (d as f32) * 0.01).collect();
     let norm_w_t = CoreTensorOps::from_cpu(&dev, &norm_w, &Shape::new(vec![idx_dim]), f32ty())?;
-    let k_tail = dev.zeros(&Shape::new(vec![r * idx_dim]), f32ty())?;
-    let k_pooled = dev.zeros(&Shape::new(vec![n_blocks * idx_dim]), f32ty())?;
 
     let mut host_raw = Vec::with_capacity(n_tokens * idx_dim);
     for pos in 0..n_tokens {
@@ -508,7 +515,123 @@ fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
             .map(|d| (((pos * 31 + d * 17) % 97) as f32 - 48.0) * 0.03)
             .collect();
         host_raw.extend_from_slice(&k_new);
-        let k_new_t = CoreTensorOps::from_cpu(&dev, &k_new, &Shape::new(vec![idx_dim]), f32ty())?;
+    }
+
+    // ── 1+2. mean-only pool: bitwise gate and D2H accounting ────────────────
+    let k_tail = dev.zeros(&Shape::new(vec![r * idx_dim]), f32ty())?;
+    let k_pooled = dev.zeros(&Shape::new(vec![n_blocks * idx_dim]), f32ty())?;
+    let n_idx_h = 4usize;
+    let q_host: Vec<f32> = (0..n_idx_h * idx_dim).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+    let q_t = CoreTensorOps::from_cpu(&dev, &q_host, &Shape::new(vec![n_idx_h * idx_dim]), f32ty())?;
+    let scores = dev.zeros(&Shape::new(vec![n_blocks]), f32ty())?;
+
+    let d2h_before = grim_backend_rocm::memory::storage::blocking_d2h_count();
+    for pos in 0..n_tokens {
+        let k_new_t = CoreTensorOps::from_cpu(
+            &dev,
+            &host_raw[pos * idx_dim..(pos + 1) * idx_dim],
+            &Shape::new(vec![idx_dim]),
+            f32ty(),
+        )?;
+        grim_backend_rocm::kernels::qkv_attention::launch_qsa_indexer_append_pool(
+            &dev,
+            as_rocm(k_new_t.as_ref()).unwrap(),
+            as_rocm(k_tail.as_ref()).unwrap(),
+            as_rocm(k_pooled.as_ref()).unwrap(),
+            None,
+            pos,
+            r,
+            idx_dim,
+            0, // no RoPE: the mean alone must be bitwise
+            eps,
+            theta,
+        )?;
+    }
+    // The pooled buffer feeds the batched score kernel directly (the forward's
+    // device path): no host round-trip anywhere in the chain.
+    let keys_dyn: &dyn grim_tensor::backend::BackendStorage = as_rocm(k_pooled.as_ref()).unwrap();
+    grim_backend_rocm::launch_qsa_index_score_rows(
+        &dev,
+        keys_dyn,
+        q_t.as_ref(),
+        as_rocm(scores.as_ref()).unwrap(),
+        None,
+        1,
+        n_blocks,
+        idx_dim,
+        n_idx_h,
+    )?;
+    dev.synchronize();
+    let d2h_after = grim_backend_rocm::memory::storage::blocking_d2h_count();
+    assert_eq!(
+        d2h_after - d2h_before,
+        0,
+        "device append_pool -> index_score_rows chain must perform 0 blocking D2H copies"
+    );
+
+    // Mirroring the pooled keys to the host is exactly ONE blocking D2H - the
+    // copy the pool path removes, and the one a bounds check/fallback keeps.
+    let mirror_before = grim_backend_rocm::memory::storage::blocking_d2h_count();
+    let got = k_pooled.to_cpu_vec_f32()?;
+    let mirror_after = grim_backend_rocm::memory::storage::blocking_d2h_count();
+    assert_eq!(
+        mirror_after - mirror_before,
+        1,
+        "mirroring the pooled keys to the host must be exactly one blocking D2H"
+    );
+
+    // Host mean reference (same accumulation order as BlockLayout::pooled:
+    // cells in slot order, then one scale). r = 4 is a power of two, so the
+    // device's `val / r` and the host's `val * (1/r)` are both exact.
+    let mut want_mean = vec![0.0f32; n_blocks * idx_dim];
+    for b in 0..n_blocks {
+        for t in 0..r {
+            for d in 0..idx_dim {
+                want_mean[b * idx_dim + d] += host_raw[(b * r + t) * idx_dim + d];
+            }
+        }
+        for d in 0..idx_dim {
+            want_mean[b * idx_dim + d] *= 1.0 / r as f32;
+        }
+    }
+    let mean_mismatch = got
+        .iter()
+        .zip(&want_mean)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    eprintln!(
+        "[qsa-indexer-pool] mean-only: bitwise mismatches {mean_mismatch}/{}",
+        want_mean.len()
+    );
+    assert_eq!(mean_mismatch, 0, "device pool mean must be bitwise the host mean");
+
+    // The device scores are the host scores over the same pooled rows.
+    let got_scores = scores.to_cpu_vec_f32()?;
+    let mut worst_score = 0.0f32;
+    for b in 0..n_blocks {
+        let mut acc = 0.0f32;
+        for h in 0..n_idx_h {
+            let mut dot = 0.0f32;
+            for d in 0..idx_dim {
+                dot += q_host[h * idx_dim + d] * want_mean[b * idx_dim + d];
+            }
+            acc += dot.max(0.0);
+        }
+        worst_score = worst_score.max((acc - got_scores[b]).abs());
+    }
+    eprintln!("[qsa-indexer-pool] score rows from device pool: worst |diff| = {worst_score:.3e}");
+    assert!(worst_score < 1e-4, "scores from the device pool diverge: {worst_score:.3e}");
+
+    // ── 3. full chain: mean -> RMSNorm -> partial RoPE vs the host reference ─
+    let k_tail = dev.zeros(&Shape::new(vec![r * idx_dim]), f32ty())?;
+    let k_pooled = dev.zeros(&Shape::new(vec![n_blocks * idx_dim]), f32ty())?;
+    for pos in 0..n_tokens {
+        let k_new_t = CoreTensorOps::from_cpu(
+            &dev,
+            &host_raw[pos * idx_dim..(pos + 1) * idx_dim],
+            &Shape::new(vec![idx_dim]),
+            f32ty(),
+        )?;
         grim_backend_rocm::kernels::qkv_attention::launch_qsa_indexer_append_pool(
             &dev,
             as_rocm(k_new_t.as_ref()).unwrap(),
@@ -558,7 +681,7 @@ fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
     }
 
     let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    eprintln!("[qsa-indexer-pool] 3 blocks x 128 dim: worst |diff| = {worst:.3e}");
+    eprintln!("[qsa-indexer-pool] 3 blocks x 128 dim (norm+rope): worst |diff| = {worst:.3e}");
     assert!(worst < 1e-5, "qsa_indexer_append_pool worst diff {worst:.3e} >= 1e-5");
     Ok(())
 }

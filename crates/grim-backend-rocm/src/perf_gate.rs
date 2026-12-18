@@ -276,6 +276,30 @@ impl BaselineTable {
             .join("benches/baseline/rocm_perf_baseline.json")
     }
 
+    /// Per-arch baseline path: `benches/baseline/rocm_perf_baseline_<arch>.json`.
+    ///
+    /// ```
+    /// use grim_backend_rocm::perf_gate::BaselineTable;
+    /// let p = BaselineTable::baseline_path_for_arch("gfx1201");
+    /// assert!(p.ends_with("benches/baseline/rocm_perf_baseline_gfx1201.json"));
+    /// ```
+    pub fn baseline_path_for_arch(arch: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("benches/baseline/rocm_perf_baseline_{arch}.json"))
+    }
+
+    /// Load the per-arch baseline when it exists, else fall back to the
+    /// canonical [`Self::load_default_baseline`] file. The gate never
+    /// fabricates a baseline: a corrupt arch file is an error, not a fallback.
+    pub fn load_for_arch(arch: &str) -> Result<Self> {
+        let path = Self::baseline_path_for_arch(arch);
+        if path.exists() {
+            Self::load_baseline(path)
+        } else {
+            Self::load_default_baseline()
+        }
+    }
+
     /// Load the committed baseline (`Desktop$CARGO_MANIFEST_DIR/benches/baseline/rocm_perf_baseline.json`).
     pub fn load_default_baseline() -> Result<Self> {
         Self::load_baseline(Self::default_baseline_path())

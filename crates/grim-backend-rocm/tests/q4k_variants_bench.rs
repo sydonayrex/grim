@@ -103,23 +103,28 @@ fn bench_q4k_variants() -> TestResult {
         dev.synchronize();
         let res_base = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
 
-        // 2. Run Variant 1 (v3_prefetch)
-        dev.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(a_st, w_st, y_st, m, n, k)?;
-        dev.synchronize();
-        let res_v3 = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
-
-        // Parity check v3 vs baseline
+        // 2. Run Variant 1 (v3_prefetch). The kernel is m==1-only by contract,
+        // so it is skipped at larger m rather than failing the bench.
         let mut diff_v3 = 0;
         let mut max_abs_v3 = 0.0f32;
-        for (g, x) in res_v3.iter().zip(&res_base) {
-            let d = (g - x).abs();
-            if d > 0.0 {
-                diff_v3 += 1;
-                max_abs_v3 = max_abs_v3.max(d);
+        if m == 1 {
+            dev.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(a_st, w_st, y_st, m, n, k)?;
+            dev.synchronize();
+            let res_v3 = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+
+            // Parity check v3 vs baseline
+            for (g, x) in res_v3.iter().zip(&res_base) {
+                let d = (g - x).abs();
+                if d > 0.0 {
+                    diff_v3 += 1;
+                    max_abs_v3 = max_abs_v3.max(d);
+                }
             }
         }
         println!("\nParity Checks for M={m}:");
-        println!("  v3_prefetch vs baseline: diff_count = {diff_v3} (max_abs={max_abs_v3:e})");
+        if m == 1 {
+            println!("  v3_prefetch vs baseline: diff_count = {diff_v3} (max_abs={max_abs_v3:e})");
+        }
 
         let mut diff_r2 = 0;
         let mut max_abs_r2 = 0.0f32;
@@ -151,17 +156,20 @@ fn bench_q4k_variants() -> TestResult {
         dev.synchronize();
         let base_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
-        // Timing v3_prefetch
-        for _ in 0..5 {
-            dev.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(a_st, w_st, y_st, m, n, k)?;
+        // Timing v3_prefetch (m==1-only kernel)
+        let mut v3_us = 0.0;
+        if m == 1 {
+            for _ in 0..5 {
+                dev.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(a_st, w_st, y_st, m, n, k)?;
+            }
+            dev.synchronize();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                dev.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(a_st, w_st, y_st, m, n, k)?;
+            }
+            dev.synchronize();
+            v3_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         }
-        dev.synchronize();
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            dev.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(a_st, w_st, y_st, m, n, k)?;
-        }
-        dev.synchronize();
-        let v3_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
         let mut r2_us = 0.0;
         if m == 2 {
@@ -183,7 +191,9 @@ fn bench_q4k_variants() -> TestResult {
         println!("Variant                                | Latency (us) | Speedup vs Base | Eff. GB/s | Per-Token us");
         println!("---------------------------------------------------------------------------------------------------");
         println!("Baseline (sub_v2)                      | {:>10.2} us | 1.00x           | {:>8.1}  | {:>10.2} us", base_us, total_bytes / 1e9 / (base_us * 1e-6), base_us / m as f64);
-        println!("Variant 1 (v3_prefetch)                | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us", v3_us, base_us / v3_us, total_bytes / 1e9 / (v3_us * 1e-6), v3_us / m as f64);
+        if m == 1 {
+            println!("Variant 1 (v3_prefetch)                | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us", v3_us, base_us / v3_us, total_bytes / 1e9 / (v3_us * 1e-6), v3_us / m as f64);
+        }
         if m == 2 {
             println!("Variant 2 (rows_r2 dual row reuse)     | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us", r2_us, base_us / r2_us, total_bytes / 1e9 / (r2_us * 1e-6), r2_us / m as f64);
         }

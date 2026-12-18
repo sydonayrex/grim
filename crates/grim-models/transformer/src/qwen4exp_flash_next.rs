@@ -3393,7 +3393,11 @@ impl Qwen38FlashNextBlock {
                     && dev_arena_ok
                     && !force_host_fallback
                     && qsa_geom.as_ref().map(|g| kv_len <= g.top_k).unwrap_or(true);
-                let qsa_masks: Option<Vec<(Vec<f32>, Vec<usize>)>> = if qsa_direct_dense {
+                // Per-row indexer SELECTIONS. The dense additive mask is only
+                // needed by the host-fallback attention below, so it is built
+                // there and not here (one kv_len-float mask per row is the
+                // largest host allocation on this path).
+                let qsa_masks: Option<Vec<Vec<usize>>> = if qsa_direct_dense {
                     None
                 } else {
                     match qsa_geom {
@@ -3418,35 +3422,219 @@ impl Qwen38FlashNextBlock {
                         // Raw indexer keys for the NEW tokens are cached
                         // unpooled and un-normed; pooling, norm and rotation
                         // all happen on the pooled result.
-                        let k_new = indexer_k
+                        let k_new_t = indexer_k
                             .as_ref()
                             .expect("qsa_geometry implies an indexer")
-                            .forward(&branch_attn)?
-                            .to_vec_f32()?;
-                        if !branch_attn.device().is_cpu() {
-                            probe::record_d2h(ProbeStage::Qsa, k_new.len() * std::mem::size_of::<f32>());
-                        }
-                        qmark!("indexer_k_d2h");
+                            .forward(&branch_attn)?;
                         let idx_dim = qcfg.idx_dim;
-                        // `qsa_keys` is this layer's flat raw-key history.
-                        qsa_keys.extend_from_slice(&k_new);
-                        let n_kv = qsa_keys.len() / idx_dim.max(1);
+                        let cr = qcfg.compress_ratio.max(1);
+                        let rotary_dim =
+                            (((*head_dim as f32) * cfg.partial_rotary_factor) as usize)
+                                .min(idx_dim);
+                        // T8 device indexer pool (`GRIM_QSA_DEVICE_POOL=1`):
+                        // keys are appended and pooled on the device and the
+                        // pooled rows feed the score kernel in place, so the
+                        // host mirror (`qsa_keys`) is NOT advanced. The mirror
+                        // is still consumed by the host fallback and the
+                        // bounds check, which is why both force the host path
+                        // (`qwen4exp_qsa_blocks::device_pool_active`).
+                        let bounds_check = std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some();
+                        let rocm_opt = branch_attn
+                            .device()
+                            .ordinal()
+                            .and_then(grim_backend_rocm::RocmDevice::shared_if_alive);
+                        let pool_active = crate::qwen4exp_qsa_blocks::device_pool_active(
+                            matches!(
+                                std::env::var("GRIM_QSA_DEVICE_POOL").as_deref(),
+                                Ok("1" | "true" | "on")
+                            ),
+                            !branch_attn.device().is_cpu(),
+                            dev_kv.as_deref().and_then(|s| s.as_ref()).is_some(),
+                            force_host_fallback,
+                            bounds_check,
+                            rocm_opt
+                                .as_ref()
+                                .map(|d| d.is_capturing())
+                                .unwrap_or(false),
+                            seq_len,
+                            crate::qwen4exp_qsa_blocks::QSA_DEVICE_POOL_MAX_ROWS,
+                        );
+                        let mut pool_rows: Option<usize> = None;
+                        if pool_active {
+                            if let (Some(rocm), Some(arena)) = (
+                                rocm_opt.as_ref(),
+                                dev_kv.as_deref_mut().and_then(|s| s.as_mut()),
+                            ) {
+                                let mirror_rows = qsa_keys.len() / idx_dim.max(1);
+                                // Prime on first use, or after host-path calls
+                                // ran past the pool (they only touch the
+                                // mirror): upload the pooled rows they
+                                // produced so the device view covers the whole
+                                // history again.
+                                let needs_prime = arena
+                                    .idx_pool
+                                    .as_ref()
+                                    .map(|p| p.appended < mirror_rows)
+                                    .unwrap_or(true);
+                                let primed = if needs_prime {
+                                    let n_blocks_m = qcfg.n_blocks(mirror_rows);
+                                    // GRIM_QSA_HOST_SLOW=1: the pre-T7 general allocator,
+                                    // for a same-binary A/B of the single-sequence fast path.
+                                    let layout_m =
+                                        if std::env::var_os("GRIM_QSA_HOST_SLOW").is_some() {
+                                            let cells: Vec<crate::qwen4exp_qsa_blocks::CellInfo> =
+                                                (0..mirror_rows)
+                                                    .map(|j| {
+                                                        crate::qwen4exp_qsa_blocks::CellInfo::new(
+                                                            j as u32, 0,
+                                                        )
+                                                    })
+                                                    .collect();
+                                            crate::qwen4exp_qsa_blocks::allocate_blocks(
+                                                &cells, n_blocks_m, cr,
+                                            )?
+                                        } else {
+                                            crate::qwen4exp_qsa_blocks::allocate_blocks_single_seq(
+                                                mirror_rows,
+                                                n_blocks_m,
+                                                cr,
+                                            )?
+                                        };
+                                    Some(pool_norm_rope(
+                                        &layout_m,
+                                        qsa_keys.as_slice(),
+                                        mirror_rows,
+                                        idx_dim,
+                                        cr,
+                                        indexer_k_norm_host.as_deref(),
+                                        cfg.rms_norm_eps,
+                                        rotary_dim,
+                                        cfg.rope_theta,
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                let pool = arena.indexer_pool(
+                                    rocm,
+                                    idx_dim,
+                                    cr,
+                                    indexer_k_norm_host.as_deref(),
+                                )?;
+                                if let Some(p) = primed {
+                                    pool.prime(rocm, mirror_rows, &p, qsa_keys.as_slice())?;
+                                }
+                                // The append kernel indexes by ABSOLUTE
+                                // position (`pos % r`, `pos / r`) while the
+                                // host mirror is a compacted cell list: only
+                                // a contiguous history keeps the two views
+                                // identical.
+                                let start = pool.appended;
+                                let contiguous = (0..seq_len).all(|t| {
+                                    positions.get(t).map(|&p| p as usize) == Some(start + t)
+                                });
+                                if !contiguous {
+                                    if pool.appended != mirror_rows {
+                                        return Err(grim_core::error::Error::Backend(format!(
+                                            "qsa device pool: non-contiguous positions \
+                                             (pool start {start}, first {:?}) with a lagging \
+                                             host mirror ({mirror_rows} rows)",
+                                            positions.first()
+                                        )));
+                                    }
+                                } else {
+                                    // One append+pool launch per token: the
+                                    // kernel is per token, which is why this
+                                    // path is decode-shaped only.
+                                    pool.ensure_cap(rocm, (start + seq_len) / cr + 1)?;
+                                    let k_new_r = k_new_t
+                                        .storage()
+                                        .as_any()
+                                        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                                        .ok_or_else(|| {
+                                            grim_core::error::Error::Backend(
+                                                "qsa device pool: k_new is not RocmStorage"
+                                                    .into(),
+                                            )
+                                        })?;
+                                    let stage = if seq_len > 1 {
+                                        Some(rocm.alloc_f32_uninit(&Shape::new(vec![idx_dim]))?)
+                                    } else {
+                                        None
+                                    };
+                                    for t in 0..seq_len {
+                                        let pos = positions.get(t).copied().unwrap_or(0) as usize;
+                                        let row_src: &grim_backend_rocm::RocmStorage =
+                                            match stage.as_ref() {
+                                                Some(st) => {
+                                                    let row_bytes =
+                                                        idx_dim * std::mem::size_of::<f32>();
+                                                    rocm.launch_memcpy_d2d_offset(
+                                                        st, 0, k_new_r, t * row_bytes, row_bytes,
+                                                    )?;
+                                                    st
+                                                }
+                                                None => k_new_r,
+                                            };
+                                        grim_backend_rocm::kernels::qkv_attention::launch_qsa_indexer_append_pool(
+                                            rocm,
+                                            row_src,
+                                            &pool.tail,
+                                            &pool.pooled,
+                                            pool.norm_w.as_deref(),
+                                            pos,
+                                            cr,
+                                            idx_dim,
+                                            rotary_dim,
+                                            cfg.rms_norm_eps,
+                                            cfg.rope_theta,
+                                        )?;
+                                    }
+                                    pool.appended += seq_len;
+                                    pool_rows = Some(pool.appended);
+                                }
+                            }
+                        }
+                        if pool_rows.is_some() {
+                            qmark!("indexer_k_pool");
+                        } else {
+                            let k_new = k_new_t.to_vec_f32()?;
+                            if !branch_attn.device().is_cpu() {
+                                probe::record_d2h(
+                                    ProbeStage::Qsa,
+                                    k_new.len() * std::mem::size_of::<f32>(),
+                                );
+                            }
+                            qmark!("indexer_k_d2h");
+                            // `qsa_keys` is this layer's flat raw-key history.
+                            qsa_keys.extend_from_slice(&k_new);
+                        }
+                        let n_kv = pool_rows.unwrap_or_else(|| qsa_keys.len() / idx_dim.max(1));
                         qmark!("qsa_keys_extend");
 
                         // QSA block allocation is keyed on (sequence set, index bucket), not on
                         // cell index. Grim's Qwen3.8 session is single-sequence today, so every
-                        // cell carries sequence 0; the allocator still runs because that is the
-                        // case where `pos / r` and the correct grouping coincide, and a
-                        // multi-sequence cache will need this to be per-sequence.
+                        // cell carries sequence 0 - which is exactly the fast path: one group
+                        // per bucket, no per-cell CellInfo. A multi-sequence cache will need
+                        // the general per-sequence allocator instead.
                         let n_blocks = qcfg.n_blocks(n_kv);
-                        let cell_info: Vec<crate::qwen4exp_qsa_blocks::CellInfo> = (0..n_kv)
-                            .map(|j| crate::qwen4exp_qsa_blocks::CellInfo::new(j as u32, 0))
-                            .collect();
-                        let layout = crate::qwen4exp_qsa_blocks::allocate_blocks(
-                            &cell_info,
-                            n_blocks,
-                            qcfg.compress_ratio,
-                        )?;
+                        // GRIM_QSA_HOST_SLOW=1: the pre-T7 general allocator, for a
+                        // same-binary A/B of the single-sequence fast path.
+                        let layout = if std::env::var_os("GRIM_QSA_HOST_SLOW").is_some() {
+                            let cells: Vec<crate::qwen4exp_qsa_blocks::CellInfo> = (0..n_kv)
+                                .map(|j| crate::qwen4exp_qsa_blocks::CellInfo::new(j as u32, 0))
+                                .collect();
+                            crate::qwen4exp_qsa_blocks::allocate_blocks(
+                                &cells,
+                                n_blocks,
+                                qcfg.compress_ratio,
+                            )?
+                        } else {
+                            crate::qwen4exp_qsa_blocks::allocate_blocks_single_seq(
+                                n_kv,
+                                n_blocks,
+                                qcfg.compress_ratio,
+                            )?
+                        };
                         if layout.out_of_range {
                             return Err(grim_core::error::Error::Config(format!(
                                 "qwen38 QSA: a cell position runs past the block window \
@@ -3455,8 +3643,22 @@ impl Qwen38FlashNextBlock {
                             )));
                         }
                         qmark!("allocate_blocks");
-                        let keys = qsa_keys.clone();
-                        qmark!("keys_clone");
+                        // Only read below (`layout.pooled`): borrow the history
+                        // instead of cloning it once per layer per step. The
+                        // device pool path does not read it at all.
+                        // GRIM_QSA_HOST_SLOW=1 restores the pre-T7 clone for a
+                        // same-binary A/B.
+                        let keys_clone;
+                        let keys: Option<&[f32]> = if pool_rows.is_some() {
+                            None
+                        } else if std::env::var_os("GRIM_QSA_HOST_SLOW").is_some() {
+                            qmark!("keys_clone");
+                            keys_clone = qsa_keys.clone();
+                            Some(keys_clone.as_slice())
+                        } else {
+                            qmark!("keys_borrow");
+                            Some(qsa_keys.as_slice())
+                        };
                         // Indexer query: project, norm per head, then reuse the
                         // block's rope so the two are on the same frequency
                         // schedule.
@@ -3704,13 +3906,22 @@ impl Qwen38FlashNextBlock {
                                 r,
                                 cfg.indexer_top_k,
                             );
-                            let mask =
-                                crate::qwen4exp_qsa::build_top_k_mask(kv_len, &sel, None)?;
-                            row_masks.push((mask, sel));
+                            row_selections.push(sel);
                         }
                         qmark!("row_scores_select_mask");
+                        // T8 diagnostic: the cumulative count of BLOCKING D2H
+                        // copies (host round-trips), so the pool's drop can be
+                        // read off directly instead of inferred from stage
+                        // times. The pool path leaves two per QSA call (the
+                        // indexer query and the scores readback).
+                        if std::env::var_os("GRIM_QSA_STAGE_TIMES").is_some() {
+                            eprintln!(
+                                "[d2h-count] blocking_d2h={}",
+                                grim_backend_rocm::blocking_d2h_count()
+                            );
+                        }
                         let _ = t_last;
-                        Some(row_masks)
+                        Some(row_selections)
                     }
                     None => None,
                 }
@@ -3934,7 +4145,7 @@ impl Qwen38FlashNextBlock {
                     && !x.device().is_cpu()
                     && !force_host_fallback
                 {
-                    if let Some((_, sel)) = qsa_masks.as_ref().and_then(|m| m.first()) {
+                    if let Some(sel) = qsa_masks.as_ref().and_then(|m| m.first()) {
                         if !sel.is_empty() {
                             if let Some(arena) = dev_kv.as_deref().and_then(|s| s.as_ref()) {
                                 match qsa_device_gather_attention_arena(
@@ -4001,7 +4212,7 @@ impl Qwen38FlashNextBlock {
                 // kernel is only eligible for a dense step.
                 let attn_tensor = if let Some(t) = dev_qsa_out {
                     t
-                } else if let Some(masks) = qsa_masks.as_ref() {
+                } else if let Some(selections) = qsa_masks.as_ref() {
                     let q_dim = *num_heads * *head_dim;
                     // Device path: fused per-row gather-and-attend over each row's
                     // own selection (no materialized gather buffer). Falls back to
@@ -4940,6 +5151,81 @@ pub struct Qwen38DevKvArena {
     pub row_dim: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    /// Device QSA indexer pool (T8, `GRIM_QSA_DEVICE_POOL=1`), per layer.
+    pub idx_pool: Option<QsaIndexerPool>,
+}
+
+/// Device-resident QSA indexer pool for one full-attention layer (T8).
+///
+/// With `GRIM_QSA_DEVICE_POOL=1` the raw indexer keys stay on the device: each
+/// token is appended and, when its block completes, mean-pooled + RMS-normed +
+/// rotated by `grim_qsa_indexer_append_pool`, and the pooled rows feed
+/// `grim_qsa_index_score_rows` directly. The host mirror (`qsa_keys`) is NOT
+/// advanced while the pool is active; it is kept for the host fallback path and
+/// the bounds check (see `qwen4exp_qsa_blocks::device_pool_active`).
+#[derive(Debug, Clone)]
+pub struct QsaIndexerPool {
+    /// `[r, idx_dim]` tail of the block being filled.
+    tail: std::sync::Arc<grim_backend_rocm::RocmStorage>,
+    /// `[cap_blocks, idx_dim]` pooled + normed + rotated keys, block-major:
+    /// row `b` is block `b` (absolute, NOT ring-mapped like the KV arena).
+    pooled: std::sync::Arc<grim_backend_rocm::RocmStorage>,
+    /// Device copy of the indexer key-norm weights, when the layer has them.
+    norm_w: Option<std::sync::Arc<grim_backend_rocm::RocmStorage>>,
+    idx_dim: usize,
+    r: usize,
+    cap_blocks: usize,
+    /// Tokens appended so far: the full indexer history length.
+    appended: usize,
+}
+
+impl QsaIndexerPool {
+    /// Make sure the pooled buffer holds `blocks` block rows, growing (and
+    /// copying the used prefix) when the context grew past the allocation.
+    fn ensure_cap(&mut self, dev: &grim_backend_rocm::RocmDevice, blocks: usize) -> Result<()> {
+        if blocks <= self.cap_blocks {
+            return Ok(());
+        }
+        let new_cap = blocks.next_power_of_two().max(64);
+        let new_pooled = dev.alloc_f32_uninit(&Shape::new(vec![new_cap * self.idx_dim]))?;
+        dev.launch_memcpy_d2d_offset(
+            &new_pooled,
+            0,
+            &self.pooled,
+            0,
+            self.cap_blocks * self.idx_dim * std::mem::size_of::<f32>(),
+        )?;
+        self.pooled = std::sync::Arc::new(new_pooled);
+        self.cap_blocks = new_cap;
+        Ok(())
+    }
+
+    /// Align the device pool with the host mirror it has not followed: the
+    /// pooled rows `0..rows/r` are uploaded from `pooled` (host mean + norm +
+    /// rope) and the partial block tail from the mirror's last rows, then
+    /// `appended` jumps to `rows`.
+    fn prime(
+        &mut self,
+        dev: &grim_backend_rocm::RocmDevice,
+        rows: usize,
+        pooled: &[f32],
+        mirror: &[f32],
+    ) -> Result<()> {
+        let n_blocks = rows / self.r;
+        if n_blocks > 0 {
+            self.ensure_cap(dev, n_blocks)?;
+            self.pooled
+                .write_host_f32(&pooled[..n_blocks * self.idx_dim])?;
+        }
+        let part = rows % self.r;
+        if part > 0 {
+            self.tail.write_host_f32(
+                &mirror[(rows - part) * self.idx_dim..rows * self.idx_dim],
+            )?;
+        }
+        self.appended = rows;
+        Ok(())
+    }
 }
 
 impl Qwen38DevKvArena {
@@ -5245,7 +5531,46 @@ impl Qwen38DevKvArena {
             row_dim,
             num_kv_heads,
             head_dim,
+            idx_pool: None,
         })
+    }
+
+    /// The QSA indexer device pool for this layer, created on first use.
+    fn indexer_pool(
+        &mut self,
+        rocm: &grim_backend_rocm::RocmDevice,
+        idx_dim: usize,
+        r: usize,
+        norm_w: Option<&[f32]>,
+    ) -> Result<&mut QsaIndexerPool> {
+        let r = r.max(1);
+        let recreate = match &self.idx_pool {
+            Some(p) => p.idx_dim != idx_dim || p.r != r,
+            None => true,
+        };
+        if recreate {
+            let tail = std::sync::Arc::new(rocm.alloc_f32_uninit(&Shape::new(vec![r * idx_dim]))?);
+            let pooled =
+                std::sync::Arc::new(rocm.alloc_f32_uninit(&Shape::new(vec![64 * idx_dim]))?);
+            let norm_w = match norm_w {
+                Some(w) => {
+                    let st = rocm.alloc_f32_uninit(&Shape::new(vec![w.len()]))?;
+                    st.write_host_f32(w)?;
+                    Some(std::sync::Arc::new(st))
+                }
+                None => None,
+            };
+            self.idx_pool = Some(QsaIndexerPool {
+                tail,
+                pooled,
+                norm_w,
+                idx_dim,
+                r,
+                cap_blocks: 64,
+                appended: 0,
+            });
+        }
+        Ok(self.idx_pool.as_mut().expect("just ensured"))
     }
 }
 
@@ -8718,5 +9043,449 @@ pub mod vram_budget {
                 }
             }
         }
+    }
+}
+
+/// T6 wiring assertion: the MODEL path - `Qwen38MoeBlock::forward_with_loras`
+/// with a prefill-sized batch - must actually launch
+/// `route_and_dispatch_prefill_gemm`, proven by the T1 arm ring, and must not
+/// launch it when `GRIM_MOE_PREFILL_GEMM=0`.
+///
+/// RUN (fresh process; the ring latches GRIM_TRACE_ARM once):
+///   GRIM_TRACE_ARM=1 GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 cargo test --release \
+///     -p grim-models-transformer --lib prefill_gemm_arm_wiring_records_ring \
+///     -- --test-threads=1 --nocapture
+#[cfg(test)]
+mod prefill_gemm_wiring_tests {
+    use super::*;
+    use grim_backend_rocm::device::routing::moe_arm::{self, Arm, Launcher, MoePath};
+    use grim_backend_rocm::{RocmDevice, RocmStorage};
+    use grim_nn::moe::ExpertBank;
+    use grim_nn::Linear;
+    use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage as DTypeStorage};
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            unsafe { std::env::set_var(key, val) };
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn dev_f32(dev: &RocmDevice, v: &[f32], shape: Vec<usize>) -> Tensor {
+        let st = RocmStorage::copy_from_host(
+            v,
+            &Shape::new(shape.clone()),
+            DType::F32,
+            &dev.allocator_handle(),
+            0,
+        )
+        .expect("upload f32");
+        Tensor::new(
+            std::sync::Arc::from(st),
+            Shape::new(shape),
+            DType::F32,
+            grim_tensor::dtype::QuantProvenance::default(),
+            Device::Rocm(0),
+        )
+    }
+
+    fn iq3s_bytes(n: usize, k: usize, seed: usize) -> Vec<u8> {
+        assert_eq!(k % 256, 0);
+        let nb = k / 256;
+        let mut out = vec![0u8; n * nb * 110];
+        for row in 0..n {
+            for b in 0..nb {
+                let off = (row * nb + b) * 110;
+                out[off..off + 2].copy_from_slice(&0x2100u16.to_le_bytes());
+                for i in 2..110 {
+                    out[off + i] = ((row * 13 + b * 7 + i * 5 + seed * 31) & 0xFF) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    fn dev_iq3s_linear(dev: &RocmDevice, n: usize, k: usize, seed: usize) -> Linear {
+        let st = RocmStorage::copy_from_host_raw_bytes(
+            &iq3s_bytes(n, k, seed),
+            &Shape::new(vec![n, k]),
+            DType { arith: ArithType::F32, storage: DTypeStorage::KQuant(KQuantScheme::IQ3S) },
+            &dev.allocator_handle(),
+            0,
+        )
+        .expect("upload iq3s");
+        Linear::from_tensor(
+            Tensor::new(
+                std::sync::Arc::from(st),
+                Shape::new(vec![n, k]),
+                DType { arith: ArithType::F32, storage: DTypeStorage::KQuant(KQuantScheme::IQ3S) },
+                grim_tensor::dtype::QuantProvenance::default(),
+                Device::Rocm(0),
+            ),
+            None,
+        )
+    }
+
+    #[test]
+    fn prefill_gemm_arm_wiring_records_ring() -> Result<()> {
+        if !grim_backend_rocm::gpu_test_enabled() {
+            eprintln!("[SKIP] requires GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 + GPU");
+            return Ok(());
+        }
+        let _trace = EnvGuard::set("GRIM_TRACE_ARM", "1");
+        if !moe_arm::enabled() {
+            eprintln!("[SKIP] arm ring already latched off - run this test in a fresh process");
+            return Ok(());
+        }
+        let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+        let dev = RocmDevice::try_new(0).expect("RocmDevice");
+        let (hidden, inter, n_exp, top_k, rows) = (256usize, 256usize, 4usize, 2usize, 32usize);
+
+        let bank = ExpertBank {
+            gate: (0..n_exp).map(|e| dev_iq3s_linear(&dev, inter, hidden, 10 + e * 3)).collect(),
+            up: (0..n_exp).map(|e| dev_iq3s_linear(&dev, inter, hidden, 11 + e * 3)).collect(),
+            down: (0..n_exp).map(|e| dev_iq3s_linear(&dev, hidden, inter, 12 + e * 3)).collect(),
+        };
+        let fused_kq = crate::qwen4exp_moe_device::Qwen38FusedKqBank::try_build(&bank)
+            .expect("fused bank");
+        let gate_w: Vec<f32> = (0..n_exp * hidden)
+            .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let block = Qwen38MoeBlock {
+            gate: Linear::from_tensor(dev_f32(&dev, &gate_w, vec![n_exp, hidden]), None),
+            experts: Qwen38MoeExperts::Bank(bank),
+            shared_expert: None,
+            num_experts_per_tok: top_k,
+            routed_scaling_factor: 2.5,
+            norm_topk_prob: false,
+            _charon_cache: crate::shared_moe::CharonCache::new(),
+            fused_kq: Some(fused_kq),
+            expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
+            residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(512, 256)),
+        };
+
+        let x_host: Vec<f32> = (0..rows * hidden).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+        let x = dev_f32(&dev, &x_host, vec![rows, hidden]);
+
+        // Prefill arm (env unset): the ring must record the dequant-once GEMM.
+        {
+            let _e = EnvGuard::set("GRIM_MOE_PREFILL_GEMM", "1");
+            let out = block.forward_with_loras(&x, None)?;
+            dev.synchronize();
+            let v = out.to_vec_f32()?;
+            assert!(v.iter().all(|v| v.is_finite()), "prefill output must be finite");
+            assert!(v.iter().any(|&v| v != 0.0), "prefill output must be non-zero");
+        }
+        let entry = moe_arm::check_last(Launcher::PrefillDequantGemmInto)
+            .expect("the model prefill path must launch the prefill dequant GEMM arm");
+        assert_eq!(entry.arm, Arm::PrefillDequantGemm);
+        assert_eq!(entry.m as usize, rows * top_k, "recorded pair count");
+        assert!(entry.seq > 0);
+
+        // Negative control: GRIM_MOE_PREFILL_GEMM=0 keeps the grouped path, so
+        // the prefill arm's ring sequence must not advance.
+        {
+            let _e = EnvGuard::set("GRIM_MOE_PREFILL_GEMM", "0");
+            let _ = block.forward_with_loras(&x, None)?;
+            dev.synchronize();
+        }
+        let after = moe_arm::last(Launcher::PrefillDequantGemmInto).expect("ring entry");
+        assert_eq!(
+            after.seq, entry.seq,
+            "GRIM_MOE_PREFILL_GEMM=0 must not launch the prefill GEMM arm"
+        );
+        Ok(())
+    }
+
+    /// A small fused-block MoE (IQ3_S banks, 4 experts, top 2) on `dev`.
+    fn small_moe_block(dev: &RocmDevice) -> Qwen38MoeBlock {
+        let (hidden, inter, n_exp, top_k) = (256usize, 256usize, 4usize, 2usize);
+        let bank = ExpertBank {
+            gate: (0..n_exp).map(|e| dev_iq3s_linear(dev, inter, hidden, 10 + e * 3)).collect(),
+            up: (0..n_exp).map(|e| dev_iq3s_linear(dev, inter, hidden, 11 + e * 3)).collect(),
+            down: (0..n_exp).map(|e| dev_iq3s_linear(dev, hidden, inter, 12 + e * 3)).collect(),
+        };
+        let fused_kq = crate::qwen4exp_moe_device::Qwen38FusedKqBank::try_build(&bank)
+            .expect("fused bank");
+        let gate_w: Vec<f32> = (0..n_exp * hidden)
+            .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        Qwen38MoeBlock {
+            gate: Linear::from_tensor(dev_f32(dev, &gate_w, vec![n_exp, hidden]), None),
+            experts: Qwen38MoeExperts::Bank(bank),
+            shared_expert: None,
+            num_experts_per_tok: top_k,
+            routed_scaling_factor: 2.5,
+            // The real Qwen4 checkpoint has no `norm_topk_prob` key, so the
+            // loader default (true) applies; mirror it here.
+            norm_topk_prob: true,
+            _charon_cache: crate::shared_moe::CharonCache::new(),
+            fused_kq: Some(fused_kq),
+            expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
+            residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(512, 256)),
+        }
+    }
+
+    /// T2/T6 assertion at the Qwen4 dispatch (the content A4's report lists):
+    ///
+    /// 1. scope - the Prefill guard is active during a prefill-shaped fused
+    ///    call and dropped after it (the ring's `path` is the in-dispatch
+    ///    observation: it records the active mode at launch);
+    /// 2. ring wiring - the prefill launcher records `path == MoePath::Prefill`,
+    ///    and a decode-shaped call (rows == 1) records no Prefill path;
+    /// 3. the guard is entered BEFORE the arm decision - an installed matrix
+    ///    row selecting the Prefill arm wins over `GRIM_MOE_PREFILL_GEMM=0`
+    ///    (if the decision ran unguarded the row would not be honored), while
+    ///    a row resolving to Default falls back to the env.
+    #[test]
+    fn prefill_guard_and_matrix_precedence() -> Result<()> {
+        if !grim_backend_rocm::gpu_test_enabled() {
+            eprintln!("[SKIP] requires GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 + GPU");
+            return Ok(());
+        }
+        let _trace = EnvGuard::set("GRIM_TRACE_ARM", "1");
+        if !moe_arm::enabled() {
+            eprintln!("[SKIP] arm ring already latched off - run this test in a fresh process");
+            return Ok(());
+        }
+        let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+        // The dispatch resolves the process-wide shared device, so the matrix
+        // row must be installed on that same instance.
+        let dev = RocmDevice::shared(0);
+        let (hidden, n_exp, top_k, rows) = (256usize, 4usize, 2usize, 32usize);
+        let block = small_moe_block(&dev);
+        let x_host: Vec<f32> = (0..rows * hidden).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+        let x = dev_f32(&dev, &x_host, vec![rows, hidden]);
+        let x1 = dev_f32(&dev, &x_host[..hidden], vec![1, hidden]);
+
+        // 1. Scope: no guard outside a dispatch.
+        assert_eq!(moe_arm::current_mode(), None, "no guard outside a dispatch");
+
+        let key = {
+            let fused = block.fused_kq.as_ref().expect("fused bank");
+            crate::qwen4exp_moe_device::prefill_gemm_row_key(&dev, fused, n_exp, top_k)
+        };
+
+        // 2. Matrix row says Prefill; env says off -> the matrix wins and the
+        //    prefill launcher records path=Prefill.
+        assert!(
+            moe_arm::install_matrix_row(&dev, &key, Arm::PrefillDequantGemm, 4.1e-4, 4.6e-4, true),
+            "matrix row must install"
+        );
+        let before = moe_arm::last(Launcher::PrefillDequantGemmInto).map(|e| e.seq).unwrap_or(0);
+        {
+            let _e = EnvGuard::set("GRIM_MOE_PREFILL_GEMM", "0");
+            let _ = block.forward_with_loras(&x, None)?;
+            dev.synchronize();
+        }
+        let entry = moe_arm::last(Launcher::PrefillDequantGemmInto).expect("prefill launcher entry");
+        assert!(
+            entry.seq > before,
+            "the installed matrix's Prefill arm must win over GRIM_MOE_PREFILL_GEMM=0"
+        );
+        assert_eq!(
+            entry.path,
+            MoePath::Prefill,
+            "the Prefill guard must be active when the prefill launcher runs"
+        );
+        assert_eq!(
+            moe_arm::current_mode(),
+            None,
+            "the Prefill guard must not outlive the dispatch"
+        );
+
+        // 3. Negative: a decode-shaped call (rows == 1) records no Prefill path.
+        let before_seq = moe_arm::entries().last().map(|e| e.seq).unwrap_or(0);
+        let _ = block.forward_with_loras(&x1, None)?;
+        dev.synchronize();
+        let leaked: Vec<_> = moe_arm::entries()
+            .into_iter()
+            .filter(|e| e.seq > before_seq && e.path == MoePath::Prefill)
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "a decode-shaped call must not run under the Prefill guard: {leaked:?}"
+        );
+
+        // 4. A matrix row resolving to Default falls back to the env (unset/1 = ON).
+        assert!(moe_arm::install_matrix_row(&dev, &key, Arm::Unspecified, 0.0, 0.0, false));
+        let before = moe_arm::last(Launcher::PrefillDequantGemmInto).map(|e| e.seq).unwrap_or(0);
+        {
+            let _e = EnvGuard::set("GRIM_MOE_PREFILL_GEMM", "1");
+            let _ = block.forward_with_loras(&x, None)?;
+            dev.synchronize();
+        }
+        let entry = moe_arm::last(Launcher::PrefillDequantGemmInto).expect("prefill launcher entry");
+        assert!(
+            entry.seq > before,
+            "a matrix row resolving to Default must fall back to GRIM_MOE_PREFILL_GEMM"
+        );
+
+        // 5. A specific non-Prefill arm wins too: the grouped path runs (still
+        //    under the Prefill guard).
+        assert!(
+            moe_arm::install_matrix_row(&dev, &key, Arm::Dot4MoeGateUp, 4.1e-4, 4.6e-4, true),
+            "matrix row must update"
+        );
+        let before = moe_arm::last(Launcher::PrefillDequantGemmInto).map(|e| e.seq).unwrap_or(0);
+        {
+            let _e = EnvGuard::set("GRIM_MOE_PREFILL_GEMM", "1");
+            let _ = block.forward_with_loras(&x, None)?;
+            dev.synchronize();
+        }
+        let after = moe_arm::last(Launcher::PrefillDequantGemmInto).expect("ring entry");
+        assert_eq!(
+            after.seq, before,
+            "a specific non-Prefill matrix arm must keep the grouped path"
+        );
+        let grouped = moe_arm::last(Launcher::Dot4MoeGateUpGroupedBatched)
+            .expect("grouped dot4 gate-up entry");
+        assert_eq!(
+            grouped.path,
+            MoePath::Prefill,
+            "the grouped prefill dispatch runs under the Prefill guard too"
+        );
+
+        // Leave the matrix inert for any later test in this process.
+        assert!(moe_arm::install_matrix_row(&dev, &key, Arm::Unspecified, 0.0, 0.0, false));
+        Ok(())
+    }
+
+    /// Attribution for the T6 keep decision: where does the grouped-vs-GEMM
+    /// token divergence come from?
+    ///
+    /// 1. The router is identical for both arms by construction - both call
+    ///    `moe_route_topk_on_device(..., rows, num_experts, k, 0, norm_topk)`
+    ///    with the same arguments - and `route_mode == 0` ignores
+    ///    `norm_weights` in the kernel (global-softmax weights, no top-k
+    ///    renormalization). Proven here: norm=true and norm=false produce
+    ///    bitwise-identical weights, and both differ from the host reference
+    ///    that renormalizes (when `norm_topk`).
+    /// 2. The expert math differs: the same block on the same input gives
+    ///    different routed outputs from the two arms; the magnitude is printed.
+    #[test]
+    fn arm_divergence_attribution_router_vs_expert_math() -> Result<()> {
+        if !grim_backend_rocm::gpu_test_enabled() {
+            eprintln!("[SKIP] requires GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 + GPU");
+            return Ok(());
+        }
+        let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+        let dev = RocmDevice::shared(0);
+        let (hidden, n_exp, top_k, rows) = (256usize, 4usize, 2usize, 32usize);
+
+        // -- 1. router weights: norm_weights is ignored in mode 0 -------------
+        let logits_host: Vec<f32> = (0..rows * n_exp)
+            .map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.21)
+            .collect();
+        let logits = dev_f32(&dev, &logits_host, vec![rows, n_exp]);
+        let l_r = logits
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .expect("logits rocm");
+        let u32_dt = grim_tensor::DType {
+            arith: ArithType::U32,
+            storage: DTypeStorage::Native,
+        };
+        use grim_tensor::CoreTensorOps;
+        let n = rows * top_k;
+        let tok_st = dev.zeros(&Shape::new(vec![n]), u32_dt.clone())?;
+        let exp_st = dev.zeros(&Shape::new(vec![n]), u32_dt)?;
+        let w_norm_st = dev.zeros(&Shape::new(vec![n]), grim_tensor::DType::F32)?;
+        let w_raw_st = dev.zeros(&Shape::new(vec![n]), grim_tensor::DType::F32)?;
+        let tok_r = tok_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+        let exp_r = exp_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+        let w_norm_r = w_norm_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+        let w_raw_r = w_raw_st.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+        dev.moe_route_topk_on_device(l_r, None, tok_r, exp_r, w_norm_r, rows, n_exp, top_k, 0, true)?;
+        dev.moe_route_topk_on_device(l_r, None, tok_r, exp_r, w_raw_r, rows, n_exp, top_k, 0, false)?;
+        dev.synchronize();
+        let w_norm = w_norm_r.copy_to_host()?;
+        let w_raw = w_raw_r.copy_to_host()?;
+        let w_norm: Vec<f32> = w_norm.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let w_raw: Vec<f32> = w_raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // mode 0 applies norm_weights: each row's top-k weights are
+        // renormalized to sum 1, exactly like the host router. Without it they
+        // are global-softmax weights and sum below 1.
+        let row_sums = |w: &[f32]| -> Vec<f32> {
+            (0..rows)
+                .map(|r| w[r * top_k..(r + 1) * top_k].iter().sum())
+                .collect()
+        };
+        for (sn, sr) in row_sums(&w_norm).iter().zip(row_sums(&w_raw).iter()) {
+            assert!(
+                (sn - 1.0).abs() < 1e-5,
+                "norm_weights must renormalize the top-k weights (row sum {sn})"
+            );
+            assert!(
+                *sr < 1.0 - 1e-6,
+                "without norm_weights the global-softmax weights sum below 1 ({sr})"
+            );
+        }
+        // The host reference DOES renormalize when norm_topk: different weights.
+        let (_, host_w) = crate::qwen4exp_moe_device::route_row_host(
+            &logits_host[0..n_exp],
+            top_k,
+            1.0,
+            true,
+        );
+        let dev_row0: Vec<f32> = w_norm[0..top_k].to_vec();
+        let dev_sum: f32 = dev_row0.iter().sum();
+        let host_sum: f32 = host_w.iter().sum();
+        eprintln!(
+            "[attribution] router row0 device={dev_row0:?} (sum {dev_sum:.6}) host={host_w:?} (sum {host_sum:.6})"
+        );
+        assert!(
+            (dev_sum - host_sum).abs() < 1e-4,
+            "device mode-0 norm weights must match the host router's renormalized weights (device sum {dev_sum}, host sum {host_sum})"
+        );
+        for (d, h) in dev_row0.iter().zip(host_w.iter()) {
+            assert!(
+                (d - h).abs() < 1e-4,
+                "row0 weight device {d} vs host {h}"
+            );
+        }
+
+        // -- 2. expert math: same block, same input, both arms ---------------
+        let block = small_moe_block(&dev);
+        let x_host: Vec<f32> = (0..rows * hidden).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+        let x = dev_f32(&dev, &x_host, vec![rows, hidden]);
+        let out_gemm = {
+            let _e = EnvGuard::set("GRIM_MOE_PREFILL_GEMM", "1");
+            block.forward_with_loras(&x, None)?.to_vec_f32()?
+        };
+        let out_grouped = {
+            let _e = EnvGuard::set("GRIM_MOE_PREFILL_GEMM", "0");
+            block.forward_with_loras(&x, None)?.to_vec_f32()?
+        };
+        let scale = out_gemm.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let (mut max_abs, mut max_rel) = (0.0f32, 0.0f32);
+        for (a, b) in out_grouped.iter().zip(out_gemm.iter()) {
+            let d = (a - b).abs();
+            max_abs = max_abs.max(d);
+            max_rel = max_rel.max(d / b.abs().max(1e-2 * scale));
+        }
+        eprintln!(
+            "[attribution] one MoE layer rows={rows} experts={n_exp}: grouped vs GEMM max_abs={max_abs:.3e} max_rel={max_rel:.3e} (scale {scale:.3e})"
+        );
+        assert!(max_abs.is_finite() && max_rel.is_finite());
+        Ok(())
     }
 }

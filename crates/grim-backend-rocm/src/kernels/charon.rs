@@ -922,12 +922,20 @@ extern "C" {
         if (can_wave && s_has_nan == 0) {
             charon_wave_argmax_topk(my_s, my_v, my_cnt, k, tid, block, s_chosen_i, s_chosen_v);
             if (tid == 0) {
+                // norm_weights: the host router renormalizes the top-k weights
+                // when norm_topk_prob is set. The global-softmax weights below
+                // sum to less than 1, which scales the expert output down.
+                float wsum = 0.0f;
+                if (norm_weights) {
+                    for (int i = 0; i < k; ++i) wsum += __expf(s_chosen_v[i] - max_l) * inv_z;
+                }
+                const float winv = (norm_weights && wsum > 0.0f) ? 1.0f / wsum : 1.0f;
                 const long long base = (long long)tok * top_k;
                 for (int i = 0; i < top_k; ++i) {
                     if (i < k) {
                         out_tokens[base + i]  = (unsigned int)tok;
                         out_experts[base + i] = (unsigned int)s_chosen_i[i];
-                        out_weights[base + i] = __expf(s_chosen_v[i] - max_l) * inv_z;
+                        out_weights[base + i] = __expf(s_chosen_v[i] - max_l) * inv_z * winv;
                     } else {
                         out_tokens[base + i]  = (unsigned int)tok;
                         out_experts[base + i] = 0u;
@@ -954,12 +962,18 @@ extern "C" {
                 chosen[pos] = v;
                 chosen_v[pos] = lv;
             }
+            // norm_weights: renormalize over the top-k, as the host router does.
+            float wsum = 0.0f;
+            if (norm_weights) {
+                for (int i = 0; i < k; ++i) wsum += __expf(chosen_v[i] - max_l) * inv_z;
+            }
+            const float winv = (norm_weights && wsum > 0.0f) ? 1.0f / wsum : 1.0f;
             const long long base = (long long)tok * top_k;
             for (int i = 0; i < top_k; ++i) {
                 if (i < k) {
                     out_tokens[base + i]  = (unsigned int)tok;
                     out_experts[base + i] = (unsigned int)chosen[i];
-                    out_weights[base + i] = __expf(chosen_v[i] - max_l) * inv_z;
+                    out_weights[base + i] = __expf(chosen_v[i] - max_l) * inv_z * winv;
                 } else {
                     out_tokens[base + i]  = (unsigned int)tok;
                     out_experts[base + i] = 0u;
