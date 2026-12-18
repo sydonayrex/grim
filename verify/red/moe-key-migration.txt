@@ -1,0 +1,30 @@
+$ flock /tmp/grim-build.lock systemd-run --user --scope -p MemoryMax=10G -p MemorySwapMax=0 -q cargo test --release -p grim-backend-rocm autotune
+exit=101
+test kernels::charon::tests::autotune_build_variant_table_from_autotuner ... ok
+test kernels::charon::tests::test_charon_autotune_launch_config_fallback_and_lookup ... ok
+test autotune::tests::arm_gate_roundtrips_in_the_same_snapshot ... ok
+
+failures:
+
+---- autotune::tests::autotune_config_spec_fields_in_defaults stdout ----
+
+thread 'autotune::tests::autotune_config_spec_fields_in_defaults' (2382368) panicked at crates/grim-backend-rocm/src/autotune.rs:1519:40:
+deserialize with partial spec fields: Error("missing field `arm`", line: 1, column: 112)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- autotune::tests::moe_snapshot_migrates_pre_extension_json stdout ----
+
+thread 'autotune::tests::moe_snapshot_migrates_pre_extension_json' (2382386) panicked at crates/grim-backend-rocm/src/autotune.rs:1719:14:
+pre-extension snapshot must still deserialize: Backend("Autotuner::from_json_bytes: serde_json error: missing field `arm` at line 24 column 7")
+
+
+failures:
+    autotune::tests::autotune_config_spec_fields_in_defaults
+    autotune::tests::moe_snapshot_migrates_pre_extension_json
+
+test result: FAILED. 29 passed; 2 failed; 0 ignored; 0 measured; 657 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p grim-backend-rocm --lib`
+
+FAIL autotune::tests::autotune_config_spec_fields_in_defaults
+FAIL autotune::tests::moe_snapshot_migrates_pre_extension_json

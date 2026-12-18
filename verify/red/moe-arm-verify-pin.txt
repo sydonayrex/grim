@@ -1,0 +1,30 @@
+$ flock /tmp/grim-build.lock systemd-run --user --scope -p MemoryMax=10G -p MemorySwapMax=0 -q cargo test --release -p grim-backend-rocm moe_arm
+exit=101
+failures:
+
+---- device::routing::moe_dispatch::moe_arm::tests::fallback_totality_miss_unsupported_failed stdout ----
+
+thread 'device::routing::moe_dispatch::moe_arm::tests::fallback_totality_miss_unsupported_failed' (2491796) panicked at crates/grim-backend-rocm/src/device/routing/moe_arm.rs:1265:13:
+assertion `left == right` failed: miss Verify m=3
+  left: Unspecified
+ right: BitwiseM1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- device::routing::moe_dispatch::moe_arm::tests::verify_band_is_bitwise_equal_to_m1_with_a_matrix stdout ----
+
+thread 'device::routing::moe_dispatch::moe_arm::tests::verify_band_is_bitwise_equal_to_m1_with_a_matrix' (2491806) panicked at crates/grim-backend-rocm/src/device/routing/moe_arm.rs:1062:17:
+assertion `left == right` failed: verify m=1 must ignore matrix arm MegaKernel
+  left: Unspecified
+ right: BitwiseM1
+
+
+failures:
+    device::routing::moe_dispatch::moe_arm::tests::fallback_totality_miss_unsupported_failed
+    device::routing::moe_dispatch::moe_arm::tests::verify_band_is_bitwise_equal_to_m1_with_a_matrix
+
+test result: FAILED. 11 passed; 2 failed; 0 ignored; 0 measured; 675 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p grim-backend-rocm --lib`
+
+FAIL device::routing::moe_dispatch::moe_arm::tests::fallback_totality_miss_unsupported_failed
+FAIL device::routing::moe_dispatch::moe_arm::tests::verify_band_is_bitwise_equal_to_m1_with_a_matrix
