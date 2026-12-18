@@ -3400,15 +3400,15 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
 
 }
 
-// --- Native K-quant grouped dispatch (xing4.0: IQ3_S gate/up + Q4_K down) ---
+// --- Native K-quant grouped dispatch ---
 // One block per (token, expert) pair; 256 threads. Reads the ALREADY-RESIDENT
 // packed per-expert banks through device pointer arrays (the banks ship as
 // part of the model, so this arm costs ZERO extra weight VRAM - unlike the
 // WhiteCrow stacks, it needs no budget). Per-expert blobs are contiguous
-// [row][super-block] packed rows: gate/up IQ3_S (110 B per 256 weights,
-// hidden/256 blocks per row), down Q4_K (144 B per 256, inter/256 blocks per
-// row - the runtime storages were measured, not assumed: gate/up 1576960 B,
-// down 2064384 B per expert). The decoders are the SAME leaf functions the
+// [row][super-block] packed rows; the per-row stride is HOST-MEASURED from the
+// actual storage (bytes / rows) and the block stride comes from the format id,
+// so a re-tagged/re-encoded bank is decoded by what it IS, not by what the
+// loader was expected to write. The decoders are the SAME leaf functions the
 // rest of the tree trusts (dequant_iq3s + IQ3S_GRID_B above in this TU;
 // dequant_q4k_element from shared_device_fns). Routing comes from device
 // buffers: decode-graph capture-safe.
@@ -3418,6 +3418,40 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
 // SGEMMs instead of the per-pair in-register decode. Launched once per
 // expert with a 44 MB rolling scratch — see `moe_dequant_gemm_prefill_into`.
 // blockIdx.y: 0 gate, 1 up, 2 down.
+// FORMAT-GENERAL (T5): gate_fmt / down_fmt are the kq_native_fmt_id ids
+// (0 IQ3_S, 1 Q4_K, 2 IQ3_XXS, 3 IQ2_S, 4 IQ2_XS, 5 IQ2_XXS, 6 IQ1_M) that the
+// loader/`Qwen38FusedKqBank::fmt_packed` carry. The per-format decode goes
+// through the SAME leaf functions the in-register dispatch uses, so the
+// dequant-once arm and the per-pair arm can never disagree about a format.
+// The strides are the ON-DEVICE ones: IQ2_XXS is repacked 66 -> 80 B at upload
+// (memory/storage.rs copy_from_host_raw_bytes: d@0, pad[14]@2, qs[64]@16), so
+// its bank stride is 80 and it decodes through `dequant_iq2xxs` above.
+__device__ inline int grim_kq_fmt_block_bytes(int fmt) {
+    switch (fmt) {
+        case 0: return 110;   // IQ3_S
+        case 1: return 144;   // Q4_K
+        case 2: return 98;    // IQ3_XXS
+        case 3: return 82;    // IQ2_S
+        case 4: return 74;    // IQ2_XS
+        case 5: return 80;    // IQ2_XXS (repacked at upload)
+        case 6: return 56;    // IQ1_M
+    }
+    return 0;
+}
+
+__device__ inline float grim_kq_fmt_dequant(int fmt, const unsigned char* blk, int in_sb) {
+    switch (fmt) {
+        case 0: return dequant_iq3s(blk, in_sb);
+        case 1: return dequant_q4k_element(blk, in_sb);
+        case 2: return dequant_iq3xxs(blk, in_sb);
+        case 3: return dequant_iq2s(blk, in_sb);
+        case 4: return dequant_iq2xs(blk, in_sb);
+        case 5: return dequant_iq2xxs(blk, in_sb);
+        case 6: return dequant_iq1m(blk, in_sb);
+    }
+    return 0.0f;
+}
+
 extern "C" __global__ void grim_dequant_expert_banks_f32(
     const unsigned long long* __restrict__ gate_ptrs,
     const unsigned long long* __restrict__ up_ptrs,
@@ -3426,7 +3460,7 @@ extern "C" __global__ void grim_dequant_expert_banks_f32(
     float* __restrict__ out_up,     // [inter, hidden]
     float* __restrict__ out_down,   // [hidden, inter]
     int inter, int hidden, int expert,
-    int gate_row_bytes, int down_row_bytes, int down_fmt)
+    int gate_row_bytes, int down_row_bytes, int gate_fmt, int down_fmt)
 {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -3436,38 +3470,44 @@ extern "C" __global__ void grim_dequant_expert_banks_f32(
     // (gate/up [inter, hidden], down [hidden, inter]).
     if (bank == 0 || bank == 1) {
         if (row >= inter) return;
+        const int gbb = grim_kq_fmt_block_bytes(gate_fmt);
+        if (gbb == 0) return;
         const unsigned char* src = (bank == 0
             ? (const unsigned char*)(size_t)gate_ptrs[expert]
             : (const unsigned char*)(size_t)up_ptrs[expert])
             + (unsigned long long)row * gate_row_bytes;
         float* dst = (bank == 0 ? out_gate : out_up) + (unsigned long long)row * hidden;
         for (int i = tid * 4; i < hidden; i += blockDim.x * 4) {
-            float w4[4];
-            // The x4 helper indexes WITHIN a 256-weight super-block: advance
-            // the base by the block stride. Passing the whole-row index read
-            // block 0's bytes for every element past 255 — heads matched, the
-            // rest was wrong, and a same-scratch "manual" check certified it.
-            dequant_iq3s_x4(src + (size_t)(i / 256) * 110, i % 256, w4);
-            dst[i] = w4[0]; dst[i+1] = w4[1]; dst[i+2] = w4[2]; dst[i+3] = w4[3];
+            if (gate_fmt == 0) {
+                float w4[4];
+                // The x4 helper indexes WITHIN a 256-weight super-block: advance
+                // the base by the block stride. Passing the whole-row index read
+                // block 0's bytes for every element past 255 — heads matched, the
+                // rest was wrong, and a same-scratch "manual" check certified it.
+                dequant_iq3s_x4(src + (size_t)(i / 256) * gbb, i % 256, w4);
+                dst[i] = w4[0]; dst[i+1] = w4[1]; dst[i+2] = w4[2]; dst[i+3] = w4[3];
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int ii = i + k;
+                    dst[ii] = grim_kq_fmt_dequant(gate_fmt, src + (size_t)(ii / 256) * gbb, ii % 256);
+                }
+            }
         }
     } else {
         if (row >= hidden) return;
+        const int dbb = grim_kq_fmt_block_bytes(down_fmt);
+        if (dbb == 0) return;
         const unsigned char* src = (const unsigned char*)(size_t)down_ptrs[expert]
             + (unsigned long long)row * down_row_bytes;
         float* dst = out_down + (unsigned long long)row * inter;
         for (int i = tid * 4; i < inter; i += blockDim.x * 4) {
-            if (down_fmt) {
-                // The loop strides by 4 — write all four lanes. Writing only
-                // dst[i] left 3/4 of every Q4_K down row unwritten.
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const int ii = i + k;
-                    dst[ii] = dequant_q4k_element(src + (size_t)(ii / 256) * 144, ii % 256);
-                }
-            } else {
-                float w4[4];
-                dequant_iq3s_x4(src + (size_t)(i / 256) * 110, i % 256, w4);
-                dst[i] = w4[0]; dst[i+1] = w4[1]; dst[i+2] = w4[2]; dst[i+3] = w4[3];
+            // The loop strides by 4 — write all four lanes. Writing only
+            // dst[i] left 3/4 of every down row unwritten (the Q4_K bug).
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int ii = i + k;
+                dst[ii] = grim_kq_fmt_dequant(down_fmt, src + (size_t)(ii / 256) * dbb, ii % 256);
             }
         }
     }
@@ -3516,13 +3556,17 @@ extern "C" __global__ void grim_moe_scatter_rows_idx(
 // Per-token fixed-order reduction over pair rows: out[t] = sum of
 // full[off[t]..off[t+1]) in index order. Grid = num_tokens; offsets are the
 // CSR over the token-sorted pairs. Plain adds in a fixed order — no atomics.
+// skip_empty: a token whose range is empty either gets 0 written (0, the
+// historical zero-fill) or is left untouched (1) so a windowed caller that
+// owns only some token rows cannot clobber the rest of `out`.
 extern "C" __global__ void grim_moe_token_reduce(
     const float* __restrict__ full, const int* __restrict__ offsets,
-    float* __restrict__ out, int hidden)
+    float* __restrict__ out, int hidden, int skip_empty)
 {
     const int t = blockIdx.x;
     const int lo = offsets[t];
     const int hi = offsets[t + 1];
+    if (skip_empty && lo == hi) return;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         float acc = 0.0f;
         for (int j = lo; j < hi; ++j)
@@ -4129,6 +4173,108 @@ grim_fused_dequant_gemm_iq3xxs_wmma_lds(
 
 "#;
 
+/// Launch the format-general expert bank dequant kernel above.
+///
+/// Lives next to the kernel and its argument list so the format ids
+/// (`kq_native_fmt_id`: 0 IQ3_S, 1 Q4_K, 2 IQ3_XXS, 3 IQ2_S, 4 IQ2_XS,
+/// 5 IQ2_XXS, 6 IQ1_M) and their packed block strides have ONE home.
+/// `moe_dequant_gemm_prefill_into` calls this once per expert with the
+/// formats it was handed (`gate_fmt`, `down_fmt`).
+///
+/// `gate_ptrs`/`up_ptrs`/`down_ptrs` are the per-expert address tables (u64
+/// addresses as U32 words); `out_gate`/`out_up` are `[inter, hidden]` and
+/// `out_down` is `[hidden, inter]` in f32.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dequant_expert_banks_f32(
+    dev: &crate::device::roc_device::RocmDevice,
+    gate_ptrs: &crate::memory::storage::RocmStorage,
+    up_ptrs: &crate::memory::storage::RocmStorage,
+    down_ptrs: &crate::memory::storage::RocmStorage,
+    out_gate: &crate::memory::storage::RocmStorage,
+    out_up: &crate::memory::storage::RocmStorage,
+    out_down: &crate::memory::storage::RocmStorage,
+    inter: usize,
+    hidden: usize,
+    expert: usize,
+    gate_row_bytes: u64,
+    down_row_bytes: u64,
+    gate_fmt: i32,
+    down_fmt: i32,
+) -> grim_tensor::error::Result<()> {
+    use crate::{HipDim3, arg};
+    let _dev_guard = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
+    let mut gate_ptrs_p = gate_ptrs.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut up_ptrs_p = up_ptrs.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut down_ptrs_p = down_ptrs.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut og = out_gate.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut ou = out_up.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut od = out_down.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut inter_i = inter as i32;
+    let mut hidden_i = hidden as i32;
+    let mut expert_i = expert as i32;
+    let mut grb_i = gate_row_bytes as i32;
+    let mut drb_i = down_row_bytes as i32;
+    let mut gfmt_i = gate_fmt;
+    let mut dfmt_i = down_fmt;
+    dev.launch_compute_kernel(
+        "grim_dequant_expert_banks_f32",
+        HipDim3::new(hidden.max(inter) as u32, 3, 1),
+        HipDim3::new(256, 1, 1),
+        &mut [
+            arg(&mut gate_ptrs_p),
+            arg(&mut up_ptrs_p),
+            arg(&mut down_ptrs_p),
+            arg(&mut og),
+            arg(&mut ou),
+            arg(&mut od),
+            arg(&mut inter_i),
+            arg(&mut hidden_i),
+            arg(&mut expert_i),
+            arg(&mut grb_i),
+            arg(&mut drb_i),
+            arg(&mut gfmt_i),
+            arg(&mut dfmt_i),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Launch the per-token fixed-order reduction above.
+///
+/// `skip_empty` selects what a token with no pairs in the range does:
+/// `false` (historical) zero-fills its row; `true` leaves the row untouched,
+/// which is what a windowed caller needs (it owns only its own token rows).
+pub fn launch_moe_token_reduce(
+    dev: &crate::device::roc_device::RocmDevice,
+    full: &crate::memory::storage::RocmStorage,
+    offsets: &crate::memory::storage::RocmStorage,
+    out: &crate::memory::storage::RocmStorage,
+    hidden: usize,
+    num_tokens: usize,
+    skip_empty: bool,
+) -> grim_tensor::error::Result<()> {
+    use crate::{HipDim3, arg};
+    let _dev_guard = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
+    let mut f = full.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut o = offsets.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut out_p = out.device_ptr_checked()? as *mut std::ffi::c_void;
+    let mut hidden_i = hidden as i32;
+    let mut skip_empty_i = i32::from(skip_empty);
+    dev.launch_compute_kernel(
+        "grim_moe_token_reduce",
+        HipDim3::new(num_tokens as u32, 1, 1),
+        HipDim3::new(256, 1, 1),
+        &mut [
+            arg(&mut f),
+            arg(&mut o),
+            arg(&mut out_p),
+            arg(&mut hidden_i),
+            arg(&mut skip_empty_i),
+        ],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4144,6 +4290,8 @@ mod tests {
 
     #[test]
     fn iq_gemm_contains_all_kernels() {
+        check_kernel!("grim_dequant_expert_banks_f32");
+        check_kernel!("grim_moe_token_reduce");
         check_kernel!("grim_fused_dequant_gemm_iq2xxs");
         check_kernel!("grim_fused_dequant_backward_gemm_iq2xxs");
         check_kernel!("grim_fused_dequant_gemm_iq2xs");

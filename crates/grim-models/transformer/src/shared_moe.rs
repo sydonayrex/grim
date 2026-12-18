@@ -158,6 +158,11 @@ pub(crate) struct KqNativeResident {
     /// The checkpoint's down banks are NOT uniform across layers (blk.2's is
     /// Q4_K, others IQ3_S), so the kernel's down leg switches on this.
     pub down_q4k: bool,
+    /// `kq_native_fmt_id` ids of the gate/up and down banks. The prefill
+    /// dequant GEMM kernel switches its block stride on these (T5), so they
+    /// carry the real bank dtypes rather than the down_q4k boolean.
+    pub gate_fmt: i32,
+    pub down_fmt: i32,
 }
 
 pub(crate) struct WhiteCrowResident {
@@ -415,6 +420,8 @@ pub(crate) fn ensure_kq_native(
                 gate_bytes: r.gate_bytes,
                 down_bytes: r.down_bytes,
                 down_q4k: r.down_q4k,
+                gate_fmt: r.gate_fmt,
+                down_fmt: r.down_fmt,
             });
         }
     }
@@ -508,6 +515,16 @@ pub(crate) fn ensure_kq_native(
     let gate_bytes = pick_expert_bytes(&experts[0], |e| &e.gate.weight);
     let down_bytes = pick_expert_bytes(&experts[0], |e| &e.down.weight);
     let down_q4k = scheme_of(&experts[0].down.weight)? == grim_tensor::KQuantScheme::Q4K;
+    let fmt_of = |t: &grim_tensor::Tensor, what: &str| -> Result<i32> {
+        crate::qwen4exp_moe_device::kq_native_fmt_id(&t.dtype()).ok_or_else(|| {
+            grim_core::error::Error::Backend(format!(
+                "kq native: no fmt id for {what} bank dtype {:?}",
+                t.dtype()
+            ))
+        })
+    };
+    let gate_fmt = fmt_of(&experts[0].gate.weight, "gate")?;
+    let down_fmt = fmt_of(&experts[0].down.weight, "down")?;
     let resident = KqNativeResident {
         gate_ptrs,
         up_ptrs,
@@ -516,6 +533,8 @@ pub(crate) fn ensure_kq_native(
         gate_bytes,
         down_bytes,
         down_q4k,
+        gate_fmt,
+        down_fmt,
     };
     *cache.kq_native.lock().unwrap_or_else(|e| e.into_inner()) = Some(KqNativeResident {
         gate_ptrs: Arc::clone(&resident.gate_ptrs),
@@ -525,6 +544,8 @@ pub(crate) fn ensure_kq_native(
         gate_bytes: resident.gate_bytes,
         down_bytes: resident.down_bytes,
         down_q4k: resident.down_q4k,
+        gate_fmt: resident.gate_fmt,
+        down_fmt: resident.down_fmt,
     });
     Ok(resident)
 }
@@ -546,6 +567,8 @@ pub(crate) fn peek_kq_native(cache: &CharonCache) -> Option<KqNativeResident> {
         gate_bytes: r.gate_bytes,
         down_bytes: r.down_bytes,
         down_q4k: r.down_q4k,
+        gate_fmt: r.gate_fmt,
+        down_fmt: r.down_fmt,
     })
 }
 
@@ -1186,6 +1209,12 @@ pub fn fused_moe_dispatch_from_logits_with_bias(
                     .map(|v| v != "0")
                     .unwrap_or(true)
             {
+                // T2 mode guard: the dequant-once arm IS the Prefill path. The
+                // ring records path=Prefill for its launches and the selector
+                // may use the matrix here; the guard drops at the end of this
+                // block (also on the early returns inside it).
+                use grim_backend_rocm::device::routing::moe_arm;
+                let _moe_mode = moe_arm::enter_mode(moe_arm::MoeArmMode::Prefill);
                 // PREFILL dequant-once arm: per-pair in-register decode costs
                 // 1.56 s per MoE layer at these shapes; dequant each expert
                 // once (44 MB rolling scratch) and run per-expert SGEMMs
@@ -1234,7 +1263,8 @@ pub fn fused_moe_dispatch_from_logits_with_bias(
                     routed_scaling_factor,
                     kq.gate_bytes / inter as u64,
                     kq.down_bytes / hidden as u64,
-                    kq.down_q4k,
+                    kq.gate_fmt,
+                    kq.down_fmt,
                 ) {
                     // The caller of this dispatch swallows errors and falls
                     // back to the kq arm (xing40.rs `if let Ok(Some(out))`),
@@ -3188,7 +3218,8 @@ mod kq_native_integration_tests {
             rsf,
             kq.gate_bytes / inter as u64,
             kq.down_bytes / hidden as u64,
-            kq.down_q4k,
+            kq.gate_fmt,
+            kq.down_fmt,
         )
         .expect("dequant-gemm arm");
         dev.synchronize();
@@ -3326,7 +3357,8 @@ mod kq_native_integration_tests {
                 rsf,
                 kq.gate_bytes / inter as u64,
                 kq.down_bytes / hidden as u64,
-                kq.down_q4k,
+                kq.gate_fmt,
+                kq.down_fmt,
             )
             .expect("arm decode iter");
         }

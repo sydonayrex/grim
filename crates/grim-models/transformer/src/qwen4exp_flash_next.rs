@@ -223,6 +223,35 @@ fn apply_mrope_neox_partial(
     }
 }
 
+/// Host QSA indexer key transform: block mean -> per-head RMSNorm -> NeoX
+/// partial RoPE at each block's first position.
+///
+/// This is the host path's `pooled` + `pooled_norm_rope` stages in one call,
+/// used to PRIME the device pool (T8) with the history the host path already
+/// produced before the pool took over.
+#[allow(clippy::too_many_arguments)]
+fn pool_norm_rope(
+    layout: &crate::qwen4exp_qsa_blocks::BlockLayout,
+    keys: &[f32],
+    n_kv: usize,
+    idx_dim: usize,
+    r: usize,
+    norm_w: Option<&[f32]>,
+    eps: f32,
+    rotary_dim: usize,
+    theta: f32,
+) -> Result<Vec<f32>> {
+    let mut pooled = layout.pooled(keys, n_kv, idx_dim, r)?;
+    if let Some(w) = norm_w {
+        crate::qwen4exp_qsa::rms_norm_rows(&mut pooled, idx_dim, w, eps);
+    }
+    let blk_pos: Vec<u32> = (0..pooled.len() / idx_dim.max(1))
+        .map(|b| layout.blk_pos.get(b).copied().unwrap_or(0) as u32)
+        .collect();
+    apply_rope_neox_partial(&mut pooled, &blk_pos, 1, idx_dim, rotary_dim, theta);
+    Ok(pooled)
+}
+
 // Fused-weight helpers
 
 /// Splits one packed GGUF weight `[out_total, in_dim]` into contiguous row
@@ -3453,25 +3482,26 @@ impl Qwen38FlashNextBlock {
                         }
                         // Pool + norm the keys, over the ALLOCATED blocks
                         // rather than cell/r. Upstream pools first, then norms
-                        // the pooled rows.
+                        // the pooled rows. In device-pool mode the append
+                        // kernel already did all three on device.
                         qmark!("q_norm");
-                        let mut pooled =
-                            layout.pooled(&keys, n_kv, idx_dim, qcfg.compress_ratio)?;
-                        qmark!("pooled");
-                        if let Some(w) = indexer_k_norm_host.as_deref() {
-                            crate::qwen4exp_qsa::rms_norm_rows(
-                                &mut pooled,
-                                idx_dim,
-                                w,
-                                cfg.rms_norm_eps,
-                            );
+                        let mut pooled_host: Option<Vec<f32>> = None;
+                        if let Some(keys) = keys {
+                            let mut pooled = layout.pooled(keys, n_kv, idx_dim, cr)?;
+                            qmark!("pooled");
+                            if let Some(w) = indexer_k_norm_host.as_deref() {
+                                crate::qwen4exp_qsa::rms_norm_rows(
+                                    &mut pooled,
+                                    idx_dim,
+                                    w,
+                                    cfg.rms_norm_eps,
+                                );
+                            }
+                            pooled_host = Some(pooled);
                         }
                         // Indexer RoPE: HF rotates the indexer query and the
                         // pooled keys with the same partial-rotary schedule as
                         // attention (`apply_rotary_pos_emb` in the indexer).
-                        let rotary_dim =
-                            (((*head_dim as f32) * cfg.partial_rotary_factor) as usize)
-                                .min(idx_dim);
                         match pos3 {
                             Some(p3) => apply_mrope_neox_partial(
                                 &mut q_normed,
@@ -3491,23 +3521,25 @@ impl Qwen38FlashNextBlock {
                                 cfg.rope_theta,
                             ),
                         }
-                        // Pooled keys take the position of their block's first
-                        // token (HF `cos_groups[:, :, 0]`). The layout records
-                        // the bucket start; a packed/padded input would need
-                        // the first member cell's real position instead.
-                        let blk_pos: Vec<u32> = (0..pooled.len() / idx_dim.max(1))
-                            .map(|b| {
-                                layout.blk_pos.get(b).copied().unwrap_or(0) as u32
-                            })
-                            .collect();
-                        apply_rope_neox_partial(
-                            &mut pooled,
-                            &blk_pos,
-                            1,
-                            idx_dim,
-                            rotary_dim,
-                            cfg.rope_theta,
-                        );
+                        if let Some(pooled) = pooled_host.as_mut() {
+                            // Pooled keys take the position of their block's first
+                            // token (HF `cos_groups[:, :, 0]`). The layout records
+                            // the bucket start; a packed/padded input would need
+                            // the first member cell's real position instead.
+                            let blk_pos: Vec<u32> = (0..pooled.len() / idx_dim.max(1))
+                                .map(|b| {
+                                    layout.blk_pos.get(b).copied().unwrap_or(0) as u32
+                                })
+                                .collect();
+                            apply_rope_neox_partial(
+                                pooled,
+                                &blk_pos,
+                                1,
+                                idx_dim,
+                                rotary_dim,
+                                cfg.rope_theta,
+                            );
+                        }
                         qmark!("pooled_norm_rope");
                         // Score, expand and select PER QUERY ROW: HF builds one
                         // mask per token (`build_attention_mask_from_topk`).
@@ -3526,11 +3558,15 @@ impl Qwen38FlashNextBlock {
                         // temporaries being freed while the async launch could
                         // still reference them; they are now kept alive past the
                         // readback (10/10 clean runs, previously 3/7 faults).
-                        // GRIM_QSA_INDEX_GPU=0 reverts to the host scoring.
-                        let use_gpu_scores = !matches!(
-                            std::env::var("GRIM_QSA_INDEX_GPU").as_deref(),
-                            Ok("0" | "false" | "off")
-                        );
+                        // GRIM_QSA_INDEX_GPU=0 reverts to the host scoring - but
+                        // the device pool has no host pooled rows to score, so
+                        // it forces the GPU arm.
+                        let use_gpu_scores = pool_rows.is_some()
+                            || !matches!(
+                                std::env::var("GRIM_QSA_INDEX_GPU").as_deref(),
+                                Ok("0" | "false" | "off")
+                            );
+                        let pooled_h: &[f32] = pooled_host.as_deref().unwrap_or(&[]);
                         // The keepalive holds every GPU temporary past the
                         // readback: freeing one while the launch may still
                         // reference it is the suspected cause of the
@@ -3546,11 +3582,19 @@ impl Qwen38FlashNextBlock {
                             {
                                 Some(rocm) => {
                                     use grim_tensor::CoreTensorOps as _;
-                                    let pooled_t = rocm.from_cpu(
-                                        &pooled,
-                                        &Shape::new(vec![pooled.len()]),
-                                        grim_tensor::DType::F32,
-                                    )?;
+                                    // The host path uploads the pooled rows;
+                                    // the device pool reads them in place
+                                    // (the append kernel wrote them).
+                                    let pooled_t: Option<Box<dyn grim_tensor::BackendStorage>> =
+                                        if pool_rows.is_some() {
+                                            None
+                                        } else {
+                                            Some(rocm.from_cpu(
+                                                pooled_h,
+                                                &Shape::new(vec![pooled_h.len()]),
+                                                grim_tensor::DType::F32,
+                                            )?)
+                                        };
                                     let q_t = rocm.from_cpu(
                                         &q_normed,
                                         &Shape::new(vec![q_normed.len()]),
@@ -3568,9 +3612,24 @@ impl Qwen38FlashNextBlock {
                                     let scores_st = rocm.alloc_f32_uninit(&Shape::new(vec![
                                         seq_len * layout.n_bid,
                                     ]))?;
+                                    let pooled_src: &dyn grim_tensor::BackendStorage =
+                                        match pooled_t.as_deref() {
+                                            Some(t) => t,
+                                            None => dev_kv
+                                                .as_deref()
+                                                .and_then(|s| s.as_ref())
+                                                .and_then(|a| a.idx_pool.as_ref())
+                                                .map(|p| p.pooled.as_ref() as &dyn grim_tensor::BackendStorage)
+                                                .ok_or_else(|| {
+                                                    grim_core::error::Error::Backend(
+                                                        "qsa device pool: pooled buffer missing"
+                                                            .into(),
+                                                    )
+                                                })?,
+                                        };
                                     grim_backend_rocm::launch_qsa_index_score_rows(
                                         &rocm,
-                                        pooled_t.as_ref(),
+                                        pooled_src,
                                         q_t.as_ref(),
                                         &scores_st,
                                         Some(grim_backend_rocm::as_rocm(lim_t.as_ref()).map_err(
@@ -3593,19 +3652,19 @@ impl Qwen38FlashNextBlock {
                                         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                                         .collect::<Vec<f32>>();
                                     rocm.synchronize();
-                                    (
-                                        host_scores,
-                                        vec![
-                                            pooled_t,
-                                            q_t,
-                                            lim_t,
-                                            Box::new(scores_st) as Box<dyn grim_tensor::BackendStorage>,
-                                        ],
-                                    )
+                                    let mut keep: Vec<Box<dyn grim_tensor::BackendStorage>> = vec![
+                                        q_t,
+                                        lim_t,
+                                        Box::new(scores_st) as Box<dyn grim_tensor::BackendStorage>,
+                                    ];
+                                    if let Some(t) = pooled_t {
+                                        keep.push(t);
+                                    }
+                                    (host_scores, keep)
                                 }
                                 None => (
                                     crate::qwen4exp_qsa::indexer_block_scores_limited(
-                                        &pooled,
+                                        pooled_h,
                                         &q_normed,
                                         layout.n_bid,
                                         qcfg.n_idx_h,
@@ -3619,7 +3678,7 @@ impl Qwen38FlashNextBlock {
                         } else {
                             (
                                 crate::qwen4exp_qsa::indexer_block_scores_limited(
-                                    &pooled,
+                                    pooled_h,
                                     &q_normed,
                                     layout.n_bid,
                                     qcfg.n_idx_h,
@@ -3630,7 +3689,7 @@ impl Qwen38FlashNextBlock {
                                 Vec::new(),
                             )
                         };
-                        let mut row_masks = Vec::with_capacity(seq_len);
+                        let mut row_selections = Vec::with_capacity(seq_len);
                         for row in 0..seq_len {
                             let q_pos = positions.get(row).copied().unwrap_or(0);
                             let r = qcfg.compress_ratio.max(1);
@@ -3953,17 +4012,17 @@ impl Qwen38FlashNextBlock {
                         && *head_dim == 256
                     {
                         let arena = dev_kv.as_deref().and_then(|s| s.as_ref());
-                        let max_sel = masks.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
+                        let max_sel = selections.iter().map(|s| s.len()).max().unwrap_or(0);
                         match (arena, x.device().ordinal()) {
-                            (Some(arena), Some(ord)) if max_sel > 0 && !masks.is_empty() => {
+                            (Some(arena), Some(ord)) if max_sel > 0 && !selections.is_empty() => {
                                 let rocm = grim_backend_rocm::RocmDevice::shared_if_alive(ord)
                                     .ok_or_else(|| grim_core::error::Error::Backend(
                                         "qsa prefill device: no live device".into(),
                                     ))?;
-                                let n_rows = masks.len();
+                                let n_rows = selections.len();
                                 let mut table = vec![-1i32; n_rows * max_sel];
                                 let mut counts = vec![0i32; n_rows];
-                                for (row, (_, sel)) in masks.iter().enumerate() {
+                                for (row, sel) in selections.iter().enumerate() {
                                     counts[row] = sel.len() as i32;
                                     for (i, &id) in sel.iter().enumerate() {
                                         table[row * max_sel + i] = id as i32;
@@ -4084,9 +4143,13 @@ impl Qwen38FlashNextBlock {
                         t
                     } else {
                         // Host fallback: per-query masked attention row by row.
+                        // The dense additive mask is materialized HERE only: the
+                        // device paths above consume the selection itself.
                         let q_heads = q_rope.to_vec_f32()?;
                         let mut out = Vec::with_capacity(seq_len * q_dim);
-                        for (row, (keep, _)) in masks.iter().enumerate() {
+                        for (row, sel) in selections.iter().enumerate() {
+                            let keep =
+                                crate::qwen4exp_qsa::build_top_k_mask(kv_len, sel, None)?;
                             out.extend(crate::qwen4exp_qsa::masked_gqa_attention(
                                 &q_heads[row * q_dim..(row + 1) * q_dim],
                                 kv_k,
@@ -4097,7 +4160,7 @@ impl Qwen38FlashNextBlock {
                                 1,
                                 kv_len,
                                 kv_len.saturating_sub(seq_len) + row,
-                                keep,
+                                &keep,
                             )?);
                         }
                         let host = cpu_tensor(out, out_shape.clone());
@@ -5201,6 +5264,11 @@ struct Qwen38RecurrentSnapshot {
     qsa_key_lens: Vec<usize>,
     kv_k_lens: Vec<usize>,
     kv_v_lens: Vec<usize>,
+    /// Device indexer pool lengths at snapshot time (T8). The pool's block
+    /// entries past the restored length are never read and are rewritten on
+    /// replay, but the length itself must roll back or `n_kv` overcounts the
+    /// rejected rows.
+    qsa_pool_appended: Vec<Option<usize>>,
 }
 
 /// PLE conv state right after the BASE (row 0) of a 2-row MTP verify window,
@@ -5327,6 +5395,11 @@ impl grim_core::session::RecurrentHooks for Qwen38RecurrentHooks {
             qsa_key_lens: s.qsa_keys.iter().map(|k| k.len()).collect(),
             kv_k_lens: s.kv_k.iter().map(|k| k.len()).collect(),
             kv_v_lens: s.kv_v.iter().map(|k| k.len()).collect(),
+            qsa_pool_appended: s
+                .dev_kv
+                .iter()
+                .map(|a| a.as_ref().and_then(|x| x.idx_pool.as_ref().map(|p| p.appended)))
+                .collect(),
         })))
     }
 
@@ -5384,6 +5457,13 @@ impl grim_core::session::RecurrentHooks for Qwen38RecurrentHooks {
         }
         for (keys, len) in s.qsa_keys.iter_mut().zip(sn.qsa_key_lens.iter()) {
             keys.truncate(*len);
+        }
+        for (kv_opt, app) in s.dev_kv.iter_mut().zip(sn.qsa_pool_appended.iter()) {
+            if let (Some(arena), Some(app)) = (kv_opt, app) {
+                if let Some(pool) = arena.idx_pool.as_mut() {
+                    pool.appended = *app;
+                }
+            }
         }
         for (m, len) in s.kv_k.iter_mut().zip(sn.kv_k_lens.iter()) {
             m.truncate(*len);
@@ -5478,6 +5558,12 @@ impl Qwen38GdnSession {
         for (arena, &touched) in self.dev_kv.iter_mut().zip(self.window_kv_touched.iter()) {
             if let (Some(arena), true) = (arena, touched) {
                 arena.len += 1;
+                // The base row's indexer key is still in the pool tail (the
+                // window appended it before the rollback restored the length),
+                // so the pool's count follows the committed history.
+                if let Some(pool) = arena.idx_pool.as_mut() {
+                    pool.appended += 1;
+                }
                 if let (Some(ord), Some(len_r)) = (
                     arena.len_dev.device().ordinal(),
                     arena.len_dev.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>(),
