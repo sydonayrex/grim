@@ -4985,6 +4985,9 @@ pub(crate) fn u4_lane_converter_for(scheme: grim_tensor::KQuantScheme) -> Result
         | KQuantScheme::IQ4XS
         | KQuantScheme::IQ3XXS
         | KQuantScheme::IQ2XS
+        | KQuantScheme::IQ2S
+        | KQuantScheme::IQ2XXS
+        | KQuantScheme::IQ1M
         | KQuantScheme::IQ4NL => Ok(U4LaneConverter::WHITECROW),
         other => Err(Error::Backend(format!(
             "u4_lane_converter_for: no u4-lane encoder serves {other:?}"
@@ -5013,11 +5016,32 @@ fn dequant_kquant_slice(
         KQuantScheme::IQ4XS => grim_quant::dequant_iq4xs(packed, num_weights),
         KQuantScheme::IQ3XXS => grim_quant::dequant_iq3xxs(packed, num_weights),
         KQuantScheme::IQ2XS => grim_quant::dequant_iq2xs(packed, num_weights),
+        KQuantScheme::IQ2S => grim_quant::dequant_iq2s(packed, num_weights),
+        KQuantScheme::IQ2XXS => grim_quant::dequant_iq2xxs(packed, num_weights),
+        KQuantScheme::IQ1M => grim_quant::dequant_iq1_m(packed, num_weights),
         KQuantScheme::IQ4NL => grim_quant::dequant_iq4nl(packed, num_weights),
         other => Err(Error::Backend(format!(
             "dequant_kquant_slice: no dequant for {other:?}"
         ))),
     }
+}
+
+/// Undo the IQ2_XXS upload repack: ROCm storage pads every 66-byte GGUF block
+/// to 80 bytes (`d@0, pad[14]@2, qs[64]@16`, `memory/storage.rs`), while the
+/// host decoders read the native `d@0, qs[64]@2`. Returns `None` when `bytes`
+/// is already the native 66-byte layout (or the block count does not divide).
+fn unrepack_iq2xxs_80_to_66(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() % 80 != 0 {
+        return None;
+    }
+    let n_blocks = bytes.len() / 80;
+    let mut out = Vec::with_capacity(n_blocks * 66);
+    for b in 0..n_blocks {
+        let s = &bytes[b * 80..(b + 1) * 80];
+        out.extend_from_slice(&s[0..2]);
+        out.extend_from_slice(&s[16..80]);
+    }
+    Some(out)
 }
 
 impl WhiteCrowDecodedWeights {
@@ -5102,7 +5126,12 @@ impl RocmDevice {
         // than failing later inside the row-slicing loop.
         if let grim_tensor::dtype::Storage::KQuant(_) = &w.dtype.storage {
             let expected = w.dtype.expected_bytes(w.shape.elem_count()) as u64;
-            if expected != w.bytes as u64 {
+            // IQ2_XXS is repacked 66 -> 80 B/block at ROCm upload, so the
+            // device allocation is larger than the dtype's native size.
+            let iq2xxs_repacked = matches!(scheme, grim_tensor::KQuantScheme::IQ2XXS)
+                && w.shape.elem_count() % 256 == 0
+                && w.bytes as u64 == (w.shape.elem_count() / 256 * 80) as u64;
+            if expected != w.bytes as u64 && !iq2xxs_repacked {
                 return Err(Error::Backend(format!(
                     "requant_kquant_to_whitecrow: storage/dtype mismatch: shape={:?} \
                      dtype={:?} scheme={scheme:?} bytes={} expected_bytes={}",
@@ -5125,6 +5154,11 @@ impl RocmDevice {
             grim_tensor::KQuantScheme::IQ4XS => 136,
             grim_tensor::KQuantScheme::IQ3XXS => 98,
             grim_tensor::KQuantScheme::IQ2XS => 74,
+            // IQ2_S / IQ2_XXS / IQ1_M: native GGUF block sizes (IQ2_XXS is
+            // un-repacked from its 80-byte device form before decoding).
+            grim_tensor::KQuantScheme::IQ2S => 82,
+            grim_tensor::KQuantScheme::IQ2XXS => 66,
+            grim_tensor::KQuantScheme::IQ1M => 56,
             _ => 0,
         };
         if blk_per_256 > 0 && k % 256 == 0 {
@@ -5210,6 +5244,21 @@ impl RocmDevice {
             return Ok(Self::citycrow_lane_bytes(&repacked));
         }
 
+        // IQ2_XXS reaches a ROCm device repacked to 80 B/block (d | pad[14] | qs),
+        // while the host decoder reads GGUF-native 66 B blocks (d | qs). Strip
+        // the padding when that is what we were handed.
+        let unrepacked;
+        let packed: &[u8] = if matches!(scheme, grim_tensor::KQuantScheme::IQ2XXS)
+            && n * k / 256 * 80 == packed.len()
+        {
+            unrepacked = unrepack_iq2xxs_80_to_66(packed).ok_or_else(|| {
+                Error::Backend("requant: IQ2_XXS un-repack failed".into())
+            })?;
+            &unrepacked
+        } else {
+            packed
+        };
+
         // Convert row-block-parallel: both stages are row-separable (a Q4_K
         // super-block and an OSTQuant group-128 never cross a row, and
         // linear_decode_into already requires k % 128 == 0, k % 256 == 0), and
@@ -5235,6 +5284,11 @@ impl RocmDevice {
             // IQ3_XXS: 98 B / 256; IQ2_XS: 74 B / 256.
             grim_tensor::KQuantScheme::IQ3XXS => (98, 256),
             grim_tensor::KQuantScheme::IQ2XS => (74, 256),
+            // IQ2_S: 82 B / 256; IQ2_XXS: 66 B / 256 (after un-repack);
+            // IQ1_M: 56 B / 256.
+            grim_tensor::KQuantScheme::IQ2S => (82, 256),
+            grim_tensor::KQuantScheme::IQ2XXS => (66, 256),
+            grim_tensor::KQuantScheme::IQ1M => (56, 256),
             _ => {
                 return Err(Error::Backend(format!(
                     "requant_kquant_to_whitecrow: unsupported scheme {scheme:?}"

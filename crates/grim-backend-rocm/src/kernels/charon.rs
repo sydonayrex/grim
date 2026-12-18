@@ -3214,16 +3214,20 @@ extern "C" __global__ void grim_moe_fused_dispatch_whitecrow(
     const int ig = inter / 128;
 
     // Phase 1: fused gate|up with in-register SiLU combine -> shared act.
+    // Scale/zero rows are [hidden/128] groups for gate/up (k = hidden) and
+    // [inter/128] for down (k = inter): the row stride is the group count of
+    // THAT projection's contraction axis, not of the other one. (Equal for
+    // square experts, which is why the ignored parity test never caught it.)
     for (int j = tid; j < inter; j += nthreads) {
-        const float g = grim_charon_wc_col_dot(a, g_qw + (unsigned long long)j * (hidden / 8), g_sc + (unsigned long long)j * ig, g_zr + (unsigned long long)j * ig, hidden, hg);
-        const float u = grim_charon_wc_col_dot(a, u_qw + (unsigned long long)j * (hidden / 8), u_sc + (unsigned long long)j * ig, u_zr + (unsigned long long)j * ig, hidden, hg);
+        const float g = grim_charon_wc_col_dot(a, g_qw + (unsigned long long)j * (hidden / 8), g_sc + (unsigned long long)j * hg, g_zr + (unsigned long long)j * hg, hidden, hg);
+        const float u = grim_charon_wc_col_dot(a, u_qw + (unsigned long long)j * (hidden / 8), u_sc + (unsigned long long)j * hg, u_zr + (unsigned long long)j * hg, hidden, hg);
         s_act[j] = (g / (1.0f + expf(-g))) * u;
     }
     __syncthreads();
 
     // Phase 2: down projection, atomicAdd accumulation with the routing weight.
     for (int h = tid; h < hidden; h += nthreads) {
-        const float acc = grim_charon_wc_col_dot(s_act, d_qw + (unsigned long long)h * (inter / 8), d_sc + (unsigned long long)h * hg, d_zr + (unsigned long long)h * hg, inter, ig);
+        const float acc = grim_charon_wc_col_dot(s_act, d_qw + (unsigned long long)h * (inter / 8), d_sc + (unsigned long long)h * ig, d_zr + (unsigned long long)h * ig, inter, ig);
         atomicAdd(out + (unsigned long long)tok * hidden + h, routed_scaling_factor * w * acc);
     }
 }

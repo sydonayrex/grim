@@ -588,6 +588,18 @@ pub struct Qwen38FusedKqBank {
     pub hidden: usize,
     pub inter: usize,
     pub ordinal: usize,
+    /// `(gate, up, down)` weight handles per expert (cheap Arc clones of the
+    /// resident bank) kept only so the lazy WhiteCrow requant can reach them
+    /// after load. Empty unless the WhiteCrow arm is enabled.
+    whitecrow_sources: Vec<(
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+    )>,
+    /// Lazy WhiteCrow u4-group128 expert stacks (`GRIM_MOE_WHITECROW_QWEN4=1`).
+    whitecrow: std::sync::Mutex<Option<Qwen38WhiteCrowStacks>>,
+    /// Latched so a failed/refused stack build prints once, not per step.
+    whitecrow_build_failed: std::sync::atomic::AtomicBool,
 }
 
 impl Qwen38FusedKqBank {
@@ -657,6 +669,19 @@ impl Qwen38FusedKqBank {
             let f_view: Vec<f32> = v.iter().map(|&x| f32::from_bits(x)).collect();
             dev.from_cpu(&f_view, &Shape::new(vec![v.len()]), u32_dt.clone()).ok()
         };
+        let whitecrow_sources = if qwen4_whitecrow_enabled() {
+            (0..n)
+                .map(|i| {
+                    (
+                        bank.gate[i].weight.clone(),
+                        bank.up[i].weight.clone(),
+                        bank.down[i].weight.clone(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             gate_ptrs: upload_u32(&g_u32)?,
             up_ptrs: upload_u32(&u_u32)?,
@@ -667,8 +692,297 @@ impl Qwen38FusedKqBank {
             hidden,
             inter,
             ordinal,
+            whitecrow_sources,
+            whitecrow: std::sync::Mutex::new(None),
+            whitecrow_build_failed: std::sync::atomic::AtomicBool::new(false),
         })
     }
+}
+
+// ─── WhiteCrow u4-group128 arm (GRIM_MOE_WHITECROW_QWEN4=1) ──────────────────
+//
+// The per-pair `grim_moe_fused_dispatch_whitecrow` arm over the Qwen4 expert
+// banks requantized to grim's own u4-group128 format (0.5 B/weight for the
+// codes + bf16 scale and u8 zero per 128-weight group). The stacks are PER
+// LAYER - all experts of one projection in one expert-strided blob - so they
+// compete for VRAM with the model itself and are built lazily on the first
+// dispatch. `GRIM_MOE_WHITECROW_BUDGET_MB` is the process-wide cap (default 0
+// = the arm stays off) and a layer also needs its per-layer bytes to fit the
+// device's free VRAM beside `GRIM_MOE_WHITECROW_RESERVE_MB` (default 1024).
+// A layer that does not fit keeps the grouped K-quant path and the trace says
+// so: mixed arms are a MEASUREMENT configuration, not a production one.
+
+/// Stacked WhiteCrow u4-group128 expert blobs for one Qwen4 MoE layer.
+///
+/// One blob per projection, expert `e` at `e * stride`, each blob
+/// `[u64][qweight u32][u64][scales bf16][u64][zeros u8]` - the layout
+/// `grim_moe_fused_dispatch_whitecrow` decodes in-register.
+pub struct Qwen38WhiteCrowStacks {
+    pub gate: Box<dyn grim_tensor::BackendStorage>,
+    pub up: Box<dyn grim_tensor::BackendStorage>,
+    pub down: Box<dyn grim_tensor::BackendStorage>,
+    pub gate_stride: u64,
+    pub down_stride: u64,
+}
+
+/// VRAM committed by the Qwen4 WhiteCrow stacks, charged against
+/// `GRIM_MOE_WHITECROW_BUDGET_MB`.
+static WC_QWEN4_COMMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// VRAM committed so far by the Qwen4 WhiteCrow stacks (diagnostic/test
+/// observable: it only grows when the arm actually built a layer's stacks).
+pub fn qwen4_whitecrow_committed_bytes() -> u64 {
+    WC_QWEN4_COMMITTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `GRIM_MOE_WHITECROW_QWEN4=1` selects the WhiteCrow per-pair arm for the
+/// Qwen4 fused dispatch (default off).
+pub fn qwen4_whitecrow_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MOE_WHITECROW_QWEN4").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
+fn qwen4_whitecrow_budget_bytes() -> u64 {
+    std::env::var("GRIM_MOE_WHITECROW_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|m| m.saturating_mul(1024 * 1024))
+        .unwrap_or(0)
+}
+
+fn qwen4_whitecrow_reserve_bytes() -> u64 {
+    std::env::var("GRIM_MOE_WHITECROW_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1024)
+        .saturating_mul(1024 * 1024)
+}
+
+fn trace_whitecrow_once(msg: &str) {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!("[qwen4-whitecrow] {msg}");
+    }
+}
+
+/// Requantize one packed K-quant expert weight into the WhiteCrow blob
+/// segment `[u64][qw][u64][sc][u64][zr]`.
+fn whitecrow_blob_from_weight(
+    rocm: &grim_backend_rocm::RocmDevice,
+    w: &grim_tensor::Tensor,
+    n: usize,
+    k: usize,
+) -> Result<Vec<u8>> {
+    use grim_tensor::dtype::Storage;
+    let scheme = match &w.dtype().storage {
+        Storage::KQuant(s) => *s,
+        other => {
+            return Err(grim_core::error::Error::Backend(format!(
+                "qwen4 whitecrow: unsupported expert weight storage {other:?}"
+            )))
+        }
+    };
+    let rs = w
+        .storage()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| {
+            grim_core::error::Error::Backend("qwen4 whitecrow: weight not RocmStorage".into())
+        })?;
+    let conv = rocm.requant_kquant_to_whitecrow(rs, n, k, scheme)?;
+    let qw = conv.qweight_rocm()?.copy_to_host()?;
+    let sc = conv.scales_rocm()?.copy_to_host()?;
+    let zr = conv.zeros_rocm()?.copy_to_host()?;
+    let mut blob = Vec::with_capacity(qw.len() + sc.len() + zr.len() + 24);
+    blob.extend_from_slice(&(qw.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&qw);
+    blob.extend_from_slice(&(sc.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&sc);
+    blob.extend_from_slice(&(zr.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&zr);
+    Ok(blob)
+}
+
+/// One expert-strided blob from all experts of one projection.
+fn whitecrow_stack(
+    rocm: &grim_backend_rocm::RocmDevice,
+    sources: &[grim_tensor::Tensor],
+    n: usize,
+    k: usize,
+) -> Result<(Box<dyn grim_tensor::BackendStorage>, u64)> {
+    use grim_tensor::MemoryOps;
+    let mut blob: Vec<u8> = Vec::new();
+    for w in sources {
+        blob.extend_from_slice(&whitecrow_blob_from_weight(rocm, w, n, k)?);
+    }
+    let stride = (blob.len() / sources.len().max(1)) as u64;
+    let shape = Shape::new(vec![blob.len()]);
+    let st = rocm.from_cpu_bytes(
+        &blob,
+        &shape,
+        grim_tensor::DType {
+            arith: grim_tensor::ArithType::U8,
+            storage: grim_tensor::dtype::Storage::Native,
+        },
+    )?;
+    Ok((st, stride))
+}
+
+/// Build one layer's WhiteCrow stacks under the budget and free-VRAM checks.
+/// `Ok(None)` = refused (traced); the caller stays on the grouped path.
+fn build_qwen4_whitecrow_stacks(
+    sources: &[(
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+    )],
+    ordinal: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<Qwen38WhiteCrowStacks>> {
+    use std::sync::atomic::Ordering;
+    let n = sources.len();
+    if n == 0 || hidden % 128 != 0 || inter % 128 != 0 || hidden == 0 || inter == 0 {
+        trace_whitecrow_once("stacks refused: degenerate geometry");
+        return Ok(None);
+    }
+    // Per-expert blob bytes: 3 u64 headers + qw (u4) + bf16 scales + u8 zeros
+    // per 128-weight group. gate/up are [inter, hidden], down [hidden, inter].
+    let per_expert = (inter * hidden / 2 + inter * (hidden / 128) * 3 + 24) * 2
+        + (hidden * inter / 2 + hidden * (inter / 128) * 3 + 24);
+    let per_layer = (per_expert * n) as u64;
+    let budget = qwen4_whitecrow_budget_bytes();
+    let committed = WC_QWEN4_COMMITTED.load(Ordering::Relaxed);
+    if budget == 0 || committed.saturating_add(per_layer) > budget {
+        trace_whitecrow_once(&format!(
+            "stacks refused: layer needs {:.1} MiB, committed {:.1} / budget {:.1} MiB \
+             (GRIM_MOE_WHITECROW_BUDGET_MB) - remaining layers keep the grouped path",
+            per_layer as f64 / 1048576.0,
+            committed as f64 / 1048576.0,
+            budget as f64 / 1048576.0,
+        ));
+        return Ok(None);
+    }
+    let (free, _total) = grim_backend_rocm::vram_info(ordinal);
+    let reserve = qwen4_whitecrow_reserve_bytes();
+    if free < per_layer + reserve {
+        trace_whitecrow_once(&format!(
+            "stacks refused: rocm:{ordinal} free {:.1} MiB < layer {:.1} + reserve {:.1} MiB",
+            free as f64 / 1048576.0,
+            per_layer as f64 / 1048576.0,
+            reserve as f64 / 1048576.0,
+        ));
+        return Ok(None);
+    }
+    let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+    let gate_src: Vec<_> = sources.iter().map(|t| t.0.clone()).collect();
+    let up_src: Vec<_> = sources.iter().map(|t| t.1.clone()).collect();
+    let down_src: Vec<_> = sources.iter().map(|t| t.2.clone()).collect();
+    let (gate, gate_stride) = whitecrow_stack(&rocm, &gate_src, inter, hidden)?;
+    let (up, up_stride) = whitecrow_stack(&rocm, &up_src, inter, hidden)?;
+    if up_stride != gate_stride {
+        return Err(grim_core::error::Error::Backend(
+            "qwen4 whitecrow: gate/up stride mismatch".into(),
+        ));
+    }
+    let (down, down_stride) = whitecrow_stack(&rocm, &down_src, hidden, inter)?;
+    WC_QWEN4_COMMITTED.fetch_add(per_layer, Ordering::Relaxed);
+    eprintln!(
+        "[qwen4-whitecrow] rocm:{ordinal} stacks: {n} experts, gate/up {:.1} MiB, down {:.1} MiB \
+         (committed {:.1} / budget {:.1} MiB)",
+        (gate_stride * n as u64) as f64 / 1048576.0,
+        (down_stride * n as u64) as f64 / 1048576.0,
+        (committed + per_layer) as f64 / 1048576.0,
+        budget as f64 / 1048576.0,
+    );
+    Ok(Some(Qwen38WhiteCrowStacks {
+        gate,
+        up,
+        down,
+        gate_stride,
+        down_stride,
+    }))
+}
+
+/// Dispatch one routed batch through the WhiteCrow per-pair kernel when the
+/// arm is on and this layer's stacks fit. Returns `false` (caller continues
+/// with the grouped path) when the arm is off, refused, or capturing.
+#[allow(clippy::too_many_arguments)]
+fn try_qwen4_whitecrow(
+    dev: &grim_backend_rocm::RocmDevice,
+    fused: &Qwen38FusedKqBank,
+    x_r: &grim_backend_rocm::RocmStorage,
+    tok_r: &grim_backend_rocm::RocmStorage,
+    exp_r: &grim_backend_rocm::RocmStorage,
+    w_r: &grim_backend_rocm::RocmStorage,
+    num_pairs: usize,
+    out_r: &grim_backend_rocm::RocmStorage,
+    routed_scaling_factor: f32,
+) -> Result<bool> {
+    use std::sync::atomic::Ordering;
+    if num_pairs == 0 || !qwen4_whitecrow_enabled() {
+        return Ok(false);
+    }
+    // The lazy build does host work (D2H of the bank) - never inside a
+    // capture bracket. Once built the kernel itself is capture-safe.
+    let mut guard = fused.whitecrow.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        if dev.is_capturing() {
+            return Ok(false);
+        }
+        match build_qwen4_whitecrow_stacks(
+            &fused.whitecrow_sources,
+            fused.ordinal,
+            fused.hidden,
+            fused.inter,
+        ) {
+            Ok(Some(w)) => *guard = Some(w),
+            Ok(None) => {}
+            Err(e) => {
+                if !fused.whitecrow_build_failed.swap(true, Ordering::Relaxed) {
+                    eprintln!("[qwen4-whitecrow] stacks unavailable, grouped path stays: {e}");
+                }
+            }
+        }
+    }
+    let wc = match guard.as_ref() {
+        Some(wc) => wc,
+        None => return Ok(false),
+    };
+    let gate_r = wc
+        .gate
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("whitecrow gate blob not RocmStorage".into()))?;
+    let up_r = wc
+        .up
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("whitecrow up blob not RocmStorage".into()))?;
+    let down_r = wc
+        .down
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("whitecrow down blob not RocmStorage".into()))?;
+    dev.moe_fused_dispatch_whitecrow_grouped_into(
+        x_r,
+        gate_r,
+        up_r,
+        down_r,
+        tok_r,
+        exp_r,
+        w_r,
+        num_pairs,
+        out_r,
+        fused.hidden,
+        fused.inter,
+        routed_scaling_factor,
+        wc.gate_stride,
+        wc.down_stride,
+    )?;
+    Ok(true)
 }
 
 /// Fully D2D single-launch MoE (`grim_moe_route_topk` + `grim_moe_fused_dispatch_kq_native`)
@@ -781,6 +1095,33 @@ pub fn route_and_dispatch_fused_kq_native(
     let d_ptrs = fused.down_ptrs.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
         .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: down_ptrs not RocmStorage".into()))?;
 
+    let out_shape = Shape::new(vec![1, fused.hidden]);
+    let out_rocm = ms.out_buf.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: out not RocmStorage".into()))?;
+
+    // WhiteCrow per-pair arm (GRIM_MOE_WHITECROW_QWEN4=1): the same device
+    // routing, u4-group128 expert blobs decoded in-register. Falls through to
+    // the grouped dot4 path when the arm is off or refused.
+    if try_qwen4_whitecrow(
+        &dev,
+        fused,
+        x_rocm,
+        tok_rocm,
+        exp_rocm,
+        w_rocm,
+        k,
+        out_rocm,
+        routed_scaling_factor,
+    )? {
+        return Ok(Tensor::new(
+            std::sync::Arc::clone(&ms.out_buf),
+            out_shape,
+            grim_tensor::DType::F32,
+            grim_tensor::dtype::QuantProvenance::default(),
+            x.device().clone(),
+        ));
+    }
+
     dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
     if g_fmt == 0 {
         dev.launch_dot4_moe_gate_up_grouped(g_fmt, x_q81_r, g_ptrs, u_ptrs, exp_rocm, gate_r, up_r, k, fused.inter, fused.hidden)?;
@@ -804,9 +1145,6 @@ pub fn route_and_dispatch_fused_kq_native(
     }
     dev.launch_dot4_moe_grouped(d_fmt, act_q81_r, d_ptrs, exp_rocm, part_r, k, fused.hidden, fused.inter, false)?;
 
-    let out_shape = Shape::new(vec![1, fused.hidden]);
-    let out_rocm = ms.out_buf.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()
-        .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: out not RocmStorage".into()))?;
     let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
     dev.launch_dot4_moe_rows_reduce_w(part_r, w_rocm, out_rocm, fused.hidden, k, reduce_scale)?;
     Ok(Tensor::new(
@@ -899,6 +1237,22 @@ pub fn route_and_dispatch_fused_kq_multi_row(
             0,
             norm_topk,
         )?;
+        // WhiteCrow per-pair arm (GRIM_MOE_WHITECROW_QWEN4=1): same device
+        // routing, u4-group128 expert blobs decoded in-register. Falls
+        // through to the grouped dot4 path when the arm is off or refused.
+        if try_qwen4_whitecrow(
+            &dev,
+            fused,
+            x_r,
+            &sc.all_tok,
+            &sc.all_exp,
+            &sc.all_w,
+            total_slots,
+            &out_st,
+            routed_scaling_factor,
+        )? {
+            return Ok(());
+        }
         dev.launch_quantize_q8_1(x_r, &sc.all_x_q81, rows, fused.hidden)?;
         if g_fmt == 0 {
             dev.launch_dot4_moe_gate_up_grouped_batched(
