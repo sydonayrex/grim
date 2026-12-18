@@ -28,11 +28,12 @@ use crate::quantization::{GcnArch, w4a4_ostquant_supported};
 /// gfx12 ships `V_DOT8_I32_IU4` (native mixed-sign dot8). RDNA2's ISA has
 /// `V_DOT8_I32_I4` / `V_DOT8_U32_U4` but NOT the mixed-sign form; grim emits
 /// the same arithmetic with two `udot8` instructions plus a high-nibble
-/// correction. RDNA3 has the native instruction but stays excluded by measured
-/// throughput policy, not by ISA.
+/// correction. RDNA3 now rides the same decomposition (enabled on owner
+/// request; see `ws_c2_w4a4_admits_rdna3_provisionally`), so the rejection
+/// cases here are RDNA1 and non-RDNA parts.
 #[test]
 fn ws_c2_w4a4_is_rejected_off_supported_arches() {
-    for arch in [GcnArch::RDNA1, GcnArch::RDNA3, GcnArch::Other] {
+    for arch in [GcnArch::RDNA1, GcnArch::Other] {
         let err = w4a4_ostquant_supported(arch, 256)
             .expect_err("unsupported arch must be rejected, not silently admitted");
         assert!(
@@ -41,6 +42,16 @@ fn ws_c2_w4a4_is_rejected_off_supported_arches() {
              diagnosable: {err}"
         );
     }
+}
+
+/// RDNA3 is admitted on owner request - provisionally: it was previously
+/// excluded by a measured-throughput policy, and no gfx11 part is available
+/// here to re-verify runtime behaviour. The K constraint still applies.
+#[test]
+fn ws_c2_w4a4_admits_rdna3_provisionally() {
+    assert!(w4a4_ostquant_supported(GcnArch::RDNA3, 256).is_ok());
+    let err = w4a4_ostquant_supported(GcnArch::RDNA3, 100).expect_err("K must be checked");
+    assert!(err.contains("divisible by 128"), "{err}");
 }
 
 /// RDNA2 is admitted: its ISA has dot8, and the kernel's udot8 decomposition
@@ -57,10 +68,14 @@ fn ws_c2_w4a4_admits_rdna2() {
 /// misleading diagnostic.
 #[test]
 fn ws_c2_arch_gate_precedes_the_k_gate() {
-    let err = w4a4_ostquant_supported(GcnArch::RDNA3, 100).expect_err("must reject");
+    let err = w4a4_ostquant_supported(GcnArch::RDNA1, 100).expect_err("must reject");
     assert!(
-        err.contains("gfx12"),
-        "on a non-gfx12 arch the arch error must win over the K error: {err}"
+        err.contains("gfx103") || err.contains("gfx1200"),
+        "on a non-RDNA arch the arch error must win over the K error: {err}"
+    );
+    assert!(
+        !err.contains("divisible by 128"),
+        "the K error must not mask the arch error: {err}"
     );
 }
 

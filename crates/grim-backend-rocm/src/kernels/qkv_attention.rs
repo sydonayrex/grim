@@ -19455,6 +19455,7 @@ mod kv_arena_dtype_tests {
                     let mut batch_i = 1i32;
                     let mut slot_stride_i = 0i32;
                     let mut f16_flag = 1i32;
+                    let mut fuse_gate = 0i32;
                     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, 1);
                     let block_dim = crate::HipDim3::new(128, 1, 1);
                     dev.launch_compute_kernel(
@@ -19486,6 +19487,10 @@ mod kv_arena_dtype_tests {
                             arg(&mut slot_stride_i),
                             arg(&mut f16_flag),
                             arg(&mut cap),
+                            // out_gate (unused when fuse_gate == 0) and fuse_gate,
+                            // matching the kernel's last two parameters.
+                            arg(&mut dum_ptr),
+                            arg(&mut fuse_gate),
                         ],
                     )
                     .unwrap();
