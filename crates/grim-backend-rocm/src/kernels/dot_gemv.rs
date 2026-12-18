@@ -12228,6 +12228,165 @@ extern "C" __global__ void __launch_bounds__(128) NAME( \
 GRIM_W4A4_ROWS_KERNEL(grim_dot8_w4a4_gemv_rows_r4, 4)
 GRIM_W4A4_ROWS_KERNEL(grim_dot8_w4a4_gemv_rows_r8, 8)
 
+// ─── WhiteCrowX: W4A4 through the 16x16x32 IU4 WMMA ─────────────────────────
+//
+// Same 128-value group as the dot8 arm (64 B u4 codes + bf16 scale + u8 zero),
+// consumed by V_WMMA_I32_16X16X32_IU4. The gfx12 IU4 ABI: lane l supplies 16
+// nibbles of A row l%16 (K range 16*(l/16)..+15) and 16 nibbles of B column
+// l%16 (same K range); lane l owns C rows 8*(l/16)+j for j=0..7 at column l%16.
+// A 128-group is four K=32 fragments; fragment f is the group's bytes
+// 16f..16f+15, and lane l reads the 8 bytes at 16f + 8*(l/16) of every group -
+// the fragment order the host oracle in device/compute/dot_gemv.rs pins to the
+// base WhiteCrow nibble order. One wave computes a full 16x16 output tile, so
+// there is no cross-lane reduction. The u8 zero is applied as the exact
+// integer correction C = sum(nib*a) - zero*sum(a) per group, in f32 after the
+// group's four fragments (the WMMA accumulator is i32 and exact).
+#if defined(__gfx1200__) || defined(__gfx1201__)
+typedef int grim_wcx_v2i __attribute__((ext_vector_type(2)));
+typedef int grim_wcx_v8i __attribute__((ext_vector_type(8)));
+
+// NIN = weight tiles per wave: the activation fragments are loaded once per
+// group and reused across NIN independent 16x16 WMMA chains, so the A gather
+// (the larger stream at large M) is amortized NIN ways.
+template <int NIN>
+__device__ __forceinline__ void grim_wcx_body(
+    const unsigned int* __restrict__ A_codes,
+    const float* __restrict__ A_scales,
+    const int* __restrict__ A_sums,
+    const unsigned int* __restrict__ B_qweight,
+    const unsigned short* __restrict__ B_scales,
+    const unsigned char* __restrict__ B_zeros,
+    float* __restrict__ C,
+    int M, int N, int K, int row0, int col0)
+{
+    const int lane = threadIdx.x & 31;
+    const int half = lane >> 4;               // K half inside a K=32 fragment
+    const int axis = lane & 15;               // A row / B column
+    const int n_groups = K / 128;
+    const int words_per_col = K / 8;
+
+    const int arow = (row0 + axis < M) ? (row0 + axis) : (M - 1);
+
+    // Walked pointers, not index arithmetic: every address below advances by
+    // one group per iteration, which keeps the 64-bit address adds (and their
+    // VCC serialization) out of the inner loop.
+    const unsigned char* ap =
+        (const unsigned char*)(A_codes + (long long)arow * n_groups * 16) + 8 * half;
+    const float* dap = A_scales + (long long)arow * n_groups;
+    const int* sap = A_sums + (long long)arow * n_groups;
+
+    const unsigned char* bp[NIN];
+    const unsigned short* dbp[NIN];
+    const unsigned char* zbp[NIN];
+    #pragma unroll
+    for (int t = 0; t < NIN; ++t) {
+        const int bc = (col0 + t * 16 + axis < N) ? (col0 + t * 16 + axis) : (N - 1);
+        bp[t] = (const unsigned char*)(B_qweight + (long long)bc * words_per_col) + 8 * half;
+        dbp[t] = B_scales + (long long)bc * n_groups;
+        zbp[t] = B_zeros + (long long)bc * n_groups;
+    }
+
+    float facc[NIN][8];
+    #pragma unroll
+    for (int t = 0; t < NIN; ++t)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) facc[t][j] = 0.0f;
+
+    for (int g = 0; g < n_groups; ++g) {
+        grim_wcx_v8i acc[NIN];
+        #pragma unroll
+        for (int t = 0; t < NIN; ++t)
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) acc[t][j] = 0;
+
+        grim_wcx_v2i afrag[4];
+        #pragma unroll
+        for (int f = 0; f < 4; ++f) afrag[f] = *(const grim_wcx_v2i*)(ap + f * 16);
+
+        #pragma unroll
+        for (int t = 0; t < NIN; ++t) {
+            #pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                const grim_wcx_v2i br = *(const grim_wcx_v2i*)(bp[t] + f * 16);
+                acc[t] = __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(
+                    true, afrag[f], false, br, acc[t], false);
+            }
+        }
+
+        const float da_own = *dap;
+        const int sa_own = *sap;
+        float db[NIN];
+        int zb[NIN];
+        #pragma unroll
+        for (int t = 0; t < NIN; ++t) {
+            db[t] = grim_bf16_to_float(*dbp[t]);
+            zb[t] = (int)*zbp[t];
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int src = 8 * half + j;
+            const float da = __shfl(da_own, src);
+            const int sa = __shfl(sa_own, src);
+            #pragma unroll
+            for (int t = 0; t < NIN; ++t)
+                facc[t][j] += da * db[t] * ((float)acc[t][j] - (float)zb[t] * (float)sa);
+        }
+
+        ap += 64;
+        ++dap;
+        ++sap;
+        #pragma unroll
+        for (int t = 0; t < NIN; ++t) {
+            bp[t] += 64;
+            ++dbp[t];
+            ++zbp[t];
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < NIN; ++t) {
+        const int cc = col0 + t * 16 + axis;
+        if (cc >= N) continue;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int rr = row0 + 8 * half + j;
+            if (rr < M) C[(long long)rr * N + cc] = facc[t][j];
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) grim_whitecrow_x_gemv(
+    const unsigned int* __restrict__ A_codes,
+    const float* __restrict__ A_scales,
+    const int* __restrict__ A_sums,
+    const unsigned int* __restrict__ B_qweight,
+    const unsigned short* __restrict__ B_scales,
+    const unsigned char* __restrict__ B_zeros,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int wave = threadIdx.x >> 5;
+    const int nwaves = blockDim.x >> 5;
+    // Large M: the waves take 16-row tiles of the same columns (four waves
+    // per block at M<128, eight above), so the weight stream is shared by the
+    // block through L1 and each wave amortizes its A fragments over four
+    // 16-column tiles. Small M: rows are scarce, so waves split N instead and
+    // each keeps one tile.
+    if (M >= 64) {
+        const int row0 = (blockIdx.y * nwaves + wave) * 16;
+        if (row0 >= M) return;
+        grim_wcx_body<4>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C,
+                         M, N, K, row0, blockIdx.x * 64);
+    } else {
+        const int row0 = blockIdx.y * 16;
+        const int col0 = (blockIdx.x * nwaves + wave) * 16;
+        if (row0 >= M || col0 >= N) return;
+        grim_wcx_body<1>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C,
+                         M, N, K, row0, col0);
+    }
+}
+#endif // gfx1200/gfx1201 IU4 WMMA
+
 #endif // RDNA2 (udot8 decomposition) or gfx12 (native sudot8)
 
 // Harness probes for the true-cold W4A4 A/B (corvid_w4a4_true_cold_ab):
