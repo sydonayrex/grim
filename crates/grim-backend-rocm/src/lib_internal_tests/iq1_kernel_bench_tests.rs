@@ -464,6 +464,16 @@ fn iq1_kernel_bench_tiled() {
 fn iq1_kernel_bench_mmq() {
     let Some(dev) = dev_or_skip() else { return };
     let _lock = crate::device::util::gpu_test_lock();
+    if !matches!(
+        std::env::var("GRIM_IQ_MMQ_PREFILL").as_deref(),
+        Ok("1" | "true" | "on")
+    ) {
+        eprintln!(
+            "[skip] the MMQ engine is opt-in: set GRIM_IQ_MMQ_PREFILL=1 so the TU \
+             contains the grim_mmq_* kernels (source_asm conditionals it)"
+        );
+        return;
+    }
     let arch = crate::quantization::gcn_arch(&dev.gpu_target);
     for (scheme, fmt, label) in [
         (
@@ -707,6 +717,16 @@ fn quant_all_formats_mmq_bench() {
     use crate::kernels::mmq_rdna::MmqFormat;
     let Some(dev) = dev_or_skip() else { return };
     let _lock = crate::device::util::gpu_test_lock();
+    if !matches!(
+        std::env::var("GRIM_IQ_MMQ_PREFILL").as_deref(),
+        Ok("1" | "true" | "on")
+    ) {
+        eprintln!(
+            "[skip] the MMQ engine is opt-in: set GRIM_IQ_MMQ_PREFILL=1 so the TU \
+             contains the grim_mmq_* kernels (source_asm conditionals it)"
+        );
+        return;
+    }
     let arch = crate::quantization::gcn_arch(&dev.gpu_target);
     let (n, k) = (LADDER_N, LADDER_K);
     let vals: Vec<f32> = (0..n * k).map(|i| ((i % 251) as f32 - 125.0) / 125.0).collect();
@@ -973,7 +993,7 @@ fn iq_ldstile_tile_bakeoff() {
         (
             KQuantScheme::IQ2S,
             "iq2s",
-            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x16", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm", "_vec"][..],
+            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x16", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm"][..],
         ),
         (
             KQuantScheme::IQ2XS,
@@ -988,7 +1008,7 @@ fn iq_ldstile_tile_bakeoff() {
         (
             KQuantScheme::IQ3XXS,
             "iq3xxs",
-            &["", "_t128x16", "_t64x32", "_t128x32", "_t64x64", "_t96x16", "_t96x32", "_t96x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm", "_vec"][..],
+            &["", "_t128x16", "_t64x32", "_t128x32", "_t64x64", "_t96x16", "_t96x32", "_t96x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm"][..],
         ),
     ] {
         let (w_box, w_bytes) = upload_weight(&dev, scheme, n, k);

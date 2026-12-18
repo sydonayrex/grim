@@ -7614,6 +7614,9 @@ mod tests {
 
         let model = Qwen38FlashNext::random(Device::Cpu, cfg);
         let mut session = model.new_session();
+        // The last-row lm_head optimization (default on for multi-row calls)
+        // returns one row; this test asserts the per-position contract.
+        session.set_full_output_logits(true);
 
         let input_ids = cpu_tensor(vec![5.0, 12.0, 18.0], grim_tensor::Shape::new(vec![3]));
         let positions = cpu_tensor(vec![0.0, 1.0, 2.0], grim_tensor::Shape::new(vec![3]));
@@ -7904,6 +7907,9 @@ mod tests {
         );
 
         let mut session = model.new_session();
+        // The last-row lm_head optimization (default on for multi-row calls)
+        // returns one row; this test asserts the per-position contract.
+        session.set_full_output_logits(true);
         let input_ids = cpu_tensor(vec![3.0, 7.0, 11.0], grim_tensor::Shape::new(vec![3]));
         let positions = cpu_tensor(vec![0.0, 1.0, 2.0], grim_tensor::Shape::new(vec![3]));
 
