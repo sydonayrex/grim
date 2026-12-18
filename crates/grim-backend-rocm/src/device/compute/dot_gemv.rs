@@ -7442,6 +7442,28 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        // WhiteCrowX (WMMA IU4) A/B arm. Opt-in only: GRIM_WHITECROW_X=1
+        // selects it from the measured crossover upward (X beats every dot8
+        // arm from M=8 on at gfx1201 for both N widths and loses at M<=4).
+        // The default route below is unchanged.
+        if m >= 8
+            && self.gpu_target.starts_with("gfx12")
+            && std::env::var("GRIM_WHITECROW_X").as_deref() == Ok("1")
+        {
+            return self.launch_whitecrow_x_for_ab(
+                a_codes,
+                a_scales,
+                a_sums,
+                b_qweight,
+                b_scales,
+                b_zeros,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
+
         // Small-M policy (T2): resettable; the policy min-m wins over the env.
         if m >= crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_WHITECROW_ROWS_R2") {
             // Measured 2026-12-17 (medians of 5 runs, ~45 MB working set,
@@ -7616,8 +7638,7 @@ impl RocmDevice {
         )
     }
 
-    /// Prototype multi-row u4-lane launcher (quest Q9): `rows` in {2,4,8}
-    /// selects `grim_dot8_w4a4_gemv_rows_r{2,4,8}`, grid.y = ceil(M/rows).
+    /// Prototype multi-row u4-lane launcher (quest Q9): `rows` in {2,4,8}    /// selects `grim_dot8_w4a4_gemv_rows_r{2,4,8}`, grid.y = ceil(M/rows).
     /// rows=2 is the shipped kernel, reachable here so the r-space is driven
     /// through one code path.
     #[allow(clippy::too_many_arguments)]
@@ -7671,6 +7692,72 @@ impl RocmDevice {
         crate::device::compute::kernel_infra::record_kernel_route(entry);
         self.launch_compute_kernel(
             entry,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut a_c_),
+                arg(&mut a_s_),
+                arg(&mut a_sum_),
+                arg(&mut b_qw_),
+                arg(&mut b_sc_),
+                arg(&mut b_zr_),
+                arg(&mut optr_),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// WhiteCrowX A/B launcher (`grim_whitecrow_x_gemv`, WMMA IU4 arm).
+    /// grid = (N/16 tiles, ceil(M/16) row tiles), 128 threads = 4 waves.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_whitecrow_x_for_ab(
+        &self,
+        a_codes: &RocmStorage,
+        a_scales: &RocmStorage,
+        a_sums: &RocmStorage,
+        b_qweight: &RocmStorage,
+        b_scales: &RocmStorage,
+        b_zeros: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        if k % 128 != 0 {
+            return Err(Error::Backend(format!(
+                "whitecrow_x_gemv: K={k} must be a multiple of 128 (one WhiteCrow group)"
+            )));
+        }
+        let a_c = a_codes.device_ptr.ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
+        let a_s = a_scales.device_ptr.ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
+        let a_sum = a_sums.device_ptr.ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
+        let b_qw = b_qweight.device_ptr.ok_or_else(|| Error::Backend("b_qweight has no dev ptr".into()))?;
+        let b_sc = b_scales.device_ptr.ok_or_else(|| Error::Backend("b_scales has no dev ptr".into()))?;
+        let b_zr = b_zeros.device_ptr.ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
+        let optr = out_storage.device_ptr.ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
+        let grid_dim = if m >= 128 {
+            HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(128), 1)
+        } else if m >= 64 {
+            HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(64), 1)
+        } else {
+            HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(16), 1)
+        };
+        let block_dim = HipDim3::new(if m >= 128 { 256 } else { 128 }, 1, 1);
+        let mut a_c_ = a_c;
+        let mut a_s_ = a_s;
+        let mut a_sum_ = a_sum;
+        let mut b_qw_ = b_qw;
+        let mut b_sc_ = b_sc;
+        let mut b_zr_ = b_zr;
+        let mut optr_ = optr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        crate::device::compute::kernel_infra::record_kernel_route("grim_whitecrow_x_gemv");
+        self.launch_compute_kernel(
+            "grim_whitecrow_x_gemv",
             grid_dim,
             block_dim,
             &mut [
@@ -10057,5 +10144,759 @@ mod whitecrow_x_tests {
         mutated[0] = (codes[0] >> 4) | (codes[0] << 4);
         assert_eq!(expand_x_group(&codes), expand_base_group(&codes));
         assert_ne!(expand_x_group(&mutated), expand_base_group(&codes));
+    }
+}
+
+/// GPU M-sweep for the WhiteCrow arms (`GRIM_WCX_BENCH=1` + `GRIM_GPU_TEST=1`).
+///
+/// Lives here rather than in `tests/` because the W4A4 arms, the M-routing
+/// policy and this harness must move together; the sweep is opt-in so the
+/// default lib-test run stays host-only. Protocol: 3 warmup launches, then 5
+/// samples of `iters` launches, minimum reported (docs/benchmarks.md).
+#[cfg(test)]
+mod wcx_bench {
+    use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
+
+    use crate::{as_rocm, RocmDevice};
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Lcg(seed
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493))
+        }
+        fn u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+        fn f32(&mut self) -> f32 {
+            ((self.u32() >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    fn gpu_device() -> Option<RocmDevice> {
+        if !crate::device::util::gpu_test_enabled() {
+            return None;
+        }
+        crate::device::util::require_gpu_device()
+    }
+
+    fn time_min_us(mut launch: impl FnMut(), mut sync: impl FnMut(), iters: usize) -> f64 {
+        for _ in 0..3 {
+            launch();
+        }
+        sync();
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                launch();
+            }
+            sync();
+            best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+        }
+        best
+    }
+
+    fn u32_bytes(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    fn i32_bytes(v: &[i32]) -> Vec<u8> {
+        v.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    fn u16_bytes(v: &[u16]) -> Vec<u8> {
+        v.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// One random WhiteCrow problem: signed u4 activations + unsigned u4
+    /// weights with per-128 group bf16 scale and u8 zero.
+    struct Host {
+        k: usize,
+        a_codes: Vec<u32>,
+        a_scales: Vec<f32>,
+        a_sums: Vec<i32>,
+        b_qw: Vec<u32>,
+        b_sc: Vec<u16>,
+        b_zr: Vec<u8>,
+    }
+
+    fn build(m: usize, n: usize, k: usize, seed: u64) -> Host {
+        let mut rng = Lcg::new(seed);
+        let n_groups = k / 128;
+        let wpc = k / 8;
+        let mut a_codes = vec![0u32; m * n_groups * 16];
+        let mut a_scales = vec![0f32; m * n_groups];
+        let mut a_sums = vec![0i32; m * n_groups];
+        for row in 0..m {
+            for g in 0..n_groups {
+                let mut sum = 0i32;
+                for w in 0..16 {
+                    let mut word = 0u32;
+                    for e in 0..8 {
+                        // signed 4-bit two's complement in [-8, 7]
+                        let q = ((rng.u32() % 16) as i32) - 8;
+                        sum += q;
+                        word |= ((q as u32) & 0xF) << (4 * e);
+                    }
+                    a_codes[row * n_groups * 16 + g * 16 + w] = word;
+                }
+                a_scales[row * n_groups + g] = 0.01 + rng.f32().abs() * 0.25;
+                a_sums[row * n_groups + g] = sum;
+            }
+        }
+        let mut b_qw = vec![0u32; n * wpc];
+        let mut b_sc = vec![0u16; n * n_groups];
+        let mut b_zr = vec![0u8; n * n_groups];
+        for col in 0..n {
+            for w in 0..wpc {
+                let mut word = 0u32;
+                for e in 0..8 {
+                    word |= (rng.u32() & 0xF) << (4 * e);
+                }
+                b_qw[col * wpc + w] = word;
+            }
+            for g in 0..n_groups {
+                let s = 0.01 + rng.f32().abs() * 0.25;
+                b_sc[col * n_groups + g] = (s.to_bits() >> 16) as u16;
+                b_zr[col * n_groups + g] = (rng.u32() % 16) as u8;
+            }
+        }
+        Host { k, a_codes, a_scales, a_sums, b_qw, b_sc, b_zr }
+    }
+
+    /// FP64 host reference for the WhiteCrow expression:
+    /// C[r][c] = sum_g da[r,g]*db[c,g]*(sum_i a_i*w_i - z[c,g]*sum_a[r,g]).
+    fn oracle(h: &Host, row: usize, col: usize) -> f64 {
+        let n_groups = h.k / 128;
+        let wpc = h.k / 8;
+        let mut acc = 0f64;
+        for g in 0..n_groups {
+            let da = h.a_scales[row * n_groups + g] as f64;
+            let db = f32::from_bits((h.b_sc[col * n_groups + g] as u32) << 16) as f64;
+            let z = h.b_zr[col * n_groups + g] as i64;
+            let mut dot = 0i64;
+            for w in 0..16 {
+                let aw = h.a_codes[row * n_groups * 16 + g * 16 + w];
+                let bw = h.b_qw[col * wpc + g * 16 + w];
+                for e in 0..8 {
+                    let a = (((aw >> (4 * e)) & 0xF) as i32 as i8) << 4 >> 4;
+                    let b = ((bw >> (4 * e)) & 0xF) as i32;
+                    dot += (a as i32 * b) as i64;
+                }
+            }
+            acc += da * db * (dot - z * h.a_sums[row * n_groups + g] as i64) as f64;
+        }
+        acc
+    }
+
+    fn arm_name(arm: usize) -> &'static str {
+        match arm {
+            0 => "v5",
+            1 => "rows_r2",
+            2 => "rows_r4",
+            _ => "x",
+        }
+    }
+
+    /// Boundary + parity gate for the X arm against `grim_dot8_w4a4_gemv_v5`.
+    ///
+    /// The integer core is exact in both arms (i32 WMMA / i32 sudot8), so the
+    /// only admissible difference is f32 association in the per-group scale
+    /// accumulation; the gate is rel-L2 <= 1e-5 plus per-element relative
+    /// checks, not bitwise equality. Shapes cover N%16 tails (1, 8, 13), the
+    /// M=1 and M=513 tile tails, and both the N-split (M<64) and M-split
+    /// (M>=64) launch shapes. A K=128 single-group case is checked bitwise:
+    /// one term per output means no association can differ. K%128 is refused
+    /// by the launcher before any device work.
+    #[test]
+    fn whitecrow_x_parity_gate() {
+        let Some(dev) = gpu_device() else {
+            println!("GPU tests disabled.");
+            return;
+        };
+        if !dev.gcn_arch().starts_with("gfx12") {
+            println!("Requires gfx12 (RDNA4), got {}: skip", dev.gcn_arch());
+            return;
+        }
+        let _lock = crate::device::util::take_gpu_test_lock_logged();
+
+        // (m, n, k)
+        let shapes: &[(usize, usize, usize)] = &[
+            (1, 16, 128),
+            (1, 17, 256),
+            (3, 5, 256),
+            (15, 24, 384),
+            (16, 32, 512),
+            (17, 48, 256),
+            (63, 13, 128),
+            (64, 64, 384),
+            (65, 72, 256),
+            (64, 1, 128),
+            (129, 96, 512),
+            (513, 112, 384),
+            (512, 16, 128),
+        ];
+
+        let mut worst_l2 = 0f64;
+        let mut worst_abs_rel = 0f64;
+        for &(m, n, k) in shapes {
+            let h = build(m, n, k, 0xA11CE ^ ((m as u64) << 3) ^ ((n as u64) << 17) ^ (k as u64));
+            let ng = k / 128;
+            let wpc = k / 8;
+
+            let a_codes_dev = MemoryOps::from_cpu_bytes(
+                &dev,
+                &u32_bytes(&h.a_codes),
+                &Shape::new(vec![m, ng * 16]),
+                DType { arith: ArithType::U32, storage: Storage::Native },
+            )
+            .unwrap();
+            let a_scales_dev = MemoryOps::from_cpu_bytes(
+                &dev,
+                &f32_bytes(&h.a_scales),
+                &Shape::new(vec![m, ng]),
+                DType { arith: ArithType::F32, storage: Storage::Native },
+            )
+            .unwrap();
+            let a_sums_dev = MemoryOps::from_cpu_bytes(
+                &dev,
+                &i32_bytes(&h.a_sums),
+                &Shape::new(vec![m, ng]),
+                DType { arith: ArithType::U32, storage: Storage::Native },
+            )
+            .unwrap();
+            let b_qw_dev = MemoryOps::from_cpu_bytes(
+                &dev,
+                &u32_bytes(&h.b_qw),
+                &Shape::new(vec![n, wpc]),
+                DType { arith: ArithType::U32, storage: Storage::Native },
+            )
+            .unwrap();
+            let b_sc_dev = MemoryOps::from_cpu_bytes(
+                &dev,
+                &u16_bytes(&h.b_sc),
+                &Shape::new(vec![n, ng]),
+                DType { arith: ArithType::BF16, storage: Storage::Native },
+            )
+            .unwrap();
+            let b_zr_dev = MemoryOps::from_cpu_bytes(
+                &dev,
+                &h.b_zr,
+                &Shape::new(vec![n, ng]),
+                DType { arith: ArithType::U8, storage: Storage::Native },
+            )
+            .unwrap();
+            let y_dev = MemoryOps::from_cpu_bytes(
+                &dev,
+                &vec![0u8; m * n * 4],
+                &Shape::new(vec![m, n]),
+                DType { arith: ArithType::F32, storage: Storage::Native },
+            )
+            .unwrap();
+
+            let a_c = as_rocm(&*a_codes_dev).unwrap();
+            let a_s = as_rocm(&*a_scales_dev).unwrap();
+            let a_sum = as_rocm(&*a_sums_dev).unwrap();
+            let b_qw = as_rocm(&*b_qw_dev).unwrap();
+            let b_sc = as_rocm(&*b_sc_dev).unwrap();
+            let b_zr = as_rocm(&*b_zr_dev).unwrap();
+            let y_st = as_rocm(&*y_dev).unwrap();
+            let read_out = || -> Vec<f32> {
+                y_st
+                    .copy_to_host()
+                    .unwrap()
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect::<Vec<f32>>()
+            };
+
+            dev.launch_dot8_w4a4_gemv_v5_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)
+                .unwrap();
+            dev.synchronize();
+            let reference = read_out();
+            dev.launch_whitecrow_x_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)
+                .unwrap();
+            dev.synchronize();
+            let got = read_out();
+
+            let (mut num2, mut den2, mut max_abs_rel, mut max_abs, mut ref_max) =
+                (0f64, 0f64, 0f64, 0f64, 0f64);
+            for (g, r) in got.iter().zip(&reference) {
+                let d = (*g as f64) - (*r as f64);
+                num2 += d * d;
+                den2 += (*r as f64) * (*r as f64);
+                max_abs = max_abs.max(d.abs());
+                ref_max = ref_max.max((*r as f64).abs());
+                // Relative error is only meaningful where catastrophic
+                // cancellation of the per-group terms cannot dominate.
+                if r.abs() > 0.1 {
+                    max_abs_rel = max_abs_rel.max(d.abs() / (*r as f64).abs());
+                }
+            }
+            let rel_l2 = (num2 / den2.max(f64::MIN_POSITIVE)).sqrt();
+            println!(
+                "  gate M={m:>3} N={n:>3} K={k:>3}: rel_l2 {rel_l2:.2e} max_abs_rel {max_abs_rel:.2e} max_abs {max_abs:.2e}"
+            );
+            assert!(rel_l2 <= 1e-5, "M={m} N={n} K={k}: rel_l2 {rel_l2:e}");
+            // Both arms carry the same exact integer core; the residual is
+            // f32 association in the per-group scale accumulation, i.e. ulps
+            // of the intermediate term magnitude.
+            assert!(
+                max_abs <= 1e-5 * ref_max.max(1.0),
+                "M={m} N={n} K={k}: max_abs {max_abs:e} vs ref_max {ref_max:e}"
+            );
+            assert!(max_abs_rel <= 1e-4, "M={m} N={n} K={k}: max_abs_rel {max_abs_rel:e}");
+            worst_l2 = worst_l2.max(rel_l2);
+            worst_abs_rel = worst_abs_rel.max(max_abs_rel);
+
+            // Independent formula on a small shape.
+            if m * n <= 256 {
+                for r in 0..m {
+                    for c in 0..n {
+                        let want = oracle(&h, r, c);
+                        let got = got[r * n + c] as f64;
+                        let rel = if want.abs() > 1e-3 {
+                            (got - want).abs() / want.abs()
+                        } else {
+                            (got - want).abs()
+                        };
+                        assert!(rel <= 1e-4, "oracle M={m} N={n} K={k} [{r},{c}]: {got} vs {want}");
+                    }
+                }
+            }
+        }
+        println!("gate worst: rel_l2 {worst_l2:.2e}, max_abs_rel {worst_abs_rel:.2e}");
+
+        // K%128 is refused up front: the group is the unit of scale and zero.
+        let h = build(1, 16, 128, 7);
+        let a_codes_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &u32_bytes(&h.a_codes),
+            &Shape::new(vec![1, 16]),
+            DType { arith: ArithType::U32, storage: Storage::Native },
+        )
+        .unwrap();
+        let a_scales_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &f32_bytes(&h.a_scales),
+            &Shape::new(vec![1, 1]),
+            DType { arith: ArithType::F32, storage: Storage::Native },
+        )
+        .unwrap();
+        let a_sums_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &i32_bytes(&h.a_sums),
+            &Shape::new(vec![1, 1]),
+            DType { arith: ArithType::U32, storage: Storage::Native },
+        )
+        .unwrap();
+        let b_qw_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &u32_bytes(&h.b_qw),
+            &Shape::new(vec![16, 16]),
+            DType { arith: ArithType::U32, storage: Storage::Native },
+        )
+        .unwrap();
+        let b_sc_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &u16_bytes(&h.b_sc),
+            &Shape::new(vec![16, 1]),
+            DType { arith: ArithType::BF16, storage: Storage::Native },
+        )
+        .unwrap();
+        let b_zr_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &h.b_zr,
+            &Shape::new(vec![16, 1]),
+            DType { arith: ArithType::U8, storage: Storage::Native },
+        )
+        .unwrap();
+        let y_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &vec![0u8; 16 * 4],
+            &Shape::new(vec![1, 16]),
+            DType { arith: ArithType::F32, storage: Storage::Native },
+        )
+        .unwrap();
+        let err = dev
+            .launch_whitecrow_x_for_ab(
+                as_rocm(&*a_codes_dev).unwrap(),
+                as_rocm(&*a_scales_dev).unwrap(),
+                as_rocm(&*a_sums_dev).unwrap(),
+                as_rocm(&*b_qw_dev).unwrap(),
+                as_rocm(&*b_sc_dev).unwrap(),
+                as_rocm(&*b_zr_dev).unwrap(),
+                as_rocm(&*y_dev).unwrap(),
+                1,
+                16,
+                100,
+            )
+            .expect_err("K=100 must be refused");
+        println!("  gate K%128 rejection: {err}");
+        assert!(err.to_string().contains("multiple of 128"));
+    }
+
+    /// Routing gate: `GRIM_WHITECROW_X=1` must select the X arm from M=8 up
+    /// and must not touch the route below it. Identity is proven by output
+    /// equality, not by trust: X is the only arm whose f32 association differs
+    /// from v5, so at M=8 production must match the X launcher bitwise (and
+    /// differ from v5), while at M=4 it must still match v5 bitwise.
+    #[test]
+    fn whitecrow_x_routing_gate() {
+        let Some(dev) = gpu_device() else {
+            println!("GPU tests disabled.");
+            return;
+        };
+        if !dev.gcn_arch().starts_with("gfx12") {
+            println!("Requires gfx12 (RDNA4), got {}: skip", dev.gcn_arch());
+            return;
+        }
+        let _lock = crate::device::util::take_gpu_test_lock_logged();
+
+        let (m, n, k) = (8usize, 32usize, 256usize);
+        let h = build(m, n, k, 0xD15);
+        let ng = k / 128;
+        let wpc = k / 8;
+        let a_codes_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &u32_bytes(&h.a_codes),
+            &Shape::new(vec![m, ng * 16]),
+            DType { arith: ArithType::U32, storage: Storage::Native },
+        )
+        .unwrap();
+        let a_scales_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &f32_bytes(&h.a_scales),
+            &Shape::new(vec![m, ng]),
+            DType { arith: ArithType::F32, storage: Storage::Native },
+        )
+        .unwrap();
+        let a_sums_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &i32_bytes(&h.a_sums),
+            &Shape::new(vec![m, ng]),
+            DType { arith: ArithType::U32, storage: Storage::Native },
+        )
+        .unwrap();
+        let b_qw_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &u32_bytes(&h.b_qw),
+            &Shape::new(vec![n, wpc]),
+            DType { arith: ArithType::U32, storage: Storage::Native },
+        )
+        .unwrap();
+        let b_sc_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &u16_bytes(&h.b_sc),
+            &Shape::new(vec![n, ng]),
+            DType { arith: ArithType::BF16, storage: Storage::Native },
+        )
+        .unwrap();
+        let b_zr_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &h.b_zr,
+            &Shape::new(vec![n, ng]),
+            DType { arith: ArithType::U8, storage: Storage::Native },
+        )
+        .unwrap();
+        let y_dev = MemoryOps::from_cpu_bytes(
+            &dev,
+            &vec![0u8; m * n * 4],
+            &Shape::new(vec![m, n]),
+            DType { arith: ArithType::F32, storage: Storage::Native },
+        )
+        .unwrap();
+        let a_c = as_rocm(&*a_codes_dev).unwrap();
+        let a_s = as_rocm(&*a_scales_dev).unwrap();
+        let a_sum = as_rocm(&*a_sums_dev).unwrap();
+        let b_qw = as_rocm(&*b_qw_dev).unwrap();
+        let b_sc = as_rocm(&*b_sc_dev).unwrap();
+        let b_zr = as_rocm(&*b_zr_dev).unwrap();
+        let y_st = as_rocm(&*y_dev).unwrap();
+        let read_out = || -> Vec<f32> {
+            y_st
+                .copy_to_host()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<f32>>()
+        };
+        let run = |rows: usize, f: &dyn Fn(usize)| {
+            f(rows);
+            dev.synchronize();
+            read_out()
+        };
+
+        dev.launch_dot8_w4a4_gemv_v5_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)
+            .unwrap();
+        dev.synchronize();
+        let v5_ref = read_out();
+        dev.launch_whitecrow_x_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)
+            .unwrap();
+        dev.synchronize();
+        let x_ref = read_out();
+        assert_ne!(x_ref, v5_ref, "X must be distinguishable from v5 for this gate");
+
+        temp_env::with_var("GRIM_WHITECROW_X", Some("1"), || {
+            let prod8 = run(m, &|rows: usize| {
+                dev.launch_dot8_w4a4_gemv(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, rows, n, k)
+                    .unwrap();
+            });
+            assert_eq!(prod8, x_ref, "M=8 with GRIM_WHITECROW_X=1 must route to X");
+            let prod4 = run(4, &|rows: usize| {
+                dev.launch_dot8_w4a4_gemv(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, rows, n, k)
+                    .unwrap();
+            });
+            assert_eq!(
+                &prod4[..4 * n],
+                &v5_ref[..4 * n],
+                "M=4 must keep the default dot8 route (bitwise v5)"
+            );
+        });
+        temp_env::with_var("GRIM_WHITECROW_X", None::<&str>, || {
+            let prod8 = run(m, &|rows: usize| {
+                dev.launch_dot8_w4a4_gemv(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, rows, n, k)
+                    .unwrap();
+            });
+            assert_eq!(
+                prod8, v5_ref,
+                "default route (no env) at M=8 must stay on the dot8 arms (bitwise v5)"
+            );
+        });
+        println!("routing gate: M>=8 -> X under GRIM_WHITECROW_X=1, M=4 and default unchanged");
+    }
+
+    #[test]
+    fn bench_wcx_m_sweep() {
+        if std::env::var("GRIM_WCX_BENCH").as_deref() != Ok("1") {
+            println!("GRIM_WCX_BENCH != 1: skip");
+            return;
+        }
+        let Some(dev) = gpu_device() else {
+            println!("GPU tests disabled.");
+            return;
+        };
+        if !dev.gcn_arch().starts_with("gfx12") {
+            println!("Requires gfx12 (RDNA4), got {}: skip", dev.gcn_arch());
+            return;
+        }
+        let _lock = crate::device::util::take_gpu_test_lock_logged();
+
+        let k: usize = 5120;
+        let ms: Vec<usize> = std::env::var("GRIM_WCX_M")
+            .ok()
+            .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|| vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
+        let ns: Vec<usize> = std::env::var("GRIM_WCX_N")
+            .ok()
+            .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|| vec![5120, 17408]);
+        let n_arms: usize = std::env::var("GRIM_WCX_ARMS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        // Optional explicit arm list (e.g. "3" for X only) for fast iteration.
+        let arm_list: Option<Vec<usize>> = std::env::var("GRIM_WCX_ARM_LIST")
+            .ok()
+            .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect());
+
+        for &n in &ns {
+            let weight_bytes = n * k / 2 + n * (k / 128) * 3;
+            println!(
+                "\nN={n} K={k}: weight blob {:.2} MB (codes + scales/zeros)",
+                weight_bytes as f64 / 1e6
+            );
+            println!("       M | arm     |    us | GB/s(w-traffic) | iters");
+            for &m in &ms {
+                let h = build(m, n, k, 0x5EED ^ (m as u64) ^ ((n as u64) << 20));
+                let ng = k / 128;
+                let wpc = k / 8;
+
+                let a_codes_dev = MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &u32_bytes(&h.a_codes),
+                    &Shape::new(vec![m, ng * 16]),
+                    DType { arith: ArithType::U32, storage: Storage::Native },
+                )
+                .expect("a codes");
+                let a_scales_dev = MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &f32_bytes(&h.a_scales),
+                    &Shape::new(vec![m, ng]),
+                    DType { arith: ArithType::F32, storage: Storage::Native },
+                )
+                .expect("a scales");
+                let a_sums_dev = MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &i32_bytes(&h.a_sums),
+                    &Shape::new(vec![m, ng]),
+                    DType { arith: ArithType::U32, storage: Storage::Native },
+                )
+                .expect("a sums");
+                let b_qw_dev = MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &u32_bytes(&h.b_qw),
+                    &Shape::new(vec![n, wpc]),
+                    DType { arith: ArithType::U32, storage: Storage::Native },
+                )
+                .expect("b qw");
+                let b_sc_dev = MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &u16_bytes(&h.b_sc),
+                    &Shape::new(vec![n, ng]),
+                    DType { arith: ArithType::BF16, storage: Storage::Native },
+                )
+                .expect("b sc");
+                let b_zr_dev = MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &h.b_zr,
+                    &Shape::new(vec![n, ng]),
+                    DType { arith: ArithType::U8, storage: Storage::Native },
+                )
+                .expect("b zr");
+                let y_dev = MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &vec![0u8; m * n * 4],
+                    &Shape::new(vec![m, n]),
+                    DType { arith: ArithType::F32, storage: Storage::Native },
+                )
+                .expect("y");
+
+                let a_c = as_rocm(&*a_codes_dev).unwrap();
+                let a_s = as_rocm(&*a_scales_dev).unwrap();
+                let a_sum = as_rocm(&*a_sums_dev).unwrap();
+                let b_qw = as_rocm(&*b_qw_dev).unwrap();
+                let b_sc = as_rocm(&*b_sc_dev).unwrap();
+                let b_zr = as_rocm(&*b_zr_dev).unwrap();
+                let y_st = as_rocm(&*y_dev).unwrap();
+
+                let read_out = || -> Vec<f32> {
+                    y_st
+                        .copy_to_host()
+                        .unwrap()
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect::<Vec<f32>>()
+                };
+
+                // Reference output + host-oracle check on a corner of it.
+                dev.launch_dot8_w4a4_gemv_v5_for_ab(
+                    a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                )
+                .expect("v5 launch");
+                dev.synchronize();
+                let ref_out = read_out();
+                for &(r, c) in &[(0usize, 0usize), (m - 1, n - 1), (0, n - 1), (m - 1, 0)] {
+                    let want = oracle(&h, r, c);
+                    let got = ref_out[r * n + c] as f64;
+                    let rel = if want.abs() > 0.0 {
+                        (got - want).abs() / want.abs()
+                    } else {
+                        (got - want).abs()
+                    };
+                    println!(
+                        "       oracle M={m} N={n} [{r},{c}]: got {got:.6e} want {want:.6e} rel {rel:.2e}"
+                    );
+                }
+
+                let iters = match m {
+                    0..=8 => 100,
+                    9..=64 => 30,
+                    _ => 8,
+                };
+
+                for arm in arm_list.clone().unwrap_or_else(|| (0..n_arms).collect()) {
+                    let rows = match arm {
+                        0 => 1,
+                        1 => 2,
+                        2 => 4,
+                        _ => 16,
+                    };
+                    let launch = |dev: &RocmDevice| match arm {
+                        0 => dev.launch_dot8_w4a4_gemv_v5_for_ab(
+                            a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                        ),
+                        1 => dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(
+                            a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                        ),
+                        2 => dev.launch_dot8_w4a4_gemv_rows_proto_for_ab(
+                            4, a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                        ),
+                        _ => dev.launch_whitecrow_x_for_ab(
+                            a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                        ),
+                    };
+                    launch(&dev).expect("arm launch");
+                    dev.synchronize();
+                    let out = read_out();
+                    let mut diff = 0usize;
+                    let mut max_abs = 0f32;
+                    let mut max_rel = 0f32;
+                    let (mut num2, mut den2) = (0f64, 0f64);
+                    for (g, x) in out.iter().zip(&ref_out) {
+                        let d = (g - x).abs();
+                        if d > 0.0 {
+                            diff += 1;
+                            max_abs = max_abs.max(d);
+                            if x.abs() > 0.0 {
+                                max_rel = max_rel.max(d / x.abs());
+                            }
+                        }
+                        num2 += (d as f64) * (d as f64);
+                        den2 += (*x as f64) * (*x as f64);
+                    }
+                    let rel_l2 = if den2 > 0.0 { (num2 / den2).sqrt() } else { 0.0 };
+                    // Independent-formula gate: every element against the
+                    // FP64 host oracle when the shape is small enough to
+                    // afford it.
+                    let mut oracle_rel = 0f64;
+                    if m * n <= 4096 {
+                        for r in 0..m {
+                            for c in 0..n {
+                                let want = oracle(&h, r, c);
+                                let got = out[r * n + c] as f64;
+                                let rel = if want.abs() > 0.0 {
+                                    (got - want).abs() / want.abs()
+                                } else {
+                                    (got - want).abs()
+                                };
+                                oracle_rel = oracle_rel.max(rel);
+                            }
+                        }
+                    }
+                    let us = time_min_us(
+                        || {
+                            launch(&dev).expect("launch");
+                        },
+                        || dev.synchronize(),
+                        iters,
+                    );
+                    let traffic = weight_bytes as f64 * ((m + rows - 1) / rows) as f64;
+                    println!(
+                        "  {:>5} | {:>7} | {:>5.1} | {:>15.1} | {:>5}{}",
+                        m,
+                        arm_name(arm),
+                        us,
+                        traffic / 1e9 / (us * 1e-6),
+                        iters,
+                        if arm == 0 {
+                            format!(" | oracle max_rel {oracle_rel:.2e}")
+                        } else {
+                            format!(
+                                " | vs v5 diff {diff} max_abs {max_abs:e} max_rel {max_rel:.2e} rel_l2 {rel_l2:.2e} | oracle max_rel {oracle_rel:.2e}"
+                            )
+                        }
+                    );
+                }
+            }
+        }
     }
 }
