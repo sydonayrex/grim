@@ -310,6 +310,14 @@ impl RocmDevice {
                 let n_blocks = n_elements / 256;
                 self.launch_dequant_iq2xxs_f16(b_storage, w_f16, n_blocks)?;
             }
+            "iq2s" => {
+                let n_blocks = n_elements / 256;
+                self.launch_dequant_iq2s_f16(b_storage, w_f16, n_blocks)?;
+            }
+            "iq3xxs" => {
+                let n_blocks = n_elements / 256;
+                self.launch_dequant_iq3xxs_f16(b_storage, w_f16, n_blocks)?;
+            }
             "q4k" | "q5k" | "q3k" => {
                 let n_blocks = n_elements / 256;
                 let kname = match format_tag {

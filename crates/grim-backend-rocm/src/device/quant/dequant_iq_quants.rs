@@ -220,6 +220,40 @@ impl RocmDevice {
         )
     }
 
+    /// Direct F16 dequantization of IQ2_S for the prefill dequant + F16 WMMA
+    /// GEMM route.
+    pub(crate) fn launch_dequant_iq2s_f16(
+        &self,
+        packed_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        n_blocks: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_generic_dequant(
+            "grim_dequant_iq2s_f16",
+            packed_storage,
+            out_storage,
+            n_blocks,
+            IQ_SUPERBLOCK_THREADS,
+        )
+    }
+
+    /// Direct F16 dequantization of IQ3_XXS for the prefill dequant + F16 WMMA
+    /// GEMM route.
+    pub(crate) fn launch_dequant_iq3xxs_f16(
+        &self,
+        packed_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        n_blocks: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_generic_dequant(
+            "grim_dequant_iq3xxs_f16",
+            packed_storage,
+            out_storage,
+            n_blocks,
+            IQ_SUPERBLOCK_THREADS,
+        )
+    }
+
     /// Generic helper for standalone dequant kernels that take (packed, out,
     /// n_blocks).
     ///
@@ -584,6 +618,19 @@ self.launch_fused_deq_gemm_simple(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
+        // the K formats already take. Same env policy as that route.
+        if Self::iq_prefill_dequant_enabled()
+            && m >= Self::iq_prefill_dequant_min_m()
+            && n % 16 == 0
+            && k % 256 == 0
+            && !b.is_released()
+        {
+            self.launch_iq_prefill_dequant_rocblas_f16(a, b, out, m, n, k, "iq2s")?;
+            // The composite launches several kernels; no single handle applies.
+            // Every caller of this launcher discards the returned pointer.
+            return Ok(std::ptr::null_mut());
+        }
         if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
             return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
                 "grim_fused_dequant_gemm_iq2s_ldstile",
@@ -752,6 +799,19 @@ self.launch_fused_deq_gemm_simple(
         ) && k % 256 == 0
         {
             return self.launch_fused_dequant_gemm_iq3xxs_wmma_lds_for_ab(a, b, out, m, n, k);
+        }
+        // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
+        // the K formats already take. Same env policy as that route.
+        if Self::iq_prefill_dequant_enabled()
+            && m >= Self::iq_prefill_dequant_min_m()
+            && n % 16 == 0
+            && k % 256 == 0
+            && !b.is_released()
+        {
+            self.launch_iq_prefill_dequant_rocblas_f16(a, b, out, m, n, k, "iq3xxs")?;
+            // The composite launches several kernels; no single handle applies.
+            // Every caller of this launcher discards the returned pointer.
+            return Ok(std::ptr::null_mut());
         }
         if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
             return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
