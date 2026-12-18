@@ -290,6 +290,15 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xxs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        // v2 (block-outer decode, LDS codebook) is bitwise equal to the grouped
+        // kernel and beats the LDS-tiled kernel up to m=4 (N=16384 K=4096:
+        // 2.78x m=1, 2.59x m=2, 6.10x m=4; a tie at m=8, then the tiled kernel
+        // wins 2.3x at m=16 and 6x+ by m=256). Prefill keeps the tiled path.
+        if m <= 4 && k % 256 == 0 {
+            return self.launch_fused_deq_gemm_simple(
+                "grim_fused_dequant_gemm_iq2xxs_v2", a, b, out, m, n, k, 1,
+            );
+        }
         if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
             return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
                 "grim_fused_dequant_gemm_iq2xxs_ldstile",
@@ -379,6 +388,16 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        // v2 (block-outer decode, LDS codebook) is bitwise equal to the grouped
+        // kernel and beats it at every measured m; it also beats the LDS-tiled
+        // kernel up to m=4 (N=16384 K=4096: 2.44x m=1, 2.57x m=2, 2.08x m=4)
+        // while m=8 is a tie and the tiled kernel wins from m=16 (0.74x -> 0.30x
+        // at m=256). Prefill keeps the tiled path.
+        if m <= 4 && k % 256 == 0 {
+            return self.launch_fused_deq_gemm_simple(
+                "grim_fused_dequant_gemm_iq2xs_v2", a, b, out, m, n, k, 1,
+            );
+        }
         if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
             return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
                 "grim_fused_dequant_gemm_iq2xs_ldstile",
