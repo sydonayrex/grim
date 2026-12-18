@@ -66,6 +66,7 @@ fn flash_decode_same_len_same_bits_across_autotune_state() {
                 spec_acceptance_threshold: 0.6,
                 spec_alpha: 0.0,
                 split_k: 0,
+                arm: 0,
             },
         )
         .expect("seed autotune entry");

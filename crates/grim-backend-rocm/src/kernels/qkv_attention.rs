@@ -15824,7 +15824,9 @@ fn launch_qkv_attention_dev_batch_splitk_named(
     let mut sl = seq_len as i32;
     let mut steps_i = steps as i32;
     let mut isd = inv_sqrt_d;
-    let split_k: usize = 64;
+    // GRIM_QSA_SPLITK overrides the 64-split default (clamped to the scratch
+    // capacity by the resolver).
+    let split_k: usize = crate::device::compute::small_m_policy::qsa_splitk(64);
     let mut split_k_i = split_k as i32;
     let total_h = (seq_len as usize) * (num_heads as usize);
     let mut total_h_i = total_h as i32;
@@ -16187,7 +16189,8 @@ pub fn launch_qkv_attention_dev_batch_q81(
             && crate::device::compute::small_m_policy::attn_splitk(
                 crate::device::compute::small_m_policy::SplitkArm::Gqa,
             );
-        let split_k: usize = if gqa_ok { 64 } else { 8 };
+        let split_k: usize =
+            crate::device::compute::small_m_policy::qsa_splitk(if gqa_ok { 64 } else { 8 });
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
@@ -16448,12 +16451,14 @@ pub fn launch_qkv_attention_dev_batch_whitecrow(
         crate::device::compute::small_m_policy::SplitkArm::Q81,
     );
     if seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && q81_splitk_enabled {
-        const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
+        // Unified 64: measured 2.3-3x faster than 8 (32k-131k KV).
+        // GRIM_QSA_SPLITK overrides it (clamped to the scratch capacity).
+        let split_k: usize = crate::device::compute::small_m_policy::qsa_splitk(64);
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = SPLIT_K as i32;
-        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
+        let mut split_k_i = split_k as i32;
+        let split_grid = crate::HipDim3::new(split_k as u32, nh as u32, seq_len as u32);
         let split_block = crate::HipDim3::new(128, 1, 1);
         dev.launch_compute_kernel(
             "grim_qkv_attention_dev_q81_splitk",
@@ -17917,6 +17922,35 @@ mod tests {
                 "qkv_attention_dev diverges at past={past}: max_diff={diff}"
             );
         }
+    }
+
+    /// T9: the decode-attention launchers must take their split-K factor from
+    /// `GRIM_QSA_SPLITK` (via `small_m_policy::qsa_splitk`) instead of a
+    /// literal. The partial out/max/sum scratch is sized for 64 splits
+    /// (`get_or_alloc_splitk_scratch`), so a hardcoded literal at one site
+    /// would make an env sweep silently report the wrong factor as measured.
+    #[test]
+    fn splitk_launcher_sites_resolve_through_qsa_splitk() {
+        let src = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/kernels/qkv_attention.rs"
+        ));
+        // Built at compile time from two halves so this test's own source text
+        // does not count as a call site.
+        let needle = concat!("small_m_policy::", "qsa_splitk(");
+        assert_eq!(
+            src.matches(needle).count(),
+            3,
+            "dense K8V4 (:15827), Q8_1 (:16190) and WhiteCrow (:16451) split-K sites must all resolve via qsa_splitk"
+        );
+        assert!(
+            !src.contains(concat!("let split_k: usize = ", "64;")),
+            "a decode-attention split-K site still hardcodes 64"
+        );
+        assert!(
+            !src.contains(concat!("let split_k: usize = if gqa_ok { ", "64 } else { 8 };")),
+            "the Q8_1 GQA split-K site still hardcodes its factors"
+        );
     }
 }
 

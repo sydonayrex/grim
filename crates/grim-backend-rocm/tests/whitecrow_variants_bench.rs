@@ -1,10 +1,16 @@
 //! Benchmark WhiteCrow (W4A4 OSTQuant / Sudot8 GEMV) variants:
 //! - Variant 0 (Baseline): `grim_dot8_w4a4_gemv_v5`
-//! - Variant 1 (Dual Row): `grim_dot8_w4a4_gemv_rows_r2` (at M=2)
+//! - Variant 1 (Dual Row): `grim_dot8_w4a4_gemv_rows_r2` (at M>=2)
+//! - Variant 2 (Quad Row): `grim_dot8_w4a4_gemv_rows_r4` (prototype launcher, M>=2)
+//!
+//! Small M is the tail case for both multi-row kernels: `rows_r2` runs a
+//! second block-row with `r1_valid = false` at odd M, and `rows_r4` skips
+//! rows via the `row >= M` guard. Parity against v5 must be exact.
 
 use grim_backend_rocm::{as_rocm, RocmDevice};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
-use std::time::Instant;
+
+mod common;
 
 type TestResult<R = ()> = Result<R, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -24,6 +30,20 @@ fn gpu_device() -> Option<RocmDevice> {
         return None;
     }
     grim_backend_rocm::require_gpu_device()
+}
+
+/// Max |diff| and count of differing elements between two output vectors.
+fn parity(got: &[f32], want: &[f32]) -> (usize, f32) {
+    let mut diff = 0;
+    let mut max_abs = 0.0f32;
+    for (g, x) in got.iter().zip(want) {
+        let d = (g - x).abs();
+        if d > 0.0 {
+            diff += 1;
+            max_abs = max_abs.max(d);
+        }
+    }
+    (diff, max_abs)
 }
 
 #[test]
@@ -46,7 +66,7 @@ fn bench_whitecrow_variants() -> TestResult {
     let n_groups = k / 128;
     let words_per_col = k / 8;
 
-    for m in [1, 2] {
+    for m in [1, 2, 3, 4] {
         let mut rng = Lcg(0x6E67 ^ (m as u64));
         let a: Vec<f32> = (0..m * k).map(|_| rng.f32()).collect();
         let w: Vec<f32> = (0..n * k).map(|_| rng.f32()).collect();
@@ -139,54 +159,82 @@ fn bench_whitecrow_variants() -> TestResult {
         let b_zr = as_rocm(&*b_zr_dev).unwrap();
         let y_st = as_rocm(&*y_dev).unwrap();
 
+        let read_out = || -> TestResult<Vec<f32>> {
+            Ok(y_st
+                .copy_to_host()?
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<f32>>())
+        };
+
         // 1. Run Baseline v5
         dev.launch_dot8_w4a4_gemv_v5_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)?;
         dev.synchronize();
-        let res_base = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+        let res_base = read_out()?;
 
-        let mut diff_r2 = 0;
-        let mut max_abs_r2 = 0.0f32;
-        if m == 2 {
-            dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)?;
+        // 1b. Production dispatch must match v5 at the M where it routes to the
+        // four-row arm (M=3..4). This is the end-to-end wiring gate for T1.5.
+        if (3..=4).contains(&m) {
+            dev.launch_dot8_w4a4_gemv(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)?;
             dev.synchronize();
-            let res_r2 = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
-            for (g, x) in res_r2.iter().zip(&res_base) {
-                let d = (g - x).abs();
-                if d > 0.0 {
-                    diff_r2 += 1;
-                    max_abs_r2 = max_abs_r2.max(d);
-                }
-            }
-            println!("\nParity Checks for M={m}:");
-            println!("  rows_r2 vs baseline v5: diff_count = {diff_r2} (max_abs={max_abs_r2:e})");
+            let res_prod = read_out()?;
+            let (diff, max_abs) = parity(&res_prod, &res_base);
+            println!("  production dispatch vs v5: diff_count = {diff} (max_abs={max_abs:e})");
         }
 
-        let iters = 50;
+        // Timing under the shared protocol (min of samples, sustained load).
+        let base_us = common::time_min_us_default(
+            || {
+                dev.launch_dot8_w4a4_gemv_v5_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)
+                    .expect("v5 launch");
+            },
+            || dev.synchronize(),
+        );
 
-        // Timing Baseline v5
-        for _ in 0..5 {
-            dev.launch_dot8_w4a4_gemv_v5_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)?;
-        }
-        dev.synchronize();
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            dev.launch_dot8_w4a4_gemv_v5_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)?;
-        }
-        dev.synchronize();
-        let base_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-
-        let mut r2_us = 0.0;
-        if m == 2 {
-            for _ in 0..5 {
-                dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)?;
+        // 2. Multi-row variants at every M>=2: r2 and r4 (prototype launcher).
+        //    Small M exercises the per-row tail guards in both kernels.
+        let mut variants: Vec<(&str, usize, f64, usize, f32)> = Vec::new();
+        for rows in [2usize, 4] {
+            if m < 2 {
+                continue;
+            }
+            if rows == 2 {
+                dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(
+                    a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                )?;
+            } else {
+                dev.launch_dot8_w4a4_gemv_rows_proto_for_ab(
+                    rows, a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                )?;
             }
             dev.synchronize();
-            let t0 = Instant::now();
-            for _ in 0..iters {
-                dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)?;
+            let res = read_out()?;
+            let (diff, max_abs) = parity(&res, &res_base);
+
+            let us = common::time_min_us_default(
+                || {
+                    if rows == 2 {
+                        dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(
+                            a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                        )
+                        .expect("rows_r2 launch");
+                    } else {
+                        dev.launch_dot8_w4a4_gemv_rows_proto_for_ab(
+                            rows, a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                        )
+                        .expect("rows_r4 launch");
+                    }
+                },
+                || dev.synchronize(),
+            );
+            variants.push((if rows == 2 { "rows_r2" } else { "rows_r4" }, rows, us, diff, max_abs));
+        }
+
+        if !variants.is_empty() {
+            println!("\nParity Checks for M={m} (vs baseline v5):");
+            for (label, _rows, _us, diff, max_abs) in &variants {
+                println!("  {label} vs baseline v5: diff_count = {diff} (max_abs={max_abs:e})");
             }
-            dev.synchronize();
-            r2_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         }
 
         let total_bytes = (qw_bytes.len() + sc_bytes.len() + zr_bytes.len()) as f64;
@@ -195,8 +243,14 @@ fn bench_whitecrow_variants() -> TestResult {
         println!("Variant                                | Latency (us) | Speedup vs Base | Eff. GB/s | Per-Token us");
         println!("---------------------------------------------------------------------------------------------------");
         println!("Baseline (v5 sudot8)                   | {:>10.2} us | 1.00x           | {:>8.1}  | {:>10.2} us", base_us, total_bytes / 1e9 / (base_us * 1e-6), base_us / m as f64);
-        if m == 2 {
-            println!("Variant 1 (rows_r2 dual row reuse)     | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us", r2_us, base_us / r2_us, total_bytes / 1e9 / (r2_us * 1e-6), r2_us / m as f64);
+        for (label, rows, us, _diff, _max_abs) in &variants {
+            println!(
+                "Variant ({label} x{rows} row reuse)      | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us",
+                us,
+                base_us / us,
+                total_bytes / 1e9 / (us * 1e-6),
+                us / m as f64
+            );
         }
         println!("===================================================================================================");
     }

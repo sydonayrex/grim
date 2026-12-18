@@ -464,3 +464,25 @@ fn perf_gate_collect_verdicts_aggregates() -> TestResult {
     assert_eq!(nobas_count, 1);
     Ok(())
 }
+
+// =========================================================================
+// Per-arch baselines (T0.2)
+// =========================================================================
+
+/// Both committed RDNA4 baselines parse, carry their own arch, and hold the
+/// WhiteCrow entries; an unknown arch falls back to the canonical file.
+#[test]
+fn per_arch_baseline_files_parse_and_fall_back() -> TestResult {
+    for arch in ["gfx1201", "gfx1200"] {
+        let table = BaselineTable::load_for_arch(arch)?;
+        assert_eq!(table.arch(), arch, "arch file must carry its own arch");
+        assert!(
+            table.entry("whitecrow_variants_bench::v5@m1").is_some(),
+            "{arch} baseline must contain the WhiteCrow v5 m=1 entry"
+        );
+    }
+
+    let fallback = BaselineTable::load_for_arch("gfx9999")?;
+    assert_eq!(fallback.arch(), "gfx1036", "unknown arch uses the default file");
+    Ok(())
+}

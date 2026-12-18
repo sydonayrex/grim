@@ -201,6 +201,94 @@ impl BlockLayout {
     }
 }
 
+/// Allocate QSA blocks for a cache window holding ONE sequence.
+///
+/// This is [`allocate_blocks`] specialized to the case the Qwen3.8 forward
+/// actually hits: `n_kv` filled cells at positions `0..n_kv`, every one
+/// readable by the same sequence 0. With a single sequence there is exactly one
+/// group per bucket, so the (bucket, sequence set) grouping, the per-cell
+/// [`CellInfo`] allocation and its sequence-set vectors, and the group
+/// bookkeeping all collapse into one occupancy bitmask per bucket.
+///
+/// Equivalent to `allocate_blocks` over dense single-sequence cells for every
+/// `(n_kv, n_blocks, r)`; the test
+/// `the_single_sequence_fast_path_is_the_general_allocator` pins that over a
+/// grid of geometries.
+///
+/// `n_blocks` is the number of buckets; `r` the compression ratio.
+///
+/// # Errors
+/// Returns [`Error::Config`] if `r` is zero or greater than 64, matching
+/// upstream's `GGML_ASSERT(r > 0)` and `GGML_ASSERT(r <= 64)`.
+pub fn allocate_blocks_single_seq(
+    n_kv: usize,
+    n_blocks: usize,
+    r: usize,
+) -> Result<BlockLayout> {
+    if r == 0 {
+        return Err(Error::Config("qsa: block ratio r must be positive".into()));
+    }
+    if r > 64 {
+        return Err(Error::Config(format!(
+            "qsa: block ratio {r} exceeds the 64-slot occupancy limit"
+        )));
+    }
+    let slots_full: u64 = if r == 64 { u64::MAX } else { (1u64 << r) - 1 };
+
+    // Occupancy of every bucket: the single sequence's group per bucket.
+    let mut occ = vec![0u64; n_blocks];
+    let mut bucket_of = vec![usize::MAX; n_kv];
+    let mut out_of_range = false;
+    for (j, slot) in bucket_of.iter_mut().enumerate() {
+        let bucket = j / r;
+        if bucket >= n_blocks {
+            out_of_range = true;
+            continue;
+        }
+        *slot = bucket;
+        occ[bucket] |= 1u64 << (j % r);
+    }
+
+    // Promote only FULL buckets, in bucket order - the general allocator's
+    // promotion order when each bucket holds a single group.
+    let mut n_bid = 0usize;
+    let mut bid_of_bucket = vec![NO_BLOCK; n_blocks];
+    let mut blk_pos = Vec::new();
+    for (bucket, &mask) in occ.iter().enumerate() {
+        if mask == slots_full {
+            bid_of_bucket[bucket] = n_bid as i32;
+            blk_pos.push((bucket * r) as u32);
+            n_bid += 1;
+        }
+    }
+
+    let mut blk_of = vec![NO_BLOCK; n_kv];
+    let mut blk_cells = vec![-1i32; n_bid * r];
+    for (j, &bucket) in bucket_of.iter().enumerate() {
+        if bucket == usize::MAX {
+            continue;
+        }
+        let b = bid_of_bucket[bucket];
+        if b < 0 {
+            continue; // incomplete bucket, never promoted
+        }
+        blk_of[j] = b;
+        blk_cells[b as usize * r + (j % r)] = j as i32;
+    }
+
+    // A spare block exists only when some bucket was not promoted.
+    let dead_bid = if n_bid < n_blocks { Some(n_bid) } else { None };
+
+    Ok(BlockLayout {
+        n_bid,
+        blk_of,
+        blk_cells,
+        blk_pos,
+        dead_bid,
+        out_of_range,
+    })
+}
+
 /// Allocate QSA blocks over a cache window.
 ///
 /// `n_blocks` is the number of buckets, i.e. how many blocks the window could
@@ -348,4 +436,67 @@ pub fn allocate_blocks(cells: &[CellInfo], n_blocks: usize, r: usize) -> Result<
         dead_bid,
         out_of_range,
     })
+}
+
+/// Widest call the per-token device pool kernel serves by default.
+///
+/// `grim_qsa_indexer_append_pool` appends and pools ONE token per launch, so a
+/// prefill chunk of thousands of rows would cost thousands of launches to save
+/// one blocking D2H. Decode-shaped calls (decode steps and 2-row MTP verify
+/// windows) are where the trade is clearly positive.
+pub const QSA_DEVICE_POOL_MAX_ROWS: usize = 8;
+
+/// Whether the QSA device indexer pool may serve this call
+/// (`GRIM_QSA_DEVICE_POOL=1`, T8).
+///
+/// The device pool appends the indexer keys on the device and feeds the pooled
+/// rows straight to the score kernel, so it does NOT advance the host mirror
+/// (`qsa_keys`). The mirror is still consumed by the host fallback path (which
+/// pools from it) and by the bounds check, so both force the host path - this
+/// is the plan's "mirror only on the fallback path or a bounds check".
+/// `seq_len` is capped by `max_rows` (see [`QSA_DEVICE_POOL_MAX_ROWS`]).
+///
+/// Under graph capture the pool launches would be RECORDED (and replayed
+/// unchanged) while the host bookkeeping that tracks them runs only once, so
+/// capture also forces the host path.
+#[allow(clippy::too_many_arguments)]
+pub fn device_pool_active(
+    env_on: bool,
+    gpu: bool,
+    arena: bool,
+    host_fallback: bool,
+    bounds_check: bool,
+    capturing: bool,
+    seq_len: usize,
+    max_rows: usize,
+) -> bool {
+    env_on && gpu && arena && !host_fallback && !bounds_check && !capturing && seq_len <= max_rows
+}
+
+#[cfg(test)]
+mod device_pool_tests {
+    use super::device_pool_active;
+
+    /// The device pool skips the host mirror, so it must be off exactly where
+    /// the mirror is still consumed (host fallback, bounds check) and where the
+    /// per-token pool kernel would be a launch storm (wide prefill chunks).
+    #[test]
+    fn device_pool_is_off_on_fallback_bounds_check_and_big_chunks() {
+        // All prerequisites met.
+        assert!(device_pool_active(true, true, true, false, false, false, 1, 8));
+        assert!(device_pool_active(true, true, true, false, false, false, 8, 8));
+        // A prefill chunk is too wide for the per-token pool kernel.
+        assert!(!device_pool_active(true, true, true, false, false, false, 9, 8));
+        // The host fallback path pools from the host mirror: pool must be off.
+        assert!(!device_pool_active(true, true, true, true, false, false, 1, 8));
+        // A bounds check reads the host mirror: pool must be off (mirror kept).
+        assert!(!device_pool_active(true, true, true, false, true, false, 1, 8));
+        // Under graph capture the launches are recorded, not run, while the
+        // host bookkeeping would still advance: pool must be off.
+        assert!(!device_pool_active(true, true, true, false, false, true, 1, 8));
+        // No device / no arena / env off.
+        assert!(!device_pool_active(true, false, true, false, false, false, 1, 8));
+        assert!(!device_pool_active(true, true, false, false, false, false, 1, 8));
+        assert!(!device_pool_active(false, true, true, false, false, false, 1, 8));
+    }
 }

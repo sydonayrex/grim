@@ -20,7 +20,9 @@
 //! 6. the tail is always visible (Eq. 16), via the `+1e9` bias
 //! 7. pooling is a mean over exactly `r` cells
 
-use grim_models_transformer::qwen4exp_qsa_blocks::{CellInfo, allocate_blocks};
+use grim_models_transformer::qwen4exp_qsa_blocks::{
+    CellInfo, allocate_blocks, allocate_blocks_single_seq,
+};
 
 /// A dense single-sequence cache: cell `j` holds position `j`.
 fn dense(n: u32, seq: u32) -> Vec<CellInfo> {
@@ -281,6 +283,45 @@ fn on_a_dense_single_sequence_the_allocator_agrees_with_cell_over_r() {
              allocator {a} vs cell/r {b}"
         );
     }
+}
+
+#[test]
+fn the_single_sequence_fast_path_is_the_general_allocator() {
+    // The fast path is only sound as an EXACT substitution: the Qwen3.8
+    // session is single-sequence, so the forward passes n_kv dense cells at
+    // positions 0..n_kv for sequence 0, and the general (bucket, sequence-set)
+    // allocator must return the identical layout for every geometry.
+    for &r in &[1usize, 2, 3, 4, 8, 16, 64] {
+        for n_blocks in 0..=8usize {
+            for n_kv in [0usize, 1, 2, 3, 5, 7, 8, 13, 16, 31, 64] {
+                let cells: Vec<CellInfo> =
+                    (0..n_kv).map(|j| CellInfo::new(j as u32, 0)).collect();
+                let general = allocate_blocks(&cells, n_blocks, r).expect("general");
+                let fast = allocate_blocks_single_seq(n_kv, n_blocks, r).expect("fast");
+                assert_eq!(
+                    general, fast,
+                    "r={r} n_blocks={n_blocks} n_kv={n_kv}: the fast path must be bitwise \
+                     the general allocator on a dense single sequence"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_single_sequence_fast_path_rejects_bad_ratios() {
+    assert!(
+        allocate_blocks_single_seq(8, 2, 0).is_err(),
+        "r = 0 must be rejected"
+    );
+    assert!(
+        allocate_blocks_single_seq(8, 2, 65).is_err(),
+        "r = 65 exceeds the 64-slot occupancy limit"
+    );
+    assert!(
+        allocate_blocks_single_seq(8, 2, 64).is_ok(),
+        "r = 64 is the limit"
+    );
 }
 
 #[test]
