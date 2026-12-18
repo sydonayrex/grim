@@ -33,6 +33,51 @@ use crate::{
     hipStreamSynchronize, hipSuccess, jit_compile_hsaco,
 };
 
+/// Test-only override for the latched `GRIM_KERNEL_TIMES` probe.
+///
+/// The GPU timing test in `kernel_time_tests` turns timing on *after* its
+/// warm-up launches, but by then the process-wide latch is normally already
+/// initialised (the whole point of the latch). `-1` means "use the latch";
+/// `0`/`1` force off/on. Compiled only in tests, so the shipped probe has
+/// exactly the latched semantics documented on [`kernel_times_enabled`].
+#[cfg(test)]
+static KERNEL_TIMES_TEST_OVERRIDE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+/// Process-latched `GRIM_KERNEL_TIMES` probe.
+///
+/// The environment block is guarded by a process-wide lock, and this used to be
+/// read on every launch: once in the cached launch path and once in the
+/// stream-bound capture path. Read it exactly once instead, the same pattern as
+/// the `GRIM_ALLOC_TRACE` latch in `launch_compute_kernel_with_solution`.
+///
+/// Semantics are unchanged: any value -- including an empty one -- enables the
+/// diagnostic, exactly as the old `var_os(..).is_some()` test did. The only
+/// difference is that the value is **process-latched**: changing or removing
+/// the variable after the first read has no effect for the rest of the process.
+#[inline]
+fn kernel_times_enabled() -> bool {
+    #[cfg(test)]
+    match KERNEL_TIMES_TEST_OVERRIDE.load(Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    latched_kernel_times(&KERNEL_TIMES_LATCH)
+}
+
+/// The process-wide latch backing [`kernel_times_enabled`].
+static KERNEL_TIMES_LATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Read `GRIM_KERNEL_TIMES` through `latch`, initialising it on first use.
+///
+/// Split out so a unit test can exercise the latch semantics on a private
+/// `OnceLock` without depending on (or disturbing) the process-wide one.
+#[inline]
+fn latched_kernel_times(latch: &std::sync::OnceLock<bool>) -> bool {
+    *latch.get_or_init(|| std::env::var_os("GRIM_KERNEL_TIMES").is_some())
+}
+
 impl RocmDevice {
     /// H2: GPU tree reduction for sum.
     /// Returns the scalar sum of all elements in `x_storage` without whole-buffer D2H copying.
@@ -676,8 +721,7 @@ impl RocmDevice {
         }
         // DIAGNOSTIC (GRIM_KERNEL_TIMES=1): non-serializing per-entry event
         // timing (D1). Skipped during graph capture (`is_capturing()`).
-        let timed_on_stream =
-            !self.is_capturing() && std::env::var_os("GRIM_KERNEL_TIMES").is_some();
+        let timed_on_stream = !self.is_capturing() && kernel_times_enabled();
         let (tev0, tev1) = if timed_on_stream {
             let (a, b) = acquire_kernel_time_pair(self.ordinal as usize);
             unsafe {
@@ -942,18 +986,26 @@ impl RocmDevice {
     /// Store empirically discovered winning tile configuration into the autotuner cache.
     /// `winner_ms` is the measured GPU time of the winning candidate; persisted as `cycles_per_invocation` (ns-scale u64).
     pub(crate) fn intern_str(&self, s: &str) -> &'static str {
-        if let Ok(mut set) = self.str_interner.lock() {
+        // Repeat names (every launch rebuilds its key from one) hit the
+        // lock-free memo; only the first sighting takes the interner mutex.
+        if let Some(name) = memo_lookup(s) {
+            return name;
+        }
+        let interned = if let Ok(mut set) = self.str_interner.lock() {
             if let Some(existing) = set.get(s) {
-                return existing;
+                *existing
+            } else {
+                let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+                set.insert(leaked);
+                leaked
             }
-            let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
-            set.insert(leaked);
-            leaked
         } else {
             // Poisoned interner: fall back to a one-shot leak (correctness
             // over boundedness).
             Box::leak(s.to_string().into_boxed_str())
-        }
+        };
+        memo_insert(s, interned);
+        interned
     }
 
     pub fn store_tune_cache(
@@ -1347,8 +1399,7 @@ impl RocmDevice {
                 }
                 // DIAGNOSTIC (GRIM_KERNEL_TIMES=1): non-serializing per-entry
                 // event timing (D1). Skipped during graph capture.
-                let timed =
-                    !self.is_capturing() && std::env::var_os("GRIM_KERNEL_TIMES").is_some();
+                let timed = !self.is_capturing() && kernel_times_enabled();
                 let (ev0, ev1) = if timed {
                     let (a, b) = acquire_kernel_time_pair(self.ordinal as usize);
                     unsafe {
@@ -1601,6 +1652,135 @@ impl RocmDevice {
         self.launch_counter.fetch_add(1, Ordering::Relaxed);
         record_kernel_route(entry);
         Ok(stream)
+    }
+}
+
+// ----- lock-free memo for interned entry names ------------------------------
+//
+// `intern_str` guards `str_interner` with a `Mutex`, and the launch path calls
+// it once per launch just to rebuild the resolved-kernel key `(interned entry,
+// grid.x, grid.y, solution_index)` -- plus twice per autotune-key construction.
+// An entry name is immutable once constructed, so the first dispatch interns it
+// and publishes the `&'static str` here; every later launch reads it back with
+// one acquire load and a short string compare, no lock. The mutex-backed
+// interner stays as the fallback for misses (and for a full table), so
+// correctness never depends on the memo.
+
+const ENTRY_MEMO_SLOTS: usize = 512; // power of two, open-addressed
+
+struct InternedName {
+    name: &'static str,
+}
+
+static ENTRY_MEMO: [std::sync::atomic::AtomicPtr<InternedName>; ENTRY_MEMO_SLOTS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; ENTRY_MEMO_SLOTS];
+
+#[inline]
+fn memo_slot(hash: usize, probe: usize) -> usize {
+    hash.wrapping_add(probe) & (ENTRY_MEMO_SLOTS - 1)
+}
+
+/// Look up an already-interned name. `None` means "not memoized (yet)" and the
+/// caller must fall back to the interner.
+#[inline]
+fn memo_lookup(s: &str) -> Option<&'static str> {
+    let hash = seahash::hash(s.as_bytes()) as usize;
+    for probe in 0..ENTRY_MEMO_SLOTS {
+        let slot = ENTRY_MEMO[memo_slot(hash, probe)].load(Ordering::Acquire);
+        if slot.is_null() {
+            return None;
+        }
+        // SAFETY: slots only ever hold leaked `InternedName`s (never freed),
+        // published with `Release` after full initialisation, so the `Acquire`
+        // load above sees an immutable, fully-initialised value.
+        let name = unsafe { (*slot).name };
+        if name == s {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Publish `interned` under `s`. `interned` is the interned form of `s` and
+/// must compare equal to it -- the memo identifies names by content, so a
+/// handle with different content would never be found. Best effort: a full
+/// table or a lost race just leaves the entry unmemoized -- correct, only
+/// slower.
+fn memo_insert(s: &str, interned: &'static str) {
+    let hash = seahash::hash(s.as_bytes()) as usize;
+    for probe in 0..ENTRY_MEMO_SLOTS {
+        let atom = &ENTRY_MEMO[memo_slot(hash, probe)];
+        let slot = atom.load(Ordering::Acquire);
+        if !slot.is_null() {
+            // SAFETY: as in `memo_lookup`.
+            if unsafe { (*slot).name } == s {
+                return;
+            }
+            continue;
+        }
+        let fresh = Box::into_raw(Box::new(InternedName { name: interned }));
+        match atom.compare_exchange(
+            std::ptr::null_mut(),
+            fresh,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(_) => {
+                // Another thread filled this slot first; ours is unused.
+                // SAFETY: `fresh` was just boxed here and never shared.
+                unsafe { drop(Box::from_raw(fresh)) };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod entry_memo_tests {
+    use super::*;
+
+    /// One handle per name: the first insert wins and later lookups return it,
+    /// while different content (including a prefix of an existing name) misses.
+    #[test]
+    fn entry_memo_returns_one_handle_per_name() {
+        let raw = "memo_test::grim_add";
+        assert_eq!(memo_lookup(raw), None, "fresh name misses");
+        let first: &'static str = Box::leak(raw.to_string().into_boxed_str());
+        memo_insert(raw, first);
+        assert_eq!(memo_lookup(raw), Some(first));
+        // A second interning of the same content must not replace the handle.
+        let second: &'static str = Box::leak(raw.to_string().into_boxed_str());
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        memo_insert(raw, second);
+        assert_eq!(memo_lookup(raw), Some(first));
+        assert_eq!(memo_lookup("memo_test::grim_add2"), None);
+        assert_eq!(memo_lookup("memo_test::grim_ad"), None);
+    }
+
+    /// Concurrent first-sightings must all agree on one handle and every later
+    /// lookup must hit.
+    #[test]
+    fn entry_memo_is_thread_safe() {
+        const NAMES: usize = 32;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for i in 0..NAMES {
+                        let raw = format!("memo_thread::{i}");
+                        let hit = memo_lookup(&raw).unwrap_or_else(|| {
+                            let leaked: &'static str = Box::leak(raw.clone().into_boxed_str());
+                            memo_insert(&raw, leaked);
+                            memo_lookup(&raw).expect("inserted name is visible")
+                        });
+                        assert_eq!(hit, raw);
+                    }
+                });
+            }
+        });
+        for i in 0..NAMES {
+            let raw = format!("memo_thread::{i}");
+            assert_eq!(memo_lookup(&raw), Some(raw.as_str()));
+        }
     }
 }
 
@@ -2070,6 +2250,51 @@ mod kernel_time_tests {
         assert_eq!(acc.get("__dev0_total__"), Some(&(257, 257 * 10)));
     }
 
+    /// `GRIM_KERNEL_TIMES` is read once and latched, exactly like
+    /// `GRIM_ALLOC_TRACE`: on first use the cached value matches a direct
+    /// environment read for both set and unset, and changing the variable
+    /// afterwards does not change behaviour.
+    ///
+    /// Uses private `OnceLock`s (through `latched_kernel_times`) so it neither
+    /// depends on nor disturbs the process-wide latch.
+    #[test]
+    fn kernel_times_probe_matches_direct_read_and_latches() {
+        // --- set ---
+        temp_env::with_var("GRIM_KERNEL_TIMES", Some("1"), || {
+            let latch = std::sync::OnceLock::new();
+            assert_eq!(
+                latched_kernel_times(&latch),
+                std::env::var_os("GRIM_KERNEL_TIMES").is_some(),
+                "set: cached value must match a direct read"
+            );
+            assert!(latched_kernel_times(&latch));
+            // A change after the first read must not change behaviour.
+            unsafe { std::env::remove_var("GRIM_KERNEL_TIMES") };
+            assert!(
+                latched_kernel_times(&latch),
+                "latched on: removing the variable later must not disable timing"
+            );
+            assert!(std::env::var_os("GRIM_KERNEL_TIMES").is_none());
+        });
+        // --- unset ---
+        temp_env::with_var_unset("GRIM_KERNEL_TIMES", || {
+            let latch = std::sync::OnceLock::new();
+            assert_eq!(
+                latched_kernel_times(&latch),
+                std::env::var_os("GRIM_KERNEL_TIMES").is_some(),
+                "unset: cached value must match a direct read"
+            );
+            assert!(!latched_kernel_times(&latch));
+            // Any value counts as set (the old `var_os(..).is_some()` semantics),
+            // but the latch keeps the first read.
+            unsafe { std::env::set_var("GRIM_KERNEL_TIMES", "0") };
+            assert!(
+                !latched_kernel_times(&latch),
+                "latched off: setting the variable later must not enable timing"
+            );
+        });
+    }
+
     #[test]
     fn d1_pool_growth_and_oldest_half_drain_on_exhaustion() {
         let mut state = KernelTimeEventState::new(4, 8);
@@ -2126,8 +2351,11 @@ mod kernel_time_tests {
         }
         dev.synchronize();
 
-        // Enable dynamic GRIM_KERNEL_TIMES=1.
-        unsafe { std::env::set_var("GRIM_KERNEL_TIMES", "1") };
+        // Enable the GRIM_KERNEL_TIMES diagnostic. The real probe is latched
+        // process-wide by the warm-up launches above, so the test forces the
+        // value through the test-only override instead of mutating the
+        // environment (which a change after the first read would not observe).
+        KERNEL_TIMES_TEST_OVERRIDE.store(1, Ordering::Relaxed);
 
         // 1 & 2. Compare serialized (sync per launch) vs non-serializing (queued) totals.
         // Run 3 interleaved rounds and take the minimum (steady-state boosted clock) of each
@@ -2235,6 +2463,150 @@ mod kernel_time_tests {
             "no kernel times should be accumulated during graph capture, got {cap_snap:?}"
         );
 
-        unsafe { std::env::remove_var("GRIM_KERNEL_TIMES") };
+        KERNEL_TIMES_TEST_OVERRIDE.store(-1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod launch_overhead_tests {
+    use super::*;
+
+    /// Output + route parity for repeated launches through the resolved-kernel
+    /// fast path (the path the interning memo serves). GPU-gated.
+    #[test]
+    fn launch_output_and_route_parity() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: GPU test gate off");
+            return;
+        }
+        use grim_tensor::CoreTensorOps;
+        let dev = RocmDevice::new(0);
+        let _lock = crate::device::util::gpu_test_lock();
+        let n = 1024usize;
+        let shape = Shape::new(vec![n]);
+        let host_a: Vec<f32> = (0..n).map(|i| (i % 17) as f32 - 8.0).collect();
+        let host_b: Vec<f32> = (0..n).map(|i| (i % 13) as f32 * 0.5).collect();
+        let a = dev
+            .from_cpu(&host_a, &shape, dtype_f32())
+            .expect("upload a");
+        let b = dev
+            .from_cpu(&host_b, &shape, dtype_f32())
+            .expect("upload b");
+
+        fn read_f32(s: &dyn BackendStorage) -> Vec<f32> {
+            let bytes = as_rocm(s)
+                .expect("rocm storage")
+                .copy_to_host()
+                .expect("read back");
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+
+        // First launches populate the resolved-kernel cache; the repeats run
+        // the fast path.
+        let (mut add_out, mut mul_out) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            let (o, _h) = dev.add(a.as_ref(), b.as_ref(), &shape).expect("add");
+            add_out = read_f32(o.as_ref());
+            let (o, _h) = dev.mul(a.as_ref(), b.as_ref(), &shape).expect("mul");
+            mul_out = read_f32(o.as_ref());
+        }
+        let want_add: Vec<f32> = host_a.iter().zip(&host_b).map(|(x, y)| x + y).collect();
+        let want_mul: Vec<f32> = host_a.iter().zip(&host_b).map(|(x, y)| x * y).collect();
+        let max_diff = |got: &[f32], want: &[f32]| {
+            got.iter()
+                .zip(want)
+                .map(|(g, w)| (g - w).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(
+            max_diff(&add_out, &want_add) < 1e-5,
+            "add output changed (max diff {})",
+            max_diff(&add_out, &want_add)
+        );
+        assert!(
+            max_diff(&mul_out, &want_mul) < 1e-5,
+            "mul output changed (max diff {})",
+            max_diff(&mul_out, &want_mul)
+        );
+        assert!(
+            rocm_kernel_route_counter("grim_add") > 0,
+            "add route counter missing"
+        );
+        assert!(
+            rocm_kernel_route_counter("grim_mul") > 0,
+            "mul route counter missing"
+        );
+        eprintln!("[parity] routes={:?}", kernel_route_snapshot());
+    }
+
+    /// Host-side launch-overhead microbenchmark (GPU-gated, `#[ignore]`d).
+    ///
+    /// Reports the best-of-rounds wall time to enqueue `BATCH` launches of one
+    /// tiny elementwise kernel (no per-launch sync) and the isolated cost of
+    /// one `intern_str` call, which the launch path performs once per launch.
+    /// Run with:
+    /// `GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --lib launch_overhead_microbench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn launch_overhead_microbench() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: GPU test gate off");
+            return;
+        }
+        use grim_tensor::CoreTensorOps;
+        let dev = RocmDevice::new(0);
+        let _lock = crate::device::util::gpu_test_lock();
+        let n = 1024usize;
+        let shape = Shape::new(vec![n]);
+        let a = dev
+            .from_cpu(&vec![1.0f32; n], &shape, dtype_f32())
+            .expect("upload a");
+        let b = dev
+            .from_cpu(&vec![2.0f32; n], &shape, dtype_f32())
+            .expect("upload b");
+        // Warm up the JIT, module cache and resolved-kernel cache.
+        for _ in 0..300 {
+            let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("warmup add");
+        }
+        dev.synchronize();
+
+        const BATCH: usize = 2000;
+        const ROUNDS: usize = 15;
+        let mut best_enqueue = u128::MAX;
+        let mut best_total = u128::MAX;
+        for _ in 0..ROUNDS {
+            let t0 = std::time::Instant::now();
+            for _ in 0..BATCH {
+                let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("bench add");
+            }
+            let enqueue = t0.elapsed().as_nanos();
+            let t1 = std::time::Instant::now();
+            dev.synchronize();
+            let total = enqueue + t1.elapsed().as_nanos();
+            best_enqueue = best_enqueue.min(enqueue);
+            best_total = best_total.min(total);
+        }
+
+        // Interner cost in isolation: the per-launch cost this plan removes.
+        const INTERN_ITERS: usize = 200_000;
+        const INTERN_ROUNDS: usize = 7;
+        let mut best_intern = u128::MAX;
+        for _ in 0..INTERN_ROUNDS {
+            let t0 = std::time::Instant::now();
+            for _ in 0..INTERN_ITERS {
+                std::hint::black_box(dev.intern_str(std::hint::black_box("grim_add")));
+            }
+            best_intern = best_intern.min(t0.elapsed().as_nanos());
+        }
+
+        eprintln!(
+            "[launch-bench] enqueue={:.1} ns/launch total(with sync)={:.1} ns/launch intern={:.1} ns/call (best of {ROUNDS}/{INTERN_ROUNDS})",
+            best_enqueue as f64 / BATCH as f64,
+            best_total as f64 / BATCH as f64,
+            best_intern as f64 / INTERN_ITERS as f64,
+        );
     }
 }

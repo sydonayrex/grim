@@ -11,8 +11,8 @@ use grim_tensor::error::{Error, Result};
 
 use crate::{
     HipErrorT, RocmDevice, hipGraphCreate, hipGraphDestroy, hipGraphExecDestroy,
-    hipGraphInstantiate, hipGraphLaunch, hipStreamBeginCapture, hipStreamCreate, hipStreamDestroy,
-    hipStreamEndCapture, hipStreamSynchronize, hipSuccess,
+    hipGraphExecKernelNodeSetParams, hipGraphInstantiate, hipGraphLaunch, hipStreamBeginCapture,
+    hipStreamCreate, hipStreamDestroy, hipStreamEndCapture, hipStreamSynchronize, hipSuccess,
 };
 
 /// Key for the cached graph: every captured kernel sequence is keyed by the runtime shape of the decoder.
@@ -36,20 +36,92 @@ pub struct DecodeGraphKey {
     pub out_ptr: usize,
 }
 
+impl DecodeGraphKey {
+    /// Whether two keys describe the same captured topology: every shape and
+    /// dispatch field agrees, so only the device buffers differ.
+    fn same_topology(&self, other: &Self) -> bool {
+        self.batch == other.batch
+            && self.seq_len == other.seq_len
+            && self.kv_seq_len == other.kv_seq_len
+            && self.head_dim == other.head_dim
+            && self.num_heads == other.num_heads
+            && self.num_kv_heads == other.num_kv_heads
+            && self.fused_dequant == other.fused_dequant
+    }
+
+    /// Whether any of the buffer addresses baked into the graph differs.
+    fn pointers_differ(&self, other: &Self) -> bool {
+        self.a_ptr != other.a_ptr || self.b_ptr != other.b_ptr || self.out_ptr != other.out_ptr
+    }
+}
+
+/// Capture-affecting configuration that is not part of the numeric shape.
+///
+/// A HIP graph bakes in the node set it recorded. Whether the step applied
+/// LoRA deltas (adapter segments, dispatched batched-LoRA accumulates) and
+/// whether it ran MTP/nextn heads both change that node set even when every
+/// [`DecodeGraphKey`] shape field agrees, so they partition the cache: two
+/// steps that disagree on either flag must never share an executable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CaptureFlags {
+    /// A LoRA path was active while the step was recorded.
+    pub lora: bool,
+    /// The step included MTP/nextn draft or verify heads.
+    pub mtp: bool,
+}
+
+impl CaptureFlags {
+    /// Plain decode step: no adapter, no MTP heads.
+    pub const NONE: Self = Self {
+        lora: false,
+        mtp: false,
+    };
+}
+
+/// Effective cache identity: the runtime shape/buffer key plus the capture
+/// flags that change the recorded node set.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+struct GraphCacheKey {
+    decode: DecodeGraphKey,
+    flags: CaptureFlags,
+}
+
+impl GraphCacheKey {
+    fn new(decode: DecodeGraphKey, flags: CaptureFlags) -> Self {
+        Self { decode, flags }
+    }
+}
+
 /// A captured HIP graph plus its instantiated executable.
 /// Both handles are reclaimed on `Drop` so the device teardown never leaks graph resources even.
 #[derive(Debug)]
 pub struct DecodeGraph {
     graph: *mut c_void,
     exec: *mut c_void,
+    /// Estimated device bytes this cached executable pins. Charged against
+    /// the manager's byte budget so a handful of large graphs evict before
+    /// dozens of small ones.
+    size_bytes: usize,
 }
 
 impl DecodeGraph {
+    fn from_handles(graph: *mut c_void, exec: *mut c_void, size_bytes: usize) -> Self {
+        Self {
+            graph,
+            exec,
+            size_bytes,
+        }
+    }
+
     pub fn exec_handle(&self) -> *mut c_void {
         self.exec
     }
     pub fn graph_handle(&self) -> *mut c_void {
         self.graph
+    }
+    /// Estimated device footprint charged to the graph cache budget.
+    pub fn size_bytes(&self) -> usize {
+        self.size_bytes
     }
 }
 
@@ -75,13 +147,210 @@ pub type CaptureFn = Box<dyn FnOnce(*mut c_void) -> Result<()> + Send>;
 
 #[derive(Debug, Default)]
 struct GraphCacheState {
-    cache: HashMap<DecodeGraphKey, Arc<DecodeGraph>>,
-    lru: Vec<DecodeGraphKey>,
+    cache: HashMap<GraphCacheKey, Arc<DecodeGraph>>,
+    lru: Vec<GraphCacheKey>,
+    /// Sum of the cached executables' estimated footprints. Aliased keys
+    /// (pointer retargets) are charged per entry, which over-counts rather
+    /// than under-counts - the budget stays an upper bound.
+    bytes: usize,
     /// who-dat.md P3-12: hit/miss counters so allocator thrash (a transient
     /// buffer moving to a new address between steps) shows up as a falling
     /// hit ratio instead of silently re-capturing graphs.
     hits: u64,
     misses: u64,
+    /// Misses served by patching an existing executable's kernel arguments
+    /// instead of re-capturing it.
+    pointer_updates: u64,
+    /// `hipGraphInstantiate` calls that produced a cached executable.
+    instantiations: u64,
+}
+
+impl GraphCacheState {
+    /// Most-recently-used key matching `wanted` on topology and flags whose
+    /// executable is not aliased by another cache key.
+    fn retarget_source(&self, wanted: &GraphCacheKey) -> Option<(GraphCacheKey, Arc<DecodeGraph>)> {
+        for old in self.lru.iter().rev() {
+            if old.flags != wanted.flags
+                || !old.decode.same_topology(&wanted.decode)
+                || !old.decode.pointers_differ(&wanted.decode)
+            {
+                continue;
+            }
+            let Some(graph) = self.cache.get(old) else {
+                continue;
+            };
+            // An executable held by another key (or by a caller) can be
+            // stranded by a half-applied patch. Only retarget a sole owner.
+            if Arc::strong_count(graph) != 1 {
+                continue;
+            }
+            return Some((*old, graph.clone()));
+        }
+        None
+    }
+}
+
+/// Counters for the decode-graph cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub pointer_updates: u64,
+    pub instantiations: u64,
+    pub cached_entries: usize,
+    pub cached_bytes: usize,
+}
+
+fn touch_lru(state: &mut GraphCacheState, key: GraphCacheKey) {
+    if let Some(pos) = state.lru.iter().position(|k| k == &key) {
+        state.lru.remove(pos);
+    }
+    state.lru.push(key);
+}
+
+fn remove_entry(state: &mut GraphCacheState, key: GraphCacheKey) {
+    if let Some(g) = state.cache.remove(&key) {
+        state.bytes = state.bytes.saturating_sub(g.size_bytes);
+    }
+    if let Some(pos) = state.lru.iter().position(|k| k == &key) {
+        state.lru.remove(pos);
+    }
+}
+
+/// Insert `graph` under `key`, evicting least-recently-used entries until both
+/// the entry cap and the byte budget admit it. The incoming entry is always
+/// kept (an executable larger than the whole budget still gets to run), so the
+/// budget is a soft cap for a single oversized graph and a hard cap otherwise.
+fn insert_entry(
+    state: &mut GraphCacheState,
+    key: GraphCacheKey,
+    graph: Arc<DecodeGraph>,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    remove_entry(state, key);
+    let incoming = graph.size_bytes;
+    while !state.lru.is_empty()
+        && (state.cache.len() >= max_entries
+            || state.bytes.saturating_add(incoming) > max_bytes)
+    {
+        let stale = state.lru.remove(0);
+        if let Some(g) = state.cache.remove(&stale) {
+            state.bytes = state.bytes.saturating_sub(g.size_bytes);
+        }
+    }
+    state.bytes = state.bytes.saturating_add(incoming);
+    state.cache.insert(key, graph);
+    state.lru.push(key);
+}
+
+/// Conservative estimate of the device memory a cached executable stands for:
+/// graph metadata plus the per-step working set the captured shape implies.
+/// The executable owns only node metadata, but the recorded kernels address
+/// the step's activation set, so charging both keeps the budget an upper
+/// bound - a tight budget evicts early instead of OOMing.
+fn estimated_exec_bytes(key: &DecodeGraphKey) -> usize {
+    const GRAPH_METADATA_BYTES: usize = 64 * 1024;
+    let hidden = key
+        .num_heads
+        .saturating_add(key.num_kv_heads.saturating_mul(2)) as usize
+        * key.head_dim as usize;
+    let step_elems = (key.batch as usize)
+        .saturating_mul(key.seq_len.max(1) as usize)
+        .saturating_mul(hidden.max(1));
+    GRAPH_METADATA_BYTES.saturating_add(step_elems.saturating_mul(4))
+}
+
+/// Upper bound on kernel arguments inspected per node. HIP publishes no
+/// argument count, so the walk is capped: a graph with more arguments simply
+/// fails the coverage check and takes the capture path.
+const MAX_KERNEL_ARGS: usize = 32;
+
+/// Values of a kernel node's arguments, best effort.
+///
+/// `kernelParams` is an array of pointers to argument values with no count
+/// attached. Only arguments whose low 32 bits match one of `probes` are read
+/// as full 8-byte values (a real pointer argument); everything else is
+/// recorded as a sentinel that can never match a pointer, so a 4-byte scalar
+/// argument is never read past its width.
+unsafe fn kernel_arg_values(
+    params: &grim_hip_sys::hipKernelNodeParams,
+    probes: &[usize],
+) -> Vec<usize> {
+    const NOT_A_POINTER: usize = usize::MAX;
+    let mut values = Vec::new();
+    if params.kernelParams.is_null() {
+        return values;
+    }
+    for i in 0..MAX_KERNEL_ARGS {
+        let arg = unsafe { *params.kernelParams.add(i) };
+        if arg.is_null() {
+            break;
+        }
+        let low = unsafe { *(arg as *const u32) } as usize;
+        if probes.iter().any(|p| (*p as u32) as usize == low) {
+            values.push(unsafe { *(arg as *const usize) });
+        } else {
+            values.push(NOT_A_POINTER);
+        }
+    }
+    values
+}
+
+/// Decide which kernel-argument slots must be rewritten for a pointer-only
+/// key change. `observed` pairs a node index with its argument values (as
+/// returned by [`kernel_arg_values`]).
+///
+/// Returns `Err` when the change cannot be applied safely: a changed pointer
+/// is absent from the recorded arguments, or one slot would need two
+/// different values (aliased pointers that diverge).
+fn plan_pointer_patches(
+    observed: &[(usize, Vec<usize>)],
+    old: &DecodeGraphKey,
+    new: &DecodeGraphKey,
+) -> std::result::Result<Vec<(usize, usize, usize)>, &'static str> {
+    let need_a = old.a_ptr != new.a_ptr;
+    let need_b = old.b_ptr != new.b_ptr;
+    let need_out = old.out_ptr != new.out_ptr;
+    if !(need_a || need_b || need_out) {
+        return Err("pointers identical");
+    }
+    let (mut found_a, mut found_b, mut found_out) = (false, false, false);
+    let mut plan = Vec::new();
+    for (node, values) in observed {
+        for (arg, &value) in values.iter().enumerate() {
+            let mut replacement: Option<usize> = None;
+            let mut stage = |needed: bool,
+                             old_ptr: usize,
+                             new_ptr: usize,
+                             found: &mut bool|
+             -> std::result::Result<(), &'static str> {
+                if !needed || value != old_ptr {
+                    return Ok(());
+                }
+                *found = true;
+                match replacement {
+                    Some(existing) if existing != new_ptr => {
+                        Err("one argument would need two pointer values")
+                    }
+                    _ => {
+                        replacement = Some(new_ptr);
+                        Ok(())
+                    }
+                }
+            };
+            stage(need_a, old.a_ptr, new.a_ptr, &mut found_a)?;
+            stage(need_b, old.b_ptr, new.b_ptr, &mut found_b)?;
+            stage(need_out, old.out_ptr, new.out_ptr, &mut found_out)?;
+            if let Some(value) = replacement {
+                plan.push((*node, arg, value));
+            }
+        }
+    }
+    if (need_a && !found_a) || (need_b && !found_b) || (need_out && !found_out) {
+        return Err("changed pointer not present in kernel arguments");
+    }
+    Ok(plan)
 }
 
 /// who-dat.md P3-10: decode-graph failure was previously permanent — one
@@ -179,21 +448,38 @@ pub struct GraphCaptureManager {
     /// Cache capacity — bounded by `(shape_cardinality)` in practice
     /// but exposed so callers can tune without surgery.
     pub max_entries: usize,
+    /// Byte budget for cached executables. Entry count alone lets a batch of
+    /// large-batch graphs pin unbounded VRAM; the budget evicts by estimated
+    /// footprint so one big graph displaces several small ones.
+    pub max_bytes: usize,
 }
 
+/// Default byte budget for one manager's cached executables (64 MiB).
+pub const DEFAULT_GRAPH_BYTES: usize = 64 * 1024 * 1024;
+
 impl GraphCaptureManager {
-    /// Bind the manager to a device with default capacity (64).
+    /// Bind the manager to a device with default capacity (64 entries).
     pub fn for_device(dev: &RocmDevice) -> Self {
         Self::for_device_with_capacity(dev, 64)
     }
 
     /// Bind the manager to a device with explicit capacity.
     pub(crate) fn for_device_with_capacity(dev: &RocmDevice, max_entries: usize) -> Self {
+        Self::for_device_with_limits(dev, max_entries, DEFAULT_GRAPH_BYTES)
+    }
+
+    /// Bind the manager to a device with explicit entry and byte capacity.
+    pub(crate) fn for_device_with_limits(
+        dev: &RocmDevice,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Self {
         Self {
             capture_stream: Mutex::new(None),
             state: Mutex::new(GraphCacheState::default()),
             ordinal: dev.ordinal as i32,
             max_entries,
+            max_bytes,
         }
     }
 
@@ -204,6 +490,12 @@ impl GraphCaptureManager {
     /// constructor can only observe the context as it happens to be, which is
     /// the very thing that drifts.
     pub fn with_capacity(max_entries: usize) -> Self {
+        Self::with_limits(max_entries, DEFAULT_GRAPH_BYTES)
+    }
+
+    /// Create a manager with explicit entry and byte capacity, bound to
+    /// whichever device the calling thread is on right now.
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         let mut ordinal: i32 = 0;
         // SAFETY: hipGetDevice only writes the out-pointer.
         unsafe {
@@ -214,6 +506,7 @@ impl GraphCaptureManager {
             state: Mutex::new(GraphCacheState::default()),
             ordinal,
             max_entries,
+            max_bytes,
         }
     }
 
@@ -259,18 +552,101 @@ impl GraphCaptureManager {
     where
         F: FnOnce(*mut c_void) -> Result<()> + Send,
     {
+        self.get_or_capture_with_flags(key, CaptureFlags::NONE, capture)
+    }
+
+    /// [`Self::get_or_capture`] with the capture-affecting flags folded into
+    /// the cache key: an executable recorded with LoRA/MTP nodes is never
+    /// handed to a step that would record without them, or the reverse.
+    pub fn get_or_capture_with_flags<F>(
+        &self,
+        key: DecodeGraphKey,
+        flags: CaptureFlags,
+        capture: F,
+    ) -> Result<Arc<DecodeGraph>>
+    where
+        F: FnOnce(*mut c_void) -> Result<()> + Send,
+    {
+        self.get_or_capture_inner(key, flags, None, capture)
+    }
+
+    /// [`Self::get_or_capture_with_flags`] with an explicit footprint (bytes)
+    /// for the cached executable, for callers that know the VRAM a graph
+    /// pins better than the shape-derived estimate does.
+    pub fn get_or_capture_sized<F>(
+        &self,
+        key: DecodeGraphKey,
+        flags: CaptureFlags,
+        size_bytes: usize,
+        capture: F,
+    ) -> Result<Arc<DecodeGraph>>
+    where
+        F: FnOnce(*mut c_void) -> Result<()> + Send,
+    {
+        self.get_or_capture_inner(key, flags, Some(size_bytes), capture)
+    }
+
+    fn get_or_capture_inner<F>(
+        &self,
+        key: DecodeGraphKey,
+        flags: CaptureFlags,
+        size_override: Option<usize>,
+        capture: F,
+    ) -> Result<Arc<DecodeGraph>>
+    where
+        F: FnOnce(*mut c_void) -> Result<()> + Send,
+    {
+        let cache_key = GraphCacheKey::new(key, flags);
+
         // Fast path: cache hit.
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(g) = state.cache.get(&key).cloned() {
-                // Track LRU.
-                if let Some(pos) = state.lru.iter().position(|k| k == &key) {
-                    state.lru.remove(pos);
-                }
-                state.lru.push(key);
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| Error::Backend("graph cache mutex poisoned".into()))?;
+            if let Some(g) = state.cache.get(&cache_key).cloned() {
+                touch_lru(&mut state, cache_key);
                 state.hits = state.hits.saturating_add(1);
                 return Ok(g);
             }
             state.misses = state.misses.saturating_add(1);
+        }
+
+        // Pointer-only retarget: same topology and flags, different device
+        // buffers. Patch the executable's kernel arguments instead of
+        // re-capturing and re-instantiating.
+        let retarget = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.retarget_source(&cache_key));
+        if let Some((old_key, old_graph)) = retarget {
+            match self.retarget_pointers(&old_graph, &old_key.decode, &key) {
+                Ok(true) => {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| Error::Backend("graph cache mutex poisoned".into()))?;
+                    state.pointer_updates = state.pointer_updates.saturating_add(1);
+                    insert_entry(
+                        &mut state,
+                        cache_key,
+                        old_graph.clone(),
+                        self.max_entries,
+                        self.max_bytes,
+                    );
+                    return Ok(old_graph);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    // The executable was (possibly) half-patched; it must not
+                    // be replayed under any key again. Retire it and capture.
+                    if let Ok(mut state) = self.state.lock() {
+                        remove_entry(&mut state, old_key);
+                    }
+                    eprintln!("[grim] graph-capture: pointer retarget failed ({e}); recapturing");
+                }
+            }
         }
 
         // Slow path: capture. Snapshot the closure before locking so we
@@ -356,25 +732,25 @@ impl GraphCaptureManager {
         // DecodeGraph holds raw HIP graph handles; access is serialized by the cache mutex,
         // so the Arc is deliberately shared despite the non-Send handle types.
         #[allow(clippy::arc_with_non_send_sync)]
-        let g = Arc::new(DecodeGraph { graph, exec });
+        let g = Arc::new(DecodeGraph::from_handles(
+            graph,
+            exec,
+            size_override.unwrap_or_else(|| estimated_exec_bytes(&key)),
+        ));
 
-        // Insert + LRU bookkeeping + optional eviction.
+        // Insert + LRU bookkeeping + budgeted eviction.
         let mut state = self
             .state
             .lock()
             .map_err(|_| Error::Backend("graph cache mutex poisoned".into()))?;
-        if state.cache.len() >= self.max_entries {
-            // Evict the least recently used entry.
-            if !state.lru.is_empty() {
-                let stale = state.lru.remove(0);
-                state.cache.remove(&stale);
-            }
-        }
-        if let Some(pos) = state.lru.iter().position(|k| k == &key) {
-            state.lru.remove(pos);
-        }
-        state.lru.push(key);
-        state.cache.insert(key, g.clone());
+        insert_entry(
+            &mut state,
+            cache_key,
+            g.clone(),
+            self.max_entries,
+            self.max_bytes,
+        );
+        state.instantiations = state.instantiations.saturating_add(1);
         let (hits, misses) = (state.hits, state.misses);
         drop(state);
         // who-dat.md P3-12: one line per capture showing the running hit
@@ -390,6 +766,82 @@ impl GraphCaptureManager {
         Ok(g)
     }
 
+    /// Rewrite an executable's kernel arguments from `old`'s device pointers
+    /// to `new`'s, in place.
+    ///
+    /// Returns `Ok(false)` when the recorded arguments do not expose every
+    /// changed pointer (the caller captures instead). `Err` means the
+    /// executable may have been partially patched and must be retired.
+    fn retarget_pointers(
+        &self,
+        graph: &DecodeGraph,
+        old: &DecodeGraphKey,
+        new: &DecodeGraphKey,
+    ) -> Result<bool> {
+        if graph.graph.is_null() || graph.exec.is_null() {
+            return Ok(false);
+        }
+        // Zero means "no address supplied" - nothing to match against.
+        if [old.a_ptr, old.b_ptr, old.out_ptr, new.a_ptr, new.b_ptr, new.out_ptr].contains(&0) {
+            return Ok(false);
+        }
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal);
+        // SAFETY: the handles belong to this manager's device and are kept
+        // alive by the caller's Arc for the duration of the patch.
+        unsafe {
+            let nodes = crate::hipGraphGetKernelNodes(graph.graph);
+            if nodes.is_empty() {
+                return Ok(false);
+            }
+            let probes = [old.a_ptr, old.b_ptr, old.out_ptr];
+            // Pass 1: observe, decide. Nothing is written until every changed
+            // pointer is known to be reachable in the recorded arguments.
+            let mut observed: Vec<(usize, Vec<usize>)> = Vec::with_capacity(nodes.len());
+            for (idx, (node, _func)) in nodes.iter().enumerate() {
+                let mut params: grim_hip_sys::hipKernelNodeParams = std::mem::zeroed();
+                if grim_hip_sys::hipGraphKernelNodeGetParams(
+                    *node as *mut grim_hip_sys::hipGraphNode,
+                    &mut params,
+                ) as u32
+                    != 0
+                {
+                    continue;
+                }
+                observed.push((idx, kernel_arg_values(&params, &probes)));
+            }
+            let plan = match plan_pointer_patches(&observed, old, new) {
+                Ok(plan) => plan,
+                Err(_) => return Ok(false),
+            };
+            // Pass 2: write the new values into the argument slots and push
+            // them into the executable node by node.
+            for (node_idx, arg_idx, value) in plan {
+                let node = nodes[node_idx].0;
+                let mut params: grim_hip_sys::hipKernelNodeParams = std::mem::zeroed();
+                if grim_hip_sys::hipGraphKernelNodeGetParams(
+                    node as *mut grim_hip_sys::hipGraphNode,
+                    &mut params,
+                ) as u32
+                    != 0
+                {
+                    return Err(Error::Backend(
+                        "pointer retarget: node params disappeared".into(),
+                    ));
+                }
+                let slot = *params.kernelParams.add(arg_idx) as *mut usize;
+                *slot = value;
+                let res: HipErrorT =
+                    hipGraphExecKernelNodeSetParams(graph.exec, node, &params as *const _ as *const c_void);
+                if res != hipSuccess {
+                    return Err(Error::Backend(format!(
+                        "hipGraphExecKernelNodeSetParams failed: {res}"
+                    )));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// who-dat.md P3-12: cumulative (hits, misses) for the graph-key cache.
     pub fn cache_stats(&self) -> (u64, u64) {
         self.state
@@ -398,11 +850,32 @@ impl GraphCaptureManager {
             .unwrap_or((0, 0))
     }
 
-    /// Check whether a graph is cached for `key` (without capturing).
-    pub fn has_graph(&self, key: DecodeGraphKey) -> bool {
+    /// Full snapshot of the cache counters and occupancy.
+    pub fn graph_cache_stats(&self) -> GraphCacheStats {
         self.state
             .lock()
-            .map(|state| state.cache.contains_key(&key))
+            .map(|s| GraphCacheStats {
+                hits: s.hits,
+                misses: s.misses,
+                pointer_updates: s.pointer_updates,
+                instantiations: s.instantiations,
+                cached_entries: s.cache.len(),
+                cached_bytes: s.bytes,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Check whether a graph is cached for `key` (without capturing).
+    pub fn has_graph(&self, key: DecodeGraphKey) -> bool {
+        self.has_graph_with_flags(key, CaptureFlags::NONE)
+    }
+
+    /// Check whether a graph is cached for `key` recorded under `flags`.
+    pub fn has_graph_with_flags(&self, key: DecodeGraphKey, flags: CaptureFlags) -> bool {
+        let cache_key = GraphCacheKey::new(key, flags);
+        self.state
+            .lock()
+            .map(|state| state.cache.contains_key(&cache_key))
             .unwrap_or(false)
     }
 
@@ -410,7 +883,7 @@ impl GraphCaptureManager {
     /// executable stays alive for the caller's whole launch. Copying `g.exec`
     /// out of a temporary lock guard left a raw handle that a concurrent LRU
     /// eviction could free mid-`hipGraphLaunch`.
-    fn cached_graph(&self, key: DecodeGraphKey) -> Result<Arc<DecodeGraph>> {
+    fn cached_graph(&self, key: GraphCacheKey) -> Result<Arc<DecodeGraph>> {
         self.state
             .lock()
             .map_err(|_| Error::Backend("graph cache mutex poisoned".into()))?
@@ -423,10 +896,15 @@ impl GraphCaptureManager {
     /// Replay the cached graph for `key`. Returns `Err` if no capture
     /// has yet been recorded for that key.
     pub fn replay(&self, key: DecodeGraphKey) -> Result<()> {
+        self.replay_with_flags(key, CaptureFlags::NONE)
+    }
+
+    /// Replay the cached graph for `key` recorded under `flags`.
+    pub fn replay_with_flags(&self, key: DecodeGraphKey, flags: CaptureFlags) -> Result<()> {
         // Keep the Arc alive across hipGraphLaunch: the raw exec handle is
         // owned by DecodeGraph, and a concurrent LRU eviction may drop the
         // last other reference while the launch is in flight.
-        let graph = self.cached_graph(key)?;
+        let graph = self.cached_graph(GraphCacheKey::new(key, flags))?;
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal);
         let stream = self.ensure_capture_stream()?;
         let launch_res: HipErrorT = unsafe { hipGraphLaunch(graph.exec, stream) };
@@ -980,22 +1458,26 @@ mod tests {
         // launch. Copying g.exec out of a temporary lock guard leaves a raw
         // handle that a concurrent LRU eviction can free mid-launch.
         let mgr = GraphCaptureManager::with_capacity(1);
-        let key = DecodeGraphKey {
-            batch: 1,
-            seq_len: 1,
-            kv_seq_len: 1,
-            head_dim: 64,
-            num_heads: 1,
-            num_kv_heads: 1,
-            fused_dequant: false,
-            a_ptr: 0,
-            b_ptr: 0,
-            out_ptr: 0,
-        };
-        let graph = Arc::new(DecodeGraph {
-            graph: std::ptr::null_mut(),
-            exec: std::ptr::null_mut(),
-        });
+        let key = GraphCacheKey::new(
+            DecodeGraphKey {
+                batch: 1,
+                seq_len: 1,
+                kv_seq_len: 1,
+                head_dim: 64,
+                num_heads: 1,
+                num_kv_heads: 1,
+                fused_dequant: false,
+                a_ptr: 0,
+                b_ptr: 0,
+                out_ptr: 0,
+            },
+            CaptureFlags::NONE,
+        );
+        let graph = Arc::new(DecodeGraph::from_handles(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        ));
         {
             let mut state = mgr.state.lock().unwrap();
             state.cache.insert(key, graph.clone());
@@ -1011,5 +1493,359 @@ mod tests {
         );
         drop(held);
         assert_eq!(Arc::strong_count(&graph), 1);
+    }
+
+    fn base_key() -> DecodeGraphKey {
+        DecodeGraphKey {
+            batch: 1,
+            seq_len: 1,
+            kv_seq_len: 128,
+            head_dim: 64,
+            num_heads: 8,
+            num_kv_heads: 8,
+            fused_dequant: false,
+            a_ptr: 0x1000,
+            b_ptr: 0x2000,
+            out_ptr: 0x3000,
+        }
+    }
+
+    #[test]
+    fn test_capture_flags_partition_graph_cache() {
+        // Mutation gate: a graph recorded with LoRA/MTP off must MISS for a
+        // request with either flag on, and a graph recorded with LoRA on must
+        // miss for a request with LoRA off. Dropping the flags from the
+        // effective key makes both directions hit and this test red.
+        let mgr = GraphCaptureManager::with_capacity(4);
+        let key = base_key();
+        let lora_on = CaptureFlags {
+            lora: true,
+            mtp: false,
+        };
+        let mtp_on = CaptureFlags {
+            lora: false,
+            mtp: true,
+        };
+
+        // "Capture" with both flags off.
+        let graph_off = fake_graph(1);
+        {
+            let mut state = mgr.state.lock().unwrap();
+            insert_entry(
+                &mut state,
+                GraphCacheKey::new(key, CaptureFlags::NONE),
+                graph_off.clone(),
+                4,
+                usize::MAX,
+            );
+        }
+        assert!(mgr.has_graph_with_flags(key, CaptureFlags::NONE));
+        assert!(
+            !mgr.has_graph_with_flags(key, lora_on),
+            "LoRA-on request must not share a LoRA-off graph"
+        );
+        assert!(
+            !mgr.has_graph_with_flags(key, mtp_on),
+            "MTP-on request must not share an MTP-off graph"
+        );
+
+        // Reverse direction: record with LoRA on under the same shape key.
+        let graph_on = fake_graph(2);
+        {
+            let mut state = mgr.state.lock().unwrap();
+            insert_entry(
+                &mut state,
+                GraphCacheKey::new(key, lora_on),
+                graph_on.clone(),
+                4,
+                usize::MAX,
+            );
+        }
+        let found_on = mgr
+            .cached_graph(GraphCacheKey::new(key, lora_on))
+            .expect("LoRA-on graph");
+        assert!(
+            Arc::ptr_eq(&found_on, &graph_on),
+            "a LoRA-on request must get the LoRA-on graph"
+        );
+        let found_off = mgr
+            .cached_graph(GraphCacheKey::new(key, CaptureFlags::NONE))
+            .expect("LoRA-off graph");
+        assert!(
+            Arc::ptr_eq(&found_off, &graph_off),
+            "a LoRA-off request must not get the LoRA-on graph"
+        );
+    }
+
+    #[test]
+    fn test_pointer_plan_rewrites_only_changed_args() {
+        let old = base_key();
+        let new = DecodeGraphKey {
+            a_ptr: 0x1100,
+            out_ptr: 0x3300,
+            ..old
+        };
+        // One kernel: a, b, out, then a scalar sentinel.
+        let observed = vec![(0usize, vec![0x1000usize, 0x2000, 0x3000, usize::MAX])];
+        let plan = plan_pointer_patches(&observed, &old, &new).expect("plan");
+        assert_eq!(plan, vec![(0, 0, 0x1100), (0, 2, 0x3300)]);
+    }
+
+    #[test]
+    fn test_pointer_plan_rejects_missing_pointer() {
+        // Mutation gate: if coverage of every changed pointer is not enforced,
+        // this returns a plan and the caller would replay stale memory.
+        let old = base_key();
+        let new = DecodeGraphKey {
+            out_ptr: 0x3300,
+            ..old
+        };
+        let observed = vec![(0usize, vec![0x1000usize, 0x2000])];
+        assert!(
+            plan_pointer_patches(&observed, &old, &new).is_err(),
+            "a changed pointer absent from the args must force a capture"
+        );
+    }
+
+    #[test]
+    fn test_pointer_plan_rejects_ambiguous_alias() {
+        // a and b both hold the same address but diverge on the new key: one
+        // slot cannot become two values.
+        let old = DecodeGraphKey {
+            a_ptr: 0x1000,
+            b_ptr: 0x1000,
+            ..base_key()
+        };
+        let new = DecodeGraphKey {
+            a_ptr: 0x1100,
+            b_ptr: 0x1200,
+            ..old
+        };
+        let observed = vec![(0usize, vec![0x1000usize])];
+        assert!(plan_pointer_patches(&observed, &old, &new).is_err());
+    }
+
+    fn fake_graph(size_bytes: usize) -> Arc<DecodeGraph> {
+        Arc::new(DecodeGraph::from_handles(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            size_bytes,
+        ))
+    }
+
+    fn budget_key(i: u32) -> GraphCacheKey {
+        GraphCacheKey::new(
+            DecodeGraphKey {
+                batch: i,
+                ..base_key()
+            },
+            CaptureFlags::NONE,
+        )
+    }
+
+    #[test]
+    fn test_graph_cache_byte_budget_evicts_large_before_small() {
+        // Mutation gate: with only an entry cap, all five small graphs plus
+        // the large one stay cached (6 entries) and the byte assertions fail.
+        let mut state = GraphCacheState::default();
+        let (max_entries, max_bytes) = (16usize, 1000usize);
+        for i in 0..5u32 {
+            insert_entry(
+                &mut state,
+                budget_key(i),
+                fake_graph(100),
+                max_entries,
+                max_bytes,
+            );
+        }
+        assert_eq!(state.cache.len(), 5);
+        assert_eq!(state.bytes, 500);
+
+        let big = budget_key(99);
+        insert_entry(&mut state, big, fake_graph(800), max_entries, max_bytes);
+        assert!(
+            state.bytes <= max_bytes,
+            "byte budget must hold, got {}",
+            state.bytes
+        );
+        assert!(state.cache.contains_key(&big), "incoming graph is kept");
+        assert_eq!(
+            state.cache.len(),
+            3,
+            "the 800-byte graph displaced three 100-byte entries"
+        );
+        assert!(!state.cache.contains_key(&budget_key(0)));
+        assert!(state.cache.contains_key(&budget_key(4)));
+    }
+
+    #[test]
+    fn test_graph_cache_entry_cap_still_binds() {
+        let mut state = GraphCacheState::default();
+        for i in 0..5u32 {
+            insert_entry(&mut state, budget_key(i), fake_graph(1), 3, usize::MAX);
+        }
+        assert_eq!(state.cache.len(), 3);
+        assert_eq!(state.lru.len(), 3);
+        assert_eq!(state.bytes, 3);
+    }
+
+    #[test]
+    fn test_estimated_exec_bytes_grows_with_batch() {
+        let small = estimated_exec_bytes(&DecodeGraphKey {
+            batch: 1,
+            ..base_key()
+        });
+        let large = estimated_exec_bytes(&DecodeGraphKey {
+            batch: 32,
+            ..base_key()
+        });
+        assert!(large > small);
+    }
+
+    /// Real-device gate for the pointer-retarget path. Captures `out = a + b`
+    /// for one buffer triple, then asks for the same topology with a
+    /// different triple: the executable must be patched in place (capture
+    /// closure not re-run, no instantiate) and replay must produce the NEW
+    /// triple's sum. A request that differs in capture flags must capture a
+    /// separate graph instead of reusing this one.
+    #[test]
+    fn gpu_pointer_retarget_replays_new_buffers_without_instantiate() {
+        use grim_tensor::{CoreTensorOps, DType, Shape};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if !crate::device::util::gpu_test_enabled() {
+            return;
+        }
+        let _lock = crate::device::util::gpu_test_lock();
+        let Ok(dev) = RocmDevice::try_new(0) else {
+            return;
+        };
+        let shape = Shape::new(vec![8usize]);
+        let alloc = |vals: &[f32]| {
+            dev.from_cpu(vals, &shape, DType::F32)
+                .expect("device upload")
+        };
+        let a1 = alloc(&[1.0; 8]);
+        let b1 = alloc(&[2.0; 8]);
+        let o1 = alloc(&[0.0; 8]);
+        let a2 = alloc(&[3.0; 8]);
+        let b2 = alloc(&[4.0; 8]);
+        let o2 = alloc(&[0.0; 8]);
+        dev.synchronize();
+
+        fn plain(s: &dyn grim_tensor::BackendStorage) -> &crate::RocmStorage {
+            s.as_any()
+                .downcast_ref::<crate::RocmStorage>()
+                .expect("rocm storage")
+        }
+        fn key(
+            a: &crate::RocmStorage,
+            b: &crate::RocmStorage,
+            out: &crate::RocmStorage,
+        ) -> DecodeGraphKey {
+            DecodeGraphKey {
+                batch: 8,
+                seq_len: 1,
+                kv_seq_len: 1,
+                head_dim: 8,
+                num_heads: 1,
+                num_kv_heads: 1,
+                fused_dequant: false,
+                a_ptr: a.device_ptr_u64().expect("a ptr") as usize,
+                b_ptr: b.device_ptr_u64().expect("b ptr") as usize,
+                out_ptr: out.device_ptr_u64().expect("out ptr") as usize,
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn run(
+            mgr: &GraphCaptureManager,
+            dev: &RocmDevice,
+            key: DecodeGraphKey,
+            flags: CaptureFlags,
+            a: &crate::RocmStorage,
+            b: &crate::RocmStorage,
+            out: &crate::RocmStorage,
+            ran: &AtomicBool,
+        ) -> Result<Arc<DecodeGraph>> {
+            mgr.get_or_capture_with_flags(key, flags, |stream| {
+                ran.store(true, Ordering::SeqCst);
+                dev.set_capture_gate(true, Some(stream));
+                let r = dev.add_into(a, b, out);
+                dev.set_capture_gate(false, None);
+                r.map(|_| ())
+            })
+        }
+
+        let k1 = key(plain(a1.as_ref()), plain(b1.as_ref()), plain(o1.as_ref()));
+        let k2 = key(plain(a2.as_ref()), plain(b2.as_ref()), plain(o2.as_ref()));
+        let mgr = GraphCaptureManager::with_limits(8, DEFAULT_GRAPH_BYTES);
+
+        let ran1 = AtomicBool::new(false);
+        run(
+            &mgr,
+            &dev,
+            k1,
+            CaptureFlags::NONE,
+            plain(a1.as_ref()),
+            plain(b1.as_ref()),
+            plain(o1.as_ref()),
+            &ran1,
+        )
+        .expect("first capture");
+        assert!(ran1.load(Ordering::SeqCst));
+        mgr.replay(k1).expect("replay first graph");
+        dev.synchronize();
+        assert_eq!(mgr.graph_cache_stats().instantiations, 1);
+        assert_eq!(mgr.graph_cache_stats().pointer_updates, 0);
+
+        // Same topology and flags, different buffers: patch, do not recapture.
+        let ran2 = AtomicBool::new(false);
+        run(
+            &mgr,
+            &dev,
+            k2,
+            CaptureFlags::NONE,
+            plain(a2.as_ref()),
+            plain(b2.as_ref()),
+            plain(o2.as_ref()),
+            &ran2,
+        )
+        .expect("pointer retarget");
+        assert!(
+            !ran2.load(Ordering::SeqCst),
+            "pointer-only change must not re-run the capture closure"
+        );
+        let stats = mgr.graph_cache_stats();
+        assert_eq!(stats.instantiations, 1, "no instantiate on retarget");
+        assert_eq!(stats.pointer_updates, 1);
+
+        mgr.replay(k2).expect("replay retargeted graph");
+        dev.synchronize();
+        let got = o2.to_cpu_vec_f32().expect("read back");
+        for (i, v) in got.iter().enumerate() {
+            assert!((v - 7.0).abs() < 1e-5, "slot {i}: {v} != 7.0 (a2+b2)");
+        }
+
+        // Different capture flags under the same shape: a separate graph.
+        let ran3 = AtomicBool::new(false);
+        let lora = CaptureFlags {
+            lora: true,
+            mtp: false,
+        };
+        run(
+            &mgr,
+            &dev,
+            k2,
+            lora,
+            plain(a2.as_ref()),
+            plain(b2.as_ref()),
+            plain(o2.as_ref()),
+            &ran3,
+        )
+        .expect("flag-partitioned capture");
+        assert!(
+            ran3.load(Ordering::SeqCst),
+            "a flag change must capture, not reuse"
+        );
+        assert_eq!(mgr.graph_cache_stats().instantiations, 2);
     }
 }

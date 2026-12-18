@@ -76,8 +76,12 @@ impl TileConfig {
 /// gfx12 uses the native mixed-sign `V_DOT8_I32_IU4` (`sudot8`). RDNA2 has
 /// `V_DOT8_I32_I4` / `V_DOT8_U32_U4` but NOT the mixed-sign form, so grim emits
 /// the identical dot there with two `udot8` instructions plus a high-nibble
-/// correction (`grim_w4a4_dot8` in kernels/dot_gemv.rs). RDNA3 has the native
-/// instruction but stays excluded by measured throughput policy, not ISA.
+/// correction (`grim_w4a4_dot8` in kernels/dot_gemv.rs). RDNA3 rides the same
+/// `udot8` decomposition (its `V_DOT8_I32_IU4` exists but `sudot8` is gfx12-only).
+/// RDNA3 is enabled on owner request, PROVISIONALLY: it was previously excluded
+/// by a measured-throughput policy, and there is no gfx11 card in this
+/// environment to re-verify runtime correctness or speed - only the compile of
+/// the gfx1100 target has been checked.
 ///
 /// Without this gate the dispatch arm reached `grim_dot8_w4a4_gemv`, which the
 /// preprocessor stripped on unsupported targets, and the launch died at
@@ -103,9 +107,12 @@ pub const CORVID_INSTRUCTION_BINDING: &[(&str, &str)] = &[
 ];
 
 pub fn w4a4_ostquant_supported(arch: GcnArch, k: usize) -> Result<(), String> {
-    if !matches!(arch, GcnArch::RDNA2 | GcnArch::RDNA4 | GcnArch::UDNA) {
+    if !matches!(
+        arch,
+        GcnArch::RDNA2 | GcnArch::RDNA3 | GcnArch::RDNA4 | GcnArch::UDNA
+    ) {
         return Err(format!(
-            "w4a4_ostquant: needs gfx103x (v_dot8_u32_u4 decomposition) or \
+            "w4a4_ostquant: needs gfx103x/gfx11 (v_dot8 udot8 decomposition) or \
              gfx1200/gfx1201 (v_dot8_i32_iu4), got {arch:?}. \
              Use a W4A16 or int8 path on this GPU."
         ));

@@ -9992,3 +9992,70 @@ fn q6k_head_path() -> Q6kHeadPath {
         _ => Q6kHeadPath::Table,
     }
 }
+
+#[cfg(test)]
+mod whitecrow_x_tests {
+    // ── Fragment-layout oracle (host) ─────────────────────────────────────
+
+    /// Expand one 128-value group's 64 code bytes from WhiteCrowX fragment
+    /// order to logical K order: fragment f = K elements 32f..32f+31, dword
+    /// d holds K elements 8d..8d+7, LSB first (V_WMMA_I32_16X16X32_IU4 ISA
+    /// order).
+    fn expand_x_group(codes: &[u8; 64]) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        for f in 0..4 {
+            for d in 0..4 {
+                for j in 0..8 {
+                    let byte = codes[16 * f + 4 * d + j / 2];
+                    out[32 * f + 8 * d + j] = (byte >> (4 * (j % 2))) & 0xF;
+                }
+            }
+        }
+        out
+    }
+
+    /// The base WhiteCrow order the dot8 arm consumes: element e is nibble
+    /// e%2 of byte e/2.
+    fn expand_base_group(codes: &[u8; 64]) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        for (e, v) in out.iter_mut().enumerate() {
+            *v = (codes[e / 2] >> (4 * (e % 2))) & 0xF;
+        }
+        out
+    }
+
+    fn lcg_codes(seed: u64) -> [u8; 64] {
+        let mut s = seed;
+        let mut codes = [0u8; 64];
+        for b in codes.iter_mut() {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (s >> 33) as u8;
+        }
+        codes
+    }
+
+    /// Gate 1: the X fragment order expands to exactly the logical order the
+    /// base WhiteCrow dequantizer reads. This is the "layout variant, not a
+    /// new codec" claim made executable.
+    #[test]
+    fn x_fragment_order_expands_to_base_whitecrow_order() {
+        for seed in 0..16 {
+            let codes = lcg_codes(seed);
+            assert_eq!(expand_x_group(&codes), expand_base_group(&codes), "seed {seed}");
+        }
+    }
+
+    /// The oracle above is only a gate if a one-nibble packing error makes it
+    /// fail: swap the two nibbles of byte 0 and require a mismatch.
+    #[test]
+    fn x_layout_oracle_rejects_one_nibble_permutation() {
+        let mut codes = [0u8; 64];
+        codes[0] = 0x21;
+        let mut mutated = codes;
+        mutated[0] = (codes[0] >> 4) | (codes[0] << 4);
+        assert_eq!(expand_x_group(&codes), expand_base_group(&codes));
+        assert_ne!(expand_x_group(&mutated), expand_base_group(&codes));
+    }
+}
