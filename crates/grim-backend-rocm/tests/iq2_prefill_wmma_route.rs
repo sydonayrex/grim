@@ -1,9 +1,9 @@
-//! IQ prefill route bakeoff: the LDS-tiled fused GEMM (64x16 scalar tile)
+//! IQ prefill route bakeoff: the current production kernel for each format
 //! against dequant-to-F16 + F16 WMMA GEMM, the route K-quants already take.
 //!
 //! Same N/K as the other IQ benches (N=16384 K=4096) over the prefill M
-//! ladder. The F16 route rounds weights to half, so the outputs are compared
-//! by max relative difference, not bitwise; the timing is the decision.
+//! ladder. The F16 route rounds weights to half, so each cell is gated on
+//! relative L2 error (energy), not bitwise equality; the timing decides.
 //!
 //! RUN (GPU):
 //!   GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 \
@@ -40,9 +40,34 @@ fn lcg(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// (elements per block, bytes per block) of the device weight layout.
+fn block_shape(fmt: &str) -> (usize, usize) {
+    match fmt {
+        "iq2xs" => (256, 74),
+        "iq2xxs" => (256, 80),
+        "iq4nl" => (32, 18),
+        "iq4xs" => (256, 136),
+        "iq3s" => (256, 110),
+        other => panic!("unknown format {other}"),
+    }
+}
+
+/// The kernel production ran for this format before the F16 route, and
+/// whether it is an `_ldstile` instantiation (different launcher).
+fn baseline(fmt: &str) -> (&'static str, bool) {
+    match fmt {
+        "iq2xs" => ("grim_fused_dequant_gemm_iq2xs_ldstile", true),
+        "iq2xxs" => ("grim_fused_dequant_gemm_iq2xxs_ldstile", true),
+        "iq4nl" => ("grim_fused_dequant_gemm_iq4nl_v2", false),
+        "iq4xs" => ("grim_fused_dequant_gemm_iq4xs_grouped", false),
+        "iq3s" => ("grim_fused_dequant_gemm_iq3s_grouped", false),
+        other => panic!("unknown format {other}"),
+    }
+}
+
 fn bank(fmt: &str, n_cols: usize, k: usize, seed: u64) -> Vec<u8> {
-    let bb = if fmt == "iq2xs" { 74usize } else { 80usize };
-    let blocks = k / 256;
+    let (blk, bb) = block_shape(fmt);
+    let blocks = k / blk;
     let mut b = lcg(n_cols * blocks * bb, seed);
     for blkk in b.chunks_exact_mut(bb) {
         blkk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
@@ -51,7 +76,7 @@ fn bank(fmt: &str, n_cols: usize, k: usize, seed: u64) -> Vec<u8> {
 }
 
 #[test]
-fn iq2_prefill_route_bakeoff() {
+fn iq_prefill_route_bakeoff() {
     if !grim_backend_rocm::gpu_test_enabled() {
         eprintln!("[SKIP] requires GRIM_RUN_GPU_TEST=1 + GPU");
         return;
@@ -59,34 +84,36 @@ fn iq2_prefill_route_bakeoff() {
     let _lock = gpu_test_lock();
     let dev = RocmDevice::try_new(0).expect("device 0");
     let (k, n) = (4096usize, 16384usize);
-    for fmt in ["iq2xs", "iq2xxs"] {
+    for fmt in ["iq2xs", "iq2xxs", "iq4nl", "iq4xs", "iq3s"] {
         let b_st = upload(&dev, &bank(fmt, n, k, 11), ArithType::U8, Shape::new(vec![n * k]));
         let b_r = as_rocm(b_st.as_ref()).expect("rocm");
+        let (base_kernel, base_is_tile) = baseline(fmt);
         for &m in &[33usize, 64, 128, 256] {
             let a: Vec<f32> = (0..m * k).map(|i| ((i % 37) as f32 - 18.0) * 0.017).collect();
             let a_st = upload(&dev, &f32_bytes(&a), ArithType::F32, Shape::new(vec![m, k]));
             let a_r = as_rocm(a_st.as_ref()).expect("rocm");
             let out_t = upload(&dev, &vec![0u8; m * n * 4], ArithType::F32, Shape::new(vec![m * n]));
             let out_w = upload(&dev, &vec![0u8; m * n * 4], ArithType::F32, Shape::new(vec![m * n]));
-            let out_p = upload(&dev, &vec![0u8; m * n * 4], ArithType::F32, Shape::new(vec![m * n]));
             let o_t = as_rocm(out_t.as_ref()).expect("rocm");
             let o_w = as_rocm(out_w.as_ref()).expect("rocm");
-            let o_p = as_rocm(out_p.as_ref()).expect("rocm");
 
-            let tile_kernel = format!("grim_fused_dequant_gemm_{fmt}_ldstile");
-            dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(&tile_kernel, a_r, b_r, None, o_t, m, n, k)
-                .expect("tiled fused");
+            let run_base = |o| {
+                if base_is_tile {
+                    dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(base_kernel, a_r, b_r, None, o, m, n, k)
+                } else {
+                    dev.launch_fused_deq_gemm_simple_block_for_ab(base_kernel, a_r, b_r, o, m, n, k, 256)
+                }
+            };
+            run_base(o_t).expect("baseline");
             dev.launch_iq_prefill_dequant_f16_gemm_for_ab(a_r, b_r, o_w, m, n, k, fmt)
                 .expect("dequant + f16 wmma");
             dev.synchronize();
-            let tv = o_t.copy_to_host().expect("read tile");
+            let tv = o_t.copy_to_host().expect("read base");
             let wv = o_w.copy_to_host().expect("read wmma");
-            // max_rel is meaningless here: a dot product of random signed
-            // operands has near-zero outputs where any rounding blows up the
-            // ratio. Use relative L2 (energy) and max abs against the RMS.
-            let (mut num, mut den, mut max_abs, mut rms) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            // max_rel is meaningless on a cancellation-heavy dot product;
+            // relative L2 (energy) is the scale-free error measure.
+            let (mut num, mut den) = (0.0f64, 0.0f64);
             let mut finite = true;
-            let count = tv.len() / 4;
             for (x, y) in tv.chunks_exact(4).zip(wv.chunks_exact(4)) {
                 let xf = f32::from_ne_bytes([x[0], x[1], x[2], x[3]]) as f64;
                 let yf = f32::from_ne_bytes([y[0], y[1], y[2], y[3]]) as f64;
@@ -95,39 +122,32 @@ fn iq2_prefill_route_bakeoff() {
                 }
                 num += (xf - yf) * (xf - yf);
                 den += xf * xf;
-                max_abs = max_abs.max((xf - yf).abs());
-                rms += xf * xf;
             }
             let rel_l2 = (num / den.max(1e-30)).sqrt();
-            let rms = (rms / count as f64).sqrt();
 
             let mut best_t = f64::MAX;
             let mut best_w = f64::MAX;
-            let mut best_p = f64::MAX;
             for _ in 0..5 {
                 let t = std::time::Instant::now();
-                dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(&tile_kernel, a_r, b_r, None, o_t, m, n, k).expect("tiled");
+                run_base(o_t).expect("baseline");
                 dev.synchronize();
                 best_t = best_t.min(t.elapsed().as_secs_f64() * 1e6);
                 let t = std::time::Instant::now();
                 dev.launch_iq_prefill_dequant_f16_gemm_for_ab(a_r, b_r, o_w, m, n, k, fmt).expect("f16 route");
                 dev.synchronize();
                 best_w = best_w.min(t.elapsed().as_secs_f64() * 1e6);
-                let t = std::time::Instant::now();
-                if fmt == "iq2xs" {
-                    dev.launch_fused_dequant_gemm_iq2xs_stock_for_ab(a_r, b_r, o_p, m, n, k).expect("prod");
-                } else {
-                    dev.launch_fused_dequant_gemm_iq2xxs_stock_for_ab(a_r, b_r, o_p, m, n, k).expect("prod");
-                }
-                dev.synchronize();
-                best_p = best_p.min(t.elapsed().as_secs_f64() * 1e6);
             }
             let flops = 2.0 * m as f64 * n as f64 * k as f64;
             eprintln!(
-                "[iq2pref] {fmt:<6} m={m:<4} tiled={best_t:9.1} us ({:.2} TF/s)  deq+f16wmma={best_w:9.1} us ({:.2} TF/s)  prod={best_p:9.1} us  ratio={:.2} rel_l2={rel_l2:.2e} max_abs={max_abs:.2e} rms={rms:.2e} finite={finite}",
+                "[iqpref] {fmt:<6} m={m:<4} base={best_t:9.1} us ({:.2} TF/s)  deq+f16wmma={best_w:9.1} us ({:.2} TF/s)  ratio={:.2} rel_l2={rel_l2:.2e} finite={finite}",
                 flops / best_t / 1e6,
                 flops / best_w / 1e6,
                 best_t / best_w
+            );
+            assert!(finite, "{fmt} m={m}: non-finite output in the F16 route");
+            assert!(
+                rel_l2 < 1e-3,
+                "{fmt} m={m}: F16 route rel L2 {rel_l2:.2e} exceeds the F16 rounding bound"
             );
         }
     }

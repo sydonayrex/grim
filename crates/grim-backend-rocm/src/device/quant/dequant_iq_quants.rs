@@ -1072,6 +1072,19 @@ self.launch_fused_deq_gemm_simple(
                 ],
             );
         }
+        // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
+        // the K formats already take. Same env policy as that route.
+        if Self::iq_prefill_dequant_enabled()
+            && m >= Self::iq_prefill_dequant_min_m()
+            && n % 16 == 0
+            && k % 256 == 0
+            && !b.is_released()
+        {
+            self.launch_iq_prefill_dequant_rocblas_f16(a, b, out, m, n, k, "iq3s")?;
+            // The composite launches several kernels; no single handle applies.
+            // Every caller of this launcher discards the returned pointer.
+            return Ok(std::ptr::null_mut());
+        }
         // D2-2: group-hoisted kernel; scalar entry kept as the parity oracle.
         // Re-benchmarked 2026-10-31 with warmup on RDNA4 (iq_lds_codebook_ab):
         // LDS codebook is 1.21x faster at n=4096 (155 vs 188 us) and 1.16x faster
@@ -1389,6 +1402,20 @@ self.launch_fused_deq_gemm_simple(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
+        // the K formats already take. IQ4_NL uses 32-weight blocks, so the
+        // dequant block gate is k % 32 == 0. Same env policy as that route.
+        if Self::iq_prefill_dequant_enabled()
+            && m >= Self::iq_prefill_dequant_min_m()
+            && n % 16 == 0
+            && k % 32 == 0
+            && !b.is_released()
+        {
+            self.launch_iq_prefill_dequant_rocblas_f16(a, b, out, m, n, k, "iq4nl")?;
+            // The composite launches several kernels; no single handle applies.
+            // Every caller of this launcher discards the returned pointer.
+            return Ok(std::ptr::null_mut());
+        }
         // v2 (block-outer decode, codebook in LDS) is bitwise equal to the
         // original and measured 9.1-19.6x faster (m=1..256, N=16384 K=4096):
         // .100x/lanes/K1-iq4nl-gemm-v2.md.
@@ -1437,6 +1464,19 @@ self.launch_fused_deq_gemm_simple(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
+        // the K formats already take. Same env policy as that route.
+        if Self::iq_prefill_dequant_enabled()
+            && m >= Self::iq_prefill_dequant_min_m()
+            && n % 16 == 0
+            && k % 256 == 0
+            && !b.is_released()
+        {
+            self.launch_iq_prefill_dequant_rocblas_f16(a, b, out, m, n, k, "iq4xs")?;
+            // The composite launches several kernels; no single handle applies.
+            // Every caller of this launcher discards the returned pointer.
+            return Ok(std::ptr::null_mut());
+        }
         // D2-2: group-hoisted kernel; scalar entry kept as the parity oracle.
         self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq4xs_grouped",
