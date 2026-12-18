@@ -1615,6 +1615,43 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         return db * g * sign;
     }
 
+    // 4 consecutive IQ2_XS elements (in_sb % 8 is 0 or 4: one q word, one
+    // codebook entry, one sign byte). The four codebook bytes ride in one
+    // word, so the sign is applied with maya's packed sign expansion: XOR
+    // mask from the four sign bits, then the two's-complement correction
+    // `+1` per negative byte. That `+1` can carry into the next byte only
+    // when the byte is 0, and an exhaustive check over the whole codebook
+    // (512 entries x 128 sign patterns x 8 positions = 524288 values) found
+    // 0 mismatches against the scalar form - see
+    // crates/grim-quant/tests/iq2_packed_sign_equivalence.rs. Bit-identical
+    // to four dequant_iq2xs calls.
+    __device__ inline void dequant_iq2xs_x4(const unsigned char* blk, int in_sb, float* out) {
+        float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
+        const unsigned char* qs = blk + 2;
+        const unsigned char* scales = blk + 66;
+        int ib32 = in_sb / 32;
+        int l = (in_sb % 32) / 8;
+        int j0 = in_sb % 8;
+        unsigned char sc_byte = scales[ib32];
+        float db = d * (0.5f + (float)((l < 2) ? (sc_byte & 0x0F) : (sc_byte >> 4))) * 0.25f;
+        int q_off = (ib32 * 4 + l) * 2;
+        unsigned int q_val = (unsigned int)qs[q_off] | ((unsigned int)qs[q_off + 1] << 8);
+        unsigned long long gv = IQ2XS_GRID[q_val & 511];
+        unsigned int signs = KSIGNS_IQ2XS[q_val >> 9];
+        unsigned int word = (unsigned int)(gv >> (8 * j0));
+        unsigned int m = 0;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            if (signs & KMASK_IQ2XS[j0 + b]) m |= 0xFFu << (8 * b);
+        }
+        unsigned int y = (word ^ m) + (m & 0x01010101u);
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            int v = (int)((y >> (8 * b)) & 0xFFu);
+            out[b] = db * (float)((v ^ 0x80) - 0x80);
+        }
+    }
+
 // block_q2_S: 82 bytes per 256 weights.
     // Layout: d(f16,2) + qs(64) + qh(8) + scales(8) = 82.
     // qs: [32 bytes grid low bits, 32 bytes signs]
@@ -3486,6 +3523,11 @@ extern "C" __global__ void grim_dequant_expert_banks_f32(
                 // rest was wrong, and a same-scratch "manual" check certified it.
                 dequant_iq3s_x4(src + (size_t)(i / 256) * gbb, i % 256, w4);
                 dst[i] = w4[0]; dst[i+1] = w4[1]; dst[i+2] = w4[2]; dst[i+3] = w4[3];
+            } else if (gate_fmt == 4) {
+                float w4[4];
+                // IQ2_XS: packed sign expansion (see dequant_iq2xs_x4).
+                dequant_iq2xs_x4(src + (size_t)(i / 256) * gbb, i % 256, w4);
+                dst[i] = w4[0]; dst[i+1] = w4[1]; dst[i+2] = w4[2]; dst[i+3] = w4[3];
             } else {
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
@@ -3504,10 +3546,16 @@ extern "C" __global__ void grim_dequant_expert_banks_f32(
         for (int i = tid * 4; i < inter; i += blockDim.x * 4) {
             // The loop strides by 4 — write all four lanes. Writing only
             // dst[i] left 3/4 of every down row unwritten (the Q4_K bug).
+            if (down_fmt == 4) {
+                float w4[4];
+                dequant_iq2xs_x4(src + (size_t)(i / 256) * dbb, i % 256, w4);
+                dst[i] = w4[0]; dst[i+1] = w4[1]; dst[i+2] = w4[2]; dst[i+3] = w4[3];
+            } else {
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int ii = i + k;
                 dst[ii] = grim_kq_fmt_dequant(down_fmt, src + (size_t)(ii / 256) * dbb, ii % 256);
+            }
             }
         }
     }
