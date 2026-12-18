@@ -12243,7 +12243,35 @@ GRIM_W4A4_ROWS_KERNEL(grim_dot8_w4a4_gemv_rows_r8, 8)
 // group's four fragments (the WMMA accumulator is i32 and exact).
 #if defined(__gfx1200__) || defined(__gfx1201__)
 typedef int grim_wcx_v2i __attribute__((ext_vector_type(2)));
+typedef int grim_wcx_v4i __attribute__((ext_vector_type(4)));
 typedef int grim_wcx_v8i __attribute__((ext_vector_type(8)));
+
+// Load fragments 2p and 2p+1 of one 64-byte group slice in one 16-byte read
+// per lane: lanes 0-15 read bytes [32p, 32p+16), lanes 16-31 read
+// [32p+16, 32p+32) - both halves of the SAME 32-byte sector, so the
+// coalescer issues one request per column instead of one per half (the
+// baseline 8-byte form requested every sector twice). Each lane receives a
+// full fragment but only its half's 8 bytes are its operand; the missing
+// 8-byte word is swapped between the halves. `src` must be 16-byte aligned
+// at the group base: the address is 32p + 16*half, never 8 + 32p.
+__device__ __forceinline__ void grim_wcx_load_pair(
+    const unsigned char* src, int half, int p,
+    grim_wcx_v2i& f_even, grim_wcx_v2i& f_odd)
+{
+    const grim_wcx_v4i raw = *(const grim_wcx_v4i*)(src + 32 * p + 16 * half);
+    const grim_wcx_v2i lo = {raw.x, raw.y};
+    const grim_wcx_v2i hi = {raw.z, raw.w};
+    // Each half needs only one 8-byte word from its partner: the lower half
+    // wants the partner's lo, the upper half the partner's hi. Sending a
+    // half-selected word costs one shuffle per dword instead of two.
+    grim_wcx_v2i sel, xch;
+    sel.x = half ? lo.x : hi.x;
+    sel.y = half ? lo.y : hi.y;
+    xch.x = __shfl_xor(sel.x, 16);
+    xch.y = __shfl_xor(sel.y, 16);
+    f_even = half ? xch : lo;
+    f_odd = half ? hi : xch;
+}
 
 // NIN = weight tiles per wave: the activation fragments are loaded once per
 // group and reused across NIN independent 16x16 WMMA chains, so the A gather
@@ -12271,7 +12299,7 @@ __device__ __forceinline__ void grim_wcx_body(
     // one group per iteration, which keeps the 64-bit address adds (and their
     // VCC serialization) out of the inner loop.
     const unsigned char* ap =
-        (const unsigned char*)(A_codes + (long long)arow * n_groups * 16) + 8 * half;
+        (const unsigned char*)(A_codes + (long long)arow * n_groups * 16);
     const float* dap = A_scales + (long long)arow * n_groups;
     const int* sap = A_sums + (long long)arow * n_groups;
 
@@ -12281,7 +12309,7 @@ __device__ __forceinline__ void grim_wcx_body(
     #pragma unroll
     for (int t = 0; t < NIN; ++t) {
         const int bc = (col0 + t * 16 + axis < N) ? (col0 + t * 16 + axis) : (N - 1);
-        bp[t] = (const unsigned char*)(B_qweight + (long long)bc * words_per_col) + 8 * half;
+        bp[t] = (const unsigned char*)(B_qweight + (long long)bc * words_per_col);
         dbp[t] = B_scales + (long long)bc * n_groups;
         zbp[t] = B_zeros + (long long)bc * n_groups;
     }
@@ -12301,15 +12329,19 @@ __device__ __forceinline__ void grim_wcx_body(
 
         grim_wcx_v2i afrag[4];
         #pragma unroll
-        for (int f = 0; f < 4; ++f) afrag[f] = *(const grim_wcx_v2i*)(ap + f * 16);
+        for (int p = 0; p < 2; ++p)
+            grim_wcx_load_pair(ap, half, p, afrag[2 * p], afrag[2 * p + 1]);
 
         #pragma unroll
         for (int t = 0; t < NIN; ++t) {
             #pragma unroll
-            for (int f = 0; f < 4; ++f) {
-                const grim_wcx_v2i br = *(const grim_wcx_v2i*)(bp[t] + f * 16);
+            for (int p = 0; p < 2; ++p) {
+                grim_wcx_v2i fe, fo;
+                grim_wcx_load_pair(bp[t], half, p, fe, fo);
                 acc[t] = __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(
-                    true, afrag[f], false, br, acc[t], false);
+                    true, afrag[2 * p], false, fe, acc[t], false);
+                acc[t] = __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(
+                    true, afrag[2 * p + 1], false, fo, acc[t], false);
             }
         }
 
