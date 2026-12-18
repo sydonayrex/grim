@@ -48,6 +48,11 @@ pub use wmma_routing::*;
     /// wins at this m. Reuses the per-device q8_1 buffer and its `(src, m, k)`
     /// tag, so sibling projections of one normalized activation quantize once.
     /// Returns true when the MMQ arm served the matmul.
+    ///
+    /// Default decision (measured 2026-12-17, IQ4_NL 4096x4096 at the
+    /// production entry, warm median of 7): MMQ engine 1100.5 us vs legacy
+    /// WMMA 494.2 us at m=64, and 471.8 vs 497.5 us at m=128. m=64 loses 2.2x,
+    /// so this stays opt-in until the MMQ staged inner loop improves.
 fn try_mmq_prefill(
     dev: &RocmDevice,
         a_storage: &RocmStorage,

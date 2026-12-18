@@ -684,6 +684,7 @@ mod tests {
             spec_acceptance_threshold: 0.6,
             spec_alpha: 0.0,
             split_k: 0,
+            arm: 0,
         };
         let row = KernelTrace::new(
             "qkv",
@@ -911,6 +912,7 @@ mod tests {
             spec_acceptance_threshold: 0.6,
             spec_alpha: 0.0,
             split_k: 0,
+            arm: 0,
         };
         let rows = vec![KernelTrace::new(
             "qkv",
@@ -1072,6 +1074,7 @@ mod tests {
                     spec_acceptance_threshold: 0.6,
                     spec_alpha: 0.0,
                     split_k: 0,
+                    arm: 0,
                 },
                 77,
             ))

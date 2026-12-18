@@ -6,6 +6,7 @@ use grim_tensor::error::{Error, Result};
 use grim_tensor::{AttentionOps, BackendStorage, Shape};
 
 use crate::device::roc_device::RocmDevice;
+use crate::device::routing::moe_arm;
 use crate::memory::storage::RocmStorage;
 use crate::{
     HipDim3, QkvAttentionFusionConfig, QuantMode, RocmHandle, arg, as_rocm, dev_ptr, dtype_f32,
@@ -3345,6 +3346,12 @@ impl RocmDevice {
         let mut il = if interleaved { 1i32 } else { 0i32 };
         let (grid, block) = linear_launch(m * inter);
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        moe_arm::note_arm(
+            moe_arm::Launcher::Inkling2MoeSwigluSoftcap,
+            moe_arm::Arm::Inkling2MoeHelper,
+            moe_arm::fmt::F32,
+            m,
+        );
         let stream = self.launch_compute_kernel(
             "grim_inkling2_moe_swiglu_softcap",
             grid,
@@ -3446,6 +3453,12 @@ impl RocmDevice {
         let mut h_i = hidden as i32;
         let (grid, block) = linear_launch(m * hidden);
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        moe_arm::note_arm(
+            moe_arm::Launcher::Inkling2MoeGather,
+            moe_arm::Arm::Inkling2MoeHelper,
+            moe_arm::fmt::F32,
+            m,
+        );
         let stream = self.launch_compute_kernel(
             "grim_inkling2_moe_gather",
             grid,
@@ -3482,6 +3495,12 @@ impl RocmDevice {
         let mut s2_f = s2;
         let (grid, block) = linear_launch(m * hidden);
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        moe_arm::note_arm(
+            moe_arm::Launcher::Inkling2MoeScatterAdd,
+            moe_arm::Arm::Inkling2MoeHelper,
+            moe_arm::fmt::F32,
+            m,
+        );
         let stream = self.launch_compute_kernel(
             "grim_inkling2_moe_scatter_add",
             grid,
@@ -3614,6 +3633,12 @@ impl RocmDevice {
         let mut uc_f = up_cap;
         let mut il_i = if interleaved { 1i32 } else { 0i32 };
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        moe_arm::note_arm(
+            moe_arm::Launcher::Inkling2MoeSwigluSoftcapQ81,
+            moe_arm::Arm::Inkling2MoeHelper,
+            moe_arm::fmt::F32,
+            m,
+        );
         self.launch_compute_kernel(
             "grim_inkling2_moe_swiglu_softcap_q8_1",
             crate::HipDim3::new(n_blks as u32, m as u32, 1),

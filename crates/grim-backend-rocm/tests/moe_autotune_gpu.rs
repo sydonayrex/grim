@@ -28,7 +28,9 @@
 use grim_tensor::CoreTensorOps;
 use std::time::Instant;
 
-use grim_backend_rocm::autotune::{AutotuneConfig, Autotuner, MoeKernelKey, quantize_routing_skew};
+use grim_backend_rocm::autotune::{
+    AutotuneConfig, Autotuner, MoeKernelKey, intern_str, quantize_routing_skew,
+};
 use grim_backend_rocm::kernels::charon::{
     CharonSelector, RoutingAssignment, VariantRow, build_variant_table_from_autotuner,
 };
@@ -215,13 +217,16 @@ fn moe_autotune_cache_hit_avoids_rebenchmark() {
     let mut tuner = Autotuner::for_device(0, arch);
 
     let key = MoeKernelKey {
-        kernel: "charon_fused_dispatch".to_string(),
-        gpu_arch: arch.to_string(),
+        kernel: "charon_fused_dispatch",
+        gpu_arch: intern_str(arch),
         hidden: 128,
         inter: 256,
         num_experts: 8,
         top_k: 2,
         skew_bucket: 0,
+        path: None,
+        fmt: None,
+        m: None,
     };
 
     let mut bench_count = 0u32;
@@ -272,13 +277,16 @@ fn moe_autotune_all_skew_buckets_populate() {
     for (hidden, inter, num_experts, top_k) in shapes {
         for bucket in 0u8..=7 {
             let key = MoeKernelKey {
-                kernel: "charon_fused_dispatch".to_string(),
-                gpu_arch: arch.to_string(),
+                kernel: "charon_fused_dispatch",
+                gpu_arch: intern_str(arch),
                 hidden,
                 inter,
                 num_experts,
                 top_k,
                 skew_bucket: bucket,
+                path: None,
+                fmt: None,
+                m: None,
             };
 
             tuner
@@ -338,13 +346,16 @@ fn moe_autotune_json_round_trip_preserves_all_entries() {
     // Populate 3 MoE buckets.
     for bucket in 0u8..3 {
         let key = MoeKernelKey {
-            kernel: "charon_fused_dispatch".to_string(),
-            gpu_arch: arch.to_string(),
+            kernel: "charon_fused_dispatch",
+            gpu_arch: intern_str(arch),
             hidden: 256,
             inter: 512,
             num_experts: 8,
             top_k: 2,
             skew_bucket: bucket,
+            path: None,
+            fmt: None,
+            m: None,
         };
         let cfg = AutotuneConfig {
             block_dim: 128 + u32::from(bucket) * 64,
@@ -366,13 +377,16 @@ fn moe_autotune_json_round_trip_preserves_all_entries() {
     // Verify all 3 MoE entries are intact.
     for bucket in 0u8..3 {
         let key = MoeKernelKey {
-            kernel: "charon_fused_dispatch".to_string(),
-            gpu_arch: arch.to_string(),
+            kernel: "charon_fused_dispatch",
+            gpu_arch: intern_str(arch),
             hidden: 256,
             inter: 512,
             num_experts: 8,
             top_k: 2,
             skew_bucket: bucket,
+            path: None,
+            fmt: None,
+            m: None,
         };
         let cfg = restored
             .lookup_moe(&key)
@@ -406,13 +420,16 @@ fn bridge_build_variant_table_from_measured_autotuner() {
     // produce non-trivial c_bytes_per_wave in the resulting VariantRows.
     for bucket in 0u8..=7 {
         let key = MoeKernelKey {
-            kernel: "charon_fused_dispatch".to_string(),
-            gpu_arch: arch.to_string(),
+            kernel: "charon_fused_dispatch",
+            gpu_arch: intern_str(arch),
             hidden: 512,
             inter: 1024,
             num_experts: 8,
             top_k: 2,
             skew_bucket: bucket,
+            path: None,
+            fmt: None,
+            m: None,
         };
         let cfg = AutotuneConfig {
             block_dim: 256,
@@ -489,13 +506,16 @@ fn moe_autotune_disk_persist_to_cache_dir() {
 
     // Populate one MoE key.
     let key = MoeKernelKey {
-        kernel: "charon_fused_dispatch".to_string(),
-        gpu_arch: arch.to_string(),
+        kernel: "charon_fused_dispatch",
+        gpu_arch: intern_str(arch),
         hidden: 64,
         inter: 128,
         num_experts: 4,
         top_k: 1,
         skew_bucket: 2,
+        path: None,
+        fmt: None,
+        m: None,
     };
     let cfg = AutotuneConfig {
         block_dim: 64,
@@ -530,7 +550,11 @@ fn moe_autotune_disk_persist_to_cache_dir() {
         let cfg2 = restored
             .lookup_moe(&key)
             .expect("key must survive disk round-trip");
-        assert_eq!(cfg, cfg2, "disk round-trip must be byte-identical");
+        // `arm` is resolved by the selector at lookup time, not restored
+        // state: compare every persisted field by normalizing it.
+        let mut expected = cfg;
+        expected.arm = cfg2.arm;
+        assert_eq!(expected, cfg2, "disk round-trip must be byte-identical");
     } else {
         // No GRIM_AUTOTUNE_CACHE_DIR set — just verify the JSON is valid.
         let restored = Autotuner::from_json_bytes(0, arch, &json)
@@ -538,7 +562,9 @@ fn moe_autotune_disk_persist_to_cache_dir() {
         let cfg2 = restored
             .lookup_moe(&key)
             .expect("key must survive in-memory round-trip");
-        assert_eq!(cfg, cfg2);
+        let mut expected = cfg;
+        expected.arm = cfg2.arm;
+        assert_eq!(expected, cfg2);
     }
 }
 
@@ -587,13 +613,16 @@ fn moe_autotune_full_gpu_sweep_and_selector_build() {
     for &(hidden, inter, num_experts, top_k) in shapes {
         for bucket in 0u8..=7 {
             let key = MoeKernelKey {
-                kernel: "charon_fused_dispatch".to_string(),
-                gpu_arch: arch.to_string(),
+                kernel: "charon_fused_dispatch",
+                gpu_arch: intern_str(arch),
                 hidden,
                 inter,
                 num_experts,
                 top_k,
                 skew_bucket: bucket,
+                path: None,
+                fmt: None,
+                m: None,
             };
 
             let cfg = tuner

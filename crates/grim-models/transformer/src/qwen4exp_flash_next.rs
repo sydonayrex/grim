@@ -1747,15 +1747,71 @@ impl Qwen38MoeBlock {
             if qwen4_fused_moe_enabled() {
                 if let Some(fused) = self.fused_kq.as_ref() {
                     if x.device().ordinal() == Some(fused.ordinal) {
-                        let routed_out = crate::qwen4exp_moe_device::route_and_dispatch_fused_kq_multi_row(
-                            x,
-                            &router_logits,
-                            fused,
-                            num_exp,
-                            self.num_experts_per_tok,
-                            self.routed_scaling_factor,
-                            self.norm_topk_prob,
-                        )?;
+                        // T6: prefill shapes can take the dequant-once GEMM arm
+                        // (GRIM_MOE_PREFILL_GEMM=1; unset = off - parity holds
+                        // after the router fix but the arm is ~19% slower on the
+                        // production entry, so the keep rule (parity AND tok/s)
+                        // still fails). That arm reads the
+                        // routing back on the host, so it never runs while a graph
+                        // is capturing; otherwise the grouped path runs unchanged.
+                        //
+                        // T2/T6: prefill-shaped calls run under the Prefill mode
+                        // guard, entered BEFORE the arm decision below - the arm
+                        // matrix row is only honored on the Prefill path (and the
+                        // T1 ring records path=Prefill for whichever arm runs).
+                        // Decode-shaped calls (seq_len < 32) stay unguarded.
+                        let prefill_shaped = seq_len >= 32;
+                        let _moe_mode = prefill_shaped.then(|| {
+                            grim_backend_rocm::device::routing::moe_arm::enter_mode(
+                                grim_backend_rocm::device::routing::moe_arm::MoeArmMode::Prefill,
+                            )
+                        });
+                        let rocm_dev = x
+                            .device()
+                            .ordinal()
+                            .and_then(grim_backend_rocm::RocmDevice::shared_if_alive);
+                        let capturing = rocm_dev
+                            .as_ref()
+                            .map(|d| d.is_capturing())
+                            .unwrap_or(false);
+                        // Matrix row for this dispatch: a specific installed arm wins
+                        // over the env; an uninstalled/Default row falls back to it.
+                        let matrix_arm = if prefill_shaped {
+                            rocm_dev.as_deref().and_then(|d| {
+                                crate::qwen4exp_moe_device::prefill_gemm_matrix_arm(
+                                    d,
+                                    fused,
+                                    num_exp,
+                                    self.num_experts_per_tok,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        let use_prefill_gemm = prefill_shaped
+                            && !capturing
+                            && crate::qwen4exp_moe_device::prefill_gemm_selected(matrix_arm);
+                        let routed_out = if use_prefill_gemm {
+                            crate::qwen4exp_moe_device::route_and_dispatch_prefill_gemm(
+                                x,
+                                &router_logits,
+                                fused,
+                                num_exp,
+                                self.num_experts_per_tok,
+                                self.routed_scaling_factor,
+                                self.norm_topk_prob,
+                            )?
+                        } else {
+                            crate::qwen4exp_moe_device::route_and_dispatch_fused_kq_multi_row(
+                                x,
+                                &router_logits,
+                                fused,
+                                num_exp,
+                                self.num_experts_per_tok,
+                                self.routed_scaling_factor,
+                                self.norm_topk_prob,
+                            )?
+                        };
                         if self.shared_expert.is_some() {
                             let sh = self.forward_shared(x, pass_loras)?;
                             return Ok(grim_nn::modules::add_on_device(&routed_out, &sh)?);
@@ -6698,7 +6754,13 @@ impl Qwen38FlashNext {
                             if h.device() != &target_dev {
                                 h = grim_nn::modules::move_to_device(&h, &target_dev)?;
                             }
-                            let key = format!("qwen4_blk_grp_{i}_{j}_m{seq_len}_dev{ord}");
+                            // Mode-aware key (T2): a graph bakes its MoE arm
+                            // decisions at capture, so it must never be replayed
+                            // under another mode.
+                            let key = format!(
+                                "qwen4_blk_grp_{i}_{j}_m{seq_len}_dev{ord}{}",
+                                grim_backend_rocm::device::routing::moe_arm::graph_key_suffix()
+                            );
                             let io_key = i * 4 + seq_len;
                             let (in_buf, out_buf) = match gdn_state.grp_io.entry(io_key) {
                                 std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
@@ -7060,7 +7122,12 @@ impl Qwen38FlashNext {
                     use std::sync::{Mutex, OnceLock};
                     static TAIL_IO: OnceLock<Mutex<HashMap<usize, (Tensor, Tensor, Tensor, Tensor)>>> =
                         OnceLock::new();
-                    let key = format!("qwen4_tail_dev{ord}");
+                    // Mode-aware key (T2): replay runs no host code, so a graph
+                    // captured in one MoE mode must never be replayed in another.
+                    let key = format!(
+                        "qwen4_tail_dev{ord}{}",
+                        grim_backend_rocm::device::routing::moe_arm::graph_key_suffix()
+                    );
                     let (in_buf, norm_buf, out_buf, argmax_buf) = {
                         let mut map = TAIL_IO
                             .get_or_init(|| Mutex::new(HashMap::new()))

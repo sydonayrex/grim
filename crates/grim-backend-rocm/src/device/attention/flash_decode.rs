@@ -562,6 +562,7 @@ impl RocmDevice {
                 spec_acceptance_threshold: 0.6,
                 spec_alpha: 0.0,
                 split_k: 0,
+                arm: 0,
             };
             // Record under a short-lived lock, then persist outside it.
             if let Ok(mut tuner) = self.autotuner.lock() {
@@ -669,6 +670,7 @@ impl RocmDevice {
             spec_acceptance_threshold: 0.6,
             spec_alpha: 0.0,
             split_k: 0,
+            arm: 0,
         };
         if let Ok(mut tuner) = self.autotuner.lock() {
             let _ = tuner.record(key, cfg);
