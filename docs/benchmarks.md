@@ -24,6 +24,7 @@ This document compiles the benchmark results evaluating the three candidate exec
 - **Theoretical Peak Bandwidth**: ~515 GB/s
 - **Precision**: Inputs $A$ and $B$ in FP16 (`half::f16`), accumulation in FP32, output in FP16.
 - **Timing Methodology**: 15 warmup iterations, 100 timed iterations measured with device stream synchronization (`Instant::now() / iters`).
+- **Standard protocol for new benches (2026-12-17)**: `common::time_min_us_default` (`crates/grim-backend-rocm/tests/common/mod.rs`, reused by benches via `#[path = "../tests/common/mod.rs"] mod common;`) runs 5 warmup launches, then 5 samples of 200 launches each, synchronizing after every sample and reporting the **minimum** µs/launch. The long sample keeps the card under sustained load so it holds boost, and the minimum rejects residual downclocked samples - single short samples were measured to swing 1.12x-2.0x on the same kernel pair on the same card. Every reported number must also state its **working set**: on the RX 9070 XT the 64 MB Infinity Cache gives ~1448 GB/s at <= 48 MB (2.3x the ~645 GB/s DRAM ceiling) versus ~634 GB/s for a fully streaming 1 GiB set, so a small-working-set number says nothing about DRAM. Quote speedups only as same-session on/off ratios.
 - **Memory Bandwidth Metric**:
   $$\text{Effective BW (GB/s)} = \frac{(M \cdot K + K \cdot N + M \cdot N) \times 2 \text{ bytes}}{\text{Latency (s)} \times 10^9}$$
 

@@ -1,0 +1,27 @@
+ts	id	event	commit	hash	note	result
+2026-12-17T10:08:06Z	moe-arm-fallback-totality	add	2d63d4dd6	d1d096e240fa9c53	select returns an admitted arm or Default for a miss, an unsupported format, or a failed entry	unchecked
+2026-12-17T10:08:06Z	moe-arm-verify-pin	add	2d63d4dd6	d1d096e240fa9c53	a verify-mode select returns the m1-bitwise arm and ignores the matrix	unchecked
+2026-12-17T10:08:06Z	moe-arm-demotion	add	2d63d4dd6	d1d096e240fa9c53	an entry over its admission bound is demoted and select falls back to Default	unchecked
+2026-12-17T10:08:06Z	moe-key-migration	add	2d63d4dd6	3f73c9145deb5a21	a pre-extension autotune snapshot deserializes and re-serializes with arm=0	unchecked
+2026-12-17T10:08:06Z	moe-gate-bounds	add	2d63d4dd6	d1d096e240fa9c53	an arm is admitted only when nrms_err <= bound AND abs_err <= floor	unchecked
+2026-12-17T10:08:06Z	decode-token-parity	add	2d63d4dd6	7c37e53ad0e88f45	the production entry's tok=/kv= trace is unchanged for every kept arm	unchecked
+2026-12-17T10:08:37Z	decode-token-parity	retire	2d63d4dd6		token parity is checked by the must-not-break main-flow check (.100x/must-not-break/main-flow.txt); its GPU command is too expensive to mutate and no host command checks it	retired
+2026-12-17T10:08:37Z	qsa-single-seq-layout	add	2d63d4dd6	e790a68827405f44	the single-sequence allocator returns the same BlockLayout as the general allocator over every r, n_blocks and n_kv the test enumerates	unchecked
+2026-12-17T10:08:42Z	moe-arm-fallback-totality	amend	2d63d4dd6	d1d096e240fa9c53	was {"property":"select returns an admitted arm or Default for a miss, an unsupported format, or a failed entry","covers":"crates/grim-backend-rocm/src/device/routing/moe_arm.rs","command":"cargo test --release -p grim-backend-rocm moe_arm","level":"bounded"} evidence: plans/PLAN-moe-matrix-prefill-decode.md Global constraints: every build/test runs under flock + systemd-run MemoryMax=10G	unchecked
+2026-12-17T10:08:43Z	moe-arm-verify-pin	amend	2d63d4dd6	d1d096e240fa9c53	was {"property":"a verify-mode select returns the m1-bitwise arm and ignores the matrix","covers":"crates/grim-backend-rocm/src/device/routing/moe_arm.rs","command":"cargo test --release -p grim-speculative speculative_wrapper","level":"bounded"} evidence: plans/PLAN-moe-matrix-prefill-decode.md Global constraints: every build/test runs under flock + systemd-run MemoryMax=10G	unchecked
+2026-12-17T10:08:43Z	moe-arm-demotion	amend	2d63d4dd6	d1d096e240fa9c53	was {"property":"an entry over its admission bound is demoted and select falls back to Default","covers":"crates/grim-backend-rocm/src/device/routing/moe_arm.rs","command":"cargo test --release -p grim-backend-rocm moe_arm","level":"bounded"} evidence: plans/PLAN-moe-matrix-prefill-decode.md Global constraints: every build/test runs under flock + systemd-run MemoryMax=10G	unchecked
+2026-12-17T10:08:43Z	moe-key-migration	amend	2d63d4dd6	3f73c9145deb5a21	was {"property":"a pre-extension autotune snapshot deserializes and re-serializes with arm=0","covers":"crates/grim-backend-rocm/src/autotune.rs","command":"cargo test --release -p grim-backend-rocm autotune","level":"bounded"} evidence: plans/PLAN-moe-matrix-prefill-decode.md Global constraints: every build/test runs under flock + systemd-run MemoryMax=10G	unchecked
+2026-12-17T10:08:43Z	moe-gate-bounds	amend	2d63d4dd6	d1d096e240fa9c53	was {"property":"an arm is admitted only when nrms_err <= bound AND abs_err <= floor","covers":"crates/grim-backend-rocm/src/device/routing/moe_arm.rs","command":"cargo test --release -p grim-backend-rocm moe_arm","level":"bounded"} evidence: plans/PLAN-moe-matrix-prefill-decode.md Global constraints: every build/test runs under flock + systemd-run MemoryMax=10G	unchecked
+2026-12-17T10:08:48Z	moe-arm-fallback-totality	run	2d63d4dd6	d1d096e240fa9c53	exit 0, 288.8 s	holds
+2026-12-17T10:13:37Z	moe-arm-verify-pin	run	2d63d4dd6	d1d096e240fa9c53	exit 0, 52.1 s	holds
+2026-12-17T10:14:29Z	moe-arm-demotion	run	2d63d4dd6	d1d096e240fa9c53	exit 0, 5 s	holds
+2026-12-17T10:14:34Z	moe-key-migration	run	2d63d4dd6	3f73c9145deb5a21	exit 0, 4.5 s	holds
+2026-12-17T10:14:39Z	moe-gate-bounds	run	2d63d4dd6	d1d096e240fa9c53	exit 0, 4.5 s	holds
+2026-12-17T10:14:43Z	qsa-single-seq-layout	run	2d63d4dd6	e790a68827405f44	exit 0, 24.9 s	holds
+2026-12-17T10:48:08Z	moe-arm-verify-pin	amend	2d63d4dd6	d1d096e240fa9c53	was {"property":"a verify-mode select returns the m1-bitwise arm and ignores the matrix","covers":"crates/grim-backend-rocm/src/device/routing/moe_arm.rs","command":"flock /tmp/grim-build.lock systemd-run --user --scope -p MemoryMax=10G -p MemorySwapMax=0 -q cargo test --release -p grim-speculative speculative_wrapper","level":"bounded"} evidence: the pin test lives in moe_arm's own suite; the speculative_wrapper suite did not catch the unpinned mutation (mutant exit=0)	unchecked
+2026-12-17T10:53:26Z	moe-arm-fallback-totality	run	2d63d4dd6	d1d096e240fa9c53	exit 0, 307.8 s	holds
+2026-12-17T10:58:33Z	moe-arm-verify-pin	run	2d63d4dd6	d1d096e240fa9c53	exit 0, 4.5 s	holds
+2026-12-17T10:58:38Z	moe-arm-demotion	run	2d63d4dd6	d1d096e240fa9c53	exit 0, 4.5 s	holds
+2026-12-17T10:58:42Z	moe-key-migration	run	2d63d4dd6	3f73c9145deb5a21	exit 0, 4.5 s	holds
+2026-12-17T10:58:47Z	moe-gate-bounds	run	2d63d4dd6	d1d096e240fa9c53	exit 0, 4.5 s	holds
+2026-12-17T10:58:51Z	qsa-single-seq-layout	run	2d63d4dd6	e790a68827405f44	exit 0, 30.1 s	holds

@@ -1,0 +1,33 @@
+$ flock /tmp/grim-build.lock systemd-run --user --scope -p MemoryMax=10G -p MemorySwapMax=0 -q cargo test --release -p grim-backend-rocm moe_arm
+exit=101
+assertion failed: !and.admits(5e-4, 1.0)
+
+---- device::routing::moe_dispatch::moe_arm::tests::over_bound_entry_is_demoted_and_select_falls_back stdout ----
+
+thread 'device::routing::moe_dispatch::moe_arm::tests::over_bound_entry_is_demoted_and_select_falls_back' (2436721) panicked at crates/grim-backend-rocm/src/device/routing/moe_arm.rs:1225:9:
+nrms over the bound must demote
+
+---- device::routing::moe_dispatch::moe_arm::tests::packed_kq_fmt_judges_both_banks stdout ----
+
+thread 'device::routing::moe_dispatch::moe_arm::tests::packed_kq_fmt_judges_both_banks' (2436722) panicked at crates/grim-backend-rocm/src/device/routing/moe_arm.rs:1210:9:
+assertion `left == right` failed
+  left: Some(true)
+ right: Some(false)
+
+
+failures:
+    device::routing::moe_dispatch::moe_arm::tests::and_semantics_requires_both_metrics
+    device::routing::moe_dispatch::moe_arm::tests::fallback_totality_miss_unsupported_failed
+    device::routing::moe_dispatch::moe_arm::tests::or_semantics_only_with_a_justified_format
+    device::routing::moe_dispatch::moe_arm::tests::over_bound_entry_is_demoted_and_select_falls_back
+    device::routing::moe_dispatch::moe_arm::tests::packed_kq_fmt_judges_both_banks
+
+test result: FAILED. 8 passed; 5 failed; 0 ignored; 0 measured; 675 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p grim-backend-rocm --lib`
+
+FAIL device::routing::moe_dispatch::moe_arm::tests::and_semantics_requires_both_metrics
+FAIL device::routing::moe_dispatch::moe_arm::tests::fallback_totality_miss_unsupported_failed
+FAIL device::routing::moe_dispatch::moe_arm::tests::or_semantics_only_with_a_justified_format
+FAIL device::routing::moe_dispatch::moe_arm::tests::over_bound_entry_is_demoted_and_select_falls_back
+FAIL device::routing::moe_dispatch::moe_arm::tests::packed_kq_fmt_judges_both_banks

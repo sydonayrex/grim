@@ -1,0 +1,29 @@
+$ flock /tmp/grim-build.lock systemd-run --user --scope -p MemoryMax=10G -p MemorySwapMax=0 -q cargo test --release -p grim-models-transformer --test qwen4exp_qsa_blocks_test
+exit=101
+test on_a_dense_single_sequence_the_allocator_agrees_with_cell_over_r ... ok
+test pooling_is_a_mean_over_exactly_r_cells ... ok
+test the_block_causal_rule_waits_for_the_whole_block ... ok
+test the_single_sequence_fast_path_rejects_bad_ratios ... ok
+test the_tail_is_always_visible_whatever_its_score ... ok
+test two_sequences_in_the_same_bucket_never_share_a_block ... ok
+test the_single_sequence_fast_path_is_the_general_allocator ... FAILED
+
+failures:
+
+---- the_single_sequence_fast_path_is_the_general_allocator stdout ----
+
+thread 'the_single_sequence_fast_path_is_the_general_allocator' (2437360) panicked at crates/grim-models/transformer/tests/qwen4exp_qsa_blocks_test.rs:301:17:
+assertion `left == right` failed: r=2 n_blocks=1 n_kv=2: the fast path must be bitwise the general allocator on a dense single sequence
+  left: BlockLayout { n_bid: 1, blk_of: [0, 0], blk_cells: [0, 1], blk_pos: [0], dead_bid: None, out_of_range: false }
+ right: BlockLayout { n_bid: 1, blk_of: [0, 0], blk_cells: [1, 0], blk_pos: [0], dead_bid: None, out_of_range: false }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    the_single_sequence_fast_path_is_the_general_allocator
+
+test result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p grim-models-transformer --test qwen4exp_qsa_blocks_test`
+
+FAIL the_single_sequence_fast_path_is_the_general_allocator
