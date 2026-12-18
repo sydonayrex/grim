@@ -7173,99 +7173,6 @@ __device__ __forceinline__ unsigned int grim_m16_sign_apply(unsigned int g, unsi
     return (g ^ m) + (m & 0x01010101u);
 }
 
-// RDNA4 (gfx12) INT8 WMMA m16n64 kernel for IQ3_XXS weights x Q8_1 activations (0 B LDS).
-// One 8-entry grid byte pair and one 7-bit sign pattern per lane; the 32-wide
-// scale `d * (0.5 + ss_hi) * 0.5` applies once per 32-block (sub32 epilogue).
-// Epilogue order (bitwise with the LDS MMQ kernel): one
-// `f_acc += sDa * sSc * (float)acc + sMin * sSa` per 32-block after both K=16
-// steps (sMin is zero here, kept so the fma contraction matches), K in
-// (superblock, 32-block) order.
-extern "C" __global__ void __launch_bounds__(128) grim_mmq_iq3xxs_q81_wmma_iu8_m16n64(
-    const unsigned char* __restrict__ A_q81,
-    const unsigned char* __restrict__ B_iq3xxs,
-    float* __restrict__ C,
-    int M, int N, int K)
-{
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    const int wave     = threadIdx.x >> 5;
-    const int lane     = threadIdx.x & 31;
-    const int lane16   = lane & 15;
-    const int k_half   = lane >> 4;
-    // Grid order: blockIdx.x = 16-row M tile, blockIdx.y = 64-column N tile,
-    // so consecutive CTAs share a weight tile in cache across M tiles.
-    const int tile_m   = blockIdx.x * 16;
-    const int tile_n   = blockIdx.y * 64 + wave * 16;
-    if (tile_m >= M || tile_n >= N) return;
-
-    const int row      = tile_m + lane16;
-    const int col      = tile_n + lane16;
-    const bool row_ok  = (row < M);
-    const bool col_ok  = (col < N);
-
-    const int n_sb = K / 256;
-    const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const long long b_col_stride = (long long)n_sb * 98;
-    const unsigned char* a_row_ptr = A_q81 + (long long)(row_ok ? row : tile_m) * a_row_stride;
-    const unsigned char* b_col_ptr = B_iq3xxs + (long long)(col_ok ? col : tile_n) * b_col_stride;
-
-    float facc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (int sb = 0; sb < n_sb; ++sb) {
-        const unsigned char* b_sb = b_col_ptr + (long long)sb * 98;
-        const float d_b = fp16_to_float_device(*(const unsigned short*)(b_sb + 0));
-
-        #pragma unroll
-        for (int sb_idx = 0; sb_idx < 8; ++sb_idx) {
-            const unsigned int aux = grim_m16_ld_u32(b_sb + 66 + 4 * sb_idx);
-            const float d_sc = d_b * (0.5f + (float)(aux >> 28)) * 0.5f;
-
-            const unsigned char* a_blk = a_row_ptr + (long long)(sb * 8 + sb_idx) * GRIM_Q8_1_BYTES;
-            const float d_a = row_ok ? fp16_to_float_device(*(const unsigned short*)(a_blk + 0)) : 0.0f;
-            const float s_a = row_ok ? fp16_to_float_device(*(const unsigned short*)(a_blk + 2)) : 0.0f;
-            const unsigned char* a_qs = a_blk + 4;
-
-            grim_m16_v8i acc = {0, 0, 0, 0, 0, 0, 0, 0};
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int l = 2 * h + k_half;
-                const unsigned int signs = KSIGNS_IQ2XS[(aux >> (7 * l)) & 127];
-                const int idx0 = b_sb[2 + sb_idx * 8 + 2 * l];
-                const int idx1 = b_sb[2 + sb_idx * 8 + 2 * l + 1];
-                grim_m16_v2i a_reg = {
-                    *(const int*)(a_qs + h * 16 + k_half * 8),
-                    *(const int*)(a_qs + h * 16 + k_half * 8 + 4)
-                };
-                grim_m16_v2i b_reg = {
-                    (int)grim_m16_sign_apply(IQ3XXS_GRID[idx0], signs & 0xFu),
-                    (int)grim_m16_sign_apply(IQ3XXS_GRID[idx1], (signs >> 4) & 0xFu)
-                };
-                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                    true, a_reg, true, b_reg, acc, false);
-            }
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int out_r = k_half * 8 + e;
-                const float sDa = __shfl(d_a, out_r);
-                const float sSa = __shfl(s_a, out_r);
-                // Same expression shape as the LDS kernel's sub32 epilogue
-                // (sMin is zero here) so the fma contraction is identical.
-                const float sMin = 0.0f;
-                facc[e] += sDa * d_sc * (float)acc[e] + sMin * sSa;
-            }
-        }
-    }
-
-    if (col_ok) {
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int out_row = tile_m + k_half * 8 + e;
-            if (out_row < M) {
-                C[(long long)out_row * N + col] = facc[e];
-            }
-        }
-    }
-#endif
-}
 // RDNA4 (gfx12) INT8 WMMA m16n64 kernel for IQ3_S weights x Q8_1 activations (0 B LDS).
 // One 9-bit grid index pair (8 bits qs + 1 bit qh) and one 8-bit sign byte per
 // lane; the 32-wide scale `d * (1 + 2*nib)` applies once per 32-block (sub32
@@ -11771,10 +11678,11 @@ extern "C" __global__ void grim_dot4_q6k_q81_gemv_ref(
 }
 
 
-// ─── Phase 4.5b: W4A4 dot8 GEMV (gfx12 sudot8, RDNA2 udot8 decomposition) ────
+// ─── Phase 4.5b: W4A4 dot8 GEMV (gfx12 sudot8, RDNA2/RDNA3 udot8 decomposition) ────
 #if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
     defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || \
-    defined(__gfx1036__) || defined(__gfx1200__) || defined(__gfx1201__)
+    defined(__gfx1036__) || defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__)
 
 __device__ __forceinline__ float grim_bf16_to_float(unsigned short h) {
     unsigned int bits = ((unsigned int)h) << 16;

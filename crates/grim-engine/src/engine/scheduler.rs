@@ -10,7 +10,43 @@ fn scheduler_graph_capture_enabled(
     matches!(device, grim_tensor::Device::Rocm(_)) && device_capture_enabled
 }
 
+/// Identity of a request's captured decode graph.
+///
+/// A captured graph bakes in the node set it recorded. The resolved LoRA
+/// adapter set adds adapter segments and dispatched LoRA accumulates, and a
+/// speculative strategy (MTP/nextn verify or a draft model) records draft and
+/// verify nodes. Neither is visible in the request id, so both are folded
+/// into the key: two steps that disagree on either must never replay each
+/// other's graph. Adapter ids are order-insensitive (sorted, deduped).
+fn graph_capture_identity(
+    request_id: u64,
+    model_id: &str,
+    adapter_ids: &[u32],
+    strategy: Strategy,
+) -> String {
+    let mut adapters = adapter_ids.to_vec();
+    adapters.sort_unstable();
+    adapters.dedup();
+    format!("decode_req_{request_id}_{model_id}_a{adapters:?}_s{strategy:?}")
+}
+
 impl Engine {
+    /// Capture identity for `request_id` served by `model_id`: the adapter
+    /// set resolved for the request plus the model's speculative strategy.
+    fn graph_capture_identity_for(&self, request_id: u64, model_id: &str) -> String {
+        let adapter_ids = self
+            .request_adapters
+            .get(&request_id)
+            .cloned()
+            .unwrap_or_default();
+        let strategy = self
+            .models
+            .get(model_id)
+            .map(|m| m.model.strategy())
+            .unwrap_or(Strategy::Plain);
+        graph_capture_identity(request_id, model_id, &adapter_ids, strategy)
+    }
+
     /// Run one engine iteration. For each scheduled prefill or decode request,
     /// drive the speculative wrapper against the request's session and capture per-request outcomes.
     pub fn tick(&mut self) -> Result<grim_scheduler::SchedulerOutput> {
@@ -887,8 +923,11 @@ impl Engine {
         });
 
         if graph_capture {
-            let capture_key = format!("decode_req_{id}");
             let model_id = model_id.ok_or_else(|| Error::Config("no model for request".into()))?;
+            // The captured graph's node set depends on the adapter set and the
+            // speculative strategy, not just on the request id.
+            let effective = self.effective_model_id(id, model_id);
+            let capture_key = self.graph_capture_identity_for(id, &effective);
             // Get or create persistent GPU buffers for this request, update them
             // in-place with the new token/position, then clone the tensor handles
             // for the forward call (avoids borrow conflict with self).
@@ -979,7 +1018,7 @@ impl Engine {
             .ok()?;
             (buffers.input_ids.clone(), buffers.positions.clone())
         };
-        let capture_key = format!("decode_req_{req_id}");
+        let capture_key = self.graph_capture_identity_for(req_id, &effective);
         self.drive_forward_graph_capture(model_id, req_id, &input_clone, &pos_clone, &capture_key)
             .ok()
     }
@@ -2124,6 +2163,29 @@ mod scheduler_fallback_tests {
             &grim_tensor::Device::Cpu,
             true
         ));
+    }
+
+    /// Mutation gate: the capture identity must change when the LoRA adapter
+    /// set or the speculative (MTP) strategy changes. Dropping either
+    /// component makes one of these inequalities fail, which is exactly the
+    /// stale-graph replay the key exists to prevent.
+    #[test]
+    fn graph_capture_identity_partitions_on_lora_and_mtp() {
+        let plain = graph_capture_identity(1, "m", &[], Strategy::Plain);
+        let lora = graph_capture_identity(1, "m", &[7], Strategy::Plain);
+        let mtp = graph_capture_identity(1, "m", &[], Strategy::NativeMtp);
+        assert_ne!(plain, lora, "adapter set must partition the graph cache");
+        assert_ne!(plain, mtp, "MTP strategy must partition the graph cache");
+        // Same configuration is stable and adapter order does not matter.
+        assert_eq!(plain, graph_capture_identity(1, "m", &[], Strategy::Plain));
+        assert_eq!(
+            graph_capture_identity(1, "m", &[7, 3], Strategy::Plain),
+            graph_capture_identity(1, "m", &[3, 7], Strategy::Plain)
+        );
+        assert_ne!(
+            graph_capture_identity(1, "m", &[7], Strategy::Plain),
+            graph_capture_identity(1, "m", &[8], Strategy::Plain)
+        );
     }
 
     /// C1 route-assertion link: the scheduler pushes the registry entry's
