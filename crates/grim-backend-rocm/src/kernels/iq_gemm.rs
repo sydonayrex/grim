@@ -1984,6 +1984,61 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         C[row * N + col] = acc;
     }
 
+    // IQ2_XXS fused-dequant GEMM v2: block-outer decode with the codebook in LDS.
+    // Same accumulation order (k ascending: sb, ib32, l, j) and same arithmetic
+    // (`db * g * sign`, then `a * w`) as `dequant_iq2xxs`, so C is bitwise equal;
+    // the f16 scale is read once per 256-weight block, the aux word once per
+    // 32-weight group, and the 256-entry grid + 128-entry sign table are staged
+    // in LDS. Block layout is the device's 80-byte repack (qs at blk+16).
+    __global__ void grim_fused_dequant_gemm_iq2xxs_v2(
+        const float* __restrict__ A,
+        const unsigned char* __restrict__ B_iq2xxs,
+        float* __restrict__ C,
+        int M, int N, int K)
+    {
+        __shared__ unsigned long long s_grid[256];
+        __shared__ unsigned char s_signs[128];
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) s_grid[i] = IQ2XXS_GRID[i];
+        for (int i = threadIdx.x; i < 128; i += blockDim.x) s_signs[i] = KSIGNS_IQ2XS[i];
+        __syncthreads();
+        const unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+        const unsigned long long total = (unsigned long long)M * N;
+        if (idx >= total) return;
+        const int row = (int)(idx / N);
+        const int col = (int)(idx % N);
+        const int blocks_per_row = K / 256;
+        const int row_bytes = blocks_per_row * 80;
+        const unsigned char* row_b_ptr = B_iq2xxs + col * row_bytes;
+        const float* a_row = A + (unsigned long long)row * K;
+        float acc = 0.0f;
+        for (int sb_idx = 0; sb_idx < blocks_per_row; ++sb_idx) {
+            const unsigned char* blk = row_b_ptr + sb_idx * 80;
+            const float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
+            const unsigned char* qs = blk + 16;
+            const float* a = a_row + sb_idx * 256;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const unsigned char* aux8 = qs + 8 * ib32;
+                const unsigned int aux32 = (unsigned int)aux8[4]
+                                         | ((unsigned int)aux8[5] << 8)
+                                         | ((unsigned int)aux8[6] << 16)
+                                         | ((unsigned int)aux8[7] << 24);
+                const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const unsigned long long gv = s_grid[aux8[l]];
+                    const unsigned int signs = s_signs[(aux32 >> (7 * l)) & 127];
+                    const float* a8 = a + ib32 * 32 + l * 8;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float g = (float)((gv >> (8 * j)) & 0xFF);
+                        const float sign = (signs & KMASK_IQ2XS[j]) ? -1.0f : 1.0f;
+                        acc += a8[j] * (db * g * sign);
+                    }
+                }
+            }
+        }
+        C[(long long)row * N + col] = acc;
+    }
+
     // D2-2: group-hoisted IQ2_XXS forward GEMM (bit-identical; the qs/signs
     // byte loads and the `d` load move out of the 8-weight group).
     __global__ void grim_fused_dequant_gemm_iq2xxs_grouped(
@@ -2071,6 +2126,59 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
             acc += a_val * w_val;
         }
         C[row * N + col] = acc;
+    }
+
+    // IQ2_XS fused-dequant GEMM v2: block-outer decode with the codebook in LDS.
+    // Same accumulation order (k ascending: sb, ib32, l, j) and same arithmetic
+    // (`db * g * sign`, then `a * w`), so C is bitwise equal; the f16 scale is
+    // read once per 256-weight block, each qs word once per 8 elements, and the
+    // 512-entry grid + 128-entry sign table are staged in LDS.
+    __global__ void grim_fused_dequant_gemm_iq2xs_v2(
+        const float* __restrict__ A,
+        const unsigned char* __restrict__ B_iq2xs,
+        float* __restrict__ C,
+        int M, int N, int K)
+    {
+        __shared__ unsigned long long s_grid[512];
+        __shared__ unsigned char s_signs[128];
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = IQ2XS_GRID[i];
+        for (int i = threadIdx.x; i < 128; i += blockDim.x) s_signs[i] = KSIGNS_IQ2XS[i];
+        __syncthreads();
+        const unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+        const unsigned long long total = (unsigned long long)M * N;
+        if (idx >= total) return;
+        const int row = (int)(idx / N);
+        const int col = (int)(idx % N);
+        const int blocks_per_row = K / 256;
+        const int row_bytes = blocks_per_row * 74;
+        const unsigned char* row_b_ptr = B_iq2xs + col * row_bytes;
+        const float* a_row = A + (unsigned long long)row * K;
+        float acc = 0.0f;
+        for (int sb_idx = 0; sb_idx < blocks_per_row; ++sb_idx) {
+            const unsigned char* blk = row_b_ptr + sb_idx * 74;
+            const float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
+            const unsigned char* qs = blk + 2;
+            const unsigned char* scales = blk + 66;
+            const float* a = a_row + sb_idx * 256;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const unsigned char sc_byte = scales[ib32];
+                for (int l = 0; l < 4; ++l) {
+                    const float db = d * (0.5f + (float)((l < 2) ? (sc_byte & 0x0F) : (sc_byte >> 4))) * 0.25f;
+                    const int q_off = (ib32 * 4 + l) * 2;
+                    const unsigned int q_val = (unsigned int)qs[q_off] | ((unsigned int)qs[q_off + 1] << 8);
+                    const unsigned long long gv = s_grid[q_val & 511];
+                    const unsigned int signs = s_signs[q_val >> 9];
+                    const float* a8 = a + ib32 * 32 + l * 8;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float g = (float)((gv >> (8 * j)) & 0xFF);
+                        const float sign = (signs & KMASK_IQ2XS[j]) ? -1.0f : 1.0f;
+                        acc += a8[j] * (db * g * sign);
+                    }
+                }
+            }
+        }
+        C[(long long)row * N + col] = acc;
     }
 
     // D2-2: group-hoisted IQ2_XS forward GEMM (bit-identical). The 16-weight
