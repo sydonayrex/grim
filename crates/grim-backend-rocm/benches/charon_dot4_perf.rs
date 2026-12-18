@@ -140,13 +140,16 @@ fn bench_case(dev: &RocmDevice, batch: usize, hidden: usize, inter: usize, num_e
     let arch_static: &'static str = Box::leak(arch.clone().into_boxed_str());
     let mut tuner = Autotuner::for_device(0, arch_static);
     let key = MoeKernelKey {
-        kernel: winner.to_string(),
-        gpu_arch: arch.clone(),
+        kernel: grim_backend_rocm::autotune::intern_str(winner),
+        gpu_arch: arch_static,
         hidden,
         inter,
         num_experts,
         top_k,
         skew_bucket: grim_backend_rocm::autotune::quantize_routing_skew(0.0),
+        path: None,
+        fmt: None,
+        m: None,
     };
     let cfg = AutotuneConfig {
         block_dim: 64,
@@ -161,6 +164,7 @@ fn bench_case(dev: &RocmDevice, batch: usize, hidden: usize, inter: usize, num_e
         spec_acceptance_threshold: 0.6,
         spec_alpha: 0.0,
         split_k: 0,
+        arm: 0,
     };
     tuner.record_moe(key, cfg).expect("record_moe dot4 winner");
     assert!(

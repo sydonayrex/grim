@@ -985,6 +985,7 @@ impl RocmDevice {
             spec_acceptance_threshold: 0.6,
             spec_alpha: 0.0,
             split_k: winner.split_k,
+            arm: 0,
         };
         let _ = autotuner.record(key, config);
     }

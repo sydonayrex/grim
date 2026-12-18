@@ -7,6 +7,13 @@
 
 use std::ffi::c_void;
 
+// T1 arm recorder: `GRIM_TRACE_ARM=1` ring shared by every MoE launcher below.
+// Declared here (not in `routing/mod.rs`) because sibling modules refer to it as
+// `moe_arm::...` and a plain `mod` inside a non-`mod.rs` file resolves under
+// `moe_dispatch/`, so `#[path]` is needed. Moving it out breaks those paths.
+#[path = "moe_arm.rs"]
+pub mod moe_arm;
+
 use grim_memory::moe_budget::{ExpertRouteTrace, ResidentProfileFreq};
 use grim_tensor::backend::BackendStorage;
 use grim_tensor::dtype::DType;
@@ -174,6 +181,12 @@ impl RocmDevice {
         let out_storage =
             RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchResident,
+            moe_arm::Arm::FusedDispatch,
+            moe_arm::fmt::F32,
+            assignment.tokens.len(),
+        );
         let stream = self.launch_charon_fused_dispatch(
             activations,
             gate_r.device_ptr_checked()?,
@@ -237,6 +250,12 @@ impl RocmDevice {
             None,
             None,
         )?;
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedGroupedResident,
+            moe_arm::Arm::FusedGrouped,
+            moe_arm::fmt::F32,
+            out_shape.dims().first().copied().unwrap_or(0),
+        );
         Ok((out_storage, RocmHandle::new(Some(stream))))
     }
 
@@ -282,6 +301,12 @@ impl RocmDevice {
             None,
             None,
         )?;
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedGroupedGeluResident,
+            moe_arm::Arm::FusedGroupedGelu,
+            moe_arm::fmt::F32,
+            out_shape.dims().first().copied().unwrap_or(0),
+        );
         Ok((out_storage, RocmHandle::new(Some(stream))))
     }
 
@@ -467,6 +492,12 @@ impl RocmDevice {
         let mut num_pairs_i = num_pairs as i32;
         let mut rsf = routed_scaling_factor;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchResidentRoutingInto,
+            moe_arm::Arm::FusedDispatch,
+            moe_arm::fmt::F32,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch",
             HipDim3::new(grid_x, 1, 1),
@@ -554,6 +585,12 @@ impl RocmDevice {
         let mut num_pairs_i = num_pairs as i32;
         let mut rsf = routed_scaling_factor;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchResidentRoutingIntoCta,
+            moe_arm::Arm::FusedDispatchCta,
+            moe_arm::fmt::F32,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_cta",
             HipDim3::new(num_pairs as u32, 1, 1),
@@ -644,6 +681,12 @@ impl RocmDevice {
         // Shared memory: inter floats for act_local + 512 floats for reduction scratch
         let smem_bytes = (inter + 512) * std::mem::size_of::<f32>();
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchResidentRoutingIntoAb,
+            moe_arm::Arm::FusedDispatchAb,
+            moe_arm::fmt::F32,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel_with_solution(
             "grim_moe_fused_dispatch_ab",
             HipDim3::new(num_pairs as u32, 1, 1),
@@ -735,6 +778,12 @@ impl RocmDevice {
 
         let smem_bytes = (inter + 512) * std::mem::size_of::<f32>();
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchResidentRoutingIntoAbc,
+            moe_arm::Arm::FusedDispatchAbc,
+            moe_arm::fmt::F32,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel_with_solution(
             "grim_moe_fused_dispatch_abc",
             HipDim3::new(num_pairs as u32, 1, 1),
@@ -824,6 +873,12 @@ impl RocmDevice {
         let mut num_pairs_i = num_pairs as i32;
         let mut rsf = routed_scaling_factor;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchResidentRoutingIntoNormalCa,
+            moe_arm::Arm::FusedDispatchNormalCa,
+            moe_arm::fmt::F32,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_normal_ca",
             HipDim3::new(num_pairs as u32, 1, 1),
@@ -982,6 +1037,12 @@ impl RocmDevice {
         let mut num_pairs_i = num_pairs as i32;
         let mut rsf = routed_scaling_factor;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchW8a8Int8Into,
+            moe_arm::Arm::W8a8Int8,
+            moe_arm::fmt::W8A8_INT8,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_w8a8_int8",
             HipDim3::new(grid_x, 1, 1),
@@ -1151,6 +1212,12 @@ impl RocmDevice {
         let mut num_pairs_i = num_pairs as i32;
         let mut rsf = routed_scaling_factor;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchW8a8Int8Dot4Into,
+            moe_arm::Arm::W8a8Int8Dot4,
+            moe_arm::fmt::W8A8_INT8,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_w8a8_int8_dot4",
             HipDim3::new(grid_x, 1, 1),
@@ -1305,6 +1372,12 @@ impl RocmDevice {
         let mut num_pairs_i = num_pairs as i32;
         let mut rsf = routed_scaling_factor;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchW8a8Fp8Into,
+            moe_arm::Arm::W8a8Fp8,
+            moe_arm::fmt::W8A8_FP8,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_w8a8_fp8",
             HipDim3::new(grid_x, 1, 1),
@@ -1505,6 +1578,12 @@ impl RocmDevice {
         let mut d_stride = d_stride;
         let mut rsf = routed_scaling_factor;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchAwqInto,
+            moe_arm::Arm::Awq,
+            moe_arm::fmt::AWQ,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_awq",
             HipDim3::new(grid_x, 1, 1),
@@ -1707,6 +1786,12 @@ impl RocmDevice {
         let mut num_pairs_i = num_pairs as i32;
         let mut rsf = routed_scaling_factor;
 
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchMxfp4Into,
+            moe_arm::Arm::Mxfp4,
+            moe_arm::fmt::MXFP4,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel(
             "grim_moe_fused_dispatch_mxfp4",
             HipDim3::new(grid_x, 1, 1),
@@ -1781,9 +1866,9 @@ impl RocmDevice {
             self.gcn_arch(),
             false,
         );
-        let stream = match dot4_entry {
-            Some(entry) if hidden % 32 == 0 && inter % 32 == 0 => self
-                .launch_charon_grouped_dispatch_dot4(
+        let (stream, arm) = match dot4_entry {
+            Some(entry) if hidden % 32 == 0 && inter % 32 == 0 => (
+                self.launch_charon_grouped_dispatch_dot4(
                     entry,
                     activations,
                     gate_r.device_ptr_checked()?,
@@ -1796,20 +1881,31 @@ impl RocmDevice {
                     inter,
                     routed_scaling_factor,
                 )?,
-            _ => self.launch_charon_grouped_dispatch_w8a8_int8(
-                activations,
-                gate_r.device_ptr_checked()?,
-                up_r.device_ptr_checked()?,
-                down_r.device_ptr_checked()?,
-                ascale_r.device_ptr_checked()?,
-                sorted,
-                &out_storage,
-                hidden,
-                inter,
-                num_experts,
-                routed_scaling_factor,
-            )?,
+                moe_arm::Arm::GroupedW8a8Int8Dot4,
+            ),
+            _ => (
+                self.launch_charon_grouped_dispatch_w8a8_int8(
+                    activations,
+                    gate_r.device_ptr_checked()?,
+                    up_r.device_ptr_checked()?,
+                    down_r.device_ptr_checked()?,
+                    ascale_r.device_ptr_checked()?,
+                    sorted,
+                    &out_storage,
+                    hidden,
+                    inter,
+                    num_experts,
+                    routed_scaling_factor,
+                )?,
+                moe_arm::Arm::GroupedW8a8Int8,
+            ),
         };
+        moe_arm::note_arm(
+            moe_arm::Launcher::GroupedW8a8Int8,
+            arm,
+            moe_arm::fmt::W8A8_INT8,
+            out_shape.dims().first().copied().unwrap_or(0),
+        );
         Ok((out_storage, RocmHandle::new(Some(stream))))
     }
 
@@ -1848,6 +1944,12 @@ impl RocmDevice {
 
         let out_storage =
             RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
+        moe_arm::note_arm(
+            moe_arm::Launcher::GroupedW8a8Fp8,
+            moe_arm::Arm::GroupedW8a8Fp8,
+            moe_arm::fmt::W8A8_FP8,
+            out_shape.dims().first().copied().unwrap_or(0),
+        );
         let stream = self.launch_charon_grouped_dispatch_w8a8_fp8(
             activations,
             gate_r.device_ptr_checked()?,
@@ -1910,6 +2012,12 @@ impl RocmDevice {
 
         let out_storage =
             RocmStorage::alloc_gpu(out_shape, dtype_f32(), &self.allocator, self.ordinal)?;
+        moe_arm::note_arm(
+            moe_arm::Launcher::GroupedAwq,
+            moe_arm::Arm::GroupedAwq,
+            moe_arm::fmt::AWQ,
+            out_shape.dims().first().copied().unwrap_or(0),
+        );
         let stream = self.launch_charon_grouped_dispatch_awq(
             activations,
             gate_r.device_ptr_checked()?,
@@ -2002,6 +2110,12 @@ impl RocmDevice {
         let mut ds = down_stride;
 
         // One 256-thread block per pair; shared staging holds `inter` f32.
+        moe_arm::note_arm(
+            moe_arm::Launcher::FusedDispatchWhitecrowGroupedInto,
+            moe_arm::Arm::WhitecrowGrouped,
+            moe_arm::fmt::WHITECROW_U4,
+            num_pairs,
+        );
         let stream = self.launch_compute_kernel_with_solution(
             "grim_moe_fused_dispatch_whitecrow",
             HipDim3::new(num_pairs as u32, 1, 1),
@@ -2282,7 +2396,29 @@ static MOE_DG_SCRATCH: std::sync::OnceLock<
     std::sync::Mutex<Option<(usize, MoEDequantGemmScratch)>>,
 > = std::sync::OnceLock::new();
 
+impl MoEDequantGemmScratch {
+    /// Device bytes held by this scratch (T6 window sweep accounting).
+    pub fn charged_bytes(&self) -> u64 {
+        let mut total = self.bg_t.bytes() + self.bu_t.bytes() + self.bd_t.bytes() + self.dtf.bytes();
+        for (_, b) in &self.buckets {
+            total += b.xe.bytes() + b.yg.bytes() + b.yu.bytes() + b.dt.bytes();
+        }
+        total as u64
+    }
+}
+
 impl RocmDevice {
+    /// Device bytes held by the prefill dequant-once GEMM scratch (T6 window
+    /// sweep accounting). `None` when no scratch is allocated for this device.
+    pub fn moe_prefill_gemm_scratch_bytes(&self) -> Option<u64> {
+        let cell = MOE_DG_SCRATCH.get()?;
+        let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some((ord, s)) if *ord == self.ordinal => Some(s.charged_bytes()),
+            _ => None,
+        }
+    }
+
     /// See the module-level comment. Returns Ok(()) after writing `out`.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_dequant_gemm_prefill_into(
@@ -2324,55 +2460,73 @@ impl RocmDevice {
         let w_host = weights_rocm
             .copy_to_host()
             .map_err(|e| Error::Backend(e.to_string()))?;
-        let u32le = |b: &[u8], i: usize| {
-            u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+        let u32le = |b: &[u8], i: usize| {            u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
         };
         let f32le = |b: &[u8], i: usize| {
             f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
         };
-        let mut order: Vec<usize> = (0..num_pairs).collect();
-        order.sort_by_key(|&p| u32le(&exp_host, p));
+        let mut order: Vec<usize> = (0..pair_count).collect();
+        order.sort_by_key(|&l| u32le(&exp_host, pair_base + l));
 
-        // Determinism: rank every pair by (token, original index). Each
-        // expert's down rows land at these positions in a pair-indexed
-        // buffer, and the final per-token reduction sums them in this fixed
-        // order — no atomics.
-        let mut tsorted: Vec<usize> = (0..num_pairs).collect();
-        tsorted.sort_by_key(|&p| (u32le(&tok_host, p), p));
+        // Determinism: rank every pair of THIS RANGE by (token, original
+        // index). Each expert's down rows land at these positions in a
+        // pair-indexed buffer, and the final per-token reduction sums them in
+        // this fixed order — no atomics.
+        let mut tsorted: Vec<usize> = (0..pair_count).collect();
+        tsorted.sort_by_key(|&l| (u32le(&tok_host, pair_base + l), l));
         let rank_of_orig: Vec<usize> = {
-            let mut r = vec![0usize; num_pairs];
-            for (pos, &p) in tsorted.iter().enumerate() {
-                r[p] = pos;
+            let mut r = vec![0usize; pair_count];
+            for (pos, &l) in tsorted.iter().enumerate() {
+                r[l] = pos;
             }
             r
         };
-        let num_tokens = if tsorted.is_empty() {
-            1
+        // Absolute token span of this range (whole rows => [a, b)).
+        let (tok_lo, tok_hi) = if tsorted.is_empty() {
+            (0usize, 0usize)
         } else {
-            u32le(&tok_host, tsorted[tsorted.len() - 1]) as usize + 1
+            (
+                u32le(&tok_host, pair_base + tsorted[0]) as usize,
+                u32le(&tok_host, pair_base + tsorted[tsorted.len() - 1]) as usize + 1,
+            )
         };
+        let num_tokens = if tokens_total == 0 { tok_hi } else { tokens_total };
         let mut offs: Vec<i32> = vec![0i32; num_tokens + 1];
         {
             let mut s = 0usize;
             while s < tsorted.len() {
-                let t = u32le(&tok_host, tsorted[s]) as usize;
+                let t = u32le(&tok_host, pair_base + tsorted[s]) as usize;
                 let mut e2 = s;
-                while e2 < tsorted.len() && u32le(&tok_host, tsorted[e2]) as usize == t {
+                while e2 < tsorted.len()
+                    && u32le(&tok_host, pair_base + tsorted[e2]) as usize == t
+                {
                     e2 += 1;
                 }
                 offs[t] = s as i32;
                 offs[t + 1] = e2 as i32;
                 s = e2;
             }
-            // Forward-fill for tokens with no pairs (lo == hi).
-            let mut prev = 0i32;
-            for t in 0..num_tokens {
+            // Forward-fill for tokens with no pairs inside this range (lo == hi).
+            // Rows outside [tok_lo, tok_hi) keep 0/0: the reduce skips them when
+            // `reduce_skip_empty` (windowed callers), so nothing outside the
+            // window is written.
+            let mut prev = if tok_lo < offs.len() { offs[tok_lo] } else { 0 };
+            for t in tok_lo..tok_hi {
                 if offs[t] != offs[t + 1] {
                     prev = offs[t + 1];
                 } else {
                     offs[t] = prev;
                     offs[t + 1] = prev;
                 }
+            }
+            // Rows AFTER the range: offs[tok_hi] is the window's pair end and is
+            // also read as the last in-window token's `hi`, so it cannot be
+            // zeroed - extend the end forward instead. Every following token then
+            // sees [end, end) and is skipped; a 0 there would make the first
+            // out-of-window token read lo > hi and be zero-written.
+            for t in tok_hi..num_tokens {
+                offs[t] = pair_count as i32;
+                offs[t + 1] = pair_count as i32;
             }
         }
         let offs_st = MemoryOps::from_cpu_bytes(
@@ -2385,12 +2539,13 @@ impl RocmDevice {
             },
         )
         .map_err(|e2| Error::Backend(format!("dg offs h2d: {e2}")))?;
-        let offs_p =
-            crate::device::util::as_rocm(offs_st.as_ref())?.device_ptr_checked()? as *mut c_void;
-        let sorted_toks: Vec<i32> = order.iter().map(|&p| u32le(&tok_host, p) as i32).collect();
+        let sorted_toks: Vec<i32> = order
+            .iter()
+            .map(|&l| u32le(&tok_host, pair_base + l) as i32)
+            .collect();
         let sorted_wts: Vec<f32> = order
             .iter()
-            .map(|&p| f32le(&w_host, p) * routed_scaling_factor)
+            .map(|&l| f32le(&w_host, pair_base + l) * routed_scaling_factor)
             .collect();
 
         // 2. Scratch + stream. The cache guard is held for the whole arm so
@@ -2398,7 +2553,10 @@ impl RocmDevice {
         // called once per layer, sequentially.
         let cell = MOE_DG_SCRATCH.get_or_init(|| std::sync::Mutex::new(None));
         let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        let need_key = (hidden, inter, num_pairs);
+        // Capacity-keyed: every window of one sweep (including the smaller
+        // tail) reuses the same buffers; the key never shrinks with a tail.
+        let cap = pair_capacity.max(pair_count);
+        let need_key = (hidden, inter, cap);
         if !matches!(guard.as_ref(), Some((ord, s)) if *ord == self.ordinal && s.key == need_key) {
             let f32ty = DType {
                 arith: ArithType::F32,
@@ -2426,7 +2584,7 @@ impl RocmDevice {
                 buckets: {
                     let mut buckets = Vec::new();
                     let mut b = 32usize;
-                    while b < num_pairs {
+                    while b < cap {
                         buckets.push((
                             b,
                             MoEBucketBufs {
@@ -2459,28 +2617,28 @@ impl RocmDevice {
                         b *= 2;
                     }
                     buckets.push((
-                        num_pairs,
+                        cap,
                         MoEBucketBufs {
                             xe: RocmStorage::alloc_gpu(
-                                &Shape::new(vec![num_pairs, hidden]),
+                                &Shape::new(vec![cap, hidden]),
                                 f32ty.clone(),
                                 &self.allocator,
                                 self.ordinal,
                             )?,
                             yg: RocmStorage::alloc_gpu(
-                                &Shape::new(vec![num_pairs, inter]),
+                                &Shape::new(vec![cap, inter]),
                                 f32ty.clone(),
                                 &self.allocator,
                                 self.ordinal,
                             )?,
                             yu: RocmStorage::alloc_gpu(
-                                &Shape::new(vec![num_pairs, inter]),
+                                &Shape::new(vec![cap, inter]),
                                 f32ty.clone(),
                                 &self.allocator,
                                 self.ordinal,
                             )?,
                             dt: RocmStorage::alloc_gpu(
-                                &Shape::new(vec![num_pairs, hidden]),
+                                &Shape::new(vec![cap, hidden]),
                                 f32ty.clone(),
                                 &self.allocator,
                                 self.ordinal,
@@ -2490,7 +2648,7 @@ impl RocmDevice {
                     buckets
                 },
                 dtf: RocmStorage::alloc_gpu(
-                    &Shape::new(vec![num_pairs, hidden]),
+                    &Shape::new(vec![cap, hidden]),
                     f32ty.clone(),
                     &self.allocator,
                     self.ordinal,
@@ -2509,7 +2667,7 @@ impl RocmDevice {
         let up_ptrs_p = u_ptrs.device_ptr_checked()? as *mut c_void;
         let down_ptrs_p = d_ptrs.device_ptr_checked()? as *mut c_void;
         let a_x_p = x_rocm.device_ptr_checked()? as *mut c_void;
-        let mut out_p = out.device_ptr_checked()? as *mut c_void;
+        let out_p = out.device_ptr_checked()? as *mut c_void;
 
         // 3. Per-expert segments in the sorted order.
         let (mut t_up, mut t_dq, mut t_ga, mut t_gm, mut t_si, mut t_sc) = (
@@ -2522,10 +2680,12 @@ impl RocmDevice {
         );
         let mut n_experts_seen = 0usize;
         let mut seg_start = 0usize;
-        while seg_start < num_pairs {
-            let e = u32le(&exp_host, order[seg_start]) as usize;
+        while seg_start < pair_count {
+            let e = u32le(&exp_host, pair_base + order[seg_start]) as usize;
             let mut seg_end = seg_start;
-            while seg_end < num_pairs && u32le(&exp_host, order[seg_end]) == e as u32 {
+            while seg_end < pair_count
+                && u32le(&exp_host, pair_base + order[seg_end]) == e as u32
+            {
                 seg_end += 1;
             }
             let count = seg_end - seg_start;
@@ -2618,7 +2778,7 @@ impl RocmDevice {
                 .map(|(b, bufs)| (*b, bufs))
                 .ok_or_else(|| {
                     Error::Backend(format!(
-                        "no bucket for count={count} (num_pairs={num_pairs})"
+                        "no bucket for count={count} (pair_count={pair_count})"
                     ))
                 })?;
             let (bsize, bb) = bucket;
@@ -2760,18 +2920,18 @@ impl RocmDevice {
                     arg(&mut hidden_i),
                 ],
             )?;
-            let mut offs_p2 = offs_p;
-            self.launch_compute_kernel(
-                "grim_moe_token_reduce",
-                HipDim3::new(num_tokens as u32, 1, 1),
-                HipDim3::new(256, 1, 1),
-                &mut [
-                    arg(&mut dtf_p),
-                    arg(&mut offs_p2),
-                    arg(&mut out_p),
-                    arg(&mut hidden_i),
-                ],
-            )?;
+            if !reduce_after_loop {
+                let offs_r = crate::device::util::as_rocm(offs_st.as_ref())?;
+                crate::kernels::iq_gemm::launch_moe_token_reduce(
+                    self,
+                    &scratch.dtf,
+                    offs_r,
+                    out,
+                    hidden,
+                    num_tokens,
+                    reduce_skip_empty,
+                )?;
+            }
 
             if std::env::var_os("GRIM_MOE_PREFILL_GEMM_TRACE").is_some() && seg_start == 0 {
                 static ONCE3: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -2807,15 +2967,29 @@ impl RocmDevice {
             }
             seg_start = seg_end;
         }
+        // Per-expert reduce after the loop: dtf now holds every pair of the
+        // range, so one reduce per token is enough (windowed callers).
+        if reduce_after_loop {
+            let offs_r = crate::device::util::as_rocm(offs_st.as_ref())?;
+            crate::kernels::iq_gemm::launch_moe_token_reduce(
+                self,
+                &scratch.dtf,
+                offs_r,
+                out,
+                hidden,
+                num_tokens,
+                reduce_skip_empty,
+            )?;
+        }
         if std::env::var_os("GRIM_MOE_PREFILL_GEMM_TRACE").is_some() {
             let covered: usize = {
                 // recompute coverage cheaply from the segments already walked
                 let mut c = 0usize;
                 let mut s = 0usize;
-                while s < num_pairs {
-                    let e = u32le(&exp_host, order[s]) as u32;
+                while s < pair_count {
+                    let e = u32le(&exp_host, pair_base + order[s]) as u32;
                     let mut t = s;
-                    while t < num_pairs && u32le(&exp_host, order[t]) == e {
+                    while t < pair_count && u32le(&exp_host, pair_base + order[t]) == e {
                         t += 1;
                     }
                     c += t - s;
@@ -2824,7 +2998,7 @@ impl RocmDevice {
                 c
             };
             eprintln!(
-                "[dg-trace] layer done: covered={covered}/{num_pairs} experts={} upload={}ms dequant={}ms gather={}ms gemm={}ms silu={}ms scatter={}ms",
+                "[dg-trace] layer done: covered={covered}/{pair_count} experts={} upload={}ms dequant={}ms gather={}ms gemm={}ms silu={}ms scatter={}ms",
                 n_experts_seen,
                 t_up.elapsed().as_millis(),
                 t_dq.elapsed().as_millis(),

@@ -9,6 +9,7 @@ use grim_tensor::error::{Error, Result};
 use grim_tensor::{BackendStorage, CoreTensorOps, Shape};
 
 use crate::device::roc_device::RocmDevice;
+use crate::device::routing::moe_arm;
 use crate::memory::storage::RocmStorage;
 use crate::{HipDim3, arg};
 
@@ -4003,6 +4004,12 @@ impl RocmDevice {
         };
         let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
         let block = HipDim3::new(32, 1, 1);
+        moe_arm::note_arm(
+            moe_arm::Launcher::Dot4MoeGroupedBatched,
+            moe_arm::Arm::Dot4MoeGrouped,
+            moe_arm::fmt::kq(fmt as u8, moe_arm::fmt::KQ_UNKNOWN),
+            total_slots,
+        );
         self.launch_compute_kernel(
             entry,
             grid,
@@ -4086,6 +4093,12 @@ impl RocmDevice {
         let mut k_i = k as i32;
         let grid = HipDim3::new(n.div_ceil(4) as u32, top_k as u32, rows as u32);
         let block = HipDim3::new(32, 1, 1);
+        moe_arm::note_arm(
+            moe_arm::Launcher::Dot4MoeGateUpGroupedBatched,
+            moe_arm::Arm::Dot4MoeGateUp,
+            moe_arm::fmt::kq(0, moe_arm::fmt::KQ_UNKNOWN),
+            rows * top_k,
+        );
         self.launch_compute_kernel(
             entry,
             grid,
@@ -7301,6 +7314,30 @@ impl RocmDevice {
     ) -> Result<*mut c_void> {
         // Small-M policy (T2): resettable; the policy min-m wins over the env.
         if m >= crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_WHITECROW_ROWS_R2") {
+            // Measured 2026-12-17 (medians of 5 runs, ~45 MB working set,
+            // min-of-samples per run): at M=3/4 the four-row arm beats both
+            // rows_r2 and v5 on both cards - gfx1201 rows_r4 1.68x/1.73x vs
+            // rows_r2 1.47x/1.54x; gfx1200 rows_r4 2.68x/3.19x vs 1.48x/1.96x.
+            // The window is capped at M=4: M>=5 has no measurement yet.
+            if m <= 4
+                && m >= crate::device::compute::small_m_policy::rows_r4_min_m(
+                    "GRIM_WHITECROW_ROWS_R4",
+                )
+            {
+                return self.launch_dot8_w4a4_gemv_rows_proto_for_ab(
+                    4,
+                    a_codes,
+                    a_scales,
+                    a_sums,
+                    b_qweight,
+                    b_scales,
+                    b_zeros,
+                    out_storage,
+                    m,
+                    n,
+                    k,
+                );
+            }
             return self.launch_dot8_w4a4_gemv_rows_r2_for_ab(
                 a_codes,
                 a_scales,

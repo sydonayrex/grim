@@ -1914,6 +1914,16 @@ impl SpeculativeCausalLm {
 
         let recurrent = self.target.has_recurrent_state() || mtp.has_recurrent_state();
 
+        // T2 mode guard: everything below is the verify pass (chained, 1-pass
+        // batched, or serial). MoE arm decisions inside it - including the WI-2
+        // row-wise fallback (qwen35.rs forward_with_loop_loras, the seq_len==2
+        // split into two M=1 passes) and any graph capture triggered here -
+        // must take the M=1-bitwise arm, and graph keys must not be shared with
+        // decode captures (replay runs no host code, so the mode cannot be
+        // re-evaluated at replay).
+        use grim_backend_rocm::device::routing::moe_arm;
+        let _moe_mode = moe_arm::enter_mode(moe_arm::MoeArmMode::Verify);
+
         // 1-pass batched MTP (default-on unless GRIM_MTP_1PASS=0/false/off): if we have a pending draft
         // from the previous step, batch [base_token, draft_tokens...] into a SINGLE trunk forward pass!
         let mtp_1pass = mtp_1pass_enabled();

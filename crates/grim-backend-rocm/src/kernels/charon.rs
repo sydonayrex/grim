@@ -3449,13 +3449,16 @@ pub(crate) fn plan_fused_dispatch_with_autotuner(
     let skew = routing_skew(&counts);
     let bucket = crate::autotune::quantize_routing_skew(skew);
     let key = crate::autotune::MoeKernelKey {
-        kernel: "grim_moe_fused_dispatch".to_string(),
-        gpu_arch: gpu_arch.to_string(),
+        kernel: "grim_moe_fused_dispatch",
+        gpu_arch: crate::autotune::intern_str(gpu_arch),
         hidden,
         inter,
         num_experts,
         top_k,
         skew_bucket: bucket,
+        path: None,
+        fmt: None,
+        m: None,
     };
 
     let fallback_dim = choose_block_dim(n, wave_size);
@@ -3810,13 +3813,16 @@ pub fn charon_autotune_launch_config(
     let skew = routing_skew(routing_histogram);
     let skew_bucket = crate::autotune::quantize_routing_skew(skew);
     let key = crate::autotune::MoeKernelKey {
-        kernel: "grim_moe_fused_dispatch".to_string(),
-        gpu_arch: gpu_arch.to_string(),
+        kernel: "grim_moe_fused_dispatch",
+        gpu_arch,
         hidden,
         inter,
         num_experts,
         top_k,
         skew_bucket,
+        path: None,
+        fmt: None,
+        m: None,
     };
 
     tuner.lookup_moe(&key).unwrap_or_else(|| {
@@ -3834,6 +3840,7 @@ pub fn charon_autotune_launch_config(
             spec_acceptance_threshold: 0.6,
             spec_alpha: 0.0,
             split_k: 0,
+            arm: 0,
         }
     })
 }
@@ -4445,13 +4452,16 @@ mod tests {
 
         let mut tuner = Autotuner::for_device(0, "gfx90a");
         let key = MoeKernelKey {
-            kernel: "grim_moe_fused_grouped".into(),
-            gpu_arch: "gfx90a".into(),
+            kernel: "grim_moe_fused_grouped",
+            gpu_arch: "gfx90a",
             hidden: 4096,
             inter: 14336,
             num_experts: 8,
             top_k: 2,
             skew_bucket: quantize_routing_skew(0.2),
+            path: None,
+            fmt: None,
+            m: None,
         };
         let cfg = AutotuneConfig {
             block_dim: 256,
@@ -4462,6 +4472,7 @@ mod tests {
             spec_acceptance_threshold: 0.6,
             spec_alpha: 0.0,
             split_k: 0,
+            arm: 0,
         };
         tuner.record_moe(key.clone(), cfg).expect("record_moe");
 
@@ -4488,13 +4499,16 @@ mod tests {
         let skew = routing_skew(&histogram);
         let skew_bucket = quantize_routing_skew(skew);
         let key = MoeKernelKey {
-            kernel: "grim_moe_fused_dispatch".to_string(),
-            gpu_arch: arch.to_string(),
+            kernel: "grim_moe_fused_dispatch",
+            gpu_arch: arch,
             hidden: 4096,
             inter: 14336,
             num_experts: 4,
             top_k: 2,
             skew_bucket,
+            path: None,
+            fmt: None,
+            m: None,
         };
         let expected_cfg = AutotuneConfig {
             block_dim: 128,
@@ -4505,6 +4519,7 @@ mod tests {
             spec_acceptance_threshold: 0.6,
             spec_alpha: 0.0,
             split_k: 0,
+            arm: 0,
         };
         tuner.record_moe(key, expected_cfg).unwrap();
 

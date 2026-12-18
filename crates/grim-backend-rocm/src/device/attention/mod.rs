@@ -92,6 +92,7 @@ mod attention_dispatch_selection_tests {
             spec_acceptance_threshold: 0.6,
             spec_alpha: 0.0,
             split_k: 0,
+            arm: 0,
         };
         dev.autotuner
             .lock()

@@ -162,7 +162,14 @@ pub fn capture_or_replay_gdn_step(
         gate.shape().elem_count(),
     )?;
 
-    let key = format!("flash_gdn_{:x}_d{ordinal}_l{layer_idx}", state.tag);
+    // T2: mode-aware key - a graph captured in one MoE mode must not be
+    // replayed in another (replay runs no host code, so the arm decisions
+    // baked at capture cannot be re-evaluated).
+    let key = format!(
+        "flash_gdn_{:x}_d{ordinal}_l{layer_idx}{}",
+        state.tag,
+        grim_backend_rocm::device::routing::moe_arm::graph_key_suffix()
+    );
     if state.captured_layers.contains(&layer_idx) && rocm.has_captured_graph(&key) {
         match rocm.replay_graph_force(&key) {
             Ok(true) => return Ok(state.out_buf.clone()),

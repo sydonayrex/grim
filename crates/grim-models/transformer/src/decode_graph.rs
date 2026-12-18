@@ -7093,7 +7093,14 @@ impl Qwen35 {
                 }
             }
             let tag = buffers.head_output.device_ptr().unwrap_or(0);
-            let graph_key = format!("qwen35_nextn_step_{tag:x}_d{dev_ord}");
+            // T2: the key carries the active MoE mode. Replay runs no host
+            // code, so the arm decisions baked at capture cannot be
+            // re-evaluated - a graph captured under Verify (M=1-bitwise arm)
+            // must never be replayed under Decode (matrix arm), or vice versa.
+            let graph_key = format!(
+                "qwen35_nextn_step_{tag:x}_d{dev_ord}{}",
+                grim_backend_rocm::device::routing::moe_arm::graph_key_suffix()
+            );
 
             let h_shape = Shape::new(vec![1, hidden]);
             dev.begin_graph_capture_force(&graph_key)

@@ -17005,6 +17005,12 @@ pub fn launch_scythe_enqueue_dynamic_moe(
     let mut inp = input_ptr;
     let mut outp = output_ptr;
 
+    crate::device::routing::moe_arm::note_arm(
+        crate::device::routing::moe_arm::Launcher::ScytheEnqueueDynamicMoe,
+        crate::device::routing::moe_arm::Arm::ScytheDynamicMoe,
+        crate::device::routing::moe_arm::fmt::UNSPECIFIED,
+        num_tokens as usize,
+    );
     dev.launch_compute_kernel(
         "grim_scythe_enqueue_dynamic_moe",
         crate::HipDim3::new(1, 1, 1),

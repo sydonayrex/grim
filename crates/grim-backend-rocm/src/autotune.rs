@@ -1,10 +1,12 @@
 //! Phase-3 §3.6 — runtime autotuner. [see: `rocm-profiling-perf`, `rocblas_gemm_ex_get_solutions`]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::device::routing::moe_arm::{self, MoePath};
 use grim_tensor::error::{Error, Result};
 
 /// Cache slot identity. [see: `kernel`, `extern "C"`, `"grim_qkv_attention"`, `gpu_arch`]
@@ -372,6 +374,11 @@ pub struct AutotuneConfig {
     /// 0/absent (older JSON tables) = "no recorded preference".
     #[serde(default)]
     pub split_k: u32,
+    /// T3: MoE arm id selected for this key (`moe_arm::Arm` discriminant;
+    /// 0 = no arm recorded). Persisted with the config so a reloaded table
+    /// remembers the matrix decision.
+    #[serde(default)]
+    pub arm: u16,
 }
 
 impl AutotuneConfig {
@@ -406,6 +413,7 @@ impl Default for AutotuneConfig {
             spec_acceptance_threshold: Self::default_spec_acceptance_threshold(),
             spec_alpha: Self::default_spec_alpha(),
             split_k: 0,
+            arm: 0,
         }
     }
 }
@@ -556,15 +564,93 @@ impl Default for TuningSlot {
 
 /// Encapsulates model geometry (`hidden`, `inter`, `num_experts`, `top_k`) and coarse
 /// `skew_bucket` (quantized routing skew 0..7) to index MoE tuned configs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// T3 extends the identity with allocation-free ids: `kernel`/`gpu_arch` are
+/// interned `&'static str`s (see [`intern_str`]) and `path`/`fmt`/`m` are the
+/// optional arm-matrix axes. An absent id means "any": a pre-extension entry
+/// keeps matching every path, format and M band.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MoeKernelKey {
-    pub kernel: String,
-    pub gpu_arch: String,
+    pub kernel: &'static str,
+    pub gpu_arch: &'static str,
     pub hidden: usize,
     pub inter: usize,
     pub num_experts: usize,
     pub top_k: usize,
     pub skew_bucket: u8,
+    /// Inference path this entry was recorded for (`None` = any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<MoePath>,
+    /// Weight format id (`None` = any). K-quant arms pack gate/down into one u16.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fmt: Option<u16>,
+    /// M band (`None` = any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub m: Option<u8>,
+}
+
+impl std::hash::Hash for MoeKernelKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.kernel.hash(state);
+        self.gpu_arch.hash(state);
+        self.hidden.hash(state);
+        self.inter.hash(state);
+        self.num_experts.hash(state);
+        self.top_k.hash(state);
+        self.skew_bucket.hash(state);
+        // `MoePath` (owned by `moe_arm`) has no `Hash` derive; hash its
+        // stable numeric id, which is consistent with its `Eq`.
+        self.path.map(MoePath::as_u8).hash(state);
+        self.fmt.hash(state);
+        self.m.hash(state);
+    }
+}
+
+/// Wire mirror of [`MoeKernelKey`]: JSON strings are owned while parsing and
+/// interned on load, because a `&'static str` id cannot borrow from a
+/// transient JSON buffer.
+#[derive(Deserialize)]
+struct MoeKernelKeyWire {
+    #[serde(default)]
+    kernel: String,
+    #[serde(default)]
+    gpu_arch: String,
+    #[serde(default)]
+    hidden: usize,
+    #[serde(default)]
+    inter: usize,
+    #[serde(default)]
+    num_experts: usize,
+    #[serde(default)]
+    top_k: usize,
+    #[serde(default)]
+    skew_bucket: u8,
+    #[serde(default)]
+    path: Option<MoePath>,
+    #[serde(default)]
+    fmt: Option<u16>,
+    #[serde(default)]
+    m: Option<u8>,
+}
+
+impl<'de> Deserialize<'de> for MoeKernelKey {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let wire = MoeKernelKeyWire::deserialize(deserializer)?;
+        Ok(Self {
+            kernel: intern_str(&wire.kernel),
+            gpu_arch: intern_str(&wire.gpu_arch),
+            hidden: wire.hidden,
+            inter: wire.inter,
+            num_experts: wire.num_experts,
+            top_k: wire.top_k,
+            skew_bucket: wire.skew_bucket,
+            path: wire.path,
+            fmt: wire.fmt,
+            m: wire.m,
+        })
+    }
 }
 
 /// Quantize a continuous routing skew `[0.0, 1.0]` into 8 coarse skew buckets (`0..7`).
@@ -572,6 +658,26 @@ pub fn quantize_routing_skew(skew: f32) -> u8 {
     let clamped = skew.clamp(0.0, 1.0);
     let bucket = (clamped * 7.999_f32) as u8;
     bucket.min(7)
+}
+
+/// Intern a kernel/arch name into a process-wide `&'static str` id.
+///
+/// `MoeKernelKey` is the MoE arm-slot identity; holding interned ids instead of
+/// owned `String`s keeps key construction and equality allocation-free (equal
+/// text yields the same pointer, so equality short-circuits on the pointer).
+/// Call at construction/load boundaries only - never per launch.
+pub fn intern_str(s: &str) -> &'static str {
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = INTERNED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&id) = set.get(s) {
+        return id;
+    }
+    let id: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    set.insert(id);
+    id
 }
 
 /// Type alias for benchmark closures.
@@ -604,6 +710,10 @@ pub struct Autotuner {
     flavored: HashMap<(KernelKey, grim_core::small_m::ModelFlavor), AutotuneConfig>,
     /// In-memory cache for MoE keys (`MoeKernelKey`).
     moe_cache: HashMap<MoeKernelKey, AutotuneConfig>,
+    /// T4: per-key arm admission gate - a sibling map of `moe_cache`,
+    /// persisted in the same snapshot. Holds the measured errors (both of
+    /// them) and the recorded admission decision per arm-matrix key.
+    arm_gate: HashMap<moe_arm::ArmGateKey, moe_arm::ArmGateEntry>,
     /// Optional on-disk shadow. `None` means "in-memory only".
     cache_dir: Option<PathBuf>,
 }
@@ -617,6 +727,7 @@ impl Autotuner {
             cache: HashMap::new(),
             flavored: HashMap::new(),
             moe_cache: HashMap::new(),
+            arm_gate: HashMap::new(),
             cache_dir: None,
         };
         tuner.preseed_standard_shapes();
@@ -652,6 +763,7 @@ impl Autotuner {
                         spec_acceptance_threshold: 0.6,
                         spec_alpha: 0.0,
                         split_k: 0,
+                        arm: 0,
                     });
 
                     // QKV attention dense block dimension
@@ -671,6 +783,7 @@ impl Autotuner {
                         spec_acceptance_threshold: 0.6,
                         spec_alpha: 0.0,
                         split_k: 0,
+                        arm: 0,
                     });
 
                     // QKV attention paged block dimension
@@ -690,6 +803,7 @@ impl Autotuner {
                         spec_acceptance_threshold: 0.6,
                         spec_alpha: 0.0,
                         split_k: 0,
+                        arm: 0,
                     });
                 }
             }
@@ -736,8 +850,69 @@ impl Autotuner {
     }
 
     /// Look up a recorded MoE config. Returns `None` if absent.
+    ///
+    /// T3: the effective MoE arm is resolved through [`moe_arm::select`]
+    /// (mode policy: Verify pins the M=1 bitwise arm, the unguarded 2..=4 band
+    /// defaults to it) and stamped into the returned config. T4: the matrix
+    /// arm comes from the `arm_gate` sibling map, keyed by the same axes as
+    /// this key, and `select` demotes an over-bound entry.
     pub fn lookup_moe(&self, key: &MoeKernelKey) -> Option<AutotuneConfig> {
+        let cfg = self.moe_cache.get(key).copied()?;
+        let gate = self.arm_gate.get(&moe_arm::ArmGateKey {
+            gpu_arch: key.gpu_arch,
+            path: key.path,
+            fmt: key.fmt,
+            m_band: key.m,
+        });
+        let arm = moe_arm::select(
+            moe_arm::current_path(),
+            key.m.map(usize::from).unwrap_or(0),
+            gate,
+        );
+        Some(AutotuneConfig {
+            arm: arm.as_u16(),
+            ..cfg
+        })
+    }
+
+    /// Record one arm-admission measurement (T4). The gate is a sibling map of
+    /// the MoE config cache and is persisted in the same snapshot.
+    pub fn record_arm_gate(&mut self, entry: moe_arm::ArmGateEntry) {
+        self.arm_gate.insert(entry.key(), entry);
+    }
+
+    /// The raw MoE cache entry for `key`, without the arm stamped by
+    /// [`lookup_moe`](Self::lookup_moe).
+    ///
+    /// Used to test whether a matrix row is already installed (T6 W4 row
+    /// registration) without resolving an arm.
+    pub fn lookup_moe_raw(&self, key: &MoeKernelKey) -> Option<AutotuneConfig> {
         self.moe_cache.get(key).copied()
+    }
+
+    /// The gate entry recorded for `key`'s arm-matrix axes, if any.
+    pub fn arm_gate(&self, key: &MoeKernelKey) -> Option<&moe_arm::ArmGateEntry> {
+        self.arm_gate.get(&moe_arm::ArmGateKey {
+            gpu_arch: key.gpu_arch,
+            path: key.path,
+            fmt: key.fmt,
+            m_band: key.m,
+        })
+    }
+
+    /// All recorded gate entries (sorted for a deterministic snapshot).
+    fn sorted_arm_gate(&self) -> Vec<moe_arm::ArmGateEntry> {
+        let mut out: Vec<_> = self.arm_gate.values().copied().collect();
+        out.sort_by_key(|e| {
+            (
+                e.gpu_arch,
+                e.path.map(MoePath::as_u8),
+                e.fmt,
+                e.m_band,
+                e.arm.as_u16(),
+            )
+        });
+        out
     }
 
     /// List of keys currently cached (in arbitrary HashMap order).
@@ -835,6 +1010,10 @@ struct AutotuneSnapshotOwned {
     moe_entries: Vec<MoeEntrySnapshotOwned>,
     #[serde(default)]
     flavor_entries: Vec<FlavorEntrySnapshotOwned>,
+    /// T4: sibling of `moe_entries` - the per-key arm admission gate. Empty
+    /// snapshots keep the pre-T4 byte shape (`skip_serializing_if`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    arm_gate: Vec<moe_arm::ArmGateEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -907,6 +1086,7 @@ impl Autotuner {
                     config: *v,
                 })
                 .collect(),
+            arm_gate: self.sorted_arm_gate(),
         };
         serde_json::to_vec_pretty(&snap).map_err(|e| {
             Error::Backend(format!("Autotuner::to_json_bytes: serde_json error: {}", e))
@@ -955,6 +1135,11 @@ impl Autotuner {
                 t.moe_cache.insert(e.key, e.config);
             }
         }
+        for e in snap.arm_gate {
+            if e.gpu_arch == gpu_arch {
+                t.arm_gate.insert(e.key(), e);
+            }
+        }
         for e in snap.flavor_entries {
             if e.key.gpu_arch == gpu_arch {
                 let kernel_str: &'static str = Box::leak(e.key.kernel.into_boxed_str());
@@ -984,6 +1169,9 @@ impl Autotuner {
         }
         for (k, v) in other.moe_cache {
             self.moe_cache.entry(k).or_insert(v);
+        }
+        for (k, v) in other.arm_gate {
+            self.arm_gate.entry(k).or_insert(v);
         }
     }
 
@@ -1020,6 +1208,7 @@ impl Autotuner {
                     })
                     .collect(),
                 flavor_entries: Vec::new(),
+                arm_gate: self.sorted_arm_gate(),
             },
         )?;
         let mut flavors: Vec<grim_core::small_m::ModelFlavor> =
@@ -1043,6 +1232,9 @@ impl Autotuner {
                             config: *v,
                         })
                         .collect(),
+                    // The gate is keyed on arch/path/fmt/m band only - it is
+                    // not flavor-specific, so it lives in the arch file above.
+                    arm_gate: Vec::new(),
                 },
             )?;
         }
@@ -1311,6 +1503,7 @@ mod tests {
             spec_acceptance_threshold: 0.45,
             spec_alpha: 0.25,
             split_k: 0,
+            arm: 0,
         };
         let json = serde_json::to_string(&cfg).expect("serialize AutotuneConfig with spec fields");
         let restored: AutotuneConfig = serde_json::from_str(&json).expect("deserialize");
@@ -1450,5 +1643,334 @@ mod tests {
                 "subspace candidate should fit within 64KB smem"
             );
         }
+    }
+
+    // T3: allocation-free MoE arm ids.
+
+    #[test]
+    fn intern_str_dedups_to_one_id() {
+        let a = intern_str("grim_moe_fused_dispatch");
+        let b = intern_str("grim_moe_fused_dispatch");
+        assert!(
+            std::ptr::eq(a, b),
+            "the same kernel text must intern to the same id"
+        );
+        assert_eq!(a, "grim_moe_fused_dispatch");
+        let c = intern_str("grim_moe_fused_grouped");
+        assert!(
+            !std::ptr::eq(a, c),
+            "different kernel text must not share an id"
+        );
+    }
+
+    #[test]
+    fn intern_str_is_stable_across_threads() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| intern_str("grim_moe_arm_matrix")))
+            .collect();
+        let ids: Vec<&'static str> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for id in &ids[1..] {
+            assert!(
+                std::ptr::eq(ids[0], *id),
+                "concurrent interning must return one id"
+            );
+        }
+    }
+
+    /// A tuning snapshot serialized before T3: `MoeKernelKey` had no
+    /// `path`/`fmt`/`m` and `AutotuneConfig` had no `arm`.
+    const PRE_EXTENSION_SNAPSHOT: &str = r#"{
+  "gpu_arch": "gfx1200",
+  "entries": [],
+  "moe_entries": [
+    {
+      "key": {
+        "kernel": "grim_moe_fused_dispatch",
+        "gpu_arch": "gfx1200",
+        "hidden": 4096,
+        "inter": 14336,
+        "num_experts": 128,
+        "top_k": 8,
+        "skew_bucket": 3
+      },
+      "config": {
+        "block_dim": 256,
+        "tile_kv": 64,
+        "grid_stride": 1,
+        "cycles_per_invocation": 0,
+        "spec_gamma": 4,
+        "spec_acceptance_threshold": 0.6,
+        "spec_alpha": 0.0,
+        "split_k": 0
+      }
+    }
+  ],
+  "flavor_entries": []
+}"#;
+
+    #[test]
+    fn moe_snapshot_migrates_pre_extension_json() {
+        for new_field in ["\"path\"", "\"fmt\"", "\"m\"", "\"arm\""] {
+            assert!(
+                !PRE_EXTENSION_SNAPSHOT.contains(new_field),
+                "fixture must predate the {new_field} field"
+            );
+        }
+        let t = Autotuner::from_json_bytes(0, "gfx1200", PRE_EXTENSION_SNAPSHOT.as_bytes())
+            .expect("pre-extension snapshot must still deserialize");
+        let key = MoeKernelKey {
+            kernel: "grim_moe_fused_dispatch",
+            gpu_arch: "gfx1200",
+            hidden: 4096,
+            inter: 14336,
+            num_experts: 128,
+            top_k: 8,
+            skew_bucket: 3,
+            path: None,
+            fmt: None,
+            m: None,
+        };
+        let cfg = t
+            .lookup_moe(&key)
+            .expect("migrated entry must be addressable");
+        assert_eq!(cfg.block_dim, 256);
+        // `arm` is absent in the fixture: the persisted entry defaults to 0
+        // (the selector stamps the effective arm at lookup, not in the store).
+        let round = t.to_json_bytes().expect("reserialize migrated snapshot");
+        let v: serde_json::Value = serde_json::from_slice(&round).expect("valid JSON");
+        assert_eq!(
+            v["moe_entries"][0]["config"]["arm"], 0,
+            "absent `arm` must default to 0"
+        );
+        // T4: an absent `arm_gate` sibling loads empty and stays out of the
+        // reserialized snapshot (no gate was ever recorded).
+        assert!(
+            !PRE_EXTENSION_SNAPSHOT.contains("arm_gate"),
+            "fixture must predate the arm_gate map"
+        );
+        assert!(
+            v.get("arm_gate").is_none(),
+            "an empty arm_gate must not appear in the snapshot: {v}"
+        );
+    }
+
+    // T4: per-key admission gate (sibling map of `moe_cache`).
+
+    /// A KqNative prefill key: gate/up IQ3_S (0), down Q4_K (1).
+    fn gate_key() -> MoeKernelKey {
+        MoeKernelKey {
+            kernel: intern_str("grim_moe_fused_dispatch_kq_native"),
+            gpu_arch: intern_str("gfx1200"),
+            hidden: 2048,
+            inter: 512,
+            num_experts: 256,
+            top_k: 8,
+            skew_bucket: 0,
+            path: Some(MoePath::Prefill),
+            fmt: Some(moe_arm::fmt::kq(0, 1)),
+            m: Some(moe_arm::M_BAND_PREFILL),
+        }
+    }
+
+    fn gate_entry(nrms_err: f32, abs_err: f32, admitted: bool) -> moe_arm::ArmGateEntry {
+        moe_arm::ArmGateEntry {
+            gpu_arch: "gfx1200",
+            path: Some(MoePath::Prefill),
+            fmt: Some(moe_arm::fmt::kq(0, 1)),
+            m_band: Some(moe_arm::M_BAND_PREFILL),
+            arm: moe_arm::Arm::PrefillDequantGemm,
+            nrms_err,
+            abs_err,
+            admitted,
+        }
+    }
+
+    #[test]
+    fn arm_gate_roundtrips_in_the_same_snapshot() {
+        let mut t = Autotuner::for_device(0, "gfx1200");
+        let key = gate_key();
+        t.record_moe(key.clone(), AutotuneConfig::default())
+            .expect("record_moe");
+        let entry = gate_entry(5e-4, 5e-3, true);
+        t.record_arm_gate(entry);
+        assert_eq!(t.arm_gate(&key), Some(&entry), "sibling map is addressable");
+
+        // Both measured values are always recorded.
+        let bytes = t.to_json_bytes().expect("snapshot");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        assert_eq!(v["arm_gate"][0]["nrms_err"], 5e-4);
+        assert_eq!(v["arm_gate"][0]["abs_err"], 5e-3);
+        assert_eq!(v["arm_gate"][0]["admitted"], true);
+
+        let back = Autotuner::from_json_bytes(0, "gfx1200", &bytes).expect("reload");
+        assert_eq!(back.arm_gate(&key), Some(&entry), "gate survives reload");
+        assert_eq!(
+            back.lookup_moe(&key).expect("hit").arm,
+            moe_arm::Arm::PrefillDequantGemm as u16,
+            "an admitted entry stamps its arm"
+        );
+    }
+
+    #[test]
+    fn lookup_moe_demotes_an_over_bound_gate_entry() {
+        let mut t = Autotuner::for_device(0, "gfx1200");
+        let key = gate_key();
+        t.record_moe(key.clone(), AutotuneConfig::default())
+            .expect("record_moe");
+
+        // nrms over T5's bound: the entry is demoted and the lookup falls
+        // back to the site default.
+        t.record_arm_gate(gate_entry(2e-3, 0.0, true));
+        assert!(!t.arm_gate(&key).expect("entry").is_admitted());
+        assert_eq!(
+            t.lookup_moe(&key).expect("hit").arm,
+            moe_arm::Arm::Unspecified as u16
+        );
+
+        // abs over the floor: same demotion.
+        t.record_arm_gate(gate_entry(0.0, 2e-2, true));
+        assert_eq!(
+            t.lookup_moe(&key).expect("hit").arm,
+            moe_arm::Arm::Unspecified as u16
+        );
+
+        // Unsupported format: no frozen bound, never admitted.
+        t.record_arm_gate(moe_arm::ArmGateEntry {
+            fmt: Some(moe_arm::fmt::UNSPECIFIED),
+            ..gate_entry(0.0, 0.0, true)
+        });
+        assert_eq!(
+            t.lookup_moe(&key).expect("hit").arm,
+            moe_arm::Arm::Unspecified as u16
+        );
+
+        // In bound: the gated arm is stamped.
+        t.record_arm_gate(gate_entry(5e-4, 5e-3, true));
+        assert_eq!(
+            t.lookup_moe(&key).expect("hit").arm,
+            moe_arm::Arm::PrefillDequantGemm as u16
+        );
+    }
+
+    #[test]
+    fn arm_gate_entries_merge_across_tuners() {
+        let mut a = Autotuner::for_device(0, "gfx1200");
+        let mut b = Autotuner::for_device(0, "gfx1200");
+        let key = gate_key();
+        a.record_arm_gate(gate_entry(5e-4, 5e-3, true));
+        b.record_arm_gate(gate_entry(2e-3, 0.0, true));
+        // Existing entries win: a's admitted entry is not replaced.
+        a.merge_from(b);
+        assert!(a.arm_gate(&key).expect("entry").is_admitted());
+    }
+
+    #[test]
+    fn moe_key_ids_are_part_of_identity() {
+        let mut t = Autotuner::for_device(0, "gfx1200");
+        let key = MoeKernelKey {
+            kernel: intern_str("grim_moe_fused_dispatch"),
+            gpu_arch: intern_str("gfx1200"),
+            hidden: 4096,
+            inter: 14336,
+            num_experts: 128,
+            top_k: 8,
+            skew_bucket: 3,
+            path: Some(MoePath::Decode),
+            fmt: Some(3),
+            m: Some(4),
+        };
+        t.record_moe(
+            key.clone(),
+            AutotuneConfig {
+                block_dim: 128,
+                arm: 7,
+                ..Default::default()
+            },
+        )
+        .expect("record_moe");
+        assert!(t.lookup_moe(&key).is_some(), "exact key must hit");
+
+        // A key differing only in one id must not alias.
+        for other in [
+            MoeKernelKey {
+                path: Some(MoePath::Verify),
+                ..key.clone()
+            },
+            MoeKernelKey {
+                fmt: Some(4),
+                ..key.clone()
+            },
+            MoeKernelKey {
+                m: Some(5),
+                ..key.clone()
+            },
+        ] {
+            assert!(
+                t.lookup_moe(&other).is_none(),
+                "{other:?} must not alias {key:?}"
+            );
+        }
+
+        // Re-interning the same text rebuilds an equal key that still hits.
+        let same = MoeKernelKey {
+            kernel: intern_str("grim_moe_fused_dispatch"),
+            ..key.clone()
+        };
+        assert_eq!(same, key);
+        assert!(t.lookup_moe(&same).is_some());
+    }
+
+    #[test]
+    fn moe_key_ids_serde_roundtrip() {
+        let key = MoeKernelKey {
+            kernel: "grim_moe_fused_dispatch",
+            gpu_arch: "gfx1200",
+            hidden: 4096,
+            inter: 14336,
+            num_experts: 128,
+            top_k: 8,
+            skew_bucket: 3,
+            path: Some(MoePath::Prefill),
+            fmt: Some(0x8001),
+            m: Some(8),
+        };
+        let json = serde_json::to_string(&key).expect("serialize extended key");
+        // `MoePath` serializes as its stable numeric id (Prefill = 3).
+        assert!(
+            json.contains("\"path\":3"),
+            "path must serialize numerically: {json}"
+        );
+        let back: MoeKernelKey = serde_json::from_str(&json).expect("deserialize extended key");
+        assert_eq!(back, key);
+    }
+
+    #[test]
+    fn moe_lookup_stamps_the_selected_arm() {
+        let mut t = Autotuner::for_device(0, "gfx1200");
+        let key = MoeKernelKey {
+            kernel: "charon_fused_dispatch",
+            gpu_arch: "gfx1200",
+            hidden: 256,
+            inter: 512,
+            num_experts: 8,
+            top_k: 2,
+            skew_bucket: 0,
+            path: None,
+            fmt: None,
+            m: Some(8),
+        };
+        t.record_moe(key.clone(), AutotuneConfig::default())
+            .expect("record_moe");
+        // Unguarded M=8 row with no matrix entry: the site heuristic decides.
+        assert_eq!(
+            t.lookup_moe(&key).expect("hit").arm,
+            moe_arm::Arm::Unspecified as u16
+        );
+        // Verify pins the M=1 bitwise arm whatever the row or matrix says.
+        let _guard = moe_arm::enter_mode(moe_arm::MoeArmMode::Verify);
+        assert_eq!(
+            t.lookup_moe(&key).expect("hit").arm,
+            moe_arm::Arm::BitwiseM1 as u16
+        );
     }
 }
