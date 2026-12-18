@@ -428,6 +428,46 @@ extern "C" {
         dst[base + 3] = __float2half(dequant_iq3s_device(blk, base + 3));
     }
 
+    /// Dequantize IQ2_XS packed bytes directly to __half (F16) for the prefill
+    /// dequant + F16 WMMA GEMM route. One 64-thread block per 256-element quant
+    /// block (74 B); each thread decodes 4 elements.
+    __global__ void __launch_bounds__(64)
+    grim_dequant_iq2xs_f16(
+        const unsigned char* __restrict__ packed,
+        __half* __restrict__ out,
+        int n_blocks)
+    {
+        const int b = blockIdx.x;
+        if (b >= n_blocks) return;
+        const unsigned char* blk = packed + (size_t)b * 74;
+        __half* dst = out + (size_t)b * 256;
+        const int base = threadIdx.x * 4;
+        dst[base + 0] = __float2half(dequant_iq2xs_device(blk, base + 0));
+        dst[base + 1] = __float2half(dequant_iq2xs_device(blk, base + 1));
+        dst[base + 2] = __float2half(dequant_iq2xs_device(blk, base + 2));
+        dst[base + 3] = __float2half(dequant_iq2xs_device(blk, base + 3));
+    }
+
+    /// Dequantize IQ2_XXS packed bytes directly to __half (F16) for the prefill
+    /// dequant + F16 WMMA GEMM route. One 64-thread block per 256-element quant
+    /// block (80 B device repack); each thread decodes 4 elements.
+    __global__ void __launch_bounds__(64)
+    grim_dequant_iq2xxs_f16(
+        const unsigned char* __restrict__ packed,
+        __half* __restrict__ out,
+        int n_blocks)
+    {
+        const int b = blockIdx.x;
+        if (b >= n_blocks) return;
+        const unsigned char* blk = packed + (size_t)b * 80;
+        __half* dst = out + (size_t)b * 256;
+        const int base = threadIdx.x * 4;
+        dst[base + 0] = __float2half(dequant_iq2xxs_device(blk, base + 0));
+        dst[base + 1] = __float2half(dequant_iq2xxs_device(blk, base + 1));
+        dst[base + 2] = __float2half(dequant_iq2xxs_device(blk, base + 2));
+        dst[base + 3] = __float2half(dequant_iq2xxs_device(blk, base + 3));
+    }
+
 }
 "#;
 

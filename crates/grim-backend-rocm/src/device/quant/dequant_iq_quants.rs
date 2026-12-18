@@ -186,6 +186,40 @@ impl RocmDevice {
         )
     }
 
+    /// Direct F16 dequantization of IQ2_XS for the prefill dequant + F16 WMMA
+    /// GEMM route.
+    pub(crate) fn launch_dequant_iq2xs_f16(
+        &self,
+        packed_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        n_blocks: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_generic_dequant(
+            "grim_dequant_iq2xs_f16",
+            packed_storage,
+            out_storage,
+            n_blocks,
+            IQ_SUPERBLOCK_THREADS,
+        )
+    }
+
+    /// Direct F16 dequantization of IQ2_XXS for the prefill dequant + F16 WMMA
+    /// GEMM route.
+    pub(crate) fn launch_dequant_iq2xxs_f16(
+        &self,
+        packed_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        n_blocks: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_generic_dequant(
+            "grim_dequant_iq2xxs_f16",
+            packed_storage,
+            out_storage,
+            n_blocks,
+            IQ_SUPERBLOCK_THREADS,
+        )
+    }
+
     /// Generic helper for standalone dequant kernels that take (packed, out,
     /// n_blocks).
     ///
@@ -299,6 +333,22 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xxs(
                 "grim_fused_dequant_gemm_iq2xxs_v2", a, b, out, m, n, k, 1,
             );
         }
+        // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
+        // the K formats already take. Measured against the LDS-tiled fused
+        // kernel (N=16384 K=4096): 2.3x at m=33, 2.9x m=64, 5.4-5.9x m=128,
+        // 7.8-8.5x m=256; output rel L2 2.5e-4 (F16 weight rounding, the same
+        // trade the K prefill route makes). Same env policy as that route.
+        if Self::iq_prefill_dequant_enabled()
+            && m >= Self::iq_prefill_dequant_min_m()
+            && n % 16 == 0
+            && k % 256 == 0
+            && !b.is_released()
+        {
+            self.launch_iq_prefill_dequant_rocblas_f16(a, b, out, m, n, k, "iq2xxs")?;
+            // The composite launches several kernels; no single handle applies.
+            // Every caller of this launcher discards the returned pointer.
+            return Ok(std::ptr::null_mut());
+        }
         if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
             return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
                 "grim_fused_dequant_gemm_iq2xxs_ldstile",
@@ -397,6 +447,22 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
             return self.launch_fused_deq_gemm_simple(
                 "grim_fused_dequant_gemm_iq2xs_v2", a, b, out, m, n, k, 1,
             );
+        }
+        // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
+        // the K formats already take. Measured against the LDS-tiled fused
+        // kernel (N=16384 K=4096): 2.1x at m=33, 3.0x m=64, 5.9x m=128, 8.5-9.0x
+        // m=256; output rel L2 2.5e-4 (F16 weight rounding, the same trade the
+        // K prefill route makes). Same env policy as that route.
+        if Self::iq_prefill_dequant_enabled()
+            && m >= Self::iq_prefill_dequant_min_m()
+            && n % 16 == 0
+            && k % 256 == 0
+            && !b.is_released()
+        {
+            self.launch_iq_prefill_dequant_rocblas_f16(a, b, out, m, n, k, "iq2xs")?;
+            // The composite launches several kernels; no single handle applies.
+            // Every caller of this launcher discards the returned pointer.
+            return Ok(std::ptr::null_mut());
         }
         if Self::iq_ldstile_enabled() && m >= 4 && n >= 16 && k % 256 == 0 {
             return self.launch_fused_dequant_gemm_iq_ldstile_for_ab(
@@ -726,6 +792,22 @@ self.launch_fused_deq_gemm_simple(
                 Ok("0" | "false" | "off")
             )
         })
+    }
+
+    /// Same switch and threshold the K formats' prefill dequant + F16 GEMM
+    /// route reads (wmma_routing), so the two families cannot drift apart.
+    fn iq_prefill_dequant_enabled() -> bool {
+        !matches!(
+            std::env::var("GRIM_PREFILL_DEQUANT_GEMM").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    }
+
+    fn iq_prefill_dequant_min_m() -> usize {
+        std::env::var("GRIM_PREFILL_DEQUANT_MIN_M")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(33)
     }
 
     /// LDS-tiled IQ forward GEMM: 64 rows x 16 cols per CTA, weight block
