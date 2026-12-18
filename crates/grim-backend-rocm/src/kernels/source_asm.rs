@@ -154,6 +154,9 @@ pub fn compute_kernel_source() -> String {
     ) {
         s.push_str(&crate::kernels::mmq_rdna::mmq_rdna_source());
     }
+    // IceRaven: forks the WhiteRaven MoE math (charon::KERNEL_SOURCE, first in
+    // this TU, so its rocwmma include and fp8 helpers are already defined).
+    s.push_str(crate::kernels::ice_raven::ICE_RAVEN_KERNEL_SOURCE);
     s
 }
 

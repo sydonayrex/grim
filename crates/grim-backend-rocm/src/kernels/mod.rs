@@ -44,6 +44,9 @@ pub mod gptq_gemm;
 pub mod grey_raven;
 /// GreyRaven production GEMM over HW-order tiled weights (E6 closed).
 pub mod grey_raven_gemm;
+/// IceRaven: persistent, pair-count-adaptive corvid MoE dispatch (forks the
+/// WhiteRaven MoE math onto a persistent grid).
+pub mod ice_raven;
 pub mod iq_dequant;
 pub mod iq_gemm;
 pub mod jit_cache;
