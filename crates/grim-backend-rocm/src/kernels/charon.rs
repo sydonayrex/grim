@@ -3123,6 +3123,118 @@ extern "C" __global__ void grim_moe_fused_dispatch_w8a8_int8_dot4(
     }
 }
 
+// --- ForestRaven int8 per-row grouped MoE dispatch (Qwen4 arm) -------------
+// One block per (token, expert) pair, 256 threads. Expert weights ride the
+// ForestRaven framed layout per expert:
+//   [u64 codes_len][i8 codes n*k][u64 scales_len][f32 row scales n]
+// gate/up are [inter, hidden] (n scales = inter); down is [hidden, inter]
+// (n scales = hidden). Expert e starts at e * stride.
+//
+// The activation row is quantized to Q8_1 blocks ONCE per block into shared
+// memory and every column dot reuses it (the per-pair GEMV kernels re-quantize
+// per column). The weight dot is V_DOT4_I32_IU8 with i32 accumulation
+// (grim_charon_sdot4), so the integer dots are exact and the only float
+// rounding is the per-32-block activation scale and the per-row weight scale.
+// Writes UNWEIGHTED per-pair rows to `pair_out` (the caller applies the
+// routing weight in its fixed-order reduce, matching the grouped dot4 path).
+extern "C" __global__ void grim_moe_fused_dispatch_forest_raven(
+    const float* __restrict__ activations,       // [batch, hidden]
+    const unsigned char* __restrict__ gate_blob, // expert-strided framed blobs
+    const unsigned char* __restrict__ up_blob,
+    const unsigned char* __restrict__ down_blob,
+    const unsigned int* __restrict__ router_tokens,   // [num_pairs]
+    const unsigned int* __restrict__ router_experts,  // [num_pairs]
+    const float* __restrict__ router_weights,         // [num_pairs] (unused: weight is the caller's reduce)
+    float* __restrict__ pair_out,                     // [num_pairs, hidden]
+    int hidden, int inter, int num_pairs,
+    unsigned long long gate_stride,   // bytes per expert in gate/up blobs
+    unsigned long long down_stride)   // bytes per expert in down blob
+{
+    const int pair = blockIdx.x;
+    if (pair >= num_pairs) return;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const int tok = (int)router_tokens[pair];
+    const int exp = (int)router_experts[pair];
+    (void)router_weights;
+
+    // Dynamic shared: [hidden i8][hidden/32 f32][inter f32][inter i8][inter/32 f32].
+    extern __shared__ __align__(16) unsigned char cr_fr_smem[];
+    signed char* s_aq = (signed char*)cr_fr_smem;
+    float* s_ad = (float*)(cr_fr_smem + hidden);
+    float* s_act = s_ad + hidden / 32;
+    signed char* s_bq = (signed char*)(s_act + inter);
+    float* s_bd = (float*)(s_bq + inter);
+
+    const int hb = hidden / 32;
+    const int ib = inter / 32;
+
+    const float* a = activations + (unsigned long long)tok * hidden;
+    const unsigned char* gb = gate_blob + (unsigned long long)exp * gate_stride;
+    const unsigned char* ub = up_blob   + (unsigned long long)exp * gate_stride;
+    const unsigned char* db = down_blob + (unsigned long long)exp * down_stride;
+    const signed char* g_codes = (const signed char*)(gb + 8);
+    const signed char* u_codes = (const signed char*)(ub + 8);
+    const signed char* d_codes = (const signed char*)(db + 8);
+    const float* g_scales = (const float*)(gb + 8 + (unsigned long long)inter * hidden + 8);
+    const float* u_scales = (const float*)(ub + 8 + (unsigned long long)inter * hidden + 8);
+    const float* d_scales = (const float*)(db + 8 + (unsigned long long)hidden * inter + 8);
+
+    // Phase 0: quantize the activation row to Q8_1 blocks in shared memory.
+    for (int b = tid; b < hb; b += nthreads) {
+        float dummy;
+        grim_charon_quant_q8_1_block(a + b * 32, s_aq + b * 32, &s_ad[b], &dummy);
+    }
+    __syncthreads();
+
+    // Phase 1: gate|up, in-register SiLU combine -> shared act.
+    for (int j = tid; j < inter; j += nthreads) {
+        float g = 0.0f, u = 0.0f;
+        for (int b = 0; b < hb; ++b) {
+            int gp = 0, up = 0;
+            #pragma unroll
+            for (int e = 0; e < 32; e += 4) {
+                const int a4 = grim_charon_pack_i8x4(
+                    s_aq[b*32+e], s_aq[b*32+e+1], s_aq[b*32+e+2], s_aq[b*32+e+3]);
+                int g4, u4;
+                __builtin_memcpy(&g4, g_codes + (unsigned long long)j * hidden + b * 32 + e, 4);
+                __builtin_memcpy(&u4, u_codes + (unsigned long long)j * hidden + b * 32 + e, 4);
+                gp = grim_charon_sdot4(a4, g4, gp);
+                up = grim_charon_sdot4(a4, u4, up);
+            }
+            g += (float)gp * s_ad[b];
+            u += (float)up * s_ad[b];
+        }
+        g *= g_scales[j];
+        u *= u_scales[j];
+        s_act[j] = (g / (1.0f + expf(-g))) * u;
+    }
+    __syncthreads();
+
+    // Phase 2: quantize the act vector, then the down projection.
+    for (int b = tid; b < ib; b += nthreads) {
+        float dummy;
+        grim_charon_quant_q8_1_block(s_act + b * 32, s_bq + b * 32, &s_bd[b], &dummy);
+    }
+    __syncthreads();
+    for (int h = tid; h < hidden; h += nthreads) {
+        float acc = 0.0f;
+        for (int b = 0; b < ib; ++b) {
+            int dp = 0;
+            #pragma unroll
+            for (int e = 0; e < 32; e += 4) {
+                const int a4 = grim_charon_pack_i8x4(
+                    s_bq[b*32+e], s_bq[b*32+e+1], s_bq[b*32+e+2], s_bq[b*32+e+3]);
+                int d4;
+                __builtin_memcpy(&d4, d_codes + (unsigned long long)h * inter + b * 32 + e, 4);
+                dp = grim_charon_sdot4(a4, d4, dp);
+            }
+            acc += (float)dp * s_bd[b];
+        }
+        pair_out[(unsigned long long)pair * hidden + h] = acc * d_scales[h];
+    }
+}
+
 #endif // RDNA dot4 arch guard
 
 
@@ -3231,6 +3343,197 @@ extern "C" __global__ void grim_moe_fused_dispatch_whitecrow(
         atomicAdd(out + (unsigned long long)tok * hidden + h, routed_scaling_factor * w * acc);
     }
 }
+
+// --- WhiteRaven FP8 E4M3 blocked grouped MoE dispatch (Qwen4 arm) ----------
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#include <rocwmma/rocwmma.hpp>
+
+// f32 -> E4M3 code, round-to-nearest-even. Bit-identical to
+// grim_quant::f32_to_fp8_e4m3 and to grim_quant_fp8_pad16 (wmma_fp8_gemm.rs):
+// the same rule all three must hold to, because the A operand the WMMA
+// accumulates is whatever this produces.
+__device__ __forceinline__ unsigned char grim_wr_f32_to_fp8(float v) {
+    unsigned sign = __builtin_signbit(v) ? 0x80u : 0x00u;
+    float a = __builtin_fabsf(v);
+    if (__builtin_isnan(v)) return 0x7F;
+    if (__builtin_isinf(a) || a >= 448.0f) return (unsigned char)(sign | 0x7E);
+    if (a == 0.0f) return (unsigned char)sign;
+    unsigned bits;
+    __builtin_memcpy(&bits, &a, 4);
+    unsigned mm = bits & 0x7FFFFFu;
+    int e = (int)((bits >> 23) & 0xFFu);
+    if (e == 0) return (unsigned char)sign;
+    int E = e - 120;
+    if (E >= 1) {
+        unsigned q = mm >> 20;
+        unsigned r = mm & 0xFFFFFu;
+        if (r > 0x80000u || (r == 0x80000u && (q & 1u))) q++;
+        if (q == 8u) { q = 0; E++; }
+        return (E > 15) ? (unsigned char)(sign | 0x7E)
+                        : (unsigned char)(sign | ((unsigned)E << 3) | q);
+    }
+    int sh = 21 - E;
+    unsigned mant = 0x800000u | mm;
+    unsigned q = mant >> sh;
+    unsigned r = mant & ((1u << sh) - 1u);
+    unsigned half = 1u << (sh - 1);
+    if (r > half || (r == half && (q & 1u))) q++;
+    return (q == 0) ? (unsigned char)sign : (unsigned char)(sign | q);
+}
+
+// WhiteRaven MoE: one block per (token, expert) pair, `nwaves` waves of 32
+// lanes. B rides the dense blocked-16 layout ([n/16][k/16][16x16 tiles],
+// 256 B each, FP8 codes) expert-strided; A is the pair's single activation row,
+// staged one 16x16 tile at a time into per-wave LDS (row 0 = act codes,
+// rows 1..15 stay zero - they only feed C rows nobody reads, since C row 0
+// depends on A row 0 alone). Each wave owns whole groups of 4 N tiles and
+// reuses one staged A fragment across 8 mma_sync per K step (gate+up interleaved:
+// 4 gate + 4 up accumulators), the v3_quad reuse at one-wave granularity.
+// Writes UNWEIGHTED per-pair rows to `pair_out` (the caller's fixed-order
+// reduce applies the routing weight, matching the grouped dot4 path).
+extern "C" __global__ void grim_moe_fused_dispatch_whiteraven(
+    const float* __restrict__ activations,       // [batch, hidden]
+    const unsigned char* __restrict__ gate_blob, // expert-strided blocked FP8
+    const unsigned char* __restrict__ up_blob,
+    const unsigned char* __restrict__ down_blob,
+    const unsigned int* __restrict__ router_tokens,   // [num_pairs]
+    const unsigned int* __restrict__ router_experts,  // [num_pairs]
+    const float* __restrict__ router_weights,         // [num_pairs] (caller's reduce)
+    float* __restrict__ pair_out,                     // [num_pairs, hidden]
+    int hidden, int inter, int num_pairs,
+    unsigned long long gate_stride,   // bytes per expert in gate/up blobs
+    unsigned long long down_stride)   // bytes per expert in down blob
+{
+    using namespace rocwmma;
+    const int pair = blockIdx.x;
+    if (pair >= num_pairs) return;
+    if ((hidden & 15) || (inter & 15)) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int nwaves = blockDim.x >> 5;
+    const int tok = (int)router_tokens[pair];
+    const int exp = (int)router_experts[pair];
+    (void)router_weights;
+
+    // Shared: per-wave A tile (16x16 fp8), per-wave C tile (16x16 f32),
+    // the encoded act row for gate/up, the f32 act vector, its fp8 re-encoding.
+    extern __shared__ __align__(16) unsigned char cr_wr_smem[];
+    unsigned char* s_a = cr_wr_smem;                                  // nwaves * 256
+    float* s_c = (float*)(cr_wr_smem + (unsigned)nwaves * 256u);       // nwaves * 256
+    unsigned char* s_xc = (unsigned char*)(s_c + nwaves * 256);  // hidden
+    float* s_act = (float*)(s_xc + hidden);                      // inter
+    unsigned char* s_bc = (unsigned char*)(s_act + inter);       // inter
+
+    const int hb = hidden / 16;  // K steps for gate/up
+    const int ib = inter / 16;   // K steps for down
+
+    const float* a = activations + (unsigned long long)tok * hidden;
+    const unsigned char* gb = gate_blob + (unsigned long long)exp * gate_stride;
+    const unsigned char* ub = up_blob   + (unsigned long long)exp * gate_stride;
+    const unsigned char* db = down_blob + (unsigned long long)exp * down_stride;
+
+    unsigned char* my_a = s_a + wave * 256;
+    float* my_c = s_c + wave * 256;
+
+    // Encode the act row once; the per-K-step A staging is then a 16-byte copy.
+    for (int i = tid; i < hidden; i += blockDim.x) s_xc[i] = grim_wr_f32_to_fp8(a[i]);
+    // Zero the A tile once: only row 0 is rewritten per K step.
+    for (int i = lane; i < 256; i += 32) my_a[i] = 0;
+    __syncthreads();
+
+    // gate|up: N = inter, K = hidden, interleaved (shared A fragment).
+    {
+        const int groups = (inter + 63) / 64;
+        for (int grp = wave; grp < groups; grp += nwaves) {
+            fragment<accumulator, 16, 16, 16, float> ag[4];
+            fragment<accumulator, 16, 16, 16, float> au[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                fill_fragment(ag[t], 0.0f);
+                fill_fragment(au[t], 0.0f);
+            }
+            for (int kb = 0; kb < hb; ++kb) {
+                if (lane < 4) {
+                    ((unsigned int*)my_a)[lane] =
+                        ((const unsigned int*)s_xc)[kb * 4 + lane];
+                }
+                __builtin_amdgcn_wave_barrier();
+                fragment<matrix_a, 16, 16, 16, float8_t, row_major> fa;
+                load_matrix_sync(fa, (const float8_t*)my_a, 16);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const int nt = grp * 4 + t;
+                    if (nt * 16 >= inter) continue;
+                    fragment<matrix_b, 16, 16, 16, float8_t, col_major> fb;
+                    load_matrix_sync(fb, (const float8_t*)(gb + (unsigned long long)nt * hb * 256 + kb * 256), 16);
+                    mma_sync(ag[t], fa, fb, ag[t]);
+                    load_matrix_sync(fb, (const float8_t*)(ub + (unsigned long long)nt * hb * 256 + kb * 256), 16);
+                    mma_sync(au[t], fa, fb, au[t]);
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int nt = grp * 4 + t;
+                if (nt * 16 >= inter) continue;
+                float gv = 0.0f;
+                store_matrix_sync(my_c, ag[t], 16, layout_t::mem_row_major);
+                __builtin_amdgcn_wave_barrier();
+                if (lane < 16) gv = my_c[lane];
+                __builtin_amdgcn_wave_barrier();
+                store_matrix_sync(my_c, au[t], 16, layout_t::mem_row_major);
+                __builtin_amdgcn_wave_barrier();
+                if (lane < 16) {
+                    const float u = my_c[lane];
+                    s_act[nt * 16 + lane] = (gv / (1.0f + expf(-gv))) * u;
+                }
+                __builtin_amdgcn_wave_barrier();
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < inter; i += blockDim.x) s_bc[i] = grim_wr_f32_to_fp8(s_act[i]);
+    __syncthreads();
+
+    // down: N = hidden, K = inter.
+    {
+        const int groups = (hidden + 63) / 64;
+        for (int grp = wave; grp < groups; grp += nwaves) {
+            fragment<accumulator, 16, 16, 16, float> acc[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) fill_fragment(acc[t], 0.0f);
+            for (int kb = 0; kb < ib; ++kb) {
+                if (lane < 4) {
+                    ((unsigned int*)my_a)[lane] =
+                        ((const unsigned int*)s_bc)[kb * 4 + lane];
+                }
+                __builtin_amdgcn_wave_barrier();
+                fragment<matrix_a, 16, 16, 16, float8_t, row_major> fa;
+                load_matrix_sync(fa, (const float8_t*)my_a, 16);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const int nt = grp * 4 + t;
+                    if (nt * 16 >= hidden) continue;
+                    fragment<matrix_b, 16, 16, 16, float8_t, col_major> fb;
+                    load_matrix_sync(fb, (const float8_t*)(db + (unsigned long long)nt * ib * 256 + kb * 256), 16);
+                    mma_sync(acc[t], fa, fb, acc[t]);
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int nt = grp * 4 + t;
+                if (nt * 16 >= hidden) continue;
+                store_matrix_sync(my_c, acc[t], 16, layout_t::mem_row_major);
+                __builtin_amdgcn_wave_barrier();
+                if (lane < 16) {
+                    pair_out[(unsigned long long)pair * hidden + nt * 16 + lane] = my_c[lane];
+                }
+                __builtin_amdgcn_wave_barrier();
+            }
+        }
+    }
+}
+#endif // gfx1200/gfx1201
 
 "#;
 

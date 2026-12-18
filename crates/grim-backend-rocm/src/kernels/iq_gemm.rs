@@ -3524,6 +3524,22 @@ extern "C" __global__ void grim_moe_gather_rows(
         out[(long long)r * hidden + i] = x[(long long)tok * hidden + i];
 }
 
+// Pair-compact gather with pair-index ids: out[r] = x[toks[r]] and ids[r] = r.
+// The deterministic MoE combine feeds `ids` to a scatter kernel as its token
+// array, so every (pair, h) is written exactly once instead of being summed
+// by atomicAdd in CTA completion order; grim_moe_pairs_reduce then sums the
+// per-pair rows in fixed index order.
+extern "C" __global__ void grim_moe_gather_rows_ids(
+    const float* __restrict__ x, const unsigned int* __restrict__ toks,
+    float* __restrict__ out, unsigned int* __restrict__ ids, int hidden)
+{
+    const int r = blockIdx.x;
+    const unsigned int tok = toks[r];
+    ids[r] = (unsigned int)r;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+        out[(long long)r * hidden + i] = x[(long long)tok * hidden + i];
+}
+
 // Fixed-order reduction of per-pair rows into a single-token output
 // (decode: batch 1). Deterministic — pairs summed in index order.
 extern "C" __global__ void grim_moe_pairs_reduce(

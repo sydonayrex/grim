@@ -4165,6 +4165,88 @@ impl RocmDevice {
         )
     }
 
+    /// ForestRaven grouped MoE dispatch (`grim_moe_fused_dispatch_forest_raven`):
+    /// one 256-thread block per (token, expert) pair over expert-strided
+    /// ForestRaven framed blobs (`[u64][i8 codes][u64][f32 row scales]`), the
+    /// weight dot on V_DOT4_I32_IU8 with i32 accumulation. Writes UNWEIGHTED
+    /// per-pair rows into `pair_out` (`[num_pairs, hidden]`); the caller applies
+    /// the routing weight in its fixed-order reduce.
+    ///
+    /// Refuses shapes the kernel cannot address (`hidden`/`inter` not multiples
+    /// of 32) rather than clamping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_moe_forest_raven_into(
+        &self,
+        activations: &RocmStorage,
+        gate_blob: &RocmStorage,
+        up_blob: &RocmStorage,
+        down_blob: &RocmStorage,
+        routing_tokens: &RocmStorage,
+        routing_experts: &RocmStorage,
+        routing_weights: &RocmStorage,
+        num_pairs: usize,
+        pair_out: &RocmStorage,
+        hidden: usize,
+        inter: usize,
+        gate_stride: u64,
+        down_stride: u64,
+    ) -> Result<*mut c_void> {
+        if !crate::kernels::charon::dot4_supported(self.gcn_arch()) {
+            return Err(Error::Backend(format!(
+                "forest_raven moe: no dot4 on {}",
+                self.gcn_arch()
+            )));
+        }
+        if hidden % 32 != 0 || inter % 32 != 0 {
+            return Err(Error::Backend(format!(
+                "forest_raven moe: hidden={hidden} inter={inter} must be multiples of 32"
+            )));
+        }
+        if num_pairs == 0 {
+            return Ok(self.active_stream());
+        }
+        let smem = hidden                 // x q8 codes
+            + (hidden / 32) * 4          // x block scales
+            + inter * 4                  // act f32
+            + inter                      // act q8 codes
+            + (inter / 32) * 4;          // act block scales
+        let mut a = activations.device_ptr_checked()? as *mut c_void;
+        let mut gw = gate_blob.device_ptr_checked()? as *mut c_void;
+        let mut uw = up_blob.device_ptr_checked()? as *mut c_void;
+        let mut dw = down_blob.device_ptr_checked()? as *mut c_void;
+        let mut tok_ptr = routing_tokens.device_ptr_checked()? as *mut c_void;
+        let mut exp_ptr = routing_experts.device_ptr_checked()? as *mut c_void;
+        let mut w_ptr = routing_weights.device_ptr_checked()? as *mut c_void;
+        let mut optr = pair_out.device_ptr_checked()? as *mut c_void;
+        let mut hidden_i = hidden as i32;
+        let mut inter_i = inter as i32;
+        let mut num_pairs_i = num_pairs as i32;
+        let mut gs = gate_stride;
+        let mut ds = down_stride;
+        self.launch_compute_kernel_with_solution(
+            "grim_moe_fused_dispatch_forest_raven",
+            HipDim3::new(num_pairs as u32, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut a),
+                arg(&mut gw),
+                arg(&mut uw),
+                arg(&mut dw),
+                arg(&mut tok_ptr),
+                arg(&mut exp_ptr),
+                arg(&mut w_ptr),
+                arg(&mut optr),
+                arg(&mut hidden_i),
+                arg(&mut inter_i),
+                arg(&mut num_pairs_i),
+                arg(&mut gs),
+                arg(&mut ds),
+            ],
+            None,
+            smem,
+        )
+    }
+
     /// Launch IQ3_S Dual-Row Weight Reuse dot4 GEMV (`grim_dot4_iq3s_q81_gemv_rows_r2`).
     pub fn launch_dot4_iq3s_q81_gemv_rows_r2_for_ab(
         &self,
@@ -5704,6 +5786,54 @@ impl RocmDevice {
         let grid_x = (n as u32).div_ceil(64);
         let grid_y = (m as u32).div_ceil(16);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let mut aptr = a_ptr;
+        let mut bptr = b_ptr;
+        let mut optr = out_ptr;
+        let mut mm = m as i32;
+        let mut nn = n as i32;
+        let mut kk = k as i32;
+        self.launch_compute_kernel(
+            kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut optr),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    /// RDNA4 INT8 WMMA `m16n64` launcher for the M-fastest grid order used by
+    /// the register-direct family (Q6_K, Q3_K, IQ3_XXS, ...): `blockIdx.x` is
+    /// the 16-row M tile and `blockIdx.y` the 64-column N tile, so consecutive
+    /// CTAs share a weight tile in cache across M tiles. The generic
+    /// [`Self::launch_mmq_wmma_iu8_m16n64_named`] is N-fastest and must not be
+    /// used for these entries.
+    pub fn launch_mmq_wmma_iu8_m16n64_mfirst_named(
+        &self,
+        kernel_name: &str,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no device ptr")))?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
+        let grid_dim = HipDim3::new((m as u32).div_ceil(16), (n as u32).div_ceil(64), 1);
         let block_dim = HipDim3::new(128, 1, 1);
         let mut aptr = a_ptr;
         let mut bptr = b_ptr;
