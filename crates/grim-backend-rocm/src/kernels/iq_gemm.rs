@@ -3190,6 +3190,60 @@ static const unsigned char IQ3S_GRID_B[512][4] = {
         C[row * N + col] = acc;
     }
 
+    // IQ4_NL fused-dequant GEMM v2: block-outer decode.
+    //
+    // The original decodes one element at a time: per element it re-reads the
+    // block's f16 scale and indexes the codebook through a function-local
+    // static table (a global-memory load). At M=64 it measured 0.038 TF/s -
+    // about 100x slower than its IQ peers - i.e. issue/occupancy bound, not
+    // bandwidth bound.
+    //
+    // v2 keeps the EXACT accumulation order (k ascending: low nibbles of
+    // qs[0..15] = k 0..15, then high nibbles = k 16..31) and the exact
+    // arithmetic (`d * kv` then `a * (...)`, same rounding), so C is bitwise
+    // equal; it only hoists the scale per 32-weight block, reads each qs byte
+    // once per two elements, and stages the 16-entry codebook in LDS.
+    __constant__ float grim_iq4nl_kv_const[16] = {
+        -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+        1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f
+    };
+
+    __global__ void grim_fused_dequant_gemm_iq4nl_v2(
+        const float* __restrict__ A,
+        const unsigned char* __restrict__ B_iq4nl,
+        float* __restrict__ C,
+        int M, int N, int K)
+    {
+        __shared__ float s_kv[16];
+        if (threadIdx.x < 16) s_kv[threadIdx.x] = grim_iq4nl_kv_const[threadIdx.x];
+        __syncthreads();
+        const unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+        const unsigned long long total = (unsigned long long)M * N;
+        if (idx >= total) return;
+        const int row = (int)(idx / N);
+        const int col = (int)(idx % N);
+        const int blocks_per_row = K / 32;
+        const int row_bytes = blocks_per_row * 18;
+        const unsigned char* row_b_ptr = B_iq4nl + col * row_bytes;
+        const float* a_row = A + (long long)row * K;
+        float acc = 0.0f;
+        for (int sb = 0; sb < blocks_per_row; ++sb) {
+            const unsigned char* blk = row_b_ptr + sb * 18;
+            const float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
+            const unsigned char* qs = blk + 2;
+            const float* a = a_row + sb * 32;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                acc += a[j] * (d * s_kv[qs[j] & 0x0F]);
+            }
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                acc += a[16 + j] * (d * s_kv[qs[j] >> 4]);
+            }
+        }
+        C[(long long)row * N + col] = acc;
+    }
+
     __global__ void grim_fused_dequant_backward_gemm_iq4nl(
         const float* __restrict__ dY,
         const unsigned char* __restrict__ B_iq4nl,

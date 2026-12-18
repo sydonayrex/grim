@@ -1288,7 +1288,10 @@ self.launch_fused_deq_gemm_simple(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        self.launch_fused_deq_gemm_simple("grim_fused_dequant_gemm_iq4nl", a, b, out, m, n, k, 1)
+        // v2 (block-outer decode, codebook in LDS) is bitwise equal to the
+        // original and measured 9.1-19.6x faster (m=1..256, N=16384 K=4096):
+        // .100x/lanes/K1-iq4nl-gemm-v2.md.
+        self.launch_fused_deq_gemm_simple("grim_fused_dequant_gemm_iq4nl_v2", a, b, out, m, n, k, 1)
     }
 
     /// Public A/B wrapper for the reference scalar fused IQ4_NL GEMV.
