@@ -6221,13 +6221,18 @@ impl Inkling2Loop {
                 )?;
             }
             let prev_hidden_dev = x_dev;
-            // Restore pre-loop state on GPU 0 (D2D)
+            // Restore pre-loop state on GPU 0 (D2D). Diagnostic: with
+            // GRIM_INKLING2_NO_PASS_RESTORE the pass continues from the
+            // previous pass's end state instead.
+            let no_restore =
+                std::env::var_os("GRIM_INKLING2_NO_PASS_RESTORE").is_some();
+            let restore_src = if no_restore { &prev_hidden_dev } else { &pre_hidden_dev };
             let mut cur_dev = rocm_cur.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
-            rocm_cur.copy_bytes_into(cur_dev.as_ref(), 0, pre_hidden_dev.as_ref(), 0, row_bytes)?;
-            if n_pre_blocks > 0 {
+            rocm_cur.copy_bytes_into(cur_dev.as_ref(), 0, restore_src.as_ref(), 0, row_bytes)?;
+            if !no_restore && n_pre_blocks > 0 {
                 rocm_cur.copy_bytes_into(block_states_dev.as_ref(), 0, pre_blocks_dev.as_ref(), 0, n_pre_blocks * row_bytes)?;
             }
-            let mut cur_nb = n_pre_blocks;
+            let mut cur_nb = if no_restore { n_blocks } else { n_pre_blocks };
             for (j, li) in (loop_start..loop_end).enumerate() {
                 let use1 = self.capture_placement && cur_ord == 1;
                 let mq = if use1 {
@@ -7295,12 +7300,15 @@ impl Inkling2Loop {
                     )?;
                 }
                 let prev_hidden = x_dev;
+                let no_restore =
+                    std::env::var_os("GRIM_INKLING2_NO_PASS_RESTORE").is_some();
+                let restore_src = if no_restore { &prev_hidden } else { &pre_hidden };
                 let mut cur = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
-                rocm0.copy_bytes_into(cur.as_ref(), 0, pre_hidden.as_ref(), 0, row_bytes)?;
-                if n_pre_blocks > 0 {
+                rocm0.copy_bytes_into(cur.as_ref(), 0, restore_src.as_ref(), 0, row_bytes)?;
+                if !no_restore && n_pre_blocks > 0 {
                     rocm0.copy_bytes_into(block_states.as_ref(), 0, pre_blocks.as_ref(), 0, n_pre_blocks * row_bytes)?;
                 }
-                let mut cur_nb = n_pre_blocks;
+                let mut cur_nb = if no_restore { n_blocks } else { n_pre_blocks };
                 for (j, li) in (loop_start..loop_end).enumerate() {
                     let use1 = self.capture_placement && ord == 1;
                 let mq = if use1 {

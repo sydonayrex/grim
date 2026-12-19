@@ -652,3 +652,7 @@ PASS-COUNT PROGRESSION: anchor rel = 0.000e0 (1 pass) -> 2.760e-2 (2 passes) -> 
 The error GROWS progressively with each loop repetition (~2.8-3.4e-2 per pass), i.e. a per-pass ulp seed
 that compounds - not a discrete event at one pass. (The last row behaves oppositely and is worse at
 fewer passes - a separate effect.)
+
+RESTORE DECOMPOSITION (GRIM_INKLING2_NO_PASS_RESTORE): anchor 6.117e-2 with the between-pass restore,
+3.112e-2 without it. So the residual splits about evenly: the restore contributes ~3e-2 and carried
+state (rings/KV across passes) ~3.1e-2 - neither alone is the single source.
