@@ -256,6 +256,12 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
 - M-row FlashDecoding with per-row KV length was wired into the f32 2-3 row window
   (`attention_ops.rs`): the f32-KV strict gate is still RED (ulp-level rows), so this arm did not
   close it - either the branch is not the arm this window takes or the residual is deeper.
+- Per-layer dump bisect on the 27B graph vs M=1 verify arms (common positions only; comparisons after
+  the first token divergence are invalid): at pos 18 every layer input matches; at pos 24 layer 0's
+  INPUT matches but layer 1's input (layer 0's output) differs by **2.98e-2** (layer 3: 2.31e-2); at
+  pos 28: 1.51e-2 / 1.74e-1. Layer 0 is a GDN layer, so the recurrent state entering the window
+  already differs between the arms - a material state defect, not rounding, and not attention or the
+  head. Next target: the GDN state update for the rows between pos 18 and 24 (conv ring / KDA state).
 - REAL-model reruns on the rebuilt binary are unchanged: graph soak **6/25 HARD**, rp soak **2/10 HARD**
   (same prompt/position). So closing the synthetic gate did not move the real-model divergences; the
   all-f32 synthetic model does not exercise the K-quant M-row GEMV arms the 27B Q4_K_M uses.
