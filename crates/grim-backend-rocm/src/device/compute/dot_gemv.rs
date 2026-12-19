@@ -330,13 +330,8 @@ impl RocmDevice {
         let mut mm = m as i32;
         let mut nn = n as i32;
         let mut kk = k as i32;
-        let kernel = if std::env::var("GRIM_S2_GEMV").ok().as_deref() == Some("1") {
-            "grim_dot4_q2_0_s2_fast_gemv"
-        } else {
-            "grim_dot4_q2_0_q80_gemv"
-        };
         self.launch_compute_kernel(
-            kernel,
+            "grim_dot4_q2_0_q80_gemv",
             grid_dim,
             block_dim,
             &mut [

@@ -1447,6 +1447,8 @@ git commit -m "feat(gdn): add strata 16-token WY-chunked Gated DeltaNet scan and
 
 ### Task 7: `Q2_0`/`PQ2_0` (`S2`) Zero-Point Factorization & 4×4 Activation Byte-Transpose `sudot4` GEMV (`grim-backend-rocm`)
 
+**Status (2026-12-19): ABANDONED.** The `grim_dot4_q2_0_s2_fast_gemv` kernel was never implemented and no model selected it, so the `GRIM_S2_GEMV` selection branch and the stale source-presence assertion were removed.
+
 **Bottleneck Addressed:** In `crates/grim-backend-rocm/src/kernels/dot_gemv.rs:103-111`, `grim_dot4_q2_0_q80_gemv` unpacks 2-bit codes with a 32-step scalar loop (`((byte >> sh) & 3) - 1`) because subtracting `1` before the dot product prevents using `grim_sdot4` (`__builtin_amdgcn_sudot4`). Factoring out the `-1` zero-point unlocks 4-way `grim_sdot4` per instruction!
 
 **Files:**
@@ -1458,7 +1460,7 @@ git commit -m "feat(gdn): add strata 16-token WY-chunked Gated DeltaNet scan and
 - Consumes: `grim_sdot4` (`crates/grim-backend-rocm/src/kernels/dot_gemv.rs:12138`)
 - Produces:
   - `extern "C" __global__ void grim_dot4_q2_0_s2_fast_gemv(...)` in `crates/grim-backend-rocm/src/kernels/dot_gemv.rs`
-  - Production dispatch in `gemm_launchers.rs` (`launch_dot4_q2_0_q80_gemv`) when `GRIM_STRATA_S2_GEMV=1`
+  - Production dispatch in `gemm_launchers.rs` (`launch_dot4_q2_0_q80_gemv`) when `GRIM_S2_GEMV=1` (the draft named this env var `GRIM_STRATA_S2_GEMV`; the landed wiring used `GRIM_S2_GEMV`)
 
 - [ ] **Step 1: Write the failing test (Porting `strata` `s2_gemv_test.cpp` Zero-Point Factorization & 4×4 Byte-Transpose Oracle)**
 
@@ -1623,7 +1625,7 @@ extern "C" __global__ void grim_dot4_q2_0_s2_fast_gemv(
 
 - [ ] **Step 3: Wire into production caller (`gemm_launchers.rs` Q2_0 GEMV launcher)**
 
-In `crates/grim-backend-rocm/src/device/compute/gemm_launchers.rs`, when launching `"grim_dot4_q2_0_q80_gemv"`, select `"grim_dot4_q2_0_s2_fast_gemv"` when `std::env::var("GRIM_STRATA_S2_GEMV").ok().as_deref() == Some("1")`.
+In `crates/grim-backend-rocm/src/device/compute/gemm_launchers.rs`, when launching `"grim_dot4_q2_0_q80_gemv"`, select `"grim_dot4_q2_0_s2_fast_gemv"` when `std::env::var("GRIM_S2_GEMV").ok().as_deref() == Some("1")`.
 
 - [ ] **Step 4: Run verification tests**
 
