@@ -537,7 +537,7 @@ impl AttentionOps for CudaDevice {
 
         Ok((
             Box::new(out_storage),
-            Box::new(CudaHandle::ready(self.ordinal)),
+            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
         ))
     }
 
@@ -956,7 +956,7 @@ impl AttentionOps for CudaDevice {
 
         Ok((
             Box::new(out_storage),
-            Box::new(CudaHandle::ready(self.ordinal)),
+            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
         ))
     }
 
@@ -1498,7 +1498,7 @@ impl AttentionOps for CudaDevice {
 
         Ok((
             Box::new(out_storage),
-            Box::new(CudaHandle::ready(self.ordinal)),
+            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
         ))
     }
 
@@ -1621,7 +1621,7 @@ impl AttentionOps for CudaDevice {
 
         Ok((
             Box::new(out_storage),
-            Box::new(CudaHandle::ready(self.ordinal)),
+            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
         ))
     }
 
@@ -1750,7 +1750,7 @@ impl AttentionOps for CudaDevice {
 
         Ok((
             Box::new(out_storage),
-            Box::new(CudaHandle::ready(self.ordinal)),
+            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
         ))
     }
 
@@ -1953,7 +1953,7 @@ impl AttentionOps for CudaDevice {
             }
         }
 
-        Ok(Box::new(CudaHandle::ready(self.ordinal)))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2091,7 +2091,7 @@ impl AttentionOps for CudaDevice {
             }
         }
 
-        Ok(Box::new(CudaHandle::ready(self.ordinal)))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     fn mla_q_kv_norm_split(
@@ -2238,7 +2238,7 @@ impl AttentionOps for CudaDevice {
             Box::new(q_rope_st),
             Box::new(kv_nope_st),
             Box::new(kv_rope_st),
-            Box::new(CudaHandle::ready(self.ordinal)),
+            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
         ))
     }
 }

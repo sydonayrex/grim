@@ -1683,7 +1683,7 @@ impl QuantOps for CudaDevice {
             }
         }
 
-        let compute_handle = Box::new(CudaHandle::ready(self.ordinal));
+        let compute_handle = Box::new(CudaHandle::new(self.stream(), self.ordinal));
 
         Ok((Box::new(dx_storage), compute_handle))
     }
