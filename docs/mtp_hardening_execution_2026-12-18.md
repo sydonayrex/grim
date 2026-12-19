@@ -26,7 +26,10 @@ unmeasurable on this hardware:
   machinery are right for one row; seq=2 refuses by design ("multi-row verify is known-wrong for
   interior rows"); forcing GRIM_INKLING2_PAD_REPLAY=1 does NOT change the anchor-row result
   (rel=1.061e-1 again). The anchor row of a multi-row window is numerically off while seq=1 is exact,
-  and the known-safe replay switch does not cover it.
+  and the known-safe replay switch does not cover it. Discriminating multi-row math from capture:
+  `inkling2_eager_multi_row_matches_chain` is INCONCLUSIVE - it fails at PREFILL with the same
+  2-GPU residency error (`storage ord 0 != dispatch ord 1`, attention_ops.rs:3009) even with
+  `GRIM_INKLING2_PLACEMENT_ORD=0`, so the placement issue confounds that comparison.
 - **2k-context substitute** (largest context that fits, 1665 tokens): MTP off 7.72 tok/s, TTFT 8961 ms;
   MTP on with the graph OOMs, MTP on in plane mode 5.21 tok/s, TTFT 9063 ms - **0.68x at long context**,
   consistent with the release gate's negative long-context rows.
