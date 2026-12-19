@@ -531,3 +531,7 @@ is NOT in it. Remaining candidates: the looped 12-layer section (taps overwritte
 graph-vs-eager state at capture seeding, or the embedding lookup.
 
 Logical ring probe: the graph uses the SAME slot ring tensors as the session during capture, so no layout mapping is needed. Measured: the graph window and the eager session start from an IDENTICAL ring after prefill (k=8596e12280d35f49), then diverge in content after their steps. A fair same-cursor comparison needs the eager chain advanced to the same position (4 single-row steps) - the next step.
+
+Same-cursor ring comparison (eager 4-step chain vs graph 4-row window): IDENTICAL for all four rings
+(k=d9142af9c37bd7fd v=93be5403f99f1fa0 attn=3db5890e812c5ef6 mlp=bb2e06e56302f4fc). The conv-ring state
+is exonerated as the source of the 6.117e-2 anchor residual.
