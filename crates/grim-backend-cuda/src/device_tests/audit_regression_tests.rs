@@ -199,6 +199,35 @@ mod tests {
         );
     }
 
+    /// The K-quant fused path must reject a B buffer shorter than the packed
+    /// layout it is about to decode (M12, CB-4.6).
+    #[test]
+    fn test_cuda_quantized_matmul_rejects_short_b() {
+        use grim_tensor::dtype::Storage as DTypeStorage;
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let a = f32_storage(&dev, &[1.0; 256], vec![1, 256]);
+        // Q4K needs 144 B per 256 weights; 100 B is short.
+        let b = upload_packed(
+            &dev,
+            &[0u8; 100],
+            &Shape::new(vec![1, 256]),
+            DTypeStorage::KQuant(grim_tensor::KQuantScheme::Q4K),
+        );
+        assert!(
+            dev.quantized_matmul(
+                a.as_ref(),
+                b.as_ref(),
+                &[],
+                QuantFormat::Q4K,
+                &Shape::new(vec![1, 1]),
+            )
+            .is_err(),
+            "short packed B must be rejected before launch"
+        );
+    }
+
     /// Cross-attention is non-causal: every query attends the whole KV range
     /// (H1, CB-3.1).
     #[test]

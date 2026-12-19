@@ -92,6 +92,26 @@ impl CudaDevice {
         Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
+    /// `(weights per super-block, packed bytes per super-block, standalone
+    /// dequant kernel)` for every K-quant scheme the CUDA dequant source
+    /// implements. Single source of truth for packed byte math and kernels.
+    pub(crate) fn k_quant_block_layout(scheme: KQuantScheme) -> Option<(usize, usize, KernelId)> {
+        Some(match scheme {
+            KQuantScheme::Q4K => (256, 144, KernelId::DEQUANT_Q4K),
+            KQuantScheme::Q80 => (32, 34, KernelId::DEQUANT_Q8_0),
+            KQuantScheme::Q5K => (256, 176, KernelId::DEQUANT_Q5K),
+            KQuantScheme::Q6K => (256, 210, KernelId::DEQUANT_Q6K),
+            KQuantScheme::IQ4NL => (32, 18, KernelId::DEQUANT_IQ4NL),
+            KQuantScheme::IQ4XS => (256, 136, KernelId::DEQUANT_IQ4XS),
+            KQuantScheme::IQ3XXS => (256, 98, KernelId::DEQUANT_IQ3XXS),
+            KQuantScheme::IQ3S => (256, 110, KernelId::DEQUANT_IQ3S),
+            KQuantScheme::IQ2XXS => (256, 66, KernelId::DEQUANT_IQ2XXS),
+            KQuantScheme::IQ2XS => (256, 74, KernelId::DEQUANT_IQ2XS),
+            KQuantScheme::IQ2S => (256, 82, KernelId::DEQUANT_IQ2S),
+            _ => return None,
+        })
+    }
+
     /// Launches a standalone dequant kernel of signature `(const u8* packed, float* out, int n_blocks)` - one thread per 256-weight super-block.
     /// Used by the Q5_K/Q6_K/IQ4/IQ3/IQ2 family.
     pub(crate) fn launch_dequant_generic(
@@ -1169,6 +1189,30 @@ impl QuantOps for CudaDevice {
             let b_storage = b_packed.as_any().downcast_ref::<CudaStorage>();
             if let (Some(a_s), Some(b_s)) = (a_storage, b_storage) {
                 if k % 256 == 0 && a_s.device_ptr.is_some() && b_s.device_ptr.is_some() {
+                    // The fused kernel reads B as [n, k] packed rows. Reject a
+                    // buffer too short for the element count (OOB device read
+                    // otherwise) using the scheme's own block layout.
+                    if let grim_tensor::dtype::Storage::KQuant(scheme) = &b_s.dtype.storage {
+                        if let Some((block_weights, block_bytes, _)) =
+                            Self::k_quant_block_layout(*scheme)
+                        {
+                            let blocks = n
+                                .checked_mul(k.div_ceil(block_weights))
+                                .ok_or_else(|| {
+                                    Error::Shape("quantized_matmul: B block count overflow".into())
+                                })?;
+                            let need = blocks.checked_mul(block_bytes).ok_or_else(|| {
+                                Error::Shape("quantized_matmul: B byte size overflow".into())
+                            })?;
+                            if b_s.bytes() < need {
+                                return Err(Error::Shape(format!(
+                                    "quantized_matmul: B holds {} bytes, needs {need} \
+                                     ({n}x{k} as {scheme:?})",
+                                    b_s.bytes()
+                                )));
+                            }
+                        }
+                    }
                     let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
                     let a_ptr = Self::dev_ptr_or_err("quantized_matmul a", a_s)?;
                     let b_ptr = Self::dev_ptr_or_err("quantized_matmul b", b_s)?;

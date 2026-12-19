@@ -740,24 +740,12 @@ impl CoreTensorOps for CudaDevice {
             }
         };
         // (elements per super-block, bytes per super-block, dequant kernel)
-        let (qk_block, qk_block_bytes, kernel): (usize, usize, KernelId) = match scheme {
-            KQuantScheme::Q4K => (256, 144, KernelId::DEQUANT_Q4K),
-            KQuantScheme::Q80 => (32, 34, KernelId::DEQUANT_Q8_0),
-            KQuantScheme::Q5K => (256, 176, KernelId::DEQUANT_Q5K),
-            KQuantScheme::Q6K => (256, 210, KernelId::DEQUANT_Q6K),
-            KQuantScheme::IQ4NL => (32, 18, KernelId::DEQUANT_IQ4NL),
-            KQuantScheme::IQ4XS => (256, 136, KernelId::DEQUANT_IQ4XS),
-            KQuantScheme::IQ3XXS => (256, 98, KernelId::DEQUANT_IQ3XXS),
-            KQuantScheme::IQ3S => (256, 110, KernelId::DEQUANT_IQ3S),
-            KQuantScheme::IQ2XXS => (256, 66, KernelId::DEQUANT_IQ2XXS),
-            KQuantScheme::IQ2XS => (256, 74, KernelId::DEQUANT_IQ2XS),
-            KQuantScheme::IQ2S => (256, 82, KernelId::DEQUANT_IQ2S),
-            other => {
-                return Err(Error::Unimplemented(format!(
-                    "embedding_packed: no on-device gather for {other:?}"
-                )));
-            }
-        };
+        let (qk_block, qk_block_bytes, kernel) = Self::k_quant_block_layout(scheme)
+            .ok_or_else(|| {
+                Error::Unimplemented(format!(
+                    "embedding_packed: no on-device gather for {scheme:?}"
+                ))
+            })?;
 
         let out_dims = out.dims();
         if out_dims.len() != 2 {
