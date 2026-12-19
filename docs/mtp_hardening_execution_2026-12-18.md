@@ -14,6 +14,9 @@ unmeasurable on this hardware:
   scratch 32 MB from a CLEAN `main` worktree -> `gpu_kv append failed` (79 s); ctx 128 (4x smaller f32
   KV arena, scratch 32 MB) -> `gpu_kv append failed` again (15.7 s). Beyond raw capacity, the capture
   path itself fails the KV append in this configuration.
+- **2k-context substitute** (largest context that fits, 1665 tokens): MTP off 7.72 tok/s, TTFT 8961 ms;
+  MTP on with the graph OOMs, MTP on in plane mode 5.21 tok/s, TTFT 9063 ms - **0.68x at long context**,
+  consistent with the release gate's negative long-context rows.
 - **4k-context arm** (16k-char prompt, 27B MTP checkpoint): f32 KV -> OOM on BOTH MTP arms (68 MB
   denied); default KV arena -> OOM (232 MB denied); `GRIM_DECODE_GRAPH=0` with f32 KV -> OOM
   (232 MB denied); `GRIM_ROCM_MANAGED_FALLBACK=allow` -> falls back to managed memory and then fails
