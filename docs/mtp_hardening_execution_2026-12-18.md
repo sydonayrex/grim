@@ -548,3 +548,8 @@ So appended rows carry the batched conv values even when the ring's final conten
 append needs a per-row cache_offset, but that is a frozen device scalar in the captured graph; the
 clean fix is per-row conv launches (host loop inside capture, like the router arm) so each appended row
 is the exact M=1 value. Not yet implemented.
+
+Per-row short-conv launches for the verify window: NO change - the anchor stays 6.117e-2. Not kept.
+Reasoning: the KV rows from draft rows only affect LATER windows, so they cannot move the anchor row,
+which is computed before them. The anchor residual therefore comes from row 0's own forward, and the
+KV-append mismatch is a separate (later-window) issue.
