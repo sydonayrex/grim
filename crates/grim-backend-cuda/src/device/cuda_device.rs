@@ -23,7 +23,7 @@ use crate::device::handles::{
     CUBLAS_STATUS_SUCCESS, CUfunction, CUstream, CudaHandle, cuFuncSetAttribute, cuLaunchKernel,
     cuModuleGetFunction, cublasCreate_v2, cublasDestroy_v2, cublasSetStream, cudaDeviceGetAttribute,
     cudaGetDevice, cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice, cudaStreamCreate,
-    cudaStreamDestroy, cudaSuccess,
+    cudaStreamDestroy, cudaStreamIsCapturing, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
 use crate::device::parallel_comm::ParallelCommunicator;
@@ -361,6 +361,29 @@ impl CudaDevice {
             return Err(Error::DTypeMismatch(format!(
                 "{name}: CUDA kernel only supports F32 input (got {:?})",
                 storage.dtype
+            )));
+        }
+        Ok(())
+    }
+
+    /// Rejects an op that stages host memory (cudaMalloc, synchronous
+    /// cudaMemcpy, device or stream synchronize) while `self.stream()` is
+    /// being captured. None of those calls are legal in a capture, and the
+    /// captured graph would reference staging buffers that are freed when the
+    /// recording call returns.
+    pub(crate) fn ensure_not_capturing(&self, op: &str) -> Result<()> {
+        let mut status: i32 = 0;
+        // SAFETY: `stream` is owned by this device; `status` is a valid out-param.
+        let res = unsafe { cudaStreamIsCapturing(self.stream(), &mut status) };
+        if res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "{op}: cudaStreamIsCapturing failed: {res}"
+            )));
+        }
+        if status != 0 {
+            return Err(Error::Unimplemented(format!(
+                "{op}: host-staged buffers are not supported during CUDA graph capture \
+                 (cudaMalloc/cudaMemcpy/synchronize are illegal in a capture)"
             )));
         }
         Ok(())
