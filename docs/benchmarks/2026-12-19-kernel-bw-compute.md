@@ -80,21 +80,30 @@ the median and the value from the fastest sample; spread = max/min.
 | IQ3_XXS | 6.42 MB | 0.383 | 126.4 (127.2) | 660 (664) | 1.04 | 21.28 (25.54) | 1.69 | 5.22 | 2675 |
 | IQ4_NL | 9.44 MB | 0.562 | 220.1 (221.0) | 783 (786) | 1.04 | 23.97 (27.73) | 1.62 | 3.56 | 1820 |
 | IQ4_XS | 8.91 MB | 0.531 | 178.1 (178.6) | 671 (672) | 1.01 | 14.86 (22.70) | 1.66 | 3.76 | 1928 |
-| IQ1_S | - | - | no entry (no encoder) | - | - | no entry (no encoder) | - | - | - |
-| IQ1_M | - | - | no entry (no encoder) | - | - | no entry (no encoder) | - | - | - |
-| GSQ-RCO-3.5 | 4.72 MB | 0.281 | SIGSEGV | - | - | 13.40 (15.01) | 1.23 | 7.11 | 3641 |
-| Q2_0 | 4.72 MB | 0.281 | no entry (no GEMV arm) | - | - | 3.81 (3.87) | 1.20 | 7.11 | 3641 |
+| IQ1_S | - | - | encoder landed; bench pending | - | - | encoder landed; bench pending | - | - | - |
+| IQ1_M | - | - | encoder landed; bench pending | - | - | encoder landed; bench pending | - | - | - |
+| GSQ-RCO-3.5 | 4.72 MB | 0.281 | fixed; re-measure pending | - | - | 13.40 (15.01) | 1.23 | 7.11 | 3641 |
+| Q2_0 | 4.72 MB | 0.281 | wired; re-measure pending | - | - | 3.81 (3.87) | 1.20 | 7.11 | 3641 |
 
 Notes:
-- `Q2_0` has a GEMM arm but no arm in `linear_decode_into`: M=1 returns
-  `unimplemented: unsupported weight dtype for graph decode`.
-- `GSQ-RCO-3.5` has both arms, but its only M=1 route (CityCrow u4 lanes) crashes:
-  SIGSEGV inside `hipModuleLaunchKernel`, reproduced at this HEAD both with the
-  default environment and with `GRIM_DECODE_W4A4=1`. M=512 was measured in an
-  isolated process. (The default environment is expected to *refuse* that route
-  with an error because it is env-gated; it crashes instead.)
-- `IQ1_S`/`IQ1_M` have both dispatch arms, but grim-quant has no encoder for them
-  (dequant-only), so no valid synthetic weights can be built here.
+- **Superseded after this run:** the M=1 cells for `GSQ-RCO-3.5`, `Q2_0`, `IQ1_S`
+  and `IQ1_M` were corrected by the fix campaign in the
+  [2026-12-19 follow-up](#2026-12-19-follow-up-defects-fixed) at the end of this
+  document. Re-measure is pending because this update ran no GPU work; no number
+  was estimated.
+- `Q2_0` at measurement time: a GEMM arm but no arm in `linear_decode_into`, so
+  M=1 returned `unimplemented: unsupported weight dtype for graph decode`. It is
+  now wired (01934c268).
+- `GSQ-RCO-3.5` at measurement time: both arms existed, but its only M=1 route
+  (CityCrow u4 lanes) crashed - SIGSEGV inside `hipModuleLaunchKernel`, reproduced
+  at this HEAD both with the default environment and with `GRIM_DECODE_W4A4=1`;
+  M=512 was measured in an isolated process. The crash is fixed (8c3845d02).
+- `IQ1_S`/`IQ1_M` at measurement time: both dispatch arms existed, but grim-quant
+  had no encoder for them (dequant-only), so no valid synthetic weights could be
+  built here. Both encoders have since landed, byte-exact with llama.cpp
+  (d613116fa, e5fc64695); the bench rows need a harness case and a GPU run.
+- `Q2K`'s M=512 cell (6.60 TFLOP/s) predates the Q2_K MMQ prefill route
+  (e78428204): it is the default-route number, not the MMQ one.
 
 ## Table 2 - Non-quant references and primitive ceilings
 
@@ -143,11 +152,13 @@ N=4096, K=14336:
 
 ## Table 4 - Opt-in MMQ engine at M=512
 
-`GRIM_IQ_MMQ_PREFILL=1` at process start. Only the IQ arms route through
-`try_mmq_prefill` (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL,
-IQ4_XS); K-quant / GSQ-RCO / Q2_0 arms do not, so their rows are omitted rather than
-mislabeled. Separate processes from Table 1: compare best-to-best, and only where the
-difference exceeds the f16-reference drift between the runs (19.80 vs 17.29 TFLOP/s).
+`GRIM_IQ_MMQ_PREFILL=1` at process start. At this run only the IQ arms routed
+through `try_mmq_prefill` (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+IQ4_NL, IQ4_XS); since e78428204 the Q2_K prefill arm does too (its latency A/B is
+in the follow-up section, not in this TFLOP/s table), while GSQ-RCO / Q2_0 arms
+still do not, so those rows are omitted rather than mislabeled. Separate processes
+from Table 1: compare best-to-best, and only where the difference exceeds the
+f16-reference drift between the runs (19.80 vs 17.29 TFLOP/s).
 
 | format | default TFLOP/s med (best) | MMQ-enabled TFLOP/s med (best) |
 |-|-|-|
@@ -179,7 +190,8 @@ clearly loses for IQ4_NL.
 - **M=512 prefill runs at 3.8-39.5 TFLOP/s**, against 121.7 TFLOP/s for the raw
   WMMA f16 primitive - roughly 3-30% of the tensor-core ceiling once the dequant
   (Table: up to ~44% of the Q4_K kernel time) and tiling are included. Q2_K is the
-  slowest of the K-quant/IQ families at M=512 (5.2-8.0 TFLOP/s) and Q2_0 is slower
+  slowest of the K-quant/IQ families at M=512 on the default route (5.2-8.0
+  TFLOP/s; the Q2_K MMQ route is ~4.3x faster - follow-up) and Q2_0 is slower
   still (3.8); IQ4_XS at K=14336 is the fastest (39.5 TFLOP/s).
 - M=512 numbers are generally much less shape-sensitive than M=1 numbers: the
   prefill GEMM is already compute-tiled, while the GEMV gains 2.5-4x from a larger
@@ -192,7 +204,7 @@ flock /tmp/grim-gpu.lock env GRIM_RUN_GPU_TEST=1 \
   cargo test -p grim-backend-rocm --release --test kernel_bw_compute_matrix \
   -- --ignored --nocapture
 # optional passes:
-#   GRIM_KBC_EXCLUDE=GSQRCO           skip the format whose M=1 route crashes
+#   GRIM_KBC_EXCLUDE=GSQRCO           skip a format (the GSQ M=1 crash is fixed; kept as an example)
 #   GRIM_IQ_MMQ_PREFILL=1 GRIM_KBC_SKIP_M1=1   MMQ engine, M=512 only
 #   GRIM_KBC_N=14336 GRIM_KBC_K=4096 GRIM_KBC_ONLY=Q4K,Q6K,Q80,IQ4XS   large shapes
 ```
@@ -201,3 +213,90 @@ The harness (`crates/grim-backend-rocm/tests/kernel_bw_compute_matrix.rs`) is ke
 the tree: it is device-gated and `#[ignore]`d like the other GPU benches, and its
 knobs (`GRIM_KBC_ONLY`, `GRIM_KBC_EXCLUDE`, `GRIM_KBC_N/K`, `GRIM_KBC_SKIP_M1`,
 `GRIM_KBC_REPS_M1/M512`) make every table above reproducible.
+
+## 2026-12-19 follow-up: defects fixed
+
+All fixes below are committed on `perf/gdn-gld-arms` after the matrix above was
+measured. This update itself ran no GPU work: the figures quoted are the fix
+lanes' own measurements as recorded on each commit, and every M=1 cell that needs
+a fresh matrix run is marked **pending** - never estimated.
+
+### GSQ-RCO-3.5 M=1 - SIGSEGV fixed (8c3845d02)
+
+The `W4A4OstQuant` arm of `linear_decode_into` hand-rolled its launch: 8 arguments
+to the 10-parameter `grim_dot8_w4a4_gemv_v5` (`B_scales`/`B_zeros` missing) and the
+length-prefixed blob base as `B_qweight`, so the kernel read scales/zeros as codes.
+It now routes through `launch_w4a4_ostquant_gemv_blob` (`ostquant_segment_offsets`,
+full v5 signature), gated on `w4a4_ostquant_supported(arch, k)` and on
+`group_size == 128` (the kernel hardcodes K/128 groups while scratch and blob
+offsets follow `cfg.group_size`). The parity gate (`dot4_w4a4_decode_parity` vs
+`dequant_ostquant_w4a4`) passes at max_diff 1.907e-6 (n=32 k=512); group_size 64
+is rejected with the named 128-group error.
+
+**M=1 GB/s: fixed; re-measure pending** - the crash is gone, but this doc update
+ran no GPU work, so no new matrix cell exists.
+
+### Q2_0 M=1 - wired (01934c268)
+
+`linear_decode_into` now serves Q2_0 (modeled on PQ2_0: wave32, K % 64 == 0,
+non-fp16 activation, `launch_dot4_q2_0_q80_gemv`). The same commit stops Q8_0
+blocks from being written into the shared Q8_1 `act_q81` (dedicated `act_q80_buf`,
+and the same pre-existing clobber in PQ2_0 is fixed too). The parity gate
+(`q2_0_decode_parity`) passes: worst diff 1.5e-5 vs `dequant_q2_0` (PQ2_0 1.9e-6),
+with `q81_ready=true` and a deliberately wrong Q8_1 payload, `act_q81` verified
+byte-unchanged after the call.
+
+**M=1 GB/s: no longer unimplemented; re-measure pending** (no GPU work in this
+task).
+
+### IQ1_S / IQ1_M - encoders landed (d613116fa, e5fc64695)
+
+grim-quant now encodes both formats, byte-exact against llama.cpp's own encoder on
+8 test vectors (1/3/8/17 blocks, with and without importance; 58 blocks per
+format), no tolerance fallback. Round-trip quality through grim's decoder,
+cross-checked bit-identical with llama.cpp's decoder - i.e. this is format
+quality, not encoder error:
+
+| format | rel L2 | cosine |
+|-|-|-|
+| IQ1_S | 0.330 | 0.962 |
+| IQ1_M | 0.424 | 0.936 |
+
+**M=1/M=512 rows: encoder landed; bench rows pending** - the harness has no
+IQ1_S/IQ1_M case yet (no `Case` entry and no `pack` arm), and this task ran no
+GPU work.
+
+### Q2_K prefill through MMQ - reachable and kept (e78428204)
+
+`try_mmq_prefill` is now also called from the Q2_K prefill arm, behind the existing
+`GRIM_IQ_MMQ_PREFILL` gate (the m >= 64, k % 256 == 0, gfx12 and shape-preference
+conditions are checked inside `try_mmq_prefill`; no Q2_K-specific flag). Min-of-
+medians latency at N=K=4096, interleaved (7 reps x 5 rounds), default WMMA
+fused-dequant route -> MMQ:
+
+| M | default us | MMQ us | speedup |
+|-|-|-|-|
+| 64 | 368 | 162 | 2.27x |
+| 128 | 601 | 185 | 3.25x |
+| 256 | 1067 | 252 | 4.24x |
+| 512 | 2429 | 566 | 4.29x |
+
+Numeric parity (`q2k_mmq_parity`, row-varying blocks, M=64/128/256/512): max|diff|
+2.787e-3, rel-L2 5.256e-3 against tolerances 6e-3 / 1.1e-2 (derived from the Q8_1
+activation quantization the MMQ route performs, ~2x margin). The MMQ route wins
+beyond noise at every M in 64..512, so it is kept.
+
+The Table 1 Q2K M=512 cell (6.60 TFLOP/s) predates this route - it is the
+default-route number, not the MMQ one.
+
+M=1 column-tile A/B (separate processes; the flag is latched once): default
+(col8) 42.5 us vs `GRIM_Q2K_SUB_V6_COL8=0` (sub_v2) 39.9 us - col8 is 1.065x
+slower at N=K=4096. Reported only; the default lives in `dot_gemv.rs`.
+
+### Phantom kernel removed (f643ff1c)
+
+`grim_dot4_q2_0_s2_fast_gemv` is defined nowhere, yet the `GRIM_S2_GEMV` branch of
+`launch_dot4_q2_0_q80_gemv` selected it and a journey assertion demanded its
+presence in the kernel source. The branch now falls back to
+`grim_dot4_q2_0_q80_gemv`, the stale assertion is deleted, and the strat task is
+marked abandoned with the env-var name corrected to `GRIM_S2_GEMV`.
