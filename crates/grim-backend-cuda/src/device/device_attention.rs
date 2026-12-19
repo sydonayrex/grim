@@ -2087,6 +2087,28 @@ impl AttentionOps for CudaDevice {
                 Error::Backend("mla_q_kv_norm_split: kv_norm_w is not CudaStorage".into())
             })?;
 
+        // The kernel reads q_raw/kv_raw as [nope | rope] and the norm weights
+        // as [nope]; reject short buffers instead of reading past them.
+        let needed = qk_nope_dim
+            .checked_add(qk_rope_dim)
+            .ok_or_else(|| Error::Shape("mla_q_kv_norm_split: dim overflow".into()))?;
+        for (label, st) in [("q_raw", q_s), ("kv_raw", kv_s)] {
+            if st.shape.elem_count() < needed {
+                return Err(Error::Shape(format!(
+                    "mla_q_kv_norm_split: {label} holds {} elements, need {needed}",
+                    st.shape.elem_count()
+                )));
+            }
+        }
+        for (label, st) in [("q_norm_w", qw_s), ("kv_norm_w", kvw_s)] {
+            if st.shape.elem_count() < qk_nope_dim {
+                return Err(Error::Shape(format!(
+                    "mla_q_kv_norm_split: {label} holds {} elements, need {qk_nope_dim}",
+                    st.shape.elem_count()
+                )));
+            }
+        }
+
         let q_nope_st =
             CudaStorage::alloc_gpu(&Shape::new(vec![qk_nope_dim]), DType::F32, self.ordinal)?;
         let q_rope_st =

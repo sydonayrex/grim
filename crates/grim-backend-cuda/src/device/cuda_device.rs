@@ -423,6 +423,10 @@ impl CudaDevice {
         args: &mut [*mut c_void],
         n: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
+        // Empty work is a no-op, not a zero-sized grid (an invalid launch).
+        if n == 0 {
+            return Ok(Box::new(CudaHandle::ready(self.ordinal)));
+        }
         let func = self.resolve_kernel(kid)?;
         let block_size: usize = 256;
         let grid_size = (n + block_size - 1) / block_size;
@@ -464,6 +468,10 @@ impl CudaDevice {
         shared_bytes: usize,
         args: &mut [*mut c_void],
     ) -> Result<Box<dyn ComputeHandle>> {
+        // Empty grid: nothing to launch (cuLaunchKernel rejects 0-sized grids).
+        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
+            return Ok(Box::new(CudaHandle::ready(self.ordinal)));
+        }
         let func = self.resolve_kernel(kid)?;
         if shared_bytes > 48 * 1024 {
             self.set_max_dynamic_shared_mem(func, shared_bytes)?;
