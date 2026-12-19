@@ -269,6 +269,11 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
   are not probed on the M=1 arm, so KDA is uncompared. Caveat: `sc4` is only the first 4 ring
   elements, so a rotation-only difference looks like this too - a full-state hash on both arms is the
   next step.
+- Full-state hash probe (`GRIM_STATE_PROBE=1`, conv + KDA at layer 0, both arms): conv matches at EVERY
+  common cursor (18,21,24,27,28,31) - the conv ring is EXONERATED, the sc4 reading was a ring-layout
+  artifact - while KDA matches at 18/21 and differs from 24 onward. First mismatch: graph@23 KDA equals
+  m1@22 KDA, i.e. one arm's KDA update lags by a token. The defect is in the KDA state update/rebind
+  (graph window or M=1 rewind), not the conv state.
 - REAL-model reruns on the rebuilt binary are unchanged: graph soak **6/25 HARD**, rp soak **2/10 HARD**
   (same prompt/position). So closing the synthetic gate did not move the real-model divergences; the
   all-f32 synthetic model does not exercise the K-quant M-row GEMV arms the 27B Q4_K_M uses.
