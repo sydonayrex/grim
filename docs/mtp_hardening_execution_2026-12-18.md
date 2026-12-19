@@ -677,3 +677,9 @@ result actually served (exact). So the real remaining pass-2 non-invariant stage
 mlpin 5.72e-6, moe_out 1.19e-7.
 
 Message-pooling tap (bank slot 11, q0 row0): m=1 vs m=4 differs by 6.408e-2. The pooling kernel is proven row-invariant (0/2304), so this is INHERITED from prev_hidden / block states in the loop pass, not a local defect - the same inheritance pattern as every other stage, with the root in the m=4 GEMM ulps.
+
+P2P HOT-PATH MEASUREMENT (Inkling-2-Mini, 8 tokens, counters around p2p_copy_f32_storage): 52,480
+calls (~6,560/token) and 296 MB (~37 MB/token); step p50 35.07 ms. The BYTES are negligible
+(~1.3 ms/token at 28.7 GB/s) but the CALL COUNT is huge - launch/enqueue overhead, not DMA. This is the
+hot-path evidence for expert-aware placement: co-locating a token's top-k experts on the computing card
+removes most of those calls.
