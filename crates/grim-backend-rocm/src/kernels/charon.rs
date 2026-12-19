@@ -3373,6 +3373,10 @@ __device__ __forceinline__ unsigned char grim_wr_f32_to_fp8(float v) {
                         : (unsigned char)(sign | ((unsigned)E << 3) | q);
     }
     int sh = 21 - E;
+    // Below half the min subnormal the shifts below would be >= 32 (C UB, and
+    // garbage codes in practice): round to zero, as grim_quant's host encoder
+    // does. Found by GreyRook's E4M3 oracle on the intermediate activation.
+    if (sh >= 32) return (unsigned char)sign;
     unsigned mant = 0x800000u | mm;
     unsigned q = mant >> sh;
     unsigned r = mant & ((1u << sh) - 1u);

@@ -192,6 +192,10 @@ pub fn compute_kernel_source() -> String {
     // IceRaven: forks the WhiteRaven MoE math (charon::KERNEL_SOURCE, first in
     // this TU, so its rocwmma include and fp8 helpers are already defined).
     s.push_str(crate::kernels::ice_raven::ICE_RAVEN_KERNEL_SOURCE);
+    // GreyRook: IQ3_XXS -> E4M3 decode for the FP8 WMMA. Needs charon's
+    // IQ3XXS_GRID / KSIGNS_IQ2XS / grim_wr_f32_to_fp8, so it is included after
+    // charon like the IQ GEMM family.
+    s.push_str(crate::kernels::grey_rook::GREY_ROOK_KERNEL_SOURCE);
     s
 }
 
