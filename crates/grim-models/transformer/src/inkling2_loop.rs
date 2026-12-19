@@ -5582,7 +5582,7 @@ impl Inkling2Loop {
                     .unwrap_or_else(|| "none".into())
             };
             eprintln!(
-                "[ring-probe] layer={layer_idx} seq={seq} k={} v={} attn={} mlp={} lens=({},{},{},{})",
+                "[ring-probe] layer={layer_idx} seq={seq} k={} v={} attn={} mlp={} lens=({},{},{},{}) kv_k={} kv_v={} kv_len={}",
                 hh(&slot.k_sconv_dev),
                 hh(&slot.v_sconv_dev),
                 hh(&slot.attn_sconv_dev),
@@ -5591,6 +5591,9 @@ impl Inkling2Loop {
                 slot.v_sconv_len,
                 slot.attn_sconv_len,
                 slot.mlp_sconv_len,
+                slot.gpu_kv.as_ref().and_then(|a| crate::qwen35::probe_state_hash(a.k_buf.as_ref())).map(|v| format!("{v:016x}")).unwrap_or_else(|| "none".into()),
+                slot.gpu_kv.as_ref().and_then(|a| crate::qwen35::probe_state_hash(a.v_buf.as_ref())).map(|v| format!("{v:016x}")).unwrap_or_else(|| "none".into()),
+                slot.gpu_kv.as_ref().map(|a| a.len).unwrap_or(0),
             );
         }
 
