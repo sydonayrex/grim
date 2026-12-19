@@ -13,16 +13,16 @@
 //! GPU run:
 //!   GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --test swizzle_gpu_parity -- --ignored
 
+use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::kernels::source_asm::compute_kernel_source;
 use grim_backend_rocm::kernels::tile_geometry::swizzle_tile;
 use grim_backend_rocm::kernels::wmma_gemm::KERNEL_SOURCE;
-use grim_backend_rocm::RocmDevice;
-use std::ffi::{c_void, CString};
+use std::ffi::{CString, c_void};
 
 /// The compile-time toggle the kernel source exposes.
 const GROUP_TOGGLE: &str = "GRIM_SWIZZLE_GROUP_M";
 /// The shipped default: grouped order, matching `tile_picker::SWIZZLE_GROUP_M`.
-const GROUP_DEFAULT: u32 = 8;
+const GROUP_DEFAULT: u32 = 64;
 /// The identity order the launchers produced before the swizzle was wired.
 const GROUP_OFF: u32 = 1;
 
@@ -40,7 +40,11 @@ fn mirrored_kernel_swizzle(pid: u32, grid_m: u32, grid_n: u32, group_m: u32) -> 
     let group = pid / tiles_per_group;
     let first_m = group * group_m;
     let remaining = grid_m - first_m;
-    let group_rows = if remaining < group_m { remaining } else { group_m };
+    let group_rows = if remaining < group_m {
+        remaining
+    } else {
+        group_m
+    };
     let idx = pid % tiles_per_group;
     (first_m + idx % group_rows, idx / group_rows)
 }
@@ -381,6 +385,9 @@ fn wmma_gemm_swizzle_is_bitwise_identical() {
                 swizzled[pos]
             );
         }
-        eprintln!("[swizzle-parity] {entry}: {} f16 values bitwise identical", identity.len());
+        eprintln!(
+            "[swizzle-parity] {entry}: {} f16 values bitwise identical",
+            identity.len()
+        );
     }
 }

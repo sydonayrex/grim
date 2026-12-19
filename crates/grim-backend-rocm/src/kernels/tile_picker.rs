@@ -6,9 +6,13 @@ use crate::device::roc_device::RocmDevice;
 use crate::kernels::streamk_fixup::{STREAMK_MIN_TILES_PER_CTA, streamk_schedule};
 use crate::kernels::tile_geometry::{align_k_to_superblock, swizzle_tile};
 
-/// Group width for L2-aware CTA swizzling. Eight consecutive CTAs share the
-/// same M rows, keeping their weight tiles resident in L2.
-pub const SWIZZLE_GROUP_M: u32 = 8;
+/// Group width for L2-aware CTA swizzling. A group of CTAs shares the same M
+/// rows, keeping their weight tiles resident in L2. 64 was measured on
+/// gfx1201 (M=512, N=4096, K=4096 WMMA tiled GEMM): 8 -> 8.3 TFLOP/s,
+/// 16 -> 11.6, 32 -> 19.9, 64 -> 20.5. The weight working set of the
+/// concurrently resident CTAs scales as concurrent_ctas / group * B_strip, so
+/// a wider group is what keeps it inside the 64 MiB Infinity Cache.
+pub const SWIZZLE_GROUP_M: u32 = 64;
 
 /// Hardware-adaptive GEMM tile configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,7 +584,10 @@ mod tests {
         assert_eq!(base.block_k, 64);
 
         let q4k = pick_tiles_for_quant(&spec, ShapeClass::Prefill, dims, "q4_k");
-        assert_eq!(q4k.block_k, 256, "q4_k must round block_k to the superblock");
+        assert_eq!(
+            q4k.block_k, 256,
+            "q4_k must round block_k to the superblock"
+        );
         // Only K geometry moves; M/N geometry is untouched.
         assert_eq!((q4k.block_m, q4k.block_n), (base.block_m, base.block_n));
 
