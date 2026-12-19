@@ -262,9 +262,10 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
 - Production-shape GEMV parity (`mtp_ssm_out_shapes_m_rows_bitwise`, n=5120 k=6144, the real
   `ssm_out` geometry, stored Q5_K): **Q4_K, Q5_K, Q6_K and Q8_0 are all bitwise at m=2 and m=3**
   (`max 0.000e0`). The K-quant M-row GEMV arms are refuted as the real-model source.
-- M-row FlashDecoding with per-row KV length was wired into the f32 2-3 row window
-  (`attention_ops.rs`): the f32-KV strict gate is still RED (ulp-level rows), so this arm did not
-  close it - either the branch is not the arm this window takes or the residual is deeper.
+- M-row FlashDecoding was tried twice in the f32 2-3 row window and both were RED: the per-row-KV arm
+  left the strict gate at ulp rows (max 4.7e-9), and serving each row through the single-row launch
+  regressed it to **max 5.4e-3** (the M-row call's `kv_seq_len` semantics differ from the single-row
+  bound). Both reverted; the flash branch is single-row only again. The f32-KV M-row merge remains open.
 - Per-layer dump bisect on the 27B graph vs M=1 verify arms (common positions only; comparisons after
   the first token divergence are invalid): at pos 18 every layer input matches; at pos 24 layer 0's
   INPUT matches but layer 1's input (layer 0's output) differs by **2.98e-2** (layer 3: 2.31e-2); at
