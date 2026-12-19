@@ -4,6 +4,20 @@ Plan: [plans/PLAN-mtp-hardening-speed.md](../plans/PLAN-mtp-hardening-speed.md) 
 Base: `origin/main` at measurement time; the work was rebased onto it and pushed as `58b71c0fa`.
 All work in `/drive/bigfast/grim`. Read-only analysis otherwise.
 
+## Environment-blocked arms - final attempt log (2026-12-19)
+
+Both remaining arms were retried with reduced budgets on an idle, `amd-smi`-checked card and are
+unmeasurable on this hardware:
+
+- **Inkling M=n graph parity** (`inkling2_mn_graph_matches_eager_verify`, 12.6 GB checkpoint):
+  scratch 256 MB -> capture OOM ("needs 448 MiB, 19 MiB free"); scratch 64 MB -> `gpu_kv append failed`;
+  scratch 32 MB from a CLEAN `main` worktree -> `gpu_kv append failed` (79 s). The checkpoint + capture
+  does not fit a 16 GB card.
+- **4k-context arm** (16k-char prompt, 27B MTP checkpoint): f32 KV -> OOM on BOTH MTP arms (68 MB
+  denied); default KV arena -> OOM (232 MB denied); `GRIM_ROCM_MANAGED_FALLBACK=allow` -> falls back to
+  managed memory and then fails `hipModuleLoad(kvq_lloyd) failed: 209` (no binary for the GPU). Not
+  measurable in this tree/hardware state.
+
 Method note: speed numbers below are SINGLE samples per arm (4 default decode prompts, 12 new tokens,
 f32 KV, release `grim-cli` built this session with the documented link flags, model
 `Qwen3.5-27B-MTP-Q4_K_M.gguf`). They are not 3-median figures; treat arm-to-arm deltas under ~10% as noise.
