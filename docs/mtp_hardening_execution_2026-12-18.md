@@ -18,6 +18,10 @@ unmeasurable on this hardware:
   loop-layer KV arena is placed on device 1 while the short-conv K/V source lives on device 0. This is
   a 2-GPU placement mismatch during capture, not capacity, and a cross-device copy cannot be captured
   into the graph, so the fix is a placement/staging design change.
+  RUNNABLE RECIPE (single-segment placement + 128 MB scratch + ctx 128): the parity arm now executes
+  and returns a real verdict - `[mn-gate] w1 row 0 (anchor): rel=1.061e-1 max_abs=4.1497 argmax_bad=0`,
+  FAILING the 5e-2 gate while the argmax matches. The arm is therefore a measured, reproducible
+  numeric gap (M=n graph anchor row vs eager), not an environment block.
 - **2k-context substitute** (largest context that fits, 1665 tokens): MTP off 7.72 tok/s, TTFT 8961 ms;
   MTP on with the graph OOMs, MTP on in plane mode 5.21 tok/s, TTFT 9063 ms - **0.68x at long context**,
   consistent with the release gate's negative long-context rows.
