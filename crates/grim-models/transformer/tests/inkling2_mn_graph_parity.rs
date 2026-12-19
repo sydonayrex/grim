@@ -1014,8 +1014,11 @@ fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::E
         .unwrap_or(1);
     let out_path = std::env::var("GRIM_BISECT_OUT")
         .unwrap_or_else(|_| format!("/tmp/ink_bank_{rows}.bin"));
-    let _ = run_window(rows)?; // capture / warmup
-    let bank = run_window(rows)?; // pure replay
+    // ONE run per process: the warmup forward executes for real from the true
+    // post-prefill ring, so its taps are comparable across batch widths. A
+    // second run would start from a ring already mutated by the first and
+    // makes every stage look different (measured self-diff 2.5e1 earlier).
+    let bank = run_window(rows)?;
     let mut bytes = Vec::with_capacity(bank.len() * 4);
     for x in &bank {
         bytes.extend_from_slice(&x.to_le_bytes());
