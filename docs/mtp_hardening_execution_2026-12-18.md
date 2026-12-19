@@ -637,3 +637,8 @@ is the batched gate/pool interaction there.
 Per-row MLP message gate: NO effect (anchor 6.117e-2 -> 6.114e-2). Discarded. With the pooling kernel
 proven bitwise and attnconv exact, the mlpin ulp is therefore not the gate; the remaining input
 difference (block-state or cur rows) contradicts the row-0 hash matches and is unresolved.
+
+PRE-GATE pooled MLP input tap (bank slot 10 + eager `mlppool` file): graph-vs-eager max_abs = 0.000e+00.
+So the pooling is EXACT in-model and the 3.8e-6 mlpin ulp is entirely the message gate - but making the
+gate per-row did NOT move the anchor. Conclusion: the earliest ulp is not the anchor-driving one; the
+6.117e-2 residual has no single attributed source.
