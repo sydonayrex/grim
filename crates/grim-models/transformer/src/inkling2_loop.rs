@@ -5589,7 +5589,7 @@ impl Inkling2Loop {
         // application, so a graph window's passes can be compared with eager.
         // Folds ROW 0 of every live block 0..nb-1: block 0's row is fixed after
         // its first append, and stale rows beyond nb are not read at all.
-        if std::env::var_os("GRIM_PASS_PROBE").is_some() {
+        if std::env::var_os("GRIM_PASS_PROBE").is_some() && !rocm0.is_capturing() {
             let blk = (|| {
                 use grim_tensor::MemoryOps;
                 let row = rocm0.zeros(&Shape::new(vec![hdim]), grim_tensor::DType::F32).ok()?;
@@ -6188,6 +6188,15 @@ impl Inkling2Loop {
         // Snapshot pre-loop hidden and block_states on the current segment device (D2D)
         let pre_hidden_dev = rocm_cur.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
         rocm_cur.copy_bytes_into(pre_hidden_dev.as_ref(), 0, x_dev.as_ref(), 0, row_bytes)?;
+        if std::env::var_os("GRIM_PASS_PROBE").is_some() && !rocm0.is_capturing() {
+            if let Ok(v) = grim_tensor::BackendStorage::to_cpu_vec_f32(pre_hidden_dev.as_ref()) {
+                let mut hsh: u64 = 0xcbf29ce484222325;
+                for &f in v.iter().take(hidden) {
+                    hsh = (hsh ^ f.to_bits() as u64).wrapping_mul(0x100000001b3);
+                }
+                eprintln!("[pre-hid] eager {hsh:016x}");
+            }
+        }
         let pre_blocks_dev = rocm_cur.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
         if n_blocks > 0 {
             rocm_cur.copy_bytes_into(pre_blocks_dev.as_ref(), 0, block_states_dev.as_ref(), 0, n_blocks * row_bytes)?;
@@ -7257,6 +7266,17 @@ impl Inkling2Loop {
                 // the handed-off state (no cross-device traffic in the bracket).
                 pre_hidden = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 rocm0.copy_bytes_into(pre_hidden.as_ref(), 0, x_dev.as_ref(), 0, row_bytes)?;
+                if std::env::var_os("GRIM_PASS_PROBE").is_some() && !rocm0.is_capturing() {
+                    if let Some(Some(dbg)) = dbg_arc.as_ref().and_then(|b| b.get(ord)) {
+                        let _ = rocm0.copy_bytes_into(
+                            dbg.as_ref(),
+                            (dbg_arc_len + 7) * dbg_row,
+                            pre_hidden.as_ref(),
+                            0,
+                            hidden * 4,
+                        );
+                    }
+                }
                 pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
                 n_pre_blocks = n_blocks;
                 if n_pre_blocks > 0 {
@@ -7265,6 +7285,17 @@ impl Inkling2Loop {
             } else {
                 pre_hidden = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 rocm0.copy_bytes_into(pre_hidden.as_ref(), 0, x_dev.as_ref(), 0, row_bytes)?;
+                if std::env::var_os("GRIM_PASS_PROBE").is_some() && !rocm0.is_capturing() {
+                    if let Some(Some(dbg)) = dbg_arc.as_ref().and_then(|b| b.get(ord)) {
+                        let _ = rocm0.copy_bytes_into(
+                            dbg.as_ref(),
+                            (dbg_arc_len + 7) * dbg_row,
+                            pre_hidden.as_ref(),
+                            0,
+                            hidden * 4,
+                        );
+                    }
+                }
                 pre_blocks = rocm0.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
                 n_pre_blocks = n_blocks;
                 if n_blocks > 0 {
