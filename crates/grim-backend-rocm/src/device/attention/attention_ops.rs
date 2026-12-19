@@ -609,20 +609,73 @@ impl AttentionOps for RocmDevice {
         // f32 KV only: the split kernel has no fp16 views (like the scalar
         // kernel below, which dispatches to the f16kv variant instead).
         //
-        // The 2-3 row MTP window is deliberately NOT served here. Measured:
-        // the arena M-row kernel is already bitwise vs M=1 arena launches
-        // (backend test), per-row-KV left the strict gate at ulp rows, and
-        // copy-staged per-row flash removed a 5e-3 error but still left ulp
-        // rows - the residual is upstream (M-row projections are not
-        // row-invariant), so attention staging cannot close it.
-        if seq_len == 1
+        // For the 2-3 row MTP window each row is served through this SAME
+        // single-row launch at its own KV bound, with q/out rows staged through
+        // contiguous copies exactly like the M=1 call. Combined with the exact
+        // projection path this makes a row bitwise equal to standalone M=1.
+        if seq_len <= 3
             && kv_is_f32
-            && kv_seq_len >= self.flash_decode_min_kv()
+            && kv_seq_len >= seq_len
             && window.is_none()
             && out_max.is_none()
             && out_sum.is_none()
             && softcap <= 0.0
         {
+            if seq_len > 1 {
+                use grim_tensor::backend::MemoryOps as _;
+                let (nh_r, nkv_r, hd_r) =
+                    (config.num_heads, config.num_kv_heads, config.head_dim);
+                let row_len = nh_r * hd_r;
+                let row_shape = Shape::new(vec![1, row_len]);
+                let q_tmp = RocmStorage::alloc_gpu(
+                    &row_shape,
+                    dtype_f32(),
+                    &self.allocator,
+                    self.ordinal,
+                )?;
+                let o_tmp = RocmStorage::alloc_gpu(
+                    &row_shape,
+                    dtype_f32(),
+                    &self.allocator,
+                    self.ordinal,
+                )?;
+                let mut last_stream = std::ptr::null_mut();
+                let mut handles: Vec<Box<dyn grim_tensor::backend::ComputeHandle>> = Vec::new();
+                for r in 0..seq_len {
+                    let kv_r = kv_seq_len - seq_len + 1 + r;
+                    self.copy_slice_range(&q_tmp, 0, q_s, r * row_len, row_len)?;
+                    if kv_r >= self.flash_decode_min_kv() {
+                        let num_splits = self.flash_decode_split_count(
+                            &q_tmp, k_s, v_s, &o_tmp, nh_r, nkv_r, hd_r, kv_r,
+                        );
+                        last_stream = self.launch_flash_decode(
+                            &q_tmp, k_s, v_s, &o_tmp, nh_r, nkv_r, hd_r, kv_r, num_splits,
+                        )?;
+                        self.copy_slice_range(&storage, r * row_len, &o_tmp, 0, row_len)?;
+                    } else {
+                        // Below the flash-decode minimum the M=1 path runs the
+                        // scalar kernel; re-enter with one row so this row is
+                        // served by exactly the same launch.
+                        let (row_out, h_out) = self.qkv_attention(
+                            &q_tmp,
+                            k_s,
+                            v_s,
+                            nkv_r,
+                            kv_r,
+                            cache_offset,
+                            window,
+                            &row_shape,
+                            out_max,
+                            out_sum,
+                        )?;
+                        self.copy_slice_range(&storage, r * row_len, row_out.as_ref(), 0, row_len)?;
+                        handles.push(h_out);
+                        last_stream = self.active_stream();
+                    }
+                }
+                drop(handles);
+                return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(last_stream)))));
+            }
             let num_splits = self.flash_decode_split_count(
                 q_s,
                 k_s,

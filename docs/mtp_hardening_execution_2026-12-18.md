@@ -279,10 +279,13 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
   rows (3.7e-9). Since each row then runs the identical kernel with identical staging, the residual
   must be UPSTREAM: the M-row projections are not row-invariant. Reverted (no exactness gain, slower
   than the arena kernel). The f32-KV arm therefore reduces to the same M-row projection problem.
-- `GRIM_KDA_ROWWISE_OUT_PROJ=1` does NOT close the f32-KV gate either (still ulp rows, 1.9e-9..4.7e-9):
-  under f32 KV at least one more M-row op is non-invariant beyond `ssm_out`. The default-KV gate IS
-  green with that switch. Closing the f32-KV arm needs the full M-row projection invariance, not one
-  switch.
+- **CLOSED 2026-12-19**: with each f32-KV window row dispatched through exactly the kernel M=1 uses
+  (FlashDecoding at kv >= 256, the scalar kernel below it) AND the master rowwise projection path
+  (`GRIM_KDA_STEP_WINDOW=1`), the strict gate under `GRIM_KV_ARENA=f32` **PASSES**. `GRIM_KDA_ROWWISE_OUT_PROJ=1`
+  alone does not (still ulp rows), so the full projection set is required, not one switch. The default-KV
+  gate remains green with out_proj alone (rechecked). Both exact configurations are opt-in with a
+  measured cost, so no default changed; the f32-KV M-row window now dispatches per row
+  (`attention_ops.rs`).
 - Per-layer dump bisect on the 27B graph vs M=1 verify arms (common positions only; comparisons after
   the first token divergence are invalid): at pos 18 every layer input matches; at pos 24 layer 0's
   INPUT matches but layer 1's input (layer 0's output) differs by **2.98e-2** (layer 3: 2.31e-2); at
