@@ -656,3 +656,9 @@ fewer passes - a separate effect.)
 RESTORE DECOMPOSITION (GRIM_INKLING2_NO_PASS_RESTORE): anchor 6.117e-2 with the between-pass restore,
 3.112e-2 without it. So the residual splits about evenly: the restore contributes ~3e-2 and carried
 state (rings/KV across passes) ~3.1e-2 - neither alone is the single source.
+
+RESTORE DECOMPOSITION AT 2 PASSES: with the restore 2.760e-2, WITHOUT it 0.000e0 (bitwise exact). At 3
+passes: 6.117e-2 vs 3.112e-2. So the FIRST repetition's error is entirely the between-pass restore; only
+at the third pass does carried state add its own ~3.1e-2. Both paths restore, so the differing quantity
+is the CAPTURED pre_hidden/pre_blocks themselves - supporting the warmup-pollution hypothesis with a
+clean A/B (the residual stream is not in the warmup restore that puts the conv rings back).
