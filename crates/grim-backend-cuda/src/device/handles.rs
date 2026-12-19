@@ -117,6 +117,7 @@ unsafe extern "C" {
     pub fn cudaStreamDestroy(stream: CUstream) -> i32;
     pub fn cudaStreamSynchronize(stream: CUstream) -> i32;
     pub fn cudaStreamQuery(stream: CUstream) -> i32;
+    pub fn cudaStreamIsCapturing(stream: CUstream, status: *mut i32) -> i32;
     pub fn cudaStreamBeginCapture(stream: CUstream, mode: i32) -> i32;
     pub fn cudaStreamEndCapture(stream: CUstream, graph: *mut *mut c_void) -> i32;
     pub fn cudaGraphCreate(graph: *mut *mut c_void, flags: u32) -> i32;

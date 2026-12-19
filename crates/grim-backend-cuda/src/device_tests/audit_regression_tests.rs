@@ -9,8 +9,8 @@ mod tests {
     use super::*;
     use grim_tensor::dtype::DType;
     use grim_tensor::{
-        AttentionOps, AutogradOps, BackendStorage, CoreTensorOps, OptimizerOps, QuantFormat,
-        QuantOps, Shape,
+        AttentionOps, AutogradOps, BackendStorage, CoreTensorOps, GraphCaptureOps, OptimizerOps,
+        QuantFormat, QuantOps, Shape,
     };
 
     fn f32_storage(
@@ -225,6 +225,28 @@ mod tests {
             )
             .is_err(),
             "short packed B must be rejected before launch"
+        );
+    }
+
+    /// Host-staged staging (malloc/memcpy/sync) is illegal in a capture; the
+    /// op must say so instead of corrupting the capture (CB-2.1, M4).
+    #[test]
+    fn test_cuda_host_staged_ops_reject_capture() {
+        let Some(base) = dequant_test_device() else {
+            return;
+        };
+        let Ok(dev) = crate::device::cuda_device::CudaDevice::with_private_stream(base.ordinal())
+        else {
+            return;
+        };
+        let table = f32_storage(&dev, &[0.0; 8], vec![2, 4]);
+        let key = "audit_capture_reject";
+        dev.begin_graph_capture(key).expect("begin capture");
+        let res = dev.embedding(table.as_ref(), &[0], &Shape::new(vec![1, 4]));
+        let _ = dev.end_graph_capture(key);
+        assert!(
+            matches!(res, Err(crate::Error::Unimplemented(_))),
+            "embedding during capture must be Unimplemented"
         );
     }
 

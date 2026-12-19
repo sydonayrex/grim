@@ -4,13 +4,14 @@ use std::ffi::c_void;
 
 use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::{ArithType, DType};
+use grim_tensor::dtype::Storage as DTypeStorage;
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{AttentionOps, BackendStorage, Shape};
 
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
-    CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction, cudaDeviceSynchronize, cudaFree,
-    cudaMalloc, cudaMemcpy, cudaMemcpyHostToDevice, cudaStreamSynchronize, cudaSuccess,
+    CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction, cudaDeviceSynchronize,
+    cudaStreamSynchronize, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
 use crate::kernels::registry::KernelId;
@@ -973,6 +974,7 @@ impl AttentionOps for CudaDevice {
             .as_any()
             .downcast_ref::<CudaStorage>()
             .ok_or_else(|| Error::Backend("rope x is not CudaStorage".into()))?;
+        self.ensure_not_capturing("rope")?;
         let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
 
         if !cfg.is_plain() {
@@ -1017,59 +1019,30 @@ impl AttentionOps for CudaDevice {
                 .collect();
             let mscale = yarn.map(|y| y.attention_factor).unwrap_or(1.0_f32);
 
-            let pos_bytes = positions.len() * 4;
-            let freq_bytes = inv_freq.len() * 4;
-            let mut pos_dev_ptr: *mut c_void = std::ptr::null_mut();
-            let mut freq_dev_ptr: *mut c_void = std::ptr::null_mut();
-            unsafe {
-                let res = cudaMalloc(&mut pos_dev_ptr, pos_bytes);
-                if res != cudaSuccess {
-                    return Err(Error::Backend(format!(
-                        "cudaMalloc for rope yarn pos failed: {}",
-                        res
-                    )));
-                }
-                let res = cudaMemcpy(
-                    pos_dev_ptr,
-                    positions.as_ptr() as *const c_void,
-                    pos_bytes,
-                    cudaMemcpyHostToDevice,
-                );
-                if res != cudaSuccess {
-                    cudaFree(pos_dev_ptr);
-                    return Err(Error::Backend(format!(
-                        "cudaMemcpy for rope yarn pos failed: {}",
-                        res
-                    )));
-                }
-                let res = cudaMalloc(&mut freq_dev_ptr, freq_bytes);
-                if res != cudaSuccess {
-                    cudaFree(pos_dev_ptr);
-                    return Err(Error::Backend(format!(
-                        "cudaMalloc for rope yarn inv_freq failed: {}",
-                        res
-                    )));
-                }
-                let res = cudaMemcpy(
-                    freq_dev_ptr,
-                    inv_freq.as_ptr() as *const c_void,
-                    freq_bytes,
-                    cudaMemcpyHostToDevice,
-                );
-                if res != cudaSuccess {
-                    cudaFree(pos_dev_ptr);
-                    cudaFree(freq_dev_ptr);
-                    return Err(Error::Backend(format!(
-                        "cudaMemcpy for rope yarn inv_freq failed: {}",
-                        res
-                    )));
-                }
+            let mut pos_bytes = Vec::with_capacity(positions.len() * 4);
+            for p in positions {
+                pos_bytes.extend_from_slice(&p.to_le_bytes());
             }
+            let pos_storage = CudaStorage::copy_from_host_raw_bytes(
+                &pos_bytes,
+                &Shape::new(vec![positions.len()]),
+                DType {
+                    arith: ArithType::U32,
+                    storage: DTypeStorage::Native,
+                },
+                self.ordinal,
+            )?;
+            let freq_storage = CudaStorage::copy_from_host(
+                &inv_freq,
+                &Shape::new(vec![inv_freq.len()]),
+                DType::F32,
+                self.ordinal,
+            )?;
 
             let mut x_ptr = Self::dev_ptr_or_err("rope yarn x", x_storage)?;
             let mut out_ptr = Self::dev_ptr_or_err("rope yarn out", &out_storage)?;
-            let mut pos_ptr = pos_dev_ptr;
-            let mut freq_ptr = freq_dev_ptr;
+            let mut pos_ptr = Self::dev_ptr_or_err("rope yarn pos", &pos_storage)?;
+            let mut freq_ptr = Self::dev_ptr_or_err("rope yarn inv_freq", &freq_storage)?;
             let mut b_i = b as i32;
             let mut s_i = s as i32;
             let mut d_i = d as i32;
@@ -1094,26 +1067,15 @@ impl AttentionOps for CudaDevice {
                 * rotary_half
                     .max(if copy_len > 0 { copy_len } else { 0 })
                     .max(1);
-            let handle = match self.launch_rank1_kernel(KernelId::ROPE_YARN, &mut args, total) {
-                Ok(handle) => handle,
-                Err(e) => {
-                    unsafe {
-                        cudaFree(pos_dev_ptr);
-                        cudaFree(freq_dev_ptr);
-                    }
-                    return Err(e);
-                }
-            };
+            let handle = self.launch_rank1_kernel(KernelId::ROPE_YARN, &mut args, total)?;
 
-            // The tables are kernel inputs: wait before freeing, and surface a
-            // failed wait instead of reporting success.
-            let sync_res = unsafe {
-                let res = cudaDeviceSynchronize();
-                cudaFree(pos_dev_ptr);
-                cudaFree(freq_dev_ptr);
-                res
-            };
+            // The tables are kernel inputs: wait before dropping, and surface a
+            // failed wait instead of reporting success. On failure the kernel
+            // may still read them, so leak rather than free.
+            let sync_res = unsafe { cudaDeviceSynchronize() };
             if sync_res != cudaSuccess {
+                std::mem::forget(pos_storage);
+                std::mem::forget(freq_storage);
                 return Err(Error::Backend(format!(
                     "rope (yarn): cudaDeviceSynchronize failed: {sync_res}"
                 )));
@@ -1128,29 +1090,20 @@ impl AttentionOps for CudaDevice {
         let head_dim = dim;
 
         let pos_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
-        let pos_bytes = pos_i32.len() * 4;
-        let mut pos_dev_ptr: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            let res = cudaMalloc(&mut pos_dev_ptr, pos_bytes);
-            if res != cudaSuccess {
-                return Err(Error::Backend(format!(
-                    "cudaMalloc for rope pos failed: {}",
-                    res
-                )));
-            }
-            let res = cudaMemcpy(
-                pos_dev_ptr,
-                pos_i32.as_ptr() as *const c_void,
-                pos_bytes,
-                cudaMemcpyHostToDevice,
-            );
-            if res != cudaSuccess {
-                return Err(Error::Backend(format!(
-                    "cudaMemcpy for rope pos failed: {}",
-                    res
-                )));
-            }
+        let mut pos_bytes = Vec::with_capacity(pos_i32.len() * 4);
+        for p in &pos_i32 {
+            pos_bytes.extend_from_slice(&p.to_le_bytes());
         }
+        let pos_storage = CudaStorage::copy_from_host_raw_bytes(
+            &pos_bytes,
+            &Shape::new(vec![pos_i32.len()]),
+            DType {
+                arith: ArithType::U32,
+                storage: DTypeStorage::Native,
+            },
+            self.ordinal,
+        )?;
+        let mut pos_ptr = Self::dev_ptr_or_err("rope pos", &pos_storage)?;
 
         let mut x_ptr = Self::dev_ptr_or_err("rope x", x_storage)?;
         let mut out_ptr = Self::dev_ptr_or_err("rope out", &out_storage)?;
@@ -1166,7 +1119,7 @@ impl AttentionOps for CudaDevice {
 
         let mut args = [
             &mut x_ptr as *mut *mut c_void as *mut c_void,
-            &mut pos_dev_ptr as *mut *mut c_void as *mut c_void,
+            &mut pos_ptr as *mut *mut c_void as *mut c_void,
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut num_t_i as *mut i32 as *mut c_void,
             &mut num_h_i as *mut i32 as *mut c_void,
@@ -1178,9 +1131,14 @@ impl AttentionOps for CudaDevice {
         let total_pairs = num_tokens * num_heads * (head_dim / 2);
         let handle = self.launch_rank1_kernel(KernelId::ROPE, &mut args, total_pairs)?;
 
-        unsafe {
-            let _ = cudaDeviceSynchronize();
-            cudaFree(pos_dev_ptr);
+        // The position table is a kernel input: wait before dropping, and leak
+        // it rather than free it if the wait fails.
+        let sync_res = unsafe { cudaDeviceSynchronize() };
+        if sync_res != cudaSuccess {
+            std::mem::forget(pos_storage);
+            return Err(Error::Backend(format!(
+                "rope: cudaDeviceSynchronize failed: {sync_res}"
+            )));
         }
 
         Ok((Box::new(out_storage), handle))
@@ -1201,6 +1159,7 @@ impl AttentionOps for CudaDevice {
             .downcast_ref::<CudaStorage>()
             .ok_or_else(|| Error::Backend("rerope: k is not CudaStorage".into()))?;
         Self::ensure_f32_input("rerope k", k_s)?;
+        self.ensure_not_capturing("rerope")?;
 
         let dims = out_shape.dims();
         if dims.len() != 3 || dims[2] != dim {
@@ -1231,53 +1190,31 @@ impl AttentionOps for CudaDevice {
         let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
 
         // Stage the old/new position tables on device for the kernel.
-        let pos_bytes = s * std::mem::size_of::<u32>();
-        let mut old_dev_ptr: *mut c_void = std::ptr::null_mut();
-        let mut new_dev_ptr: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            let res = cudaMalloc(&mut old_dev_ptr, pos_bytes);
-            if res != cudaSuccess {
-                return Err(Error::Backend(format!(
-                    "rerope: cudaMalloc for old positions failed: {res}"
-                )));
-            }
-            let res = cudaMalloc(&mut new_dev_ptr, pos_bytes);
-            if res != cudaSuccess {
-                cudaFree(old_dev_ptr);
-                return Err(Error::Backend(format!(
-                    "rerope: cudaMalloc for new positions failed: {res}"
-                )));
-            }
-            let res = cudaMemcpy(
-                old_dev_ptr,
-                old_positions.as_ptr() as *const c_void,
-                pos_bytes,
-                cudaMemcpyHostToDevice,
-            );
-            if res != cudaSuccess {
-                cudaFree(old_dev_ptr);
-                cudaFree(new_dev_ptr);
-                return Err(Error::Backend(format!(
-                    "rerope: cudaMemcpy for old positions failed: {res}"
-                )));
-            }
-            let res = cudaMemcpy(
-                new_dev_ptr,
-                new_positions.as_ptr() as *const c_void,
-                pos_bytes,
-                cudaMemcpyHostToDevice,
-            );
-            if res != cudaSuccess {
-                cudaFree(old_dev_ptr);
-                cudaFree(new_dev_ptr);
-                return Err(Error::Backend(format!(
-                    "rerope: cudaMemcpy for new positions failed: {res}"
-                )));
-            }
+        let mut old_bytes = Vec::with_capacity(s * 4);
+        let mut new_bytes = Vec::with_capacity(s * 4);
+        for p in old_positions {
+            old_bytes.extend_from_slice(&p.to_le_bytes());
         }
+        for p in new_positions {
+            new_bytes.extend_from_slice(&p.to_le_bytes());
+        }
+        let pos_dtype = DType {
+            arith: ArithType::U32,
+            storage: DTypeStorage::Native,
+        };
+        let old_storage = CudaStorage::copy_from_host_raw_bytes(
+            &old_bytes,
+            &Shape::new(vec![s]),
+            pos_dtype.clone(),
+            self.ordinal,
+        )?;
+        let new_storage =
+            CudaStorage::copy_from_host_raw_bytes(&new_bytes, &Shape::new(vec![s]), pos_dtype, self.ordinal)?;
 
         let mut k_ptr = Self::dev_ptr_or_err("rerope k", k_s)?;
         let mut out_ptr = Self::dev_ptr_or_err("rerope out", &out_storage)?;
+        let mut old_ptr = Self::dev_ptr_or_err("rerope old_positions", &old_storage)?;
+        let mut new_ptr = Self::dev_ptr_or_err("rerope new_positions", &new_storage)?;
         let mut b_i = b as i32;
         let mut s_i = s as i32;
         let mut d_i = d as i32;
@@ -1287,8 +1224,8 @@ impl AttentionOps for CudaDevice {
 
         let mut args = [
             &mut k_ptr as *mut *mut c_void as *mut c_void,
-            &mut old_dev_ptr as *mut *mut c_void as *mut c_void,
-            &mut new_dev_ptr as *mut *mut c_void as *mut c_void,
+            &mut old_ptr as *mut *mut c_void as *mut c_void,
+            &mut new_ptr as *mut *mut c_void as *mut c_void,
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut b_i as *mut i32 as *mut c_void,
             &mut s_i as *mut i32 as *mut c_void,
@@ -1298,30 +1235,15 @@ impl AttentionOps for CudaDevice {
             &mut inter_i as *mut i32 as *mut c_void,
         ];
 
-        let handle = match self.launch_rank1_kernel(KernelId::REROPE, &mut args, b * s * half) {
-            Ok(handle) => handle,
-            Err(e) => {
-                // The position tables were staged for this launch; release
-                // them on the failure path too.
-                unsafe {
-                    cudaFree(old_dev_ptr);
-                    cudaFree(new_dev_ptr);
-                }
-                return Err(e);
-            }
-        };
+        let handle = self.launch_rank1_kernel(KernelId::REROPE, &mut args, b * s * half)?;
 
-        // The position tables are kernel inputs: wait for this stream, then
-        // release them (stream-scoped, so it stays legal while another stream
-        // is being captured). A failed wait must not be reported as success:
-        // the kernel might still be reading the tables.
-        let sync_res = unsafe {
-            let res = cudaStreamSynchronize(self.stream());
-            cudaFree(old_dev_ptr);
-            cudaFree(new_dev_ptr);
-            res
-        };
+        // The position tables are kernel inputs: wait for this stream before
+        // dropping them. A failed wait must not be reported as success: the
+        // kernel might still be reading them, so leak instead of free.
+        let sync_res = unsafe { cudaStreamSynchronize(self.stream()) };
         if sync_res != cudaSuccess {
+            std::mem::forget(old_storage);
+            std::mem::forget(new_storage);
             return Err(Error::Backend(format!(
                 "rerope: cudaStreamSynchronize failed: {sync_res}"
             )));

@@ -14,8 +14,8 @@ use crate::autotune::GemmOp;
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
     CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS, CUfunction, CudaHandle, cuLaunchKernel,
-    cuModuleGetFunction, cublasSetStream, cublasSgemm_v2, cudaDeviceSynchronize, cudaFree,
-    cudaMalloc, cudaMemcpy, cudaMemcpyHostToDevice, cudaSetDevice, cudaSuccess,
+    cuModuleGetFunction, cublasSetStream, cublasSgemm_v2, cudaDeviceSynchronize,
+    cudaMemcpy, cudaMemcpyHostToDevice, cudaSetDevice, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
 use crate::kernels::registry::KernelId;
@@ -639,6 +639,7 @@ impl CoreTensorOps for CudaDevice {
             .downcast_ref::<CudaStorage>()
             .ok_or_else(|| Error::Backend("embedding weight is not CudaStorage".into()))?;
         Self::ensure_f32_input("embedding weight", weight_storage)?;
+        self.ensure_not_capturing("embedding")?;
 
         // Mirror the CPU backend's contract (grim-backend-cpu/src/device.rs):
         // the weight is [vocab, dim], the output holds one row per index, and
@@ -672,31 +673,23 @@ impl CoreTensorOps for CudaDevice {
             ));
         }
 
-        // Allocate, upload, run, sync, free indices. Error paths free before returning.
-        let mut dev_indices_ptr: *mut c_void = std::ptr::null_mut();
-        let size_indices = num_indices * 4;
-        unsafe {
-            let res = cudaMalloc(&mut dev_indices_ptr, size_indices);
-            if res != cudaSuccess {
-                return Err(Error::Backend(format!(
-                    "cudaMalloc for indices failed: {res}"
-                )));
-            }
-            let res = cudaMemcpy(
-                dev_indices_ptr,
-                indices.as_ptr() as *const c_void,
-                size_indices,
-                cudaMemcpyHostToDevice,
-            );
-            if res != cudaSuccess {
-                let _ = cudaFree(dev_indices_ptr);
-                return Err(Error::Backend(format!(
-                    "cudaMemcpy for indices failed: {res}"
-                )));
-            }
+        // Upload the indices through an RAII staging buffer: freed on every
+        // path (including errors) and only after the sync below.
+        let mut index_bytes = Vec::with_capacity(num_indices * 4);
+        for id in indices {
+            index_bytes.extend_from_slice(&id.to_le_bytes());
         }
+        let indices_storage = CudaStorage::copy_from_host_raw_bytes(
+            &index_bytes,
+            &Shape::new(vec![num_indices]),
+            DType {
+                arith: ArithType::U32,
+                storage: DTypeStorage::Native,
+            },
+            self.ordinal,
+        )?;
 
-        // Embedding takes dev_indices_ptr and uses num_indices * embedding_dim threads,
+        // Embedding takes the indices pointer and uses num_indices * embedding_dim threads,
         // so it can't use launch_rank1_kernel directly.
         let module = compile_and_load_kernel(KernelId::EMBEDDING.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
@@ -705,12 +698,11 @@ impl CoreTensorOps for CudaDevice {
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
             let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
             if res != 0 {
-                let _ = cudaFree(dev_indices_ptr);
                 return Err(Error::Backend(format!("cuModuleGetFunction failed: {res}")));
             }
 
             let mut w_ptr = Self::dev_ptr_or_err("embedding weight", weight_storage)?;
-            let mut indices_ptr = dev_indices_ptr;
+            let mut indices_ptr = Self::dev_ptr_or_err("embedding indices", &indices_storage)?;
             let mut out_ptr = Self::dev_ptr_or_err("embedding out", &out_storage)?;
             let mut emb_dim_i = embedding_dim as i32;
             let mut num_idx_i = num_indices as i32;
@@ -741,20 +733,19 @@ impl CoreTensorOps for CudaDevice {
                 std::ptr::null_mut(),
             );
             if launch_res != 0 {
-                let _ = cudaFree(dev_indices_ptr);
                 return Err(Error::Backend(format!(
                     "cuLaunchKernel failed: {launch_res}"
                 )));
             }
         }
 
-        // Sync so staging buffer is safe to free, then surface a sync failure:
-        // freeing after a failed sync would leave the kernel reading freed
-        // memory, and a silent success would hide it.
+        // Sync so the staging buffer can be dropped, then surface a sync
+        // failure: on failure the kernel may still be reading it, so leak the
+        // staging rather than free it under a failed synchronize.
         unsafe {
             let sync_res = cudaDeviceSynchronize();
-            let _ = cudaFree(dev_indices_ptr);
             if sync_res != cudaSuccess {
+                std::mem::forget(indices_storage);
                 return Err(Error::Backend(format!(
                     "embedding: cudaDeviceSynchronize failed with error code {sync_res}"
                 )));
@@ -788,6 +779,7 @@ impl CoreTensorOps for CudaDevice {
                 )));
             }
         };
+        self.ensure_not_capturing("embedding_packed")?;
         // (elements per super-block, bytes per super-block, dequant kernel)
         let (qk_block, qk_block_bytes, kernel) = Self::k_quant_block_layout(scheme)
             .ok_or_else(|| {
@@ -868,34 +860,25 @@ impl CoreTensorOps for CudaDevice {
             self.ordinal,
         )?;
 
-        // Upload indices, run the byte-gather and the dequant, then release the
-        // staging buffers. Error paths free before returning.
-        let mut dev_indices_ptr: *mut c_void = std::ptr::null_mut();
-        let size_indices = n * 4;
-        unsafe {
-            let res = cudaMalloc(&mut dev_indices_ptr, size_indices);
-            if res != cudaSuccess {
-                return Err(Error::Backend(format!(
-                    "cudaMalloc for indices failed: {res}"
-                )));
-            }
-            let res = cudaMemcpy(
-                dev_indices_ptr,
-                indices.as_ptr() as *const c_void,
-                size_indices,
-                cudaMemcpyHostToDevice,
-            );
-            if res != cudaSuccess {
-                let _ = cudaFree(dev_indices_ptr);
-                return Err(Error::Backend(format!(
-                    "cudaMemcpy for indices failed: {res}"
-                )));
-            }
+        // Upload indices through an RAII staging buffer: freed on every path
+        // and only after the sync below.
+        let mut index_bytes = Vec::with_capacity(n * 4);
+        for id in indices {
+            index_bytes.extend_from_slice(&id.to_le_bytes());
         }
+        let indices_storage = CudaStorage::copy_from_host_raw_bytes(
+            &index_bytes,
+            &Shape::new(vec![n]),
+            DType {
+                arith: ArithType::U32,
+                storage: DTypeStorage::Native,
+            },
+            self.ordinal,
+        )?;
 
         let launched = (|| -> Result<Box<dyn ComputeHandle>> {
             let mut packed_ptr = Self::dev_ptr_or_err("embedding_packed weight", weight_storage)?;
-            let mut indices_ptr = dev_indices_ptr;
+            let mut indices_ptr = Self::dev_ptr_or_err("embedding_packed indices", &indices_storage)?;
             let mut gathered_ptr = Self::dev_ptr_or_err("embedding_packed gathered", &gathered)?;
             let mut row_bytes_i = row_bytes as i32;
             let mut gathered_bytes_i = gathered_bytes as i32;
@@ -922,16 +905,14 @@ impl CoreTensorOps for CudaDevice {
             )
         })();
 
-        // Both staging buffers are read by the kernels, so wait before freeing.
-        // A failed wait (e.g. inside graph capture) must not be reported as a
-        // successful gather: the kernel may still reference the freed indices.
-        let sync_res = unsafe {
-            let res = cudaDeviceSynchronize();
-            let _ = cudaFree(dev_indices_ptr);
-            res
-        };
+        // Both staging buffers are read by the kernels, so wait before dropping.
+        // A failed wait must not be reported as a successful gather: the
+        // kernels may still reference the staging memory, so leak it instead.
+        let sync_res = unsafe { cudaDeviceSynchronize() };
         let handle = launched?;
         if sync_res != cudaSuccess {
+            std::mem::forget(indices_storage);
+            std::mem::forget(gathered);
             return Err(Error::Backend(format!(
                 "embedding_packed: cudaDeviceSynchronize failed with error code {sync_res}"
             )));
