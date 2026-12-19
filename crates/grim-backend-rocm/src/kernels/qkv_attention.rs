@@ -7641,7 +7641,12 @@ extern "C" __global__ void grim_qsa_index_score_rows(
 // SELECTED rows of a window's f32 K/V into a compact scratch so the sparse
 // attention runs dense over only the selected cells. The flash_next (QSA)
 // path computes its K/V window in f32 on device; the q8_1 arena path uses
-// grim_kv_gather_q81 (dequantizing). One thread per element.
+// grim_kv_gather_q81 (dequantizing). One CTA per gathered row: row_ids[row]
+// is read once (uniform), threads walk that row as float4 chunks, so the
+// per-element integer division and the per-thread row-id reload are gone.
+// Rows are 16 B aligned whenever stride and dst_stride are multiples of 4
+// (the KV arena stride is num_kv_heads * head_dim, always a multiple of 4);
+// otherwise a scalar path handles the row.
 extern "C" __global__ void grim_kv_gather_f32(
     const float* __restrict__ k_src,
     const float* __restrict__ v_src,
@@ -7652,14 +7657,31 @@ extern "C" __global__ void grim_kv_gather_f32(
     float* __restrict__ v_dst,
     int dst_stride
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = n_ids * stride;
-    if (i >= total) return;
-    const int row = i / stride;
-    const int rem = i - row * stride;
+    const int row = blockIdx.x;
+    if (row >= n_ids) return;
     const int src_row = row_ids[row];
-    k_dst[(long long)row * dst_stride + rem] = k_src[(long long)src_row * stride + rem];
-    v_dst[(long long)row * dst_stride + rem] = v_src[(long long)src_row * stride + rem];
+    const float* __restrict__ ks = k_src + (long long)src_row * stride;
+    const float* __restrict__ vs = v_src + (long long)src_row * stride;
+    float* __restrict__ kd = k_dst + (long long)row * dst_stride;
+    float* __restrict__ vd = v_dst + (long long)row * dst_stride;
+    if (((stride | dst_stride) & 3) == 0) {
+        const int n4 = stride >> 2;
+        const float4* __restrict__ ks4 = reinterpret_cast<const float4*>(ks);
+        const float4* __restrict__ vs4 = reinterpret_cast<const float4*>(vs);
+        float4* __restrict__ kd4 = reinterpret_cast<float4*>(kd);
+        float4* __restrict__ vd4 = reinterpret_cast<float4*>(vd);
+        for (int j = threadIdx.x; j < n4; j += blockDim.x) {
+            const float4 kk = ks4[j];
+            const float4 vv = vs4[j];
+            kd4[j] = kk;
+            vd4[j] = vv;
+        }
+    } else {
+        for (int j = threadIdx.x; j < stride; j += blockDim.x) {
+            kd[j] = ks[j];
+            vd[j] = vs[j];
+        }
+    }
 }
 
 // QSA K8V4 row gather: grim_kv_gather_f32 over the quantized arena. Decodes
@@ -14227,10 +14249,9 @@ pub fn launch_kv_gather_f32(
     let mut n_i = n_ids as i32;
     let mut stride_i = stride as i32;
     let mut dst_stride_i = stride as i32;
-    let total = n_ids * stride;
     dev.launch_compute_kernel(
         "grim_kv_gather_f32",
-        crate::HipDim3::new((total as u32).div_ceil(256), 1, 1),
+        crate::HipDim3::new(n_ids as u32, 1, 1),
         crate::HipDim3::new(256, 1, 1),
         &mut [
             crate::arg(&mut kp),
