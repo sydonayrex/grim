@@ -5830,6 +5830,18 @@ impl Inkling2Loop {
             if new_n_blocks > 0 { Some(block_states_dev) } else { None },
             h_conv.as_ref(), mq, new_n_blocks, 1, seq, hdim, eps,
         )?;
+        // Pre-gate tap (bank slot 10 + eager file `mlppool`): separates the
+        // pooling result from the message gate.
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
+            if let Some(bank) = dbg_bank.as_ref() {
+                let sub_off = self.total_slots() * row_bytes + 10 * row_bytes;
+                let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_in.as_ref(), 0, row_bytes);
+            }
+        }
+        #[cfg_attr(not(test), allow(unused))]
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlppool", dump_pass()), positions);
+        }
         if let Some(msgs) = messages_dev {
             let gates = layer.gates.as_ref().unwrap();
             mlp_in = gates[3].apply_gpu(&rocm0, mlp_in.as_ref(), msgs[3].as_ref(), eps, seq, hdim)?;
