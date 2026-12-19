@@ -133,6 +133,13 @@ impl ParallelCommunicator {
         self.staging_ring.clone()
     }
 
+    /// Sums `buf` in place across the ranks sharing the staging ring.
+    ///
+    /// The ring is per-slot locked but has no inter-rank barrier: the caller
+    /// must synchronize the ranks around this call (drive them one at a time,
+    /// or barrier before it). Otherwise a rank can read a slot another rank is
+    /// still writing. NCCL-backed communicators do not have this constraint
+    /// (the collective is internally synchronized).
     pub fn all_reduce_sum_f32(&self, buf: &mut [f32]) -> Result<()> {
         if self.topology.world_size <= 1 {
             return Ok(());
@@ -167,6 +174,10 @@ impl ParallelCommunicator {
         }
     }
 
+    /// Gathers `src` from every rank into `dst` (`[world_size, src.len()]`).
+    ///
+    /// Same external-synchronization requirement as [`Self::all_reduce_sum_f32`]:
+    /// the staging ring has no inter-rank barrier.
     pub fn all_gather_f32(&self, src: &[f32], dst: &mut [f32]) -> Result<()> {
         let world_size = self.topology.world_size;
         if world_size <= 1 {
