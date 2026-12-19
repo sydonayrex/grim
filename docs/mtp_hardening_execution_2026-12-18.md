@@ -11,8 +11,9 @@ unmeasurable on this hardware:
 
 - **Inkling M=n graph parity** (`inkling2_mn_graph_matches_eager_verify`, 12.6 GB checkpoint):
   scratch 256 MB -> capture OOM ("needs 448 MiB, 19 MiB free"); scratch 64 MB -> `gpu_kv append failed`;
-  scratch 32 MB from a CLEAN `main` worktree -> `gpu_kv append failed` (79 s). The checkpoint + capture
-  does not fit a 16 GB card.
+  scratch 32 MB from a CLEAN `main` worktree -> `gpu_kv append failed` (79 s); ctx 128 (4x smaller f32
+  KV arena, scratch 32 MB) -> `gpu_kv append failed` again (15.7 s). Beyond raw capacity, the capture
+  path itself fails the KV append in this configuration.
 - **4k-context arm** (16k-char prompt, 27B MTP checkpoint): f32 KV -> OOM on BOTH MTP arms (68 MB
   denied); default KV arena -> OOM (232 MB denied); `GRIM_DECODE_GRAPH=0` with f32 KV -> OOM
   (232 MB denied); `GRIM_ROCM_MANAGED_FALLBACK=allow` -> falls back to managed memory and then fails

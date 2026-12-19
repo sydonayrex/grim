@@ -161,7 +161,7 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -253,7 +253,7 @@ fn inkling2_mn_graph_m567_matches_eager() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -383,7 +383,7 @@ fn inkling2_mn_graph_capture8_replay76() -> std::result::Result<(), Box<dyn std:
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -574,7 +574,7 @@ fn inkling2_mn_graph_same_width_new_pos() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -634,7 +634,7 @@ fn inkling2_mn_graph_m6_direct_capture() -> std::result::Result<(), Box<dyn std:
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -685,7 +685,7 @@ fn inkling2_mn_graph_decode_equivalence() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     // Multi-row M=n is refused by default (interior rows measured wrong).
     unsafe { std::env::set_var("GRIM_INKLING2_PAD_REPLAY", "1") };
@@ -760,7 +760,7 @@ fn inkling2_mn_graph_seq1_matches_eager() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -814,7 +814,7 @@ fn inkling2_mn_graph_seq2_matches_eager() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
