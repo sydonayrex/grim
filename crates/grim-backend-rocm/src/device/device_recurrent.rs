@@ -924,6 +924,19 @@ impl RecurrentOps for RocmDevice {
             } else {
                 fwd_kernel
             };
+            // GRIM_GDN_GLD=vec|prefetch|lds: swap in the stamped arm whose
+            // three uniform-global dots load through that mechanism. The
+            // default kernel stays byte-identical.
+            let fwd_kernel = if ch == 64 && wmma {
+                match crate::kernels::compute_kernels::gdn_gld_mode() {
+                    Some("vec") => "grim_gdn_chunk64_fwd_wmma12_gvec",
+                    Some("prefetch") => "grim_gdn_chunk64_fwd_wmma12_gprefetch",
+                    Some("lds") => "grim_gdn_chunk64_fwd_wmma12_glds",
+                    _ => fwd_kernel,
+                }
+            } else {
+                fwd_kernel
+            };
             // GRIM_GDN_SOLVE=inv: precompute T = (I + A)^-1 per (chunk, value
             // head) and run the T-matvec fwd arm. CH=64 WMMA12 only -- the
             // CH=32/16 stamps and the FP32 kernel keep the substitution.

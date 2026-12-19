@@ -6108,6 +6108,318 @@ extern "C" __global__ void __launch_bounds__(128) grim_gdn_chunk64_fwd_wmma12_in
 #endif
 "##;
 
+/// The active `GRIM_GDN_GLD` arm, if any. Latched once per process, like the
+/// other GDN diagnostics knobs.
+///
+/// * `vec`      - the three uniform dots (pred, output, state update) read
+///   `nk_t`/`nq_t` as `float4`, 4x fewer global-load instructions, same
+///   values and same per-element summation order.
+/// * `prefetch` - the same float4 loads, software-pipelined across tokens: a
+///   double-buffered 4-token window of `nk`/`nq` is staged into LDS, window
+///   w+1 while window w is consumed.
+/// * `lds`      - single-buffered 8-token LDS window; the dot reads LDS
+///   instead of global.
+pub fn gdn_gld_mode() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("GRIM_GDN_GLD") {
+        Ok(v) => match v.trim() {
+            "vec" => Some("vec"),
+            "prefetch" => Some("prefetch"),
+            "lds" => Some("lds"),
+            _ => None,
+        },
+        Err(_) => None,
+    })
+}
+
+/// `GRIM_GDN_GLD=<mode>` arm of the CH=64 WMMA12 GDN prefill fwd kernel: a
+/// stamp of `grim_gdn_chunk64_fwd_wmma12` whose three uniform-global dots
+/// (`nk_t . S_0`, `nq_t . S_0`, `nk_t . w_t` state update) load through the
+/// selected mechanism. The arithmetic (FMA order per element) is unchanged,
+/// so every arm is expected to be bit-identical to the default kernel.
+pub fn gdn_chunk64_gld_kernel_source() -> String {
+    let mode = gdn_gld_mode().expect("gdn_chunk64_gld_kernel_source requires GRIM_GDN_GLD");
+    instantiate_gdn_gld_template(mode)
+}
+
+/// Stamps one `GRIM_GDN_GLD` arm. The template is a verbatim copy of
+/// `grim_gdn_chunk64_fwd_wmma12` with at-sign holes at the three dots.
+fn instantiate_gdn_gld_template(mode: &str) -> String {
+    let vec_dot = |arr: &str, acc: &str, ptr: &str| -> String {
+        format!(
+            r#"const float* {ptr} = {arr};
+const float4* {ptr}4 = reinterpret_cast<const float4*>({ptr});
+float {acc} = 0.0f;
+#pragma unroll
+for (int i4 = 0; i4 < 32; ++i4) {{
+    const float4 x = {ptr}4[i4];
+    {acc} += x.x * s_reg[i4 * 4 + 0];
+    {acc} += x.y * s_reg[i4 * 4 + 1];
+    {acc} += x.z * s_reg[i4 * 4 + 2];
+    {acc} += x.w * s_reg[i4 * 4 + 3];
+}}"#
+        )
+    };
+    let vec_carry = r#"const float* nk_t = nk_ch + t * 128;
+const float4* nk4 = reinterpret_cast<const float4*>(nk_t);
+#pragma unroll
+for (int i4 = 0; i4 < 32; ++i4) {
+    const float4 x = nk4[i4];
+    s_reg[i4 * 4 + 0] += x.x * wt;
+    s_reg[i4 * 4 + 1] += x.y * wt;
+    s_reg[i4 * 4 + 2] += x.z * wt;
+    s_reg[i4 * 4 + 3] += x.w * wt;
+}"#;
+    // Single-buffered 8-token LDS window: `gld_src` is the row source, `idx`
+    // the row index into s_gld inside the dot.
+    let lds_stage = |src: &str| -> String {
+        format!(
+            r#"if ((t & 7) == 0) {{
+    __syncthreads();
+    const int tmax = (t + 8 < len) ? (t + 8) : len;
+    for (int r = t; r < tmax; ++r) {{
+        s_gld[r & 7][j] = {src}[r * 128 + j];
+    }}
+    __syncthreads();
+}}"#
+        )
+    };
+    let lds_dot = |acc: &str| -> String {
+        format!(
+            r#"float {acc} = 0.0f;
+#pragma unroll
+for (int i = 0; i < 128; ++i) {{
+    {acc} += s_gld[t & 7][i] * s_reg[i];
+}}"#
+        )
+    };
+    let lds_carry = r#"#pragma unroll
+for (int i = 0; i < 128; ++i) {
+    s_reg[i] += s_gld[t & 7][i] * wt;
+}"#;
+    // Double-buffered 4-token window: window w lives in rows (w&1)*4..+4,
+    // window w+1 is staged while w is consumed.
+    let pf_stage = |src: &str| -> String {
+        format!(
+            r#"if ((t & 3) == 0) {{
+    const int w = t >> 2;
+    __syncthreads();
+    if (w == 0) {{
+        for (int r = 0; r < 4 && r < len; ++r) {{
+            s_gld[r][j] = {src}[r * 128 + j];
+        }}
+        __syncthreads();
+    }}
+    const int ns = (w + 1) * 4;
+    const int ne = (ns + 4 < len) ? (ns + 4) : len;
+    for (int r = ns; r < ne; ++r) {{
+        s_gld[((w + 1) & 1) * 4 + (r & 3)][j] = {src}[r * 128 + j];
+    }}
+}}"#
+        )
+    };
+    let pf_dot = |acc: &str| -> String {
+        format!(
+            r#"float {acc} = 0.0f;
+#pragma unroll
+for (int i = 0; i < 128; ++i) {{
+    {acc} += s_gld[(t >> 2 & 1) * 4 + (t & 3)][i] * s_reg[i];
+}}"#
+        )
+    };
+    let pf_carry = r#"#pragma unroll
+for (int i = 0; i < 128; ++i) {
+    s_reg[i] += s_gld[(t >> 2 & 1) * 4 + (t & 3)][i] * wt;
+}"#;
+
+    let (lds_decl, pred, out, carry) = match mode {
+        "vec" => (
+            "",
+            vec_dot("nk_ch + t * 128", "pred", "nk_t"),
+            vec_dot("nq_ch + t * 128", "a", "nq_t"),
+            vec_carry.to_string(),
+        ),
+        "lds" => (
+            "    __shared__ float s_gld[8][128];\n",
+            format!("{}\n{}", lds_stage("nk_ch"), lds_dot("pred")),
+            format!("{}\n{}", lds_stage("nq_ch"), lds_dot("a")),
+            format!("{}\n{}", lds_stage("nk_ch"), lds_carry),
+        ),
+        "prefetch" => (
+            "    __shared__ float s_gld[8][128];\n",
+            format!("{}\n{}", pf_stage("nk_ch"), pf_dot("pred")),
+            format!("{}\n{}", pf_stage("nq_ch"), pf_dot("a")),
+            format!("{}\n{}", pf_stage("nk_ch"), pf_carry),
+        ),
+        other => panic!("unknown GRIM_GDN_GLD arm: {other}"),
+    };
+
+    const TEMPLATE: &str = r##"
+// ============================================================================
+// GRIM_GDN_GLD=@MODE@ arm of grim_gdn_chunk64_fwd_wmma12: the three
+// uniform-global dots load through @MODE@. Same FMA order -> bit-identical.
+// ============================================================================
+#if defined(__gfx1200__) || defined(__gfx1201__)
+extern "C" __global__ void __launch_bounds__(128) grim_gdn_chunk64_fwd_wmma12_g@TAG@(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ gcum_seq,
+    const float* __restrict__ beta_sig_seq,
+    const float* __restrict__ A_all,
+    const float* __restrict__ P_all,
+    const float* __restrict__ nq_all,
+    const float* __restrict__ nk_all,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ z_seq,
+    float* __restrict__ S,
+    float* __restrict__ out_seq,
+    int seq_len, int num_v, int num_k, float eps, int has_z)
+{
+    const int h = blockIdx.x;
+    const int j = threadIdx.x; // 0..127 (value col)
+
+    const int key_dim = num_k * 128;
+    const int value_dim = num_v * 128;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const float rstd_d = rsqrtf(128.0f);
+    const float nw_j = norm_weight[j];
+
+    float* s_row = S + ((long long)h * 128 + j) * 128;
+    float s_reg[128];
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) {
+        s_reg[i] = s_row[i];
+    }
+
+    __shared__ float s_red[32];
+    __shared__ float g_sh[64];
+    __shared__ float b_sh[64];
+    __shared__ _Float16 p16[64][64];
+    __shared__ _Float16 w16[64][128];
+    __shared__ float pw_sh[64][128];
+@GLDLDS@
+    const int wave = j >> 5;
+    const int lane = j & 31;
+    const int l_rc = lane & 15;
+    const int l_hi = lane >> 4;
+
+    const int n_chunks = (seq_len + 63) / 64;
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        const int base_t = ch * 64;
+        const int len = (seq_len - base_t < 64) ? (seq_len - base_t) : 64;
+
+        if (j < len) {
+            const long long idx = (long long)(base_t + j) * num_v + h;
+            g_sh[j] = gcum_seq[idx];
+            b_sh[j] = beta_sig_seq[idx];
+        } else if (j < 64) {
+            g_sh[j] = 0.0f;
+            b_sh[j] = 0.0f;
+        }
+        const float* A_ch = A_all + ((long long)ch * num_v + h) * (64 * 64);
+        const float* P_ch = P_all + ((long long)ch * num_v + h) * (64 * 64);
+        const float* nq_ch = nq_all + ((long long)ch * num_v + h) * (64 * 128);
+        const float* nk_ch = nk_all + ((long long)ch * num_v + h) * (64 * 128);
+
+        // Stage P_ch into FP16 LDS (128 threads x 32 iters = 4096 elems).
+        for (int idx = j; idx < 64 * 64; idx += 128) {
+            p16[idx >> 6][idx & 63] = (_Float16)P_ch[idx];
+        }
+        __syncthreads();
+
+        float w_reg[64];
+        // 1. Solve (I + A) w = beta * (v - exp(g) * (nk . S_0)) and store w into FP16 LDS.
+        for (int t = 0; t < 64; ++t) {
+            if (t < len) {
+                const float* conv_tok = conv_out_seq + (long long)(base_t + t) * conv_dim;
+                const float vv = kda_silu_dev(conv_tok[2 * key_dim + h * 128 + j]);
+                const float dec_t = expf(g_sh[t]);
+                @PREDCODE@
+                float rhs = b_sh[t] * (vv - dec_t * pred);
+                const float* A_row = A_ch + t * 64;
+                for (int s = 0; s < t; ++s) {
+                    rhs -= A_row[s] * w_reg[s];
+                }
+                w_reg[t] = rhs;
+                w16[t][j] = (_Float16)rhs;
+            } else {
+                w_reg[t] = 0.0f;
+                w16[t][j] = (_Float16)0.0f;
+            }
+        }
+        __syncthreads();
+
+        // 2. Hardware WMMA12 for P[64,64] @ W[64,128] -> pw_sh[64,128] (32 16x16 tiles).
+        for (int tile = wave; tile < 32; tile += 4) {
+            const int tb = tile >> 3;  // 0..3 (row block of P)
+            const int cb = tile & 7;   // 0..7 (col block of W)
+            gdn_f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            const int p_row = tb * 16 + l_rc;
+            const int w_col = cb * 16 + l_rc;
+            // P is lower-triangular: only kb <= tb has non-zeros.
+            for (int kb = 0; kb <= tb; ++kb) {
+                const int k_base = kb * 16 + l_hi * 8;
+                const gdn_h8 a_p = *reinterpret_cast<const gdn_h8*>(&p16[p_row][k_base]);
+                gdn_h8 b_w;
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    b_w[v] = w16[k_base + v][w_col];
+                }
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_p, b_w, acc);
+            }
+            const int out_col = cb * 16 + l_rc;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int out_row = tb * 16 + l_hi * 8 + v;
+                pw_sh[out_row][out_col] = acc[v];
+            }
+        }
+        __syncthreads();
+
+        // 3. Combine exp(g_t) * (nq_t . S_0) + pw_sh[t][j], RMS norm + optional SiLU(z).
+        for (int t = 0; t < len; ++t) {
+            const float dec_t = expf(g_sh[t]);
+            @OUTCODE@
+            const float a_scaled = (a * dec_t + pw_sh[t][j]) * rstd_d;
+            const float ss = kda_block_sum(a_scaled * a_scaled, s_red);
+            const float inv_rms = 1.0f / sqrtf(ss * rstd_d * rstd_d + eps);
+            float g = 1.0f;
+            if (has_z) {
+                g = kda_silu_dev(z_seq[(long long)(base_t + t) * value_dim + h * 128 + j]);
+            }
+            out_seq[(long long)(base_t + t) * value_dim + h * 128 + j] = a_scaled * inv_rms * nw_j * g;
+        }
+
+        // 4. Update FP32 state S_end in registers.
+        const float g_last = g_sh[len - 1];
+        const float dec_end = expf(g_last);
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) {
+            s_reg[i] *= dec_end;
+        }
+        for (int t = 0; t < len; ++t) {
+            const float wt = expf(g_last - g_sh[t]) * w_reg[t];
+            @CARRYCODE@
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) {
+        s_row[i] = s_reg[i];
+    }
+}
+#endif
+"##;
+
+    TEMPLATE
+        .replace("@MODE@", mode)
+        .replace("@TAG@", mode)
+        .replace("@GLDLDS@", lds_decl)
+        .replace("@PREDCODE@", &pred)
+        .replace("@OUTCODE@", &out)
+        .replace("@CARRYCODE@", &carry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6180,6 +6492,66 @@ mod tests {
             !src.contains("__shared__ float tT"),
             "T must not be a separate LDS plane"
         );
+    }
+
+    /// GRIM_GDN_GLD arms: each stamp defines exactly its own entry point
+    /// (never the default one), leaves no template hole, and uses the LDS
+    /// plane only for the two staging arms - 57,984 B + 4,096 B = 62,080 B,
+    /// still under the 64 KiB RDNA limit.
+    #[test]
+    fn gdn_gld_arm_sources_are_complete() {
+        for mode in ["vec", "prefetch", "lds"] {
+            let src = instantiate_gdn_gld_template(mode);
+            let entry = format!("grim_gdn_chunk64_fwd_wmma12_g{mode}");
+            assert!(src.contains(&entry), "GLD={mode} missing {entry}");
+            assert!(
+                !src.contains("void grim_gdn_chunk64_fwd_wmma12("),
+                "GLD={mode} must not redefine the default entry point"
+            );
+            for hole in [
+                "@MODE@",
+                "@TAG@",
+                "@GLDLDS@",
+                "@PREDCODE@",
+                "@OUTCODE@",
+                "@CARRYCODE@",
+            ] {
+                assert!(
+                    !src.contains(hole),
+                    "GLD={mode} has an unsubstituted template hole {hole}"
+                );
+            }
+            if mode == "vec" {
+                assert!(
+                    src.contains("reinterpret_cast<const float4*>"),
+                    "vec arm must load float4"
+                );
+                assert!(!src.contains("s_gld"), "vec arm must not add an LDS plane");
+            } else {
+                assert!(
+                    src.contains("__shared__ float s_gld[8][128]"),
+                    "GLD={mode} must use the 4 KiB staging plane"
+                );
+                assert!(
+                    src.contains("__syncthreads()"),
+                    "GLD={mode} staging must synchronize"
+                );
+            }
+            // Same FMA order: every arm accumulates element i in order.
+            let ordered = match mode {
+                "vec" => {
+                    src.contains("pred += x.x * s_reg[i4 * 4 + 0]")
+                        && src.contains("a += x.x * s_reg[i4 * 4 + 0]")
+                        && src.contains("s_reg[i4 * 4 + 0] += x.x * wt;")
+                }
+                "lds" => {
+                    src.contains("pred += s_gld[t & 7][i] * s_reg[i]")
+                        && src.contains("a += s_gld[t & 7][i] * s_reg[i]")
+                }
+                _ => src.contains("pred += s_gld[(t >> 2 & 1) * 4 + (t & 3)][i] * s_reg[i]"),
+            };
+            assert!(ordered, "GLD={mode} lost the ordered accumulation");
+        }
     }
 
     #[test]
