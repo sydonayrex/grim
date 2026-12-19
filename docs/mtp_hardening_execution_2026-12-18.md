@@ -558,3 +558,7 @@ MoE exact arm combined with the per-row attention + router arms: 7.813e-2 with a
 than 6.117e-2 without it. That arm is counterproductive once the others are active and stays off.
 Best measured configuration remains the committed defaults (per-row router + per-row attention):
 anchor 6.117e-2, argmax equal.
+
+Regression check at the final commit (rebuilt from main, 2026-12-19): the 25-run graph soak is still
+`runs=25 divergences=0` with every later change in place (rp rule, chain guard, per-row router and
+attention, f32 attention dispatch).
