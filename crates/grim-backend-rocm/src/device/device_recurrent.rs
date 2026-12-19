@@ -973,8 +973,22 @@ impl RecurrentOps for RocmDevice {
                     ],
                 )?;
             }
+            // GRIM_GDN_NORM=batch: batch the per-token RMS norm reductions.
+            // Composes with GRIM_GDN_SOLVE=inv through a dedicated stamp; the
+            // strip and GLD diagnostic arms keep precedence.
+            let use_norm = ch == 64
+                && wmma
+                && crate::kernels::compute_kernels::gdn_norm_mode() == Some("batch")
+                && crate::kernels::compute_kernels::gdn_strip_mode().is_none()
+                && crate::kernels::compute_kernels::gdn_gld_mode().is_none();
             let fwd_kernel = if use_inv {
-                "grim_gdn_chunk64_fwd_wmma12_inv"
+                if use_norm {
+                    "grim_gdn_chunk64_fwd_wmma12_inv_nbatch"
+                } else {
+                    "grim_gdn_chunk64_fwd_wmma12_inv"
+                }
+            } else if use_norm {
+                "grim_gdn_chunk64_fwd_wmma12_nbatch"
             } else {
                 fwd_kernel
             };
