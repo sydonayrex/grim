@@ -1,7 +1,8 @@
 # MTP hardening execution record - 2026-12-18
 
 Plan: [plans/PLAN-mtp-hardening-speed.md](../plans/PLAN-mtp-hardening-speed.md) (owner-approved v8).
-Base: `main` at `af178f20b`. All work in `/drive/bigfast/grim`. Read-only analysis otherwise.
+Base: `origin/main` at measurement time; the work was rebased onto it and pushed as `58b71c0fa`.
+All work in `/drive/bigfast/grim`. Read-only analysis otherwise.
 
 Method note: speed numbers below are SINGLE samples per arm (4 default decode prompts, 12 new tokens,
 f32 KV, release `grim-cli` built this session with the documented link flags, model
@@ -13,7 +14,7 @@ f32 KV, release `grim-cli` built this session with the documented link flags, mo
 |---|---|---|
 | A | wrapper state machine, host cost, rp arm, seed defer, bounded refactor | 10 tasks implemented; compile fixes needed afterwards |
 | B | `decode_graph.rs`: contract stubs, sync 4-byte H2D at both sites, event-synced chained read, checked rollback, SAFETY, warmup logging | all landed; checked-rollback unit tests added |
-| C | adapters + model heads: Inkling committed rows, Llama fake logits, depth caps (Qwen35/Qwen4), tree fail-closed, per-call confidence, Qwen4 error handling, dead code | all landed; Qwen4 support matrix produced |
+| C | adapters + model heads: Inkling committed rows, Llama fake logits, depth caps (Qwen35/Qwen4), tree fail-closed, per-call confidence, Qwen4 error handling, dead code | all landed; Qwen4 support matrix in `docs/mtp_qwen4_support_matrix.md` |
 | D | opt-in M-row GEMV and per-row-KV flash-decode arms | kernel arms landed; model-level G1 arm and production D2 wiring BLOCKED (ownership), recorded |
 
 ## E1 - compile phase (the only one)
@@ -50,8 +51,12 @@ Strict gate: `qwen35_m_row_parity::qwen35_verify_row_bitwise_equals_decode_row` 
 | G2 | `GRIM_KV_ARENA=f32 GRIM_MTP_MROW_GEMV=1 GRIM_MTP_MROW_ATTN_KVLEN=1` | **RED**, 16 rows |
 
 Inkling M=n graph parity: 12 tests, all `#[ignore]`d (real checkpoint + `GRIM_INKLING2_GRAPH=1`) - not run.
-D1/D2 verdict: refuted as gate closers on this harness; the kernel-level bitwise tests remain green by design,
-the opt-in switches stay default 0.
+D1/D2 verdict: the kernel-level gate was RUN later in the session and is green -
+`mtp_row_bitwise_kernels`: for m=2 and m=4 every row `ndiff=0/256 max_abs=0` on both the direct
+shared-read kernel and the env-dispatch arm, and the per-row-KV flash-decode arm is bitwise equal to
+M=1. At the model level, G1's rows were byte-identical to G0 on the all-f32 tiny model, so the arm
+never routed there: that is "untested on this harness", not "refuted". The opt-in switches stay
+default 0 (no E4 arm7/8).
 
 ## E4 - paired speed arms (single samples)
 
@@ -84,12 +89,31 @@ diverging prompt, not three. `0/10` bounds the true rate at ~26% (95%); the owne
 Reading: the default M=2 graph arm is the state-class (HARD) arm; the plane arm shows only numeric near-tie
 variance.
 
+## Post-judge corrections (same session)
+
+The final diff judge returned AGREE for Lanes A-C and OBJECT for Lane D. Actions taken:
+
+- Lane D kernel gate RUN: `mtp_row_bitwise_kernels` green (m=2/m=4, ndiff=0/256, max_abs=0, env arm equal;
+  per-row-KV flash decode bitwise equals M=1). The record's earlier "green by design" phrasing was wrong.
+- Integration tests RUN: `mtp_rollback_honesty` 1 passed; `chained_draft_ordering` 5 passed.
+- MED code fixes applied: propagate `publish_m2_graph_hidden_row` and the chained-reject
+  `rollback_m2_graph_to_accepted` (with `Ok(false)` telemetry); propagate the M=1-verify rewind restore and
+  guard the cursor decrement; `rollback_graph_to_accepted_checked` now returns false when a recurrent graph
+  has no checkpoint and the M=2/accepted==1 shortcut does not apply; `forward_tree` restores the session
+  flags before its fail-closed error; the wrapper's `effective_mtp_depth` is clamped to 4.
+
 ## Deviations, gaps and follow-ups
 
-- E3 Inkling, E5 rp!=1 / EOS arms, Inkling committed-row soak, the 25-run counts, the `grim-backend-rocm`
-  serialized lib suite and the Qwen4 draft-slot rollback gap (Lane C finding) remain NOT RUN in this session.
+- A8 deviation: the fix emits penalized token IDs (`set_emitted_token_ids`) instead of rewriting logits
+  rows, because in-tree samplers re-apply `repeat_penalty` to the returned rows; pre-penalizing would
+  double-count. The forced-rp soak gate was NOT run.
+- Still NOT RUN in this session: the B1/B2 chain-vs-serial 100-step equality gate (with/without
+  `HIP_LAUNCH_BLOCKING=1`), the forced-rp soak, the Inkling committed-row soak, the E3 Inkling M=n parity
+  (all ignored/checkpoint-gated), the 25-run soak counts, the ctx-4096 MUST speed arm, 3-median repeats,
+  and the serialized `grim-backend-rocm` lib suite.
 - Arm-summary telemetry printed the requested plane (`plane=true` next to `graph=true`); fixed after the
   measurements to report the effective arm.
-- Default MTP arm decision is the owner's: graph arm measured HARD-divergent (1 unique prompt of 10),
+- Default MTP arm decision is the owner's: graph arm measured HARD-divergent (one unique prompt of 10),
   plane arm clean of HARD; documented fallback = graph OFF + plane ON.
 - `GRIM_MTP_SEED_DEFER`, nextn graph and M-row arms stay opt-in (defaults 0) pending multi-median runs.
+- Qwen4 draft-slot KV rollback gap: see `docs/mtp_qwen4_support_matrix.md`.

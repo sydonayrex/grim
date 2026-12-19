@@ -363,12 +363,17 @@ struct WindowCtx<'a> {
 /// Effective max draft depth: the head's native depth, raised by
 /// `GRIM_MTP_DRAFT_ITERS` when set (one nextn block iterated twice = m=3).
 fn effective_mtp_depth(mtp: &dyn NativeMtp) -> usize {
-    mtp.mtp_depth().max(
-        std::env::var("GRIM_MTP_DRAFT_ITERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0),
-    )
+    // Same hard cap as the model-side `MTP_MAX_DRAFT_DEPTH` (C4): the env may
+    // raise the single-block iteration, but the tuner/tree ranker must never
+    // see a depth the head cannot serve.
+    mtp.mtp_depth()
+        .max(
+            std::env::var("GRIM_MTP_DRAFT_ITERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        )
+        .min(4)
 }
 use crate::native_mtp::NativeMtp;
 
@@ -2323,12 +2328,28 @@ impl SpeculativeCausalLm {
                 // graph, then draft SERIALLY (reject-path chaining disabled).
                 {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count);
+                    mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count)
+                        .map_err(|e| {
+                            Error::Session(format!("chained reject: publish hidden row failed: {e}"))
+                        })?;
                 }
                 let base_pos_rec = session.current_pos() as u32;
                 {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = mtp.rollback_m2_graph_to_accepted(&mut g_guard, base_pos_rec, 1 + accepted_count);
+                    let recovered = mtp
+                        .rollback_m2_graph_to_accepted(&mut g_guard, base_pos_rec, 1 + accepted_count)
+                        .map_err(|e| {
+                            Error::Session(format!(
+                                "chained reject: rollback to base_pos={base_pos_rec}+1+{accepted_count} failed: {e}"
+                            ))
+                        })?;
+                    if !recovered {
+                        grim_core::telemetry::emit_fallback(
+                            "grim-speculative/wrapper",
+                            grim_core::telemetry::FallbackReason::Other,
+                            "chained reject: graph rollback declined; state may not be exact",
+                        );
+                    }
                 }
                 session.advance_pos(1 + accepted_count);
                 let last_tok = if accepted_count > 0 { draft_tokens[0] } else { base_tok };
@@ -2919,15 +2940,26 @@ impl SpeculativeCausalLm {
                             if let Some(qwen) = inner.as_any()
                                 .downcast_ref::<grim_models_transformer::Qwen35>()
                             {
-                                let _ = qwen.publish_graph_hidden_row_direct(
+                                qwen.publish_graph_hidden_row_direct(
                                     g, session, accepted_count,
-                                );
+                                )
+                                .map_err(|e| {
+                                    Error::Session(format!(
+                                        "m1 verify: publish hidden row {accepted_count} failed: {e}"
+                                    ))
+                                })?;
                             }
                             if accepted_count == 0 {
                                 if let Some(ckpt) = g.buffers.recurrent_ckpt.as_ref() {
-                                    let _ = g.buffers
-                                        .restore_recurrent_state(ckpt, std::ptr::null_mut());
+                                    g.buffers
+                                        .restore_recurrent_state(ckpt, std::ptr::null_mut())
+                                        .map_err(|e| {
+                                            Error::Session(format!(
+                                                "m1 verify: restore recurrent state failed: {e}"
+                                            ))
+                                        })?;
                                 }
+                                debug_assert!(g.buffers.current_pos >= 1);
                                 g.buffers.current_pos =
                                     g.buffers.current_pos.wrapping_sub(1);
                                 // The M=2 rollback rewinds the KV length too
@@ -4134,8 +4166,13 @@ impl SpeculativeCausalLm {
                     if reject_dump {
                         dump_graph(&mut g_guard, "before rollback");
                     }
-                    let _ =
-                        mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count);
+                    mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count)
+                        .map_err(|e| {
+                            Error::Session(format!(
+                                "graph partial accept: publish hidden row at \
+                                 base_pos={base_pos_rec} failed: {e}"
+                            ))
+                        })?;
                     let recovered = mtp
                         .rollback_m2_graph_to_accepted(
                             &mut g_guard,

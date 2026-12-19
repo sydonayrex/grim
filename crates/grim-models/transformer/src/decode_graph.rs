@@ -7650,12 +7650,22 @@ impl Qwen35 {
         base_pos: u32,
         accepted: usize,
     ) -> Result<bool> {
-        if graph_slot
-            .as_mut()
-            .and_then(|a| a.downcast_mut::<DecodeGraph>())
-            .is_none()
         {
-            return Ok(false);
+            let Some(g) = graph_slot
+                .as_mut()
+                .and_then(|a| a.downcast_mut::<DecodeGraph>())
+            else {
+                return Ok(false);
+            };
+            // Without a checkpoint only the M=2 / accepted==1 case restores
+            // exactly (the graph checkpointed post-row-0); anything else would
+            // replay KDA on top of the post-window state and still look like a
+            // success.
+            let post_row0_ready =
+                g.buffers.batch == 2 && accepted == 1 && g.buffers.recurrent_ckpt.is_some();
+            if accepted > 0 && !post_row0_ready && g.buffers.recurrent_ckpt.is_none() {
+                return Ok(false);
+            }
         }
         self.rollback_graph_to_accepted(graph_slot, base_pos, accepted)?;
         Ok(true)
