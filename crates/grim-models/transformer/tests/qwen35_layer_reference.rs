@@ -146,6 +146,7 @@ fn recurrent_block() -> Qwen35Block {
     Qwen35Block {
         device: Device::Cpu,
         layer_idx: 1,
+        ffn_peer: None,
         num_heads: AH,
         num_kv_heads: AKV,
         head_dim: AHD,
@@ -229,6 +230,7 @@ fn attention_block() -> Qwen35Block {
     Qwen35Block {
         device: Device::Cpu,
         layer_idx: 3, // (3+1) % 4 == 0 -> full attention
+        ffn_peer: None,
         num_heads: AH,
         num_kv_heads: AKV,
         head_dim: AHD,

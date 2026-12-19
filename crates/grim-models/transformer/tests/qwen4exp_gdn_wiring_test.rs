@@ -199,6 +199,7 @@ fn gdn_session_starts_empty_and_is_clonable_for_snapshots() {
         device_caches: Vec::new(),
         decode_graph: None,
         qsa_keys: Vec::new(),
+        ..Default::default()
     };
     let mut mutated = snapshot.clone();
     mutated.caches[0].ssm_state[0] = 99.0;
