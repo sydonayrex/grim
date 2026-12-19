@@ -5573,11 +5573,19 @@ impl Inkling2Loop {
             .unwrap_or(0);
         // Pass-boundary probe: n_blocks and the block-state content at every
         // application, so a graph window's passes can be compared with eager.
+        // Hash ROW 0 ONLY: the whole-buffer hash is dominated by stale rows
+        // beyond n_blocks and masks the live content.
         if std::env::var_os("GRIM_PASS_PROBE").is_some() {
-            let blk = crate::qwen35::probe_state_hash(block_states_dev)
-                .map(|v| format!("{v:016x}"))
-                .unwrap_or_else(|| "none".into());
-            eprintln!("[pass-probe] layer={layer_idx} seq={seq} nb={n_blocks} blk={blk}");
+            let blk = (|| {
+                use grim_tensor::MemoryOps;
+                let row = rocm0.zeros(&Shape::new(vec![hdim]), grim_tensor::DType::F32).ok()?;
+                rocm0
+                    .copy_bytes_into(row.as_ref(), 0, block_states_dev, 0, hdim * 4)
+                    .ok()?;
+                crate::qwen35::probe_state_hash(row.as_ref()).map(|v| format!("{v:016x}"))
+            })()
+            .unwrap_or_else(|| "none".into());
+            eprintln!("[pass-probe] layer={layer_idx} seq={seq} nb={n_blocks} blk0={blk}");
         }
         // Logical ring probe: the graph uses these SAME slot tensors during
         // capture, so hashing them lets a graph window and an eager session be

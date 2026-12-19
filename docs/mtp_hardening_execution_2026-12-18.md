@@ -581,3 +581,8 @@ Pass-boundary probe ([pass-probe], layer/seq/n_blocks/block-hash): nb increments
 (boundaries 0, 6, 12, 18) and pass 2 starts with nb=1 restored. The whole-buffer block hash at pass-2
 start equals the pass-1 end hash, i.e. it is dominated by stale rows beyond nb - the probe needs an
 nb-scoped hash (and row 0 only) before it can attribute content. nb itself behaves symmetrically.
+
+Row-0 scoped hash: block_states[0] row 0 is written ONCE at the first boundary and never changes, so it
+is constant across apps (graph d2fc09402089f16a, eager f1144a7bffde77b3) and useless for pass
+attribution. The correct slice is row 0 of blocks 0..nb-1. The graph-vs-eager difference at block 0 row 0
+is the batch-width pooling difference, expected.
