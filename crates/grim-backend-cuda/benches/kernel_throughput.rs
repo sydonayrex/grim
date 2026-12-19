@@ -141,4 +141,75 @@ fn main() {
         });
         report("qkv_attention decode [32h, kv 2048]", secs, None);
     }
+
+    if want("moe_dispatch") {
+        // 8 experts, 8 routed pairs, hidden = inter = 1024 (serial per-pair kernel).
+        let (hidden, inter, experts, pairs) = (1024usize, 1024usize, 8usize, 8usize);
+        let batch = pairs;
+        let x = dev
+            .from_cpu(&vec![0.01f32; batch * hidden], &Shape::new(vec![batch, hidden]), DType::F32)
+            .expect("moe x");
+        let gw = dev
+            .from_cpu(
+                &vec![0.01f32; experts * inter * hidden],
+                &Shape::new(vec![experts * inter * hidden]),
+                DType::F32,
+            )
+            .expect("moe gate");
+        let uw = dev
+            .from_cpu(
+                &vec![0.01f32; experts * inter * hidden],
+                &Shape::new(vec![experts * inter * hidden]),
+                DType::F32,
+            )
+            .expect("moe up");
+        let dw = dev
+            .from_cpu(
+                &vec![0.01f32; experts * hidden * inter],
+                &Shape::new(vec![experts * hidden * inter]),
+                DType::F32,
+            )
+            .expect("moe down");
+        let tok_bytes: Vec<u8> = (0..pairs)
+            .flat_map(|i| ((i % batch) as u32).to_le_bytes())
+            .collect();
+        let exp_bytes: Vec<u8> = (0..pairs)
+            .flat_map(|i| ((i % experts) as u32).to_le_bytes())
+            .collect();
+        let wt_bytes: Vec<u8> = (0..pairs).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+        let mk = |bytes: &[u8], label: &str| {
+            grim_backend_cuda::CudaStorage::copy_from_host_raw_bytes(
+                bytes,
+                &Shape::new(vec![pairs]),
+                DType::F32,
+                dev.ordinal(),
+            )
+            .unwrap_or_else(|e| panic!("moe {label}: {e}"))
+        };
+        let tok = mk(&tok_bytes, "tok");
+        let exp = mk(&exp_bytes, "exp");
+        let wt = mk(&wt_bytes, "wt");
+        let out = Shape::new(vec![batch, hidden]);
+        let secs = median_secs(|| {
+            let (_o, h) = dev
+                .moe_fused_dispatch(
+                    x.as_ref(),
+                    gw.as_ref(),
+                    uw.as_ref(),
+                    dw.as_ref(),
+                    &tok,
+                    &exp,
+                    &wt,
+                    &out,
+                    hidden as u32,
+                    inter as u32,
+                    experts as u32,
+                    batch as u32,
+                    1.0,
+                )
+                .expect("moe");
+            h.synchronize().expect("sync moe");
+        });
+        report("moe_dispatch [8 pairs, 8 exp, 1k]", secs, None);
+    }
 }
