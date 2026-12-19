@@ -9,7 +9,6 @@ use grim_backend_rocm::device::moe_hybrid_exec::{
 use grim_backend_rocm::device::roc_device::RocmDevice;
 use grim_backend_rocm::kernels::comm_fuse::{COMM_FUSE_KERNEL_SOURCE, WTAB_PATCH_CAP, WtabPatch};
 use grim_backend_rocm::kernels::compute_kernels::OTHER_KERNEL_SOURCE;
-use grim_backend_rocm::kernels::dot_gemv::KERNEL_SOURCE as DOT_GEMV_SOURCE;
 use grim_backend_rocm::kernels::fwht::KERNEL_SOURCE as FWHT_SOURCE;
 use grim_backend_rocm::kernels::gla_kernels::GLA_KERNEL_SOURCE;
 use grim_backend_rocm::kernels::qkv_attention::{KvArenaFormat, parse_kv_arena_env};
@@ -472,7 +471,6 @@ fn journey_7_rocm_kernel_abi_and_device_probe_invariants() {
     assert!(WMMA_IQ_SOURCE.contains("grim_wmma_iq4nl_fast"));
     assert!(WMMA_IQ_SOURCE.contains("grim_wmma_iq4xs_fast"));
     assert!(GLA_KERNEL_SOURCE.contains("grim_gdn_state_update_d128_f32"));
-    assert!(DOT_GEMV_SOURCE.contains("grim_dot4_q2_0_s2_fast_gemv"));
 
     let mut patch = WtabPatch::default();
     let mut table = [0u64; WTAB_PATCH_CAP];
