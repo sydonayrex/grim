@@ -1072,12 +1072,75 @@ mod tests {
         assert_dequant_close("mxfp4", &actual, &expected);
     }
 
+    /// Characterization for the packed Q8_0 fused GEMM edges: K must be a
+    /// multiple of 32 (host contract) and an empty N hands back an empty
+    /// result instead of launching a zero-sized grid.
+    #[test]
+    fn test_cuda_fused_quant_gemm_q8_0_edge_shapes() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (m, k, n) = (2usize, 64usize, 4usize);
+        let a_data = vec![0.25f32; m * k];
+        let b_src = vec![0.5f32; k * n];
+        let b_packed = grim_quant::quant_q80(&b_src).unwrap();
+        let a_dev = dev
+            .from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32)
+            .unwrap();
+        let b_dev = dev
+            .from_cpu_bytes(
+                &b_packed,
+                &Shape::new(vec![k, n]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: DTypeStorage::KQuant(KQuantScheme::Q80),
+                },
+            )
+            .unwrap();
+
+        // K not a multiple of 32 is rejected before any launch.
+        let bad_k = 48usize;
+        let bad_a = dev
+            .from_cpu(&vec![0.25f32; m * bad_k], &Shape::new(vec![m, bad_k]), DType::F32)
+            .unwrap();
+        let res = dev.fused_quant_gemm(
+            bad_a.as_ref(),
+            b_dev.as_ref(),
+            grim_tensor::QuantFormat::Q8_0,
+            &Shape::new(vec![m, n]),
+        );
+        assert!(res.is_err(), "k % 32 != 0 must be rejected");
+
+        // Empty N: no launch, empty output.
+        let b_empty = dev
+            .from_cpu_bytes(
+                &[],
+                &Shape::new(vec![k, 0]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: DTypeStorage::KQuant(KQuantScheme::Q80),
+                },
+            )
+            .unwrap();
+        match dev.fused_quant_gemm(
+            a_dev.as_ref(),
+            b_empty.as_ref(),
+            grim_tensor::QuantFormat::Q8_0,
+            &Shape::new(vec![m, 0]),
+        ) {
+            Ok((out, h)) => {
+                h.synchronize().unwrap();
+                assert!(out.to_cpu_vec_f32().unwrap().is_empty());
+            }
+            Err(e) => panic!("n=0 unexpectedly errored: {e}"),
+        }
+    }
+
     /// Multi-block parity for the DP4A warp dot: the existing packed parity
     /// test uses k=32 (one block), so this one crosses 8 blocks and checks the
     /// int-dot-then-scale accumulation against a per-block CPU oracle.
     #[test]
-    fn test_cuda_fused_quant_gemm_q8_0_multi_block() {
-        let Some(dev) = dequant_test_device() else {
+    fn test_cuda_fused_quant_gemm_q8_0_multi_block() {        let Some(dev) = dequant_test_device() else {
             return;
         };
         let (m, k, n) = (2usize, 256usize, 8usize);
