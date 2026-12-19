@@ -562,3 +562,11 @@ anchor 6.117e-2, argmax equal.
 Regression check at the final commit (rebuilt from main, 2026-12-19): the 25-run graph soak is still
 `runs=25 divergences=0` with every later change in place (rp rule, chain guard, per-row router and
 attention, f32 attention dispatch).
+
+APP MAPPING EMPIRICALLY VALIDATED against the eager per-op dump: app a matches eager `p{pass}_l{layer}_hid`
+of the next layer with max_abs 0.0. Measured slot order: pass 0 = layers 0-4 (loop starts at layer 5),
+pass 1 = layers 5-16, ... Apps 0-16 are BITWISE EXACT; the FIRST NON-EXACT app is 17 - the first
+application of loop pass 2 (best match off by 45). So the first loop pass is exact and the graph departs
+from eager when the loop repeats: the target is between-pass state (block_states accumulation, loop
+mixers, or pass-indexed caches), not a single kernel. Also: the bank must be cleared between prefill and
+the window (prefill writes with a seq=20 stride).
