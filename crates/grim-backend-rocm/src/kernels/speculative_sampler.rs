@@ -147,6 +147,94 @@ __global__ void grim_sample_logits_argmax(
     }
 }
 
+// float4-streaming, warp-first variant of grim_sample_logits_argmax (F2).
+// Same row contract: lowest index on ties, NaN never selected, all -inf /
+// all-NaN row -> index 0. Grid: (batch_size, 1) Block: (256, 1) - one block
+// per row, so 8 warps of 32 lanes.
+__global__ void grim_sample_logits_argmax_v4(
+    const float* __restrict__ logits,  // [batch_size, vocab_size]
+    int* __restrict__ out_tokens,       // [batch_size]
+    int batch_size,
+    int vocab_size
+) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (b >= batch_size) return;
+
+    const float* b_logits = &logits[b * vocab_size];
+
+    // One slot per 32-lane logical warp (256 threads -> 8; 32 covers 1024).
+    __shared__ float s_max_val[32];
+    __shared__ int s_max_idx[32];
+
+    float best = -INFINITY;
+    int best_idx = 0;
+
+    const int vec_n = vocab_size >> 2;
+    if ((((unsigned long long)b_logits) & 15ull) == 0ull) {
+        // float4 streaming: four consecutive logits per step, folded in
+        // ASCENDING index order with a strict >, so a tie inside the thread
+        // keeps the lowest index (same rule as the scalar walk).
+        const float4* v_logits = reinterpret_cast<const float4*>(b_logits);
+        for (int g = tid; g < vec_n; g += blockDim.x) {
+            const float4 x = v_logits[g];
+            const int base = g << 2;
+            if (x.x > best) { best = x.x; best_idx = base; }
+            if (x.y > best) { best = x.y; best_idx = base + 1; }
+            if (x.z > best) { best = x.z; best_idx = base + 2; }
+            if (x.w > best) { best = x.w; best_idx = base + 3; }
+        }
+        // Tail (vocab_size % 4): indices above every float4 element.
+        for (int v = (vec_n << 2) + tid; v < vocab_size; v += blockDim.x) {
+            const float x = b_logits[v];
+            if (x > best) { best = x; best_idx = v; }
+        }
+    } else {
+        // Row base not 16B-aligned: scalar walk (same as the original).
+        for (int v = tid; v < vocab_size; v += blockDim.x) {
+            const float x = b_logits[v];
+            if (x > best) { best = x; best_idx = v; }
+        }
+    }
+
+    // Warp-first reduction: 5-step XOR butterfly carrying (value, index) with
+    // equal value -> lower index. Width 32 is explicit so the butterfly is
+    // correct even on a wave64 target; RDNA4's wave is already 32.
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best, off, 32);
+        const int oi = __shfl_xor(best_idx, off, 32);
+        if (ov > best || (ov == best && oi < best_idx)) {
+            best = ov;
+            best_idx = oi;
+        }
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    if (lane == 0) {
+        s_max_val[warp] = best;
+        s_max_idx[warp] = best_idx;
+    }
+    __syncthreads();
+
+    // Warp 0 reduces the per-warp leaders with the same rule. Lanes past the
+    // warp count start at -inf/0 and can never outrank a real warp.
+    if (warp == 0) {
+        float wv = (lane < nwarps) ? s_max_val[lane] : -INFINITY;
+        int wi = (lane < nwarps) ? s_max_idx[lane] : 0;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(wv, off, 32);
+            const int oi = __shfl_xor(wi, off, 32);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) out_tokens[b] = wi;
+    }
+}
+
 // GPU Stochastic Sampler (WI-X3): temperature + top-k filter + Gumbel-max sampled argmax, all on device.
 // D2H transfers only the chosen token id.
 __global__ void grim_sample_stochastic(
