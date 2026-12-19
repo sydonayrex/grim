@@ -105,14 +105,13 @@ pub fn top2_margin(row: &[f32]) -> f32 {
 /// In-place llama.cpp-style repetition penalty over the tokens seen so far:
 /// positive logits divide by `penalty`, non-positive ones multiply.
 pub fn apply_repeat_penalty(row: &mut [f32], history: &[u32], penalty: f32) {
-    if penalty == 1.0 {
-        return;
-    }
-    for &t in history {
-        if let Some(v) = row.get_mut(t as usize) {
-            *v = if *v > 0.0 { *v / penalty } else { *v * penalty };
-        }
-    }
+    // Delegate to the production rule. The local loop used to penalize once
+    // per OCCURRENCE, while the sampler (grim_tensor::apply_repeat_penalty)
+    // penalizes each unique token once - with a token repeated 3x the reference
+    // was divided by 1.1^3 instead of 1.1, so the rp soak compared against a
+    // decode grim never produces.
+    let out = grim_tensor::apply_repeat_penalty(row, penalty, history);
+    row.copy_from_slice(&out);
 }
 
 /// One arm's greedy stream plus the per-token context the divergence record
@@ -370,10 +369,17 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
             };
             if std::env::var_os("SOAK_DEBUG").is_some() {
                 let nan = row.iter().filter(|v| !v.is_finite()).count();
+                // The sampler's own pick from this (already penalized) row and
+                // history. When the wrapper supplied emitted ids, a mismatch
+                // means the wrapper's emission disagrees with a plain penalized
+                // decode of the same row - the rp-arm failure mode.
+                let san_pick = argmax(&row);
                 eprintln!(
-                    "[soak] fed={last} pos={} n_new={n_new} rows={rows} accepted={accepted} emitted={emitted:?} hist_len={} push={tok} rp={} nonfinite={nan} row[:4]={:?}",
+                    "[soak] fed={last} pos={} n_new={n_new} rows={rows} accepted={accepted} emitted={emitted:?} hist_len={} hist={history:?} push={tok} san_pick={san_pick} v11={:.6} v1089={:.6} rp={} nonfinite={nan} row[:4]={:?}",
                     pos_next.saturating_sub(n_new as u32),
                     history.len(),
+                    row.get(11).copied().unwrap_or(f32::NAN),
+                    row.get(1089).copied().unwrap_or(f32::NAN),
                     session.repeat_penalty(),
                     &row[..4.min(row.len())]
                 );
