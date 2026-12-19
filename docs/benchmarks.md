@@ -1,3 +1,63 @@
+# Benchmark evidence standard (T7.2)
+
+> Added 2026-12-19 by lane L7 of `plans/PLAN-kindi-adoption-and-defect-resolution-2026-12-19.md`.
+> The reports below keep their original text. They predate this standard and are
+> **historical**: not audit evidence unless a table pins the fields listed here.
+
+Every benchmark table recorded from now on pins the following, either as
+columns or in a provenance block directly above the table:
+
+| Field | What it pins | Accepted form |
+|:--|:--|:--|
+| Card | GPU (and count when split across cards) | `gfx1201 (RX 9070 XT), 16 GB, 1 GPU` |
+| Model file | The exact checkpoint | repo-relative path or GGUF name, plus sha256 or size |
+| Context | Context / KV cap the run used | `ctx 4096` (add `kv cap 2048` when lower) |
+| Baseline commit | The tree the delta is measured against | 12+ hex sha; `working tree @ <sha> + <dirty paths>` when dirty |
+| Working set | Bytes touched per step, so bandwidth claims are comparable | `48 MB (Infinity-Cache resident)` / `1 GiB (DRAM streaming)` |
+| Correctness gate | The check proving the numbers came from correct output | `scripts/parity-vs-ollama.sh` -> PASS, or `cargo test -p <crate> <test>` -> PASS |
+
+Rules:
+
+- A table with a missing field is HISTORICAL, not evidence. Do not cite it in an audit.
+- Never compare absolute tok/s across sessions (plan G3); quote same-session on/off ratios.
+- The correctness-gate column is `PASS`, `FAIL` or `NOT RUN`, never blank.
+- `scripts/parity-vs-ollama.sh` now gates on exact greedy output parity between grim and
+  Ollama (temperature 0, fixed seed and max tokens) before reporting throughput.
+- Reusable template: [`docs/benchmarks/TEMPLATE.md`](benchmarks/TEMPLATE.md).
+
+## T7.3 final audit - TEMPLATE (not yet filled)
+
+> **STATUS: TEMPLATE.** Every value below is a placeholder, not a measurement.
+> T7.3 fills this from the GPU matrix evidence on the merged tree, after the
+> final gate matrix runs. Do not cite this section until T7.3 signs it off.
+
+### Provenance
+
+- Audit date: `<YYYY-MM-DD>`
+- Merged tree commit: `<sha>` (`<dirty paths>` if any)
+- Cards: `<card0>` / `<card1>`
+- Matrix evidence: `<run id or path>`
+- Baseline commit(s): `<sha>` per lane, from the tables below
+
+### Lane outcome summary
+
+| Lane | Card | Model file | Context | Baseline commit | Working set | Correctness gate | Outcome metric | Baseline | Measured | Ratio | Verdict |
+|:--|:--|:--|--:|:--|:--|:--|:--|--:|--:|--:|:--|
+| L1 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
+| L2 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
+| L3 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
+| L4 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
+| L5 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
+| L6 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
+
+### T7.3 sign-off
+
+- Audit owner: `<name>`
+- Gate result: `<PASS / FAIL>`
+- NOT ACHIEVED lanes and owner sign-off: `<lane: reason, signer>`
+
+---
+
 # Decode GEMM Benchmark Report: `grim_decode_gemm_f16` vs. `rocBLAS` vs. `WMMA`
 
 ## 1. Executive Summary
