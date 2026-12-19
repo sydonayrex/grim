@@ -6591,11 +6591,7 @@ impl Inkling2Loop {
             scalars_devs,
             state_snapshot: None,
             pending_restore: false,
-            mtp_taps_dev: (0..self
-                .mtp_head
-                .as_ref()
-                .map(|m| m.cfg.target_layer_ids.len())
-                .unwrap_or(0))
+            mtp_taps_dev: (0..self.mtp_tap_layers().len())
                 .map(|_| None)
                 .collect(),
             ring_snap_dev: Vec::new(),
@@ -6953,11 +6949,7 @@ impl Inkling2Loop {
         // copies are D2D (capture-legal); the D2H happens per replay outside
         // the bracket. Rebind via std::mem::take to appease the borrow while
         // `gs` is mutably borrowed by the walk.
-        let mtp_tap_targets: Vec<usize> = self
-            .mtp_head
-            .as_ref()
-            .map(|m| m.cfg.target_layer_ids.clone())
-            .unwrap_or_default();
+        let mtp_tap_targets: Vec<usize> = self.mtp_tap_layers();
         let mut mtp_taps_dev = std::mem::take(&mut gs.mtp_taps_dev);
         let mut ring_snap_dev: Vec<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>> =
             std::mem::take(&mut gs.ring_snap_dev);
@@ -7366,6 +7358,34 @@ impl Inkling2Loop {
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Layers captured into the graph MTP taps: `GRIM_INKLING2_TAP_LAYERS`
+    /// (comma-separated) when set, else the MTP head's target layers.
+    pub fn mtp_tap_layers(&self) -> Vec<usize> {
+        std::env::var("GRIM_INKLING2_TAP_LAYERS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                self.mtp_head
+                    .as_ref()
+                    .map(|m| m.cfg.target_layer_ids.clone())
+                    .unwrap_or_default()
+            })
+    }
+
+    /// Debug: the last graph-captured tap rows `(base_pos, ctx_seq, per-layer)`,
+    /// one `[ctx_seq * hidden]` row set per tapped layer (see
+    /// [`Self::mtp_tap_layers`]).
+    pub fn inkling2_last_taps(&self) -> (usize, usize, Vec<Vec<f32>>) {
+        self.last_mtp_hiddens
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Debug: read back the per-application hidden states recorded by

@@ -1024,8 +1024,20 @@ fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::E
         bytes.extend_from_slice(&x.to_le_bytes());
     }
     std::fs::write(&out_path, &bytes)?;
+    // Per-layer graph taps (row 0 per tapped layer) so the next m-dependent op
+    // can be named by layer instead of by seq-dependent app index.
+    let hidden = model.cfg.hidden_size;
+    let (bp, cs, taps) = model.inkling2_last_taps();
+    let mut tbytes = Vec::new();
+    for t in &taps {
+        for x in t.iter().take(hidden) {
+            tbytes.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    std::fs::write(format!("/tmp/taps_{rows}.bin"), &tbytes)?;
     eprintln!(
-        "[app-bisect] rows={rows} wrote {} f32 to {out_path}",
+        "[app-bisect] rows={rows} taps={} base_pos={bp} ctx_seq={cs} wrote {} f32 to {out_path}",
+        taps.len(),
         bank.len()
     );
     Ok(())
