@@ -576,3 +576,8 @@ Between-pass investigation: the block_states restore is structurally SYMMETRIC i
 visible asymmetry explains app 17. Its best eager match is pass1/layer12 (off by 45) rather than the
 expected pass2/layer5 - suggesting either a different pass ordering inside the graph or a large state
 difference. Distinguishing those needs another instrumentation round.
+
+Pass-boundary probe ([pass-probe], layer/seq/n_blocks/block-hash): nb increments at layers 1, 7, 13, 19
+(boundaries 0, 6, 12, 18) and pass 2 starts with nb=1 restored. The whole-buffer block hash at pass-2
+start equals the pass-1 end hash, i.e. it is dominated by stale rows beyond nb - the probe needs an
+nb-scoped hash (and row 0 only) before it can attribute content. nb itself behaves symmetrically.
