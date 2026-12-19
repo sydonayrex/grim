@@ -647,3 +647,8 @@ PASS-COUNT DISCRIMINATOR (GRIM_INKLING2_LOOP_PASSES): at 1 loop pass the anchor 
 (rel 0.000e0); at 3 passes it is 6.117e-2. The anchor error is introduced entirely by the loop
 REPETITION, matching the pass-scoped taps (first divergence in pass 2). The last row behaves
 oppositely (3.13e-1 at one pass) - a separate effect. Target: pass-2 carried state.
+
+PASS-COUNT PROGRESSION: anchor rel = 0.000e0 (1 pass) -> 2.760e-2 (2 passes) -> 6.117e-2 (3 passes).
+The error GROWS progressively with each loop repetition (~2.8-3.4e-2 per pass), i.e. a per-pass ulp seed
+that compounds - not a discrete event at one pass. (The last row behaves oppositely and is worse at
+fewer passes - a separate effect.)
