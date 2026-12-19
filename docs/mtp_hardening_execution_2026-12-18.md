@@ -628,3 +628,8 @@ REFUTED: block_states (and x) are freshly zero-allocated / recomputed at the sta
 (inkling2_loop.rs:6857 graph, :5860 eager; n_blocks = 0), so there is no warmup pollution to restore
 and extending the state snapshot would be a no-op. The origin of the 4.8e-7 pass-2 seed remains
 unidentified with the available tools.
+
+SEED LOCALIZED: layer 6 pass 2 graph-vs-eager per op: attnraw 0, attnconv 0, mlpin 3.815e-06 (FIRST
+non-zero), mlpout 2.384e-07. The ulp seed is born in the pooled MLP input stage (pooling + MLP message
+gate), not in attention. The pooling kernel is proven bitwise on equal inputs, so the m-dependent piece
+is the batched gate/pool interaction there.
