@@ -120,8 +120,18 @@ impl GgufTokenizer {
     /// Load a tokenizer from a HuggingFace `tokenizer.json` file.
     /// Supports BPE and WordLevel model types.
     pub fn from_hf_json(path: &str) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| Error::Backend(format!("failed to read tokenizer.json: {e}")))?;
+        if std::env::var_os("GRIM_TOKENIZER_TRACE").is_some() {
+            eprintln!("[tok-trace] from_hf_json path ({} bytes): {path}", path.len());
+        }
+        // Accept the JSON text itself as well as a path to it: some callers
+        // already hold the file's content, and passing it here used to fail
+        // with ENAMETOOLONG ("failed to read tokenizer.json").
+        let content = if path.trim_start().starts_with('{') {
+            path.to_string()
+        } else {
+            std::fs::read_to_string(path)
+                .map_err(|e| Error::Backend(format!("failed to read tokenizer.json: {e}")))?
+        };
         let root: serde_json::Value = serde_json::from_str(&content)
             .map_err(|e| Error::Backend(format!("failed to parse tokenizer.json: {e}")))?;
 
