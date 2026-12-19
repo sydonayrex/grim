@@ -623,3 +623,8 @@ amplifies to 6.1e-2. Consistent with the warmup-pollution hypothesis: the residu
 states are not in the warmup state snapshot that restores the conv rings, so the capture walk's
 pre-loop pre_hidden is ulp-different from eager's. Fix direction: include the residual stream in the
 warmup snapshot/restore.
+
+REFUTED: block_states (and x) are freshly zero-allocated / recomputed at the start of EVERY walk
+(inkling2_loop.rs:6857 graph, :5860 eager; n_blocks = 0), so there is no warmup pollution to restore
+and extending the state snapshot would be a no-op. The origin of the 4.8e-7 pass-2 seed remains
+unidentified with the available tools.
