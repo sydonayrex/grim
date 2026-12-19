@@ -7335,7 +7335,29 @@ impl Inkling2Loop {
         let g = self.graph_state.lock().unwrap();
         let gs = g.as_ref()?;
         let bank = gs.dbg.as_ref()?.get(ord).and_then(|b| b.as_ref())?;
+        // The graph replay is async: an unsynchronized D2H reads rows that are
+        // still being written and makes identical runs look different.
+        grim_backend_rocm::RocmDevice::shared(ord).synchronize();
         grim_tensor::BackendStorage::to_cpu_vec_f32(bank.as_ref()).ok()
+    }
+
+    /// Debug: zero the `GRIM_INKLING2_GRAPH_DBG` bank so the next run's app rows
+    /// are not confused with a previous run's stale rows.
+    pub fn inkling2_clear_dbg(&self, ord: usize) -> grim_tensor::error::Result<()> {
+        let g = self.graph_state.lock().unwrap();
+        let Some(bank) = g
+            .as_ref()
+            .and_then(|gs| gs.dbg.as_ref())
+            .and_then(|b| b.get(ord))
+            .and_then(|b| b.as_ref())
+        else {
+            return Ok(());
+        };
+        use grim_tensor::{BackendStorage as _, CoreTensorOps, MemoryOps};
+        let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+        let zeros = rocm.zeros(bank.shape(), grim_tensor::DType::F32)?;
+        rocm.copy_bytes_into(bank.as_ref(), 0, zeros.as_ref(), 0, bank.bytes())?;
+        Ok(())
     }
 
     /// Debug: return the adopted graph slots to the session (restoring the

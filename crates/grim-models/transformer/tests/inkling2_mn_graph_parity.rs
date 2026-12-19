@@ -978,6 +978,11 @@ fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::E
         .map_err(|e| format!("prefill: {e}"))?;
         let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
         s.set_pos(p1);
+        // The bank persists across runs; clear it so this run's app rows are
+        // not compared against a previous run's stale rows.
+        model
+            .inkling2_clear_dbg(0)
+            .map_err(|e| format!("clear dbg bank: {e}"))?;
         model
             .inkling2_run_mn_graph_step(&mut *s, &mut slot, &w1[..rows], p1 as u32)
             .map_err(|e| format!("graph {rows} rows: {e}"))?;
@@ -986,12 +991,34 @@ fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::E
             .ok_or_else(|| "no dbg bank (GRIM_INKLING2_GRAPH_DBG)".to_string())
     };
 
+    // Alignment self-check: the same seq=1 window twice must produce
+    // identical bank rows. The FIRST call of a configuration captures the
+    // graph (warmup + capture), so only replays are comparable: discard the
+    // first run of each configuration and compare the second.
+    let _ = run_window(1)?;
     let bank1 = run_window(1)?;
+    let bank1b = run_window(1)?;
+    let apps1 = bank1.len().min(bank1b.len()) / (cap * hidden);
+    let self_diff = (0..apps1)
+        .map(|a| {
+            let off = a * cap * hidden;
+            bank1[off..off + hidden]
+                .iter()
+                .zip(&bank1b[off..off + hidden])
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max)
+        })
+        .fold(0f32, f32::max);
+    eprintln!("[app-bisect] seq=1 repeat self-diff max_abs={self_diff:.3e} over {apps1} apps");
+    if self_diff > 0.0 {
+        return Err(format!("bank rows are not reproducible (self-diff {self_diff:.3e})").into());
+    }
+    let _ = run_window(4)?;
     let bank4 = run_window(4)?;
-    let apps = bank1.len().min(bank4.len()) / (cap * hidden);
+    let apps = bank1b.len().min(bank4.len()) / (cap * hidden);
     for a in 0..apps {
         let off = a * cap * hidden;
-        let r1 = &bank1[off..off + hidden];
+        let r1 = &bank1b[off..off + hidden];
         let r4 = &bank4[off..off + hidden];
         let d = r1
             .iter()
