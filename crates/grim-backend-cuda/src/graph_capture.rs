@@ -109,6 +109,11 @@ pub struct GraphCaptureManager {
     pub max_entries: usize,
 }
 
+// SAFETY: every field is behind a `Mutex`; `CUstream` is an opaque handle to
+// driver-owned state and the CUDA driver serializes work submitted to it.
+unsafe impl Send for GraphCaptureManager {}
+unsafe impl Sync for GraphCaptureManager {}
+
 impl Default for GraphCaptureManager {
     fn default() -> Self {
         Self::new(64)
@@ -272,6 +277,7 @@ impl GraphCaptureManager {
     /// device is issued on, otherwise that work is not recorded. Capture runs
     /// in thread-local mode so unsafe host calls from other threads do not
     /// invalidate this thread's capture.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn begin_named_capture(&self, key: &str, stream: CUstream) -> Result<()> {
         let mut named = self
             .named
@@ -370,6 +376,7 @@ impl GraphCaptureManager {
     ///
     /// The wait mirrors `CudaHandle::synchronize`: replay returns no handle, so
     /// it blocks on the stream itself before reporting success.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn replay_named(&self, key: &str, stream: CUstream) -> Result<bool> {
         let graph = {
             let named = self

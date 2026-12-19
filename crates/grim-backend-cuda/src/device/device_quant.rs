@@ -351,10 +351,9 @@ impl CudaDevice {
                 // Q2_0 (tag 42) and Prism GSQRCO (tag 81) have no CUDA kernel; they are
                 // dequantized on the host by cuda_dequant_quantized_storage instead.
                 KQuantScheme::Q2_0 | KQuantScheme::GsqRco3p5 => {
-                    return Err(Error::Backend(
-                            format!("dequantize_on_device: KQuant {scheme:?} has no CUDA kernel; use the host dequant path")
-                                .into(),
-                        ));
+                    return Err(Error::Backend(format!(
+                        "dequantize_on_device: KQuant {scheme:?} has no CUDA kernel; use the host dequant path"
+                    )));
                 }
                 _ => {
                     return Err(Error::Backend(format!(

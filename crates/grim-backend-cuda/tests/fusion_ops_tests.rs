@@ -151,6 +151,8 @@ fn cpu_reference(
 
 /// Device-side harness shared by the two parity tests: packs the MXFP4
 /// weights, runs the fused op, and returns the three output tensors.
+type FusedOut = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
 #[allow(clippy::too_many_arguments)]
 fn run_fused(
     dev: &CudaDevice,
@@ -170,7 +172,7 @@ fn run_fused(
     max_seq_len: usize,
     interleaved: bool,
     stage_out_all: bool,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+) -> FusedOut {
     let n_q = num_q_heads * head_dim;
     let n_k = num_kv_heads * head_dim;
     let n_total = n_q + 2 * n_k;
