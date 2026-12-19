@@ -375,6 +375,28 @@ fn effective_mtp_depth(mtp: &dyn NativeMtp) -> usize {
         )
         .min(4)
 }
+
+/// Debug-only fingerprint of layer 0's recurrent state in a captured graph.
+/// Prints nothing unless `GRIM_STATE_PROBE` is set. Used to separate conv-ring
+/// from KDA divergence between the graph and M=1 verify arms.
+fn probe_layer0_state(tag: &str, g: &grim_backend_rocm::FullDecodeGraph, cursor: usize) {
+    if std::env::var_os("GRIM_STATE_PROBE").is_none() {
+        return;
+    }
+    let conv = g
+        .buffers
+        .sc_state
+        .first()
+        .and_then(|s| grim_models_transformer::qwen35::probe_state_hash(s));
+    let kda = g
+        .buffers
+        .kda
+        .first()
+        .and_then(|o| o.as_ref())
+        .and_then(|k| grim_models_transformer::qwen35::probe_state_hash(&k.state));
+    eprintln!("[state-probe] {tag} cursor={cursor} conv={conv:016x?} kda={kda:016x?}");
+}
+
 use crate::native_mtp::NativeMtp;
 
 /// Strategy choice at construction time.
@@ -3024,6 +3046,14 @@ impl SpeculativeCausalLm {
                             );
                         }
                     }
+                    if let Some(g) = self
+                        .graph_m1
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        probe_layer0_state("m1", g, session.current_pos());
+                    }
                 }
                 // The next draft must condition on the token just emitted. In
                 // sampled mode the adapter reads `last_sampled_token` as its
@@ -3185,6 +3215,15 @@ impl SpeculativeCausalLm {
                     if ids.len() == emitted {
                         session.set_emitted_token_ids(ids);
                     }
+                }
+                if let Some(g) = self
+                    .graph_m2
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|b| b.downcast_ref::<grim_backend_rocm::FullDecodeGraph>())
+                {
+                    probe_layer0_state("graph", g, session.current_pos());
                 }
                 session.set_last_accepted_tokens(emitted);
                 return Ok(emitted_logits);
