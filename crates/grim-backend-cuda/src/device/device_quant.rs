@@ -636,6 +636,75 @@ impl CudaDevice {
         Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
+    /// Launches the int8-MMA packed Q8_0 fused GEMM: one warp per 16-column x
+    /// 8-token mma tile, 8 warps (256 threads) per block, grid
+    /// `(ceil(n/128), ceil(m/8))`.
+    fn launch_fused_quant_gemm_q8_0(
+        &self,
+        a_ptr: *const c_void,
+        b_ptr: *const c_void,
+        out_ptr: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let kid = KernelId::FUSED_QUANT_GEMM_Q8_0_PACKED;
+        let module = compile_and_load_kernel(kid.source(), self.ordinal)?;
+        let mut func: CUfunction = std::ptr::null_mut();
+        unsafe {
+            let func_name = std::ffi::CString::new(kid.name())
+                .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
+            let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
+            if res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuModuleGetFunction({}) failed: {res}", kid.name()
+                )));
+            }
+
+            let mut a = a_ptr;
+            let mut b = b_ptr;
+            let mut out = out_ptr;
+            let mut m_arg = m as i32;
+            let mut n_arg = n as i32;
+            let mut k_arg = k as i32;
+            let mut args: [*mut c_void; 6] = [
+                &mut a as *mut *const c_void as *mut c_void,
+                &mut b as *mut *const c_void as *mut c_void,
+                &mut out as *mut *mut c_void as *mut c_void,
+                &mut m_arg as *mut i32 as *mut c_void,
+                &mut n_arg as *mut i32 as *mut c_void,
+                &mut k_arg as *mut i32 as *mut c_void,
+            ];
+
+            // 8 warps per block, each owning a 16-column x 8-token mma tile.
+            const BLOCK_THREADS: u32 = 256;
+            const WARPS_PER_BLOCK: u32 = BLOCK_THREADS / 32;
+            const COLS_PER_WARP: u32 = 16;
+            let grid_x = (n as u32).div_ceil(WARPS_PER_BLOCK * COLS_PER_WARP);
+            let grid_y = (m as u32).div_ceil(8);
+
+            let launch_res = cuLaunchKernel(
+                func,
+                grid_x,
+                grid_y,
+                1,
+                BLOCK_THREADS,
+                1,
+                1,
+                0,
+                self.stream(),
+                args.as_mut_ptr() as *mut *mut c_void,
+                std::ptr::null_mut(),
+            );
+            if launch_res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuLaunchKernel({}) failed: {launch_res}", kid.name()
+                )));
+            }
+        }
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
+    }
+
     /// Launches `grim_fused_quant_gemm_{format}(A, B, C, M, N, K)` — one thread
     /// per output element. Grid/block match `launch_quantized_matmul_q8_0`.
     fn launch_fused_quant_gemm(
@@ -1833,9 +1902,9 @@ impl QuantOps for CudaDevice {
         let out = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
         let out_ptr = Self::dev_ptr_or_err("fused_quant_gemm out", &out)?;
 
-        // For Q8_0, pass the packed unsigned char* directly - the new kernel
+        // For Q8_0, pass the packed unsigned char* directly - the MMA kernel
         // (grim_fused_quant_gemm_q8_0_packed) reads f16 scales and i8 codes from the 34-byte blocks on-device.
-        let b_ptr = if format == grim_tensor::QuantFormat::Q8_0 {
+        if format == grim_tensor::QuantFormat::Q8_0 {
             let b_storage = b
                 .as_any()
                 .downcast_ref::<CudaStorage>()
@@ -1849,11 +1918,19 @@ impl QuantOps for CudaDevice {
                     b_bytes, expected_packed
                 )));
             }
-            Self::dev_ptr_or_err("fused_quant_gemm b (packed)", b_storage)?
-        } else {
-            Self::dev_ptr_or_err("fused_quant_gemm b", b_storage)?
-        };
+            // Empty output: nothing to launch (a zero-sized grid is rejected).
+            if m == 0 || n == 0 {
+                return Ok((
+                    Box::new(out),
+                    Box::new(CudaHandle::new(self.stream(), self.ordinal)),
+                ));
+            }
+            let b_ptr = Self::dev_ptr_or_err("fused_quant_gemm b (packed)", b_storage)?;
+            let handle = self.launch_fused_quant_gemm_q8_0(a_ptr, b_ptr, out_ptr, m, n, k)?;
+            return Ok((Box::new(out), handle));
+        }
 
+        let b_ptr = Self::dev_ptr_or_err("fused_quant_gemm b", b_storage)?;
         let handle = self.launch_fused_quant_gemm(kernel_name, a_ptr, b_ptr, out_ptr, m, n, k)?;
         Ok((Box::new(out), handle))
     }
