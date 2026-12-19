@@ -474,3 +474,6 @@ m-dependence is its INPUT: the router projection ran once at m=seq. Serving the 
 verify window (2..=8) improved the anchor 1.061e-1 -> 8.449e-2 (argmax_bad 0). Still above the 5e-2
 gate; the remaining gap is in the other batched linears of the layer (e.g. the attention output
 projection at seq rows).
+
+Per-row attention output projection (layer.wo at seq rows): NO change - the anchor stays 8.449e-2,
+so  is not a contributor. Not kept (no measured win).
