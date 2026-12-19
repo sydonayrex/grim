@@ -1,7 +1,6 @@
 //! MoE routing operations for `CudaDevice`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::DType;
@@ -149,9 +148,7 @@ impl CudaDevice {
                 )));
             }
         }
-        let compute_handle = Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        });
+        let compute_handle = Box::new(CudaHandle::new(self.stream(), self.ordinal));
         Ok((Box::new(out_storage), compute_handle))
     }
 
