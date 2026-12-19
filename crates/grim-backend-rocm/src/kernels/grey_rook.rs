@@ -55,8 +55,10 @@ __device__ __forceinline__ void gritn_fp8_frag(
         nx = sg & 15u;
         ny = sg >> 4;
     }
-    bf.x = (int)s_lut[(i0 << 4) | nx];
-    bf.y = (int)s_lut[(i1 << 4) | ny];
+    // Expand the 4-bit sign mask to one 0x80 per byte (mul+and+shift) and
+    // flip those sign bits - the table holds grid codes only.
+    bf.x = (int)(s_lut[i0] ^ (((nx * 0x00204081u) & 0x01010101u) << 7));
+    bf.y = (int)(s_lut[i1] ^ (((ny * 0x00204081u) & 0x01010101u) << 7));
 }
 
 // Per-32 weight scale: IQ3_XXS packs a 4-bit scale in bits 28..31 of the aux
@@ -96,7 +98,7 @@ extern "C" __global__ void grim_grey_rook_moe_dispatch(
     (void)router_weights;
 
     extern __shared__ __align__(16) unsigned char gr_smem[];
-    const int lut_entries = (fmt == 1) ? 8192 : GRIM_GR_LUT_ENTRIES;
+    const int lut_entries = (fmt == 1) ? 512 : 256;
     unsigned int* s_lut = (unsigned int*)gr_smem;           // lut_entries u32
     unsigned char* s_xc = (unsigned char*)(s_lut + lut_entries); // hidden fp8
     float* s_act = (float*)(s_xc + hidden);                 // inter
@@ -106,17 +108,13 @@ extern "C" __global__ void grim_grey_rook_moe_dispatch(
     // IQ3_XXS: 256 grid entries, 4 unsigned bytes each. IQ3_S: 512 entries,
     // 4 SIGNED bytes each (the sign lives in the grid, not only the mask).
     for (int i = tid; i < lut_entries; i += blockDim.x) {
-        const int g = i >> 4;
-        const int s = i & 15;
         unsigned int word = 0;
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
             float v;
-            if (fmt == 1) v = (float)(signed char)IQ3S_GRID_B[g][e];
-            else v = (float)(unsigned char)((IQ3XXS_GRID[g] >> (8 * e)) & 0xFFu);
-            unsigned int code = grim_wr_f32_to_fp8(v);
-            if ((s >> e) & 1) code |= 0x80u;
-            word |= code << (8 * e);
+            if (fmt == 1) v = (float)(signed char)IQ3S_GRID_B[i][e];
+            else v = (float)(unsigned char)((IQ3XXS_GRID[i] >> (8 * e)) & 0xFFu);
+            word |= grim_wr_f32_to_fp8(v) << (8 * e);
         }
         s_lut[i] = word;
     }
@@ -454,7 +452,7 @@ impl RocmDevice {
             )));
         }
         let nwaves = crate::kernels::ice_raven::ice_raven_waves(num_pairs);
-        let lut_entries = if fmt == 1 { 8192 } else { 4096 };
+        let lut_entries = if fmt == 1 { 512 } else { 256 };
         let smem = lut_entries * 4 // E4M3 decode table
             + hidden              // x codes
             + inter * 4           // act f32
