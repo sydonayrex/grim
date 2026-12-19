@@ -60,20 +60,29 @@ extern "C" __global__ void grim_silu_mul_backward(
 
 extern "C" __global__ void grim_rms_norm(float* x, float* w, float* out,
                                          int row_len, float eps, int total) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
+    // One warp per row: each lane strides the row, then a warp shuffle
+    // reduces the sum of squares. (Was one thread per element, each thread
+    // rescanning its whole row - O(row_len^2) reads per row.)
+    const int rows = total / row_len;
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= rows) return;
+    const float* x_row = x + (size_t)warp_id * row_len;
+    float* out_row = out + (size_t)warp_id * row_len;
 
-    int row = idx / row_len;
-    int col = idx % row_len;
-
-    // mean of squares
     float ss = 0.0f;
-    for (int j = 0; j < row_len; ++j) {
-        float val = x[row * row_len + j];
+    for (int col = lane; col < row_len; col += 32) {
+        float val = x_row[col];
         ss += val * val;
     }
-    float rms = sqrtf(ss / (float)row_len + eps);
-    out[idx] = x[idx] * w[col] / rms;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    }
+    const float rms = sqrtf(ss / (float)row_len + eps);
+    for (int col = lane; col < row_len; col += 32) {
+        out_row[col] = x_row[col] * w[col] / rms;
+    }
 }
 
 // Fused Add + RMSNorm: y_out = x + residual; norm_out = rms_norm(y_out, w, eps).
@@ -81,23 +90,31 @@ extern "C" __global__ void grim_rms_norm(float* x, float* w, float* out,
 extern "C" __global__ void grim_add_rms_norm(const float* x, const float* residual,
                                              float* w, float* y_out, float* norm_out,
                                              int row_len, float eps, int total) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int row = idx / row_len;
-    int col = idx - row * row_len;
+    // One warp per row, as grim_rms_norm: strided reads plus a warp-shuffle
+    // reduction instead of each thread rescanning the row.
+    const int rows = total / row_len;
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= rows) return;
+    const float* x_row = x + (size_t)warp_id * row_len;
+    const float* r_row = residual + (size_t)warp_id * row_len;
+    float* y_row = y_out + (size_t)warp_id * row_len;
+    float* n_row = norm_out + (size_t)warp_id * row_len;
 
-    // y = x + residual
-    float y_val = x[idx] + residual[idx];
-    y_out[idx] = y_val;
-
-    // RMSNorm of y over this row
     float ss = 0.0f;
-    for (int j = 0; j < row_len; ++j) {
-        float v = x[row * row_len + j] + residual[row * row_len + j];
-        ss += v * v;
+    for (int col = lane; col < row_len; col += 32) {
+        float y = x_row[col] + r_row[col];
+        y_row[col] = y;
+        ss += y * y;
     }
-    float rms = sqrtf(ss / (float)row_len + eps);
-    norm_out[idx] = y_val * w[col] / rms;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    }
+    const float rms = sqrtf(ss / (float)row_len + eps);
+    for (int col = lane; col < row_len; col += 32) {
+        n_row[col] = y_row[col] * w[col] / rms;
+    }
 }
 
 // RMSNorm backward, one warp per row:
@@ -149,22 +166,36 @@ extern "C" __global__ void grim_rmsnorm_backward(
 }
 
 extern "C" __global__ void grim_softmax(float* x, float* out, int last_dim, int total) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-
-    int row = idx / last_dim;
+    // One warp per row: strided max and sum via warp shuffles, then a strided
+    // write. (Was one thread per element, each thread rescanning its row.)
+    const int rows = total / last_dim;
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= rows) return;
+    const float* x_row = x + (size_t)warp_id * last_dim;
+    float* out_row = out + (size_t)warp_id * last_dim;
 
     float max_val = -1e30f;
-    for (int j = 0; j < last_dim; ++j) {
-        max_val = fmaxf(max_val, x[row * last_dim + j]);
+    for (int j = lane; j < last_dim; j += 32) {
+        max_val = fmaxf(max_val, x_row[j]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        max_val = fmaxf(max_val, __shfl_xor_sync(0xffffffffu, max_val, off));
     }
 
     float sum = 0.0f;
-    for (int j = 0; j < last_dim; ++j) {
-        sum += expf(x[row * last_dim + j] - max_val);
+    for (int j = lane; j < last_dim; j += 32) {
+        sum += expf(x_row[j] - max_val);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
     }
 
-    out[idx] = expf(x[idx] - max_val) / sum;
+    for (int j = lane; j < last_dim; j += 32) {
+        out_row[j] = expf(x_row[j] - max_val) / sum;
+    }
 }
 
 // Reverse-mode autodiff for Softmax, one warp per row:
