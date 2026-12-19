@@ -244,10 +244,10 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
 - Kernel-level MTP window parity suite (`mtp_window_kernel_parity`): **20/20 passed** - the f32 M-row GEMV
   is bitwise already.
 - Strict row gate (`qwen35_verify_row_bitwise_equals_decode_row`, default KV): RED at all 8 boundary
-  positions by default; **GREEN with `GRIM_KDA_ROWWISE_OUT_PROJ=1`**. The rowwise out_proj is now the
-  DEFAULT in the verify window (`qwen35.rs:6558-6574`, env `=0` restores the old speed-first default;
-  recorded cost 3.3 ms/step at ctx 505). This reverses the 2026-12-10 owner choice - owner sign-off
-  needed. The gate now passes with no env.
+  positions by default; **GREEN with `GRIM_KDA_ROWWISE_OUT_PROJ=1`**. Making that the default was tried
+  and then **REVERTED** (`adaf3cb3d`): every real-model arm is unchanged (graph soak 6/25 HARD, plane
+  6 near-tie / 0 HARD, rp 2/10 HARD), so the 3.3 ms/step cost at ctx 505 bought only a synthetic gate.
+  The env-gated arm remains the gate-closing configuration; the owner's speed-first default stands.
 - Under f32 KV the gate is still RED (M-row attention merge; the split-KV flash decode only serves
   seq_len == 1, attention_ops.rs:611, so the residual is in the multi-row attention kernel).
 - REAL-model reruns on the rebuilt binary are unchanged: graph soak **6/25 HARD**, rp soak **2/10 HARD**
