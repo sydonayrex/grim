@@ -5788,6 +5788,24 @@ impl Inkling2Loop {
         let is_boundary = layer_idx % cfg.n_layers_per_attn_res_block == 0;
         let new_n_blocks = if is_boundary {
             rocm0.copy_bytes_into(block_states_dev, n_blocks * row_bytes, hidden_dev, 0, row_bytes)?;
+            // Capturable boundary tap: pure D2D copy of the written block's row 0
+            // into a spare bank slot (no allocation inside the bracket).
+            if let Some(bank) = dbg_bank.as_ref() {
+                let want: usize = std::env::var("GRIM_BOUNDARY_TAP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(12);
+                if layer_idx == want {
+                    let sub_off = self.total_slots() * row_bytes + 5 * row_bytes;
+                    let _ = rocm0.copy_bytes_into(
+                        bank.as_ref(),
+                        sub_off,
+                        block_states_dev,
+                        n_blocks * seq * hdim * 4,
+                        hdim * 4,
+                    );
+                }
+            }
             n_blocks + 1
         } else {
             rocm0.inkling2_add_inplace(h_conv.as_ref(), hidden_dev, seq * hdim)?;
@@ -6721,7 +6739,7 @@ impl Inkling2Loop {
                             // seq*hidden, so the old [total+4, hidden] sizing
                             // overflowed past app ~6 at seq=8.
                             &Shape::new(
-                                vec![(total + 5) * INKLING2_DBG_SEQ_CAP, self.cfg.hidden_size],
+                                vec![(total + 6) * INKLING2_DBG_SEQ_CAP, self.cfg.hidden_size],
                             ),
                             grim_tensor::DType::F32,
                             &grim_backend_rocm::RocmDevice::shared(d).allocator_handle(),
