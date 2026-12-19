@@ -223,6 +223,9 @@ pub struct Qwen4MtpProvider {
     pub base: std::sync::Arc<crate::qwen4exp_flash_next::Qwen38FlashNext>,
     pub head: Qwen4MtpHead,
     pub cfg: Qwen38FlashNextConfig,
+    /// Draft depth decided at load time (never re-read from the environment:
+    /// the caller may clear `GRIM_FLASH_MTP` after loading).
+    pub depth: usize,
 }
 
 impl Qwen4MtpProvider {
@@ -255,10 +258,12 @@ impl Qwen4MtpProvider {
             )));
         }
         let head = Qwen4MtpHead::load(ws, cfg, tp)?;
+        let depth = qwen4_mtp_depth(cfg.nextn_layers, crate::native_mtp::flash_mtp_enabled());
         Ok(Self {
             base,
             head,
             cfg: cfg.clone(),
+            depth,
         })
     }
 }
@@ -438,9 +443,9 @@ impl CausalLm for Qwen4MtpProvider {
 
 impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
     fn mtp_depth(&self) -> usize {
-        // The draft path is opt-in and can only serve the heads that were
-        // actually loaded (`nextn_layers`), never more than the hard cap.
-        qwen4_mtp_depth(self.cfg.nextn_layers, crate::native_mtp::flash_mtp_enabled())
+        // Decided at load: the draft path is opt-in and serves only the heads
+        // that were loaded (`nextn_layers`), never more than the hard cap.
+        self.depth
     }
 
     fn predict_mtp_tokens(
