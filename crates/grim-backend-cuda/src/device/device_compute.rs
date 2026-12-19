@@ -213,6 +213,25 @@ impl CudaDevice {
 
         let total = out_shape.elem_count();
         let row_len = out_shape.dims()[out_shape.dims().len() - 1];
+        if row_len == 0 || total % row_len != 0 {
+            return Err(Error::Shape(format!(
+                "fused_add_rms_norm: {total} elements is not a whole number of rows of {row_len}"
+            )));
+        }
+        if x_storage.shape.elem_count() != total || res_storage.shape.elem_count() != total {
+            return Err(Error::Shape(format!(
+                "fused_add_rms_norm: x/residual hold {} / {} elements, expected {total}",
+                x_storage.shape.elem_count(),
+                res_storage.shape.elem_count()
+            )));
+        }
+        if w_storage.shape.elem_count() < row_len {
+            return Err(Error::Shape(format!(
+                "fused_add_rms_norm: weight holds {} elements, need {row_len}",
+                w_storage.shape.elem_count()
+            )));
+        }
+        let rows = total / row_len;
 
         let mut x_ptr = Self::dev_ptr_or_err("fused_add_rms_norm x", x_storage)?;
         let mut res_ptr = Self::dev_ptr_or_err("fused_add_rms_norm residual", res_storage)?;
@@ -232,7 +251,7 @@ impl CudaDevice {
             &mut eps_val as *mut f32 as *mut c_void,
             &mut total_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::ADD_RMS_NORM, &mut args, total)?;
+        let handle = self.launch_rank1_kernel(KernelId::ADD_RMS_NORM, &mut args, rows * 32)?;
         Ok((Box::new(y_storage), Box::new(norm_storage), handle))
     }
 }
@@ -475,6 +494,24 @@ impl CoreTensorOps for CudaDevice {
         let out_storage = CudaStorage::alloc_gpu(out, DType::F32, self.ordinal)?;
         let total = out.elem_count();
         let row_len = out.dims()[out.dims().len() - 1];
+        if row_len == 0 || total % row_len != 0 {
+            return Err(Error::Shape(format!(
+                "rms_norm: {total} elements is not a whole number of rows of {row_len}"
+            )));
+        }
+        if x_storage.shape.elem_count() != total {
+            return Err(Error::Shape(format!(
+                "rms_norm: x holds {} elements, expected {total}",
+                x_storage.shape.elem_count()
+            )));
+        }
+        if w_storage.shape.elem_count() < row_len {
+            return Err(Error::Shape(format!(
+                "rms_norm: weight holds {} elements, need {row_len}",
+                w_storage.shape.elem_count()
+            )));
+        }
+        let rows = total / row_len;
 
         let mut x_ptr = Self::dev_ptr_or_err("rms_norm x", x_storage)?;
         let mut w_ptr = Self::dev_ptr_or_err("rms_norm w", w_storage)?;
@@ -490,7 +527,7 @@ impl CoreTensorOps for CudaDevice {
             &mut eps_val as *mut f32 as *mut c_void,
             &mut total_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::RMS_NORM, &mut args, total)?;
+        let handle = self.launch_rank1_kernel(KernelId::RMS_NORM, &mut args, rows * 32)?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -564,6 +601,18 @@ impl CoreTensorOps for CudaDevice {
         let out_storage = CudaStorage::alloc_gpu(out, DType::F32, self.ordinal)?;
         let total = out.elem_count();
         let last_dim = out.dims()[out.dims().len() - 1];
+        if last_dim == 0 || total % last_dim != 0 {
+            return Err(Error::Shape(format!(
+                "softmax: {total} elements is not a whole number of rows of {last_dim}"
+            )));
+        }
+        if x_storage.shape.elem_count() != total {
+            return Err(Error::Shape(format!(
+                "softmax: x holds {} elements, expected {total}",
+                x_storage.shape.elem_count()
+            )));
+        }
+        let rows = total / last_dim;
 
         let mut x_ptr = Self::dev_ptr_or_err("softmax x", x_storage)?;
         let mut out_ptr = Self::dev_ptr_or_err("softmax out", &out_storage)?;
@@ -575,7 +624,7 @@ impl CoreTensorOps for CudaDevice {
             &mut last_dim_i as *mut i32 as *mut c_void,
             &mut total_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::SOFTMAX, &mut args, total)?;
+        let handle = self.launch_rank1_kernel(KernelId::SOFTMAX, &mut args, rows * 32)?;
         Ok((Box::new(out_storage), handle))
     }
 
