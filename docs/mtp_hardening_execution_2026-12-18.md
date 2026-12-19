@@ -592,3 +592,8 @@ first difference at app 25 (layer 13, nb=3), i.e. the block appended at the laye
 inconsistent with the hidden-stream mapping (apps 0-16 exact): the boundary pooling/write differs even
 when its hidden row is exact. Needs a kernel-level pooling test (grim_inkling2_block_attn row 0 at seq=4
 vs seq=1).
+
+PASS-SCOPED boundary taps (slot 5+pass, layer 12): pass 0 = 0, pass 1 = 0, pass 2 = 1.907e-06 (FIRST
+non-zero, ulp scale), pass 3 = 1.712 (amplified), pass 4 = 0 (layer 12 not applied in the final pass).
+The divergence starts at loop pass 2 at ulp scale and is amplified by pass 3 - consistent with the
+validated app-17 result and the documented ulp amplification.
