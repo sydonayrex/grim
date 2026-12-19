@@ -470,11 +470,26 @@ impl AttentionOps for CudaDevice {
         let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
         let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
 
+        // Split-K geometry: 512 KV rows per split keeps each block's serial
+        // walk bounded while the grid grows with context, capped at 64 splits
+        // (the Basalt `kDecSplits` bound) to bound the partial buffer and the
+        // merge cost. `kv_seq_len <= 512` keeps `splits == 1`, which
+        // reproduces the historical single-block arithmetic bit-for-bit.
+        let splits = kv_seq_len.div_ceil(512).clamp(1, 64);
+        let partial_elems = splits * batch * num_heads * (head_dim + 2);
+        let partial_storage = CudaStorage::alloc_gpu(
+            &Shape::new(vec![partial_elems]),
+            DType::F32,
+            self.ordinal,
+        )?;
+
         let mut q_ptr = Self::dev_ptr_or_err("qkv_attention_paged q", q_s)?;
         let mut bt_ptr = Self::dev_ptr_or_err("qkv_attention_paged bt", bt_s)?;
         let mut k_ptr = Self::dev_ptr_or_err("qkv_attention_paged k", k_s)?;
         let mut v_ptr = Self::dev_ptr_or_err("qkv_attention_paged v", v_s)?;
         let mut out_ptr = Self::dev_ptr_or_err("qkv_attention_paged out", &out_storage)?;
+        let mut partial_ptr =
+            Self::dev_ptr_or_err("qkv_attention_paged partial", &partial_storage)?;
 
         let mut num_heads_i = num_heads as i32;
         let mut num_kv_heads_i = num_kv_heads as i32;
@@ -485,13 +500,15 @@ impl AttentionOps for CudaDevice {
         let mut cache_offset_i = cache_offset as i32;
         let mut inv_sqrt_d_val = inv_sqrt_d;
         let mut window_lo_val = window_lo_i;
+        let mut splits_i = splits as i32;
 
-        let mut args: [*mut c_void; 14] = [
+        let mut args: [*mut c_void; 16] = [
             &mut q_ptr as *mut *mut c_void as *mut c_void,
             &mut bt_ptr as *mut *mut c_void as *mut c_void,
             &mut k_ptr as *mut *mut c_void as *mut c_void,
             &mut v_ptr as *mut *mut c_void as *mut c_void,
             &mut out_ptr as *mut *mut c_void as *mut c_void,
+            &mut partial_ptr as *mut *mut c_void as *mut c_void,
             &mut num_heads_i as *mut i32 as *mut c_void,
             &mut num_kv_heads_i as *mut i32 as *mut c_void,
             &mut head_dim_i as *mut i32 as *mut c_void,
@@ -501,10 +518,12 @@ impl AttentionOps for CudaDevice {
             &mut cache_offset_i as *mut i32 as *mut c_void,
             &mut inv_sqrt_d_val as *mut f32 as *mut c_void,
             &mut window_lo_val as *mut i32 as *mut c_void,
+            &mut splits_i as *mut i32 as *mut c_void,
         ];
 
         let module = compile_and_load_kernel(KernelId::QKV_ATTENTION_PAGED.source(), self.ordinal)?;
         let mut func: CUfunction = std::ptr::null_mut();
+        let mut merge_func: CUfunction = std::ptr::null_mut();
         unsafe {
             let func_name = std::ffi::CString::new(KernelId::QKV_ATTENTION_PAGED.name())
                 .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
@@ -515,11 +534,24 @@ impl AttentionOps for CudaDevice {
                     KernelId::QKV_ATTENTION_PAGED.name()
                 )));
             }
+            // The merge kernel is a paged-only helper living in the same
+            // source unit; it has no KernelId of its own (the registry is
+            // integrator-owned), so its symbol is derived from the registered
+            // main kernel's name instead of a raw literal.
+            let merge_symbol = format!("{}_merge", KernelId::QKV_ATTENTION_PAGED.name());
+            let merge_name = std::ffi::CString::new(merge_symbol.as_str())
+                .map_err(|e| Error::Backend(format!("invalid merge kernel name: {e}")))?;
+            let res = cuModuleGetFunction(&mut merge_func, module, merge_name.as_ptr());
+            if res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuModuleGetFunction({merge_symbol}) failed: {res}"
+                )));
+            }
             let launch_res = cuLaunchKernel(
                 func,
                 batch as u32,
                 num_heads as u32,
-                1,
+                splits as u32,
                 256,
                 1,
                 1,
@@ -534,7 +566,39 @@ impl AttentionOps for CudaDevice {
                     KernelId::QKV_ATTENTION_PAGED.name()
                 )));
             }
+
+            let mut batch_i = batch as i32;
+            let mut merge_args: [*mut c_void; 6] = [
+                &mut partial_ptr as *mut *mut c_void as *mut c_void,
+                &mut out_ptr as *mut *mut c_void as *mut c_void,
+                &mut num_heads_i as *mut i32 as *mut c_void,
+                &mut head_dim_i as *mut i32 as *mut c_void,
+                &mut batch_i as *mut i32 as *mut c_void,
+                &mut splits_i as *mut i32 as *mut c_void,
+            ];
+            let merge_res = cuLaunchKernel(
+                merge_func,
+                batch as u32,
+                num_heads as u32,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.stream(),
+                merge_args.as_mut_ptr() as *mut *mut c_void,
+                std::ptr::null_mut(),
+            );
+            if merge_res != 0 {
+                return Err(Error::Backend(format!(
+                    "cuLaunchKernel(grim_qkv_attention_paged_merge) failed: {merge_res}"
+                )));
+            }
         }
+
+        // The partial buffer returns to the driver at scope exit; cudaFree
+        // synchronizes, so the async kernels above have completed by then.
+        drop(partial_storage);
 
         Ok((
             Box::new(out_storage),

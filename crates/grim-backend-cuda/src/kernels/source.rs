@@ -3066,6 +3066,58 @@ struct BlockTableEntry {
     unsigned int page_size;
 };
 
+// Fold the per-warp online-softmax partials for element `d`, leaving the state
+// UNNORMALIZED in (out_m, out_sum, out_acc) for the split partial buffer.
+// Same recurrence and same operation order as `grim_merge_wave_partials`, so
+// the split-1 path reproduces the single-block result bit-for-bit.
+__device__ __forceinline__ void grim_paged_merge_wave_partials(
+    const float* __restrict__ s_max,
+    const float* __restrict__ s_sum,
+    const float (*__restrict__ s_acc)[260],
+    int d,
+    int num_waves,
+    float* out_m,
+    float* out_sum,
+    float* out_acc)
+{
+    float m_final = s_max[0];
+    float sum_final = s_sum[0];
+    float acc_final = s_acc[0][d];
+    for (int w = 1; w < 8; ++w) {
+        if (w >= num_waves) break;
+        const float mw = s_max[w];
+        const float uw = s_sum[w];
+        const float aw = s_acc[w][d];
+        const float m_new = fmaxf(m_final, mw);
+        const float scale_a = expf(m_final - m_new);
+        const float scale_b = expf(mw - m_new);
+        sum_final = sum_final * scale_a + uw * scale_b;
+        acc_final = acc_final * scale_a + aw * scale_b;
+        m_final = m_new;
+    }
+    *out_m = m_final;
+    *out_sum = sum_final;
+    *out_acc = acc_final;
+}
+
+// Split-K paged decode attention.
+//
+// The KV range of a decode row is partitioned into `splits` CONTIGUOUS
+// ASCENDING chunks; block (batch, head, split) folds its chunk with the same
+// online-softmax recurrence the single-block kernel used for the whole range
+// and publishes an UNNORMALIZED partial to
+//
+//   partial[((split * batch + batch_idx) * num_heads + h) * (head_dim + 2)]
+//
+// with max at +0, sum at +1, and acc at +2 .. +2+head_dim.
+// `grim_qkv_attention_paged_merge` then folds the partials in ascending split
+// order with the same recurrence and normalizes. The split ranges and the
+// merge order are fixed by the launch geometry - never by scheduling - so a
+// row's output bits are a pure function of its inputs and `splits`.
+//
+// splits == 1 reproduces the pre-split single-block arithmetic bit-for-bit:
+// the partial is the block's wave-merged state and the merge only multiplies
+// by expf(0) == 1 before the single normalization.
 extern "C" __global__ __launch_bounds__(256)
 void grim_qkv_attention_paged(
     const float* __restrict__ q,
@@ -3073,6 +3125,7 @@ void grim_qkv_attention_paged(
     const float* __restrict__ k_pages,
     const float* __restrict__ v_pages,
     float* __restrict__ out,
+    float* __restrict__ partial,
     int num_heads,
     int num_kv_heads,
     int head_dim,
@@ -3081,10 +3134,12 @@ void grim_qkv_attention_paged(
     int kv_seq_len,
     int cache_offset,
     float inv_sqrt_d,
-    int window_lo
+    int window_lo,
+    int splits
 ) {
     const int batch_idx = blockIdx.x;
     const int h = blockIdx.y;
+    const int split = blockIdx.z;
     
     const int q_per_kv = num_heads / num_kv_heads;
     const int kv_head = h / q_per_kv;
@@ -3098,11 +3153,23 @@ void grim_qkv_attention_paged(
     const int lane_id = tid % wave_size;
     const int num_waves = blockDim.x / wave_size;
 
+    const int p_stride = head_dim + 2;
+    float* p_row = partial
+        + (((long long)split * gridDim.x + batch_idx) * num_heads + h) * p_stride;
+
     if (head_dim > 256) {
-        for (int chunk = 0; chunk < 4; ++chunk) {
-            int d = lane_id + chunk * wave_size;
-            if (d < head_dim) {
-                out[q_offset + d] = nanf("");
+        // Unreachable through the launcher (it rejects head_dim > 256); leave
+        // the partial NaN so the merge still surfaces the failure.
+        if (wave_id == 0) {
+            if (lane_id == 0) {
+                p_row[0] = nanf("");
+                p_row[1] = nanf("");
+            }
+            for (int chunk = 0; chunk < 8; ++chunk) {
+                int d = lane_id + chunk * wave_size;
+                if (d < head_dim) {
+                    p_row[2 + d] = nanf("");
+                }
             }
         }
         return;
@@ -3114,21 +3181,29 @@ void grim_qkv_attention_paged(
 
     const int lo = window_lo;
     const int hi = (abs_i < kv_seq_len) ? (abs_i + 1) : kv_seq_len;
-    const int range_len = hi - lo;
-    const int base = range_len / num_waves;
-    const int rem  = range_len % num_waves;
-    int j_start = wave_id * base + (wave_id < rem ? wave_id : rem);
-    int j_end   = j_start + base + (wave_id < rem ? 1 : 0);
+    const int range_len = hi > lo ? hi - lo : 0;
 
-    float out_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // This split's contiguous slice of [0, range_len): splits of `chunk`
+    // rows, the last one possibly shorter (empty when splits > range_len).
+    const int chunk = (range_len + splits - 1) / splits;
+    const int slice_lo = (split * chunk < range_len) ? split * chunk : range_len;
+    const int slice_hi = (slice_lo + chunk < range_len) ? slice_lo + chunk : range_len;
+    const int slice_len = slice_hi - slice_lo;
+
+    // The waves partition the slice exactly as the single-block kernel
+    // partitioned the whole range.
+    const int base = slice_len / num_waves;
+    const int rem  = slice_len % num_waves;
+    const int j_start = slice_lo + wave_id * base + (wave_id < rem ? wave_id : rem);
+    const int j_end   = j_start + base + (wave_id < rem ? 1 : 0);
+
+    float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float running_max = -1e30f;
     float running_sum = 0.0f;
 
     const BlockTableEntry* my_table = block_tables + batch_idx * max_blocks;
 
     for (int j = lo + j_start; j < lo + j_end; ++j) {
-        if (j > abs_i || j >= kv_seq_len) break;
-
         const int b = j / page_size;
         const int t = j % page_size;
         const BlockTableEntry entry = my_table[b];
@@ -3148,16 +3223,16 @@ void grim_qkv_attention_paged(
         if (score > running_max) {
             const float scale = expf(running_max - score);
             running_sum = running_sum * scale;
-            for (int chunk = 0; chunk < 4; ++chunk) {
-                out_acc[chunk] = out_acc[chunk] * scale;
+            for (int chunk_i = 0; chunk_i < 8; ++chunk_i) {
+                out_acc[chunk_i] = out_acc[chunk_i] * scale;
             }
             running_max = score;
             w = 1.0f;
         }
-        for (int chunk = 0; chunk < 4; ++chunk) {
-            int d = lane_id + chunk * wave_size;
+        for (int chunk_i = 0; chunk_i < 8; ++chunk_i) {
+            int d = lane_id + chunk_i * wave_size;
             if (d < head_dim) {
-                out_acc[chunk] += w * v_pages[kv_offset + d];
+                out_acc[chunk_i] += w * v_pages[kv_offset + d];
             }
         }
         running_sum += w;
@@ -3167,10 +3242,10 @@ void grim_qkv_attention_paged(
         s_max[wave_id] = running_max;
         s_sum[wave_id] = running_sum;
     }
-    for (int chunk = 0; chunk < 4; ++chunk) {
-        int d = lane_id + chunk * wave_size;
+    for (int chunk_i = 0; chunk_i < 8; ++chunk_i) {
+        int d = lane_id + chunk_i * wave_size;
         if (d < head_dim) {
-            s_acc[wave_id][d] = out_acc[chunk];
+            s_acc[wave_id][d] = out_acc[chunk_i];
         } else if (d < 256) {
             s_acc[wave_id][d] = 0.0f;
         }
@@ -3179,29 +3254,64 @@ void grim_qkv_attention_paged(
 
     if (wave_id != 0) return;
 
-    for (int chunk = 0; chunk < 4; ++chunk) {
-        int d = lane_id + chunk * wave_size;
-        if (d < head_dim) {
-            float m_final = s_max[0];
-            float sum_final = s_sum[0];
-            float acc_final = s_acc[0][d];
-            #pragma unroll
-            for (int w = 1; w < 8; ++w) {
-                if (w >= num_waves) break;
-                const float mw = s_max[w];
-                const float uw = s_sum[w];
-                const float aw = s_acc[w][d];
-                const float m_new = fmaxf(m_final, mw);
-                const float scale_a = expf(m_final - m_new);
-                const float scale_b = expf(mw - m_new);
-                sum_final = sum_final * scale_a + uw * scale_b;
-                acc_final = acc_final * scale_a + aw * scale_b;
-                m_final = m_new;
-            }
-            const float inv_sum = (sum_final > 0.0f) ? (1.0f / sum_final) : 0.0f;
-            out[q_offset + d] = acc_final * inv_sum;
-        }
+    // Fold the waves into this split's partial (unnormalized); the scalars are
+    // d-independent, so lane 0's copy of the fold is the block's.
+    float m_final = 0.0f;
+    float sum_final = 0.0f;
+    for (int chunk_i = 0; chunk_i < 8; ++chunk_i) {
+        int d = lane_id + chunk_i * wave_size;
+        if (d >= head_dim) continue;
+        float acc_final = 0.0f;
+        grim_paged_merge_wave_partials(
+            s_max, s_sum, s_acc, d, num_waves, &m_final, &sum_final, &acc_final);
+        p_row[2 + d] = acc_final;
     }
+    if (lane_id == 0) {
+        p_row[0] = m_final;
+        p_row[1] = sum_final;
+    }
+}
+
+// Merge the split partials for one (batch, head) in ascending split order and
+// normalize. Grid (batch, num_heads), 256 threads, one output element per
+// thread (head_dim <= 256). One partial per split is folded with the same
+// recurrence the in-block wave merge uses, so the merge is a fixed-order fold:
+// the result never depends on which split block finished first.
+extern "C" __global__ __launch_bounds__(256)
+void grim_qkv_attention_paged_merge(
+    const float* __restrict__ partial,
+    float* __restrict__ out,
+    int num_heads,
+    int head_dim,
+    int batch,
+    int splits
+) {
+    const int batch_idx = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+    if (d >= head_dim) return;
+
+    const int p_stride = head_dim + 2;
+    const long long head_base = ((long long)batch_idx * num_heads + h) * p_stride;
+    const long long split_stride = (long long)batch * num_heads * p_stride;
+
+    float m_final = partial[head_base];
+    float sum_final = partial[head_base + 1];
+    float acc_final = partial[head_base + 2 + d];
+    for (int s = 1; s < splits; ++s) {
+        const float* p = partial + (long long)s * split_stride + head_base;
+        const float mw = p[0];
+        const float uw = p[1];
+        const float aw = p[2 + d];
+        const float m_new = fmaxf(m_final, mw);
+        const float scale_a = expf(m_final - m_new);
+        const float scale_b = expf(mw - m_new);
+        sum_final = sum_final * scale_a + uw * scale_b;
+        acc_final = acc_final * scale_a + aw * scale_b;
+        m_final = m_new;
+    }
+    const float inv_sum = (sum_final > 0.0f) ? (1.0f / sum_final) : 0.0f;
+    out[(long long)(batch_idx * num_heads + h) * head_dim + d] = acc_final * inv_sum;
 }
 
 __device__ bool cuda_is_ancestor(int j, int i, const unsigned int* tree_parents) {
