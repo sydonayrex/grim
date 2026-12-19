@@ -553,3 +553,8 @@ Per-row short-conv launches for the verify window: NO change - the anchor stays 
 Reasoning: the KV rows from draft rows only affect LATER windows, so they cannot move the anchor row,
 which is computed before them. The anchor residual therefore comes from row 0's own forward, and the
 KV-append mismatch is a separate (later-window) issue.
+
+MoE exact arm combined with the per-row attention + router arms: 7.813e-2 with an ARGMAX FLIP - WORSE
+than 6.117e-2 without it. That arm is counterproductive once the others are active and stays off.
+Best measured configuration remains the committed defaults (per-row router + per-row attention):
+anchor 6.117e-2, argmax equal.
