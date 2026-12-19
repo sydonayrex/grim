@@ -169,10 +169,16 @@ shows numeric near-tie variance on the same prompt.
   HARD, and **M=1 verify 9/10 HARD** - all at the same prompt/position (pos 41, margin 0.87), independent
   of graph, plane and depth. Since the M=1 verify path is exact without rp, the residual rp bug is in the
   penalty emission logic, not in graph state or the M-row kernel. A8 is necessary but not sufficient.
-- Row-level debug (`GRIM_M1_DEBUG=1 SOAK_DEBUG=1`, M=1 verify arm) shows a **one-position desync**: the
-  wrapper's graph cursor reports `[m1] pos=41 base=279` while the session-side soak prints
-  `fed=279 pos=40` for the same token. The graph cursor can run one ahead of the session mirror on this
-  path (the M7 class). This is the leading candidate for the 9/10 HARD rate; not yet fixed.
+- Row-level debug (`GRIM_M1_DEBUG=1 SOAK_DEBUG=1`, M=1 verify arm) shows the wrapper's per-row pick
+  always equals the soak's pushed token (`[a8] pick` == `[soak] push`), and the wrapper's history is
+  `generated + base` (one longer than the soak's, deduplicated by `apply_repeat_penalty`). So the rp arm
+  is internally consistent; the divergence is against PLAIN decode.
+- `GRIM_KDA_STEP_WINDOW=1` (master row-wise exact path) leaves the rp result unchanged: still 2/10 HARD.
+  Either the rp mismatch lies outside the row-wise-covered ops or the switch does not reach this path -
+  not distinguished. Same pattern for every exactness switch tried (`GRIM_KDA_ROWWISE_OUT_PROJ`,
+  `GRIM_MTP_ROWWISE_BLOCK`, `GRIM_MTP_M1_VERIFY`): no change.
+- Leading hypothesis: the rp path's remaining difference is in the emitted stream vs the plain sampler's
+  own top-k/temperature transform, not in graph state or M-row math. Not yet pinned to a line.
 
 ### Inkling committed-row gate
 

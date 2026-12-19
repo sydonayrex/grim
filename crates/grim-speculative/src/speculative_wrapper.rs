@@ -3769,7 +3769,17 @@ impl SpeculativeCausalLm {
                 break;
             };
             let hist = verify_row_history(session.generated_history(), base_tok, drafts, i);
-            out.push(penalized_argmax_row(row, rp, &hist) as u32);
+            let pick = penalized_argmax_row(row, rp, &hist) as u32;
+            if std::env::var_os("GRIM_M1_DEBUG").is_some() {
+                let tail: Vec<u32> = hist.iter().rev().take(8).copied().rev().collect();
+                let raw = penalized_argmax_row(row, 1.0, &hist) as u32;
+                eprintln!(
+                    "[a8] i={i} gen_len={} hist_len={} hist_tail={tail:?} raw={raw} pick={pick}",
+                    session.generated_history().len(),
+                    hist.len(),
+                );
+            }
+            out.push(pick);
         }
         Ok(out)
     }
