@@ -4994,6 +4994,9 @@ impl Qwen35 {
             // silently mixing sibling branches.
             let snap = session.snapshot_recurrent_state()?;
             if snap.is_none() && self.has_recurrent_state() {
+                session.set_full_output_logits(saved_full);
+                session.set_skip_output_projection(saved_skip);
+                session.set_device_argmax(saved_argmax);
                 return Err(grim_core::error::Error::Session(
                     "Qwen35::forward_tree: recurrent state without a snapshot hook; refusing to replay tree paths on shared state".into(),
                 ));
