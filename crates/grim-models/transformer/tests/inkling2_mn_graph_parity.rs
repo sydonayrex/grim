@@ -927,3 +927,82 @@ fn inkling2_head_real_shape_row0_bitwise() -> std::result::Result<(), Box<dyn st
     assert!(bad == 0, "real-shape head row0 is NOT bitwise ({bad} elems, max {md})");
     Ok(())
 }
+
+/// App-level bisect of the batch=4 anchor row: a seq=1 window and a seq=4
+/// window run at the SAME position in separate sessions (each captures its own
+/// graph), then the per-application debug banks are compared row 0 by row 0.
+/// No eager-dump mapping is needed - both banks share the walk order, so app i
+/// is the same layer application in both runs, and the first app whose row 0
+/// differs is where the batched base path departs from the single-row path.
+#[test]
+#[ignore]
+fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    unsafe {
+        if std::env::var("GRIM_KV_ARENA").is_err() {
+            std::env::set_var("GRIM_KV_ARENA", "f32");
+        }
+        std::env::set_var(
+            "GRIM_KV_CACHE_LEN",
+            std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into()),
+        );
+        std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1");
+        std::env::set_var("GRIM_INKLING2_PLACEMENT_ORD", "0");
+        std::env::set_var("GRIM_INKLING2_GRAPH_DBG", "1");
+    }
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let hidden = model.cfg.hidden_size;
+    let cap = grim_models_transformer::inkling2_loop::INKLING2_DBG_SEQ_CAP;
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w1: Vec<u32> = vec![152717, 149917, 371, 151451];
+    let p1 = prompt.len();
+
+    let run_window = |rows: usize| -> std::result::Result<Vec<f32>, String> {
+        let mut s = CausalLm::new_session(&model);
+        CausalLm::forward(
+            &model,
+            &mut *s,
+            &ids_tensor(&prompt),
+            &pos_tensor(0, prompt.len()),
+            &[],
+        )
+        .map_err(|e| format!("prefill: {e}"))?;
+        let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+        s.set_pos(p1);
+        model
+            .inkling2_run_mn_graph_step(&mut *s, &mut slot, &w1[..rows], p1 as u32)
+            .map_err(|e| format!("graph {rows} rows: {e}"))?;
+        model
+            .inkling2_read_dbg(0)
+            .ok_or_else(|| "no dbg bank (GRIM_INKLING2_GRAPH_DBG)".to_string())
+    };
+
+    let bank1 = run_window(1)?;
+    let bank4 = run_window(4)?;
+    let apps = bank1.len().min(bank4.len()) / (cap * hidden);
+    for a in 0..apps {
+        let off = a * cap * hidden;
+        let r1 = &bank1[off..off + hidden];
+        let r4 = &bank4[off..off + hidden];
+        let d = r1
+            .iter()
+            .zip(r4)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        if d > 0.0 {
+            eprintln!("[app-bisect] first divergent app={a} max_abs={d:.3e} of {apps} apps");
+            return Err(format!("anchor row departs from seq=1 at app {a} (max_abs {d:.3e})").into());
+        }
+    }
+    eprintln!("[app-bisect] PASS: all {apps} app rows identical to seq=1");
+    Ok(())
+}
