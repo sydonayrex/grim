@@ -63,7 +63,7 @@ fn test_cuda_all_reduce_world_size_one_identity() {
         "unsupported op"
     );
     let flat = dev
-        .from_cpu(&vec![0.0f32; 6], &Shape::new(vec![6]), DType::F32)
+        .from_cpu(&[0.0f32; 6], &Shape::new(vec![6]), DType::F32)
         .unwrap();
     assert!(
         dev.all_reduce(&[x.as_ref(), flat.as_ref()], "sum").is_err(),

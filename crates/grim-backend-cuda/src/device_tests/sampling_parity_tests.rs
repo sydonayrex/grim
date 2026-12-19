@@ -153,7 +153,7 @@ mod tests {
             }
         }
         let s_max = lmax;
-        if !((s_max - s_max) == 0.0) {
+        if !s_max.is_finite() {
             return None;
         }
         let s_min = lmin;
@@ -164,7 +164,7 @@ mod tests {
             let (mut lo, mut hi) = (s_min, s_max);
             for _ in 0..24 {
                 let mid = 0.5 * (lo + hi);
-                if !(mid > lo) || !(mid < hi) {
+                if mid <= lo || mid >= hi {
                     break;
                 }
                 let cnt: f32 = logits
@@ -196,7 +196,7 @@ mod tests {
                 let (mut lo, mut hi) = (s_min, s_max);
                 for _ in 0..24 {
                     let mid = 0.5 * (lo + hi);
-                    if !(mid > lo) || !(mid < hi) {
+                    if mid <= lo || mid >= hi {
                         break;
                     }
                     let m: f32 = logits

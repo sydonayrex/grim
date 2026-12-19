@@ -460,7 +460,7 @@ mod tests {
             })
             .unwrap();
         let arena = dev
-            .from_cpu_bytes(&vec![0u8; 6], &arena_shape, DType {
+            .from_cpu_bytes(&[0u8; 6], &arena_shape, DType {
                 arith: grim_tensor::dtype::ArithType::U8,
                 storage: grim_tensor::dtype::Storage::Native,
             })
@@ -504,7 +504,7 @@ mod tests {
             .from_cpu(&dst_data, &Shape::new(vec![4, 3]), DType::F32)
             .unwrap();
         let src = dev
-            .from_cpu(&vec![7.0f32, 8.0, 9.0], &Shape::new(vec![1, 3]), DType::F32)
+            .from_cpu(&[7.0f32, 8.0, 9.0], &Shape::new(vec![1, 3]), DType::F32)
             .unwrap();
         dev.write_rows(dst.as_mut(), 2, src.as_ref(), 1, 3).unwrap();
         assert_eq!(
@@ -513,10 +513,10 @@ mod tests {
         );
 
         let src2 = dev
-            .from_cpu(&vec![1.5f32, 2.5], &Shape::new(vec![2, 1]), DType::F32)
+            .from_cpu(&[1.5f32, 2.5], &Shape::new(vec![2, 1]), DType::F32)
             .unwrap();
         let mut dst2 = dev
-            .from_cpu(&vec![0.0f32; 8], &Shape::new(vec![2, 4]), DType::F32)
+            .from_cpu(&[0.0f32; 8], &Shape::new(vec![2, 4]), DType::F32)
             .unwrap();
         dev.write_cols(dst2.as_mut(), 4, 1, src2.as_ref(), 2, 1).unwrap();
         assert_eq!(

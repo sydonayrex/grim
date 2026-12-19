@@ -260,7 +260,7 @@ impl CudaDevice {
         }
         let logits_ptr = Self::sampler_logits_ptr(logits, vocab)?;
 
-        let mut hist_bytes = Vec::with_capacity(hist_ids.len() * std::mem::size_of::<u32>());
+        let mut hist_bytes = Vec::with_capacity(std::mem::size_of_val(hist_ids));
         for id in hist_ids {
             hist_bytes.extend_from_slice(&id.to_le_bytes());
         }
