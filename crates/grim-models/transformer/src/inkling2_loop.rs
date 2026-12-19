@@ -5024,6 +5024,15 @@ impl Inkling2Loop {
             std::env::var("GRIM_MOE_BATCH_ROW_EXACT").as_deref(),
             Ok("1" | "true" | "on")
         );
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            let bank = self.expert_gpu_banks.get(layer_idx);
+            eprintln!(
+                "[moe-path] layer={layer_idx} seq={seq} banked={} nvfp4={} iq4nl={} row_exact={row_exact}",
+                bank.is_some(),
+                bank.map(|b| b.nvfp4_gpu0.is_some() || b.nvfp4_gpu1.is_some()).unwrap_or(false),
+                bank.map(|b| b.iq4nl_gpu0.is_some() || b.iq4nl_gpu1.is_some()).unwrap_or(false),
+            );
+        }
         if row_exact && seq > 1 {
             use grim_tensor::MemoryOps;
             let row_bytes = hidden * std::mem::size_of::<f32>();
@@ -5044,7 +5053,29 @@ impl Inkling2Loop {
 
         // Router logits [seq, E] -> GPU sigmoid top-k router (zero CPU sort)
         let rw_t = self.layers[layer_idx].router_w_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("router_w_t_dev".into()))?;
-        let r_logits_dev = rocm_linear_f32(rocm0, x_dev, rw_t, seq, n_exp)?;
+        // The m=seq router GEMM sums in a different order than m=1 and ulp-changes
+        // row 0's router logits, hence its top-k weights and the MoE output. The
+        // expert reduction itself is already per-token and deterministic, so the
+        // router projection is served per row for the verify window.
+        let r_logits_dev = if (2..=8).contains(&seq) {
+            use grim_tensor::backend::ElementwiseOps as _;
+            use grim_tensor::MemoryOps;
+            let out = rocm0.zeros(&Shape::new(vec![seq, n_exp]), grim_tensor::DType::F32)?;
+            for s in 0..seq {
+                let (row, _h) = rocm0.narrow_rows(
+                    x_dev,
+                    s,
+                    1,
+                    hidden,
+                    &Shape::new(vec![1, hidden]),
+                )?;
+                let r = rocm_linear_f32(rocm0, row.as_ref(), rw_t, 1, n_exp)?;
+                rocm0.copy_bytes_into(out.as_ref(), s * n_exp * 4, r.as_ref(), 0, n_exp * 4)?;
+            }
+            out
+        } else {
+            rocm_linear_f32(rocm0, x_dev, rw_t, seq, n_exp)?
+        };
 
         // TML's original model uses mlp.gate.bias as the router score-correction
         // bias. Default ON for selection; GRIM_INKLING2_ROUTER_BIAS=0 opts out.

@@ -467,3 +467,10 @@ Fix direction (read from the code): the NVFP4 GPU MoE path already serves rows p
 deterministic fixed-order reduce (inkling2_loop.rs:5102-5147) - a working template for bitwise behavior.
 The K-quant grouped path (which the GSQ-RCO Inkling model takes) is where the row-count-dependent
 difference lives. Porting the per-token deterministic structure there is the concrete next change.
+
+MoE path report (`GRIM_MTP_DEBUG`): the Inkling .grim uses the IQ4_NL banked fast path for every layer
+(banked=true iq4nl=true), whose expert reduction is already per-token and deterministic. The remaining
+m-dependence is its INPUT: the router projection ran once at m=seq. Serving the router per row for the
+verify window (2..=8) improved the anchor 1.061e-1 -> 8.449e-2 (argmax_bad 0). Still above the 5e-2
+gate; the remaining gap is in the other batched linears of the layer (e.g. the attention output
+projection at seq rows).
