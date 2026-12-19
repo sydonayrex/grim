@@ -102,6 +102,27 @@ The final diff judge returned AGREE for Lanes A-C and OBJECT for Lane D. Actions
   has no checkpoint and the M=2/accepted==1 shortcut does not apply; `forward_tree` restores the session
   flags before its fail-closed error; the wrapper's `effective_mtp_depth` is clamped to 4.
 
+## Divergent-prompt investigation (post-judge, 2026-12-18)
+
+Prompt recovered from soak reference run 1 (17 tokens). The reference stream diverges at generated
+index 18 / pos 35, where the MTP graph arm emitted 2272 instead of 13.
+
+- The window at base `88851`, pos 34, was a **FULL accept** (2/2 drafts) - no rejection precedes the
+  flip - so the reject-rollback path is not the cause of this HARD divergence.
+- `GRIM_MTP_M1_VERIFY=1` on the same prompt emits the reference token: base at pos 35 = **13**
+  (draft 424 rejected, row0 argmax 1690). The M=1 verify path is exact here.
+- `GRIM_KDA_ROWWISE_OUT_PROJ=1`: row0 still **2272** - the GDN `ssm_out` projection is exonerated.
+- `GRIM_MTP_ROWWISE_BLOCK=1`: row0 still **2272** (row-math probe; its engagement inside the captured
+  graph is not independently confirmed).
+- `GRIM_MTP_DEPTH=1` (batch=2): the stream matches the reference at index 18 (base 13 at pos 35,
+  row0 argmax 1690 rejected). Depth 2 (batch=3) diverges.
+
+Leading suspect: `commit_graph_spec_state` (`decode_graph.rs:6731-6739`) calls the KDA commit kernel
+only for `batch == 2`; for `batch > 2` it relies on the comment's assumption that "all M rows updated
+`S` in-place ... zero D2D copy". Depth 2 runs batch=3, consistent with the release gate's separate M=3
+commit-plane HARD results. Not yet proven: changing depth also changes the M-row attention width, so a
+commit-kernel parity test at M=3 (or an in-place-state probe) is the next discriminator.
+
 ## Deviations, gaps and follow-ups
 
 - A8 deviation: the fix emits penalized token IDs (`set_emitted_token_ids`) instead of rewriting logits
