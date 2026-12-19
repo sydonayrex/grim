@@ -401,7 +401,10 @@ impl CoreTensorOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::ADD, &mut args, n)?;
+        // CM-1: one float4 group per thread, so ceil(n/4) threads suffice; the
+        // kernel guards n and sweeps the n % 4 tail, and is also correct when
+        // launched over n threads (e.g. graph capture).
+        let handle = self.launch_rank1_kernel(KernelId::ADD, &mut args, n.div_ceil(4))?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -435,7 +438,8 @@ impl CoreTensorOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::MUL, &mut args, n)?;
+        // CM-1: one float4 group per thread.
+        let handle = self.launch_rank1_kernel(KernelId::MUL, &mut args, n.div_ceil(4))?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -469,7 +473,8 @@ impl CoreTensorOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::SILU_MUL, &mut args, n)?;
+        // CM-1: one float4 group per thread.
+        let handle = self.launch_rank1_kernel(KernelId::SILU_MUL, &mut args, n.div_ceil(4))?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -1013,7 +1018,8 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::MUL_SCALAR, &mut args, n)?;
+        // CM-1: one float4 group per thread.
+        let handle = self.launch_rank1_kernel(KernelId::MUL_SCALAR, &mut args, n.div_ceil(4))?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -1041,7 +1047,8 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::ADD_SCALAR, &mut args, n)?;
+        // CM-1: one float4 group per thread.
+        let handle = self.launch_rank1_kernel(KernelId::ADD_SCALAR, &mut args, n.div_ceil(4))?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -1074,7 +1081,8 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::SQRT, &mut args, n)?;
+        // CM-1: one float4 group per thread.
+        let handle = self.launch_rank1_kernel(KernelId::SQRT, &mut args, n.div_ceil(4))?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -1098,7 +1106,8 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::RECIP, &mut args, n)?;
+        // CM-1: one float4 group per thread.
+        let handle = self.launch_rank1_kernel(KernelId::RECIP, &mut args, n.div_ceil(4))?;
         Ok((Box::new(out_storage), handle))
     }
 
@@ -1129,7 +1138,8 @@ impl ElementwiseOps for CudaDevice {
             &mut out_ptr as *mut *mut c_void as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
         ];
-        let handle = self.launch_rank1_kernel(KernelId::SUB, &mut args, n)?;
+        // CM-1: one float4 group per thread.
+        let handle = self.launch_rank1_kernel(KernelId::SUB, &mut args, n.div_ceil(4))?;
         Ok((Box::new(out_storage), handle))
     }
 

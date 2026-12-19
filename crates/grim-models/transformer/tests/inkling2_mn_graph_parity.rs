@@ -161,7 +161,7 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -208,10 +208,29 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     let mut sess_r = CausalLm::new_session(&model);
     let _ = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
         .expect("R prefill");
+    // Eager sub-dump of ONLY this anchor call, so the per-op files hold row 0's
+    // values for every (pass, layer) application and can be aligned with the
+    // graph bank app by app.
+    unsafe { std::env::set_var("GRIM_INKLING2_SUB_DUMP", "/tmp/deq_eager") };
     let eager_row0 = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&w1[..1]), &pos_tensor(p1, 1), &[])
         .expect("R row0")
         .to_vec_f32()
         .expect("R row0 logits");
+    unsafe { std::env::remove_var("GRIM_INKLING2_SUB_DUMP") };
+    // Adjacent-position reference on the SAME session: if the anchor is closer
+    // to this than to eager_row0, the window path is off by one position.
+    let eager_row0_next = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&w1[1..2]), &pos_tensor(p1 + 1, 1), &[])
+        .expect("R row0 next")
+        .to_vec_f32()
+        .expect("R row0 next logits");
+    // Same-cursor ring comparison: finish the 4-row chain eagerly, then one
+    // probe step whose ENTRY ring print equals the ring after 4 rows.
+    for t in 2..4 {
+        let _ = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&w1[t..t + 1]), &pos_tensor(p1 + t, 1), &[])
+            .expect("R chain");
+    }
+    let _ = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&[0u32]), &pos_tensor(p1 + 4, 1), &[])
+        .expect("R probe step");
     drop(sess_r);
 
     // --- Graph session: prefill, then capture+replay the same windows ---
@@ -221,9 +240,26 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
 
     sess_a.set_pos(p1);
+    // Prefill applications wrote the bank with a seq=20 stride; clear it so the
+    // rows read below are the 4-row window's own writes.
+    model.inkling2_clear_dbg(0)?;
     let g1 = model
         .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w1, p1 as u32)
         .map_err(|e| format!("graph window 1 (capture): {e}"))?;
+    // The graph-side bank for the same app-by-app comparison as the eager dump.
+    if let Some(bank) = model.inkling2_read_dbg(0) {
+        let mut bytes = Vec::with_capacity(bank.len() * 4);
+        for x in &bank {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        std::fs::write("/tmp/mapbank_main.bin", &bytes)?;
+    }
+    {
+        let got = first_row(&g1, vocab).to_vec_f32()?;
+        let r0 = rel_diff(&got, &eager_row0);
+        let r1 = rel_diff(&got, &eager_row0_next);
+        eprintln!("[anchor-pos] vs p1 rel={r0:.3e}  vs p1+1 rel={r1:.3e}");
+    }
     check_window("w1 row 0 (anchor)", &first_row(&g1, vocab), &eager_row0, vocab)?;
     check_window("w1 (captured batch, last row)", &last_row(&g1, vocab), &eager1_multi, vocab)?;
 
@@ -253,7 +289,7 @@ fn inkling2_mn_graph_m567_matches_eager() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -383,7 +419,7 @@ fn inkling2_mn_graph_capture8_replay76() -> std::result::Result<(), Box<dyn std:
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -574,7 +610,7 @@ fn inkling2_mn_graph_same_width_new_pos() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -634,7 +670,7 @@ fn inkling2_mn_graph_m6_direct_capture() -> std::result::Result<(), Box<dyn std:
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -685,7 +721,7 @@ fn inkling2_mn_graph_decode_equivalence() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     // Multi-row M=n is refused by default (interior rows measured wrong).
     unsafe { std::env::set_var("GRIM_INKLING2_PAD_REPLAY", "1") };
@@ -760,7 +796,7 @@ fn inkling2_mn_graph_seq1_matches_eager() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -814,7 +850,7 @@ fn inkling2_mn_graph_seq2_matches_eager() -> std::result::Result<(), Box<dyn std
     if std::env::var("GRIM_KV_ARENA").is_err() {
         unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
     }
-    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", "512") };
+    unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into())) };
     unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
@@ -909,7 +945,11 @@ fn inkling2_head_real_shape_row0_bitwise() -> std::result::Result<(), Box<dyn st
         ((*s >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
     };
     let row0: Vec<f32> = (0..k).map(|_| rnd(&mut seed)).collect();
-    let rows4: Vec<f32> = (0..4 * k).map(|_| rnd(&mut seed)).collect();
+    // The m=4 batch's FIRST row must be the SAME vector as the m=1 reference,
+    // or the comparison measures two different queries (it did: every element
+    // differed by up to 1.789 purely from different inputs).
+    let mut rows4: Vec<f32> = row0.clone();
+    rows4.extend((0..3 * k).map(|_| rnd(&mut seed)));
     let run = |x: &[f32], m: usize| -> Vec<f32> {
         let a = CoreTensorOps::from_cpu(&dev, x, &Shape::new(vec![m, k]), grim_tensor::DType::F32)
             .expect("act upload");
@@ -925,5 +965,104 @@ fn inkling2_head_real_shape_row0_bitwise() -> std::result::Result<(), Box<dyn st
     let bad = single.iter().zip(&multi[..n]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
     eprintln!("[head-real] m=4 row0 vs m=1: max|d| = {md:.3e}, non-bitwise elems = {bad}/{n}");
     assert!(bad == 0, "real-shape head row0 is NOT bitwise ({bad} elems, max {md})");
+    Ok(())
+}
+
+/// App-level bisect of the batch=4 anchor row: a seq=1 window and a seq=4
+/// window run at the SAME position in separate sessions (each captures its own
+/// graph), then the per-application debug banks are compared row 0 by row 0.
+/// No eager-dump mapping is needed - both banks share the walk order, so app i
+/// is the same layer application in both runs, and the first app whose row 0
+/// differs is where the batched base path departs from the single-row path.
+#[test]
+#[ignore]
+fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
+        || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
+    {
+        eprintln!("[skipped: set GRIM_GPU_TEST=1 GRIM_INKLING2_GRAPH=1]");
+        return Ok(());
+    }
+    unsafe {
+        if std::env::var("GRIM_KV_ARENA").is_err() {
+            std::env::set_var("GRIM_KV_ARENA", "f32");
+        }
+        std::env::set_var(
+            "GRIM_KV_CACHE_LEN",
+            std::env::var("GRIM_PARITY_CTX").unwrap_or_else(|_| "512".into()),
+        );
+        std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1");
+        std::env::set_var("GRIM_INKLING2_PLACEMENT_ORD", "0");
+        std::env::set_var("GRIM_INKLING2_GRAPH_DBG", "1");
+    }
+    let device = Device::Rocm(0);
+    let model = load_model(device.clone())?;
+    let prompt: Vec<u32> = vec![
+        371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
+        151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
+    ];
+    let w1: Vec<u32> = vec![152717, 149917, 371, 151451];
+    let p1 = prompt.len();
+
+    let run_window = |rows: usize| -> std::result::Result<Vec<f32>, String> {
+        let mut s = CausalLm::new_session(&model);
+        CausalLm::forward(
+            &model,
+            &mut *s,
+            &ids_tensor(&prompt),
+            &pos_tensor(0, prompt.len()),
+            &[],
+        )
+        .map_err(|e| format!("prefill: {e}"))?;
+        let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
+        s.set_pos(p1);
+        // The bank persists across runs; clear it so this run's app rows are
+        // not compared against a previous run's stale rows.
+        model
+            .inkling2_clear_dbg(0)
+            .map_err(|e| format!("clear dbg bank: {e}"))?;
+        model
+            .inkling2_run_mn_graph_step(&mut *s, &mut slot, &w1[..rows], p1 as u32)
+            .map_err(|e| format!("graph {rows} rows: {e}"))?;
+        model
+            .inkling2_read_dbg(0)
+            .ok_or_else(|| "no dbg bank (GRIM_INKLING2_GRAPH_DBG)".to_string())
+    };
+
+    // One configuration per PROCESS: graph and short-conv ring state cannot
+    // leak between the compared arms. GRIM_BISECT_ROWS selects the window
+    // width; the second run is a pure replay (the first captures).
+    let rows: usize = std::env::var("GRIM_BISECT_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let out_path = std::env::var("GRIM_BISECT_OUT")
+        .unwrap_or_else(|_| format!("/tmp/ink_bank_{rows}.bin"));
+    // ONE run per process: the warmup forward executes for real from the true
+    // post-prefill ring, so its taps are comparable across batch widths. A
+    // second run would start from a ring already mutated by the first and
+    // makes every stage look different (measured self-diff 2.5e1 earlier).
+    let bank = run_window(rows)?;
+    let mut bytes = Vec::with_capacity(bank.len() * 4);
+    for x in &bank {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(&out_path, &bytes)?;
+    // Per-layer graph taps (row 0 per tapped layer) so the next m-dependent op
+    // can be named by layer instead of by seq-dependent app index.
+    let hidden = model.cfg.hidden_size;
+    let (bp, cs, taps) = model.inkling2_last_taps();
+    let mut tbytes = Vec::new();
+    for t in &taps {
+        for x in t.iter().take(hidden) {
+            tbytes.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    std::fs::write(format!("/tmp/taps_{rows}.bin"), &tbytes)?;
+    eprintln!(
+        "[app-bisect] rows={rows} taps={} base_pos={bp} ctx_seq={cs} wrote {} f32 to {out_path}",
+        taps.len(),
+        bank.len()
+    );
     Ok(())
 }
