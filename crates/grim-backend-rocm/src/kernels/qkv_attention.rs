@@ -7716,9 +7716,6 @@ extern "C" __global__ void grim_kv_gather_k8v4(
 // strided lane*2 accesses across all 8 bank groups. Pure permutation: every
 // lane still reads its own 8 elements in the same order -> bit-exact sums.
 __device__ __forceinline__ int qsa_lds_swz4(int u) { return u ^ ((u >> 3) & 7); }
-__device__ __forceinline__ int qsa_lds_swz(int d) {
-    return 4 * qsa_lds_swz4(d >> 2) + (d & 3);
-}
 
 // QSA batched per-row gather-and-attend for PREFILL: one CTA per
 // (query row, KV head). The CTA gathers its row's selected cells into LDS in
@@ -7769,20 +7766,27 @@ extern "C" __global__ void grim_qsa_prefill_gather_attend(
     for (int t0 = 0; t0 < n; t0 += TT) {
         __syncthreads();
         const int tv = (t0 + TT <= n) ? TT : (n - t0);
-        for (int idx = threadIdx.x; idx < TT * HD; idx += blockDim.x) {
-            const int t = idx / HD;
-            const int d = idx - t * HD;
-            float kv = 0.0f;
-            float vv = 0.0f;
-            if (t < tv) {
-                const int cell = my_sel[t0 + t];
-                if (cell >= 0) {
-                    kv = k_src[(long long)cell * kv_stride + kvh * HD + d];
-                    vv = v_src[(long long)cell * kv_stride + kvh * HD + d];
-                }
+        // Gather only the tv live rows (not all TT) as float4, with this
+        // tile's ids hoisted into two registers: 256 threads x float4 cover
+        // TT*HD/4 in 2 passes, thread tid always taking rows tid>>6 and
+        // (tid>>6)+4 at float4 column tid&63.
+        const int r0 = threadIdx.x >> 6;
+        const int cid0 = (r0 < tv) ? my_sel[t0 + r0] : -1;
+        const int cid1 = (r0 + 4 < tv) ? my_sel[t0 + r0 + 4] : -1;
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int t = r0 + it * 4;
+            if (t >= tv) break;
+            const int cell = (it == 0) ? cid0 : cid1;
+            const int d4 = threadIdx.x & 63;
+            float4 kv4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 vv4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (cell >= 0) {
+                kv4 = *reinterpret_cast<const float4*>(k_src + (long long)cell * kv_stride + kvh * HD + 4 * d4);
+                vv4 = *reinterpret_cast<const float4*>(v_src + (long long)cell * kv_stride + kvh * HD + 4 * d4);
             }
-            sK[t][qsa_lds_swz(d)] = kv;
-            sV[t][qsa_lds_swz(d)] = vv;
+            *reinterpret_cast<float4*>(&sK[t][4 * qsa_lds_swz4(d4)]) = kv4;
+            *reinterpret_cast<float4*>(&sV[t][4 * qsa_lds_swz4(d4)]) = vv4;
         }
         __syncthreads();
         if (!active) continue;
