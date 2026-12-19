@@ -117,11 +117,15 @@ index 18 / pos 35, where the MTP graph arm emitted 2272 instead of 13.
 - `GRIM_MTP_DEPTH=1` (batch=2): the stream matches the reference at index 18 (base 13 at pos 35,
   row0 argmax 1690 rejected). Depth 2 (batch=3) diverges.
 
-Leading suspect: `commit_graph_spec_state` (`decode_graph.rs:6731-6739`) calls the KDA commit kernel
-only for `batch == 2`; for `batch > 2` it relies on the comment's assumption that "all M rows updated
-`S` in-place ... zero D2D copy". Depth 2 runs batch=3, consistent with the release gate's separate M=3
-commit-plane HARD results. Not yet proven: changing depth also changes the M-row attention width, so a
-commit-kernel parity test at M=3 (or an in-place-state probe) is the next discriminator.
+Leading suspect was `commit_graph_spec_state` (`decode_graph.rs:6731-6739`), which calls the KDA
+commit kernel only for `batch == 2`. **Exonerated 2026-12-18 by code proof plus a forced-reject soak:**
+the `S_spec` detour exists only for `t == 1 && batch == 2` (`device_recurrent.rs:2405-2411`), so for
+batch > 2 every verify row writes `S` in place and the last row leaves the final state; running the
+commit kernel there would copy the batch-2 checkpoint over the live state (a regression, not a fix).
+Empirically, `GRIM_MTP_FORCE_REJECT=1` (accepted=0 every window) is **25/25 clean**, so reject recovery
+is state-neutral, and the graph-arm rerun reproduces the same 6/25 HARD. The remaining divergence needs
+accepted draft rows: the M-row ulp drift (strict row gate: max 7.5e-9 per row) compounding through the
+recurrent state. The fix target is bitwise row invariance (Lane D arms), not the commit path.
 
 ## Clippy baseline (post-judge)
 
