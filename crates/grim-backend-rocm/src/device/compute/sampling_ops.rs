@@ -7,6 +7,19 @@ use grim_tensor::{BackendStorage, ElementwiseOps, SamplingOps};
 use crate::as_rocm;
 use crate::device::roc_device::RocmDevice;
 
+/// Entry point for the batched argmax sampler. `GRIM_SAMPLER_ARGMAX=scalar|v4`
+/// picks an arm; unset runs the default. Read per launch (like
+/// `GRIM_RMS_NORM_DECODE`) rather than `OnceLock`-latched so a single process
+/// can exercise both arms for parity checking.
+fn sampler_argmax_entry() -> &'static str {
+    const DEFAULT_ARM: &str = "grim_sample_logits_argmax_v4";
+    match std::env::var("GRIM_SAMPLER_ARGMAX").ok().as_deref() {
+        Some("scalar") => "grim_sample_logits_argmax",
+        Some("v4") => "grim_sample_logits_argmax_v4",
+        _ => DEFAULT_ARM,
+    }
+}
+
 fn log_device_sampler_fallback(reason: &str) {
     use std::sync::OnceLock;
     static LOGGED: OnceLock<bool> = OnceLock::new();
@@ -288,7 +301,7 @@ impl RocmDevice {
         let mut vs = vocab_size as i32;
 
         self.launch_compute_kernel(
-            "grim_sample_logits_argmax",
+            sampler_argmax_entry(),
             grid_dim,
             block_dim,
             &mut [
