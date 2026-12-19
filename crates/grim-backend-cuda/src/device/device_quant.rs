@@ -761,8 +761,8 @@ impl CudaDevice {
         // NVFP4 scales; the Nutcracker kernel's E8M0/selector decode would
         // misread them, so the NVFP4 kernel is the correct decode here.
         let handle = self.launch_nvfp4_gemm(a_ptr, tmp_ptr, out_ptr, m, n, k)?;
-        // `tmp` is freed at scope end; cudaFree synchronizes with the kernel
-        // queued on the null stream, so the launch has completed by then.
+        // `tmp` returns to the device pool at scope end; reuse is
+        // stream-ordered after the kernel queued on the null stream.
         Ok(handle)
     }
 

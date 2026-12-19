@@ -1807,8 +1807,8 @@ impl FusionOps for CudaDevice {
         let total = m * (num_q_heads + 2 * num_kv_heads);
         let handle = self.launch_rank1_kernel(KernelId::QK_NORM_ROPE, &mut rope_args, total)?;
 
-        // `scratch` (if any) returns to the driver at scope exit; cudaFree
-        // synchronizes, so the async kernels above have completed by then.
+        // `scratch` (if any) returns to the device pool at scope exit; the
+        // block is only reused by later stream-ordered work.
         drop(scratch);
         Ok(handle)
     }
