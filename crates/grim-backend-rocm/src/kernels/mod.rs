@@ -47,6 +47,8 @@ pub mod grey_raven_gemm;
 /// IceRaven: persistent, pair-count-adaptive corvid MoE dispatch (forks the
 /// WhiteRaven MoE math onto a persistent grid).
 pub mod ice_raven;
+/// GreyRook: IQ3_XXS weights decoded to E4M3 for the FP8 WMMA (W=iq3xxs, A=fp8).
+pub mod grey_rook;
 pub mod iq_dequant;
 pub mod iq_gemm;
 pub mod jit_cache;

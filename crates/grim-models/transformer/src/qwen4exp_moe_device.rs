@@ -614,6 +614,16 @@ pub struct Qwen38FusedKqBank {
     /// Lazy ForestRaven int8-per-row expert stacks (`GRIM_MOE_FORESTRAVEN_QWEN4=1`).
     forest_raven: std::sync::Mutex<Option<Qwen38ForestRavenStacks>>,
     forest_raven_build_failed: std::sync::atomic::AtomicBool,
+    /// The same handles for the GreyRook arm. Empty unless
+    /// `GRIM_MOE_GREYROOK_QWEN4=1` at build time.
+    grey_rook_sources: Vec<(
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+    )>,
+    /// Lazy GreyRook IQ3_XXS/IQ3_S expert stacks (`GRIM_MOE_GREYROOK_QWEN4=1`).
+    grey_rook: std::sync::Mutex<Option<Qwen38GreyRookStacks>>,
+    grey_rook_build_failed: std::sync::atomic::AtomicBool,
 }
 
 impl Qwen38FusedKqBank {
@@ -709,6 +719,19 @@ impl Qwen38FusedKqBank {
         } else {
             Vec::new()
         };
+        let grey_rook_sources = if qwen4_grey_rook_enabled() {
+            (0..n)
+                .map(|i| {
+                    (
+                        bank.gate[i].weight.clone(),
+                        bank.up[i].weight.clone(),
+                        bank.down[i].weight.clone(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             gate_ptrs: upload_u32(&g_u32)?,
             up_ptrs: upload_u32(&u_u32)?,
@@ -727,6 +750,9 @@ impl Qwen38FusedKqBank {
             whiteraven_build_failed: std::sync::atomic::AtomicBool::new(false),
             forest_raven: std::sync::Mutex::new(None),
             forest_raven_build_failed: std::sync::atomic::AtomicBool::new(false),
+            grey_rook_sources,
+            grey_rook: std::sync::Mutex::new(None),
+            grey_rook_build_failed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -772,6 +798,17 @@ pub fn qwen4_whitecrow_committed_bytes() -> u64 {
 pub fn qwen4_whitecrow_enabled() -> bool {
     matches!(
         std::env::var("GRIM_MOE_WHITECROW_QWEN4").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
+/// `GRIM_MOE_GREYROOK_QWEN4=1` selects the GreyRook arm (IQ3_XXS / IQ3_S
+/// weights decoded to E4M3 for the FP8 WMMA) for the Qwen4 fused dispatch
+/// (default off). Its per-expert stacks are the checkpoint's own IQ bytes, so
+/// no requant is needed - unlike the WhiteCrow arm.
+pub fn qwen4_grey_rook_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MOE_GREYROOK_QWEN4").as_deref(),
         Ok("1" | "true" | "on")
     )
 }
@@ -1013,6 +1050,270 @@ fn try_qwen4_whitecrow(
         routed_scaling_factor,
         wc.gate_stride,
         wc.down_stride,
+    )?;
+    Ok(true)
+}
+
+// ─── GreyRook arm (GRIM_MOE_GREYROOK_QWEN4=1) ────────────────────────────────
+//
+// `grim_ice_raven_moe_dispatch` over the checkpoint's own IQ3_XXS / IQ3_S
+// expert banks: the weights keep their 3.06 / 3.44 bpw size (no requant and no
+// 8-bit resident copy) and the kernel decodes them to E4M3 for the FP8 WMMA.
+// It writes UNWEIGHTED per-pair rows into `part`, exactly like the WhiteRaven /
+// ForestRaven arms, so the caller's fixed-order reduce finishes it.
+// Stacks are PER LAYER and built lazily on the first dispatch;
+// `GRIM_MOE_GREYROOK_BUDGET_MB` caps them process-wide (default 0 = off) and
+// `GRIM_MOE_GREYROOK_RESERVE_MB` (default 1024) must stay free on the device.
+
+/// Stacked IQ3_XXS / IQ3_S expert blobs for one Qwen4 MoE layer. Expert `e` at
+/// `e * stride`; each segment is the checkpoint's packed IQ bytes verbatim.
+pub struct Qwen38GreyRookStacks {
+    pub gate: Box<dyn grim_tensor::BackendStorage>,
+    pub up: Box<dyn grim_tensor::BackendStorage>,
+    pub down: Box<dyn grim_tensor::BackendStorage>,
+    pub gate_stride: u64,
+    pub down_stride: u64,
+    pub fmt: u32,
+}
+
+/// VRAM committed by the Qwen4 GreyRook stacks, charged against
+/// `GRIM_MOE_GREYROOK_BUDGET_MB`.
+static GR_QWEN4_COMMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// VRAM committed so far by the Qwen4 GreyRook stacks (diagnostic/test
+/// observable: it only grows when the arm actually built a layer's stacks).
+pub fn qwen4_grey_rook_committed_bytes() -> u64 {
+    GR_QWEN4_COMMITTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn qwen4_grey_rook_budget_bytes() -> u64 {
+    std::env::var("GRIM_MOE_GREYROOK_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|m| m.saturating_mul(1024 * 1024))
+        .unwrap_or(0)
+}
+
+fn qwen4_grey_rook_reserve_bytes() -> u64 {
+    std::env::var("GRIM_MOE_GREYROOK_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1024)
+        .saturating_mul(1024 * 1024)
+}
+
+fn trace_grey_rook_once(msg: &str) {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!("[qwen4-greyrook] {msg}");
+    }
+}
+
+/// GreyRook format id of one expert weight, when the kernel serves it.
+fn grey_rook_weight_format(w: &grim_tensor::Tensor) -> Option<u32> {
+    match &w.dtype().storage {
+        grim_tensor::dtype::Storage::KQuant(s) => {
+            grim_backend_rocm::kernels::grey_rook::grey_rook_format(*s)
+        }
+        _ => None,
+    }
+}
+
+/// One expert-strided blob from all experts of one projection: the packed IQ
+/// bytes verbatim (GreyRook decodes in-kernel, so nothing is requantized).
+fn grey_rook_stack(
+    rocm: &grim_backend_rocm::RocmDevice,
+    sources: &[grim_tensor::Tensor],
+) -> Result<(Box<dyn grim_tensor::BackendStorage>, u64)> {
+    use grim_tensor::MemoryOps;
+    let mut blob: Vec<u8> = Vec::new();
+    for w in sources {
+        let rs = w
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend("qwen4 greyrook: weight not RocmStorage".into())
+            })?;
+        blob.extend_from_slice(&rs.copy_to_host()?);
+    }
+    let stride = (blob.len() / sources.len().max(1)) as u64;
+    let shape = Shape::new(vec![blob.len()]);
+    let st = rocm.from_cpu_bytes(
+        &blob,
+        &shape,
+        grim_tensor::DType {
+            arith: grim_tensor::ArithType::U8,
+            storage: grim_tensor::dtype::Storage::Native,
+        },
+    )?;
+    Ok((st, stride))
+}
+
+/// Build one layer's GreyRook stacks under the budget and free-VRAM checks.
+/// `Ok(None)` = refused (traced); the caller stays on the grouped path.
+fn build_qwen4_grey_rook_stacks(
+    sources: &[(
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+        grim_tensor::Tensor,
+    )],
+    ordinal: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<Qwen38GreyRookStacks>> {
+    use std::sync::atomic::Ordering;
+    let n = sources.len();
+    if n == 0 || hidden % 256 != 0 || inter % 256 != 0 || hidden == 0 || inter == 0 {
+        trace_grey_rook_once("stacks refused: degenerate geometry");
+        return Ok(None);
+    }
+    // The kernel takes one format id, so all three projections must agree.
+    let fmt = match grey_rook_weight_format(&sources[0].0) {
+        Some(f) => f,
+        None => {
+            trace_grey_rook_once("stacks refused: gate weight is not IQ3_XXS/IQ3_S");
+            return Ok(None);
+        }
+    };
+    if grey_rook_weight_format(&sources[0].1) != Some(fmt)
+        || grey_rook_weight_format(&sources[0].2) != Some(fmt)
+    {
+        trace_grey_rook_once("stacks refused: gate/up/down formats differ");
+        return Ok(None);
+    }
+    let bb: u64 = if fmt == 1 { 110 } else { 98 };
+    let per_expert = (inter as u64 * (hidden as u64 / 256) * bb) * 2
+        + (hidden as u64 * (inter as u64 / 256) * bb);
+    let per_layer = per_expert * n as u64;
+    let budget = qwen4_grey_rook_budget_bytes();
+    let committed = GR_QWEN4_COMMITTED.load(Ordering::Relaxed);
+    if budget == 0 || committed.saturating_add(per_layer) > budget {
+        trace_grey_rook_once(&format!(
+            "stacks refused: layer needs {:.1} MiB, committed {:.1} / budget {:.1} MiB \
+             (GRIM_MOE_GREYROOK_BUDGET_MB) - remaining layers keep the grouped path",
+            per_layer as f64 / 1048576.0,
+            committed as f64 / 1048576.0,
+            budget as f64 / 1048576.0,
+        ));
+        return Ok(None);
+    }
+    let (free, _total) = grim_backend_rocm::vram_info(ordinal);
+    let reserve = qwen4_grey_rook_reserve_bytes();
+    if free < per_layer + reserve {
+        trace_grey_rook_once(&format!(
+            "stacks refused: rocm:{ordinal} free {:.1} MiB < layer {:.1} + reserve {:.1} MiB",
+            free as f64 / 1048576.0,
+            per_layer as f64 / 1048576.0,
+            reserve as f64 / 1048576.0,
+        ));
+        return Ok(None);
+    }
+    let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+    let gate_src: Vec<_> = sources.iter().map(|t| t.0.clone()).collect();
+    let up_src: Vec<_> = sources.iter().map(|t| t.1.clone()).collect();
+    let down_src: Vec<_> = sources.iter().map(|t| t.2.clone()).collect();
+    let (gate, gate_stride) = grey_rook_stack(&rocm, &gate_src)?;
+    let (up, up_stride) = grey_rook_stack(&rocm, &up_src)?;
+    if up_stride != gate_stride {
+        return Err(grim_core::error::Error::Backend(
+            "qwen4 greyrook: gate/up stride mismatch".into(),
+        ));
+    }
+    let (down, down_stride) = grey_rook_stack(&rocm, &down_src)?;
+    GR_QWEN4_COMMITTED.fetch_add(per_layer, Ordering::Relaxed);
+    eprintln!(
+        "[qwen4-greyrook] rocm:{ordinal} stacks: {n} experts, gate/up {:.1} MiB, down {:.1} MiB \
+         (committed {:.1} / budget {:.1} MiB)",
+        (gate_stride * n as u64) as f64 / 1048576.0,
+        (down_stride * n as u64) as f64 / 1048576.0,
+        (committed + per_layer) as f64 / 1048576.0,
+        budget as f64 / 1048576.0,
+    );
+    Ok(Some(Qwen38GreyRookStacks {
+        gate,
+        up,
+        down,
+        gate_stride,
+        down_stride,
+        fmt,
+    }))
+}
+
+/// Dispatch one routed batch through GreyRook when the arm is on and this
+/// layer's stacks fit. Returns `false` (caller continues with the grouped
+/// path) when the arm is off, refused, or capturing.
+#[allow(clippy::too_many_arguments)]
+fn try_qwen4_grey_rook(
+    dev: &grim_backend_rocm::RocmDevice,
+    fused: &Qwen38FusedKqBank,
+    x_r: &grim_backend_rocm::RocmStorage,
+    tok_r: &grim_backend_rocm::RocmStorage,
+    exp_r: &grim_backend_rocm::RocmStorage,
+    w_r: &grim_backend_rocm::RocmStorage,
+    num_pairs: usize,
+    out_r: &grim_backend_rocm::RocmStorage,
+) -> Result<bool> {
+    use std::sync::atomic::Ordering;
+    if num_pairs == 0 || !qwen4_grey_rook_enabled() {
+        return Ok(false);
+    }
+    // The lazy build does host work (D2H of the bank) - never inside a
+    // capture bracket. Once built the kernel itself is capture-safe.
+    let mut guard = fused.grey_rook.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        if dev.is_capturing() {
+            return Ok(false);
+        }
+        match build_qwen4_grey_rook_stacks(
+            &fused.grey_rook_sources,
+            fused.ordinal,
+            fused.hidden,
+            fused.inter,
+        ) {
+            Ok(Some(g)) => *guard = Some(g),
+            Ok(None) => {}
+            Err(e) => {
+                if !fused.grey_rook_build_failed.swap(true, Ordering::Relaxed) {
+                    eprintln!("[qwen4-greyrook] stacks unavailable, grouped path stays: {e}");
+                }
+            }
+        }
+    }
+    let gr = match guard.as_ref() {
+        Some(gr) => gr,
+        None => return Ok(false),
+    };
+    let gate_r = gr
+        .gate
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("greyrook gate blob not RocmStorage".into()))?;
+    let up_r = gr
+        .up
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("greyrook up blob not RocmStorage".into()))?;
+    let down_r = gr
+        .down
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| grim_core::error::Error::Backend("greyrook down blob not RocmStorage".into()))?;
+    dev.launch_grey_rook_moe_dispatch(
+        x_r,
+        gate_r,
+        up_r,
+        down_r,
+        tok_r,
+        exp_r,
+        w_r,
+        num_pairs,
+        out_r,
+        fused.hidden,
+        fused.inter,
+        gr.gate_stride,
+        gr.down_stride,
+        gr.fmt,
     )?;
     Ok(true)
 }
@@ -1703,6 +2004,15 @@ pub fn route_and_dispatch_fused_kq_native(
         w_rocm,
         k,
         part_r,
+    )? || try_qwen4_grey_rook(
+        &dev,
+        fused,
+        x_rocm,
+        tok_rocm,
+        exp_rocm,
+        w_rocm,
+        k,
+        part_r,
     )?;
     if !corvid_ran {
         dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
@@ -1849,6 +2159,15 @@ pub fn route_and_dispatch_fused_kq_multi_row(
             total_slots,
             &sc.part_r,
         )? || try_qwen4_forest_raven(
+            &dev,
+            fused,
+            x_r,
+            &sc.all_tok,
+            &sc.all_exp,
+            &sc.all_w,
+            total_slots,
+            &sc.part_r,
+        )? || try_qwen4_grey_rook(
             &dev,
             fused,
             x_r,
