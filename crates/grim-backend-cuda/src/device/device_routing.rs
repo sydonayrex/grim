@@ -97,14 +97,13 @@ impl CudaDevice {
         let mut hidden_i = hidden as i32;
         let mut inter_i = inter as i32;
         // The registered Charon kernel takes the flattened routed-pair count
-        // (`num_pairs`), not the expert or batch counts: it derives everything
-        // per pair from router_tokens/router_experts. `num_experts` and `batch`
-        // stay in this method's signature for cross-backend API parity but are
-        // not kernel arguments.
-        let _ = (num_experts, batch);
+        // (`num_pairs`) plus the token and expert counts it validates the
+        // router ids against.
+        let mut batch_i = batch as i32;
+        let mut num_experts_i = num_experts as i32;
         let mut num_pairs_i = tok_s.shape.elem_count() as i32;
         let mut rsf = routed_scaling_factor;
-        let mut args: [*mut c_void; 12] = [
+        let mut args: [*mut c_void; 14] = [
             &mut x_ptr as *mut u64 as *mut c_void,
             &mut gw_ptr as *mut u64 as *mut c_void,
             &mut uw_ptr as *mut u64 as *mut c_void,
@@ -116,6 +115,8 @@ impl CudaDevice {
             &mut hidden_i as *mut i32 as *mut c_void,
             &mut inter_i as *mut i32 as *mut c_void,
             &mut num_pairs_i as *mut i32 as *mut c_void,
+            &mut batch_i as *mut i32 as *mut c_void,
+            &mut num_experts_i as *mut i32 as *mut c_void,
             &mut rsf as *mut f32 as *mut c_void,
         ];
 
