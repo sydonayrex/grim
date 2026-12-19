@@ -1015,6 +1015,28 @@ fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::E
     }
     let _ = run_window(4)?;
     let bank4 = run_window(4)?;
+    // Layer-0 sub-stage taps (inkling2_loop.rs: the bank's last four slots:
+    // attnconv, moe_out, attnraw, mlpin). They are packed at
+    // (total_slots + k) * seq rows, so the same logical row is at
+    // (total + k) * seq in a seq-row replay.
+    let total = model.total_slots();
+    for (k, name) in ["attnconv", "moe_out", "attnraw", "mlpin"]
+        .iter()
+        .enumerate()
+    {
+        let o1 = (total + k) * hidden;
+        let o4 = (total + k) * 4 * hidden;
+        if o4 + hidden > bank4.len() || o1 + hidden > bank1b.len() {
+            eprintln!("[app-bisect] layer0 stage {name}: out of bank range");
+            continue;
+        }
+        let d = bank1b[o1..o1 + hidden]
+            .iter()
+            .zip(&bank4[o4..o4 + hidden])
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        eprintln!("[app-bisect] layer0 stage {name}: max_abs={d:.3e}");
+    }
     let apps = bank1b.len().min(bank4.len()) / (cap * hidden);
     for a in 0..apps {
         let off = a * cap * hidden;
