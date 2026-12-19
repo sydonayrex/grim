@@ -175,3 +175,14 @@ Final state:
   ledger.
 - The speed criteria need a cheaper verify; the 2-row window profile puts
   attention at 86% of the window forward, so any redesign starts there.
+
+## Addendum 2026-12-18: hardening pass executed
+
+A follow-up hardening/speed pass ran the owner-approved plan
+`plans/PLAN-mtp-hardening-speed.md`. Measured record:
+`docs/mtp_hardening_execution_2026-12-18.md`. In short: the workspace compiles and
+the CLI test target links; `grim-speculative` and `grim-models-transformer` unit
+suites are green; the strict row gate is still RED (G0 reproduced, G1/G2 arms
+refuted); the M=2 graph default soak is HARD-divergent (3/10 runs = one unique
+prompt) while the plane arm is near-tie only. No default was flipped. `GRIM_MTP`
+stays `off`; the graph/plane default decision is the owner's.
