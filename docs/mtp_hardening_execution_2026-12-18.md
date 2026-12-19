@@ -494,3 +494,8 @@ Layer-2 sub-stage bisect (GRIM_INKLING2_DBG_LAYER=2, two isolated processes): AL
 divergent, max_abs 10.3' was itself a loop-pass overwrite artifact. Layers 0-2 are exact WITHIN a
 window; the remaining 8.449e-2 anchor error accumulates across windows (state), not inside one layer
 application.
+
+Cross-window state check post-KDA-fix (GRIM_STATE_PROBE on the graph arm vs the forced-reject oracle):
+ZERO mismatched cursors at 18..38 for both conv and KDA. The state is correct; the remaining
+8.449e-2 anchor residual is purely IN-WINDOW numeric ulp from the remaining batched GEMMs (the router
+was one, already fixed). The strict L2 gate stays red while argmax matches.
