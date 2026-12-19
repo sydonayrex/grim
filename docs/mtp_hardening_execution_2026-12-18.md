@@ -390,3 +390,19 @@ The plane arm is slower than MTP off in this sample. The default decision remain
   plane arm clean of HARD; documented fallback = graph OFF + plane ON.
 - `GRIM_MTP_SEED_DEFER`, nextn graph and M-row arms stay opt-in (defaults 0) pending multi-median runs.
 - Qwen4 draft-slot KV rollback gap: see `docs/mtp_qwen4_support_matrix.md`.
+
+## Inkling parity map (recipe: placement 0, 128 MB scratch, ctx 128, pad replay)
+
+Full ignored suite: **4 passed / 9 failed**.
+
+- PASS: `inkling2_mn_graph_seq1_matches_eager`, `inkling2_anchor_app_bisect`,
+  `inkling2_eager_block8_dump`, `inkling2_eager_row0_reference_dump`.
+- FAIL: `inkling2_head_real_shape_row0_bitwise`, `inkling2_eager_multi_row_matches_chain`,
+  `inkling2_mn_graph_capture8_replay76`, `inkling2_mn_graph_decode_equivalence`,
+  `inkling2_mn_graph_m567_matches_eager`, `inkling2_mn_graph_m6_direct_capture`,
+  `inkling2_mn_graph_matches_eager_verify`, `inkling2_mn_graph_same_width_new_pos`,
+  `inkling2_mn_graph_seq2_matches_eager`.
+
+Single-row capture is exact; multi-row non-invariance is systemic across the model (even the real-shape LM
+head row fails), consistent with the in-code attribution to m-dependent GEMM arms. Closing it requires
+bitwise row equality across those arms - a kernel project, not a single fix.
