@@ -111,7 +111,9 @@ __global__ void grim_sample_logits_argmax(
     __shared__ float s_max_val[256];
     __shared__ int s_max_idx[256];
 
-    float local_max = -1e30f;
+    // -INFINITY (not -1e30) so a finite row below -1e30 still selects its max;
+    // index 0 is the contract's answer for an all -inf / all-NaN row.
+    float local_max = -INFINITY;
     int local_idx = 0;
 
     for (int v = tid; v < vocab_size; v += blockDim.x) {
@@ -128,7 +130,11 @@ __global__ void grim_sample_logits_argmax(
 
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
         if (tid < stride) {
-            if (s_max_val[tid + stride] > s_max_val[tid]) {
+            // Strict > keeps the lower tid on a tie, and tid != index order, so
+            // ties must also compare the indices (contract: lowest index wins).
+            if (s_max_val[tid + stride] > s_max_val[tid]
+                || (s_max_val[tid + stride] == s_max_val[tid]
+                    && s_max_idx[tid + stride] < s_max_idx[tid])) {
                 s_max_val[tid] = s_max_val[tid + stride];
                 s_max_idx[tid] = s_max_idx[tid + stride];
             }
