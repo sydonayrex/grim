@@ -7708,6 +7708,18 @@ extern "C" __global__ void grim_kv_gather_k8v4(
     v_dst[(long long)row * dst_stride + rem] = dv * (float)nib + mv;
 }
 
+// QSA LDS XOR swizzle for a 256-float row: element d lives at
+// 4 * (u ^ ((u >> 3) & 7)) + (d & 3) with u = d >> 2. The naive layout collides
+// 8-way on the bank of lane*8+e (8*lane mod 32 spans only 4 values); XOR-ing
+// the float4-group index into the low bits of u keeps every float4 group
+// intact (16 B aligned, so LDS.128 stays legal) while spreading a warp's
+// strided lane*2 accesses across all 8 bank groups. Pure permutation: every
+// lane still reads its own 8 elements in the same order -> bit-exact sums.
+__device__ __forceinline__ int qsa_lds_swz4(int u) { return u ^ ((u >> 3) & 7); }
+__device__ __forceinline__ int qsa_lds_swz(int d) {
+    return 4 * qsa_lds_swz4(d >> 2) + (d & 3);
+}
+
 // QSA batched per-row gather-and-attend for PREFILL: one CTA per
 // (query row, KV head). The CTA gathers its row's selected cells into LDS in
 // tiles and runs an online-softmax GQA attention over them, so no
@@ -7743,8 +7755,8 @@ extern "C" __global__ void grim_qsa_prefill_gather_attend(
         qv[e] = active ? q[(long long)row * q_stride + (long long)h * HD + lane * 8 + e] : 0.0f;
     }
 
-    __shared__ float sK[TT][HD];
-    __shared__ float sV[TT][HD];
+    __shared__ __attribute__((aligned(16))) float sK[TT][HD];
+    __shared__ __attribute__((aligned(16))) float sV[TT][HD];
 
     float acc[8];
     #pragma unroll
@@ -7769,15 +7781,21 @@ extern "C" __global__ void grim_qsa_prefill_gather_attend(
                     vv = v_src[(long long)cell * kv_stride + kvh * HD + d];
                 }
             }
-            sK[t][d] = kv;
-            sV[t][d] = vv;
+            sK[t][qsa_lds_swz(d)] = kv;
+            sV[t][qsa_lds_swz(d)] = vv;
         }
         __syncthreads();
         if (!active) continue;
         for (int t = 0; t < tv; ++t) {
             float dot = 0.0f;
             #pragma unroll
-            for (int e = 0; e < 8; ++e) dot += qv[e] * sK[t][lane * 8 + e];
+            for (int g = 0; g < 2; ++g) {
+                const float4 k4 = *reinterpret_cast<const float4*>(&sK[t][4 * qsa_lds_swz4(2 * lane + g)]);
+                dot = __fmaf_rn(qv[4 * g + 0], k4.x, dot);
+                dot = __fmaf_rn(qv[4 * g + 1], k4.y, dot);
+                dot = __fmaf_rn(qv[4 * g + 2], k4.z, dot);
+                dot = __fmaf_rn(qv[4 * g + 3], k4.w, dot);
+            }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off);
             dot *= inv_sqrt_d;
@@ -7787,7 +7805,13 @@ extern "C" __global__ void grim_qsa_prefill_gather_attend(
             l = l * alpha + p;
             m = m_new;
             #pragma unroll
-            for (int e = 0; e < 8; ++e) acc[e] = acc[e] * alpha + p * sV[t][lane * 8 + e];
+            for (int g = 0; g < 2; ++g) {
+                const float4 v4 = *reinterpret_cast<const float4*>(&sV[t][4 * qsa_lds_swz4(2 * lane + g)]);
+                acc[4 * g + 0] = __fmaf_rn(acc[4 * g + 0], alpha, p * v4.x);
+                acc[4 * g + 1] = __fmaf_rn(acc[4 * g + 1], alpha, p * v4.y);
+                acc[4 * g + 2] = __fmaf_rn(acc[4 * g + 2], alpha, p * v4.z);
+                acc[4 * g + 3] = __fmaf_rn(acc[4 * g + 3], alpha, p * v4.w);
+            }
         }
     }
     if (!active) return;
