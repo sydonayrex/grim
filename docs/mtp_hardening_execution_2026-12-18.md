@@ -642,3 +642,8 @@ PRE-GATE pooled MLP input tap (bank slot 10 + eager `mlppool` file): graph-vs-ea
 So the pooling is EXACT in-model and the 3.8e-6 mlpin ulp is entirely the message gate - but making the
 gate per-row did NOT move the anchor. Conclusion: the earliest ulp is not the anchor-driving one; the
 6.117e-2 residual has no single attributed source.
+
+PASS-COUNT DISCRIMINATOR (GRIM_INKLING2_LOOP_PASSES): at 1 loop pass the anchor row is BITWISE EXACT
+(rel 0.000e0); at 3 passes it is 6.117e-2. The anchor error is introduced entirely by the loop
+REPETITION, matching the pass-scoped taps (first divergence in pass 2). The last row behaves
+oppositely (3.13e-1 at one pass) - a separate effect. Target: pass-2 carried state.

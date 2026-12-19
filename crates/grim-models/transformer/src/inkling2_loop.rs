@@ -216,6 +216,17 @@ impl Inkling2LoopConfig {
                 .unwrap_or(cfg.loop_gate_rank);
         }
 
+        // Diagnostic override: both the graph and the eager path load the same
+        // config, so running one loop pass separates an intrinsic one-pass
+        // error from state carried by the pass repetition.
+        if let Ok(v) = std::env::var("GRIM_INKLING2_LOOP_PASSES") {
+            if let Ok(n) = v.parse::<usize>() {
+                if n >= 1 {
+                    cfg.loop_num_passes = n;
+                }
+            }
+        }
+
         // layer_types: "hybrid" = full attention, "hybrid_sliding" = sliding.
         if let Some(types) = text.get("layer_types").and_then(|v| v.as_array()) {
             cfg.layer_is_full = types.iter().map(|t| t.as_str() == Some("hybrid")).collect();
