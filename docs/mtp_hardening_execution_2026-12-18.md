@@ -439,3 +439,9 @@ Kernel-level classification: `inkling2_attn_kernel_parity` (6/6) and `inkling2_d
 PASS. The Inkling M-row attention kernel math is bitwise for the tested cases, so the anchor divergence
 is UPSTREAM of the kernel - in the query/KV content or the recurrent state entering it - not in the
 attention row reduction.
+
+Key clue: the anchor rel L2 is IDENTICAL at seq=2 and seq=4 (1.061e-1). An error independent of the row
+count is not explained by row-count-dependent GEMM arms - it points at something fixed in the window
+path: an off-by-one in the position/KV scalar, or a state difference between the graph and eager
+sessions after prefill. Next probe: compare the anchor against eager at the same position with the
+window replaced by a single row (seq=1 already exact), and dump the q row entering attention.
