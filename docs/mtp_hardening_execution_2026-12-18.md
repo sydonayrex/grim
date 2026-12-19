@@ -139,6 +139,53 @@ Caveat: `--lib` only - the baseline's test targets do not compile (the pre-exist
 `af178f20b`), so `--all-targets` is not comparable at the baseline. The workspace as a whole is still
 clippy-red from pre-existing debt; the useful gate is now the per-crate diff above.
 
+## Second measurement wave (post-goal, 2026-12-18)
+
+All GPU work serialized under `/tmp/grim-gpu.lock` after an `amd-smi` idle check; release `grim-cli`
+from this session; 27B MTP checkpoint; f32 KV unless stated.
+
+### 25-run counts (multi-prompt reference, 24 tokens)
+
+| Arm | Result |
+|---|---|
+| reference (MTP off) | `runs=25 divergences=0` |
+| graph-ON default | **`runs=25 divergences=6 near_tie=0 hard=6`** - runs 1/5/9/13/17/21, the same prompt every repeat (deterministic), margin 0.57 |
+| plane arm (`GRIM_DECODE_GRAPH_M2=0 GRIM_SPEC_COMMIT_PLANE=1`) | **`runs=25 divergences=6 near_tie=6 hard=0`** - same runs, margin 0.018 |
+
+`0/25` bounds a rate at ~11% (95%). The graph arm's HARD flips are a state bug; the plane arm only
+shows numeric near-tie variance on the same prompt.
+
+### rp != 1 investigation
+
+- Harness bug found and fixed: `host_penalty = repeat_penalty.is_some() && model.spec_stats().is_none()`
+  (`crates/grim-cli/src/parity_soak.rs:286`) never applied the penalty to the MTP-off reference, because
+  the reference is also wrapped and `spec_stats()` is always `Some`. The old rp arm compared an
+  unpenalized reference against a penalized candidate. Fix: apply the host penalty whenever rp is set.
+- With the corrected reference the candidate still flips: graph 2/10 HARD, plane 2/10 HARD, depth 1 2/10
+  HARD, and **M=1 verify 9/10 HARD** - all at the same prompt/position (pos 41, margin 0.87), independent
+  of graph, plane and depth. Since the M=1 verify path is exact without rp, the residual rp bug is in the
+  penalty emission logic, not in graph state or the M-row kernel. A8 is necessary but not sufficient.
+
+### Inkling committed-row gate
+
+`GRIM_GPU_TEST=1 cargo test -p grim-models-transformer --test inkling2_mtp_committed_rows -- --ignored`:
+**1 passed, 0 failed** (77.69 s). C2 is verified end to end.
+
+### 4k context (MUST arm)
+
+- MTP on: **OOM**, recorded as `skip: OOM (hipMalloc failed)` - 68 MB denied on rocm:0 with
+  `GRIM_ROCM_MANAGED_FALLBACK=deny`.
+- MTP off: **also OOM** with the same 68 MB denial. So the 4k arm is unmeasurable in this
+  configuration (16k-char prompt, f32 KV, display card holding ~1.2 GB), not an MTP regression. No
+  config substitution was made.
+
+### Qwen4 draft-slot fix
+
+Implemented `DraftSlotMark` (`qwen4_mtp.rs`) plus the session field and pool visibility: the slot's KV/QSA
+lengths, device arena length, pool counter and GDN cache are marked before each draft and truncated when
+the frontier did not advance. Compiles (`cargo check -p grim-models-transformer`). The Qwen4 MTP engine
+test is the pending end-to-end gate.
+
 ## Deviations, gaps and follow-ups
 
 - A8 deviation: the fix emits penalized token IDs (`set_emitted_token_ids`) instead of rewriting logits

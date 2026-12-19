@@ -283,7 +283,13 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
     if let Some(rp) = cfg.repeat_penalty {
         session.set_repeat_penalty(rp);
     }
-    let host_penalty = cfg.repeat_penalty.is_some() && model.spec_stats().is_none();
+    // The soak's own sampler applies the penalty. `model.spec_stats()` cannot
+    // suppress it: every soak model is wrapped in `SpeculativeCausalLm`, whose
+    // spec_stats is always Some, so the old condition silently left the MTP-off
+    // REFERENCE unpenalized while the MTP-on arm applied rp - comparing two
+    // different decoders. The candidate's rows are only used for margins when it
+    // emits pre-penalized ids, so applying it there is harmless.
+    let host_penalty = cfg.repeat_penalty.is_some();
     let mut history: Vec<u32> = Vec::new();
     let mut trace = Trace::default();
 

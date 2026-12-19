@@ -5176,7 +5176,7 @@ pub struct QsaIndexerPool {
     r: usize,
     cap_blocks: usize,
     /// Tokens appended so far: the full indexer history length.
-    appended: usize,
+    pub(crate) appended: usize,
 }
 
 impl QsaIndexerPool {
@@ -5840,6 +5840,10 @@ pub struct Qwen38GdnSession {
     pub window_base_hidden: Option<Tensor>,
     /// `ngram_ctx` as of the base row of the last 2-row window.
     pub ngram_base_row: Vec<u32>,
+    /// Draft head slot bookkeeping: the state before the last draft row was
+    /// appended (see `qwen4_mtp::DraftSlotMark`). Truncated when that draft was
+    /// not committed, so the slot does not grow monotonically.
+    pub draft_slot_mark: Option<crate::qwen4_mtp::DraftSlotMark>,
 }
 
 impl Qwen38GdnSession {
