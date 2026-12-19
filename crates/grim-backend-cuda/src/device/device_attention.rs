@@ -1109,12 +1109,29 @@ impl AttentionOps for CudaDevice {
                 * rotary_half
                     .max(if copy_len > 0 { copy_len } else { 0 })
                     .max(1);
-            let handle = self.launch_rank1_kernel(KernelId::ROPE_YARN, &mut args, total)?;
+            let handle = match self.launch_rank1_kernel(KernelId::ROPE_YARN, &mut args, total) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    unsafe {
+                        cudaFree(pos_dev_ptr);
+                        cudaFree(freq_dev_ptr);
+                    }
+                    return Err(e);
+                }
+            };
 
-            unsafe {
-                let _ = cudaDeviceSynchronize();
+            // The tables are kernel inputs: wait before freeing, and surface a
+            // failed wait instead of reporting success.
+            let sync_res = unsafe {
+                let res = cudaDeviceSynchronize();
                 cudaFree(pos_dev_ptr);
                 cudaFree(freq_dev_ptr);
+                res
+            };
+            if sync_res != cudaSuccess {
+                return Err(Error::Backend(format!(
+                    "rope (yarn): cudaDeviceSynchronize failed: {sync_res}"
+                )));
             }
 
             return Ok((Box::new(out_storage), handle));

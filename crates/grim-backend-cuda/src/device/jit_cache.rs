@@ -18,14 +18,24 @@ pub struct SendCmodule(pub CUmodule);
 unsafe impl Send for SendCmodule {}
 unsafe impl Sync for SendCmodule {}
 
-static JIT_CACHE: LazyLock<Mutex<HashMap<u64, SendCmodule>>> =
+static JIT_CACHE: LazyLock<Mutex<HashMap<(u64, usize), SendCmodule>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Compiles and loads a CUDA kernel module, caching by source hash.
+/// Compiles and loads a CUDA kernel module, caching by (source hash, device).
+///
+/// A `CUmodule` belongs to the `CUcontext` it was loaded in, so the cache key
+/// includes the device ordinal: reusing device A's module on device B fails
+/// (invalid handle) or targets the wrong context.
 pub fn compile_and_load_kernel(src: &str, device_ordinal: usize) -> Result<CUmodule> {
+    // Pin the device before any driver call: `cuModuleLoadData` loads into the
+    // current context, and the caller's `cuModuleGetFunction` needs the same
+    // context current afterwards.
+    unsafe {
+        let _ = crate::device::handles::cudaSetDevice(device_ordinal as i32);
+    }
     let hash = seahash::hash(src.as_bytes());
     let mut cache = JIT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&module) = cache.get(&hash) {
+    if let Some(&module) = cache.get(&(hash, device_ordinal)) {
         return Ok(module.0);
     }
 
@@ -45,7 +55,6 @@ pub fn compile_and_load_kernel(src: &str, device_ordinal: usize) -> Result<CUmod
     fs::create_dir_all(&cache_dir).ok();
 
     let cu_path = cache_dir.join(format!("{}.cu", hash));
-    let ptx_path = cache_dir.join(format!("{}.ptx", hash));
 
     // Atomic publish: parallel cargo test binaries share this cache dir, so a
     // half-written PTX must never be visible under the final name.
@@ -119,6 +128,11 @@ pub fn compile_and_load_kernel(src: &str, device_ordinal: usize) -> Result<CUmod
         if ok { format!("sm_{major}{minor}") } else { "sm_80".to_string() }
     };
 
+    // PTX is architecture-specific: a file compiled for one SM must not be
+    // reused by another (it either fails to JIT or loses arch-specific
+    // instructions). The source file stays shared.
+    let ptx_path = cache_dir.join(format!("{hash}.{arch}.ptx"));
+
     // Compile to a private path, then publish atomically.
     let ptx_tmp = tmp("ptx");
     let ptx_ready = fs::metadata(&ptx_path).map(|m| m.len() > 0).unwrap_or(false);
@@ -178,6 +192,6 @@ pub fn compile_and_load_kernel(src: &str, device_ordinal: usize) -> Result<CUmod
         }
     }
 
-    cache.insert(hash, SendCmodule(module));
+    cache.insert((hash, device_ordinal), SendCmodule(module));
     Ok(module)
 }
