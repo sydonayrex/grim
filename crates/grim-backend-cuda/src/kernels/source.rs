@@ -25,7 +25,7 @@ __device__ __forceinline__ bool grim_vec4_aligned3(const void* a, const void* b,
     return (((uintptr_t)a | (uintptr_t)b | (uintptr_t)c) & 15u) == 0;
 }
 
-extern "C" __global__ void grim_add(float* a, float* b, float* c, int n) {
+extern "C" __global__ __launch_bounds__(256) void grim_add(float* a, float* b, float* c, int n) {
     int count;
     const int i = grim_vec_base(n, &count);
     if (count == 4 && grim_vec4_aligned3(a + i, b + i, c + i)) {
@@ -44,7 +44,7 @@ extern "C" __global__ void grim_add(float* a, float* b, float* c, int n) {
     }
 }
 
-extern "C" __global__ void grim_mul(float* a, float* b, float* c, int n) {
+extern "C" __global__ __launch_bounds__(256) void grim_mul(float* a, float* b, float* c, int n) {
     int count;
     const int i = grim_vec_base(n, &count);
     if (count == 4 && grim_vec4_aligned3(a + i, b + i, c + i)) {
@@ -70,7 +70,7 @@ __device__ __forceinline__ float grim_silu_mul1(float g, float u) {
     return g * s * u;
 }
 
-extern "C" __global__ void grim_silu_mul(float* gate, float* up, float* out, int n) {
+extern "C" __global__ __launch_bounds__(256) void grim_silu_mul(float* gate, float* up, float* out, int n) {
     int count;
     const int i = grim_vec_base(n, &count);
     if (count == 4 && grim_vec4_aligned3(gate + i, up + i, out + i)) {
@@ -139,7 +139,7 @@ extern "C" __global__ void grim_silu_mul_backward(
     de[i] = up[i] * dsilu * dw[i];
 }
 
-extern "C" __global__ void grim_rms_norm(float* x, float* w, float* out,
+extern "C" __global__ __launch_bounds__(256) void grim_rms_norm(float* x, float* w, float* out,
                                          int row_len, float eps, int total) {
     // One warp per row: each lane strides the row, then a warp shuffle
     // reduces the sum of squares. (Was one thread per element, each thread
@@ -168,7 +168,7 @@ extern "C" __global__ void grim_rms_norm(float* x, float* w, float* out,
 
 // Fused Add + RMSNorm: y_out = x + residual; norm_out = rms_norm(y_out, w, eps).
 // Mirrors the ROCm `grim_add_rms_norm` HIP kernel and the Metal `grim_add_rms_norm` MSL shader 1:1 - no.
-extern "C" __global__ void grim_add_rms_norm(const float* x, const float* residual,
+extern "C" __global__ __launch_bounds__(256) void grim_add_rms_norm(const float* x, const float* residual,
                                              float* w, float* y_out, float* norm_out,
                                              int row_len, float eps, int total) {
     // One warp per row, as grim_rms_norm: strided reads plus a warp-shuffle
@@ -246,7 +246,7 @@ extern "C" __global__ void grim_rmsnorm_backward(
     }
 }
 
-extern "C" __global__ void grim_softmax(float* x, float* out, int last_dim, int total) {
+extern "C" __global__ __launch_bounds__(256) void grim_softmax(float* x, float* out, int last_dim, int total) {
     // One warp per row: strided max and sum via warp shuffles, then a strided
     // write. (Was one thread per element, each thread rescanning its row.)
     const int rows = total / last_dim;
