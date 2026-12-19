@@ -477,3 +477,9 @@ projection at seq rows).
 
 Per-row attention output projection (layer.wo at seq rows): NO change - the anchor stays 8.449e-2,
 so  is not a contributor. Not kept (no measured win).
+
+App-row alignment validation: the 1-row walk writes 4 applications, the 4-row walk 14 (the loop-pass
+schedule depends on seq), so app indices beyond 0 do NOT correspond and the app-1 max_abs 153.05 is an
+alignment artifact, not a numeric finding. Only app 0 is validly comparable - and it is now exact
+after the router fix. Isolating the next m-dependent op in later layers needs a different method
+(per-layer dumps within the same graph, not seq-dependent app counts).
