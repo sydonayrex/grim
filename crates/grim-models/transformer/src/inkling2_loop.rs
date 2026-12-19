@@ -5571,6 +5571,28 @@ impl Inkling2Loop {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        // Logical ring probe: the graph uses these SAME slot tensors during
+        // capture, so hashing them lets a graph window and an eager session be
+        // compared at the same cursor without a layout mapping.
+        if std::env::var_os("GRIM_STATE_PROBE").is_some() && layer_idx == dbg_layer {
+            let hh = |o: &Option<Box<dyn grim_tensor::BackendStorage>>| {
+                o.as_deref()
+                    .and_then(crate::qwen35::probe_state_hash)
+                    .map(|v| format!("{v:016x}"))
+                    .unwrap_or_else(|| "none".into())
+            };
+            eprintln!(
+                "[ring-probe] layer={layer_idx} seq={seq} k={} v={} attn={} mlp={} lens=({},{},{},{})",
+                hh(&slot.k_sconv_dev),
+                hh(&slot.v_sconv_dev),
+                hh(&slot.attn_sconv_dev),
+                hh(&slot.mlp_sconv_dev),
+                slot.k_sconv_len,
+                slot.v_sconv_len,
+                slot.attn_sconv_len,
+                slot.mlp_sconv_len,
+            );
+        }
 
         // 1. Attention input pooling on GPU 0
         let (q_raw, k_raw, v_raw): (
