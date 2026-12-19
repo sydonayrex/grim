@@ -123,6 +123,22 @@ only for `batch == 2`; for `batch > 2` it relies on the comment's assumption tha
 commit-plane HARD results. Not yet proven: changing depth also changes the M-row attention width, so a
 commit-kernel parity test at M=3 (or an in-place-state probe) is the next discriminator.
 
+## Clippy baseline (post-judge)
+
+Baseline worktree at `6d5a39b6d` (the pre-MTP commit; it needed the untracked `moe_arm.rs` copied in to
+compile - upstream committed that file later). Same command on both trees: `cargo clippy --no-deps -p
+<crate> --lib --message-format=short`, lint lists normalized to `file: message`.
+
+| Crate | Baseline | HEAD | New lints |
+|---|---:|---:|---:|
+| `grim-backend-rocm` | 187 | 187 | **0** |
+| `grim-models-transformer` | 259 lint lines | 256 | **0** (one pre-existing lint fixed) |
+| `grim-speculative` | 24 | 26 -> 24 after fixes | 2 found (`needless_late_init`, from the compile fixes), both fixed |
+
+Caveat: `--lib` only - the baseline's test targets do not compile (the pre-existing API drift repaired in
+`af178f20b`), so `--all-targets` is not comparable at the baseline. The workspace as a whole is still
+clippy-red from pre-existing debt; the useful gate is now the per-crate diff above.
+
 ## Deviations, gaps and follow-ups
 
 - A8 deviation: the fix emits penalized token IDs (`set_emitted_token_ids`) instead of rewriting logits

@@ -3082,8 +3082,6 @@ impl SpeculativeCausalLm {
                     );
                 }
                 let t_step0 = std::time::Instant::now();
-                let t_rb_ms: f64;
-                let t_draft_ms: f64;
                 let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
@@ -3136,8 +3134,8 @@ impl SpeculativeCausalLm {
                         self.commit_partial_accept(ctx)?
                     }
                 };
-                t_rb_ms = timing.rb_ms;
-                t_draft_ms = timing.draft_ms;
+                let t_rb_ms = timing.rb_ms;
+                let t_draft_ms = timing.draft_ms;
                 ledger.draft_ms = t_draft_ms;
                 ledger.commit_ms =
                     (t_commit0.elapsed().as_secs_f64() * 1000.0 - t_draft_ms).max(0.0);
@@ -3897,7 +3895,7 @@ impl SpeculativeCausalLm {
             ..
         } = w;
         let mut rb_ms = 0.0f64;
-        let draft_ms: f64;
+        let mut draft_ms = 0.0f64;
         if recurrent {
             let t_r0 = std::time::Instant::now();
             let mut plane_done = false;
@@ -4025,7 +4023,7 @@ impl SpeculativeCausalLm {
             }
             if plane_done {
                 rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
-                draft_ms = 0.0;
+                // draft_ms keeps its 0.0 initializer here: no draft runs on this path.
             } else {
                 if commit_plane {
                     // The plane was armed (so no snapshot was taken) but
