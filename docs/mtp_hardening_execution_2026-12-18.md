@@ -14,9 +14,10 @@ unmeasurable on this hardware:
   scratch 32 MB from a CLEAN `main` worktree -> `gpu_kv append failed` (79 s). The checkpoint + capture
   does not fit a 16 GB card.
 - **4k-context arm** (16k-char prompt, 27B MTP checkpoint): f32 KV -> OOM on BOTH MTP arms (68 MB
-  denied); default KV arena -> OOM (232 MB denied); `GRIM_ROCM_MANAGED_FALLBACK=allow` -> falls back to
-  managed memory and then fails `hipModuleLoad(kvq_lloyd) failed: 209` (no binary for the GPU). Not
-  measurable in this tree/hardware state.
+  denied); default KV arena -> OOM (232 MB denied); `GRIM_DECODE_GRAPH=0` with f32 KV -> OOM
+  (232 MB denied); `GRIM_ROCM_MANAGED_FALLBACK=allow` -> falls back to managed memory and then fails
+  `hipModuleLoad(kvq_lloyd) failed: 209` (no binary for the GPU). Not measurable in this tree/hardware
+  state.
 
 Method note: speed numbers below are SINGLE samples per arm (4 default decode prompts, 12 new tokens,
 f32 KV, release `grim-cli` built this session with the documented link flags, model
