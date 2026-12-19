@@ -591,9 +591,37 @@ impl CoreTensorOps for CudaDevice {
             .ok_or_else(|| Error::Backend("embedding weight is not CudaStorage".into()))?;
         Self::ensure_f32_input("embedding weight", weight_storage)?;
 
+        // Mirror the CPU backend's contract (grim-backend-cpu/src/device.rs):
+        // the weight is [vocab, dim], the output holds one row per index, and
+        // every token id is inside the table. The kernel indexes the weight
+        // unchecked, so an out-of-range id is an OOB device read and a short
+        // out_shape is an OOB device write.
+        let w_dims = weight_storage.shape.dims();
+        if w_dims.len() != 2 {
+            return Err(Error::Shape("embedding: weight must be 2-D".into()));
+        }
+        let (vocab, embedding_dim) = (w_dims[0], w_dims[1]);
+        if indices.len() * embedding_dim != out.elem_count() {
+            return Err(Error::Shape(format!(
+                "embedding: {} indices x {embedding_dim} dim != out {:?}",
+                indices.len(),
+                out.dims()
+            )));
+        }
+        if let Some(&bad) = indices.iter().find(|&&t| t as usize >= vocab) {
+            return Err(Error::IndexOutOfBounds(format!(
+                "embedding: token {bad} is out of range for a {vocab}-row table"
+            )));
+        }
+
         let out_storage = CudaStorage::alloc_gpu(out, DType::F32, self.ordinal)?;
         let num_indices = indices.len();
-        let embedding_dim = out.dims()[out.dims().len() - 1];
+        if num_indices == 0 {
+            return Ok((
+                Box::new(out_storage),
+                Box::new(CudaHandle::ready(self.ordinal)),
+            ));
+        }
 
         // Allocate, upload, run, sync, free indices. Error paths free before returning.
         let mut dev_indices_ptr: *mut c_void = std::ptr::null_mut();
@@ -1881,6 +1909,12 @@ impl AutogradOps for CudaDevice {
                 "rmsnorm_backward: x holds {total} elements, not a whole number of rows of {row_len}"
             )));
         }
+        if x_shape.dims().last().copied().unwrap_or(1) != row_len {
+            return Err(Error::Shape(format!(
+                "rmsnorm_backward: x trailing dim {:?} != weight row length {row_len}",
+                x_shape.dims().last()
+            )));
+        }
         if w_shape.elem_count() != row_len {
             return Err(Error::Shape(format!(
                 "rmsnorm_backward: weight holds {} elements, expected row length {row_len}",
@@ -2326,6 +2360,14 @@ impl OptimizerOps for CudaDevice {
         let g_storage = as_f32_cuda("fused_adamw_step g", g)?;
         let m_storage = as_f32_cuda("fused_adamw_step m", m)?;
         let v_storage = as_f32_cuda("fused_adamw_step v", v)?;
+        for (label, st) in [
+            ("p", p_storage),
+            ("g", g_storage),
+            ("m", m_storage),
+            ("v", v_storage),
+        ] {
+            check_optimizer_len(label, st, total)?;
+        }
 
         let mut p_ptr = Self::dev_ptr_or_err("fused_adamw_step p", p_storage)?;
         let mut g_ptr = Self::dev_ptr_or_err("fused_adamw_step g", g_storage)?;
@@ -2370,6 +2412,13 @@ impl OptimizerOps for CudaDevice {
         let p_storage = as_f32_cuda("fused_lion_step p", p)?;
         let g_storage = as_f32_cuda("fused_lion_step g", g)?;
         let exp_storage = as_f32_cuda("fused_lion_step exp_avg", exp_avg)?;
+        for (label, st) in [
+            ("p", p_storage),
+            ("g", g_storage),
+            ("exp_avg", exp_storage),
+        ] {
+            check_optimizer_len(label, st, total)?;
+        }
 
         let mut p_ptr = Self::dev_ptr_or_err("fused_lion_step p", p_storage)?;
         let mut g_ptr = Self::dev_ptr_or_err("fused_lion_step g", g_storage)?;
@@ -2412,6 +2461,14 @@ impl OptimizerOps for CudaDevice {
         let g_storage = as_f32_cuda("fused_madam_step g", g)?;
         let m_storage = as_f32_cuda("fused_madam_step m", m)?;
         let v_storage = as_f32_cuda("fused_madam_step v", v)?;
+        for (label, st) in [
+            ("p", p_storage),
+            ("g", g_storage),
+            ("m", m_storage),
+            ("v", v_storage),
+        ] {
+            check_optimizer_len(label, st, total)?;
+        }
 
         let mut p_ptr = Self::dev_ptr_or_err("fused_madam_step p", p_storage)?;
         let mut g_ptr = Self::dev_ptr_or_err("fused_madam_step g", g_storage)?;
@@ -2453,4 +2510,21 @@ fn as_f32_cuda<'a>(label: &str, s: &'a dyn BackendStorage) -> Result<&'a CudaSto
         .ok_or_else(|| Error::Backend(format!("{label} is not CudaStorage")))?;
     CudaDevice::ensure_f32_input(label, storage)?;
     Ok(storage)
+}
+
+/// Rejects an optimizer operand that is shorter than the caller's element
+/// count, and a count that does not fit the kernel's `int n` argument.
+fn check_optimizer_len(label: &str, s: &CudaStorage, total: usize) -> Result<()> {
+    if total > i32::MAX as usize {
+        return Err(Error::Shape(format!(
+            "optimizer {label}: total {total} exceeds i32::MAX"
+        )));
+    }
+    let elems = s.shape.elem_count();
+    if elems < total {
+        return Err(Error::Shape(format!(
+            "optimizer {label}: holds {elems} elements, need {total}"
+        )));
+    }
+    Ok(())
 }

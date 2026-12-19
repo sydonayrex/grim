@@ -804,18 +804,47 @@ impl CudaDevice {
                 )));
             }
         };
-        let qw_len = k.div_ceil(vpw) * n * 4;
+        if group_size == 0 {
+            return Err(Error::Backend(
+                "gptq gemm: group_size must be non-zero".into(),
+            ));
+        }
+        let overflow = || Error::Backend("gptq gemm: segment size overflow".to_string());
+        let qw_len = k
+            .div_ceil(vpw)
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
         let groups = k.div_ceil(group_size);
-        let qz_len = groups * n.div_ceil(vpw) * 4;
-        let sc_len = groups * n * 4;
+        let qz_len = groups
+            .checked_mul(n.div_ceil(vpw))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
+        let sc_len = groups
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
 
-        let qz_data = 8 + qw_len + 8;
-        let sc_data = qz_data + qz_len + 8;
-        let gi_data = sc_data + sc_len + 8;
+        let qz_data = 8usize
+            .checked_add(qw_len)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(overflow)?;
+        let sc_data = qz_data
+            .checked_add(qz_len)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(overflow)?;
+        let gi_data = sc_data
+            .checked_add(sc_len)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(overflow)?;
 
         let no_gi_total = gi_data;
-        let gi_total_u32 = gi_data + k * 4;
-        let gi_total_u64 = gi_data + k * 8;
+        let gi_total_u32 = gi_data
+            .checked_add(k.checked_mul(4).ok_or_else(overflow)?)
+            .ok_or_else(overflow)?;
+        let gi_total_u64 = gi_data
+            .checked_add(k.checked_mul(8).ok_or_else(overflow)?)
+            .ok_or_else(overflow)?;
 
         let has_g_idx = if blob_bytes == no_gi_total {
             false
@@ -990,6 +1019,13 @@ impl QuantOps for CudaDevice {
         format: grim_tensor::QuantFormat,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        if a.shape().dims().len() != 2 || out_shape.dims().len() != 2 {
+            return Err(Error::Shape(format!(
+                "quantized_matmul: a {:?} and out_shape {:?} must be 2-D",
+                a.shape().dims(),
+                out_shape.dims()
+            )));
+        }
         let a_dims = a.shape().dims();
         let out_dims = out_shape.dims();
         let m = a_dims[0];
