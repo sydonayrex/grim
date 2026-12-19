@@ -411,3 +411,8 @@ Final probe: the real-shape LM-head row test with the multi-row Q6K/Q5K/Q4K row 
 STILL non-bitwise (all 201024 elements, max|d| 1.789) - the m=4 head launch differs from m=1
 systematically, independent of the row-arm ladder. No single switch or bound correction closes the
 Inkling multi-row path; it needs bitwise row equality across the m-dependent kernels.
+
+CORRECTION (same day): the real-shape LM-head test had a bug - its m=4 batch used a DIFFERENT first
+query than the m=1 reference, so 'all elements non-bitwise, max 1.789' measured two different inputs.
+With the first row fixed to be the same vector, the head is BITWISE (max|d| 0.000e0, 0/201024). The
+parity map is therefore 5 pass / 8 fail, and the head is exonerated.
