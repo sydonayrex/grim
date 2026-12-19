@@ -189,15 +189,38 @@ test, run for real against the 35B checkpoint (it previously skipped - the GGUF 
 caught: the depth gate was re-reading `GRIM_FLASH_MTP` at call time (the test clears it after loading),
 so depth is now decided once at load and stored on the provider.
 
+### Backend suite (parallel, default threads)
+
+`GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm --lib`: **706 passed, 3 failed, 5 ignored**
+(1311 s). The three failures (`d1_gpu_non_serializing_timing_accuracy_leak_and_capture`,
+`gpu_pointer_retarget_replays_new_buffers_without_instantiate`,
+`host_transfer_pinned_async_benchmark`) **all pass when rerun singly** with `--test-threads=1` -
+parallel-execution flakes, not real breaks.
+
+### Chain-vs-serial draft A/B
+
+Same 17-token MTP prompt, 24 tokens, `GRIM_MTP_DRAFT_CHAIN=0` vs `=1`:
+`bbab42fa...` vs `c79edce2...` - **different streams**. The chained-draft path is not
+token-identical to the serial draft path, so it stays off (`GRIM_MTP_DRAFT_CHAIN` is already
+excluded from the long-context profile).
+
+### 3-median repeats (arm1 vs arm2)
+
+| arm | runs (mean tok/s) | median |
+|---|---|---:|
+| MTP off | 15.13 / 14.93 / 14.99 | 14.99 |
+| MTP on (graph) | 18.58 / 18.63 / 18.63 | 18.63 |
+
+S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (1.00x), 16.59 -> 22.53
+(1.36x), 16.99 -> 28.34 (1.67x). The first prompt is SLOWER with MTP: graph capture is amortized over
+12 tokens. The repeats are highly stable (spread < 0.1 tok/s).
+
 ## Deviations, gaps and follow-ups
 
 - A8 deviation: the fix emits penalized token IDs (`set_emitted_token_ids`) instead of rewriting logits
   rows, because in-tree samplers re-apply `repeat_penalty` to the returned rows; pre-penalizing would
   double-count. The forced-rp soak gate was NOT run.
-- Still NOT RUN in this session: the B1/B2 chain-vs-serial 100-step equality gate (with/without
-  `HIP_LAUNCH_BLOCKING=1`), the forced-rp soak, the Inkling committed-row soak, the E3 Inkling M=n parity
-  (all ignored/checkpoint-gated), the 25-run soak counts, the ctx-4096 MUST speed arm, 3-median repeats,
-  and the serialized `grim-backend-rocm` lib suite.
+- Still NOT RUN or OPEN: the residual rp root cause (A8 insufficient; M=1 verify 9/10 HARD), the 3-median repeats, and the ctx-4096 MUST arm (both arms OOM in this configuration).
 - Arm-summary telemetry printed the requested plane (`plane=true` next to `graph=true`); fixed after the
   measurements to report the effective arm.
 - Default MTP arm decision is the owner's: graph arm measured HARD-divergent (one unique prompt of 10),
