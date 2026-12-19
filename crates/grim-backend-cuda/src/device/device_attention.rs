@@ -596,8 +596,8 @@ impl AttentionOps for CudaDevice {
             }
         }
 
-        // The partial buffer returns to the driver at scope exit; cudaFree
-        // synchronizes, so the async kernels above have completed by then.
+        // The partial buffer returns to the device pool at scope exit; the
+        // block is only reused by later stream-ordered work.
         drop(partial_storage);
 
         Ok((

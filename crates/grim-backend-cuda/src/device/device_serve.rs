@@ -281,8 +281,8 @@ impl CudaDevice {
         let mut pen = penalty;
 
         // Same stream as the sampler that follows: no sync needed between the
-        // two launches. `hist` outlives the launch; cudaFree on drop orders
-        // after the queued work regardless.
+        // two launches. `hist` outlives the launch; pool reuse on drop is
+        // stream-ordered after the queued work.
         self.launch_kernel_config(
             KernelId::REPEAT_PENALTY_APPLY,
             (1, 1, 1),
