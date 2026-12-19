@@ -65,9 +65,32 @@ extern "C" __global__ __launch_bounds__(256) void grim_mul(float* a, float* b, f
 
 // Shared per-element bodies so the float4 lanes and the scalar tail evaluate
 // the identical expression (bit-for-bit the same activation math).
+
+// g / (1 + exp(-g)) without the IEEE divide's slow-path branch: ex2.approx on
+// the same scaled exponent the compiler emits, a reciprocal refined by one
+// Newton step, and the three cases the divide's range check exists for
+// selected instead of branched on. Ported from Basalt-Ada
+// include/basalt/kernels/silu.cuh:19-34, where tests prove it bitwise equal to
+// the plain expression over all 2^32 inputs.
+__device__ __forceinline__ float grim_silu_quotient(float g) {
+    float t = __fmul_rn(g, -1.4426950216293334961f);
+    const bool low = t < -126.0f;
+    t = low ? __fmul_rn(t, 0.5f) : t;
+    float e;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(t));
+    e = low ? __fmul_rn(e, e) : e;
+    const float d = __fadd_rn(e, 1.0f);
+    float y;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(y) : "f"(d));
+    y = __fmaf_rn(y, __fmaf_rn(-d, y, 1.0f), y);
+    const float q0 = __fmaf_rn(g, y, 0.0f);
+    float q = __fmaf_rn(y, __fmaf_rn(-d, q0, g), q0);
+    q = d == INFINITY ? __fmul_rn(g, 0.0f) : q;
+    return (g == 0.0f || g == INFINITY) ? g : q;
+}
+
 __device__ __forceinline__ float grim_silu_mul1(float g, float u) {
-    float s = 1.0f / (1.0f + expf(-g));
-    return g * s * u;
+    return grim_silu_quotient(g) * u;
 }
 
 extern "C" __global__ __launch_bounds__(256) void grim_silu_mul(float* gate, float* up, float* out, int n) {
