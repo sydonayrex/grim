@@ -136,7 +136,7 @@ impl CudaDevice {
             }
         }
 
-        let compute_handle = Box::new(CudaHandle::ready(self.ordinal));
+        let compute_handle = Box::new(CudaHandle::new(self.stream(), self.ordinal));
 
         let effective_op = op.unwrap_or(GemmOp::Other);
         let tile_cfg = self.gemm_tile_config(m, n, k, effective_op);
