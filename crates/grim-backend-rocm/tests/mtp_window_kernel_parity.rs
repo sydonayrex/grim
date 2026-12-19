@@ -275,6 +275,41 @@ fn m_equals_three_bitwise_matches_every_single_row() {
     }
 }
 
+/// Production `ssm_out` geometry: Qwen3.5-27B `blk.*.ssm_out.weight` is
+/// `[6144, 5120]` in GGUF order (in=6144, out=5120) and stored Q5_K. The
+/// all-f32 synthetic model behind the strict row gate never exercises these
+/// K-quant M-row arms, so this is the gate that can actually refute them.
+#[test]
+fn mtp_ssm_out_shapes_m_rows_bitwise() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let n = 5120usize;
+    let k = 6144usize;
+    let mut seed = 0x55A0u64;
+    let a_rows: Vec<Vec<f32>> = (0..3)
+        .map(|_| (0..k).map(|_| rand_f32(&mut seed)).collect())
+        .collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let cases: Vec<(&str, QuantFormat, Vec<u8>)> = vec![
+        ("ssm_q4k", QuantFormat::Q4K, grim_quant::quant_q4k(&b_f32).expect("q4k")),
+        ("ssm_q5k", QuantFormat::Q5K, grim_quant::quant_q5k(&b_f32).expect("q5k")),
+        ("ssm_q6k", QuantFormat::Q6K, grim_quant::quant_q6k(&b_f32).expect("q6k")),
+        ("ssm_q8_0", QuantFormat::Q8_0, grim_quant::quant_q80(&b_f32).expect("q8_0")),
+    ];
+    for (label, qfmt, bytes) in cases {
+        let (a0, b0, c_a, c_b) = run_case(&dev, label, qfmt, &bytes, &a_rows[0], &a_rows[1], n, k);
+        assert!(bit_equal(&a0, &c_a), "{label} m=2 rowA != m=1");
+        assert!(bit_equal(&b0, &c_b), "{label} m=2 rowB != m=1");
+        let (solo, batched) = run_case_m(&dev, label, qfmt, &bytes, &a_rows, n, k);
+        for r in 0..a_rows.len() {
+            assert!(bit_equal(&solo[r], &batched[r]), "{label} m=3 row{r} != m=1");
+        }
+    }
+}
+
 #[test]
 fn quantize_q8_1_is_row_independent() {
     let _lock = take_gpu_test_lock_logged();
