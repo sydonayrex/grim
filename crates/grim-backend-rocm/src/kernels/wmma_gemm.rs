@@ -7,7 +7,7 @@ pub const KERNEL_SOURCE: &str = r#"
 // advancing N, so a run of CTAs reuses the same weight tiles in L2. The
 // group_m <= 1 branch is the identity order the launchers always produced.
 #ifndef GRIM_SWIZZLE_GROUP_M
-#define GRIM_SWIZZLE_GROUP_M 8
+#define GRIM_SWIZZLE_GROUP_M 64
 #endif
 
 __device__ __forceinline__ void grim_swizzle_tile(
@@ -267,7 +267,10 @@ extern "C" __global__ void grim_wmma_gemm_b_transposed(
 
 // RDNA4-only multi-wave workgroup kernel (16x64 tile per block: 2 waves x 16x32).
 // Wave 0 computes tiles [col+0, col+1], Wave 1 computes tiles [col+2, col+3].
-// Both waves share activation tile A staged in LDS once per K-step.
+// Interior A tiles load the WMMA fragment straight from global (row-major,
+// ld = stride_a) - no LDS round trip and no block-wide barrier in the K loop.
+// Boundary A tiles (M or K not a multiple of 16) go through a per-wave,
+// double-buffered, bank-padded LDS slot guarded by wave barriers only.
 extern "C" __global__ void grim_wmma_gemm_b_transposed_rdna4(
     const _Float16* __restrict__ A,
     const _Float16* __restrict__ B_col_major,
@@ -309,22 +312,59 @@ extern "C" __global__ void grim_wmma_gemm_b_transposed_rdna4(
     const bool need_boundary_b0 = (tile_col_base * 16 + 16 > N);
     const bool need_boundary_b1 = ((tile_col_base + 1) * 16 + 16 > N);
 
-    __shared__ _Float16 lds_shared_a[256];
     __shared__ _Float16 lds_staging_b[2][256];
+    // Boundary-only A staging: per wave, double buffered, rows padded to 16+8
+    // (24 halfs = 48 B) so the 32 B bank period does not repeat every 4 rows.
+    // Interior tiles never touch it: the fragment loads straight from global.
+    constexpr int kAStageStride = 24;
+    __shared__ _Float16 lds_a_stage[2][2][16 * kAStageStride];
 
-    for (int k = 0; k < K; k += 16) {
+    // Fully interior fast path: every tile in bounds, K a multiple of 16.
+    // Two-deep register pipeline - the next K-step's A/B fragments load while
+    // the current step's two MMAs execute, so L2 latency overlaps matrix work
+    // instead of serialising on it. No LDS, no barrier, no per-step branch.
+    if (!need_boundary_a && !need_boundary_b0 && !need_boundary_b1 && valid_col0
+        && valid_col1 && (K % 16) == 0) {
+        fragment<matrix_a, 16, 16, 16, _Float16, row_major> frag_a_next;
+        fragment<matrix_b, 16, 16, 16, _Float16, col_major> frag_b0_next;
+        fragment<matrix_b, 16, 16, 16, _Float16, col_major> frag_b1_next;
+        load_matrix_sync(frag_a, a_tile_ptr, stride_a);
+        load_matrix_sync(frag_b0, b0_tile_ptr, stride_b_col);
+        load_matrix_sync(frag_b1, b1_tile_ptr, stride_b_col);
+        for (int k = 0; k + 16 < K; k += 16) {
+            load_matrix_sync(frag_a_next, a_tile_ptr + k + 16, stride_a);
+            load_matrix_sync(frag_b0_next, b0_tile_ptr + k + 16, stride_b_col);
+            load_matrix_sync(frag_b1_next, b1_tile_ptr + k + 16, stride_b_col);
+            mma_sync(frag_c0, frag_a, frag_b0, frag_c0);
+            mma_sync(frag_c1, frag_a, frag_b1, frag_c1);
+            frag_a = frag_a_next;
+            frag_b0 = frag_b0_next;
+            frag_b1 = frag_b1_next;
+        }
+        mma_sync(frag_c0, frag_a, frag_b0, frag_c0);
+        mma_sync(frag_c1, frag_a, frag_b1, frag_c1);
+    } else for (int k = 0; k < K; k += 16) {
         const bool need_boundary_k = (k + 16 > K);
 
-        // Cooperative load of A into shared memory (64 threads in block, 4 elements/thread)
-        for (int idx = threadIdx.x; idx < 256; idx += 64) {
-            int r = idx / 16;
-            int c = idx % 16;
-            bool valid = (!need_boundary_a || (tile_row * 16 + r < M)) && (!need_boundary_k || (k + c < K));
-            lds_shared_a[idx] = valid ? a_tile_ptr[r * stride_a + k + c] : (_Float16)0;
+        if (need_boundary_a || need_boundary_k) {
+            // Double-buffered per-wave staging slot: the one barrier per step
+            // sits between the writes and the fragment read, so a lane can
+            // never overwrite a slot its peers are still reading (the next
+            // write to this slot is k + 32, two barriers away).
+            const int slot = (k >> 4) & 1;
+            _Float16* stage = lds_a_stage[wave_id][slot];
+            for (int idx = lane_id; idx < 256; idx += 32) {
+                int r = idx / 16;
+                int c = idx % 16;
+                bool valid = (!need_boundary_a || (tile_row * 16 + r < M)) && (!need_boundary_k || (k + c < K));
+                stage[r * kAStageStride + c] = valid ? a_tile_ptr[r * stride_a + k + c] : (_Float16)0;
+            }
+            __builtin_amdgcn_wave_barrier();
+            load_matrix_sync(frag_a, stage, kAStageStride);
+        } else {
+            // Interior tile: A row range and K range both fully in bounds.
+            load_matrix_sync(frag_a, a_tile_ptr + k, stride_a);
         }
-        __syncthreads();
-
-        load_matrix_sync(frag_a, lds_shared_a, 16);
 
         // Load B0
         if (valid_col0) {
@@ -361,8 +401,6 @@ extern "C" __global__ void grim_wmma_gemm_b_transposed_rdna4(
             }
             mma_sync(frag_c1, frag_a, frag_b1, frag_c1);
         }
-
-        __syncthreads();
     }
 
     __shared__ float c_out_f32[2][256];
@@ -1222,7 +1260,7 @@ mod self_tests {
             "FP8 MFMA kernel must use the shared fp8_e4m3_to_float_hip helper"
         );
     }
-    
+
     /// Verifies the standalone FP8 dequant kernel (fp8_standalone.rs) is present in the compute_kernel_source.
     /// This is the scalar FP8 E4M3→F32 dequant path used by the non-MFMA FP8 GEMM fallback.
     #[test]
