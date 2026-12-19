@@ -65,9 +65,13 @@ impl CudaDevice {
                 &mut bdo_arg as *mut i32 as *mut c_void,
             ];
 
+            // Warp-cooperative dot: 8 lanes per output column, so a 32-wide
+            // block row covers 4 columns (the kernel maps lane/8 to the
+            // column). Grid x therefore counts groups of 4, not 32.
             const BLOCK_X: u32 = 32;
             const BLOCK_Y: u32 = 8;
-            let grid_x = (n as u32).div_ceil(BLOCK_X);
+            const COLS_PER_BLOCK: u32 = BLOCK_X / 8;
+            let grid_x = (n as u32).div_ceil(COLS_PER_BLOCK);
             let grid_y = (m as u32).div_ceil(BLOCK_Y);
 
             let launch_res = cuLaunchKernel(
@@ -1060,6 +1064,14 @@ impl QuantOps for CudaDevice {
                     Self::ensure_f32_input("quantized_matmul a", a_storage)?;
 
                     let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
+                    // Empty output: nothing to launch (cuLaunchKernel rejects a
+                    // zero-sized grid), so hand back the empty buffer directly.
+                    if m == 0 || n == 0 {
+                        return Ok((
+                            Box::new(out_storage),
+                            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
+                        ));
+                    }
                     let a_ptr = Self::dev_ptr_or_err("quantized_matmul a", a_storage)?;
                     let b_ptr = Self::dev_ptr_or_err("quantized_matmul b", b_storage)?;
                     let out_ptr = out_storage.device_ptr.ok_or_else(|| {

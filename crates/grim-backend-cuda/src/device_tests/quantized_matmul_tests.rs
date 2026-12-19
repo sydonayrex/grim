@@ -1071,4 +1071,326 @@ mod tests {
         let actual = out.to_cpu_vec_f32().expect("readback mxfp4");
         assert_dequant_close("mxfp4", &actual, &expected);
     }
+
+    /// Multi-block parity for the DP4A warp dot: the existing packed parity
+    /// test uses k=32 (one block), so this one crosses 8 blocks and checks the
+    /// int-dot-then-scale accumulation against a per-block CPU oracle.
+    #[test]
+    fn test_cuda_fused_quant_gemm_q8_0_multi_block() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (m, k, n) = (2usize, 256usize, 8usize);
+        let blocks = k / 32;
+        let a_data: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.03 - 1.5).sin()).collect();
+        let b_data: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.017).cos()).collect();
+
+        // Quantize B column-major: each 32-element chunk is one column's block.
+        let mut b_col_major = Vec::with_capacity(k * n);
+        for col in 0..n {
+            for row in 0..k {
+                b_col_major.push(b_data[row * n + col]);
+            }
+        }
+        let b_packed = grim_quant::quant_q80(&b_col_major).expect("quant_q80");
+
+        let a_dev = dev
+            .from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32)
+            .unwrap();
+        let b_dev = dev
+            .from_cpu_bytes(
+                &b_packed,
+                &Shape::new(vec![k, n]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: DTypeStorage::KQuant(KQuantScheme::Q80),
+                },
+            )
+            .unwrap();
+        let out_shape = Shape::new(vec![m, n]);
+        let (out, h) = dev
+            .fused_quant_gemm(
+                a_dev.as_ref(),
+                b_dev.as_ref(),
+                grim_tensor::QuantFormat::Q8_0,
+                &out_shape,
+            )
+            .unwrap();
+        h.synchronize().unwrap();
+        let actual = out.to_cpu_vec_f32().unwrap();
+
+        let b_deq = grim_quant::dequant_q80(&b_packed, k * n).unwrap();
+        let mut expected = vec![0.0f32; m * n];
+        for row in 0..m {
+            // Same per-block A quantization expression as the kernel.
+            let mut aq = vec![0.0f32; k];
+            for blk in 0..blocks {
+                let a_blk = &a_data[row * k + blk * 32..row * k + blk * 32 + 32];
+                let amax = a_blk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let scale = if amax == 0.0 { 1.0 } else { amax / 127.0 };
+                for i in 0..32 {
+                    let q = (a_blk[i] / scale).round().clamp(-128.0, 127.0);
+                    aq[blk * 32 + i] = q * scale;
+                }
+            }
+            for col in 0..n {
+                let mut s = 0.0f32;
+                for p in 0..k {
+                    s += aq[p] * b_deq[col * k + p];
+                }
+                expected[row * n + col] = s;
+            }
+        }
+
+        let max_err = actual
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, e)| (a - e).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-3, "multi-block fused q8_0 max error {max_err}");
+    }
+
+    /// CM-3 timing probe for the Q8_0 GEMM paths at m=8, n=4096, k=4096:
+    /// median of 20 fully synchronized runs (3 warmups). Run with:
+    ///   cargo test -p grim-backend-cuda --lib q8_0_gemm_timing -- --ignored --nocapture
+    #[test]
+    #[ignore = "GPU timing probe; run manually with --ignored --nocapture"]
+    fn test_cuda_q8_0_gemm_timing() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (m, n, k) = (8usize, 4096usize, 4096usize);
+        let blocks = k / 32;
+
+        fn median_secs(mut run: impl FnMut()) -> f64 {
+            for _ in 0..30 {
+                run();
+            }
+            let mut samples = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                run();
+                samples.push(t.elapsed().as_secs_f64());
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).expect("timing is finite"));
+            samples[samples.len() / 2]
+        }
+
+        /// Steady-state throughput: median of 20 samples, each timing 10
+        /// back-to-back launches followed by one synchronize (amortizes the
+        /// fixed per-launch host cost, which dominates at small K).
+        fn batched_secs(mut run: impl FnMut()) -> f64 {
+            for _ in 0..10 {
+                run();
+            }
+            let mut samples = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                for _ in 0..10 {
+                    run();
+                }
+                samples.push(t.elapsed().as_secs_f64() / 10.0);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).expect("timing is finite"));
+            samples[samples.len() / 2]
+        }
+
+        let a_data: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.01).sin()).collect();
+        let a_dev = dev
+            .from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32)
+            .unwrap();
+        let out_shape = Shape::new(vec![m, n]);
+
+        // Packed Q8_0 weights [n, k]: 34-byte blocks, one column per block run.
+        let b_src: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.013).cos()).collect();
+        let b_packed = grim_quant::quant_q80(&b_src).expect("quant_q80");
+        let b_packed_dev = dev
+            .from_cpu_bytes(
+                &b_packed,
+                &Shape::new(vec![k, n]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: DTypeStorage::KQuant(KQuantScheme::Q80),
+                },
+            )
+            .unwrap();
+
+        let fused_secs = median_secs(|| {
+            let (_out, h) = dev
+                .fused_quant_gemm(
+                    a_dev.as_ref(),
+                    b_packed_dev.as_ref(),
+                    grim_tensor::QuantFormat::Q8_0,
+                    &out_shape,
+                )
+                .expect("fused_quant_gemm q8_0");
+            h.synchronize().expect("sync");
+        });
+
+        // Simplified layout for quantized_matmul: raw i8 codes at 32-byte stride.
+        let b_bytes: Vec<u8> = (0..k * n).map(|i| ((i * 7) % 251) as u8).collect();
+        let b_scales: Vec<f32> = (0..n * blocks)
+            .map(|i| 0.5 + (i as f32 * 0.1).fract())
+            .collect();
+        let b_dev = dev
+            .from_cpu_bytes(
+                &b_bytes,
+                &Shape::new(vec![n, k]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: DTypeStorage::Native,
+                },
+            )
+            .unwrap();
+
+        let matmul_secs = median_secs(|| {
+            let (_out, h) = dev
+                .quantized_matmul(
+                    a_dev.as_ref(),
+                    b_dev.as_ref(),
+                    &b_scales,
+                    grim_tensor::QuantFormat::Q8_0,
+                    &out_shape,
+                )
+                .expect("quantized_matmul q8_0");
+            h.synchronize().expect("sync");
+        });
+
+        let fused_batched = batched_secs(|| {
+            let (_out, h) = dev
+                .fused_quant_gemm(
+                    a_dev.as_ref(),
+                    b_packed_dev.as_ref(),
+                    grim_tensor::QuantFormat::Q8_0,
+                    &out_shape,
+                )
+                .expect("fused_quant_gemm q8_0");
+            h.synchronize().expect("sync");
+        });
+        let matmul_batched = batched_secs(|| {
+            let (_out, h) = dev
+                .quantized_matmul(
+                    a_dev.as_ref(),
+                    b_dev.as_ref(),
+                    &b_scales,
+                    grim_tensor::QuantFormat::Q8_0,
+                    &out_shape,
+                )
+                .expect("quantized_matmul q8_0");
+            h.synchronize().expect("sync");
+        });
+
+        println!("q8_0 fused_quant_gemm [m={m} n={n} k={k}]: {:.3} ms (batched {:.3} ms)",
+            fused_secs * 1e3, fused_batched * 1e3);
+        println!("q8_0 quantized_matmul [m={m} n={n} k={k}]: {:.3} ms (batched {:.3} ms)",
+            matmul_secs * 1e3, matmul_batched * 1e3);
+    }
+
+    /// Characterization: Q8_0 quantized_matmul edge shapes that bypass the
+    /// K-aligned GPU fast path (k % 32 != 0) or are empty (n = 0 / k = 0).
+    #[test]
+    fn test_cuda_quantized_matmul_q8_0_edge_shapes() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+
+        // k = 48 is >= 32 but not a multiple of 32: CPU fallback path.
+        {
+            let (m, k, n) = (2usize, 48usize, 4usize);
+            let a_data: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.09).sin()).collect();
+            let b_bytes: Vec<u8> = (0..k * n).map(|i| ((i * 17) % 199) as u8).collect();
+            let a_dev = dev
+                .from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32)
+                .unwrap();
+            let b_dev = dev
+                .from_cpu_bytes(
+                    &b_bytes,
+                    &Shape::new(vec![n, k]),
+                    DType {
+                        arith: ArithType::U8,
+                        storage: DTypeStorage::Native,
+                    },
+                )
+                .unwrap();
+            let out_shape = Shape::new(vec![m, n]);
+            let (out, h) = dev
+                .quantized_matmul(
+                    a_dev.as_ref(),
+                    b_dev.as_ref(),
+                    &[],
+                    grim_tensor::QuantFormat::Q8_0,
+                    &out_shape,
+                )
+                .expect("k=48 fallback must still return a result");
+            h.synchronize().unwrap();
+            let expected = q8_matmul_ref(&a_data, &b_bytes, &[], m, k, n);
+            assert_q8_close(&out.to_cpu_vec_f32().unwrap(), &expected);
+        }
+
+        // Empty N: no output elements.
+        {
+            let (m, k, n) = (2usize, 64usize, 0usize);
+            let a_data = vec![0.5f32; m * k];
+            let a_dev = dev
+                .from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32)
+                .unwrap();
+            let b_dev = dev
+                .from_cpu_bytes(
+                    &[],
+                    &Shape::new(vec![n, k]),
+                    DType {
+                        arith: ArithType::U8,
+                        storage: DTypeStorage::Native,
+                    },
+                )
+                .unwrap();
+            let out_shape = Shape::new(vec![m, n]);
+            let res = dev.quantized_matmul(
+                a_dev.as_ref(),
+                b_dev.as_ref(),
+                &[],
+                grim_tensor::QuantFormat::Q8_0,
+                &out_shape,
+            );
+            match res {
+                Ok((out, h)) => {
+                    h.synchronize().unwrap();
+                    assert!(out.to_cpu_vec_f32().unwrap().is_empty());
+                }
+                Err(e) => panic!("n=0 unexpectedly errored: {e}"),
+            }
+        }
+
+        // Empty K: every output is the zero dot product.
+        {
+            let (m, k, n) = (2usize, 0usize, 4usize);
+            let a_dev = dev
+                .from_cpu(&[], &Shape::new(vec![m, k]), DType::F32)
+                .unwrap();
+            let b_dev = dev
+                .from_cpu_bytes(
+                    &[],
+                    &Shape::new(vec![n, k]),
+                    DType {
+                        arith: ArithType::U8,
+                        storage: DTypeStorage::Native,
+                    },
+                )
+                .unwrap();
+            let out_shape = Shape::new(vec![m, n]);
+            let (out, h) = dev
+                .quantized_matmul(
+                    a_dev.as_ref(),
+                    b_dev.as_ref(),
+                    &[],
+                    grim_tensor::QuantFormat::Q8_0,
+                    &out_shape,
+                )
+                .expect("k=0 must return zero outputs");
+            h.synchronize().unwrap();
+            let vals = out.to_cpu_vec_f32().unwrap();
+            assert_eq!(vals.len(), m * n);
+            assert!(vals.iter().all(|v| *v == 0.0), "k=0 must produce zeros: {vals:?}");
+        }
+    }
 }
