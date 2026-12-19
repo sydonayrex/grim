@@ -274,13 +274,14 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
   artifact - while KDA matches at 18/21 and differs from 24 onward. First mismatch: graph@23 KDA equals
   m1@22 KDA, i.e. one arm's KDA update lags by a token. The defect is in the KDA state update/rebind
   (graph window or M=1 rewind), not the conv state.
-- Attempted fix and its refutation: the partial-accept KDA replay restores a PRE-window checkpoint yet replays
-  only `accepted` rows, so replaying `accepted + 1` looked right. Measured: the 25-run graph soak regressed
-  from 6 HARD to **19 HARD**, and the conv hash moved too - the replay advances more than KDA rows.
-  REVERTED (`decode_graph.rs`, comment records why). Second attempt - replay 2 rows with the batch==2
-  `S_spec` mode disabled - also regressed to **19 HARD** (KDA already mismatched the oracle at cursor 21).
-  Both reverted. The KDA one-update lag mechanism remains unidentified; the M=1 arm matches the
-  forced-reject ground truth exactly at every compared cursor, the graph arm does not.
+- RESOLVED 2026-12-19. Per-window counters (`GRIM_KDA_REPLAY_LOG`) showed the reject replay running
+  `rows=accepted` but with `batch == 2`, which silently arms the fused kernel's `S_spec` mode: row 1 wrote
+  the BACKUP and `S` stayed at post-row-0 (measured: window ending at cursor 23 left KDA at the oracle's 22
+  while conv was exact at 23). Fix: the replay passes `allow_post_row0 = false` (capture keeps `true`);
+  row count unchanged. Two earlier attempts failed because they changed the row count as well
+  (`accepted + 1` -> 19 HARD, with and without the mode). Verified after the fix: graph KDA/conv equal the
+  forced-reject oracle at cursors 23 and 24, and the **25-run graph soak went 6 HARD -> 0 divergences**.
+  The rp soak is unchanged (2/10 HARD) - a separate defect.
 - REAL-model reruns on the rebuilt binary are unchanged: graph soak **6/25 HARD**, rp soak **2/10 HARD**
   (same prompt/position). So closing the synthetic gate did not move the real-model divergences; the
   all-f32 synthetic model does not exercise the K-quant M-row GEMV arms the 27B Q4_K_M uses.
