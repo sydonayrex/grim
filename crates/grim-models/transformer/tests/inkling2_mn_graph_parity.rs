@@ -240,6 +240,9 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     let mut slot: Option<Box<dyn std::any::Any + Send>> = None;
 
     sess_a.set_pos(p1);
+    // Prefill applications wrote the bank with a seq=20 stride; clear it so the
+    // rows read below are the 4-row window's own writes.
+    model.inkling2_clear_dbg(0)?;
     let g1 = model
         .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w1, p1 as u32)
         .map_err(|e| format!("graph window 1 (capture): {e}"))?;
