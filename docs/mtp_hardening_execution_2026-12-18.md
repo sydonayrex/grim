@@ -570,3 +570,9 @@ application of loop pass 2 (best match off by 45). So the first loop pass is exa
 from eager when the loop repeats: the target is between-pass state (block_states accumulation, loop
 mixers, or pass-indexed caches), not a single kernel. Also: the bank must be cleared between prefill and
 the window (prefill writes with a seq=20 stride).
+
+Between-pass investigation: the block_states restore is structurally SYMMETRIC in both paths (graph
+7081-7096 restores from the pre-loop snapshot before each pass; eager 5999-6015 does the same), so no
+visible asymmetry explains app 17. Its best eager match is pass1/layer12 (off by 45) rather than the
+expected pass2/layer5 - suggesting either a different pass ordering inside the graph or a large state
+difference. Distinguishing those needs another instrumentation round.
