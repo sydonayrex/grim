@@ -9,9 +9,9 @@ use grim_tensor::{BackendStorage, CollectiveOps, GraphCaptureOps, MemoryOps, Sha
 
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
-    cuLaunchKernel, cuModuleGetFunction, cudaMemcpy, cudaMemcpyAsync, cudaMemcpyDeviceToDevice,
-    cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice, cudaMemcpyPeer, cudaSetDevice,
-    cudaStreamSynchronize, cudaSuccess,
+    cuLaunchKernel, cuModuleGetFunction, cudaGetDevice, cudaMemcpy, cudaMemcpyAsync,
+    cudaMemcpyDeviceToDevice, cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice, cudaMemcpyPeer,
+    cudaSetDevice, cudaStreamSynchronize, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
 use crate::kernels::device_sampler::SAMPLER_BLOCK;
@@ -406,6 +406,11 @@ impl CudaDevice {
                     "copy_via_route D2H fallback failed: {res_d2h}"
                 )));
             }
+            // Pin the destination device for the upload, then restore the
+            // caller's device: this route copies between arbitrary ordinals
+            // and must not retarget later launches.
+            let mut previous: i32 = 0;
+            let restore = cudaGetDevice(&mut previous) == cudaSuccess;
             let _ = cudaSetDevice(dst_ordinal);
             let res_h2d = cudaMemcpy(
                 dst_ptr,
@@ -413,6 +418,9 @@ impl CudaDevice {
                 bytes,
                 cudaMemcpyHostToDevice,
             );
+            if restore {
+                let _ = cudaSetDevice(previous);
+            }
             if res_h2d != cudaSuccess {
                 return Err(Error::Backend(format!(
                     "copy_via_route H2D fallback failed: {res_h2d}"

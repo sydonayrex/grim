@@ -1,7 +1,6 @@
 //! MoE routing operations for `CudaDevice`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::DType;
@@ -80,15 +79,21 @@ impl CudaDevice {
         // cudaMalloc does not zero memory, so clear it explicitly before launch.
         let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
         out_storage.fill_zeroes()?;
-        let mut out_ptr = out_storage.device_ptr.unwrap();
+        let mut out_ptr = Self::dev_ptr_or_err("moe_fused_dispatch out", &out_storage)? as u64;
 
-        let mut x_ptr = x_s.device_ptr.unwrap();
-        let mut gw_ptr = gw_s.device_ptr.unwrap();
-        let mut uw_ptr = uw_s.device_ptr.unwrap();
-        let mut dw_ptr = dw_s.device_ptr.unwrap();
-        let mut tok_ptr = tok_s.device_ptr.unwrap();
-        let mut exp_ptr = exp_s.device_ptr.unwrap();
-        let mut wt_ptr = wt_s.device_ptr.unwrap();
+        let mut x_ptr = Self::dev_ptr_or_err("moe_fused_dispatch x", x_s)? as u64;
+        let mut gw_ptr = Self::dev_ptr_or_err("moe_fused_dispatch gate_w", gw_s)? as u64;
+        let mut uw_ptr = Self::dev_ptr_or_err("moe_fused_dispatch up_w", uw_s)? as u64;
+        let mut dw_ptr = Self::dev_ptr_or_err("moe_fused_dispatch down_w", dw_s)? as u64;
+        let mut tok_ptr = Self::dev_ptr_or_err("moe_fused_dispatch router_tokens", tok_s)? as u64;
+        let mut exp_ptr = Self::dev_ptr_or_err("moe_fused_dispatch router_experts", exp_s)? as u64;
+        let mut wt_ptr = Self::dev_ptr_or_err("moe_fused_dispatch router_weights", wt_s)? as u64;
+        if tok_s.shape.elem_count() == 0 {
+            return Ok((
+                Box::new(out_storage),
+                Box::new(CudaHandle::ready(self.ordinal)),
+            ));
+        }
         let mut hidden_i = hidden as i32;
         let mut inter_i = inter as i32;
         // The registered Charon kernel takes the flattened routed-pair count
@@ -99,7 +104,6 @@ impl CudaDevice {
         let _ = (num_experts, batch);
         let mut num_pairs_i = tok_s.shape.elem_count() as i32;
         let mut rsf = routed_scaling_factor;
-
         let mut args: [*mut c_void; 12] = [
             &mut x_ptr as *mut u64 as *mut c_void,
             &mut gw_ptr as *mut u64 as *mut c_void,
@@ -149,9 +153,7 @@ impl CudaDevice {
                 )));
             }
         }
-        let compute_handle = Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        });
+        let compute_handle = Box::new(CudaHandle::new(self.stream(), self.ordinal));
         Ok((Box::new(out_storage), compute_handle))
     }
 

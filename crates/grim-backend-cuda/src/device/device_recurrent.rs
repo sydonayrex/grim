@@ -735,6 +735,23 @@ impl RecurrentOps for CudaDevice {
         let mut batch = (out_shape.elem_count() / channels.max(1) as usize) as i32;
         let mut k_size = (w_s.bytes() / (channels as usize * 4)) as i32;
         let total = (batch * channels) as usize;
+        if x_s.shape.elem_count() < total {
+            return Err(Error::Shape(format!(
+                "short_conv1d: x holds {} elements, need {total}",
+                x_s.shape.elem_count()
+            )));
+        }
+        // The kernel shifts and writes [batch, channels, kernel_size-1] of
+        // in-place state; a shorter buffer would be corrupted past its end.
+        let state_needed = total
+            .checked_mul(k_size.saturating_sub(1) as usize)
+            .ok_or_else(|| Error::Shape("short_conv1d: state size overflow".into()))?;
+        if st_s.shape.elem_count() < state_needed {
+            return Err(Error::Shape(format!(
+                "short_conv1d: conv_state holds {} elements, need {state_needed}",
+                st_s.shape.elem_count()
+            )));
+        }
 
         let mut args = [
             &mut x_ptr as *mut *mut c_void as *mut c_void,

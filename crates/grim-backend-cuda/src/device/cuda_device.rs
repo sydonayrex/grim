@@ -22,8 +22,8 @@ use crate::device::handles::{
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT,
     CUBLAS_STATUS_SUCCESS, CUfunction, CUstream, CudaHandle, cuFuncSetAttribute, cuLaunchKernel,
     cuModuleGetFunction, cublasCreate_v2, cublasDestroy_v2, cublasSetStream, cudaDeviceGetAttribute,
-    cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice, cudaStreamCreate, cudaStreamDestroy,
-    cudaSuccess,
+    cudaGetDevice, cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice, cudaStreamCreate,
+    cudaStreamDestroy, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
 use crate::device::parallel_comm::ParallelCommunicator;
@@ -423,6 +423,10 @@ impl CudaDevice {
         args: &mut [*mut c_void],
         n: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
+        // Empty work is a no-op, not a zero-sized grid (an invalid launch).
+        if n == 0 {
+            return Ok(Box::new(CudaHandle::ready(self.ordinal)));
+        }
         let func = self.resolve_kernel(kid)?;
         let block_size: usize = 256;
         let grid_size = (n + block_size - 1) / block_size;
@@ -449,9 +453,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches a registered kernel with an explicit grid/block and a dynamic
@@ -466,6 +468,10 @@ impl CudaDevice {
         shared_bytes: usize,
         args: &mut [*mut c_void],
     ) -> Result<Box<dyn ComputeHandle>> {
+        // Empty grid: nothing to launch (cuLaunchKernel rejects 0-sized grids).
+        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
+            return Ok(Box::new(CudaHandle::ready(self.ordinal)));
+        }
         let func = self.resolve_kernel(kid)?;
         if shared_bytes > 48 * 1024 {
             self.set_max_dynamic_shared_mem(func, shared_bytes)?;
@@ -494,9 +500,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 }
 
@@ -576,8 +580,15 @@ pub fn vram_info(ordinal: usize) -> Option<(u64, u64)> {
     let mut free: usize = 0;
     let mut total: usize = 0;
     unsafe {
+        // Save and restore the thread's current device: this is a query and
+        // must not retarget the caller's subsequent launches.
+        let mut previous: i32 = 0;
+        let restore = cudaGetDevice(&mut previous) == cudaSuccess;
         let _ = cudaSetDevice(ordinal as i32);
         let status = cudaMemGetInfo(&mut free, &mut total);
+        if restore {
+            let _ = cudaSetDevice(previous);
+        }
         if status != 0 {
             return None;
         }

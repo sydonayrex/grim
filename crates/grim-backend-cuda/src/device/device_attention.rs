@@ -1,7 +1,6 @@
 //! Attention operations for `CudaDevice`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::{ArithType, DType};
@@ -34,13 +33,9 @@ impl CudaDevice {
         out_max: Option<&dyn BackendStorage>,
         out_sum: Option<&dyn BackendStorage>,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let window_lo_i: i32 = match window {
-            None => 0,
-            Some(w) => {
-                let abs_first = cache_offset as usize;
-                abs_first.saturating_sub(w.saturating_sub(1)) as i32
-            }
-        };
+        // The kernel applies the window per query row (max(0, abs_i - w + 1)),
+        // so pass the window size itself, not a precomputed lower bound.
+        let window_i: i32 = window.map(|w| w as i32).unwrap_or(0);
 
         let out_dims = out.dims();
         let (seq_len, num_heads, head_dim) = if out_dims.len() == 3 {
@@ -100,18 +95,13 @@ impl CudaDevice {
         Self::ensure_f32_input("qkv_attention k", k_s)?;
         Self::ensure_f32_input("qkv_attention v", v_s)?;
 
-        let max_s = match out_max {
-            Some(m) => Some(m.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
-                Error::Backend("qkv_attention out_max is not CudaStorage".into())
-            })?),
-            None => None,
-        };
-        let sum_s = match out_sum {
-            Some(s) => Some(s.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
-                Error::Backend("qkv_attention out_sum is not CudaStorage".into())
-            })?),
-            None => None,
-        };
+        // The kernel does not produce attention statistics; silently ignoring
+        // the request would hand back unfilled buffers, so refuse it.
+        if out_max.is_some() || out_sum.is_some() {
+            return Err(Error::Unimplemented(
+                "qkv_attention: out_max/out_sum are not produced by the CUDA kernel".into(),
+            ));
+        }
 
         let out_storage = CudaStorage::alloc_gpu(out, DType::F32, self.ordinal)?;
         let inv_sqrt_d: f32 = 1.0 / (head_dim as f32).sqrt();
@@ -120,14 +110,8 @@ impl CudaDevice {
         let mut k_ptr = Self::dev_ptr_or_err("qkv_attention k", k_s)?;
         let mut v_ptr = Self::dev_ptr_or_err("qkv_attention v", v_s)?;
         let mut out_ptr = Self::dev_ptr_or_err("qkv_attention out", &out_storage)?;
-        let mut max_ptr: u64 = match max_s {
-            Some(m) => m.device_ptr.unwrap_or(0),
-            None => 0,
-        };
-        let mut sum_ptr: u64 = match sum_s {
-            Some(s) => s.device_ptr.unwrap_or(0),
-            None => 0,
-        };
+        let mut max_ptr: u64 = 0;
+        let mut sum_ptr: u64 = 0;
         let mut num_heads_i = num_heads as i32;
         let mut num_kv_heads_i = num_kv_heads as i32;
         let mut head_dim_i = head_dim as i32;
@@ -135,7 +119,7 @@ impl CudaDevice {
         let mut kv_seq_len_i = kv_seq_len as i32;
         let mut cache_offset_i = cache_offset as i32;
         let mut inv_sqrt_d_val = inv_sqrt_d;
-        let mut window_lo_val = window_lo_i;
+        let mut window_lo_val = window_i;
         let mut softcap_val: f32 = 0.0f32;
         let mut alibi_slopes_ptr: *mut c_void = std::ptr::null_mut();
         let mut has_alibi_val: i32 = 0;
@@ -193,9 +177,7 @@ impl CudaDevice {
                 )));
             }
         }
-        let compute_handle = Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        });
+        let compute_handle = Box::new(CudaHandle::new(self.stream(), self.ordinal));
         Ok((Box::new(out_storage), compute_handle))
     }
 
@@ -441,6 +423,22 @@ impl AttentionOps for CudaDevice {
                 "qkv_attention_paged: inputs lack a valid device pointer".into(),
             ));
         }
+        Self::ensure_f32_input("qkv_attention_paged q", q_s)?;
+        Self::ensure_f32_input("qkv_attention_paged k_pages", k_s)?;
+        Self::ensure_f32_input("qkv_attention_paged v_pages", v_s)?;
+        if page_size == 0 || max_blocks == 0 {
+            return Err(Error::Shape(
+                "qkv_attention_paged: page_size and max_blocks must be non-zero".into(),
+            ));
+        }
+        // The kernel walks `block_tables[.., j / page_size]` for j < kv_seq_len;
+        // a longer sequence would read past the table.
+        if kv_seq_len > max_blocks.saturating_mul(page_size) {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged: kv_seq_len {kv_seq_len} exceeds the block table capacity {}",
+                max_blocks.saturating_mul(page_size)
+            )));
+        }
 
         let out_dims = out_shape.dims();
         let (batch, num_heads, head_dim) = if out_dims.len() == 3 {
@@ -452,6 +450,16 @@ impl AttentionOps for CudaDevice {
                 "qkv_attention_paged: unsupported out_shape {out_dims:?}"
             )));
         };
+        if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged: num_heads ({num_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged: head_dim {head_dim} not in 1..=256"
+            )));
+        }
 
         let window_lo_i: i32 = match window {
             None => 0,
@@ -1086,12 +1094,29 @@ impl AttentionOps for CudaDevice {
                 * rotary_half
                     .max(if copy_len > 0 { copy_len } else { 0 })
                     .max(1);
-            let handle = self.launch_rank1_kernel(KernelId::ROPE_YARN, &mut args, total)?;
+            let handle = match self.launch_rank1_kernel(KernelId::ROPE_YARN, &mut args, total) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    unsafe {
+                        cudaFree(pos_dev_ptr);
+                        cudaFree(freq_dev_ptr);
+                    }
+                    return Err(e);
+                }
+            };
 
-            unsafe {
-                let _ = cudaDeviceSynchronize();
+            // The tables are kernel inputs: wait before freeing, and surface a
+            // failed wait instead of reporting success.
+            let sync_res = unsafe {
+                let res = cudaDeviceSynchronize();
                 cudaFree(pos_dev_ptr);
                 cudaFree(freq_dev_ptr);
+                res
+            };
+            if sync_res != cudaSuccess {
+                return Err(Error::Backend(format!(
+                    "rope (yarn): cudaDeviceSynchronize failed: {sync_res}"
+                )));
             }
 
             return Ok((Box::new(out_storage), handle));
@@ -1273,15 +1298,33 @@ impl AttentionOps for CudaDevice {
             &mut inter_i as *mut i32 as *mut c_void,
         ];
 
-        let handle = self.launch_rank1_kernel(KernelId::REROPE, &mut args, b * s * half)?;
+        let handle = match self.launch_rank1_kernel(KernelId::REROPE, &mut args, b * s * half) {
+            Ok(handle) => handle,
+            Err(e) => {
+                // The position tables were staged for this launch; release
+                // them on the failure path too.
+                unsafe {
+                    cudaFree(old_dev_ptr);
+                    cudaFree(new_dev_ptr);
+                }
+                return Err(e);
+            }
+        };
 
         // The position tables are kernel inputs: wait for this stream, then
         // release them (stream-scoped, so it stays legal while another stream
-        // is being captured).
-        unsafe {
-            let _ = cudaStreamSynchronize(self.stream());
+        // is being captured). A failed wait must not be reported as success:
+        // the kernel might still be reading the tables.
+        let sync_res = unsafe {
+            let res = cudaStreamSynchronize(self.stream());
             cudaFree(old_dev_ptr);
             cudaFree(new_dev_ptr);
+            res
+        };
+        if sync_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "rerope: cudaStreamSynchronize failed: {sync_res}"
+            )));
         }
 
         Ok((Box::new(out_storage), handle))
@@ -1299,7 +1342,7 @@ impl AttentionOps for CudaDevice {
         _causal: bool,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let (out_storage, _h) = self.qkv_attention(
+        let (out_storage, handle) = self.qkv_attention(
             q,
             k,
             v,
@@ -1319,12 +1362,7 @@ impl AttentionOps for CudaDevice {
             num_heads = num_heads,
             "CUDA flash_attention → qkv_attention (op=Attention)"
         );
-        Ok((
-            out_storage,
-            Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(true)),
-            }),
-        ))
+        Ok((out_storage, handle))
     }
 
     fn cross_attention(
@@ -1338,8 +1376,13 @@ impl AttentionOps for CudaDevice {
         kv_seq_len: usize,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let (out_storage, _h) = self.qkv_attention(
-            q, k, v, num_heads, kv_seq_len, 0, None, out_shape, None, None,
+        // Cross-attention is non-causal: every query must see the whole KV
+        // range (the kernel has no causal flag). The kernel masks keys at
+        // `cache_offset + i + 1`, so parking the offset on the last KV position
+        // makes that bound the full length for every query row.
+        let cache_offset = kv_seq_len.saturating_sub(1) as u32;
+        let (out_storage, handle) = self.qkv_attention(
+            q, k, v, num_heads, kv_seq_len, cache_offset, None, out_shape, None, None,
         )?;
         tracing::debug!(
             target: "grim_cuda",
@@ -1350,12 +1393,7 @@ impl AttentionOps for CudaDevice {
         );
         let _ = head_dim;
         let _ = seq_len;
-        Ok((
-            out_storage,
-            Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(true)),
-            }),
-        ))
+        Ok((out_storage, handle))
     }
 
     fn sage_attention(
@@ -1503,10 +1541,8 @@ impl AttentionOps for CudaDevice {
         }
         let (seq_len, num_heads, head_dim) = (out_dims[0], out_dims[1], out_dims[2]);
 
-        let window_lo_i: i32 = match window {
-            None => 0,
-            Some(w) => (cache_offset as usize).saturating_sub(w.saturating_sub(1)) as i32,
-        };
+        // The kernel applies the window per query row, so pass the size itself.
+        let window_i: i32 = window.map(|w| w as i32).unwrap_or(0);
 
         let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
         let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
@@ -1526,7 +1562,7 @@ impl AttentionOps for CudaDevice {
         let mut kv_seq_len_i = kv_seq_len as i32;
         let mut cache_offset_i = cache_offset as i32;
         let mut inv_sqrt_d_val = inv_sqrt_d;
-        let mut window_lo_val = window_lo_i;
+        let mut window_lo_val = window_i;
         let mut softcap_val: f32 = 0.0f32;
         let mut has_alibi_val: i32 = 1;
 
@@ -2099,6 +2135,28 @@ impl AttentionOps for CudaDevice {
             .ok_or_else(|| {
                 Error::Backend("mla_q_kv_norm_split: kv_norm_w is not CudaStorage".into())
             })?;
+
+        // The kernel reads q_raw/kv_raw as [nope | rope] and the norm weights
+        // as [nope]; reject short buffers instead of reading past them.
+        let needed = qk_nope_dim
+            .checked_add(qk_rope_dim)
+            .ok_or_else(|| Error::Shape("mla_q_kv_norm_split: dim overflow".into()))?;
+        for (label, st) in [("q_raw", q_s), ("kv_raw", kv_s)] {
+            if st.shape.elem_count() < needed {
+                return Err(Error::Shape(format!(
+                    "mla_q_kv_norm_split: {label} holds {} elements, need {needed}",
+                    st.shape.elem_count()
+                )));
+            }
+        }
+        for (label, st) in [("q_norm_w", qw_s), ("kv_norm_w", kvw_s)] {
+            if st.shape.elem_count() < qk_nope_dim {
+                return Err(Error::Shape(format!(
+                    "mla_q_kv_norm_split: {label} holds {} elements, need {qk_nope_dim}",
+                    st.shape.elem_count()
+                )));
+            }
+        }
 
         let q_nope_st =
             CudaStorage::alloc_gpu(&Shape::new(vec![qk_nope_dim]), DType::F32, self.ordinal)?;

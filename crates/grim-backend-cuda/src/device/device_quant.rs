@@ -1,7 +1,6 @@
 //! Quantization operations and quantized GEMM dispatch for `CudaDevice`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::{
@@ -90,9 +89,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches a standalone dequant kernel of signature `(const u8* packed, float* out, int n_blocks)` - one thread per 256-weight super-block.
@@ -153,9 +150,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches `grim_dequant_fp8(packed, out, n_weights)` — one thread per
@@ -215,9 +210,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches `grim_dequant_mxfp4(codes, exps, out, n_values)` - one thread per value.
@@ -306,9 +299,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Dequantize a CUDA-resident packed `CudaStorage` to a new F32 `CudaStorage` entirely on device, returning the F32 storage.
@@ -566,9 +557,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches `grim_quant_fp8(x, out, n_weights)` — one thread per weight.
@@ -621,9 +610,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches `grim_fused_quant_gemm_{format}(A, B, C, M, N, K)` — one thread
@@ -689,9 +676,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     pub(crate) fn launch_nvfp4_gemm(
@@ -819,18 +804,47 @@ impl CudaDevice {
                 )));
             }
         };
-        let qw_len = k.div_ceil(vpw) * n * 4;
+        if group_size == 0 {
+            return Err(Error::Backend(
+                "gptq gemm: group_size must be non-zero".into(),
+            ));
+        }
+        let overflow = || Error::Backend("gptq gemm: segment size overflow".to_string());
+        let qw_len = k
+            .div_ceil(vpw)
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
         let groups = k.div_ceil(group_size);
-        let qz_len = groups * n.div_ceil(vpw) * 4;
-        let sc_len = groups * n * 4;
+        let qz_len = groups
+            .checked_mul(n.div_ceil(vpw))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
+        let sc_len = groups
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
 
-        let qz_data = 8 + qw_len + 8;
-        let sc_data = qz_data + qz_len + 8;
-        let gi_data = sc_data + sc_len + 8;
+        let qz_data = 8usize
+            .checked_add(qw_len)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(overflow)?;
+        let sc_data = qz_data
+            .checked_add(qz_len)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(overflow)?;
+        let gi_data = sc_data
+            .checked_add(sc_len)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(overflow)?;
 
         let no_gi_total = gi_data;
-        let gi_total_u32 = gi_data + k * 4;
-        let gi_total_u64 = gi_data + k * 8;
+        let gi_total_u32 = gi_data
+            .checked_add(k.checked_mul(4).ok_or_else(overflow)?)
+            .ok_or_else(overflow)?;
+        let gi_total_u64 = gi_data
+            .checked_add(k.checked_mul(8).ok_or_else(overflow)?)
+            .ok_or_else(overflow)?;
 
         let has_g_idx = if blob_bytes == no_gi_total {
             false
@@ -1005,6 +1019,13 @@ impl QuantOps for CudaDevice {
         format: grim_tensor::QuantFormat,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        if a.shape().dims().len() != 2 || out_shape.dims().len() != 2 {
+            return Err(Error::Shape(format!(
+                "quantized_matmul: a {:?} and out_shape {:?} must be 2-D",
+                a.shape().dims(),
+                out_shape.dims()
+            )));
+        }
         let a_dims = a.shape().dims();
         let out_dims = out_shape.dims();
         let m = a_dims[0];
@@ -1294,9 +1315,7 @@ impl QuantOps for CudaDevice {
                     }
                     return Ok((
                         Box::new(out_storage),
-                        Box::new(CudaHandle {
-                            completed: Arc::new(Mutex::new(false)),
-                        }),
+                        Box::new(CudaHandle::new(self.stream(), self.ordinal)),
                     ));
                 }
                 _ => {}
@@ -1541,9 +1560,7 @@ impl QuantOps for CudaDevice {
         let out_storage = self.from_cpu(&c_vec, out_shape, a.dtype())?;
         Ok((
             out_storage,
-            Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(true)),
-            }),
+            Box::new(CudaHandle::ready(self.ordinal)),
         ))
     }
 
@@ -1666,9 +1683,7 @@ impl QuantOps for CudaDevice {
             }
         }
 
-        let compute_handle = Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(true)),
-        });
+        let compute_handle = Box::new(CudaHandle::ready(self.ordinal));
 
         Ok((Box::new(dx_storage), compute_handle))
     }

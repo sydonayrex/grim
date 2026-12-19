@@ -66,6 +66,7 @@ unsafe extern "C" {
     pub fn cudaDeviceSynchronize() -> i32;
     pub fn cudaGetDeviceCount(count: *mut i32) -> i32;
     pub fn cudaSetDevice(device: i32) -> i32;
+    pub fn cudaGetDevice(device: *mut i32) -> i32;
     pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     pub fn cudaMemset(devPtr: *mut c_void, value: i32, size: usize) -> i32;
     pub fn cudaDeviceGetAttribute(value: *mut i32, attr: i32, device: i32) -> i32;
@@ -115,6 +116,7 @@ unsafe extern "C" {
     pub fn cudaStreamCreateWithFlags(stream: *mut CUstream, flags: u32) -> i32;
     pub fn cudaStreamDestroy(stream: CUstream) -> i32;
     pub fn cudaStreamSynchronize(stream: CUstream) -> i32;
+    pub fn cudaStreamQuery(stream: CUstream) -> i32;
     pub fn cudaStreamBeginCapture(stream: CUstream, mode: i32) -> i32;
     pub fn cudaStreamEndCapture(stream: CUstream, graph: *mut *mut c_void) -> i32;
     pub fn cudaGraphCreate(graph: *mut *mut c_void, flags: u32) -> i32;
@@ -131,37 +133,69 @@ unsafe extern "C" {
 }
 
 /// Handle to a queued CUDA operation.
+///
+/// Carries the stream the work was issued on and its device ordinal: a handle
+/// may be synchronized from a thread whose current device is a different GPU,
+/// so `synchronize` pins `ordinal` before waiting on `stream` and never relies
+/// on the legacy-default-stream shortcut (which only covers blocking streams
+/// on the *current* device).
 #[derive(Debug)]
 pub struct CudaHandle {
     pub completed: Arc<Mutex<bool>>,
+    /// Stream the tracked work was issued on; null means "already complete or
+    /// host-synchronous" and is only paired with `completed == true`.
+    stream: CUstream,
+    ordinal: usize,
 }
 
 impl CudaHandle {
-    pub fn ready(_ordinal: usize) -> Self {
+    /// Handle for work queued (asynchronously) on `stream` of device `ordinal`.
+    pub fn new(stream: CUstream, ordinal: usize) -> Self {
+        Self {
+            completed: Arc::new(Mutex::new(false)),
+            stream,
+            ordinal,
+        }
+    }
+
+    /// Handle for work that is already complete, or that ran synchronously on
+    /// the host before it was returned.
+    pub fn ready(ordinal: usize) -> Self {
         Self {
             completed: Arc::new(Mutex::new(true)),
+            stream: std::ptr::null_mut(),
+            ordinal,
         }
     }
 }
 
+// SAFETY: `CUstream` is an opaque handle to driver-owned state; the CUDA
+// driver serializes work submitted to it from multiple threads, and the
+// handle is only used to synchronize/query, never dereferenced.
+unsafe impl Send for CudaHandle {}
+unsafe impl Sync for CudaHandle {}
+
 impl ComputeHandle for CudaHandle {
-    /// Blocks the host thread until all tracked ops complete.
+    /// Blocks the host thread until the tracked work completes.
     ///
-    /// Synchronizes the legacy default stream rather than the whole device:
-    /// every stream this backend issues work on is a blocking stream, which
-    /// the legacy stream already waits on, while a device-wide sync is
-    /// illegal (error 900) while another thread captures a non-blocking
-    /// stream. This keeps handle sync legal during concurrent graph capture.
+    /// Pins this handle's device ordinal first: the calling thread may be
+    /// operating on a different GPU than the one that issued the work.
+    /// Synchronizes the owning stream only - never the whole device - so it
+    /// stays legal while another thread captures a stream.
     fn synchronize(&self) -> Result<()> {
         let mut completed = self.completed.lock().unwrap_or_else(|e| e.into_inner());
         if !*completed {
-            // SAFETY: synchronizing the legacy default stream is always valid
-            // on the current device and covers all blocking-stream work.
-            let res = unsafe { cudaStreamSynchronize(std::ptr::null_mut()) };
+            // SAFETY: `ordinal` was valid when the handle was created; setting
+            // it makes `stream` belong to the current context before waiting.
+            unsafe {
+                let _ = cudaSetDevice(self.ordinal as i32);
+            }
+            // SAFETY: `stream` was created by this backend and is still owned
+            // by the (pooled or test) device that issued the work.
+            let res = unsafe { cudaStreamSynchronize(self.stream) };
             if res != cudaSuccess {
                 return Err(Error::Backend(format!(
-                    "cudaStreamSynchronize(default) failed with error code {}",
-                    res
+                    "cudaStreamSynchronize(handle) failed with error code {res}"
                 )));
             }
             *completed = true;
@@ -169,8 +203,21 @@ impl ComputeHandle for CudaHandle {
         Ok(())
     }
 
-    /// Returns whether tracked ops have finished.
+    /// Returns whether the tracked work has finished. A failed query is
+    /// reported as "not ready" - never as a false completion.
     fn is_ready(&self) -> bool {
-        *self.completed.lock().unwrap_or_else(|e| e.into_inner())
+        let mut completed = self.completed.lock().unwrap_or_else(|e| e.into_inner());
+        if *completed {
+            return true;
+        }
+        // SAFETY: `stream` is a live stream owned by this backend; querying it
+        // is read-only. On a wrong current context it errors, which we treat
+        // as not-ready.
+        let res = unsafe { cudaStreamQuery(self.stream) };
+        if res == cudaSuccess {
+            *completed = true;
+            return true;
+        }
+        false
     }
 }
