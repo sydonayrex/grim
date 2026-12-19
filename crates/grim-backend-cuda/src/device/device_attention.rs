@@ -1877,6 +1877,13 @@ impl AttentionOps for CudaDevice {
             )));
         }
 
+        // acc_local holds at most 8 entries and the block size is 256.
+        if kv_lora_rank > 8 * 256 {
+            return Err(Error::Shape(format!(
+                "mla_absorbed_decode: kv_lora_rank {kv_lora_rank} exceeds 8 items per thread at block 256"
+            )));
+        }
+
         let mut qabs_ptr = Self::dev_ptr_or_err("mla_absorbed_decode q_abs", q_abs)?;
         let mut qrope_ptr = Self::dev_ptr_or_err("mla_absorbed_decode q_rope", q_r)?;
         let mut kv_ptr = Self::dev_ptr_or_err("mla_absorbed_decode kv", kv)?;
@@ -1887,6 +1894,27 @@ impl AttentionOps for CudaDevice {
                 let ws = w.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
                     Error::Backend("mla_absorbed_decode: w_uv is not CudaStorage".into())
                 })?;
+                // Highest word the kernel touches: offset + head stride +
+                // v_head_dim rows of kv_lora_rank.
+                let need = w_uv_offset_words
+                    .checked_add(
+                        num_heads
+                            .saturating_sub(1)
+                            .checked_mul(w_uv_head_stride_words)
+                            .ok_or_else(|| {
+                                Error::Shape("mla_absorbed_decode: w_uv stride overflow".into())
+                            })?,
+                    )
+                    .and_then(|x| x.checked_add(v_head_dim.checked_mul(kv_lora_rank)?))
+                    .ok_or_else(|| {
+                        Error::Shape("mla_absorbed_decode: w_uv offset overflow".into())
+                    })?;
+                if need > ws.shape.elem_count() {
+                    return Err(Error::Shape(format!(
+                        "mla_absorbed_decode: w_uv window needs {need} elements, storage holds {}",
+                        ws.shape.elem_count()
+                    )));
+                }
                 (Self::dev_ptr_or_err("mla_absorbed_decode w_uv", ws)?, 1i32)
             }
             None => (std::ptr::null_mut(), 0i32),
