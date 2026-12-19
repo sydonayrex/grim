@@ -529,3 +529,5 @@ Slot-47 stage dump WITH the per-row router and attention arms active: all stages
 moe_out, attnraw, mlpin, qent = 0). The tappable layer body is fully exact, so the remaining 6.117e-2
 is NOT in it. Remaining candidates: the looped 12-layer section (taps overwritten per pass), the
 graph-vs-eager state at capture seeding, or the embedding lookup.
+
+Logical ring probe: the graph uses the SAME slot ring tensors as the session during capture, so no layout mapping is needed. Measured: the graph window and the eager session start from an IDENTICAL ring after prefill (k=8596e12280d35f49), then diverge in content after their steps. A fair same-cursor comparison needs the eager chain advanced to the same position (4 single-row steps) - the next step.
