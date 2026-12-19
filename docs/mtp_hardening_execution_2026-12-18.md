@@ -250,6 +250,12 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
   The env-gated arm remains the gate-closing configuration; the owner's speed-first default stands.
 - Under f32 KV the gate is still RED (M-row attention merge; the split-KV flash decode only serves
   seq_len == 1, attention_ops.rs:611, so the residual is in the multi-row attention kernel).
+- Production-shape GEMV parity (`mtp_ssm_out_shapes_m_rows_bitwise`, n=5120 k=6144, the real
+  `ssm_out` geometry, stored Q5_K): **Q4_K, Q5_K, Q6_K and Q8_0 are all bitwise at m=2 and m=3**
+  (`max 0.000e0`). The K-quant M-row GEMV arms are refuted as the real-model source.
+- M-row FlashDecoding with per-row KV length was wired into the f32 2-3 row window
+  (`attention_ops.rs`): the f32-KV strict gate is still RED (ulp-level rows), so this arm did not
+  close it - either the branch is not the arm this window takes or the residual is deeper.
 - REAL-model reruns on the rebuilt binary are unchanged: graph soak **6/25 HARD**, rp soak **2/10 HARD**
   (same prompt/position). So closing the synthetic gate did not move the real-model divergences; the
   all-f32 synthetic model does not exercise the K-quant M-row GEMV arms the 27B Q4_K_M uses.
