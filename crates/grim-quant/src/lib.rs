@@ -13,6 +13,7 @@ pub mod citycrow;
 pub mod grey_raven;
 pub mod gsq;
 pub mod hadamard;
+pub mod iq1s_quant;
 pub mod iq3xxs_quant;
 pub mod iq_tables;
 mod packed_gemm;
@@ -4582,13 +4583,16 @@ pub fn rewrite_tensor_data(data: &[f32], plan: &TensorRewritePlan) -> Result<Rew
         // CPU and CUDA quantized-matmul paths) but ships no f32 -> Q2_K/Q3_K
         // encoder. Silently rewriting to a neighbouring K-quant would be wrong
         // data wearing the right label, so this is a named error instead.
-        QuantFormat::Q2K | QuantFormat::Q3K | QuantFormat::Iq1S | QuantFormat::Iq1M => {
+        QuantFormat::Q2K | QuantFormat::Q3K | QuantFormat::Iq1M => {
             return Err(Error::Backend(format!(
                 "rewrite_tensor_data: {:?} is a load-time format, not a rewrite target \
                  (grim has no encoder for it)",
                 plan.target
             )));
         }
+        // IQ1_S has a reference-faithful encoder; the importance vector, when
+        // the plan has one, is llama.cpp's `quant_weights`.
+        QuantFormat::Iq1S => quant_iq1s_weighted(data, plan.importance.as_deref())?,
         QuantFormat::Iq4Nl => quant_iq4nl(data)?,
         QuantFormat::Iq4Xs => quant_iq4xs(data)?,
         QuantFormat::Iq3Xxs => quant_iq3xxs(data)?,
@@ -5106,6 +5110,23 @@ pub fn quant_iq2s(data: &[f32]) -> Result<Vec<u8>> {
         out.extend_from_slice(&scales_bytes);
     }
     Ok(out)
+}
+
+/// Quantize f32 values to IQ1_S bytes (50 bytes per 256 weights).
+///
+/// Delegates to [`iq1s_quant::quantize_iq1s`], a port of the llama.cpp-master
+/// reference encoder (`quantize_row_iq1_s_impl`). The input length must be a
+/// multiple of 256. Without an importance vector the encoder synthesizes
+/// llama.cpp-style `quant_weights` from the block statistics (see the module).
+pub fn quant_iq1s(data: &[f32]) -> Result<Vec<u8>> {
+    iq1s_quant::quantize_iq1s(data, None)
+}
+
+/// IQ1_S encode with an optional per-weight importance vector (llama.cpp's
+/// `quant_weights`, e.g. from `TensorRewritePlan::importance`). See
+/// [`quant_iq1s`].
+pub fn quant_iq1s_weighted(data: &[f32], importance: Option<&[f32]>) -> Result<Vec<u8>> {
+    iq1s_quant::quantize_iq1s(data, importance)
 }
 
 pub fn dequant_packed_symmetric(data: &[u8], num_weights: usize, bits: u8) -> Result<Vec<f32>> {
