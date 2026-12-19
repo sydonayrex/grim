@@ -22,8 +22,8 @@ use crate::device::handles::{
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT,
     CUBLAS_STATUS_SUCCESS, CUfunction, CUstream, CudaHandle, cuFuncSetAttribute, cuLaunchKernel,
     cuModuleGetFunction, cublasCreate_v2, cublasDestroy_v2, cublasSetStream, cudaDeviceGetAttribute,
-    cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice, cudaStreamCreate, cudaStreamDestroy,
-    cudaSuccess,
+    cudaGetDevice, cudaGetDeviceCount, cudaMemGetInfo, cudaSetDevice, cudaStreamCreate,
+    cudaStreamDestroy, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
 use crate::device::parallel_comm::ParallelCommunicator;
@@ -580,8 +580,15 @@ pub fn vram_info(ordinal: usize) -> Option<(u64, u64)> {
     let mut free: usize = 0;
     let mut total: usize = 0;
     unsafe {
+        // Save and restore the thread's current device: this is a query and
+        // must not retarget the caller's subsequent launches.
+        let mut previous: i32 = 0;
+        let restore = cudaGetDevice(&mut previous) == cudaSuccess;
         let _ = cudaSetDevice(ordinal as i32);
         let status = cudaMemGetInfo(&mut free, &mut total);
+        if restore {
+            let _ = cudaSetDevice(previous);
+        }
         if status != 0 {
             return None;
         }

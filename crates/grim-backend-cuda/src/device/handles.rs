@@ -66,6 +66,7 @@ unsafe extern "C" {
     pub fn cudaDeviceSynchronize() -> i32;
     pub fn cudaGetDeviceCount(count: *mut i32) -> i32;
     pub fn cudaSetDevice(device: i32) -> i32;
+    pub fn cudaGetDevice(device: *mut i32) -> i32;
     pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     pub fn cudaMemset(devPtr: *mut c_void, value: i32, size: usize) -> i32;
     pub fn cudaDeviceGetAttribute(value: *mut i32, attr: i32, device: i32) -> i32;
