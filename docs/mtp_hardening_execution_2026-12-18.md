@@ -506,3 +506,9 @@ Stage sweep at reliably single-application slots (5, 42, 47 - pre-loop tail and 
 SCALAR attention kernel while the captured graph always takes grim_inkling2_attn_f32_devlen; the
 graph-vs-graph-oracle state comparison (same devlen kernel on both sides) is exact. Remaining fix =
 kernel alignment at short KV, not a one-line change.
+
+Short-KV kernel alignment: the scalar M=1 kernel (grim_qkv_attention) and the graph kernel
+(grim_inkling2_attn_f32_devlen) use structurally different reductions - wave-partitioned ONLINE
+softmax with a wave-0 merge vs a one-CTA TWO-PASS max/sum over a shared-memory score vector. Bitwise
+equality would require rewriting one to mirror the other's exact reduction tree, a substantial kernel
+change. The Inkling multi-row parity arm stays open on that.
