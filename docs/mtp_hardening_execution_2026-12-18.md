@@ -483,3 +483,8 @@ schedule depends on seq), so app indices beyond 0 do NOT correspond and the app-
 alignment artifact, not a numeric finding. Only app 0 is validly comparable - and it is now exact
 after the router fix. Isolating the next m-dependent op in later layers needs a different method
 (per-layer dumps within the same graph, not seq-dependent app counts).
+
+Per-layer graph taps (GRIM_INKLING2_TAP_LAYERS, new env over the MTP tap buffers): layers 0 and 1 are
+EXACT; the first divergent tap is layer 2 (max_abs 10.3). CAVEAT: later taps are non-monotonic (layers
+4-5 read 0 again), because loop-pass re-applications overwrite the same tap buffers - only the
+earliest entries are ordering-trustworthy. Next fix target: the m-dependent op in layer 2.
