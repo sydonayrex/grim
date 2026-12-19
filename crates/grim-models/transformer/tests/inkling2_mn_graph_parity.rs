@@ -909,7 +909,11 @@ fn inkling2_head_real_shape_row0_bitwise() -> std::result::Result<(), Box<dyn st
         ((*s >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
     };
     let row0: Vec<f32> = (0..k).map(|_| rnd(&mut seed)).collect();
-    let rows4: Vec<f32> = (0..4 * k).map(|_| rnd(&mut seed)).collect();
+    // The m=4 batch's FIRST row must be the SAME vector as the m=1 reference,
+    // or the comparison measures two different queries (it did: every element
+    // differed by up to 1.789 purely from different inputs).
+    let mut rows4: Vec<f32> = row0.clone();
+    rows4.extend((0..3 * k).map(|_| rnd(&mut seed)));
     let run = |x: &[f32], m: usize| -> Vec<f32> {
         let a = CoreTensorOps::from_cpu(&dev, x, &Shape::new(vec![m, k]), grim_tensor::DType::F32)
             .expect("act upload");
