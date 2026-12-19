@@ -262,6 +262,13 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
   pos 28: 1.51e-2 / 1.74e-1. Layer 0 is a GDN layer, so the recurrent state entering the window
   already differs between the arms - a material state defect, not rounding, and not attention or the
   head. Next target: the GDN state update for the rows between pos 18 and 24 (conv ring / KDA state).
+- Layer-0 state probe at the same cursor (`GRIM_M2_DEBUG` vs `GRIM_M1_STATE`): at cursor 24 the
+  conv-state head differs - graph `[-0.5376, 1.2695, -0.8304, 0.8897]` vs M=1
+  `[-0.1011, 0.1710, 1.2483, -0.4096]` - and the M=1 values appear in the graph at EARLIER cursors
+  (21/23), i.e. the conv ring is misaligned/behind. KDA length is constant (786432) but KDA values
+  are not probed on the M=1 arm, so KDA is uncompared. Caveat: `sc4` is only the first 4 ring
+  elements, so a rotation-only difference looks like this too - a full-state hash on both arms is the
+  next step.
 - REAL-model reruns on the rebuilt binary are unchanged: graph soak **6/25 HARD**, rp soak **2/10 HARD**
   (same prompt/position). So closing the synthetic gate did not move the real-model divergences; the
   all-f32 synthetic model does not exercise the K-quant M-row GEMV arms the 27B Q4_K_M uses.
