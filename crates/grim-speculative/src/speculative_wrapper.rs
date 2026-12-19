@@ -258,9 +258,12 @@ pub fn log_verify_path_once(path: MtpVerifyPath) {
 /// flag dump.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MtpArmSummary {
-    /// M=2 decode graph enabled (`GRIM_DECODE_GRAPH_M2`, default ON).
+    /// M=2 decode graph effectively enabled: the env default, a model that
+    /// supports it, and not the M=1-verify path.
     pub graph: bool,
-    /// Commit plane enabled (`GRIM_SPEC_COMMIT_PLANE`, default ON).
+    /// Commit plane effectively armed. Never while the graph serves the
+    /// window (`CommitPlaneInputs::armed` also requires `!use_m2_graph`);
+    /// per-step preconditions may disarm it further.
     pub plane: bool,
     /// Chained draft enabled (`GRIM_MTP_DRAFT_CHAIN`, default OFF).
     pub chained: bool,
@@ -1363,9 +1366,20 @@ impl SpeculativeCausalLm {
     /// (`qwen35.rs:6558-6563`), which is why the graph/plane arm split is
     /// worth reporting per run rather than inferring from flags.
     pub fn mtp_arm_summary(&self, session: &dyn SessionT) -> MtpArmSummary {
+        // Report the EFFECTIVE arm, not the requested flags: the plane is inert
+        // whenever the M=2 graph serves the window (the two commit the same live
+        // state by different mechanisms), so printing the raw env default
+        // (`plane=true` next to `graph=true`) would misdescribe every run.
+        let graph = decode_graph_m2_enabled()
+            && self
+                .mtp_target
+                .as_ref()
+                .map(|m| m.supports_m2_graph())
+                .unwrap_or(false)
+            && !Self::m1_verify_enabled();
         MtpArmSummary {
-            graph: decode_graph_m2_enabled(),
-            plane: hooks::commit_plane_enabled(),
+            graph,
+            plane: hooks::commit_plane_enabled() && !graph,
             chained: draft_chain_enabled(),
             m1_verify: Self::m1_verify_enabled(),
             depth: self
