@@ -236,6 +236,156 @@ impl Engine {
         }
     }
 
+    /// Identity of the disk-prefix tier for a request: `(model_fingerprint,
+    /// env_hash)`.
+    ///
+    /// The model fingerprint is content-derived when the model file resolves
+    /// (path + size + mtime + leading bytes) and always mixes the model's
+    /// declared config identity - never the bare model-id string. The env hash
+    /// mixes the real runtime choices (payload dtype, paged attention, drafter,
+    /// config identity, `GRIM_*` environment) instead of constants.
+    fn disk_prefix_identity(&self, id: u64) -> Option<(u64, u64)> {
+        let model_id = self.request_model_ids.get(&id)?;
+        let model = self.models.get(model_id)?;
+        let path = grim_core::catalog::resolve_model_path(model_id);
+        let cfg = model.config.as_ref();
+        let mut config_identity = format!(
+            "{}:{:?}:{}:{:?}",
+            cfg.name(),
+            cfg.modality(),
+            cfg.context_length(),
+            model.device,
+        );
+        if let Some(hp) = model.arch_hyperparams.as_ref() {
+            config_identity.push_str(&format!(
+                ":{:?}:{}:{}:{}:{}:{}",
+                hp.architecture,
+                hp.num_layers,
+                hp.num_heads,
+                hp.num_kv_heads,
+                hp.head_dim,
+                hp.vocab_size,
+            ));
+        }
+        let model_fp =
+            grim_memory::prefix_store::model_identity_fingerprint(path.as_deref(), &config_identity);
+        let paged = self
+            .sessions
+            .get(&id)
+            .map(|s| s.has_paged_kv())
+            .unwrap_or(false);
+        let has_draft = model.model.strategy() != Strategy::Plain;
+        let env_hash = grim_memory::ModelEnvFingerprint::compute(
+            path.as_deref(),
+            grim_memory::PrefixKvDtype::F32,
+            paged as u32,
+            has_draft,
+            &config_identity,
+        );
+        Some((model_fp, env_hash))
+    }
+
+    /// Geometry a disk checkpoint must match before it is installed into this
+    /// request's session. Unknown shape fields stay `None` (unchecked) rather
+    /// than guessed.
+    fn disk_prefix_expectation(
+        &self,
+        id: u64,
+        prompt_len: usize,
+    ) -> grim_memory::prefix_store::PrefixLoadExpectation {
+        let hp = self
+            .model_for_request(id)
+            .and_then(|(mid, _)| self.models.get(&mid))
+            .and_then(|m| m.arch_hyperparams.as_ref());
+        let mut expect = grim_memory::prefix_store::PrefixLoadExpectation::new(grim_memory::PrefixKvDtype::F32);
+        expect.page_size = Some(grim_memory::BLOCK_SIZE as u32);
+        expect.max_prefix_tokens = Some(prompt_len);
+        if let Some(hp) = hp {
+            expect.num_layers = Some(hp.num_layers as u32);
+            expect.stride = Some((hp.num_kv_heads * hp.head_dim) as u32);
+        } else {
+            expect.stride = Some((self.config.num_kv_heads * self.config.head_dim) as u32);
+        }
+        expect
+    }
+
+    /// Load a disk checkpoint and install it into the request's session.
+    /// Returns the number of block-aligned tokens restored, or 0 when nothing
+    /// was installed (load miss, mismatch, or install failure) - in which case
+    /// the caller must NOT skip any prefill.
+    fn try_restore_disk_prefix(&mut self, id: u64, full_input: &[u32]) -> usize {
+        let Some((model_fp, env_hash)) = self.disk_prefix_identity(id) else {
+            return 0;
+        };
+        let Some(store) = self.disk_prefix_store.as_ref() else {
+            return 0;
+        };
+        let tok_hash = grim_memory::hash_tokens_u64(full_input);
+        let expect = self.disk_prefix_expectation(id, full_input.len());
+        // One exact-hash checkpoint first; a continuation that only shares a
+        // prefix falls back to the content-addressed block chain.
+        let loaded = match store.load_v3(model_fp, env_hash, tok_hash, &expect) {
+            Ok(ckpt) => ckpt,
+            Err(e) => {
+                log::warn!("[grim-engine] req {id} disk-prefix load failed: {e}");
+                None
+            }
+        };
+        let chain = if loaded.is_none() {
+            let hashes = grim_memory::prefix_store::cumulative_block_hashes(
+                full_input,
+                grim_memory::BLOCK_SIZE,
+            );
+            match store.load_chain(model_fp, env_hash, &hashes, &expect) {
+                Ok(c) => c,
+                Err(e) => {
+                    log::warn!("[grim-engine] req {id} disk-prefix chain load failed: {e}");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if loaded.is_none() && chain.is_empty() {
+            return 0;
+        }
+        // Leave at least one prompt token unprefilled: the first decode
+        // token's logits come from the last prefill pass.
+        let cap = full_input.len().saturating_sub(1);
+        let pool = self.block_pool.clone();
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return 0;
+        };
+        let restored = {
+            let Some(kv) = session.kv_mut() else {
+                return 0;
+            };
+            // The model hydrates its private KV arena itself at first forward
+            // (Qwen35 explicitly); other models hydrate lazily on append.
+            let installed = match loaded {
+                Some(ckpt) => grim_memory::prefix_store::install_prefix_kv(
+                    &ckpt, kv, &pool, &[], cap,
+                ),
+                None => grim_memory::prefix_store::install_block_chain(
+                    &chain, kv, &pool, &[], cap,
+                ),
+            };
+            match installed {
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!("[grim-engine] req {id} disk-prefix install failed: {e}");
+                    0
+                }
+            }
+        };
+        // The install published the block table; the session position must
+        // agree before the next chunk is prefilled at `[restored..target)`.
+        if restored > 0 {
+            session.advance_pos(restored);
+        }
+        restored
+    }
+
     pub(crate) fn drive_prefill_inner(&mut self, id: u64) -> Result<usize> {
         tracing::debug!(
             "[pin-dbg] prefill req {id} session_recorded={}",
@@ -282,6 +432,9 @@ impl Engine {
         // cursor past the matched tokens.
         // WS-3b: divergence-signature learning (strictly scoped to `Some(session)`),
         // LoRA disk-prefix bypass accounting, and conversation checkpoint lookup.
+        // Tokens a disk-prefix install actually restored into the session; only
+        // a successful install may produce a prefill skip.
+        let mut disk_restored_tokens = 0usize;
         if already0 == 0 && has_real_ids && !full_input.is_empty() {
             if let Some(&sess_hash) = self.request_session.get(&id) {
                 if let Some(prev) = self.last_session_prompt.get(&sess_hash) {
@@ -309,41 +462,35 @@ impl Engine {
                     ckpt_hit = true;
                     ckpt_skip_tokens = restored.key.len();
                 }
-                if !ckpt_hit {
-                    if let Some(ref store) = self.disk_prefix_store {
-                        let model_fp = {
-                            let mut h = std::collections::hash_map::DefaultHasher::new();
-                            std::hash::Hash::hash(
-                                self.request_model_ids.get(&id).map(String::as_str).unwrap_or(""),
-                                &mut h,
-                            );
-                            std::hash::Hasher::finish(&h)
-                        };
-                        let env_hash = grim_memory::ModelEnvFingerprint::compute(
-                            None,
-                            grim_memory::PrefixKvDtype::F16,
-                            0,
-                            false,
-                            "",
+                if !ckpt_hit && self.disk_prefix_store.is_some() {
+                    if self.model_uses_hybrid_kv(id) {
+                        // Recurrent/conv state has no disk representation in
+                        // this tier; restoring KV alone would silently corrupt
+                        // the recurrence. Skip the tier explicitly instead.
+                        log::info!(
+                            "[grim-engine] req {id} disk-prefix tier skipped: hybrid model (recurrent state not persisted)"
                         );
-                        let tok_hash = {
-                            let mut h = std::collections::hash_map::DefaultHasher::new();
-                            std::hash::Hash::hash(&full_input, &mut h);
-                            std::hash::Hasher::finish(&h)
-                        };
-                        if let Ok(Some(loaded)) =
-                            store.load_with_env(model_fp, env_hash, tok_hash)
-                        {
-                            ckpt_hit = true;
-                            ckpt_skip_tokens = loaded.meta.prefix_len;
-                        }
+                    } else {
+                        disk_restored_tokens = self.try_restore_disk_prefix(id, &full_input);
+                        ckpt_hit = disk_restored_tokens > 0;
                     }
                 }
                 if ckpt_hit {
                     self.conv_ckpt_hits += 1;
                 }
             }
-            if ckpt_skip_tokens >= grim_memory::BLOCK_SIZE && !self.model_uses_hybrid_kv(id) {
+            if disk_restored_tokens > 0 {
+                // The install published the block table and advanced the
+                // session position; the skip is exactly what it restored.
+                self.prefill_progress.insert(id, disk_restored_tokens);
+                self.disk_prefix_hits += 1;
+                log::info!(
+                    "[grim-engine] req {id} disk-prefix resume: restored {disk_restored_tokens} of {} prompt tokens",
+                    full_input.len()
+                );
+            } else if ckpt_skip_tokens >= grim_memory::BLOCK_SIZE
+                && !self.model_uses_hybrid_kv(id)
+            {
                 let cap = full_input.len().saturating_sub(1);
                 let aligned = ckpt_skip_tokens.min(cap);
                 let aligned = aligned - (aligned % grim_memory::BLOCK_SIZE);
@@ -353,8 +500,13 @@ impl Engine {
             }
         }
 
-        let mut already = already0;
-        if self.radix_enabled && already0 == 0 && has_real_ids && !full_input.is_empty() {
+        let mut already = already0.max(disk_restored_tokens);
+        if self.radix_enabled
+            && already0 == 0
+            && disk_restored_tokens == 0
+            && has_real_ids
+            && !full_input.is_empty()
+        {
             let (matched_blocks, matched_tokens, promoted) = {
                 let mut pool = self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
                 // ponytail: match_prefix_promoting = match + LRU-promote in one call,
@@ -561,11 +713,35 @@ impl Engine {
                             // Only a block-aligned depth is stored — the KV seed
                             // on admission is block-aligned, so a partial-block
                             // checkpoint could never be paired with it.
-                            let cadence_chunks: usize = std::env::var("GRIM_SNAPSHOT_CHUNK_CADENCE")
-                                .ok()
-                                .and_then(|v| v.parse().ok())
-                                .unwrap_or(4)
-                                .max(1);
+                            let cadence_chunks: usize = match std::env::var(
+                                "GRIM_SNAPSHOT_CHUNK_CADENCE",
+                            )
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            {
+                                Some(v) => v.max(1),
+                                None => {
+                                    // Budget-derived cadence: how many
+                                    // snapshots the checkpoint pool's byte
+                                    // budget can hold decides their spacing;
+                                    // the historical 4 chunks is only the
+                                    // fallback before anything is observed.
+                                    let guard = self
+                                        .block_pool
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let derived = guard
+                                        .recurrent_checkpoints
+                                        .suggested_cadence_chunks(full_input.len(), 2048);
+                                    drop(guard);
+                                    // Budget pressure may only make snapshots
+                                    // LESS frequent than the historical 4
+                                    // chunks: a denser cadence is a latency
+                                    // question that needs its own gate, and
+                                    // none has been measured yet.
+                                    derived.unwrap_or(4).max(4)
+                                }
+                            };
                             let at_end = target >= full_input.len();
                             let on_cadence = at_end
                                 || full_input.len() <= 2048
@@ -648,58 +824,77 @@ impl Engine {
                     kv_block_ids,
                     grim_memory::CheckpointKind::MsgStart,
                 );
-                if let Some(ref store) = self.disk_prefix_store {
-                    let mut kv_bytes = Vec::new();
-                    let mut num_attn_layers = 0u32;
-                    if let Some(session) = self.sessions.get(&id) {
-                        if let (Some(kv), Some(table)) = (session.kv_cache(), session.block_table()) {
-                            num_attn_layers = kv.num_layers() as u32;
-                            for layer in 0..kv.num_layers() {
-                                for &b_id in table {
-                                    if let Some((k_slice, v_slice)) =
-                                        kv.layer_block_slice(layer, b_id as usize)
+                // Persist only once the prompt is fully prefilled: a partial
+                // chunk has no complete block table and must never be saved
+                // as a resumable prefix.
+                if is_terminal_chunk && self.disk_prefix_store.is_some() {
+                    if self.model_uses_hybrid_kv(id) {
+                        log::info!(
+                            "[grim-engine] req {id} disk-prefix save skipped: hybrid model (recurrent state not persisted)"
+                        );
+                    } else if let Some((model_fp, env_hash)) = self.disk_prefix_identity(id) {
+                        let store = self.disk_prefix_store.as_ref().expect("checked above");
+                        let hashes = grim_memory::prefix_store::cumulative_block_hashes(
+                            &full_input,
+                            grim_memory::BLOCK_SIZE,
+                        );
+                        // ONE copy out of the session: each missing block is
+                        // captured once and the same records feed both the
+                        // chain and (in the background) the exact checkpoint.
+                        let mut chain = Vec::new();
+                        if let Some(session) = self.sessions.get(&id) {
+                            if let (Some(kv), Some(table)) =
+                                (session.kv_cache(), session.block_table())
+                            {
+                                for (b, &h) in hashes.iter().enumerate() {
+                                    if b >= table.len()
+                                        || store.has_block(model_fp, env_hash, h)
                                     {
-                                        for &v in k_slice.iter().chain(v_slice.iter()) {
-                                            kv_bytes.extend_from_slice(&v.to_le_bytes());
-                                        }
+                                        continue;
+                                    }
+                                    if let Some(rec) =
+                                        grim_memory::prefix_store::PrefixBlockRecord::from_kv_block(
+                                            kv,
+                                            table[b] as usize,
+                                            grim_memory::BLOCK_SIZE,
+                                            kv.num_layers(),
+                                            grim_memory::BLOCK_SIZE as u32,
+                                        )
+                                    {
+                                        chain.push((h, rec));
                                     }
                                 }
                             }
                         }
+                        // The exact full-prompt checkpoint is written only the
+                        // first time this prefix family is seen; afterwards the
+                        // chain covers it and rewriting it every turn would
+                        // negate the continuation savings.
+                        let exact = if !hashes.is_empty()
+                            && chain.len() == hashes.len()
+                            && store.should_write_exact(model_fp, env_hash, &hashes)
+                        {
+                            Some(grim_memory::prefix_store::ExactFromChain {
+                                token_hash: grim_memory::hash_tokens_u64(&full_input),
+                                prefix_len: full_input.len(),
+                                tail_valid_tokens: (full_input.len()
+                                    % grim_memory::BLOCK_SIZE)
+                                    as u32,
+                            })
+                        } else {
+                            None
+                        };
+                        if !chain.is_empty() {
+                            let outcome = store.save_chain_async(
+                                model_fp, env_hash, exact, chain,
+                            );
+                            if !outcome.accepted() {
+                                log::info!(
+                                    "[grim-engine] req {id} disk-prefix save dropped: {outcome:?}"
+                                );
+                            }
+                        }
                     }
-                    let model_fp = {
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        std::hash::Hash::hash(
-                            self.request_model_ids.get(&id).map(String::as_str).unwrap_or(""),
-                            &mut h,
-                        );
-                        std::hash::Hasher::finish(&h)
-                    };
-                    let env_hash = grim_memory::ModelEnvFingerprint::compute(
-                        None,
-                        grim_memory::PrefixKvDtype::F16,
-                        0,
-                        false,
-                        "",
-                    );
-                    let tok_hash = {
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        std::hash::Hash::hash(&full_input, &mut h);
-                        std::hash::Hasher::finish(&h)
-                    };
-                    let ckpt = grim_memory::PrefixCheckpoint {
-                        meta: grim_memory::PrefixCheckpointMeta {
-                            model_fingerprint: model_fp,
-                            env_hash,
-                            kv_dtype: grim_memory::PrefixKvDtype::F16,
-                            prefix_len: full_input.len(),
-                            num_attn_layers,
-                            num_gdn_layers: 0,
-                        },
-                        kv_bytes,
-                        recurrent_bytes: Vec::new(),
-                    };
-                    let _ = store.save(tok_hash, &ckpt);
                 }
             }
 

@@ -7,6 +7,54 @@ use std::time::Instant;
 /// Content hash used to key a child node: FNV-1a over one block of tokens.
 pub type TokenKey = u64;
 
+/// Longest common prefix of two token sequences compared by the DECODED bytes
+/// of each token, truncated to a token boundary in BOTH sequences.
+///
+/// A reply resubmitted as text is re-tokenized and may split tokens
+/// differently at the seam; matching token ids alone misses the cache even
+/// though the text is identical. `cached_pieces[i]` / `incoming_pieces[j]` are
+/// the bytes token i / j decodes to. Returns `(cached_tokens, incoming_tokens)`
+/// whose decoded byte strings are equal (possibly both zero: never reuse a
+/// partial token).
+pub fn align_by_decoded_bytes(
+    cached_pieces: &[&[u8]],
+    incoming_pieces: &[&[u8]],
+) -> (usize, usize) {
+    // Length of the common byte prefix.
+    let mut common = 0usize;
+    let mut c = cached_pieces.iter().flat_map(|p| p.iter());
+    let mut i = incoming_pieces.iter().flat_map(|p| p.iter());
+    loop {
+        match (c.next(), i.next()) {
+            (Some(a), Some(b)) if a == b => common += 1,
+            _ => break,
+        }
+    }
+    // Cumulative byte length at every token boundary (index = token count).
+    let boundaries = |pieces: &[&[u8]]| {
+        let mut v = Vec::with_capacity(pieces.len() + 1);
+        let mut sum = 0usize;
+        v.push(0usize);
+        for p in pieces {
+            sum += p.len();
+            v.push(sum);
+        }
+        v
+    };
+    let cb = boundaries(cached_pieces);
+    let ib = boundaries(incoming_pieces);
+    // Largest boundary shared by both sequences within the common prefix.
+    let target = cb
+        .iter()
+        .copied()
+        .filter(|&x| x <= common && ib.binary_search(&x).is_ok())
+        .max()
+        .unwrap_or(0);
+    let cached_tokens = cb.iter().rposition(|&x| x == target).unwrap_or(0);
+    let incoming_tokens = ib.iter().rposition(|&x| x == target).unwrap_or(0);
+    (cached_tokens, incoming_tokens)
+}
+
 /// A single tree node — one physical KV block.
 #[derive(Debug)]
 pub struct RadixNode {
@@ -28,6 +76,10 @@ pub struct RadixNode {
     pub last_access: Instant,
     /// Checkpoint ID of attached recurrent/hybrid layer state at this block boundary (if any).
     pub recurrent_state_id: Option<usize>,
+    /// Decoded bytes of this block's tokens, recorded by
+    /// [`RadixTree::insert_decoded`] so a re-tokenized prompt can match by text
+    /// ([`RadixTree::match_prefix_decoded`]). `None` for token-only inserts.
+    pub decoded_block: Option<Vec<u8>>,
 }
 
 /// Block-granular radix tree over request token sequences.
@@ -58,6 +110,7 @@ impl RadixTree {
             last_access: Instant::now(),
             recurrent_state_id: None,
             pinned_until: None,
+            decoded_block: None,
         };
         Self {
             nodes: vec![root],
@@ -166,6 +219,7 @@ impl RadixTree {
                 last_access: Instant::now(),
                 recurrent_state_id: None,
                 pinned_until: None,
+                decoded_block: None,
             });
             self.nodes[node].children.insert(key, child_idx);
             self.block_to_node.insert(bid, child_idx);
@@ -210,6 +264,7 @@ impl RadixTree {
                 last_access: Instant::now(),
                 recurrent_state_id: None,
                 pinned_until: None,
+                decoded_block: None,
             });
             self.nodes[node].children.insert(key, child_idx);
             self.block_to_node.insert(bid, child_idx);
@@ -217,6 +272,76 @@ impl RadixTree {
             offset += self.block_size;
         }
     }
+    /// Insert `blocks` for `tokens` while recording each block's decoded
+    /// bytes. Token keys are identical to [`Self::insert`], so token and text
+    /// lookups share one tree; text matching walks the recorded bytes instead
+    /// of the token hashes.
+    pub fn insert_decoded(&mut self, tokens: &[u32], block_decoded: &[Vec<u8>], blocks: &[usize]) {
+        let mut node = self.root;
+        let mut offset = 0;
+        for (i, &bid) in blocks.iter().enumerate() {
+            let key = Self::block_key(tokens, offset, self.block_size);
+            let decoded = block_decoded.get(i).cloned();
+            if let Some(&child) = self.nodes[node].children.get(&key) {
+                self.nodes[child].ref_count += 1;
+                if self.nodes[child].decoded_block.is_none() {
+                    self.nodes[child].decoded_block = decoded;
+                }
+                node = child;
+                offset += self.block_size;
+                continue;
+            }
+            let child_idx = self.nodes.len();
+            self.nodes.push(RadixNode {
+                block_id: bid,
+                token_span: offset..(offset + self.block_size),
+                children: HashMap::new(),
+                parent: Some(node),
+                ref_count: 1,
+                last_access: Instant::now(),
+                recurrent_state_id: None,
+                pinned_until: None,
+                decoded_block: decoded,
+            });
+            self.nodes[node].children.insert(key, child_idx);
+            self.block_to_node.insert(bid, child_idx);
+            node = child_idx;
+            offset += self.block_size;
+        }
+    }
+
+    /// Match a prompt by DECODED block bytes. The caller aligns its tokens to
+    /// the cached text first ([`align_by_decoded_bytes`]) and passes one byte
+    /// string per full block. Only nodes recorded via
+    /// [`Self::insert_decoded`] participate; matching stops at the first block
+    /// whose text differs. Returns the matched block ids and the cached token
+    /// count they cover (full blocks only).
+    pub fn match_prefix_decoded(&self, block_decoded: &[&[u8]]) -> (Vec<usize>, usize) {
+        let mut matched = Vec::new();
+        let mut node = self.root;
+        let mut tokens = 0usize;
+        for want in block_decoded {
+            // Two children can carry the same decoded text (different token
+            // splits). HashMap order is random, so pick the lowest block id
+            // explicitly: the same prompt must always match the same block.
+            let mut best: Option<usize> = None;
+            for &c in self.nodes[node].children.values() {
+                if self.nodes[c].decoded_block.as_deref() == Some(*want)
+                    && best.is_none_or(|b| self.nodes[b].block_id > self.nodes[c].block_id)
+                {
+                    best = Some(c);
+                }
+            }
+            let Some(child) = best else {
+                break;
+            };
+            matched.push(self.nodes[child].block_id);
+            tokens = self.nodes[child].token_span.end;
+            node = child;
+        }
+        (matched, tokens)
+    }
+
     /// Drop one sequence's reference to `blocks`.
     /// Refcounts are decremented but nodes are NOT pruned here - an unreferenced prefix stays cached.
     pub fn remove(&mut self, blocks: &[usize]) {
@@ -574,5 +699,94 @@ mod tests {
         assert_eq!(tree.match_prefix(&a), (vec![10, 11], 32));
         // b's prefix (including shared 10,11 and its own tail 20) is intact.
         assert_eq!(tree.match_prefix(&b), (vec![10, 11, 20], 48));
+    }
+
+    // ===========================================================================
+    // Text-match prompt alignment (T2.4)
+    // ===========================================================================
+
+    #[test]
+    fn align_by_decoded_bytes_requires_a_boundary_in_both() {
+        // Identical text, different BPE seam: the whole text is a boundary in
+        // both sequences, so everything aligns even though the splits differ.
+        assert_eq!(
+            align_by_decoded_bytes(&[b"hello", b" world"], &[b"hello wor", b"ld"]),
+            (2, 2)
+        );
+        // Seam with more incoming tokens: same total text, cached 2 vs incoming 3.
+        assert_eq!(
+            align_by_decoded_bytes(&[b"hello", b" world"], &[b"hello", b" wor", b"ld"]),
+            (2, 3)
+        );
+        // The text diverges mid-token and no boundary is shared inside the
+        // common prefix -> reuse nothing rather than a partial token.
+        assert_eq!(
+            align_by_decoded_bytes(&[b"hello", b" world"], &[b"hello wor", b"ldX"]),
+            (0, 0)
+        );
+        // No shared token boundary inside the common prefix (" abc") -> reuse nothing.
+        assert_eq!(
+            align_by_decoded_bytes(&[b" a", b"bcX"], &[b" ab", b"cY"]),
+            (0, 0)
+        );
+        // Exact split -> everything aligns.
+        assert_eq!(
+            align_by_decoded_bytes(&[b"ab", b"cd"], &[b"ab", b"cd"]),
+            (2, 2)
+        );
+        // Divergence in the middle stops at the last shared boundary.
+        assert_eq!(
+            align_by_decoded_bytes(&[b"ab", b"cd", b"ef"], &[b"ab", b"cX", b"ef"]),
+            (1, 1)
+        );
+        // Empty input aligns to nothing.
+        assert_eq!(align_by_decoded_bytes(&[], &[b"x"]), (0, 0));
+    }
+
+    #[test]
+    fn decoded_match_hits_cache_when_text_is_identical_but_tokens_differ() {
+        let mut tree = RadixTree::new(16);
+        // Cached: 32 tokens in two blocks whose decoded text is known.
+        let cached_tokens: Vec<u32> = (0..32).collect();
+        let block0 = b"the quick brown".to_vec();
+        let block1 = b" fox jumps over".to_vec();
+        tree.insert_decoded(
+            &cached_tokens,
+            &[block0.clone(), block1.clone()],
+            &[10, 11],
+        );
+        // Token-id matching on a re-tokenized prompt misses (different ids)...
+        let retokenized: Vec<u32> = (1000..1032).collect();
+        assert_eq!(tree.match_prefix(&retokenized), (vec![], 0));
+        // ...text matching hits the same blocks.
+        assert_eq!(
+            tree.match_prefix_decoded(&[block0.as_slice(), block1.as_slice()]),
+            (vec![10, 11], 32)
+        );
+        // A different text diverges at the first block.
+        assert_eq!(
+            tree.match_prefix_decoded(&[b"the quick brown".as_slice(), b" cat".as_slice()]),
+            (vec![10], 16)
+        );
+        // Token-only inserts carry no decoded bytes and are invisible to text matching.
+        let mut tree2 = RadixTree::new(16);
+        tree2.insert(&cached_tokens, &[20]);
+        assert_eq!(tree2.match_prefix_decoded(&[block0.as_slice()]), (vec![], 0));
+    }
+
+    #[test]
+    fn decoded_match_is_deterministic_when_children_share_text() {
+        // Two sibling nodes decode to the same text (different token splits).
+        // HashMap order is random, so the match must pick explicitly.
+        let mut tree = RadixTree::new(16);
+        tree.insert_decoded(&(0..16).collect::<Vec<u32>>(), &[b"same".to_vec()], &[9]);
+        tree.insert_decoded(&(100..116).collect::<Vec<u32>>(), &[b"same".to_vec()], &[3]);
+        for _ in 0..32 {
+            assert_eq!(
+                tree.match_prefix_decoded(&[b"same".as_slice()]),
+                (vec![3], 16),
+                "lowest block id must win deterministically"
+            );
+        }
     }
 }

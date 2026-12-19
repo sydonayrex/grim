@@ -121,6 +121,13 @@ pub struct RecurrentCheckpointPool {
     next_id: usize,
     /// Optional O(1) 2-slot committed/draft speculative rollback slot.
     pub dual_slot: Option<DualRecurrentSlot>,
+    /// Optional resident-byte cap on the pool (`None` = count-capped only).
+    byte_budget: Option<usize>,
+    /// Bytes held by `checkpoints` (attributed layer-state payloads).
+    resident_bytes: usize,
+    /// Largest checkpoint payload seen, used to derive a checkpoint cadence
+    /// from the byte budget.
+    max_checkpoint_bytes: usize,
 }
 
 impl RecurrentCheckpointPool {
@@ -134,7 +141,81 @@ impl RecurrentCheckpointPool {
             node_to_checkpoint: HashMap::new(),
             next_id: 1,
             dual_slot: None,
+            byte_budget: None,
+            resident_bytes: 0,
+            max_checkpoint_bytes: 0,
         }
+    }
+
+    /// Install (or clear, with `0`) a resident-byte budget and enforce it.
+    ///
+    /// Only attributed payloads (per-layer recurrent state) count: the opaque
+    /// session snapshot is model-defined and cannot be sized here, so the
+    /// count cap remains its bound.
+    pub fn set_byte_budget(&mut self, byte_budget: usize) {
+        self.byte_budget = if byte_budget == 0 { None } else { Some(byte_budget) };
+        self.enforce_byte_budget();
+    }
+
+    pub fn byte_budget(&self) -> Option<usize> {
+        self.byte_budget
+    }
+
+    /// Attributed bytes currently held by the pool.
+    pub fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+
+    fn checkpoint_bytes(cp: &RecurrentStateCheckpoint) -> usize {
+        cp.layer_states
+            .iter()
+            .map(|s| s.state_data.len() * std::mem::size_of::<f32>() + s.shape.len() * 8)
+            .sum()
+    }
+
+    /// Cache evicts coldest checkpoints until the byte budget holds; a single
+    /// checkpoint larger than the whole budget is retained (the pool must keep
+    /// something for the caller that just stored it).
+    fn enforce_byte_budget(&mut self) {
+        let Some(budget) = self.byte_budget else {
+            return;
+        };
+        while self.resident_bytes > budget && self.checkpoints.len() > 1 {
+            if self.evict_coldest().is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Budget-derived checkpoint cadence in tokens for a `window_tokens`
+    /// context: how many checkpoints the byte budget can hold, spread over
+    /// the window. Degrades to one checkpoint per window, never to zero.
+    pub fn suggested_cadence_tokens(&self, window_tokens: usize, granularity: usize) -> usize {
+        let per = self.max_checkpoint_bytes.max(1);
+        match self.byte_budget {
+            Some(budget) => crate::conversation_checkpoint::budget_derived_cadence(
+                budget,
+                per,
+                window_tokens,
+                granularity,
+            ),
+            None => granularity.max(1),
+        }
+    }
+
+    /// Budget-derived snapshot cadence in chunks of `chunk_tokens`, or `None`
+    /// until a byte budget is set AND a checkpoint payload has been observed -
+    /// the caller then keeps its historical default instead of guessing.
+    pub fn suggested_cadence_chunks(
+        &self,
+        window_tokens: usize,
+        chunk_tokens: usize,
+    ) -> Option<usize> {
+        self.byte_budget?;
+        if self.max_checkpoint_bytes == 0 || chunk_tokens == 0 {
+            return None;
+        }
+        Some((self.suggested_cadence_tokens(window_tokens, chunk_tokens) / chunk_tokens).max(1))
     }
 
     /// Initialize (or reset) the O(1) speculative dual-slot for hybrid GDN/Mamba rollback.
@@ -158,7 +239,10 @@ impl RecurrentCheckpointPool {
     ) -> Arc<RecurrentStateCheckpoint> {
         // If this node already had a checkpoint, remove it first
         if let Some(old_id) = self.node_to_checkpoint.remove(&radix_node_id) {
-            self.checkpoints.remove(&old_id);
+            if let Some(old) = self.checkpoints.remove(&old_id) {
+                self.resident_bytes =
+                    self.resident_bytes.saturating_sub(Self::checkpoint_bytes(&old));
+            }
         }
 
         // Evict LRU if capacity exceeded
@@ -178,8 +262,12 @@ impl RecurrentCheckpointPool {
             session_snapshot: None,
         });
 
+        let bytes = Self::checkpoint_bytes(&checkpoint);
         self.checkpoints.insert(id, Arc::clone(&checkpoint));
         self.node_to_checkpoint.insert(radix_node_id, id);
+        self.resident_bytes += bytes;
+        self.max_checkpoint_bytes = self.max_checkpoint_bytes.max(bytes);
+        self.enforce_byte_budget();
         checkpoint
     }
 
@@ -198,7 +286,10 @@ impl RecurrentCheckpointPool {
     ) -> Arc<RecurrentStateCheckpoint> {
         // If this node already had a checkpoint, remove it first
         if let Some(old_id) = self.node_to_checkpoint.remove(&radix_node_id) {
-            self.checkpoints.remove(&old_id);
+            if let Some(old) = self.checkpoints.remove(&old_id) {
+                self.resident_bytes =
+                    self.resident_bytes.saturating_sub(Self::checkpoint_bytes(&old));
+            }
         }
 
         // Evict LRU if capacity exceeded
@@ -218,8 +309,12 @@ impl RecurrentCheckpointPool {
             session_snapshot: session_snapshot.map(|s| Arc::new(std::sync::Mutex::new(s))),
         });
 
+        let bytes = Self::checkpoint_bytes(&checkpoint);
         self.checkpoints.insert(id, Arc::clone(&checkpoint));
         self.node_to_checkpoint.insert(radix_node_id, id);
+        self.resident_bytes += bytes;
+        self.max_checkpoint_bytes = self.max_checkpoint_bytes.max(bytes);
+        self.enforce_byte_budget();
         checkpoint
     }
 
@@ -241,7 +336,10 @@ impl RecurrentCheckpointPool {
     /// Invalidate checkpoint attached to `radix_node_id` (e.g. when the Radix node is pruned).
     pub fn invalidate_node(&mut self, radix_node_id: usize) -> Option<CheckpointId> {
         if let Some(cp_id) = self.node_to_checkpoint.remove(&radix_node_id) {
-            self.checkpoints.remove(&cp_id);
+            if let Some(cp) = self.checkpoints.remove(&cp_id) {
+                self.resident_bytes =
+                    self.resident_bytes.saturating_sub(Self::checkpoint_bytes(&cp));
+            }
             Some(cp_id)
         } else {
             None
@@ -263,6 +361,8 @@ impl RecurrentCheckpointPool {
         if let Some((cold_id, _)) = coldest {
             if let Some(cp) = self.checkpoints.remove(&cold_id) {
                 self.node_to_checkpoint.remove(&cp.radix_node_id);
+                self.resident_bytes =
+                    self.resident_bytes.saturating_sub(Self::checkpoint_bytes(&cp));
                 return Some(cold_id);
             }
         }
@@ -333,6 +433,31 @@ mod tests {
         assert!(pool.get_by_node(10).is_some());
         assert!(pool.get_by_node(20).is_none());
         assert!(pool.get_by_node(30).is_some());
+    }
+
+    #[test]
+    fn byte_budget_bounds_recurrent_pool_and_derives_cadence() {
+        let mut pool = RecurrentCheckpointPool::new(64);
+        pool.set_byte_budget(10_000);
+        for i in 0..100usize {
+            pool.store_checkpoint(
+                i,
+                i * 16,
+                vec![RecurrentLayerState {
+                    layer_idx: 0,
+                    state_data: vec![0.5; 1000], // 4000 B
+                    shape: vec![1000],
+                }],
+            );
+            assert!(
+                pool.resident_bytes() <= 10_000,
+                "recurrent pool budget exceeded: {}",
+                pool.resident_bytes()
+            );
+        }
+        assert!(!pool.is_empty());
+        // 10 kB budget / 4 kB per checkpoint = 2 fit; 32k window -> 16k cadence.
+        assert_eq!(pool.suggested_cadence_tokens(32768, 2048), 16384);
     }
 }
 
