@@ -512,3 +512,8 @@ Short-KV kernel alignment: the scalar M=1 kernel (grim_qkv_attention) and the gr
 softmax with a wave-0 merge vs a one-CTA TWO-PASS max/sum over a shared-memory score vector. Bitwise
 equality would require rewriting one to mirror the other's exact reduction tree, a substantial kernel
 change. The Inkling multi-row parity arm stays open on that.
+
+Per-row attention wrapper (GRIM_INKLING2_ATTN_ROW_EXACT, default on for seq 2..=8): each verify row runs
+the WHOLE M=1 attention path, so kernel selection matches the reference. Anchor 8.449e-2 -> 6.117e-2
+(argmax still equal). Cumulatively 1.061e-1 -> 6.117e-2 from the router + attention per-row arms; the
+remaining 1.1e-2 over the gate comes from other batched stages (pooling/MLP/norms not yet attributed).
