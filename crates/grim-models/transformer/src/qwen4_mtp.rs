@@ -191,6 +191,25 @@ impl Qwen4MtpHead {
     }
 }
 
+/// Pre-draft state of the draft head's dedicated slot (index `cfg.num_layers`
+/// in the session's per-layer vectors), recorded so a draft whose frontier did
+/// not advance can be dropped before the next one runs. Without it the slot's
+/// KV/QSA history grows monotonically and rejected rows condition later drafts.
+#[derive(Debug, Clone, Default)]
+pub struct DraftSlotMark {
+    /// Position the marked draft ran at (`current_pos - 1` at draft time).
+    pub pos: u32,
+    pub qsa_len: usize,
+    pub k_len: usize,
+    pub v_len: usize,
+    /// Device KV arena length, when the slot has one.
+    pub dev_len: Option<usize>,
+    /// QSA device pool appended count, when present.
+    pub pool_appended: Option<usize>,
+    /// Recurrent (conv + delta-rule) state before the draft.
+    pub cache: Option<crate::qwen4exp_gdn::Qwen38GdnCache>,
+}
+
 /// `MtpDepthProvider` adapter over [`Qwen4MtpHead`] for the speculative path.
 ///
 /// The draft layer keeps its own K/V history and QSA keys in the session,
@@ -391,6 +410,9 @@ impl CausalLm for Qwen4MtpProvider {
                         // draft rows behind.
                         decline_prefill_draft(&mut state, slot, &e);
                     }
+                    // The seed advanced the slot to the prompt frontier: any
+                    // mark from an earlier request is meaningless.
+                    state.draft_slot_mark = None;
                     session.set_model_state(Box::new(state));
                 }
             }
@@ -492,6 +514,59 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
         }
         let pos = session.current_pos().saturating_sub(1) as u32;
 
+        // A marked draft whose frontier did not advance was not committed: drop
+        // its KV/QSA rows and restore the slot's recurrent state before the next
+        // draft, so rejected rows never condition it (and the slot stops growing).
+        if let Some(mark) = state.draft_slot_mark.take() {
+            if mark.pos == pos {
+                state.qsa_keys[slot].truncate(mark.qsa_len);
+                state.kv_k[slot].truncate(mark.k_len);
+                state.kv_v[slot].truncate(mark.v_len);
+                if let Some(c) = mark.cache {
+                    state.caches[slot] = c;
+                }
+                if let Some(arena) = state.dev_kv.get_mut(slot).and_then(|a| a.as_mut()) {
+                    if let Some(l) = mark.dev_len {
+                        arena.len = l;
+                        if let (Some(ord), Some(len_r)) = (
+                            arena.len_dev.device().ordinal(),
+                            arena
+                                .len_dev
+                                .storage()
+                                .as_any()
+                                .downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                        ) {
+                            if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                                let _ = rocm.write_i32_scalar(len_r, l as i32);
+                            }
+                        }
+                    }
+                    if let Some(app) = mark.pool_appended {
+                        if let Some(pool) = arena.idx_pool.as_mut() {
+                            pool.appended = app;
+                        }
+                    }
+                }
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!("[qwen4-mtp-trunc] pos={pos} dropped an uncommitted draft row");
+                }
+            }
+        }
+        let mark = DraftSlotMark {
+            pos,
+            qsa_len: state.qsa_keys[slot].len(),
+            k_len: state.kv_k[slot].len(),
+            v_len: state.kv_v[slot].len(),
+            dev_len: state.dev_kv.get(slot).and_then(|a| a.as_ref()).map(|a| a.len),
+            pool_appended: state
+                .dev_kv
+                .get(slot)
+                .and_then(|a| a.as_ref())
+                .and_then(|a| a.idx_pool.as_ref())
+                .map(|p| p.appended),
+            cache: Some(state.caches[slot].clone()),
+        };
+
         let draft = self.head.draft_step(
             &embed,
             &wide_last,
@@ -503,6 +578,7 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             &mut state.kv_v[slot],
             state.dev_kv.get_mut(slot),
         );
+        state.draft_slot_mark = Some(mark);
         session.set_model_state(Box::new(state));
         let (sample, _multi) = draft?;
 
