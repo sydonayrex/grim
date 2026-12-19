@@ -3,6 +3,34 @@
 
 pub const KV_DEQUANT_ATTENTION_SOURCE: &str = r#"
 #include <math.h>
+#include <stdint.h>
+
+// CM-12: four signed int8 multiply-adds: DP4A on sm_61+, a scalar loop
+// otherwise (the same fallback shape as the Q8_0 warp-dot helpers).
+__device__ __forceinline__ int grim_kv_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    int sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int ai = (int)(signed char)((a >> (8 * i)) & 0xFF);
+        int bi = (int)(signed char)((b >> (8 * i)) & 0xFF);
+        sum += ai * bi;
+    }
+    return sum;
+#endif
+}
+
+// Loads four packed int8 codes as one dp4a operand, zero-filling past
+// `remaining` elements so a lane's tail never reads past the row. A 4-byte
+// load is used only when it is both complete and word-aligned.
+__device__ __forceinline__ int grim_kv_load4(const unsigned char* __restrict__ p, int remaining) {
+    if (remaining >= 4 && (((uintptr_t)p) & 3u) == 0) return __ldg((const int*)p);
+    int w = 0;
+    for (int e = 0; e < 4 && e < remaining; ++e) w |= (int)p[e] << (8 * e);
+    return w;
+}
 
 extern "C" __global__ __launch_bounds__(256)
 void grim_kv_dequant_attention(
@@ -67,11 +95,54 @@ void grim_kv_dequant_attention(
         if (_e == 0)  { out_var = (_m == 0) ? 0.0f : ((float)_m * 5.9604644775390625e-8f); } \
         else if (_e == 31) { out_var = ((_b >> 15) & 1) ? -1e30f : 1e30f; } \
         else { float _s = ((_b >> 15) & 1) ? -1.0f : 1.0f; \
-               out_var = _s * (1.0f + (float)_m / 1024.0f) * powf(2.0f, (float)(_e - 15)); } \
+               out_var = _s * (1.0f + (float)_m / 1024.0f) * powf(2.0f, (float)((int)_e - 15)); } \
     } while (0)
 
     float out_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float running_max = -1e30f, running_sum = 0.0f;
+
+    // ── CM-12: packed-code K dot ─────────────────────────────────────────
+    // The Q8_0 K arm dots the packed int8 codes directly with __dp4a instead
+    // of dequantizing every element. Q is split once per (i, head) into two
+    // int8 planes per 32-block (q ≈ s*(hi + lo/128), 4 dims per lane); each
+    // 32-block's f16 delta multiplies its integer dot once. V keeps the
+    // dequant-on-read accumulation (the win is the K dot). The dot stays in
+    // the codes' own domain: under GRIM_KV_HADAMARD the codes are H-rotated
+    // and the caller rotates Q and the output back, so nothing here may
+    // unrotate.
+    const int n_chunks = (head_dim + 127) / 128;  // 32 lanes x 4 dims
+    int q_hi[2] = {0, 0}, q_lo[2] = {0, 0};
+    float q_scale[2] = {1.0f, 1.0f};
+    if (quant_format == 1) {
+        for (int c = 0; c < n_chunks; ++c) {
+            const int d = c * 128 + lane_id * 4;
+            float qv[4];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                qv[e] = (d + e < head_dim) ? q[q_offset + d + e] : 0.0f;
+                amax = fmaxf(amax, fabsf(qv[e]));
+            }
+            // Eight lanes span one 32-block, whose scale is their amax.
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+            const float s = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
+            int hi = 0, lo = 0;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float h = rintf(qv[e] / s);
+                h = fminf(fmaxf(h, -127.0f), 127.0f);
+                float l = rintf((qv[e] - h * s) * (128.0f / s));
+                l = fminf(fmaxf(l, -127.0f), 127.0f);
+                hi |= ((int)h & 0xFF) << (8 * e);
+                lo |= ((int)l & 0xFF) << (8 * e);
+            }
+            q_hi[c] = hi;
+            q_lo[c] = lo;
+            q_scale[c] = s;
+        }
+    }
 
     for (int j = j_start; j < j_end; ++j) {
         float score = 0.0f;
@@ -85,14 +156,25 @@ void grim_kv_dequant_attention(
                 score += q[q_offset + dim] * kv;
             }
         } else if (quant_format == 1) {
-            // Q8_0 K: 34-byte blocks (2-byte fp16 delta + 32 int8)
+            // Q8_0 K: 34-byte blocks (2-byte fp16 delta + 32 int8). The
+            // block delta multiplies the dp4a integer dot once per block.
             const unsigned char* kr = k_tensor + (j * num_kv_heads + kv_head) * row_bytes_q8_0;
-            for (int dim = 0; dim < head_dim; ++dim) {
-                const unsigned char* blk = kr + (dim / 32) * 34;
+            float partial = 0.0f;
+            for (int c = 0; c < n_chunks; ++c) {
+                const int d = c * 128 + lane_id * 4;
+                if (d >= head_dim) break;
+                const unsigned char* blk = kr + (d / 32) * 34;
                 float delta; GRIM_FP16_TO_F32(((const unsigned short*)blk)[0], delta);
-                float kv = delta * (float)((const signed char*)(blk + 2))[dim % 32];
-                score += q[q_offset + dim] * kv;
+                const int codes = grim_kv_load4(blk + 2 + (d % 32), head_dim - d);
+                const int hi = grim_kv_dp4a(codes, q_hi[c], 0);
+                const int lo = grim_kv_dp4a(codes, q_lo[c], 0);
+                partial += delta * q_scale[c] * ((float)hi + (float)lo * (1.0f / 128.0f));
             }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                partial += __shfl_xor_sync(0xFFFFFFFFu, partial, off);
+            }
+            score = partial;
         } else if (quant_format == 2) {
             // Q4_K super-block K
             const unsigned char* kr = k_tensor + (j * num_kv_heads + kv_head) * row_bytes_q4k;
