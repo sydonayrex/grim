@@ -218,6 +218,14 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
         .expect("R row0 next")
         .to_vec_f32()
         .expect("R row0 next logits");
+    // Same-cursor ring comparison: finish the 4-row chain eagerly, then one
+    // probe step whose ENTRY ring print equals the ring after 4 rows.
+    for t in 2..4 {
+        let _ = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&w1[t..t + 1]), &pos_tensor(p1 + t, 1), &[])
+            .expect("R chain");
+    }
+    let _ = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&[0u32]), &pos_tensor(p1 + 4, 1), &[])
+        .expect("R probe step");
     drop(sess_r);
 
     // --- Graph session: prefill, then capture+replay the same windows ---
