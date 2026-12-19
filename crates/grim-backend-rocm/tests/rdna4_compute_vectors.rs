@@ -140,7 +140,8 @@
 //! kv_gather_f32         28.9      16.2     GB/s
 //! qsa_kv_append          4.75      5.41   us
 //! qsa_block_topk        16.7      17.4    us
-//! qsa_gather_attend     34.5      57.0    GMAC/s
+//! qsa_gather_attend     49.1-92   49.2    GMAC/s  (run-dependent: DVFS)
+//! qsa_gather_attend_large 1468    1471    GMAC/s
 //! gdn_chunk64_prefill  0.094-0.198 (med 0.142)   0.045  Mtok/s
 //! gla_megakernel        96.3     149.8    us
 //! ```
@@ -3273,74 +3274,93 @@ fn suite_kernel_families(dev: &RocmDevice, _info: &DevInfo, rep: &mut Report) {
 
         // Gather-attend over the selected cells (head_dim must be 256).
         let (n_heads, n_kvk, hd) = (16usize, 2usize, 256usize);
-        let (seq, cap, max_sel) = (12usize, 96usize, 64usize);
-        let q_stride = n_heads * hd;
-        let kv_stride = n_kvk * hd;
-        let q_h: Vec<f32> = (0..seq * q_stride)
-            .map(|i| ((i % 37) as f32) * 0.01 - 0.1)
-            .collect();
-        let kv_h: Vec<f32> = (0..cap * kv_stride)
-            .map(|i| ((i % 29) as f32) * 0.01 - 0.1)
-            .collect();
-        let q_t = dev
-            .from_cpu(&q_h, &Shape::new(vec![seq, q_stride]), DType::F32)
-            .expect("q");
-        let k_t = dev
-            .from_cpu(&kv_h, &Shape::new(vec![cap, kv_stride]), DType::F32)
-            .expect("k");
-        let v_t = dev
-            .from_cpu(&kv_h, &Shape::new(vec![cap, kv_stride]), DType::F32)
-            .expect("v");
-        let mut sel = vec![-1i32; seq * max_sel];
-        let mut sel_n = vec![0i32; seq];
-        for row in 0..seq {
-            let ids: Vec<usize> = (0..=row.min(cap - 1)).collect();
-            for (i, &id) in ids.iter().enumerate() {
-                sel[row * max_sel + i] = id as i32;
+        let bench_attend = |rep: &mut Report,
+                            name: &'static str,
+                            band: &'static str,
+                            seq: usize,
+                            cap: usize,
+                            max_sel: usize| {
+            let q_stride = n_heads * hd;
+            let kv_stride = n_kvk * hd;
+            let q_h: Vec<f32> = (0..seq * q_stride)
+                .map(|i| ((i % 37) as f32) * 0.01 - 0.1)
+                .collect();
+            let kv_h: Vec<f32> = (0..cap * kv_stride)
+                .map(|i| ((i % 29) as f32) * 0.01 - 0.1)
+                .collect();
+            let q_t = dev
+                .from_cpu(&q_h, &Shape::new(vec![seq, q_stride]), DType::F32)
+                .expect("q");
+            let k_t = dev
+                .from_cpu(&kv_h, &Shape::new(vec![cap, kv_stride]), DType::F32)
+                .expect("k");
+            let v_t = dev
+                .from_cpu(&kv_h, &Shape::new(vec![cap, kv_stride]), DType::F32)
+                .expect("v");
+            let mut sel = vec![-1i32; seq * max_sel];
+            let mut sel_n = vec![0i32; seq];
+            for row in 0..seq {
+                let hi = row.min(cap - 1);
+                let lo = (hi + 1).saturating_sub(max_sel);
+                let ids: Vec<usize> = (lo..=hi).collect();
+                for (i, &id) in ids.iter().enumerate() {
+                    sel[row * max_sel + i] = id as i32;
+                }
+                sel_n[row] = ids.len() as i32;
             }
-            sel_n[row] = ids.len() as i32;
-        }
-        let sel_bits: Vec<f32> = sel.iter().map(|&x| f32::from_bits(x as u32)).collect();
-        let seln_bits: Vec<f32> = sel_n.iter().map(|&x| f32::from_bits(x as u32)).collect();
-        let sel_t = dev
-            .from_cpu(&sel_bits, &Shape::new(vec![seq * max_sel]), DType::F32)
-            .expect("sel");
-        let seln_t = dev
-            .from_cpu(&seln_bits, &Shape::new(vec![seq]), DType::F32)
-            .expect("seln");
-        let out_t = dev
-            .zeros(&Shape::new(vec![seq * q_stride]), DType::F32)
-            .expect("out");
-        let st = time_launch(dev, 2, 5, 10, || {
-            launch_qsa_prefill_gather_attend(
-                dev,
-                q_t.as_ref(),
-                k_t.as_ref(),
-                v_t.as_ref(),
-                sel_t.as_ref(),
-                seln_t.as_ref(),
-                out_t.as_ref(),
-                n_heads,
-                n_kvk,
-                seq,
-                max_sel,
-                hd,
-            )
-            .expect("qsa gather attend");
-        });
-        let macs = (seq * (seq + 1) / 2) as f64 * n_heads as f64 * hd as f64 * 2.0;
-        let gmacs = macs / (st.min_us * 1e-6) / 1e9;
-        rep.vec(
-            GROUP,
-            "qsa_gather_attend",
-            gmacs,
-            "GMAC/s",
-            format!(
-                "seq={seq} kv={n_kvk} hd={hd} heads={n_heads}, min {:.2} us",
-                st.min_us
-            ),
+            let sel_bits: Vec<f32> = sel.iter().map(|&x| f32::from_bits(x as u32)).collect();
+            let seln_bits: Vec<f32> = sel_n.iter().map(|&x| f32::from_bits(x as u32)).collect();
+            let sel_t = dev
+                .from_cpu(&sel_bits, &Shape::new(vec![seq * max_sel]), DType::F32)
+                .expect("sel");
+            let seln_t = dev
+                .from_cpu(&seln_bits, &Shape::new(vec![seq]), DType::F32)
+                .expect("seln");
+            let out_t = dev
+                .zeros(&Shape::new(vec![seq * q_stride]), DType::F32)
+                .expect("out");
+            let st = time_launch(dev, 2, 5, 10, || {
+                launch_qsa_prefill_gather_attend(
+                    dev,
+                    q_t.as_ref(),
+                    k_t.as_ref(),
+                    v_t.as_ref(),
+                    sel_t.as_ref(),
+                    seln_t.as_ref(),
+                    out_t.as_ref(),
+                    n_heads,
+                    n_kvk,
+                    seq,
+                    max_sel,
+                    hd,
+                )
+                .expect("qsa gather attend");
+            });
+            let macs =
+                sel_n.iter().map(|&x| x as f64).sum::<f64>() * n_heads as f64 * hd as f64 * 2.0;
+            let gmacs = macs / (st.min_us * 1e-6) / 1e9;
+            rep.vec(
+                GROUP,
+                name,
+                gmacs,
+                "GMAC/s",
+                format!(
+                    "seq={seq} kv={n_kvk} hd={hd} heads={n_heads}, min {:.2} us",
+                    st.min_us
+                ),
+            );
+            rep.band(band, gmacs, 0.01, 10_000.0, "GMAC/s");
+        };
+        bench_attend(rep, "qsa_gather_attend", "KF qsa_gather_attend", 12, 96, 64);
+        // Production-ish shape: every row selects its full 64-cell budget.
+        bench_attend(
+            rep,
+            "qsa_gather_attend_large",
+            "KF qsa_gather_attend_large",
+            512,
+            600,
+            64,
         );
-        rep.band("KF qsa_gather_attend", gmacs, 0.01, 10_000.0, "GMAC/s");
     }
 
     // ── GDN chunk64 prefill (3-stage WY via the production scan) ─────
