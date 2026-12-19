@@ -12394,10 +12394,11 @@ __device__ __forceinline__ void grim_wcx_load_pair(
     f_odd = half ? hi : xch;
 }
 
-// NIN = weight tiles per wave: the activation fragments are loaded once per
-// group and reused across NIN independent 16x16 WMMA chains, so the A gather
-// (the larger stream at large M) is amortized NIN ways.
-template <int NIN>
+// NIN = weight tiles per wave, R = 16-row A tiles per wave. The activation
+// fragments are loaded once per group and reused across NIN independent 16x16
+// WMMA chains, and the weight fragments are reused across R row tiles, so the
+// two streams are amortized NIN and R ways respectively.
+template <int NIN, int R>
 __device__ __forceinline__ void grim_wcx_body(
     const unsigned int* __restrict__ A_codes,
     const float* __restrict__ A_scales,
@@ -12414,15 +12415,20 @@ __device__ __forceinline__ void grim_wcx_body(
     const int n_groups = K / 128;
     const int words_per_col = K / 8;
 
-    const int arow = (row0 + axis < M) ? (row0 + axis) : (M - 1);
-
     // Walked pointers, not index arithmetic: every address below advances by
     // one group per iteration, which keeps the 64-bit address adds (and their
     // VCC serialization) out of the inner loop.
-    const unsigned char* ap =
-        (const unsigned char*)(A_codes + (long long)arow * n_groups * 16);
-    const float* dap = A_scales + (long long)arow * n_groups;
-    const int* sap = A_sums + (long long)arow * n_groups;
+    const unsigned char* ap[R];
+    const float* dap[R];
+    const int* sap[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int ar = row0 + r * 16 + axis;
+        const int arow = (ar < M) ? ar : (M - 1);
+        ap[r] = (const unsigned char*)(A_codes + (long long)arow * n_groups * 16);
+        dap[r] = A_scales + (long long)arow * n_groups;
+        sap[r] = A_sums + (long long)arow * n_groups;
+    }
 
     const unsigned char* bp[NIN];
     const unsigned short* dbp[NIN];
@@ -12435,23 +12441,29 @@ __device__ __forceinline__ void grim_wcx_body(
         zbp[t] = B_zeros + (long long)bc * n_groups;
     }
 
-    float facc[NIN][8];
+    float facc[R][NIN][8];
     #pragma unroll
-    for (int t = 0; t < NIN; ++t)
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) facc[t][j] = 0.0f;
-
-    for (int g = 0; g < n_groups; ++g) {
-        grim_wcx_v8i acc[NIN];
+    for (int r = 0; r < R; ++r)
         #pragma unroll
         for (int t = 0; t < NIN; ++t)
             #pragma unroll
-            for (int j = 0; j < 8; ++j) acc[t][j] = 0;
+            for (int j = 0; j < 8; ++j) facc[r][t][j] = 0.0f;
 
-        grim_wcx_v2i afrag[4];
+    for (int g = 0; g < n_groups; ++g) {
+        grim_wcx_v8i acc[R][NIN];
         #pragma unroll
-        for (int p = 0; p < 2; ++p)
-            grim_wcx_load_pair(ap, half, p, afrag[2 * p], afrag[2 * p + 1]);
+        for (int r = 0; r < R; ++r)
+            #pragma unroll
+            for (int t = 0; t < NIN; ++t)
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) acc[r][t][j] = 0;
+
+        grim_wcx_v2i afrag[R][4];
+        #pragma unroll
+        for (int r = 0; r < R; ++r)
+            #pragma unroll
+            for (int p = 0; p < 2; ++p)
+                grim_wcx_load_pair(ap[r], half, p, afrag[r][2 * p], afrag[r][2 * p + 1]);
 
         #pragma unroll
         for (int t = 0; t < NIN; ++t) {
@@ -12459,15 +12471,16 @@ __device__ __forceinline__ void grim_wcx_body(
             for (int p = 0; p < 2; ++p) {
                 grim_wcx_v2i fe, fo;
                 grim_wcx_load_pair(bp[t], half, p, fe, fo);
-                acc[t] = __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(
-                    true, afrag[2 * p], false, fe, acc[t], false);
-                acc[t] = __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(
-                    true, afrag[2 * p + 1], false, fo, acc[t], false);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    acc[r][t] = __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(
+                        true, afrag[r][2 * p], false, fe, acc[r][t], false);
+                    acc[r][t] = __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(
+                        true, afrag[r][2 * p + 1], false, fo, acc[r][t], false);
+                }
             }
         }
 
-        const float da_own = *dap;
-        const int sa_own = *sap;
         float db[NIN];
         int zb[NIN];
         #pragma unroll
@@ -12476,18 +12489,26 @@ __device__ __forceinline__ void grim_wcx_body(
             zb[t] = (int)*zbp[t];
         }
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int src = 8 * half + j;
-            const float da = __shfl(da_own, src);
-            const int sa = __shfl(sa_own, src);
+        for (int r = 0; r < R; ++r) {
+            const float da_own = *dap[r];
+            const int sa_own = *sap[r];
             #pragma unroll
-            for (int t = 0; t < NIN; ++t)
-                facc[t][j] += da * db[t] * ((float)acc[t][j] - (float)zb[t] * (float)sa);
+            for (int j = 0; j < 8; ++j) {
+                const int src = 8 * half + j;
+                const float da = __shfl(da_own, src);
+                const int sa = __shfl(sa_own, src);
+                #pragma unroll
+                for (int t = 0; t < NIN; ++t)
+                    facc[r][t][j] += da * db[t] * ((float)acc[r][t][j] - (float)zb[t] * (float)sa);
+            }
         }
 
-        ap += 64;
-        ++dap;
-        ++sap;
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            ap[r] += 64;
+            ++dap[r];
+            ++sap[r];
+        }
         #pragma unroll
         for (int t = 0; t < NIN; ++t) {
             bp[t] += 64;
@@ -12497,14 +12518,48 @@ __device__ __forceinline__ void grim_wcx_body(
     }
 
     #pragma unroll
-    for (int t = 0; t < NIN; ++t) {
-        const int cc = col0 + t * 16 + axis;
-        if (cc >= N) continue;
+    for (int r = 0; r < R; ++r)
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int rr = row0 + 8 * half + j;
-            if (rr < M) C[(long long)rr * N + cc] = facc[t][j];
+        for (int t = 0; t < NIN; ++t) {
+            const int cc = col0 + t * 16 + axis;
+            if (cc >= N) continue;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int rr = row0 + r * 16 + 8 * half + j;
+                if (rr < M) C[(long long)rr * N + cc] = facc[r][t][j];
+            }
         }
+}
+
+// One entry per (NIN, R) variant. Large M: the waves take 16*R-row bands of the
+// same columns (four waves per block at M<128, eight above), so the weight
+// stream is shared by the block through L1 and each wave amortizes its A
+// fragments over NIN 16-column tiles and its B fragments over R row tiles.
+// Small M: rows are scarce, so waves split N instead and each keeps one tile.
+template <int NIN, int R>
+__device__ __forceinline__ void grim_wcx_entry(
+    const unsigned int* __restrict__ A_codes,
+    const float* __restrict__ A_scales,
+    const int* __restrict__ A_sums,
+    const unsigned int* __restrict__ B_qweight,
+    const unsigned short* __restrict__ B_scales,
+    const unsigned char* __restrict__ B_zeros,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int wave = threadIdx.x >> 5;
+    const int nwaves = blockDim.x >> 5;
+    if (M >= 64) {
+        const int row0 = (blockIdx.y * nwaves + wave) * 16 * R;
+        if (row0 >= M) return;
+        grim_wcx_body<NIN, R>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C,
+                              M, N, K, row0, blockIdx.x * 16 * NIN);
+    } else {
+        const int row0 = blockIdx.y * 16;
+        const int col0 = (blockIdx.x * nwaves + wave) * 16;
+        if (row0 >= M || col0 >= N) return;
+        grim_wcx_body<1, 1>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C,
+                            M, N, K, row0, col0);
     }
 }
 
@@ -12518,25 +12573,49 @@ extern "C" __global__ void __launch_bounds__(256) grim_whitecrow_x_gemv(
     float* __restrict__ C,
     int M, int N, int K)
 {
-    const int wave = threadIdx.x >> 5;
-    const int nwaves = blockDim.x >> 5;
-    // Large M: the waves take 16-row tiles of the same columns (four waves
-    // per block at M<128, eight above), so the weight stream is shared by the
-    // block through L1 and each wave amortizes its A fragments over four
-    // 16-column tiles. Small M: rows are scarce, so waves split N instead and
-    // each keeps one tile.
-    if (M >= 64) {
-        const int row0 = (blockIdx.y * nwaves + wave) * 16;
-        if (row0 >= M) return;
-        grim_wcx_body<4>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C,
-                         M, N, K, row0, blockIdx.x * 64);
-    } else {
-        const int row0 = blockIdx.y * 16;
-        const int col0 = (blockIdx.x * nwaves + wave) * 16;
-        if (row0 >= M || col0 >= N) return;
-        grim_wcx_body<1>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C,
-                         M, N, K, row0, col0);
-    }
+    grim_wcx_entry<4, 1>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C, M, N, K);
+}
+
+// Two row tiles per wave: the weight fragments serve 32 output rows.
+extern "C" __global__ void __launch_bounds__(256) grim_whitecrow_x_gemv_r2(
+    const unsigned int* __restrict__ A_codes,
+    const float* __restrict__ A_scales,
+    const int* __restrict__ A_sums,
+    const unsigned int* __restrict__ B_qweight,
+    const unsigned short* __restrict__ B_scales,
+    const unsigned char* __restrict__ B_zeros,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    grim_wcx_entry<4, 2>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C, M, N, K);
+}
+
+// Eight column tiles per wave: the activation gather serves 128 columns.
+extern "C" __global__ void __launch_bounds__(256) grim_whitecrow_x_gemv_n8(
+    const unsigned int* __restrict__ A_codes,
+    const float* __restrict__ A_scales,
+    const int* __restrict__ A_sums,
+    const unsigned int* __restrict__ B_qweight,
+    const unsigned short* __restrict__ B_scales,
+    const unsigned char* __restrict__ B_zeros,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    grim_wcx_entry<8, 1>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C, M, N, K);
+}
+
+// Four row tiles, two column tiles: the balanced reuse point.
+extern "C" __global__ void __launch_bounds__(256) grim_whitecrow_x_gemv_r4(
+    const unsigned int* __restrict__ A_codes,
+    const float* __restrict__ A_scales,
+    const int* __restrict__ A_sums,
+    const unsigned int* __restrict__ B_qweight,
+    const unsigned short* __restrict__ B_scales,
+    const unsigned char* __restrict__ B_zeros,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    grim_wcx_entry<2, 4>(A_codes, A_scales, A_sums, B_qweight, B_scales, B_zeros, C, M, N, K);
 }
 #endif // gfx1200/gfx1201 IU4 WMMA
 
