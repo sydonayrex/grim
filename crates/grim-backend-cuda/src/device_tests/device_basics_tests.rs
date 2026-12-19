@@ -1206,4 +1206,105 @@ extern "C" __global__ void grim_lds_probe(float* out) {
             assert!(!caps.supports_block_scaled_mxfp8());
         }
     }
+
+    /// CM-1: the vectorized elementwise kernels must cover every element for
+    /// float4-multiple lengths, tail lengths (n % 4 != 0), and n < 4, and stay
+    /// correct when launched over n threads instead of ceil(n/4).
+    #[test]
+    fn test_cuda_elementwise_vectorized_lengths() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        for n in [1usize, 2, 3, 7, 1000, 1001, 1024] {
+            let shape = Shape::new(vec![n]);
+            let a_data = pseudo_random(0xADD5, n);
+            let b_data = pseudo_random(0xBEE5, n);
+            let a = dev.from_cpu(&a_data, &shape, DType::F32).unwrap();
+            let b = dev.from_cpu(&b_data, &shape, DType::F32).unwrap();
+
+            let (out, h) = dev.add(a.as_ref(), b.as_ref(), &shape).unwrap();
+            h.synchronize().unwrap();
+            let got_add = out.to_cpu_vec_f32().unwrap();
+            let want_add: Vec<f32> = a_data.iter().zip(&b_data).map(|(x, y)| x + y).collect();
+            // IEEE f32 addition is exactly rounded, so per element it is bitwise equal.
+            assert_eq!(got_add, want_add, "add n={n}");
+
+            let (out, h) = dev.silu_mul(a.as_ref(), b.as_ref(), &shape).unwrap();
+            h.synchronize().unwrap();
+            let got_silu = out.to_cpu_vec_f32().unwrap();
+            let want_silu: Vec<f32> = a_data
+                .iter()
+                .zip(&b_data)
+                .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+                .collect();
+            assert_close("silu_mul", &got_silu, &want_silu, 1e-5);
+        }
+
+        // Same kernel launched over n threads (the graph-capture geometry):
+        // the per-thread guard must still cover every element exactly once.
+        let n = 1001usize;
+        let shape = Shape::new(vec![n]);
+        let a_data = pseudo_random(0x1234, n);
+        let b_data = pseudo_random(0x5678, n);
+        let a = dev.from_cpu(&a_data, &shape, DType::F32).unwrap();
+        let b = dev.from_cpu(&b_data, &shape, DType::F32).unwrap();
+        let out = dev.alloc_storage(&shape, DType::F32).unwrap();
+        let func = dev.resolve_kernel(KernelId::ADD).unwrap();
+        launch_rank1_into(
+            &dev,
+            func,
+            KernelId::ADD,
+            as_cuda_storage(a.as_ref()),
+            as_cuda_storage(b.as_ref()),
+            as_cuda_storage(out.as_ref()),
+            n,
+        );
+        unsafe { crate::device::handles::cudaDeviceSynchronize() };
+        let got = out.to_cpu_vec_f32().unwrap();
+        let want: Vec<f32> = a_data.iter().zip(&b_data).map(|(x, y)| x + y).collect();
+        assert_eq!(got, want, "add n={n} launched over n threads");
+
+        // The remaining vectorized elementwise kernels are exactly rounded
+        // per element, so at a tail length they must stay bitwise identical.
+        let run = |res: (
+            Box<dyn grim_tensor::BackendStorage>,
+            Box<dyn grim_tensor::backend::ComputeHandle>,
+        )| {
+            let (storage, handle) = res;
+            handle.synchronize().unwrap();
+            storage.to_cpu_vec_f32().unwrap()
+        };
+        assert_eq!(
+            run(dev.mul(a.as_ref(), b.as_ref(), &shape).unwrap()),
+            a_data.iter().zip(&b_data).map(|(x, y)| x * y).collect::<Vec<_>>(),
+            "mul n={n}"
+        );
+        assert_eq!(
+            run(dev.sub(a.as_ref(), b.as_ref(), &shape).unwrap()),
+            a_data.iter().zip(&b_data).map(|(x, y)| x - y).collect::<Vec<_>>(),
+            "sub n={n}"
+        );
+        assert_eq!(
+            run(dev.mul_scalar(a.as_ref(), 0.5, &shape).unwrap()),
+            a_data.iter().map(|x| x * 0.5).collect::<Vec<_>>(),
+            "mul_scalar n={n}"
+        );
+        assert_eq!(
+            run(dev.add_scalar(a.as_ref(), -1.5, &shape).unwrap()),
+            a_data.iter().map(|x| x + -1.5).collect::<Vec<_>>(),
+            "add_scalar n={n}"
+        );
+        let pos: Vec<f32> = (0..n).map(|i| 0.5 + (i % 7) as f32 * 0.25).collect();
+        let p = dev.from_cpu(&pos, &shape, DType::F32).unwrap();
+        assert_eq!(
+            run(dev.sqrt(p.as_ref(), &shape).unwrap()),
+            pos.iter().map(|x| x.sqrt()).collect::<Vec<_>>(),
+            "sqrt n={n}"
+        );
+        assert_eq!(
+            run(dev.recip(p.as_ref(), &shape).unwrap()),
+            pos.iter().map(|x| 1.0 / x).collect::<Vec<_>>(),
+            "recip n={n}"
+        );
+    }
 }

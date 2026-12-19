@@ -3,35 +3,116 @@
 pub const KERNELS_SOURCE: &str = r#"
 #include <cuda_fp16.h>
 #include <math.h>
+#include <stdint.h>
+
+// CM-1 elementwise helpers: each thread owns one float4 group when the
+// pointers are 16-byte aligned, and the last thread sweeps the n % 4 tail as
+// scalars. Correct whether the kernel is launched over n or ceil(n/4) threads.
+__device__ __forceinline__ int grim_vec_base(int n, int* count) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    const int quads = n >> 2;
+    if (t < quads) { *count = 4; return t << 2; }
+    if (t == quads) { *count = n - (quads << 2); return quads << 2; }
+    *count = 0;
+    return n;
+}
+
+__device__ __forceinline__ bool grim_vec4_aligned2(const void* a, const void* b) {
+    return (((uintptr_t)a | (uintptr_t)b) & 15u) == 0;
+}
+
+__device__ __forceinline__ bool grim_vec4_aligned3(const void* a, const void* b, const void* c) {
+    return (((uintptr_t)a | (uintptr_t)b | (uintptr_t)c) & 15u) == 0;
+}
 
 extern "C" __global__ void grim_add(float* a, float* b, float* c, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    c[i] = a[i] + b[i];
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned3(a + i, b + i, c + i)) {
+        const float4 va = __ldg((const float4*)(a + i));
+        const float4 vb = __ldg((const float4*)(b + i));
+        float4 vc;
+        vc.x = va.x + vb.x;
+        vc.y = va.y + vb.y;
+        vc.z = va.z + vb.z;
+        vc.w = va.w + vb.w;
+        *((float4*)(c + i)) = vc;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            c[j] = a[j] + b[j];
+        }
+    }
 }
 
 extern "C" __global__ void grim_mul(float* a, float* b, float* c, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    c[i] = a[i] * b[i];
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned3(a + i, b + i, c + i)) {
+        const float4 va = __ldg((const float4*)(a + i));
+        const float4 vb = __ldg((const float4*)(b + i));
+        float4 vc;
+        vc.x = va.x * vb.x;
+        vc.y = va.y * vb.y;
+        vc.z = va.z * vb.z;
+        vc.w = va.w * vb.w;
+        *((float4*)(c + i)) = vc;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            c[j] = a[j] * b[j];
+        }
+    }
+}
+
+// Shared per-element bodies so the float4 lanes and the scalar tail evaluate
+// the identical expression (bit-for-bit the same activation math).
+__device__ __forceinline__ float grim_silu_mul1(float g, float u) {
+    float s = 1.0f / (1.0f + expf(-g));
+    return g * s * u;
 }
 
 extern "C" __global__ void grim_silu_mul(float* gate, float* up, float* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float g = gate[i];
-    float s = 1.0f / (1.0f + expf(-g));
-    out[i] = g * s * up[i];
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned3(gate + i, up + i, out + i)) {
+        const float4 g = __ldg((const float4*)(gate + i));
+        const float4 u = __ldg((const float4*)(up + i));
+        float4 o;
+        o.x = grim_silu_mul1(g.x, u.x);
+        o.y = grim_silu_mul1(g.y, u.y);
+        o.z = grim_silu_mul1(g.z, u.z);
+        o.w = grim_silu_mul1(g.w, u.w);
+        *((float4*)(out + i)) = o;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            out[j] = grim_silu_mul1(gate[j], up[j]);
+        }
+    }
 }
 
-extern "C" __global__ void grim_gelu_tanh_mul(const float* gate, const float* up, float* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float x = gate[i];
+__device__ __forceinline__ float grim_gelu_tanh_mul1(float x, float u) {
     // sqrt(2/pi) = 0.7978845608f
     float tanh_in = 0.7978845608f * (x + 0.044715f * x * x * x);
     float gelu = 0.5f * x * (1.0f + tanhf(tanh_in));
-    out[i] = gelu * up[i];
+    return gelu * u;
+}
+
+extern "C" __global__ void grim_gelu_tanh_mul(const float* gate, const float* up, float* out, int n) {
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned3(gate + i, up + i, out + i)) {
+        const float4 g = __ldg((const float4*)(gate + i));
+        const float4 u = __ldg((const float4*)(up + i));
+        float4 o;
+        o.x = grim_gelu_tanh_mul1(g.x, u.x);
+        o.y = grim_gelu_tanh_mul1(g.y, u.y);
+        o.z = grim_gelu_tanh_mul1(g.z, u.z);
+        o.w = grim_gelu_tanh_mul1(g.w, u.w);
+        *((float4*)(out + i)) = o;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            out[j] = grim_gelu_tanh_mul1(gate[j], up[j]);
+        }
+    }
 }
 
 extern "C" __global__ void grim_tanh(const float* x, float* out, int n) {
@@ -577,15 +658,39 @@ extern "C" __global__ void grim_qkv_attention(
 }
 
 extern "C" __global__ void grim_mul_scalar(const float* x, float scalar, float* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = x[i] * scalar;
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned2(x + i, out + i)) {
+        const float4 vx = __ldg((const float4*)(x + i));
+        float4 vo;
+        vo.x = vx.x * scalar;
+        vo.y = vx.y * scalar;
+        vo.z = vx.z * scalar;
+        vo.w = vx.w * scalar;
+        *((float4*)(out + i)) = vo;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            out[j] = x[j] * scalar;
+        }
+    }
 }
 
 extern "C" __global__ void grim_add_scalar(const float* x, float scalar, float* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = x[i] + scalar;
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned2(x + i, out + i)) {
+        const float4 vx = __ldg((const float4*)(x + i));
+        float4 vo;
+        vo.x = vx.x + scalar;
+        vo.y = vx.y + scalar;
+        vo.z = vx.z + scalar;
+        vo.w = vx.w + scalar;
+        *((float4*)(out + i)) = vo;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            out[j] = x[j] + scalar;
+        }
+    }
 }
 
 // Fused LoRA accumulation epilogue:
@@ -654,21 +759,58 @@ extern "C" __global__ void grim_scale_bias_epilogue(
 }
 
 extern "C" __global__ void grim_sqrt(const float* x, float* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = sqrtf(x[i]);
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned2(x + i, out + i)) {
+        const float4 vx = __ldg((const float4*)(x + i));
+        float4 vo;
+        vo.x = sqrtf(vx.x);
+        vo.y = sqrtf(vx.y);
+        vo.z = sqrtf(vx.z);
+        vo.w = sqrtf(vx.w);
+        *((float4*)(out + i)) = vo;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            out[j] = sqrtf(x[j]);
+        }
+    }
 }
 
 extern "C" __global__ void grim_recip(const float* x, float* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = 1.0f / x[i];
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned2(x + i, out + i)) {
+        const float4 vx = __ldg((const float4*)(x + i));
+        float4 vo;
+        vo.x = 1.0f / vx.x;
+        vo.y = 1.0f / vx.y;
+        vo.z = 1.0f / vx.z;
+        vo.w = 1.0f / vx.w;
+        *((float4*)(out + i)) = vo;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            out[j] = 1.0f / x[j];
+        }
+    }
 }
 
 extern "C" __global__ void grim_sub(const float* a, const float* b, float* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = a[i] - b[i];
+    int count;
+    const int i = grim_vec_base(n, &count);
+    if (count == 4 && grim_vec4_aligned3(a + i, b + i, out + i)) {
+        const float4 va = __ldg((const float4*)(a + i));
+        const float4 vb = __ldg((const float4*)(b + i));
+        float4 vo;
+        vo.x = va.x - vb.x;
+        vo.y = va.y - vb.y;
+        vo.z = va.z - vb.z;
+        vo.w = va.w - vb.w;
+        *((float4*)(out + i)) = vo;
+    } else {
+        for (int j = i; j < i + count; ++j) {
+            out[j] = a[j] - b[j];
+        }
+    }
 }
 
 extern "C" __global__ void grim_reduce_sum(const float* x, float* out, int rows, int cols) {
