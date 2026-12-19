@@ -597,3 +597,8 @@ PASS-SCOPED boundary taps (slot 5+pass, layer 12): pass 0 = 0, pass 1 = 0, pass 
 non-zero, ulp scale), pass 3 = 1.712 (amplified), pass 4 = 0 (layer 12 not applied in the final pass).
 The divergence starts at loop pass 2 at ulp scale and is amplified by pass 3 - consistent with the
 validated app-17 result and the documented ulp amplification.
+
+Pass-scoped sub-op taps (GRIM_DBG_PASS): layer 5 in pass 2 shows ALL five stages exact between batch
+widths (attnconv, moe_out, attnraw, mlpin, qent = 0), yet the app-level mapping put app 17 (pass-2
+layer 5) as the first non-exact residual (max 45). So the tapped stage set does NOT cover the op that
+differs - the residual add / final layer write is the uncovered gap.

@@ -5571,6 +5571,9 @@ impl Inkling2Loop {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        let dbg_pass: Option<usize> = std::env::var("GRIM_DBG_PASS")
+            .ok()
+            .and_then(|v| v.parse().ok());
         // Pass-boundary probe: n_blocks and the block-state content at every
         // application, so a graph window's passes can be compared with eager.
         // Folds ROW 0 of every live block 0..nb-1: block 0's row is fixed after
@@ -5729,7 +5732,7 @@ impl Inkling2Loop {
 
         // Sub-tap 4: the q row ENTERING layer-0 attention (post-norm/RoPE).
         // Splits the residual between the q-side transforms and the conv/KV path.
-        if layer_idx == dbg_layer {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes + 4 * row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, q_t.storage().as_ref(), 0, row_bytes);
@@ -5738,7 +5741,7 @@ impl Inkling2Loop {
         // 3. Attention + attn_sconv on GPU 0
         let h_attn = self.attention_gpu(&rocm0, base_ord, layer, layer_idx, &q_t, &k_t, &v_t, seq, positions, slot)?;
         // Sub-tap 2: raw attention output of layer 0 (before short-conv).
-        if layer_idx == dbg_layer {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes + 2 * row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, h_attn.as_ref(), 0, row_bytes);
@@ -5772,7 +5775,7 @@ impl Inkling2Loop {
             }
         }
         // Sub-tap 0: attention + short-conv output of layer 0.
-        if layer_idx == dbg_layer {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, h_conv.as_ref(), 0, row_bytes);
@@ -5835,7 +5838,7 @@ impl Inkling2Loop {
             }
         }
         // Sub-tap 3: layer-0 pooled MLP input (compare with l0_mlpin).
-        if layer_idx == dbg_layer {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes + 3 * row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_in.as_ref(), 0, row_bytes);
@@ -5851,7 +5854,7 @@ impl Inkling2Loop {
         // 6. MoE + mlp_sconv + residual add on GPU 0
         let mlp_raw = self.moe_gpu(&rocm0, layer_idx, mlp_normed.as_ref(), seq)?;
         // Sub-tap 1: MoE output of layer 0.
-        if layer_idx == dbg_layer {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes + row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_raw.as_ref(), 0, row_bytes);
