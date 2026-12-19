@@ -266,6 +266,12 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
   left the strict gate at ulp rows (max 4.7e-9), and serving each row through the single-row launch
   regressed it to **max 5.4e-3** (the M-row call's `kv_seq_len` semantics differ from the single-row
   bound). Both reverted; the flash branch is single-row only again. The f32-KV M-row merge remains open.
+- Derived from the kernel source (`qkv_attention.rs:4337`, `:4561`, `:4776`): the M-row scalar kernel
+  gives row `i` the absolute index `abs_i = kv_seq_len - seq_len + i`, so row `i`'s KV bound IS
+  `kv_seq_len - seq_len + 1 + i` - the exact formula the per-row flash attempt used. It still differed by
+  5.4e-3, so the residual is the REDUCTION (split-KV FlashDecoding vs the scalar M-row loop), not the
+  bound. Closing it means making the scalar M-row kernel's reduction order match FlashDecoding (or
+  serving rows through it with correct kernel internals), a deeper kernel change.
 - Per-layer dump bisect on the 27B graph vs M=1 verify arms (common positions only; comparisons after
   the first token divergence are invalid): at pos 18 every layer input matches; at pos 24 layer 0's
   INPUT matches but layer 1's input (layer 0's output) differs by **2.98e-2** (layer 3: 2.31e-2); at
