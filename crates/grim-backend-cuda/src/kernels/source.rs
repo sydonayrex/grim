@@ -2586,52 +2586,6 @@ extern "C" __global__ void grim_fused_quant_gemm_fp8(const float* __restrict__ A
     C[row * N + col] = sum;
 }
 
-// ---- Fused grouped MoE dispatch (WI-M5) ---------------------------------- One CUDA thread block (blockIdx.x) carries one (token, expert) routed pair, exactly like the ROCm `grim_moe_fused_dispatch` / Vulkan `moe_fused_dispatch` P-DAFD path.
-// The host pre-expands top-k routing into flat token/expert/weight arrays (`router_tokens`/`router_experts`/`router_weights`), so there is no device-side.
-extern "C" __global__ void grim_moe_fused_dispatch(
-    const float* x,
-    const float* gate_w,
-    const float* up_w,
-    const float* down_w,
-    const unsigned int* router_tokens,
-    const unsigned int* router_experts,
-    const float* router_weights,
-    float* out,
-    int hidden, int inter, int num_experts, int batch, float rsf)
-{
-    int pair = blockIdx.x;
-    int tok = (int)router_tokens[pair];
-    int exp_id = (int)router_experts[pair];
-    // Router arrays are device data: a corrupt id must not index past the
-    // weights or the token rows.
-    if (tok < 0 || tok >= batch || exp_id < 0 || exp_id >= num_experts) return;
-    float w = router_weights[pair] * rsf;
-
-    // 64-bit bases: `exp_id * inter * hidden` overflows int for large MoE
-    // models (e.g. 256 experts x 10M weights per expert).
-    long long gw_base = (long long)exp_id * inter * hidden;
-    long long uw_base = gw_base;
-    long long dw_base = (long long)exp_id * hidden * inter;
-    long long x_base = (long long)tok * hidden;
-
-    // gate/up produce per-expert `inter`-dim intermediates; the contraction is over `hidden` (the activation input dim).
-    // down then maps `inter` -> `hidden` and atomicAdds the scaled contribution into the shared token.
-    for (int i = 0; i < inter; ++i) {
-        float g = 0.0f, u = 0.0f;
-        for (int j = 0; j < hidden; ++j) {
-            float xv = x[x_base + j];
-            g += gate_w[gw_base + i * hidden + j] * xv;
-            u += up_w[uw_base + i * hidden + j] * xv;
-        }
-        float silu_g = g / (1.0f + expf(-g));
-        float act = silu_g * u;
-        for (int h = 0; h < hidden; ++h) {
-            float y = down_w[dw_base + h * inter + i] * act;
-            atomicAdd(&out[x_base + h], w * y);
-        }
-    }
-}
-
 // ---- Speculative Rejection Sampling (GPU-resident) ----------------------
 extern "C" __global__ void grim_speculative_rejection_sample(
     const float* __restrict__ target_probs,   // [batch_size, num_draft_tokens + 1, vocab_size]

@@ -16,7 +16,7 @@ __global__ void grim_moe_fused_dispatch(
     const unsigned int* __restrict__ router_experts, // [num_pairs]
     const float* __restrict__ router_weights,        // [num_pairs]
     float* __restrict__ out,                     // [batch, hidden]
-    int hidden, int inter, int num_pairs,
+    int hidden, int inter, int num_pairs, int batch, int num_experts,
     float routed_scaling_factor)
 {
     unsigned long long pair = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -24,6 +24,9 @@ __global__ void grim_moe_fused_dispatch(
 
     unsigned int tok = router_tokens[pair];
     unsigned int exp = router_experts[pair];
+    // Router ids are device data: validate before using them as indices into
+    // the activation rows or the expert weights.
+    if (tok >= (unsigned int)batch || exp >= (unsigned int)num_experts) return;
     float w = router_weights[pair];
 
     const float* a = activations + (unsigned long long)tok * hidden;
