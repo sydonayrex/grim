@@ -1,7 +1,6 @@
 //! Attention operations for `CudaDevice`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::{ArithType, DType};
@@ -193,9 +192,7 @@ impl CudaDevice {
                 )));
             }
         }
-        let compute_handle = Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        });
+        let compute_handle = Box::new(CudaHandle::new(self.stream(), self.ordinal));
         Ok((Box::new(out_storage), compute_handle))
     }
 
@@ -1299,7 +1296,7 @@ impl AttentionOps for CudaDevice {
         _causal: bool,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let (out_storage, _h) = self.qkv_attention(
+        let (out_storage, handle) = self.qkv_attention(
             q,
             k,
             v,
@@ -1319,12 +1316,7 @@ impl AttentionOps for CudaDevice {
             num_heads = num_heads,
             "CUDA flash_attention → qkv_attention (op=Attention)"
         );
-        Ok((
-            out_storage,
-            Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(true)),
-            }),
-        ))
+        Ok((out_storage, handle))
     }
 
     fn cross_attention(
@@ -1338,7 +1330,7 @@ impl AttentionOps for CudaDevice {
         kv_seq_len: usize,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let (out_storage, _h) = self.qkv_attention(
+        let (out_storage, handle) = self.qkv_attention(
             q, k, v, num_heads, kv_seq_len, 0, None, out_shape, None, None,
         )?;
         tracing::debug!(
@@ -1350,12 +1342,7 @@ impl AttentionOps for CudaDevice {
         );
         let _ = head_dim;
         let _ = seq_len;
-        Ok((
-            out_storage,
-            Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(true)),
-            }),
-        ))
+        Ok((out_storage, handle))
     }
 
     fn sage_attention(

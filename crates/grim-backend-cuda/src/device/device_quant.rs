@@ -1,7 +1,6 @@
 //! Quantization operations and quantized GEMM dispatch for `CudaDevice`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::{
@@ -90,9 +89,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches a standalone dequant kernel of signature `(const u8* packed, float* out, int n_blocks)` - one thread per 256-weight super-block.
@@ -153,9 +150,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches `grim_dequant_fp8(packed, out, n_weights)` — one thread per
@@ -215,9 +210,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches `grim_dequant_mxfp4(codes, exps, out, n_values)` - one thread per value.
@@ -306,9 +299,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Dequantize a CUDA-resident packed `CudaStorage` to a new F32 `CudaStorage` entirely on device, returning the F32 storage.
@@ -566,9 +557,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches `grim_quant_fp8(x, out, n_weights)` — one thread per weight.
@@ -621,9 +610,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches `grim_fused_quant_gemm_{format}(A, B, C, M, N, K)` — one thread
@@ -689,9 +676,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     pub(crate) fn launch_nvfp4_gemm(
@@ -1294,9 +1279,7 @@ impl QuantOps for CudaDevice {
                     }
                     return Ok((
                         Box::new(out_storage),
-                        Box::new(CudaHandle {
-                            completed: Arc::new(Mutex::new(false)),
-                        }),
+                        Box::new(CudaHandle::new(self.stream(), self.ordinal)),
                     ));
                 }
                 _ => {}
@@ -1541,9 +1524,7 @@ impl QuantOps for CudaDevice {
         let out_storage = self.from_cpu(&c_vec, out_shape, a.dtype())?;
         Ok((
             out_storage,
-            Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(true)),
-            }),
+            Box::new(CudaHandle::ready(self.ordinal)),
         ))
     }
 
@@ -1666,9 +1647,7 @@ impl QuantOps for CudaDevice {
             }
         }
 
-        let compute_handle = Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(true)),
-        });
+        let compute_handle = Box::new(CudaHandle::ready(self.ordinal));
 
         Ok((Box::new(dx_storage), compute_handle))
     }

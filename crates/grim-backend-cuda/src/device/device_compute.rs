@@ -1,7 +1,6 @@
 //! Core tensor computation, GEMM, elementwise, and autograd operations for `CudaDevice`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
 
 use grim_tensor::backend::ComputeHandle;
 use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage as DTypeStorage};
@@ -137,9 +136,7 @@ impl CudaDevice {
             }
         }
 
-        let compute_handle = Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(true)),
-        });
+        let compute_handle = Box::new(CudaHandle::ready(self.ordinal));
 
         let effective_op = op.unwrap_or(GemmOp::Other);
         let tile_cfg = self.gemm_tile_config(m, n, k, effective_op);
@@ -330,9 +327,7 @@ impl CoreTensorOps for CudaDevice {
         if expected == 0 {
             return Ok((
                 Box::new(out_storage),
-                Box::new(CudaHandle {
-                    completed: Arc::new(Mutex::new(true)),
-                }),
+                Box::new(CudaHandle::ready(self.ordinal)),
             ));
         }
 
@@ -528,9 +523,7 @@ impl CoreTensorOps for CudaDevice {
             )));
         }
         if total == 0 {
-            return Ok(Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(true)),
-            }));
+            return Ok(Box::new(CudaHandle::ready(self.ordinal)));
         }
         let row_len = out.dims()[out.dims().len() - 1];
         if row_len == 0 {
@@ -678,14 +671,19 @@ impl CoreTensorOps for CudaDevice {
             }
         }
 
-        // Sync so staging buffer is safe to free.
+        // Sync so staging buffer is safe to free, then surface a sync failure:
+        // freeing after a failed sync would leave the kernel reading freed
+        // memory, and a silent success would hide it.
         unsafe {
-            let _ = cudaDeviceSynchronize();
+            let sync_res = cudaDeviceSynchronize();
             let _ = cudaFree(dev_indices_ptr);
+            if sync_res != cudaSuccess {
+                return Err(Error::Backend(format!(
+                    "embedding: cudaDeviceSynchronize failed with error code {sync_res}"
+                )));
+            }
         }
-        let compute_handle = Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(true)),
-        });
+        let compute_handle = Box::new(CudaHandle::ready(self.ordinal));
         Ok((Box::new(out_storage), compute_handle))
     }
 
@@ -790,9 +788,7 @@ impl CoreTensorOps for CudaDevice {
         if indices.is_empty() {
             return Ok((
                 Box::new(out_storage),
-                Box::new(CudaHandle {
-                    completed: Arc::new(Mutex::new(true)),
-                }),
+                Box::new(CudaHandle::ready(self.ordinal)),
             ));
         }
 
@@ -862,11 +858,19 @@ impl CoreTensorOps for CudaDevice {
         })();
 
         // Both staging buffers are read by the kernels, so wait before freeing.
-        unsafe {
-            let _ = cudaDeviceSynchronize();
+        // A failed wait (e.g. inside graph capture) must not be reported as a
+        // successful gather: the kernel may still reference the freed indices.
+        let sync_res = unsafe {
+            let res = cudaDeviceSynchronize();
             let _ = cudaFree(dev_indices_ptr);
-        }
+            res
+        };
         let handle = launched?;
+        if sync_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "embedding_packed: cudaDeviceSynchronize failed with error code {sync_res}"
+            )));
+        }
         Ok((Box::new(out_storage), handle))
     }
 
@@ -1122,9 +1126,7 @@ impl ElementwiseOps for CudaDevice {
         }
         Ok((
             Box::new(out),
-            Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(false)),
-            }),
+            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
         ))
     }
 
@@ -1143,9 +1145,7 @@ impl ElementwiseOps for CudaDevice {
         }
         Ok((
             Box::new(out),
-            Box::new(CudaHandle {
-                completed: Arc::new(Mutex::new(false)),
-            }),
+            Box::new(CudaHandle::new(self.stream(), self.ordinal)),
         ))
     }
 
@@ -1161,9 +1161,7 @@ impl ElementwiseOps for CudaDevice {
         for r in 0..rows {
             self.copy_slice_range(dst, r * total_cols + start_col, src, r * cols, cols)?;
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     fn write_rows(
@@ -1177,9 +1175,7 @@ impl ElementwiseOps for CudaDevice {
         for r in 0..rows {
             self.copy_slice_range(dst, (start_row + r) * cols, src, r * cols, cols)?;
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 }
 

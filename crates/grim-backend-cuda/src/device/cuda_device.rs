@@ -449,9 +449,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 
     /// Launches a registered kernel with an explicit grid/block and a dynamic
@@ -494,9 +492,7 @@ impl CudaDevice {
                 )));
             }
         }
-        Ok(Box::new(CudaHandle {
-            completed: Arc::new(Mutex::new(false)),
-        }))
+        Ok(Box::new(CudaHandle::new(self.stream(), self.ordinal)))
     }
 }
 
