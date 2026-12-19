@@ -221,10 +221,13 @@ parallel-execution flakes, not real breaks.
 
 Same 17-token MTP prompt, `GRIM_MTP_DRAFT_CHAIN=0` vs `=1`:
 - 24 tokens: `bbab42fa...` vs `c79edce2...`
-- 100 tokens: `eb9dcf1e...` (accepted/step 1.02) vs `3372118a...` (0.90)
+- 100 tokens, depth 2: `eb9dcf1e...` (accepted/step 1.02) vs `3372118a...` (0.90); after the KDA/rp fixes:
+  `68de679e...` (1.02) vs `9ed1ab8f...` (0.97)
+- 100 tokens, **depth 1** (the chained path's documented design): `68de679e...` vs `68de679e...` -
+  **IDENTICAL**, with lower acceptance (0.68 vs 0.52).
 
-**Different streams at both lengths.** The chained-draft path is not token-identical to the serial draft
-path, so it stays off (`GRIM_MTP_DRAFT_CHAIN` is already excluded from the long-context profile).
+So the chain is token-correct at depth 1 and wrong at depth 2, where it was never designed to run. Guard
+added: the chain only enqueues/consumes at `depth == 1`.
 
 ### Inkling M=n graph parity
 
