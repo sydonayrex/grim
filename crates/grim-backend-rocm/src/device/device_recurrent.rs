@@ -973,15 +973,32 @@ impl RecurrentOps for RocmDevice {
                     ],
                 )?;
             }
+            // GRIM_GDN_COLSPLIT=2: split the 128 value columns of a head
+            // across two 64-thread workgroups and run the per-token RMS norm
+            // + gate in an epilogue kernel. Composes with GRIM_GDN_SOLVE=inv;
+            // the strip and GLD diagnostic arms keep precedence, and the norm
+            // knob is subsumed (the norm is already an epilogue over tokens).
+            let use_cs = ch == 64
+                && wmma
+                && crate::kernels::compute_kernels::gdn_colsplit_mode() == Some(2)
+                && crate::kernels::compute_kernels::gdn_strip_mode().is_none()
+                && crate::kernels::compute_kernels::gdn_gld_mode().is_none();
             // GRIM_GDN_NORM=batch: batch the per-token RMS norm reductions.
             // Composes with GRIM_GDN_SOLVE=inv through a dedicated stamp; the
             // strip and GLD diagnostic arms keep precedence.
             let use_norm = ch == 64
                 && wmma
+                && !use_cs
                 && crate::kernels::compute_kernels::gdn_norm_mode() == Some("batch")
                 && crate::kernels::compute_kernels::gdn_strip_mode().is_none()
                 && crate::kernels::compute_kernels::gdn_gld_mode().is_none();
-            let fwd_kernel = if use_inv {
+            let fwd_kernel = if use_cs {
+                if use_inv {
+                    "grim_gdn_chunk64_fwd_wmma12_inv_cs2"
+                } else {
+                    "grim_gdn_chunk64_fwd_wmma12_cs2"
+                }
+            } else if use_inv {
                 if use_norm {
                     "grim_gdn_chunk64_fwd_wmma12_inv_nbatch"
                 } else {
@@ -1012,26 +1029,81 @@ impl RecurrentOps for RocmDevice {
                 // T_all sits right after A_all in the inv arm's signature.
                 fwd_args.push(arg(&mut t_ptr));
             }
-            fwd_args.extend([
-                arg(&mut p_ptr),
-                arg(&mut nq_ptr),
-                arg(&mut nk_ptr),
-                arg(&mut nw_ptr),
-                arg(&mut z_ptr),
-                arg(&mut s_ptr),
-                arg(&mut out_ptr),
-                arg(&mut seq_len_i),
-                arg(&mut nv_i),
-                arg(&mut nk_i),
-                arg(&mut eps_f),
-                arg(&mut has_z_i),
-            ]);
-            self.launch_compute_kernel(
-                fwd_kernel,
-                HipDim3::new(num_value_heads as u32, 1, 1),
-                HipDim3::new(128, 1, 1),
-                &mut fwd_args,
-            )?;
+            if use_cs {
+                // Pre-norm a_scaled and the two per-block partial sums of
+                // a_scaled^2, written by the split fwd and consumed by the
+                // epilogue.
+                let a_scr_buf = RocmStorage::alloc_gpu(
+                    &Shape::new(vec![n_chunks, num_value_heads, 64, 128]),
+                    dtype_f32(),
+                    &self.allocator,
+                    self.ordinal,
+                )?;
+                let ss_scr_buf = RocmStorage::alloc_gpu(
+                    &Shape::new(vec![n_chunks, num_value_heads, 64, 2]),
+                    dtype_f32(),
+                    &self.allocator,
+                    self.ordinal,
+                )?;
+                let mut a_scr_ptr = dev_ptr(&a_scr_buf)?;
+                let mut ss_scr_ptr = dev_ptr(&ss_scr_buf)?;
+                fwd_args.extend([
+                    arg(&mut p_ptr),
+                    arg(&mut nq_ptr),
+                    arg(&mut nk_ptr),
+                    arg(&mut s_ptr),
+                    arg(&mut a_scr_ptr),
+                    arg(&mut ss_scr_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                ]);
+                self.launch_compute_kernel(
+                    fwd_kernel,
+                    HipDim3::new(num_value_heads as u32, 2, 1),
+                    HipDim3::new(64, 1, 1),
+                    &mut fwd_args,
+                )?;
+                // Stage 3b: combine block 0's partial then block 1's, apply
+                // the RMS norm, the norm weight and the optional gate.
+                self.launch_compute_kernel(
+                    "grim_gdn_chunk64_norm_epi",
+                    HipDim3::new(n_chunks as u32, num_value_heads as u32, 64),
+                    HipDim3::new(128, 1, 1),
+                    &mut [
+                        arg(&mut a_scr_ptr),
+                        arg(&mut ss_scr_ptr),
+                        arg(&mut nw_ptr),
+                        arg(&mut z_ptr),
+                        arg(&mut out_ptr),
+                        arg(&mut seq_len_i),
+                        arg(&mut nv_i),
+                        arg(&mut eps_f),
+                        arg(&mut has_z_i),
+                    ],
+                )?;
+            } else {
+                fwd_args.extend([
+                    arg(&mut p_ptr),
+                    arg(&mut nq_ptr),
+                    arg(&mut nk_ptr),
+                    arg(&mut nw_ptr),
+                    arg(&mut z_ptr),
+                    arg(&mut s_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut seq_len_i),
+                    arg(&mut nv_i),
+                    arg(&mut nk_i),
+                    arg(&mut eps_f),
+                    arg(&mut has_z_i),
+                ]);
+                self.launch_compute_kernel(
+                    fwd_kernel,
+                    HipDim3::new(num_value_heads as u32, 1, 1),
+                    HipDim3::new(128, 1, 1),
+                    &mut fwd_args,
+                )?;
+            }
 
             return Ok((
                 Box::new(storage),

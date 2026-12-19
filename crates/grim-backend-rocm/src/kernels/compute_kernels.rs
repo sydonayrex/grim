@@ -6759,6 +6759,373 @@ fn instantiate_gdn_inv_norm_stamp() -> String {
     )
 }
 
+/// The active `GRIM_GDN_COLSPLIT` arm, if any. Latched once per process, like
+/// the other GDN diagnostics knobs.
+///
+/// * `2` - the CH=64 WMMA12 fwd kernel splits the 128 value columns of a head
+///   across two 64-thread workgroups (grid `(nv, 2)`) and moves the per-token
+///   RMS norm + gate to a separate epilogue kernel.
+pub fn gdn_colsplit_mode() -> Option<u32> {
+    static MODE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("GRIM_GDN_COLSPLIT") {
+        Ok(v) => match v.trim() {
+            "2" => Some(2),
+            _ => None,
+        },
+        Err(_) => None,
+    })
+}
+
+/// `GRIM_GDN_COLSPLIT=2` arm(s) of the CH=64 WMMA12 GDN prefill.
+///
+/// The 128 value columns of a head are independent except for the per-token
+/// RMS norm, so the fwd kernel runs as two 64-thread workgroups per head -
+/// grid `(nv, 2)`, block `y` owns columns `[64y, 64y+64)` and its own 64 state
+/// rows - and the norm + gate move to an epilogue over `(chunk, head, token)`.
+///
+/// Two entry points, appended to the aggregate TU only when the knob selects
+/// them, so the default CH=64 path stays byte-identical:
+///
+/// * `grim_gdn_chunk64_fwd_wmma12_cs2` - the split fwd kernel. Its step 1 is
+///   the default serial substitution; when `GRIM_GDN_SOLVE=inv` is also
+///   selected the stamped `grim_gdn_chunk64_fwd_wmma12_inv_cs2` uses the
+///   T-matvec solve instead (the `grim_gdn_chunk64_inv_t` precompute comes
+///   from the inv arm's own source). Each block writes every token's pre-norm
+///   `a_scaled` and its partial sum of `a_scaled^2` to scratch.
+/// * `grim_gdn_chunk64_norm_epi` - combines the two block partials (block 0
+///   then block 1), applies `1/sqrt(ss * rstd_d^2 + eps)`, the norm weight and
+///   the optional SiLU(z) gate, and writes `out_seq`.
+pub fn gdn_chunk64_colsplit_kernel_source() -> String {
+    let mode =
+        gdn_colsplit_mode().expect("gdn_chunk64_colsplit_kernel_source requires GRIM_GDN_COLSPLIT");
+    assert_eq!(mode, 2, "only GRIM_GDN_COLSPLIT=2 is stamped");
+    let mut src = instantiate_gdn_colsplit_template(gdn_solve_mode() == Some("inv"));
+    src.push_str(GDN_COLSPLIT_EPI);
+    src
+}
+
+/// Epilogue of the `GRIM_GDN_COLSPLIT=2` arm: one 128-thread block per
+/// `(chunk, value head, token)`, one thread per value column.
+const GDN_COLSPLIT_EPI: &str = r##"
+// ============================================================================
+// GRIM_GDN_COLSPLIT=2 epilogue: one 128-thread block per (chunk, value head,
+// token), one thread per value column. Combines the two per-block partial
+// sums of a_scaled^2 -- block 0 (columns 0..63) then block 1 (64..127) --
+// and applies the per-token RMS norm, the norm weight and the optional
+// SiLU(z) gate. The split fwd kernel wrote a_scaled and the partials to
+// scratch.
+// ============================================================================
+#if defined(__gfx1200__) || defined(__gfx1201__)
+extern "C" __global__ void __launch_bounds__(128) grim_gdn_chunk64_norm_epi(
+    const float* __restrict__ a_scr,
+    const float* __restrict__ ss_scr,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ z_seq,
+    float* __restrict__ out_seq,
+    int seq_len, int num_v, float eps, int has_z)
+{
+    const int ch = blockIdx.x;
+    const int h = blockIdx.y;
+    const int t = blockIdx.z;
+    const int j = threadIdx.x; // 0..127 (value col)
+    const int base_t = ch * 64;
+    if (base_t + t >= seq_len) return;
+
+    const int value_dim = num_v * 128;
+    const float rstd_d = rsqrtf(128.0f);
+    const long long tok = ((long long)ch * num_v + h) * 64 + t;
+    const float a_scaled = a_scr[tok * 128 + j];
+    // Block 0 partial (columns 0..63) then block 1 partial (64..127). The
+    // 128-thread 16,8,4,2,1 tree over the four warp partials ends as
+    // (p0+p2)+(p1+p3); with only two block partials the closest order is
+    // (p0+p1)+(p2+p3), which is what this add computes.
+    const float ss = ss_scr[tok * 2 + 0] + ss_scr[tok * 2 + 1];
+    const float inv_rms = 1.0f / sqrtf(ss * rstd_d * rstd_d + eps);
+    float g = 1.0f;
+    if (has_z) {
+        g = kda_silu_dev(z_seq[(long long)(base_t + t) * value_dim + h * 128 + j]);
+    }
+    out_seq[(long long)(base_t + t) * value_dim + h * 128 + j] =
+        a_scaled * inv_rms * norm_weight[j] * g;
+}
+#endif
+"##;
+
+/// Stamps the `GRIM_GDN_COLSPLIT=2` fwd arm. The template is a copy of
+/// `grim_gdn_chunk64_fwd_wmma12` with 64 threads and 64 local value columns;
+/// `use_inv` swaps step 1 for the `GRIM_GDN_SOLVE=inv` T-matvec solve.
+fn instantiate_gdn_colsplit_template(use_inv: bool) -> String {
+    let (tag, sigt, presolve, solve, postsolve, invdoc) = if use_inv {
+        (
+            "_inv_cs2",
+            "    const float* __restrict__ T_all,\n",
+            r#"        const float* T_ch = T_all + ((long long)ch * num_v + h) * (64 * 64);
+        // Stage the strict lower triangle of T into the space p16 will use
+        // after the W is formed (one row per thread).
+        if (jl < 64) {
+            const float* T_row = T_ch + jl * 64;
+            float* dst = pu.tT + ((jl * (jl - 1)) >> 1);
+            for (int s = 0; s < jl; ++s) {
+                dst[s] = T_row[s];
+            }
+        }"#,
+            r#"        // 1a. RHS u_t = beta_t * (v_t - exp(g_t) * (nk_t . S_0)) into pw_sh.
+        for (int t = 0; t < 64; ++t) {
+            if (t < len) {
+                const float* conv_tok = conv_out_seq + (long long)(base_t + t) * conv_dim;
+                const float vv = kda_silu_dev(conv_tok[2 * key_dim + h * 128 + j]);
+                const float dec_t = expf(g_sh[t]);
+                const float* nk_t = nk_ch + t * 128;
+                float pred = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 128; ++i) {
+                    pred += nk_t[i] * s_reg[i];
+                }
+                pw_sh[t][jl] = b_sh[t] * (vv - dec_t * pred);
+            } else {
+                pw_sh[t][jl] = 0.0f;
+            }
+        }
+        // 1b. w_t = sum_{s<=t} T[t][s] u_s. Each t is independent of the
+        // others; four accumulators keep four FMA chains in flight.
+        for (int t = 0; t < 64; ++t) {
+            const float* T_row = pu.tT + ((t * (t - 1)) >> 1);
+            float a0 = pw_sh[t][jl];
+            float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            int s = 0;
+            for (; s + 4 <= t; s += 4) {
+                a0 += T_row[s] * pw_sh[s][jl];
+                a1 += T_row[s + 1] * pw_sh[s + 1][jl];
+                a2 += T_row[s + 2] * pw_sh[s + 2][jl];
+                a3 += T_row[s + 3] * pw_sh[s + 3][jl];
+            }
+            for (; s < t; ++s) {
+                a0 += T_row[s] * pw_sh[s][jl];
+            }
+            const float w = (a0 + a1) + (a2 + a3);
+            w16[t][jl] = (_Float16)w;
+            w_reg[t] = w;
+        }"#,
+            r#"        // Stage P_ch into FP16 LDS (T is dead: p16's storage is reused).
+        for (int idx = jl; idx < 64 * 64; idx += 64) {
+            pu.p16[idx >> 6][idx & 63] = (_Float16)P_ch[idx];
+        }"#,
+            "\n//\n// With GRIM_GDN_SOLVE=inv the T-matvec solve is used instead of the serial\n// substitution (grim_gdn_chunk64_fwd_wmma12_inv_cs2).",
+        )
+    } else {
+        (
+            "_cs2",
+            "",
+            r#"        // Stage P_ch into FP16 LDS (64 threads x 64 iters = 4096 elems).
+        for (int idx = jl; idx < 64 * 64; idx += 64) {
+            pu.p16[idx >> 6][idx & 63] = (_Float16)P_ch[idx];
+        }"#,
+            r#"        // 1. Solve (I + A) w = beta * (v - exp(g) * (nk . S_0)) for this half.
+        const float* A_ch = A_all + ((long long)ch * num_v + h) * (64 * 64);
+        for (int t = 0; t < 64; ++t) {
+            if (t < len) {
+                const float* conv_tok = conv_out_seq + (long long)(base_t + t) * conv_dim;
+                const float vv = kda_silu_dev(conv_tok[2 * key_dim + h * 128 + j]);
+                const float dec_t = expf(g_sh[t]);
+                const float* nk_t = nk_ch + t * 128;
+                float pred = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 128; ++i) {
+                    pred += nk_t[i] * s_reg[i];
+                }
+                float rhs = b_sh[t] * (vv - dec_t * pred);
+                const float* A_row = A_ch + t * 64;
+                for (int s = 0; s < t; ++s) {
+                    rhs -= A_row[s] * w_reg[s];
+                }
+                w_reg[t] = rhs;
+                w16[t][jl] = (_Float16)rhs;
+            } else {
+                w_reg[t] = 0.0f;
+                w16[t][jl] = (_Float16)0.0f;
+            }
+        }"#,
+            "",
+            "",
+        )
+    };
+
+    const TEMPLATE: &str = r##"
+// ============================================================================
+// GRIM_GDN_COLSPLIT=2 arm of grim_gdn_chunk64_fwd_wmma12: the 128 value
+// columns of a head are split across two 64-thread workgroups (grid
+// (nv, 2)); block y owns columns [64y, 64y+64) and keeps its own 64 state
+// rows, so the solve, the P@W WMMA and the state update stay column-
+// independent. The per-token RMS norm is the only cross-column op and moves
+// to grim_gdn_chunk64_norm_epi: this kernel writes a_scaled and the per-block
+// partial sum of a_scaled^2 to scratch.@INVDOC@
+// ============================================================================
+#if defined(__gfx1200__) || defined(__gfx1201__)
+extern "C" __global__ void __launch_bounds__(64) grim_gdn_chunk64_fwd_wmma12@TAG@(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ gcum_seq,
+    const float* __restrict__ beta_sig_seq,
+    const float* __restrict__ A_all,
+@SIGT@    const float* __restrict__ P_all,
+    const float* __restrict__ nq_all,
+    const float* __restrict__ nk_all,
+    float* __restrict__ S,
+    float* __restrict__ a_scr,
+    float* __restrict__ ss_scr,
+    int seq_len, int num_v, int num_k)
+{
+    const int h = blockIdx.x;
+    const int y = blockIdx.y;   // 0: columns [0,64), 1: [64,128)
+    const int jl = threadIdx.x; // 0..63 (local value col)
+    const int j = y * 64 + jl;  // 0..127 (global value col)
+
+    const int key_dim = num_k * 128;
+    const int conv_dim = 2 * key_dim + num_v * 128;
+    const float rstd_d = rsqrtf(128.0f);
+
+    float* s_row = S + ((long long)h * 128 + j) * 128;
+    float s_reg[128];
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) {
+        s_reg[i] = s_row[i];
+    }
+
+    __shared__ float g_sh[64];
+    __shared__ float b_sh[64];
+    __shared__ float p_ss[64][2];
+    // 8 KiB (P, then the packed T of the inv arm) + 8 KiB (W half) + 16 KiB
+    // (P@W half) + 1 KiB = 33 KiB, well under the 64 KiB RDNA limit.
+    __shared__ union {
+        _Float16 p16[64][64];
+        float tT[2016]; // strict lower triangle of T, row-major packed
+    } pu;
+    __shared__ _Float16 w16[64][64];
+    __shared__ float pw_sh[64][64];
+
+    const int wave = jl >> 5;
+    const int lane = jl & 31;
+    const int l_rc = lane & 15;
+    const int l_hi = lane >> 4;
+
+    const int n_chunks = (seq_len + 63) / 64;
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        const int base_t = ch * 64;
+        const int len = (seq_len - base_t < 64) ? (seq_len - base_t) : 64;
+
+        if (jl < len) {
+            const long long idx = (long long)(base_t + jl) * num_v + h;
+            g_sh[jl] = gcum_seq[idx];
+            b_sh[jl] = beta_sig_seq[idx];
+        } else {
+            g_sh[jl] = 0.0f;
+            b_sh[jl] = 0.0f;
+        }
+        const float* P_ch = P_all + ((long long)ch * num_v + h) * (64 * 64);
+        const float* nq_ch = nq_all + ((long long)ch * num_v + h) * (64 * 128);
+        const float* nk_ch = nk_all + ((long long)ch * num_v + h) * (64 * 128);
+@PRESOLVE@
+        __syncthreads();
+
+        float w_reg[64];
+@SOLVE@
+        __syncthreads();
+@POSTSOLVE@
+        __syncthreads();
+
+        // 2. Hardware WMMA12 for this half: P[64,64] @ W[64,64] -> pw_sh[64,64]
+        // (16 16x16 tiles, 8 per wave32).
+        for (int tile = wave; tile < 16; tile += 2) {
+            const int tb = tile >> 2; // 0..3 (row block of P)
+            const int cb = tile & 3;  // 0..3 (col block of the W half)
+            gdn_f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            const int p_row = tb * 16 + l_rc;
+            const int w_col = cb * 16 + l_rc;
+            // P is lower-triangular: only kb <= tb has non-zeros.
+            for (int kb = 0; kb <= tb; ++kb) {
+                const int k_base = kb * 16 + l_hi * 8;
+                const gdn_h8 a_p = *reinterpret_cast<const gdn_h8*>(&pu.p16[p_row][k_base]);
+                gdn_h8 b_w;
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    b_w[v] = w16[k_base + v][w_col];
+                }
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_p, b_w, acc);
+            }
+            const int out_col = cb * 16 + l_rc;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int out_row = tb * 16 + l_hi * 8 + v;
+                pw_sh[out_row][out_col] = acc[v];
+            }
+        }
+        __syncthreads();
+
+        // 3. Combine exp(g_t) * (nq_t . S_0) + pw_sh[t][jl] into pw_sh, then
+        // write each token's pre-norm a_scaled and this half's partial sum of
+        // a_scaled^2 (kda_block_sum's warp butterfly) to scratch.
+        for (int t = 0; t < len; ++t) {
+            const float dec_t = expf(g_sh[t]);
+            const float* nq_t = nq_ch + t * 128;
+            float a = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) {
+                a += nq_t[i] * s_reg[i];
+            }
+            pw_sh[t][jl] = (a * dec_t + pw_sh[t][jl]) * rstd_d;
+        }
+        for (int t = 0; t < len; ++t) {
+            a_scr[((long long)(ch * num_v + h) * 64 + t) * 128 + j] = pw_sh[t][jl];
+            float v = pw_sh[t][jl] * pw_sh[t][jl];
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_xor(v, off);
+            }
+            if (lane == 0) {
+                p_ss[t][wave] = v;
+            }
+        }
+        __syncthreads();
+        // The zero-padded 16,8,4,2,1 butterfly over two warp partials is
+        // exactly p0 + p1, so this stores the block partial in the same
+        // addition order the 128-thread reduction uses.
+        if (jl < len) {
+            ss_scr[((long long)(ch * num_v + h) * 64 + jl) * 2 + y] = p_ss[jl][0] + p_ss[jl][1];
+        }
+
+        // 4. Update FP32 state S_end in registers (per column - independent).
+        const float g_last = g_sh[len - 1];
+        const float dec_end = expf(g_last);
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) {
+            s_reg[i] *= dec_end;
+        }
+        for (int t = 0; t < len; ++t) {
+            const float wt = expf(g_last - g_sh[t]) * w_reg[t];
+            const float* nk_t = nk_ch + t * 128;
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) {
+                s_reg[i] += nk_t[i] * wt;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) {
+        s_row[i] = s_reg[i];
+    }
+}
+#endif
+"##;
+
+    TEMPLATE
+        .replace("@INVDOC@", invdoc)
+        .replace("@TAG@", tag)
+        .replace("@SIGT@", sigt)
+        .replace("@PRESOLVE@", presolve)
+        .replace("@SOLVE@", solve)
+        .replace("@POSTSOLVE@", postsolve)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6800,6 +7167,50 @@ mod tests {
                 .count(),
             inv.matches("#endif").count(),
             "the derived stamp must be a balanced arch guard"
+        );
+    }
+
+    /// GRIM_GDN_COLSPLIT=2 arm: each fwd stamp defines exactly its own entry
+    /// point, keeps the split inside its 64-column half, and the epilogue
+    /// combines block 0's partial before block 1's.
+    #[test]
+    fn gdn_colsplit_arm_source_is_complete() {
+        let serial = instantiate_gdn_colsplit_template(false);
+        assert!(serial.contains("grim_gdn_chunk64_fwd_wmma12_cs2("));
+        assert!(!serial.contains("grim_gdn_chunk64_fwd_wmma12_inv"));
+        assert!(!serial.contains("pu.tT"));
+        assert!(serial.contains("__launch_bounds__(64)"));
+        assert!(serial.contains("for (int tile = wave; tile < 16; tile += 2)"));
+        assert_eq!(
+            serial.matches("__shfl_xor").count(),
+            1,
+            "one warp butterfly per token"
+        );
+        for hole in [
+            "@INVDOC@",
+            "@TAG@",
+            "@SIGT@",
+            "@PRESOLVE@",
+            "@SOLVE@",
+            "@POSTSOLVE@",
+        ] {
+            assert!(!serial.contains(hole), "unsubstituted template hole {hole}");
+        }
+
+        let inv = instantiate_gdn_colsplit_template(true);
+        assert!(inv.contains("grim_gdn_chunk64_fwd_wmma12_inv_cs2("));
+        assert!(!inv.contains("void grim_gdn_chunk64_fwd_wmma12_cs2("));
+        assert!(inv.contains("pu.tT"));
+        assert!(inv.contains("const float* __restrict__ T_all,"));
+
+        assert!(GDN_COLSPLIT_EPI.contains("grim_gdn_chunk64_norm_epi("));
+        assert!(GDN_COLSPLIT_EPI.contains("ss_scr[tok * 2 + 0] + ss_scr[tok * 2 + 1]"));
+        assert_eq!(
+            GDN_COLSPLIT_EPI
+                .matches("#if defined(__gfx1200__) || defined(__gfx1201__)")
+                .count(),
+            GDN_COLSPLIT_EPI.matches("#endif").count(),
+            "the epilogue must be a balanced arch guard"
         );
     }
 
