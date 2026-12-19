@@ -111,7 +111,7 @@ impl CudaDevice {
         let cublas_handle = unsafe {
             if cublasCreate_v2(&mut handle_ptr) == CUBLAS_STATUS_SUCCESS {
                 if cublasSetStream(handle_ptr, stream.0) == CUBLAS_STATUS_SUCCESS {
-                    Some(CublasHandle(handle_ptr))
+                    Some(CublasHandle(handle_ptr, ordinal))
                 } else {
                     let _ = cublasDestroy_v2(handle_ptr);
                     None
@@ -319,7 +319,7 @@ impl CudaDevice {
                     "cublasSetStream failed with status {set_res}"
                 )));
             }
-            *handle = Some(CublasHandle(handle_ptr));
+            *handle = Some(CublasHandle(handle_ptr, self.ordinal));
             Ok(handle_ptr)
         } else {
             Err(Error::Backend(format!(
