@@ -1059,4 +1059,156 @@ mod tests {
             );
         }
     }
+
+    /// CM-5: prefill-shaped dense attention (seq=128, GQA 4/2, hd=64) must
+    /// match the f64 host reference. This is a characterization test: the
+    /// scalar kernel passes it today, and the FP16 tensor-core path must keep
+    /// passing it at the same tolerance.
+    #[test]
+    fn test_cuda_qkv_attention_mma_prefill_parity() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (steps, num_heads, num_kv_heads, head_dim) = (128usize, 4usize, 2usize, 64usize);
+        let kv_len = 130usize;
+        let cache_offset = 2usize;
+
+        let q: Vec<f32> = (0..steps * num_heads * head_dim)
+            .map(|i| (i as f32 * 0.01).sin())
+            .collect();
+        let k: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+            .map(|i| (i as f32 * 0.02).cos())
+            .collect();
+        let v: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+            .map(|i| (i as f32 * 0.03).sin())
+            .collect();
+
+        let q_s = dev
+            .from_cpu(&q, &Shape::new(vec![steps, num_heads, head_dim]), DType::F32)
+            .unwrap();
+        let k_s = dev
+            .from_cpu(&k, &Shape::new(vec![kv_len, num_kv_heads, head_dim]), DType::F32)
+            .unwrap();
+        let v_s = dev
+            .from_cpu(&v, &Shape::new(vec![kv_len, num_kv_heads, head_dim]), DType::F32)
+            .unwrap();
+        let out_shape = Shape::new(vec![steps, num_heads * head_dim]);
+
+        for window in [None, Some(40usize)] {
+            let (out_s, h) = dev
+                .qkv_attention(
+                    q_s.as_ref(),
+                    k_s.as_ref(),
+                    v_s.as_ref(),
+                    num_kv_heads,
+                    kv_len,
+                    cache_offset as u32,
+                    window,
+                    &out_shape,
+                    None,
+                    None,
+                )
+                .unwrap();
+            h.synchronize().unwrap();
+            let got = out_s.to_cpu_vec_f32().unwrap();
+            let want = naive_attention(
+                &q, &k, &v, steps, num_heads, num_kv_heads, head_dim, kv_len, cache_offset, 1,
+                window,
+            );
+            let (mut worst, mut worst_i) = (0.0f32, 0usize);
+            for (i, (a, e)) in got.iter().zip(want.iter()).enumerate() {
+                let d = (a - e).abs();
+                if d > worst {
+                    worst = d;
+                    worst_i = i;
+                }
+            }
+            println!(
+                "qkv_attention_mma_prefill window={window:?}: max abs delta = {worst:e} at {worst_i}"
+            );
+            assert_close(
+                &format!("qkv_attention_mma_prefill window={window:?}"),
+                &got,
+                &want,
+                1e-4,
+            );
+        }
+    }
+
+    /// CM-5 prefill timing gate (opt-in):
+    /// `cargo test -p grim-backend-cuda --lib -- --ignored test_cuda_qkv_attention_prefill_timing`
+    /// `GRIM_CUDA_ATTN_MMA=0/1` forces the scalar / tensor-core path. RED before
+    /// the MMA path exists (the override is ignored, both runs are scalar),
+    /// GREEN once the tensor-core path is really faster.
+    #[test]
+    #[ignore]
+    fn test_cuda_qkv_attention_prefill_timing() {
+        use std::time::Instant;
+
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (seq, num_heads, num_kv_heads, head_dim) = (512usize, 4usize, 2usize, 64usize);
+        let kv_len = seq;
+        let q: Vec<f32> = (0..seq * num_heads * head_dim)
+            .map(|i| (i as f32 * 0.01).sin())
+            .collect();
+        let k: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+            .map(|i| (i as f32 * 0.02).cos())
+            .collect();
+        let v: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+            .map(|i| (i as f32 * 0.03).sin())
+            .collect();
+        let q_s = dev
+            .from_cpu(&q, &Shape::new(vec![seq, num_heads, head_dim]), DType::F32)
+            .unwrap();
+        let k_s = dev
+            .from_cpu(&k, &Shape::new(vec![kv_len, num_kv_heads, head_dim]), DType::F32)
+            .unwrap();
+        let v_s = dev
+            .from_cpu(&v, &Shape::new(vec![kv_len, num_kv_heads, head_dim]), DType::F32)
+            .unwrap();
+        let out_shape = Shape::new(vec![seq, num_heads * head_dim]);
+
+        let time = |force: &str| -> f64 {
+            unsafe { std::env::set_var("GRIM_CUDA_ATTN_MMA", force) };
+            for _ in 0..3 {
+                let _ = dev
+                    .qkv_attention(
+                        q_s.as_ref(), k_s.as_ref(), v_s.as_ref(), num_kv_heads, kv_len, 0,
+                        None, &out_shape, None, None,
+                    )
+                    .unwrap();
+            }
+            let mut best = f64::INFINITY;
+            for _ in 0..10 {
+                let t = Instant::now();
+                let (_, h) = dev
+                    .qkv_attention(
+                        q_s.as_ref(), k_s.as_ref(), v_s.as_ref(), num_kv_heads, kv_len, 0,
+                        None, &out_shape, None, None,
+                    )
+                    .unwrap();
+                h.synchronize().unwrap();
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            best
+        };
+        let scalar = time("0");
+        let mma = time("1");
+        unsafe { std::env::remove_var("GRIM_CUDA_ATTN_MMA") };
+        println!(
+            "prefill seq={seq} heads={num_heads} kv_heads={num_kv_heads} hd={head_dim}: \
+             scalar {:.3} ms, mma {:.3} ms, speedup {:.2}x",
+            scalar * 1e3,
+            mma * 1e3,
+            scalar / mma
+        );
+        assert!(
+            mma * 1.2 <= scalar,
+            "FP16 MMA path is not faster: scalar {:.3} ms vs mma {:.3} ms",
+            scalar * 1e3,
+            mma * 1e3
+        );
+    }
 }

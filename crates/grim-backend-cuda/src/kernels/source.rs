@@ -657,6 +657,337 @@ extern "C" __global__ void grim_qkv_attention(
     }
 }
 
+// ── FP16 tensor-core dense attention (sm_80+) ─────────────────────────────
+//
+// One warp owns a 16-row query tile (the m16 of the MMA) and walks the KV
+// range in shared-memory tiles of 32 tokens. QK^T and PV are
+// `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` with f16 operands and
+// f32 accumulation; the online softmax stays f32. K/V are staged in shared
+// memory as f16 with an ldmatrix-compatible layout (row stride padded by 8
+// halfs: 4 banks of skew per row, so an 8-row ldmatrix phase hits all 32
+// banks once). V is additionally staged as its f16 residual and P is split
+// into hi + lo, so PV accumulates P*V to ~22 mantissa bits instead of 11.
+//
+// The scalar `grim_qkv_attention` above stays the fallback and the only path
+// for softcap / ALiBi, head_dim not a multiple of 32, head_dim > 128, or a
+// pre-sm_80 device (the host checks; this file only compiles the body for
+// __CUDA_ARCH__ >= 800).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+#define GRIM_MMA_TILE 32                        // KV tokens staged per tile
+#define GRIM_MMA_ROWS 16                        // query rows per warp (m16)
+#define GRIM_MMA_WARPS 8
+#define GRIM_MMA_ROWS_BLOCK (GRIM_MMA_ROWS * GRIM_MMA_WARPS)
+#define GRIM_MMA_MAX_HD 128                     // widest head the MMA path takes
+#define GRIM_MMA_MAX_NK (GRIM_MMA_MAX_HD / 16)   // k16 chunks of the QK dot
+#define GRIM_MMA_MAX_NH (GRIM_MMA_MAX_HD / 8)    // n8 tiles of the output
+
+// four 8x8 b16 matrices from shared memory (the A operand, or K as B)
+__device__ __forceinline__ void grim_ldsm4(uint32_t (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((uint32_t) __cvta_generic_to_shared(p)));
+}
+
+// four 8x8 b16 matrices from shared memory, transposed (V as the B of PV)
+__device__ __forceinline__ void grim_ldsm4t(uint32_t (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((uint32_t) __cvta_generic_to_shared(p)));
+}
+
+// c += a * b, m16n8k16, f16 operands accumulated in f32
+__device__ __forceinline__ void grim_mma16816h(
+    float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// f32 as f16 saturated to the finite range: an Inf operand would turn a whole
+// MMA tile's accumulator into NaN, a saturated one only skews its own term.
+__device__ __forceinline__ __half grim_f32_to_h(float v) {
+    return __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+}
+
+// two f32 as one packed f16 pair (low half = lo)
+__device__ __forceinline__ uint32_t grim_pack_h2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void grim_qkv_attention_mma(
+    const float* __restrict__ q,
+    const float* __restrict__ k_tensor,
+    const float* __restrict__ v_tensor,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int seq_len,
+    int kv_seq_len,
+    int cache_offset,
+    float inv_sqrt_d,
+    int window
+) {
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int kv_head = h / q_per_kv;
+    const int kv_stride = num_kv_heads * head_dim;
+    const int hd_pad = head_dim + 8;   // ldmatrix bank-skew padding
+
+    extern __shared__ __half grim_smem[];
+    __half* s_k = grim_smem;                          // [GRIM_MMA_TILE][hd_pad]
+    __half* s_v = grim_smem + GRIM_MMA_TILE * hd_pad; // [GRIM_MMA_TILE][hd_pad]
+    __half* s_vlo = s_v + GRIM_MMA_TILE * hd_pad;     // V residual, same layout
+
+    const int row_base = blockIdx.x * GRIM_MMA_ROWS_BLOCK + warp * GRIM_MMA_ROWS;
+    const int nk = head_dim >> 4;
+    const int nh = head_dim >> 3;
+
+    const int r0 = lane >> 2;        // row pair this lane owns: r0 and r0 + 8
+    const int c0 = (lane & 3) * 2;   // two adjacent KV columns / output dims
+
+    if (head_dim > GRIM_MMA_MAX_HD || (head_dim & 31) != 0) {
+        // The host gates this out; leave NaNs so a wrong launch is visible.
+        if (warp == 0) {
+            for (int c = 0; c < 8; ++c) {
+                const int d = lane + c * 32;
+                if (d < head_dim) {
+                    const int row = blockIdx.x * GRIM_MMA_ROWS_BLOCK + r0;
+                    if (row < seq_len) {
+                        out[((long long)(row * num_heads + h)) * head_dim + d] = nanf("");
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Q A-fragments, one per k16 chunk, loaded once per warp (rows clamped for
+    // the tail block; their stores are masked below).
+    uint32_t qa[GRIM_MMA_MAX_NK][4];
+    {
+        const int rq0 = (row_base + r0) < seq_len ? (row_base + r0) : (seq_len - 1);
+        const int rq1 = (row_base + r0 + 8) < seq_len ? (row_base + r0 + 8) : (seq_len - 1);
+        const float* q0 = q + (long long)(rq0 * num_heads + h) * head_dim;
+        const float* q1 = q + (long long)(rq1 * num_heads + h) * head_dim;
+        #pragma unroll
+        for (int kc = 0; kc < GRIM_MMA_MAX_NK; ++kc) {
+            if (kc < nk) {
+                const int c = kc * 16 + c0;
+                qa[kc][0] = grim_pack_h2(q0[c], q0[c + 1]);
+                qa[kc][1] = grim_pack_h2(q1[c], q1[c + 1]);
+                qa[kc][2] = grim_pack_h2(q0[c + 8], q0[c + 9]);
+                qa[kc][3] = grim_pack_h2(q1[c + 8], q1[c + 9]);
+            }
+        }
+    }
+
+    const int row0 = row_base + r0;
+    const int row1 = row0 + 8;
+    const int abs0 = cache_offset + row0;
+    const int abs1 = cache_offset + row1;
+    const int lo0 = (window > 0 && abs0 >= window) ? (abs0 - window + 1) : 0;
+    const int lo1 = (window > 0 && abs1 >= window) ? (abs1 - window + 1) : 0;
+
+    float m0 = -INFINITY, l0 = 0.0f, m1 = -INFINITY, l1 = 0.0f;
+    float o[GRIM_MMA_MAX_NH][4];
+    #pragma unroll
+    for (int t = 0; t < GRIM_MMA_MAX_NH; ++t) {
+        o[t][0] = 0.0f; o[t][1] = 0.0f; o[t][2] = 0.0f; o[t][3] = 0.0f;
+    }
+
+    // Every warp walks the same tile sequence (they share the staging
+    // barriers), so the bound is the BLOCK's last row's causal limit - a
+    // per-warp bound would diverge the barriers.
+    const int last_row = blockIdx.x * GRIM_MMA_ROWS_BLOCK + GRIM_MMA_ROWS_BLOCK - 1;
+    const int last_abs = cache_offset + ((last_row < seq_len) ? last_row : (seq_len - 1));
+    const int block_hi = (last_abs + 1 < kv_seq_len) ? (last_abs + 1) : kv_seq_len;
+    const bool active = row_base < seq_len;
+
+    for (int t0 = 0; t0 < block_hi; t0 += GRIM_MMA_TILE) {
+        const int elems = GRIM_MMA_TILE * head_dim;
+        for (int e = tid; e < elems; e += (int)blockDim.x) {
+            const int t = e / head_dim;
+            const int d = e - t * head_dim;
+            const int j = t0 + t;
+            float kx = 0.0f, vx = 0.0f;
+            if (j < kv_seq_len) {
+                kx = k_tensor[(long long)j * kv_stride + kv_head * head_dim + d];
+                vx = v_tensor[(long long)j * kv_stride + kv_head * head_dim + d];
+            }
+            s_k[t * hd_pad + d] = grim_f32_to_h(kx);
+            const __half vh = grim_f32_to_h(vx);
+            s_v[t * hd_pad + d] = vh;
+            s_vlo[t * hd_pad + d] = grim_f32_to_h(vx - __half2float(vh));
+        }
+        __syncthreads();
+
+
+        if (active) {
+            #pragma unroll
+            for (int gp = 0; gp < GRIM_MMA_TILE / 16; ++gp) {
+                float ca[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float cb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int kc = 0; kc < GRIM_MMA_MAX_NK; kc += 2) {
+                    if (kc < nk) {
+                        // K [n][k] row-major read NON-transposed: an x4 covers
+                        // four k8 blocks of one n8 tile, i.e. two k16 MMAs.
+                        uint32_t ra[4], rb[4];
+                        const int col_k = kc * 16 + (lane >> 3) * 8;
+                        grim_ldsm4(ra, &s_k[((gp * 2) * 8 + (lane & 7)) * hd_pad + col_k]);
+                        grim_ldsm4(rb, &s_k[((gp * 2 + 1) * 8 + (lane & 7)) * hd_pad + col_k]);
+                        grim_mma16816h(ca, qa[kc], ra[0], ra[1]);
+                        grim_mma16816h(cb, qa[kc], rb[0], rb[1]);
+                        if (kc + 1 < nk) {
+                            grim_mma16816h(ca, qa[kc + 1], ra[2], ra[3]);
+                            grim_mma16816h(cb, qa[kc + 1], rb[2], rb[3]);
+                        }
+                    }
+                }
+
+                // Causal + window mask, per row, on both n8 halves.
+                const int ja = t0 + gp * 16 + c0;
+                const int jb = ja + 8;
+                ca[0] *= inv_sqrt_d;
+                ca[1] *= inv_sqrt_d;
+                ca[2] *= inv_sqrt_d;
+                ca[3] *= inv_sqrt_d;
+                cb[0] *= inv_sqrt_d;
+                cb[1] *= inv_sqrt_d;
+                cb[2] *= inv_sqrt_d;
+                cb[3] *= inv_sqrt_d;
+                ca[0] = (ja <= abs0 && ja >= lo0 && ja < kv_seq_len) ? ca[0] : -INFINITY;
+                ca[1] = (ja + 1 <= abs0 && ja + 1 >= lo0 && ja + 1 < kv_seq_len) ? ca[1] : -INFINITY;
+                ca[2] = (ja <= abs1 && ja >= lo1 && ja < kv_seq_len) ? ca[2] : -INFINITY;
+                ca[3] = (ja + 1 <= abs1 && ja + 1 >= lo1 && ja + 1 < kv_seq_len) ? ca[3] : -INFINITY;
+                cb[0] = (jb <= abs0 && jb >= lo0 && jb < kv_seq_len) ? cb[0] : -INFINITY;
+                cb[1] = (jb + 1 <= abs0 && jb + 1 >= lo0 && jb + 1 < kv_seq_len) ? cb[1] : -INFINITY;
+                cb[2] = (jb <= abs1 && jb >= lo1 && jb < kv_seq_len) ? cb[2] : -INFINITY;
+                cb[3] = (jb + 1 <= abs1 && jb + 1 >= lo1 && jb + 1 < kv_seq_len) ? cb[3] : -INFINITY;
+
+                // Pair max (both n8 halves), reduced over the 4 lanes of the row.
+                float t0max = fmaxf(fmaxf(ca[0], ca[1]), fmaxf(cb[0], cb[1]));
+                float t1max = fmaxf(fmaxf(ca[2], ca[3]), fmaxf(cb[2], cb[3]));
+                t0max = fmaxf(t0max, __shfl_xor_sync(0xffffffffu, t0max, 1));
+                t0max = fmaxf(t0max, __shfl_xor_sync(0xffffffffu, t0max, 2));
+                t1max = fmaxf(t1max, __shfl_xor_sync(0xffffffffu, t1max, 1));
+                t1max = fmaxf(t1max, __shfl_xor_sync(0xffffffffu, t1max, 2));
+
+                const float mn0 = fmaxf(m0, t0max);
+                const float a0 = (m0 == -INFINITY) ? 0.0f : expf(m0 - mn0);
+                m0 = mn0;
+                const float mn1 = fmaxf(m1, t1max);
+                const float a1 = (m1 == -INFINITY) ? 0.0f : expf(m1 - mn1);
+                m1 = mn1;
+
+                float pa[4], pb[4];
+                pa[0] = (ca[0] == -INFINITY) ? 0.0f : expf(ca[0] - m0);
+                pa[1] = (ca[1] == -INFINITY) ? 0.0f : expf(ca[1] - m0);
+                pa[2] = (ca[2] == -INFINITY) ? 0.0f : expf(ca[2] - m1);
+                pa[3] = (ca[3] == -INFINITY) ? 0.0f : expf(ca[3] - m1);
+                pb[0] = (cb[0] == -INFINITY) ? 0.0f : expf(cb[0] - m0);
+                pb[1] = (cb[1] == -INFINITY) ? 0.0f : expf(cb[1] - m0);
+                pb[2] = (cb[2] == -INFINITY) ? 0.0f : expf(cb[2] - m1);
+                pb[3] = (cb[3] == -INFINITY) ? 0.0f : expf(cb[3] - m1);
+
+                float s0 = pa[0] + pa[1] + pb[0] + pb[1];
+                float s1 = pa[2] + pa[3] + pb[2] + pb[3];
+                s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+                s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+                l0 = l0 * a0 + s0;
+                l1 = l1 * a1 + s1;
+
+                #pragma unroll
+                for (int t = 0; t < GRIM_MMA_MAX_NH; ++t) {
+                    if (t < nh) {
+                        o[t][0] *= a0;
+                        o[t][1] *= a0;
+                        o[t][2] *= a1;
+                        o[t][3] *= a1;
+                    }
+                }
+
+                // P (m16 x k16) as the A operand of PV, split into an f16
+                // high part and an f16 residual: p = hi + lo recovers ~22
+                // mantissa bits, so the PV product is not P's rounding.
+                uint32_t af_hi[4], af_lo[4];
+                {
+                    const __half2 h01 = __floats2half2_rn(pa[0], pa[1]);
+                    const __half2 h23 = __floats2half2_rn(pa[2], pa[3]);
+                    const __half2 h45 = __floats2half2_rn(pb[0], pb[1]);
+                    const __half2 h67 = __floats2half2_rn(pb[2], pb[3]);
+                    const float2 f01 = __half22float2(h01);
+                    const float2 f23 = __half22float2(h23);
+                    const float2 f45 = __half22float2(h45);
+                    const float2 f67 = __half22float2(h67);
+                    const __half2 r01 = __floats2half2_rn(pa[0] - f01.x, pa[1] - f01.y);
+                    const __half2 r23 = __floats2half2_rn(pa[2] - f23.x, pa[3] - f23.y);
+                    const __half2 r45 = __floats2half2_rn(pb[0] - f45.x, pb[1] - f45.y);
+                    const __half2 r67 = __floats2half2_rn(pb[2] - f67.x, pb[3] - f67.y);
+                    af_hi[0] = *reinterpret_cast<const uint32_t*>(&h01);
+                    af_hi[1] = *reinterpret_cast<const uint32_t*>(&h23);
+                    af_hi[2] = *reinterpret_cast<const uint32_t*>(&h45);
+                    af_hi[3] = *reinterpret_cast<const uint32_t*>(&h67);
+                    af_lo[0] = *reinterpret_cast<const uint32_t*>(&r01);
+                    af_lo[1] = *reinterpret_cast<const uint32_t*>(&r23);
+                    af_lo[2] = *reinterpret_cast<const uint32_t*>(&r45);
+                    af_lo[3] = *reinterpret_cast<const uint32_t*>(&r67);
+                }
+
+                #pragma unroll
+                for (int dp = 0; dp < GRIM_MMA_MAX_NH; dp += 2) {
+                    if (dp < nh) {
+                        uint32_t rv[4], rvl[4];
+                        const int row_v = gp * 16 + (lane & 7) + ((lane & 8) ? 8 : 0);
+                        const int col_v = dp * 8 + ((lane & 16) ? 8 : 0);
+                        grim_ldsm4t(rv, &s_v[row_v * hd_pad + col_v]);
+                        grim_ldsm4t(rvl, &s_vlo[row_v * hd_pad + col_v]);
+                        grim_mma16816h(o[dp], af_hi, rv[0], rv[1]);
+                        grim_mma16816h(o[dp + 1], af_hi, rv[2], rv[3]);
+                        grim_mma16816h(o[dp], af_hi, rvl[0], rvl[1]);
+                        grim_mma16816h(o[dp + 1], af_hi, rvl[2], rvl[3]);
+                        grim_mma16816h(o[dp], af_lo, rv[0], rv[1]);
+                        grim_mma16816h(o[dp + 1], af_lo, rv[2], rv[3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    #pragma unroll
+    for (int t = 0; t < GRIM_MMA_MAX_NH; ++t) {
+        if (t < nh) {
+            const int col = t * 8 + c0;
+            if (row0 < seq_len) {
+                out[(long long)(row0 * num_heads + h) * head_dim + col] = o[t][0] * inv0;
+                out[(long long)(row0 * num_heads + h) * head_dim + col + 1] = o[t][1] * inv0;
+            }
+            if (row1 < seq_len) {
+                out[(long long)(row1 * num_heads + h) * head_dim + col] = o[t][2] * inv1;
+                out[(long long)(row1 * num_heads + h) * head_dim + col + 1] = o[t][3] * inv1;
+            }
+        }
+    }
+}
+
+#endif  // __CUDA_ARCH__ >= 800
+
 extern "C" __global__ void grim_mul_scalar(const float* x, float scalar, float* out, int n) {
     int count;
     const int i = grim_vec_base(n, &count);
