@@ -1307,4 +1307,195 @@ extern "C" __global__ void grim_lds_probe(float* out) {
             "recip n={n}"
         );
     }
+
+    /// Non-quant paged decode attention must match the CPU paged reference
+    /// (`CpuDevice::qkv_attention_paged`). A permuted block table makes the
+    /// page indirection observable; the cases cover the plain path, a sliding
+    /// window, a short sequence (one split), and the full 256-wide head.
+    #[test]
+    fn test_cuda_qkv_attention_paged_parity() {
+        use grim_backend_cpu::{CpuDevice, CpuStorage};
+        use grim_tensor::AttentionOps;
+
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (batch, heads, kv_heads) = (1usize, 4usize, 2usize);
+        let (page_size, max_blocks) = (16usize, 48usize);
+        let arena_rows = max_blocks * page_size;
+
+        // Non-identity page map: logical page p lives in physical block
+        // (p + 5) % max_blocks, so a kernel that ignored the table reads the
+        // wrong KV rows.
+        let block_of_page = |p: usize| (p + 5) % max_blocks;
+
+        // Block table: (block_id, page_size) u32 pairs stored as f32 bits -
+        // the layout both paged paths read.
+        let mut table: Vec<f32> = Vec::new();
+        for _ in 0..batch {
+            for p in 0..max_blocks {
+                table.push(f32::from_bits(block_of_page(p) as u32));
+                table.push(f32::from_bits(page_size as u32));
+            }
+        }
+        let table_shape = Shape::new(vec![table.len()]);
+        let table_s = dev.from_cpu(&table, &table_shape, DType::F32).unwrap();
+        let cpu = CpuDevice::new();
+        let table_cpu = CpuStorage::new(table.clone(), table_shape, DType::F32);
+
+        // head_dim 256 covers the full per-wave accumulator width; the
+        // pre-split kernel only ever wrote dims 0..128.
+        let cases: [(usize, usize, u32, Option<usize>); 4] = [
+            (64, 700, 699, None),
+            (64, 700, 699, Some(128)),
+            (64, 200, 199, None),
+            (256, 700, 699, None),
+        ];
+        for (head_dim, kv_seq_len, cache_offset, window) in cases {
+            let kv_dim = kv_heads * head_dim;
+            let q_data = pseudo_random(0x51, batch * heads * head_dim);
+            let k_arena = pseudo_random(0x52, arena_rows * kv_dim);
+            let v_arena = pseudo_random(0x53, arena_rows * kv_dim);
+
+            let q_shape = Shape::new(vec![batch, heads, head_dim]);
+            let arena_shape = Shape::new(vec![arena_rows, kv_dim]);
+            let q_s = dev.from_cpu(&q_data, &q_shape, DType::F32).unwrap();
+            let k_s = dev.from_cpu(&k_arena, &arena_shape, DType::F32).unwrap();
+            let v_s = dev.from_cpu(&v_arena, &arena_shape, DType::F32).unwrap();
+            let q_cpu = CpuStorage::new(q_data.clone(), q_shape.clone(), DType::F32);
+            let k_cpu = CpuStorage::new(k_arena.clone(), arena_shape.clone(), DType::F32);
+            let v_cpu = CpuStorage::new(v_arena.clone(), arena_shape, DType::F32);
+
+            let out_shape = Shape::new(vec![batch, heads, head_dim]);
+            let (out, h) = dev
+                .qkv_attention_paged(
+                    q_s.as_ref(),
+                    table_s.as_ref(),
+                    k_s.as_ref(),
+                    v_s.as_ref(),
+                    kv_heads,
+                    max_blocks,
+                    page_size,
+                    kv_seq_len,
+                    cache_offset,
+                    window,
+                    &out_shape,
+                )
+                .unwrap();
+            h.synchronize().unwrap();
+            let got = out.to_cpu_vec_f32().unwrap();
+
+            let (want_st, _) = cpu
+                .qkv_attention_paged(
+                    &q_cpu,
+                    &table_cpu,
+                    &k_cpu,
+                    &v_cpu,
+                    kv_heads,
+                    max_blocks,
+                    page_size,
+                    kv_seq_len,
+                    cache_offset,
+                    window,
+                    &out_shape,
+                )
+                .unwrap();
+            let want = want_st.to_cpu_vec_f32().unwrap();
+            assert_close(
+                &format!(
+                    "qkv_attention_paged(hd={head_dim}, kv={kv_seq_len}, window={window:?})"
+                ),
+                &got,
+                &want,
+                1e-4,
+            );
+        }
+    }
+
+    /// Split-K determinism: a decode row's bits must not depend on how its KV
+    /// range is split across blocks. Tokens past 512 are neutral (K so negative
+    /// that their softmax weight underflows to exactly zero, V zero), so the
+    /// 2048-token run - which forces several splits - must reproduce the
+    /// 512-token single-split run bitwise, and repeated runs must agree with
+    /// each other bitwise.
+    #[test]
+    fn test_cuda_qkv_attention_paged_split_determinism() {
+        use grim_tensor::AttentionOps;
+
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (heads, kv_heads, head_dim) = (1usize, 1usize, 32usize);
+        let (page_size, max_blocks) = (16usize, 128usize);
+        let arena_rows = max_blocks * page_size;
+        let real_tokens = 512usize;
+        let kv_dim = kv_heads * head_dim;
+
+        // q strictly positive, so K = -1000 puts every padded score far below
+        // the real running max and exp(score - max) underflows to exactly 0.
+        let q_data: Vec<f32> = pseudo_random(0x61, heads * head_dim)
+            .iter()
+            .map(|x| 0.5 + x.abs())
+            .collect();
+        let mut k_arena = pseudo_random(0x62, arena_rows * kv_dim);
+        let mut v_arena = pseudo_random(0x63, arena_rows * kv_dim);
+        for row in real_tokens..arena_rows {
+            for d in 0..kv_dim {
+                k_arena[row * kv_dim + d] = -1000.0;
+                v_arena[row * kv_dim + d] = 0.0;
+            }
+        }
+
+        // Identity block table, (block_id, page_size) u32 pairs as f32 bits.
+        let mut table: Vec<f32> = Vec::new();
+        for p in 0..max_blocks {
+            table.push(f32::from_bits(p as u32));
+            table.push(f32::from_bits(page_size as u32));
+        }
+
+        let out_shape = Shape::new(vec![1, heads, head_dim]);
+        let q_s = dev.from_cpu(&q_data, &out_shape, DType::F32).unwrap();
+        let table_s = dev
+            .from_cpu(&table, &Shape::new(vec![table.len()]), DType::F32)
+            .unwrap();
+        let arena_shape = Shape::new(vec![arena_rows, kv_dim]);
+        let k_s = dev.from_cpu(&k_arena, &arena_shape, DType::F32).unwrap();
+        let v_s = dev.from_cpu(&v_arena, &arena_shape, DType::F32).unwrap();
+
+        let run = |kv_seq_len: usize, cache_offset: u32| -> Vec<f32> {
+            let (out, h) = dev
+                .qkv_attention_paged(
+                    q_s.as_ref(),
+                    table_s.as_ref(),
+                    k_s.as_ref(),
+                    v_s.as_ref(),
+                    kv_heads,
+                    max_blocks,
+                    page_size,
+                    kv_seq_len,
+                    cache_offset,
+                    None,
+                    &out_shape,
+                )
+                .unwrap();
+            h.synchronize().unwrap();
+            out.to_cpu_vec_f32().unwrap()
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+
+        let single = run(real_tokens, (real_tokens - 1) as u32);
+        let split_a = run(arena_rows, (arena_rows - 1) as u32);
+        let split_b = run(arena_rows, (arena_rows - 1) as u32);
+        assert_eq!(
+            bits(&split_a),
+            bits(&split_b),
+            "two identical multi-split runs must agree bitwise"
+        );
+        assert_eq!(
+            bits(&split_a),
+            bits(&single),
+            "a multi-split row must reproduce the single-split row bitwise when \
+             the extra splits are neutral"
+        );
+    }
 }
