@@ -499,3 +499,10 @@ Cross-window state check post-KDA-fix (GRIM_STATE_PROBE on the graph arm vs the 
 ZERO mismatched cursors at 18..38 for both conv and KDA. The state is correct; the remaining
 8.449e-2 anchor residual is purely IN-WINDOW numeric ulp from the remaining batched GEMMs (the router
 was one, already fixed). The strict L2 gate stays red while argmax matches.
+
+Stage sweep at reliably single-application slots (5, 42, 47 - pre-loop tail and post-loop; the looped
+12 layers are applied 3x and their taps overwrite): ALL stages exact at every slot. Yet the anchor is
+8.449e-2. Last hypothesis: the anchor position sits at KV=21, where the eager M=1 reference takes the
+SCALAR attention kernel while the captured graph always takes grim_inkling2_attn_f32_devlen; the
+graph-vs-graph-oracle state comparison (same devlen kernel on both sides) is exact. Remaining fix =
+kernel alignment at short KV, not a one-line change.
