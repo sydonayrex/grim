@@ -272,6 +272,13 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
   5.4e-3, so the residual is the REDUCTION (split-KV FlashDecoding vs the scalar M-row loop), not the
   bound. Closing it means making the scalar M-row kernel's reduction order match FlashDecoding (or
   serving rows through it with correct kernel internals), a deeper kernel change.
+- Follow-up measurements: the arena M-row kernel is **bitwise vs M=1 arena launches** (`ndiff=0/256`,
+  backend test `dev_batch_attention_m2_rows_match_m1_launches`), so the gate's mismatch is kernel
+  selection (flash on the M=1 reference vs arena on the window). Serving each window row through the
+  exact single-row flash launch with copy-staged q/out rows removed the 5e-3 error but still left ulp
+  rows (3.7e-9). Since each row then runs the identical kernel with identical staging, the residual
+  must be UPSTREAM: the M-row projections are not row-invariant. Reverted (no exactness gain, slower
+  than the arena kernel). The f32-KV arm therefore reduces to the same M-row projection problem.
 - Per-layer dump bisect on the 27B graph vs M=1 verify arms (common positions only; comparisons after
   the first token divergence are invalid): at pos 18 every layer input matches; at pos 24 layer 0's
   INPUT matches but layer 1's input (layer 0's output) differs by **2.98e-2** (layer 3: 2.31e-2); at

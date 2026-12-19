@@ -609,11 +609,12 @@ impl AttentionOps for RocmDevice {
         // f32 KV only: the split kernel has no fp16 views (like the scalar
         // kernel below, which dispatches to the f16kv variant instead).
         //
-        // The 2-3 row MTP window is deliberately NOT served here: both M-row
-        // experiments were measured RED. The per-row arm left the strict gate
-        // at ulp rows, and serving each row through this same launch regressed
-        // it to ~5e-3 (the M-row call's kv_seq_len semantics differ from the
-        // single-row bound). See docs/mtp_hardening_execution_2026-12-18.md.
+        // The 2-3 row MTP window is deliberately NOT served here. Measured:
+        // the arena M-row kernel is already bitwise vs M=1 arena launches
+        // (backend test), per-row-KV left the strict gate at ulp rows, and
+        // copy-staged per-row flash removed a 5e-3 error but still left ulp
+        // rows - the residual is upstream (M-row projections are not
+        // row-invariant), so attention staging cannot close it.
         if seq_len == 1
             && kv_is_f32
             && kv_seq_len >= self.flash_decode_min_kv()
