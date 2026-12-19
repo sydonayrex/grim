@@ -602,3 +602,5 @@ Pass-scoped sub-op taps (GRIM_DBG_PASS): layer 5 in pass 2 shows ALL five stages
 widths (attnconv, moe_out, attnraw, mlpin, qent = 0), yet the app-level mapping put app 17 (pass-2
 layer 5) as the first non-exact residual (max 45). So the tapped stage set does NOT cover the op that
 differs - the residual add / final layer write is the uncovered gap.
+
+REFRAMING: at app 17 the seq=1 and seq=4 graphs agree (all stages 0, block-state hash identical to eager), while the app residual departs from eager by 45. So the pass-2 departure is GRAPH-vs-EAGER, not batch-width - a capture / pass-boundary issue. The remaining question is which graph-only state differs from the eager path at the first repetition of the loop.
