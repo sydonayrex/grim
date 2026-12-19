@@ -524,3 +524,8 @@ at a time (inkling2_multi_row_verify_refused; the A4 guard), so this path is deb
 1.1e-2 has no attributed stage (block pooling is row-invariant by construction, PLE is not in the
 walk), and three successive attributions each overturned the previous one. Further kernel alignment
 should start from a fresh reduction-level comparison, not another guess.
+
+Slot-47 stage dump WITH the per-row router and attention arms active: all stages exact (attnconv,
+moe_out, attnraw, mlpin, qent = 0). The tappable layer body is fully exact, so the remaining 6.117e-2
+is NOT in it. Remaining candidates: the looped 12-layer section (taps overwritten per pass), the
+graph-vs-eager state at capture seeding, or the embedding lookup.
