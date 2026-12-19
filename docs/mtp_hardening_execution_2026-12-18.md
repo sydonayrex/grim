@@ -452,3 +452,8 @@ total+4). Results rows=1 vs rows=4 at app 0: qent 0, attnraw 0, attnconv 0, mlpi
 3.576e-07 - the FIRST non-zero. So the short-conv is exact and the m-dependent divergence starts in the
 MoE at ulp level, matching the in-code attribution ('MoE at m=2'); the model then amplifies ulps to
 O(1e-1). The earlier attnconv 2.9e-1 was ring pollution, superseded.
+
+MoE per-row exact arm (`GRIM_MOE_BATCH_ROW_EXACT=1`, which already exists: every row served through the
+seq=1 path): the anchor improves 1.061e-1 -> 7.813e-2 but still exceeds 5e-2, and an ARGMAX FLIP appears
+at a 0.068 near-tie margin. The MoE is a real contributor but NOT the only m-dependent source; other
+batched GEMMs remain.
