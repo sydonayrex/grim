@@ -664,3 +664,8 @@ is the CAPTURED pre_hidden/pre_blocks themselves - supporting the warmup-polluti
 clean A/B (the residual stream is not in the warmup restore that puts the conv rings back).
 
 EARLY RING RESTORE ATTEMPT: restoring the first warmup's pristine ring state BEFORE the capture walk (so the captured pre_hidden/pre_blocks are exact) changed the anchor NOT AT ALL (6.117e-2). Refuted/discarded. The measured pre_hidden difference (graph 62f3884a vs eager 159250d1) is therefore explained by m-row ulps in the pre-loop layers themselves (graph row 0 runs at m=4, eager at m=1), which the pass restore re-injects every repetition - i.e. the systemic batched-GEMM ulp, not warmup pollution.
+
+Layer 12 pass 2 stage comparison (m=1 vs m=4): attnraw 0, attnconv 0, moe_out 1.19e-7, mlpin 5.72e-6,
+qent 1.51e-5. The qent value is INTERNALLY INCONSISTENT with attnraw = 0 (a query cannot differ while
+its attention output is exactly invariant), so the q-entry tap is misaligned at this level and must be
+fixed before any deeper attribution. Recorded as-is, not concluded from.
