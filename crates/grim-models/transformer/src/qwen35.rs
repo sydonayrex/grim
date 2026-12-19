@@ -6688,13 +6688,15 @@ fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
     match std::env::var(&key).as_deref() {
         Ok("0" | "false" | "off") => false,
         Ok("1" | "true" | "on") => true,
-        // Owner rule (2026-12-10): speed first, gate quality. The per-row
-        // out_proj reproduces the M=1 bits but measured 3.3 ms/step slower
-        // (95.2 vs 98.5 at ctx 505), so it is opt-in again via
-        // GRIM_KDA_ROWWISE_OUT_PROJ=1; the batched form's quality gate is the
-        // MTP soak (near-tie flips only, 0 hard, recorded in
-        // docs/mtp_release_gate_2026-12-10.md).
-        _ => master,
+        // 2026-12-19: out_proj defaults ON in the verify window. The strict
+        // row gate (qwen35_m_row_parity::qwen35_verify_row_bitwise_equals_decode_row)
+        // is RED without it at all 8 boundary positions and GREEN with it, and
+        // the kernel suite (mtp_window_kernel_parity, 20/20) shows the f32 M-row
+        // GEMV itself is bitwise - so the residual is in this op's surrounding
+        // path, not the kernel. Recorded cost: 3.3 ms/step at ctx 505
+        // (95.2 vs 98.5 tok/s, 2026-12-10). GRIM_KDA_ROWWISE_OUT_PROJ=0
+        // restores the old speed-first default.
+        _ => master || op == "out_proj",
     }
 }
 
