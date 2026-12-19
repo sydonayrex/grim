@@ -4618,6 +4618,62 @@ impl Inkling2Loop {
         slot: &mut Inkling2LoopSlotState,
     ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
         use grim_tensor::CoreTensorOps;
+        // Per-row exact attention for the verify window: each row runs the WHOLE
+        // M=1 attention path (same kernel selection, same reductions) so a row
+        // is bitwise equal to standalone decode by construction. The M-row
+        // kernels order their reductions differently (measured anchor 8.4e-2).
+        // GRIM_INKLING2_ATTN_ROW_EXACT=0 restores the batched path.
+        if (2..=8).contains(&seq)
+            && !matches!(std::env::var("GRIM_INKLING2_ATTN_ROW_EXACT").as_deref(), Ok("0" | "false" | "off"))
+        {
+            use grim_tensor::backend::ElementwiseOps as _;
+            use grim_tensor::MemoryOps;
+            let qw = *q_in_dev.shape().dims().last().unwrap_or(&0);
+            let kw = *k_in_dev.shape().dims().last().unwrap_or(&0);
+            let vw = *v_in_dev.shape().dims().last().unwrap_or(&0);
+            let out = rocm0.zeros(&Shape::new(vec![seq, layer.hidden]), grim_tensor::DType::F32)?;
+            for r in 0..seq {
+                let row_t = |s: &Tensor, w: usize| -> grim_tensor::error::Result<Tensor> {
+                    let (row, _h) = rocm0.narrow_rows(
+                        s.storage().as_ref(),
+                        r,
+                        1,
+                        w,
+                        &Shape::new(vec![1, w]),
+                    )?;
+                    Ok(Tensor::new(
+                        std::sync::Arc::from(row),
+                        Shape::new(vec![1, w]),
+                        grim_tensor::DType::F32,
+                        grim_tensor::QuantProvenance::default(),
+                        Device::Rocm(base_ord),
+                    ))
+                };
+                let q_t = row_t(q_in_dev, qw)?;
+                let k_t = row_t(k_in_dev, kw)?;
+                let v_t = row_t(v_in_dev, vw)?;
+                let y = self.attention_gpu(
+                    rocm0,
+                    base_ord,
+                    layer,
+                    layer_idx,
+                    &q_t,
+                    &k_t,
+                    &v_t,
+                    1,
+                    &positions[r..r + 1],
+                    slot,
+                )?;
+                rocm0.copy_bytes_into(
+                    out.as_ref(),
+                    r * layer.hidden * 4,
+                    y.as_ref(),
+                    0,
+                    layer.hidden * 4,
+                )?;
+            }
+            return Ok(out);
+        }
         let (nq, nkv, hd) = (layer.nq, layer.nkv, layer.hd);
         let kv_dim = nkv * hd;
         let hist = layer.k.saturating_sub(1).max(1);
