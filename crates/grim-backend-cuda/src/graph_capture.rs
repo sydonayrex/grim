@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use grim_tensor::error::{Error, Result};
 
+use crate::device::handles::{cudaStreamCreateWithFlags, cudaStreamNonBlocking};
 use crate::{
     CUstream, cudaGraphCreate, cudaGraphDestroy, cudaGraphExecDestroy, cudaGraphInstantiate,
     cudaGraphLaunch, cudaStreamBeginCapture, cudaStreamCreate, cudaStreamDestroy,
@@ -132,7 +133,9 @@ impl GraphCaptureManager {
         }
 
         let mut stream: CUstream = std::ptr::null_mut();
-        let status = unsafe { cudaStreamCreate(&mut stream) };
+        // Non-blocking: the capture stream must not implicitly synchronize with
+        // the legacy default stream while capture is active.
+        let status = unsafe { cudaStreamCreateWithFlags(&mut stream, cudaStreamNonBlocking) };
         if status != cudaSuccess {
             return Err(Error::Backend(format!(
                 "GraphCaptureManager: cudaStreamCreate failed ({status})"
@@ -166,7 +169,7 @@ impl GraphCaptureManager {
 
         let stream = self.ensure_capture_stream()?;
 
-        let status = unsafe { cudaStreamBeginCapture(stream, 0) };
+        let status = unsafe { cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
         if status != cudaSuccess {
             return Err(Error::Backend(format!(
                 "GraphCaptureManager: cudaStreamBeginCapture failed ({status})"
