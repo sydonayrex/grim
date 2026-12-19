@@ -3858,6 +3858,45 @@ impl RocmDevice {
         }
     }
 
+    /// Quantize `a_storage` to Q8_0 in the DEDICATED per-device scratch
+    /// (`act_q80_buf`, the same buffer eager's Q2_0/PQ2_0 arms use) and run
+    /// `f` on it.
+    ///
+    /// The shared `act_q81` scratch is Q8_1 (36 B per 32 weights) and every
+    /// sibling consumer trusts its contents whenever `q81_ready` is set, so
+    /// Q8_0 bytes (34 B per 32) must never be written there. The write guard
+    /// is held across `f`, so the buffer cannot be replaced mid-launch.
+    fn with_q80_scratch<R>(
+        &self,
+        a_storage: &RocmStorage,
+        m: usize,
+        k: usize,
+        f: impl FnOnce(&RocmStorage) -> Result<R>,
+    ) -> Result<R> {
+        let q80_bytes = m * (k / 32) * 34;
+        let mut buf_guard = self.act_q80_buf.write().unwrap_or_else(|e| e.into_inner());
+        let need_alloc = match buf_guard.as_ref() {
+            Some(s) => s.bytes < q80_bytes,
+            None => true,
+        };
+        if need_alloc {
+            *buf_guard = Some(RocmStorage::alloc_gpu(
+                &Shape::new(vec![q80_bytes]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: DTypeStorage::Native,
+                },
+                &self.allocator,
+                self.ordinal,
+            )?);
+        }
+        let act_q80 = buf_guard.as_ref().ok_or_else(|| {
+            Error::Backend("linear_decode_into: q8_0 scratch unallocated".into())
+        })?;
+        self.launch_quant_q8_0(a_storage, act_q80, m * k)?;
+        f(act_q80)
+    }
+
     pub fn linear_decode_into(
         &self,
         a: &dyn BackendStorage,
@@ -4671,49 +4710,80 @@ impl RocmDevice {
             // nothing allocates. First-ever use must be eager (the warmup
             // walks guarantee it); a cold capture would fail loud on the
             // alloc, not silently.
+            //
+            // The blob is LENGTH-PREFIXED (`[u64 qw_len][qweight][u64 sc_len]
+            // [scales][u64 zr_len][zeros]`), so the kernel must be fed the
+            // segment pointers, not the blob base: `launch_w4a4_ostquant_gemv_blob`
+            // owns that offset math (`ostquant_segment_offsets`) and the full
+            // 10-argument v5 signature. The previous hand-rolled launch here
+            // passed 8 arguments (B_scales/B_zeros missing) and the blob base
+            // as B_qweight, which is the GSQ-RCO-3.5 M=1 SIGSEGV.
             DTypeStorage::W4A4OstQuant(cfg) => {
-                let n_groups = k / cfg.group_size.max(1);
+                // Arch first, then K: on an unsupported card the GPU is the
+                // problem, and a "K must be divisible by 128" message would
+                // mislead. Same gate the eager quantized_matmul arm uses.
+                crate::quantization::w4a4_ostquant_supported(
+                    crate::quantization::gcn_arch(&self.gpu_target),
+                    k,
+                )
+                .map_err(Error::Backend)?;
+                // `grim_dot8_w4a4_gemv_v5` hardcodes the activation group
+                // width at 128 (`n_groups = K / 128`, kernels/dot_gemv.rs),
+                // while the scratch and blob offsets are laid out per
+                // `cfg.group_size`. Only 128 makes the two agree.
+                if cfg.group_size != 128 {
+                    return Err(Error::Backend(format!(
+                        "linear_decode_into: w4a4 ostquant requires group_size 128, got {}",
+                        cfg.group_size
+                    )));
+                }
                 let a_rocm = a
                     .as_any()
                     .downcast_ref::<RocmStorage>()
                     .ok_or_else(|| Error::Backend("linear_decode_into: act not RocmStorage".into()))?;
-                let scratch = self.act_u4_quant_scratch(a_rocm, m, n_groups)?;
-                let mut a_c = scratch.codes_ptr as *mut c_void;
-                let mut a_s = scratch.scales_ptr as *mut c_void;
-                let mut a_sum = scratch.sums_ptr as *mut c_void;
-                let b_w = w
-                    .device_ptr
-                    .ok_or_else(|| Error::Backend("linear_decode_into: w4a4 blob has no device ptr".into()))?;
-                let o_ptr = out
-                    .device_ptr
-                    .ok_or_else(|| Error::Backend("linear_decode_into: out has no device ptr".into()))?;
-                let mut b_i = b_w;
-                let mut optr = o_ptr;
-                let mut mm = m as i32;
-                let mut nn = n as i32;
-                let mut kk = k as i32;
-                crate::device::compute::kernel_infra::record_kernel_route("grim_dot8_w4a4_gemv");
-                self.launch_compute_kernel(
-                    "grim_dot8_w4a4_gemv_v5",
-                    HipDim3::new((n as u32).div_ceil(16), m as u32, 1),
-                    HipDim3::new(128, 1, 1),
-                    &mut [
-                        arg(&mut a_c),
-                        arg(&mut a_s),
-                        arg(&mut a_sum),
-                        arg(&mut b_i),
-                        arg(&mut optr),
-                        arg(&mut mm),
-                        arg(&mut nn),
-                        arg(&mut kk),
-                    ],
+                self.launch_w4a4_ostquant_gemv_blob(
+                    a_rocm,
+                    w,
+                    out,
+                    m,
+                    n,
+                    k,
+                    cfg.group_size,
                 )?;
+                Ok(Box::new(RocmHandle::new(Some(self.active_stream()))))
+            }
+            DTypeStorage::KQuant(KQuantScheme::Q2_0) => {
+                // Upstream GGUF Q2_0 (tag 42) x Q8_0 GEMV - the same kernel
+                // eager's quantized_matmul arm serves (device/quant/mod.rs).
+                // wave32 is required, not an optimisation: the kernel lives in
+                // dot_gemv.rs's RDNA arch guard and is never compiled on CDNA
+                // (wave64), where the launch would die at module lookup.
+                // ONE Q2_0 block (64 weights) pairs with TWO Q8_0 blocks, so
+                // K must be 64-aligned.
+                let wave32 = matches!(
+                    self.props.wavefront_size,
+                    crate::device::handles::WavefrontSize::W32
+                );
+                let a_rocm = a
+                    .as_any()
+                    .downcast_ref::<RocmStorage>()
+                    .ok_or_else(|| Error::Backend("linear_decode_into: a not RocmStorage".into()))?;
+                if !wave32 || k % 64 != 0 || Self::is_fp16_activation(a_rocm) {
+                    return Err(Error::Unimplemented(format!(
+                        "linear_decode_into: q2_0 requires wave32 + 64-aligned K + non-fp16 activation (wave32={wave32}, k={k})"
+                    )));
+                }
+                // Dedicated Q8_0 scratch, NEVER the shared Q8_1 `act_q81`
+                // (see `with_q80_scratch`): the Q2_0 kernel reads Q8_0 blocks.
+                self.with_q80_scratch(a_rocm, m, k, |act_q80| {
+                    self.launch_dot4_q2_0_q80_gemv(act_q80, w, out, m, n, k)
+                })?;
                 Ok(Box::new(RocmHandle::new(Some(self.active_stream()))))
             }
             DTypeStorage::Block(grim_tensor::dtype::BlockDtype::Pq2_0) => {
                 // Prism PQ2_0 (tag 142): quantize activation to q8_0 on device,
                 // then the dedicated wave32 GEMV. Mirrors the quantized_matmul
-                // Block(Pq2_0) arm; capture-safe because act_q81 is caller-owned.
+                // Block(Pq2_0) arm.
                 let wave32 = matches!(
                     self.props.wavefront_size,
                     crate::device::handles::WavefrontSize::W32
@@ -4745,15 +4815,14 @@ impl RocmDevice {
                     self.launch_dot4_pq2_0_f32act_gemv(a_rocm, w, out, m, n, k)?;
                     return Ok(Box::new(RocmHandle::new(Some(self.active_stream()))));
                 }
-                let need_q81 = m * (k / 32) * 34;
-                if act_q81.bytes < need_q81 {
-                    return Err(Error::Backend(format!(
-                        "linear_decode_into: act scratch {}B < {need_q81}B",
-                        act_q81.bytes
-                    )));
-                }
-                self.launch_quant_q8_0(a_rocm, act_q81, m * k)?;
-                self.launch_dot4_pq2_0_q80_gemv(act_q81, w, out, m, n, k)?;
+                // Dedicated Q8_0 scratch, NEVER the shared Q8_1 `act_q81`
+                // (see `with_q80_scratch`). The previous code wrote Q8_0
+                // bytes into act_q81 while `linear_decode_quant_kind`
+                // reported `(false, false)`, so a sibling that still saw
+                // `q81_ready = true` consumed Q8_0 bytes as Q8_1.
+                self.with_q80_scratch(a_rocm, m, k, |act_q80| {
+                    self.launch_dot4_pq2_0_q80_gemv(act_q80, w, out, m, n, k)
+                })?;
                 Ok(Box::new(RocmHandle::new(Some(self.active_stream()))))
             }
             _ => Err(Error::Unimplemented(format!(

@@ -2023,12 +2023,6 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("{name} not declared in the reference header"));
             let rest = &src[at..];
-            let n: usize = rest
-                .split(',')
-                .nth(2)
-                .and_then(|s| s.split(')').next())
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or_else(|| panic!("{name}: cannot read the declared size"));
             let body_start = rest.find(')').expect("closing paren") + 1;
             let body_end = rest[body_start..]
                 .find("GGML_TABLE_END()")
@@ -2039,6 +2033,15 @@ mod tests {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            // Some tables declare their size via a macro name (iq1s_grid uses
+            // NGRID_IQ1S); fall back to the parsed entry count, which the
+            // callers still compare against our table length.
+            let n: usize = rest
+                .split(',')
+                .nth(2)
+                .and_then(|s| s.split(')').next())
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(vals.len());
             (n, vals)
         };
 
@@ -2050,6 +2053,28 @@ mod tests {
             assert_eq!(
                 want, *got,
                 "iq2s_grid[{i}]: reference {want:#018x}, ours {got:#018x}"
+            );
+        }
+
+        // IQ1S_GRID lives in lib.rs (it serves the IQ1_S/IQ1_M decoders), but
+        // the IQ1_S quantizer's code grid is derived from it, so it is pinned
+        // here too.
+        let (n_iq1, grid_iq1) = grab("iq1s_grid");
+        assert_eq!(
+            n_iq1,
+            crate::IQ1S_GRID.len(),
+            "iq1s_grid length vs the header"
+        );
+        assert_eq!(
+            grid_iq1.len(),
+            crate::IQ1S_GRID.len(),
+            "iq1s_grid parsed entry count"
+        );
+        for (i, (want, got)) in grid_iq1.iter().zip(crate::IQ1S_GRID.iter()).enumerate() {
+            let want = u64::from_str_radix(want.trim_start_matches("0x"), 16).expect("hex");
+            assert_eq!(
+                want, *got,
+                "iq1s_grid[{i}]: reference {want:#018x}, ours {got:#018x}"
             );
         }
 
@@ -2241,77 +2266,143 @@ pub static KGRID_2BIT_1024: [u16; 1024] = [
     43656, 43690,
 ];
 
-// ========================= IQ2_S quantization-side tables =========================
+// ========================= IQ quantization-side tables =========================
 //
-// Transcribed from llama.cpp `iq2xs_init_impl` for `GGML_TYPE_IQ2_S`
-// (`old/repo/llama.cpp-master/ggml/src/ggml-quants.c`): the 16-bit-code -> grid
-// index map plus, for every code NOT on the grid, its `nwant` nearest grid
-// entries. The quantizer (`quantize_row_iq2_s_impl`) can only ever form codes
-// whose four-bit lanes are 0..=2, so the largest code it can ask for is
+// Transcribed from llama.cpp `iq2xs_init_impl`
+// (`old/repo/llama.cpp-master/ggml/src/ggml-quants.c`): the code -> grid-index
+// map plus, for every code NOT on the grid, its nearest grid entries at the
+// first `nwant` distinct distance levels. The same machinery serves every IQ
+// format: IQ2_S searches the 1024-entry 2-bit grid with `nwant = 1`, IQ1_S the
+// 2048-entry 1-bit grid with `nwant = 3` (llama.cpp :3110). The quantizers can
+// only ever form codes whose 2-bit lanes are 0..=2, so the largest code is
 // 0xAAAA = 43690 and the reference's `kmap_size = 43692` covers all of them.
 //
-/// All codes the IQ2_S quantizer can form have lanes in `0..=2`, so the largest
-/// is `0xAAAA`; the reference allocates exactly this plus two.
-const IQ2S_KMAP_SIZE: usize = 43692;
-/// `nwant` for IQ2_S: one distance level of nearest neighbours per off-grid
-/// code (the list itself holds every grid entry tied at that distance).
-#[allow(dead_code)] // reference constant, kept for parity with iq2xs_init_impl
-const IQ2S_NWANT: usize = 1;
+/// Largest code any IQ quantizer here can form: every 2-bit lane is at most
+/// 2, so `0xAAAA`; the reference allocates exactly this plus two.
+const IQ_KMAP_SIZE: usize = 43692;
 
-/// Code -> grid-index map and off-grid neighbour lists for IQ2_S quantization.
+/// Largest per-lane code the encoders can form. IQ2_S clamps its codes to
+/// `kMaxQ - 1` (= 2) and IQ1_S's `L` is 0..=2, so codes with a larger lane are
+/// never looked up and their neighbour lists are deliberately not built.
+const IQ_MAX_FORMED_LANE: i32 = 2;
+
+/// The lattice a quantizer search runs over: 8 values per row.
+pub enum GridRows {
+    /// 2-bit lanes packed into a u16 (e.g. `kgrid_2bit_1024`): lane `k` is
+    /// bits `2k..2k+2`.
+    Packed2Bit(&'static [u16]),
+    /// 8 x i8 rows packed into a u64 (e.g. `iq1s_grid`). The stored values are
+    /// `lane - 1` (-1, 0 or 1), so the code is the byte plus one.
+    PackedI8(&'static [u64]),
+}
+
+impl GridRows {
+    /// Number of lattice rows.
+    pub fn len(&self) -> usize {
+        match self {
+            GridRows::Packed2Bit(g) => g.len(),
+            GridRows::PackedI8(g) => g.len(),
+        }
+    }
+
+    #[inline]
+    fn lane(&self, entry: usize, k: usize) -> i32 {
+        match self {
+            GridRows::Packed2Bit(g) => ((g[entry] >> (2 * k)) & 0x3) as i32,
+            GridRows::PackedI8(g) => (((g[entry] >> (8 * k)) & 0xff) as u8 as i8 as i32) + 1,
+        }
+    }
+}
+
+/// Code -> grid-index map and off-grid neighbour lists for an IQ quantizer.
 ///
-/// `map[code] >= 0` is the grid index; `map[code] < 0` means `-(map[code]) - 1`
-/// is an offset into `neighbours`, whose first entry is the neighbour count.
-pub struct Iq2SQuantTables {
+/// `map[code] >= 0` is the grid index; `map[code] <= -2` means
+/// `-(map[code]) - 2` is an offset into `neighbours`, whose first entry is the
+/// neighbour count; `map[code] == -1` means the code is not reachable from the
+/// encoder and no list was built for it.
+pub struct IqQuantTables {
+    grid: GridRows,
     pub map: Vec<i32>,
     pub neighbours: Vec<u16>,
 }
 
-impl Iq2SQuantTables {
-    fn build() -> Self {
-        let mut map = vec![-1i32; IQ2S_KMAP_SIZE];
-        for (i, &entry) in KGRID_2BIT_1024.iter().enumerate() {
+impl IqQuantTables {
+    fn build(grid: GridRows, nwant: usize) -> Self {
+        let mut map = vec![-1i32; IQ_KMAP_SIZE];
+        for i in 0..grid.len() {
             // The reference packs the code from the pos-grid bytes
-            // (`q = (pos - 1) / 2`), which recovers exactly `entry`'s 2-bit lanes.
+            // (`q = (pos - 1) / 2`), which recovers the entry's lanes.
             let mut code = 0u32;
             for k in 0..8usize {
-                code |= (((entry >> (2 * k)) & 0x3) as u32) << (2 * k);
+                code |= (grid.lane(i, k) as u32) << (2 * k);
             }
             map[code as usize] = i as i32;
         }
 
         // Neighbour lists. The reference (iq2xs_init_impl) stores, for each
-        // off-grid code, EVERY grid entry tied at the minimum squared distance
-        // (its `n_per_i` loop only stops at a strictly larger d2), ties
-        // ordered by ascending grid index (its qsort tiebreaks on the index).
-        // `iq2_find_best_neighbour` then picks by weighted d2 among them.
-        let num_off_grid = map.iter().filter(|&&m| m < 0).count();
-        let mut neighbours: Vec<u16> = Vec::with_capacity(4 * num_off_grid);
-        for i in 0..IQ2S_KMAP_SIZE {
+        // off-grid code, EVERY grid entry tied at each of the first `nwant`
+        // distinct squared distances (its `n_per_i` loop only advances on a
+        // strictly larger d2), ties ordered by ascending grid index (its qsort
+        // tiebreaks on the index). The level scan below produces exactly that
+        // prefix of the sorted (d2, index) array without sorting per code.
+        // Lane differences are used directly instead of the reference's
+        // pos-grid (2*l + 1): both are a constant factor apart, so the
+        // ordering and the ties are identical.
+        let mut neighbours: Vec<u16> = Vec::new();
+        let mut dist2 = vec![0u32; grid.len()];
+        for i in 0..IQ_KMAP_SIZE {
             if map[i] >= 0 {
                 continue;
             }
-            let pos: [u32; 8] = std::array::from_fn(|k| (((i >> (2 * k)) & 0x3) as u32) * 2 + 1);
-            let mut dist2 = [(0u32, 0u32); 1024];
-            for (j, d2) in dist2.iter_mut().enumerate() {
-                let entry = KGRID_2BIT_1024[j];
-                let mut d = 0u32;
-                for k in 0..8usize {
-                    let pg = (((entry >> (2 * k)) & 0x3) as u32) * 2 + 1;
-                    let diff = pg as i32 - pos[k] as i32;
-                    d += (diff * diff) as u32;
-                }
-                *d2 = (d, j as u32);
+            let code_lanes: [i32; 8] = std::array::from_fn(|k| ((i >> (2 * k)) & 0x3) as i32);
+            if code_lanes.iter().any(|&l| l > IQ_MAX_FORMED_LANE) {
+                continue;
             }
-            dist2.sort_unstable(); // (d2, index) exactly like iq2_compare_func
-            let min_d2 = dist2[0].0;
+            for (j, d) in dist2.iter_mut().enumerate() {
+                let mut sum = 0u32;
+                for k in 0..8usize {
+                    let diff = grid.lane(j, k) - code_lanes[k];
+                    sum += (diff * diff) as u32;
+                }
+                *d = sum;
+            }
+            let mut level: Option<u32> = None;
+            let mut picked: Vec<u16> = Vec::new();
+            for _ in 0..nwant {
+                let next = match dist2
+                    .iter()
+                    .copied()
+                    .filter(|&d| level.is_none_or(|l| d > l))
+                    .min()
+                {
+                    Some(next) => next,
+                    None => break,
+                };
+                picked.extend(
+                    dist2
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &d)| d == next)
+                        .map(|(j, _)| j as u16),
+                );
+                level = Some(next);
+            }
             let offset = neighbours.len();
-            let count = dist2.iter().take_while(|&&(d2, _)| d2 == min_d2).count();
-            map[i] = -(offset as i32) - 1;
-            neighbours.push(count as u16);
-            neighbours.extend(dist2[..count].iter().map(|&(_, j)| j as u16));
+            map[i] = -(offset as i32) - 2;
+            neighbours.push(picked.len() as u16);
+            neighbours.extend(picked);
         }
-        Self { map, neighbours }
+        Self {
+            grid,
+            map,
+            neighbours,
+        }
+    }
+
+    /// Lane code (`l`) of grid entry `entry` at position `k`.
+    #[inline]
+    pub fn grid_lane(&self, entry: usize, k: usize) -> i32 {
+        self.grid.lane(entry, k)
     }
 
     /// `iq2_find_best_neighbour` over the stored tie list: weighted d2 with
@@ -2325,19 +2416,49 @@ impl Iq2SQuantTables {
         weight: &[f32],
         scale: f32,
     ) -> Option<usize> {
+        self.best_neighbour_by(code, xval, weight, scale, |l| (2 * l + 1) as f32)
+    }
+
+    /// `iq1_find_best_neighbour2`: same tie list, but each lane is compared as
+    /// `xg[lane]` (the 3-value lattice of the chosen shift), not `2*lane + 1`.
+    pub fn best_neighbour_iq1(
+        &self,
+        code: u16,
+        xval: &[f32],
+        weight: &[f32],
+        scale: f32,
+        xg: &[f32; 3],
+    ) -> Option<usize> {
+        self.best_neighbour_by(code, xval, weight, scale, |l| xg[l as usize])
+    }
+
+    fn best_neighbour_by(
+        &self,
+        code: u16,
+        xval: &[f32],
+        weight: &[f32],
+        scale: f32,
+        q_of: impl Fn(i32) -> f32,
+    ) -> Option<usize> {
         let m = *self.map.get(code as usize)?;
         debug_assert!(m < 0, "code {code} is on the grid; no neighbour needed");
-        let offset = (-(m) - 1) as usize;
+        if m >= 0 {
+            return None;
+        }
+        if m == -1 {
+            // Not reachable from the encoder, so no list was built.
+            return None;
+        }
+        let offset = (-(m) - 2) as usize;
         let count = self.neighbours[offset] as usize;
         debug_assert!(count > 0, "off-grid code {code} must have neighbours");
         let mut best_d2 = f32::INFINITY;
         let mut best = None;
         for j in 1..=count {
             let gi = self.neighbours[offset + j] as usize;
-            let entry = KGRID_2BIT_1024[gi];
             let mut d2 = 0.0f32;
             for i in 0..8usize {
-                let q = (2 * (((entry >> (2 * i)) & 0x3) as i32) + 1) as f32;
+                let q = q_of(self.grid.lane(gi, i));
                 let diff = scale * q - xval[i];
                 d2 += weight[i] * diff * diff;
             }
@@ -2350,10 +2471,17 @@ impl Iq2SQuantTables {
     }
 }
 
-/// The lazily built IQ2_S quantization tables (grid map + neighbours).
-pub fn iq2s_quant_tables() -> &'static Iq2SQuantTables {
-    static TABLES: std::sync::OnceLock<Iq2SQuantTables> = std::sync::OnceLock::new();
-    TABLES.get_or_init(Iq2SQuantTables::build)
+/// The lazily built IQ2_S quantization tables (2-bit grid, one tie level).
+pub fn iq2s_quant_tables() -> &'static IqQuantTables {
+    static TABLES: std::sync::OnceLock<IqQuantTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| IqQuantTables::build(GridRows::Packed2Bit(&KGRID_2BIT_1024), 1))
+}
+
+/// The lazily built IQ1_S quantization tables (the 2048-entry 1-bit grid,
+/// three tie levels -- llama.cpp's `nwant = 3` for IQ1_S).
+pub fn iq1s_quant_tables() -> &'static IqQuantTables {
+    static TABLES: std::sync::OnceLock<IqQuantTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| IqQuantTables::build(GridRows::PackedI8(&crate::IQ1S_GRID), 3))
 }
 
 #[cfg(test)]
@@ -2396,7 +2524,7 @@ mod quant_tables_tests {
     }
 
     /// The map is a bijection between the 1024 grid entries and their codes, and
-    /// every off-grid code finds exactly one neighbour that is itself on-grid.
+    /// every reachable off-grid code finds a neighbour that is itself on-grid.
     #[test]
     fn map_covers_grid_and_neighbours_resolve() {
         let t = iq2s_quant_tables();
@@ -2411,11 +2539,46 @@ mod quant_tables_tests {
         }
         assert!(seen.iter().all(|&s| s), "some grid index unreachable");
 
-        // Lane 0 = 3 can never be on the grid (all grid lanes are 0..=2) and
-        // stays inside the map: the quantizer can form codes only up to 0xAAAA.
+        // First code with every lane in 0..=2 that is not itself a grid point:
+        // exactly the kind of code the quantizer can form and must resolve.
+        let code = (0u32..=0xAAAA)
+            .find(|&c| (0..8).all(|k| ((c >> (2 * k)) & 3) <= 2) && t.map[c as usize] < 0)
+            .expect("an off-grid reachable code exists") as u16;
         let nb = t
-            .best_neighbour(3, &[1.0; 8], &[1.0; 8], 1.0)
-            .expect("neighbour for off-grid code 3");
+            .best_neighbour(code, &[1.0; 8], &[1.0; 8], 1.0)
+            .expect("neighbour for an off-grid reachable code");
         assert!(nb < 1024, "neighbour resolves to a grid index");
+
+        // A lane-3 code can never be formed by the encoder, so no list is
+        // built for it (see IQ_MAX_FORMED_LANE).
+        assert_eq!(t.map[3], -1, "unreachable code 3 stays unmapped");
+        assert!(t.best_neighbour(3, &[1.0; 8], &[1.0; 8], 1.0).is_none());
+    }
+
+    /// The IQ1_S tables cover the full 2048-entry grid, and the three-level
+    /// neighbour search resolves an off-grid code.
+    #[test]
+    fn iq1s_tables_cover_the_1bit_grid() {
+        let t = iq1s_quant_tables();
+        let on_grid = t.map.iter().filter(|&&m| m >= 0).count();
+        assert_eq!(on_grid, 2048, "all 2048 grid entries must be mapped");
+        let mut seen = vec![false; 2048];
+        for &m in t.map.iter() {
+            if m >= 0 {
+                assert!(!seen[m as usize], "code collision at grid index {m}");
+                seen[m as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "some grid index unreachable");
+
+        let code = (0u32..=0xAAAA)
+            .find(|&c| (0..8).all(|k| ((c >> (2 * k)) & 3) <= 2) && t.map[c as usize] < 0)
+            .expect("an off-grid reachable code exists") as u16;
+        let xg = [0.0f32, 0.5, 1.0];
+        let nb = t
+            .best_neighbour_iq1(code, &[0.5; 8], &[1.0; 8], 1.0, &xg)
+            .expect("neighbour for an off-grid reachable code");
+        assert!(nb < 2048, "neighbour resolves to a grid index");
+        assert!((0..8).all(|k| t.grid_lane(nb, k) <= 2));
     }
 }

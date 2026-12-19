@@ -948,6 +948,24 @@ impl QuantOps for RocmDevice {
                 }
             }
             DTypeStorage::KQuant(KQuantScheme::Q2K) => {
+                // T4: Q2_K prefill through the MMQ engine. The engine is
+                // stamped for Q2_K and its TU emits the WMMA kernels, but
+                // only the IQ arms ever called try_mmq_prefill; Q2_K is the
+                // slowest K-quant, so it gets the same route. The gate
+                // (GRIM_IQ_MMQ_PREFILL, m >= 64, k % 256 == 0, gfx12, shape
+                // preference) lives in try_mmq_prefill, not here.
+                if try_mmq_prefill(
+                    self,
+                    a_storage,
+                    b_storage,
+                    &out_storage,
+                    m,
+                    n,
+                    k,
+                    crate::kernels::mmq_rdna::MmqFormat::Q2K,
+                )? {
+                    return Ok((Box::new(out_storage), Box::new(ReadyHandle)));
+                }
                 let is_rdna34 = self.is_rdna34;
                 // RDNA2 has V_DOT4_I32_I8 (signed x signed) — same builtin flags
                 // as RDNA3/4 sudot4 usage; B operands are all < 128 so the
