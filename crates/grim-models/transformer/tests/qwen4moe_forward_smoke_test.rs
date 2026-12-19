@@ -346,6 +346,7 @@ fn qwen4moe_mtp_head_loads_and_fuses() {
             &mut qsa_keys,
             &mut kv_k,
             &mut kv_v,
+            None,
         )
         .expect("draft step");
     assert_eq!(sample.shape().dims(), &[3, cfg.hidden_size]);
