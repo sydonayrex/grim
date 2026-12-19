@@ -13,8 +13,16 @@ use crate::device::jit_cache::compile_and_load_kernel;
 use crate::kernels::registry::KernelId;
 use crate::memory::storage::CudaStorage;
 
+/// Threads per block for the fused MoE dispatch kernel (one block per pair,
+/// eight warps feeding the shared-memory reductions).
+const MOE_DISPATCH_BLOCK_THREADS: u32 = 256;
+
+/// Largest `inter` the fused dispatch kernel can stage: the SwiGLU activations
+/// live in dynamic shared memory (`inter * 4` bytes).
+const MOE_MAX_STAGED_INTER: u32 = 4096;
+
 impl CudaDevice {
-    /// Fused grouped MoE dispatch (WI-M5). Mirrors `grim_moe_fused_dispatch` on ROCm and `moe_fused_dispatch` on Vulkan: one CUDA thread block per routed (token,
+    /// Fused grouped MoE dispatch (WI-M5). Mirrors `grim_moe_fused_dispatch` on ROCm and `moe_fused_dispatch` on Vulkan: one 256-thread CUDA block per routed (token,
     /// expert) pair, computing the full SwiGLU expert contribution and atomicAdding the `routed_scaling_factor * weight`-scaled result into the shared token output.
     pub fn moe_fused_dispatch(
         &self,
@@ -74,6 +82,12 @@ impl CudaDevice {
         Self::ensure_f32_input("moe_fused_dispatch gate_w", gw_s)?;
         Self::ensure_f32_input("moe_fused_dispatch up_w", uw_s)?;
         Self::ensure_f32_input("moe_fused_dispatch down_w", dw_s)?;
+        if inter > MOE_MAX_STAGED_INTER {
+            return Err(Error::Backend(format!(
+                "moe_fused_dispatch: inter {inter} exceeds the {MOE_MAX_STAGED_INTER}-element \
+                 shared-memory staging limit of the fused kernel"
+            )));
+        }
 
         // Output is zero-initialized; the kernel atomicAdds contributions.
         // cudaMalloc does not zero memory, so clear it explicitly before launch.
@@ -132,17 +146,20 @@ impl CudaDevice {
                     KernelId::MOE_FUSED_DISPATCH.name()
                 )));
             }
-            // grid_x = number of routed pairs (one block per pair).
+            // grid_x = number of routed pairs (one 256-thread block per pair).
+            // The block stages the `inter` SwiGLU activations in dynamic
+            // shared memory for the down projection.
             let num_pairs = tok_s.shape.elem_count() as u32;
+            let shared_bytes = inter * std::mem::size_of::<f32>() as u32;
             let launch_res = cuLaunchKernel(
                 func,
                 num_pairs,
                 1,
                 1,
+                MOE_DISPATCH_BLOCK_THREADS,
                 1,
                 1,
-                1,
-                0,
+                shared_bytes,
                 self.stream(),
                 args.as_mut_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
