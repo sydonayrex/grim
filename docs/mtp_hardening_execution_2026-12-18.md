@@ -429,3 +429,8 @@ numbers:
 - Therefore the padded-replay path is a concrete defect: the captured graph appends the full captured
   batch of KV/state rows while the scalars/host bookkeeping assume the real rows. The anchor row of the
   main verify (rel=1.061e-1) is the separate interior-row issue.
+
+Anchor at 256 MB scratch (placement 0, ctx 128, pad replay): UNCHANGED - `w1 row 0 (anchor)
+rel=1.061e-1 max_abs=4.1497`. The anchor gap is not a scratch-sizing artifact; it is the interior
+multi-row kernel invariance. By contrast the equal-width LAST row is 3.7e-3, so the defect is
+specific to non-final rows.
