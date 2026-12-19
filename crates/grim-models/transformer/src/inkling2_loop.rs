@@ -5571,6 +5571,14 @@ impl Inkling2Loop {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        // Pass-boundary probe: n_blocks and the block-state content at every
+        // application, so a graph window's passes can be compared with eager.
+        if std::env::var_os("GRIM_PASS_PROBE").is_some() {
+            let blk = crate::qwen35::probe_state_hash(block_states_dev)
+                .map(|v| format!("{v:016x}"))
+                .unwrap_or_else(|| "none".into());
+            eprintln!("[pass-probe] layer={layer_idx} seq={seq} nb={n_blocks} blk={blk}");
+        }
         // Logical ring probe: the graph uses these SAME slot tensors during
         // capture, so hashing them lets a graph window and an eager session be
         // compared at the same cursor without a layout mapping.
