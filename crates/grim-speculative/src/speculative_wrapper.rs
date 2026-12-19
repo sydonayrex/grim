@@ -1454,7 +1454,33 @@ impl SpeculativeCausalLm {
         // successful stochastic verify installs exact emitted token ids.
         session.set_emitted_token_ids(Vec::new());
         let result = match self.strategy {
-            Strategy::Plain => self.target.forward(session, input_ids, positions, adapters),
+            Strategy::Plain => {
+                let out = self.target.forward(session, input_ids, positions, adapters)?;
+                // Ground-truth state fingerprint for the KDA/conv bisect: the
+                // plain arm owns the eager caches, so its hashes decide which
+                // speculative arm is off by one.
+                if std::env::var_os("GRIM_STATE_PROBE").is_some() {
+                    if let Some(c0) = session
+                        .model_state()
+                        .and_then(|s| s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>())
+                        .and_then(|c| c.first())
+                    {
+                        let conv = c0
+                            .conv_state_dev
+                            .as_deref()
+                            .and_then(grim_models_transformer::qwen35::probe_state_hash);
+                        let kda = c0
+                            .ssm_state_dev
+                            .as_deref()
+                            .and_then(grim_models_transformer::qwen35::probe_state_hash);
+                        eprintln!(
+                            "[state-probe] plain cursor={} conv={conv:016x?} kda={kda:016x?}",
+                            session.current_pos()
+                        );
+                    }
+                }
+                Ok(out)
+            }
             Strategy::NativeMtp => Ok({
                 // A fresh session never inherits state the wrapper keeps OUTSIDE
                 // it: the pending draft, the chained flag and the nextn draft
@@ -3810,10 +3836,13 @@ impl SpeculativeCausalLm {
             let hist = verify_row_history(session.generated_history(), base_tok, drafts, i);
             let pick = penalized_argmax_row(row, rp, &hist) as u32;
             if std::env::var_os("GRIM_M1_DEBUG").is_some() {
-                let tail: Vec<u32> = hist.iter().rev().take(8).copied().rev().collect();
                 let raw = penalized_argmax_row(row, 1.0, &hist) as u32;
+                let (v11, v1089) = (
+                    row.get(11).copied().unwrap_or(f32::NAN),
+                    row.get(1089).copied().unwrap_or(f32::NAN),
+                );
                 eprintln!(
-                    "[a8] i={i} gen_len={} hist_len={} hist_tail={tail:?} raw={raw} pick={pick}",
+                    "[a8] i={i} gen_len={} hist_len={} hist={hist:?} raw={raw} pick={pick} v11={v11:.6} v1089={v1089:.6}",
                     session.generated_history().len(),
                     hist.len(),
                 );

@@ -169,6 +169,12 @@ shows numeric near-tie variance on the same prompt.
   HARD, and **M=1 verify 9/10 HARD** - all at the same prompt/position (pos 41, margin 0.87), independent
   of graph, plane and depth. Since the M=1 verify path is exact without rp, the residual rp bug is in the
   penalty emission logic, not in graph state or the M-row kernel. A8 is necessary but not sufficient.
+- RESOLVED 2026-12-19: the rp arm's divergence was the SOAK's own penalty function
+  (`parity_soak.rs:107`), which penalized once per OCCURRENCE while the production sampler
+  (`grim_tensor::apply_repeat_penalty`) penalizes each unique token once. With token 11 repeated 3x the
+  reference was divided by 1.1^3 instead of 1.1, so it never was a plain grim decode. After delegating
+  to the production rule: reference and MTP arm are both **runs=10 divergences=0**. A8 and the wrapper's
+  rp logic are correct.
 - Row-level debug (`GRIM_M1_DEBUG=1 SOAK_DEBUG=1`, M=1 verify arm) shows the wrapper's per-row pick
   always equals the soak's pushed token (`[a8] pick` == `[soak] push`), and the wrapper's history is
   `generated + base` (one longer than the soak's, deduplicated by `apply_repeat_penalty`). So the rp arm
