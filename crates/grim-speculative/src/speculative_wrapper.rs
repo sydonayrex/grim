@@ -2208,9 +2208,13 @@ impl SpeculativeCausalLm {
             }
         }
         // GRIM_MTP_DRAFT_CHAIN: device-side draft pending → chained verify.
+        // The chained draft is designed for greedy depth-1 M=2 only (the M=2
+        // graph's slot 1). At depth 2 the chain and serial arms produce
+        // DIFFERENT token streams (measured 2026-12-19: 100-token A/B hashes
+        // differ at depth 2, are IDENTICAL at depth 1), so gate it exactly.
         let chain_pending = draft_chain_enabled()
             && self.chained_active.load(std::sync::atomic::Ordering::Acquire)
-            && depth >= 1
+            && depth == 1
             && mtp_1pass;
         if chain_pending {
             self.chained_active.store(false, std::sync::atomic::Ordering::Release);
@@ -3915,7 +3919,7 @@ impl SpeculativeCausalLm {
         }
         let t_d0 = std::time::Instant::now();
         let mut chained = false;
-        if draft_chain_enabled() && session.sampling_greedy() && !Self::m1_verify_enabled() {
+        if draft_chain_enabled() && depth == 1 && session.sampling_greedy() && !Self::m1_verify_enabled() {
             let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
             chained = mtp
                 .enqueue_chained_draft(
