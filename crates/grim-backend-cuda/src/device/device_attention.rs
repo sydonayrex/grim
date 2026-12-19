@@ -438,6 +438,22 @@ impl AttentionOps for CudaDevice {
                 "qkv_attention_paged: inputs lack a valid device pointer".into(),
             ));
         }
+        Self::ensure_f32_input("qkv_attention_paged q", q_s)?;
+        Self::ensure_f32_input("qkv_attention_paged k_pages", k_s)?;
+        Self::ensure_f32_input("qkv_attention_paged v_pages", v_s)?;
+        if page_size == 0 || max_blocks == 0 {
+            return Err(Error::Shape(
+                "qkv_attention_paged: page_size and max_blocks must be non-zero".into(),
+            ));
+        }
+        // The kernel walks `block_tables[.., j / page_size]` for j < kv_seq_len;
+        // a longer sequence would read past the table.
+        if kv_seq_len > max_blocks.saturating_mul(page_size) {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged: kv_seq_len {kv_seq_len} exceeds the block table capacity {}",
+                max_blocks.saturating_mul(page_size)
+            )));
+        }
 
         let out_dims = out_shape.dims();
         let (batch, num_heads, head_dim) = if out_dims.len() == 3 {
@@ -449,6 +465,16 @@ impl AttentionOps for CudaDevice {
                 "qkv_attention_paged: unsupported out_shape {out_dims:?}"
             )));
         };
+        if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged: num_heads ({num_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(Error::Shape(format!(
+                "qkv_attention_paged: head_dim {head_dim} not in 1..=256"
+            )));
+        }
 
         let window_lo_i: i32 = match window {
             None => 0,
@@ -1270,15 +1296,33 @@ impl AttentionOps for CudaDevice {
             &mut inter_i as *mut i32 as *mut c_void,
         ];
 
-        let handle = self.launch_rank1_kernel(KernelId::REROPE, &mut args, b * s * half)?;
+        let handle = match self.launch_rank1_kernel(KernelId::REROPE, &mut args, b * s * half) {
+            Ok(handle) => handle,
+            Err(e) => {
+                // The position tables were staged for this launch; release
+                // them on the failure path too.
+                unsafe {
+                    cudaFree(old_dev_ptr);
+                    cudaFree(new_dev_ptr);
+                }
+                return Err(e);
+            }
+        };
 
         // The position tables are kernel inputs: wait for this stream, then
         // release them (stream-scoped, so it stays legal while another stream
-        // is being captured).
-        unsafe {
-            let _ = cudaStreamSynchronize(self.stream());
+        // is being captured). A failed wait must not be reported as success:
+        // the kernel might still be reading the tables.
+        let sync_res = unsafe {
+            let res = cudaStreamSynchronize(self.stream());
             cudaFree(old_dev_ptr);
             cudaFree(new_dev_ptr);
+            res
+        };
+        if sync_res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "rerope: cudaStreamSynchronize failed: {sync_res}"
+            )));
         }
 
         Ok((Box::new(out_storage), handle))
