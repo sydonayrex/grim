@@ -604,3 +604,13 @@ layer 5) as the first non-exact residual (max 45). So the tapped stage set does 
 differs - the residual add / final layer write is the uncovered gap.
 
 REFRAMING: at app 17 the seq=1 and seq=4 graphs agree (all stages 0, block-state hash identical to eager), while the app residual departs from eager by 45. So the pass-2 departure is GRAPH-vs-EAGER, not batch-width - a capture / pass-boundary issue. The remaining question is which graph-only state differs from the eager path at the first repetition of the loop.
+
+DUMP-SOURCED pass/layer structure (authoritative): pass 0 = layers 0-5, passes 1-3 = layers 6-17, pass 4 =
+layers 18-23. So app 17 is the LAST app of pass 1 (not pass 2's first) - my earlier inference from hid
+matching was off.
+
+At the first divergent app (layer 17, pass 1), graph vs eager per op: attnconv 0, mlpout 0, attnraw 0,
+mlpin 0 - ALL comparable stages exact. Only qent vs _poolq differs (15.27) and that pairing is not
+apples-to-apples (different tap points; a 15-magnitude query difference could not leave attention output
+bitwise equal). No comparable stage explains the app-level residual difference; remaining suspects are
+the residual add and the app-level mapping itself.
