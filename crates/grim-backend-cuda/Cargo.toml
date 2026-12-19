@@ -33,3 +33,7 @@ nccl = ["dep:libloading"]
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "kernel_throughput"
+harness = false

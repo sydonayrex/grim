@@ -216,6 +216,17 @@ impl Inkling2LoopConfig {
                 .unwrap_or(cfg.loop_gate_rank);
         }
 
+        // Diagnostic override: both the graph and the eager path load the same
+        // config, so running one loop pass separates an intrinsic one-pass
+        // error from state carried by the pass repetition.
+        if let Ok(v) = std::env::var("GRIM_INKLING2_LOOP_PASSES") {
+            if let Ok(n) = v.parse::<usize>() {
+                if n >= 1 {
+                    cfg.loop_num_passes = n;
+                }
+            }
+        }
+
         // layer_types: "hybrid" = full attention, "hybrid_sliding" = sliding.
         if let Some(types) = text.get("layer_types").and_then(|v| v.as_array()) {
             cfg.layer_is_full = types.iter().map(|t| t.as_str() == Some("hybrid")).collect();
@@ -1915,13 +1926,25 @@ impl Inkling2GpuKvArena {
         scaling_ptr: u64,
     ) -> bool {
         if self.ordinal != src_ordinal || !self.is_f32 || scaling_ptr == 0 {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[gpu-kv-append] reject pre: ord={} src={} f32={} sptr={:#x} len={} seq={} cap={}",
+                    self.ordinal, src_ordinal, self.is_f32, scaling_ptr, self.len, seq, self.cap
+                );
+            }
             return false;
         }
         if self.len + seq > self.cap {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[gpu-kv-append] reject cap: len={} seq={} cap={}",
+                    self.len, seq, self.cap
+                );
+            }
             return false;
         }
         let stride = self.nkv * self.hd;
-        let ok = grim_backend_rocm::kernels::qkv_attention::launch_kv_append_f32_devidx(
+        let ok_res = grim_backend_rocm::kernels::qkv_attention::launch_kv_append_f32_devidx(
             &grim_backend_rocm::RocmDevice::shared(self.ordinal),
             k_dev,
             v_dev,
@@ -1931,8 +1954,13 @@ impl Inkling2GpuKvArena {
             self.cap,
             stride,
             seq,
-        )
-        .is_ok();
+        );
+        if let Err(ref e) = ok_res {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!("[gpu-kv-append] launch err: {e}");
+            }
+        }
+        let ok = ok_res.is_ok();
         if ok {
             self.len += seq;
         }
@@ -4601,6 +4629,62 @@ impl Inkling2Loop {
         slot: &mut Inkling2LoopSlotState,
     ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
         use grim_tensor::CoreTensorOps;
+        // Per-row exact attention for the verify window: each row runs the WHOLE
+        // M=1 attention path (same kernel selection, same reductions) so a row
+        // is bitwise equal to standalone decode by construction. The M-row
+        // kernels order their reductions differently (measured anchor 8.4e-2).
+        // GRIM_INKLING2_ATTN_ROW_EXACT=0 restores the batched path.
+        if (2..=8).contains(&seq)
+            && !matches!(std::env::var("GRIM_INKLING2_ATTN_ROW_EXACT").as_deref(), Ok("0" | "false" | "off"))
+        {
+            use grim_tensor::backend::ElementwiseOps as _;
+            use grim_tensor::MemoryOps;
+            let qw = *q_in_dev.shape().dims().last().unwrap_or(&0);
+            let kw = *k_in_dev.shape().dims().last().unwrap_or(&0);
+            let vw = *v_in_dev.shape().dims().last().unwrap_or(&0);
+            let out = rocm0.zeros(&Shape::new(vec![seq, layer.hidden]), grim_tensor::DType::F32)?;
+            for r in 0..seq {
+                let row_t = |s: &Tensor, w: usize| -> grim_tensor::error::Result<Tensor> {
+                    let (row, _h) = rocm0.narrow_rows(
+                        s.storage().as_ref(),
+                        r,
+                        1,
+                        w,
+                        &Shape::new(vec![1, w]),
+                    )?;
+                    Ok(Tensor::new(
+                        std::sync::Arc::from(row),
+                        Shape::new(vec![1, w]),
+                        grim_tensor::DType::F32,
+                        grim_tensor::QuantProvenance::default(),
+                        Device::Rocm(base_ord),
+                    ))
+                };
+                let q_t = row_t(q_in_dev, qw)?;
+                let k_t = row_t(k_in_dev, kw)?;
+                let v_t = row_t(v_in_dev, vw)?;
+                let y = self.attention_gpu(
+                    rocm0,
+                    base_ord,
+                    layer,
+                    layer_idx,
+                    &q_t,
+                    &k_t,
+                    &v_t,
+                    1,
+                    &positions[r..r + 1],
+                    slot,
+                )?;
+                rocm0.copy_bytes_into(
+                    out.as_ref(),
+                    r * layer.hidden * 4,
+                    y.as_ref(),
+                    0,
+                    layer.hidden * 4,
+                )?;
+            }
+            return Ok(out);
+        }
         let (nq, nkv, hd) = (layer.nq, layer.nkv, layer.hd);
         let kv_dim = nkv * hd;
         let hist = layer.k.saturating_sub(1).max(1);
@@ -5007,6 +5091,15 @@ impl Inkling2Loop {
             std::env::var("GRIM_MOE_BATCH_ROW_EXACT").as_deref(),
             Ok("1" | "true" | "on")
         );
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            let bank = self.expert_gpu_banks.get(layer_idx);
+            eprintln!(
+                "[moe-path] layer={layer_idx} seq={seq} banked={} nvfp4={} iq4nl={} row_exact={row_exact}",
+                bank.is_some(),
+                bank.map(|b| b.nvfp4_gpu0.is_some() || b.nvfp4_gpu1.is_some()).unwrap_or(false),
+                bank.map(|b| b.iq4nl_gpu0.is_some() || b.iq4nl_gpu1.is_some()).unwrap_or(false),
+            );
+        }
         if row_exact && seq > 1 {
             use grim_tensor::MemoryOps;
             let row_bytes = hidden * std::mem::size_of::<f32>();
@@ -5027,7 +5120,29 @@ impl Inkling2Loop {
 
         // Router logits [seq, E] -> GPU sigmoid top-k router (zero CPU sort)
         let rw_t = self.layers[layer_idx].router_w_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("router_w_t_dev".into()))?;
-        let r_logits_dev = rocm_linear_f32(rocm0, x_dev, rw_t, seq, n_exp)?;
+        // The m=seq router GEMM sums in a different order than m=1 and ulp-changes
+        // row 0's router logits, hence its top-k weights and the MoE output. The
+        // expert reduction itself is already per-token and deterministic, so the
+        // router projection is served per row for the verify window.
+        let r_logits_dev = if (2..=8).contains(&seq) {
+            use grim_tensor::backend::ElementwiseOps as _;
+            use grim_tensor::MemoryOps;
+            let out = rocm0.zeros(&Shape::new(vec![seq, n_exp]), grim_tensor::DType::F32)?;
+            for s in 0..seq {
+                let (row, _h) = rocm0.narrow_rows(
+                    x_dev,
+                    s,
+                    1,
+                    hidden,
+                    &Shape::new(vec![1, hidden]),
+                )?;
+                let r = rocm_linear_f32(rocm0, row.as_ref(), rw_t, 1, n_exp)?;
+                rocm0.copy_bytes_into(out.as_ref(), s * n_exp * 4, r.as_ref(), 0, n_exp * 4)?;
+            }
+            out
+        } else {
+            rocm_linear_f32(rocm0, x_dev, rw_t, seq, n_exp)?
+        };
 
         // TML's original model uses mlp.gate.bias as the router score-correction
         // bias. Default ON for selection; GRIM_INKLING2_ROUTER_BIAS=0 opts out.
@@ -5463,6 +5578,65 @@ impl Inkling2Loop {
                 .as_ref()
                 .and_then(|b| b.get(rocm0.ordinal()).and_then(|x| x.as_ref()).cloned())
         });
+        let dbg_layer: usize = std::env::var("GRIM_INKLING2_DBG_LAYER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let dbg_pass: Option<usize> = std::env::var("GRIM_DBG_PASS")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        // Pass-boundary probe: n_blocks and the block-state content at every
+        // application, so a graph window's passes can be compared with eager.
+        // Folds ROW 0 of every live block 0..nb-1: block 0's row is fixed after
+        // its first append, and stale rows beyond nb are not read at all.
+        if std::env::var_os("GRIM_PASS_PROBE").is_some() {
+            let blk = (|| {
+                use grim_tensor::MemoryOps;
+                let row = rocm0.zeros(&Shape::new(vec![hdim]), grim_tensor::DType::F32).ok()?;
+                let mut acc: u64 = 0xcbf29ce484222325;
+                for bi in 0..n_blocks {
+                    rocm0
+                        .copy_bytes_into(
+                            row.as_ref(),
+                            0,
+                            block_states_dev,
+                            bi * seq * hdim * 4,
+                            hdim * 4,
+                        )
+                        .ok()?;
+                    let h = crate::qwen35::probe_state_hash(row.as_ref())?;
+                    acc = (acc ^ h).wrapping_mul(0x100000001b3);
+                }
+                Some(format!("{acc:016x}"))
+            })()
+            .unwrap_or_else(|| "none".into());
+            eprintln!("[pass-probe] layer={layer_idx} seq={seq} nb={n_blocks} blkall={blk}");
+        }
+        // Logical ring probe: the graph uses these SAME slot tensors during
+        // capture, so hashing them lets a graph window and an eager session be
+        // compared at the same cursor without a layout mapping.
+        if std::env::var_os("GRIM_STATE_PROBE").is_some() && layer_idx == dbg_layer {
+            let hh = |o: &Option<Box<dyn grim_tensor::BackendStorage>>| {
+                o.as_deref()
+                    .and_then(crate::qwen35::probe_state_hash)
+                    .map(|v| format!("{v:016x}"))
+                    .unwrap_or_else(|| "none".into())
+            };
+            eprintln!(
+                "[ring-probe] layer={layer_idx} seq={seq} k={} v={} attn={} mlp={} lens=({},{},{},{}) kv_k={} kv_v={} kv_len={}",
+                hh(&slot.k_sconv_dev),
+                hh(&slot.v_sconv_dev),
+                hh(&slot.attn_sconv_dev),
+                hh(&slot.mlp_sconv_dev),
+                slot.k_sconv_len,
+                slot.v_sconv_len,
+                slot.attn_sconv_len,
+                slot.mlp_sconv_len,
+                slot.gpu_kv.as_ref().and_then(|a| crate::qwen35::probe_state_hash(a.k_buf.as_ref())).map(|v| format!("{v:016x}")).unwrap_or_else(|| "none".into()),
+                slot.gpu_kv.as_ref().and_then(|a| crate::qwen35::probe_state_hash(a.v_buf.as_ref())).map(|v| format!("{v:016x}")).unwrap_or_else(|| "none".into()),
+                slot.gpu_kv.as_ref().map(|a| a.len).unwrap_or(0),
+            );
+        }
 
         // 1. Attention input pooling on GPU 0
         let (q_raw, k_raw, v_raw): (
@@ -5567,10 +5741,18 @@ impl Inkling2Loop {
             None => q_t.clone(),
         };
 
+        // Sub-tap 4: the q row ENTERING layer-0 attention (post-norm/RoPE).
+        // Splits the residual between the q-side transforms and the conv/KV path.
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
+            if let Some(bank) = dbg_bank.as_ref() {
+                let sub_off = self.total_slots() * row_bytes + 4 * row_bytes;
+                let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, q_t.storage().as_ref(), 0, row_bytes);
+            }
+        }
         // 3. Attention + attn_sconv on GPU 0
         let h_attn = self.attention_gpu(&rocm0, base_ord, layer, layer_idx, &q_t, &k_t, &v_t, seq, positions, slot)?;
         // Sub-tap 2: raw attention output of layer 0 (before short-conv).
-        if layer_idx == 0 {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes + 2 * row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, h_attn.as_ref(), 0, row_bytes);
@@ -5604,7 +5786,7 @@ impl Inkling2Loop {
             }
         }
         // Sub-tap 0: attention + short-conv output of layer 0.
-        if layer_idx == 0 {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, h_conv.as_ref(), 0, row_bytes);
@@ -5620,6 +5802,27 @@ impl Inkling2Loop {
         let is_boundary = layer_idx % cfg.n_layers_per_attn_res_block == 0;
         let new_n_blocks = if is_boundary {
             rocm0.copy_bytes_into(block_states_dev, n_blocks * row_bytes, hidden_dev, 0, row_bytes)?;
+            // Capturable boundary tap: pure D2D copy of the written block's row 0
+            // into a spare bank slot (no allocation inside the bracket).
+            if let Some(bank) = dbg_bank.as_ref() {
+                let want: usize = std::env::var("GRIM_BOUNDARY_TAP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(12);
+                if layer_idx == want {
+                    // PASS-SCOPED: slot 5+pass keeps every loop pass (a single
+                    // slot only ever held the last pass's write).
+                    let sub_off = self.total_slots() * row_bytes
+                        + (5 + dump_pass().min(4)) * row_bytes;
+                    let _ = rocm0.copy_bytes_into(
+                        bank.as_ref(),
+                        sub_off,
+                        block_states_dev,
+                        n_blocks * seq * hdim * 4,
+                        hdim * 4,
+                    );
+                }
+            }
             n_blocks + 1
         } else {
             rocm0.inkling2_add_inplace(h_conv.as_ref(), hidden_dev, seq * hdim)?;
@@ -5638,6 +5841,18 @@ impl Inkling2Loop {
             if new_n_blocks > 0 { Some(block_states_dev) } else { None },
             h_conv.as_ref(), mq, new_n_blocks, 1, seq, hdim, eps,
         )?;
+        // Pre-gate tap (bank slot 10 + eager file `mlppool`): separates the
+        // pooling result from the message gate.
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
+            if let Some(bank) = dbg_bank.as_ref() {
+                let sub_off = self.total_slots() * row_bytes + 10 * row_bytes;
+                let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_in.as_ref(), 0, row_bytes);
+            }
+        }
+        #[cfg_attr(not(test), allow(unused))]
+        if let Some(dir) = sub_dump_dir(&rocm0) {
+            dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlppool", dump_pass()), positions);
+        }
         if let Some(msgs) = messages_dev {
             let gates = layer.gates.as_ref().unwrap();
             mlp_in = gates[3].apply_gpu(&rocm0, mlp_in.as_ref(), msgs[3].as_ref(), eps, seq, hdim)?;
@@ -5646,7 +5861,7 @@ impl Inkling2Loop {
             }
         }
         // Sub-tap 3: layer-0 pooled MLP input (compare with l0_mlpin).
-        if layer_idx == 0 {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes + 3 * row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_in.as_ref(), 0, row_bytes);
@@ -5662,7 +5877,7 @@ impl Inkling2Loop {
         // 6. MoE + mlp_sconv + residual add on GPU 0
         let mlp_raw = self.moe_gpu(&rocm0, layer_idx, mlp_normed.as_ref(), seq)?;
         // Sub-tap 1: MoE output of layer 0.
-        if layer_idx == 0 {
+        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {
                 let sub_off = self.total_slots() * row_bytes + row_bytes;
                 let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_raw.as_ref(), 0, row_bytes);
@@ -6006,13 +6221,18 @@ impl Inkling2Loop {
                 )?;
             }
             let prev_hidden_dev = x_dev;
-            // Restore pre-loop state on GPU 0 (D2D)
+            // Restore pre-loop state on GPU 0 (D2D). Diagnostic: with
+            // GRIM_INKLING2_NO_PASS_RESTORE the pass continues from the
+            // previous pass's end state instead.
+            let no_restore =
+                std::env::var_os("GRIM_INKLING2_NO_PASS_RESTORE").is_some();
+            let restore_src = if no_restore { &prev_hidden_dev } else { &pre_hidden_dev };
             let mut cur_dev = rocm_cur.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
-            rocm_cur.copy_bytes_into(cur_dev.as_ref(), 0, pre_hidden_dev.as_ref(), 0, row_bytes)?;
-            if n_pre_blocks > 0 {
+            rocm_cur.copy_bytes_into(cur_dev.as_ref(), 0, restore_src.as_ref(), 0, row_bytes)?;
+            if !no_restore && n_pre_blocks > 0 {
                 rocm_cur.copy_bytes_into(block_states_dev.as_ref(), 0, pre_blocks_dev.as_ref(), 0, n_pre_blocks * row_bytes)?;
             }
-            let mut cur_nb = n_pre_blocks;
+            let mut cur_nb = if no_restore { n_blocks } else { n_pre_blocks };
             for (j, li) in (loop_start..loop_end).enumerate() {
                 let use1 = self.capture_placement && cur_ord == 1;
                 let mq = if use1 {
@@ -6535,11 +6755,7 @@ impl Inkling2Loop {
             scalars_devs,
             state_snapshot: None,
             pending_restore: false,
-            mtp_taps_dev: (0..self
-                .mtp_head
-                .as_ref()
-                .map(|m| m.cfg.target_layer_ids.len())
-                .unwrap_or(0))
+            mtp_taps_dev: (0..self.mtp_tap_layers().len())
                 .map(|_| None)
                 .collect(),
             ring_snap_dev: Vec::new(),
@@ -6557,7 +6773,7 @@ impl Inkling2Loop {
                             // seq*hidden, so the old [total+4, hidden] sizing
                             // overflowed past app ~6 at seq=8.
                             &Shape::new(
-                                vec![(total + 4) * INKLING2_DBG_SEQ_CAP, self.cfg.hidden_size],
+                                vec![(total + 12) * INKLING2_DBG_SEQ_CAP, self.cfg.hidden_size],
                             ),
                             grim_tensor::DType::F32,
                             &grim_backend_rocm::RocmDevice::shared(d).allocator_handle(),
@@ -6897,11 +7113,7 @@ impl Inkling2Loop {
         // copies are D2D (capture-legal); the D2H happens per replay outside
         // the bracket. Rebind via std::mem::take to appease the borrow while
         // `gs` is mutably borrowed by the walk.
-        let mtp_tap_targets: Vec<usize> = self
-            .mtp_head
-            .as_ref()
-            .map(|m| m.cfg.target_layer_ids.clone())
-            .unwrap_or_default();
+        let mtp_tap_targets: Vec<usize> = self.mtp_tap_layers();
         let mut mtp_taps_dev = std::mem::take(&mut gs.mtp_taps_dev);
         let mut ring_snap_dev: Vec<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>> =
             std::mem::take(&mut gs.ring_snap_dev);
@@ -7088,12 +7300,15 @@ impl Inkling2Loop {
                     )?;
                 }
                 let prev_hidden = x_dev;
+                let no_restore =
+                    std::env::var_os("GRIM_INKLING2_NO_PASS_RESTORE").is_some();
+                let restore_src = if no_restore { &prev_hidden } else { &pre_hidden };
                 let mut cur = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
-                rocm0.copy_bytes_into(cur.as_ref(), 0, pre_hidden.as_ref(), 0, row_bytes)?;
-                if n_pre_blocks > 0 {
+                rocm0.copy_bytes_into(cur.as_ref(), 0, restore_src.as_ref(), 0, row_bytes)?;
+                if !no_restore && n_pre_blocks > 0 {
                     rocm0.copy_bytes_into(block_states.as_ref(), 0, pre_blocks.as_ref(), 0, n_pre_blocks * row_bytes)?;
                 }
-                let mut cur_nb = n_pre_blocks;
+                let mut cur_nb = if no_restore { n_blocks } else { n_pre_blocks };
                 for (j, li) in (loop_start..loop_end).enumerate() {
                     let use1 = self.capture_placement && ord == 1;
                 let mq = if use1 {
@@ -7312,13 +7527,63 @@ impl Inkling2Loop {
         Ok(())
     }
 
+    /// Layers captured into the graph MTP taps: `GRIM_INKLING2_TAP_LAYERS`
+    /// (comma-separated) when set, else the MTP head's target layers.
+    pub fn mtp_tap_layers(&self) -> Vec<usize> {
+        std::env::var("GRIM_INKLING2_TAP_LAYERS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                self.mtp_head
+                    .as_ref()
+                    .map(|m| m.cfg.target_layer_ids.clone())
+                    .unwrap_or_default()
+            })
+    }
+
+    /// Debug: the last graph-captured tap rows `(base_pos, ctx_seq, per-layer)`,
+    /// one `[ctx_seq * hidden]` row set per tapped layer (see
+    /// [`Self::mtp_tap_layers`]).
+    pub fn inkling2_last_taps(&self) -> (usize, usize, Vec<Vec<f32>>) {
+        self.last_mtp_hiddens
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     /// Debug: read back the per-application hidden states recorded by
     /// `GRIM_INKLING2_GRAPH_DBG` (warmup or replayed graph), `[total_slots, hidden]`.
     pub fn inkling2_read_dbg(&self, ord: usize) -> Option<Vec<f32>> {
         let g = self.graph_state.lock().unwrap();
         let gs = g.as_ref()?;
         let bank = gs.dbg.as_ref()?.get(ord).and_then(|b| b.as_ref())?;
+        // The graph replay is async: an unsynchronized D2H reads rows that are
+        // still being written and makes identical runs look different.
+        grim_backend_rocm::RocmDevice::shared(ord).synchronize();
         grim_tensor::BackendStorage::to_cpu_vec_f32(bank.as_ref()).ok()
+    }
+
+    /// Debug: zero the `GRIM_INKLING2_GRAPH_DBG` bank so the next run's app rows
+    /// are not confused with a previous run's stale rows.
+    pub fn inkling2_clear_dbg(&self, ord: usize) -> grim_tensor::error::Result<()> {
+        let g = self.graph_state.lock().unwrap();
+        let Some(bank) = g
+            .as_ref()
+            .and_then(|gs| gs.dbg.as_ref())
+            .and_then(|b| b.get(ord))
+            .and_then(|b| b.as_ref())
+        else {
+            return Ok(());
+        };
+        use grim_tensor::{BackendStorage as _, CoreTensorOps, MemoryOps};
+        let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+        let zeros = rocm.zeros(bank.shape(), grim_tensor::DType::F32)?;
+        rocm.copy_bytes_into(bank.as_ref(), 0, zeros.as_ref(), 0, bank.bytes())?;
+        Ok(())
     }
 
     /// Debug: return the adopted graph slots to the session (restoring the
