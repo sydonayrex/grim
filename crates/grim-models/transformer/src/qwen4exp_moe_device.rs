@@ -1755,7 +1755,12 @@ fn try_qwen4_whiteraven(
     let down_r = st.down.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().ok_or_else(
         || grim_core::error::Error::Backend("whiteraven down blob not RocmStorage".into()),
     )?;
-    dev.moe_fused_dispatch_whiteraven_into(
+    // Owner decision 2026-12-19: the production MoE path is whichever kernel is
+    // fastest overall. For this arm's blocked-FP8 stacks that is IceRaven - the
+    // persistent, pair-count-adaptive, pipelined form of the WhiteRaven math
+    // (bitwise-equal `pair_out`, 2-8.7x faster than the per-pair base kernel,
+    // and 1.34x/3.53x/1.77x the grouped K-quant path at rows=1/2/2048 pairs).
+    dev.launch_ice_raven_moe_dispatch(
         x_r,
         gate_r,
         up_r,
