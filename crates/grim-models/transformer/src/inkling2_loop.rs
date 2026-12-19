@@ -5796,7 +5796,10 @@ impl Inkling2Loop {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(12);
                 if layer_idx == want {
-                    let sub_off = self.total_slots() * row_bytes + 5 * row_bytes;
+                    // PASS-SCOPED: slot 5+pass keeps every loop pass (a single
+                    // slot only ever held the last pass's write).
+                    let sub_off = self.total_slots() * row_bytes
+                        + (5 + dump_pass().min(4)) * row_bytes;
                     let _ = rocm0.copy_bytes_into(
                         bank.as_ref(),
                         sub_off,
@@ -6739,7 +6742,7 @@ impl Inkling2Loop {
                             // seq*hidden, so the old [total+4, hidden] sizing
                             // overflowed past app ~6 at seq=8.
                             &Shape::new(
-                                vec![(total + 6) * INKLING2_DBG_SEQ_CAP, self.cfg.hidden_size],
+                                vec![(total + 12) * INKLING2_DBG_SEQ_CAP, self.cfg.hidden_size],
                             ),
                             grim_tensor::DType::F32,
                             &grim_backend_rocm::RocmDevice::shared(d).allocator_handle(),
