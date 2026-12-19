@@ -4989,6 +4989,16 @@ __device__ __forceinline__ float grim_e4m3_scale_dev(unsigned char b) {
     return sign ? -val : val;
 }
 
+// CM-12: loads four packed int8 codes as one dp4a operand, zero-filling
+// past `remaining` elements so a lane's tail never reads past the row.
+// A 4-byte load is used only when it is both complete and word-aligned.
+__device__ __forceinline__ int grim_kv_load4(const unsigned char* __restrict__ p, int remaining) {
+    if (remaining >= 4 && (((uintptr_t)p) & 3u) == 0) return __ldg((const int*)p);
+    int w = 0;
+    for (int e = 0; e < 4 && e < remaining; ++e) w |= (int)p[e] << (8 * e);
+    return w;
+}
+
 __device__ __forceinline__ float grim_dequant_kv_element(
     const unsigned char* __restrict__ data,
     long long idx,
@@ -5139,6 +5149,48 @@ void grim_qkv_attention_paged_quant(
     const int j_start = range_lo + wave_id * base + (wave_id < rem ? wave_id : rem);
     const int j_end = j_start + base + (wave_id < rem ? 1 : 0);
 
+    // ── CM-12: packed-code K dot ─────────────────────────────────────────
+    // The Int8 arm dots the packed int8 K codes directly with __dp4a instead
+    // of dequantizing every element. Q is split once per (batch, head) into
+    // two int8 planes per 32-block (q ≈ s*(hi + lo/128), 4 dims per lane), so
+    // the block scale is applied once to the integer dot. The dot stays in
+    // the codes' own domain: under GRIM_KV_HADAMARD the codes are H-rotated
+    // and the caller rotates Q and the output back, so nothing here may
+    // unrotate.
+    const int n_chunks = (head_dim + 127) / 128;  // 32 lanes x 4 dims
+    int q_hi[2] = {0, 0}, q_lo[2] = {0, 0};
+    float q_scale[2] = {1.0f, 1.0f};
+    if (quant_format == 0) {
+        for (int c = 0; c < n_chunks; ++c) {
+            const int d = c * 128 + lane_id * 4;
+            float qv[4];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                qv[e] = (d + e < head_dim) ? q[q_offset + d + e] : 0.0f;
+                amax = fmaxf(amax, fabsf(qv[e]));
+            }
+            // Eight lanes span one 32-block, whose scale is their amax.
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+            const float s = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
+            int hi = 0, lo = 0;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float h = rintf(qv[e] / s);
+                h = fminf(fmaxf(h, -127.0f), 127.0f);
+                float l = rintf((qv[e] - h * s) * (128.0f / s));
+                l = fminf(fmaxf(l, -127.0f), 127.0f);
+                hi |= ((int)h & 0xFF) << (8 * e);
+                lo |= ((int)l & 0xFF) << (8 * e);
+            }
+            q_hi[c] = hi;
+            q_lo[c] = lo;
+            q_scale[c] = s;
+        }
+    }
+
     float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float running_max = -1e30f;
     float running_sum = 0.0f;
@@ -5156,10 +5208,27 @@ void grim_qkv_attention_paged_quant(
             + (long long)(page_offset * num_kv_heads + kv_head) * head_dim;
 
         float score = 0.0f;
-        for (int dim = 0; dim < 256; ++dim) {
-            if (dim < head_dim) {
-                score += q[q_offset + dim]
-                    * grim_dequant_kv_element(k_pages, elem_offset + dim, quant_format, k_scale);
+        if (quant_format == 0) {
+            // Two-plane int8 dot against the packed codes, one warp sum.
+            float partial = 0.0f;
+            for (int c = 0; c < n_chunks; ++c) {
+                const int d = c * 128 + lane_id * 4;
+                const int codes = grim_kv_load4(k_pages + elem_offset + d, head_dim - d);
+                const int hi = grim_q8_dp4a(codes, q_hi[c], 0);
+                const int lo = grim_q8_dp4a(codes, q_lo[c], 0);
+                partial += q_scale[c] * ((float)hi + (float)lo * (1.0f / 128.0f));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                partial += __shfl_xor_sync(0xFFFFFFFFu, partial, off);
+            }
+            score = partial * k_scale;
+        } else {
+            for (int dim = 0; dim < 256; ++dim) {
+                if (dim < head_dim) {
+                    score += q[q_offset + dim]
+                        * grim_dequant_kv_element(k_pages, elem_offset + dim, quant_format, k_scale);
+                }
             }
         }
         score *= inv_sqrt_d;

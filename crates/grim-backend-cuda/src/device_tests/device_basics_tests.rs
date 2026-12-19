@@ -1650,4 +1650,429 @@ extern "C" __global__ void grim_lds_probe(float* out) {
         drop(second);
         trim_device_cache();
     }
+
+    // ── CM-12: packed-KV decode attention (dp4a score dot) ───────────────
+
+    fn packed_u8_dtype() -> DType {
+        DType {
+            arith: grim_tensor::dtype::ArithType::U8,
+            storage: grim_tensor::dtype::Storage::Native,
+        }
+    }
+
+    /// Naive GQA attention in f64 over host-dequantized K/V. `abs_step`
+    /// advances the absolute query position per query row (1 for the dense
+    /// prefill contract, 0 for the paged decode contract).
+    #[allow(clippy::too_many_arguments)]
+    fn naive_attention_ref(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        steps: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        kv_len: usize,
+        cache_offset: usize,
+        abs_step: usize,
+    ) -> Vec<f32> {
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let group = heads / kv_heads;
+        let mut out = vec![0.0f32; steps * heads * head_dim];
+        for t in 0..steps {
+            let abs_i = cache_offset + t * abs_step;
+            let hi = (abs_i + 1).min(kv_len);
+            for h in 0..heads {
+                let kvh = h / group;
+                let scores: Vec<f64> = (0..hi)
+                    .map(|j| {
+                        let mut dot = 0.0f64;
+                        for d in 0..head_dim {
+                            dot += q[(t * heads + h) * head_dim + d] as f64
+                                * k[(j * kv_heads + kvh) * head_dim + d] as f64;
+                        }
+                        dot * scale
+                    })
+                    .collect();
+                if scores.is_empty() {
+                    continue; // the kernel leaves an empty range zeroed
+                }
+                let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                for d in 0..head_dim {
+                    let mut acc = 0.0f64;
+                    for (j, e) in exps.iter().enumerate() {
+                        acc += e / sum * v[(j * kv_heads + kvh) * head_dim + d] as f64;
+                    }
+                    out[(t * heads + h) * head_dim + d] = acc as f32;
+                }
+            }
+        }
+        out
+    }
+
+    /// Q8_0 block pack (34 B: f16 delta + 32 int8 codes) for a
+    /// `[rows, kv_heads, head_dim]` tensor, plus an independent decode of
+    /// the bytes it wrote (the layout `grim_kv_dequant_attention` reads).
+    fn q8_0_pack(
+        x: &[f32],
+        rows: usize,
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> (Vec<u8>, Vec<f32>) {
+        let blocks = head_dim.div_ceil(32);
+        let row_bytes = blocks * 34;
+        let n_rows = rows * kv_heads;
+        assert_eq!(x.len(), n_rows * head_dim);
+        let mut bytes = vec![0u8; n_rows * row_bytes];
+        let mut deq = vec![0.0f32; x.len()];
+        for r in 0..n_rows {
+            for b in 0..blocks {
+                let d0 = b * 32;
+                let n = (head_dim - d0).min(32);
+                let seg = &x[r * head_dim + d0..r * head_dim + d0 + n];
+                let amax = seg.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let off = r * row_bytes + b * 34;
+                // Store the delta as f16 and decode THAT back: the kernel
+                // dequantizes with the stored block header, not with the f32
+                // value it was rounded from.
+                let bits = half::f16::from_f32(if amax > 0.0 { amax / 127.0 } else { 0.0 }).to_bits();
+                bytes[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                let delta = half::f16::from_bits(bits).to_f32();
+                for e in 0..n {
+                    let code = if delta > 0.0 {
+                        (seg[e] / delta).round().clamp(-127.0, 127.0) as i8
+                    } else {
+                        0
+                    };
+                    bytes[off + 2 + e] = code as u8;
+                    deq[r * head_dim + d0 + e] = code as f32 * delta;
+                }
+            }
+        }
+        (bytes, deq)
+    }
+
+    /// CM-12: the paged-quant attention kernel dots the Int8 K codes directly
+    /// (`__dp4a` on a two-plane int8 Q decomposition, scale applied once per
+    /// 32-block) instead of dequantizing every element. A non-identity page
+    /// map keeps the page indirection observable; the output must match the
+    /// dequant-then-dot reference elementwise.
+    #[test]
+    fn test_cuda_qkv_attention_paged_quant_int8_dp4a_parity() {
+        use grim_tensor::dtype::{ArithType, Storage as DTypeStorage};
+        use grim_tensor::{AttentionOps, PagedKvQuantFormat};
+
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (batch, heads, kv_heads) = (2usize, 4usize, 2usize);
+        let (page_size, max_blocks) = (3usize, 7usize);
+        let kv_seq_len = max_blocks * page_size; // every arena row is attended
+        let cache_offset = (kv_seq_len - 1) as u32;
+        let scale = 0.05f32;
+        let block_of_page = [5usize, 2, 6, 0, 4, 1, 3];
+
+        for head_dim in [64usize, 128, 256] {
+            let kv_dim = kv_heads * head_dim;
+            let arena_rows = max_blocks * page_size;
+            let phys_row = |p: usize| block_of_page[p / page_size] * page_size + (p % page_size);
+
+            let q = pseudo_random(0x31, batch * heads * head_dim);
+            let k_arena = pseudo_random(0x32, arena_rows * kv_dim);
+            let v_arena = pseudo_random(0x33, arena_rows * kv_dim);
+            let quant = |x: &[f32]| -> (Vec<u8>, Vec<f32>) {
+                let codes: Vec<u8> = x
+                    .iter()
+                    .map(|&v| ((v / scale).round().clamp(-128.0, 127.0) as i32 as i8) as u8)
+                    .collect();
+                let deq: Vec<f32> = codes.iter().map(|&c| (c as i8) as f32 * scale).collect();
+                (codes, deq)
+            };
+            let (k_codes, k_deq) = quant(&k_arena);
+            let (v_codes, v_deq) = quant(&v_arena);
+
+            let mut table: Vec<u32> = Vec::new();
+            for _ in 0..batch {
+                for p in 0..max_blocks {
+                    table.push(block_of_page[p] as u32);
+                    table.push(page_size as u32);
+                }
+            }
+            let table_bytes: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let table_s = dev
+                .from_cpu_bytes(
+                    &table_bytes,
+                    &Shape::new(vec![table.len()]),
+                    DType {
+                        arith: ArithType::U32,
+                        storage: DTypeStorage::Native,
+                    },
+                )
+                .unwrap();
+            let q_s = dev
+                .from_cpu(&q, &Shape::new(vec![batch, heads, head_dim]), DType::F32)
+                .unwrap();
+            let k_s = dev
+                .from_cpu_bytes(&k_codes, &Shape::new(vec![k_codes.len()]), packed_u8_dtype())
+                .unwrap();
+            let v_s = dev
+                .from_cpu_bytes(&v_codes, &Shape::new(vec![v_codes.len()]), packed_u8_dtype())
+                .unwrap();
+            let out_shape = Shape::new(vec![batch, heads, head_dim]);
+            let (out, _h) = dev
+                .qkv_attention_paged_quant(
+                    q_s.as_ref(),
+                    table_s.as_ref(),
+                    k_s.as_ref(),
+                    v_s.as_ref(),
+                    kv_heads,
+                    max_blocks,
+                    page_size,
+                    kv_seq_len,
+                    cache_offset,
+                    &out_shape,
+                    PagedKvQuantFormat::Int8,
+                    scale,
+                    scale,
+                )
+                .unwrap();
+            let got = out.to_cpu_vec_f32().unwrap();
+
+            // Logical row j reads physical row phys_row(j) of the arena.
+            let mut k_log = vec![0.0f32; kv_seq_len * kv_dim];
+            let mut v_log = vec![0.0f32; kv_seq_len * kv_dim];
+            for j in 0..kv_seq_len {
+                let src = phys_row(j) * kv_dim;
+                k_log[j * kv_dim..(j + 1) * kv_dim].copy_from_slice(&k_deq[src..src + kv_dim]);
+                v_log[j * kv_dim..(j + 1) * kv_dim].copy_from_slice(&v_deq[src..src + kv_dim]);
+            }
+            let want = naive_attention_ref(
+                &q,
+                &k_log,
+                &v_log,
+                batch,
+                heads,
+                kv_heads,
+                head_dim,
+                kv_seq_len,
+                cache_offset as usize,
+                0,
+            );
+            assert_close(
+                &format!("paged_quant_int8_dp4a(hd={head_dim})"),
+                &got,
+                &want,
+                1e-4,
+            );
+        }
+    }
+
+    /// CM-12: the fused KV-dequant attention kernel's Q8_0 K arm dots the
+    /// packed int8 codes (`__dp4a`, two-plane Q, f16 block delta applied once
+    /// per 32-block) instead of dequantizing every element. V keeps the
+    /// dequant-on-read accumulation. Matches the host dequant reference.
+    #[test]
+    fn test_cuda_kv_dequant_attention_q8_0_dp4a_parity() {
+        use grim_tensor::AttentionOps;
+
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (steps, heads, kv_heads) = (2usize, 4usize, 2usize);
+        let kv_len = 17usize;
+        let cache_offset = 9u32;
+
+        // The kernel's V/output side spans four 32-lane chunks (128 dims),
+        // so head_dim is exercised up to that.
+        for head_dim in [64usize, 128] {
+            let q = pseudo_random(0x51, steps * heads * head_dim);
+            let k = pseudo_random(0x52, kv_len * kv_heads * head_dim);
+            let v = pseudo_random(0x53, kv_len * kv_heads * head_dim);
+            let (k_bytes, k_deq) = q8_0_pack(&k, kv_len, kv_heads, head_dim);
+            let (v_bytes, v_deq) = q8_0_pack(&v, kv_len, kv_heads, head_dim);
+            // The Q8_0 arm reads its per-block delta from the packed bytes;
+            // the per-row scale tensors are required by the launcher but
+            // unused, so zeros are fine.
+            let scales = vec![0.0f32; kv_len * kv_heads];
+
+            let q_s = dev
+                .from_cpu(&q, &Shape::new(vec![steps, heads, head_dim]), DType::F32)
+                .unwrap();
+            let k_s = dev
+                .from_cpu_bytes(
+                    &k_bytes,
+                    &Shape::new(vec![kv_len, kv_heads, head_dim]),
+                    packed_u8_dtype(),
+                )
+                .unwrap();
+            let ks_s = dev
+                .from_cpu(&scales, &Shape::new(vec![kv_len * kv_heads]), DType::F32)
+                .unwrap();
+            let v_s = dev
+                .from_cpu_bytes(
+                    &v_bytes,
+                    &Shape::new(vec![kv_len, kv_heads, head_dim]),
+                    packed_u8_dtype(),
+                )
+                .unwrap();
+            let vs_s = dev
+                .from_cpu(&scales, &Shape::new(vec![kv_len * kv_heads]), DType::F32)
+                .unwrap();
+            let out_shape = Shape::new(vec![steps, heads, head_dim]);
+            let (out, _h) = dev
+                .kv_dequant_attention(
+                    q_s.as_ref(),
+                    k_s.as_ref(),
+                    ks_s.as_ref(),
+                    v_s.as_ref(),
+                    vs_s.as_ref(),
+                    kv_heads,
+                    kv_len,
+                    cache_offset,
+                    8, // quant_bits: Q8_0 K blocks
+                    &out_shape,
+                )
+                .unwrap();
+            let got = out.to_cpu_vec_f32().unwrap();
+            let want = naive_attention_ref(
+                &q,
+                &k_deq,
+                &v_deq,
+                steps,
+                heads,
+                kv_heads,
+                head_dim,
+                kv_len,
+                cache_offset as usize,
+                1,
+            );
+            assert_close(
+                &format!("kv_dequant_q8_0_dp4a(hd={head_dim})"),
+                &got,
+                &want,
+                1e-4,
+            );
+        }
+    }
+
+    /// CM-12 timing probe (ignored by default): a long-context paged Int8
+    /// decode step and a Q8_0 KV-dequant decode step, best of 20 launches.
+    #[test]
+    #[ignore = "timing probe; run with --ignored --nocapture"]
+    fn bench_cuda_packed_kv_decode_attention() {
+        use grim_tensor::dtype::{ArithType, Storage as DTypeStorage};
+        use grim_tensor::{AttentionOps, PagedKvQuantFormat};
+
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let (heads, kv_heads, head_dim) = (8usize, 8usize, 128usize);
+        let (page_size, max_blocks) = (16usize, 128usize);
+        let kv_seq_len = page_size * max_blocks; // 2048 rows
+        let cache_offset = (kv_seq_len - 1) as u32;
+        let kv_dim = kv_heads * head_dim;
+        let scale = 0.05f32;
+
+        let q = pseudo_random(0x41, heads * head_dim);
+        let arena = pseudo_random(0x42, kv_seq_len * kv_dim);
+        let codes: Vec<u8> = arena
+            .iter()
+            .map(|&v| ((v / scale).round().clamp(-128.0, 127.0) as i32 as i8) as u8)
+            .collect();
+        let q_s = dev
+            .from_cpu(&q, &Shape::new(vec![1, heads, head_dim]), DType::F32)
+            .unwrap();
+        let kv_s = dev
+            .from_cpu_bytes(&codes, &Shape::new(vec![codes.len()]), packed_u8_dtype())
+            .unwrap();
+        let mut table: Vec<u32> = Vec::new();
+        for p in 0..max_blocks {
+            table.push(p as u32);
+            table.push(page_size as u32);
+        }
+        let table_bytes: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let table_s = dev
+            .from_cpu_bytes(
+                &table_bytes,
+                &Shape::new(vec![table.len()]),
+                DType {
+                    arith: ArithType::U32,
+                    storage: DTypeStorage::Native,
+                },
+            )
+            .unwrap();
+        let out_shape = Shape::new(vec![1, heads, head_dim]);
+
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            let (_out, handle) = dev
+                .qkv_attention_paged_quant(
+                    q_s.as_ref(),
+                    table_s.as_ref(),
+                    kv_s.as_ref(),
+                    kv_s.as_ref(),
+                    kv_heads,
+                    max_blocks,
+                    page_size,
+                    kv_seq_len,
+                    cache_offset,
+                    &out_shape,
+                    PagedKvQuantFormat::Int8,
+                    scale,
+                    scale,
+                )
+                .unwrap();
+            handle.synchronize().unwrap();
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        println!(
+            "paged_quant int8 decode: hd={head_dim} kv={kv_seq_len} heads={heads} kv_heads={kv_heads}: \
+             {:.3} ms",
+            best * 1e3
+        );
+
+        // Q8_0 KV-dequant decode at the same context.
+        let k = pseudo_random(0x52, kv_seq_len * kv_dim);
+        let (k_bytes, _) = q8_0_pack(&k, kv_seq_len, kv_heads, head_dim);
+        let scales = vec![0.0f32; kv_seq_len * kv_heads];
+        let k_s = dev
+            .from_cpu_bytes(
+                &k_bytes,
+                &Shape::new(vec![kv_seq_len, kv_heads, head_dim]),
+                packed_u8_dtype(),
+            )
+            .unwrap();
+        let scales_s = dev
+            .from_cpu(&scales, &Shape::new(vec![kv_seq_len * kv_heads]), DType::F32)
+            .unwrap();
+        let out_shape = Shape::new(vec![1, heads, head_dim]);
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            let (_out, handle) = dev
+                .kv_dequant_attention(
+                    q_s.as_ref(),
+                    k_s.as_ref(),
+                    scales_s.as_ref(),
+                    k_s.as_ref(),
+                    scales_s.as_ref(),
+                    kv_heads,
+                    kv_seq_len,
+                    0,
+                    8,
+                    &out_shape,
+                )
+                .unwrap();
+            handle.synchronize().unwrap();
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        println!(
+            "kv_dequant q8_0 decode: hd={head_dim} kv={kv_seq_len} heads={heads} kv_heads={kv_heads}: \
+             {:.3} ms",
+            best * 1e3
+        );
+    }
 }
