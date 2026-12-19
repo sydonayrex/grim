@@ -20,7 +20,13 @@ unmeasurable on this hardware:
   into the graph, so the fix is a placement/staging design change.
   RUNNABLE RECIPE (single-segment placement + 128 MB scratch + ctx 128): the parity arm now executes
   and returns a real verdict - `[mn-gate] w1 row 0 (anchor): rel=1.061e-1 max_abs=4.1497 argmax_bad=0`,
-  FAILING the 5e-2 gate while the argmax matches. The arm is therefore a measured, reproducible
+  FAILING the 5e-2 gate while the argmax matches.
+  ISOLATED-PROCESS sub-op bisect (each batch width in its own process, bank dumped
+  to a file, no shared graph/ring state): first divergent app is still 0, and the
+  FIRST non-invariant stage is raw attention (attnraw max_abs 4.77; attnconv 49.5,
+  mlpin 11.6, moe_out 3.3). An earlier same-process run showed attnraw = 0 - that
+  was a shared-state artifact, superseded. The Inkling M-row attention is the
+  confirmed non-invariant op. The arm is therefore a measured, reproducible
   numeric gap (M=n graph anchor row vs eager), not an environment block.
   Follow-ups with the same recipe: seq=1 is BITWISE EXACT (rel=0, PASS), so the capture and M=n
   machinery are right for one row; seq=2 refuses by design ("multi-row verify is known-wrong for

@@ -957,8 +957,6 @@ fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::E
     }
     let device = Device::Rocm(0);
     let model = load_model(device.clone())?;
-    let hidden = model.cfg.hidden_size;
-    let cap = grim_models_transformer::inkling2_loop::INKLING2_DBG_SEQ_CAP;
     let prompt: Vec<u32> = vec![
         371, 151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884, 149917,
         151451, 149879, 151194, 149884, 149917, 151451, 149879, 151194, 149884,
@@ -991,67 +989,25 @@ fn inkling2_anchor_app_bisect() -> std::result::Result<(), Box<dyn std::error::E
             .ok_or_else(|| "no dbg bank (GRIM_INKLING2_GRAPH_DBG)".to_string())
     };
 
-    // Alignment self-check: the same seq=1 window twice must produce
-    // identical bank rows. The FIRST call of a configuration captures the
-    // graph (warmup + capture), so only replays are comparable: discard the
-    // first run of each configuration and compare the second.
-    let _ = run_window(1)?;
-    let bank1 = run_window(1)?;
-    let bank1b = run_window(1)?;
-    let apps1 = bank1.len().min(bank1b.len()) / (cap * hidden);
-    let self_diff = (0..apps1)
-        .map(|a| {
-            let off = a * cap * hidden;
-            bank1[off..off + hidden]
-                .iter()
-                .zip(&bank1b[off..off + hidden])
-                .map(|(x, y)| (x - y).abs())
-                .fold(0f32, f32::max)
-        })
-        .fold(0f32, f32::max);
-    eprintln!("[app-bisect] seq=1 repeat self-diff max_abs={self_diff:.3e} over {apps1} apps");
-    if self_diff > 0.0 {
-        return Err(format!("bank rows are not reproducible (self-diff {self_diff:.3e})").into());
+    // One configuration per PROCESS: graph and short-conv ring state cannot
+    // leak between the compared arms. GRIM_BISECT_ROWS selects the window
+    // width; the second run is a pure replay (the first captures).
+    let rows: usize = std::env::var("GRIM_BISECT_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let out_path = std::env::var("GRIM_BISECT_OUT")
+        .unwrap_or_else(|_| format!("/tmp/ink_bank_{rows}.bin"));
+    let _ = run_window(rows)?; // capture / warmup
+    let bank = run_window(rows)?; // pure replay
+    let mut bytes = Vec::with_capacity(bank.len() * 4);
+    for x in &bank {
+        bytes.extend_from_slice(&x.to_le_bytes());
     }
-    let _ = run_window(4)?;
-    let bank4 = run_window(4)?;
-    // Layer-0 sub-stage taps (inkling2_loop.rs: the bank's last four slots:
-    // attnconv, moe_out, attnraw, mlpin). They are packed at
-    // (total_slots + k) * seq rows, so the same logical row is at
-    // (total + k) * seq in a seq-row replay.
-    let total = model.total_slots();
-    for (k, name) in ["attnconv", "moe_out", "attnraw", "mlpin"]
-        .iter()
-        .enumerate()
-    {
-        let o1 = (total + k) * hidden;
-        let o4 = (total + k) * 4 * hidden;
-        if o4 + hidden > bank4.len() || o1 + hidden > bank1b.len() {
-            eprintln!("[app-bisect] layer0 stage {name}: out of bank range");
-            continue;
-        }
-        let d = bank1b[o1..o1 + hidden]
-            .iter()
-            .zip(&bank4[o4..o4 + hidden])
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f32, f32::max);
-        eprintln!("[app-bisect] layer0 stage {name}: max_abs={d:.3e}");
-    }
-    let apps = bank1b.len().min(bank4.len()) / (cap * hidden);
-    for a in 0..apps {
-        let off = a * cap * hidden;
-        let r1 = &bank1b[off..off + hidden];
-        let r4 = &bank4[off..off + hidden];
-        let d = r1
-            .iter()
-            .zip(r4)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f32, f32::max);
-        if d > 0.0 {
-            eprintln!("[app-bisect] first divergent app={a} max_abs={d:.3e} of {apps} apps");
-            return Err(format!("anchor row departs from seq=1 at app {a} (max_abs {d:.3e})").into());
-        }
-    }
-    eprintln!("[app-bisect] PASS: all {apps} app rows identical to seq=1");
+    std::fs::write(&out_path, &bytes)?;
+    eprintln!(
+        "[app-bisect] rows={rows} wrote {} f32 to {out_path}",
+        bank.len()
+    );
     Ok(())
 }
