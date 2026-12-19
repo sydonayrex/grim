@@ -66,6 +66,39 @@ fn mtp_pre_norm_h_enabled() -> bool {
     })
 }
 
+/// Advance the host KV cursor of a decode graph by `rows` replayed rows.
+///
+/// Contract X2: the one place that bumps `buffers.current_pos` after a replay
+/// (a plain M=1 step passes 1, a verify window passes the accepted count).
+/// Wrapping matches the manual `current_pos.wrapping_add(1)` sites it
+/// replaces: the capped arena lets the cursor outgrow `max_ctx` by design, and
+/// the next window re-seeds it from the session position.
+pub fn advance_graph_cursor(g: &mut grim_backend_rocm::FullDecodeGraph, rows: usize) {
+    debug_assert!(
+        rows <= u32::MAX as usize,
+        "graph cursor advance of {rows} rows overflows u32"
+    );
+    g.buffers.current_pos = g.buffers.current_pos.wrapping_add(rows as u32);
+}
+
+/// One-shot breadcrumb for a discarded WARMUP result.
+///
+/// Warmup forwards run on every capture (and every new batch size), so a
+/// failure must neither vanish nor spam: log the first failure per `what` and
+/// stay quiet after. The checked capture that follows is the authority on
+/// whether the graph is usable.
+fn warmup_failed_once(what: &str, err: &grim_core::error::Error) {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.iter().any(|s| s.as_str() == what) {
+        return;
+    }
+    seen.push(what.to_string());
+    eprintln!("[decode-graph] warmup {what} failed (logged once): {err}");
+}
+
 use crate::gemma2::{Gemma2, Gemma2Block};
 use crate::glm4_moe_lite::Glm4MoeLite;
 use crate::granite_moe_hybrid::GraniteMoeHybrid;
@@ -6897,6 +6930,11 @@ impl Qwen35 {
                 .downcast_ref::<RocmStorage>()
                 .and_then(|s| s.device_ptr()),
         ) {
+            // SAFETY: `dst` is `ng.embed_in`, a [1, hidden] f32 device buffer,
+            // and `src` is `embed_on_dev`'s device storage ([hidden] f32); both
+            // are non-null and valid for `h_bytes = hidden * 4` on the context
+            // pinned by the DeviceGuard at function entry. The copy is
+            // stream-ordered before the graph replay that consumes it.
             unsafe {
                 let _ = grim_backend_rocm::hipMemcpyAsync(
                     dst as *mut std::ffi::c_void,
@@ -6915,6 +6953,9 @@ impl Qwen35 {
                 .downcast_ref::<RocmStorage>()
                 .and_then(|s| s.device_ptr()),
         ) {
+            // SAFETY: same contract as the embed copy above: `dst` is
+            // `ng.h_prev_in` ([1, hidden] f32) and `src` is `h_prev_on_dev`'s
+            // device storage; both are valid for `h_bytes` on this context.
             unsafe {
                 let _ = grim_backend_rocm::hipMemcpyAsync(
                     dst as *mut std::ffi::c_void,
@@ -6928,26 +6969,44 @@ impl Qwen35 {
 
         let pos_u32 = position;
         let tot_u32 = nextn_cache.current_pos as u32;
+        // Synchronous 4-byte H2D copies: `pos_u32`/`tot_u32` are stack locals, so
+        // an async copy could still be in flight when this frame returns and the
+        // locals die. The hazard is LATENT/UNPROVEN (HIP may stage small
+        // pageable copies internally) - the chain-vs-serial 100-step gate
+        // decides, not this comment.
         if let Some(pos_ptr) = ng.buffers.pos_dev.device_ptr() {
-            unsafe {
-                let _ = grim_backend_rocm::hipMemcpyAsync(
+            // SAFETY: `pos_ptr` is `ng.buffers.pos_dev`'s device allocation,
+            // valid for 4 bytes on the context pinned above; the source
+            // `pos_u32` is a live stack local for the whole blocking copy.
+            let res = unsafe {
+                grim_backend_rocm::hipMemcpy(
                     pos_ptr as *mut std::ffi::c_void,
                     &pos_u32 as *const u32 as *const std::ffi::c_void,
                     4,
                     HipMemcpyKind::HostToDevice,
-                    stream,
-                );
+                )
+            };
+            if res != grim_backend_rocm::hipSuccess {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "chained draft pos H2D: hipMemcpy rc={res}"
+                )));
             }
         }
         if let Some(tot_ptr) = ng.buffers.layer_totals[0].device_ptr() {
-            unsafe {
-                let _ = grim_backend_rocm::hipMemcpyAsync(
+            // SAFETY: `tot_ptr` is `layer_totals[0]`'s device allocation, valid
+            // for 4 bytes on this context; `tot_u32` outlives the blocking copy.
+            let res = unsafe {
+                grim_backend_rocm::hipMemcpy(
                     tot_ptr as *mut std::ffi::c_void,
                     &tot_u32 as *const u32 as *const std::ffi::c_void,
                     4,
                     HipMemcpyKind::HostToDevice,
-                    stream,
-                );
+                )
+            };
+            if res != grim_backend_rocm::hipSuccess {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "chained draft layer_totals H2D: hipMemcpy rc={res}"
+                )));
             }
         }
 
@@ -6975,6 +7034,13 @@ impl Qwen35 {
 
         // Snapshot the graph buffer into the persistent clone (stream-ordered
         // after the replay), then argmax over the CLONE — all async.
+        // SAFETY: every handle belongs to `ng`/`dev` on the context pinned at
+        // function entry and none is null (checked above): `head_output_ptr`
+        // and `clone_ptr` are [1, vocab] f32 device buffers, `draft_tok_ptr`
+        // points at >= 4 device bytes, `pinned` is the 4-byte pinned host slot
+        // and `ev` is a live event created on this device. Both copies and the
+        // event record are stream-ordered after the argmax kernel on `dev`'s
+        // active stream, so the event observes the D2H copy.
         unsafe {
             grim_backend_rocm::hipMemcpyAsync(
                 clone_ptr as *mut std::ffi::c_void,
@@ -7001,14 +7067,30 @@ impl Qwen35 {
         Ok(true)
     }
 
-    /// Read the chained draft token from the pinned staging slot. Valid only
-    /// after the NEXT verify has synchronized (its argmax D2H is the barrier).
+    /// Read the chained draft token from the pinned staging slot.
+    ///
+    /// Contract X3: blocks on the producing event before reading.
+    /// `read_volatile` alone only orders the compiler - it does not wait for
+    /// the GPU copy - so a bare read can observe the previous window's token.
     pub fn read_chained_draft_token(&self, nextn: &crate::qwen35::Qwen35Nextn) -> u32 {
         let g_guard = nextn.graph.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ng) = g_guard.as_ref().and_then(|b| b.downcast_ref::<NextnDecodeGraph>()) else {
             return 0;
         };
-        unsafe { std::ptr::read_volatile(ng.pinned_tok.0 as *const u32) }
+        let (pinned, ev) = (ng.pinned_tok.0, ng.ev_tok.0);
+        if pinned.is_null() || ev.is_null() {
+            return 0;
+        }
+        // SAFETY: `ev` is the live event recorded after the pinned D2H copy and
+        // `pinned` is the 4-byte pinned host allocation owned by `ng`; the
+        // graph lock is held across the read so `ng` (and `pinned`) cannot be
+        // freed underneath us. Synchronizing the event publishes the copy's
+        // writes; the volatile read then cannot tear (the copy wrote all 4
+        // bytes) and cannot be reordered before the sync by the compiler.
+        unsafe {
+            grim_backend_rocm::hipEventSynchronize(ev);
+            std::ptr::read_volatile(pinned as *const u32)
+        }
     }
 
     /// Block until the last chained draft's pinned copy has executed.
@@ -7345,26 +7427,45 @@ impl Qwen35 {
         // Update position and KV cache length (supports rollback cleanly!)
         let pos_u32 = position;
         let tot_u32 = nextn_cache.current_pos as u32;
+        // Synchronous 4-byte H2D copies: `pos_u32`/`tot_u32` are stack locals, so
+        // an async copy could still be in flight when this frame returns and the
+        // locals die. The hazard is LATENT/UNPROVEN (HIP may stage small
+        // pageable copies internally) - the chain-vs-serial 100-step gate
+        // decides, not this comment.
         if let Some(pos_ptr) = ng.buffers.pos_dev.device_ptr() {
-            unsafe {
-                let _ = grim_backend_rocm::hipMemcpyAsync(
+            // SAFETY: `pos_ptr` is `ng.buffers.pos_dev`'s device allocation,
+            // valid for 4 bytes on the context pinned by the DeviceGuard at
+            // function entry; `pos_u32` is a live stack local for the whole
+            // blocking copy.
+            let res = unsafe {
+                grim_backend_rocm::hipMemcpy(
                     pos_ptr as *mut std::ffi::c_void,
                     &pos_u32 as *const u32 as *const std::ffi::c_void,
                     std::mem::size_of::<u32>(),
                     grim_backend_rocm::HipMemcpyKind::HostToDevice,
-                    stream,
-                );
+                )
+            };
+            if res != grim_backend_rocm::hipSuccess {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "nextn draft pos H2D: hipMemcpy rc={res}"
+                )));
             }
         }
         if let Some(tot_ptr) = ng.buffers.layer_totals[0].device_ptr() {
-            unsafe {
-                let _ = grim_backend_rocm::hipMemcpyAsync(
+            // SAFETY: `tot_ptr` is `layer_totals[0]`'s device allocation, valid
+            // for 4 bytes on this context; `tot_u32` outlives the blocking copy.
+            let res = unsafe {
+                grim_backend_rocm::hipMemcpy(
                     tot_ptr as *mut std::ffi::c_void,
                     &tot_u32 as *const u32 as *const std::ffi::c_void,
                     std::mem::size_of::<u32>(),
                     grim_backend_rocm::HipMemcpyKind::HostToDevice,
-                    stream,
-                );
+                )
+            };
+            if res != grim_backend_rocm::hipSuccess {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "nextn draft layer_totals H2D: hipMemcpy rc={res}"
+                )));
             }
         }
 
@@ -7474,7 +7575,10 @@ impl Qwen35 {
                 let _guard = grim_backend_rocm::DeviceGuard::set(blk_ord as i32);
                 let key = format!("kda_rb_{pool_tag:x}_d{blk_ord}_a{accepted}");
                 if blk_dev.has_captured_graph(&key) {
-                    if blk_dev.replay_graph_force(&key).unwrap_or(false) {
+                    // A replay error must not be laundered into "not captured":
+                    // that path would try to re-capture over a live graph and
+                    // the caller would continue on un-restored state.
+                    if blk_dev.replay_graph_force(&key)? {
                         continue;
                     }
                 }
@@ -7530,6 +7634,31 @@ impl Qwen35 {
             .write_layer_totals(new_pos)
             .map_err(|e| grim_core::error::Error::Backend(format!("write layer_totals rollback: {e}")))?;
         Ok(())
+    }
+
+    /// Checked form of [`Self::rollback_graph_to_accepted`] (contract X1).
+    ///
+    /// `Ok(true)` only when a graph was present and the rollback completed: on
+    /// success the graph cursor and its device mirrors are at
+    /// `base_pos + accepted` (step 3 of the delegate writes them last).
+    /// `Ok(false)` for an empty slot or a non-graph payload, so a caller can
+    /// tell "restored" from "nothing to restore" and rebuild eagerly. Restore
+    /// and replay errors propagate as `Err` - they are never mapped to `false`.
+    pub fn rollback_graph_to_accepted_checked(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        base_pos: u32,
+        accepted: usize,
+    ) -> Result<bool> {
+        if graph_slot
+            .as_mut()
+            .and_then(|a| a.downcast_mut::<DecodeGraph>())
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.rollback_graph_to_accepted(graph_slot, base_pos, accepted)?;
+        Ok(true)
     }
 
     /// Restore recurrent (ShortConv + KDA) state inside `DecodeGraph` on speculative rejection.
@@ -8004,8 +8133,15 @@ impl Qwen35 {
         }
         let dev = dev_for_qwen35(self)?;
         let dummy = vec![1u32; batch];
-        let _ = crate::lfm2_graph::write_batch_embeddings(&dev, &g.buffers.token_ids_dev, &dummy);
-        let _ = self.forward_capture(&mut g, dummy[0]);
+        // Warmup only: the capture below is checked, so a failure here is
+        // logged once (per kind) instead of aborting a graph that can still be
+        // captured - the replay rewrites tokens and seeds state on first use.
+        if let Err(e) = crate::lfm2_graph::write_batch_embeddings(&dev, &g.buffers.token_ids_dev, &dummy) {
+            warmup_failed_once("write_batch_embeddings", &e);
+        }
+        if let Err(e) = self.forward_capture(&mut g, dummy[0]) {
+            warmup_failed_once("forward_capture", &e);
+        }
         if g.begin_capture().is_ok() {
             let ok = self.forward_capture(&mut g, dummy[0]).is_ok();
             let end_ok = g.end_capture().is_ok();
@@ -8332,14 +8468,20 @@ impl Qwen35 {
                 g.buffers.recurrent_ckpt = Some(g.buffers.alloc_recurrent_checkpoint()?);
             }
             let dev = dev_for_qwen35(self)?;
-            let _ = crate::lfm2_graph::write_batch_embeddings(&dev, &g.buffers.token_ids_dev, tokens);
+            // Warmup only: the capture below is checked; log once and keep the
+            // step's existing recovery (adopted-KV return, state restore) intact.
+            if let Err(e) = crate::lfm2_graph::write_batch_embeddings(&dev, &g.buffers.token_ids_dev, tokens) {
+                warmup_failed_once("write_batch_embeddings", &e);
+            }
             if let (true, Ok(dir)) = (
                 std::env::var_os("GRIM_M2_ARENA_DUMP").is_some(),
                 std::env::var("GRIM_M2_LAYER_DUMP"),
             ) {
                 Self::dump_l3_arena(&dir, "prewarm", &g.buffers);
             }
-            let _ = self.forward_capture(&mut g, tokens[0]);
+            if let Err(e) = self.forward_capture(&mut g, tokens[0]) {
+                warmup_failed_once("forward_capture", &e);
+            }
             if let (true, Ok(dir)) = (
                 std::env::var_os("GRIM_M2_ARENA_DUMP").is_some(),
                 std::env::var("GRIM_M2_LAYER_DUMP"),
@@ -8457,8 +8599,15 @@ impl Qwen35 {
                 g.set_layer_devices(&ords);
                 g.buffers.set_active_batch(batch);
                 let dev = dev_for_qwen35(self)?;
-                let _ = crate::lfm2_graph::write_batch_embeddings(&dev, &g.buffers.token_ids_dev, tokens);
-                let _ = self.forward_capture(g, tokens[0]);
+                // Warmup only for the new batch size: the capture below is
+                // checked and the recurrent state is restored after it, so a
+                // failure here is logged once rather than aborting the switch.
+                if let Err(e) = crate::lfm2_graph::write_batch_embeddings(&dev, &g.buffers.token_ids_dev, tokens) {
+                    warmup_failed_once("write_batch_embeddings", &e);
+                }
+                if let Err(e) = self.forward_capture(g, tokens[0]) {
+                    warmup_failed_once("forward_capture", &e);
+                }
                 if g.begin_capture().is_ok() {
                     let ok = self.forward_capture(g, tokens[0]).is_ok();
                     let end_ok = g.end_capture().is_ok();

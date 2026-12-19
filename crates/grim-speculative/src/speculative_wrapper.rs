@@ -109,6 +109,37 @@ fn draft_chain_enabled() -> bool {
     )
 }
 
+/// `GRIM_MTP_SEED_DEFER=1` (default OFF): skip the prefill seed draft. The
+/// first decode step then runs without a pending draft and drafts after its
+/// own base forward - same total work, but the prompt's first token is
+/// returned before the draft runs (TTFT). The flip is a follow-up commit
+/// gated on E4 arm9.
+fn mtp_seed_defer_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MTP_SEED_DEFER").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
+}
+
+/// Pure seed decision for the prefill step: seed only when 1-pass is on, the
+/// head can draft, the step produced a hidden state to draft from, and the
+/// deferral gate is off.
+fn should_seed_prefill_draft(
+    mtp_1pass: bool,
+    depth: usize,
+    context_len: usize,
+    skip_output_projection: bool,
+    has_hidden: bool,
+    seed_defer: bool,
+) -> bool {
+    mtp_1pass
+        && depth > 0
+        && context_len > 1
+        && !skip_output_projection
+        && has_hidden
+        && !seed_defer
+}
+
 fn replay_state_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -192,6 +223,19 @@ impl MtpVerifyPath {
             Self::GraphM1 => "graph_m1",
         }
     }
+
+    /// Index of this path's once-per-process log slot. FOUR paths, FOUR
+    /// slots: aliasing two paths onto one slot hides the second path from the
+    /// ledger, which is exactly the "which math produced this number" hole
+    /// this log exists to close.
+    fn log_slot(self) -> usize {
+        match self {
+            Self::GraphM2 => 0,
+            Self::GraphM2Chained => 1,
+            Self::EagerDraftRows => 2,
+            Self::GraphM1 => 3,
+        }
+    }
 }
 
 /// Log each verify path ONCE per process.
@@ -200,18 +244,128 @@ impl MtpVerifyPath {
 /// and declines others, both lines appear, and the ledger cannot pretend a
 /// single math was used for the whole run.
 pub fn log_verify_path_once(path: MtpVerifyPath) {
-    static SEEN: [std::sync::OnceLock<()>; 3] = [
+    static SEEN: [std::sync::OnceLock<()>; 4] = [
+        std::sync::OnceLock::new(),
         std::sync::OnceLock::new(),
         std::sync::OnceLock::new(),
         std::sync::OnceLock::new(),
     ];
-    let slot = match path {
-        MtpVerifyPath::GraphM2 => &SEEN[0],
-        MtpVerifyPath::GraphM2Chained => &SEEN[1],
-        MtpVerifyPath::EagerDraftRows => &SEEN[2],
-        MtpVerifyPath::GraphM1 => &SEEN[2],
-    };
-    slot.get_or_init(|| eprintln!("[mtp-verify] path={}", path.id()));
+    SEEN[path.log_slot()].get_or_init(|| eprintln!("[mtp-verify] path={}", path.id()));
+}
+
+/// Which MTP arms are armed for a session (A6 arm truth). Printed once per
+/// session so a run's arm is readable from its log instead of inferred from a
+/// flag dump.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MtpArmSummary {
+    /// M=2 decode graph enabled (`GRIM_DECODE_GRAPH_M2`, default ON).
+    pub graph: bool,
+    /// Commit plane enabled (`GRIM_SPEC_COMMIT_PLANE`, default ON).
+    pub plane: bool,
+    /// Chained draft enabled (`GRIM_MTP_DRAFT_CHAIN`, default OFF).
+    pub chained: bool,
+    /// M=1-graph verify enabled (`GRIM_MTP_M1_VERIFY`, default OFF).
+    pub m1_verify: bool,
+    /// Effective max draft depth for a verify window.
+    pub depth: usize,
+    /// Repeat penalty the sampler applies (1.0 = off).
+    pub rp: f32,
+}
+
+impl std::fmt::Display for MtpArmSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "graph={} plane={} chained={} m1_verify={} depth={} rp={}",
+            self.graph, self.plane, self.chained, self.m1_verify, self.depth, self.rp
+        )
+    }
+}
+
+/// Inputs to the commit-plane arm decision (A6).
+///
+/// The plane may only arm when the M=2 graph does not serve the window: both
+/// write the same live state through different mechanisms (the graph's
+/// in-place checkpoint vs the plane's mirror), so arming both would commit the
+/// accepted rows twice.
+#[derive(Debug, Clone, Copy, Default)]
+struct CommitPlaneInputs {
+    plane_enabled: bool,
+    recurrent: bool,
+    use_m2_graph: bool,
+    plane_state: bool,
+    rowwise_gdn: bool,
+    m3_row: bool,
+}
+
+impl CommitPlaneInputs {
+    fn armed(self) -> bool {
+        self.plane_enabled
+            && self.recurrent
+            && !self.use_m2_graph
+            && self.plane_state
+            && !self.rowwise_gdn
+            && self.m3_row
+    }
+}
+
+/// One native-MTP verify window's outcome, fed to the online controllers.
+struct NativeOutcome {
+    accepted: usize,
+    drafted: usize,
+    ctx_len: usize,
+    /// The suffix drafter produced this window's draft (policy attribution).
+    used_suffix: bool,
+    suffix_cost_ms: f64,
+    /// Measured wall cost of the window: the step ledger's
+    /// `draft_ms + verify_ms`, never a floor.
+    window_ms: f64,
+}
+
+/// Timing of one 1-pass window's commit/redraft, shaped for the step ledger.
+#[derive(Debug, Clone, Copy, Default)]
+struct CommitTiming {
+    /// Rollback/recovery time (0 when the window needed none).
+    rb_ms: f64,
+    /// Time spent producing the next window's draft.
+    draft_ms: f64,
+}
+
+/// One 1-pass verify window's shared state for the commit/redraft helpers
+/// (A7). Each helper destructures it back into the original local names, so
+/// the moved bodies stay behavior-preserving.
+struct WindowCtx<'a> {
+    session: &'a mut dyn SessionT,
+    mtp: &'a dyn NativeMtp,
+    adapters: &'a [AdapterHandle],
+    draft_block: &'a DraftBlock,
+    input_ids: &'a Tensor,
+    positions: &'a Tensor,
+    batched_input: &'a Tensor,
+    batched_positions: &'a Tensor,
+    emitted_logits: &'a Tensor,
+    verify_len: usize,
+    accepted_count: usize,
+    /// accepted + 1: rows the caller consumes.
+    emitted: usize,
+    use_m2_graph: bool,
+    eager_fallback: bool,
+    pos_pre_verify: u32,
+    commit_plane: bool,
+    kv_len_before: Option<usize>,
+    pre_batch_snapshot: Option<Box<dyn std::any::Any + Send>>,
+    recurrent: bool,
+}
+
+/// Effective max draft depth: the head's native depth, raised by
+/// `GRIM_MTP_DRAFT_ITERS` when set (one nextn block iterated twice = m=3).
+fn effective_mtp_depth(mtp: &dyn NativeMtp) -> usize {
+    mtp.mtp_depth().max(
+        std::env::var("GRIM_MTP_DRAFT_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+    )
 }
 use crate::native_mtp::NativeMtp;
 
@@ -708,24 +862,25 @@ impl SpeculativeCausalLm {
     fn record_native_outcome(
         &self,
         session: &mut dyn SessionT,
-        accepted: usize,
-        drafted: usize,
-        ctx_len: usize,
-        used_suffix: bool,
-        suffix_cost_ms: f64,
+        outcome: NativeOutcome,
     ) {
-        let step_ms = if used_suffix {
-            suffix_cost_ms
-        } else {
-            *self
-                .astum_last_draft_ms
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-        };
+        let NativeOutcome {
+            accepted,
+            drafted,
+            ctx_len,
+            used_suffix,
+            suffix_cost_ms,
+            window_ms,
+        } = outcome;
+        // `window_ms` is the MEASURED cost of this verify window (the step
+        // ledger's `draft_ms + verify_ms`). It must never be a floor: the
+        // bandit prices depth by time, and a fabricated 1.0 ms made a slow
+        // depth look free (the draft usually came from the previous step, so
+        // no timing was attributed to it at all).
         self.depth_tuner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record(drafted, accepted, if step_ms > 0.0 { step_ms } else { 1.0 });
+            .record(drafted, accepted, window_ms);
         if let Some(fallback) = Self::spec_fallback(session) {
             fallback.observe(accepted, drafted);
         }
@@ -1201,6 +1356,27 @@ impl SpeculativeCausalLm {
         }
     }
 
+    /// The MTP arms this session will run (A6), for the once-per-session
+    /// `[mtp-arm]` record. Reports configuration, not per-step choices.
+    ///
+    /// Arm-cost note: the rowwise out_proj arm costs 3.3 ms/step at ctx 505
+    /// (`qwen35.rs:6558-6563`), which is why the graph/plane arm split is
+    /// worth reporting per run rather than inferring from flags.
+    pub fn mtp_arm_summary(&self, session: &dyn SessionT) -> MtpArmSummary {
+        MtpArmSummary {
+            graph: decode_graph_m2_enabled(),
+            plane: hooks::commit_plane_enabled(),
+            chained: draft_chain_enabled(),
+            m1_verify: Self::m1_verify_enabled(),
+            depth: self
+                .mtp_target
+                .as_ref()
+                .map(|m| effective_mtp_depth(m.as_ref()))
+                .unwrap_or(0),
+            rp: session.repeat_penalty(),
+        }
+    }
+
     /// Stop generation at these token ids (EOS and friends). The stop token
     /// itself is emitted and committed; rows after it are dropped.
     pub fn set_stop_tokens(&self, tokens: Vec<u32>) {
@@ -1563,7 +1739,11 @@ impl SpeculativeCausalLm {
         // accepted path is the real fix; refusing is the safe one.
         if !tree.path_is_bfs_prefix(verification.best_node) {
             if let (Some(kv), Some(len)) = (session.kv_mut(), kv_len_before) {
-                let _ = kv.rollback_to(len);
+                kv.rollback_to(len).map_err(|e| {
+                    Error::KvCache(format!(
+                        "decode_tree: KV rollback to {len} after a non-prefix tree path failed: {e}"
+                    ))
+                })?;
             }
             return Err(Error::Unimplemented(
                 "tree KV compaction not implemented; unset GRIM_SPEC_TREE".into(),
@@ -1665,10 +1845,14 @@ impl SpeculativeCausalLm {
                             // source for the next window's KV row), so advance it
                             // like the M=1 verify replays do.
                             if let Some(g) = g1.as_mut() {
-                                g.buffers.current_pos =
-                                    g.buffers.current_pos.wrapping_add(1);
+                                grim_models_transformer::decode_graph::advance_graph_cursor(g, 1);
                             }
                             session.advance_pos(1);
+                            debug_assert_eq!(
+                                g1.as_ref().map(|g| g.buffers.current_pos as usize),
+                                Some(session.current_pos()),
+                                "plain M=1 step: graph cursor must equal the session position"
+                            );
                             session.set_last_accepted_tokens(1);
                             Self::publish_penalized_emit(session, &out)?;
                             return Ok(out);
@@ -1738,17 +1922,14 @@ impl SpeculativeCausalLm {
         }
         // One nextn block can be iterated twice (GRIM_MTP_DRAFT_ITERS=2):
         // the verify window then covers base + 2 drafts (m=3, rows_r4).
-        let depth = mtp.mtp_depth().max(
-            std::env::var("GRIM_MTP_DRAFT_ITERS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-        );
+        let depth = effective_mtp_depth(mtp.as_ref());
         let context_len = input_ids.shape().elem_count();
         // A fresh session never inherits state the wrapper keeps OUTSIDE it:
         // the M=2 graph's KV cursor and the nextn draft cache. At pos 0 the
         // session owns no KV yet, so anything there belongs to a previous one.
         if session.current_pos() == 0 {
+            // A6 arm truth: one line per session, before any arm runs.
+            eprintln!("[mtp-arm] {}", self.mtp_arm_summary(session));
             *self
                 .pending_mtp_draft
                 .lock()
@@ -1881,12 +2062,14 @@ impl SpeculativeCausalLm {
             };
             let t_pf_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
             let mtp_1pass = mtp_1pass_enabled();
-            if mtp_1pass
-                && depth > 0
-                && context_len > 1
-                && !session.skip_output_projection()
-                && session.get_last_hidden_state().is_some()
-            {
+            if should_seed_prefill_draft(
+                mtp_1pass,
+                depth,
+                context_len,
+                session.skip_output_projection(),
+                session.get_last_hidden_state().is_some(),
+                mtp_seed_defer_enabled(),
+            ) {
                 let t_draft = std::time::Instant::now();
                 if let Ok(first_draft) =
                     mtp.predict_multi_after_forward(session, input_ids, positions, &out)
@@ -1985,7 +2168,13 @@ impl SpeculativeCausalLm {
                     log_verify_path_once(MtpVerifyPath::EagerDraftRows);
                     drop(g_guard);
                     if let Some(kv) = session.kv_mut() {
-                        let _ = kv.rollback_to(kv.len().saturating_sub(verify_len));
+                        let want = kv.len().saturating_sub(verify_len);
+                        kv.rollback_to(want).map_err(|e| {
+                            Error::KvCache(format!(
+                                "chained verify (graph declined): KV rollback to {want} \
+                                 (base_pos={base_pos}, accepted=0) failed: {e}"
+                            ))
+                        })?;
                     }
                     session.set_full_output_logits(prev_full);
                     // One row only - the base token. The draft rows were
@@ -1998,10 +2187,20 @@ impl SpeculativeCausalLm {
                 }
                 Err(e) => {
                     drop(g_guard);
-                    if let Some(kv) = session.kv_mut() {
-                        let _ = kv.rollback_to(kv.len().saturating_sub(verify_len));
-                    }
+                    let rb = match session.kv_mut() {
+                        Some(kv) => {
+                            let want = kv.len().saturating_sub(verify_len);
+                            kv.rollback_to(want).map_err(|re| {
+                                Error::KvCache(format!(
+                                    "chained verify: KV rollback to {want} (base_pos={base_pos}, \
+                                     accepted=0) failed after forward error ({e}): {re}"
+                                ))
+                            })
+                        }
+                        None => Ok(()),
+                    };
                     session.set_full_output_logits(prev_full);
+                    rb?;
                     return Err(e);
                 }
             };
@@ -2073,7 +2272,6 @@ impl SpeculativeCausalLm {
                 let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                 sched.record_acceptance(accepted_count, verify_len);
             }
-            self.record_native_outcome(session, accepted_count, verify_len, context_len, false, 0.0);
             let emitted = accepted_count + 1;
             self.note_step(verify_len, accepted_count, emitted);
             let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
@@ -2091,14 +2289,20 @@ impl SpeculativeCausalLm {
                 if let Some(kv) = session.kv_mut() {
                     kv.commit(accepted_count)?;
                 }
-                let enqueued = mtp.enqueue_chained_draft(
-                    &mut self.graph_m2.lock().unwrap_or_else(|e| e.into_inner()),
-                    session,
-                    &batched_input,
-                    &batched_positions,
-                    &emitted_logits,
-                )
-                .unwrap_or(false);
+                let enqueued = mtp
+                    .enqueue_chained_draft(
+                        &mut self.graph_m2.lock().unwrap_or_else(|e| e.into_inner()),
+                        session,
+                        &batched_input,
+                        &batched_positions,
+                        &emitted_logits,
+                    )
+                    .map_err(|e| {
+                        Error::Session(format!(
+                            "chained commit: enqueue_chained_draft at base_pos={base_pos} \
+                             accepted={accepted_count} failed: {e}"
+                        ))
+                    })?;
                 self.chained_active.store(enqueued, std::sync::atomic::Ordering::Release);
             } else {
                 // Rejected: publish the accepted row + roll back the trunk
@@ -2132,6 +2336,19 @@ impl SpeculativeCausalLm {
             }
             ledger.sync_ms = hooks::ledger::sync_ms(session.device());
             ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            // Recorded after the commit/redraft so both halves of the window
+            // (verify + draft) are measured.
+            self.record_native_outcome(
+                session,
+                NativeOutcome {
+                    accepted: accepted_count,
+                    drafted: verify_len,
+                    ctx_len: context_len,
+                    used_suffix: false,
+                    suffix_cost_ms: 0.0,
+                    window_ms: ledger.draft_ms + ledger.verify_ms,
+                },
+            );
             if ledger_on {
                 hooks::ledger::record(ledger);
             }
@@ -2165,6 +2382,9 @@ impl SpeculativeCausalLm {
                 // ReplaySSM-style flush decision depends only on the committed
                 // cursor and draft length, so it is safe before sampling. When
                 // the ring would overflow, use the snapshot/replay path.
+                // A1: this `unwrap_or(false)` is Option<bool> (no replay ring
+                // configured = no flush), NOT a swallowed error - the only
+                // remaining hit of the sweep grep, by design.
                 let replay_flush = self
                     .replay_ring
                     .as_ref()
@@ -2229,13 +2449,16 @@ impl SpeculativeCausalLm {
                 // m=2 only: at 3 rows the plane's committed state is wrong
                 // (8-run K8V4 soak: 6/8 HARD with the plane, 0/8 without), so
                 // the wider window keeps the snapshot path.
-                let commit_plane = hooks::commit_plane_enabled()
-                    && recurrent
-                    && !use_m2_graph
-                    && plane_state
-                    && !rowwise_gdn
-                    && (verify_len == 1
-                        || std::env::var_os("GRIM_PLANE_M3_EXPERIMENT").is_some());
+                let commit_plane = CommitPlaneInputs {
+                    plane_enabled: hooks::commit_plane_enabled(),
+                    recurrent,
+                    use_m2_graph,
+                    plane_state,
+                    rowwise_gdn,
+                    m3_row: verify_len == 1
+                        || std::env::var_os("GRIM_PLANE_M3_EXPERIMENT").is_some(),
+                }
+                .armed();
                 let t_snap0 = std::time::Instant::now();
                 let pre_batch_snapshot = if recurrent && !use_m2_graph && !commit_plane {
                     session.snapshot_recurrent_state()?
@@ -2369,7 +2592,7 @@ impl SpeculativeCausalLm {
                         {
                             let g = g1.as_mut().unwrap();
                             qwen.forward_replay(g, base_tok)?;
-                            g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
+                            grim_models_transformer::decode_graph::advance_graph_cursor(g, 1);
                             if std::env::var_os("GRIM_M1_DEBUG").is_some() {
                                 if let grim_tensor::Device::Rocm(o) = *session.device() { grim_backend_rocm::RocmDevice::shared(o).synchronize(); }
                                 let lt = g.buffers.layer_totals.get(3).and_then(|st| st.copy_to_host().ok()).and_then(|b| (b.len()>=4).then(|| u32::from_le_bytes([b[0],b[1],b[2],b[3]])));
@@ -2477,7 +2700,7 @@ impl SpeculativeCausalLm {
                             }
                             if verify_len >= 1 {
                                 qwen.forward_replay(g, d0)?;
-                                g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
+                                grim_models_transformer::decode_graph::advance_graph_cursor(g, 1);
                                 if std::env::var_os("GRIM_M1_DEBUG").is_some() {
                                     if let grim_tensor::Device::Rocm(o) = *session.device() { grim_backend_rocm::RocmDevice::shared(o).synchronize(); }
                                     let lt = g.buffers.layer_totals.get(3).and_then(|st| st.copy_to_host().ok()).and_then(|b| (b.len()>=4).then(|| u32::from_le_bytes([b[0],b[1],b[2],b[3]])));
@@ -2563,7 +2786,14 @@ impl SpeculativeCausalLm {
                     Ok(t) => t,
                     Err(e) => {
                         if let Some(kv) = session.kv_mut() {
-                            let _ = kv.rollback_to(kv.len().saturating_sub(verify_len));
+                            let want = kv.len().saturating_sub(verify_len);
+                            kv.rollback_to(want).map_err(|re| {
+                                Error::KvCache(format!(
+                                    "verify window: KV rollback to {want} \
+                                     (base_pos={pos_pre_verify}, verify_len={verify_len}) \
+                                     failed after forward error ({e}): {re}"
+                                ))
+                            })?;
                         }
                         if let Some(snap) = pre_batch_snapshot {
                             let _ = session.restore_recurrent_state(snap);
@@ -2741,6 +2971,11 @@ impl SpeculativeCausalLm {
                                 );
                             }
                             session.advance_pos(1 + accepted_count);
+                            debug_assert_eq!(
+                                g1.as_ref().map(|g| g.buffers.current_pos as usize),
+                                Some(session.current_pos()),
+                                "M=1 verify: graph cursor must equal the session position"
+                            );
                         }
                     }
                 }
@@ -2792,14 +3027,6 @@ impl SpeculativeCausalLm {
                         );
                     }
                 }
-                self.record_native_outcome(
-                    session,
-                    accepted_count,
-                    verify_len,
-                    context_len,
-                    used_suffix,
-                    suffix_cost_ms,
-                );
                 let emitted = accepted_count + 1;
                 self.note_step(verify_len, accepted_count, emitted);
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
@@ -2809,7 +3036,7 @@ impl SpeculativeCausalLm {
                     );
                 }
                 let t_step0 = std::time::Instant::now();
-                let mut t_rb_ms = 0.0f64;
+                let t_rb_ms: f64;
                 let t_draft_ms: f64;
                 let emitted_logits = self.extract_emitted_logits(&batched_logits, emitted, vocab_size, 1)?;
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
@@ -2835,419 +3062,36 @@ impl SpeculativeCausalLm {
                 // bookkeeping and the emitted-row extraction just above.
                 ledger.accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
                 let t_commit0 = std::time::Instant::now();
-                if accepted_count == verify_len {
-                    if commit_plane {
-                        if let Some(caches) = session.model_state_mut().and_then(|s| {
-                            s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
-                        }) {
-                            for c in caches.iter_mut() {
-                                c.end_spec_state(true);
-                            }
-                        }
-                    }
-                    // WI-2: full-accept must publish the last emitted token,
-                    // otherwise the next window's base is the bonus/row-0
-                    // token instead of the accepted draft.
-                    session.set_last_accepted_tokens(emitted);
-                    if use_m2_graph {
-                        {
-                            let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                            mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count)?;
-                            mtp.commit_m2_graph_spec_state(&mut g_guard)?;
-                            if self.replay_ring.is_some() {
-                                let _ = mtp.commit_replay_records(&mut g_guard, accepted_count);
-                            }
-                        }
-                        // The graph does not advance the session, but the eager
-                        // fallback already did (by 1+verify_len): normalise
-                        // absolutely in that case instead of advancing again.
-                        if eager_fallback {
-                            session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
-                        } else {
-                            session.advance_pos(1 + accepted_count);
-                        }
-                        // WI-2 probe: where the next window resumes.
-                        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
-                            eprintln!(
-                                "[advance] by={} to={} accepted={accepted_count}",
-                                1 + accepted_count,
-                                session.current_pos(),
-                            );
-                        }
-                    }
-                    if let Some(kv) = session.kv_mut() {
-                        kv.commit(accepted_count)?;
-                    }
-                    let t_d0 = std::time::Instant::now();
-                    let mut chained = false;
-                    if draft_chain_enabled() && session.sampling_greedy()
-                        && !Self::m1_verify_enabled()
-                    {
-                        let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                        chained = mtp
-                            .enqueue_chained_draft(&mut g_guard, session, &batched_input, &batched_positions, &emitted_logits)
-                            .unwrap_or(false);
-                    }
-                    self.chained_active.store(chained, std::sync::atomic::Ordering::Release);
-                    if !chained {
-                        if let Ok(next_draft) = mtp.predict_multi_after_forward(session, &batched_input, &batched_positions, &emitted_logits) {
-                            *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
-                        }
-                    }
-                    t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
-                } else if recurrent {
-                    let t_r0 = std::time::Instant::now();
-                    let mut plane_done = false;
-                    if commit_plane {
-                        // Discard the window mirror (live stays the pre-batch
-                        // anchor), then apply exactly base + accepted rows.
-                        let base_p = positions
-                            .to_vec_f32()
-                            .ok()
-                            .and_then(|v| v.first().copied())
-                            .unwrap_or(0.0) as usize;
-                        let win_rows = verify_len + 1;
-                        let mut n_committed = 0usize;
-                        if let Some(caches) = session.model_state_mut().and_then(|s| {
-                            s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
-                        }) {
-                            for c in caches.iter_mut() {
-                                c.end_spec_state(false);
-                            }
-                            let mut skip_logged = false;
-                            for (li, c) in caches.iter().enumerate() {
-                                let (Some(ssm), Some(conv)) =
-                                    (c.ssm_state_dev.as_ref(), c.conv_state_dev.as_ref())
-                                else {
-                                    if !skip_logged && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
-                                        eprintln!("[plane-skip] layer={li} ssm={} conv={}", c.ssm_state_dev.is_some(), c.conv_state_dev.is_some());
-                                        skip_logged = true;
-                                    }
-                                    continue;
-                                };
-                                let (Some(nkb), Some(vb), Some(db), Some(bb), Some(qb)) = (
-                                    c.nk_win.as_ref(),
-                                    c.v_win.as_ref(),
-                                    c.decay_win.as_ref(),
-                                    c.beta_win.as_ref(),
-                                    c.qkv_win.as_ref(),
-                                ) else {
-                                    if !skip_logged && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
-                                        eprintln!("[plane-skip] layer={li} nk={} v={} decay={} beta={} qkv={}", c.nk_win.is_some(), c.v_win.is_some(), c.decay_win.is_some(), c.beta_win.is_some(), c.qkv_win.is_some());
-                                        skip_logged = true;
-                                    }
-                                    continue;
-                                };
-                                let sd = ssm.shape().dims();
-                                let (n_v, hd) = (sd[0], sd[1]);
-                                if hd == 0 {
-                                    continue;
-                                }
-                                let n_k = nkb.shape().elem_count() / (win_rows * hd);
-                                let channels = qb.shape().elem_count() / win_rows;
-                                if channels == 0 {
-                                    continue;
-                                }
-                                let km1 = conv.shape().elem_count() / channels;
-                                let dev = grim_backend_rocm::RocmDevice::shared(
-                                    ssm.device_ordinal() as usize,
-                                );
-                                dev.gdn_commit_ssm_n(
-                                    ssm.as_ref(),
-                                    nkb.as_ref(),
-                                    vb.as_ref(),
-                                    db.as_ref(),
-                                    bb.as_ref(),
-                                    n_v,
-                                    n_k,
-                                    accepted_count + 1,
-                                )?;
-                                dev.gdn_commit_conv_n(
-                                    conv.as_ref(),
-                                    qb.as_ref(),
-                                    channels,
-                                    km1,
-                                    accepted_count + 1,
-                                )?;
-                                n_committed += 1;
-                            }
-                            if std::env::var_os("GRIM_STATE_HASH").is_some() {
-                                if let Some(c0) = caches.first() {
-                                    let pos = c0.current_pos;
-                                    let hs = c0.ssm_state_dev.as_deref().and_then(
-                                        grim_models_transformer::qwen35::probe_state_hash,
-                                    );
-                                    let hc = c0.conv_state_dev.as_deref().and_then(
-                                        grim_models_transformer::qwen35::probe_state_hash,
-                                    );
-                                    eprintln!(
-                                        "[commit-hash] accepted={accepted_count} pos={pos} ssm={hs:016x?} conv={hc:016x?}"
-                                    );
-                                }
-                            }
-                            if n_committed > 0 {
-                                // Every layer's KV cursor, not just the GDN
-                                // ones: attention layers must not keep the
-                                // rejected window rows.
-                                for c in caches.iter_mut() {
-                                    c.current_pos = base_p + 1 + accepted_count;
-                                }
-                            }
-                        }
-                        if n_committed > 0 {
-                            session.set_pos(base_p + 1 + accepted_count);
-                            let kv_before = session.kv_mut().map(|kv| kv.len());
-                            let mut kv_rc = None;
-                            if let Some(kv) = session.kv_mut() {
-                                let want = base_p + 1 + accepted_count;
-                                if kv.len() != want {
-                                    kv_rc = Some(kv.rollback_to(want).is_ok());
-                                }
-                            }
-                            plane_done = true;
-                            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
-                                eprintln!(
-                                    "[commit-plane] layers={n_committed} rows={} pos={} kv_before={kv_before:?} rollback_ok={kv_rc:?} kv_after={:?}",
-                                    accepted_count + 1,
-                                    base_p + 1 + accepted_count,
-                                    session.kv_mut().map(|kv| kv.len()),
-                                );
-                            }
-                        }
-                    }
-                    if plane_done {
-                        t_rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
-                        t_draft_ms = 0.0;
-                    } else {
-                    if commit_plane {
-                        // The plane was armed (so no snapshot was taken) but
-                        // committed nothing: rolling back is impossible, and
-                        // continuing would silently decode from dirty state.
-                        return Err(Error::Session(
-                            "commit plane armed but no layer committed; cannot roll back the verify window"
-                                .into(),
-                        ));
-                    }
-                    if let Some(base_kv_len) = kv_len_before {
-                        if let Some(kv) = session.kv_mut() {
-                            if kv.len() != base_kv_len {
-                                let _ = kv.rollback_to(base_kv_len);
-                            }
-                        }
-                    }
-                    let had_snap = pre_batch_snapshot.is_some();
-                    if let Some(snap) = pre_batch_snapshot {
-                        session.restore_recurrent_state(snap)?;
-                    }
-                    let base_last_pos = positions.to_vec_f32().ok().and_then(|v| v.last().copied()).unwrap_or(0.0);
-                    let base_tok_rec = input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32;
-                    // Pre-verify anchor: the eager fallback has already advanced
-                    // current_pos by 1+verify_len, so reading it here would be wrong.
-                    let base_pos_rec = pos_pre_verify;
-                    let mut accepted_toks = Vec::with_capacity(1 + accepted_count);
-                    accepted_toks.push(base_tok_rec);
-                    accepted_toks.extend_from_slice(&draft_block.tokens[..accepted_count]);
-                    // Fast-path (~1 ms, zero GEMVs): publish row `accepted_count` of `head_input`
-                    // from the M-token verify pass and roll back only the recurrent/KV state to
-                    // `base_pos_rec + 1 + accepted_count` using the already-computed projections!
-                    let reject_dump = std::env::var_os("GRIM_REJECT_DUMP").is_some();
-                    if reject_dump {
-                        eprintln!(
-                            "[reject-dump] session before rollback: pos={} kv_len={:?} kv_len_before={kv_len_before:?} base={base_pos_rec} accepted={accepted_count} snap={}",
-                            session.current_pos(),
-                            session.kv_mut().map(|kv| kv.len()),
-                            had_snap,
-                        );                        // The eager fallback (after the EMA disables drafting) reads
-                        // these caches. If k_device was adopted into the graph, the
-                        // eager path has no KV at all.
-                        if let Some(caches) = session.model_state().and_then(|s| {
-                            s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
-                        }) {
-                            if let Some(c) = caches.get(3) {
-                                eprintln!(
-                                    "[reject-dump] session cache[3]: pos={} k_dev={} v_dev={} k_host_len={}",
-                                    c.current_pos,
-                                    c.k_device.is_some(),
-                                    c.v_device.is_some(),
-                                    c.k_cache.len(),
-                                );
-                            }
-                        }
-                    }
-                    let dump_graph = |g: &mut Option<Box<dyn std::any::Any + Send>>, phase: &str| {
-                        use grim_tensor::BackendStorage as _;
-                        let Some(g) = g
-                            .as_mut()
-                            .and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
-                        else {
-                            return;
-                        };
-                        // Layer 3 is a full-attention layer for the 27B (interval 4).
-                        let li = 3usize.min(g.buffers.k_arena.len().saturating_sub(1));
-                        let ord = g.buffers.k_arena.get(li).map(|a| a.device_ordinal()).unwrap_or(0);
-                        let dev = grim_backend_rocm::RocmDevice::shared(ord);
-                        let _ = dev.synchronize();
-                        let read_u32 = |s: &grim_backend_rocm::RocmStorage| {
-                            s.copy_to_host().ok().and_then(|b| {
-                                (b.len() >= 4).then(|| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                            })
-                        };
-                        let lt = g.buffers.layer_totals.get(li).and_then(read_u32);
-                        let kv0 = g.buffers.attn_kvlen_step0.get(li).and_then(read_u32);
-                        let mut hashes = [0u64; 2];
-                        if let Some(arena) = g.buffers.k_arena.get(li) {
-                            let rows = g.buffers.max_ctx.max(1);
-                            let stride = arena.bytes() / rows;
-                            if let Some(p) = arena.device_ptr() {
-                                for (i, r) in
-                                    [base_pos_rec as usize, base_pos_rec as usize + 1].iter().enumerate()
-                                {
-                                    let mut host = vec![0u8; stride];
-                                    let res: grim_backend_rocm::HipErrorT = unsafe {
-                                        grim_backend_rocm::hipMemcpy(
-                                            host.as_mut_ptr() as *mut std::ffi::c_void,
-                                            (p as *const u8).add(r * stride)
-                                                as *const std::ffi::c_void,
-                                            stride,
-                                            grim_backend_rocm::HipMemcpyKind::DeviceToHost,
-                                        )
-                                    };
-                                    if res == grim_backend_rocm::hipSuccess {
-                                        hashes[i] = host.iter().fold(0xcbf29ce484222325u64, |h, &b| {
-                                            (h ^ b as u64).wrapping_mul(0x100000001b3)
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        eprintln!(
-                            "[reject-dump] graph {phase}: pos={} batch={} lt[{li}]={lt:?} kv0[{li}]={kv0:?} krow[{}]={:016x} krow[{}]={:016x}",
-                            g.buffers.current_pos,
-                            g.buffers.batch,
-                            base_pos_rec,
-                            hashes[0],
-                            base_pos_rec + 1,
-                            hashes[1],
-                        );
+                let timing = {
+                    let ctx = WindowCtx {
+                        session: &mut *session,
+                        mtp: mtp.as_ref(),
+                        adapters,
+                        draft_block: &draft_block,
+                        input_ids,
+                        positions,
+                        batched_input: &batched_input,
+                        batched_positions: &batched_positions,
+                        emitted_logits: &emitted_logits,
+                        verify_len,
+                        accepted_count,
+                        emitted,
+                        use_m2_graph,
+                        eager_fallback,
+                        pos_pre_verify,
+                        commit_plane,
+                        kv_len_before,
+                        pre_batch_snapshot,
+                        recurrent,
                     };
-                    let fast_recovered = if use_m2_graph && !eager_fallback {
-                        let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                        if reject_dump {
-                            dump_graph(&mut g_guard, "before rollback");
-                        }
-                        let _ = mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count);
-                        let recovered = mtp
-                            .rollback_m2_graph_to_accepted(&mut g_guard, base_pos_rec, 1 + accepted_count)
-                            .unwrap_or(false);
-                        if reject_dump {
-                            dump_graph(&mut g_guard, "after rollback");
-                        }
-                        recovered
+                    if accepted_count == verify_len {
+                        self.commit_full_accept(ctx)?
                     } else {
-                        false
-                    };
-                    // Base-row fast path (models whose window saves the state right
-                    // after row 0, e.g. Qwen4exp). The snapshot is already restored
-                    // above, so on a miss the session is exactly what the replay expects.
-                    let base_committed = had_snap
-                        && accepted_count == 0
-                        && self.commit_window_base_row(session).unwrap_or(false);
-                    let (last_rec_logits, last_rec_input, last_rec_pos) = if fast_recovered {
-                        session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
-                        if reject_dump {
-                            eprintln!(
-                                "[reject-dump] session after advance: pos={} kv_len={:?}",
-                                session.current_pos(),
-                                session.kv_mut().map(|kv| kv.len()),
-                            );
-                        }
-                        let last_tok = *accepted_toks.last().unwrap_or(&base_tok_rec);
-                        let last_abs_pos = (base_last_pos as usize).saturating_add(accepted_count);
-                        (
-                            emitted_logits.clone(),
-                            self.scalar_token_tensor(last_tok),
-                            self.scalar_position_tensor(positions, last_abs_pos)?,
-                        )
-                    } else if base_committed {
-                        // Row 0's logits/hidden are already in the verify pass.
-                        session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
-                        (emitted_logits.clone(), input_ids.clone(), positions.clone())
-                    } else {
-                        let mut l_logits = self.target.forward(session, input_ids, positions, adapters)?;
-                        let mut l_input = input_ids.clone();
-                        let mut l_pos = positions.clone();
-                        for i in 0..accepted_count {
-                            let tok = draft_block.tokens[i];
-                            let step_input = self.scalar_token_tensor(tok);
-                            let abs_pos = (base_last_pos as usize).saturating_add(1 + i);
-                            let step_pos = self.scalar_position_tensor(positions, abs_pos)?;
-                            l_logits = self.target.forward(session, &step_input, &step_pos, adapters)?;
-                            l_input = step_input;
-                            l_pos = step_pos;
-                        }
-                        // The rebuild forwards above advance the session again; the
-                        // committed position is the anchor plus what was accepted.
-                        session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
-                        (l_logits, l_input, l_pos)
-                    };
-                    // Immediately re-draft from recovered state so the next step stays
-                    // in 1-pass batched verification instead of dropping to pending_draft=false.
-                    t_rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
-                    let t_d0 = std::time::Instant::now();
-                    if let Ok(next_draft) = mtp.predict_multi_after_forward(
-                        session,
-                        &last_rec_input,
-                        &last_rec_pos,
-                        &last_rec_logits,
-                    ) {
-                        *self.pending_mtp_draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
+                        self.commit_partial_accept(ctx)?
                     }
-                    t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
-                    }
-                } else {
-                    if let Some(kv) = session.kv_mut() {
-                        kv.commit(accepted_count)?;
-                    }
-                    // Base position = first row of the verify block (the anchor token's
-                    // position); `positions.last()` is the last DRAFT row, not the base.
-                    let base_last_pos = positions
-                        .to_vec_f32()
-                        .ok()
-                        .and_then(|v| v.first().copied())
-                        .unwrap_or(0.0) as usize;
-                    // Roll back session logical position so rejected draft tokens do not
-                    // advance `current_pos` past `base_pos + 1 + accepted_count`.
-                    session.set_pos(base_last_pos.saturating_add(1 + accepted_count));
-                    // Immediately re-draft from the accepted suffix so non-recurrent
-                    // MTP models (e.g. Inkling2Loop DFlare) stay in 1-pass batched
-                    // verify instead of dropping to a wasted M=1 base step.
-                    let t_d0 = std::time::Instant::now();
-                    let last_tok = if accepted_count > 0 {
-                        draft_block.tokens[accepted_count - 1]
-                    } else {
-                        input_ids
-                            .to_vec_f32()
-                            .ok()
-                            .and_then(|v| v.first().copied())
-                            .unwrap_or(0.0) as u32
-                    };
-                    let last_abs_pos = base_last_pos.saturating_add(accepted_count);
-                    if let Ok(last_pos_t) = self.scalar_position_tensor(positions, last_abs_pos) {
-                        let last_in_t = self.scalar_token_tensor(last_tok);
-                        if let Ok(next_draft) = mtp.predict_multi_after_forward(
-                            session,
-                            &last_in_t,
-                            &last_pos_t,
-                            &emitted_logits,
-                        ) {
-                            *self
-                                .pending_mtp_draft
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
-                        }
-                    }
-                    t_draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
-                }
+                };
+                t_rb_ms = timing.rb_ms;
+                t_draft_ms = timing.draft_ms;
                 ledger.draft_ms = t_draft_ms;
                 ledger.commit_ms =
                     (t_commit0.elapsed().as_secs_f64() * 1000.0 - t_draft_ms).max(0.0);
@@ -3258,11 +3102,45 @@ impl SpeculativeCausalLm {
                 }
                 ledger.sync_ms = hooks::ledger::sync_ms(session.device());
                 ledger.wall_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                // Recorded after the commit/redraft so both halves of the
+                // window (verify + draft) are measured.
+                self.record_native_outcome(
+                    session,
+                    NativeOutcome {
+                        accepted: accepted_count,
+                        drafted: verify_len,
+                        ctx_len: context_len,
+                        used_suffix,
+                        suffix_cost_ms,
+                        window_ms: ledger.draft_ms + ledger.verify_ms,
+                    },
+                );
                 if ledger_on {
                     hooks::ledger::record(ledger);
                 }
                 if std::env::var_os("GRIM_M1_DEBUG").is_some() {
                     eprintln!("[m1-pos] pos-out: session={} accepted={accepted_count}", session.current_pos());
+                }
+                // A8 [rp arm]: every emitted id is the penalized argmax of its
+                // row, the same processor the accept used (S3.3).
+                if greedy && session.repeat_penalty() > 1.0 {
+                    let base_tok_emit = input_ids
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0.0) as u32;
+                    let ids = Self::penalized_emitted_ids(
+                        &batched_logits,
+                        emitted,
+                        vocab_size,
+                        session.repeat_penalty(),
+                        &*session,
+                        base_tok_emit,
+                        &draft_block.tokens[..verify_len],
+                    )?;
+                    if ids.len() == emitted {
+                        session.set_emitted_token_ids(ids);
+                    }
                 }
                 session.set_last_accepted_tokens(emitted);
                 return Ok(emitted_logits);
@@ -3327,12 +3205,9 @@ impl SpeculativeCausalLm {
             session.set_last_accepted_tokens(1);
             return Ok(base_logits_full);
         }
-        let base_vec = base_logits_full.to_vec_f32()?;
-        let base_last = if base_vec.len() >= vocab_size {
-            base_vec[base_vec.len() - vocab_size..].to_vec()
-        } else {
-            base_vec
-        };
+        // A4 [P1]: only the last row is consumed below. Narrow it on the device
+        // and D2H one row instead of the whole [seq, vocab] tensor.
+        let base_last = Self::last_logits_row(&base_logits_full, vocab_size)?;
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             let base_argmax = base_last
                 .iter()
@@ -3421,7 +3296,13 @@ impl SpeculativeCausalLm {
             Ok(t) => t,
             Err(e) => {
                 if let Some(kv) = session.kv_mut() {
-                    let _ = kv.rollback_to(kv.len().saturating_sub(verify_len));
+                    let want = kv.len().saturating_sub(verify_len);
+                    kv.rollback_to(want).map_err(|re| {
+                        Error::KvCache(format!(
+                            "serial verify: KV rollback to {want} (verify_len={verify_len}) \
+                             failed after forward error ({e}): {re}"
+                        ))
+                    })?;
                 }
                 let had_post = post_base_snapshot.is_some();
                 if let Some(snap) = post_base_snapshot.take().or_else(|| base_snapshot.take()) {
@@ -3497,7 +3378,13 @@ impl SpeculativeCausalLm {
 
         if accepted_count > verify_len {
             if let Some(kv) = session.kv_mut() {
-                let _ = kv.rollback_to(kv.len().saturating_sub(verify_len));
+                let want = kv.len().saturating_sub(verify_len);
+                kv.rollback_to(want).map_err(|e| {
+                    Error::KvCache(format!(
+                        "accept contract violation cleanup: KV rollback to {want} \
+                         (accepted={accepted_count} > verify_len={verify_len}) failed: {e}"
+                    ))
+                })?;
             }
             let had_post = post_base_snapshot.is_some();
             if let Some(snap) = post_base_snapshot.take().or_else(|| base_snapshot.take()) {
@@ -3515,7 +3402,17 @@ impl SpeculativeCausalLm {
             let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
             sched.record_acceptance(accepted_count, verify_len);
         }
-        self.record_native_outcome(session, accepted_count, verify_len, context_len, false, 0.0);
+        self.record_native_outcome(
+            session,
+            NativeOutcome {
+                accepted: accepted_count,
+                drafted: verify_len,
+                ctx_len: context_len,
+                used_suffix: false,
+                suffix_cost_ms: 0.0,
+                window_ms: ledger.draft_ms + ledger.verify_ms,
+            },
+        );
 
         let emitted = accepted_count + 1;
         self.note_step(verify_len, accepted_count, emitted);
@@ -3540,7 +3437,12 @@ impl SpeculativeCausalLm {
                 if let Some(base_kv_len) = kv_len_after_base {
                     if let Some(kv) = session.kv_mut() {
                         if kv.len() != base_kv_len {
-                            let _ = kv.rollback_to(base_kv_len);
+                            kv.rollback_to(base_kv_len).map_err(|e| {
+                                Error::KvCache(format!(
+                                    "recurrent partial accept: KV rollback to {base_kv_len} \
+                                     (accepted={accepted_count}, verify_len={verify_len}) failed: {e}"
+                                ))
+                            })?;
                         }
                     }
                 }
@@ -3598,6 +3500,27 @@ impl SpeculativeCausalLm {
         session.set_last_accepted_tokens(emitted);
         tr_stage("emit: extract start");
         let accepted_logits = self.extract_emitted_logits(&combined, emitted, vocab_size, 1)?;
+        // A8 [rp arm]: every emitted id is the penalized argmax of its row,
+        // the same processor the accept used (S3.3).
+        if greedy && session.repeat_penalty() > 1.0 {
+            let base_tok_emit = input_ids
+                .to_vec_f32()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0) as u32;
+            let ids = Self::penalized_emitted_ids(
+                &combined,
+                emitted,
+                vocab_size,
+                session.repeat_penalty(),
+                &*session,
+                base_tok_emit,
+                &draft_block.tokens[..verify_len],
+            )?;
+            if ids.len() == emitted {
+                session.set_emitted_token_ids(ids);
+            }
+        }
         tr_stage("emit: extract done, returning to caller");
         Ok(accepted_logits)
     }
@@ -3710,9 +3633,650 @@ impl SpeculativeCausalLm {
             vocab_size,
         )
     }
+
+    /// `GRIM_MTP_BASE_ROW_FULL=1`: kill switch restoring the pre-fix full
+    /// `[seq, vocab]` D2H for the base row (E4 arm6 isolates the win).
+    fn base_row_full_copy_enabled() -> bool {
+        matches!(
+            std::env::var("GRIM_MTP_BASE_ROW_FULL").as_deref(),
+            Ok("1") | Ok("true") | Ok("on")
+        )
+    }
+
+    /// Host copy of the LAST logits row - the only row the base step consumes.
+    ///
+    /// Device-resident logits are narrowed on the device first (`narrow_rows`,
+    /// the `qwen35.rs` last-row pattern) so only `vocab` floats cross the bus
+    /// instead of the whole `[seq, vocab]` tensor (1 MB/row at a 248k vocab).
+    /// `GRIM_MTP_BASE_ROW_FULL=1` restores the full copy.
+    fn last_logits_row(logits: &Tensor, vocab: usize) -> Result<Vec<f32>> {
+        let storage = logits.storage();
+        let total = storage.shape().elem_count();
+        if vocab == 0 || total < vocab {
+            return Ok(logits.to_vec_f32()?);
+        }
+        let rows = total / vocab;
+        // Narrow only when there is more than one row to skip and the layout
+        // is row-aligned; every other case keeps the old full-copy behavior
+        // (which also reads the last `vocab` floats of the flat storage).
+        if !Self::base_row_full_copy_enabled() && total % vocab == 0 && rows > 1 {
+            let out_shape = grim_tensor::Shape::new(vec![1, vocab]);
+            let (narrowed, _handle) = match logits.device() {
+                Device::Cpu => grim_backend_cpu::CpuDevice::new().narrow_rows(
+                    storage.as_ref(),
+                    rows - 1,
+                    1,
+                    vocab,
+                    &out_shape,
+                )?,
+                Device::Rocm(ord) => grim_backend_rocm::RocmDevice::shared(*ord).narrow_rows(
+                    storage.as_ref(),
+                    rows - 1,
+                    1,
+                    vocab,
+                    &out_shape,
+                )?,
+                _ => return Self::last_logits_row_full_copy(logits, vocab),
+            };
+            return Ok(narrowed.to_cpu_vec_f32()?);
+        }
+        Self::last_logits_row_full_copy(logits, vocab)
+    }
+
+    /// Pre-fix behavior: copy the whole tensor and keep its last `vocab`
+    /// floats. The kill switch and every non-narrowable case land here.
+    fn last_logits_row_full_copy(logits: &Tensor, vocab: usize) -> Result<Vec<f32>> {
+        let flat = logits.to_vec_f32()?;
+        if flat.len() <= vocab {
+            return Ok(flat);
+        }
+        let start = flat.len() - vocab;
+        Ok(flat[start..].to_vec())
+    }
+
+    /// S3.3 [rp arm]: with rp > 1 the ACCEPT compares PENALIZED argmaxes, so
+    /// every emitted id must be the penalized argmax of its row - a raw
+    /// accepted-draft id or raw bonus argmax can disagree with a plain
+    /// penalized decode.
+    ///
+    /// The logits rows are deliberately left untouched: the sampler
+    /// downstream applies `repeat_penalty` to rows itself, so pre-penalizing
+    /// them would count the penalty twice. The emitted id list is the
+    /// authoritative stream, and this makes it penalized by construction for
+    /// EVERY emitted token (not just the bonus), sharing
+    /// [`penalized_argmax_row`] with the accept.
+    fn penalized_emitted_ids(
+        logits: &Tensor,
+        emitted: usize,
+        vocab: usize,
+        rp: f32,
+        session: &dyn SessionT,
+        base_tok: u32,
+        drafts: &[u32],
+    ) -> Result<Vec<u32>> {
+        if emitted == 0 || vocab == 0 {
+            return Ok(Vec::new());
+        }
+        let flat = logits.to_vec_f32()?;
+        let mut out = Vec::with_capacity(emitted);
+        for i in 0..emitted {
+            let start = i * vocab;
+            let Some(row) = flat.get(start..start + vocab) else {
+                break;
+            };
+            let hist = verify_row_history(session.generated_history(), base_tok, drafts, i);
+            out.push(penalized_argmax_row(row, rp, &hist) as u32);
+        }
+        Ok(out)
+    }
 }
 
 impl SpeculativeCausalLm {
+    /// Full accept (A7): every drafted row is committed and the next window's
+    /// draft is chained or predicted eagerly.
+    fn commit_full_accept(&self, w: WindowCtx<'_>) -> Result<CommitTiming> {
+        let WindowCtx {
+            session,
+            mtp,
+            emitted,
+            accepted_count,
+            use_m2_graph,
+            eager_fallback,
+            pos_pre_verify,
+            batched_input,
+            batched_positions,
+            emitted_logits,
+            commit_plane,
+            ..
+        } = w;
+        if commit_plane {
+            if let Some(caches) = session.model_state_mut().and_then(|s| {
+                s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+            }) {
+                for c in caches.iter_mut() {
+                    c.end_spec_state(true);
+                }
+            }
+        }
+        // WI-2: full-accept must publish the last emitted token,
+        // otherwise the next window's base is the bonus/row-0
+        // token instead of the accepted draft.
+        session.set_last_accepted_tokens(emitted);
+        if use_m2_graph {
+            {
+                let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count)?;
+                mtp.commit_m2_graph_spec_state(&mut g_guard)?;
+                if self.replay_ring.is_some() {
+                    let _ = mtp.commit_replay_records(&mut g_guard, accepted_count);
+                }
+            }
+            // The graph does not advance the session, but the eager
+            // fallback already did (by 1+verify_len): normalise
+            // absolutely in that case instead of advancing again.
+            if eager_fallback {
+                session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
+            } else {
+                session.advance_pos(1 + accepted_count);
+            }
+            // WI-2 probe: where the next window resumes.
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[advance] by={} to={} accepted={accepted_count}",
+                    1 + accepted_count,
+                    session.current_pos(),
+                );
+            }
+        }
+        if let Some(kv) = session.kv_mut() {
+            kv.commit(accepted_count)?;
+        }
+        let t_d0 = std::time::Instant::now();
+        let mut chained = false;
+        if draft_chain_enabled() && session.sampling_greedy() && !Self::m1_verify_enabled() {
+            let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+            chained = mtp
+                .enqueue_chained_draft(
+                    &mut g_guard,
+                    session,
+                    batched_input,
+                    batched_positions,
+                    emitted_logits,
+                )
+                .map_err(|e| {
+                    Error::Session(format!(
+                        "1-pass commit: enqueue_chained_draft at \
+                         base_pos={pos_pre_verify} accepted={accepted_count} failed: {e}"
+                    ))
+                })?;
+        }
+        self.chained_active
+            .store(chained, std::sync::atomic::Ordering::Release);
+        if !chained {
+            let _ = self.redraft_after_window(
+                session,
+                mtp,
+                batched_input,
+                batched_positions,
+                emitted_logits,
+            );
+        }
+        Ok(CommitTiming {
+            rb_ms: 0.0,
+            draft_ms: t_d0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Partial accept (A7): recover to exactly `base + accepted`, then
+    /// re-draft from the recovered state. `recurrent` selects the
+    /// snapshot/plane recovery from the plain KV-commit path.
+    fn commit_partial_accept(&self, w: WindowCtx<'_>) -> Result<CommitTiming> {
+        let WindowCtx {
+            session,
+            mtp,
+            adapters,
+            draft_block,
+            input_ids,
+            positions,
+            emitted_logits,
+            verify_len,
+            accepted_count,
+            use_m2_graph,
+            eager_fallback,
+            pos_pre_verify,
+            commit_plane,
+            kv_len_before,
+            pre_batch_snapshot,
+            recurrent,
+            ..
+        } = w;
+        let mut rb_ms = 0.0f64;
+        let draft_ms: f64;
+        if recurrent {
+            let t_r0 = std::time::Instant::now();
+            let mut plane_done = false;
+            if commit_plane {
+                // Discard the window mirror (live stays the pre-batch
+                // anchor), then apply exactly base + accepted rows.
+                let base_p = positions
+                    .to_vec_f32()
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0.0) as usize;
+                let win_rows = verify_len + 1;
+                let mut n_committed = 0usize;
+                if let Some(caches) = session.model_state_mut().and_then(|s| {
+                    s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                }) {
+                    for c in caches.iter_mut() {
+                        c.end_spec_state(false);
+                    }
+                    let mut skip_logged = false;
+                    for (li, c) in caches.iter().enumerate() {
+                        let (Some(ssm), Some(conv)) =
+                            (c.ssm_state_dev.as_ref(), c.conv_state_dev.as_ref())
+                        else {
+                            if !skip_logged && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                                eprintln!("[plane-skip] layer={li} ssm={} conv={}", c.ssm_state_dev.is_some(), c.conv_state_dev.is_some());
+                                skip_logged = true;
+                            }
+                            continue;
+                        };
+                        let (Some(nkb), Some(vb), Some(db), Some(bb), Some(qb)) = (
+                            c.nk_win.as_ref(),
+                            c.v_win.as_ref(),
+                            c.decay_win.as_ref(),
+                            c.beta_win.as_ref(),
+                            c.qkv_win.as_ref(),
+                        ) else {
+                            if !skip_logged && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                                eprintln!("[plane-skip] layer={li} nk={} v={} decay={} beta={} qkv={}", c.nk_win.is_some(), c.v_win.is_some(), c.decay_win.is_some(), c.beta_win.is_some(), c.qkv_win.is_some());
+                                skip_logged = true;
+                            }
+                            continue;
+                        };
+                        let sd = ssm.shape().dims();
+                        let (n_v, hd) = (sd[0], sd[1]);
+                        if hd == 0 {
+                            continue;
+                        }
+                        let n_k = nkb.shape().elem_count() / (win_rows * hd);
+                        let channels = qb.shape().elem_count() / win_rows;
+                        if channels == 0 {
+                            continue;
+                        }
+                        let km1 = conv.shape().elem_count() / channels;
+                        let dev =
+                            grim_backend_rocm::RocmDevice::shared(ssm.device_ordinal() as usize);
+                        dev.gdn_commit_ssm_n(
+                            ssm.as_ref(),
+                            nkb.as_ref(),
+                            vb.as_ref(),
+                            db.as_ref(),
+                            bb.as_ref(),
+                            n_v,
+                            n_k,
+                            accepted_count + 1,
+                        )?;
+                        dev.gdn_commit_conv_n(
+                            conv.as_ref(),
+                            qb.as_ref(),
+                            channels,
+                            km1,
+                            accepted_count + 1,
+                        )?;
+                        n_committed += 1;
+                    }
+                    if std::env::var_os("GRIM_STATE_HASH").is_some() {
+                        if let Some(c0) = caches.first() {
+                            let pos = c0.current_pos;
+                            let hs = c0
+                                .ssm_state_dev
+                                .as_deref()
+                                .and_then(grim_models_transformer::qwen35::probe_state_hash);
+                            let hc = c0
+                                .conv_state_dev
+                                .as_deref()
+                                .and_then(grim_models_transformer::qwen35::probe_state_hash);
+                            eprintln!(
+                                "[commit-hash] accepted={accepted_count} pos={pos} ssm={hs:016x?} conv={hc:016x?}"
+                            );
+                        }
+                    }
+                    if n_committed > 0 {
+                        // Every layer's KV cursor, not just the GDN
+                        // ones: attention layers must not keep the
+                        // rejected window rows.
+                        for c in caches.iter_mut() {
+                            c.current_pos = base_p + 1 + accepted_count;
+                        }
+                    }
+                }
+                if n_committed > 0 {
+                    session.set_pos(base_p + 1 + accepted_count);
+                    let kv_before = session.kv_mut().map(|kv| kv.len());
+                    if let Some(kv) = session.kv_mut() {
+                        let want = base_p + 1 + accepted_count;
+                        if kv.len() != want {
+                            kv.rollback_to(want).map_err(|e| {
+                                Error::KvCache(format!(
+                                    "commit plane: KV rollback to {want} \
+                                     (base_pos={base_p}, accepted={accepted_count}) failed: {e}"
+                                ))
+                            })?;
+                        }
+                    }
+                    plane_done = true;
+                    if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                        eprintln!(
+                            "[commit-plane] layers={n_committed} rows={} pos={} kv_before={kv_before:?} kv_after={:?}",
+                            accepted_count + 1,
+                            base_p + 1 + accepted_count,
+                            session.kv_mut().map(|kv| kv.len()),
+                        );
+                    }
+                }
+            }
+            if plane_done {
+                rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
+                draft_ms = 0.0;
+            } else {
+                if commit_plane {
+                    // The plane was armed (so no snapshot was taken) but
+                    // committed nothing: rolling back is impossible, and
+                    // continuing would silently decode from dirty state.
+                    return Err(Error::Session(
+                        "commit plane armed but no layer committed; cannot roll back the verify window"
+                            .into(),
+                    ));
+                }
+                if let Some(base_kv_len) = kv_len_before {
+                    if let Some(kv) = session.kv_mut() {
+                        if kv.len() != base_kv_len {
+                            kv.rollback_to(base_kv_len).map_err(|e| {
+                                Error::KvCache(format!(
+                                    "partial accept: KV rollback to {base_kv_len} \
+                                     (base_pos={pos_pre_verify}, accepted={accepted_count}) failed: {e}"
+                                ))
+                            })?;
+                        }
+                    }
+                }
+                let had_snap = pre_batch_snapshot.is_some();
+                if let Some(snap) = pre_batch_snapshot {
+                    session.restore_recurrent_state(snap)?;
+                }
+                let base_last_pos = positions
+                    .to_vec_f32()
+                    .ok()
+                    .and_then(|v| v.last().copied())
+                    .unwrap_or(0.0);
+                let base_tok_rec = input_ids
+                    .to_vec_f32()
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0.0) as u32;
+                // Pre-verify anchor: the eager fallback has already advanced
+                // current_pos by 1+verify_len, so reading it here would be wrong.
+                let base_pos_rec = pos_pre_verify;
+                let mut accepted_toks = Vec::with_capacity(1 + accepted_count);
+                accepted_toks.push(base_tok_rec);
+                accepted_toks.extend_from_slice(&draft_block.tokens[..accepted_count]);
+                // Fast-path (~1 ms, zero GEMVs): publish row `accepted_count` of `head_input`
+                // from the M-token verify pass and roll back only the recurrent/KV state to
+                // `base_pos_rec + 1 + accepted_count` using the already-computed projections!
+                let reject_dump = std::env::var_os("GRIM_REJECT_DUMP").is_some();
+                if reject_dump {
+                    eprintln!(
+                        "[reject-dump] session before rollback: pos={} kv_len={:?} kv_len_before={kv_len_before:?} base={base_pos_rec} accepted={accepted_count} snap={}",
+                        session.current_pos(),
+                        session.kv_mut().map(|kv| kv.len()),
+                        had_snap,
+                    );
+                    // The eager fallback (after the EMA disables drafting) reads
+                    // these caches. If k_device was adopted into the graph, the
+                    // eager path has no KV at all.
+                    if let Some(caches) = session.model_state().and_then(|s| {
+                        s.downcast_ref::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
+                    }) {
+                        if let Some(c) = caches.get(3) {
+                            eprintln!(
+                                "[reject-dump] session cache[3]: pos={} k_dev={} v_dev={} k_host_len={}",
+                                c.current_pos,
+                                c.k_device.is_some(),
+                                c.v_device.is_some(),
+                                c.k_cache.len(),
+                            );
+                        }
+                    }
+                }
+                let dump_graph =
+                    |g: &mut Option<Box<dyn std::any::Any + Send>>, phase: &str| {
+                        use grim_tensor::BackendStorage as _;
+                        let Some(g) = g
+                            .as_mut()
+                            .and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+                        else {
+                            return;
+                        };
+                        // Layer 3 is a full-attention layer for the 27B (interval 4).
+                        let li = 3usize.min(g.buffers.k_arena.len().saturating_sub(1));
+                        let ord = g
+                            .buffers
+                            .k_arena
+                            .get(li)
+                            .map(|a| a.device_ordinal())
+                            .unwrap_or(0);
+                        let dev = grim_backend_rocm::RocmDevice::shared(ord);
+                        let _ = dev.synchronize();
+                        let read_u32 = |s: &grim_backend_rocm::RocmStorage| {
+                            s.copy_to_host().ok().and_then(|b| {
+                                (b.len() >= 4)
+                                    .then(|| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            })
+                        };
+                        let lt = g.buffers.layer_totals.get(li).and_then(read_u32);
+                        let kv0 = g.buffers.attn_kvlen_step0.get(li).and_then(read_u32);
+                        let mut hashes = [0u64; 2];
+                        if let Some(arena) = g.buffers.k_arena.get(li) {
+                            let rows = g.buffers.max_ctx.max(1);
+                            let stride = arena.bytes() / rows;
+                            if let Some(p) = arena.device_ptr() {
+                                for (i, r) in [base_pos_rec as usize, base_pos_rec as usize + 1]
+                                    .iter()
+                                    .enumerate()
+                                {
+                                    let mut host = vec![0u8; stride];
+                                    let res: grim_backend_rocm::HipErrorT = unsafe {
+                                        grim_backend_rocm::hipMemcpy(
+                                            host.as_mut_ptr() as *mut std::ffi::c_void,
+                                            (p as *const u8).add(r * stride)
+                                                as *const std::ffi::c_void,
+                                            stride,
+                                            grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                                        )
+                                    };
+                                    if res == grim_backend_rocm::hipSuccess {
+                                        hashes[i] =
+                                            host.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                                                (h ^ b as u64).wrapping_mul(0x100000001b3)
+                                            });
+                                    }
+                                }
+                            }
+                        }
+                        eprintln!(
+                            "[reject-dump] graph {phase}: pos={} batch={} lt[{li}]={lt:?} kv0[{li}]={kv0:?} krow[{}]={:016x} krow[{}]={:016x}",
+                            g.buffers.current_pos,
+                            g.buffers.batch,
+                            base_pos_rec,
+                            hashes[0],
+                            base_pos_rec + 1,
+                            hashes[1],
+                        );
+                    };
+                let fast_recovered = if use_m2_graph && !eager_fallback {
+                    let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+                    if reject_dump {
+                        dump_graph(&mut g_guard, "before rollback");
+                    }
+                    let _ =
+                        mtp.publish_m2_graph_hidden_row(&mut g_guard, session, accepted_count);
+                    let recovered = mtp
+                        .rollback_m2_graph_to_accepted(
+                            &mut g_guard,
+                            base_pos_rec,
+                            1 + accepted_count,
+                        )
+                        .map_err(|e| {
+                            Error::Session(format!(
+                                "graph partial accept: rollback to \
+                                 base_pos={base_pos_rec}+1+{accepted_count} failed: {e}"
+                            ))
+                        })?;
+                    if !recovered {
+                        // X1 declined: the graph could not restore exactly
+                        // base+accepted. The eager rebuild below is the only
+                        // honest recovery; count the event so a run that
+                        // leans on it is visible in its log.
+                        grim_core::telemetry::emit_fallback(
+                            "grim-speculative/wrapper",
+                            grim_core::telemetry::FallbackReason::Other,
+                            format!(
+                                "graph rollback declined (X1 Ok(false)) at \
+                                 base_pos={base_pos_rec} accepted={accepted_count}; rebuilding eagerly"
+                            ),
+                        );
+                    }
+                    if reject_dump {
+                        dump_graph(&mut g_guard, "after rollback");
+                    }
+                    recovered
+                } else {
+                    false
+                };
+                // Base-row fast path (models whose window saves the state right
+                // after row 0, e.g. Qwen4exp). The snapshot is already restored
+                // above, so on a miss the session is exactly what the replay expects.
+                let base_committed = had_snap
+                    && accepted_count == 0
+                    && self.commit_window_base_row(session).map_err(|e| {
+                        Error::Session(format!(
+                            "base-row commit at base_pos={pos_pre_verify} accepted=0 failed: {e}"
+                        ))
+                    })?;
+                let (last_rec_logits, last_rec_input, last_rec_pos) = if fast_recovered {
+                    session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
+                    if reject_dump {
+                        eprintln!(
+                            "[reject-dump] session after advance: pos={} kv_len={:?}",
+                            session.current_pos(),
+                            session.kv_mut().map(|kv| kv.len()),
+                        );
+                    }
+                    let last_tok = *accepted_toks.last().unwrap_or(&base_tok_rec);
+                    let last_abs_pos = (base_last_pos as usize).saturating_add(accepted_count);
+                    (
+                        emitted_logits.clone(),
+                        self.scalar_token_tensor(last_tok),
+                        self.scalar_position_tensor(positions, last_abs_pos)?,
+                    )
+                } else if base_committed {
+                    // Row 0's logits/hidden are already in the verify pass.
+                    session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
+                    (emitted_logits.clone(), input_ids.clone(), positions.clone())
+                } else {
+                    let mut l_logits =
+                        self.target.forward(session, input_ids, positions, adapters)?;
+                    let mut l_input = input_ids.clone();
+                    let mut l_pos = positions.clone();
+                    for i in 0..accepted_count {
+                        let tok = draft_block.tokens[i];
+                        let step_input = self.scalar_token_tensor(tok);
+                        let abs_pos = (base_last_pos as usize).saturating_add(1 + i);
+                        let step_pos = self.scalar_position_tensor(positions, abs_pos)?;
+                        l_logits = self
+                            .target
+                            .forward(session, &step_input, &step_pos, adapters)?;
+                        l_input = step_input;
+                        l_pos = step_pos;
+                    }
+                    // The rebuild forwards above advance the session again; the
+                    // committed position is the anchor plus what was accepted.
+                    session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
+                    (l_logits, l_input, l_pos)
+                };
+                // Immediately re-draft from recovered state so the next step stays
+                // in 1-pass batched verification instead of dropping to pending_draft=false.
+                rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
+                draft_ms =
+                    self.redraft_after_window(session, mtp, &last_rec_input, &last_rec_pos, &last_rec_logits);
+            }
+        } else {
+            if let Some(kv) = session.kv_mut() {
+                kv.commit(accepted_count)?;
+            }
+            // Base position = first row of the verify block (the anchor token's
+            // position); `positions.last()` is the last DRAFT row, not the base.
+            let base_last_pos = positions
+                .to_vec_f32()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0) as usize;
+            // Roll back session logical position so rejected draft tokens do not
+            // advance `current_pos` past `base_pos + 1 + accepted_count`.
+            session.set_pos(base_last_pos.saturating_add(1 + accepted_count));
+            // Immediately re-draft from the accepted suffix so non-recurrent
+            // MTP models (e.g. Inkling2Loop DFlare) stay in 1-pass batched
+            // verify instead of dropping to a wasted M=1 base step.
+            let t_d0 = std::time::Instant::now();
+            let last_tok = if accepted_count > 0 {
+                draft_block.tokens[accepted_count - 1]
+            } else {
+                input_ids
+                    .to_vec_f32()
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0.0) as u32
+            };
+            let last_abs_pos = base_last_pos.saturating_add(accepted_count);
+            if let Ok(last_pos_t) = self.scalar_position_tensor(positions, last_abs_pos) {
+                let last_in_t = self.scalar_token_tensor(last_tok);
+                let _ = self.redraft_after_window(
+                    session,
+                    mtp,
+                    &last_in_t,
+                    &last_pos_t,
+                    emitted_logits,
+                );
+            }
+            draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
+        }
+        Ok(CommitTiming { rb_ms, draft_ms })
+    }
+
+    /// Re-draft from recovered state so the next step stays in 1-pass batched
+    /// verification instead of dropping to `pending_draft = false`.
+    /// Returns the measured draft cost in ms; a draft error keeps the previous
+    /// pending block, exactly like the inline code it replaces.
+    fn redraft_after_window(
+        &self,
+        session: &mut dyn SessionT,
+        mtp: &dyn NativeMtp,
+        input: &Tensor,
+        positions: &Tensor,
+        logits: &Tensor,
+    ) -> f64 {
+        let t0 = std::time::Instant::now();
+        if let Ok(next_draft) = mtp.predict_multi_after_forward(session, input, positions, logits) {
+            *self
+                .pending_mtp_draft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
+        }
+        t0.elapsed().as_secs_f64() * 1000.0
+    }
+
     /// Reject fast path, run AFTER the pre-window snapshot restore: let the model
     /// make the state right after the window's BASE row live (`accepted_count ==
     /// 0` means only row 0 is committed). Returns `false` when the model does not
@@ -3970,18 +4534,102 @@ mod tests {
         assert_eq!(MtpVerifyPath::GraphM2.id(), "graph_m2");
         assert_eq!(MtpVerifyPath::GraphM2Chained.id(), "graph_m2_chained");
         assert_eq!(MtpVerifyPath::EagerDraftRows.id(), "eager_draft_rows");
-        // The three must stay distinguishable: an id collision would merge a
+        assert_eq!(MtpVerifyPath::GraphM1.id(), "graph_m1");
+        // The four must stay distinguishable: an id collision would merge a
         // graph-verified number with an eager-verified one in the ledger.
-        let ids = [
-            MtpVerifyPath::GraphM2.id(),
-            MtpVerifyPath::GraphM2Chained.id(),
-            MtpVerifyPath::EagerDraftRows.id(),
+        let paths = [
+            MtpVerifyPath::GraphM2,
+            MtpVerifyPath::GraphM2Chained,
+            MtpVerifyPath::EagerDraftRows,
+            MtpVerifyPath::GraphM1,
         ];
+        let ids: Vec<&str> = paths.iter().map(|p| p.id()).collect();
         for (i, a) in ids.iter().enumerate() {
             for b in ids.iter().skip(i + 1) {
                 assert_ne!(a, b);
             }
         }
+        // ...and each path must own its once-log slot. Mutation: mapping
+        // GraphM1 onto EagerDraftRows' slot (the old bug) makes this fail.
+        let mut slots: Vec<usize> = paths.iter().map(|p| p.log_slot()).collect();
+        slots.sort_unstable();
+        assert_eq!(
+            slots,
+            vec![0, 1, 2, 3],
+            "every verify path needs its own once-per-process log slot"
+        );
+    }
+
+    /// A4: only the LAST row is consumed by the base step. Mutation: reading
+    /// row 0 (`rows - 1` -> 0) returns the first row and fails here.
+    #[test]
+    fn last_logits_row_reads_only_the_final_row() {
+        // [3, 4] logits: only row 2 may be returned.
+        let flat: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let t = grim_backend_cpu::cpu_tensor(flat, Shape::new(vec![3, 4]));
+        assert_eq!(
+            SpeculativeCausalLm::last_logits_row(&t, 4).unwrap(),
+            vec![8.0, 9.0, 10.0, 11.0]
+        );
+        // Single row: unchanged.
+        let one = grim_backend_cpu::cpu_tensor(vec![1.0, 2.0, 3.0, 4.0], Shape::new(vec![1, 4]));
+        assert_eq!(
+            SpeculativeCausalLm::last_logits_row(&one, 4).unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    /// A6: the commit plane and the M=2 graph are mutually exclusive by
+    /// construction. Mutation: drop `!use_m2_graph` from `armed()` -> the
+    /// exhaustive loop finds an input where both are true.
+    #[test]
+    fn commit_plane_never_arms_with_the_m2_graph() {
+        for bits in 0u32..64 {
+            let inputs = CommitPlaneInputs {
+                plane_enabled: bits & 1 != 0,
+                recurrent: bits & 2 != 0,
+                use_m2_graph: bits & 4 != 0,
+                plane_state: bits & 8 != 0,
+                rowwise_gdn: bits & 16 != 0,
+                m3_row: bits & 32 != 0,
+            };
+            assert!(
+                !(inputs.armed() && inputs.use_m2_graph),
+                "graph and plane arms must be mutually exclusive: {inputs:?}"
+            );
+        }
+        // ...and the plane really is reachable, so the loop above is not vacuous.
+        let plane_arm = CommitPlaneInputs {
+            plane_enabled: true,
+            recurrent: true,
+            use_m2_graph: false,
+            plane_state: true,
+            rowwise_gdn: false,
+            m3_row: true,
+        };
+        assert!(plane_arm.armed(), "the plane arm must be reachable");
+        assert!(!CommitPlaneInputs {
+            use_m2_graph: true,
+            ..plane_arm
+        }
+        .armed());
+    }
+
+    /// A9: `GRIM_MTP_SEED_DEFER` skips the prefill seed draft (default OFF:
+    /// `seed_defer = false` keeps the existing behavior exactly).
+    #[test]
+    fn seed_defer_skips_the_prefill_draft() {
+        assert!(should_seed_prefill_draft(true, 1, 3, false, true, false));
+        assert!(
+            !should_seed_prefill_draft(true, 1, 3, false, true, true),
+            "GRIM_MTP_SEED_DEFER must skip the prefill seed"
+        );
+        // Nothing to seed without a depth, a multi-token step or a hidden state.
+        assert!(!should_seed_prefill_draft(true, 0, 3, false, true, false));
+        assert!(!should_seed_prefill_draft(true, 1, 1, false, true, false));
+        assert!(!should_seed_prefill_draft(true, 1, 3, false, false, false));
+        assert!(!should_seed_prefill_draft(false, 1, 3, false, true, false));
+        assert!(!should_seed_prefill_draft(true, 1, 3, true, true, false));
     }
 
     struct MockCausalLm {
@@ -4376,6 +5024,35 @@ mod tests {
         assert_eq!(got, want, "empty draft must equal plain forward exactly");
     }
 
+    /// A8: every emitted id is the PENALIZED argmax of its row. Row 0's raw
+    /// winner is token 3 but token 3 is in history, so rp=2.0 makes token 7
+    /// the pick; row 1's history adds the preceding draft 5. Mutation: drop
+    /// the penalty -> ids read [3, 5].
+    #[test]
+    fn emitted_ids_use_the_penalized_argmax_per_row() {
+        use grim_core::session::SessionT as _;
+        let mut row0 = vec![0.0f32; 16];
+        row0[3] = 10.0;
+        row0[7] = 9.5;
+        let mut row1 = vec![0.0f32; 16];
+        row1[5] = 10.0;
+        row1[9] = 9.6;
+        let logits = stacked_rows(&[
+            grim_backend_cpu::cpu_tensor(row0, Shape::new(vec![1, 16])),
+            grim_backend_cpu::cpu_tensor(row1, Shape::new(vec![1, 16])),
+        ]);
+        let mut s = Inner::new(grim_tensor::Device::Cpu);
+        s.push_generated(3);
+        let ids =
+            SpeculativeCausalLm::penalized_emitted_ids(&logits, 2, 16, 2.0, &s, 11, &[5]).unwrap();
+        // Row 0 history = [3, 11]; row 1 history = [3, 11, 5].
+        assert_eq!(ids, vec![7, 9]);
+        // Control: without the penalty the raw winners are emitted.
+        let raw =
+            SpeculativeCausalLm::penalized_emitted_ids(&logits, 2, 16, 1.0, &s, 11, &[5]).unwrap();
+        assert_eq!(raw, vec![3, 5]);
+    }
+
     fn tiny_wrapper() -> SpeculativeCausalLm {
         let cfg = grim_models_transformer::LlamaConfig {
             vocab_size: 8,
@@ -4764,6 +5441,83 @@ mod tests {
             let got = decode_stream(&wrapper, 16);
             assert_eq!(got, want, "offset {offset}: wrapper stream != plain stream");
         }
+    }
+
+    /// A7: `commit_full_accept` commits the window, publishes the emitted
+    /// count and primes the next window's draft.
+    #[test]
+    fn commit_full_accept_commits_the_window_and_primes_the_next_draft() {
+        let cfg = gate_cfg();
+        // Offset 1 drafts exactly the token the verify row will predict.
+        let mtp: Arc<dyn crate::native_mtp::NativeMtp> = Arc::new(PosModel::new(cfg.clone(), 1));
+        let wrapper = SpeculativeCausalLm::with_native_mtp(Box::new(PosModel::new(cfg, 1)), mtp);
+        let mut session = wrapper.new_session();
+        session.set_sampling_greedy(true);
+        // Step 1 seeds a draft from the base row.
+        wrapper
+            .forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[0.0]), &[])
+            .expect("seed");
+        assert!(wrapper.pending_mtp_draft.lock().unwrap().is_some());
+        // Step 2: the draft matches the verify row -> full accept.
+        let out = wrapper
+            .forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[1.0]), &[])
+            .expect("full accept");
+        assert_eq!(session.last_accepted_tokens(), 2);
+        assert_eq!(out.shape().dims(), &[2, GATE_VOCAB]);
+        assert!(
+            wrapper.pending_mtp_draft.lock().unwrap().is_some(),
+            "full accept must prime the next window's draft"
+        );
+    }
+
+    /// A7: `commit_partial_accept` (plain branch) restores exactly
+    /// base + 1 + accepted, emits one row, and re-drafts.
+    #[test]
+    fn commit_partial_accept_restores_base_plus_accepted_and_redrafts() {
+        let cfg = gate_cfg();
+        // Offset 0 drafts a token the target will reject.
+        let mtp: Arc<dyn crate::native_mtp::NativeMtp> = Arc::new(PosModel::new(cfg.clone(), 0));
+        let wrapper = SpeculativeCausalLm::with_native_mtp(Box::new(PosModel::new(cfg, 0)), mtp);
+        let mut session = wrapper.new_session();
+        session.set_sampling_greedy(true);
+        wrapper
+            .forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[0.0]), &[])
+            .expect("seed");
+        let pos_before = session.current_pos();
+        let out = wrapper
+            .forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[1.0]), &[])
+            .expect("partial accept");
+        assert_eq!(
+            session.current_pos(),
+            pos_before + 1,
+            "partial accept must land on base + 1 + accepted (accepted = 0)"
+        );
+        assert_eq!(out.shape().dims(), &[1, GATE_VOCAB]);
+        assert!(
+            wrapper.pending_mtp_draft.lock().unwrap().is_some(),
+            "partial accept must re-draft from the recovered state"
+        );
+    }
+
+    /// A7: `redraft_after_window` stores the predicted block and returns a
+    /// finite millisecond cost.
+    #[test]
+    fn redraft_after_window_primes_the_pending_draft() {
+        let cfg = gate_cfg();
+        let mtp: Arc<dyn crate::native_mtp::NativeMtp> = Arc::new(PosModel::new(cfg.clone(), 0));
+        let mtp_for_call = mtp.clone();
+        let wrapper = SpeculativeCausalLm::with_native_mtp(Box::new(PosModel::new(cfg, 0)), mtp);
+        let mut session = wrapper.new_session();
+        let logits = flat_t(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let ms = wrapper.redraft_after_window(
+            &mut *session,
+            mtp_for_call.as_ref(),
+            &flat_t(&[1.0]),
+            &flat_t(&[0.0]),
+            &logits,
+        );
+        assert!(ms.is_finite() && ms >= 0.0);
+        assert!(wrapper.pending_mtp_draft.lock().unwrap().is_some());
     }
 
     /// The depth authority may choose 0 mid-run (adaptive bandit). That step is

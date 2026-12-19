@@ -339,6 +339,12 @@ impl DepthController {
     pub fn record(&mut self, drafted: usize, accepted: usize, elapsed_ms: f64) {
         match self {
             Self::Adaptive(b) => b.record(drafted, accepted, elapsed_ms),
+            // PID is COST-BLIND by construction: it tunes depth from the accept
+            // rate only and IGNORES `elapsed_ms`. A step whose cost doubled at
+            // equal acceptance does not move its depth - which is exactly why
+            // the Adaptive arm (which prices time) is the default. Kept as the
+            // documented rollback (`GRIM_SPEC_DEPTH_MODE=pid`); out of scope
+            // for cost-aware tuning.
             Self::Pid(p) => {
                 p.update(accepted, drafted);
             }
@@ -373,5 +379,43 @@ mod tests {
             controller.update(0, 5);
         }
         assert_eq!(controller.current_depth(), 1);
+    }
+
+    /// A5: at EQUAL acceptance a depth that costs twice as much must lose.
+    /// The Adaptive arm is constructed explicitly (the default constructor
+    /// reads the env). Mutation: if `record` ignored `elapsed_ms` (the old
+    /// 1.0-ms floor), both depths tie and the second assert picks depth 2.
+    #[test]
+    fn adaptive_depth_prefers_shallow_when_cost_doubles_at_equal_acceptance() {
+        let cfg = AdaptiveDepthConfig {
+            window: 48,
+            kappa: 0.0,
+            hysteresis: 0.0,
+            explore_interval: 0,
+            min_depth: 1,
+            ..AdaptiveDepthConfig::default()
+        };
+        let mut cheap = DepthController::adaptive(cfg.clone());
+        for _ in 0..8 {
+            cheap.record(1, 1, 10.0);
+            cheap.record(2, 2, 20.0);
+        }
+        assert_eq!(
+            cheap.choose(2),
+            1,
+            "depth 2 at 2x cost with equal acceptance must not win"
+        );
+
+        // Control: same acceptance at the SAME cost -> deeper wins.
+        let mut equal_cost = DepthController::adaptive(cfg);
+        for _ in 0..8 {
+            equal_cost.record(1, 1, 10.0);
+            equal_cost.record(2, 2, 10.0);
+        }
+        assert_eq!(
+            equal_cost.choose(2),
+            2,
+            "equal cost and equal acceptance must prefer the deeper window"
+        );
     }
 }

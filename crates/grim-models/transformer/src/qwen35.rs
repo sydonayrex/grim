@@ -4007,6 +4007,117 @@ pub(crate) fn truncate_pos_log(pos_log: &mut Vec<u32>, bonus_pos: u32) -> usize 
     valid_len
 }
 
+/// Whether the draft loop should materialize per-row top-1 confidence.
+///
+/// Deliberately uncached: the switches are read on every draft so a runtime
+/// toggle takes effect immediately (a `OnceLock` here latched the first read
+/// for the life of the process).
+fn want_confidence(min_conf: f32) -> bool {
+    std::env::var("GRIM_SPEC_WIDTH").ok().as_deref() == Some("1")
+        || std::env::var("GRIM_MTP_MIN_CONF").is_ok()
+        || min_conf > 0.0
+}
+
+/// Whether the nextn draft runs through the captured HIP graph.
+fn nextn_graph_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MTP_NEXTN_GRAPH").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
+/// Draft depth after the `GRIM_MTP_DRAFT_ITERS` raise and the hard cap.
+fn effective_draft_depth(configured: usize, env_raise: usize) -> usize {
+    configured
+        .max(env_raise)
+        .min(crate::native_mtp::MTP_MAX_DRAFT_DEPTH)
+}
+
+/// Draft rows that still fit in a KV arena of `kv_ctx` rows starting at
+/// `current_pos`.
+fn rows_fitting_kv(depth: usize, current_pos: usize, kv_ctx: usize) -> usize {
+    depth.min(kv_ctx.saturating_sub(current_pos))
+}
+
+/// KV rows the nextn draft graph can address.
+///
+/// Mirrors the allocation in `Qwen35::draft_nextn_one_graph`
+/// (`GRIM_MTP_NEXTN_CTX`, default 4096, floor 64). That lives in
+/// `decode_graph.rs` (graph lane), so keep the two parses in sync.
+fn nextn_kv_ctx_capacity() -> usize {
+    std::env::var("GRIM_MTP_NEXTN_CTX")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 64)
+        .unwrap_or(4096)
+}
+
+/// Logs the first `GRIM_MTP_DRAFT_ITERS` raise of the draft depth.
+///
+/// Once per process: the cap is read on every draft, and a per-step line would
+/// bury the signal that the user is running an unvalidated depth.
+fn log_draft_iters_raised_once(from: usize, to: usize) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "[qwen35] GRIM_MTP_DRAFT_ITERS raised draft depth {from} -> {to} (hard cap {})",
+            crate::native_mtp::MTP_MAX_DRAFT_DEPTH
+        );
+    }
+}
+
+/// Root-to-node path for a BFS-ordered candidate tree.
+///
+/// `parents[i]` is the parent index of node `i` (root sentinel 0). Every hop
+/// is validated - the parent must precede the child (BFS order) and sit one
+/// level up - so a malformed array errors instead of looping or silently
+/// replaying the wrong prefix. With `parents` empty the parent is
+/// reconstructed from `depths` as the nearest earlier node one level up.
+fn tree_path(i: usize, depths: &[usize], parents: &[u32]) -> Result<Vec<usize>> {
+    if depths.get(i).is_none() {
+        return Err(grim_core::error::Error::Config(format!(
+            "forward_tree: node {i} out of range ({} nodes)",
+            depths.len()
+        )));
+    }
+    let mut path = vec![i];
+    let mut cur = i;
+    while depths[cur] > 0 {
+        let parent = if parents.is_empty() {
+            let want = depths[cur] - 1;
+            (0..cur).rev().find(|&j| depths[j] == want).ok_or_else(|| {
+                grim_core::error::Error::Config(format!(
+                    "forward_tree: no parent at depth {want} for node {cur}"
+                ))
+            })?
+        } else {
+            let p = *parents.get(cur).ok_or_else(|| {
+                grim_core::error::Error::Config(format!(
+                    "forward_tree: parents has no entry for node {cur}"
+                ))
+            })? as usize;
+            if p >= cur
+                || depths
+                    .get(p)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1)
+                    != depths[cur]
+            {
+                return Err(grim_core::error::Error::Config(format!(
+                    "forward_tree: node {cur} (depth {}) has non-BFS parent {p}",
+                    depths[cur]
+                )));
+            }
+            p
+        };
+        path.push(parent);
+        cur = parent;
+    }
+    path.reverse();
+    Ok(path)
+}
+
 impl Qwen35 {
     pub fn set_hadamard_plan(&mut self, plan: Option<crate::decode_graph::HadamardPlan>) {
         self.hadamard_plan = plan;
@@ -4021,7 +4132,10 @@ impl Qwen35 {
     /// The depth-2 default (2026-12-11, measured) chains the nextn block twice: on the
     /// 27B GSQ-RCO pair it is 44.9 tok/s at 2.47 tok/step vs 1.30 tok/step at depth 1,
     /// and depth 1 loops on thinking prompts (pre-existing defect). `GRIM_MTP_DEPTH=1`
-    /// restores the old default.
+    /// restores the old default. Hard-capped at
+    /// [`crate::native_mtp::MTP_MAX_DRAFT_DEPTH`]: past it the verify window's
+    /// per-row cost outgrows the extra accepted tokens (measured 75/45/35/19
+    /// tok/s at depth 1/2/3/4).
     pub fn mtp_depth(&self) -> usize {
         if self.nextn.is_some() {
             std::env::var("GRIM_MTP_DEPTH")
@@ -4029,6 +4143,7 @@ impl Qwen35 {
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&d| d >= 1)
                 .unwrap_or(2)
+                .min(crate::native_mtp::MTP_MAX_DRAFT_DEPTH)
         } else {
             0
         }
@@ -4166,11 +4281,7 @@ impl Qwen35 {
             grim_core::error::Error::Backend("draft_nextn_one: no nextn block loaded".into())
         })?;
         {
-            let use_graph = matches!(
-                std::env::var("GRIM_MTP_NEXTN_GRAPH").as_deref(),
-                Ok("1" | "true" | "on")
-            );
-            if use_graph {
+            if nextn_graph_enabled() {
                 if let Ok(Some(res)) =
                     self.draft_nextn_one_graph(nextn, token_id, h_prev, position, nextn_cache)
                 {
@@ -4238,7 +4349,8 @@ impl Qwen35 {
     /// block count, but one block can be iterated (each step consumes the
     /// previous step's token and block hidden); `GRIM_MTP_DRAFT_ITERS` raises
     /// the cap for the depth-2 experiment on a single-block checkpoint, at
-    /// lower per-token acceptance.
+    /// lower per-token acceptance. Hard-capped at
+    /// [`crate::native_mtp::MTP_MAX_DRAFT_DEPTH`]; a raise is logged once.
     pub fn mtp_iter_cap(&self) -> usize {
         let d = self.mtp_depth();
         if d == 0 {
@@ -4248,7 +4360,11 @@ impl Qwen35 {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        d.max(env)
+        let cap = effective_draft_depth(d, env);
+        if env > d && cap > d {
+            log_draft_iters_raised_once(d, cap);
+        }
+        cap
     }
 
     pub fn predict_nextn_draft(
@@ -4278,6 +4394,18 @@ impl Qwen35 {
         } else {
             cache.current_pos = truncate_pos_log(pos_log, bonus_pos);
         }
+        // The nextn draft graph's KV arena is exactly `GRIM_MTP_NEXTN_CTX`
+        // rows (decode_graph allocates it); a row past the arena is an
+        // out-of-bounds write, not a slow path. The eager cache grows on
+        // demand, so the check applies only to the graph.
+        let depth = if nextn_graph_enabled() {
+            rows_fitting_kv(depth, cache.current_pos, nextn_kv_ctx_capacity())
+        } else {
+            depth
+        };
+        if depth == 0 {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             let h_sum: f32 = h_prev
                 .to_vec_f32()
@@ -4303,13 +4431,12 @@ impl Qwen35 {
         // width scheduler (`GRIM_SPEC_WIDTH=1`) consumes, and the min_conf
         // gate below. Computing it needs a vocab-wide D2H, so it stays off
         // unless one of those consumers is enabled.
-        let want_conf = {
-            static WANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *WANT.get_or_init(|| {
-                std::env::var("GRIM_SPEC_WIDTH").ok().as_deref() == Some("1")
-                    || std::env::var("GRIM_MTP_MIN_CONF").is_ok()
-            })
-        } || min_conf > 0.0;
+        //
+        // Read the switches on EVERY call: a `OnceLock` latched the first
+        // read, so a test (or a runtime toggle) that enabled the width
+        // scheduler after the first draft kept paying for the D2H forever -
+        // or worse, never got confidence at all.
+        let want_conf = want_confidence(min_conf);
         for i in 0..depth {
             let pos = bonus_pos.saturating_add(i as u32);
             let (tok, logits, h_next) =
@@ -4790,14 +4917,23 @@ impl Qwen35 {
     /// by replaying each root-to-leaf prefix through the existing causal
     /// forward and restoring session/recurrent state between paths. It is
     /// correct for the interleaved KDA layers (which have a single evolving
-    /// state), but costs O(paths) forwards; a true packed single-pass trunk is
-    /// a separate, larger increment.
+    /// state), but costs O(paths) forwards - one per node, each of length
+    /// depth+1, because every path re-runs its prefix; a true packed
+    /// single-pass trunk is a separate, larger increment.
+    ///
+    /// `parents[i]`, when non-empty, is the BFS parent index of node `i`
+    /// (root sentinel 0) and must agree with `depths`; it is validated before
+    /// use. With `parents` empty the parent is the nearest earlier node one
+    /// level up.
+    ///
+    /// Fails closed on a recurrent model whose session has no snapshot hook:
+    /// without a restore, one path's state would leak into the next.
     pub fn forward_tree(
         &self,
         session: &mut dyn SessionT,
         tokens: &[u32],
         depths: &[usize],
-        _parents: &[u32],
+        parents: &[u32],
         base_pos: u32,
         adapters: &[AdapterHandle],
     ) -> Result<Option<Tensor>> {
@@ -4843,21 +4979,7 @@ impl Qwen35 {
         let n = tokens.len();
         let mut rows: Vec<Vec<f32>> = vec![vec![0.0f32; vocab]; n];
         for i in 0..n {
-            // Reconstruct the root-to-node path from BFS depths: the parent
-            // of a node at depth d is the nearest earlier node at depth d-1.
-            let mut path = vec![i];
-            let mut cur = i;
-            while depths[cur] > 0 {
-                let want = depths[cur] - 1;
-                let Some(parent) = (0..cur).rev().find(|&j| depths[j] == want) else {
-                    return Err(grim_core::error::Error::Config(format!(
-                        "Qwen35::forward_tree: no parent at depth {want} for node {cur}"
-                    )));
-                };
-                path.push(parent);
-                cur = parent;
-            }
-            path.reverse();
+            let path = tree_path(i, depths, parents)?;
             if depths[i] == 0 {
                 rows[i] = base_row.clone();
                 continue;
@@ -4867,7 +4989,15 @@ impl Qwen35 {
             let saved_skip = session.skip_output_projection();
             let saved_argmax = session.take_device_argmax();
             let saved_token = session.last_sampled_token();
+            // Fail closed: on a recurrent model without a snapshot hook the
+            // forward below would advance state that the next path inherits,
+            // silently mixing sibling branches.
             let snap = session.snapshot_recurrent_state()?;
+            if snap.is_none() && self.has_recurrent_state() {
+                return Err(grim_core::error::Error::Session(
+                    "Qwen35::forward_tree: recurrent state without a snapshot hook; refusing to replay tree paths on shared state".into(),
+                ));
+            }
             let prefix = &path[..path.len() - 1];
             let ids: Vec<f32> = prefix.iter().map(|&j| tokens[j] as f32).collect();
             let pos: Vec<f32> = prefix
@@ -13727,6 +13857,97 @@ mod kvq_arena_append_tests {
                     "head {h} block mismatch"
                 );
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod mtp_hardening_tests {
+    use super::*;
+
+    // C5: a BFS tree with two roots' worth of branches. depths/parents are
+    // consistent: node 3 is a child of 1, node 4 of 2.
+    const DEPTHS: [usize; 5] = [0, 1, 1, 2, 2];
+    const PARENTS: [u32; 5] = [0, 0, 0, 1, 2];
+
+    #[test]
+    fn tree_path_follows_parents() {
+        assert_eq!(tree_path(0, &DEPTHS, &PARENTS).unwrap(), vec![0]);
+        assert_eq!(tree_path(1, &DEPTHS, &PARENTS).unwrap(), vec![0, 1]);
+        assert_eq!(tree_path(3, &DEPTHS, &PARENTS).unwrap(), vec![0, 1, 3]);
+        assert_eq!(tree_path(4, &DEPTHS, &PARENTS).unwrap(), vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn tree_path_without_parents_reconstructs_from_depths() {
+        // With one node per level the depth scan is unambiguous.
+        let chain = [0usize, 1, 2, 3];
+        for node in 0..chain.len() {
+            assert_eq!(
+                tree_path(node, &chain, &[]).unwrap(),
+                (0..=node).collect::<Vec<_>>()
+            );
+        }
+        // With siblings it picks the nearest earlier node one level up, which
+        // is NOT necessarily the real parent - the reason `parents` must win
+        // when it is supplied.
+        assert_eq!(tree_path(3, &DEPTHS, &[]).unwrap(), vec![0, 2, 3]);
+        assert_eq!(tree_path(3, &DEPTHS, &PARENTS).unwrap(), vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn tree_path_rejects_non_bfs_parents() {
+        // Parent after its child: a cycle in the making.
+        assert!(tree_path(1, &DEPTHS, &[0, 2, 0, 1, 2]).is_err());
+        // Parent one level up is required.
+        assert!(tree_path(2, &DEPTHS, &[0, 0, 1, 1, 2]).is_err());
+        // Missing entry.
+        assert!(tree_path(3, &DEPTHS, &[0, 0]).is_err());
+        // Out-of-range node.
+        assert!(tree_path(9, &DEPTHS, &PARENTS).is_err());
+    }
+
+    // C4: the depth cap is a hard ceiling - no env value may pass it.
+    #[test]
+    fn draft_depth_is_hard_capped() {
+        let cap = crate::native_mtp::MTP_MAX_DRAFT_DEPTH;
+        assert_eq!(effective_draft_depth(2, 0), 2);
+        assert_eq!(effective_draft_depth(2, 3), 3);
+        assert_eq!(effective_draft_depth(2, 99), cap, "env raise must clamp");
+        assert_eq!(effective_draft_depth(99, 0), cap, "configured depth must clamp");
+        assert_eq!(effective_draft_depth(0, 0), 0);
+    }
+
+    // C4: draft rows may not overrun the nextn graph's KV arena.
+    #[test]
+    fn draft_rows_fit_the_kv_arena() {
+        assert_eq!(rows_fitting_kv(4, 10, 4096), 4);
+        assert_eq!(rows_fitting_kv(4, 4094, 4096), 2);
+        assert_eq!(rows_fitting_kv(4, 4095, 4096), 1);
+        assert_eq!(rows_fitting_kv(4, 4096, 4096), 0, "full arena serves no rows");
+        assert_eq!(rows_fitting_kv(4, 9000, 4096), 0, "past the arena serves no rows");
+    }
+
+    // C6: the confidence switch must be re-read on every call. With the old
+    // OnceLock the first (off) read latched and the second assertion failed.
+    #[test]
+    fn confidence_switch_is_read_per_call() {
+        temp_env::with_vars(
+            [
+                ("GRIM_SPEC_WIDTH", None::<&str>),
+                ("GRIM_MTP_MIN_CONF", None::<&str>),
+            ],
+            || assert!(!want_confidence(0.0), "no consumer -> no confidence D2H"),
+        );
+        temp_env::with_vars(
+            [
+                ("GRIM_SPEC_WIDTH", Some("1")),
+                ("GRIM_MTP_MIN_CONF", None::<&str>),
+            ],
+            || assert!(want_confidence(0.0), "width scheduler enables confidence"),
+        );
+        temp_env::with_var("GRIM_SPEC_WIDTH", None::<&str>, || {
+            assert!(want_confidence(0.5), "a min_conf value enables confidence");
         });
     }
 }

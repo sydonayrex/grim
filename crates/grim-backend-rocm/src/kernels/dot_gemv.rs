@@ -2166,6 +2166,127 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q80_f32act_gemv_v2(
     }
 }
 
+// MTP M-row arm (GRIM_MTP_MROW_GEMV): shared-read Q8_0 x f32-activation GEMV.
+//
+// One wave per 4 output columns serves ALL M rows: each weight block is loaded
+// and dequantized ONCE, then dotted against every row's activation block. The
+// per-row arithmetic is the exact expression tree of
+// `grim_dot4_q80_f32act_gemv_v2` at the same lane mapping - same activation
+// quantization (amax over 32 elements, d = amax/127 stored through _Float16),
+// same ascending sudot4 chain over the 8 packed quads, same
+// `facc += d_a * (d_b * iacc)` accumulation over the lane-strided block order,
+// same xor-butterfly cross-lane reduction - so every row is BITWISE equal to a
+// one-row launch of the M=1 kernel. The saving is weight traffic (one read for
+// M rows instead of M), not a changed reduction order.
+#define GRIM_MROW_GEMV_MAX 4
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_q80_f32act_gemv_mrow(
+    const float* __restrict__ act_f32,
+    const unsigned char* __restrict__ B_q80,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int col_base = blockIdx.x * 4;
+    const int lane     = threadIdx.x;
+    if (col_base >= N) return;
+
+    const int rows = (M < GRIM_MROW_GEMV_MAX) ? M : GRIM_MROW_GEMV_MAX;
+    const int n_q_blocks = K / GRIM_Q8_0_BLOCK_SIZE;
+    const long long col_stride = (long long)n_q_blocks * GRIM_Q8_0_BYTES;
+    const unsigned char* b0 = B_q80 + (long long)col_base * col_stride;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+
+    float facc[GRIM_MROW_GEMV_MAX][4];
+    #pragma unroll
+    for (int r = 0; r < GRIM_MROW_GEMV_MAX; r++) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) facc[r][j] = 0.0f;
+    }
+
+    for (int blk = lane; blk < n_q_blocks; blk += 32) {
+        // Weight block: read once, reused by every row below.
+        unsigned short db_v[4];
+        int b_v[4][8];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j < active_cols) {
+                const unsigned char* b_blk = b0 + j * col_stride + (long long)blk * GRIM_Q8_0_BYTES;
+                db_v[j] = ((const unsigned short*)b_blk)[0];
+                const grim_i32_a2* bw = (const grim_i32_a2*)(b_blk + 2);
+                #pragma unroll
+                for (int p = 0; p < 8; p++) {
+                    b_v[j][p] = bw[p];
+                }
+            } else {
+                db_v[j] = 0u;
+                #pragma unroll
+                for (int p = 0; p < 8; p++) {
+                    b_v[j][p] = 0;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < GRIM_MROW_GEMV_MAX; r++) {
+            if (r >= rows) break;
+            const float* blk_src =
+                act_f32 + (long long)r * K + (long long)blk * GRIM_Q8_0_BLOCK_SIZE;
+
+            float amax = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < GRIM_Q8_0_BLOCK_SIZE; e++) {
+                amax = fmaxf(amax, __builtin_fabsf(blk_src[e]));
+            }
+
+            const float d     = amax / 127.0f;
+            const float inv_d = (amax > 1e-9f) ? (127.0f / amax) : 0.0f;
+            _Float16 hd = (_Float16)d;
+            const float d_a = (float)hd;
+
+            int a4_reg[8];
+            #pragma unroll
+            for (int p = 0; p < 8; p++) {
+                signed char q0 = (signed char)__builtin_roundf(blk_src[p * 4 + 0] * inv_d);
+                signed char q1 = (signed char)__builtin_roundf(blk_src[p * 4 + 1] * inv_d);
+                signed char q2 = (signed char)__builtin_roundf(blk_src[p * 4 + 2] * inv_d);
+                signed char q3 = (signed char)__builtin_roundf(blk_src[p * 4 + 3] * inv_d);
+                a4_reg[p] = (int)((unsigned char)q0) |
+                            ((int)((unsigned char)q1) << 8) |
+                            ((int)((unsigned char)q2) << 16) |
+                            ((int)((unsigned char)q3) << 24);
+            }
+
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (j >= active_cols) break;
+                const float d_b = fp16_to_float_device(db_v[j]);
+                int iacc = 0;
+                #pragma unroll
+                for (int p = 0; p < 8; p++) {
+                    iacc = grim_sdot4(a4_reg[p], b_v[j][p], iacc);
+                }
+                facc[r][j] += d_a * (d_b * (float)iacc);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < GRIM_MROW_GEMV_MAX; r++) {
+        if (r >= rows) break;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                facc[r][j] += __shfl_xor(facc[r][j], off);
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)r * N + col_base + j] = facc[r][j];
+            }
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(128) grim_dot4_q80_f32act_gemv_v2_4w(
     const float* __restrict__ act_f32,
     const unsigned char* __restrict__ B_q80,

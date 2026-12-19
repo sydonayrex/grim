@@ -390,9 +390,12 @@ impl NativeMtp for Qwen35MtpAdapter {
         base_pos: u32,
         accepted_tokens: usize,
     ) -> Result<bool> {
+        // X1: the checked variant reports whether state was actually restored
+        // to `base_pos + accepted_tokens`. Returning an unconditional `true`
+        // hid an empty graph slot from the wrapper, which then skipped the
+        // eager rebuild on a no-op rollback (dirty state carried forward).
         self.qwen()?
-            .rollback_graph_to_accepted(graph_slot, base_pos, accepted_tokens)?;
-        Ok(true)
+            .rollback_graph_to_accepted_checked(graph_slot, base_pos, accepted_tokens)
     }
 
     fn commit_m2_graph_spec_state(
