@@ -196,6 +196,9 @@ pub fn compute_kernel_source() -> String {
     // IQ3XXS_GRID / KSIGNS_IQ2XS / grim_wr_f32_to_fp8, so it is included after
     // charon like the IQ GEMM family.
     s.push_str(crate::kernels::grey_rook::GREY_ROOK_KERNEL_SOURCE);
+    // PTQ1_0 ternary decode GEMV (LDS digit table + exact int8 dot). END-appended:
+    // reuses fp16_to_float_device from shared_device_fns (pushed first).
+    s.push_str(crate::kernels::ptq1_0_gemm::KERNEL_SOURCE);
     s
 }
 
@@ -273,6 +276,8 @@ mod source_asm_self_tests {
         // Prism/Bonsai FWHT-1024 kernels live in kernels::fwht.
         assert!(src.contains("grim_fwht_smem_f32"));
         assert!(src.contains("grim_fwht_block_f32"));
+        // PTQ1_0 ternary decode GEMV lives in kernels::ptq1_0_gemm.
+        assert!(src.contains("grim_dot4_ptq1_0_q80_gemv"));
     }
 
     #[test]

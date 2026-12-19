@@ -62,6 +62,9 @@ pub mod mrope;
 pub mod mxfp4_gemm;
 pub mod mxfp_standalone;
 pub mod preshuffled_attention;
+/// PTQ1_0 (GGUF tag 143) ternary decode GEMV: packed trits through an LDS
+/// digit table, exact int8 dot, one fp16 scale per 128 weights.
+pub mod ptq1_0_gemm;
 pub mod q2_0_gemm;
 pub mod q2k_gemm;
 pub mod q3k_gemm;
