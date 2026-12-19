@@ -323,7 +323,9 @@ impl RocmDevice {
         let mut heads_i = num_heads as i32;
         let mut rotary_i = cfg.rotary_dim.min(dim) as i32;
 
-        let total = (b * s * half) as usize;
+        // One thread per (batch, step, half-pair): the kernel loops over heads.
+        let nh = num_heads.max(1) as i32;
+        let total = (b * (s / nh) * half) as usize;
         let (grid, block) = linear_launch(total);
 
         self.launch_compute_kernel(
@@ -752,7 +754,9 @@ impl RocmDevice {
         let mut heads_i = num_heads as i32;
         let mut rotary_i = cfg.rotary_dim.min(dim) as i32;
 
-        let total = (b * s * half) as usize;
+        // One thread per (batch, step, half-pair): the kernel loops over heads.
+        let nh = num_heads.max(1) as i32;
+        let total = (b * (s / nh) * half) as usize;
         let (grid, block) = linear_launch(total);
 
         self.launch_compute_kernel(

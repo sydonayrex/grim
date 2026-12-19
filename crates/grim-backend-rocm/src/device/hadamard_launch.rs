@@ -19,6 +19,10 @@ use crate::{HipDim3, arg};
 /// (`grim_fwht_block_*`, decode); above it, the LDS smem variant
 /// (`grim_fwht_smem_*`, prefill). Mirrors Prism's decode/prefill split
 /// (fwht.cu:132-135).
+///
+/// Tried 1024 instead of 64 on 2026-12-18 (the block variant has 6 barriers /
+/// 24 LDS accesses vs 11 / 80): measured no change at rows=256 (114-116 vs
+/// 116 GB/s), so the vector is launch-bound, not barrier-bound. Reverted.
 const FWHT_BLOCK_VARIANT_MAX_ROWS: usize = 64;
 
 /// Launch `grim_fwht_signed`-style FWHT over `rows` rows of width `n`.
