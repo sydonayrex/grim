@@ -662,3 +662,5 @@ passes: 6.117e-2 vs 3.112e-2. So the FIRST repetition's error is entirely the be
 at the third pass does carried state add its own ~3.1e-2. Both paths restore, so the differing quantity
 is the CAPTURED pre_hidden/pre_blocks themselves - supporting the warmup-pollution hypothesis with a
 clean A/B (the residual stream is not in the warmup restore that puts the conv rings back).
+
+EARLY RING RESTORE ATTEMPT: restoring the first warmup's pristine ring state BEFORE the capture walk (so the captured pre_hidden/pre_blocks are exact) changed the anchor NOT AT ALL (6.117e-2). Refuted/discarded. The measured pre_hidden difference (graph 62f3884a vs eager 159250d1) is therefore explained by m-row ulps in the pre-loop layers themselves (graph row 0 runs at m=4, eager at m=1), which the pass restore re-injects every repetition - i.e. the systemic batched-GEMM ulp, not warmup pollution.
