@@ -605,10 +605,14 @@ impl AttentionOps for RocmDevice {
             );
         }
 
-        // Split-KV FlashDecoding acceleration for long-context single-token decode.
+        // Split-KV FlashDecoding acceleration for long-context single-token decode
+        // AND for the 2-3 row MTP verify window.
         // f32 KV only: the split kernel has no fp16 views (like the scalar
         // kernel below, which dispatches to the f16kv variant instead).
-        if seq_len == 1
+        // For rows > 1 the per-row arm gives row r its own KV length and split
+        // count, so each row is bitwise equal to a single-row launch at its own
+        // position - the lossless requirement for MTP verify.
+        if seq_len <= 3
             && kv_is_f32
             && kv_seq_len >= self.flash_decode_min_kv()
             && window.is_none()
@@ -616,6 +620,21 @@ impl AttentionOps for RocmDevice {
             && out_sum.is_none()
             && softcap <= 0.0
         {
+            if seq_len > 1 {
+                let stream = self.launch_flash_decode_mrows_for_ab(
+                    q_s,
+                    k_s,
+                    v_s,
+                    &storage,
+                    config.num_heads,
+                    config.num_kv_heads,
+                    config.head_dim,
+                    kv_seq_len,
+                    seq_len,
+                    true,
+                )?;
+                return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
+            }
             let num_splits = self.flash_decode_split_count(
                 q_s,
                 k_s,
