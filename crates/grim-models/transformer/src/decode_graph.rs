@@ -5247,7 +5247,7 @@ impl Qwen35Block {
                             grim_core::error::Error::Backend(format!("qwen35 ring wait: {e}"))
                         })?;
                 }
-                None => self.forward_graph_recurrent_kda(layer_idx, buffers, dev, true)?,
+                None => self.forward_graph_recurrent_kda(layer_idx, buffers, dev, true, true)?,
             }
 
             // 4. Output projection (ssm_out)
@@ -6042,6 +6042,13 @@ if std::env::var_os("GRIM_FFN_TRACE").is_some() { eprintln!("[ffn-flow] {} layer
         buffers: &DecodeGraphBuffers,
         dev: &Dev,
         save_conv_in: bool,
+        // Whether the batch==2 `S_spec` special mode may run. TRUE for the
+        // normal capture (it saves the post-row-0 state and writes row 1 to
+        // `S_spec`). FALSE for the reject replay: there S must end at the
+        // last replayed row, and the special mode leaves it at post-row-0
+        // (measured: replay of accepted=2 rows ended KDA one update behind
+        // the forced-reject oracle while conv was exact).
+        allow_post_row0: bool,
     ) -> Result<()> {
         let conv_w = self.ssm_conv1d.as_ref().ok_or_else(|| {
             grim_core::error::Error::Backend("recurrent block missing ssm_conv1d".into())
@@ -6123,7 +6130,7 @@ if std::env::var_os("GRIM_FFN_TRACE").is_some() { eprintln!("[ffn-flow] {} layer
         let use_fused_kda = USE_FUSED_KDA;
 
         if use_fused_kda {
-            let post_row0_ckpt = if batch == 2 {
+            let post_row0_ckpt = if batch == 2 && allow_post_row0 {
                 buffers.recurrent_ckpt.as_ref().and_then(|c| {
                     let sc_ptr = buffers.sc_state[layer_idx].device_ptr().unwrap_or(0);
                     let kd_ptr = kda_buf.state.device_ptr().unwrap_or(0);
@@ -7544,6 +7551,27 @@ impl Qwen35 {
         //      When `accepted == 1` (the common M=2 reject case), restoring it completes rollback
         //      with ZERO KDA kernel replay!
         let post_row0_ready = g.buffers.batch == 2 && accepted == 1 && g.buffers.recurrent_ckpt.is_some();
+        if std::env::var_os("GRIM_KDA_REPLAY_LOG").is_some() {
+            let kda = g
+                .buffers
+                .kda
+                .get(0)
+                .and_then(|o| o.as_ref())
+                .and_then(|k| crate::qwen35::probe_state_hash(&k.state))
+                .map(|v| format!("{v:016x}"))
+                .unwrap_or_else(|| "none".into());
+            let conv = g
+                .buffers
+                .sc_state
+                .get(0)
+                .and_then(|s| crate::qwen35::probe_state_hash(s))
+                .map(|v| format!("{v:016x}"))
+                .unwrap_or_else(|| "none".into());
+            eprintln!(
+                "[kda-replay] pre accepted={accepted} post_row0_ready={post_row0_ready} rows={} kda={kda} conv={conv}",
+                g.buffers.batch
+            );
+        }
         const FUSE_NORM_GATE: bool = true;
         let fuse_norm_gate = FUSE_NORM_GATE;
         if let Some(ref ckpt) = g.buffers.recurrent_ckpt {
@@ -7603,7 +7631,7 @@ impl Qwen35 {
                         };
                         if ord == blk_ord
                             && block
-                                .forward_graph_recurrent_kda(i, &g.buffers, &blk_dev, false)
+                                .forward_graph_recurrent_kda(i, &g.buffers, &blk_dev, false, false)
                                 .is_err()
                         {
                             ok = false;
@@ -7626,12 +7654,33 @@ impl Qwen35 {
                             _ => 0,
                         };
                         if ord == blk_ord {
-                            block.forward_graph_recurrent_kda(i, &g.buffers, &blk_dev, false)?;
+                            block.forward_graph_recurrent_kda(i, &g.buffers, &blk_dev, false, false)?;
                         }
                     }
                 }
             }
             g.buffers.batch = prev_batch;
+            if std::env::var_os("GRIM_KDA_REPLAY_LOG").is_some() {
+                let kda = g
+                    .buffers
+                    .kda
+                    .get(0)
+                    .and_then(|o| o.as_ref())
+                    .and_then(|k| crate::qwen35::probe_state_hash(&k.state))
+                    .map(|v| format!("{v:016x}"))
+                    .unwrap_or_else(|| "none".into());
+                let conv = g
+                    .buffers
+                    .sc_state
+                    .get(0)
+                    .and_then(|s| crate::qwen35::probe_state_hash(s))
+                    .map(|v| format!("{v:016x}"))
+                    .unwrap_or_else(|| "none".into());
+                eprintln!(
+                    "[kda-replay] post accepted={accepted} post_row0_ready={post_row0_ready} rows={} kda={kda} conv={conv}",
+                    g.buffers.batch
+                );
+            }
         }
         // 3. Set KV `current_pos`, `pos_dev`, and `layer_totals` to `base_pos + accepted`.
         let new_pos = base_pos + accepted as u32;
