@@ -4360,10 +4360,12 @@ impl Inkling2Loop {
             gpu_out
         } else {
             // CPU fallback path (used on Device::Cpu or if GPU arena allocation fails)
+            // k8v4 is the DEFAULT for the Inkling full-attention KV arena
+            // (owner request 2026-12-19); GRIM_KV_ARENA=f32|f16 opts out.
             let use_k8v4 = layer.is_full
                 && std::env::var("GRIM_KV_ARENA")
-                    .map(|v| v.eq_ignore_ascii_case("k8v4"))
-                    .unwrap_or(false);
+                    .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "f16" | "f32"))
+                    .unwrap_or(true);
             let kh: Vec<Vec<Vec<f32>>> = (0..seq)
                 .map(|s| {
                     (0..nkv)
@@ -4799,8 +4801,11 @@ impl Inkling2Loop {
             || self.graph_state.try_lock().map(|g| g.is_some()).unwrap_or(true);
         // k8v4 (int8/4 KV) is opt-in: f16/f32 precision paths are the default
         // for inkling2 (near-tie pooling amplifies KV rounding)
+        // k8v4 is the DEFAULT for the Inkling full-attention KV arena
+        // (owner request 2026-12-19); f32/f16 remain available via
+        // GRIM_KV_ARENA=f32|f16.
         let use_k8v4 = layer.is_full
-            && matches!(std::env::var("GRIM_KV_ARENA").as_deref(), Ok("k8v4" | "K8V4"));
+            && !matches!(std::env::var("GRIM_KV_ARENA").as_deref(), Ok("f32" | "F32" | "f16" | "F16"));
         let arena_ord = if let Some(ord) = slot.capture_ord {
             ord
         } else if capturing {
