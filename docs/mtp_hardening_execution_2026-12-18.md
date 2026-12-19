@@ -541,3 +541,10 @@ KV arena probe at the same cursor: at kv_len=20 the graph and the eager chain ar
 graph 9fc2ead2/3eea6308). The M-row KV append is the remaining state defect. Caveat: the probe hashes
 the whole arena, so unwritten tail rows are not fully excluded (buffers are zero-initialized and
 equal-capacity).
+
+Mechanism of the KV mismatch: the KV append (inkling2_loop.rs:4737-4763) runs ONCE per layer with
+seq rows, BEFORE the per-row attention wrapper, and its k/v sources come from the BATCHED short-conv.
+So appended rows carry the batched conv values even when the ring's final content matches. A per-row
+append needs a per-row cache_offset, but that is a frozen device scalar in the captured graph; the
+clean fix is per-row conv launches (host loop inside capture, like the router arm) so each appended row
+is the exact M=1 value. Not yet implemented.
