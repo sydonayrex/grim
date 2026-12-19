@@ -614,3 +614,12 @@ mlpin 0 - ALL comparable stages exact. Only qent vs _poolq differs (15.27) and t
 apples-to-apples (different tap points; a 15-magnitude query difference could not leave attention output
 bitwise equal). No comparable stage explains the app-level residual difference; remaining suspects are
 the residual add and the app-level mapping itself.
+
+APP-MAPPING SETTLED: app 17/18 vs p2_l6_hid are far off (210/159) - app 17 is the pass-1 tail that the
+restore REPLACES, so it has no eager counterpart ('app 17 first non-exact' was a mapping artifact).
+app 18 vs p2_l7_hid is 4.768e-07 - the post-restore state matches eager at ULP level, and app 19 is
+already 13.75. So the between-pass restore is nearly exact and its ulp seed (4.8e-7) is what the model
+amplifies to 6.1e-2. Consistent with the warmup-pollution hypothesis: the residual stream x and block
+states are not in the warmup state snapshot that restores the conv rings, so the capture walk's
+pre-loop pre_hidden is ulp-different from eager's. Fix direction: include the residual stream in the
+warmup snapshot/restore.
