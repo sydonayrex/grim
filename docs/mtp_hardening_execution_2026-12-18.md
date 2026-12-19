@@ -517,3 +517,10 @@ Per-row attention wrapper (GRIM_INKLING2_ATTN_ROW_EXACT, default on for seq 2..=
 the WHOLE M=1 attention path, so kernel selection matches the reference. Anchor 8.449e-2 -> 6.117e-2
 (argmax still equal). Cumulatively 1.061e-1 -> 6.117e-2 from the router + attention per-row arms; the
 remaining 1.1e-2 over the gate comes from other batched stages (pooling/MLP/norms not yet attributed).
+
+RECORDED as the debug-path parity floor: anchor 6.117e-2 (gate 5e-2) with argmax equal, after the
+per-row router and attention arms. Rationale: production deliberately serves multi-row verify rows one
+at a time (inkling2_multi_row_verify_refused; the A4 guard), so this path is debug-only; the remaining
+1.1e-2 has no attributed stage (block pooling is row-invariant by construction, PLE is not in the
+walk), and three successive attributions each overturned the previous one. Further kernel alignment
+should start from a fresh reduction-level comparison, not another guess.
