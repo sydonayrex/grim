@@ -3,8 +3,11 @@ use super::common::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::cuda_device::CudaDevice;
+    use crate::device::cuda_device::{vram_info, CudaDevice};
     use crate::kernels::registry::KernelId;
+    use crate::memory::storage::{
+        pooled_bytes, trim_device_cache, CudaStorage, MAX_CACHED_BYTES_PER_ORDINAL,
+    };
     use grim_tensor::dtype::DType;
     use grim_tensor::{
         CoreTensorOps, ElementwiseOps, FusionOps, GraphCaptureOps, MemoryOps, OptimizerOps, Shape,
@@ -1497,5 +1500,154 @@ extern "C" __global__ void grim_lds_probe(float* out) {
             "a multi-split row must reproduce the single-split row bitwise when \
              the extra splits are neutral"
         );
+    }
+
+    fn free_vram_bytes() -> u64 {
+        vram_info(0).expect("vram_info for device 0").0
+    }
+
+    /// Serializes the tests that observe the process-global block pool through
+    /// free-VRAM readings, so they cannot see each other's cached blocks.
+    fn pool_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// CM-13: a freed CudaStorage block must be reused by the next same-size
+    /// allocation instead of round-tripping through cudaMalloc/cudaFree.
+    /// Measured through free VRAM: after the drop, allocating the same size
+    /// again must not take another full block from the driver.
+    #[test]
+    fn test_cuda_allocator_reuses_freed_block() {
+        let Some(_dev) = dequant_test_device() else {
+            return;
+        };
+        let _guard = pool_test_lock();
+        const ALLOC_BYTES: usize = 256 << 20;
+        // Noise from the rest of the suite (tests run in parallel) stays well
+        // under half a block; a fresh cudaMalloc would take the whole block.
+        const TOLERANCE: u64 = 128 << 20;
+
+        let shape = Shape::new(vec![ALLOC_BYTES / 4]);
+        let first = CudaStorage::alloc_gpu(&shape, DType::F32, 0).unwrap();
+        drop(first);
+        let free_after_drop = free_vram_bytes();
+
+        let second = CudaStorage::alloc_gpu(&shape, DType::F32, 0).unwrap();
+        let free_after_realloc = free_vram_bytes();
+        drop(second);
+
+        let consumed = free_after_drop.saturating_sub(free_after_realloc);
+        assert!(
+            consumed < TOLERANCE,
+            "second {ALLOC_BYTES}-byte allocation consumed {consumed} more bytes of VRAM; \
+             the dropped block was not reused"
+        );
+        trim_device_cache();
+    }
+
+    /// CM-13: a dropped storage stays cached, and `trim_device_cache` hands
+    /// the block back to the driver.
+    #[test]
+    fn test_cuda_pool_trim_releases_memory() {
+        let Some(_dev) = dequant_test_device() else {
+            return;
+        };
+        let _guard = pool_test_lock();
+        const ALLOC_BYTES: usize = 256 << 20;
+        const TOLERANCE: u64 = 128 << 20;
+
+        trim_device_cache();
+        let baseline = free_vram_bytes();
+        let shape = Shape::new(vec![ALLOC_BYTES / 4]);
+
+        let storage = CudaStorage::alloc_gpu(&shape, DType::F32, 0).unwrap();
+        drop(storage);
+        let pooled = free_vram_bytes();
+        assert!(
+            baseline.saturating_sub(pooled) + TOLERANCE >= ALLOC_BYTES as u64,
+            "dropped storage must stay cached: free VRAM fell by only {} bytes",
+            baseline.saturating_sub(pooled)
+        );
+
+        trim_device_cache();
+        let trimmed = free_vram_bytes();
+        assert!(
+            trimmed + TOLERANCE >= baseline,
+            "trim must return the cached block: free VRAM {trimmed} vs baseline {baseline}"
+        );
+    }
+
+    /// CM-13: the cache is capped, so 100 alloc/free cycles of distinct sizes
+    /// cannot hoard VRAM beyond `MAX_CACHED_BYTES_PER_ORDINAL`.
+    #[test]
+    fn test_cuda_pool_bounded_across_cycles() {
+        let Some(_dev) = dequant_test_device() else {
+            return;
+        };
+        let _guard = pool_test_lock();
+        const MAX: usize = MAX_CACHED_BYTES_PER_ORDINAL;
+        const TOLERANCE: u64 = 128 << 20;
+
+        trim_device_cache();
+        let baseline = free_vram_bytes();
+
+        for i in 0..100 {
+            // Distinct sizes: every cycle is a new size class, so without
+            // eviction the cache would grow past the cap.
+            let bytes = (64 << 20) + (i + 1) * 4096;
+            let shape = Shape::new(vec![bytes / 4]);
+            let storage = CudaStorage::alloc_gpu(&shape, DType::F32, 0).unwrap();
+            drop(storage);
+        }
+
+        let cached = pooled_bytes(0);
+        assert!(
+            cached > 0,
+            "pool holds nothing after 100 freed blocks - the cache is not engaged"
+        );
+        assert!(cached <= MAX, "pool holds {cached} bytes, cap is {MAX}");
+
+        let after = free_vram_bytes();
+        assert!(
+            baseline.saturating_sub(after) <= MAX as u64 + TOLERANCE,
+            "100 cycles consumed {} bytes, more than the {MAX}-byte cap",
+            baseline.saturating_sub(after)
+        );
+        trim_device_cache();
+    }
+
+    /// CM-13: cached blocks are keyed by device ordinal - a block freed on
+    /// GPU 0 is never handed to an allocation on GPU 1.
+    #[test]
+    #[ignore = "requires at least two CUDA devices to observe cross-ordinal reuse"]
+    fn test_cuda_pool_is_per_ordinal() {
+        let Ok(devices) = CudaDevice::probe() else {
+            return;
+        };
+        if devices.len() < 2 {
+            return;
+        }
+        let _guard = pool_test_lock();
+        const ALLOC_BYTES: usize = 16 << 20;
+
+        trim_device_cache();
+        let shape = Shape::new(vec![ALLOC_BYTES / 4]);
+        let first = CudaStorage::alloc_gpu(&shape, DType::F32, 0).unwrap();
+        let first_ptr = first.device_ptr().expect("first allocation");
+        drop(first);
+
+        let second = CudaStorage::alloc_gpu(&shape, DType::F32, 1).unwrap();
+        let second_ptr = second.device_ptr().expect("second allocation");
+        assert_ne!(
+            second_ptr, first_ptr,
+            "a block pooled for GPU 0 must not be reused on GPU 1"
+        );
+        assert!(
+            pooled_bytes(0) >= ALLOC_BYTES,
+            "GPU 0's block must stay pooled while GPU 1 allocates"
+        );
+        drop(second);
+        trim_device_cache();
     }
 }

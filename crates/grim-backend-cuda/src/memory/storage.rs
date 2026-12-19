@@ -6,13 +6,219 @@ use grim_tensor::dtype::{
 };
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{BackendStorage, Shape};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
-    cudaFree, cudaMalloc, cudaMemcpy, cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice, cudaMemset,
-    cudaSetDevice, cudaSuccess,
+    cudaFree, cudaGetDevice, cudaMalloc, cudaMemcpy, cudaMemcpyDeviceToHost,
+    cudaMemcpyHostToDevice, cudaMemset, cudaSetDevice, cudaSuccess,
 };
+
+// ---------- Device block reuse pool ----------
+
+/// Upper bound on device memory cached per GPU ordinal. Blocks freed past the
+/// cap are returned to the driver immediately, so a long-running process
+/// cannot hoard VRAM.
+pub(crate) const MAX_CACHED_BYTES_PER_ORDINAL: usize = 512 * 1024 * 1024;
+
+/// Process-global cache of freed device blocks, keyed by `(ordinal, bytes)`.
+///
+/// Every block in here came from `cudaMalloc` and is owned by the pool until a
+/// new `CudaStorage` takes it or [`trim_device_cache`] releases it. Lookup is
+/// exact-size only: a request of `n` bytes never takes a block of another size.
+///
+/// Reuse is intentionally unsynchronized. All work on a device is issued on
+/// that device's single blocking stream, so a kernel (or a legacy-default-
+/// stream synchronous copy) that reuses a block is ordered after the last
+/// kernel that used it. Callers that issue work on private non-blocking
+/// streams must synchronize that stream before dropping storages it used.
+struct GpuBlockPool {
+    /// Free blocks per size class: oldest at the front, freshest at the back
+    /// (reuse prefers the most recently freed block).
+    blocks: HashMap<(usize, usize), VecDeque<u64>>,
+    /// Bytes currently cached per ordinal (the sum of its `blocks`).
+    cached_bytes: HashMap<usize, usize>,
+}
+
+impl GpuBlockPool {
+    fn take(&mut self, ordinal: usize, bytes: usize) -> Option<u64> {
+        let key = (ordinal, bytes);
+        let block = self.blocks.get_mut(&key)?.pop_back()?;
+        if self.blocks.get(&key).is_some_and(VecDeque::is_empty) {
+            self.blocks.remove(&key);
+        }
+        let cached = self.cached_bytes.entry(ordinal).or_insert(0);
+        *cached = cached.saturating_sub(bytes);
+        Some(block)
+    }
+
+    /// Pops the oldest block of the size class holding the most bytes for
+    /// `ordinal` (a per-class FIFO approximation of global LRU).
+    fn evict_one(&mut self, ordinal: usize) -> Option<u64> {
+        let key = self
+            .blocks
+            .iter()
+            .filter(|((o, _), blocks)| *o == ordinal && !blocks.is_empty())
+            .max_by_key(|((_, bytes), blocks)| bytes.saturating_mul(blocks.len()))
+            .map(|(key, _)| *key)?;
+        let blocks = self.blocks.get_mut(&key)?;
+        let block = blocks.pop_front()?;
+        if blocks.is_empty() {
+            self.blocks.remove(&key);
+        }
+        let cached = self.cached_bytes.entry(ordinal).or_insert(0);
+        *cached = cached.saturating_sub(key.1);
+        Some(block)
+    }
+
+    /// Caches `block`, evicting oldest blocks while over the cap. Returns the
+    /// blocks the caller must release (the evicted ones, or `block` itself
+    /// when it cannot be cached).
+    fn recycle(&mut self, ordinal: usize, bytes: usize, block: u64) -> Vec<u64> {
+        if bytes == 0 || bytes > MAX_CACHED_BYTES_PER_ORDINAL {
+            return vec![block];
+        }
+        let mut released = Vec::new();
+        while self.cached_bytes.get(&ordinal).copied().unwrap_or(0) + bytes
+            > MAX_CACHED_BYTES_PER_ORDINAL
+        {
+            match self.evict_one(ordinal) {
+                Some(evicted) => released.push(evicted),
+                None => break,
+            }
+        }
+        if self.cached_bytes.get(&ordinal).copied().unwrap_or(0) + bytes
+            <= MAX_CACHED_BYTES_PER_ORDINAL
+        {
+            self.blocks
+                .entry((ordinal, bytes))
+                .or_default()
+                .push_back(block);
+            *self.cached_bytes.entry(ordinal).or_insert(0) += bytes;
+        } else {
+            released.push(block);
+        }
+        released
+    }
+
+    /// Removes every cached block for `ordinal`, returning them for release.
+    fn drain_ordinal(&mut self, ordinal: usize) -> Vec<u64> {
+        self.cached_bytes.remove(&ordinal);
+        let mut drained = Vec::new();
+        self.blocks.retain(|(o, _), blocks| {
+            if *o == ordinal {
+                drained.extend(blocks.drain(..));
+                false
+            } else {
+                true
+            }
+        });
+        drained
+    }
+
+    /// Removes every cached block, grouped by the ordinal it belongs to.
+    fn drain_all(&mut self) -> Vec<(usize, Vec<u64>)> {
+        self.cached_bytes.clear();
+        let mut drained: HashMap<usize, Vec<u64>> = HashMap::new();
+        for ((ordinal, _), blocks) in self.blocks.drain() {
+            drained.entry(ordinal).or_default().extend(blocks);
+        }
+        drained.into_iter().collect()
+    }
+}
+
+static GPU_POOL: LazyLock<Mutex<GpuBlockPool>> = LazyLock::new(|| {
+    Mutex::new(GpuBlockPool {
+        blocks: HashMap::new(),
+        cached_bytes: HashMap::new(),
+    })
+});
+
+fn pool_lock() -> MutexGuard<'static, GpuBlockPool> {
+    GPU_POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Releases `blocks` (allocated on `ordinal`) to the driver.
+///
+/// Called only after the pool lock is dropped: cudaFree synchronizes with
+/// pending work and must never run under the pool mutex.
+fn release_blocks(ordinal: usize, blocks: &[u64]) {
+    if blocks.is_empty() {
+        return;
+    }
+    // SAFETY: every pointer came from cudaMalloc and is owned by the pool, not
+    // by any live storage. The current device is saved and restored so this
+    // does not retarget the caller's subsequent work.
+    unsafe {
+        let mut previous: i32 = 0;
+        let restore = cudaGetDevice(&mut previous) == cudaSuccess;
+        let _ = cudaSetDevice(ordinal as i32);
+        for &block in blocks {
+            let _ = cudaFree(block as *mut c_void);
+        }
+        if restore {
+            let _ = cudaSetDevice(previous);
+        }
+    }
+}
+
+/// Releases every block cached by the device memory pool, returning its VRAM
+/// to the driver. Live tensors are unaffected; subsequent allocations start
+/// from an empty cache.
+pub fn trim_device_cache() {
+    let drained = pool_lock().drain_all();
+    for (ordinal, blocks) in drained {
+        release_blocks(ordinal, &blocks);
+    }
+}
+
+/// Bytes currently cached for `ordinal` (test-only introspection).
+#[cfg(test)]
+pub(crate) fn pooled_bytes(ordinal: usize) -> usize {
+    pool_lock()
+        .blocks
+        .iter()
+        .filter(|((o, _), _)| *o == ordinal)
+        .map(|((_, bytes), blocks)| bytes * blocks.len())
+        .sum()
+}
+
+/// Returns a device pointer for `bytes` on `ordinal`: a cached block of
+/// exactly that size when one is free, otherwise a fresh `cudaMalloc`.
+///
+/// On malloc failure the ordinal's cache is released and the allocation is
+/// retried once, so a caller that is holding the last blocks in the pool can
+/// still make progress.
+fn alloc_device_bytes(bytes: usize, ordinal: usize) -> Result<u64> {
+    let cached = pool_lock().take(ordinal, bytes);
+    if let Some(block) = cached {
+        return Ok(block);
+    }
+
+    // SAFETY: `dev_ptr` is a valid out-pointer and cudaMalloc transfers
+    // ownership of the returned allocation to us.
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    let mut res = unsafe { cudaMalloc(&mut dev_ptr, bytes) };
+    if res != cudaSuccess {
+        unsafe {
+            let _ = crate::device::handles::cudaDeviceSynchronize();
+        }
+        let released = pool_lock().drain_ordinal(ordinal);
+        release_blocks(ordinal, &released);
+        // SAFETY: as above; the retry runs after cached blocks were returned
+        // to the driver.
+        res = unsafe { cudaMalloc(&mut dev_ptr, bytes) };
+    }
+    if res != cudaSuccess {
+        return Err(Error::Backend(format!(
+            "cudaMalloc failed to allocate {} bytes with error {}",
+            bytes, res
+        )));
+    }
+    Ok(dev_ptr as u64)
+}
 
 /// Returns the byte size of a DType.
 pub(crate) fn dtype_byte_size(dtype: &DType) -> usize {
@@ -201,23 +407,10 @@ impl CudaStorage {
             )));
         }
 
-        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
-        let mut res = unsafe { cudaMalloc(&mut dev_ptr, byte_len) };
-        if res != cudaSuccess {
-            unsafe {
-                let _ = crate::device::handles::cudaDeviceSynchronize();
-            }
-            res = unsafe { cudaMalloc(&mut dev_ptr, byte_len) };
-        }
-        if res != cudaSuccess {
-            return Err(Error::Backend(format!(
-                "cudaMalloc failed to allocate {} bytes with error {}",
-                byte_len, res
-            )));
-        }
+        let dev_ptr = alloc_device_bytes(byte_len, device_ordinal)?;
 
         Ok(Self {
-            device_ptr: Some(dev_ptr as u64),
+            device_ptr: Some(dev_ptr),
             bytes: byte_len,
             shape: shape.clone(),
             dtype,
@@ -246,23 +439,10 @@ impl CudaStorage {
             )));
         }
 
-        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
-        let mut res = unsafe { cudaMalloc(&mut dev_ptr, bytes) };
-        if res != cudaSuccess {
-            unsafe {
-                let _ = crate::device::handles::cudaDeviceSynchronize();
-            }
-            res = unsafe { cudaMalloc(&mut dev_ptr, bytes) };
-        }
-        if res != cudaSuccess {
-            return Err(Error::Backend(format!(
-                "cudaMalloc failed to allocate {} bytes with error {}",
-                bytes, res
-            )));
-        }
+        let dev_ptr = alloc_device_bytes(bytes, device_ordinal)?;
 
         Ok(Self {
-            device_ptr: Some(dev_ptr as u64),
+            device_ptr: Some(dev_ptr),
             bytes,
             shape: shape.clone(),
             dtype,
@@ -312,9 +492,8 @@ impl CudaStorage {
             )
         };
         if res != cudaSuccess {
-            unsafe {
-                let _ = cudaFree(dev_ptr);
-            }
+            // `storage` owns the block: its Drop returns it to the pool. A
+            // manual cudaFree here would leave a dangling pointer in the pool.
             return Err(Error::Backend(format!(
                 "cudaMemcpyHostToDevice failed with error code {}",
                 res
@@ -345,9 +524,8 @@ impl CudaStorage {
             )
         };
         if res != cudaSuccess {
-            unsafe {
-                let _ = cudaFree(dev_ptr);
-            }
+            // `storage` owns the block: its Drop returns it to the pool. A
+            // manual cudaFree here would leave a dangling pointer in the pool.
             return Err(Error::Backend(format!(
                 "cudaMemcpyHostToDevice (raw bytes) failed with error code {}",
                 res
@@ -404,11 +582,13 @@ impl CudaStorage {
 
 impl Drop for CudaStorage {
     fn drop(&mut self) {
-        if let Some(ptr_val) = self.device_ptr {
+        if let Some(ptr_val) = self.device_ptr.take() {
             if ptr_val != 0 {
-                unsafe {
-                    let _ = cudaFree(ptr_val as *mut c_void);
-                }
+                // Return the block to the reuse pool; only blocks evicted past
+                // the cap (or rejected because they are too large) go back to
+                // the driver.
+                let released = pool_lock().recycle(self.ordinal, self.bytes, ptr_val);
+                release_blocks(self.ordinal, &released);
             }
         }
     }
