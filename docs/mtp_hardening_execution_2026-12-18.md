@@ -633,3 +633,7 @@ SEED LOCALIZED: layer 6 pass 2 graph-vs-eager per op: attnraw 0, attnconv 0, mlp
 non-zero), mlpout 2.384e-07. The ulp seed is born in the pooled MLP input stage (pooling + MLP message
 gate), not in attention. The pooling kernel is proven bitwise on equal inputs, so the m-dependent piece
 is the batched gate/pool interaction there.
+
+Per-row MLP message gate: NO effect (anchor 6.117e-2 -> 6.114e-2). Discarded. With the pooling kernel
+proven bitwise and attnconv exact, the mlpin ulp is therefore not the gate; the remaining input
+difference (block-state or cur rows) contradicts the row-0 hash matches and is unresolved.
