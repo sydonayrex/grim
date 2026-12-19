@@ -3170,50 +3170,28 @@ extern "C" __global__ void grim_fused_quant_gemm_q8_0(const float* __restrict__ 
 // A is quantized Q8_1-style per 32-block in registers (int8 codes + f32 scale):
 // the int dot is exact in s32 and the f32 scale is applied per block after the
 // MMA - the same numerics family as the DP4A path.
-extern "C" __global__ void grim_fused_quant_gemm_q8_0_packed(const float* __restrict__ A,
-                                                              const unsigned char* __restrict__ B_packed,
-                                                              float* __restrict__ C,
-                                                              int M, int N, int K) {
-    const int lane = threadIdx.x & 31;
-    const int g = lane >> 2;   // mma row group; also the activation (token) column
-    const int t = lane & 3;    // mma k group
-    const int warp = threadIdx.x >> 5;
-    const int col0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 16;
-    const int row0 = blockIdx.y * 8;
-    if (col0 >= N || row0 >= M) return;
-
+// Token rows each warp processes per weight load: the weight fragment is
+// loaded once per k-block and reused across RG mma tiles, cutting weight
+// traffic by this factor (the kernel is weight-streaming bound). The count is
+// a runtime choice dispatched to one of the unrolled instantiations below so
+// the accumulators stay in registers.
+template <int RG>
+__device__ __forceinline__ void grim_q8_gemm_body(const float* __restrict__ A,
+                                                  const unsigned char* __restrict__ B_packed,
+                                                  float* __restrict__ C,
+                                                  int M, int N, int K,
+                                                  int col0, int row0, int g, int t) {
     const int blocks_per_row = K / 32;
-    const float* a_row = A + min(row0 + g, M - 1) * K;
     // This lane's two weight columns in the mma A operand.
     const unsigned char* w0 = B_packed + min(col0 + g, N - 1) * blocks_per_row * 34;
     const unsigned char* w1 = B_packed + min(col0 + g + 8, N - 1) * blocks_per_row * 34;
 
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc[RG][4];
+    #pragma unroll
+    for (int rg = 0; rg < RG; ++rg)
+        for (int q = 0; q < 4; ++q) acc[rg][q] = 0.0f;
+
     for (int b_idx = 0; b_idx < blocks_per_row; ++b_idx) {
-        // Activation block for this lane's token: k = 4t..4t+3 and 16+4t..+3.
-        const int a_off = b_idx * 32 + 4 * t;
-        const float4 av0 = __ldg((const float4*)(a_row + a_off));
-        const float4 av1 = __ldg((const float4*)(a_row + a_off + 16));
-
-        float amax = fabsf(av0.x);
-        amax = fmaxf(amax, fabsf(av0.y));
-        amax = fmaxf(amax, fabsf(av0.z));
-        amax = fmaxf(amax, fabsf(av0.w));
-        amax = fmaxf(amax, fabsf(av1.x));
-        amax = fmaxf(amax, fabsf(av1.y));
-        amax = fmaxf(amax, fabsf(av1.z));
-        amax = fmaxf(amax, fabsf(av1.w));
-        // A token's 32-element block lives in four lanes: reduce there.
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-        const float a_scale = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
-
-        const int b0 = grim_q8_pack4(av0, a_scale);
-        const int b1 = grim_q8_pack4(av1, a_scale);
-        // C columns are tokens 2t and 2t+1: broadcast their block scales.
-        const float s0 = __shfl_sync(0xFFFFFFFFu, a_scale, 8 * t);
-        const float s1 = __shfl_sync(0xFFFFFFFFu, a_scale, 8 * t + 4);
-
         const int wb = b_idx * 34;
         const int ma0 = grim_q8_load4(w0 + wb + 2 + 4 * t);
         const int ma1 = grim_q8_load4(w1 + wb + 2 + 4 * t);
@@ -3222,22 +3200,75 @@ extern "C" __global__ void grim_fused_quant_gemm_q8_0_packed(const float* __rest
         const float dw0 = grim_f16_to_f32(((const unsigned short*)(w0 + wb))[0]);
         const float dw1 = grim_f16_to_f32(((const unsigned short*)(w1 + wb))[0]);
 
-        int d[4];
-        grim_q8_mma_m16n8k32(d, ma0, ma1, ma2, ma3, b0, b1);
-        acc0 += (float)d[0] * (dw0 * s0);
-        acc1 += (float)d[1] * (dw0 * s1);
-        acc2 += (float)d[2] * (dw1 * s0);
-        acc3 += (float)d[3] * (dw1 * s1);
+        #pragma unroll
+        for (int rg = 0; rg < RG; ++rg) {
+            const float* a_row = A + min(row0 + rg * 8 + g, M - 1) * K;
+            // Activation block for this lane's token: k = 4t..4t+3 and 16+4t..+3.
+            const int a_off = b_idx * 32 + 4 * t;
+            const float4 av0 = __ldg((const float4*)(a_row + a_off));
+            const float4 av1 = __ldg((const float4*)(a_row + a_off + 16));
+
+            float amax = fabsf(av0.x);
+            amax = fmaxf(amax, fabsf(av0.y));
+            amax = fmaxf(amax, fabsf(av0.z));
+            amax = fmaxf(amax, fabsf(av0.w));
+            amax = fmaxf(amax, fabsf(av1.x));
+            amax = fmaxf(amax, fabsf(av1.y));
+            amax = fmaxf(amax, fabsf(av1.z));
+            amax = fmaxf(amax, fabsf(av1.w));
+            // A token's 32-element block lives in four lanes: reduce there.
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            const float a_scale = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
+
+            const int b0 = grim_q8_pack4(av0, a_scale);
+            const int b1 = grim_q8_pack4(av1, a_scale);
+            // C columns are tokens 2t and 2t+1: broadcast their block scales.
+            const float s0 = __shfl_sync(0xFFFFFFFFu, a_scale, 8 * t);
+            const float s1 = __shfl_sync(0xFFFFFFFFu, a_scale, 8 * t + 4);
+
+            int d[4];
+            grim_q8_mma_m16n8k32(d, ma0, ma1, ma2, ma3, b0, b1);
+            acc[rg][0] += (float)d[0] * (dw0 * s0);
+            acc[rg][1] += (float)d[1] * (dw0 * s1);
+            acc[rg][2] += (float)d[2] * (dw1 * s0);
+            acc[rg][3] += (float)d[3] * (dw1 * s1);
+        }
     }
 
-    const int tok0 = row0 + 2 * t;
-    const int tok1 = tok0 + 1;
-    const int c0 = col0 + g;
-    const int c1 = c0 + 8;
-    if (tok0 < M && c0 < N) C[tok0 * N + c0] = acc0;
-    if (tok1 < M && c0 < N) C[tok1 * N + c0] = acc1;
-    if (tok0 < M && c1 < N) C[tok0 * N + c1] = acc2;
-    if (tok1 < M && c1 < N) C[tok1 * N + c1] = acc3;
+    #pragma unroll
+    for (int rg = 0; rg < RG; ++rg) {
+        const int tok0 = row0 + rg * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        const int c0 = col0 + g;
+        const int c1 = c0 + 8;
+        if (tok0 < M && c0 < N) C[tok0 * N + c0] = acc[rg][0];
+        if (tok1 < M && c0 < N) C[tok1 * N + c0] = acc[rg][1];
+        if (tok0 < M && c1 < N) C[tok0 * N + c1] = acc[rg][2];
+        if (tok1 < M && c1 < N) C[tok1 * N + c1] = acc[rg][3];
+    }
+}
+
+extern "C" __global__ void grim_fused_quant_gemm_q8_0_packed(const float* __restrict__ A,
+                                                              const unsigned char* __restrict__ B_packed,
+                                                              float* __restrict__ C,
+                                                              int M, int N, int K,
+                                                              int row_groups) {
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;   // mma row group; also the activation (token) column
+    const int t = lane & 3;    // mma k group
+    const int warp = threadIdx.x >> 5;
+    const int col0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 16;
+    const int row0 = blockIdx.y * (8 * row_groups);
+    if (col0 >= N || row0 >= M) return;
+
+    if (row_groups <= 1) {
+        grim_q8_gemm_body<1>(A, B_packed, C, M, N, K, col0, row0, g, t);
+    } else if (row_groups == 2) {
+        grim_q8_gemm_body<2>(A, B_packed, C, M, N, K, col0, row0, g, t);
+    } else {
+        grim_q8_gemm_body<4>(A, B_packed, C, M, N, K, col0, row0, g, t);
+    }
 }
 
 // ---- Fused quantize + GEMM: FP8 E4M3 activations ----------------------------- Computes C = A_quant @ B where A is quantized to FP8 E4M3 on-the-fly per-element (round-trip through fp8_e4m3).
