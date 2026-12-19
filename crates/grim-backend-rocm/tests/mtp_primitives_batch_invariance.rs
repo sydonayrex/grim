@@ -180,3 +180,98 @@ fn softmax_rows_bitwise_match_single_row() {
         }
     }
 }
+
+/// The BATCHED argmax kernel (`grim_sample_logits_argmax`, launched by
+/// `RocmDevice::launch_sample_logits_argmax_batch`) must follow the same
+/// contract as `contract_argmax`. `argmax_tie_and_nan_contract` above only
+/// covers `dev.argmax` (the single-row stage1/stage2 path), and
+/// `device_sampler_gpu` has no tie/NaN case, so this kernel was ungated.
+///
+/// Four rows, one case each, with the expectation stated up front:
+/// - cross-thread tie (index 3 in tid 3 vs index 258 in tid 2): the tree keeps
+///   the lower tid on a tie, so this is expected to FAIL (kernel 258, contract 3)
+///   until the tree compares indices.
+/// - finite row whose max is below the kernel's -1e30 accumulator init:
+///   expected to FAIL (kernel 0, contract 17) until the init is -INFINITY with
+///   a sentinel index.
+/// - all -inf row: expected to PASS - `contract_argmax` also returns 0 here
+///   (the first non-NaN value becomes best), so this is a regression case.
+/// - NaN mixed into a row: expected to PASS - `val > local_max` is false for
+///   NaN, so it is never selected.
+#[test]
+fn batched_argmax_matches_the_row_contract() {
+    use grim_backend_rocm::{
+        BackendStorage, HipMemcpyKind, as_rocm, hipMemcpy, hipSuccess,
+    };
+    use grim_tensor::dtype::{ArithType, Storage as DTypeStorage};
+
+    let Some(dev) = gpu_device() else { return };
+    let _lock = grim_backend_rocm::device::util::gpu_test_lock();
+
+    let vocab = 1024usize;
+    let mut rows: Vec<Vec<f32>> = Vec::new();
+    // 1) cross-thread tie: with a 256-thread block, tid = index % 256.
+    let mut r = vec![0.0f32; vocab];
+    r[3] = 5.0;
+    r[258] = 5.0;
+    rows.push(r);
+    // 2) max below -1e30 (finite): f32 can represent the gap at this magnitude.
+    let mut r = vec![-2e30f32; vocab];
+    r[17] = -1.5e30;
+    rows.push(r);
+    // 3) all -inf: regression case (contract returns 0 too).
+    rows.push(vec![f32::NEG_INFINITY; vocab]);
+    // 4) NaN mixed in: must never be selected.
+    let mut r = vec![0.5f32; vocab];
+    r[0] = f32::NAN;
+    r[100] = f32::NAN;
+    r[900] = 0.9;
+    rows.push(r);
+
+    let batch = rows.len();
+    let flat: Vec<f32> = rows.concat();
+    let logits = dev
+        .zeros(&Shape::new(vec![batch, vocab]), DType::F32)
+        .expect("logits");
+    let out = dev
+        .zeros(
+            &Shape::new(vec![batch]),
+            DType {
+                arith: ArithType::U32,
+                storage: DTypeStorage::Native,
+            },
+        )
+        .expect("out");
+    let logits_rs = as_rocm(&*logits).expect("rocm");
+    let out_rs = as_rocm(&*out).expect("rocm");
+    let lp = logits_rs.device_ptr_u64().expect("logits ptr");
+    unsafe {
+        assert_eq!(
+            hipMemcpy(
+                lp as *mut std::ffi::c_void,
+                flat.as_ptr() as *const std::ffi::c_void,
+                batch * vocab * 4,
+                HipMemcpyKind::HostToDevice
+            ),
+            hipSuccess
+        );
+    }
+    dev.launch_sample_logits_argmax_batch(logits_rs, out_rs, batch, vocab)
+        .expect("batched argmax");
+    dev.synchronize();
+    let got = out_rs.to_cpu_vec_u32().expect("readback");
+
+    let mut mismatches: Vec<String> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let want = contract_argmax(row);
+        eprintln!("[argmax-batch] case {i}: kernel={} contract={want}", got[i]);
+        if got[i] != want {
+            mismatches.push(format!("case {i}: kernel {} vs contract {want}", got[i]));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "batched argmax violates the row contract:\n  {}",
+        mismatches.join("\n  ")
+    );
+}
