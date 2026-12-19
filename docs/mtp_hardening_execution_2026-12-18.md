@@ -184,7 +184,10 @@ shows numeric near-tie variance on the same prompt.
 Implemented `DraftSlotMark` (`qwen4_mtp.rs`) plus the session field and pool visibility: the slot's KV/QSA
 lengths, device arena length, pool counter and GDN cache are marked before each draft and truncated when
 the frontier did not advance. Compiles (`cargo check -p grim-models-transformer`). The Qwen4 MTP engine
-test is the pending end-to-end gate.
+test, run for real against the 35B checkpoint (it previously skipped - the GGUF was not in the hardcoded
+`models/Qwen4MoE` path; the shards are now linked there), **passes** (21.2 s) after one correction it
+caught: the depth gate was re-reading `GRIM_FLASH_MTP` at call time (the test clears it after loading),
+so depth is now decided once at load and stored on the provider.
 
 ## Deviations, gaps and follow-ups
 
