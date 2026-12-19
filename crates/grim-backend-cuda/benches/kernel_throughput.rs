@@ -35,15 +35,16 @@ fn median_secs<F: FnMut()>(mut f: F) -> f64 {
     samples[samples.len() / 2]
 }
 
-fn report(name: &str, secs: f64, bytes: Option<usize>) {
-    match bytes {
-        Some(b) if secs > 0.0 => println!(
-            "{name:<34} {:>9.3} ms {:>8.1} GB/s",
-            secs * 1e3,
-            b as f64 / secs / 1e9
-        ),
-        _ => println!("{name:<34} {:>9.3} ms", secs * 1e3),
-    }
+fn report(name: &str, secs: f64, bytes: Option<usize>, flops: Option<u64>) {
+    let bw = match bytes {
+        Some(b) if secs > 0.0 => format!(" {:>8.1} GB/s", b as f64 / secs / 1e9),
+        _ => String::new(),
+    };
+    let fl = match flops {
+        Some(f) if secs > 0.0 => format!(" {:>9.1} GFLOP/s", f as f64 / secs / 1e9),
+        _ => String::new(),
+    };
+    println!("{name:<34} {:>9.3} ms{bw}{fl}", secs * 1e3);
 }
 
 /// Ramps the GPU clocks before any case is timed: otherwise the first case in
@@ -91,7 +92,7 @@ fn main() {
             let (_o, h) = dev.add(a.as_ref(), b.as_ref(), &shape).expect("add");
             h.synchronize().expect("sync add");
         });
-        report(&format!("add [{n} f32]"), secs, Some(3 * n * 4));
+        report(&format!("add [{n} f32]"), secs, Some(3 * n * 4), Some(n as u64));
     }
 
     if want("silu_mul") {
@@ -101,7 +102,7 @@ fn main() {
                 .expect("silu_mul");
             h.synchronize().expect("sync silu_mul");
         });
-        report(&format!("silu_mul [{n} f32]"), secs, Some(3 * n * 4));
+        report(&format!("silu_mul [{n} f32]"), secs, Some(3 * n * 4), None);
     }
 
     if want("rms_norm") {
@@ -115,7 +116,7 @@ fn main() {
             let (_o, h) = dev.rms_norm(a.as_ref(), w.as_ref(), 1e-6, &ns).expect("rms");
             h.synchronize().expect("sync rms");
         });
-        report(&format!("rms_norm [{rows}x{cols}]"), secs, Some(2 * n * 4));
+        report(&format!("rms_norm [{rows}x{cols}]"), secs, Some(2 * n * 4), Some((3 * n) as u64));
     }
 
     if want("softmax") {
@@ -126,7 +127,7 @@ fn main() {
             let (_o, h) = dev.softmax(a.as_ref(), &ns).expect("softmax");
             h.synchronize().expect("sync softmax");
         });
-        report(&format!("softmax [{rows}x{cols}]"), secs, Some(2 * n * 4));
+        report(&format!("softmax [{rows}x{cols}]"), secs, Some(2 * n * 4), Some((4 * n) as u64));
     }
 
     if want("qkv_attention") {
@@ -156,7 +157,7 @@ fn main() {
                 .expect("qkv");
             h.synchronize().expect("sync qkv");
         });
-        report("qkv_attention decode [32h, kv 2048]", secs, None);
+        report("qkv_attention decode [32h, kv 2048]", secs, None, Some((4 * heads * hd * kv_len) as u64));
     }
 
     if want("moe_dispatch") {
@@ -227,13 +228,17 @@ fn main() {
                 .expect("moe");
             h.synchronize().expect("sync moe");
         });
-        report("moe_dispatch [8 pairs, 8 exp, 1k]", secs, None);
+        report("moe_dispatch [8 pairs, 8 exp, 1k]", secs, None, Some((2 * 3 * pairs * hidden * inter) as u64));
     }
 
     if want("q8_0_gemm") {
         use grim_tensor::dtype::{ArithType, KQuantScheme, Storage};
         use grim_tensor::{MemoryOps, QuantOps};
-        let (m, k, n) = (8usize, 4096usize, 4096usize);
+        let m: usize = std::env::var("GRIM_BENCH_M")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8);
+        let (k, n) = (4096usize, 4096usize);
         let a = dev
             .from_cpu(&vec![0.01f32; m * k], &Shape::new(vec![m, k]), DType::F32)
             .expect("a");
@@ -256,6 +261,28 @@ fn main() {
                 .expect("q8_0 gemm");
             h.synchronize().expect("sync q8_0");
         });
-        report(&format!("q8_0 fused gemm [{m}x{n}x{k}]"), secs, Some(b_packed.len()));
+        report(&format!("q8_0 fused gemm [{m}x{n}x{k}]"), secs, Some(b_packed.len()), Some((2 * m * n * k) as u64));
+    }
+
+    if want("matmul") {
+        // Dense f32 compute probe through cuBLAS SGEMM: 2048^3 MACs.
+        let (m, n, k) = (2048usize, 2048usize, 2048usize);
+        let a = dev
+            .from_cpu(&vec![0.01f32; m * k], &Shape::new(vec![m, k]), DType::F32)
+            .expect("mm a");
+        let b = dev
+            .from_cpu(&vec![0.01f32; n * k], &Shape::new(vec![n, k]), DType::F32)
+            .expect("mm b");
+        let out = Shape::new(vec![m, n]);
+        let secs = median_secs(|| {
+            let (_o, h) = dev.matmul(a.as_ref(), b.as_ref(), &out).expect("matmul");
+            h.synchronize().expect("sync matmul");
+        });
+        report(
+            &format!("matmul f32 [{m}x{n}x{k}]"),
+            secs,
+            None,
+            Some(2 * (m * n * k) as u64),
+        );
     }
 }
