@@ -95,18 +95,13 @@ impl CudaDevice {
         Self::ensure_f32_input("qkv_attention k", k_s)?;
         Self::ensure_f32_input("qkv_attention v", v_s)?;
 
-        let max_s = match out_max {
-            Some(m) => Some(m.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
-                Error::Backend("qkv_attention out_max is not CudaStorage".into())
-            })?),
-            None => None,
-        };
-        let sum_s = match out_sum {
-            Some(s) => Some(s.as_any().downcast_ref::<CudaStorage>().ok_or_else(|| {
-                Error::Backend("qkv_attention out_sum is not CudaStorage".into())
-            })?),
-            None => None,
-        };
+        // The kernel does not produce attention statistics; silently ignoring
+        // the request would hand back unfilled buffers, so refuse it.
+        if out_max.is_some() || out_sum.is_some() {
+            return Err(Error::Unimplemented(
+                "qkv_attention: out_max/out_sum are not produced by the CUDA kernel".into(),
+            ));
+        }
 
         let out_storage = CudaStorage::alloc_gpu(out, DType::F32, self.ordinal)?;
         let inv_sqrt_d: f32 = 1.0 / (head_dim as f32).sqrt();
@@ -115,14 +110,8 @@ impl CudaDevice {
         let mut k_ptr = Self::dev_ptr_or_err("qkv_attention k", k_s)?;
         let mut v_ptr = Self::dev_ptr_or_err("qkv_attention v", v_s)?;
         let mut out_ptr = Self::dev_ptr_or_err("qkv_attention out", &out_storage)?;
-        let mut max_ptr: u64 = match max_s {
-            Some(m) => m.device_ptr.unwrap_or(0),
-            None => 0,
-        };
-        let mut sum_ptr: u64 = match sum_s {
-            Some(s) => s.device_ptr.unwrap_or(0),
-            None => 0,
-        };
+        let mut max_ptr: u64 = 0;
+        let mut sum_ptr: u64 = 0;
         let mut num_heads_i = num_heads as i32;
         let mut num_kv_heads_i = num_kv_heads as i32;
         let mut head_dim_i = head_dim as i32;
