@@ -46,11 +46,28 @@ fn report(name: &str, secs: f64, bytes: Option<usize>) {
     }
 }
 
+/// Ramps the GPU clocks before any case is timed: otherwise the first case in
+/// the process measures 5-10x slower than the same case later on.
+fn warm_gpu(dev: &CudaDevice) {
+    let shape = Shape::new(vec![8 * 1024 * 1024]);
+    let a = dev
+        .from_cpu(&vec![1.0f32; shape.elem_count()], &shape, DType::F32)
+        .expect("warm a");
+    let b = dev
+        .from_cpu(&vec![2.0f32; shape.elem_count()], &shape, DType::F32)
+        .expect("warm b");
+    for _ in 0..20 {
+        let (_o, h) = dev.add(a.as_ref(), b.as_ref(), &shape).expect("warm add");
+        h.synchronize().expect("warm sync");
+    }
+}
+
 fn main() {
     let Some(dev) = bench_device() else {
         eprintln!("no CUDA device; skipping kernel_throughput");
         return;
     };
+    warm_gpu(&dev);
     // `cargo bench -- <filter>` passes `--bench` first; take the first
     // non-flag argument as an optional case-name substring.
     let filter = std::env::args()
