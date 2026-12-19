@@ -3873,6 +3873,7 @@ impl SpeculativeCausalLm {
             batched_positions,
             emitted_logits,
             commit_plane,
+            verify_len,
             ..
         } = w;
         if commit_plane {
@@ -3919,7 +3920,7 @@ impl SpeculativeCausalLm {
         }
         let t_d0 = std::time::Instant::now();
         let mut chained = false;
-        if draft_chain_enabled() && depth == 1 && session.sampling_greedy() && !Self::m1_verify_enabled() {
+        if draft_chain_enabled() && verify_len == 1 && session.sampling_greedy() && !Self::m1_verify_enabled() {
             let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
             chained = mtp
                 .enqueue_chained_draft(
