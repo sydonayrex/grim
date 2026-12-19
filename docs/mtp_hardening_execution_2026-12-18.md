@@ -203,10 +203,20 @@ parallel-execution flakes, not real breaks.
 
 ### Chain-vs-serial draft A/B
 
-Same 17-token MTP prompt, 24 tokens, `GRIM_MTP_DRAFT_CHAIN=0` vs `=1`:
-`bbab42fa...` vs `c79edce2...` - **different streams**. The chained-draft path is not
-token-identical to the serial draft path, so it stays off (`GRIM_MTP_DRAFT_CHAIN` is already
-excluded from the long-context profile).
+Same 17-token MTP prompt, `GRIM_MTP_DRAFT_CHAIN=0` vs `=1`:
+- 24 tokens: `bbab42fa...` vs `c79edce2...`
+- 100 tokens: `eb9dcf1e...` (accepted/step 1.02) vs `3372118a...` (0.90)
+
+**Different streams at both lengths.** The chained-draft path is not token-identical to the serial draft
+path, so it stays off (`GRIM_MTP_DRAFT_CHAIN` is already excluded from the long-context profile).
+
+### Inkling M=n graph parity
+
+`inkling2_mn_graph_matches_eager_verify` with the real checkpoint and `GRIM_INKLING2_GRAPH=1` is
+**environment-blocked**: with default scratch, capture needs 448 MiB while the card has 19 MiB free;
+with `GRIM_INKLING2_SCRATCH_MB=64` it proceeds further and fails `gpu_kv append failed`. The 12.6 GB
+checkpoint plus capture scratch does not fit a 16 GB card in this configuration. No parity verdict was
+obtained.
 
 ### 3-median repeats (arm1 vs arm2)
 
