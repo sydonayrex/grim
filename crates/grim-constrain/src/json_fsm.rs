@@ -382,22 +382,27 @@ impl JsonState {
     }
 }
 
-pub fn apply_mask(logits: &mut [f32], mask: &[bool]) {
-    debug_assert_eq!(
-        logits.len(),
-        mask.len(),
-        "logits/mask length mismatch: {} vs {}",
-        logits.len(),
-        mask.len()
-    );
-    if mask.iter().all(|&m| !m) {
-        return;
+/// Mask `logits` with `mask`, loud-failing on anything that would silently leave
+/// positions unconstrained: a length mismatch or a mask that admits no token.
+pub fn apply_mask(logits: &mut [f32], mask: &[bool]) -> Result<(), grim_tensor::error::Error> {
+    if logits.len() != mask.len() {
+        return Err(grim_tensor::error::Error::Shape(format!(
+            "apply_mask: logits length {} does not match mask length {}",
+            logits.len(),
+            mask.len()
+        )));
+    }
+    if !mask.iter().any(|&m| m) {
+        return Err(grim_tensor::error::Error::Backend(
+            "apply_mask: the allowed token set is empty".into(),
+        ));
     }
     for (i, &m) in mask.iter().enumerate() {
         if !m {
             logits[i] = f32::NEG_INFINITY;
         }
     }
+    Ok(())
 }
 
 #[derive(Default)]

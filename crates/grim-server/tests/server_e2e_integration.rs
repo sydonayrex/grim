@@ -262,6 +262,9 @@ async fn test_server_chat_completions_streaming() {
 }
 
 #[tokio::test]
+// json_object/json_schema constrained generation is compiled in only with the
+// `constrained-gen` feature; without it the server correctly 400s.
+#[cfg(feature = "constrained-gen")]
 async fn test_server_chat_completions_constrained_schema() {
     let state = create_test_state();
     let app = build_router(state);
@@ -289,7 +292,12 @@ async fn test_server_chat_completions_constrained_schema() {
         .await
         .unwrap();
 
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    assert_eq!(status, StatusCode::OK, "body: {val}");
 }
 
 #[tokio::test]

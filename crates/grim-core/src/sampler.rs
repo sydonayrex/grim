@@ -86,6 +86,9 @@ pub struct SamplingParams {
     /// Minimum tokens to generate before EOS is allowed. Prevents premature stopping
     /// on models that may emit EOS-biased logits early in the sequence. 0 = no minimum.
     pub min_tokens: u32,
+    /// Min-p (0.0 = disabled): at T=1, drop tokens whose probability is below
+    /// `min_p * max_prob` before temperature is applied.
+    pub min_p: f32,
 }
 
 impl Default for SamplingParams {
@@ -99,6 +102,7 @@ impl Default for SamplingParams {
             repeat_penalty: 1.0,
             thinking_level: ThinkingLevel::Default,
             min_tokens: 0,
+            min_p: 0.0,
         }
     }
 }
@@ -445,12 +449,9 @@ impl TopPSampler {
 impl Sampler for TopPSampler {
     fn sample(&self, logits: &Tensor, history: &[u32]) -> Result<u32> {
         let v = logits.to_vec_f32()?;
-        let token = sample_logits(
+        let token = sample_logits_with_params(
             &v,
-            self.params.temperature,
-            self.params.top_p,
-            self.params.top_k,
-            self.params.repeat_penalty,
+            &self.params,
             history,
             &mut || self.next_u32(),
         );
@@ -603,19 +604,260 @@ pub fn logits_to_probs(
 }
 
 /// Convenience wrapper around [`logits_to_probs`] taking [`SamplingParams`].
+///
+/// With `min_p == 0` this is exactly [`logits_to_probs`] (the pre-min_p pipeline).
+/// With `min_p > 0` it switches to [`logits_to_probs_min_p`], whose documented
+/// order is top-k, top-p, min-p at T=1, then temperature.
 pub fn logits_to_probs_with_params(
     logits: &[f32],
     params: &SamplingParams,
     history: &[u32],
 ) -> Vec<f32> {
-    logits_to_probs(
-        logits,
-        params.temperature,
-        params.top_p,
-        params.top_k,
-        params.repeat_penalty,
-        history,
-    )
+    if params.min_p > 0.0 {
+        logits_to_probs_min_p(
+            logits,
+            params.temperature,
+            params.top_p,
+            params.top_k,
+            params.min_p,
+            params.repeat_penalty,
+            history,
+        )
+    } else {
+        logits_to_probs(
+            logits,
+            params.temperature,
+            params.top_p,
+            params.top_k,
+            params.repeat_penalty,
+            history,
+        )
+    }
+}
+
+/// Normalize `probs` in place to sum to 1 (no-op when the mass is zero).
+fn renormalize(probs: &mut [f32]) {
+    let sum: f32 = probs.iter().sum();
+    if sum > 0.0 && sum.is_finite() {
+        for p in probs.iter_mut() {
+            *p /= sum;
+        }
+    }
+}
+
+/// Numerically stable softmax over a logits row, NaN masked to -inf.
+fn softmax_probs(logits: &[f32]) -> Vec<f32> {
+    let n = logits.len();
+    let max = logits
+        .iter()
+        .map(|&x| if x.is_nan() { f32::NEG_INFINITY } else { x })
+        .fold(f32::NEG_INFINITY, f32::max);
+    // +INF dominant (INF - INF would be NaN) or an all-empty row: collapse to
+    // the one-hot the baseline pipeline produces in the same situation.
+    if !max.is_finite() {
+        let mut one_hot = vec![0.0f32; n];
+        let best = argmax_first(logits) as usize;
+        if best < n {
+            one_hot[best] = 1.0;
+        }
+        return one_hot;
+    }
+    let exps: Vec<f32> = logits
+        .iter()
+        .map(|&x| {
+            if x.is_nan() || x == f32::NEG_INFINITY {
+                0.0
+            } else {
+                (x - max).exp()
+            }
+        })
+        .collect();
+    let sum: f32 = exps.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return vec![0.0; n];
+    }
+    exps.iter().map(|&e| e / sum).collect()
+}
+
+/// Min-p pipeline with the documented order: repeat penalty, then at T=1:
+/// top-k truncation, top-p (nucleus) truncation, min-p truncation; finally
+/// temperature is applied to the surviving distribution.
+///
+/// Applying temperature last is the point of the min_p branch: `p^(1/T)`
+/// renormalized equals `softmax(logit / T)` over the surviving set, so no
+/// second pass over the raw logits is needed.
+pub fn logits_to_probs_min_p(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    min_p: f32,
+    repeat_penalty: f32,
+    history: &[u32],
+) -> Vec<f32> {
+    let n = logits.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if temperature <= 0.0 {
+        // Greedy is identical to the baseline pipeline: penalty then argmax.
+        let scaled = apply_repeat_penalty(logits, repeat_penalty, history);
+        let best = argmax_first(&scaled) as usize;
+        let mut one_hot = vec![0.0f32; n];
+        if best < n {
+            one_hot[best] = 1.0;
+        }
+        return one_hot;
+    }
+    let min_p = min_p.clamp(0.0, 1.0);
+    let penalized = apply_repeat_penalty(logits, repeat_penalty, history);
+
+    // ---- Stage 1: filters at T = 1 -------------------------------------
+    let mut probs = softmax_probs(&penalized);
+
+    // top-k by probability (= by logit rank)
+    if top_k > 0 && (top_k as usize) < n {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            probs[b]
+                .partial_cmp(&probs[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for &idx in order.iter().skip(top_k as usize) {
+            probs[idx] = 0.0;
+        }
+        renormalize(&mut probs);
+    }
+
+    // top-p nucleus
+    if top_p < 1.0 {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            probs[b]
+                .partial_cmp(&probs[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut mass = 0.0f32;
+        let mut cutoff = 0usize;
+        for &idx in &order {
+            mass += probs[idx];
+            cutoff += 1;
+            if mass >= top_p {
+                break;
+            }
+        }
+        let cutoff = cutoff.max(1);
+        for &idx in order.iter().skip(cutoff) {
+            probs[idx] = 0.0;
+        }
+        renormalize(&mut probs);
+    }
+
+    // min-p: keep p >= min_p * max(p)
+    let max_p = probs.iter().cloned().fold(0.0f32, f32::max);
+    if max_p > 0.0 {
+        let threshold = min_p * max_p;
+        for p in probs.iter_mut() {
+            if *p < threshold {
+                *p = 0.0;
+            }
+        }
+        renormalize(&mut probs);
+    }
+
+    // ---- Stage 2: temperature last --------------------------------------
+    if temperature != 1.0 {
+        for p in probs.iter_mut() {
+            if *p > 0.0 {
+                *p = p.powf(1.0 / temperature);
+            }
+        }
+        renormalize(&mut probs);
+    }
+    // Degenerate guard: the filters can only empty the row for non-finite input
+    // (min_p <= 1 always keeps the max, top-p keeps >= 1, top-k keeps k). Fall
+    // back to the unfiltered T=1 distribution so a returned token is never one
+    // that min_p/top-p excluded from a well-formed row.
+    if probs.iter().all(|&p| p == 0.0) {
+        probs = softmax_probs(&penalized);
+        if temperature != 1.0 {
+            for p in probs.iter_mut() {
+                if *p > 0.0 {
+                    *p = p.powf(1.0 / temperature);
+                }
+            }
+            renormalize(&mut probs);
+        }
+    }
+    probs
+}
+
+/// Weighted draw from a probability row: sort descending, accumulate, draw.
+/// Returns `None` when the row carries no mass (caller decides the fallback).
+fn draw_from_probs<F>(probs: &[f32], rng: &mut F) -> Option<u32>
+where
+    F: FnMut() -> u32,
+{
+    let mut order: Vec<usize> = (0..probs.len()).collect();
+    order.sort_by(|&a, &b| {
+        probs[b]
+            .partial_cmp(&probs[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut cumulative = 0.0f32;
+    let mut cdf: Vec<(usize, f32)> = Vec::with_capacity(probs.len());
+    for &idx in &order {
+        let p = probs[idx];
+        if p <= 0.0 {
+            continue;
+        }
+        cumulative += p;
+        cdf.push((idx, cumulative));
+    }
+    if cumulative <= 0.0 || cdf.is_empty() {
+        return None;
+    }
+    let draw = (rng() as f64 / (u32::MAX as f64)) * cumulative as f64;
+    for (idx, c) in &cdf {
+        if draw <= *c as f64 {
+            return Some(*idx as u32);
+        }
+    }
+    cdf.last().map(|(idx, _)| *idx as u32)
+}
+
+/// [`sample_logits`] taking [`SamplingParams`] so every field (including min_p) is honoured.
+/// With `min_p == 0` the probability row is bit-identical to [`sample_logits`]'s and the
+/// draw uses the same CDF, so the sampled sequence is token-identical for the same RNG stream.
+///
+/// Fallback rule when the row carries no mass at all: argmax over the
+/// penalty-transformed logits (the same transform the greedy path uses) - never
+/// an arbitrary index and never a token the filters excluded from a valid row.
+pub fn sample_logits_with_params<F>(
+    logits: &[f32],
+    params: &SamplingParams,
+    history: &[u32],
+    rng: &mut F,
+) -> u32
+where
+    F: FnMut() -> u32,
+{
+    if params.temperature <= 0.0 {
+        let scaled = apply_repeat_penalty(logits, params.repeat_penalty, history);
+        return argmax_first(&scaled);
+    }
+    let probs = logits_to_probs_with_params(logits, params, history);
+    if probs.is_empty() {
+        return 0;
+    }
+    match draw_from_probs(&probs, rng) {
+        Some(tok) => tok,
+        None => argmax_first(&apply_repeat_penalty(
+            logits,
+            params.repeat_penalty,
+            history,
+        )),
+    }
 }
 
 /// Pure, dependency-free token sampler. Pipeline: temperature-scale the logits → optional top-k truncation
@@ -779,9 +1021,192 @@ mod tests {
             repeat_penalty: 1.0,
             thinking_level: ThinkingLevel::Default,
             min_tokens: 0,
+            min_p: 0.0,
         }
         .into_sampler(42);
         assert_eq!(sampler.name(), "greedy");
+    }
+
+    // --- T4.2: min_p -------------------------------------------------------
+
+    /// T4.2 gate: with min_p unset (0) the parameterized path is token-identical
+    /// to the pre-existing baseline sampler for the same RNG stream.
+    #[test]
+    fn min_p_zero_is_token_identical_to_baseline() {
+        let logits = vec![0.5, 2.0, -1.0, 1.5, 0.0, 3.0, -2.0, 0.7];
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.9,
+            top_k: 5,
+            repeat_penalty: 1.2,
+            thinking_level: ThinkingLevel::Default,
+            min_tokens: 0,
+            min_p: 0.0,
+        };
+        let history = vec![1u32, 3, 3, 5];
+        let mut seed_a: u64 = 0xDEAD_BEEF;
+        let mut seed_b = seed_a;
+        let mut rng_a = || {
+            seed_a ^= seed_a << 13;
+            seed_a ^= seed_a >> 7;
+            seed_a ^= seed_a << 17;
+            (seed_a >> 32) as u32
+        };
+        let mut rng_b = || {
+            seed_b ^= seed_b << 13;
+            seed_b ^= seed_b >> 7;
+            seed_b ^= seed_b << 17;
+            (seed_b >> 32) as u32
+        };
+        for draw in 0..500 {
+            let baseline = sample_logits(
+                &logits,
+                params.temperature,
+                params.top_p,
+                params.top_k,
+                params.repeat_penalty,
+                &history,
+                &mut rng_a,
+            );
+            let with_params = sample_logits_with_params(&logits, &params, &history, &mut rng_b);
+            assert_eq!(baseline, with_params, "diverged at draw {draw}");
+        }
+    }
+
+    /// T4.2: min_p drops tokens below `min_p * max_prob` and renormalizes.
+    #[test]
+    fn min_p_truncates_tokens_below_threshold() {
+        let logits = vec![4.0, 0.0, 0.0, 0.0];
+        let params = SamplingParams {
+            min_p: 0.5,
+            ..Default::default()
+        };
+        let probs = logits_to_probs_with_params(&logits, &params, &[]);
+        assert_eq!(probs[0], 1.0, "only the dominant token survives: {probs:?}");
+        assert!(probs[1..].iter().all(|&p| p == 0.0), "{probs:?}");
+        // The same logits without min_p keep a non-zero tail.
+        let base = logits_to_probs_with_params(&logits, &SamplingParams::default(), &[]);
+        assert!(base[1] > 0.0);
+    }
+
+    /// T4.2: when min_p > 0 the documented order is top-k, top-p, min-p at T=1,
+    /// then temperature. Applying temperature first (the baseline order) would
+    /// leave only token 0 here; the documented order keeps all three.
+    #[test]
+    fn min_p_uses_top_k_top_p_min_p_at_t1_then_temperature() {
+        let logits = vec![2.0, 0.0, 0.0];
+        let params = SamplingParams {
+            temperature: 0.5,
+            top_p: 0.9,
+            top_k: 0,
+            min_p: 0.01,
+            ..Default::default()
+        };
+        let p = logits_to_probs_with_params(&logits, &params, &[]);
+        // Reference: softmax([2,0,0]) = [.7869,.1065,.1065]; top-p .9 keeps all;
+        // min-p .01 keeps all; then p^(1/T) = p^2 renormalized.
+        let expected = [0.9646, 0.0177, 0.0177];
+        for (i, (got, want)) in p.iter().zip(expected).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "token {i}: got {got}, want {want} (full: {p:?})"
+            );
+        }
+        // The baseline path (min_p = 0) applies temperature first: top-p then
+        // admits only token 0. This is the discriminator that makes the test
+        // fail if the min_p branch reuses the baseline order.
+        let baseline = logits_to_probs_with_params(
+            &logits,
+            &SamplingParams {
+                min_p: 0.0,
+                ..params
+            },
+            &[],
+        );
+        assert_eq!(baseline, vec![1.0, 0.0, 0.0]);
+    }
+
+    /// T4.2: on the min_p-unset path the host pipeline's surviving set agrees
+    /// with the device kernel's order (temperature scale -> top-k -> top-p).
+    /// The on-GPU half is the `device_sampler_gpu` matrix entry.
+    #[test]
+    fn host_order_agrees_with_device_kernel_order_without_min_p() {
+        // Mirrors DEVICE_SAMPLER_KERNEL_SOURCE pass 2 (top-k) and pass 3 (top-p)
+        // over temperature-scaled logits.
+        fn kernel_support(logits: &[f32], temperature: f32, top_k: u32, top_p: f32) -> Vec<bool> {
+            let n = logits.len();
+            let s: Vec<f32> = logits.iter().map(|&x| x / temperature).collect();
+            let mut keep = vec![true; n];
+            if top_k > 0 && (top_k as usize) < n {
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by(|&a, &b| {
+                    s[b].partial_cmp(&s[a]).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for &i in order.iter().skip(top_k as usize) {
+                    keep[i] = false;
+                }
+            }
+            if top_p < 1.0 {
+                let max = s
+                    .iter()
+                    .filter(|&&x| x.is_finite())
+                    .cloned()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let z: f32 = (0..n)
+                    .filter(|&i| keep[i])
+                    .map(|i| (s[i] - max).exp())
+                    .sum();
+                let mut order: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+                order.sort_by(|&a, &b| {
+                    s[b].partial_cmp(&s[a]).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut mass = 0.0f32;
+                let mut cutoff = 0usize;
+                for &i in &order {
+                    mass += (s[i] - max).exp() / z;
+                    cutoff += 1;
+                    if mass >= top_p {
+                        break;
+                    }
+                }
+                for &i in order.iter().skip(cutoff.max(1)) {
+                    keep[i] = false;
+                }
+            }
+            keep
+        }
+
+        let logits = vec![1.0, 2.5, -0.5, 0.3, 1.8, -1.0, 0.9, 2.0];
+        for (temperature, top_k, top_p) in
+            [(1.0, 0, 1.0), (0.7, 5, 0.9), (1.3, 3, 0.8), (0.5, 0, 0.95)]
+        {
+            let host = logits_to_probs(&logits, temperature, top_p, top_k, 1.0, &[]);
+            let kern = kernel_support(&logits, temperature, top_k, top_p);
+            for i in 0..logits.len() {
+                assert_eq!(
+                    host[i] > 0.0,
+                    kern[i],
+                    "support mismatch at token {i} for T={temperature} k={top_k} p={top_p}"
+                );
+            }
+        }
+    }
+
+    /// T4.2: `GenSampling::onto` must transfer min_p (it parsed it but dropped it).
+    #[test]
+    fn gen_sampling_onto_transfers_min_p() {
+        let g = GenSampling {
+            min_p: Some(0.05),
+            ..Default::default()
+        };
+        let sp = g.onto(SamplingParams::default());
+        assert_eq!(sp.min_p, 0.05);
+        // Unstated min_p preserves the base value.
+        let base = SamplingParams {
+            min_p: 0.2,
+            ..Default::default()
+        };
+        assert_eq!(GenSampling::default().onto(base).min_p, 0.2);
     }
 
     #[test]
@@ -1028,6 +1453,9 @@ impl GenSampling {
         }
         if let Some(tk) = self.top_k {
             base.top_k = tk;
+        }
+        if let Some(mp) = self.min_p {
+            base.min_p = mp;
         }
         base
     }

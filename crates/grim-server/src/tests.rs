@@ -2629,6 +2629,7 @@ fn test_cleanup_guard_runs_finish_request_on_drop() {
         max_new_tokens: 0,
         input_ids: Some(vec![0]),
         session: None,
+        turn_boundaries: vec![],
     };
     let _ = engine.enqueue_request(req);
     assert!(
@@ -2713,6 +2714,7 @@ async fn test_cancel_known_request_returns_200() {
         max_new_tokens: 0,
         input_ids: Some(vec![0]),
         session: None,
+        turn_boundaries: vec![],
     };
     let _ = engine.enqueue_request(req);
 

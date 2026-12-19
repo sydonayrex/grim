@@ -117,6 +117,7 @@ fn validate_schema_keywords(schema: &Value) -> Result<(), JsonSchemaCompilerErro
 }
 
 pub fn compile_json_schema(schema: Value) -> Result<JsonSchemaConstraint, JsonSchemaCompilerError> {
+    let schema = unwrap_openai_json_schema_object(schema);
     let _obj = schema.as_object().ok_or_else(|| JsonSchemaCompilerError {
         message: "json_schema must be a JSON object".to_string(),
     })?;
@@ -145,6 +146,25 @@ pub fn compile_json_schema(schema: Value) -> Result<JsonSchemaConstraint, JsonSc
         cache: Arc::new(Mutex::new(HashMap::new())),
         has_string_constraint,
     })
+}
+
+/// T4.1: the OpenAI `response_format.json_schema` object is `{name, schema}` (optionally with
+/// `description` / `strict`). Unwrap only when `name` is present, every key belongs to the
+/// wrapper shape, and `schema` is an object - the `name` requirement disambiguates a bare
+/// schema that happens to carry a `schema` property. Anything else compiles as-is.
+fn unwrap_openai_json_schema_object(schema: Value) -> Value {
+    const WRAPPER_KEYS: &[&str] = &["name", "description", "strict", "schema"];
+    if let Value::Object(map) = &schema {
+        if let Some(inner) = map.get("schema") {
+            let is_wrapper = map.contains_key("name")
+                && map.keys().all(|k| WRAPPER_KEYS.contains(&k.as_str()))
+                && inner.is_object();
+            if is_wrapper {
+                return inner.clone();
+            }
+        }
+    }
+    schema
 }
 
 fn resolve_refs(
@@ -1023,6 +1043,47 @@ mod f9_fast_path_tests {
             fast.to_vec(),
             slow,
             "fast path must agree with full validate"
+        );
+    }
+
+    /// T4.1: the standard OpenAI `json_schema` object is `{name, schema}` (plus optional
+    /// description/strict); the compiler must unwrap it and compile the inner schema, while a
+    /// bare schema keeps compiling unchanged.
+    #[test]
+    fn accepts_openai_json_schema_wrapper() {
+        let bare = serde_json::json!({
+            "type": "object",
+            "properties": { "city": { "type": "string" } },
+            "required": ["city"]
+        });
+        let wrapped = serde_json::json!({
+            "name": "weather",
+            "description": "a weather report",
+            "strict": true,
+            "schema": bare.clone()
+        });
+        let c_bare = compile_json_schema(bare).expect("bare schema compiles");
+        let c_wrapped = compile_json_schema(wrapped).expect("wrapped schema compiles");
+        assert_eq!(c_bare.schema(), c_wrapped.schema());
+        assert!(c_wrapped.is_consistent(r#"{"city": "Paris"}"#));
+        assert!(!c_wrapped.is_consistent(r#"{"city": 42}"#));
+
+        // A wrapper whose inner schema is invalid still fails loudly.
+        assert!(
+            compile_json_schema(serde_json::json!({
+                "name": "bad",
+                "schema": { "type": "object", "bogusKeyword": 1 }
+            }))
+            .is_err()
+        );
+
+        // Without `name` this is not the OpenAI wrapper: no unwrap, so the
+        // unknown top-level `schema` key is rejected like any bare schema.
+        assert!(
+            compile_json_schema(serde_json::json!({
+                "schema": { "type": "string" }
+            }))
+            .is_err()
         );
     }
 }

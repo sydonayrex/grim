@@ -150,6 +150,7 @@ impl Drop for RequestCleanupGuard {
         // Remove per-request sampler params so the map cannot grow with
         // every served request.
         let _ = take_request_sampler_params(self.request_id);
+        clear_request_host_override(self.request_id);
         if let Ok(mut hist) = REQUEST_HISTORIES.lock() {
             hist.remove(&self.request_id);
             if let Ok(mut sess) = REQUEST_SESSIONS.lock() {
@@ -541,6 +542,12 @@ static REQUEST_SAMPLER_PARAMS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<u64, SamplerParams>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// T4.2: requests whose sampling the device kernel cannot express (min_p > 0,
+/// until device min_p lands) are pinned to the host sampler for every step.
+static REQUEST_FORCE_HOST_SAMPLER: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
 /// Extract OpenAI-style sampling overrides from a request body object and
 /// register them under `request_id` for the device-side sampler.
 fn register_request_sampler_params(
@@ -573,6 +580,19 @@ fn register_request_sampler_params(
     if let Ok(mut reg) = REQUEST_SAMPLER_PARAMS.lock() {
         reg.insert(request_id, params);
     }
+    // T4.2: min_p is host-only for now; keep the device sampler out of the way.
+    let min_p_active = body_obj
+        .get("min_p")
+        .and_then(|v| v.as_f64())
+        .is_some_and(|x| x > 0.0);
+    {
+        let mut host = lock_unpoisoned(&REQUEST_FORCE_HOST_SAMPLER);
+        if min_p_active {
+            host.insert(request_id);
+        } else {
+            host.remove(&request_id);
+        }
+    }
 }
 
 fn take_request_sampler_params(request_id: u64) -> SamplerParams {
@@ -581,6 +601,68 @@ fn take_request_sampler_params(request_id: u64) -> SamplerParams {
         .ok()
         .and_then(|mut reg| reg.remove(&request_id))
         .unwrap_or_default()
+}
+
+/// T4.2: drop the host-sampler override for a finished request.
+fn clear_request_host_override(request_id: u64) {
+    lock_unpoisoned(&REQUEST_FORCE_HOST_SAMPLER).remove(&request_id);
+}
+
+/// Lock a mutex using the repo-wide unpoison convention: a panic elsewhere must
+/// not silently flip a sampling decision (a poisoned force-host set previously
+/// read as "false" and re-enabled the device path).
+fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// RAII cleanup for the host-sampler override: fires on every exit path,
+/// including a dropped future when the non-stream request times out.
+struct HostOverrideGuard(u64);
+
+impl Drop for HostOverrideGuard {
+    fn drop(&mut self) {
+        clear_request_host_override(self.0);
+    }
+}
+
+/// Fold the full 64-bit base seed into the 32-bit kernel seed argument (the
+/// decode step rides in the kernel's separate `position` argument). The old
+/// `base & 0xffff_ffff` discarded every high bit; xor-folding keeps all 64 bits
+/// significant while leaving the per-step stream structure unchanged.
+fn device_kernel_seed(base_seed: u64) -> u32 {
+    (base_seed ^ (base_seed >> 32)) as u32
+}
+
+/// The request's sampling parameters. Pure so the field mapping is unit-testable
+/// without an `AppState`.
+fn sampling_params_from_body(
+    body_obj: &serde_json::Map<String, serde_json::Value>,
+    thinking_level: grim_core::sampler::ThinkingLevel,
+) -> grim_core::sampler::SamplingParams {
+    grim_core::sampler::SamplingParams {
+        temperature: body_obj
+            .get("temperature")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32,
+        top_p: body_obj
+            .get("top_p")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32,
+        top_k: body_obj.get("top_k").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        repeat_penalty: body_obj
+            .get("repeat_penalty")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32,
+        thinking_level,
+        min_tokens: body_obj
+            .get("min_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32,
+        min_p: body_obj
+            .get("min_p")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
+    }
 }
 
 /// Historical CPU sampling path (WI-X3 fallback): D2H the full logits row,
@@ -604,7 +686,10 @@ fn cpu_sample_fallback(
             ),
             history,
         )
-        .unwrap_or(0);
+        // T4.3 loud contract: constraint failures (empty allowed set, missing
+        // vocab, mask/logits mismatch) must reach the client as generation
+        // errors - never be swallowed into an arbitrary token.
+        .map_err(|e| format!("sampling failed: {e}"))?;
     Ok(sampled.min((vocab_size as u32).saturating_sub(1)))
 }
 
@@ -657,7 +742,8 @@ fn sample_on_device(
                 .and_then(|v| v.parse().ok())
         })
         .unwrap_or(1.0);
-    // Per-step reproducible stream: low bits = base seed, high bits = step.
+    // Per-step reproducible stream: the full base seed is folded into the
+    // kernel's 32-bit seed argument, the step rides in its `position` argument.
     let base_seed: u64 = params
         .seed
         .or_else(|| {
@@ -666,7 +752,7 @@ fn sample_on_device(
                 .and_then(|v| v.parse().ok())
         })
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    let seed = (step << 32) | (base_seed & 0xffff_ffff);
+    let seed = device_kernel_seed(base_seed) as u64;
 
     // B1: penalty-aware device path first (no-op + legacy equivalent when inactive).
     let penalty = params.repeat_penalty.unwrap_or(1.0);
@@ -837,8 +923,14 @@ fn sample_next_token(
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             let has_active_constraint = sampler.name() == "constrained";
-            let device_token =
-                if t.device().is_rocm() && !cpu_sampler_forced && !has_active_constraint {
+            // T4.2: min_p has no device kernel yet; the host sampler owns the order.
+            let min_p_host_only =
+                lock_unpoisoned(&REQUEST_FORCE_HOST_SAMPLER).contains(&request_id);
+            let device_token = if t.device().is_rocm()
+                && !cpu_sampler_forced
+                && !has_active_constraint
+                && !min_p_host_only
+            {
                     let params = REQUEST_SAMPLER_PARAMS
                         .lock()
                         .ok()
@@ -1524,6 +1616,18 @@ fn ensure_model_available(state: &Arc<AppState>, requested_model: &str) -> Optio
     None
 }
 
+/// Build the standard `chat_completions` rejection body for a field we could not honour,
+/// naming the offending parameter in OpenAI's `error.param` slot.
+fn request_error_with_param(
+    code: ErrorCode,
+    param: &str,
+    message: impl Into<String>,
+) -> serde_json::Value {
+    let mut body = request_error(code, message);
+    body["error"]["param"] = serde_json::json!(param);
+    body
+}
+
 // The error is a fully-formed HTTP `Response` by design; boxing it would ripple
 // through every call site, so allow the large-Err lint here.
 #[allow(clippy::result_large_err)]
@@ -1563,6 +1667,8 @@ fn validate_chat_request(
         "top_logprobs",
         "presence_penalty",
         "frequency_penalty",
+        "min_p",
+        "stream_options",
         // WI-HYBRID Layer 2: optional session identity (slot affinity + block
         // pinning). Absence degrades to plain Layer 1.5 behavior.
         "session",
@@ -1591,6 +1697,102 @@ fn validate_chat_request(
                 }),
             )
                 .into_response());
+        }
+    }
+
+    // T4.5 honour-or-400: every whitelisted field is either honoured or
+    // rejected with the offending parameter named - never silently ignored.
+    // `user` is the documented no-op (echoed nowhere, used for nothing).
+    let param_400 = |param: &str, message: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(request_error_with_param(
+                ErrorCode::InvalidRequest,
+                param,
+                message,
+            )),
+        )
+            .into_response()
+    };
+
+    // `n` is honoured only as 1 (one choice per request).
+    if let Some(v) = body_obj.get("n") {
+        if !v.is_null() && v.as_u64() != Some(1) {
+            return Err(param_400(
+                "n",
+                format!("n={v} is not supported; only n=1 is implemented"),
+            ));
+        }
+    }
+    // Logprobs are not implemented: the OpenAI default (false / 0) is accepted.
+    if let Some(v) = body_obj.get("logprobs") {
+        if !v.is_null() && v.as_bool() != Some(false) {
+            return Err(param_400(
+                "logprobs",
+                "logprobs is not implemented; omit it or set it to false".to_string(),
+            ));
+        }
+    }
+    if let Some(v) = body_obj.get("top_logprobs") {
+        if !v.is_null() && v.as_u64() != Some(0) {
+            return Err(param_400(
+                "top_logprobs",
+                "top_logprobs is not implemented; omit it or set it to 0".to_string(),
+            ));
+        }
+    }
+    // Penalties are accepted at their no-op value 0; the implementation is deferred.
+    for key in ["presence_penalty", "frequency_penalty"] {
+        if let Some(v) = body_obj.get(key) {
+            if !v.is_null() && v.as_f64() != Some(0.0) {
+                return Err(param_400(
+                    key,
+                    format!("{key} is not implemented yet; only 0 is accepted"),
+                ));
+            }
+        }
+    }
+    // min_p must be a probability.
+    if let Some(v) = body_obj.get("min_p") {
+        if !v.is_null() && !v.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x)) {
+            return Err(param_400(
+                "min_p",
+                format!("min_p={v} is invalid; expected a number in [0, 1]"),
+            ));
+        }
+    }
+    // `seed` must be a non-negative integer: a string or fractional seed would
+    // otherwise be silently ignored and fall back to the wall-clock hash.
+    if let Some(v) = body_obj.get("seed") {
+        if !v.is_null() && v.as_u64().is_none() {
+            return Err(param_400(
+                "seed",
+                format!("seed={v} is invalid; expected a non-negative integer"),
+            ));
+        }
+    }
+    // stream_options is honoured only for the one documented key.
+    if let Some(v) = body_obj.get("stream_options") {
+        if !v.is_null() {
+            let obj = v.as_object().ok_or_else(|| {
+                param_400("stream_options", "stream_options must be an object".to_string())
+            })?;
+            for key in obj.keys() {
+                if key != "include_usage" {
+                    return Err(param_400(
+                        "stream_options",
+                        format!("stream_options.{key} is not supported; only include_usage is"),
+                    ));
+                }
+            }
+            if let Some(iu) = obj.get("include_usage") {
+                if !iu.is_null() && iu.as_bool().is_none() {
+                    return Err(param_400(
+                        "stream_options",
+                        "stream_options.include_usage must be a boolean".to_string(),
+                    ));
+                }
+            }
         }
     }
 
@@ -1725,35 +1927,22 @@ fn build_chat_sampling(
         .map(grim_core::sampler::ThinkingLevel::parse)
         .unwrap_or_default();
 
-    let sampling = grim_core::sampler::SamplingParams {
-        temperature: body_obj
-            .get("temperature")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0) as f32,
-        top_p: body_obj
-            .get("top_p")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0) as f32,
-        top_k: body_obj.get("top_k").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-        repeat_penalty: body_obj
-            .get("repeat_penalty")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0) as f32,
-        thinking_level,
-        min_tokens: body_obj
-            .get("min_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32,
-    };
-    // A per-request seed keeps stochastic sampling reproducible for a given
-    // (model, request) without a global RNG; temperature == 0 path ignores it.
-    let sample_seed = {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        use std::hash::Hasher;
-        hasher.write_u64(REQUEST_SEED_SALT);
-        hasher.write(requested_model.as_bytes());
-        hasher.write_u64(now_millis());
-        hasher.finish()
+    let sampling = sampling_params_from_body(body_obj, thinking_level);
+    // T4.5 seed unification: a client-supplied `seed` drives BOTH the host
+    // sampler (here) and the device sampler (`register_request_sampler_params`);
+    // without one, a per-request (model, wall clock) hash keeps stochastic
+    // sampling reproducible-enough without a global RNG. The temperature == 0
+    // path ignores it either way.
+    let sample_seed = match body_obj.get("seed").and_then(|v| v.as_u64()) {
+        Some(seed) => seed,
+        None => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            use std::hash::Hasher;
+            hasher.write_u64(REQUEST_SEED_SALT);
+            hasher.write(requested_model.as_bytes());
+            hasher.write_u64(now_millis());
+            hasher.finish()
+        }
     };
     let sampler: std::sync::Arc<dyn grim_core::sampler::Sampler> =
         if let Some(name) = body_obj.get("sampler").and_then(|v| v.as_str()) {
@@ -2232,6 +2421,23 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
     // (max_tokens, stop-sequence, explicit cancel, client disconnect) since it's threaded through the unfold state tuple.
     let cleanup_guard = RequestCleanupGuard::with_ticket(state.clone(), session_request_id, ticket);
 
+    // T4.4: shared completion counter so the final usage chunk can be
+    // appended after the generation stream has drained.
+    let usage_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let usage_counter_for_stream = usage_counter.clone();
+    let include_usage = body_obj
+        .get("stream_options")
+        .and_then(|v| v.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let prompt_token_count = prompt_tokens.len();
+    let usage_model = requested_model.clone();
+    let usage_id = format!("chatcmpl-{session_request_id}");
+    let usage_created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
     let stream = futures::stream::unfold(
         (
             0u64,
@@ -2254,6 +2460,7 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
             let stop_seqs = stop_sequences_clone.clone();
             let request_sampler_params = take_request_sampler_params(session_request_id);
             let sampler = sampler_clone.clone();
+            let usage_counter = usage_counter_for_stream.clone();
             let parse_ctx = (
                 tools_active_clone,
                 template_family_clone.clone(),
@@ -2383,6 +2590,11 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
                 let min_tokens_enforced = request_sampler_params.min_tokens;
                 let hit_eos =
                     eos_token_id_clone == Some(token_id) && step >= u64::from(min_tokens_enforced);
+                // T4.4: EOS is a signal, not content; every other sampled token
+                // counts toward completion_tokens.
+                if !hit_eos {
+                    usage_counter.fetch_add(1, Ordering::Relaxed);
+                }
                 if hit_eos {
                     // Trim the EOS token's text from the emitted buffer
                     // so it doesn't appear in the response.
@@ -2496,9 +2708,44 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
             }
         },
     );
-    Sse::new(stream.chain(futures::stream::once(async {
-        Ok(axum::response::sse::Event::default().data("[DONE]"))
-    })))
+    // T4.4: OpenAI `stream_options.include_usage` contract - a final chunk with
+    // empty choices carrying the usage totals, then the [DONE] sentinel.
+    // `prompt_tokens_details.cached_tokens` is omitted: the engine exposes only
+    // aggregate prefix-cache telemetry, not a per-request cached count at this
+    // seam (`StepOutcome` carries no such field), so any number here would lie.
+    let usage_chunk = futures::stream::once(async move {
+        if !include_usage {
+            return None;
+        }
+        let completion = usage_counter.load(Ordering::Relaxed);
+        Some(Ok::<_, axum::Error>(
+            axum::response::sse::Event::default()
+                .event("message")
+                .data(
+                    serde_json::json!({
+                        "id": usage_id,
+                        "object": "chat.completion.chunk",
+                        "created": usage_created,
+                        "model": usage_model,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": prompt_token_count,
+                            "completion_tokens": completion,
+                            "total_tokens": prompt_token_count as u64 + completion,
+                        }
+                    })
+                    .to_string(),
+                ),
+        ))
+    })
+    .filter_map(|x| async move { x });
+    Sse::new(
+        stream
+            .chain(usage_chunk)
+            .chain(futures::stream::once(async {
+                Ok(axum::response::sse::Event::default().data("[DONE]"))
+            })),
+    )
     .into_response()
 }
 
@@ -2539,6 +2786,10 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
     }
     // T1.3: request params feed the device-side sampler for this request.
     register_request_sampler_params(request_id, &body_obj);
+    // RAII cleanup for the host-sampler override: unlike the explicit clears at
+    // the request's exit sites, this also fires when the request future is
+    // dropped mid-flight (the non-stream timeout).
+    let _host_override_guard = HostOverrideGuard(request_id);
     let _adapter_ids: Vec<u32> = {
         let engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         adapter_names
@@ -2554,6 +2805,10 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
         .clone();
     // Tokenize the prompt once for prefill (rendered from messages above)
     let prompt_tokens = prompt_tokens.clone();
+    // T4.4 usage accounting: count the tokens that become part of the
+    // completion (EOS is a signal, not content, so it is not counted).
+    let prompt_token_count = prompt_tokens.len();
+    let mut completion_tokens: u64 = 0;
     // Honor `max_tokens` (was a hardcoded 5) and stop sequences.
     for step in 0..max_tokens {
         let sampled = sample_next_token_async(
@@ -2581,6 +2836,7 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
                 };
                 engine.finish_request(request_id);
                 take_request_sampler_params(request_id);
+                clear_request_host_override(request_id);
                 drop(engine);
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2611,6 +2867,7 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
                 .to_string();
             break;
         }
+        completion_tokens += 1;
         if stop_sequences.iter().any(|s| content.contains(s)) {
             break;
         }
@@ -2633,6 +2890,7 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
         engine.finish_request(request_id);
     }
     take_request_sampler_params(request_id);
+    clear_request_host_override(request_id);
 
     // WI-TOOLS-4/5/4b: when tool calling is active, run the completion through the per-family output parser.
     // Before constructing the response, apply the WI-TOOLS-4b hard guard - if the parsed call would.
@@ -2724,6 +2982,7 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
         engine.finish_request(request_id);
     }
     take_request_sampler_params(request_id);
+    clear_request_host_override(request_id);
     // WI-2: echo back exactly the model name the client requested, per OpenAI API semantics.
     // The previous hardcoded "grim" broke any client that validates `response.model` against what it sent.
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2741,7 +3000,12 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
         "created": created,
         "model": requested_model,
         "adapters_active": adapter_names.len(),
-        "choices": [choice]
+        "choices": [choice],
+        "usage": {
+            "prompt_tokens": prompt_token_count,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_token_count as u64 + completion_tokens,
+        }
     }))
     .into_response()
 }
@@ -3258,11 +3522,33 @@ pub(crate) struct CompletionRequest {
     _stop: Option<serde_json::Value>,
     #[serde(default)]
     seed: Option<u64>,
+    /// Parsed only to reject it: the legacy completions route has no min_p
+    /// pipeline, so silently ignoring a nonzero value would violate
+    /// honour-or-400. Zero is accepted as the no-op default.
+    #[serde(default)]
+    min_p: Option<f64>,
 }
 
 /// OpenAI-compatible text completions endpoint (POST /v1/completions).
 async fn completions(state: State<Arc<AppState>>, payload: Json<CompletionRequest>) -> Response {
-    routes::completions::text_completions_route(state, payload).await
+    let payload = payload.0;
+    if let Some(min_p) = payload.min_p {
+        if min_p != 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(request_error_with_param(
+                    ErrorCode::InvalidRequest,
+                    "min_p",
+                    format!(
+                        "min_p={min_p} is not supported on /v1/completions; \
+                         use /v1/chat/completions for min_p sampling"
+                    ),
+                )),
+            )
+                .into_response();
+        }
+    }
+    routes::completions::text_completions_route(state, Json(payload)).await
 }
 
 #[derive(Debug, Clone, serde::Deserialize, Default)]
@@ -4997,6 +5283,100 @@ const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 #[cfg(test)]
 mod tests;
+
+/// L4 review-fix unit gates: pure helpers behind the API-compat work.
+#[cfg(test)]
+mod l4_unit_tests {
+    use super::*;
+
+    /// Review minor 4: a poisoned lock must still yield the guard (repo
+    /// convention), never silently read as `false`.
+    #[test]
+    fn lock_unpoisoned_reads_through_poisoning() {
+        let m = std::sync::Arc::new(std::sync::Mutex::new(vec![7u64]));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("poison the mutex");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        let g = lock_unpoisoned(&m);
+        assert_eq!(*g, vec![7u64], "poisoned lock must still expose its data");
+    }
+
+    /// Review minor 5: the device seed must depend on every bit of the base
+    /// seed, not only the low 32 (the old truncation).
+    #[test]
+    fn device_kernel_seed_uses_high_bits() {
+        let s = 0x1234_5678_9ABC_DEF0u64;
+        assert_eq!(device_kernel_seed(s), (s ^ (s >> 32)) as u32);
+        assert_ne!(
+            device_kernel_seed(s),
+            device_kernel_seed(s & 0xffff_ffff),
+            "high 32 seed bits must change the kernel seed"
+        );
+    }
+
+    /// Review minor 3: the body -> SamplingParams mapping carries min_p (so a
+    /// regression that drops it is red), and absent means disabled.
+    #[test]
+    fn sampling_params_from_body_carries_min_p() {
+        let mut body = serde_json::Map::new();
+        body.insert("min_p".into(), serde_json::json!(0.25));
+        let p = sampling_params_from_body(&body, grim_core::sampler::ThinkingLevel::Default);
+        assert_eq!(p.min_p, 0.25);
+        let empty = sampling_params_from_body(
+            &serde_json::Map::new(),
+            grim_core::sampler::ThinkingLevel::Default,
+        );
+        assert_eq!(empty.min_p, 0.0);
+    }
+
+    /// Review minor 8: the RAII guard removes the host override (the stream
+    /// cleanup guard shares `clear_request_host_override`).
+    #[test]
+    fn host_override_guard_cleans_up_on_drop() {
+        let id = u64::MAX - 7;
+        lock_unpoisoned(&REQUEST_FORCE_HOST_SAMPLER).insert(id);
+        assert!(lock_unpoisoned(&REQUEST_FORCE_HOST_SAMPLER).contains(&id));
+        {
+            let _g = HostOverrideGuard(id);
+        }
+        assert!(!lock_unpoisoned(&REQUEST_FORCE_HOST_SAMPLER).contains(&id));
+    }
+
+    /// Review IMPORTANT 1: a failing sampler (the constrained path's loud
+    /// contract) must surface as an error from the CPU fallback, not be
+    /// swallowed into token 0.
+    #[test]
+    fn cpu_sample_fallback_propagates_sampler_errors() {
+        struct FailingSampler;
+        impl grim_core::sampler::Sampler for FailingSampler {
+            fn sample(
+                &self,
+                _logits: &grim_tensor::Tensor,
+                _history: &[u32],
+            ) -> grim_tensor::error::Result<u32> {
+                Err(grim_tensor::error::Error::Backend(
+                    "constrained sampler: the allowed token set is empty".into(),
+                ))
+            }
+            fn name(&self) -> &str {
+                "failing"
+            }
+        }
+        let logits = grim_backend_cpu::cpu_tensor(
+            vec![1.0f32, 2.0],
+            grim_tensor::Shape::new(vec![1, 2]),
+        );
+        let err = cpu_sample_fallback(&logits, &FailingSampler, 2, &[]).unwrap_err();
+        assert!(
+            err.contains("allowed token set is empty"),
+            "error must carry the sampler failure, got: {err}"
+        );
+    }
+}
 
 /// Bind a Unix domain socket (`--listen=unix:<path>`) for sandboxed HTTP relay.
 /// Refuses to overwrite an already-existing socket path (prevents hijacking another server).

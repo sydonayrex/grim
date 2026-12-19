@@ -2259,6 +2259,7 @@ pub async fn cmd_run(
         repeat_penalty,
         thinking_level: grim_core::sampler::ThinkingLevel::Default,
         min_tokens: 0,
+        min_p: 0.0,
     };
     let sampler: Box<dyn Sampler> = sampling_params.into_sampler(seed);
 
@@ -4478,6 +4479,7 @@ pub fn init_generation(
         repeat_penalty,
         thinking_level: grim_core::sampler::ThinkingLevel::Default,
         min_tokens: 0,
+        min_p: 0.0,
     };
     let sampler: Box<dyn Sampler> = sampling_params.into_sampler(seed);
 
@@ -4773,6 +4775,7 @@ pub async fn cmd_run_interactive(
         repeat_penalty,
         thinking_level: grim_core::sampler::ThinkingLevel::Default,
         min_tokens: 0,
+        min_p: 0.0,
     };
     let sampler: Box<dyn Sampler> = sampling_params.into_sampler(seed);
 

@@ -49,12 +49,19 @@ fn test_token_mask_cache_and_apply_mask() {
     let mut logits = vec![1.0f32, 2.0, 3.0, 4.0, 5.0];
     let mask = vec![true, false, true, false, true]; // tokens 1 and 3 are invalid
 
-    apply_mask(&mut logits, &mask);
+    apply_mask(&mut logits, &mask).expect("mask covers every logit");
     assert_eq!(logits[0], 1.0);
     assert_eq!(logits[1], f32::NEG_INFINITY);
     assert_eq!(logits[2], 3.0);
     assert_eq!(logits[3], f32::NEG_INFINITY);
     assert_eq!(logits[4], 5.0);
+
+    // Loud failure: a short mask must not leave the tail unconstrained.
+    let mut short = vec![1.0f32; 5];
+    assert!(apply_mask(&mut short, &[true, false]).is_err());
+    // Loud failure: an all-false mask admits no token.
+    let mut none = vec![1.0f32; 2];
+    assert!(apply_mask(&mut none, &[false, false]).is_err());
 
     // Verify TokenMaskCache insert and retrieval via mask_for
     let mut cache = TokenMaskCache::new();
