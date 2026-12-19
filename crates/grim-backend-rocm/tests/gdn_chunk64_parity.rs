@@ -234,6 +234,18 @@ fn gdn_chunk64_matches_sequential_oracle_on_gpu0() {
         let y5 = copy_f32(out_v5.as_ref());
         let s5 = copy_f32(s_v5.as_ref());
 
+        // Raw f32 dump for bit-exactness checks between GDN arms: run this
+        // test once per arm with GRIM_GDN_DUMP_DIR (and a distinct
+        // GRIM_GDN_DUMP_TAG) and compare the files byte for byte / max|diff|.
+        if let Ok(dir) = std::env::var("GRIM_GDN_DUMP_DIR") {
+            let tag = std::env::var("GRIM_GDN_DUMP_TAG").unwrap_or_else(|_| "arm".to_string());
+            std::fs::create_dir_all(&dir).expect("create dump dir");
+            let raw = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+            std::fs::write(format!("{dir}/{tag}_out_T{seq_len}.f32"), raw(&y5)).expect("dump out");
+            std::fs::write(format!("{dir}/{tag}_state_T{seq_len}.f32"), raw(&s5))
+                .expect("dump state");
+        }
+
         let y_diff = max_abs_diff(&y5, &y_ref);
         let s_diff = max_abs_diff(&s5, &s_ref);
         eprintln!("[phase1-wmma12-parity] seq_len={seq_len}: out_max_diff={y_diff:.3e}, state_max_diff={s_diff:.3e}");

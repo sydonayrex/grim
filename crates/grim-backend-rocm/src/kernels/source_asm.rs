@@ -31,6 +31,13 @@ pub fn compute_kernel_source() -> String {
     if crate::kernels::compute_kernels::gdn_gld_mode().is_some() {
         s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_gld_kernel_source());
     }
+    // GRIM_GDN_NORM=batch: CH=64 fwd arm whose per-token RMS norm reductions
+    // are batched behind two barriers per chunk (plus the combined
+    // GRIM_GDN_SOLVE=inv stamp when both knobs are set). Appended only when
+    // the knob selects it so the default TU is unchanged.
+    if crate::kernels::compute_kernels::gdn_norm_mode().is_some() {
+        s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_norm_kernel_source());
+    }
     s.push_str(crate::kernels::fused_linear_ce::FUSED_LINEAR_CE_KERNEL_SOURCE);
     s.push_str(crate::kernels::log_softmax_vjp::LOG_SOFTMAX_VJP_KERNEL_SOURCE);
     s.push_str(crate::kernels::blend_kv_rope::BLEND_KV_ROPE_HIP_SRC);
