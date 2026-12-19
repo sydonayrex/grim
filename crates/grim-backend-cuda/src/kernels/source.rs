@@ -2602,12 +2602,17 @@ extern "C" __global__ void grim_moe_fused_dispatch(
     int pair = blockIdx.x;
     int tok = (int)router_tokens[pair];
     int exp_id = (int)router_experts[pair];
+    // Router arrays are device data: a corrupt id must not index past the
+    // weights or the token rows.
+    if (tok < 0 || tok >= batch || exp_id < 0 || exp_id >= num_experts) return;
     float w = router_weights[pair] * rsf;
 
-    int gw_base = exp_id * inter * hidden;
-    int uw_base = exp_id * inter * hidden;
-    int dw_base = exp_id * hidden * inter;
-    int x_base = tok * hidden;
+    // 64-bit bases: `exp_id * inter * hidden` overflows int for large MoE
+    // models (e.g. 256 experts x 10M weights per expert).
+    long long gw_base = (long long)exp_id * inter * hidden;
+    long long uw_base = gw_base;
+    long long dw_base = (long long)exp_id * hidden * inter;
+    long long x_base = (long long)tok * hidden;
 
     // gate/up produce per-expert `inter`-dim intermediates; the contraction is over `hidden` (the activation input dim).
     // down then maps `inter` -> `hidden` and atomicAdds the scaled contribution into the shared token.
