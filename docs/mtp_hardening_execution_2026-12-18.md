@@ -434,3 +434,8 @@ Anchor at 256 MB scratch (placement 0, ctx 128, pad replay): UNCHANGED - `w1 row
 rel=1.061e-1 max_abs=4.1497`. The anchor gap is not a scratch-sizing artifact; it is the interior
 multi-row kernel invariance. By contrast the equal-width LAST row is 3.7e-3, so the defect is
 specific to non-final rows.
+
+Kernel-level classification: `inkling2_attn_kernel_parity` (6/6) and `inkling2_devlen_kernel_parity` (3/3)
+PASS. The Inkling M-row attention kernel math is bitwise for the tested cases, so the anchor divergence
+is UPSTREAM of the kernel - in the query/KV content or the recurrent state entering it - not in the
+attention row reduction.
