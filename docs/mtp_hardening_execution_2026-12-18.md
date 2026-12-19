@@ -462,3 +462,8 @@ Bank bisect WITH the MoE exact arm: app 0 becomes exact (all layer-0 stages 0), 
 max_abs 152.8. That is not numerics - the per-row MoE arm is not graph-safe beyond the first row (its
 host row loop shares scratch inside the captured graph). The exact-arm route therefore cannot close
 the multi-row graph; only bitwise multi-row kernels can.
+
+Fix direction (read from the code): the NVFP4 GPU MoE path already serves rows per-token on the host with a
+deterministic fixed-order reduce (inkling2_loop.rs:5102-5147) - a working template for bitwise behavior.
+The K-quant grouped path (which the GSQ-RCO Inkling model takes) is where the row-count-dependent
+difference lives. Porting the per-token deterministic structure there is the concrete next change.
