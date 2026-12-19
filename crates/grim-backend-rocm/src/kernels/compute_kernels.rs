@@ -5817,6 +5817,297 @@ extern "C" __global__ void __launch_bounds__(128) grim_gdn_chunk64_fwd_wmma12_v@
         .replace("@CARRY@", &carry)
 }
 
+/// The active `GRIM_GDN_SOLVE` arm, if any. Latched once per process, like
+/// the other GDN diagnostics knobs.
+pub fn gdn_solve_mode() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("GRIM_GDN_SOLVE") {
+        Ok(v) => match v.trim() {
+            "inv" => Some("inv"),
+            _ => None,
+        },
+        Err(_) => None,
+    })
+}
+
+/// `GRIM_GDN_SOLVE=inv` arm of the CH=64 WMMA12 GDN prefill: invert the
+/// intra-chunk unit lower-triangular system instead of substituting through it.
+///
+/// Two entry points, appended to the aggregate TU only when the knob selects
+/// the arm, so the default CH=64 path stays byte-identical:
+///
+/// * `grim_gdn_chunk64_inv_t` - computes `T = (I + A)^-1` from stage 2's `A`
+///   matrix into `T_all[n_chunks, nv, 64, 64]` f32. One block per (chunk,
+///   value head), 64 threads, thread `c` owns column `c` by forward
+///   substitution (`T[t][c] = -sum_{s<t} A[t][s] T[s][c]`, `T[c][c] = 1`).
+/// * `grim_gdn_chunk64_fwd_wmma12_inv` - a stamp of
+///   `grim_gdn_chunk64_fwd_wmma12` whose serial solve
+///   `w_t = u_t - sum_{s<t} A[t][s] w_s` becomes `w_t = sum_{s<=t} T[t][s] u_s`:
+///   every `w_t` is independent, so there is no `w` dependency chain.
+///
+/// LDS budget is unchanged at 57,984 B: the packed strict lower triangle of
+/// `T` (2016 f32 = 8,064 B, `T[t][t] = 1` implicit) overlaps `p16`'s 8 KiB,
+/// which is only staged AFTER the W is formed, and the RHS `u` reuses
+/// `pw_sh` until the WMMA overwrites it. `w_reg` remains as a write-once
+/// scratch buffer for the state update (it must outlive the WMMA, which
+/// overwrites every f32 LDS plane).
+pub fn gdn_chunk64_inv_kernel_source() -> &'static str {
+    GDN_CHUNK64_INV_SOURCE
+}
+
+const GDN_CHUNK64_INV_SOURCE: &str = r##"
+// ============================================================================
+// GRIM_GDN_SOLVE=inv: T = (I + A)^-1 precompute + the T-matvec fwd arm.
+// ============================================================================
+#if defined(__gfx1200__) || defined(__gfx1201__)
+// Unit lower-triangular inverse of (I + A), one block per (chunk, value head).
+// 64 threads, thread c owns column c: T[c][c] = 1 and, for t > c,
+// T[t][c] = -sum_{s=c}^{t-1} A[t][s] * T[s][c]. Both A and the column under
+// construction live in LDS: a column-wise walk over A in global memory is
+// fully uncoalesced (each thread reads a different row prefix).
+extern "C" __global__ void __launch_bounds__(64) grim_gdn_chunk64_inv_t(
+    const float* __restrict__ A_all,
+    float* __restrict__ T_all,
+    int seq_len, int num_v)
+{
+    const int ch = blockIdx.x;
+    const int h = blockIdx.y;
+    const int c = threadIdx.x; // 0..63: column of T
+    const int base_t = ch * 64;
+    const int len = (seq_len - base_t < 64) ? (seq_len - base_t) : 64;
+    if (len <= 0) return;
+
+    __shared__ float a_sh[64][64]; // A, staged coalesced
+    __shared__ float tc[64][64];   // tc[s][c] = T[s][c]
+
+    const float* A_ch = A_all + ((long long)ch * num_v + h) * (64 * 64);
+    for (int idx = c; idx < 64 * 64; idx += 64) {
+        a_sh[idx >> 6][idx & 63] = A_ch[idx];
+    }
+    __syncthreads();
+
+    tc[c][c] = 1.0f;
+    for (int t = c + 1; t < len; ++t) {
+        // Four accumulators: four independent FMA chains, so the LDS loads of
+        // the next group issue while this group's chain retires.
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int s = c;
+        for (; s + 4 <= t; s += 4) {
+            a0 += a_sh[t][s] * tc[s][c];
+            a1 += a_sh[t][s + 1] * tc[s + 1][c];
+            a2 += a_sh[t][s + 2] * tc[s + 2][c];
+            a3 += a_sh[t][s + 3] * tc[s + 3][c];
+        }
+        for (; s < t; ++s) {
+            a0 += a_sh[t][s] * tc[s][c];
+        }
+        tc[t][c] = -((a0 + a1) + (a2 + a3));
+    }
+
+    float* T_ch = T_all + ((long long)ch * num_v + h) * (64 * 64);
+    for (int t = 0; t < 64; ++t) {
+        // Upper triangle and rows past len are zero.
+        T_ch[t * 64 + c] = (t >= c && t < len) ? tc[t][c] : 0.0f;
+    }
+}
+
+// T-matvec arm of grim_gdn_chunk64_fwd_wmma12 (identical apart from step 1):
+// w_t = sum_{s<=t} T[t][s] u_s has no serial chain over t.
+extern "C" __global__ void __launch_bounds__(128) grim_gdn_chunk64_fwd_wmma12_inv(
+    const float* __restrict__ conv_out_seq,
+    const float* __restrict__ gcum_seq,
+    const float* __restrict__ beta_sig_seq,
+    const float* __restrict__ A_all,
+    const float* __restrict__ T_all,
+    const float* __restrict__ P_all,
+    const float* __restrict__ nq_all,
+    const float* __restrict__ nk_all,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ z_seq,
+    float* __restrict__ S,
+    float* __restrict__ out_seq,
+    int seq_len, int num_v, int num_k, float eps, int has_z)
+{
+    const int h = blockIdx.x;
+    const int j = threadIdx.x; // 0..127 (value col)
+
+    const int key_dim = num_k * 128;
+    const int value_dim = num_v * 128;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const float rstd_d = rsqrtf(128.0f);
+    const float nw_j = norm_weight[j];
+
+    float* s_row = S + ((long long)h * 128 + j) * 128;
+    float s_reg[128];
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) {
+        s_reg[i] = s_row[i];
+    }
+
+    __shared__ float s_red[32];
+    __shared__ float g_sh[64];
+    __shared__ float b_sh[64];
+    // 8 KiB (P, then packed T) + 16 KiB (W) + 32 KiB (u, then P@W) + 640 B
+    // = 57,984 B, the same static LDS as the default arm.
+    __shared__ union {
+        _Float16 p16[64][64];
+        float tT[2016]; // strict lower triangle of T, row-major packed
+    } pu;
+    __shared__ _Float16 w16[64][128];
+    __shared__ float pw_sh[64][128];
+
+    const int wave = j >> 5;
+    const int lane = j & 31;
+    const int l_rc = lane & 15;
+    const int l_hi = lane >> 4;
+
+    const int n_chunks = (seq_len + 63) / 64;
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        const int base_t = ch * 64;
+        const int len = (seq_len - base_t < 64) ? (seq_len - base_t) : 64;
+
+        if (j < len) {
+            const long long idx = (long long)(base_t + j) * num_v + h;
+            g_sh[j] = gcum_seq[idx];
+            b_sh[j] = beta_sig_seq[idx];
+        } else if (j < 64) {
+            g_sh[j] = 0.0f;
+            b_sh[j] = 0.0f;
+        }
+        const float* P_ch = P_all + ((long long)ch * num_v + h) * (64 * 64);
+        const float* nq_ch = nq_all + ((long long)ch * num_v + h) * (64 * 128);
+        const float* nk_ch = nk_all + ((long long)ch * num_v + h) * (64 * 128);
+        const float* T_ch = T_all + ((long long)ch * num_v + h) * (64 * 64);
+
+        // Stage the strict lower triangle of T into the space p16 will use
+        // after the W is formed (one row per thread).
+        if (j < 64) {
+            const float* T_row = T_ch + j * 64;
+            float* dst = pu.tT + ((j * (j - 1)) >> 1);
+            for (int s = 0; s < j; ++s) {
+                dst[s] = T_row[s];
+            }
+        }
+        __syncthreads();
+
+        // 1a. RHS u_t = beta_t * (v_t - exp(g_t) * (nk_t . S_0)) into pw_sh.
+        float w_reg[64];
+        for (int t = 0; t < 64; ++t) {
+            if (t < len) {
+                const float* conv_tok = conv_out_seq + (long long)(base_t + t) * conv_dim;
+                const float vv = kda_silu_dev(conv_tok[2 * key_dim + h * 128 + j]);
+                const float dec_t = expf(g_sh[t]);
+                const float* nk_t = nk_ch + t * 128;
+                float pred = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 128; ++i) {
+                    pred += nk_t[i] * s_reg[i];
+                }
+                pw_sh[t][j] = b_sh[t] * (vv - dec_t * pred);
+            } else {
+                pw_sh[t][j] = 0.0f;
+            }
+        }
+
+        // 1b. w_t = sum_{s<=t} T[t][s] u_s. Each t is independent of the
+        // others; four accumulators keep four FMA chains in flight.
+        for (int t = 0; t < 64; ++t) {
+            const float* T_row = pu.tT + ((t * (t - 1)) >> 1);
+            float a0 = pw_sh[t][j];
+            float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            int s = 0;
+            for (; s + 4 <= t; s += 4) {
+                a0 += T_row[s] * pw_sh[s][j];
+                a1 += T_row[s + 1] * pw_sh[s + 1][j];
+                a2 += T_row[s + 2] * pw_sh[s + 2][j];
+                a3 += T_row[s + 3] * pw_sh[s + 3][j];
+            }
+            for (; s < t; ++s) {
+                a0 += T_row[s] * pw_sh[s][j];
+            }
+            const float w = (a0 + a1) + (a2 + a3);
+            w16[t][j] = (_Float16)w;
+            w_reg[t] = w;
+        }
+        __syncthreads();
+
+        // Stage P_ch into FP16 LDS (T is dead: p16's storage is reused).
+        for (int idx = j; idx < 64 * 64; idx += 128) {
+            pu.p16[idx >> 6][idx & 63] = (_Float16)P_ch[idx];
+        }
+        __syncthreads();
+
+        // 2. Hardware WMMA12 for P[64,64] @ W[64,128] -> pw_sh[64,128].
+        for (int tile = wave; tile < 32; tile += 4) {
+            const int tb = tile >> 3;
+            const int cb = tile & 7;
+            gdn_f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            const int p_row = tb * 16 + l_rc;
+            const int w_col = cb * 16 + l_rc;
+            for (int kb = 0; kb <= tb; ++kb) {
+                const int k_base = kb * 16 + l_hi * 8;
+                const gdn_h8 a_p = *reinterpret_cast<const gdn_h8*>(&pu.p16[p_row][k_base]);
+                gdn_h8 b_w;
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    b_w[v] = w16[k_base + v][w_col];
+                }
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_p, b_w, acc);
+            }
+            const int out_col = cb * 16 + l_rc;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int out_row = tb * 16 + l_hi * 8 + v;
+                pw_sh[out_row][out_col] = acc[v];
+            }
+        }
+        __syncthreads();
+
+        // 3. Combine exp(g_t) * (nq_t . S_0) + pw_sh[t][j], RMS norm + optional SiLU(z).
+        for (int t = 0; t < len; ++t) {
+            const float dec_t = expf(g_sh[t]);
+            const float* nq_t = nq_ch + t * 128;
+            float a = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) {
+                a += nq_t[i] * s_reg[i];
+            }
+            const float a_scaled = (a * dec_t + pw_sh[t][j]) * rstd_d;
+            const float ss = kda_block_sum(a_scaled * a_scaled, s_red);
+            const float inv_rms = 1.0f / sqrtf(ss * rstd_d * rstd_d + eps);
+            float g = 1.0f;
+            if (has_z) {
+                g = kda_silu_dev(z_seq[(long long)(base_t + t) * value_dim + h * 128 + j]);
+            }
+            out_seq[(long long)(base_t + t) * value_dim + h * 128 + j] = a_scaled * inv_rms * nw_j * g;
+        }
+
+        // 4. Update FP32 state S_end in registers.
+        const float g_last = g_sh[len - 1];
+        const float dec_end = expf(g_last);
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) {
+            s_reg[i] *= dec_end;
+        }
+        for (int t = 0; t < len; ++t) {
+            const float wt = expf(g_last - g_sh[t]) * w_reg[t];
+            const float* nk_t = nk_ch + t * 128;
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) {
+                s_reg[i] += nk_t[i] * wt;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) {
+        s_row[i] = s_reg[i];
+    }
+}
+#endif
+"##;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5870,6 +6161,25 @@ mod tests {
     fn gdn_chunk_stamps_are_fully_substituted() {
         assert_gdn_chunk_stamp(32, &gdn_chunk32_kernel_source());
         assert_gdn_chunk_stamp(16, &gdn_chunk16_kernel_source());
+    }
+
+    /// GRIM_GDN_SOLVE=inv arm: both entry points are present and T/u overlap
+    /// existing LDS planes instead of growing the 57,984 B static budget.
+    #[test]
+    fn gdn_inv_arm_source_is_complete() {
+        let src = gdn_chunk64_inv_kernel_source();
+        for name in ["grim_gdn_chunk64_inv_t", "grim_gdn_chunk64_fwd_wmma12_inv"] {
+            assert!(src.contains(name), "inv arm missing {name}");
+        }
+        assert!(src.contains("float tT[2016]"), "T must be packed");
+        assert!(
+            src.contains("_Float16 p16[64][64]") && src.contains("float tT[2016]"),
+            "T must share p16's storage"
+        );
+        assert!(
+            !src.contains("__shared__ float tT"),
+            "T must not be a separate LDS plane"
+        );
     }
 
     #[test]

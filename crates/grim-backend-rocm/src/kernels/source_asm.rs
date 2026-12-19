@@ -19,6 +19,12 @@ pub fn compute_kernel_source() -> String {
     if crate::kernels::compute_kernels::gdn_strip_mode().is_some() {
         s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_strip_kernel_source());
     }
+    // GRIM_GDN_SOLVE=inv: T = (I + A)^-1 precompute kernel and the CH=64 fwd
+    // arm that replaces the serial substitution with w = T u. Appended only
+    // when the knob selects it so the default TU is unchanged.
+    if crate::kernels::compute_kernels::gdn_solve_mode().is_some() {
+        s.push_str(crate::kernels::compute_kernels::gdn_chunk64_inv_kernel_source());
+    }
     s.push_str(crate::kernels::fused_linear_ce::FUSED_LINEAR_CE_KERNEL_SOURCE);
     s.push_str(crate::kernels::log_softmax_vjp::LOG_SOFTMAX_VJP_KERNEL_SOURCE);
     s.push_str(crate::kernels::blend_kv_rope::BLEND_KV_ROPE_HIP_SRC);
