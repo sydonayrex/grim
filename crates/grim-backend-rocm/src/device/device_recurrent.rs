@@ -68,20 +68,34 @@ impl GdnDebugFlags {
     }
 }
 
+/// Chunk length for the v5 chunked GDN prefill: `GRIM_GDN_CH=16` or
+/// `GRIM_GDN_CH=32` selects the CH=16 / CH=32 copies, anything else
+/// (including unset) keeps the CH=64 default.
+///
+/// The smaller-chunk kernels exist only as the RDNA4 WMMA12 variants, so the
+/// dispatcher honors this only when WMMA12 is selected; on other paths the
+/// knob is ignored and CH=64 runs.
+pub fn gdn_chunk_len() -> usize {
+    static CH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CH.get_or_init(|| match std::env::var("GRIM_GDN_CH") {
+        Ok(v) if v.trim() == "16" => 16,
+        Ok(v) if v.trim() == "32" => 32,
+        _ => 64,
+    })
+}
+
 /// Which GDN scan kernel to launch, from geometry alone (compile-time policy,
 /// zero runtime env gates).
 ///
 /// Conditions, in dispatch order:
 /// * `v5_chunk64` — 3-stage chunked `CH=64` WY/Gram prefill (`cumsum` -> `kkt` -> `fwd`).
 ///   Needs `head_dim == 128` and `seq_len >= 64`. Works on all ROCm architectures in FP32.
+///   `GRIM_GDN_CH=32` / `=16` swap in the smaller-chunk copies on the RDNA4
+///   WMMA12 path (see [`gdn_chunk_len`]); the variant id stays `v5_chunk64`.
 /// * `v3_reg128` — register-resident token scan. Needs `head_dim == 128` and `seq_len >= 16`.
 /// * `v2` — one block per value head, `head_dim` threads (`head_dim <= 1024`).
 /// * `v1` — legacy flat layout, linear launch.
-pub fn kda_scan_choice(
-    head_dim: usize,
-    seq_len: usize,
-    num_value_heads: usize,
-) -> KdaScanChoice {
+pub fn kda_scan_choice(head_dim: usize, seq_len: usize, num_value_heads: usize) -> KdaScanChoice {
     if head_dim == 128 && seq_len >= 64 {
         return KdaScanChoice {
             variant: "v5_chunk64",
@@ -655,9 +669,24 @@ impl RecurrentOps for RocmDevice {
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         self.kda_gated_delta_rule_scan_win(
-            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state,
-            seq_len, num_value_heads, num_key_heads, head_dim, eps, out_shape,
-            None, None, None, None,
+            conv_out,
+            alpha,
+            beta,
+            dt_bias,
+            ssm_a,
+            norm_weight,
+            z,
+            state,
+            seq_len,
+            num_value_heads,
+            num_key_heads,
+            head_dim,
+            eps,
+            out_shape,
+            None,
+            None,
+            None,
+            None,
         )
     }
 
@@ -774,7 +803,12 @@ impl RecurrentOps for RocmDevice {
         }
 
         if choice.variant == "v5_chunk64" {
-            let n_chunks = seq_len.div_ceil(64);
+            // `GRIM_GDN_CH=16/32` are measured A/B arms of the same pipeline:
+            // they exist only as the RDNA4 WMMA12 kernels, so elsewhere the
+            // knob is ignored and CH=64 -- the default -- runs unchanged.
+            let wmma = !dbg.force_fp32 && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201");
+            let ch: usize = if wmma { gdn_chunk_len() } else { 64 };
+            let n_chunks = seq_len.div_ceil(ch);
             let gcum_buf = RocmStorage::alloc_gpu(
                 &Shape::new(vec![seq_len, num_value_heads]),
                 dtype_f32(),
@@ -788,25 +822,25 @@ impl RecurrentOps for RocmDevice {
                 self.ordinal,
             )?;
             let a_buf = RocmStorage::alloc_gpu(
-                &Shape::new(vec![n_chunks, num_value_heads, 64, 64]),
+                &Shape::new(vec![n_chunks, num_value_heads, ch, ch]),
                 dtype_f32(),
                 &self.allocator,
                 self.ordinal,
             )?;
             let p_buf = RocmStorage::alloc_gpu(
-                &Shape::new(vec![n_chunks, num_value_heads, 64, 64]),
+                &Shape::new(vec![n_chunks, num_value_heads, ch, ch]),
                 dtype_f32(),
                 &self.allocator,
                 self.ordinal,
             )?;
             let nq_buf = RocmStorage::alloc_gpu(
-                &Shape::new(vec![n_chunks, num_value_heads, 64, 128]),
+                &Shape::new(vec![n_chunks, num_value_heads, ch, 128]),
                 dtype_f32(),
                 &self.allocator,
                 self.ordinal,
             )?;
             let nk_buf = RocmStorage::alloc_gpu(
-                &Shape::new(vec![n_chunks, num_value_heads, 64, 128]),
+                &Shape::new(vec![n_chunks, num_value_heads, ch, 128]),
                 dtype_f32(),
                 &self.allocator,
                 self.ordinal,
@@ -819,10 +853,15 @@ impl RecurrentOps for RocmDevice {
             let mut nk_ptr = dev_ptr(&nk_buf)?;
 
             // Stage 1: per-chunk cumsum of log-decay g and sigmoid(beta).
+            let prep_kernel = match ch {
+                16 => "grim_gdn_chunk16_prep_cumsum",
+                32 => "grim_gdn_chunk32_prep_cumsum",
+                _ => "grim_gdn_chunk64_prep_cumsum",
+            };
             self.launch_compute_kernel(
-                "grim_gdn_chunk64_prep_cumsum",
+                prep_kernel,
                 HipDim3::new(n_chunks as u32, num_value_heads as u32, 1),
-                HipDim3::new(64, 1, 1),
+                HipDim3::new(ch as u32, 1, 1),
                 &mut [
                     arg(&mut al_ptr),
                     arg(&mut be_ptr),
@@ -835,15 +874,14 @@ impl RecurrentOps for RocmDevice {
                 ],
             )?;
 
-            // Stage 2: normalize Q/K and build 64x64 decayed Gram matrices A, P.
+            // Stage 2: normalize Q/K and build CHxCH decayed Gram matrices A, P.
             // On RDNA4 (gfx1200/gfx1201), use hardware WMMA12 (FP16 operands, FP32 accumulators)
-            // unless `GRIM_GDN_DEBUG=force_fp32` is set.
-            let kkt_kernel = if !dbg.force_fp32
-                && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
-            {
-                "grim_gdn_chunk64_kkt_wmma12"
-            } else {
-                "grim_gdn_chunk64_kkt"
+            // unless `GRIM_GDN_DEBUG=force_fp32` is set. CH=16/32 copies exist only for WMMA12.
+            let kkt_kernel = match ch {
+                16 => "grim_gdn_chunk16_kkt_wmma12",
+                32 => "grim_gdn_chunk32_kkt_wmma12",
+                _ if wmma => "grim_gdn_chunk64_kkt_wmma12",
+                _ => "grim_gdn_chunk64_kkt",
             };
             self.launch_compute_kernel(
                 kkt_kernel,
@@ -865,13 +903,37 @@ impl RecurrentOps for RocmDevice {
             )?;
 
             // Stage 3: chunk-serial forward solve, register-resident state update, RMS norm + gate.
-            let fwd_kernel = if !dbg.force_fp32
-                && matches!(self.gpu_target.as_str(), "gfx1200" | "gfx1201")
-            {
-                "grim_gdn_chunk64_fwd_wmma12"
-            } else {
-                "grim_gdn_chunk64_fwd"
+            let fwd_kernel = match ch {
+                16 => "grim_gdn_chunk16_fwd_wmma12",
+                32 => "grim_gdn_chunk32_fwd_wmma12",
+                _ if wmma => "grim_gdn_chunk64_fwd_wmma12",
+                _ => "grim_gdn_chunk64_fwd",
             };
+            // TEMPORARY DIAGNOSTIC (GRIM_GDN_STRIP): swap in one stripped
+            // CH=64 WMMA12 arm. Only the hand-written CH=64 WMMA12 kernel
+            // has arms; other chunk lengths / the FP32 path ignore the knob.
+            let fwd_kernel = if ch == 64 && wmma {
+                match crate::kernels::compute_kernels::gdn_strip_mode() {
+                    Some("solve") => "grim_gdn_chunk64_fwd_wmma12_vsolve",
+                    Some("carry") => "grim_gdn_chunk64_fwd_wmma12_vcarry",
+                    Some("global") => "grim_gdn_chunk64_fwd_wmma12_vglobal",
+                    Some("pred") => "grim_gdn_chunk64_fwd_wmma12_vpred",
+                    Some("norm") => "grim_gdn_chunk64_fwd_wmma12_vnorm",
+                    _ => fwd_kernel,
+                }
+            } else {
+                fwd_kernel
+            };
+            // The variant-level trace above prints the pre-selection kernel
+            // name; this prints what actually launches - always under
+            // GRIM_GDN_DEBUG, otherwise once per process.
+            static LAUNCHED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if dbg.trace || LAUNCHED.set(()).is_ok() {
+                eprintln!(
+                    "[kda-scan] launched variant=v5_chunk64 ch={ch} kkt={kkt_kernel} fwd={fwd_kernel} T={seq_len} gpu={}",
+                    self.gpu_target
+                );
+            }
             self.launch_compute_kernel(
                 fwd_kernel,
                 HipDim3::new(num_value_heads as u32, 1, 1),
@@ -1031,7 +1093,11 @@ impl RecurrentOps for RocmDevice {
         d_state: i32,
         d_x_shape: &Shape,
         d_h_prev_shape: &Shape,
-    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+    ) -> Result<(
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn ComputeHandle>,
+    )> {
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let a_s = as_rocm(a_log)?;
         let b_s = as_rocm(b)?;
@@ -1458,24 +1524,24 @@ impl RocmDevice {
         let mut a_log_ptr = a_log
             .device_ptr
             .ok_or_else(|| Error::Backend("selective_scan_bwd: a_log has no device ptr".into()))?;
-        let mut b_tensor_ptr = b_tensor
-            .device_ptr
-            .ok_or_else(|| Error::Backend("selective_scan_bwd: b_tensor has no device ptr".into()))?;
-        let mut d_tensor_ptr = d_tensor
-            .device_ptr
-            .ok_or_else(|| Error::Backend("selective_scan_bwd: d_tensor has no device ptr".into()))?;
+        let mut b_tensor_ptr = b_tensor.device_ptr.ok_or_else(|| {
+            Error::Backend("selective_scan_bwd: b_tensor has no device ptr".into())
+        })?;
+        let mut d_tensor_ptr = d_tensor.device_ptr.ok_or_else(|| {
+            Error::Backend("selective_scan_bwd: d_tensor has no device ptr".into())
+        })?;
         let mut d_y_ptr = d_y
             .device_ptr
             .ok_or_else(|| Error::Backend("selective_scan_bwd: d_y has no device ptr".into()))?;
-        let mut x_tensor_ptr = x_tensor
-            .device_ptr
-            .ok_or_else(|| Error::Backend("selective_scan_bwd: x_tensor has no device ptr".into()))?;
+        let mut x_tensor_ptr = x_tensor.device_ptr.ok_or_else(|| {
+            Error::Backend("selective_scan_bwd: x_tensor has no device ptr".into())
+        })?;
         let mut d_x_ptr = d_x
             .device_ptr
             .ok_or_else(|| Error::Backend("selective_scan_bwd: d_x has no device ptr".into()))?;
-        let mut d_h_prev_ptr = d_h_prev
-            .device_ptr
-            .ok_or_else(|| Error::Backend("selective_scan_bwd: d_h_prev has no device ptr".into()))?;
+        let mut d_h_prev_ptr = d_h_prev.device_ptr.ok_or_else(|| {
+            Error::Backend("selective_scan_bwd: d_h_prev has no device ptr".into())
+        })?;
 
         let block_dim = HipDim3::new(256, 1, 1);
         let grid_dim = HipDim3::new((d_inner as u32).div_ceil(256), 1, 1);
@@ -1805,8 +1871,21 @@ impl RocmDevice {
         eps: f32,
     ) -> Result<()> {
         self.kda_gated_delta_rule_batched_into_win(
-            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state, acc_scratch, out,
-            num_value_heads, num_key_heads, head_dim, eps, None,
+            conv_out,
+            alpha,
+            beta,
+            dt_bias,
+            ssm_a,
+            norm_weight,
+            z,
+            state,
+            acc_scratch,
+            out,
+            num_value_heads,
+            num_key_heads,
+            head_dim,
+            eps,
+            None,
         )
     }
 
@@ -1969,8 +2048,22 @@ impl RocmDevice {
         eps: f32,
     ) -> Result<()> {
         self.kda_step_window_into_win(
-            conv_out, alpha, beta, dt_bias, ssm_a, norm_weight, z, state, acc_scratch, out,
-            batch, num_value_heads, num_key_heads, head_dim, eps, None,
+            conv_out,
+            alpha,
+            beta,
+            dt_bias,
+            ssm_a,
+            norm_weight,
+            z,
+            state,
+            acc_scratch,
+            out,
+            batch,
+            num_value_heads,
+            num_key_heads,
+            head_dim,
+            eps,
+            None,
         )
     }
 
@@ -2279,8 +2372,7 @@ impl RocmDevice {
                     ],
                 )?;
             } else {
-                let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) =
-                    (0u64, 0u64, 0u64, 0u64);
+                let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) = (0u64, 0u64, 0u64, 0u64);
                 self.launch_compute_kernel(
                     "grim_kda_gated_delta_rule_batched",
                     kda_grid,

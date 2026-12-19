@@ -9,6 +9,16 @@ pub fn compute_kernel_source() -> String {
     #[cfg(feature = "training")]
     s.push_str(crate::kernels::charon_backward::KERNEL_SOURCE);
     s.push_str(crate::kernels::compute_kernels::OTHER_KERNEL_SOURCE);
+    // GRIM_GDN_CH=32/16: CH=32 and CH=16 copies of the v5 chunked GDN prefill
+    // kernels, stamped from one template (CH=64 above stays the hand-written
+    // default). The stamps have distinct entry points, so they coexist.
+    s.push_str(&crate::kernels::compute_kernels::gdn_chunk32_kernel_source());
+    s.push_str(&crate::kernels::compute_kernels::gdn_chunk16_kernel_source());
+    // TEMPORARY DIAGNOSTIC (GRIM_GDN_STRIP): one stripped CH=64 fwd arm,
+    // appended only when the knob selects it so the default TU is unchanged.
+    if crate::kernels::compute_kernels::gdn_strip_mode().is_some() {
+        s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_strip_kernel_source());
+    }
     s.push_str(crate::kernels::fused_linear_ce::FUSED_LINEAR_CE_KERNEL_SOURCE);
     s.push_str(crate::kernels::log_softmax_vjp::LOG_SOFTMAX_VJP_KERNEL_SOURCE);
     s.push_str(crate::kernels::blend_kv_rope::BLEND_KV_ROPE_HIP_SRC);
@@ -247,7 +257,7 @@ mod source_asm_self_tests {
         let src = compute_kernel_source();
         assert!(src.contains("grim_cross_attention"));
         assert!(src.contains("grim_rwkv_time_mix"));
-        }
+    }
 
     #[test]
     fn specialized_source_wires_lds_and_schedule_controls() {
