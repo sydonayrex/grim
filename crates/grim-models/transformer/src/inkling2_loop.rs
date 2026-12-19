@@ -1933,7 +1933,7 @@ impl Inkling2GpuKvArena {
             return false;
         }
         let stride = self.nkv * self.hd;
-        let ok = grim_backend_rocm::kernels::qkv_attention::launch_kv_append_f32_devidx(
+        let ok_res = grim_backend_rocm::kernels::qkv_attention::launch_kv_append_f32_devidx(
             &grim_backend_rocm::RocmDevice::shared(self.ordinal),
             k_dev,
             v_dev,
@@ -1943,8 +1943,13 @@ impl Inkling2GpuKvArena {
             self.cap,
             stride,
             seq,
-        )
-        .is_ok();
+        );
+        if let Err(ref e) = ok_res {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!("[gpu-kv-append] launch err: {e}");
+            }
+        }
+        let ok = ok_res.is_ok();
         if ok {
             self.len += seq;
         }

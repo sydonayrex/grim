@@ -13,9 +13,11 @@ unmeasurable on this hardware:
   scratch 256 MB -> capture OOM ("needs 448 MiB, 19 MiB free"); scratch 64 MB -> `gpu_kv append failed`;
   scratch 32 MB from a CLEAN `main` worktree -> `gpu_kv append failed` (79 s); ctx 128 (4x smaller f32
   KV arena, scratch 32 MB) -> `gpu_kv append failed` again (15.7 s). Beyond raw capacity, the capture
-  path itself fails the KV append in this configuration. A debug probe in `append_dev_devidx`
-  (ordinal / f32 / scaling-pointer / capacity) printed NOTHING at ctx 128, so the false return comes
-  from the non-capturing `append_dev` path (or the capture flag), not the devidx preconditions.
+  path itself fails the KV append in this configuration. ROOT CAUSE FOUND: the devidx append kernel
+  launch fails with `residency: k_src: raw pointer owning device 0 != dispatch ord 1` - the
+  loop-layer KV arena is placed on device 1 while the short-conv K/V source lives on device 0. This is
+  a 2-GPU placement mismatch during capture, not capacity, and a cross-device copy cannot be captured
+  into the graph, so the fix is a placement/staging design change.
 - **2k-context substitute** (largest context that fits, 1665 tokens): MTP off 7.72 tok/s, TTFT 8961 ms;
   MTP on with the graph OOMs, MTP on in plane mode 5.21 tok/s, TTFT 9063 ms - **0.68x at long context**,
   consistent with the release gate's negative long-context rows.
