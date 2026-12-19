@@ -31,6 +31,40 @@ impl CudaDevice {
         num_draft_tokens: usize,
         vocab_size: usize,
     ) -> Result<()> {
+        // Validate every buffer the kernel indexes before touching the device:
+        // the kernel trusts these extents.
+        if batch_size == 0 || vocab_size == 0 {
+            return Ok(());
+        }
+        let overflow = || Error::Backend("spec_sample: size overflow".into());
+        let target_len = batch_size
+            .checked_mul(num_draft_tokens + 1)
+            .and_then(|v| v.checked_mul(vocab_size))
+            .ok_or_else(overflow)?;
+        let draft_len = batch_size
+            .checked_mul(num_draft_tokens)
+            .and_then(|v| v.checked_mul(vocab_size))
+            .ok_or_else(overflow)?;
+        let draft_rows = batch_size.checked_mul(num_draft_tokens).ok_or_else(overflow)?;
+        let rows_plus_one = batch_size
+            .checked_mul(num_draft_tokens + 1)
+            .ok_or_else(overflow)?;
+        for (label, storage, need) in [
+            ("target_probs", target_probs_storage, target_len),
+            ("draft_probs", draft_probs_storage, draft_len),
+            ("draft_tokens", draft_tokens_storage, draft_rows),
+            ("uniform_rands", uniform_rands_storage, rows_plus_one),
+            ("accepted_tokens", accepted_tokens_storage, rows_plus_one),
+            ("accepted_lens", accepted_lens_storage, batch_size),
+        ] {
+            let elems = storage.shape.elem_count();
+            if elems < need {
+                return Err(Error::Shape(format!(
+                    "spec_sample: {label} holds {elems} elements, need {need}"
+                )));
+            }
+        }
+
         let tp_ptr = target_probs_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("spec_sample: target_probs has no device ptr".into()))?;
