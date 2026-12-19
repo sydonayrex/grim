@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use grim_backend_cpu::CpuDevice;
+use grim_core::memory_certificate::ExpertByteModel;
 use grim_format::tprov::SplitGgufProvider;
 use grim_tensor::dtype::{DType, Device, QuantProvenance};
 use grim_tensor::error::{Error, Result};
@@ -32,11 +33,12 @@ pub struct ExpertOffloadBanks {
     gate: BankSpec,
     up: BankSpec,
     down: BankSpec,
+    num_experts: usize,
     cache: Mutex<HashMap<usize, (Linear, Linear, Linear)>>,
     /// Statically pinned hot experts (never evicted by dynamic residency policy).
     pinned: Mutex<HashSet<usize>>,
     /// Use-capped / ClassLRU residency state (freq, last_seq, global_seq).
-    use_stats: Mutex<(Vec<u16>, Vec<u64>, u64)>,
+    use_stats: Mutex<ExpertUsageStats>,
     /// M2 Exclusive host-RAM arena: stores packed raw `(gate, up, down)` bytes for experts
     /// evicted from VRAM so they never hit SSD again and are never duplicated in VRAM + RAM.
     ram_arena: Mutex<HashMap<usize, (Vec<u8>, Vec<u8>, Vec<u8>)>>,
@@ -61,7 +63,6 @@ impl ExpertFrequencyProfile {
             .map_err(|e| Error::Backend(format!("expert profile {}: {e}", path.display())))?;
         Self::parse(&text)
     }
-
     pub fn parse(text: &str) -> Result<Self> {
         let trimmed = text.trim();
         if trimmed.starts_with('{') {
@@ -135,6 +136,91 @@ impl ExpertFrequencyProfile {
     }
 }
 
+/// Use-capped / ClassLRU usage bookkeeping for the offloaded expert banks.
+///
+/// One access bumps a monotonic sequence, saturates the per-expert count at
+/// the u16 cap and stamps recency. It is a plain data type so the eviction
+/// policy and the public usage accessors can be tested without a GGUF.
+#[derive(Debug, Clone, Default)]
+pub struct ExpertUsageStats {
+    counts: Vec<u16>,
+    last_used: Vec<u64>,
+    seq: u64,
+}
+
+impl ExpertUsageStats {
+    /// Empty stats over `n` experts.
+    pub fn new(n: usize) -> Self {
+        Self {
+            counts: vec![0; n],
+            last_used: vec![0; n],
+            seq: 0,
+        }
+    }
+
+    /// One access of `expert`: advance the sequence, cap-saturate the count,
+    /// stamp recency. Out-of-range ids are ignored.
+    pub fn record(&mut self, expert: usize) {
+        self.seq = self.seq.wrapping_add(1);
+        if let Some(c) = self.counts.get_mut(expert) {
+            *c = c.saturating_add(1).min(15);
+        }
+        if let Some(t) = self.last_used.get_mut(expert) {
+            *t = self.seq;
+        }
+    }
+
+    /// Advance the eviction clock WITHOUT counting a use; returns the new time.
+    pub fn tick(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    /// Per-expert use counts (saturated at 15).
+    pub fn counts(&self) -> &[u16] {
+        &self.counts
+    }
+
+    /// Per-expert last-use sequence stamps.
+    pub fn last_used(&self) -> &[u64] {
+        &self.last_used
+    }
+
+    /// Current sequence value.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn count(&self, expert: usize) -> u16 {
+        self.counts.get(expert).copied().unwrap_or(0)
+    }
+
+    pub fn last_used_seq(&self, expert: usize) -> u64 {
+        self.last_used.get(expert).copied().unwrap_or(0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    /// `n` expert ids, hottest first: count desc, then most recent, then id.
+    pub fn hottest(&self, n: usize) -> Vec<usize> {
+        let mut ids: Vec<usize> = (0..self.counts.len()).collect();
+        ids.sort_unstable_by(|&a, &b| {
+            self.counts[b]
+                .cmp(&self.counts[a])
+                .then_with(|| self.last_used[b].cmp(&self.last_used[a]))
+                .then_with(|| a.cmp(&b))
+        });
+        ids.truncate(n);
+        ids
+    }
+}
+
 impl ExpertOffloadBanks {
     pub fn open(
         path: &str,
@@ -175,11 +261,77 @@ impl ExpertOffloadBanks {
             gate: props[0].clone(),
             up: props[1].clone(),
             down: props[2].clone(),
+            num_experts,
             cache: Mutex::new(HashMap::new()),
             pinned: Mutex::new(HashSet::new()),
-            use_stats: Mutex::new((vec![0u16; num_experts], vec![0u64; num_experts], 0u64)),
+            use_stats: Mutex::new(ExpertUsageStats::new(num_experts)),
             ram_arena: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Number of experts in this bank.
+    pub fn num_experts(&self) -> usize {
+        self.num_experts
+    }
+
+    /// Bytes of one expert across the three banks (gate + up + down) in storage format.
+    pub fn per_expert_bytes(&self) -> u64 {
+        let (g, u, d) = self.bank_expert_bytes();
+        g + u + d
+    }
+
+    /// Per-bank bytes of one expert `(gate, up, down)` - the size-class key.
+    pub fn bank_expert_bytes(&self) -> (u64, u64, u64) {
+        (
+            self.gate.stride as u64,
+            self.up.stride as u64,
+            self.down.stride as u64,
+        )
+    }
+
+    /// Fill `layer` of a shared byte model with this bank's per-expert bytes.
+    pub fn fill_byte_model(&self, model: &mut ExpertByteModel, layer: usize) {
+        model.set_expert_bytes(layer, self.per_expert_bytes());
+    }
+
+    /// Snapshot of the per-expert use counts (no lock held by the caller).
+    pub fn usage_counts(&self) -> Vec<u16> {
+        self.use_stats
+            .lock()
+            .map(|s| s.counts().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Snapshot of the per-expert last-use sequence stamps.
+    pub fn last_used_seq(&self) -> Vec<u64> {
+        self.use_stats
+            .lock()
+            .map(|s| s.last_used().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Current access sequence value.
+    pub fn access_seq(&self) -> u64 {
+        self.use_stats.lock().map(|s| s.seq()).unwrap_or(0)
+    }
+
+    /// `n` expert ids, hottest first (count desc, recency, id).
+    pub fn hottest_experts(&self, n: usize) -> Vec<usize> {
+        self.use_stats
+            .lock()
+            .map(|s| s.hottest(n))
+            .unwrap_or_default()
+    }
+
+    /// Statically pinned expert ids, ascending.
+    pub fn pinned_experts(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self
+            .pinned
+            .lock()
+            .map(|p| p.iter().copied().collect())
+            .unwrap_or_default();
+        v.sort_unstable();
+        v
     }
 
     /// Pre-pin `hot_ids` into VRAM on `target` at model load (never evicted).
@@ -261,14 +413,7 @@ impl ExpertOffloadBanks {
             .unwrap_or(false);
         if use_victim {
             if let Ok(mut st) = self.use_stats.lock() {
-                st.2 = st.2.wrapping_add(1);
-                let seq = st.2;
-                if let Some(c) = st.0.get_mut(idx) {
-                    *c = c.saturating_add(1).min(15);
-                }
-                if let Some(t) = st.1.get_mut(idx) {
-                    *t = seq;
-                }
+                st.record(idx);
             }
         }
         {
@@ -319,17 +464,15 @@ impl ExpertOffloadBanks {
                 // llama1-inspired ClassLRU (CRF) eviction: pick the single coldest victim
                 // maximizing `age / 2^class`, avoiding full-cache flushes.
                 if let Ok(mut st) = self.use_stats.lock() {
-                    st.2 = st.2.wrapping_add(1);
-                    let now = st.2;
+                    let now = st.tick();
                     let victim = cache
                         .keys()
                         .copied()
                         .filter(|k| !pinned_guard.contains(k))
                         .max_by(|&a, &b| {
                             let score = |id: usize| -> f64 {
-                                let freq = st.0.get(id).copied().unwrap_or(0).min(7) as u32;
-                                let last = st.1.get(id).copied().unwrap_or(0);
-                                let age = now.saturating_sub(last) as f64;
+                                let freq = st.count(id).min(7) as u32;
+                                let age = now.saturating_sub(st.last_used_seq(id)) as f64;
                                 age / (1u64 << freq) as f64
                             };
                             score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
@@ -348,16 +491,9 @@ impl ExpertOffloadBanks {
                         .filter(|k| !pinned_guard.contains(k))
                         .collect();
                     ids.sort_unstable_by(|a, b| {
-                        st.0.get(*b)
-                            .copied()
-                            .unwrap_or(0)
-                            .cmp(&st.0.get(*a).copied().unwrap_or(0))
-                            .then_with(|| {
-                                st.1.get(*b)
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .cmp(&st.1.get(*a).copied().unwrap_or(0))
-                            })
+                        st.count(*b)
+                            .cmp(&st.count(*a))
+                            .then_with(|| st.last_used_seq(*b).cmp(&st.last_used_seq(*a)))
                     });
                     let keep: HashSet<usize> = ids.into_iter().take(dynamic_cap.saturating_sub(1)).collect();
                     cache.retain(|k, _| pinned_guard.contains(k) || keep.contains(k));
@@ -370,14 +506,7 @@ impl ExpertOffloadBanks {
         }
         // Always update frequency & recency stats so ClassLRU tracks accesses even on hits.
         if let Ok(mut st) = self.use_stats.lock() {
-            st.2 = st.2.wrapping_add(1);
-            let seq = st.2;
-            if let Some(c) = st.0.get_mut(idx) {
-                *c = c.saturating_add(1).min(15);
-            }
-            if let Some(t) = st.1.get_mut(idx) {
-                *t = seq;
-            }
+            st.record(idx);
         }
         cache.insert(idx, lins.clone());
         Ok(lins)
@@ -400,5 +529,42 @@ mod tests {
         let p_prof = ExpertFrequencyProfile::parse(prof).unwrap();
         assert_eq!(p_prof.hot_experts_for_layer(0, 3), &[12, 3, 99]);
         assert_eq!(p_prof.hot_experts_for_layer(1, 5), &[7, 1]);
+    }
+
+    /// T3.1: usage accessors are a pure, public snapshot - counts saturate at
+    /// the u16 cap, `tick` advances recency without counting a use, and
+    /// `hottest` orders by count, then recency, then id.
+    #[test]
+    fn usage_stats_snapshot_orders_hottest_first() {
+        let mut st = ExpertUsageStats::new(4);
+        assert_eq!(st.len(), 4);
+        for _ in 0..20 {
+            st.record(2);
+        }
+        st.record(0);
+        st.record(3);
+        st.record(0); // 0: two uses, most recent of the ties
+        assert_eq!(st.counts(), &[2, 0, 15, 1]);
+        assert_eq!(st.last_used()[0], 23, "every record advances the sequence");
+        assert_eq!(st.seq(), 23);
+        // tick stamps nothing; it only advances the eviction clock.
+        let now = st.tick();
+        assert_eq!(now, 24);
+        assert_eq!(st.seq(), 24);
+        assert_eq!(st.counts()[1], 0, "tick must not count a use");
+        // Hottest: 2 (capped count), then 0 (count 2 > 3's 1), then 3.
+        assert_eq!(st.hottest(3), vec![2, 0, 3]);
+        assert_eq!(st.hottest(10).len(), 4, "never more than the experts");
+        // Out-of-range records are ignored, not fatal.
+        st.record(99);
+        assert_eq!(st.counts(), &[2, 0, 15, 1]);
+        assert!(ExpertUsageStats::default().is_empty());
+        // Tie cases: equal count AND equal recency break by id; equal count
+        // breaks by recency before id.
+        assert_eq!(ExpertUsageStats::new(4).hottest(4), vec![0, 1, 2, 3]);
+        let mut ties = ExpertUsageStats::new(4);
+        ties.record(2);
+        ties.record(1);
+        assert_eq!(ties.hottest(2), vec![1, 2]);
     }
 }

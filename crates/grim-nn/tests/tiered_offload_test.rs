@@ -50,4 +50,22 @@ fn expert_offload_banks_supports_mixed_quant_q3k_and_q20() {
         "gate (Q3K) and down (Q2_0) must preserve their distinct per-bank dtypes"
     );
     assert_eq!(gate.weight.dtype(), up.weight.dtype());
+
+    // T3.1: the shared byte model and the public usage accessors.
+    assert_eq!(banks.num_experts(), 512);
+    let (g, u, d) = banks.bank_expert_bytes();
+    assert!(g > 0 && u > 0 && d > 0);
+    assert_eq!(banks.per_expert_bytes(), g + u + d);
+    let mut model = grim_core::memory_certificate::ExpertByteModel::default();
+    banks.fill_byte_model(&mut model, 3);
+    assert_eq!(model.expert_bytes(3), banks.per_expert_bytes());
+    assert_eq!(model.layers(), 4, "filling layer 3 grows the model to 4 layers");
+    // One staged expert is one recorded use.
+    let counts = banks.usage_counts();
+    assert_eq!(counts.len(), 512);
+    assert_eq!(counts[0], 1);
+    assert_eq!(banks.access_seq(), 1);
+    assert_eq!(banks.last_used_seq()[0], 1);
+    assert_eq!(banks.hottest_experts(1), vec![0]);
+    assert!(banks.pinned_experts().is_empty());
 }

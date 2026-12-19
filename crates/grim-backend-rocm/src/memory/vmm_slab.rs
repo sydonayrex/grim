@@ -47,6 +47,9 @@ impl RocmVmmSlabBackend {
         device_id: i32,
         requested_bytes: usize,
     ) -> Result<*mut c_void, String> {
+        // Every raw HIP seam is pinned to its device: VMM calls bind to the
+        // calling thread's current context.
+        let _dev_guard = crate::device::util::DeviceGuard::set(device_id);
         let prop = Self::alloc_prop(device_id);
         let mut gran: usize = 0;
         let grc = unsafe {
@@ -101,6 +104,15 @@ impl RocmVmmSlabBackend {
             .map(|s| s.va)
     }
 
+    /// True when `slab_id` currently has physical backing mapped.
+    pub fn is_mapped(&self, slab_id: u64) -> bool {
+        self.slabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slab_id)
+            .is_some_and(|s| s.handle.is_some())
+    }
+
     fn alloc_prop(device_id: i32) -> grim_hip_sys::hipMemAllocationProp {
         let mut prop: grim_hip_sys::hipMemAllocationProp = unsafe { std::mem::zeroed() };
         prop.type_ = grim_hip_sys::hipMemAllocationType_hipMemAllocationTypePinned;
@@ -116,6 +128,7 @@ impl RocmVmmSlabBackend {
         size: usize,
         device_id: i32,
     ) -> Result<grim_hip_sys::hipMemGenericAllocationHandle_t, String> {
+        let _dev_guard = crate::device::util::DeviceGuard::set(device_id);
         let prop = Self::alloc_prop(device_id);
         let mut handle: grim_hip_sys::hipMemGenericAllocationHandle_t = std::ptr::null_mut();
         let crc = unsafe { grim_hip_sys::hipMemCreate(&mut handle, size, &prop, 0) };
@@ -150,6 +163,7 @@ impl PhysicalSlabBackend for RocmVmmSlabBackend {
         let Some(state) = guard.get_mut(&slab_id) else {
             return Err(format!("VMM slab {slab_id} not registered"));
         };
+        let _dev_guard = crate::device::util::DeviceGuard::set(state.device_id);
         if let Some(handle) = state.handle.take() {
             let urc = unsafe { grim_hip_sys::hipMemUnmap(state.va, state.size) };
             let rrc = unsafe { grim_hip_sys::hipMemRelease(handle) };
@@ -178,6 +192,7 @@ impl Drop for RocmVmmSlabBackend {
     fn drop(&mut self) {
         let mut guard = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
         for (_, mut state) in guard.drain() {
+            let _dev_guard = crate::device::util::DeviceGuard::set(state.device_id);
             if let Some(handle) = state.handle.take() {
                 let _ = unsafe { grim_hip_sys::hipMemUnmap(state.va, state.size) };
                 let _ = unsafe { grim_hip_sys::hipMemRelease(handle) };
