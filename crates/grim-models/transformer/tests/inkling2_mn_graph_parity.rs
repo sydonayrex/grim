@@ -212,6 +212,12 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
         .expect("R row0")
         .to_vec_f32()
         .expect("R row0 logits");
+    // Adjacent-position reference on the SAME session: if the anchor is closer
+    // to this than to eager_row0, the window path is off by one position.
+    let eager_row0_next = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&w1[1..2]), &pos_tensor(p1 + 1, 1), &[])
+        .expect("R row0 next")
+        .to_vec_f32()
+        .expect("R row0 next logits");
     drop(sess_r);
 
     // --- Graph session: prefill, then capture+replay the same windows ---
@@ -224,6 +230,12 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     let g1 = model
         .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w1, p1 as u32)
         .map_err(|e| format!("graph window 1 (capture): {e}"))?;
+    {
+        let got = first_row(&g1, vocab).to_vec_f32()?;
+        let r0 = rel_diff(&got, &eager_row0);
+        let r1 = rel_diff(&got, &eager_row0_next);
+        eprintln!("[anchor-pos] vs p1 rel={r0:.3e}  vs p1+1 rel={r1:.3e}");
+    }
     check_window("w1 row 0 (anchor)", &first_row(&g1, vocab), &eager_row0, vocab)?;
     check_window("w1 (captured batch, last row)", &last_row(&g1, vocab), &eager1_multi, vocab)?;
 
