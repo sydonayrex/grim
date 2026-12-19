@@ -406,3 +406,8 @@ Full ignored suite: **4 passed / 9 failed**.
 Single-row capture is exact; multi-row non-invariance is systemic across the model (even the real-shape LM
 head row fails), consistent with the in-code attribution to m-dependent GEMM arms. Closing it requires
 bitwise row equality across those arms - a kernel project, not a single fix.
+
+Final probe: the real-shape LM-head row test with the multi-row Q6K/Q5K/Q4K row arms disabled is
+STILL non-bitwise (all 201024 elements, max|d| 1.789) - the m=4 head launch differs from m=1
+systematically, independent of the row-arm ladder. No single switch or bound correction closes the
+Inkling multi-row path; it needs bitwise row equality across the m-dependent kernels.
