@@ -208,10 +208,15 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     let mut sess_r = CausalLm::new_session(&model);
     let _ = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
         .expect("R prefill");
+    // Eager sub-dump of ONLY this anchor call, so the per-op files hold row 0's
+    // values for every (pass, layer) application and can be aligned with the
+    // graph bank app by app.
+    unsafe { std::env::set_var("GRIM_INKLING2_SUB_DUMP", "/tmp/deq_eager") };
     let eager_row0 = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&w1[..1]), &pos_tensor(p1, 1), &[])
         .expect("R row0")
         .to_vec_f32()
         .expect("R row0 logits");
+    unsafe { std::env::remove_var("GRIM_INKLING2_SUB_DUMP") };
     // Adjacent-position reference on the SAME session: if the anchor is closer
     // to this than to eager_row0, the window path is off by one position.
     let eager_row0_next = CausalLm::forward(&model, &mut *sess_r, &ids_tensor(&w1[1..2]), &pos_tensor(p1 + 1, 1), &[])
@@ -238,6 +243,14 @@ fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn s
     let g1 = model
         .inkling2_run_mn_graph_step(&mut *sess_a, &mut slot, &w1, p1 as u32)
         .map_err(|e| format!("graph window 1 (capture): {e}"))?;
+    // The graph-side bank for the same app-by-app comparison as the eager dump.
+    if let Some(bank) = model.inkling2_read_dbg(0) {
+        let mut bytes = Vec::with_capacity(bank.len() * 4);
+        for x in &bank {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        std::fs::write("/tmp/mapbank_main.bin", &bytes)?;
+    }
     {
         let got = first_row(&g1, vocab).to_vec_f32()?;
         let r0 = rel_diff(&got, &eager_row0);
