@@ -457,3 +457,8 @@ MoE per-row exact arm (`GRIM_MOE_BATCH_ROW_EXACT=1`, which already exists: every
 seq=1 path): the anchor improves 1.061e-1 -> 7.813e-2 but still exceeds 5e-2, and an ARGMAX FLIP appears
 at a 0.068 near-tie margin. The MoE is a real contributor but NOT the only m-dependent source; other
 batched GEMMs remain.
+
+Bank bisect WITH the MoE exact arm: app 0 becomes exact (all layer-0 stages 0), but app 1 differs by
+max_abs 152.8. That is not numerics - the per-row MoE arm is not graph-safe beyond the first row (its
+host row loop shares scratch inside the captured graph). The exact-arm route therefore cannot close
+the multi-row graph; only bitwise multi-row kernels can.
