@@ -535,3 +535,9 @@ Logical ring probe: the graph uses the SAME slot ring tensors as the session dur
 Same-cursor ring comparison (eager 4-step chain vs graph 4-row window): IDENTICAL for all four rings
 (k=d9142af9c37bd7fd v=93be5403f99f1fa0 attn=3db5890e812c5ef6 mlp=bb2e06e56302f4fc). The conv-ring state
 is exonerated as the source of the 6.117e-2 anchor residual.
+
+KV arena probe at the same cursor: at kv_len=20 the graph and the eager chain are IDENTICAL; after
+4 more rows kv_len=24 with conv rings still IDENTICAL but kv_k/kv_v DIFFERENT (eager 2a2934b8/0dcb90af vs
+graph 9fc2ead2/3eea6308). The M-row KV append is the remaining state defect. Caveat: the probe hashes
+the whole arena, so unwritten tail rows are not fully excluded (buffers are zero-initialized and
+equal-capacity).
