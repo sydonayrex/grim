@@ -147,6 +147,75 @@ impl CudaDevice {
 
         let module = compile_and_load_kernel(KernelId::QKV_ATTENTION.source(), self.ordinal)?;
 
+        // FP16 tensor-core path for plain causal/window dense attention:
+        // sm_80+, head_dim a 32-multiple within the kernel's register budget,
+        // and at least one full 16-row MMA tile. softcap and ALiBi never reach
+        // this entry, so the scalar kernel stays their only path.
+        // `GRIM_CUDA_ATTN_MMA=0/1` forces the choice (timing tests).
+        let mma_eligible = self.caps().compute_major >= 8
+            && head_dim <= 128
+            && head_dim % 32 == 0;
+        let use_mma = mma_eligible
+            && match std::env::var("GRIM_CUDA_ATTN_MMA").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => seq_len >= 16,
+            };
+
+        if use_mma {
+            // One block per (128 query rows, head): 8 warps of one m16 row tile.
+            let hd_pad = head_dim + 8;
+            let smem_bytes = 3 * 32 * hd_pad * 2; // K, V and the V residual, 32 rows each
+            let mut args_mma: [*mut c_void; 12] = [
+                &mut q_ptr as *mut *mut c_void as *mut c_void,
+                &mut k_ptr as *mut *mut c_void as *mut c_void,
+                &mut v_ptr as *mut *mut c_void as *mut c_void,
+                &mut out_ptr as *mut *mut c_void as *mut c_void,
+                &mut num_heads_i as *mut i32 as *mut c_void,
+                &mut num_kv_heads_i as *mut i32 as *mut c_void,
+                &mut head_dim_i as *mut i32 as *mut c_void,
+                &mut seq_len_i as *mut i32 as *mut c_void,
+                &mut kv_seq_len_i as *mut i32 as *mut c_void,
+                &mut cache_offset_i as *mut i32 as *mut c_void,
+                &mut inv_sqrt_d_val as *mut f32 as *mut c_void,
+                &mut window_lo_val as *mut i32 as *mut c_void,
+            ];
+            let mut func: CUfunction = std::ptr::null_mut();
+            unsafe {
+                // MMA kernel is a dense-path helper in the same source unit;
+                // its symbol is derived from the registered kernel's name.
+                let mma_symbol = format!("{}_mma", KernelId::QKV_ATTENTION.name());
+                let func_name = std::ffi::CString::new(mma_symbol.as_str())
+                    .map_err(|e| Error::Backend(format!("invalid kernel name: {e}")))?;
+                let res = cuModuleGetFunction(&mut func, module, func_name.as_ptr());
+                if res != 0 {
+                    return Err(Error::Backend(format!(
+                        "cuModuleGetFunction({mma_symbol}) failed: {res}"
+                    )));
+                }
+                let launch_res = cuLaunchKernel(
+                    func,
+                    seq_len.div_ceil(128) as u32,
+                    num_heads as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    smem_bytes as u32,
+                    self.stream(),
+                    args_mma.as_mut_ptr() as *mut *mut c_void,
+                    std::ptr::null_mut(),
+                );
+                if launch_res != 0 {
+                    return Err(Error::Backend(format!(
+                        "cuLaunchKernel({mma_symbol}) failed: {launch_res}"
+                    )));
+                }
+            }
+            let compute_handle = Box::new(CudaHandle::new(self.stream(), self.ordinal));
+            return Ok((Box::new(out_storage), compute_handle));
+        }
+
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
             let func_name = std::ffi::CString::new(KernelId::QKV_ATTENTION.name())
