@@ -416,3 +416,16 @@ CORRECTION (same day): the real-shape LM-head test had a bug - its m=4 batch use
 query than the m=1 reference, so 'all elements non-bitwise, max 1.789' measured two different inputs.
 With the first row fixed to be the same vector, the head is BITWISE (max|d| 0.000e0, 0/201024). The
 parity map is therefore 5 pass / 8 fail, and the head is exonerated.
+
+## Inkling parity at 256 MB scratch (2026-12-19)
+
+Several capture-allocation failures clear at 256 MB scratch in single-segment placement, yielding real
+numbers:
+
+- `same_width_new_pos`: **PASS** - w8 capture rel=3.707e-3, w8b same-width new pos rel=3.698e-3,
+  no argmax flips. Equal-width multi-row replay is acceptable (~3.7e-3).
+- `m567`: full-capture last row rel=3.891e-3 (OK), but the PADDED replay (6 real rows into a 7-row
+  capture) is rel=2.674e-1 with an ARGMAX FLIP. Per-row rel_at_pos 0.7-2.5.
+- Therefore the padded-replay path is a concrete defect: the captured graph appends the full captured
+  batch of KV/state rows while the scalars/host bookkeeping assume the real rows. The anchor row of the
+  main verify (rel=1.061e-1) is the separate interior-row issue.
