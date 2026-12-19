@@ -1598,6 +1598,29 @@ fn p2p_copy_f32_storage(
     src_st: &dyn grim_tensor::BackendStorage,
     shape: &Shape,
 ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+    let elems: usize = shape.dims().iter().product();
+    let r = p2p_copy_f32_storage_impl(src_ord, dst_rocm, dst_ord, src_st, shape);
+    if r.is_ok() {
+        static P2P_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P2P_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let calls = P2P_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let bytes = P2P_BYTES
+            .fetch_add((elems * 4) as u64, std::sync::atomic::Ordering::Relaxed)
+            + (elems * 4) as u64;
+        if calls % 256 == 0 && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!("[p2p] calls={calls} bytes={bytes}");
+        }
+    }
+    r
+}
+
+fn p2p_copy_f32_storage_impl(
+    src_ord: usize,
+    dst_rocm: &grim_backend_rocm::RocmDevice,
+    dst_ord: usize,
+    src_st: &dyn grim_tensor::BackendStorage,
+    shape: &Shape,
+) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
     use grim_tensor::CoreTensorOps;
     let elems: usize = shape.dims().iter().product();
     let len_bytes = elems * 4;
