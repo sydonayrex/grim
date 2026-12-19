@@ -274,6 +274,11 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
   artifact - while KDA matches at 18/21 and differs from 24 onward. First mismatch: graph@23 KDA equals
   m1@22 KDA, i.e. one arm's KDA update lags by a token. The defect is in the KDA state update/rebind
   (graph window or M=1 rewind), not the conv state.
+- Attempted fix and its refutation: the partial-accept KDA replay restores a PRE-window checkpoint yet replays
+  only `accepted` rows, so replaying `accepted + 1` looked right. Measured: the 25-run graph soak regressed
+  from 6 HARD to **19 HARD**, and the conv hash moved too - the replay advances more than KDA rows.
+  REVERTED (`decode_graph.rs`, comment records why). The KDA one-update lag remains unexplained; the M=1 arm
+  matches the forced-reject ground truth exactly at every compared cursor, the graph arm does not.
 - REAL-model reruns on the rebuilt binary are unchanged: graph soak **6/25 HARD**, rp soak **2/10 HARD**
   (same prompt/position). So closing the synthetic gate did not move the real-model divergences; the
   all-f32 synthetic model does not exercise the K-quant M-row GEMV arms the 27B Q4_K_M uses.

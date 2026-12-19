@@ -7559,6 +7559,11 @@ impl Qwen35 {
         // the `accepted` prefix when `recurrent_ckpt` was pre-row-0 (e.g. M>2).
         if accepted > 0 && !post_row0_ready {
             let prev_batch = g.buffers.batch;
+            // Row count is load-bearing and `accepted` is the measured-correct
+            // value: replaying `accepted + 1` rows regressed the 25-run graph
+            // soak from 6 HARD to 19 (2026-12-19), so the replay also advances
+            // state beyond the KDA rows. The probe's one-update lag has another
+            // mechanism.
             g.buffers.batch = accepted;
             let pool_tag = g.buffers.head_input.device_ptr().unwrap_or(0);
             let mut seen_ords: Vec<usize> = Vec::new();
