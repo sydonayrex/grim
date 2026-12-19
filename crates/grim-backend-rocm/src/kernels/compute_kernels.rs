@@ -6353,10 +6353,13 @@ pub fn gdn_solve_mode() -> Option<&'static str> {
     static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("GRIM_GDN_SOLVE") {
         Ok(v) => match v.trim() {
-            "inv" => Some("inv"),
-            _ => None,
+            "off" | "0" | "false" | "fwd" => None,
+            _ => Some("inv"),
         },
-        Err(_) => None,
+        // Default ON: T = (I+A)^-1 + w = T u measured -14.2% at T=128.
+        // Owner-approved default flip 2026-12-19. GRIM_GDN_SOLVE=fwd restores
+        // the serial substitution.
+        Err(_) => Some("inv"),
     })
 }
 
@@ -6750,10 +6753,13 @@ pub fn gdn_colsplit_mode() -> Option<u32> {
     static MODE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("GRIM_GDN_COLSPLIT") {
         Ok(v) => match v.trim() {
-            "2" => Some(2),
-            _ => None,
+            "off" | "0" | "1" | "false" => None,
+            _ => Some(2),
         },
-        Err(_) => None,
+        // Default 2: column split measured -7.0% alone and composes with inv.
+        // Owner-approved default flip 2026-12-19. GRIM_GDN_COLSPLIT=1 restores
+        // one workgroup per head.
+        Err(_) => Some(2),
     })
 }
 
