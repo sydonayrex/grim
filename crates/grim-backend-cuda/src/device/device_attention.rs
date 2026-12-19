@@ -33,13 +33,9 @@ impl CudaDevice {
         out_max: Option<&dyn BackendStorage>,
         out_sum: Option<&dyn BackendStorage>,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let window_lo_i: i32 = match window {
-            None => 0,
-            Some(w) => {
-                let abs_first = cache_offset as usize;
-                abs_first.saturating_sub(w.saturating_sub(1)) as i32
-            }
-        };
+        // The kernel applies the window per query row (max(0, abs_i - w + 1)),
+        // so pass the window size itself, not a precomputed lower bound.
+        let window_i: i32 = window.map(|w| w as i32).unwrap_or(0);
 
         let out_dims = out.dims();
         let (seq_len, num_heads, head_dim) = if out_dims.len() == 3 {
@@ -134,7 +130,7 @@ impl CudaDevice {
         let mut kv_seq_len_i = kv_seq_len as i32;
         let mut cache_offset_i = cache_offset as i32;
         let mut inv_sqrt_d_val = inv_sqrt_d;
-        let mut window_lo_val = window_lo_i;
+        let mut window_lo_val = window_i;
         let mut softcap_val: f32 = 0.0f32;
         let mut alibi_slopes_ptr: *mut c_void = std::ptr::null_mut();
         let mut has_alibi_val: i32 = 0;
@@ -1391,8 +1387,13 @@ impl AttentionOps for CudaDevice {
         kv_seq_len: usize,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        // Cross-attention is non-causal: every query must see the whole KV
+        // range (the kernel has no causal flag). The kernel masks keys at
+        // `cache_offset + i + 1`, so parking the offset on the last KV position
+        // makes that bound the full length for every query row.
+        let cache_offset = kv_seq_len.saturating_sub(1) as u32;
         let (out_storage, handle) = self.qkv_attention(
-            q, k, v, num_heads, kv_seq_len, 0, None, out_shape, None, None,
+            q, k, v, num_heads, kv_seq_len, cache_offset, None, out_shape, None, None,
         )?;
         tracing::debug!(
             target: "grim_cuda",
@@ -1551,10 +1552,8 @@ impl AttentionOps for CudaDevice {
         }
         let (seq_len, num_heads, head_dim) = (out_dims[0], out_dims[1], out_dims[2]);
 
-        let window_lo_i: i32 = match window {
-            None => 0,
-            Some(w) => (cache_offset as usize).saturating_sub(w.saturating_sub(1)) as i32,
-        };
+        // The kernel applies the window per query row, so pass the size itself.
+        let window_i: i32 = window.map(|w| w as i32).unwrap_or(0);
 
         let out_storage = CudaStorage::alloc_gpu(out_shape, DType::F32, self.ordinal)?;
         let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
@@ -1574,7 +1573,7 @@ impl AttentionOps for CudaDevice {
         let mut kv_seq_len_i = kv_seq_len as i32;
         let mut cache_offset_i = cache_offset as i32;
         let mut inv_sqrt_d_val = inv_sqrt_d;
-        let mut window_lo_val = window_lo_i;
+        let mut window_lo_val = window_i;
         let mut softcap_val: f32 = 0.0f32;
         let mut has_alibi_val: i32 = 1;
 
