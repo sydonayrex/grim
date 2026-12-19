@@ -7710,7 +7710,9 @@ impl RocmDevice {
     }
 
     /// WhiteCrowX A/B launcher (`grim_whitecrow_x_gemv`, WMMA IU4 arm).
-    /// grid = (N/16 tiles, ceil(M/16) row tiles), 128 threads = 4 waves.
+    /// grid = (N/(16*NIN) tiles, ceil(M/(nwaves*16*R)) row bands), 128 threads
+    /// = 4 waves below M=128, 256 above. `GRIM_WCX_TILE` picks the (NIN, R)
+    /// variant: `r2` (4,2), `n8` (8,1), `r4` (2,4); default (4,1).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_whitecrow_x_for_ab(
         &self,
@@ -7730,6 +7732,12 @@ impl RocmDevice {
                 "whitecrow_x_gemv: K={k} must be a multiple of 128 (one WhiteCrow group)"
             )));
         }
+        let (kernel, nin, rows) = match std::env::var("GRIM_WCX_TILE").as_deref() {
+            Ok("r2") => ("grim_whitecrow_x_gemv_r2", 4usize, 2usize),
+            Ok("n8") => ("grim_whitecrow_x_gemv_n8", 8, 1),
+            Ok("r4") => ("grim_whitecrow_x_gemv_r4", 2, 4),
+            _ => ("grim_whitecrow_x_gemv", 4, 1),
+        };
         let a_c = a_codes.device_ptr.ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
         let a_s = a_scales.device_ptr.ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
         let a_sum = a_sums.device_ptr.ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
@@ -7738,9 +7746,17 @@ impl RocmDevice {
         let b_zr = b_zeros.device_ptr.ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
         let optr = out_storage.device_ptr.ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
         let grid_dim = if m >= 128 {
-            HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(128), 1)
+            HipDim3::new(
+                (n as u32).div_ceil((16 * nin) as u32),
+                (m as u32).div_ceil((8 * 16 * rows) as u32),
+                1,
+            )
         } else if m >= 64 {
-            HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(64), 1)
+            HipDim3::new(
+                (n as u32).div_ceil((16 * nin) as u32),
+                (m as u32).div_ceil((4 * 16 * rows) as u32),
+                1,
+            )
         } else {
             HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(16), 1)
         };
@@ -7755,9 +7771,9 @@ impl RocmDevice {
         let mut mm = m as i32;
         let mut nn = n as i32;
         let mut kk = k as i32;
-        crate::device::compute::kernel_infra::record_kernel_route("grim_whitecrow_x_gemv");
+        crate::device::compute::kernel_infra::record_kernel_route(kernel);
         self.launch_compute_kernel(
-            "grim_whitecrow_x_gemv",
+            kernel,
             grid_dim,
             block_dim,
             &mut [
