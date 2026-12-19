@@ -669,3 +669,9 @@ Layer 12 pass 2 stage comparison (m=1 vs m=4): attnraw 0, attnconv 0, moe_out 1.
 qent 1.51e-5. The qent value is INTERNALLY INCONSISTENT with attnraw = 0 (a query cannot differ while
 its attention output is exactly invariant), so the q-entry tap is misaligned at this level and must be
 fixed before any deeper attribution. Recorded as-is, not concluded from.
+
+QENT INCONSISTENCY RESOLVED (not a tap bug): with the per-row attention wrapper active, the outer
+multi-row q_t is computed but UNUSED - the wrapper recurses per row and recomputes q from the narrowed
+input. The tap records that unused value (which differs, 1.51e-5) while attnraw records the per-row
+result actually served (exact). So the real remaining pass-2 non-invariant stages are the MLP/MoE path:
+mlpin 5.72e-6, moe_out 1.19e-7.
