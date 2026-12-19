@@ -277,8 +277,10 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
 - Attempted fix and its refutation: the partial-accept KDA replay restores a PRE-window checkpoint yet replays
   only `accepted` rows, so replaying `accepted + 1` looked right. Measured: the 25-run graph soak regressed
   from 6 HARD to **19 HARD**, and the conv hash moved too - the replay advances more than KDA rows.
-  REVERTED (`decode_graph.rs`, comment records why). The KDA one-update lag remains unexplained; the M=1 arm
-  matches the forced-reject ground truth exactly at every compared cursor, the graph arm does not.
+  REVERTED (`decode_graph.rs`, comment records why). Second attempt - replay 2 rows with the batch==2
+  `S_spec` mode disabled - also regressed to **19 HARD** (KDA already mismatched the oracle at cursor 21).
+  Both reverted. The KDA one-update lag mechanism remains unidentified; the M=1 arm matches the
+  forced-reject ground truth exactly at every compared cursor, the graph arm does not.
 - REAL-model reruns on the rebuilt binary are unchanged: graph soak **6/25 HARD**, rp soak **2/10 HARD**
   (same prompt/position). So closing the synthetic gate did not move the real-model divergences; the
   all-f32 synthetic model does not exercise the K-quant M-row GEMV arms the 27B Q4_K_M uses.
