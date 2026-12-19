@@ -26,7 +26,13 @@ unmeasurable on this hardware:
   FIRST non-invariant stage is raw attention (attnraw max_abs 4.77; attnconv 49.5,
   mlpin 11.6, moe_out 3.3). An earlier same-process run showed attnraw = 0 - that
   was a shared-state artifact, superseded. The Inkling M-row attention is the
-  confirmed non-invariant op. The arm is therefore a measured, reproducible
+  confirmed non-invariant op.
+  Corroborated by the code's own documented state (decode_graph.rs:19664-19674): the multi-row
+  verify is deliberately refused as known-wrong for interior rows, attributed to m-dependent GEMM
+  arms (MoE at m=2; dynamic short-conv tap projection at full layers) with ulp seeds amplified to
+  O(1e-1). The replay scalar staging was verified correct (cache_offset = base, kv_len = base +
+  captured batch, decode_graph.rs:19683-19684), so the gap is not a scalar/row-bound bug: it needs
+  bitwise row equality across the m-dependent arms. The arm is therefore a measured, reproducible
   numeric gap (M=n graph anchor row vs eager), not an environment block.
   Follow-ups with the same recipe: seq=1 is BITWISE EXACT (rel=0, PASS), so the capture and M=n
   machinery are right for one row; seq=2 refuses by design ("multi-row verify is known-wrong for
