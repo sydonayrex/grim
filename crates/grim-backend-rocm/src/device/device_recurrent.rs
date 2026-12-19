@@ -924,6 +924,47 @@ impl RecurrentOps for RocmDevice {
             } else {
                 fwd_kernel
             };
+            // GRIM_GDN_SOLVE=inv: precompute T = (I + A)^-1 per (chunk, value
+            // head) and run the T-matvec fwd arm. CH=64 WMMA12 only -- the
+            // CH=32/16 stamps and the FP32 kernel keep the substitution.
+            let use_inv = ch == 64
+                && wmma
+                && crate::kernels::compute_kernels::gdn_solve_mode() == Some("inv")
+                && crate::kernels::compute_kernels::gdn_strip_mode().is_none();
+            let t_buf = if use_inv {
+                Some(RocmStorage::alloc_gpu(
+                    &Shape::new(vec![n_chunks, num_value_heads, 64, 64]),
+                    dtype_f32(),
+                    &self.allocator,
+                    self.ordinal,
+                )?)
+            } else {
+                None
+            };
+            let mut t_ptr = match &t_buf {
+                Some(b) => dev_ptr(b)?,
+                None => 0u64,
+            };
+            if use_inv {
+                // Stage 2b: T = (I + A)^-1, one block per (chunk, value head),
+                // 64 threads (one column each).
+                self.launch_compute_kernel(
+                    "grim_gdn_chunk64_inv_t",
+                    HipDim3::new(n_chunks as u32, num_value_heads as u32, 1),
+                    HipDim3::new(64, 1, 1),
+                    &mut [
+                        arg(&mut a_ptr),
+                        arg(&mut t_ptr),
+                        arg(&mut seq_len_i),
+                        arg(&mut nv_i),
+                    ],
+                )?;
+            }
+            let fwd_kernel = if use_inv {
+                "grim_gdn_chunk64_fwd_wmma12_inv"
+            } else {
+                fwd_kernel
+            };
             // The variant-level trace above prints the pre-selection kernel
             // name; this prints what actually launches - always under
             // GRIM_GDN_DEBUG, otherwise once per process.
@@ -934,28 +975,35 @@ impl RecurrentOps for RocmDevice {
                     self.gpu_target
                 );
             }
+            let mut fwd_args: Vec<*mut c_void> = vec![
+                arg(&mut cm_ptr),
+                arg(&mut gcum_ptr),
+                arg(&mut beta_ptr),
+                arg(&mut a_ptr),
+            ];
+            if use_inv {
+                // T_all sits right after A_all in the inv arm's signature.
+                fwd_args.push(arg(&mut t_ptr));
+            }
+            fwd_args.extend([
+                arg(&mut p_ptr),
+                arg(&mut nq_ptr),
+                arg(&mut nk_ptr),
+                arg(&mut nw_ptr),
+                arg(&mut z_ptr),
+                arg(&mut s_ptr),
+                arg(&mut out_ptr),
+                arg(&mut seq_len_i),
+                arg(&mut nv_i),
+                arg(&mut nk_i),
+                arg(&mut eps_f),
+                arg(&mut has_z_i),
+            ]);
             self.launch_compute_kernel(
                 fwd_kernel,
                 HipDim3::new(num_value_heads as u32, 1, 1),
                 HipDim3::new(128, 1, 1),
-                &mut [
-                    arg(&mut cm_ptr),
-                    arg(&mut gcum_ptr),
-                    arg(&mut beta_ptr),
-                    arg(&mut a_ptr),
-                    arg(&mut p_ptr),
-                    arg(&mut nq_ptr),
-                    arg(&mut nk_ptr),
-                    arg(&mut nw_ptr),
-                    arg(&mut z_ptr),
-                    arg(&mut s_ptr),
-                    arg(&mut out_ptr),
-                    arg(&mut seq_len_i),
-                    arg(&mut nv_i),
-                    arg(&mut nk_i),
-                    arg(&mut eps_f),
-                    arg(&mut has_z_i),
-                ],
+                &mut fwd_args,
             )?;
 
             return Ok((
