@@ -169,6 +169,10 @@ shows numeric near-tie variance on the same prompt.
   HARD, and **M=1 verify 9/10 HARD** - all at the same prompt/position (pos 41, margin 0.87), independent
   of graph, plane and depth. Since the M=1 verify path is exact without rp, the residual rp bug is in the
   penalty emission logic, not in graph state or the M-row kernel. A8 is necessary but not sufficient.
+- Row-level debug (`GRIM_M1_DEBUG=1 SOAK_DEBUG=1`, M=1 verify arm) shows a **one-position desync**: the
+  wrapper's graph cursor reports `[m1] pos=41 base=279` while the session-side soak prints
+  `fed=279 pos=40` for the same token. The graph cursor can run one ahead of the session mirror on this
+  path (the M7 class). This is the leading candidate for the 9/10 HARD rate; not yet fixed.
 
 ### Inkling committed-row gate
 
