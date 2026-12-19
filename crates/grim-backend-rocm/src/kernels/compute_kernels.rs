@@ -6710,10 +6710,13 @@ pub fn gdn_norm_mode() -> Option<&'static str> {
     static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("GRIM_GDN_NORM") {
         Ok(v) => match v.trim() {
-            "batch" => Some("batch"),
-            _ => None,
+            "off" | "0" | "false" => None,
+            _ => Some("batch"),
         },
-        Err(_) => None,
+        // Default ON: the batched reduction is bit-exact (checked max|diff| = 0
+        // on out and state at T=64/128/192/513) and 10% faster at T=128, so it
+        // needs no numerics decision. GRIM_GDN_NORM=off restores per-token.
+        Err(_) => Some("batch"),
     })
 }
 
