@@ -22,6 +22,11 @@ unmeasurable on this hardware:
   and returns a real verdict - `[mn-gate] w1 row 0 (anchor): rel=1.061e-1 max_abs=4.1497 argmax_bad=0`,
   FAILING the 5e-2 gate while the argmax matches. The arm is therefore a measured, reproducible
   numeric gap (M=n graph anchor row vs eager), not an environment block.
+  Follow-ups with the same recipe: seq=1 is BITWISE EXACT (rel=0, PASS), so the capture and M=n
+  machinery are right for one row; seq=2 refuses by design ("multi-row verify is known-wrong for
+  interior rows"); forcing GRIM_INKLING2_PAD_REPLAY=1 does NOT change the anchor-row result
+  (rel=1.061e-1 again). The anchor row of a multi-row window is numerically off while seq=1 is exact,
+  and the known-safe replay switch does not cover it.
 - **2k-context substitute** (largest context that fits, 1665 tokens): MTP off 7.72 tok/s, TTFT 8961 ms;
   MTP on with the graph OOMs, MTP on in plane mode 5.21 tok/s, TTFT 9063 ms - **0.68x at long context**,
   consistent with the release gate's negative long-context rows.
