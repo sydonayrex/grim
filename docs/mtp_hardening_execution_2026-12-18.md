@@ -248,6 +248,21 @@ S = 1.24x aggregate. Per-prompt medians: 10.23 -> 7.58 (0.74x), 16.14 -> 16.07 (
 (1.36x), 16.99 -> 28.34 (1.67x). The first prompt is SLOWER with MTP: graph capture is amortized over
 12 tokens. The repeats are highly stable (spread < 0.1 tok/s).
 
+### Final 3-median table (all arms, 2026-12-19)
+
+| arm | runs (mean tok/s) | median |
+|---|---|---:|
+| arm1 MTP off | 15.13 / 14.93 / 14.99 | 14.99 |
+| arm2 graph (default) | 18.58 / 18.63 / 18.63 | **18.63 (1.24x)** |
+| arm3 nextn graph | 13.25 / 13.27 / 13.26 | 13.26 (refuted) |
+| arm4 plane (graph off) | 14.23 / 14.16 / 14.16 | 14.16 (0.94x of off) |
+| arm6 base-row full | 18.65 / 18.64 / 18.63 | 18.64 (no delta: A4 no-op) |
+| arm9 seed-defer | 17.34 / 17.33 / 17.35 | 17.34 (0.93x of arm2; lower TTFT) |
+
+Note after the KDA reject-replay fix: the graph arm's 25-run soak is 0 divergences, so the earlier
+"graph HARD, plane clean" arm split no longer holds - the graph arm is both faster and (now) clean.
+The plane arm is slower than MTP off in this sample. The default decision remains the owner's.
+
 ### Row invariance (2026-12-19)
 
 - Kernel-level MTP window parity suite (`mtp_window_kernel_parity`): **20/20 passed** - the f32 M-row GEMV
