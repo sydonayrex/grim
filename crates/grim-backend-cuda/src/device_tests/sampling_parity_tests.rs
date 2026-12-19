@@ -364,6 +364,214 @@ mod tests {
         assert_eq!(gpu, expected, "NaN among finite logits");
     }
 
+    /// Characterization: ragged vocabularies (not a multiple of the 256-thread
+    /// block, including the degenerate 1) must thread the strided scans, the
+    /// block reductions and the Gumbel draw exactly as the CPU mirror does.
+    #[test]
+    fn test_cuda_sample_on_device_characterizes_ragged_vocab() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        for &vocab in &[1usize, 2, 255, 257, 1000, 4097] {
+            let logits: Vec<f32> = pseudo_random(0x5A66_ED00 + vocab as u64, vocab);
+            let logits_s = upload_f32(&dev, &logits, &[vocab]);
+            for &(temperature, top_k, top_p, seed) in &[
+                (1.0f32, 0u32, 1.0f32, 11u64),
+                (0.7, 8, 0.9, 22),
+                (1.5, 0, 0.5, 33),
+                (1.0, 1, 0.5, 44),
+            ] {
+                let gpu = dev
+                    .sample_on_device(logits_s.as_ref(), temperature, top_p, top_k, seed)
+                    .expect("device sample");
+                let expected = cpu_sample_logits(
+                    &logits,
+                    temperature,
+                    top_k as i32,
+                    top_p,
+                    seed as u32,
+                    (seed >> 32) as i32,
+                )
+                .expect("finite logits must sample");
+                assert_eq!(
+                    gpu, expected,
+                    "vocab={vocab} temp={temperature} top_k={top_k} top_p={top_p} seed={seed}"
+                );
+            }
+        }
+    }
+
+    /// Characterization: a single logical token samples as itself.
+    #[test]
+    fn test_cuda_sample_on_device_characterizes_vocab_one() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let logits_s = upload_f32(&dev, &[0.25], &[1]);
+        for &(temperature, top_k, top_p, seed) in &[
+            (1.0f32, 0u32, 1.0f32, 1u64),
+            (1.0, 0, 0.5, 2),
+            (2.0, 1, 1.0, 3),
+        ] {
+            let gpu = dev
+                .sample_on_device(logits_s.as_ref(), temperature, top_p, top_k, seed)
+                .expect("single-token sample");
+            assert_eq!(gpu, 0, "temp={temperature} top_k={top_k} top_p={top_p}");
+        }
+    }
+
+    /// Characterization: one finite logit and the rest -inf. The infinite
+    /// minimum collapses the bisection intervals (`mid` never exceeds `lo`),
+    /// and the -inf candidates can never win the Gumbel draw.
+    #[test]
+    fn test_cuda_sample_on_device_characterizes_single_finite_logit() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let vocab = 300usize; // ragged: one full stride plus 44 threads
+        let mut logits = vec![f32::NEG_INFINITY; vocab];
+        logits[123] = 2.5;
+        let logits_s = upload_f32(&dev, &logits, &[vocab]);
+        for &(temperature, top_k, top_p, seed) in &[
+            (1.0f32, 0u32, 1.0f32, 7u64),
+            (1.0, 0, 0.9, 8),
+            (0.5, 16, 0.8, 9),
+            (1.0, 1, 0.5, 10),
+        ] {
+            let gpu = dev
+                .sample_on_device(logits_s.as_ref(), temperature, top_p, top_k, seed)
+                .expect("single-finite sample");
+            let expected = cpu_sample_logits(
+                &logits,
+                temperature,
+                top_k as i32,
+                top_p,
+                seed as u32,
+                (seed >> 32) as i32,
+            )
+            .expect("finite maximum must sample");
+            assert_eq!(
+                gpu, expected,
+                "temp={temperature} top_k={top_k} top_p={top_p} seed={seed}"
+            );
+        }
+    }
+
+    /// Stress parity across random (vocab, temperature, top_k, top_p, seed)
+    /// combinations. The survivor-cache bisection only engages when the top-k
+    /// pass (or a peaked distribution) leaves few enough survivors, so the
+    /// sweep covers disabled and enabled top_k with ragged vocabularies.
+    #[test]
+    fn test_cuda_sample_on_device_randomized_parity_sweep() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let mut state = 0xC0FF_EE00_1234_5678u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        for case in 0..24 {
+            let vocab = 1 + (next() as usize) % 3000;
+            let logits: Vec<f32> = pseudo_random(0xA5A5 + case, vocab)
+                .iter()
+                .map(|x| x * 5.0)
+                .collect();
+            let logits_s = upload_f32(&dev, &logits, &[vocab]);
+            let temperature = 0.25 + (next() % 16) as f32 * 0.25;
+            let top_k = (next() % 4) as u32 * 32; // 0, 32, 64, 96
+            let top_p = [1.0f32, 0.95, 0.9, 0.8, 0.5][(next() % 5) as usize];
+            let seed = next() as u64;
+
+            let gpu = dev
+                .sample_on_device(logits_s.as_ref(), temperature, top_p, top_k, seed)
+                .expect("device sample");
+            let expected = cpu_sample_logits(
+                &logits,
+                temperature,
+                top_k as i32,
+                top_p,
+                seed as u32,
+                (seed >> 32) as i32,
+            )
+            .expect("finite logits must sample");
+            assert_eq!(
+                gpu, expected,
+                "case {case}: vocab={vocab} temp={temperature} top_k={top_k} top_p={top_p} seed={seed:#x}"
+            );
+        }
+    }
+
+    /// Characterization: NaN entries among finite logits are skipped by the
+    /// mass filters (the ported `s >= t_k` / `s >= mid` rules never accept
+    /// NaN), so strict top_p/top_k still matches the CPU mirror exactly.
+    #[test]
+    fn test_cuda_sample_on_device_characterizes_nan_with_strict_filters() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let mixed = vec![f32::NAN, 0.0, 1.0, 2.0, -1.0, 0.5, f32::NAN, -2.0];
+        let s = upload_f32(&dev, &mixed, &[mixed.len()]);
+        for &(temperature, top_p, top_k, seed) in &[
+            (1.0f32, 0.9f32, 0u32, 3u64),
+            (0.7, 0.8, 4, 4),
+            (1.0, 0.5, 0, 5),
+        ] {
+            let gpu = dev
+                .sample_on_device(s.as_ref(), temperature, top_p, top_k, seed)
+                .expect("finite maximum must sample");
+            let expected = cpu_sample_logits(
+                &mixed,
+                temperature,
+                top_k as i32,
+                top_p,
+                seed as u32,
+                (seed >> 32) as i32,
+            )
+            .expect("finite maximum must sample");
+            assert_eq!(
+                gpu, expected,
+                "temp={temperature} top_p={top_p} top_k={top_k} seed={seed}"
+            );
+        }
+    }
+
+    /// Timing evidence for CM-10 (faster sampler selection). Not a gate:
+    /// run with `cargo test -p grim-backend-cuda --lib sampler_timing -- --ignored --nocapture`.
+    /// Reports the full API cost per sample (launch + D2H + sync) on a 128k
+    /// vocabulary, the size the single-block kernel is built for.
+    #[test]
+    #[ignore = "timing evidence, not a correctness gate"]
+    fn test_cuda_sampler_timing_large_vocab() {
+        let Some(dev) = dequant_test_device() else {
+            return;
+        };
+        let vocab = 131_072usize;
+        let logits = pseudo_random(0x71E, vocab);
+        let logits_s = upload_f32(&dev, &logits, &[vocab]);
+        for &(temperature, top_k, top_p, label) in &[
+            (1.0f32, 40u32, 0.9f32, "top_k=40 top_p=0.9"),
+            (1.0, 0, 0.9, "top_p=0.9"),
+            (1.0, 0, 1.0, "unfiltered"),
+        ] {
+            // Warm-up: JIT compile plus a resident copy of the row in L2.
+            let _ = dev
+                .sample_on_device(logits_s.as_ref(), temperature, top_p, top_k, 1)
+                .expect("warmup sample");
+            let iters = 20u32;
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                let _ = dev
+                    .sample_on_device(logits_s.as_ref(), temperature, top_p, top_k, i as u64)
+                    .expect("timed sample");
+            }
+            let per = t0.elapsed() / iters;
+            println!("[sampler timing] vocab={vocab} {label}: {per:?}/sample");
+        }
+    }
+
     // ── sample_on_device_with_penalty ──────────────────────────────────
 
     /// Independent CPU loop for the shared repeat-penalty rule.
