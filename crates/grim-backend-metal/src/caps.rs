@@ -4,6 +4,26 @@ use grim_tensor::dtype::QuantFormat;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Every [`QuantFormat`] the Metal backend serves, in `grim-tensor`
+/// declaration order: the formats with a Metal kernel or host-dequant path.
+/// `supports_quant_format` answers from this list, so a format added to the
+/// enum upstream is unsupported here until it is deliberately listed - the
+/// previous `_ => true` default claimed kernels that did not exist.
+pub const SUPPORTED_QUANT_FORMATS: &[QuantFormat] = &[
+    QuantFormat::Q8_0,
+    QuantFormat::Q4K,
+    QuantFormat::Q5K,
+    QuantFormat::Q6K,
+    QuantFormat::Fp8,
+    QuantFormat::Fp8Block16,
+    QuantFormat::Iq4Nl,
+    QuantFormat::Iq3Xxs,
+    QuantFormat::Iq3S,
+    QuantFormat::Iq2Xxs,
+    QuantFormat::Iq2Xs,
+    QuantFormat::Iq2S,
+];
+
 static CAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 static CACHED_FINGERPRINT: Mutex<Option<String>> = Mutex::new(None);
 
@@ -87,15 +107,16 @@ impl MetalCaps {
     }
 
     /// Capability gate checking if a quantization format is supported on device.
+    ///
+    /// Answers from [`SUPPORTED_QUANT_FORMATS`] only: a format this backend has
+    /// no path for is unsupported, not assumed supported. FP8 and its block
+    /// form additionally require FP8 shader support.
     pub fn supports_quant_format(&self, format: QuantFormat) -> bool {
         match format {
-            QuantFormat::Q8_0
-            | QuantFormat::Q4K
-            | QuantFormat::Q5K
-            | QuantFormat::Q6K
-            | QuantFormat::Iq4Nl => true,
-            QuantFormat::Fp8 | QuantFormat::Fp8Block16 => self.supports_fp8,
-            _ => true,
+            QuantFormat::Fp8 | QuantFormat::Fp8Block16 => {
+                self.supports_fp8 && SUPPORTED_QUANT_FORMATS.contains(&format)
+            }
+            other => SUPPORTED_QUANT_FORMATS.contains(&other),
         }
     }
 
@@ -107,5 +128,31 @@ impl MetalCaps {
     ) -> bool {
         requested_threadgroup_mem_bytes <= self.max_threadgroup_memory_length
             && threads_per_threadgroup <= self.max_threads_per_threadgroup
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The enumerated list is the contract: a format with no Metal path is
+    /// unsupported instead of being assumed supported by a catch-all arm.
+    #[test]
+    fn unlisted_quant_format_is_unsupported() {
+        let caps = MetalCaps::probe_default(1001, "Apple M3 Max GPU".into(), 8);
+        assert!(caps.supports_quant_format(QuantFormat::Q8_0));
+        assert!(caps.supports_quant_format(QuantFormat::Q4K));
+        assert!(!SUPPORTED_QUANT_FORMATS.contains(&QuantFormat::W4A16));
+        assert!(!caps.supports_quant_format(QuantFormat::W4A16));
+    }
+
+    /// FP8 stays hardware-gated: listed, but only on GPUs with FP8 support.
+    #[test]
+    fn fp8_is_gated_by_hardware() {
+        let fp8 = MetalCaps::probe_default(1001, "Apple M3 Max GPU".into(), 8);
+        assert!(fp8.supports_quant_format(QuantFormat::Fp8));
+        let mut no_fp8 = fp8.clone();
+        no_fp8.supports_fp8 = false;
+        assert!(!no_fp8.supports_quant_format(QuantFormat::Fp8));
     }
 }

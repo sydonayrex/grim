@@ -27,6 +27,13 @@ pub struct GgufTokenizer {
     pub chat_template: Option<String>,
     /// Model architecture name (e.g. "lfm2", "qwen2", "llama").
     pub architecture: Option<String>,
+    /// The checkpoint's declared pre-tokenizer name (`tokenizer.ggml.pre`,
+    /// e.g. "qwen35", "gpt-4o", "pixtral", "llama-bpe").
+    ///
+    /// This is the exact byte split the vocabulary was trained with, so it
+    /// outranks [`Self::architecture`], which is only a family hint used when
+    /// the file declares nothing. See [`PreTokenizer::resolve`].
+    pub pre: Option<String>,
     /// Tokens the GGUF marks as added / control through `tokenizer.ggml.token_type`
     /// (llama.cpp `llama_token_type`: CONTROL, USER_DEFINED, UNKNOWN, BYTE).
     ///
@@ -54,12 +61,76 @@ impl Default for GgufTokenizer {
             unk_token_id: None,
             chat_template: None,
             architecture: None,
+            pre: None,
             added_tokens: Vec::new(),
         }
     }
 }
 
+/// The BPE pre-tokenizer a vocabulary declares.
+///
+/// Resolution order is the checkpoint's own declaration
+/// (`tokenizer.ggml.pre`) first, and the architecture name only as a fallback
+/// when the file declares nothing: an architecture is a family hint, while
+/// `pre` is the exact split the vocabulary was trained with. A family that
+/// reuses an architecture name with a different tokenizer would otherwise get
+/// wrong byte splits silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreTokenizer {
+    /// GPT-2 pattern: `'s|'t|...| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+    Gpt2,
+    /// Qwen2/Qwen3 pattern: case-insensitive contractions, single digits, and
+    /// a `[\r\n]*` punctuation tail.
+    Qwen2,
+    /// Qwen3.5 pattern: [`Self::Qwen2`] with `[\p{L}\p{M}]`, so combining marks
+    /// stay attached to their base letter.
+    Qwen35,
+    /// GPT-4o/o200k pattern: upper/lower case runs with an optional
+    /// contraction suffix, 1-3 digit groups and a `[\r\n/]*` punctuation tail.
+    Gpt4o,
+    /// Pixtral pattern: the GPT-4o case-run shape without contractions and
+    /// with single digits.
+    Pixtral,
+}
+
+impl PreTokenizer {
+    /// Resolve from the declared `pre` name, falling back to the architecture
+    /// only when `pre` is absent.
+    ///
+    /// Declared names without an exact implementation here keep the generic
+    /// GPT-2 split rather than re-deriving from the architecture: the file said
+    /// what it wants, and guessing something else would be the same silent
+    /// wrong-split bug in a different direction.
+    pub fn resolve(pre: Option<&str>, architecture: Option<&str>) -> Self {
+        if let Some(pre) = pre {
+            return match pre.to_ascii_lowercase().as_str() {
+                "gpt-4o" => Self::Gpt4o,
+                "pixtral" => Self::Pixtral,
+                "qwen2" => Self::Qwen2,
+                "qwen35" => Self::Qwen35,
+                // Qwen4 declares its own name but keeps the Qwen single-digit
+                // split; without this arm a declared "qwen4" would fall to the
+                // GPT-2 default and regress the architecture fallback it had.
+                "qwen4" => Self::Qwen2,
+                _ => Self::Gpt2,
+            };
+        }
+        match architecture {
+            Some(a) if a.eq_ignore_ascii_case("qwen35") => Self::Qwen35,
+            Some(a) if a.to_ascii_lowercase().starts_with("qwen") => Self::Qwen2,
+            _ => Self::Gpt2,
+        }
+    }
+}
+
 impl GgufTokenizer {
+    /// The pre-tokenizer this vocabulary declares, resolved from
+    /// `tokenizer.ggml.pre` with the architecture as a fallback only when the
+    /// file declares nothing (see [`PreTokenizer::resolve`]).
+    pub fn pre_tokenizer(&self) -> PreTokenizer {
+        PreTokenizer::resolve(self.pre.as_deref(), self.architecture.as_deref())
+    }
+
     /// Collect the control / added vocabulary from `tokenizer.ggml.token_type`.
     ///
     /// llama.cpp's `llama_token_type` (llama.h):
@@ -295,6 +366,7 @@ impl GgufTokenizer {
             unk_token_id,
             chat_template,
             architecture: None,
+            pre: None,
             added_tokens: hf_added,
         })
     }
@@ -447,6 +519,10 @@ impl GgufTokenizer {
             unk_token_id,
             chat_template,
             architecture,
+            pre: metadata
+                .get("tokenizer.ggml.pre")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
             added_tokens,
         })
     }
@@ -917,17 +993,16 @@ impl GgufTokenizer {
         // whitespace but keeps the space prefix attached to the following word.
         let mut ids: Vec<u32> = Vec::new();
 
-        // Pretokenize the ORIGINAL text per the GPT-2 regex (words, digits, punctuation runs, whitespace - newlines split correctly), then byte-encode each piece.
+        // Pretokenize the ORIGINAL text per the vocabulary's declared pattern
+        // (words, digits, punctuation runs, whitespace - newlines split
+        // correctly), then byte-encode each piece.
         // Byte-encoding the entire text first and splitting on Ġ glued newline-adjacent words together and produced.
-        let use_qwen2_pre = self
-            .architecture
-            .as_deref()
-            .map(|a| a.starts_with("qwen"))
-            .unwrap_or(false);
-        let pieces = if use_qwen2_pre {
-            split_on_qwen2_pretokenize(text)
-        } else {
-            split_on_gpt2_pretokenize(text)
+        let pieces = match self.pre_tokenizer() {
+            PreTokenizer::Gpt4o => split_on_gpt4o_pretokenize(text),
+            PreTokenizer::Pixtral => split_on_pixtral_pretokenize(text),
+            PreTokenizer::Qwen2 => split_on_qwen2_pretokenize(text),
+            PreTokenizer::Qwen35 => split_on_qwen35_pretokenize(text),
+            PreTokenizer::Gpt2 => split_on_gpt2_pretokenize(text),
         };
 
         for piece in pieces {
@@ -1855,12 +1930,23 @@ fn chunk_bounds(text: &str, target: usize) -> Vec<(usize, usize)> {
     bounds
 }
 
-/// Qwen2 / Qwen3.5 BPE pre-tokenizer (`llama.cpp` `LLAMA_VOCAB_PRE_TYPE_QWEN2`):
+/// Qwen2 / Qwen3 BPE pre-tokenizer (`LLAMA_VOCAB_PRE_TYPE_QWEN2`):
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 fn split_on_qwen2_pretokenize(s: &str) -> Vec<String> {
+    split_on_qwen_pretokenize(s, false)
+}
+
+/// Qwen3.5 BPE pre-tokenizer (`LLAMA_VOCAB_PRE_TYPE_QWEN35`): the Qwen2 pattern
+/// with `[\p{L}\p{M}]` in place of `\p{L}`, so combining marks stay attached
+/// to the letter they modify instead of splitting off as punctuation.
+fn split_on_qwen35_pretokenize(s: &str) -> Vec<String> {
+    split_on_qwen_pretokenize(s, true)
+}
+
+fn split_on_qwen_pretokenize(s: &str, marks_attach: bool) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len();
-    let is_letter = |c: char| c.is_alphabetic();
+    let is_letter = |c: char| c.is_alphabetic() || (marks_attach && is_combining_mark(c));
     let is_num = |c: char| c.is_numeric();
     let is_ws = |c: char| c.is_whitespace();
     let is_crlf = |c: char| c == '\r' || c == '\n';
@@ -1938,36 +2024,11 @@ fn split_on_qwen2_pretokenize(s: &str) -> Vec<String> {
             continue;
         }
 
-        // 5. \s*[\r\n]+
+        // 5./6. \s*[\r\n]+ | \s+(?!\S) | \s+
         if is_ws(c) {
-            let mut j = i;
-            let mut last_crlf = None;
-            while j < n && is_ws(chars[j]) {
-                if is_crlf(chars[j]) {
-                    last_crlf = Some(j + 1);
-                } else if last_crlf.is_some() {
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = last_crlf {
-                words.push(chars[i..end].iter().collect());
-                i = end;
-                continue;
-            }
-            // 6. \s+(?!\S) | \s+
-            let mut k = i;
-            while k < n && is_ws(chars[k]) {
-                k += 1;
-            }
-            if k < n && k > i + 1 {
-                // Leave the last whitespace char for the next token
-                words.push(chars[i..k - 1].iter().collect());
-                i = k - 1;
-            } else {
-                words.push(chars[i..k].iter().collect());
-                i = k;
-            }
+            let end = whitespace_piece_end(&chars, i);
+            words.push(chars[i..end].iter().collect());
+            i = end;
             continue;
         }
 
@@ -2085,6 +2146,213 @@ fn split_on_gpt2_pretokenize(s: &str) -> Vec<String> {
         }
     }
     words
+}
+
+/// Approximation of `\p{M}` (combining marks) with `char` predicates.
+///
+/// `std` exposes no Unicode general category, so this is a range table over
+/// the combining blocks. ASCII is exact (no ASCII char is a mark), which is
+/// what tokenizer parity prompts exercise; for other scripts it is a
+/// best-effort attachment of diacritics to their base letter.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20F0
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// End of the first piece of a whitespace run under
+/// `\s*[\r\n]+|\s+(?!\S)|\s+`.
+///
+/// `\s*` is greedy and may itself cross newlines, so when the run contains
+/// one the piece ends after the LAST newline: for `"a\n \nb"` the regex takes
+/// `"\n \n"` as one piece (`\s*` = `"\n "`, `[\r\n]+` = `"\n"`), not `"\n"`
+/// followed by `" \n"`.
+fn whitespace_piece_end(chars: &[char], i: usize) -> usize {
+    let n = chars.len();
+    let mut j = i;
+    while j < n && chars[j].is_whitespace() {
+        j += 1;
+    }
+    if let Some(last) = (i..j).rev().find(|&k| chars[k] == '\r' || chars[k] == '\n') {
+        return last + 1;
+    }
+    if j < n && j > i + 1 {
+        // `\s+(?!\S)`: leave the last whitespace char for the next piece.
+        j - 1
+    } else {
+        j
+    }
+}
+
+/// GPT-4o / pixtral BPE pre-tokenizer, implemented as a scanner.
+///
+/// GPT-4o (`max_digits = 3`, contractions):
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+///
+/// Pixtral is the same shape with a single `\p{N}` and no contraction suffix.
+fn split_on_case_run_pretokenize(s: &str, max_digits: usize, contractions: bool) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let is_pre = |c: char| c != '\r' && c != '\n' && !c.is_alphabetic() && !c.is_numeric();
+    let is_other = |c: char| !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric();
+    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and [\p{Ll}\p{Lm}\p{Lo}\p{M}] without a
+    // Unicode category table: case where std knows it, other letters in both
+    // classes (the real classes overlap on Lm/Lo), marks always.
+    let is_upper = |c: char| {
+        c.is_uppercase() || (c.is_alphabetic() && !c.is_lowercase()) || is_combining_mark(c)
+    };
+    let is_lower = |c: char| {
+        c.is_lowercase() || (c.is_alphabetic() && !c.is_uppercase()) || is_combining_mark(c)
+    };
+
+    // First alternative: upper* lower+, backtracking over the greedy upper run.
+    let alt1 = |j: usize| -> Option<usize> {
+        let mut u = j;
+        while u < n && is_upper(chars[u]) {
+            u += 1;
+        }
+        for b in (j..=u).rev() {
+            if b < n && is_lower(chars[b]) {
+                let mut e = b + 1;
+                while e < n && is_lower(chars[e]) {
+                    e += 1;
+                }
+                return Some(e);
+            }
+        }
+        None
+    };
+    // Second alternative: upper+ lower*.
+    let alt2 = |j: usize| -> Option<usize> {
+        let mut u = j;
+        while u < n && is_upper(chars[u]) {
+            u += 1;
+        }
+        if u == j {
+            return None;
+        }
+        while u < n && is_lower(chars[u]) {
+            u += 1;
+        }
+        Some(u)
+    };
+
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        // The optional `[^\r\n\p{L}\p{N}]?` prefix is tried first (greedy), then
+        // dropped, for each alternative in turn.
+        let starts: &[usize] = if is_pre(c) { &[i + 1, i] } else { &[i] };
+        let mut end = None;
+        for &j in starts {
+            if let Some(e) = alt1(j) {
+                end = Some(e);
+                break;
+            }
+        }
+        if end.is_none() {
+            for &j in starts {
+                if let Some(e) = alt2(j) {
+                    end = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(mut e) = end {
+            if contractions {
+                for cand in ["'re", "'ve", "'ll", "'s", "'t", "'m", "'d"] {
+                    let cl: Vec<char> = cand.chars().collect();
+                    if e + cl.len() <= n
+                        && chars[e..e + cl.len()]
+                            .iter()
+                            .zip(cl.iter())
+                            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                    {
+                        e += cl.len();
+                        break;
+                    }
+                }
+            }
+            words.push(chars[i..e].iter().collect());
+            i = e;
+            continue;
+        }
+
+        // \p{N}{1,max_digits}
+        if c.is_numeric() {
+            let mut k = i + 1;
+            while k < n && k - i < max_digits && chars[k].is_numeric() {
+                k += 1;
+            }
+            words.push(chars[i..k].iter().collect());
+            i = k;
+            continue;
+        }
+
+        // ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+        let j = if c == ' ' && i + 1 < n && is_other(chars[i + 1]) {
+            i + 1
+        } else {
+            i
+        };
+        if j < n && is_other(chars[j]) {
+            let mut k = j;
+            while k < n && is_other(chars[k]) {
+                k += 1;
+            }
+            while k < n && matches!(chars[k], '\r' | '\n' | '/') {
+                k += 1;
+            }
+            words.push(chars[i..k].iter().collect());
+            i = k;
+            continue;
+        }
+
+        // \s*[\r\n]+ | \s+(?!\S) | \s+
+        if c.is_whitespace() {
+            let e = whitespace_piece_end(&chars, i);
+            words.push(chars[i..e].iter().collect());
+            i = e;
+            continue;
+        }
+
+        words.push(c.to_string());
+        i += 1;
+    }
+    words
+}
+
+/// GPT-4o/o200k pre-tokenizer: case runs, contraction suffix, 1-3 digit
+/// groups, `/`-aware punctuation tail.
+fn split_on_gpt4o_pretokenize(s: &str) -> Vec<String> {
+    split_on_case_run_pretokenize(s, 3, true)
+}
+
+/// Pixtral pre-tokenizer: the GPT-4o case-run shape with single digits and no
+/// contraction suffix.
+fn split_on_pixtral_pretokenize(s: &str) -> Vec<String> {
+    split_on_case_run_pretokenize(s, 1, false)
 }
 
 /// Calculate the byte offset of char index `idx` in the original string
@@ -2544,6 +2812,7 @@ mod leading_space_tests {
             unk_token_id: None,
             chat_template: None,
             architecture: None,
+            pre: None,
             added_tokens: Vec::new(),
         }
     }
@@ -2780,6 +3049,7 @@ mod gemma4_tokenizer_tests {
             unk_token_id: Some(0),
             chat_template: None,
             architecture: Some("gemma4".into()),
+            pre: None,
             added_tokens: vec![],
         }
     }
@@ -2907,5 +3177,217 @@ mod hf_siblings_tests {
         assert_eq!(out, "<|message_user|>hi<|end_message|>");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod pretokenizer_dispatch_tests {
+    use super::*;
+
+    fn tok(pre: Option<&str>, arch: Option<&str>) -> GgufTokenizer {
+        GgufTokenizer {
+            pre: pre.map(String::from),
+            architecture: arch.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    /// The declared `tokenizer.ggml.pre` is the exact split the vocabulary was
+    /// trained with, so it wins even when the architecture would pick another.
+    #[test]
+    fn declared_pre_wins_over_architecture() {
+        assert_eq!(
+            tok(Some("gpt-4o"), Some("llama")).pre_tokenizer(),
+            PreTokenizer::Gpt4o
+        );
+        assert_eq!(
+            tok(Some("pixtral"), Some("qwen2")).pre_tokenizer(),
+            PreTokenizer::Pixtral
+        );
+        assert_eq!(
+            tok(Some("qwen35"), Some("llama")).pre_tokenizer(),
+            PreTokenizer::Qwen35
+        );
+    }
+
+    /// The architecture is a fallback for files that declare no `pre` at all;
+    /// an unhandled declared name keeps the generic GPT-2 split instead of
+    /// silently re-deriving from the architecture.
+    #[test]
+    fn architecture_is_only_the_fallback() {
+        assert_eq!(
+            tok(None, Some("qwen2")).pre_tokenizer(),
+            PreTokenizer::Qwen2
+        );
+        assert_eq!(
+            tok(None, Some("qwen35")).pre_tokenizer(),
+            PreTokenizer::Qwen35
+        );
+        assert_eq!(tok(None, Some("llama")).pre_tokenizer(), PreTokenizer::Gpt2);
+        assert_eq!(
+            tok(Some("llama-bpe"), Some("qwen2")).pre_tokenizer(),
+            PreTokenizer::Gpt2
+        );
+    }
+
+    /// The GPT-4o/o200k pattern: case runs, contraction suffix, 1-3 digit
+    /// groups and a `/`-aware punctuation tail.
+    #[test]
+    fn gpt4o_case_runs_contractions_and_digit_groups() {
+        assert_eq!(
+            split_on_gpt4o_pretokenize("HelloWorld"),
+            vec!["Hello", "World"]
+        );
+        assert_eq!(split_on_gpt4o_pretokenize("don't"), vec!["don't"]);
+        assert_eq!(split_on_gpt4o_pretokenize("1234"), vec!["123", "4"]);
+        assert_eq!(split_on_gpt4o_pretokenize("a/b"), vec!["a", "/b"]);
+        // The greedy lower run after the first upper letter swallows the rest.
+        assert_eq!(split_on_gpt4o_pretokenize("HTTPServer"), vec!["HTTPServer"]);
+    }
+
+    /// The pixtral pattern is the same case-run shape without contractions and
+    /// with single digits.
+    #[test]
+    fn pixtral_has_single_digits_and_no_contractions() {
+        assert_eq!(
+            split_on_pixtral_pretokenize("1234"),
+            vec!["1", "2", "3", "4"]
+        );
+        assert_eq!(split_on_pixtral_pretokenize("don't"), vec!["don", "'t"]);
+        assert_eq!(
+            split_on_pixtral_pretokenize("HelloWorld"),
+            vec!["Hello", "World"]
+        );
+    }
+
+    /// Qwen3.5's pattern is Qwen2's with `[\p{L}\p{M}]`: a combining mark stays
+    /// attached to its base letter instead of becoming punctuation.
+    #[test]
+    fn qwen35_attaches_combining_marks_where_qwen2_splits_them() {
+        let text = "e\u{301} x";
+        assert_eq!(split_on_qwen2_pretokenize(text), vec!["e", "\u{301}", " x"]);
+        assert_eq!(split_on_qwen35_pretokenize(text), vec!["e\u{301}", " x"]);
+        // ASCII is unchanged between the two.
+        for s in ["Sung-Yub Kim", "2026-11-24", "a  \nb", "-- foo–bar"] {
+            assert_eq!(
+                split_on_qwen2_pretokenize(s),
+                split_on_qwen35_pretokenize(s)
+            );
+        }
+    }
+
+    /// `\s*` in `\s*[\r\n]+` is greedy and crosses newlines: a run with a
+    /// newline on both sides of spaces is ONE piece ending at the last newline.
+    #[test]
+    fn whitespace_piece_ends_at_the_last_newline() {
+        let chars: Vec<char> = "a\n \nb".chars().collect();
+        assert_eq!(whitespace_piece_end(&chars, 1), 4);
+        assert_eq!(
+            split_on_gpt4o_pretokenize("a\n \nb"),
+            vec!["a", "\n \n", "b"]
+        );
+        assert_eq!(
+            split_on_qwen2_pretokenize("a\n \nb"),
+            vec!["a", "\n \n", "b"]
+        );
+        // The pre-existing shapes keep their splits.
+        assert_eq!(split_on_qwen2_pretokenize("a  \nb"), vec!["a", "  \n", "b"]);
+        assert_eq!(split_on_qwen2_pretokenize("a   b"), vec!["a", "  ", " b"]);
+        assert_eq!(split_on_qwen2_pretokenize("a   "), vec!["a", "   "]);
+    }
+
+    /// Qwen4 declares `qwen4`; it must keep the Qwen single-digit split the
+    /// architecture fallback used to give it, not the GPT-2 default.
+    #[test]
+    fn qwen4_declared_pre_keeps_the_qwen_split() {
+        assert_eq!(
+            tok(Some("qwen4"), Some("qwen4exp")).pre_tokenizer(),
+            PreTokenizer::Qwen2
+        );
+        assert_eq!(
+            split_on_qwen2_pretokenize("1234"),
+            vec!["1", "2", "3", "4"],
+            "the Qwen family splits digits one at a time"
+        );
+    }
+
+    /// Real-vocabulary check: the shipped Qwen4MoE GGUF declares `qwen4` and
+    /// has no multi-digit tokens, so its digits must split one at a time.
+    #[test]
+    fn qwen4_real_vocab_declares_the_qwen_split() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+        if !path.exists() {
+            eprintln!("[skipped: {} not present]", path.display());
+            return;
+        }
+        let f = crate::gguf::read_gguf(std::fs::File::open(&path).unwrap()).unwrap();
+        let t = GgufTokenizer::from_metadata(&f.metadata).unwrap();
+        assert_eq!(t.pre.as_deref(), Some("qwen4"));
+        assert_eq!(t.pre_tokenizer(), PreTokenizer::Qwen2);
+        let digit_pieces = split_on_qwen2_pretokenize("1234");
+        assert_eq!(digit_pieces.len(), 4);
+        let digit_ids: Vec<u32> = digit_pieces.iter().flat_map(|p| t.encode(p)).collect();
+        assert_eq!(digit_ids.len(), 4, "one token per digit");
+        assert_eq!(digit_ids, t.encode("1234"));
+    }
+
+    /// `from_metadata` must carry the declared pre-tokenizer name.
+    #[test]
+    fn from_metadata_reads_the_declared_pre() {
+        let mut metadata: HashMap<String, GgufValue> = HashMap::new();
+        metadata.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("a".into()),
+                GgufValue::String("b".into()),
+            ]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.pre".into(),
+            GgufValue::String("gpt-4o".into()),
+        );
+        metadata.insert(
+            "general.architecture".into(),
+            GgufValue::String("llama".into()),
+        );
+        let t = GgufTokenizer::from_metadata(&metadata).unwrap();
+        assert_eq!(t.pre.as_deref(), Some("gpt-4o"));
+        assert_eq!(t.pre_tokenizer(), PreTokenizer::Gpt4o);
+    }
+
+    /// Token-id fixture for the GPT-4o/o200k split: a byte-level toy vocab
+    /// where every expected piece is one whole token, so the ids pin the piece
+    /// boundaries (a GPT-2 split would produce different pieces for
+    /// "1234" / " world").
+    #[test]
+    fn gpt4o_token_id_fixture() {
+        let pieces = [
+            "Hello", "Ġworld", "Ġ", "123", "4", "Ġdon't", "don", "'", "t",
+        ];
+        let tokens: Vec<String> = pieces.iter().map(|s| s.to_string()).collect();
+        let token_to_id: HashMap<String, u32> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        let t = GgufTokenizer {
+            tokens,
+            token_to_id,
+            model_type: "bpe".into(),
+            bpe_merges: Some(HashMap::new()),
+            byte_decoder: Some(gpt2_byte_decoder()),
+            pre: Some("gpt-4o".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            t.encode("Hello world 1234 don't"),
+            vec![0, 1, 2, 3, 4, 5],
+            "pieces must be Hello | Ġworld | Ġ | 123 | 4 | Ġdon't"
+        );
     }
 }

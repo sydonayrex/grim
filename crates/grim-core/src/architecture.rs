@@ -1578,6 +1578,38 @@ impl TensorNamingRegistry {
             }
         }
 
+        // Qwen MoE checkpoints spell the shared expert `ffn_*_shexp`, not the
+        // generic `ffn_*_she` the default mapping uses (verified in the shipped
+        // Qwen4MoE and Qwen3.8-Flash GGUFs). Override just those keys so the
+        // rest of the default Qwen-MoE naming stays in force.
+        if arch == ModelArchitecture::Qwen35Moe {
+            for i in 0..num_layers {
+                let hf_p = format!("model.layers.{i}.");
+                let gg_p = format!("blk.{i}.");
+                let il_p = format!("layers.{i}.");
+                for (hf, il, gg) in [
+                    (
+                        "mlp.shared_expert.gate_proj.weight",
+                        "ffn_gate_shexp.weight",
+                        "ffn_gate_shexp.weight",
+                    ),
+                    (
+                        "mlp.shared_expert.up_proj.weight",
+                        "ffn_up_shexp.weight",
+                        "ffn_up_shexp.weight",
+                    ),
+                    (
+                        "mlp.shared_expert.down_proj.weight",
+                        "ffn_down_shexp.weight",
+                        "ffn_down_shexp.weight",
+                    ),
+                ] {
+                    map.insert(format!("{hf_p}{hf}"), format!("{gg_p}{gg}"));
+                    map.insert(format!("{il_p}{il}"), format!("{gg_p}{gg}"));
+                }
+            }
+        }
+
         // Norm-bias counterparts, derived rather than written out.
         //
         // Eighteen references create `attn_norm_b` or `ffn_norm_b` and twenty
@@ -1736,6 +1768,45 @@ mod tests {
                 "{hf} must map to {gguf}"
             );
         }
+    }
+
+    #[test]
+    fn qwen35moe_shared_expert_uses_shexp_names() {
+        let remap = TensorNamingRegistry::remap_hf_to_gguf(ModelArchitecture::Qwen35Moe, 2);
+        // Real Qwen MoE GGUFs spell the shared expert `ffn_*_shexp`.
+        for (hf, gguf) in [
+            (
+                "model.layers.1.mlp.shared_expert.gate_proj.weight",
+                "blk.1.ffn_gate_shexp.weight",
+            ),
+            (
+                "model.layers.0.mlp.shared_expert.up_proj.weight",
+                "blk.0.ffn_up_shexp.weight",
+            ),
+            (
+                "model.layers.1.mlp.shared_expert.down_proj.weight",
+                "blk.1.ffn_down_shexp.weight",
+            ),
+        ] {
+            assert_eq!(
+                remap.get(hf).map(|s| s.as_str()),
+                Some(gguf),
+                "{hf} must map to {gguf}"
+            );
+        }
+        // The default Qwen-MoE naming is preserved alongside the override.
+        assert_eq!(
+            remap
+                .get("model.layers.0.mlp.experts.gate_proj.weight")
+                .map(|s| s.as_str()),
+            Some("blk.0.ffn_gate_exps.weight")
+        );
+        assert_eq!(
+            remap
+                .get("model.layers.0.mlp.gate.weight")
+                .map(|s| s.as_str()),
+            Some("blk.0.ffn_gate_inp.weight")
+        );
     }
 
     #[test]

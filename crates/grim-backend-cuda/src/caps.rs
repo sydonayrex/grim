@@ -41,6 +41,35 @@ pub const ALL_QUANT_FORMATS: &[QuantFormat] = &[
     QuantFormat::NvFp4,
 ];
 
+/// Every [`QuantFormat`] the CUDA backend serves, in `grim-tensor`
+/// declaration order: the formats with a CUDA kernel or a CUDA host-dequant
+/// path. `supports_quant_format` answers from this list, so a format added to
+/// the enum upstream is unsupported here until it is deliberately listed -
+/// the previous `_ => true` default claimed kernels that did not exist.
+pub const SUPPORTED_QUANT_FORMATS: &[QuantFormat] = &[
+    QuantFormat::Q8_0,
+    QuantFormat::Q2K,
+    QuantFormat::Q3K,
+    QuantFormat::Q4K,
+    QuantFormat::Q5K,
+    QuantFormat::Q6K,
+    QuantFormat::Fp4,
+    QuantFormat::Nf4,
+    QuantFormat::Fp8,
+    QuantFormat::Fp4Block16,
+    QuantFormat::Fp8Block16,
+    QuantFormat::Fp8Block128,
+    QuantFormat::Iq4Nl,
+    QuantFormat::Iq4Xs,
+    QuantFormat::Iq3Xxs,
+    QuantFormat::Iq3S,
+    QuantFormat::Iq2Xxs,
+    QuantFormat::Iq2Xs,
+    QuantFormat::Iq2S,
+    QuantFormat::Q2_0,
+    QuantFormat::NvFp4,
+];
+
 static CAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 static CACHED_FINGERPRINT: Mutex<Option<String>> = Mutex::new(None);
 
@@ -158,15 +187,16 @@ impl CudaCaps {
     }
 
     /// Capability gate checking if a quantization format is supported on device.
+    ///
+    /// Answers from [`SUPPORTED_QUANT_FORMATS`] only: a format this backend has
+    /// no path for is unsupported, not assumed supported. FP8 and its block
+    /// form additionally require native FP8 `mma.sync`.
     pub fn supports_quant_format(&self, format: QuantFormat) -> bool {
         match format {
-            QuantFormat::Q8_0
-            | QuantFormat::Q4K
-            | QuantFormat::Q5K
-            | QuantFormat::Q6K
-            | QuantFormat::Iq4Nl => true,
-            QuantFormat::Fp8 | QuantFormat::Fp8Block16 => self.supports_fp8_native(),
-            _ => true,
+            QuantFormat::Fp8 | QuantFormat::Fp8Block16 => {
+                self.supports_fp8_native() && SUPPORTED_QUANT_FORMATS.contains(&format)
+            }
+            other => SUPPORTED_QUANT_FORMATS.contains(&other),
         }
     }
 
@@ -178,5 +208,31 @@ impl CudaCaps {
     ) -> bool {
         requested_shared_mem_bytes <= self.shared_mem_per_block
             && threads_per_block <= self.max_threads_per_block
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The enumerated list is the contract: a format with no CUDA path is
+    /// unsupported instead of being assumed supported by a catch-all arm.
+    #[test]
+    fn unlisted_quant_format_is_unsupported() {
+        let caps = CudaCaps::probe_default(0, "CUDA Test Device".into(), 8, 9);
+        assert!(caps.supports_quant_format(QuantFormat::Q8_0));
+        assert!(caps.supports_quant_format(QuantFormat::Q4K));
+        assert!(!SUPPORTED_QUANT_FORMATS.contains(&QuantFormat::TreePie));
+        assert!(!caps.supports_quant_format(QuantFormat::TreePie));
+    }
+
+    /// FP8 stays hardware-gated: listed, but only on devices with native FP8
+    /// `mma.sync`.
+    #[test]
+    fn fp8_is_gated_by_hardware() {
+        let ada = CudaCaps::probe_default(0, "Ada".into(), 8, 9);
+        assert!(ada.supports_quant_format(QuantFormat::Fp8));
+        let pascal = CudaCaps::probe_default(0, "Pascal".into(), 6, 1);
+        assert!(!pascal.supports_quant_format(QuantFormat::Fp8));
     }
 }

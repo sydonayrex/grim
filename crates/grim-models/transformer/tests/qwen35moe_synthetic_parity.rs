@@ -59,12 +59,19 @@ fn cfg() -> Qwen35MoeConfig {
 
 /// Deterministic tiny model: identical weights for every device.
 fn build(dev: &Device) -> Qwen35Moe {
-    let cfg = cfg();
-    let h = cfg.hidden_size;
-    let inter = cfg.intermediate_size;
-    let q_dim = cfg.num_heads * cfg.head_dim;
-    let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-    let n_exp = cfg.num_experts;
+    build_with_shared_expert(dev, Some(32))
+}
+
+/// Same deterministic model, with the shared expert either declared (and
+/// loaded) or absent, so the two can be compared.
+fn build_with_shared_expert(dev: &Device, shared_dim: Option<usize>) -> Qwen35Moe {
+    let mut model_cfg = cfg();
+    model_cfg.shared_expert_intermediate_size = shared_dim;
+    let h = model_cfg.hidden_size;
+    let inter = model_cfg.intermediate_size;
+    let q_dim = model_cfg.num_heads * model_cfg.head_dim;
+    let kv_dim = model_cfg.num_kv_heads * model_cfg.head_dim;
+    let n_exp = model_cfg.num_experts;
 
     let experts = ExpertBank {
         gate: (0..n_exp).map(|e| lin(h, inter, 100 + e as u64, dev)).collect(),
@@ -74,18 +81,18 @@ fn build(dev: &Device) -> Qwen35Moe {
     let router = MoeRouter::new(
         lin(h, n_exp, 400, dev),
         RouterKind::SoftmaxTopK,
-        cfg.num_experts_per_tok,
+        model_cfg.num_experts_per_tok,
         n_exp,
         None,
     );
-    let shared = ExpertTriple {
-        gate: lin(h, inter, 500, dev),
-        up: lin(h, inter, 501, dev),
-        down: lin(inter, h, 502, dev),
-        inter,
+    let shared = shared_dim.map(|dim| ExpertTriple {
+        gate: lin(h, dim, 500, dev),
+        up: lin(h, dim, 501, dev),
+        down: lin(dim, h, 502, dev),
+        inter: dim,
         hidden: h,
-    };
-    let ffn = MoeFfn::new(router, experts, Some(shared), cfg.routed_scaling_factor);
+    });
+    let ffn = MoeFfn::new(router, experts, shared, model_cfg.routed_scaling_factor);
 
     let block = Qwen35MoeBlock {
         wq: lin(h, q_dim, 10, dev),
@@ -95,18 +102,18 @@ fn build(dev: &Device) -> Qwen35Moe {
         attn_norm: rms(h, 14, dev),
         ffn_norm: rms(h, 15, dev),
         moe: Qwen35MoeLayer { ffn },
-        rope: Rope::new(cfg.head_dim, cfg.rope_theta),
-        num_heads: cfg.num_heads,
-        num_kv_heads: cfg.num_kv_heads,
-        head_dim: cfg.head_dim,
+        rope: Rope::new(model_cfg.head_dim, model_cfg.rope_theta),
+        num_heads: model_cfg.num_heads,
+        num_kv_heads: model_cfg.num_kv_heads,
+        head_dim: model_cfg.head_dim,
     };
 
     Qwen35Moe {
-        tok_embeddings: lin(h, cfg.vocab_size, 20, dev),
+        tok_embeddings: lin(h, model_cfg.vocab_size, 20, dev),
         layers: vec![block],
         norm: rms(h, 21, dev),
-        output: lin(h, cfg.vocab_size, 22, dev),
-        cfg,
+        output: lin(h, model_cfg.vocab_size, 22, dev),
+        cfg: model_cfg,
         device: dev.clone(),
     }
 }
@@ -161,4 +168,40 @@ fn synthetic_multi_row_matches_cpu() {
         eprintln!("[qwen35moe-synth] rows={rows} maxdiff={maxd:.3e} (cpu rms {rms:.3e})");
         assert!(maxd <= 1e-2, "rows={rows}: cpu vs gpu {maxd}");
     }
+}
+
+/// A checkpoint that declares a shared expert must actually run it. The same
+/// routed weights, with and without the shared expert, must produce different
+/// trunk output - proving the declared expert is applied rather than dropped.
+/// CPU-only; the device parity stays in `synthetic_multi_row_matches_cpu`.
+#[test]
+fn shared_expert_is_applied_when_declared() {
+    let with_shared = build_with_shared_expert(&Device::Cpu, Some(32));
+    let without_shared = build_with_shared_expert(&Device::Cpu, None);
+
+    let ids = [1u32, 2, 3];
+    let run = |m: &Qwen35Moe| {
+        let mut s = CausalLm::new_session(m);
+        CausalLm::forward(
+            m,
+            &mut *s,
+            &ids_tensor(&ids),
+            &pos_tensor(0, ids.len()),
+            &[],
+        )
+        .unwrap()
+        .to_vec_f32()
+        .unwrap()
+    };
+    let a = run(&with_shared);
+    let b = run(&without_shared);
+    let maxd = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        maxd > 1e-4,
+        "a declared shared expert must change the output, maxdiff {maxd}"
+    );
 }

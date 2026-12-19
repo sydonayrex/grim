@@ -183,24 +183,108 @@ pub enum ModelSupportTier {
 }
 
 impl ModelSupportTier {
+    /// Classify a checkpoint by its parsed architecture, never by a substring
+    /// of the architecture string: a family name embedded in an unrecognised
+    /// string ("qwen-...", "lfm-...") must not buy production support.
     pub fn classify(arch_str: &str, path: &str) -> (Self, &'static str) {
-        let arch_lower = arch_str.to_ascii_lowercase();
+        let arch = ModelArchitecture::from_str(arch_str);
         let path_lower = path.to_ascii_lowercase();
-        if path_lower.ends_with(".grim") && (arch_lower.contains("xing") || path_lower.contains("xing40")) {
-            (Self::Unsupported, "open NaN in Xing4.0 chain")
-        } else if arch_lower.contains("llama") && (arch_lower.contains("moe") || path_lower.contains("moe")) {
-            (Self::Experimental, "known MoE routing divergence")
-        } else if arch_lower.contains("qwen") || arch_lower.contains("lfm") {
-            (Self::Green, "fully validated production support")
-        } else if arch_lower.contains("bitnet") {
-            // Task 10.5 honesty fix: TQ1_0/TQ2_0 GGUFs map to Storage::Unsupported
-            // (no ternary Storage backend), so a BitNet TQ2_0 checkpoint fails at
-            // load. Only non-ternary BitNet weights run (via the Llama wrapper).
-            (Self::Experimental, "TQ2_0/TQ1_0 ternary weights unsupported at load; non-ternary BitNet runs via Llama path")
-        } else {
-            (Self::Green, "standard architecture support")
+        if path_lower.ends_with(".grim")
+            && (arch == ModelArchitecture::Xing40 || path_lower.contains("xing40"))
+        {
+            return (Self::Unsupported, "open NaN in Xing4.0 chain");
+        }
+        match arch {
+            // TQ1_0/TQ2_0 GGUFs map to Storage::Unsupported (no ternary
+            // Storage backend), so a BitNet TQ2_0 checkpoint fails at load.
+            // Only non-ternary BitNet weights run (via the Llama wrapper).
+            ModelArchitecture::BitNet => (Self::Experimental, "TQ2_0/TQ1_0 ternary weights unsupported at load; non-ternary BitNet runs via Llama path"),
+            // Llama4 is the llama-family MoE. The old substring rule demoted
+            // any llama architecture whose name or path mentioned MoE; with
+            // exact enum matching this is the variant that rule described.
+            ModelArchitecture::Llama4 => (Self::Experimental, "known MoE routing divergence"),
+            // An unrecognised architecture has no validated forward; it can
+            // only load through a compatibility plugin.
+            ModelArchitecture::Unknown => (Self::Experimental, "unrecognised architecture; loads only through a compatibility plugin"),
+            _ => (Self::Green, "standard architecture support"),
         }
     }
+}
+
+/// Normalise a checkpoint's layer schedule to `linear_attention` /
+/// `full_attention` entries.
+///
+/// Sources, in priority order: a declared string array (HF `layer_types`),
+/// the GGUF `attention.recurrent_layers` bool array, then the
+/// `full_attention_interval` schedule the dense hybrid arch uses
+/// (`(layer_idx + 1) % interval == 0` is a full-attention layer). Empty means
+/// the checkpoint declares no hybrid schedule at all.
+fn qwen35_moe_layer_types(
+    declared: Option<&[String]>,
+    recurrent: Option<&[bool]>,
+    full_attention_interval: Option<usize>,
+    num_layers: usize,
+) -> Vec<String> {
+    if let Some(types) = declared.filter(|t| !t.is_empty()) {
+        return types.to_vec();
+    }
+    if let Some(flags) = recurrent.filter(|f| !f.is_empty()) {
+        return flags
+            .iter()
+            .map(|&r| {
+                if r {
+                    "linear_attention"
+                } else {
+                    "full_attention"
+                }
+                .to_string()
+            })
+            .collect();
+    }
+    match full_attention_interval {
+        Some(interval) if interval > 1 => (0..num_layers)
+            .map(|i| {
+                if (i + 1) % interval == 0 {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
+                .to_string()
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// True for layer kinds that run a recurrence rather than attention.
+fn is_linear_attention_layer(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "linear_attention" | "linear" | "mamba" | "ssm" | "recurrent" | "gdn" | "delta_net"
+    )
+}
+
+/// Refuse a hybrid Qwen3.5/3.6-MoE checkpoint.
+///
+/// The MoE trunk is attention-only (no GDN/SSM stack), so a linear-attention
+/// layer cannot run: it would be silently served by full attention - the
+/// wrong computation with plausible output - instead of failing loudly.
+fn ensure_qwen35_moe_is_attention_only(layer_types: &[String]) -> Result<()> {
+    let linear: Vec<&str> = layer_types
+        .iter()
+        .filter(|k| is_linear_attention_layer(k))
+        .map(|k| k.as_str())
+        .collect();
+    if linear.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Config(format!(
+        "Qwen3.5/3.6-MoE checkpoint declares {} linear-attention layer(s) ({:?}), but the MoE \
+         trunk has no SSM/Gated-DeltaNet stack; refusing to load it as an all-attention model. \
+         Use the dense hybrid Qwen3.5 path or a non-hybrid MoE conversion.",
+        linear.len(),
+        &linear[..linear.len().min(4)]
+    )))
 }
 
 pub(crate) fn lfm2_mxfp4_qkv_enabled() -> bool {
@@ -1123,6 +1207,7 @@ struct SafetensorsConfig {
     linear_num_value_heads: Option<usize>,
     linear_num_key_heads: Option<usize>,
     linear_key_head_dim: Option<usize>,
+    linear_value_head_dim: Option<usize>,
     linear_conv_kernel_dim: Option<usize>,
     full_attention_interval: Option<usize>,
     // MoE specific
@@ -2009,6 +2094,22 @@ fn load_model_from_config(
             Ok(Box::new(m))
         }
         ModelArchitecture::Qwen35Moe => {
+            // The MoE trunk is attention-only. Read the layer schedule and the
+            // GDN geometry from the checkpoint instead of the old literals,
+            // and refuse a hybrid schedule the trunk cannot run.
+            let qwen35_moe_layer_types = qwen35_moe_layer_types(
+                config.layer_types.as_deref(),
+                None,
+                config.full_attention_interval,
+                num_layers,
+            );
+            ensure_qwen35_moe_is_attention_only(&qwen35_moe_layer_types)?;
+            let qwen35_moe_linear_key_dim = config.linear_key_head_dim.unwrap_or(128);
+            // GDN value heads are as wide as key heads unless the file says
+            // otherwise (the dense arm's `ssm_d_inner` derivation assumes it).
+            let qwen35_moe_linear_value_dim = config
+                .linear_value_head_dim
+                .unwrap_or(qwen35_moe_linear_key_dim);
             let qwen35_moe_cfg = Qwen35MoeConfig {
                 vocab_size,
                 hidden_size,
@@ -2019,13 +2120,16 @@ fn load_model_from_config(
                 intermediate_size,
                 num_experts: expert_count,
                 num_experts_per_tok: expert_used_count,
-                shared_expert_intermediate_size: None,
+                // A checkpoint that declares a shared expert must load it;
+                // `None` here silently dropped it. If the weights are absent
+                // the expert load fails loudly instead.
+                shared_expert_intermediate_size: config.shared_expert_intermediate_size,
                 routed_scaling_factor,
-                layer_types: vec![],
-                linear_key_head_dim: 128,
-                linear_num_key_heads: 16,
-                linear_value_head_dim: 128,
-                linear_num_value_heads: 128,
+                layer_types: qwen35_moe_layer_types,
+                linear_key_head_dim: qwen35_moe_linear_key_dim,
+                linear_num_key_heads: config.linear_num_key_heads.unwrap_or(16),
+                linear_value_head_dim: qwen35_moe_linear_value_dim,
+                linear_num_value_heads: config.linear_num_value_heads.unwrap_or(128),
                 partial_rotary_factor: config.partial_rotary_factor.unwrap_or(0.25),
                 rms_norm_eps,
                 rope_theta,
@@ -4196,6 +4300,17 @@ fn load_model_with_providers(
                         .map(|v| (v as f32) / (hparams.head_dim as f32))
                 })
                 .unwrap_or(0.25);
+            let qwen35_moe_layer_types = qwen35_moe_layer_types(
+                None,
+                lookup
+                    .get_bool_array("qwen35moe.attention.recurrent_layers")
+                    .as_deref(),
+                hparams.full_attention_interval,
+                hparams.num_layers,
+            );
+            ensure_qwen35_moe_is_attention_only(&qwen35_moe_layer_types)?;
+            let qwen35_moe_linear_key_dim = hparams.ssm_d_state.unwrap_or(128);
+            let qwen35_moe_linear_value_dim = qwen35_moe_linear_key_dim;
             let qwen35_moe_cfg = Qwen35MoeConfig {
                 vocab_size: hparams.vocab_size,
                 hidden_size: hparams.hidden_size,
@@ -4206,13 +4321,20 @@ fn load_model_with_providers(
                 intermediate_size: hparams.intermediate_size,
                 num_experts: hparams.expert_count.unwrap_or(8),
                 num_experts_per_tok: hparams.expert_used_count.unwrap_or(2),
-                shared_expert_intermediate_size: None,
+                // A checkpoint that declares a shared expert must load it;
+                // `None` here silently dropped it.
+                shared_expert_intermediate_size: hparams.expert_shared_feed_forward_length,
                 routed_scaling_factor: hparams.routed_scaling_factor,
-                layer_types: vec![],
-                linear_key_head_dim: 128,
-                linear_num_key_heads: 16,
-                linear_value_head_dim: 128,
-                linear_num_value_heads: 128,
+                layer_types: qwen35_moe_layer_types,
+                linear_key_head_dim: qwen35_moe_linear_key_dim,
+                linear_num_key_heads: hparams.ssm_n_group.unwrap_or(16),
+                linear_value_head_dim: qwen35_moe_linear_value_dim,
+                linear_num_value_heads: hparams.ssm_dt_rank.unwrap_or_else(|| {
+                    hparams
+                        .ssm_d_inner
+                        .map(|inner| inner / qwen35_moe_linear_value_dim.max(1))
+                        .unwrap_or(128)
+                }),
                 partial_rotary_factor: prf,
                 rms_norm_eps: hparams.rms_norm_eps,
                 rope_theta: hparams.rope_theta,
@@ -7596,6 +7718,172 @@ mod tests {
         assert_eq!(
             ModelSupportTier::classify("bitnet", "model.gguf").0,
             ModelSupportTier::Experimental
+        );
+    }
+
+    /// Tiering is keyed on the parsed architecture enum: a family name inside
+    /// an unrecognised string must not be promoted to production support, and
+    /// a known architecture must not be demoted by an incidental path name.
+    #[test]
+    fn test_model_support_tier_is_keyed_on_the_architecture_enum() {
+        assert_eq!(
+            ModelSupportTier::classify("qwen-unknown-moe", "model.gguf").0,
+            ModelSupportTier::Experimental,
+            "a 'qwen' substring is not a Qwen architecture"
+        );
+        assert_eq!(
+            ModelSupportTier::classify("lfm-future", "model.gguf").0,
+            ModelSupportTier::Experimental,
+            "an 'lfm' substring is not an LFM architecture"
+        );
+        assert_eq!(
+            ModelSupportTier::classify("lfm2", "model.gguf").0,
+            ModelSupportTier::Green
+        );
+        assert_eq!(
+            ModelSupportTier::classify("qwen35", "a-moe-model.gguf").0,
+            ModelSupportTier::Green,
+            "a path containing 'moe' must not demote a known exact architecture"
+        );
+        // The Xing4.0 NaN guard is about the .grim chain, not the family.
+        assert_eq!(
+            ModelSupportTier::classify("xing40", "model.gguf").0,
+            ModelSupportTier::Green
+        );
+        // The old llama+MoE demotion, expressed as the exact enum it meant.
+        assert_eq!(
+            ModelSupportTier::classify("llama4", "model.gguf").0,
+            ModelSupportTier::Experimental
+        );
+    }
+
+    /// The layer schedule comes from the checkpoint: declared strings first,
+    /// then GGUF recurrent flags, then the interval schedule.
+    #[test]
+    fn test_qwen35_moe_layer_types_sources() {
+        let declared = vec!["full_attention".to_string(), "linear_attention".to_string()];
+        assert_eq!(
+            qwen35_moe_layer_types(Some(&declared), Some(&[true, true]), Some(1), 2),
+            declared,
+            "a declared array wins over flags and interval"
+        );
+        assert_eq!(
+            qwen35_moe_layer_types(None, Some(&[true, false, true]), Some(1), 3),
+            vec!["linear_attention", "full_attention", "linear_attention"]
+        );
+        assert_eq!(
+            qwen35_moe_layer_types(None, None, Some(4), 8),
+            vec![
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+            ]
+        );
+        assert!(
+            qwen35_moe_layer_types(None, None, None, 4).is_empty(),
+            "no declared schedule means no hybrid claim"
+        );
+        assert!(
+            qwen35_moe_layer_types(None, None, Some(1), 4)
+                .iter()
+                .all(|k| k == "full_attention"),
+            "interval 1 is all attention, not hybrid"
+        );
+    }
+
+    /// A hybrid MoE checkpoint is refused: the MoE trunk has no SSM stack, so
+    /// a linear-attention layer would silently run as attention.
+    #[test]
+    fn test_hybrid_qwen35_moe_is_rejected() {
+        let err = ensure_qwen35_moe_is_attention_only(&[
+            "full_attention".to_string(),
+            "linear_attention".to_string(),
+        ])
+        .expect_err("a hybrid schedule must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("linear-attention"),
+            "message names the layers: {msg}"
+        );
+        assert!(
+            msg.contains("SSM"),
+            "message names the missing stack: {msg}"
+        );
+
+        // A non-hybrid MoE (all attention, or no schedule) still loads.
+        ensure_qwen35_moe_is_attention_only(&[
+            "full_attention".to_string(),
+            "full_attention".to_string(),
+        ])
+        .expect("an all-attention schedule is supported");
+        ensure_qwen35_moe_is_attention_only(&[]).expect("no schedule is supported");
+    }
+
+    /// A checkpoint that declares a shared expert must surface it to the MoE
+    /// config; the old literal `None` dropped it silently.
+    #[test]
+    fn test_qwen35_moe_shared_expert_is_read_from_config() {
+        let v: serde_json::Value = serde_json::json!({
+            "model_type": "qwen3_5_moe",
+            "hidden_size": 64,
+            "num_hidden_layers": 4,
+            "vocab_size": 128,
+            "shared_expert_intermediate_size": 96,
+            "linear_key_head_dim": 32,
+            "linear_num_key_heads": 2,
+            "linear_value_head_dim": 32,
+            "linear_num_value_heads": 8,
+            "layer_types": ["full_attention", "full_attention", "full_attention", "full_attention"],
+        });
+        let cfg: SafetensorsConfig = serde_json::from_value(v).expect("config parses");
+        assert_eq!(cfg.shared_expert_intermediate_size, Some(96));
+        assert_eq!(cfg.linear_key_head_dim, Some(32));
+        assert_eq!(cfg.linear_num_key_heads, Some(2));
+        assert_eq!(cfg.linear_value_head_dim, Some(32));
+        assert_eq!(cfg.linear_num_value_heads, Some(8));
+        let types = qwen35_moe_layer_types(
+            cfg.layer_types.as_deref(),
+            None,
+            cfg.full_attention_interval,
+            cfg.num_hidden_layers,
+        );
+        ensure_qwen35_moe_is_attention_only(&types).expect("all-attention checkpoint loads");
+    }
+
+    /// Wiring guard: the Qwen35Moe arms must keep the hybrid refusal and the
+    /// shared-expert plumbing. No hybrid or shared-expert Qwen35Moe checkpoint
+    /// exists on this box, so these lines are otherwise only exercised by a
+    /// real load and a revert would be silent. Matching the source text is
+    /// deliberate: it is the wiring, not a runtime behaviour, that is pinned.
+    #[test]
+    fn qwen35_moe_arms_keep_their_guards_wired() {
+        const SRC: &str = include_str!("model_loader.rs");
+        // Production code only: the assertions below contain the same
+        // literals, and counting them would make the guard pass on itself.
+        let production = SRC.split("#[cfg(test)]").next().expect("production part");
+        assert_eq!(
+            production
+                .matches("ensure_qwen35_moe_is_attention_only(&qwen35_moe_layer_types)?;")
+                .count(),
+            2,
+            "both Qwen35Moe arms must refuse a hybrid layer schedule"
+        );
+        assert!(
+            production.contains(
+                "shared_expert_intermediate_size: config.shared_expert_intermediate_size,"
+            ),
+            "the safetensors arm must pass the declared shared expert"
+        );
+        assert!(
+            production.contains(
+                "shared_expert_intermediate_size: hparams.expert_shared_feed_forward_length,"
+            ),
+            "the GGUF arm must pass the declared shared expert"
         );
     }
 }
