@@ -207,6 +207,13 @@ pub struct Qwen35LayerCache {
     pub v_pages: Option<Box<dyn grim_tensor::BackendStorage>>,
     #[doc(hidden)]
     pub block_table: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// CM-8 phase 1: the packed paged KV in `k_pages`/`v_pages` was Hadamard-
+    /// rotated per head before INT8 quantization. When set, attention rotates
+    /// Q by the same transform and rotates the V output back; `false` keeps
+    /// the pre-rotation dequant path. Decided once when the pages are first
+    /// allocated and never flipped while those pages live.
+    #[doc(hidden)]
+    pub kv_hadamard: bool,
     /// Device-resident short-conv history for the recurrent (KDA) path, shaped
     /// `[1, d_conv-1, conv_dim]`.
     ///
@@ -275,6 +282,7 @@ impl std::fmt::Debug for Qwen35LayerCache {
             .field("k_scales_device", &self.k_scales_device.is_some())
             .field("v_scales_device", &self.v_scales_device.is_some())
             .field("k_pages", &self.k_pages.is_some())
+            .field("kv_hadamard", &self.kv_hadamard)
             .field("conv_state_dev", &self.conv_state_dev.is_some())
             .field("ssm_state_dev", &self.ssm_state_dev.is_some())
             .field("ssm_state_spec", &self.ssm_state_spec.is_some())
@@ -299,6 +307,9 @@ impl Clone for Qwen35LayerCache {
             k_pages: None,
             v_pages: None,
             block_table: None,
+            // The packed pages are dropped above, so the rotation metadata
+            // goes with them: the next forward re-decides and re-packs.
+            kv_hadamard: false,
             conv_state_dev: None,
             ssm_state_dev: None,
             bridge_kv: None,
@@ -340,6 +351,7 @@ impl Qwen35LayerCache {
             k_pages: None,
             v_pages: None,
             block_table: None,
+            kv_hadamard: false,
             conv_state_dev: None,
             ssm_state_dev: None,
             bridge_kv: None,

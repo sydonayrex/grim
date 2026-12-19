@@ -1029,6 +1029,50 @@ pub fn fused_or_scalar_attention_paged(
     }
 }
 
+/// CM-8 phase 1: is a per-head Hadamard rotation available for this KV format?
+///
+/// Only the symmetric per-tensor INT8 packer benefits: its single scale is set
+/// by the block amax, which one outlier monopolizes. Formats with per-group
+/// scales already contain outliers locally. The rotation is the normalized
+/// fast Walsh-Hadamard transform, so it needs a power-of-two head width.
+fn kv_hadamard_supported(fmt: grim_tensor::PagedKvQuantFormat, head_dim: usize) -> bool {
+    fmt == grim_tensor::PagedKvQuantFormat::Int8 && head_dim >= 2 && head_dim.is_power_of_two()
+}
+
+/// Opt-in gate for the CM-8 rotation (`GRIM_KV_HADAMARD`). Unset keeps the
+/// pre-CM-8 KV path byte-identical.
+fn kv_hadamard_requested() -> bool {
+    kv_hadamard_requested_from(std::env::var("GRIM_KV_HADAMARD").ok().as_deref())
+}
+
+fn kv_hadamard_requested_from(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "on" | "yes" | "hadamard")
+    )
+}
+
+/// Apply the normalized Hadamard transform to every `head_dim`-wide head
+/// segment of a `[rows, heads * head_dim]` block, in place.
+///
+/// The transform is orthonormal and its own inverse, so this one function is
+/// BOTH ends of the round trip:
+/// - pack: rotate K/V rows before `quantize_kv_block` - outliers spread, the
+///   INT8 amax drops, and the quantization error drops at the same bit width;
+/// - unpack: rotate Q by the same transform, and rotate the attention output
+///   back. The block-diagonal H commutes with the per-head softmax·V product
+///   (`sum_j p_j H v_j == H sum_j p_j v_j`), so rotating the output is exactly
+///   the inverse of the rotated accumulation - no in-kernel inverse needed.
+fn hadamard_head_segments(data: &mut [f32], heads: usize, head_dim: usize) {
+    debug_assert!(head_dim.is_power_of_two() && head_dim >= 2);
+    debug_assert!(heads > 0 && data.len() % (heads * head_dim) == 0);
+    for row in data.chunks_mut(heads * head_dim) {
+        for seg in row.chunks_mut(head_dim) {
+            grim_quant::hadamard::fwht_f32(seg);
+        }
+    }
+}
+
 /// Paged attention over a QUANTIZED KV cache, for a single decode step.
 ///
 /// Mirrors the dense `fused_or_scalar_attention_arena` entry point but stores K/V
@@ -1092,8 +1136,28 @@ pub fn fused_or_scalar_attention_paged_quant(
     // Bring the new rows to the host for quantization. This is a per-step
     // D2H of only the current token's K/V, not the history — history stays
     // packed on device.
-    let k_host = k_new.to_cpu_vec_f32()?;
-    let v_host = v_new.to_cpu_vec_f32()?;
+    let mut k_host = k_new.to_cpu_vec_f32()?;
+    let mut v_host = v_new.to_cpu_vec_f32()?;
+
+    // CM-8 phase 1: decide once per cache whether the packed rows are
+    // Hadamard-rotated before INT8 quantization. The flag lives on the cache
+    // metadata so every later append and attention step uses the same
+    // transform as the rows already packed; a cache without it keeps the
+    // existing dequant path.
+    let rotate = if cache.k_pages.is_none() {
+        let rotate = kv_hadamard_supported(fmt, head_dim) && kv_hadamard_requested();
+        cache.kv_hadamard = rotate;
+        rotate
+    } else {
+        cache.kv_hadamard
+    };
+    if rotate {
+        // PACK END: rotate K/V per head before the INT8 amax is taken. The
+        // matching unpack is in the query loop (Q rotated, output rotated
+        // back), which is exact because H is orthonormal and self-inverse.
+        hadamard_head_segments(&mut k_host, num_kv_heads, head_dim);
+        hadamard_head_segments(&mut v_host, num_kv_heads, head_dim);
+    }
 
     let start = cache.current_pos;
     let (k_packed, k_scale) = crate::qwen35::quantize_kv_block(&k_host, fmt)?;
@@ -1199,8 +1263,15 @@ pub fn fused_or_scalar_attention_paged_quant(
             .map_err(|e| grim_core::error::Error::Backend(format!("block table upload: {e}")))?;
 
         let out_shape = Shape::new(vec![1, num_heads, head_dim]);
+        // UNPACK END (K): the packed keys were rotated by H, so rotate Q by
+        // the same H before the dot product. (Hq)·(Hk) == q·k because H is
+        // orthonormal.
+        let mut q_row = q[t * q_dim..(t + 1) * q_dim].to_vec();
+        if rotate {
+            hadamard_head_segments(&mut q_row, num_heads, head_dim);
+        }
         let q_dev = dev
-            .from_cpu(&q[t * q_dim..(t + 1) * q_dim], &out_shape, DType::F32)
+            .from_cpu(&q_row, &out_shape, DType::F32)
             .map_err(|e| grim_core::error::Error::Backend(format!("q upload: {e}")))?;
         let (storage, _handle) = dev
             .qkv_attention_paged_quant(
@@ -1219,9 +1290,15 @@ pub fn fused_or_scalar_attention_paged_quant(
                 v_scale,
             )
             .map_err(|e| grim_core::error::Error::Backend(format!("paged quant attention: {e}")))?;
-        outs.extend_from_slice(&storage.to_cpu_vec_f32().map_err(|e| {
+        // UNPACK END (V): the accumulation is sum_j p_j (H v_j) == H·out, so
+        // rotating the output back returns the unrotated attention result.
+        let mut out_row = storage.to_cpu_vec_f32().map_err(|e| {
             grim_core::error::Error::Backend(format!("paged quant attention readback: {e}"))
-        })?);
+        })?;
+        if rotate {
+            hadamard_head_segments(&mut out_row, num_heads, head_dim);
+        }
+        outs.extend_from_slice(&out_row);
     }
 
     Ok(Tensor::new(
@@ -1860,6 +1937,154 @@ mod tests {
                 (x - y).abs() < 1e-6,
                 "arena/host divergence at [{i}]: {x} vs {y}"
             );
+        }
+    }
+
+    // ── CM-8 phase 1: Hadamard-rotated INT8 KV ─────────────────────────────
+
+    /// Deterministic LCG in [-1, 1) so the fixtures are reproducible.
+    fn cm8_rand(seed: &mut u64) -> f32 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((*seed >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+
+    fn cm8_matvec(h: &[f32], x: &[f32], n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|r| (0..n).map(|c| h[r * n + c] * x[c]).sum())
+            .collect()
+    }
+
+    /// The per-head rotation must be the normalized Hadamard from the CPU
+    /// oracle: it matches the matrix product, is an involution (H·H = I), and
+    /// preserves dot products (orthonormal). That last property is what lets
+    /// the pack side rotate K/V and the unpack side fold the inverse into Q
+    /// and the V output without changing the attention result.
+    #[test]
+    fn hadamard_head_segments_matches_oracle_and_preserves_dots() {
+        use grim_quant::hadamard::build_hadamard_matrix;
+
+        let (heads, dim, rows) = (2usize, 64usize, 3usize);
+        let stride = heads * dim;
+        let mut seed = 0xC0FFEEu64;
+        let mut data: Vec<f32> = (0..rows * stride).map(|_| cm8_rand(&mut seed)).collect();
+        let orig = data.clone();
+
+        hadamard_head_segments(&mut data, heads, dim);
+
+        let h = build_hadamard_matrix(dim as u32);
+        for row in 0..rows {
+            for head in 0..heads {
+                let base = row * stride + head * dim;
+                let want = cm8_matvec(&h, &orig[base..base + dim], dim);
+                for (d, w) in want.iter().enumerate() {
+                    assert!(
+                        (data[base + d] - w).abs() <= 1e-5,
+                        "row {row} head {head} dim {d}: {} != {w}",
+                        data[base + d]
+                    );
+                }
+            }
+        }
+
+        // Involution: rotating again restores the input exactly (up to f32).
+        hadamard_head_segments(&mut data, heads, dim);
+        for (a, b) in data.iter().zip(&orig) {
+            assert!((a - b).abs() <= 1e-5, "round trip drifted: {a} vs {b}");
+        }
+
+        // Dot products are preserved: dot(Hx, Hy) == dot(x, y) within 1e-5.
+        let mut x: Vec<f32> = (0..dim).map(|_| cm8_rand(&mut seed)).collect();
+        let mut y: Vec<f32> = (0..dim).map(|_| cm8_rand(&mut seed)).collect();
+        let dot_before: f32 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
+        hadamard_head_segments(&mut x, 1, dim);
+        hadamard_head_segments(&mut y, 1, dim);
+        let dot_after: f32 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
+        assert!(
+            (dot_before - dot_after).abs() <= 1e-5,
+            "dot product changed under rotation: {dot_before} -> {dot_after}"
+        );
+    }
+
+    /// INT8 KV is symmetric per-tensor (scale = amax / 127), so one outlier
+    /// sets the scale for every element. Rotating first spreads the outlier
+    /// over the head, lowering amax and therefore the reconstruction error at
+    /// the same bit width - the whole reason CM-8 rotates before packing.
+    #[test]
+    fn hadamard_rotated_int8_kv_error_not_worse() {
+        let (heads, dim, rows) = (2usize, 64usize, 2usize);
+        let stride = heads * dim;
+        // Outlier-heavy fixture: small values plus a dominant spike per head.
+        let mut seed = 0xBADD_1CEu64;
+        let mut data: Vec<f32> = (0..rows * stride)
+            .map(|_| cm8_rand(&mut seed) * 0.5)
+            .collect();
+        for row in 0..rows {
+            for head in 0..heads {
+                let base = row * stride + head * dim;
+                data[base + 3] = 42.0;
+                data[base + 17] = -31.0;
+            }
+        }
+
+        // The Int8 arm of `quantize_kv_block`: symmetric per-tensor round trip.
+        let int8_roundtrip = |block: &[f32]| -> Vec<f32> {
+            let amax = block.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+            block
+                .iter()
+                .map(|x| (x / scale).round().clamp(-127.0, 127.0) * scale)
+                .collect()
+        };
+        let mse = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() / a.len() as f32
+        };
+
+        let plain_err = mse(&data, &int8_roundtrip(&data));
+
+        let mut rotated = data.clone();
+        hadamard_head_segments(&mut rotated, heads, dim);
+        let mut back = int8_roundtrip(&rotated);
+        hadamard_head_segments(&mut back, heads, dim);
+        let rot_err = mse(&data, &back);
+
+        assert!(
+            rot_err <= plain_err,
+            "rotated INT8 KV error {rot_err} must not exceed unrotated {plain_err}"
+        );
+        assert!(
+            rot_err < plain_err * 0.5,
+            "rotation should meaningfully spread the outlier: {rot_err} vs {plain_err}"
+        );
+    }
+
+    /// Only the INT8 paged format gets a rotation, and only when a per-head
+    /// Hadamard exists (power-of-two head_dim). Every other format keeps the
+    /// pre-CM-8 dequant path byte-identical.
+    #[test]
+    fn kv_hadamard_supported_only_for_int8_pow2_head_dim() {
+        use grim_tensor::PagedKvQuantFormat as F;
+        assert!(kv_hadamard_supported(F::Int8, 128));
+        assert!(kv_hadamard_supported(F::Int8, 2));
+        assert!(!kv_hadamard_supported(F::Int8, 1));
+        assert!(
+            !kv_hadamard_supported(F::Int8, 96),
+            "96 is not a power of two"
+        );
+        assert!(!kv_hadamard_supported(F::WhiteCrow, 128));
+        assert!(!kv_hadamard_supported(F::NutFp4, 64));
+    }
+
+    /// The rotation is opt-in: only explicit on-spellings enable it, so an
+    /// unset environment keeps the existing KV path.
+    #[test]
+    fn kv_hadamard_request_is_opt_in() {
+        for on in ["1", "true", "on", "yes", "hadamard", " ON "] {
+            assert!(kv_hadamard_requested_from(Some(on)), "{on:?} must enable");
+        }
+        for off in [None, Some("0"), Some("off"), Some("false"), Some("")] {
+            assert!(!kv_hadamard_requested_from(off), "{off:?} must not enable");
         }
     }
 }
