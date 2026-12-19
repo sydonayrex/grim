@@ -78,9 +78,11 @@ impl GdnDebugFlags {
 pub fn gdn_chunk_len() -> usize {
     static CH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CH.get_or_init(|| match std::env::var("GRIM_GDN_CH") {
-        Ok(v) if v.trim() == "16" => 16,
         Ok(v) if v.trim() == "32" => 32,
-        _ => 64,
+        Ok(v) if v.trim() == "64" => 64,
+        // Default 16: with inv+cs2 it measured 277.5 us vs 554 us at CH=64
+        // (T=128, 2.0x). Owner-approved default flip 2026-12-19.
+        _ => 16,
     })
 }
 
