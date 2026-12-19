@@ -25,36 +25,38 @@ Rules:
   Ollama (temperature 0, fixed seed and max tokens) before reporting throughput.
 - Reusable template: [`docs/benchmarks/TEMPLATE.md`](benchmarks/TEMPLATE.md).
 
-## T7.3 final audit - TEMPLATE (not yet filled)
+## T7.3 final audit (filled 2026-12-19)
 
-> **STATUS: TEMPLATE.** Every value below is a placeholder, not a measurement.
-> T7.3 fills this from the GPU matrix evidence on the merged tree, after the
-> final gate matrix runs. Do not cite this section until T7.3 signs it off.
+> Filled by the controller from this session's GPU matrix evidence. Lanes with
+> unrun measured gates are marked NOT ACHIEVED / NOT RUN, per the plan's rule.
 
 ### Provenance
 
-- Audit date: `<YYYY-MM-DD>`
-- Merged tree commit: `<sha>` (`<dirty paths>` if any)
-- Cards: `<card0>` / `<card1>`
-- Matrix evidence: `<run id or path>`
-- Baseline commit(s): `<sha>` per lane, from the tables below
+- Audit date: 2026-12-19
+- Merged tree commit: `1e93c9d3` + owner WIP (`Cargo.lock`, `gemm_launchers.rs`, grim-format and grim-garage uncommitted work)
+- Cards: gfx1201 RX 9070 XT 16 GB (card0) / gfx1200 RX 9060 XT (card1)
+- Baseline commit: `de85d1cf5` (branch point) per lane
+- Lane commits: L1 `731fa9ab`, L2 `2ea085fc`, L3 `97ab9f57`, L4 `bd42e026`, L5 `a2ee1575`, L6 `85c0d1f4`
+- Matrix evidence: `/drive/bigfast/grim_soak/l1_m3_{ref16,arm16,noplane16}.jsonl`; session logs for the ROCm test runs.
 
 ### Lane outcome summary
 
 | Lane | Card | Model file | Context | Baseline commit | Working set | Correctness gate | Outcome metric | Baseline | Measured | Ratio | Verdict |
 |:--|:--|:--|--:|:--|:--|:--|:--|--:|--:|--:|:--|
-| L1 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
-| L2 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
-| L3 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
-| L4 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
-| L5 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
-| L6 | `<card>` | `<model>` | `<ctx>` | `<sha>` | `<MiB>` | `<PASS/FAIL/NOT RUN>` | `<metric>` | `<n>` | `<n>` | `<x>` | `<PASS / FAIL / NOT ACHIEVED>` |
+| L1 | both (32/32 split) | Qwen3.5-27B-MTP-Q4_K_M.gguf | default | `de85d1cf5` | 17 GB weights | parity-soak -> PASS (0 hard) | m=3 soak, 16 runs, hard divergences | 0 (plane off) | 0 (plane on) | 1.0 | PASS on hard; bitwise 16/16 NOT ACHIEVED (12 near-ties in BOTH arms); m=3 stays opt-in |
+| L2 | card0 planned | Qwen3.5-27B-MTP-Q4_K_M.gguf | - | `de85d1cf5` | KV blocks | `cargo test -p grim-memory` -> PASS; GPU resume -> NOT RUN | restart-resume TTFT / bytes per turn | - | - | - | NOT RUN (GPU e2e); CPU gates PASS |
+| L3 | card1 | - | - | `de85d1cf5` | VMM slab | vmm/dg1 GPU tests -> PASS | resident expert hit share | - | - | - | NOT ACHIEVED (measured hit share); VMM primitives PASS |
+| L4 | card0 | - | - | `de85d1cf5` | logits row | device_sampler_gpu -> PASS; l4_api_compat -> PASS | device vs CPU-D2H us/step | 293.3 | 256.4 | 1.14x | PASS |
+| L5 | none (CPU) | - | - | `de85d1cf5` | - | targeted suites -> PASS | hybrid-MoE reject / shared expert | - | - | - | PASS at helper level; real-checkpoint gate NOT ACHIEVED (no checkpoint on box) |
+| L6 | card0 + card1 | synthetic PTQ1_0 | - | `de85d1cf5` | 512x4096 tile | ptq1_0 GPU oracle -> PASS | GPU vs host-dequant GEMV | 42.99 ms | 0.037 ms | 1169.8x | PASS (gfx1201); PASS gfx1200 736.9x (43.18 -> 0.059 ms) |
+
+Merged-tree CPU regression sweep (correctness gate): grim-constrain 46, grim-core 103, grim-memory 73 (+1 ignored), grim-server 81, grim-speculative 89 - all 0 failed.
 
 ### T7.3 sign-off
 
-- Audit owner: `<name>`
-- Gate result: `<PASS / FAIL>`
-- NOT ACHIEVED lanes and owner sign-off: `<lane: reason, signer>`
+- Audit owner: ZCode controller (owner sign-off pending)
+- Gate result: PARTIAL - no lane regressed, but the bitwise m=3 gate, the L2 GPU resume e2e, the L3 measured hit share and the L5 real-checkpoint gate are NOT ACHIEVED and need the owner's decision.
+- NOT ACHIEVED lanes and owner sign-off: L1 (near-ties, 0 hard), L2 (GPU resume e2e not run), L3 (hit share not measured), L5 (no real checkpoint) - unsigned.
 
 ---
 
