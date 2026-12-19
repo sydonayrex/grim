@@ -1915,9 +1915,21 @@ impl Inkling2GpuKvArena {
         scaling_ptr: u64,
     ) -> bool {
         if self.ordinal != src_ordinal || !self.is_f32 || scaling_ptr == 0 {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[gpu-kv-append] reject pre: ord={} src={} f32={} sptr={:#x} len={} seq={} cap={}",
+                    self.ordinal, src_ordinal, self.is_f32, scaling_ptr, self.len, seq, self.cap
+                );
+            }
             return false;
         }
         if self.len + seq > self.cap {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[gpu-kv-append] reject cap: len={} seq={} cap={}",
+                    self.len, seq, self.cap
+                );
+            }
             return false;
         }
         let stride = self.nkv * self.hd;
