@@ -1113,3 +1113,39 @@ fn qwen35_m_row_graph_full_accept_state_matches_sequential() {
         );
     }
 }
+
+/// Contract X1: the checked rollback reports whether anything was restored.
+/// An empty (or wrong-typed) slot is a no-op that must return `false` - a
+/// caller handed `true` here would continue on un-restored state and diverge
+/// silently. Mutation: return `Ok(true)` unconditionally from the checked
+/// variant and both asserts go red.
+#[test]
+fn qwen35_checked_rollback_empty_slot_returns_false() {
+    let Some((device, _dev)) = gpu_device() else {
+        eprintln!("skipping: GPU test gate off");
+        return;
+    };
+    let provider = synth_weights_hybrid(4, 2);
+    let ws = WeightSource::root(&provider, device.clone());
+    let mut cfg = tiny_cfg();
+    cfg.num_layers = 4;
+    cfg.full_attention_interval = 2;
+    cfg.max_seq_len = 256;
+    let model = Qwen35::load(device.clone(), &ws, cfg).expect("load tiny hybrid qwen35");
+
+    let mut empty: Option<Box<dyn std::any::Any + Send>> = None;
+    assert!(
+        !model
+            .rollback_graph_to_accepted_checked(&mut empty, 7, 1)
+            .expect("empty-slot checked rollback must not error"),
+        "empty slot must report false: nothing was restored"
+    );
+    // A wrong payload type is the same contract: false, not a silent success.
+    let mut wrong: Option<Box<dyn std::any::Any + Send>> = Some(Box::new(0u64));
+    assert!(
+        !model
+            .rollback_graph_to_accepted_checked(&mut wrong, 7, 1)
+            .expect("wrong-slot checked rollback must not error"),
+        "non-graph slot must report false: nothing was restored"
+    );
+}

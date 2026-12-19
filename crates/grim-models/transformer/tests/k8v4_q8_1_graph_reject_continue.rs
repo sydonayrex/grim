@@ -87,6 +87,15 @@ fn reject_then_continue_is_bitwise() {
     model
         .rollback_graph_to_accepted(&mut spec_slot, base + 1, 1)
         .expect("rollback to accepted");
+    // Contract X1: on a live graph slot the checked variant must report that
+    // state WAS restored (the unchecked call above already did the restore;
+    // this pins the bool a speculative caller branches on). Mutation: return
+    // `Ok(false)`/`Ok(true)` unconditionally from the checked variant and this
+    // assert (or the empty-slot test) goes red.
+    let restored = model
+        .rollback_graph_to_accepted_checked(&mut spec_slot, base + 1, 1)
+        .expect("checked rollback to accepted");
+    assert!(restored, "a captured graph slot must report true");
     let spec_t2 = step1(&model, &mut spec_slot, spec_sess.as_mut(), t2, base + 1);
 
     let d = ctrl_t2

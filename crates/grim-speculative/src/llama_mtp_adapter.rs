@@ -85,42 +85,38 @@ impl NativeMtp for LlamaMtpAdapter {
         // so decline to draft in stochastic mode (the wrapper then runs the
         // plain target forward). Greedy verification does not need q.
         if !session.sampling_greedy() {
-            return Ok(DraftBlock { point_mass: false,
-                tokens: vec![],
-                base_logits: empty_logits(),
-                confidence: vec![],
-            });
+            return Ok(draft_for_session(false, Vec::new()));
         }
+        // The Llama MTP layers expose draft token ids but not per-step draft-head
+        // distributions. There is no honest q to hand a ratio sampler - a zero
+        // logits tensor IS a uniform q and rejecting against it is lossy under
+        // sampling - so a sampled session is declined above and the block below
+        // carries the empty sentinel, never a fabricated distribution.
         let tokens = self.inner.predict_mtp_tokens_after_forward(session, base_logits)?;
+        Ok(draft_for_session(true, tokens))
+    }
+}
 
-        if tokens.is_empty() {
-            return Ok(DraftBlock { point_mass: false,
-                tokens: vec![],
-                base_logits: empty_logits(),
-                confidence: vec![],
-            });
-        }
-
-        // Llama MTP layers currently expose draft token ids but not per-step draft-head
-        // distributions as a DraftBlock tensor; use a sentinel block shape [1,vocab] is not
-        // required here since we provide per-draft rows only if available. Fall back to empty
-        // draft logits tensor with correct depth rows filled by caller? Instead, synthesize
-        // zero rows per draft to keep tensor shape [depth, 1] minimal; verification will rely on
-        // target logits and greedy/ratio paths as before. TODO(gpu-verify): provide true p_draft.
-        let base_row = base_logits.to_vec_f32().unwrap_or_default();
-        let vocab_size = base_logits.shape().dims().get(1).copied().unwrap_or(base_row.len()).max(1);
-        let mut flat = Vec::with_capacity(tokens.len() * vocab_size);
-        for _ in 0..tokens.len() {
-            flat.extend(std::iter::repeat_n(0.0f32, vocab_size));
-        }
-        let shape = grim_tensor::Shape::new(vec![tokens.len(), vocab_size]);
-        let draft_logits = grim_backend_cpu::cpu_tensor(flat, shape);
-
-        Ok(DraftBlock { point_mass: false,
-            tokens,
-            base_logits: draft_logits,
-            confidence: vec![1.0; self.mtp_depth()],
-        })
+/// Draft block assembled from rows that have no per-step q.
+///
+/// Greedy-only by construction: greedy verification compares argmax rows and
+/// reads no q, while the ratio sampler would read `base_logits` as the draft
+/// distribution. A sampled session therefore gets no rows at all, which is
+/// the only safe block this head can produce.
+fn draft_for_session(greedy: bool, tokens: Vec<u32>) -> DraftBlock {
+    if !greedy {
+        return DraftBlock {
+            point_mass: false,
+            tokens: Vec::new(),
+            base_logits: empty_logits(),
+            confidence: Vec::new(),
+        };
+    }
+    DraftBlock {
+        point_mass: false,
+        confidence: vec![1.0; tokens.len()],
+        tokens,
+        base_logits: empty_logits(),
     }
 }
 
@@ -162,5 +158,28 @@ mod tests {
         // trait objects. This catches mutations that remove trait impls.
         fn _assert_native_mtp<T: NativeMtp + CausalLm + grim_core::Model>() {}
         _assert_native_mtp::<LlamaMtpAdapter>();
+    }
+
+    #[test]
+    fn sampled_dispatch_cannot_route_to_the_ratio_arm() {
+        use crate::hooks::verify::{verify_dispatch, VerifyRoute};
+
+        // Sampled session: the head has no q, so it proposes no rows. The
+        // dispatch may still be `Existing`, but with zero rows there is
+        // nothing for the ratio arm to verify.
+        let sampled = draft_for_session(false, vec![3, 4, 5]);
+        assert!(
+            sampled.tokens.is_empty(),
+            "sampled sessions must get no draft rows without a real q"
+        );
+        assert_eq!(verify_dispatch(&sampled, false), VerifyRoute::Existing);
+
+        // Greedy session: rows are kept, but still no fabricated q and the
+        // confidence array is sized by the rows actually proposed.
+        let greedy = draft_for_session(true, vec![3, 4, 5]);
+        assert_eq!(greedy.tokens.len(), 3);
+        assert_eq!(greedy.confidence.len(), greedy.tokens.len());
+        assert_eq!(greedy.base_logits.shape().dims(), &[1, 1]);
+        assert!(!greedy.point_mass, "no q means no point-mass claim");
     }
 }

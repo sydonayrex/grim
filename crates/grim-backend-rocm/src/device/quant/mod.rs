@@ -22,6 +22,7 @@ mod dequant_iq_quants;
 mod dequant_k_quants;
 mod dequant_q2_0;
 mod gptq_awq;
+mod mtp_mrow;
 mod mxfp_gemm;
 mod quantize_forward;
 mod wmma_routing;
@@ -36,6 +37,8 @@ pub use dequant_iq_quants::*;
 pub use dequant_k_quants::*;
 #[allow(unused_imports)]
 pub use gptq_awq::*;
+#[allow(unused_imports)]
+pub use mtp_mrow::*;
 #[allow(unused_imports)]
 pub use mxfp_gemm::*;
 #[allow(unused_imports)]
@@ -1890,14 +1893,28 @@ impl QuantOps for RocmDevice {
                                 // Task 7 (Plan 3): Small-batch prefill & decode direct f32act dot4 GEMV.
                                 // Directly quantizes in registers and computes GEMV without standalone quantize launch.
                                 drop(buf_guard);
-                                self.launch_dot4_q80_f32act_gemv(
-                                    a_storage,
-                                    b_storage,
-                                    &out_storage,
-                                    m,
-                                    n,
-                                    k_aligned,
-                                )?;
+                                // Lane D MTP row arm: shared-read M-row GEMV (one
+                                // weight read for all rows), bitwise per row vs the
+                                // M=1 kernel. Opt-in, default 0.
+                                if mtp_mrow_gemv_enabled() && (2..=4).contains(&m) {
+                                    self.launch_dot4_q80_f32act_gemv_mrow_for_ab(
+                                        a_storage,
+                                        b_storage,
+                                        &out_storage,
+                                        m,
+                                        n,
+                                        k_aligned,
+                                    )?;
+                                } else {
+                                    self.launch_dot4_q80_f32act_gemv(
+                                        a_storage,
+                                        b_storage,
+                                        &out_storage,
+                                        m,
+                                        n,
+                                        k_aligned,
+                                    )?;
+                                }
                             }
                         } else if use_legacy_dot2 && m == 1 && k % 32 == 0 {
                             let act_f16 = RocmStorage::alloc_gpu(

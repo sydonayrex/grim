@@ -9083,6 +9083,25 @@ impl Inkling2MtpHead {
     }
 }
 
+/// Rows of an MTP tap window that are committed context for the DFlare
+/// drafter.
+///
+/// `current_pos` is the session frontier at draft time (`base_pos + 1 +
+/// accepted` on the re-draft path, contract X4) and `base_pos` is the first
+/// position of the tap window, so the difference is exactly the base row plus
+/// the accepted drafts. Clamped to the window and to at least one row.
+pub fn committed_context_rows(current_pos: usize, base_pos: usize, ctx_seq: usize) -> usize {
+    current_pos.saturating_sub(base_pos).clamp(1, ctx_seq.max(1))
+}
+
+/// Committed tap rows used by the last DFlare draft.
+///
+/// Diagnostic tap, not state: the committed-rows gate reads it to prove the
+/// row count comes from the session frontier instead of
+/// `last_accepted_tokens`.
+pub static INKLING2_DFLARE_COMMITTED_ROWS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl crate::MtpDepthProvider for Inkling2Loop {
     fn mtp_depth(&self) -> usize {
         if self.mtp_head.is_none() {
@@ -9109,7 +9128,7 @@ impl crate::MtpDepthProvider for Inkling2Loop {
 
     fn predict_mtp_tokens_after_forward(
         &self,
-        _session: &mut dyn SessionT,
+        session: &mut dyn SessionT,
         base_logits: &Tensor,
     ) -> Result<Vec<u32>> {
         let Some(ref mtp) = self.mtp_head else {
@@ -9162,10 +9181,13 @@ impl crate::MtpDepthProvider for Inkling2Loop {
         }
         let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
         mtp.ensure_ctx_seeded(ctx_seq, base_pos);
-        // The base token plus the accepted drafts are committed; rejected
-        // draft rows of the last verify batch must not condition the drafter.
-        let accepted = _session.last_accepted_tokens();
-        let committed = (1 + accepted).min(ctx_seq);
+        // Committed context = rows the session kept since this tap window's
+        // base position. Never `last_accepted_tokens` (contract X4): the
+        // wrapper stores EMITTED = accepted + 1 there, and on the reject path
+        // the value is stale until the re-draft, so the old `1 + accepted`
+        // over-counted by one and conditioned on rejected draft rows.
+        let committed = committed_context_rows(session.current_pos(), base_pos, ctx_seq);
+        INKLING2_DFLARE_COMMITTED_ROWS.store(committed, std::sync::atomic::Ordering::Relaxed);
         let draft_hs = mtp.forward_draft_at(&refs, base_pos, committed, &block_embeds)?;
 
         let mut preds = Vec::with_capacity(depth);

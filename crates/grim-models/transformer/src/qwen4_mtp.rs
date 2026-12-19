@@ -252,6 +252,58 @@ fn argmax(v: &[f32]) -> usize {
         .unwrap_or(0)
 }
 
+/// Draft depth the Qwen4 MTP head serves.
+///
+/// Zero unless `GRIM_FLASH_MTP` is on (the path is opt-in), otherwise the
+/// loaded head count capped by [`crate::native_mtp::MTP_MAX_DRAFT_DEPTH`].
+fn qwen4_mtp_depth(nextn_layers: usize, flash_mtp: bool) -> usize {
+    if !flash_mtp {
+        return 0;
+    }
+    nextn_layers.min(crate::native_mtp::MTP_MAX_DRAFT_DEPTH)
+}
+
+/// Prefill draft-step failures since process start.
+///
+/// Each one means the drafter declined to seed its KV from the prompt for
+/// that request. The trunk stream is unaffected, but every later draft runs
+/// without prompt context until the next successful seed. Exposed so the
+/// fault-injection gate can assert the decline was counted, not silently
+/// dropped.
+pub static QWEN4_PREFILL_DRAFT_DECLINES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Handles a failed prefill draft step without poisoning the drafter.
+///
+/// A failed step may already have appended KV/QSA rows and advanced the GDN
+/// cache; keeping them would condition every later draft on a half-written
+/// context. Clear the draft slot back to its virgin state, count the decline,
+/// and log the first one only.
+fn decline_prefill_draft(
+    state: &mut crate::qwen4exp_flash_next::Qwen38GdnSession,
+    slot: usize,
+    error: &Error,
+) {
+    if let Some(k) = state.kv_k.get_mut(slot) {
+        k.clear();
+    }
+    if let Some(v) = state.kv_v.get_mut(slot) {
+        v.clear();
+    }
+    if let Some(q) = state.qsa_keys.get_mut(slot) {
+        q.clear();
+    }
+    if let Some(c) = state.caches.get_mut(slot) {
+        *c = Default::default();
+    }
+    let n = QWEN4_PREFILL_DRAFT_DECLINES
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    if n == 1 {
+        eprintln!("[qwen4-mtp] prefill draft step failed; MTP seed declined: {error}");
+    }
+}
+
 impl Model for Qwen4MtpProvider {
     fn config(&self) -> &dyn ModelConfig {
         self.base.config()
@@ -322,7 +374,7 @@ impl CausalLm for Qwen4MtpProvider {
                         state.caches.resize(slot + 1, Default::default());
                         state.dev_kv.resize(slot + 1, None);
                     }
-                    let _ = self.head.draft_step(
+                    let draft_seed = self.head.draft_step(
                         &embed_pre,
                         &wide_pre,
                         &pos_u32[..pre_len],
@@ -333,6 +385,12 @@ impl CausalLm for Qwen4MtpProvider {
                         &mut state.kv_v[slot],
                         state.dev_kv.get_mut(slot),
                     );
+                    if let Err(e) = draft_seed {
+                        // Declining the seed must not fail the trunk stream,
+                        // but it must be visible and must not leave partial
+                        // draft rows behind.
+                        decline_prefill_draft(&mut state, slot, &e);
+                    }
                     session.set_model_state(Box::new(state));
                 }
             }
@@ -358,7 +416,9 @@ impl CausalLm for Qwen4MtpProvider {
 
 impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
     fn mtp_depth(&self) -> usize {
-        self.cfg.nextn_layers
+        // The draft path is opt-in and can only serve the heads that were
+        // actually loaded (`nextn_layers`), never more than the hard cap.
+        qwen4_mtp_depth(self.cfg.nextn_layers, crate::native_mtp::flash_mtp_enabled())
     }
 
     fn predict_mtp_tokens(
@@ -459,5 +519,42 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             eprintln!("[qwen4-mtp-draft] pos={pos} next_id={next_id} draft_id={draft_id}");
         }
         Ok(vec![draft_id])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_is_capped_to_loaded_heads_and_the_hard_max() {
+        assert_eq!(qwen4_mtp_depth(8, true), crate::native_mtp::MTP_MAX_DRAFT_DEPTH);
+        assert_eq!(qwen4_mtp_depth(1, true), 1);
+        assert_eq!(qwen4_mtp_depth(0, true), 0);
+    }
+
+    #[test]
+    fn depth_requires_flash_mtp() {
+        assert_eq!(qwen4_mtp_depth(2, false), 0);
+    }
+
+    #[test]
+    fn failed_prefill_seed_is_declined_and_counted() {
+        let slot = 3;
+        let mut state = crate::qwen4exp_flash_next::Qwen38GdnSession::default();
+        state.kv_k.resize(slot + 1, vec![1.0, 2.0]);
+        state.kv_v.resize(slot + 1, vec![3.0]);
+        state.qsa_keys.resize(slot + 1, vec![4.0, 5.0, 6.0]);
+        let before = QWEN4_PREFILL_DRAFT_DECLINES.load(std::sync::atomic::Ordering::Relaxed);
+        let err = Error::Session("injected draft failure".into());
+        decline_prefill_draft(&mut state, slot, &err);
+        assert!(state.kv_k[slot].is_empty(), "partial draft K rows must not survive");
+        assert!(state.kv_v[slot].is_empty(), "partial draft V rows must not survive");
+        assert!(state.qsa_keys[slot].is_empty(), "partial QSA keys must not survive");
+        assert_eq!(
+            QWEN4_PREFILL_DRAFT_DECLINES.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1,
+            "the decline must be counted"
+        );
     }
 }

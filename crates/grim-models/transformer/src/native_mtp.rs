@@ -11,6 +11,13 @@ use grim_tensor::{ArithType, Device, Shape, Tensor};
 
 use crate::Llama;
 
+/// Hard ceiling on speculative draft iterations per step.
+///
+/// Every extra row costs a full head forward inside the verify window and the
+/// measured curve turns over past this (27B GSQ-RCO: 75/45/35/19 tok/s at
+/// depth 1/2/3/4). No checkpoint, environment variable or config may raise it.
+pub const MTP_MAX_DRAFT_DEPTH: usize = 4;
+
 /// MTP depth control trait for speculative decoding.
 pub trait MtpDepthProvider: Send + Sync {
     /// How many extra speculative tokens this model predicts per forward step.
@@ -600,17 +607,6 @@ fn embedding_row_tensor(
         1,
         hidden_size,
     )?)
-}
-
-#[allow(dead_code)]
-fn embedding_row_device(
-    weight: &Tensor,
-    tok: u32,
-    hidden_size: usize,
-    vocab_size: usize,
-) -> Result<Vec<f32>> {
-    let row = embedding_row_tensor(weight, tok, hidden_size, vocab_size)?;
-    Ok(row.to_vec_f32()?)
 }
 
 // Tests
