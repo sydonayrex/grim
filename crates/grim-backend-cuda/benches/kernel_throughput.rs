@@ -229,4 +229,33 @@ fn main() {
         });
         report("moe_dispatch [8 pairs, 8 exp, 1k]", secs, None);
     }
+
+    if want("q8_0_gemm") {
+        use grim_tensor::dtype::{ArithType, KQuantScheme, Storage};
+        use grim_tensor::{MemoryOps, QuantOps};
+        let (m, k, n) = (8usize, 4096usize, 4096usize);
+        let a = dev
+            .from_cpu(&vec![0.01f32; m * k], &Shape::new(vec![m, k]), DType::F32)
+            .expect("a");
+        let b_src: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.013).cos()).collect();
+        let b_packed = grim_quant::quant_q80(&b_src).expect("quant_q80");
+        let b = dev
+            .from_cpu_bytes(
+                &b_packed,
+                &Shape::new(vec![k, n]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::KQuant(KQuantScheme::Q80),
+                },
+            )
+            .expect("b");
+        let out = Shape::new(vec![m, n]);
+        let secs = median_secs(|| {
+            let (_o, h) = dev
+                .fused_quant_gemm(a.as_ref(), b.as_ref(), grim_tensor::QuantFormat::Q8_0, &out)
+                .expect("q8_0 gemm");
+            h.synchronize().expect("sync q8_0");
+        });
+        report(&format!("q8_0 fused gemm [{m}x{n}x{k}]"), secs, Some(b_packed.len()));
+    }
 }
