@@ -5584,6 +5584,14 @@ impl Inkling2Loop {
             None => q_t.clone(),
         };
 
+        // Sub-tap 4: the q row ENTERING layer-0 attention (post-norm/RoPE).
+        // Splits the residual between the q-side transforms and the conv/KV path.
+        if layer_idx == 0 {
+            if let Some(bank) = dbg_bank.as_ref() {
+                let sub_off = self.total_slots() * row_bytes + 4 * row_bytes;
+                let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, q_t.storage().as_ref(), 0, row_bytes);
+            }
+        }
         // 3. Attention + attn_sconv on GPU 0
         let h_attn = self.attention_gpu(&rocm0, base_ord, layer, layer_idx, &q_t, &k_t, &v_t, seq, positions, slot)?;
         // Sub-tap 2: raw attention output of layer 0 (before short-conv).
@@ -6574,7 +6582,7 @@ impl Inkling2Loop {
                             // seq*hidden, so the old [total+4, hidden] sizing
                             // overflowed past app ~6 at seq=8.
                             &Shape::new(
-                                vec![(total + 4) * INKLING2_DBG_SEQ_CAP, self.cfg.hidden_size],
+                                vec![(total + 5) * INKLING2_DBG_SEQ_CAP, self.cfg.hidden_size],
                             ),
                             grim_tensor::DType::F32,
                             &grim_backend_rocm::RocmDevice::shared(d).allocator_handle(),

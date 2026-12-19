@@ -445,3 +445,10 @@ count is not explained by row-count-dependent GEMM arms - it points at something
 path: an off-by-one in the position/KV scalar, or a state difference between the graph and eager
 sessions after prefill. Next probe: compare the anchor against eager at the same position with the
 window replaced by a single row (seq=1 already exact), and dump the q row entering attention.
+
+CLEAN one-window-per-process bank bisect (a second run in the same process pollutes the conv ring; with
+ONE run the warmup forward starts from the true post-prefill ring). Added a q-entry sub-tap (bank slot
+total+4). Results rows=1 vs rows=4 at app 0: qent 0, attnraw 0, attnconv 0, mlpin 0, MoE output
+3.576e-07 - the FIRST non-zero. So the short-conv is exact and the m-dependent divergence starts in the
+MoE at ulp level, matching the in-code attribution ('MoE at m=2'); the model then amplifies ulps to
+O(1e-1). The earlier attnconv 2.9e-1 was ring pollution, superseded.
