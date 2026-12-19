@@ -50,6 +50,7 @@ struct FakeSession {
     last_acc: usize,
     hidden: Option<Tensor>,
     kv: Option<Box<dyn KvCache>>,
+    params: grim_core::sampler::SamplingParams,
 }
 
 impl FakeSession {
@@ -63,6 +64,7 @@ impl FakeSession {
             last_acc: 1,
             hidden: None,
             kv: None,
+            params: grim_core::sampler::SamplingParams::default(),
         }
     }
 
@@ -158,6 +160,9 @@ impl SessionT for FakeSession {
     }
     fn sampling_greedy(&self) -> bool {
         self.greedy
+    }
+    fn sampling_params(&self) -> grim_core::sampler::SamplingParams {
+        self.params
     }
     fn request_rng(&self) -> Option<&SimpleRng> {
         Some(&self.rng)
@@ -936,4 +941,76 @@ fn chained_eager_fallback_forwards_one_row() {
     assert_eq!(sess.current_pos(), base_pos + 1, "chained eager fallback must advance pos by 1");
     let after_kv = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(after_kv, base_kv, "tentative draft rows rolled back before 1-row eager fallback");
+}
+
+/// T1.3: `min_p > 0` must force the exact CPU verify path. The device
+/// rejection-sampling kernel applies no sampler transform, and the CPU path
+/// applies the whole chain (including min-p) to `p` and `q`, so the route
+/// decision is the gate.
+#[test]
+fn min_p_forces_the_exact_cpu_path() {
+    use crate::hooks::verify::{gpu_verify_ready, verify_transform_is_identity};
+    use grim_core::sampler::SamplingParams;
+
+    // Every other device condition holds, so only the transform can veto.
+    let ready =
+        |params: &SamplingParams| gpu_verify_ready(params, 1.0, false, true, true, true, 4, 2);
+    assert!(
+        ready(&SamplingParams::default()),
+        "identity transform -> the device path is allowed"
+    );
+    let min_p = SamplingParams {
+        min_p: 0.05,
+        ..SamplingParams::default()
+    };
+    assert!(
+        !verify_transform_is_identity(&min_p, 1.0),
+        "min_p > 0 is not the identity transform"
+    );
+    assert!(
+        !ready(&min_p),
+        "min_p > 0 must keep verify on the exact CPU path"
+    );
+}
+
+/// T1.3: the accept decision consumes the SAME transform chain for `p` and
+/// `q`. With temperature 2 the accept probability for draft 0 is
+/// `p0/q0 = 0.493`; leaving `p` raw gives `0.272`, leaving `q` raw `0.368`,
+/// and leaving both raw `0.203`. `u = 0.4` sits above every mutant and below
+/// the exact value, so any side that skips the chain flips this accept to a
+/// reject.
+#[test]
+fn p_and_q_share_the_transform_chain() {
+    use grim_core::sampler::SamplingParams;
+
+    let w = wrapper();
+    let mut sess = FakeSession::new();
+    sess.params = SamplingParams {
+        temperature: 2.0,
+        ..SamplingParams::default()
+    };
+    let vocab = 4;
+    let p_logits = [0.0f32, 2.0, 0.0, 0.0];
+    let q_logits = [1.0f32, 0.0, 0.0, 0.0];
+    let tl = rows(&[&p_logits]);
+    let dl = rows(&[&q_logits]);
+    let out = w
+        .verify_accepted_count(
+            &tl,
+            &dl,
+            0,
+            vocab,
+            &[0u32],
+            1,
+            &[0.4f32, 0.5],
+            false,
+            1.0,
+            &sess,
+            0,
+        )
+        .expect("verify");
+    assert_eq!(
+        out.accepted_count, 1,
+        "temperature must be applied to both p and q before the accept ratio"
+    );
 }

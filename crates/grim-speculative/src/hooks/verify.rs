@@ -29,6 +29,42 @@ pub fn verify_dispatch(block: &DraftBlock, greedy: bool) -> VerifyRoute {
     }
 }
 
+/// The verify route's transform gate: the device rejection-sampling kernel is
+/// exact only under the identity transform, so any active sampler transform
+/// (temperature, top-k, top-p, repeat penalty, min-p) must stay on the exact
+/// CPU path, which applies the chain to `p` and `q` alike.
+pub fn verify_transform_is_identity(params: &SamplingParams, rp: f32) -> bool {
+    (params.temperature - 1.0).abs() <= 1e-6
+        && params.top_p >= 1.0
+        && params.top_k == 0
+        && params.repeat_penalty <= 1.0
+        && rp <= 1.0
+        && params.min_p <= 0.0
+}
+
+/// Device verify route for one window: the device kernel may serve it only
+/// when the transform is the identity, a verifier is installed, target and
+/// draft logits are both device-resident, and the uniform draws cover the
+/// window. Everything else stays on the exact CPU path.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_verify_ready(
+    params: &SamplingParams,
+    rp: f32,
+    greedy: bool,
+    has_verifier: bool,
+    target_on_device: bool,
+    draft_on_device: bool,
+    uniforms: usize,
+    verify_len: usize,
+) -> bool {
+    !greedy
+        && verify_transform_is_identity(params, rp)
+        && has_verifier
+        && target_on_device
+        && draft_on_device
+        && uniforms >= verify_len + 1
+}
+
 /// Exact verification for a deterministic draft (`q = delta_d`).
 ///
 /// `p_rows` has one target probability row per draft position plus the bonus

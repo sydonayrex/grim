@@ -1015,17 +1015,16 @@ impl SpeculativeCausalLm {
         base_tok: u32,
     ) -> Result<VerificationOutcome> {
         let params = session.sampling_params();
-        let identity_transform = (params.temperature - 1.0).abs() <= 1e-6
-            && params.top_p >= 1.0
-            && params.top_k == 0
-            && params.repeat_penalty <= 1.0
-            && rp <= 1.0;
-        let gpu_ready = !greedy
-            && identity_transform
-            && self.gpu_verifier.is_some()
-            && matches!(target_logits.device(), Device::Rocm(_))
-            && matches!(draft_logits.device(), Device::Rocm(_))
-            && uniforms.len() >= verify_len + 1;
+        let gpu_ready = hooks::verify::gpu_verify_ready(
+            &params,
+            rp,
+            greedy,
+            self.gpu_verifier.is_some(),
+            matches!(target_logits.device(), Device::Rocm(_)),
+            matches!(draft_logits.device(), Device::Rocm(_)),
+            uniforms.len(),
+            verify_len,
+        );
         if let (true, Some(verifier)) = (gpu_ready, self.gpu_verifier.as_ref()) {
             match verifier.verify(
                 target_logits,
@@ -2559,7 +2558,7 @@ impl SpeculativeCausalLm {
                         s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
                     }) {
                         for c in caches.iter_mut() {
-                            c.begin_spec_state()?;
+                            c.begin_spec_state(verify_len + 1)?;
                         }
                     }
                 }
@@ -2892,7 +2891,9 @@ impl SpeculativeCausalLm {
                                 s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
                             }) {
                                 for c in caches.iter_mut() {
-                                    c.end_spec_state(false);
+                                    // Nothing is accepted after a forward error:
+                                    // publish zero rows (restore pre-window state).
+                                    c.end_spec_state(0);
                                 }
                             }
                         }
@@ -3881,7 +3882,9 @@ impl SpeculativeCausalLm {
                 s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
             }) {
                 for c in caches.iter_mut() {
-                    c.end_spec_state(true);
+                    // Full accept publishes every window row. The count, not a
+                    // bool: `n = verify_len` (one row short) must DISCARD here.
+                    c.end_spec_state(accepted_count + 1);
                 }
             }
         }
@@ -3996,7 +3999,11 @@ impl SpeculativeCausalLm {
                     s.downcast_mut::<Vec<grim_models_transformer::qwen35::Qwen35LayerCache>>()
                 }) {
                     for c in caches.iter_mut() {
-                        c.end_spec_state(false);
+                        // Partial accept: the mirror's tail rows are rejected,
+                        // so restore the pre-window anchor and let the commit
+                        // kernels below replay exactly `accepted_count + 1`
+                        // rows from the recorded window inputs.
+                        c.end_spec_state(accepted_count + 1);
                     }
                     let mut skip_logged = false;
                     for (li, c) in caches.iter().enumerate() {

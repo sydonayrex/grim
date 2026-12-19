@@ -18,6 +18,105 @@ fn read_f32(s: &dyn grim_tensor::BackendStorage) -> Vec<f32> {
         .collect()
 }
 
+fn cpu_state(v: &[f32]) -> Box<dyn grim_tensor::BackendStorage> {
+    Box::new(grim_backend_cpu::CpuStorage::new(
+        v.to_vec(),
+        Shape::new(vec![v.len()]),
+        DType::F32,
+    ))
+}
+
+fn read_state(s: &dyn grim_tensor::BackendStorage) -> Vec<f32> {
+    s.to_cpu_vec_f32().expect("host read")
+}
+
+/// Count-driven publication, CPU-only, through the real API: `begin` copies
+/// live into the mirror and swaps it in, the window writes every row, and
+/// `end` publishes the mirror only when the accepted count covers the window.
+/// A partial count (and the `n = verify_len` mutation, one row short of
+/// `verify_len + 1`) must restore the untouched pre-window state so the
+/// caller can replay exactly the accepted rows from the window inputs.
+#[test]
+fn publication_is_count_driven_by_the_accepted_rows() {
+    let cfg = tiny_cfg();
+    let cpu = grim_backend_cpu::CpuDevice::new();
+    let live = [1.0f32, 2.0, 3.0, 4.0];
+    let window = [9.0f32, 8.0, 7.0, 6.0];
+
+    // One m=3 window (base + 2 drafts).
+    let run = |n_accept: usize| -> Vec<f32> {
+        let mut c = Qwen35LayerCache::new(&cfg);
+        c.ssm_state_dev = Some(cpu_state(&live));
+        c.ssm_state_spec = Some(cpu_state(&[0.0; 4]));
+        c.begin_spec_state(3).expect("begin");
+        // The window's rows land in the mirror (the device writes these in a
+        // real run; here the CPU backend stands in for it).
+        let win = cpu_state(&window);
+        cpu.copy_slice_range(
+            c.ssm_state_dev.as_deref().unwrap(),
+            0,
+            win.as_ref(),
+            0,
+            4,
+        )
+        .expect("window write");
+        c.end_spec_state(n_accept);
+        read_state(c.ssm_state_dev.as_deref().unwrap())
+    };
+    // Mutation guard: `n = verify_len` (2) is one row short of the window.
+    assert_eq!(run(2), live, "a count short of the window must not publish");
+    assert_eq!(run(3), window, "the full window count publishes the mirror");
+}
+
+/// No open window: `end_spec_state` must be a no-op, never a swap that
+/// resurrects the mirror a previous window already discarded.
+#[test]
+fn end_without_an_open_window_is_a_noop() {
+    let cfg = tiny_cfg();
+    let live = [1.0f32, 2.0, 3.0, 4.0];
+    let mirror = [9.0f32, 8.0, 7.0, 6.0];
+    let mut c = Qwen35LayerCache::new(&cfg);
+    c.ssm_state_dev = Some(cpu_state(&live));
+    c.ssm_state_spec = Some(cpu_state(&mirror));
+    c.end_spec_state(0);
+    assert_eq!(
+        read_state(c.ssm_state_dev.as_deref().unwrap()),
+        live,
+        "no open window -> the live state is untouched"
+    );
+    assert_eq!(
+        read_state(c.ssm_state_spec.as_deref().unwrap()),
+        mirror,
+        "no open window -> no swap"
+    );
+}
+
+/// A window left open by an error must not poison the next window: `begin`
+/// restores the untouched pre-window state before mirroring it, instead of
+/// copying the abandoned mirror's rejected rows into live.
+#[test]
+fn begin_after_an_abandoned_window_restores_live_state() {
+    let cfg = tiny_cfg();
+    let cpu = grim_backend_cpu::CpuDevice::new();
+    let live = [1.0f32, 2.0, 3.0, 4.0];
+    let window = [9.0f32, 8.0, 7.0, 6.0];
+    let mut c = Qwen35LayerCache::new(&cfg);
+    c.ssm_state_dev = Some(cpu_state(&live));
+    c.ssm_state_spec = Some(cpu_state(&[0.0; 4]));
+    c.begin_spec_state(3).expect("begin");
+    // The window writes the mirror, then an error returns before `end`.
+    let win = cpu_state(&window);
+    cpu.copy_slice_range(c.ssm_state_dev.as_deref().unwrap(), 0, win.as_ref(), 0, 4)
+        .expect("window write");
+    // The next window starts from the pre-window live state, not the mirror.
+    c.begin_spec_state(3).expect("begin 2");
+    assert_eq!(
+        read_state(c.ssm_state_dev.as_deref().unwrap()),
+        live,
+        "the abandoned mirror must not be copied over live"
+    );
+}
+
 #[test]
 fn spec_state_discard_is_invisible_and_publish_keeps_rows() {
     let Some((device, dev)) = gpu_device() else {
@@ -35,7 +134,7 @@ fn spec_state_discard_is_invisible_and_publish_keeps_rows() {
 
     // Window 1: the mirror is seeded from live, the "window" writes it, then
     // the window is REJECTED.
-    c.begin_spec_state().expect("begin");
+    c.begin_spec_state(1).expect("begin");
     assert_eq!(
         read_f32(c.ssm_state_dev.as_ref().expect("spec pointed").as_ref()),
         live_v,
@@ -49,7 +148,7 @@ fn spec_state_discard_is_invisible_and_publish_keeps_rows() {
         8,
     )
     .expect("window write");
-    c.end_spec_state(false);
+    c.end_spec_state(0);
     assert_eq!(
         read_f32(c.ssm_state_dev.as_ref().unwrap().as_ref()),
         live_v,
@@ -57,7 +156,7 @@ fn spec_state_discard_is_invisible_and_publish_keeps_rows() {
     );
 
     // Window 2: same, but fully ACCEPTED - the window's rows become live.
-    c.begin_spec_state().expect("begin 2");
+    c.begin_spec_state(1).expect("begin 2");
     dev0.copy_slice_range(
         c.ssm_state_dev.as_ref().unwrap().as_ref(),
         0,
@@ -66,7 +165,7 @@ fn spec_state_discard_is_invisible_and_publish_keeps_rows() {
         8,
     )
     .expect("window write 2");
-    c.end_spec_state(true);
+    c.end_spec_state(1);
     assert_eq!(
         read_f32(c.ssm_state_dev.as_ref().unwrap().as_ref()),
         win_v,
