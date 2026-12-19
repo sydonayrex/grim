@@ -420,7 +420,8 @@ extern "C" __global__ void grim_qkv_attention(
     int kv_seq_len,
     int cache_offset,
     float inv_sqrt_d,
-    int window_lo,      // sliding-window lower bound: max(0, abs_i - window + 1).
+    int window,        // sliding-window size (0 = no window). Each query
+                        // attends max(0, abs_i - window + 1) ..= abs_i.
                         // Pass 0 for full causal attention (no window).
     float softcap,      // logit softcapping cap (e.g. 50.0f for Gemma-2). Pass <=0.0f to disable.
     const float* __restrict__ alibi_slopes, // [num_heads] or NULL
@@ -456,7 +457,7 @@ extern "C" __global__ void grim_qkv_attention(
     __shared__ float s_acc[8][256];
 
     const int hi = (abs_i < kv_seq_len) ? (abs_i + 1) : kv_seq_len;
-    const int lo = window_lo;             // 0 for full causal; >= 0 for SWA
+    const int lo = (window > 0 && abs_i >= window) ? abs_i - window + 1 : 0;
     const int range_len = hi - lo;        // may be 0 if lo >= hi (empty window)
 
     const int base = range_len / num_waves;
