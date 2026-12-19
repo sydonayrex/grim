@@ -938,15 +938,14 @@ impl RecurrentOps for RocmDevice {
                 fwd_kernel
             };
             // GRIM_GDN_SOLVE=inv: precompute T = (I + A)^-1 per (chunk, value
-            // head) and run the T-matvec fwd arm. CH=64 WMMA12 only -- the
-            // CH=32/16 stamps and the FP32 kernel keep the substitution.
-            let use_inv = ch == 64
-                && wmma
+            // head) and run the T-matvec fwd arm. WMMA12 only -- the FP32
+            // kernel keeps the substitution.
+            let use_inv = wmma
                 && crate::kernels::compute_kernels::gdn_solve_mode() == Some("inv")
                 && crate::kernels::compute_kernels::gdn_strip_mode().is_none();
             let t_buf = if use_inv {
                 Some(RocmStorage::alloc_gpu(
-                    &Shape::new(vec![n_chunks, num_value_heads, 64, 64]),
+                    &Shape::new(vec![n_chunks, num_value_heads, ch, ch]),
                     dtype_f32(),
                     &self.allocator,
                     self.ordinal,
@@ -960,11 +959,11 @@ impl RecurrentOps for RocmDevice {
             };
             if use_inv {
                 // Stage 2b: T = (I + A)^-1, one block per (chunk, value head),
-                // 64 threads (one column each).
+                // ch threads (one column each).
                 self.launch_compute_kernel(
-                    "grim_gdn_chunk64_inv_t",
+                    &format!("grim_gdn_chunk{ch}_inv_t"),
                     HipDim3::new(n_chunks as u32, num_value_heads as u32, 1),
-                    HipDim3::new(64, 1, 1),
+                    HipDim3::new(ch as u32, 1, 1),
                     &mut [
                         arg(&mut a_ptr),
                         arg(&mut t_ptr),
@@ -978,36 +977,36 @@ impl RecurrentOps for RocmDevice {
             // + gate in an epilogue kernel. Composes with GRIM_GDN_SOLVE=inv;
             // the strip and GLD diagnostic arms keep precedence, and the norm
             // knob is subsumed (the norm is already an epilogue over tokens).
-            let use_cs = ch == 64
-                && wmma
+            // The GLD arms exist for CH=64 only, so they block only there.
+            let gld_active = ch == 64 && crate::kernels::compute_kernels::gdn_gld_mode().is_some();
+            let use_cs = wmma
                 && crate::kernels::compute_kernels::gdn_colsplit_mode() == Some(2)
                 && crate::kernels::compute_kernels::gdn_strip_mode().is_none()
-                && crate::kernels::compute_kernels::gdn_gld_mode().is_none();
+                && !gld_active;
             // GRIM_GDN_NORM=batch: batch the per-token RMS norm reductions.
-            // Composes with GRIM_GDN_SOLVE=inv through a dedicated stamp; the
+            // Composes with GRIM_GDN_SOLVE=inv through the same stamp; the
             // strip and GLD diagnostic arms keep precedence.
-            let use_norm = ch == 64
-                && wmma
+            let use_norm = wmma
                 && !use_cs
                 && crate::kernels::compute_kernels::gdn_norm_mode() == Some("batch")
                 && crate::kernels::compute_kernels::gdn_strip_mode().is_none()
-                && crate::kernels::compute_kernels::gdn_gld_mode().is_none();
+                && !gld_active;
             let fwd_kernel = if use_cs {
                 if use_inv {
-                    "grim_gdn_chunk64_fwd_wmma12_inv_cs2"
+                    format!("grim_gdn_chunk{ch}_fwd_wmma12_inv_cs2")
                 } else {
-                    "grim_gdn_chunk64_fwd_wmma12_cs2"
+                    format!("grim_gdn_chunk{ch}_fwd_wmma12_cs2")
                 }
             } else if use_inv {
                 if use_norm {
-                    "grim_gdn_chunk64_fwd_wmma12_inv_nbatch"
+                    format!("grim_gdn_chunk{ch}_fwd_wmma12_inv_nbatch")
                 } else {
-                    "grim_gdn_chunk64_fwd_wmma12_inv"
+                    format!("grim_gdn_chunk{ch}_fwd_wmma12_inv")
                 }
             } else if use_norm {
-                "grim_gdn_chunk64_fwd_wmma12_nbatch"
+                format!("grim_gdn_chunk{ch}_fwd_wmma12_nbatch")
             } else {
-                fwd_kernel
+                fwd_kernel.to_string()
             };
             // The variant-level trace above prints the pre-selection kernel
             // name; this prints what actually launches - always under
@@ -1034,13 +1033,13 @@ impl RecurrentOps for RocmDevice {
                 // a_scaled^2, written by the split fwd and consumed by the
                 // epilogue.
                 let a_scr_buf = RocmStorage::alloc_gpu(
-                    &Shape::new(vec![n_chunks, num_value_heads, 64, 128]),
+                    &Shape::new(vec![n_chunks, num_value_heads, ch, 128]),
                     dtype_f32(),
                     &self.allocator,
                     self.ordinal,
                 )?;
                 let ss_scr_buf = RocmStorage::alloc_gpu(
-                    &Shape::new(vec![n_chunks, num_value_heads, 64, 2]),
+                    &Shape::new(vec![n_chunks, num_value_heads, ch, 2]),
                     dtype_f32(),
                     &self.allocator,
                     self.ordinal,
@@ -1059,7 +1058,7 @@ impl RecurrentOps for RocmDevice {
                     arg(&mut nk_i),
                 ]);
                 self.launch_compute_kernel(
-                    fwd_kernel,
+                    &fwd_kernel,
                     HipDim3::new(num_value_heads as u32, 2, 1),
                     HipDim3::new(64, 1, 1),
                     &mut fwd_args,
@@ -1067,8 +1066,8 @@ impl RecurrentOps for RocmDevice {
                 // Stage 3b: combine block 0's partial then block 1's, apply
                 // the RMS norm, the norm weight and the optional gate.
                 self.launch_compute_kernel(
-                    "grim_gdn_chunk64_norm_epi",
-                    HipDim3::new(n_chunks as u32, num_value_heads as u32, 64),
+                    &format!("grim_gdn_chunk{ch}_norm_epi"),
+                    HipDim3::new(n_chunks as u32, num_value_heads as u32, ch as u32),
                     HipDim3::new(128, 1, 1),
                     &mut [
                         arg(&mut a_scr_ptr),
@@ -1098,7 +1097,7 @@ impl RecurrentOps for RocmDevice {
                     arg(&mut has_z_i),
                 ]);
                 self.launch_compute_kernel(
-                    fwd_kernel,
+                    &fwd_kernel,
                     HipDim3::new(num_value_heads as u32, 1, 1),
                     HipDim3::new(128, 1, 1),
                     &mut fwd_args,

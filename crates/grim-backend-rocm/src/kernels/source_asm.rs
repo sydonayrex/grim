@@ -19,11 +19,12 @@ pub fn compute_kernel_source() -> String {
     if crate::kernels::compute_kernels::gdn_strip_mode().is_some() {
         s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_strip_kernel_source());
     }
-    // GRIM_GDN_SOLVE=inv: T = (I + A)^-1 precompute kernel and the CH=64 fwd
-    // arm that replaces the serial substitution with w = T u. Appended only
-    // when the knob selects it so the default TU is unchanged.
+    // GRIM_GDN_SOLVE=inv: T = (I + A)^-1 precompute kernel and (unless another
+    // dimension owns it) the fwd arm that replaces the serial substitution
+    // with w = T u. Appended only when the knob selects it so the default TU
+    // is unchanged.
     if crate::kernels::compute_kernels::gdn_solve_mode().is_some() {
-        s.push_str(crate::kernels::compute_kernels::gdn_chunk64_inv_kernel_source());
+        s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_inv_kernel_source());
     }
     // GRIM_GDN_GLD=vec|prefetch|lds: CH=64 fwd arm whose uniform-global dots
     // load through that mechanism. Appended only when the knob selects it so
@@ -31,16 +32,15 @@ pub fn compute_kernel_source() -> String {
     if crate::kernels::compute_kernels::gdn_gld_mode().is_some() {
         s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_gld_kernel_source());
     }
-    // GRIM_GDN_NORM=batch: CH=64 fwd arm whose per-token RMS norm reductions
-    // are batched behind two barriers per chunk (plus the combined
-    // GRIM_GDN_SOLVE=inv stamp when both knobs are set). Appended only when
-    // the knob selects it so the default TU is unchanged.
+    // GRIM_GDN_NORM=batch: fwd arm whose per-token RMS norm reductions are
+    // batched behind two barriers per chunk. Appended only when the knob
+    // selects it so the default TU is unchanged.
     if crate::kernels::compute_kernels::gdn_norm_mode().is_some() {
         s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_norm_kernel_source());
     }
-    // GRIM_GDN_COLSPLIT=2: CH=64 fwd arm that splits the value columns across
-    // two workgroups per head plus the RMS-norm/gate epilogue. Appended only
-    // when the knob selects it so the default TU is unchanged.
+    // GRIM_GDN_COLSPLIT=2: fwd arm that splits the value columns across two
+    // workgroups per head plus the RMS-norm/gate epilogue. Appended only when
+    // the knob selects it so the default TU is unchanged.
     if crate::kernels::compute_kernels::gdn_colsplit_mode().is_some() {
         s.push_str(&crate::kernels::compute_kernels::gdn_chunk64_colsplit_kernel_source());
     }
