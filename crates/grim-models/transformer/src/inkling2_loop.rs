@@ -5573,19 +5573,30 @@ impl Inkling2Loop {
             .unwrap_or(0);
         // Pass-boundary probe: n_blocks and the block-state content at every
         // application, so a graph window's passes can be compared with eager.
-        // Hash ROW 0 ONLY: the whole-buffer hash is dominated by stale rows
-        // beyond n_blocks and masks the live content.
+        // Folds ROW 0 of every live block 0..nb-1: block 0's row is fixed after
+        // its first append, and stale rows beyond nb are not read at all.
         if std::env::var_os("GRIM_PASS_PROBE").is_some() {
             let blk = (|| {
                 use grim_tensor::MemoryOps;
                 let row = rocm0.zeros(&Shape::new(vec![hdim]), grim_tensor::DType::F32).ok()?;
-                rocm0
-                    .copy_bytes_into(row.as_ref(), 0, block_states_dev, 0, hdim * 4)
-                    .ok()?;
-                crate::qwen35::probe_state_hash(row.as_ref()).map(|v| format!("{v:016x}"))
+                let mut acc: u64 = 0xcbf29ce484222325;
+                for bi in 0..n_blocks {
+                    rocm0
+                        .copy_bytes_into(
+                            row.as_ref(),
+                            0,
+                            block_states_dev,
+                            bi * seq * hdim * 4,
+                            hdim * 4,
+                        )
+                        .ok()?;
+                    let h = crate::qwen35::probe_state_hash(row.as_ref())?;
+                    acc = (acc ^ h).wrapping_mul(0x100000001b3);
+                }
+                Some(format!("{acc:016x}"))
             })()
             .unwrap_or_else(|| "none".into());
-            eprintln!("[pass-probe] layer={layer_idx} seq={seq} nb={n_blocks} blk0={blk}");
+            eprintln!("[pass-probe] layer={layer_idx} seq={seq} nb={n_blocks} blkall={blk}");
         }
         // Logical ring probe: the graph uses these SAME slot tensors during
         // capture, so hashing them lets a graph window and an eager session be

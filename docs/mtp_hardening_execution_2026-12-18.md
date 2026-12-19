@@ -586,3 +586,9 @@ Row-0 scoped hash: block_states[0] row 0 is written ONCE at the first boundary a
 is constant across apps (graph d2fc09402089f16a, eager f1144a7bffde77b3) and useless for pass
 attribution. The correct slice is row 0 of blocks 0..nb-1. The graph-vs-eager difference at block 0 row 0
 is the batch-width pooling difference, expected.
+
+Block-state row-0 hashes over blocks 0..nb-1, graph window vs eager ANCHOR call: IDENTICAL for apps 0-24;
+first difference at app 25 (layer 13, nb=3), i.e. the block appended at the layer-12 boundary. This is
+inconsistent with the hidden-stream mapping (apps 0-16 exact): the boundary pooling/write differs even
+when its hidden row is exact. Needs a kernel-level pooling test (grim_inkling2_block_attn row 0 at seq=4
+vs seq=1).
