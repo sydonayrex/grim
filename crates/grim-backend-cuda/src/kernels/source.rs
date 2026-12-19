@@ -1000,26 +1000,121 @@ extern "C" __global__ void grim_rerope(const float* k,
 
 
 
-extern "C" __global__ void grim_quantized_matmul_q8_0(const float* a, const unsigned char* b, const float* b_scales, float* out, int m, int n, int k, int b_data_offset) {
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= m || col >= n) return;
+// ---- Q8_0 warp-dot helpers ---------------------------------------------------
+// Warp-cooperative Q8_0 quantization of one 32-element A block: every lane
+// holds one element, the block absmax is reduced across the warp, and the 8
+// dp4a operands (four int8 codes each) are broadcast back to every lane.
+// Returns the block scale; `packed[0..8]` receives the codes in element order.
+// The arithmetic (amax/127 scale, rintf, [-128,127] clamp) is exactly the
+// per-element expression the scalar kernel used, so the codes are identical.
+__device__ __forceinline__ float grim_q8_quant_warp_block(float a, int packed[8]) {
+    float amax = fabsf(a);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    float scale = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
+    float qf = rintf(a / scale);
+    if (qf > 127.0f) qf = 127.0f;
+    if (qf < -128.0f) qf = -128.0f;
+    int q = (int)qf & 0xFF;
+    // Byte-doubling tree: lane l with l % 4 == 0 ends up holding codes l..l+3.
+    int pair = q | (__shfl_down_sync(0xFFFFFFFFu, q, 1) << 8);
+    int quad = pair | (__shfl_down_sync(0xFFFFFFFFu, pair, 2) << 16);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        packed[j] = __shfl_sync(0xFFFFFFFFu, quad, j * 4);
+    }
+    return scale;
+}
 
-    float sum = 0.0f;
+// Four signed int8 multiply-adds: DP4A on sm_61+, a scalar loop otherwise.
+__device__ __forceinline__ int grim_q8_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    int sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int ai = (int)(signed char)((a >> (8 * i)) & 0xFF);
+        int bi = (int)(signed char)((b >> (8 * i)) & 0xFF);
+        sum += ai * bi;
+    }
+    return sum;
+#endif
+}
+
+// Loads 32 int8 codes as 8 dp4a operands: 16-byte vector loads when the base
+// is 16-byte aligned, 4-byte loads when word-aligned, byte loads otherwise.
+__device__ __forceinline__ void grim_q8_load_codes(const unsigned char* p, int packed[8]) {
+    if ((((uintptr_t)p) & 15u) == 0) {
+        const uint4* v = (const uint4*)p;
+        uint4 lo = __ldg(v);
+        uint4 hi = __ldg(v + 1);
+        packed[0] = (int)lo.x; packed[1] = (int)lo.y; packed[2] = (int)lo.z; packed[3] = (int)lo.w;
+        packed[4] = (int)hi.x; packed[5] = (int)hi.y; packed[6] = (int)hi.z; packed[7] = (int)hi.w;
+    } else if ((((uintptr_t)p) & 3u) == 0) {
+        const int* w = (const int*)p;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) packed[j] = __ldg(w + j);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            packed[j] = (int)(unsigned char)p[4 * j] |
+                        ((int)(unsigned char)p[4 * j + 1] << 8) |
+                        ((int)(unsigned char)p[4 * j + 2] << 16) |
+                        ((int)(unsigned char)p[4 * j + 3] << 24);
+        }
+    }
+}
+
+extern "C" __global__ void grim_quantized_matmul_q8_0(const float* a, const unsigned char* b, const float* b_scales, float* out, int m, int n, int k, int b_data_offset) {
+    // Warp-cooperative dot: one warp spans 4 output columns of one row, 8 lanes
+    // per column, each lane holding 4 consecutive elements of the 32-block.
+    // A is f32 (not quantized here), so the block dot is 4 FMA per lane plus an
+    // 8-lane XOR sum; the block scale is applied once per lane group.
+    // Assumes blockDim.x is a multiple of 32 (the launcher uses 32 x 8) so a
+    // warp never spans rows; n == 0 is rejected by the host before launch.
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= m) return;
+    int lane = threadIdx.x & 31;
+    int sub = lane & 7;
+    int col = blockIdx.x * (blockDim.x >> 3) + (lane >> 3);
+
     int blocks_per_row = k / 32;
     // b_data_offset=2 → real Q8_0 packed layout (34 bytes/block with f16 header)
     // b_data_offset=0 → simplified layout (32 bytes/block raw i8 codes)
     int block_stride = 32 + b_data_offset;
+
+    // Lanes past n clamp to the last column; the store is predicated.
+    int col_eff = col < n ? col : n - 1;
+    const float* a_ptr = a + row * k + 4 * sub;
+    const unsigned char* b_ptr = b + col_eff * blocks_per_row * block_stride + b_data_offset + 4 * sub;
+    const float* s_ptr = b_scales + col_eff * blocks_per_row;
+
+    float sum = 0.0f;
     for (int b_idx = 0; b_idx < blocks_per_row; ++b_idx) {
-        float scale = b_scales[col * blocks_per_row + b_idx];
-        int b_offset = (col * blocks_per_row + b_idx) * block_stride + b_data_offset;
-        int a_offset = row * k + b_idx * 32;
-        for (int i = 0; i < 32; ++i) {
-            signed char q = (signed char)b[b_offset + i];
-            sum += a[a_offset + i] * ((float)q * scale);
+        const float4 av = __ldg((const float4*)(a_ptr + b_idx * 32));
+        const unsigned char* bp = b_ptr + b_idx * block_stride;
+        int w;
+        if ((((uintptr_t)bp) & 3u) == 0) {
+            w = __ldg((const int*)bp);
+        } else {
+            w = (int)bp[0] | ((int)bp[1] << 8) | ((int)bp[2] << 16) | ((int)bp[3] << 24);
         }
+        float partial = av.x * (float)(signed char)(w & 0xFF)
+                      + av.y * (float)(signed char)((w >> 8) & 0xFF)
+                      + av.z * (float)(signed char)((w >> 16) & 0xFF)
+                      + av.w * (float)(signed char)((w >> 24) & 0xFF);
+        // Sum the 8 lanes that share this column.
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            partial += __shfl_xor_sync(0xFFFFFFFFu, partial, off);
+        }
+        sum += partial * __ldg(s_ptr + b_idx);
     }
-    out[row * n + col] = sum;
+
+    if (col < n && sub == 0) out[row * n + col] = sum;
 }
 
 // Standalone dequantization kernels (one thread per 256-weight super-block, except where noted).
@@ -2632,6 +2727,7 @@ extern "C" __global__ void grim_quant_fp8(const float* __restrict__ x,
 
 // ---- Fused quantize + GEMM: Q8_0 activations --------------------------------- Computes C = A_quant @ B where A is quantized to Q8_0 on-the-fly per 32-element K-block.
 // Each thread computes one output element C[row, col].
+
 extern "C" __global__ void grim_fused_quant_gemm_q8_0(const float* __restrict__ A,
                                                        const float* __restrict__ B,
                                                        float* __restrict__ C,
@@ -2669,44 +2765,81 @@ extern "C" __global__ void grim_fused_quant_gemm_q8_0(const float* __restrict__ 
 
 // ---- Fused quantize + GEMM: Q8_0 activations (packed, on-device dequant) ------ Computes C = A_quant @ B where B is stored as Q8_0 packed blocks.
 // Each Q8_0 block is 34 bytes: 2-byte f16 scale + 32 i8 codes.
+// Warp-cooperative: one warp spans 32 output columns of one row; each lane
+// owns one column, the A block is quantized once for the whole warp (the
+// scalar kernel repeated that 32x), and the int8 dot runs as 8 DP4A ops per
+// lane against its column's codes.
 extern "C" __global__ void grim_fused_quant_gemm_q8_0_packed(const float* __restrict__ A,
                                                               const unsigned char* __restrict__ B_packed,
                                                               float* __restrict__ C,
                                                               int M, int N, int K) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= M) return;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= M || col >= N) return;
 
-    float sum = 0.0f;
     int blocks_per_row = K / 32;
+    const float* a_row = A + row * K;
+    float sum = 0.0f;
 
-    for (int b_idx = 0; b_idx < blocks_per_row; ++b_idx) {
-        // Inline Q8_0 quantization of A[row, b_idx*32 .. b_idx*32+31].
-        const float* a_block = A + row * K + b_idx * 32;
-        float amax = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            float a = fabsf(a_block[i]);
-            if (a > amax) amax = a;
+    if ((blockDim.x & 31) == 0) {
+        // Lanes past N clamp to the last column so every lane stays active for
+        // the warp shuffles; the final store is predicated on col < N.
+        int lane = threadIdx.x & 31;
+        int col_eff = col < N ? col : N - 1;
+        const unsigned char* b_col = B_packed + col_eff * blocks_per_row * 34;
+        int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+
+        for (int b_idx = 0; b_idx < blocks_per_row; ++b_idx) {
+            int pa[8];
+            const float a_scale = grim_q8_quant_warp_block(__ldg(a_row + b_idx * 32 + lane), pa);
+
+            const unsigned char* bp = b_col + b_idx * 34;
+            const float w_scale = grim_f16_to_f32(((const unsigned short*)bp)[0]);
+            int pb[8];
+            grim_q8_load_codes(bp + 2, pb);
+
+            // Four independent chains keep the DP4A latency off the critical path.
+            acc0 += grim_q8_dp4a(pa[0], pb[0], 0);
+            acc1 += grim_q8_dp4a(pa[1], pb[1], 0);
+            acc2 += grim_q8_dp4a(pa[2], pb[2], 0);
+            acc3 += grim_q8_dp4a(pa[3], pb[3], 0);
+            acc0 += grim_q8_dp4a(pa[4], pb[4], 0);
+            acc1 += grim_q8_dp4a(pa[5], pb[5], 0);
+            acc2 += grim_q8_dp4a(pa[6], pb[6], 0);
+            acc3 += grim_q8_dp4a(pa[7], pb[7], 0);
+
+            sum += (float)(acc0 + acc1 + acc2 + acc3) * (a_scale * w_scale);
+            acc0 = acc1 = acc2 = acc3 = 0;
         }
-        float a_scale = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
+    } else {
+        // Scalar fallback for launches whose warps span several rows.
+        if (col >= N) return;
+        for (int b_idx = 0; b_idx < blocks_per_row; ++b_idx) {
+            const float* a_block = a_row + b_idx * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                float a = fabsf(a_block[i]);
+                if (a > amax) amax = a;
+            }
+            float a_scale = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
 
-        // Q8_0 weight block: 2-byte f16 scale + 32 i8 codes = 34 bytes.
-        int packed_block_idx = col * blocks_per_row + b_idx;
-        int b_off = packed_block_idx * 34;
-        unsigned short scale_bits = ((unsigned int)B_packed[b_off + 1] << 8) | B_packed[b_off];
-        float w_scale = grim_f16_to_f32(scale_bits);
-        const unsigned char* w_codes = B_packed + b_off + 2;
+            int packed_block_idx = col * blocks_per_row + b_idx;
+            int b_off = packed_block_idx * 34;
+            unsigned short scale_bits = ((unsigned int)B_packed[b_off + 1] << 8) | B_packed[b_off];
+            float w_scale = grim_f16_to_f32(scale_bits);
+            const unsigned char* w_codes = B_packed + b_off + 2;
 
-        for (int i = 0; i < 32; ++i) {
-            float q_f = (a_scale == 0.0f) ? 0.0f : rintf(a_block[i] / a_scale);
-            if (q_f > 127.0f) q_f = 127.0f;
-            if (q_f < -128.0f) q_f = -128.0f;
-            float a_deq = q_f * a_scale;
-            sum += a_deq * ((float)(signed char)w_codes[i] * w_scale);
+            for (int i = 0; i < 32; ++i) {
+                float q_f = (a_scale == 0.0f) ? 0.0f : rintf(a_block[i] / a_scale);
+                if (q_f > 127.0f) q_f = 127.0f;
+                if (q_f < -128.0f) q_f = -128.0f;
+                float a_deq = q_f * a_scale;
+                sum += a_deq * ((float)(signed char)w_codes[i] * w_scale);
+            }
         }
     }
 
-    C[row * N + col] = sum;
+    if (col < N) C[row * N + col] = sum;
 }
 
 // ---- Fused quantize + GEMM: FP8 E4M3 activations ----------------------------- Computes C = A_quant @ B where A is quantized to FP8 E4M3 on-the-fly per-element (round-trip through fp8_e4m3).
