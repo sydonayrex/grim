@@ -488,3 +488,9 @@ Per-layer graph taps (GRIM_INKLING2_TAP_LAYERS, new env over the MTP tap buffers
 EXACT; the first divergent tap is layer 2 (max_abs 10.3). CAVEAT: later taps are non-monotonic (layers
 4-5 read 0 again), because loop-pass re-applications overwrite the same tap buffers - only the
 earliest entries are ordering-trustworthy. Next fix target: the m-dependent op in layer 2.
+
+Layer-2 sub-stage bisect (GRIM_INKLING2_DBG_LAYER=2, two isolated processes): ALL stages are exact
+(attnconv, moe_out, attnraw, mlpin, qent = 0.000e0). So the earlier per-layer tap result 'layer 2 first
+divergent, max_abs 10.3' was itself a loop-pass overwrite artifact. Layers 0-2 are exact WITHIN a
+window; the remaining 8.449e-2 anchor error accumulates across windows (state), not inside one layer
+application.
