@@ -7352,6 +7352,17 @@ impl Inkling2Loop {
                         if n_msg_blocks > 0 { Some(msg_blocks.as_ref()) } else { None },
                         prev_hidden.as_ref(), mq, n_msg_blocks, 4, seq, hidden, eps,
                     )?;
+                    // Message-pooling tap (bank slot 11, q0 row0): the last
+                    // batched stage outside the per-row attention wrapper.
+                    if let Some(Some(dbg)) = dbg_arc.as_ref().and_then(|b| b.get(ord)) {
+                        let _ = rocm0.copy_bytes_into(
+                            dbg.as_ref(),
+                            (dbg_arc_len + 11) * dbg_row,
+                            m_pooled.as_ref(),
+                            0,
+                            hidden * 4,
+                        );
+                    }
                     let m0 = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                     let m1 = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                     let m2 = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;

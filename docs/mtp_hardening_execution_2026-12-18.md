@@ -675,3 +675,5 @@ multi-row q_t is computed but UNUSED - the wrapper recurses per row and recomput
 input. The tap records that unused value (which differs, 1.51e-5) while attnraw records the per-row
 result actually served (exact). So the real remaining pass-2 non-invariant stages are the MLP/MoE path:
 mlpin 5.72e-6, moe_out 1.19e-7.
+
+Message-pooling tap (bank slot 11, q0 row0): m=1 vs m=4 differs by 6.408e-2. The pooling kernel is proven row-invariant (0/2304), so this is INHERITED from prev_hidden / block states in the loop pass, not a local defect - the same inheritance pattern as every other stage, with the root in the m=4 GEMM ulps.
