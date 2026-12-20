@@ -171,10 +171,19 @@ fails if any variable documented here stops being read in `crates/`.
 | `GRIM_FUSED_FFN` | on unless `== "0"` (ROCm Q8_0 gate/up fusion) | on | grim-models |
 | `GRIM_FUSED_QKV` | on unless `== "0"` | on | grim-models |
 | `GRIM_LFM2_F32_HEAD` | `== "1"` forces the f32 head table | off (packed Q8_0 path) | grim-models |
+| `GRIM_MOE_CARD_FLOOR_BYTES` | bytes integer; minimum free bytes kept on a card when the usage-weighted tier plan checks each tier against its device | `536870912` (512 MiB) | grim-models |
 | `GRIM_MOE_CHARON` | on unless `== "0"` (per-expert loop reference when off) | on | grim-models |
+| `GRIM_MOE_HEAT_PROFILE` | path to a `HeatProfile` v1 JSON artifact; consumed only with `GRIM_MOE_TIER_PLAN=1`; missing, invalid or dimension-mismatched profiles keep the slot-count placement | unset | grim-models |
+| `GRIM_MOE_TIER_PLAN` | `== "1"` enables the usage-weighted, size-aware expert tier plan from `GRIM_MOE_HEAT_PROFILE` (ignored under capture placement) | off | grim-models |
 | `GRIM_MXFP4_PARITY_DEBUG` | `set` enables the plain-F32 harness-isolation leg | off | grim-models |
 | `GRIM_RMSNORM_ROPE` | on unless `== "0"` | on | grim-models |
 | `GRIM_ROPE_DEV_BASE` | on unless `== "0"` (device-side RoPE base table) | on | grim-models |
+
+## grim-memory
+
+| Variable | Polarity | Default | Owner(s) |
+|---|---|---|---|
+| `GRIM_MOE_PIN_TOP` | integer F > 0: pin each layer's top F experts on the primary card (raises the tier plan's hard per-layer floor to F); unset, empty, `0` or non-numeric leaves it off | off | grim-memory |
 
 ## grim-nn
 
@@ -199,12 +208,6 @@ fails if any variable documented here stops being read in `crates/`.
 | Variable | Polarity | Default | Owner(s) |
 |---|---|---|---|
 | `GRIM_CUDA_ORDINAL_OVERRIDE` | ordinal integer (probe) | unset (CUDA enumerate) | grim-backend-cuda |
-
-## grim-backend-cpu
-
-| Variable | Polarity | Default | Owner(s) |
-|---|---|---|---|
-| `GRIM_DBG_ATTN` | `set` enables the paged-attention score dump | off | grim-backend-cpu |
 
 ## grim-kvtransport
 

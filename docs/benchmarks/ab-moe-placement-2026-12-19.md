@@ -77,9 +77,11 @@ OUT=/tmp/lane-d-skip ARM_A_NAME=skip ARM_A_ENVS="" \
 - legacy vs skip: **tok/s +0.0%, step p50 +0.0%**; paired p50 ratios
   0.999, 1.000, 1.004, 1.000, 1.000, 0.997. The two arms are indistinguishable
   and the output hashes are identical (the skip is exact).
-- Caveat: `bench` does not print `p2p_counters()` (TODO in `bench.rs`), so this
-  A/B cannot show whether the self-peer block is exercised at all in this
+- Caveat (at the time of this record): `bench` did not print `p2p_counters()`, so
+  this A/B could not show whether the self-peer block is exercised at all in this
   model/placement - it may be vacuous. The C2 gate is the only counter source.
+  Follow-up: `bench` now prints the per-run calls/bytes/syncs delta (lane F),
+  so a rerun can read the block count from the CLI.
 
 ## 2. MTP parity soak, Qwen3.5-27B (25 runs vs /tmp/ref_soak25.jsonl)
 
@@ -159,7 +161,7 @@ Operational definitions used here, since the plan's I-items are only named:
 | item | verdict | number / reason |
 |---|---|---|
 | I1a | **NO-GO** | cross-device blocks: 16 calls + 8 syncs -> 0 calls + 0 syncs per token (100% fewer, >=20% met); step p50: 31.451 vs 31.452 ms, **+0.0%** (<3%, not met). The block reduction does not move decode latency in this placement (or the path is not exercised - no CLI counters, see section 5.3) |
-| I1b | **GO** | ON maxdiff 0.000e0 (bitwise equal across partitions), OFF 1.513e-9; reference logits match |
+| I1b | **GO (same-device partitions); cross-device NOT MEASURED** | ON maxdiff 0.000e0 (bitwise equal across partitions), OFF 1.513e-9; reference logits match. The C4 permutation gate held both banks on GPU 0 (`GRIM_MOE_SECONDARY_GPU=0`), so the PCIe peer leg was not exercised - this GO does not cover a cross-device partition |
 | I2 | **NOT MEASURED** | the tier-plan cumulative gain needs a real `GRIM_MOE_HEAT_PROFILE`; the GPU decode path does not record expert picks (`record_hit_and_maybe_promote` is only called from the host-dispatch `moe()`, not `moe_gpu`), so a bench-produced heat profile is all zeros. For context: the only default-on integrated feature with a switch (exact-skip) measures 0.0% cumulative, and 2-card decode is 31.648 vs the earlier 29.33 tok/s baseline (+7.9%, different tree and prompt, not attributable) |
 | I3 | **NOT MEASURED** | same reason: `GRIM_MOE_PIN_TOP` is honoured by `plan_expert_tiers`, but with no real routing heat the pinned set is arbitrary |
 
@@ -178,9 +180,10 @@ Operational definitions used here, since the plan's I-items are only named:
    box.
 2. 1-card Inkling placement no longer holds the expert bank: 2898395136 bytes
    of 11593580544 spill to pinned host RAM (see section 1).
-3. `bench` still does not print `p2p_counters()` (TODO in `bench.rs`), so
-   cross-device block counts in a real decode run cannot be read from the CLI;
-   the C2 gate's counters are the only measured source.
+3. At the time of this record `bench` did not print `p2p_counters()`, so
+   cross-device block counts in a real decode run could not be read from the
+   CLI; the C2 gate's counters were the only measured source. Fixed in lane F:
+   the decode bench prints the per-run calls/bytes/syncs delta.
 
 ## Artifacts
 

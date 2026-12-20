@@ -7,7 +7,7 @@ the only difference is where the routed experts live.
 ## Provenance
 
 - Repo: worktree `/tmp/lane-A`, branch `lane/A-measurement`. Base: `main`
-  (`30ea32584`) plus `97ab9f57c` ("perf(moe): usage-weighted expert tier planning
+  (`30ea32584`) plus `1ed2d6bac` ("perf(moe): usage-weighted expert tier planning
   and VRAM ledger") cherry-picked, because the `HeatProfile` v1 loader this lane
   must reuse exists only on that commit (it is not on `main` in this checkout).
 - GPUs (checked with `amd-smi` before every run; all runs serialized with
@@ -33,8 +33,9 @@ flock /tmp/grim-gpu.lock env GRIM_MTP=off \
 
 - 2-card = default placement: GPU 1 auto-enrolled, 30% of expert slots on GPU 0,
   the rest on GPU 1.
-- 1-card = `GRIM_MOE_SECONDARY_GPU=off`: every expert on GPU 0 (loadable - 13484
-  MiB free on GPU 0 before upload, no OOM).
+- 1-card = `GRIM_MOE_SECONDARY_GPU=off`: every expert is meant to go on GPU 0
+  (13484 MiB free on GPU 0 before upload, no OOM), but the per-layer quota cap
+  leaves part of the bank in pinned host RAM - see Results.
 - 3 repeats per config. `step_ms_p50/p95` are the per-decode-step percentiles of
   the report; `tok/s` is the report's `decode_tok_s`.
 
@@ -45,42 +46,45 @@ flock /tmp/grim-gpu.lock env GRIM_MTP=off \
 | 2-card | 1 | 29.33 | 33.783 | 35.790 | 133.5 | cfff01d6c750 |
 | 2-card | 2 | 29.32 | 33.802 | 35.789 | 159.4 | cfff01d6c750 |
 | 2-card | 3 | 29.36 | 33.742 | 35.835 | 134.0 | cfff01d6c750 |
-| 1-card | 1 | 42.78 | 23.295 | 23.555 | 87.1 | 17ed5e0dcbae |
-| 1-card | 2 | 42.71 | 23.306 | 23.576 | 87.1 | 17ed5e0dcbae |
-| 1-card | 3 | 42.83 | 23.256 | 23.530 | 86.6 | 17ed5e0dcbae |
+| 1-card | 1-3 | WITHDRAWN | - | - | - | - |
 
-Median of the three repeats:
+Median of the three 2-card repeats:
 
 | config | tok/s | step p50 (ms) | step p95 (ms) |
 |---|---|---|---|
 | 2-card (auto) | 29.33 | 33.78 | 35.79 |
-| 1-card | 42.78 | 23.30 | 23.55 |
 
-1-card is **+45.8% tok/s** over 2-card on this checkpoint. Run-to-run spread is
-under 0.5% within a config, so the delta is far outside noise.
+### The 1-card row is WITHDRAWN
+
+The 1-card runs recorded here (42.78 / 42.71 / 42.83 tok/s, step p50 23.30 ms)
+predate C1's host-expert coverage guard (`db37a5763`). Without that guard the
+grouped MoE kernel early-returns on an expert slot missing from both GPU banks,
+so host-resident experts were silently dropped from the sum: the run was both
+wrong and fast. With the guard in place the same config measures **1.651 tok/s**
+(step p50 604.06 ms), not 42.78, because every routed pick to a host-spilled
+expert is a host round trip (`docs/benchmarks/ab-moe-placement-2026-12-19.md:38-57`).
+The 1-card rows and the "+45.8%" delta must not be cited.
 
 ## Observations
 
-- Two cards are slower than one here: every expert on the secondary card costs a
-  peer transfer per routed pick, and GPU 1 is the smaller gfx1200 part (32 CU).
-  Inkling-2-Mini fits in one 16 GB card, so the 2-card auto-placement is a
-  pessimization for this model - exactly what the usage-weighted plan is meant to
-  avoid.
+- The 1-card comparison is withdrawn (above). Whether Inkling-2-Mini "fits one
+  card" is still unproven: with `GRIM_MOE_SECONDARY_GPU=off` the per-layer quota
+  cap leaves 2.9 GB of experts in pinned host RAM even though GPU 0 has free
+  VRAM (`ab-moe-placement-2026-12-19.md:51-57`). O1 remains a hypothesis until
+  the quota cap is fixed (Lane G) and a guarded 1-card run is repeated.
 - Token hashes are stable within a config but differ between configs
   (`cfff...` vs `17ed...`): placement changes accumulation order across
   kernels/devices. Any parity gate must compare within a placement config (or
   allow a documented numeric tolerance), not across configs.
 - Heat artifact (`--save-heat`): the v1 JSON is produced and reads back through
-  `heat-report`, but on the grouped GPU path the per-expert usage counter is not
-  fed - `TieredExpertPlacement::record_hit_and_maybe_promote` is only called from
-  the host-dispatch `moe()` path, not from `moe_gpu`. A decode bench therefore
-  records `picks=0` (verdict FLAT, all 128 experts never-selected per layer).
-  `TODO(lane-C)`: record picks in `moe_gpu` so this artifact carries real
-  routing. The `p2p_counters()` accessor is also absent from this worktree; its
-  print is a `TODO` in `bench.rs`.
-- The routing-histogram hook (`GRIM_MOE_HISTOGRAM_OUT`, A2 input format) writes
-  the profile's counts whenever a Lane C histogram path is set; with an empty
-  profile the histogram is all zeros.
+  `heat-report`. The per-expert usage counter is still only fed by the
+  host-dispatch `moe()` path, not `moe_gpu`, so a decode bench records
+  `picks=0` and the report now says `NO-DATA` (never `FLAT`: zero picks is
+  absence of evidence, not even usage). The device-side routing record is
+  separate: `GRIM_INKLING2_ROUTE_HIST=1` at load enables C3's per-device
+  histogram, and `bench --save-heat` writes it next to the profile
+  (`<name>.hist.txt`) through `Inkling2Loop::read_route_hist`. The decode bench
+  also prints the `p2p_counters()` calls/bytes/syncs delta for the run.
 
 ## Artifacts
 

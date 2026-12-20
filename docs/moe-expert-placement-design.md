@@ -17,8 +17,8 @@ mechanism verified in a checkout (cited `file:line`) or explicitly marked
 
 ## 1. Problem and measured baseline
 
-Inkling-2-Mini is a model that fits on one 16 GB card, and the two-card split is
-currently a net loss on it.
+Inkling-2-Mini may fit on one 16 GB card, but that is not yet demonstrated, and
+the two-card split carries a measured peer-copy cost on it.
 
 Decode baseline, same checkpoint, prompt and build; 64 greedy tokens; 3 repeats
 per config (`docs/benchmarks/baseline-moe-placement-2026-12-19.md:22-39,52-57`):
@@ -26,13 +26,18 @@ per config (`docs/benchmarks/baseline-moe-placement-2026-12-19.md:22-39,52-57`):
 | config | decode tok/s | step p50 (ms) | step p95 (ms) |
 |---|---|---|---|
 | 2-card (auto split) | 29.33 | 33.78 | 35.79 |
-| 1-card (`GRIM_MOE_SECONDARY_GPU=off`) | 42.78 | 23.30 | 23.55 |
+| 1-card (`GRIM_MOE_SECONDARY_GPU=off`) | WITHDRAWN | - | - |
 
-1-card is +45.8% tok/s over 2-card, and the run-to-run spread is under 0.5%
-within a config (`baseline-moe-placement-2026-12-19.md:59-60`). The 1-card run
-loads: 13,484 MiB free on GPU 0 before the expert upload, no OOM
-(`baseline-moe-placement-2026-12-19.md:36-37`). The 2-card config is the
-default auto-split: GPU 1 enrolled, 30% of expert slots on GPU 0
+The 1-card row is withdrawn: those runs predate C1's host-expert coverage guard,
+so the grouped kernel silently dropped host-resident experts and the decode was
+both wrong and fast. The guarded run of the same config measures 1.651 tok/s
+(step p50 604.06 ms), not 42.78, and the "+45.8%" delta must not be cited
+(`baseline-moe-placement-2026-12-19.md:44-68`,
+`docs/benchmarks/ab-moe-placement-2026-12-19.md:38-57`). The 1-card run loads
+(13,484 MiB free on GPU 0 before the expert upload, no OOM) but the per-layer
+quota cap still spills ~2.9 GB to pinned host RAM, so "the model fits one card"
+survives only as a hypothesis until that cap is fixed (Lane G). The 2-card
+config is the default auto-split: GPU 1 enrolled, 30% of expert slots on GPU 0
 (`baseline-moe-placement-2026-12-19.md:34-35`, matching
 `crates/grim-models/transformer/src/inkling2_loop.rs:2695-2705`).
 
@@ -115,8 +120,8 @@ must compare within a placement config or allow a documented tolerance
 - The only promotion path rewrites the tier table and the quota cache
   (`moe_budget.rs:3022-3055`); it is called only from the host-dispatch
   `moe()` (`inkling2_loop.rs:3816-3821`), never from `moe_gpu`
-  (`inkling2_loop.rs:5581`). This is also the `TODO(lane-C)` in
-  `baseline-moe-placement-2026-12-19.md:73-80`.
+  (`inkling2_loop.rs:5581`). This is also why a bench-produced heat profile has
+  no picks (`baseline-moe-placement-2026-12-19.md:79-89`).
 
 ## 3. Competitor mechanisms (verified this session)
 
@@ -241,7 +246,7 @@ worktree.
 
 | Lane | Commit | Subject | Gate recorded |
 |---|---|---|---|
-| A | `32f1008d` | heat-report, heat-coverage, `bench --save-heat` artifacts | Unit tests for SKEWED/MODERATE/FLAT verdicts and the coverage estimator; A4 produced the measured decode baseline in `docs/benchmarks/baseline-moe-placement-2026-12-19.md` (29.33 vs 42.78 tok/s). |
+| A | `32f1008d` | heat-report, heat-coverage, `bench --save-heat` artifacts | Unit tests for SKEWED/MODERATE/FLAT verdicts and the coverage estimator; A4 produced the 2-card decode baseline in `docs/benchmarks/baseline-moe-placement-2026-12-19.md` (29.33 tok/s; its 1-card arm is withdrawn, see section 1). |
 | B | `315b90b16` | B1 explicit per-tier ladder budgets | `tier_plan_ladder_fills_peer_then_pinned_then_nvme` (red without the fix); no-budget fill byte-for-byte unchanged. |
 | B | `c27cf47d7` | B2 `apply_plan` fails closed | `apply_plan_refuses_mismatched_plan_and_keeps_tiers` (red without the check). |
 | B | `ee62c6eb2` | B3 whole-layer assignment option | `atomic_layer_plan_assigns_whole_layers` - reaches 29 served picks where the incremental fill reaches 28 on a synthetic profile. |
@@ -298,10 +303,13 @@ must fit 16 GB per card and cannot assume a single big card.
 
 ### Open items
 
-- O1. The 2-card auto-split is a pessimization when the model fits one card;
-  there is no fit-aware default (`baseline-moe-placement-2026-12-19.md:62-68`).
+- O1. The 2-card auto-split may be a pessimization when the model fits one card;
+  there is no fit-aware default
+  (`baseline-moe-placement-2026-12-19.md:62-68`). "Fits one card" is unproven
+  until the per-layer quota cap is fixed (Lane G): the 1-card arm spills to
+  host RAM today.
 - O2. Heat is not recorded on the grouped path into the tier ledger
-  (`baseline-moe-placement-2026-12-19.md:73-80`); C3's histogram exists but is
+  (`baseline-moe-placement-2026-12-19.md:79-89`); C3's histogram exists but is
   not wired to the plan.
 - O3. No runtime mover; any host tier is eager-only because capture refuses
   host-resident experts (`inkling2_loop.rs:7282-7297`).
@@ -315,10 +323,13 @@ must fit 16 GB per card and cannot assume a single big card.
 
 - **I1a - fit-aware default and a real measurement gate (plan).** When the
   expert set fits one card, do not auto-enroll GPU 1 (or refuse the split), and
-  expose `P2pCounters` in the bench report so calls/token is a reported number.
-  Gate: Inkling-2-Mini 2-card must beat 1-card (42.78 tok/s,
-  `baseline-moe-placement-2026-12-19.md:56`); otherwise 2-card stays off for
-  this model.
+  expose `P2pCounters` in the bench report so calls/token is a reported number
+  (`bench` now prints the calls/bytes/syncs delta). Gate: there is no valid
+  1-card comparator yet - the recorded 1-card number is withdrawn (section 1)
+  and the guarded run measures 1.651 tok/s with host spill until the quota cap
+  is fixed (Lane G). Restated gate: after that fix, re-run the guarded 1-card
+  arm; if 2-card does not beat it, 2-card stays off for this model. Until then,
+  2-card must not regress against its own 29.33 tok/s baseline.
 - **I1b - profile-as-policy plan (plan).** Feed C3's histogram into the
   `HeatProfile` v1 artifacts (A2/A3), apply B4's margins and `GRIM_MOE_PIN_TOP`,
   and report served share against the slot plan. Gate: served share on the
