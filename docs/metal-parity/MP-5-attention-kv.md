@@ -21,3 +21,4 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - `qkv_attention_paged_quant` extended to Int4 (signed packed nibbles) with a parity test.
 - `qkv_attention_paged_quant` extended to Fp4E2M1 with a parity test. MxFp4 decode added to the kernel but not yet enabled (parity mismatch under investigation); MxFp8, NvFp4 and NutFp4 remain.
 - `qkv_attention_paged_quant` extended to MxFp8 with an isolated decode parity test.
+- `qkv_attention_paged_quant` extended to NvFp4 with an isolated decode parity test. NutFp4 remains.

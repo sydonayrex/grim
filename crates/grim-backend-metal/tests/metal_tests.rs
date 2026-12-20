@@ -1560,3 +1560,41 @@ fn test_metal_paged_mxfp8_decode_single() {
     let got = out.to_cpu_vec_f32().unwrap()[0];
     assert!((got - want).abs() < 1e-5, "got {got} want {want}");
 }
+
+#[test]
+fn test_metal_paged_nvfp4_decode_single() {
+    use grim_tensor::{AttentionOps, PagedKvQuantFormat};
+    let dev = MetalDevice::new(0).unwrap();
+    // One slot, one head, head_dim = 1: out[0] is exactly dequant(v[0]).
+    let v_bytes: [u8; 9] = [0x40, 0x0A, 0x30, 0x55, 0x1B, 0x70, 0x02, 0x62, 0x47];
+    let k_bytes: [u8; 9] = [0x38, 0x03, 0x51, 0x2A, 0x60, 0x0C, 0x44, 0x11, 0x77];
+    let table: Vec<u8> = 0u32.to_le_bytes().to_vec();
+    let u8_dtype = DType { arith: ArithType::U8, storage: Storage::Native };
+    let q = dev.from_cpu(&[1.0], &Shape::new(vec![1, 1, 1]), DType::F32).unwrap();
+    let bt = dev.from_cpu_bytes(&table, &Shape::new(vec![1]), u8_dtype.clone()).unwrap();
+    let kp = dev.from_cpu_bytes(&k_bytes, &Shape::new(vec![9]), u8_dtype.clone()).unwrap();
+    let vp = dev.from_cpu_bytes(&v_bytes, &Shape::new(vec![9]), u8_dtype).unwrap();
+
+    let (out, handle) = dev
+        .qkv_attention_paged_quant(
+            q.as_ref(), bt.as_ref(), kp.as_ref(), vp.as_ref(), 1, 1, 1, 1, 0,
+            &Shape::new(vec![1, 1, 1]), PagedKvQuantFormat::NvFp4, 1.0, 1.0,
+        )
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let e4m3 = |c: u8| -> f32 {
+        let sign = if c & 0x80 != 0 { -1.0f32 } else { 1.0 };
+        let exp = ((c >> 3) & 0x0F) as i32;
+        let mant = (c & 0x07) as f32;
+        if exp == 0 { sign * mant * 2.0f32.powi(-9) } else { sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7) }
+    };
+    let e2m1 = |n: i32| -> f32 {
+        let mag = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(n & 7) as usize];
+        if n & 8 != 0 { -mag } else { mag }
+    };
+    let nib = (v_bytes[1] & 0x0F) as i32;
+    let want = e2m1(nib) * e4m3(v_bytes[0]);
+    let got = out.to_cpu_vec_f32().unwrap()[0];
+    assert!((got - want).abs() < 1e-5, "got {got} want {want}");
+}

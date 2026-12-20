@@ -2682,6 +2682,14 @@ kernel void grim_qkv_attention_paged_dequant(
                 int e = k_entry + d;
                 device const uchar* g = (device const uchar*)k_pages_int8 + (e / 32) * 33;
                 k_dec = metal_fp8_e4m3_to_float(g[1 + (e % 32)]);
+            } else if (quant_format == 7) {
+                // NVFP4: 9-byte sub-blocks of 16 values (8 code bytes + E4M3 scale).
+                int e = k_entry + d;
+                device const uchar* blk = (device const uchar*)k_pages_int8 + (e >> 4) * 9;
+                int in_sub = e & 15;
+                uchar cb = blk[1 + (in_sub >> 1)];
+                int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+                k_dec = metal_mxfp4_to_float(nib, 127) * metal_fp8_e4m3_to_float(blk[0]);
             } else {
                 char c = k_pages_int8[k_entry + d];
                 uchar cu = uchar(c);
@@ -2752,6 +2760,13 @@ kernel void grim_qkv_attention_paged_dequant(
                 int e = v_entry + d;
                 device const uchar* g = (device const uchar*)v_pages_int8 + (e / 32) * 33;
                 v_dec = metal_fp8_e4m3_to_float(g[1 + (e % 32)]);
+            } else if (quant_format == 7) {
+                int e = v_entry + d;
+                device const uchar* blk = (device const uchar*)v_pages_int8 + (e >> 4) * 9;
+                int in_sub = e & 15;
+                uchar cb = blk[1 + (in_sub >> 1)];
+                int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+                v_dec = metal_mxfp4_to_float(nib, 127) * metal_fp8_e4m3_to_float(blk[0]);
             } else {
                 char c = v_pages_int8[v_entry + d];
                 uchar cu = uchar(c);
