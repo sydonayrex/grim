@@ -3487,3 +3487,56 @@ fn test_metal_fused_quant_gemm_q6_k() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_quant_gemm_q5_k() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 256usize);
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+    let b_data: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32) * 0.2 - 1.0).collect();
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev.from_cpu(&b_data, &Shape::new(vec![n, k]), DType::F32).unwrap();
+    let (out, h) = dev.fused_quant_gemm_q5_k(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n])).unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for col in 0..n {
+            let base = col * k;
+            let mut acc = 0.0f32;
+            for sb in 0..k / 256 {
+                let sbase = base + sb * 256;
+                let mut mn = [0.0f32; 8];
+                let mut mx = [0.0f32; 8];
+                for si in 0..8 {
+                    let vals = &b_data[sbase + si * 32..sbase + si * 32 + 32];
+                    mn[si] = vals.iter().cloned().fold(f32::INFINITY, f32::min);
+                    mx[si] = vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                }
+                let di: Vec<f32> = (0..8).map(|si| (mx[si] - mn[si]) / 31.0).collect();
+                let mi: Vec<f32> = (0..8).map(|si| -mn[si]).collect();
+                let max_d = di.iter().cloned().fold(0.0f32, f32::max);
+                let max_m = mi.iter().cloned().fold(0.0f32, f32::max);
+                let d = max_d / 63.0;
+                let dmin = max_m / 63.0;
+                for si in 0..8 {
+                    let sc = if d > 0.0 { ((di[si] / d).round() as i32).clamp(0, 63) } else { 0 };
+                    let ms = if dmin > 0.0 { ((mi[si] / dmin).round() as i32).clamp(0, 63) } else { 0 };
+                    let de = d * sc as f32;
+                    let me = dmin * ms as f32;
+                    for j in 0..32 {
+                        let v = b_data[sbase + si * 32 + j];
+                        let q = if de > 0.0 { ((v + me) / de).round() as i32 } else { 0 };
+                        let q = q.clamp(0, 31);
+                        acc += a_data[i * k + sb * 256 + si * 32 + j] * (de * q as f32 - me);
+                    }
+                }
+            }
+            want[i * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
+    }
+}

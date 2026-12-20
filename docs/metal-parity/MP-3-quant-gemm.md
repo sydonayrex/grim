@@ -96,3 +96,4 @@ composition.
 - `fused_quant_gemm_iq4nl` implemented (per-block nearest-codebook rounding with an amax/127 scale) with a CPU-reference parity test.
 - `fused_quant_gemm_nutcracker` implemented (per-16 exponent from amax, nearest E2M1 magnitude, zero mapped to the smallest non-zero code) with a CPU-reference parity test.
 - `fused_quant_gemm_q6_k` implemented (per-super-block d, 6-bit per-16 scales, 6-bit codes) with a CPU-reference parity test.
+- `fused_quant_gemm_q5_k` implemented (shared d/dmin, 6-bit per-32 scale/min, 5-bit codes) with a CPU-reference parity test.
