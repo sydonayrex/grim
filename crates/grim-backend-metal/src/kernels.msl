@@ -5605,3 +5605,27 @@ kernel void grim_fused_dequant_backward_gemm_iq2xxs(
     }
     dx[row * k + kk] = acc;
 }
+
+// dX[M,K] = dY[M,N] @ dequant(B[N,K])^T for IQ2_XS B.
+kernel void grim_fused_dequant_backward_gemm_iq2xs(
+    device const float* dy [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    device const ulong* grid [[buffer(6)]],
+    device const uchar* signs_tab [[buffer(7)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int kk = int(tid.x);
+    if (row >= m || kk >= k) return;
+    int blocks_per_col = (k + 255) / 256;
+    float acc = 0.0f;
+    for (int col = 0; col < n; ++col) {
+        device const uchar* blk = b_packed + (col * blocks_per_col + kk / 256) * 74;
+        acc += dy[row * n + col] * iq2xs_decode(blk, kk % 256, grid, signs_tab);
+    }
+    dx[row * k + kk] = acc;
+}
