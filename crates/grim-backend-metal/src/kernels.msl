@@ -6539,3 +6539,21 @@ kernel void grim_rwkv_time_mix_seq(
         bb = den;
     }
 }
+
+// RWKV channel-mix (simplified model): out = sigmoid(r) * relu(k)^2 * v.
+kernel void grim_rwkv_channel_mix(
+    device const float* x [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* r [[buffer(2)]],
+    device const float* v [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant int& total [[buffer(5)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (int(id) >= total) return;
+    float xv = x[id];
+    (void)xv;
+    float sig = 1.0f / (1.0f + exp(-r[id]));
+    float relu = max(0.0f, k[id]);
+    out[id] = sig * relu * relu * v[id];
+}

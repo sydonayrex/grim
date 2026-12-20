@@ -178,6 +178,42 @@ impl RecurrentOps for MetalDevice {
         dim: usize,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let kb = k.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let rb = r.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let vb = v.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(xb), Some(kb), Some(rb), Some(vb)) = (xb, kb, rb, vb) {
+                    let total = out_shape.elem_count();
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("rwkv_channel_mix: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.rwkv_channel_mix);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(kb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(rb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(vb), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 4);
+                    }
+                    let total_val = total as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&total_val), 4, 5);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((total as u64) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
         let x_vec = x.to_cpu_vec_f32()?;
         let k_vec = k.to_cpu_vec_f32()?;
         let r_vec = r.to_cpu_vec_f32()?;

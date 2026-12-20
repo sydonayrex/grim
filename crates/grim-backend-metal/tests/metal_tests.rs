@@ -3108,3 +3108,32 @@ fn test_metal_rwkv_time_mix_device() {
         assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_rwkv_channel_mix_device() {
+    use grim_tensor::RecurrentOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (batch, dim) = (1usize, 4usize);
+    let x_data = [0.5f32, -1.0, 0.0, 2.0];
+    let k_data = [1.0f32, -2.0, 0.5, -0.5];
+    let r_data = [0.0f32, 1.0, -1.0, 2.0];
+    let v_data = [2.0f32, 0.5, -1.5, 1.0];
+    let one = |v: &[f32]| dev.from_cpu(v, &Shape::new(vec![v.len()]), DType::F32).unwrap();
+    let x = one(&x_data);
+    let k = one(&k_data);
+    let r = one(&r_data);
+    let v = one(&v_data);
+
+    let (out, h) = dev
+        .rwkv_channel_mix(x.as_ref(), k.as_ref(), r.as_ref(), v.as_ref(), batch, dim, &Shape::new(vec![dim]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let got = out.to_cpu_vec_f32().unwrap();
+    for i in 0..dim {
+        let sig = 1.0f32 / (1.0f32 + (-r_data[i]).exp());
+        let relu = k_data[i].max(0.0f32);
+        let want = sig * relu * relu * v_data[i];
+        assert!((got[i] - want).abs() < 1e-6, "out[{i}]: got {} want {want}", got[i]);
+    }
+}

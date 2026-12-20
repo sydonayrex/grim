@@ -367,6 +367,7 @@ struct MetalPipelines {
     rwkv_time_mix_seq: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// RWKV-4 channel-mix with token-shift + gating (one token step).
     rwkv_channel_mix_full: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    rwkv_channel_mix: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -655,6 +656,7 @@ impl MetalContext {
                 rwkv_wkv_recurrence: get_pipeline("grim_rwkv_wkv_recurrence")?,
                 rwkv_time_mix_seq: get_pipeline("grim_rwkv_time_mix_seq")?,
                 rwkv_channel_mix_full: get_pipeline("grim_rwkv_channel_mix_full")?,
+                rwkv_channel_mix: get_pipeline("grim_rwkv_channel_mix")?,
             });
 
             Ok(MetalContext {

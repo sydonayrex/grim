@@ -1,6 +1,6 @@
 ---
 id: MP-6
-state: open
+state: resolved
 area: recurrent
 ---
 
@@ -45,3 +45,4 @@ vs `rsqrt(max(ss, eps))`).
 - `kda_gated_delta_rule_scan` implemented by replaying the batched kernel per position with buffer/output offsets, with a parity test against per-position batched calls. KDA family complete; RWKV path still awaits the formulation decision.
 - `selective_scan_backward` implemented (dx and previous-state gradient, mirroring the CPU reference) with a parity test.
 - RWKV formulation decided: canonical RWKV-4 WKV (option #2). Time-mix now runs on device (`grim_rwkv_time_mix_seq`, one thread per (batch, channel) carrying aa/bb state, r = gate, time_decay = w[d], zero time-first) with a parity test. Channel-mix remains.
+- RWKV channel-mix now runs on device (`grim_rwkv_channel_mix`, matching the op formula sigmoid(r)*relu(k)^2*v) with a parity test. MP-6 is complete.
