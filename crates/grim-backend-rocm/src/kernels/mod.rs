@@ -51,6 +51,8 @@ pub mod ice_raven;
 pub mod grey_rook;
 pub mod iq_dequant;
 pub mod iq_gemm;
+/// Inkling2Loop device-side router top-k histogram (C3 routing record).
+pub mod inkling2_route_hist;
 pub mod jit_cache;
 pub mod kv_dequant_attention;
 pub mod kv_lloyd_attention;

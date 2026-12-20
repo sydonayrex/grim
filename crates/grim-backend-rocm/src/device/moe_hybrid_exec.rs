@@ -498,6 +498,46 @@ pub fn calibrated_pcie_share_enabled() -> bool {
     std::env::var("GRIM_PCIE_BW_SHARE").ok().as_deref() == Some("1")
 }
 
+impl crate::device::roc_device::RocmDevice {
+    /// Accumulate a router top-k histogram on the device:
+    /// `hist[base + ids[j]] += 1` for every routed slot `j < n_ids`.
+    ///
+    /// `ids` is the `[rows, k_top]` U32 router output (flattened), `hist` a
+    /// `[num_layers * num_experts]` U32 buffer and `base = layer_idx *
+    /// num_experts`. Capture-safe: a plain atomic kernel on the active stream,
+    /// no sync and no host readback (the host reads `hist` once, at the end).
+    pub fn inkling2_route_hist(
+        &self,
+        ids: &dyn grim_tensor::BackendStorage,
+        hist: &dyn grim_tensor::BackendStorage,
+        n_ids: usize,
+        base: usize,
+    ) -> Result<()> {
+        let ids_s = crate::as_rocm(ids)?;
+        let hist_s = crate::as_rocm(hist)?;
+        let mut iptr = ids_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("route_hist: ids has no device ptr".into()))?;
+        let mut hptr = hist_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("route_hist: hist has no device ptr".into()))?;
+        let mut n = n_ids as i32;
+        let mut b = base as i32;
+        self.launch_compute_kernel(
+            "grim_inkling2_route_hist",
+            crate::HipDim3::new(n_ids.div_ceil(32) as u32, 1, 1),
+            crate::HipDim3::new(32, 1, 1),
+            &mut [
+                crate::device::util::arg(&mut iptr),
+                crate::device::util::arg(&mut hptr),
+                crate::device::util::arg(&mut n),
+                crate::device::util::arg(&mut b),
+            ],
+        )?;
+        Ok(())
+    }
+}
+
 /// Calibrated PCIe-vs-CPU miss share rule:
 /// `k(R) = clamp(0.8 + 0.03 * (R - 10), 0.8, 1.85)`
 /// `share = clamp(L / (L + k(R) * R), 0.10, 0.95)`

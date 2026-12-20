@@ -1497,6 +1497,10 @@ pub struct Inkling2Loop {
     /// Intermediate hidden states `(base_pos, seq, [n_targets][seq * H])` at `target_layer_ids`
     /// (`[5, 23, 41, 48]`) captured during forward for `MtpDepthProvider`.
     last_mtp_hiddens: std::sync::Mutex<(usize, usize, Vec<Vec<f32>>)>,
+    /// `GRIM_INKLING2_ROUTE_HIST=1`: per-device `[num_layers * num_experts]` U32
+    /// router top-k histograms, accumulated on the device and read back once via
+    /// [`Inkling2Loop::read_route_hist`]. Empty when disabled.
+    route_hist_dev: Vec<(usize, Box<dyn grim_tensor::BackendStorage>)>,
 }
 
 /// Quantized K8V4 KV entry for a single token's KV heads (used on the 8 full-attention
@@ -1634,6 +1638,14 @@ pub fn p2p_counters() -> P2pCounters {
         bytes: P2P_BYTES.load(std::sync::atomic::Ordering::Relaxed),
         syncs: P2P_SYNCS.load(std::sync::atomic::Ordering::Relaxed),
     }
+}
+
+/// `GRIM_INKLING2_ROUTE_HIST=1` enables the device-side routing record (C3).
+pub fn route_hist_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_INKLING2_ROUTE_HIST").as_deref(),
+        Ok("1" | "true" | "on")
+    )
 }
 
 /// Count one stream synchronization that orders a peer block.
@@ -3644,6 +3656,30 @@ impl Inkling2Loop {
             None
         };
 
+        // C3 routing record: one U32 histogram per participating device so the
+        // atomic increments never cross a PCIe link; the host sums the buffers
+        // on the single readback.
+        let route_hist_dev: Vec<(usize, Box<dyn grim_tensor::BackendStorage>)> =
+            if route_hist_enabled() && is_rocm {
+                use grim_tensor::CoreTensorOps;
+                let mut v = Vec::new();
+                for ord in 0..2usize {
+                    if ord > 0 && grim_backend_rocm::vram_info_detailed(ord).2 == 0 {
+                        continue;
+                    }
+                    let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+                    v.push((
+                        ord,
+                        rocm.zeros(
+                            &Shape::new(vec![cfg.num_hidden_layers * cfg.n_routed_experts]),
+                            grim_tensor::DType::U32,
+                        )?,
+                    ));
+                }
+                v
+            } else {
+                Vec::new()
+            };
         Ok(Self {
             cfg,
             device,
@@ -3685,10 +3721,36 @@ impl Inkling2Loop {
             w13_interleaved_default,
             mtp_head,
             last_mtp_hiddens: std::sync::Mutex::new((0, 0, Vec::new())),
+            route_hist_dev,
             router_bias,
             router_bias_dev,
             router_bias_dev1,
         })
+    }
+
+    /// Read the accumulated router top-k histogram ONCE: `[num_layers][num_experts]`
+    /// counts, summed across the per-device buffers. `None` unless
+    /// `GRIM_INKLING2_ROUTE_HIST=1` was set at load.
+    ///
+    /// This is the only host readback of the routing record: one D2H per
+    /// participating device, never per layer.
+    pub fn read_route_hist(&self) -> Option<Vec<Vec<u64>>> {
+        if self.route_hist_dev.is_empty() {
+            return None;
+        }
+        let layers = self.cfg.num_hidden_layers;
+        let n_exp = self.cfg.n_routed_experts.max(1);
+        let mut acc = vec![0u64; layers * n_exp];
+        for (ord, buf) in &self.route_hist_dev {
+            let rocm = grim_backend_rocm::RocmDevice::shared(*ord);
+            rocm.synchronize();
+            let st = buf.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()?;
+            let raw = st.copy_to_host().ok()?;
+            for (i, c) in raw.chunks_exact(4).enumerate().take(acc.len()) {
+                acc[i] += u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64;
+            }
+        }
+        Some(acc.chunks(n_exp).map(|r| r.to_vec()).collect())
     }
 
     #[inline]
@@ -5603,6 +5665,16 @@ impl Inkling2Loop {
             k_top,
             self.cfg.route_scale,
         )?;
+        // C3 routing record: device-side histogram of the router top-k (one
+        // atomic per routed slot). No D2H here - legal under capture; the host
+        // reads it back once, at the end (`read_route_hist`).
+        if let Some((_, hist)) = self
+            .route_hist_dev
+            .iter()
+            .find(|(ord, _)| *ord == rocm0.ordinal())
+        {
+            rocm0.inkling2_route_hist(ids_dev.as_ref(), hist.as_ref(), seq * k_top, layer_idx * n_exp)?;
+        }
         // Coverage guard (C1): the grouped kernels early-return on a negative
         // expert_map slot, so an expert living in neither bank (host tier)
         // would be silently dropped from the sum. The routed ids live on the
@@ -11152,6 +11224,103 @@ mod tests {
         let d = rel(&flat, &lb1);
         eprintln!("[c2-gate] replay-vs-eager rel={d:.3e}");
         assert!(d < 5e-2, "captured replay diverged from eager: {d:.3e}");
+    }
+
+    /// C3: the routing record is accumulated on the device (one atomic per
+    /// routed slot, no per-layer D2H) and read back once at the end. Also
+    /// proves the record is legal under capture: the capture step records
+    /// without counting, the replay executes and counts.
+    #[test]
+    fn gpu_route_hist_records_on_device() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+        unsafe { std::env::set_var("GRIM_INKLING2_ROUTE_HIST", "1") };
+        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+        unsafe { std::env::set_var("GRIM_INKLING2_PLACEMENT_ORD", "1") };
+        unsafe { std::env::set_var("GRIM_INKLING2_SCRATCH_MB", "256") };
+        let cfg = small_cfg();
+        let provider = build_provider(&cfg);
+        let ws = WeightSource::root(&provider, Device::Rocm(0));
+        let model = Inkling2Loop::load(Device::Rocm(0), &ws, cfg.clone()).expect("gpu load");
+        assert!(!model.route_hist_dev.is_empty(), "histogram buffer missing");
+        let ids: Vec<f32> = (3u32..9).map(|t| t as f32).collect();
+        let input = grim_backend_cpu::cpu_tensor(ids.clone(), Shape::new(vec![6]));
+        let pos = grim_backend_cpu::cpu_tensor(
+            (0u32..6).map(|p| p as f32).collect::<Vec<_>>(),
+            Shape::new(vec![6]),
+        );
+        let d2h = || grim_backend_rocm::memory::storage::blocking_d2h_count();
+        let forward = |m: &Inkling2Loop| {
+            let mut sess = m.new_session();
+            m.forward(sess.as_mut(), &input, &pos, &[]).unwrap();
+        };
+        // Warm the JIT, then measure one forward: the record must add no D2H.
+        forward(&model);
+        let d0 = d2h();
+        forward(&model);
+        let d_hist_fwd = d2h() - d0;
+        let h1 = model.read_route_hist().expect("hist enabled");
+        let slots = model.total_slots();
+        let one_tok = 6 * cfg.num_experts_per_tok;
+        let total: u64 = h1.iter().flatten().sum();
+        // Two warm+measured forwards on every slot of the walk.
+        assert_eq!(total, (2 * slots * one_tok) as u64, "routed-slot count mismatch");
+        assert_eq!(h1[0].iter().sum::<u64>(), (2 * one_tok) as u64, "layer 0 applied once per forward");
+        assert_eq!(
+            h1[cfg.loop_layer_index_start].iter().sum::<u64>(),
+            (2 * cfg.loop_num_passes * one_tok) as u64,
+            "loop layer must be recorded once per pass"
+        );
+        // Single readback: one D2H per device buffer.
+        let d1 = d2h();
+        let _ = model.read_route_hist().unwrap();
+        assert_eq!(d2h() - d1, model.route_hist_dev.len() as u64, "readback is not one D2H per device");
+        // Same forward without the record issues the same D2H count.
+        unsafe { std::env::set_var("GRIM_INKLING2_ROUTE_HIST", "0") };
+        let ws2 = WeightSource::root(&provider, Device::Rocm(0));
+        let model2 = Inkling2Loop::load(Device::Rocm(0), &ws2, cfg.clone()).expect("gpu load 2");
+        assert!(model2.read_route_hist().is_none(), "record enabled without the env");
+        forward(&model2);
+        let d2 = d2h();
+        forward(&model2);
+        assert_eq!(d2h() - d2, d_hist_fwd, "routing record changed host transfers");
+        unsafe { std::env::set_var("GRIM_INKLING2_ROUTE_HIST", "1") };
+
+        // Capture arm: recorded, not executed, then executed on replay.
+        use crate::decode_graph::DecodeGraphModel;
+        let mut cfg_cap = cfg.clone();
+        cfg_cap.log_scaling_n_floor = 512;
+        let provider_cap = build_provider(&cfg_cap);
+        let ws_cap = WeightSource::root(&provider_cap, Device::Rocm(0));
+        let model_cap =
+            Inkling2Loop::load(Device::Rocm(0), &ws_cap, cfg_cap.clone()).expect("capture load");
+        let kv_cap = 128usize;
+        let mut a = model_cap.new_session();
+        model_cap
+            .forward(a.as_mut(), &input, &pos, &[])
+            .unwrap();
+        model_cap.inkling2_attach_graph(a.as_mut(), kv_cap).expect("attach");
+        let mut g = model_cap.get_or_create_decode_graph(kv_cap, 1).expect("graph");
+        let tok = 5u32;
+        g.buffers.current_pos = 6;
+        model_cap.inkling2_forward_capture_step(&mut g, tok, true).expect("warmup");
+        let sum = |m: &Inkling2Loop| -> u64 {
+            m.read_route_hist().unwrap().iter().flatten().sum()
+        };
+        let hb = sum(&model_cap);
+        g.begin_capture().expect("begin");
+        model_cap.inkling2_forward_capture_step(&mut g, tok, false).expect("capture");
+        g.end_capture().expect("end");
+        assert!(g.is_captured, "capture failed");
+        let hc = sum(&model_cap);
+        assert_eq!(hc, hb, "capture step executed the histogram instead of recording it");
+        model_cap.inkling2_write_replay_scalars(&mut g).expect("scalars");
+        model_cap.forward_replay(&mut g, tok).expect("replay");
+        let hd = sum(&model_cap);
+        assert_eq!(hd - hc, (slots * cfg.num_experts_per_tok) as u64, "replay did not execute the recorded histogram");
     }
 
     /// Weight-diff probe vs the HF reference dump (env-gated): loads the real
