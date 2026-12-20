@@ -11,13 +11,7 @@ use grim_tensor::{AutogradOps, BackendStorage, CoreTensorOps, Shape};
 use grim_backend_cpu::CpuDevice;
 
 #[cfg(target_vendor = "apple")]
-use objc2::rc::Retained;
-#[cfg(target_vendor = "apple")]
-use objc2::runtime::ProtocolObject;
-#[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
+use objc2_metal::{MTLCommandBuffer};
 
 use crate::*;
 
@@ -78,21 +72,23 @@ impl AutogradOps for MetalDevice {
                     Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                 })?;
                 encoder.setComputePipelineState(&inner.pipelines.silu_mul_backward);
-                encoder.setBuffer_offset_atIndex(Some(e_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(g_buf), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(dw_buf), 0, 2);
-                encoder.setBuffer_offset_atIndex(Some(df_buf), 0, 3);
-                encoder.setBuffer_offset_atIndex(Some(de_buf), 0, 4);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(e_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(g_buf), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(dw_buf), 0, 2);
+                    encoder.setBuffer_offset_atIndex(Some(df_buf), 0, 3);
+                    encoder.setBuffer_offset_atIndex(Some(de_buf), 0, 4);
+                }
                 let total = out_shape.elem_count() as i32;
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &total as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&total),
                         4,
                         5,
                     );
                 }
-                let threads = MTLSize::new(256, 1, 1);
-                let groups = MTLSize::new(((total as usize + 255) / 256) as u64, 1, 1);
+                let threads = mtl_size(256, 1, 1);
+                let groups = mtl_size(((total as usize + 255) / 256) as u64, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                 encoder.endEncoding();
                 return Ok((
@@ -194,39 +190,41 @@ impl AutogradOps for MetalDevice {
                     Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                 })?;
                 encoder.setComputePipelineState(&inner.pipelines.rmsnorm_backward);
-                encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(w_buf), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(g_buf), 0, 2);
-                encoder.setBuffer_offset_atIndex(Some(dx_buf), 0, 3);
-                encoder.setBuffer_offset_atIndex(Some(dw_buf), 0, 4);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(w_buf), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(g_buf), 0, 2);
+                    encoder.setBuffer_offset_atIndex(Some(dx_buf), 0, 3);
+                    encoder.setBuffer_offset_atIndex(Some(dw_buf), 0, 4);
+                }
                 let row_len_val = row_len as i32;
                 let eps_val = eps;
                 let total_val = total as i32;
                 let num_rows_val = num_rows as i32;
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &row_len_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&row_len_val),
                         4,
                         5,
                     );
                     encoder.setBytes_length_atIndex(
-                        &eps_val as *const f32 as *const std::ffi::c_void,
+                        mtl_bytes(&eps_val),
                         4,
                         6,
                     );
                     encoder.setBytes_length_atIndex(
-                        &total_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&total_val),
                         4,
                         7,
                     );
                     encoder.setBytes_length_atIndex(
-                        &num_rows_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_rows_val),
                         4,
                         8,
                     );
                 }
-                let threads = MTLSize::new(32, 1, 1);
-                let groups = MTLSize::new((num_rows.max(1) + 31) as u64, 1, 1);
+                let threads = mtl_size(32, 1, 1);
+                let groups = mtl_size((num_rows.max(1) + 31) as u64, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                 encoder.endEncoding();
                 return Ok((
@@ -329,26 +327,28 @@ impl AutogradOps for MetalDevice {
                     Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                 })?;
                 encoder.setComputePipelineState(&inner.pipelines.rope_backward);
-                encoder.setBuffer_offset_atIndex(Some(g_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(c_buf), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(s_buf), 0, 2);
-                encoder.setBuffer_offset_atIndex(Some(dx_buf), 0, 3);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(g_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(c_buf), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(s_buf), 0, 2);
+                    encoder.setBuffer_offset_atIndex(Some(dx_buf), 0, 3);
+                }
                 let half_dim_val = half_dim as i32;
                 let total_tokens_val = total_tokens as i32;
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &half_dim_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&half_dim_val),
                         4,
                         4,
                     );
                     encoder.setBytes_length_atIndex(
-                        &total_tokens_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&total_tokens_val),
                         4,
                         5,
                     );
                 }
-                let threads = MTLSize::new(256, 1, 1);
-                let groups = MTLSize::new(((total_pairs as usize + 255) / 256) as u64, 1, 1);
+                let threads = mtl_size(256, 1, 1);
+                let groups = mtl_size(((total_pairs as usize + 255) / 256) as u64, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                 encoder.endEncoding();
                 return Ok((
@@ -431,25 +431,27 @@ impl AutogradOps for MetalDevice {
                     Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                 })?;
                 encoder.setComputePipelineState(&inner.pipelines.softmax_backward);
-                encoder.setBuffer_offset_atIndex(Some(g_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(s_buf), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(dx_buf), 0, 2);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(g_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(s_buf), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(dx_buf), 0, 2);
+                }
                 let row_len_val = row_len as i32;
                 let total_val = total as i32;
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &row_len_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&row_len_val),
                         4,
                         3,
                     );
                     encoder.setBytes_length_atIndex(
-                        &total_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&total_val),
                         4,
                         4,
                     );
                 }
-                let threads = MTLSize::new(256, 1, 1);
-                let groups = MTLSize::new(((total as usize + 255) / 256) as u64, 1, 1);
+                let threads = mtl_size(256, 1, 1);
+                let groups = mtl_size(((total as usize + 255) / 256) as u64, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                 encoder.endEncoding();
                 return Ok((
@@ -532,18 +534,20 @@ impl AutogradOps for MetalDevice {
                     Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                 })?;
                 encoder0.setComputePipelineState(&inner.pipelines.zeros_f32);
-                encoder0.setBuffer_offset_atIndex(Some(dw_buf), 0, 0);
+                unsafe {
+                    encoder0.setBuffer_offset_atIndex(Some(dw_buf), 0, 0);
+                }
                 let size_val = dw_shape.elem_count() as i32;
                 unsafe {
                     encoder0.setBytes_length_atIndex(
-                        &size_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&size_val),
                         4,
                         1,
                     );
                 }
-                let threads0 = MTLSize::new(256, 1, 1);
+                let threads0 = mtl_size(256, 1, 1);
                 let groups0 =
-                    MTLSize::new(((dw_shape.elem_count() as usize + 255) / 256) as u64, 1, 1);
+                    mtl_size(((dw_shape.elem_count() as usize + 255) / 256) as u64, 1, 1);
                 encoder0.dispatchThreadgroups_threadsPerThreadgroup(groups0, threads0);
                 encoder0.endEncoding();
                 // Then scatter-add
@@ -551,26 +555,28 @@ impl AutogradOps for MetalDevice {
                     Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                 })?;
                 encoder1.setComputePipelineState(&inner.pipelines.embedding_scatter_add);
-                encoder1.setBuffer_offset_atIndex(Some(g_buf), 0, 0);
-                encoder1.setBuffer_offset_atIndex(Some(ids_buf), 0, 1);
-                encoder1.setBuffer_offset_atIndex(Some(dw_buf), 0, 2);
+                unsafe {
+                    encoder1.setBuffer_offset_atIndex(Some(g_buf), 0, 0);
+                    encoder1.setBuffer_offset_atIndex(Some(ids_buf), 0, 1);
+                    encoder1.setBuffer_offset_atIndex(Some(dw_buf), 0, 2);
+                }
                 let hidden_val = hidden_dim as i32;
                 let num_tokens_val = num_tokens as i32;
                 unsafe {
                     encoder1.setBytes_length_atIndex(
-                        &hidden_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&hidden_val),
                         4,
                         3,
                     );
                     encoder1.setBytes_length_atIndex(
-                        &num_tokens_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_tokens_val),
                         4,
                         4,
                     );
                 }
                 let total = num_tokens * hidden_dim;
-                let threads1 = MTLSize::new(256, 1, 1);
-                let groups1 = MTLSize::new(((total as usize + 255) / 256) as u64, 1, 1);
+                let threads1 = mtl_size(256, 1, 1);
+                let groups1 = mtl_size(((total as usize + 255) / 256) as u64, 1, 1);
                 encoder1.dispatchThreadgroups_threadsPerThreadgroup(groups1, threads1);
                 encoder1.endEncoding();
                 cmd.commit();

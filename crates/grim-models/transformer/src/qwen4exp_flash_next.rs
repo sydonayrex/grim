@@ -1411,6 +1411,7 @@ impl Qwen38MoeBlock {
         .or_else(|_| Linear::load_shape(&ws.scoped("gate"), [cfg.hidden_size, cfg.num_experts]))?;
 
         let experts = if ws.has_tensor("ffn_gate_exps.weight") {
+            #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
             const VRAM_RESERVE_BYTES: u64 = 2560 << 20; // 2.5 GiB reserve for KV + activations
             const HOST_RAM_RESERVE_BYTES: u64 = 4 << 30; // 4 GiB host-RAM safety floor
             let est_bank_bytes: u64 = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
@@ -1427,10 +1428,10 @@ impl Qwen38MoeBlock {
                 })
                 .sum();
             let vram_has_room = match ws.device() {
-                Device::Rocm(ord) => {
+                Device::Rocm(_ord) => {
                     #[cfg(target_os = "linux")]
                     {
-                        let (free, _) = grim_backend_rocm::vram_info(ord);
+                        let (free, _) = grim_backend_rocm::vram_info(_ord);
                         free >= est_bank_bytes.saturating_add(VRAM_RESERVE_BYTES)
                     }
                     #[cfg(not(target_os = "linux"))]

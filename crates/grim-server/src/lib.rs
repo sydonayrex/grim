@@ -4541,6 +4541,7 @@ pub fn probe_sys_ram() -> (u64, u64) {
 }
 
 #[doc(hidden)]
+#[allow(unused_assignments)]
 pub fn probe_vram_and_gpus(rocm_gpu_count: usize) -> (u64, u64, Vec<serde_json::Value>) {
     let mut total_vram_used: u64 = 0;
     let mut total_vram_max: u64 = 0;

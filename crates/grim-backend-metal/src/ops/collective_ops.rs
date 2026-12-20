@@ -15,9 +15,7 @@ use objc2::rc::Retained;
 #[cfg(target_vendor = "apple")]
 use objc2::runtime::ProtocolObject;
 #[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 
 use crate::*;
 
@@ -87,18 +85,20 @@ impl CollectiveOps for MetalDevice {
 
                             encoder.setComputePipelineState(&inner.pipelines.all_reduce);
                             let n_val = total as i32;
-                            let groups = MTLSize::new(((total + 255) / 256) as u64, 1, 1);
-                            let threads = MTLSize::new(256, 1, 1);
+                            let groups = mtl_size(((total + 255) / 256) as u64, 1, 1);
+                            let threads = mtl_size(256, 1, 1);
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     2,
                                 );
                             }
                             for in_buf in &input_bufs {
-                                encoder.setBuffer_offset_atIndex(Some(*in_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
+                                unsafe {
+                                    encoder.setBuffer_offset_atIndex(Some(*in_buf), 0, 0);
+                                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
+                                }
                                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             }
                             encoder.endEncoding();
@@ -201,36 +201,38 @@ impl CollectiveOps for MetalDevice {
                             let n_total_val = n_total as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     2,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_total_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_total_val),
                                     4,
                                     5,
                                 );
                             }
-                            let threads = MTLSize::new(16, 16, 1);
+                            let threads = mtl_size(16, 16, 1);
                             let mut col_offset = 0usize;
                             for (in_buf, n_src) in &entries {
-                                encoder.setBuffer_offset_atIndex(Some(*in_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
+                                unsafe {
+                                    encoder.setBuffer_offset_atIndex(Some(*in_buf), 0, 0);
+                                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
+                                }
                                 let n_src_val = *n_src as i32;
                                 let col_offset_val = col_offset as i32;
                                 unsafe {
                                     encoder.setBytes_length_atIndex(
-                                        &n_src_val as *const i32 as *const std::ffi::c_void,
+                                        mtl_bytes(&n_src_val),
                                         4,
                                         3,
                                     );
                                     encoder.setBytes_length_atIndex(
-                                        &col_offset_val as *const i32 as *const std::ffi::c_void,
+                                        mtl_bytes(&col_offset_val),
                                         4,
                                         4,
                                     );
                                 }
-                                let groups = MTLSize::new(
+                                let groups = mtl_size(
                                     ((*n_src + 15) / 16) as u64,
                                     ((m + 15) / 16) as u64,
                                     1,
@@ -240,7 +242,7 @@ impl CollectiveOps for MetalDevice {
                             }
                             encoder.endEncoding();
 
-                            return Ok(Box::new(out_storage));
+                            return Ok(out_storage);
                         }
                     }
                 }
