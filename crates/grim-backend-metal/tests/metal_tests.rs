@@ -1374,3 +1374,60 @@ fn test_metal_qkv_attention_paged_quant_fp8_e4m3() {
         assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_qkv_attention_paged_quant_int4() {
+    use grim_tensor::{AttentionOps, PagedKvQuantFormat};
+    let dev = MetalDevice::new(0).unwrap();
+    let (page_size, max_blocks, kv_seq, kv_heads, heads, hd) = (2usize, 2usize, 3usize, 1usize, 1usize, 2usize);
+    let k_scale = 0.5f32;
+    let v_scale = 0.25f32;
+
+    let k_codes: [i8; 8] = [1, -2, 3, -4, 5, -6, 7, -8];
+    let v_codes: [i8; 8] = [-1, 2, -3, 4, -5, 6, -7, 8];
+    let ku: Vec<u8> = k_codes.chunks(2).map(|c| ((c[0] as u8) & 0xF) | (((c[1] as u8) & 0xF) << 4)).collect();
+    let vu: Vec<u8> = v_codes.chunks(2).map(|c| ((c[0] as u8) & 0xF) | (((c[1] as u8) & 0xF) << 4)).collect();
+    let table: Vec<u8> = [0u32, 1].iter().flat_map(|b| b.to_le_bytes()).collect();
+    let u8_dtype = DType { arith: ArithType::U8, storage: Storage::Native };
+
+    let q = dev.from_cpu(&[1.0, 2.0], &Shape::new(vec![1, heads, hd]), DType::F32).unwrap();
+    let bt = dev.from_cpu_bytes(&table, &Shape::new(vec![2]), u8_dtype.clone()).unwrap();
+    let kp = dev.from_cpu_bytes(&ku, &Shape::new(vec![ku.len()]), u8_dtype.clone()).unwrap();
+    let vp = dev.from_cpu_bytes(&vu, &Shape::new(vec![vu.len()]), u8_dtype).unwrap();
+
+    let (out, handle) = dev
+        .qkv_attention_paged_quant(
+            q.as_ref(), bt.as_ref(), kp.as_ref(), vp.as_ref(), kv_heads, max_blocks,
+            page_size, kv_seq, 0, &Shape::new(vec![1, heads, hd]),
+            PagedKvQuantFormat::Int4, k_scale, v_scale,
+        )
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let inv = 1.0f32 / (hd as f32).sqrt();
+    let mut scores = Vec::new();
+    for j in 0..kv_seq {
+        let phys = [0usize, 1][j / page_size];
+        let entry = (phys * page_size + j % page_size) * hd;
+        let mut dot = 0.0f32;
+        for d in 0..hd {
+            dot += [1.0f32, 2.0][d] * (k_codes[entry + d] as f32) * k_scale;
+        }
+        scores.push(dot * inv);
+    }
+    let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+    let sum: f32 = exps.iter().sum();
+    let mut want = vec![0.0f32; hd];
+    for (j, e) in exps.iter().enumerate() {
+        let phys = [0usize, 1][j / page_size];
+        let entry = (phys * page_size + j % page_size) * hd;
+        for d in 0..hd {
+            want[d] += (e / sum) * (v_codes[entry + d] as f32) * v_scale;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}

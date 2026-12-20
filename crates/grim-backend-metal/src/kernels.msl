@@ -2659,11 +2659,21 @@ kernel void grim_qkv_attention_paged_dequant(
 
         float dot = 0.0f;
         for (int d = int(tid); d < head_dim; d += int(bdim)) {
-            char kc = k_pages_int8[k_entry + d];
-            uchar kcu = uchar(kc);
-            float k_dec = (quant_format == 2) ? metal_fp8_e4m3_to_float(kcu)
-                        : (quant_format == 3) ? metal_fp8_e5m2_to_float(kcu)
-                        : float(kc);
+            float k_dec;
+            if (quant_format == 1) {
+                // Packed signed nibbles: byte index is half the element index.
+                int e = k_entry + d;
+                uchar kb = uchar(k_pages_int8[e >> 1]);
+                int nib = (e & 1) ? (int(kb) >> 4) : (int(kb) & 0x0F);
+                if (nib >= 8) nib -= 16;
+                k_dec = float(nib);
+            } else {
+                char kc = k_pages_int8[k_entry + d];
+                uchar kcu = uchar(kc);
+                k_dec = (quant_format == 2) ? metal_fp8_e4m3_to_float(kcu)
+                      : (quant_format == 3) ? metal_fp8_e5m2_to_float(kcu)
+                      : float(kc);
+            }
             float k_val = k_dec * ks;
             dot += q_in[q_base + d] * k_val;
         }
@@ -2704,11 +2714,20 @@ kernel void grim_qkv_attention_paged_dequant(
             int scale_entry = (int(phys_block) * page_size + page_offset) * num_kv_heads + kv_h;
             float vs = v_scales[scale_entry];
 
-            char vc = v_pages_int8[v_entry + d];
-            uchar vcu = uchar(vc);
-            float v_dec = (quant_format == 2) ? metal_fp8_e4m3_to_float(vcu)
-                        : (quant_format == 3) ? metal_fp8_e5m2_to_float(vcu)
-                        : float(vc);
+            float v_dec;
+            if (quant_format == 1) {
+                int e = v_entry + d;
+                uchar vb = uchar(v_pages_int8[e >> 1]);
+                int nib = (e & 1) ? (int(vb) >> 4) : (int(vb) & 0x0F);
+                if (nib >= 8) nib -= 16;
+                v_dec = float(nib);
+            } else {
+                char vc = v_pages_int8[v_entry + d];
+                uchar vcu = uchar(vc);
+                v_dec = (quant_format == 2) ? metal_fp8_e4m3_to_float(vcu)
+                      : (quant_format == 3) ? metal_fp8_e5m2_to_float(vcu)
+                      : float(vc);
+            }
             float v_val = v_dec * vs;
             acc += s_scores[j] * v_val;
         }

@@ -18,3 +18,4 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - `qkv_attention_whitecrow` implemented (67-byte blocks: nibbles + bf16 scale + u8 zero) with a parity test.
 - `qkv_attention_paged_quant` extended to Fp8E4M3 with a parity test (Int8 path kept signed).
 - `qkv_attention_paged_quant` extended to Fp8E5M2 with a parity test.
+- `qkv_attention_paged_quant` extended to Int4 (signed packed nibbles) with a parity test.
