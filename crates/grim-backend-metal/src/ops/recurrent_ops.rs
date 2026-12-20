@@ -162,6 +162,77 @@ impl RecurrentOps for MetalDevice {
         Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
     }
 
+    fn kda_gated_delta_rule_step(
+        &self,
+        q: &dyn BackendStorage,
+        k: &dyn BackendStorage,
+        v: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        a_gate: &dyn BackendStorage,
+        recurrent_state: &dyn BackendStorage,
+        d_k: usize,
+        d_v: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let qb = q.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let kb = k.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let vb = v.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let bb = beta.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let gb = a_gate.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let sb = recurrent_state.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(qb), Some(kb), Some(vb), Some(bb), Some(gb), Some(sb)) =
+                    (qb, kb, vb, bb, gb, sb)
+                {
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage
+                        .as_any()
+                        .downcast_ref::<MetalStorage>()
+                        .unwrap()
+                        .buffer
+                        .as_ref()
+                        .unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("kda_step: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.kda_step);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(qb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(kb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(vb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(bb), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(gb), 0, 4);
+                        enc.setBuffer_offset_atIndex(Some(sb), 0, 5);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 6);
+                    }
+                    let dk = d_k as i32;
+                    let dv = d_v as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&dk), 4, 7);
+                        enc.setBytes_length_atIndex(mtl_bytes(&dv), 4, 8);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((d_v as u64) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((
+                        out_storage,
+                        Box::new(MetalHandle {
+                            command_buffer: cmd,
+                        }),
+                    ));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "kda_gated_delta_rule_step not implemented for this backend".into(),
+        ))
+    }
+
     fn short_conv1d_causal_step(
         &self,
         x: &dyn BackendStorage,

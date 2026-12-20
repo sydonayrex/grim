@@ -5127,3 +5127,33 @@ kernel void grim_short_conv1d_causal_step(
         conv_state[state_offset + kernel_size - 2] = val;
     }
 }
+
+// KDA gated delta rule, one step: one thread per value row of the
+// [d_v, d_k] recurrent state (updated in place).
+kernel void grim_kda_gated_delta_rule_step(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* beta [[buffer(3)]],
+    device const float* a_gate [[buffer(4)]],
+    device float* state [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant int& d_k [[buffer(7)]],
+    constant int& d_v [[buffer(8)]],
+    uint row [[thread_position_in_grid]]
+) {
+    if (int(row) >= d_v) return;
+    float decay = exp(a_gate[0]);
+    float beta_val = beta[0];
+    device float* s_row = state + int(row) * d_k;
+    float pred = 0.0f;
+    for (int col = 0; col < d_k; ++col) pred += k[col] * s_row[col];
+    float delta = beta_val * (v[row] - pred);
+    float y = 0.0f;
+    for (int col = 0; col < d_k; ++col) {
+        float ns = decay * s_row[col] + k[col] * delta;
+        s_row[col] = ns;
+        y += q[col] * ns;
+    }
+    out[row] = y;
+}

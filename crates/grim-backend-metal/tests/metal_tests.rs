@@ -1952,3 +1952,55 @@ fn test_metal_short_conv1d_causal_step() {
         assert!((g - w).abs() < 1e-6, "state[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_kda_gated_delta_rule_step() {
+    use grim_tensor::RecurrentOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (d_k, d_v) = (2usize, 2usize);
+    let q_data = [1.0f32, 2.0];
+    let k_data = [0.5f32, -1.0];
+    let v_data = [3.0f32, 4.0];
+    let beta_data = [0.5f32];
+    let gate_data = [-1.0f32];
+    let s0 = [1.0f32, 2.0, 3.0, 4.0];
+
+    let q = dev.from_cpu(&q_data, &Shape::new(vec![d_k]), DType::F32).unwrap();
+    let k = dev.from_cpu(&k_data, &Shape::new(vec![d_k]), DType::F32).unwrap();
+    let v = dev.from_cpu(&v_data, &Shape::new(vec![d_v]), DType::F32).unwrap();
+    let beta = dev.from_cpu(&beta_data, &Shape::new(vec![1]), DType::F32).unwrap();
+    let gate = dev.from_cpu(&gate_data, &Shape::new(vec![1]), DType::F32).unwrap();
+    let state = dev.from_cpu(&s0, &Shape::new(vec![d_v, d_k]), DType::F32).unwrap();
+
+    let (out, h) = dev
+        .kda_gated_delta_rule_step(q.as_ref(), k.as_ref(), v.as_ref(), beta.as_ref(), gate.as_ref(), state.as_ref(), d_k, d_v, &Shape::new(vec![d_v]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let decay = (-1.0f32).exp();
+    let mut want_state = s0;
+    let mut want_out = vec![0.0f32; d_v];
+    for row in 0..d_v {
+        let mut pred = 0.0f32;
+        for col in 0..d_k {
+            pred += k_data[col] * want_state[row * d_k + col];
+        }
+        let delta = beta_data[0] * (v_data[row] - pred);
+        let mut y = 0.0f32;
+        for col in 0..d_k {
+            let ns = decay * want_state[row * d_k + col] + k_data[col] * delta;
+            want_state[row * d_k + col] = ns;
+            y += q_data[col] * ns;
+        }
+        want_out[row] = y;
+    }
+
+    let got_out = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got_out.iter().zip(want_out.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
+    }
+    let got_state = state.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got_state.iter().zip(want_state.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "state[{i}]: got {g} want {w}");
+    }
+}
