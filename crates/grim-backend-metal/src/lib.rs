@@ -273,6 +273,8 @@ struct MetalPipelines {
     transpose_2d: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Strided row copy used by the MLA norm/split path.
     copy_strided: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// MLA absorbed decode (online-softmax latent attention).
+    mla_absorbed_decode: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_simdgroup_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_simdgroup_f32_16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     zeros_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -302,7 +304,25 @@ pub struct MetalContext {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
     pub command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pub(crate) pipelines: std::sync::Arc<MetalPipelines>,
+    table_cache: TableCache,
 }
+
+/// Per-context cache of immutable codebook buffers.
+#[cfg(target_vendor = "apple")]
+#[derive(Debug, Default)]
+struct TableCache(
+    std::sync::Mutex<
+        std::collections::HashMap<&'static str, Retained<ProtocolObject<dyn MTLBuffer>>>,
+    >,
+);
+
+// SAFETY: the cached buffers are immutable shared-storage Metal buffers and the
+// map is only reached through the mutex.
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for TableCache {}
+// SAFETY: see the `Send` impl above.
+#[cfg(target_vendor = "apple")]
+unsafe impl Sync for TableCache {}
 
 #[cfg(target_vendor = "apple")]
 static METAL_CONTEXT: std::sync::OnceLock<std::result::Result<MetalContext, MetalError>> =
@@ -471,6 +491,7 @@ impl MetalContext {
                 argmax: get_pipeline("grim_argmax")?,
                 transpose_2d: get_pipeline("grim_transpose_2d")?,
                 copy_strided: get_pipeline("grim_copy_strided")?,
+                mla_absorbed_decode: get_pipeline("grim_mla_absorbed_decode")?,
                 matmul_simdgroup_f32: get_pipeline("grim_matmul_simdgroup_f32")?,
                 matmul_simdgroup_f32_16: get_pipeline("grim_matmul_simdgroup_f32_16")?,
                 zeros_f32: get_pipeline("grim_zeros_f32")?,
@@ -499,8 +520,37 @@ impl MetalContext {
                 device,
                 command_queue,
                 pipelines,
+                table_cache: TableCache::default(),
             })
         }).as_ref().map_err(|e| e.clone())
+    }
+
+    /// Return a cached immutable codebook buffer, uploading it once per context.
+    fn cached_table(
+        &self,
+        key: &'static str,
+        bytes: &[u8],
+    ) -> std::result::Result<Retained<ProtocolObject<dyn MTLBuffer>>, MetalError> {
+        let mut cache = self
+            .table_cache
+            .0
+            .lock()
+            .map_err(|_| MetalError::Ffi("Metal table cache mutex poisoned".into()))?;
+        if let Some(buf) = cache.get(key) {
+            return Ok(buf.clone());
+        }
+        let buf = unsafe {
+            self.device.newBufferWithBytes_length_options(
+                mtl_bytes(bytes.as_ptr()),
+                bytes.len(),
+                objc2_metal::MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .ok_or_else(|| {
+            MetalError::AllocationFailed("Failed to allocate codebook buffer".into())
+        })?;
+        cache.insert(key, buf.clone());
+        Ok(buf)
     }
 }
 
@@ -1137,24 +1187,24 @@ bytes.len(),
                 // grim-quant's iq_tables (single source of truth): grid at
                 // buffer 3, the 128-entry sign table at buffer 4.
                 use grim_quant::iq_tables;
-                let grid_table: Option<&[u8]> = match kernel_name {
-                    "iq2xxs" => Some(table_bytes(&iq_tables::IQ2XXS_GRID)),
-                    "iq2xs" => Some(table_bytes(&iq_tables::IQ2XS_GRID)),
-                    "iq2s" => Some(table_bytes(&iq_tables::IQ2S_GRID)),
-                    "iq3xxs" => Some(table_bytes(&iq_tables::IQ3XXS_GRID)),
-                    "iq3s" => Some(table_bytes(&iq_tables::IQ3S_GRID)),
-                    _ => None,
+                let (grid_table, grid_key): (Option<&[u8]>, &'static str) = match kernel_name {
+                    "iq2xxs" => (Some(table_bytes(&iq_tables::IQ2XXS_GRID)), "iq2xxs_grid"),
+                    "iq2xs" => (Some(table_bytes(&iq_tables::IQ2XS_GRID)), "iq2xs_grid"),
+                    "iq2s" => (Some(table_bytes(&iq_tables::IQ2S_GRID)), "iq2s_grid"),
+                    "iq3xxs" => (Some(table_bytes(&iq_tables::IQ3XXS_GRID)), "iq3xxs_grid"),
+                    "iq3s" => (Some(table_bytes(&iq_tables::IQ3S_GRID)), "iq3s_grid"),
+                    _ => (None, "iq_none"),
                 };
                 let signs_table: Option<&[u8]> = match kernel_name {
                     "iq2xxs" | "iq2xs" | "iq3xxs" => Some(&iq_tables::KSIGNS_IQ2XS),
                     _ => None,
                 };
                 let grid_table_buf = match grid_table {
-                    Some(b) => Some(self.new_buffer_with_bytes(b, BufferUsage::Shared)?),
+                    Some(b) => Some(ctx.cached_table(grid_key, b).map_err(Error::from)?),
                     None => None,
                 };
                 let signs_table_buf = match signs_table {
-                    Some(b) => Some(self.new_buffer_with_bytes(b, BufferUsage::Shared)?),
+                    Some(b) => Some(ctx.cached_table("iq2_signs", b).map_err(Error::from)?),
                     None => None,
                 };
                 unsafe {
@@ -3353,27 +3403,19 @@ fn table_bytes<T>(v: &[T]) -> &[u8] {
 }
 
 fn dtype_byte_size(dtype: &DType) -> Result<usize> {
-    #[cfg(target_vendor = "apple")]
-    {
-        // Packed storages carry a byte-count shape (see quantize_on_device),
-        // so one element is one byte regardless of the arithmetic type.
-        if matches!(
-            dtype.storage,
-            DTypeStorage::KQuant(_) | DTypeStorage::FloatPack(_)
-        ) {
-            return Ok(1);
-        }
-        match dtype.arith {
-            ArithType::F32 | ArithType::U32 => Ok(4),
-            ArithType::F16 | ArithType::BF16 => Ok(2),
-            ArithType::I64 => Ok(8),
-            ArithType::U8 => Ok(1),
-        }
+    // Packed storages carry a byte-count shape (see quantize_on_device),
+    // so one element is one byte regardless of the arithmetic type.
+    if matches!(
+        dtype.storage,
+        DTypeStorage::KQuant(_) | DTypeStorage::FloatPack(_)
+    ) {
+        return Ok(1);
     }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        let _ = dtype;
-        Ok(4)
+    match dtype.arith {
+        ArithType::F32 | ArithType::U32 => Ok(4),
+        ArithType::F16 | ArithType::BF16 => Ok(2),
+        ArithType::I64 => Ok(8),
+        ArithType::U8 => Ok(1),
     }
 }
 

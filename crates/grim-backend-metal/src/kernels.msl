@@ -1509,6 +1509,101 @@ kernel void grim_dequant_q8_0(
 // buffer 4 where the format needs it. Each kernel mirrors the matching
 // `grim_quant::dequant_iq*` oracle element for element.
 
+// ── IQ decode helpers shared by the standalone dequant kernels and the
+// fused dequant-GEMM kernels (one source of truth per format). ──
+
+static inline float iq2xxs_decode(device const uchar* blk, int in_sb,
+                                 device const ulong* grid,
+                                 device const uchar* signs_tab) {
+    float d = metal_fp16_to_float(*(device const ushort*)blk);
+    device const uchar* qs = blk + 2;
+    int ib32 = in_sb / 32;
+    int l = (in_sb % 32) / 8;
+    int j = in_sb % 8;
+    device const uchar* aux8 = qs + 8 * ib32;
+    uint aux32 = uint(aux8[4]) | (uint(aux8[5]) << 8)
+               | (uint(aux8[6]) << 16) | (uint(aux8[7]) << 24);
+    float db = d * (0.5f + float(aux32 >> 28)) * 0.25f;
+    ulong gv = grid[aux8[l]];
+    uint sgn = signs_tab[(aux32 >> (7 * l)) & 127];
+    float g = float((gv >> (8 * j)) & 0xFF);
+    return db * g * ((sgn & (1u << j)) ? -1.0f : 1.0f);
+}
+
+static inline float iq2xs_decode(device const uchar* blk, int in_sb,
+                                 device const ulong* grid,
+                                 device const uchar* signs_tab) {
+    float d = metal_fp16_to_float(*(device const ushort*)blk);
+    device const uchar* qs = blk + 2;
+    device const uchar* scales = blk + 66;
+    int ib32 = in_sb / 32;
+    int l = (in_sb % 32) / 8;
+    int j = in_sb % 8;
+    uchar sc = scales[ib32];
+    float db = d * (0.5f + float((l < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
+    int q_off = (ib32 * 4 + l) * 2;
+    uint q_val = uint(qs[q_off]) | (uint(qs[q_off + 1]) << 8);
+    ulong gv = grid[q_val & 511];
+    uint sgn = signs_tab[q_val >> 9];
+    float g = float((gv >> (8 * j)) & 0xFF);
+    return db * g * ((sgn & (1u << j)) ? -1.0f : 1.0f);
+}
+
+static inline float iq2s_decode(device const uchar* blk, int in_sb,
+                                device const ulong* grid) {
+    float d = metal_fp16_to_float(*(device const ushort*)blk);
+    int ib32 = in_sb / 32;
+    int l = (in_sb % 32) / 8;
+    int j = in_sb % 8;
+    uchar sc = blk[74 + ib32];
+    float db = d * (0.5f + float((l / 2) ? (sc >> 4) : (sc & 0x0F))) * 0.25f;
+    int idx = int(blk[2 + ib32 * 4 + l])
+            | ((int(blk[66 + ib32]) << (8 - 2 * l)) & 0x300);
+    ulong gv = grid[idx];
+    uint sgn = blk[34 + ib32 * 4 + l];
+    float g = float((gv >> (8 * j)) & 0xFF);
+    return db * g * ((sgn & (1u << j)) ? -1.0f : 1.0f);
+}
+
+static inline float iq3xxs_decode(device const uchar* blk, int in_sb,
+                                  device const uint* grid,
+                                  device const uchar* signs_tab) {
+    float d = metal_fp16_to_float(*(device const ushort*)blk);
+    device const uchar* qs = blk + 2;
+    device const uchar* ss = blk + 66;
+    int ib32 = in_sb / 32;
+    int l = (in_sb % 32) / 8;
+    int j = in_sb % 8;
+    uint aux = uint(ss[4 * ib32]) | (uint(ss[4 * ib32 + 1]) << 8)
+             | (uint(ss[4 * ib32 + 2]) << 16) | (uint(ss[4 * ib32 + 3]) << 24);
+    float db = d * (0.5f + float(aux >> 28)) * 0.5f;
+    uint sgn = signs_tab[(aux >> (7 * l)) & 127];
+    uint gv = (j < 4) ? grid[qs[ib32 * 8 + 2 * l]]
+                     : grid[qs[ib32 * 8 + 2 * l + 1]];
+    int jj = (j < 4) ? j : j - 4;
+    float g = float((gv >> (8 * jj)) & 0xFF);
+    return db * g * ((sgn & (1u << j)) ? -1.0f : 1.0f);
+}
+
+static inline float iq3s_decode(device const uchar* blk, int in_sb,
+                                device const uint* grid) {
+    float d = metal_fp16_to_float(*(device const ushort*)blk);
+    int t = in_sb / 32;
+    int e = in_sb % 32;
+    int l = e / 8;
+    int m = e % 8;
+    uchar sc = blk[106 + t / 2];
+    float nib = ((in_sb % 64) < 32) ? float(sc & 0x0F) : float(sc >> 4);
+    float db = d * (1.0f + 2.0f * nib);
+    int qh_bit = 2 * l + ((m >= 4) ? 1 : 0);
+    int idx = int(blk[2 + t * 8 + 2 * l + ((m >= 4) ? 1 : 0)])
+            | (((int(blk[66 + t]) >> qh_bit) & 1) << 8);
+    uint gv = grid[idx];
+    float g = float((gv >> (8 * ((m >= 4) ? (m - 4) : m))) & 0xFF);
+    uint sgn = blk[74 + t * 4 + l];
+    return db * g * ((sgn & (1u << m)) ? -1.0f : 1.0f);
+}
+
 kernel void grim_dequant_iq2xxs(
     device const uchar* packed [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -1518,22 +1613,7 @@ kernel void grim_dequant_iq2xxs(
     uint id [[thread_position_in_grid]]
 ) {
     if (id < uint(n_blocks * 256)) {
-        int block_idx = id / 256;
-        int in_sb = id % 256;
-        device const uchar* blk = packed + block_idx * 66;
-        float d = metal_fp16_to_float(*(device const ushort*)blk);
-        device const uchar* qs = blk + 2;
-        int ib32 = in_sb / 32;
-        int l = (in_sb % 32) / 8;
-        int j = in_sb % 8;
-        device const uchar* aux8 = qs + 8 * ib32;
-        uint aux32 = uint(aux8[4]) | (uint(aux8[5]) << 8)
-                   | (uint(aux8[6]) << 16) | (uint(aux8[7]) << 24);
-        float db = d * (0.5f + float(aux32 >> 28)) * 0.25f;
-        ulong gv = grid[aux8[l]];
-        uint sgn = signs_tab[(aux32 >> (7 * l)) & 127];
-        float g = float((gv >> (8 * j)) & 0xFF);
-        out[id] = db * g * ((sgn & (1u << j)) ? -1.0f : 1.0f);
+        out[id] = iq2xxs_decode(packed + (id / 256) * 66, id % 256, grid, signs_tab);
     }
 }
 
@@ -1546,23 +1626,7 @@ kernel void grim_dequant_iq2xs(
     uint id [[thread_position_in_grid]]
 ) {
     if (id < uint(n_blocks * 256)) {
-        int block_idx = id / 256;
-        int in_sb = id % 256;
-        device const uchar* blk = packed + block_idx * 74;
-        float d = metal_fp16_to_float(*(device const ushort*)blk);
-        device const uchar* qs = blk + 2;
-        device const uchar* scales = blk + 66;
-        int ib32 = in_sb / 32;
-        int l = (in_sb % 32) / 8;
-        int j = in_sb % 8;
-        uchar sc = scales[ib32];
-        float db = d * (0.5f + float((l < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
-        int q_off = (ib32 * 4 + l) * 2;
-        uint q_val = uint(qs[q_off]) | (uint(qs[q_off + 1]) << 8);
-        ulong gv = grid[q_val & 511];
-        uint sgn = signs_tab[q_val >> 9];
-        float g = float((gv >> (8 * j)) & 0xFF);
-        out[id] = db * g * ((sgn & (1u << j)) ? -1.0f : 1.0f);
+        out[id] = iq2xs_decode(packed + (id / 256) * 74, id % 256, grid, signs_tab);
     }
 }
 
@@ -1574,21 +1638,7 @@ kernel void grim_dequant_iq2s(
     uint id [[thread_position_in_grid]]
 ) {
     if (id < uint(n_blocks * 256)) {
-        int block_idx = id / 256;
-        int in_sb = id % 256;
-        device const uchar* blk = packed + block_idx * 82;
-        float d = metal_fp16_to_float(*(device const ushort*)blk);
-        int ib32 = in_sb / 32;
-        int l = (in_sb % 32) / 8;
-        int j = in_sb % 8;
-        uchar sc = blk[74 + ib32];
-        float db = d * (0.5f + float((l / 2) ? (sc >> 4) : (sc & 0x0F))) * 0.25f;
-        int idx = int(blk[2 + ib32 * 4 + l])
-                | ((int(blk[66 + ib32]) << (8 - 2 * l)) & 0x300);
-        ulong gv = grid[idx];
-        uint sgn = blk[34 + ib32 * 4 + l];
-        float g = float((gv >> (8 * j)) & 0xFF);
-        out[id] = db * g * ((sgn & (1u << j)) ? -1.0f : 1.0f);
+        out[id] = iq2s_decode(packed + (id / 256) * 82, id % 256, grid);
     }
 }
 
@@ -1601,24 +1651,7 @@ kernel void grim_dequant_iq3xxs(
     uint id [[thread_position_in_grid]]
 ) {
     if (id < uint(n_blocks * 256)) {
-        int block_idx = id / 256;
-        int in_sb = id % 256;
-        device const uchar* blk = packed + block_idx * 98;
-        float d = metal_fp16_to_float(*(device const ushort*)blk);
-        device const uchar* qs = blk + 2;
-        device const uchar* ss = blk + 66;
-        int ib32 = in_sb / 32;
-        int l = (in_sb % 32) / 8;
-        int j = in_sb % 8;
-        uint aux = uint(ss[4 * ib32]) | (uint(ss[4 * ib32 + 1]) << 8)
-                 | (uint(ss[4 * ib32 + 2]) << 16) | (uint(ss[4 * ib32 + 3]) << 24);
-        float db = d * (0.5f + float(aux >> 28)) * 0.5f;
-        uint sgn = signs_tab[(aux >> (7 * l)) & 127];
-        uint gv = (j < 4) ? grid[qs[ib32 * 8 + 2 * l]]
-                         : grid[qs[ib32 * 8 + 2 * l + 1]];
-        int jj = (j < 4) ? j : j - 4;
-        float g = float((gv >> (8 * jj)) & 0xFF);
-        out[id] = db * g * ((sgn & (1u << j)) ? -1.0f : 1.0f);
+        out[id] = iq3xxs_decode(packed + (id / 256) * 98, id % 256, grid, signs_tab);
     }
 }
 
@@ -1630,24 +1663,7 @@ kernel void grim_dequant_iq3s(
     uint id [[thread_position_in_grid]]
 ) {
     if (id < uint(n_blocks * 256)) {
-        int block_idx = id / 256;
-        int in_sb = id % 256;
-        device const uchar* blk = packed + block_idx * 110;
-        float d = metal_fp16_to_float(*(device const ushort*)blk);
-        int t = in_sb / 32;
-        int e = in_sb % 32;
-        int l = e / 8;
-        int m = e % 8;
-        uchar sc = blk[106 + t / 2];
-        float nib = ((in_sb % 64) < 32) ? float(sc & 0x0F) : float(sc >> 4);
-        float db = d * (1.0f + 2.0f * nib);
-        int qh_bit = 2 * l + ((m >= 4) ? 1 : 0);
-        int idx = int(blk[2 + t * 8 + 2 * l + ((m >= 4) ? 1 : 0)])
-                | (((int(blk[66 + t]) >> qh_bit) & 1) << 8);
-        uint gv = grid[idx];
-        float g = float((gv >> (8 * ((m >= 4) ? (m - 4) : m))) & 0xFF);
-        uint sgn = blk[74 + t * 4 + l];
-        out[id] = db * g * ((sgn & (1u << m)) ? -1.0f : 1.0f);
+        out[id] = iq3s_decode(packed + (id / 256) * 110, id % 256, grid);
     }
 }
 
@@ -1671,6 +1687,8 @@ kernel void grim_fused_dequant_gemm_iq2xxs(
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
+    device const ulong* grid [[buffer(6)]],
+    device const uchar* signs_tab [[buffer(7)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
     int row = tid.y;
@@ -1683,13 +1701,9 @@ kernel void grim_fused_dequant_gemm_iq2xxs(
         int k_start = b * 256;
         int k_end = min(k_start + 256, k);
         device const uchar* block_ptr = b_packed + (col * blocks_per_col + b) * 66;
-        device const ushort* h_ptr = (device const ushort*)block_ptr;
-        float d = metal_fp16_to_float(h_ptr[0]);
         for (int ki = k_start; ki < k_end; ki++) {
             int in_sb = ki - k_start;
-            uchar q = block_ptr[2 + in_sb / 4];
-            uchar val = (q >> ((in_sb % 4) * 2)) & 3;
-            acc += a[row * k + ki] * d * (float)val;
+            acc += a[row * k + ki] * iq2xxs_decode(block_ptr, in_sb, grid, signs_tab);
         }
     }
     out[row * n + col] = acc;
@@ -1705,6 +1719,8 @@ kernel void grim_fused_dequant_gemm_iq2xs(
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
+    device const ulong* grid [[buffer(6)]],
+    device const uchar* signs_tab [[buffer(7)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
     int row = tid.y;
@@ -1717,13 +1733,9 @@ kernel void grim_fused_dequant_gemm_iq2xs(
         int k_start = b * 256;
         int k_end = min(k_start + 256, k);
         device const uchar* block_ptr = b_packed + (col * blocks_per_col + b) * 74;
-        device const ushort* h_ptr = (device const ushort*)block_ptr;
-        float d = metal_fp16_to_float(h_ptr[0]);
         for (int ki = k_start; ki < k_end; ki++) {
             int in_sb = ki - k_start;
-            uchar q = block_ptr[2 + in_sb / 4];
-            uchar val = (q >> ((in_sb % 4) * 2)) & 3;
-            acc += a[row * k + ki] * d * (float)val;
+            acc += a[row * k + ki] * iq2xs_decode(block_ptr, in_sb, grid, signs_tab);
         }
     }
     out[row * n + col] = acc;
@@ -1739,6 +1751,7 @@ kernel void grim_fused_dequant_gemm_iq2s(
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
+    device const ulong* grid [[buffer(6)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
     int row = tid.y;
@@ -1751,13 +1764,9 @@ kernel void grim_fused_dequant_gemm_iq2s(
         int k_start = b * 256;
         int k_end = min(k_start + 256, k);
         device const uchar* block_ptr = b_packed + (col * blocks_per_col + b) * 82;
-        device const ushort* h_ptr = (device const ushort*)block_ptr;
-        float d = metal_fp16_to_float(h_ptr[0]);
         for (int ki = k_start; ki < k_end; ki++) {
             int in_sb = ki - k_start;
-            uchar q = block_ptr[2 + in_sb / 4];
-            uchar val = (q >> ((in_sb % 4) * 2)) & 3;
-            acc += a[row * k + ki] * d * (float)val;
+            acc += a[row * k + ki] * iq2s_decode(block_ptr, in_sb, grid);
         }
     }
     out[row * n + col] = acc;
@@ -1774,6 +1783,8 @@ kernel void grim_fused_dequant_gemm_iq3xxs(
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
+    device const uint* grid [[buffer(6)]],
+    device const uchar* signs_tab [[buffer(7)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
     int row = tid.y;
@@ -1785,14 +1796,10 @@ kernel void grim_fused_dequant_gemm_iq3xxs(
     for (int b = 0; b < blocks_per_col; b++) {
         int k_start = b * 256;
         int k_end = min(k_start + 256, k);
-        device const uchar* block_ptr = b_packed + (col * blocks_per_col + b) * 96;
-        device const ushort* h_ptr = (device const ushort*)block_ptr;
-        float d = metal_fp16_to_float(h_ptr[0]);
+        device const uchar* block_ptr = b_packed + (col * blocks_per_col + b) * 98;
         for (int ki = k_start; ki < k_end; ki++) {
             int in_sb = ki - k_start;
-            uchar q = block_ptr[2 + in_sb / 3];
-            uchar val = (q >> ((in_sb % 3) * 2)) & 7;
-            acc += a[row * k + ki] * d * (float)val;
+            acc += a[row * k + ki] * iq3xxs_decode(block_ptr, in_sb, grid, signs_tab);
         }
     }
     out[row * n + col] = acc;
@@ -1808,6 +1815,7 @@ kernel void grim_fused_dequant_gemm_iq3s(
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
+    device const uint* grid [[buffer(6)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
     int row = tid.y;
@@ -1819,14 +1827,10 @@ kernel void grim_fused_dequant_gemm_iq3s(
     for (int b = 0; b < blocks_per_col; b++) {
         int k_start = b * 256;
         int k_end = min(k_start + 256, k);
-        device const uchar* block_ptr = b_packed + (col * blocks_per_col + b) * 104;
-        device const ushort* h_ptr = (device const ushort*)block_ptr;
-        float d = metal_fp16_to_float(h_ptr[0]);
+        device const uchar* block_ptr = b_packed + (col * blocks_per_col + b) * 110;
         for (int ki = k_start; ki < k_end; ki++) {
             int in_sb = ki - k_start;
-            uchar q = block_ptr[2 + in_sb / 3];
-            uchar val = (q >> ((in_sb % 3) * 2)) & 7;
-            acc += a[row * k + ki] * d * (float)val;
+            acc += a[row * k + ki] * iq3s_decode(block_ptr, in_sb, grid);
         }
     }
     out[row * n + col] = acc;
@@ -3484,5 +3488,85 @@ kernel void grim_copy_strided(
         int r = int(id) / row_len;
         int c = int(id) % row_len;
         dst[id] = src[r * src_stride + src_offset + c];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MLA absorbed decode: online-softmax attention over the latent KV cache.
+// One threadgroup per query head. Each thread owns a slice of the latent
+// output accumulator; the per-token score is a threadgroup reduction.
+// ---------------------------------------------------------------------------
+kernel void grim_mla_absorbed_decode(
+    device const float* q_abs [[buffer(0)]],  // [num_heads, R]
+    device const float* q_rope [[buffer(1)]], // [num_heads, rope]
+    device const float* kv [[buffer(2)]],     // [seq, R + rope]
+    device float* out [[buffer(3)]],          // [num_heads, R]
+    constant int& kv_lora_rank [[buffer(4)]],
+    constant int& qk_rope_dim [[buffer(5)]],
+    constant int& seq_len [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bdim [[threads_per_threadgroup]]
+) {
+    threadgroup float s_dot[256];
+    threadgroup float s_max;
+    threadgroup float s_sum;
+    threadgroup float s_alpha;
+    threadgroup float s_w;
+
+    int r = kv_lora_rank;
+    int d_total = r + qk_rope_dim;
+    float scale = rsqrt(float(d_total));
+    device const float* kv_base = kv;
+    device const float* qa = q_abs + tg * r;
+    device const float* qr = q_rope + tg * qk_rope_dim;
+
+    if (tid == 0u) {
+        s_max = -INFINITY;
+        s_sum = 0.0f;
+    }
+    float acc = 0.0f;
+
+    for (int t = 0; t < seq_len; ++t) {
+        device const float* slot = kv_base + t * d_total;
+        float part = 0.0f;
+        for (int i = int(tid); i < r; i += int(bdim)) {
+            part += qa[i] * slot[i];
+        }
+        if (tid < uint(qk_rope_dim)) {
+            part += qr[tid] * slot[r + tid];
+        }
+        s_dot[tid] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = bdim / 2u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_dot[tid] += s_dot[tid + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (tid == 0u) {
+            float score = s_dot[0] * scale;
+            float m_new = max(s_max, score);
+            s_alpha = exp(s_max - m_new);
+            s_w = exp(score - m_new);
+            s_sum = s_sum * s_alpha + s_w;
+            s_max = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float alpha = s_alpha;
+        float w = s_w;
+        acc *= alpha;
+        for (int i = int(tid); i < r; i += int(bdim)) {
+            acc += w * slot[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_sum = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+    for (int i = int(tid); i < r; i += int(bdim)) {
+        out[tg * r + i] = acc * inv_sum;
     }
 }

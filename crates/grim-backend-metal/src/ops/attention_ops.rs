@@ -508,7 +508,60 @@ impl AttentionOps for MetalDevice {
         _w_uv_offset_words: usize,
         _w_uv_head_stride_words: usize,
     ) -> Result<Box<dyn ComputeHandle>> {
-        // CPU fallback / host validation for MLA absorbed decode on Metal
+        // GPU fast path: online-softmax latent attention, one threadgroup per
+        // head, writing straight into `out`.
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let qa = q_absorbed
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let qr = q_rope
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let kv = kv_cache
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let ob = out
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                if let (Some(qa), Some(qr), Some(kv), Some(ob)) = (qa, qr, kv, ob) {
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi(
+                            "mla_absorbed_decode: encoder failed".into(),
+                        ))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.mla_absorbed_decode);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(qa), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(qr), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(kv), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 3);
+                    }
+                    let vals = [kv_lora_rank as i32, qk_rope_dim as i32, seq_len as i32];
+                    for (i, val) in vals.iter().enumerate() {
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(val), 4, 4 + i);
+                        }
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(num_heads as u64, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok(Box::new(MetalHandle {
+                        command_buffer: cmd,
+                    }));
+                }
+            }
+        }
+
+        // CPU fallback: decode on the host and write into `out`.
         let q_abs_vec = q_absorbed.to_cpu_vec_f32()?;
         let q_rope_vec = q_rope.to_cpu_vec_f32()?;
         let kv_cache_vec = kv_cache.to_cpu_vec_f32()?;
@@ -561,8 +614,28 @@ impl AttentionOps for MetalDevice {
             }
         }
 
-        let updated = self.from_cpu(&out_acc, out.shape(), out.dtype())?;
-        let _ = updated;
+        let bytes: Vec<u8> = out_acc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out_s = out
+            .as_any()
+            .downcast_ref::<MetalStorage>()
+            .ok_or_else(|| Error::Backend("mla_absorbed_decode: out is not MetalStorage".into()))?;
+        if let Some(ref buf) = out_s.buffer {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buf.contents().as_ptr() as *mut u8,
+                    bytes.len(),
+                );
+            }
+        } else if let Some(ref data) = out_s.data {
+            let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
+            let n = bytes.len().min(guard.len());
+            guard[..n].copy_from_slice(&bytes[..n]);
+        } else {
+            return Err(Error::Backend(
+                "mla_absorbed_decode: out has no storage".into(),
+            ));
+        }
         Ok(Box::new(grim_tensor::backend::ReadyHandle))
     }
 

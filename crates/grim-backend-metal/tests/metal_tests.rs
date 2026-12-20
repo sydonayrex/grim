@@ -335,3 +335,61 @@ fn test_metal_mla_q_kv_norm_split() {
         }
     }
 }
+
+#[test]
+fn test_metal_mla_absorbed_decode() {
+    use grim_tensor::AttentionOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (heads, r, rope, seq) = (2usize, 4usize, 2usize, 3usize);
+    let d_total = r + rope;
+    let q_abs_data: Vec<f32> = (0..heads * r).map(|i| (i as f32) * 0.3 - 0.5).collect();
+    let q_rope_data: Vec<f32> = (0..heads * rope).map(|i| 0.7 - (i as f32) * 0.2).collect();
+    let kv_data: Vec<f32> = (0..seq * d_total).map(|i| ((i as f32) * 0.11).sin()).collect();
+
+    let q_abs = dev.from_cpu(&q_abs_data, &Shape::new(vec![heads, r]), DType::F32).unwrap();
+    let q_rope = dev.from_cpu(&q_rope_data, &Shape::new(vec![heads, rope]), DType::F32).unwrap();
+    let kv = dev.from_cpu(&kv_data, &Shape::new(vec![seq, d_total]), DType::F32).unwrap();
+    let out = dev.zeros(&Shape::new(vec![heads, r]), DType::F32).unwrap();
+
+    let handle = dev
+        .mla_absorbed_decode(
+            q_abs.as_ref(), q_rope.as_ref(), kv.as_ref(), None, out.as_ref(),
+            heads, r, rope, r, seq, 0, 0,
+        )
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    // Host reference, mirroring the documented decode.
+    let scale = 1.0f32 / (d_total as f32).sqrt();
+    let mut want = vec![0.0f32; heads * r];
+    for h in 0..heads {
+        let qa = &q_abs_data[h * r..(h + 1) * r];
+        let qr = &q_rope_data[h * rope..(h + 1) * rope];
+        let mut scores = vec![0.0f32; seq];
+        let mut mx = f32::NEG_INFINITY;
+        for t in 0..seq {
+            let slot = &kv_data[t * d_total..(t + 1) * d_total];
+            let mut dot = 0.0f32;
+            for i in 0..r {
+                dot += qa[i] * slot[i];
+            }
+            for i in 0..rope {
+                dot += qr[i] * slot[r + i];
+            }
+            scores[t] = dot * scale;
+            mx = mx.max(scores[t]);
+        }
+        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+        let inv: f32 = 1.0 / exps.iter().sum::<f32>();
+        for t in 0..seq {
+            let w = exps[t] * inv;
+            for i in 0..r {
+                want[h * r + i] += w * kv_data[t * d_total + i];
+            }
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}

@@ -133,15 +133,26 @@ fn test_metal_fused_iq2xxs_gemm_covers_full_output() {
     let v = out.to_cpu_vec_f32().unwrap();
     assert_eq!(v.len(), m * n);
 
-    // Identical blocks mean every output element must be the same positive
-    // value. The old row/col swap only wrote the first few entries under the
-    // wrong guard, so unwritten zeros expose it.
-    for (idx, got) in v.iter().enumerate() {
-        assert!(*got > 0.0, "output[{idx}] was not computed: {got}");
+    // Exact-decode parity: all blocks are identical, so column j of the
+    // output is sum over the oracle's dequantized weights for that column.
+    let w = grim_quant::dequant_iq2xxs(&bytes, n * k).unwrap();
+    for j in 0..n {
+        let want: f32 = w[j * k..(j + 1) * k].iter().sum();
         assert!(
-            (got - v[0]).abs() < 1e-3,
-            "output[{idx}] = {got} differs from output[0] = {}",
+            (v[j] - want).abs() < 1e-2 * want.abs().max(1.0),
+            "column {j}: got {} want {want}",
+            v[j]
+        );
+        assert!(
+            (v[j] - v[0]).abs() < 1e-3,
+            "column {j} = {} differs from column 0 = {}",
+            v[j],
             v[0]
+        );
+        assert!(
+            (v[n + j] - v[0]).abs() < 1e-3,
+            "row 1 column {j} = {} differs from row 0",
+            v[n + j]
         );
     }
 }
