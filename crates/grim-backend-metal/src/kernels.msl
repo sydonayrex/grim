@@ -5157,3 +5157,31 @@ kernel void grim_kda_gated_delta_rule_step(
     }
     out[row] = y;
 }
+
+// C[M,N] = A[M,K] @ dequant(B[N,K]) for NVFP4 B: 9-byte sub-blocks of 16
+// values (8 code bytes of E2M1 nibbles + one inline E4M3 scale).
+kernel void grim_fused_dequant_gemm_nvfp4(
+    device const float* a [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int subs = (k + 15) / 16;
+    device const uchar* b_row = b_packed + col * subs * 9;
+    float acc = 0.0f;
+    for (int ki = 0; ki < k; ++ki) {
+        device const uchar* blk = b_row + (ki / 16) * 9;
+        int in_sub = ki % 16;
+        uchar cb = blk[1 + in_sub / 2];
+        int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+        acc += a[row * k + ki] * metal_mxfp4_to_float(nib, 127)
+             * metal_fp8_e4m3_to_float(blk[0]);
+    }
+    out[row * n + col] = acc;
+}
