@@ -118,6 +118,71 @@ fn dev_linear_iq3s(dev: &RocmDevice, ord: usize, n: usize, k: usize, seed: usize
     Linear::from_tensor(t, None)
 }
 
+/// IQ4_XS dtype: the format the Qwen4 expert banks carry.
+fn iq4xs_dtype() -> DType {
+    DType {
+        arith: ArithType::F32,
+        storage: Storage::KQuant(KQuantScheme::IQ4XS),
+    }
+}
+
+/// Real IQ4_XS blocks from grim-quant's own encoder over the seeded LCG
+/// vector (136 B per 256 weights; the ROCm uploader stores them verbatim).
+fn iq4xs_bytes_seeded(n: usize, k: usize, seed: usize) -> Vec<u8> {
+    assert_eq!(k % 256, 0);
+    let w = lcg_vec(seed as u64, n * k);
+    let b = grim_quant::quant_iq4xs(&w).expect("quant_iq4xs");
+    assert_eq!(
+        b.len(),
+        n * k / 256 * 136,
+        "IQ4_XS super-block is 136 B / 256 weights"
+    );
+    b
+}
+
+/// Device IQ4_XS bank Linear.
+fn dev_linear_iq4xs(dev: &RocmDevice, ord: usize, n: usize, k: usize, seed: usize) -> Linear {
+    let alloc = dev.allocator_handle();
+    let st = RocmStorage::copy_from_host_raw_bytes(
+        &iq4xs_bytes_seeded(n, k, seed),
+        &Shape::new(vec![n, k]),
+        iq4xs_dtype(),
+        &alloc,
+        ord,
+    )
+    .unwrap();
+    let t = Tensor::new(
+        std::sync::Arc::from(st),
+        Shape::new(vec![n, k]),
+        iq4xs_dtype(),
+        grim_tensor::dtype::QuantProvenance::default(),
+        Device::Rocm(ord),
+    );
+    Linear::from_tensor(t, None)
+}
+
+/// IQ4_XS expert bank, seeded like [`device_bank`].
+fn device_bank_iq4xs(
+    dev: &RocmDevice,
+    ord: usize,
+    n_exp: usize,
+    hidden: usize,
+    inter: usize,
+    seed_base: usize,
+) -> ExpertBank {
+    ExpertBank {
+        gate: (0..n_exp)
+            .map(|e| dev_linear_iq4xs(dev, ord, inter, hidden, bank_seed(seed_base, e, 0)))
+            .collect(),
+        up: (0..n_exp)
+            .map(|e| dev_linear_iq4xs(dev, ord, inter, hidden, bank_seed(seed_base, e, 1)))
+            .collect(),
+        down: (0..n_exp)
+            .map(|e| dev_linear_iq4xs(dev, ord, hidden, inter, bank_seed(seed_base, e, 2)))
+            .collect(),
+    }
+}
+
 fn dev_linear_with_seed(
     dev: &RocmDevice,
     ord: usize,
@@ -184,6 +249,31 @@ fn lcg_vec(seed: u64, n: usize) -> Vec<f32> {
     out
 }
 
+/// Decode the packed Q8_1 activation layout: per 32-value block, an f16
+/// scale, an f16 sum, then 32 i8 codes.
+fn dequant_q81(packed: &[u8], len: usize) -> Vec<f32> {
+    let f16 = |b: &[u8]| {
+        let h = (b[0] as u16) | ((b[1] as u16) << 8);
+        let s = if h & 0x8000 != 0 { -1.0f32 } else { 1.0f32 };
+        let e = ((h >> 10) & 0x1f) as i32;
+        let m = (h & 0x3ff) as f32;
+        s * if e == 0 {
+            m / 1024.0 * 2f32.powi(-14)
+        } else {
+            (1.0 + m / 1024.0) * 2f32.powi(e - 15)
+        }
+    };
+    let mut out = vec![0f32; len];
+    for (bi, chunk) in out.chunks_mut(32).enumerate() {
+        let base = bi * 36;
+        let scale = f16(&packed[base..base + 2]);
+        for (i, o) in chunk.iter_mut().enumerate() {
+            *o = scale * (packed[base + 4 + i] as i8 as f32);
+        }
+    }
+    out
+}
+
 /// Device expert bank with seed-varied IQ2_XXS weights.
 fn device_bank(
     dev: &RocmDevice,
@@ -206,6 +296,13 @@ fn device_bank(
     }
 }
 
+/// Which K-quant the host oracle mirrors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BankScheme {
+    Iq3s,
+    Iq4xs,
+}
+
 /// Host mirror of the expert banks: re-generates the same bytes from the seed
 /// convention and dequantizes lazily (keeps the production-shape test from
 /// holding 3x the bank in host f32).
@@ -214,24 +311,55 @@ struct HostBanks {
     hidden: usize,
     inter: usize,
     seed_base: usize,
+    scheme: BankScheme,
     cache: HashMap<usize, (Vec<f32>, Vec<f32>, Vec<f32>)>,
 }
 
 impl HostBanks {
     fn new(n_exp: usize, hidden: usize, inter: usize, seed_base: usize) -> Self {
-        Self { n_exp, hidden, inter, seed_base, cache: HashMap::new() }
+        Self {
+            n_exp,
+            hidden,
+            inter,
+            seed_base,
+            scheme: BankScheme::Iq3s,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn new_iq4xs(n_exp: usize, hidden: usize, inter: usize, seed_base: usize) -> Self {
+        Self {
+            scheme: BankScheme::Iq4xs,
+            ..Self::new(n_exp, hidden, inter, seed_base)
+        }
     }
 
     fn expert(&mut self, e: usize) -> &(Vec<f32>, Vec<f32>, Vec<f32>) {
         assert!(e < self.n_exp);
         if !self.cache.contains_key(&e) {
             let (h, i) = (self.hidden, self.inter);
-            let gb = iq3s_bytes_seeded(i, h, bank_seed(self.seed_base, e, 0));
-            let ub = iq3s_bytes_seeded(i, h, bank_seed(self.seed_base, e, 1));
-            let db = iq3s_bytes_seeded(h, i, bank_seed(self.seed_base, e, 2));
-            let g = grim_quant::dequant_iq3s(&gb, i * h).expect("gate dequant");
-            let u = grim_quant::dequant_iq3s(&ub, i * h).expect("up dequant");
-            let d = grim_quant::dequant_iq3s(&db, h * i).expect("down dequant");
+            let (g, u, d) = match self.scheme {
+                BankScheme::Iq3s => {
+                    let gb = iq3s_bytes_seeded(i, h, bank_seed(self.seed_base, e, 0));
+                    let ub = iq3s_bytes_seeded(i, h, bank_seed(self.seed_base, e, 1));
+                    let db = iq3s_bytes_seeded(h, i, bank_seed(self.seed_base, e, 2));
+                    (
+                        grim_quant::dequant_iq3s(&gb, i * h).expect("gate dequant"),
+                        grim_quant::dequant_iq3s(&ub, i * h).expect("up dequant"),
+                        grim_quant::dequant_iq3s(&db, h * i).expect("down dequant"),
+                    )
+                }
+                BankScheme::Iq4xs => {
+                    let gb = iq4xs_bytes_seeded(i, h, bank_seed(self.seed_base, e, 0));
+                    let ub = iq4xs_bytes_seeded(i, h, bank_seed(self.seed_base, e, 1));
+                    let db = iq4xs_bytes_seeded(h, i, bank_seed(self.seed_base, e, 2));
+                    (
+                        grim_quant::dequant_iq4xs(&gb, i * h).expect("gate dequant"),
+                        grim_quant::dequant_iq4xs(&ub, i * h).expect("up dequant"),
+                        grim_quant::dequant_iq4xs(&db, h * i).expect("down dequant"),
+                    )
+                }
+            };
             self.cache.insert(e, (g, u, d));
         }
         &self.cache[&e]
@@ -477,6 +605,212 @@ fn moe_multi_row_matches_per_row() -> GrimResult<()> {
             assert!(row1 > 0.0, "rows={rows}: row 1 must change (router row changed)");
         }
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// IQ4_XS: production arm selection + grouped-vs-generic parity
+// ---------------------------------------------------------------------------
+
+fn u8_dtype() -> DType {
+    DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    }
+}
+
+fn read_u32(st: &RocmStorage) -> Vec<u32> {
+    st.copy_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn read_f32(st: &RocmStorage) -> Vec<f32> {
+    st.copy_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// IQ4_XS experts ride the production fused arm: `Qwen38FusedKqBank::try_build`
+/// accepts the bank (hidden/inter % 256 == 0), the packed fmt ids are 7/7, and
+/// `route_and_dispatch_fused_kq_native` - the function `Qwen38MoeBlock::forward`
+/// calls for decode-shaped dispatches - launches
+/// `grim_dot4_iq4xs_q81_moe_grouped`, NOT the generic per-pair IQ4_XS GEMV.
+///
+/// Parity: the fused arm against the generic path built from the SAME device
+/// routing and the SAME Q8_1 activation bytes, one IQ4_XS GEMV per routed pair
+/// (the kernel the bench calls "generic"), with the host doing silu and the
+/// weighted combine. `max_rel < 1e-3` is the file's tolerance helper.
+#[test]
+fn moe_iq4xs_fused_arm_routes_grouped_and_matches_generic() -> GrimResult<()> {
+    let Some(dev) = gpu_device() else { return Ok(()) };
+    let _lock = take_gpu_test_lock_logged();
+    let ord = 0usize;
+    let (hidden, inter, n_exp, top_k) = (512usize, 256usize, 4usize, 2usize);
+    let bank = device_bank_iq4xs(&dev, ord, n_exp, hidden, inter, 900);
+
+    // Production arm selection: try_build accepts an IQ4_XS bank whose
+    // dimensions satisfy the grouped kernel's 256-weight super-block walk.
+    let fused = Qwen38FusedKqBank::try_build(&bank)
+        .expect("try_build must accept IQ4_XS with hidden/inter % 256 == 0");
+    assert_eq!(fused.gate_fmt(), 7, "gate fmt id for IQ4_XS");
+    assert_eq!(fused.down_fmt(), 7, "down fmt id for IQ4_XS");
+
+    let scale = 2.5f32;
+    let norm_topk = true;
+    let x_host = lcg_vec(71, hidden);
+    let logits_host = lcg_vec(73, n_exp);
+    let x = dev_f32(&dev, ord, &x_host, vec![1, hidden]);
+    let logits = dev_f32(&dev, ord, &logits_host, vec![1, n_exp]);
+
+    // Fused arm: what `Qwen38MoeBlock::forward` runs for decode.
+    grim_backend_rocm::reset_kernel_route_counters();
+    let got =
+        route_and_dispatch_fused_kq_native(&x, &logits, &fused, n_exp, top_k, scale, norm_topk)?
+            .to_vec_f32()?;
+    dev.synchronize();
+    let routes: Vec<String> = grim_backend_rocm::kernel_route_snapshot()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        routes
+            .iter()
+            .any(|r| r == "grim_dot4_iq4xs_q81_moe_grouped"),
+        "fused IQ4_XS arm must launch the grouped kernel; routes: {routes:?}"
+    );
+    assert!(
+        !routes
+            .iter()
+            .any(|r| r.starts_with("grim_dot4_iq4xs_q81_gemv")),
+        "fused IQ4_XS arm must not launch the generic per-pair IQ4_XS GEMV; routes: {routes:?}"
+    );
+
+    // Generic path: per-pair IQ4_XS GEMVs over the SAME device routing and the
+    // SAME Q8_1 activation bytes the fused arm consumes; silu + weighted
+    // combine on the host.
+    let u32_dt = DType {
+        arith: ArithType::U32,
+        storage: Storage::Native,
+    };
+    let tok_st = dev.zeros(&Shape::new(vec![top_k]), u32_dt.clone())?;
+    let exp_st = dev.zeros(&Shape::new(vec![top_k]), u32_dt)?;
+    let w_st = dev.zeros(&Shape::new(vec![top_k]), DType::F32)?;
+    let tok_r = tok_st.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let exp_r = exp_st.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let w_r = w_st.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let logits_r = logits.storage().as_any().downcast_ref::<RocmStorage>().unwrap();
+    let x_r = x.storage().as_any().downcast_ref::<RocmStorage>().unwrap();
+    dev.moe_route_topk_on_device(logits_r, None, tok_r, exp_r, w_r, 1, n_exp, top_k, 0, norm_topk)?;
+    let x_q81 = dev.zeros(&Shape::new(vec![(hidden / 32) * 36]), u8_dtype())?;
+    let x_q81_r = x_q81.as_any().downcast_ref::<RocmStorage>().unwrap();
+    dev.launch_quantize_q8_1(x_r, x_q81_r, 1, hidden)?;
+    dev.synchronize();
+    let exps = read_u32(exp_r);
+    let wts = read_f32(w_r);
+
+    // Host oracle: IQ4_XS weights dequantized by grim-quant, dotted against
+    // the EXACT Q8_1 activation bytes the kernels consumed.
+    let mut hb = HostBanks::new_iq4xs(n_exp, hidden, inter, 900);
+    let x_dq = dequant_q81(&x_q81_r.copy_to_host().unwrap(), hidden);
+    let mut want_or = vec![0f32; hidden];
+
+    let mut want = vec![0f32; hidden];
+    let mut worst_gu = 0f32;
+    for p in 0..top_k {
+        let e = exps[p] as usize;
+        let gate_st = bank.gate[e]
+            .weight
+            .storage()
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .unwrap();
+        let up_st = bank.up[e]
+            .weight
+            .storage()
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .unwrap();
+        let down_st = bank.down[e]
+            .weight
+            .storage()
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .unwrap();
+        let g_out = dev.zeros(&Shape::new(vec![inter]), DType::F32)?;
+        let u_out = dev.zeros(&Shape::new(vec![inter]), DType::F32)?;
+        let g_r = g_out.as_any().downcast_ref::<RocmStorage>().unwrap();
+        let u_r = u_out.as_any().downcast_ref::<RocmStorage>().unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(x_q81_r, gate_st, g_r, 1, inter, hidden)?;
+        dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(x_q81_r, up_st, u_r, 1, inter, hidden)?;
+        dev.synchronize();
+        let g = read_f32(g_r);
+        let u = read_f32(u_r);
+        let act: Vec<f32> = g
+            .iter()
+            .zip(&u)
+            .map(|(g, u)| (g / (1.0 + (-g).exp())) * u)
+            .collect();
+        let act_st = dev_f32(&dev, ord, &act, vec![1, inter]);
+        let act_r = act_st.storage().as_any().downcast_ref::<RocmStorage>().unwrap();
+        let act_q81 = dev.zeros(&Shape::new(vec![(inter / 32) * 36]), u8_dtype())?;
+        let act_q81_r = act_q81.as_any().downcast_ref::<RocmStorage>().unwrap();
+        dev.launch_quantize_q8_1(act_r, act_q81_r, 1, inter)?;
+        let d_out = dev.zeros(&Shape::new(vec![hidden]), DType::F32)?;
+        let d_r = d_out.as_any().downcast_ref::<RocmStorage>().unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(act_q81_r, down_st, d_r, 1, hidden, inter)?;
+        dev.synchronize();
+        let d = read_f32(d_r);
+        let w_eff = wts[p] * scale;
+        for h in 0..hidden {
+            want[h] += w_eff * d[h];
+        }
+
+        // Oracle leg: same x Q8_1 bytes, the exact act Q8_1 bytes the down
+        // GEMV just decoded, weights from grim-quant.
+        let (wg, wu, wd) = hb.expert(e);
+        let g_or: Vec<f32> = (0..inter)
+            .map(|j| (0..hidden).map(|kk| wg[j * hidden + kk] * x_dq[kk]).sum())
+            .collect();
+        let u_or: Vec<f32> = (0..inter)
+            .map(|j| (0..hidden).map(|kk| wu[j * hidden + kk] * x_dq[kk]).sum())
+            .collect();
+        worst_gu = worst_gu.max(max_rel(&g, &g_or)).max(max_rel(&u, &u_or));
+        let act_dq = dequant_q81(&act_q81_r.copy_to_host().unwrap(), inter);
+        let d_or: Vec<f32> = (0..hidden)
+            .map(|h| (0..inter).map(|j| wd[h * inter + j] * act_dq[j]).sum())
+            .collect();
+        for h in 0..hidden {
+            want_or[h] += w_eff * d_or[h];
+        }
+    }
+
+    let rel = max_rel(&got, &want);
+    eprintln!(
+        "[iq4xs-fused] hidden={hidden} inter={inter} experts={n_exp} top_k={top_k}: \
+         grouped arm vs per-pair generic max_rel={rel:.3e}"
+    );
+    assert!(
+        rel < 1e-3,
+        "IQ4_XS fused arm vs generic per-pair path: max rel {rel}"
+    );
+    let rel_or = max_rel(&got, &want_or);
+    eprintln!(
+        "[iq4xs-fused] grouped arm vs dequant-weights host oracle max_rel={rel_or:.3e}; \
+         generic gate/up GEMV vs oracle max_rel={worst_gu:.3e}"
+    );
+    assert!(
+        rel_or < 1e-3,
+        "IQ4_XS fused arm vs host oracle: max rel {rel_or}"
+    );
+    assert!(
+        worst_gu < 1e-3,
+        "IQ4_XS generic gate/up GEMV vs host oracle: max rel {worst_gu}"
+    );
     Ok(())
 }
 

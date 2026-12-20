@@ -210,6 +210,11 @@ const TAG_W8A8_FP8: u64 = 2;
 /// stack of the same dims (which carries a real up).
 const TAG_GELU: u64 = 5;
 
+/// `kq_native_fmt_id` id of IQ4_XS: the one K-quant with a grouped dot4 arm
+/// (`grim_dot4_iq4xs_q81_moe_grouped`) but NO decode in either kernel the
+/// shared K-quant arm launches (`grim_dequant_expert_banks_f32`, per-pair).
+const KQ_FMT_IQ4XS: i32 = 7;
+
 /// Device-resident routing triple: sortless (token, expert, weight) buffers.
 struct RoutingBuffers {
     tokens: Arc<dyn grim_tensor::BackendStorage>,
@@ -432,6 +437,32 @@ pub(crate) fn ensure_kq_native(
         ));
     }
     let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+    let fmt_of = |t: &grim_tensor::Tensor, what: &str| -> Result<i32> {
+        crate::qwen4exp_moe_device::kq_native_fmt_id(&t.dtype()).ok_or_else(|| {
+            grim_core::error::Error::Backend(format!(
+                "kq native: no fmt id for {what} bank dtype {:?}",
+                t.dtype()
+            ))
+        })
+    };
+    let gate_fmt = fmt_of(&experts[0].gate.weight, "gate")?;
+    let down_fmt = fmt_of(&experts[0].down.weight, "down")?;
+    // IQ4_XS (fmt 7) is refused BY NAME before any kernel can run on it.
+    // Both kernels this arm launches switch their block stride on these fmt
+    // ids and NEITHER decodes IQ4_XS: `grim_dequant_expert_banks_f32` has no
+    // IQ4_XS case (`grim_kq_fmt_block_bytes(7)` is 0, so it writes nothing and
+    // the untouched zeros pass as a valid result), and the per-pair kernel
+    // decodes IQ3_S gate/up + Q4_K|IQ3_S down only. The Qwen4 grouped dot4
+    // arm (`grim_dot4_iq4xs_q81_moe_grouped`) DOES decode it, so the right
+    // outcome here is to leave the arm unbuilt and let the f32 dequant arm
+    // (whose `to_vec_f32` handles IQ4_XS) serve the dispatch.
+    if gate_fmt == KQ_FMT_IQ4XS || down_fmt == KQ_FMT_IQ4XS {
+        return Err(grim_core::error::Error::Backend(format!(
+            "kq native: IQ4_XS (fmt 7) has no decode in grim_dequant_expert_banks_f32 \
+             or the per-pair kernel (gate fmt {gate_fmt}, down fmt {down_fmt}); \
+             the grouped dot4 arm serves IQ4_XS"
+        )));
+    }
     // Scheme contract: gate/up decode as IQ3_S, down as Q4_K (xing4.0's
     // banks). Any other combination refuses - a wrong per-format decode is
     // exactly the class of bug that size checks cannot see.
@@ -515,16 +546,6 @@ pub(crate) fn ensure_kq_native(
     let gate_bytes = pick_expert_bytes(&experts[0], |e| &e.gate.weight);
     let down_bytes = pick_expert_bytes(&experts[0], |e| &e.down.weight);
     let down_q4k = scheme_of(&experts[0].down.weight)? == grim_tensor::KQuantScheme::Q4K;
-    let fmt_of = |t: &grim_tensor::Tensor, what: &str| -> Result<i32> {
-        crate::qwen4exp_moe_device::kq_native_fmt_id(&t.dtype()).ok_or_else(|| {
-            grim_core::error::Error::Backend(format!(
-                "kq native: no fmt id for {what} bank dtype {:?}",
-                t.dtype()
-            ))
-        })
-    };
-    let gate_fmt = fmt_of(&experts[0].gate.weight, "gate")?;
-    let down_fmt = fmt_of(&experts[0].down.weight, "down")?;
     let resident = KqNativeResident {
         gate_ptrs,
         up_ptrs,
@@ -1170,6 +1191,19 @@ pub fn fused_moe_dispatch_from_logits_with_bias(
             cache.trace_arm_refusal("KqNative", e);
         }
         if let Ok(kq) = ensure_kq_native(ordinal, experts, cache) {
+            // Defense in depth: ensure_kq_native refuses IQ4_XS (fmt 7), but
+            // this is the exact block whose prefill dequant (`grim_dequant_
+            // expert_banks_f32`) would silently write NOTHING for it and whose
+            // per-pair kernel would read the wrong block stride. Never launch
+            // either on fmt 7, whatever the cache holds.
+            if kq.gate_fmt == KQ_FMT_IQ4XS || kq.down_fmt == KQ_FMT_IQ4XS {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "kq native dispatch: IQ4_XS (fmt 7) has no decode in grim_dequant_expert_banks_f32 \
+                     or the per-pair kernel (gate fmt {}, down fmt {}); the grouped dot4 arm serves IQ4_XS",
+                    kq.gate_fmt, kq.down_fmt
+                ))
+                .into());
+            }
             if let Some(e0) = experts.first() {
                 let sch = match &e0.gate.weight.dtype().storage {
                     grim_tensor::Storage::KQuant(sch) => format!("{sch:?}"),
@@ -3367,6 +3401,75 @@ mod kq_native_integration_tests {
         eprintln!(
             "[dg-timing] decode shape (1 tok, 4 pairs/4 experts): kq per-pair {kq_ms:.2} ms/call, dequant-gemm {arm_ms:.2} ms/call, ratio {:.2}x",
             kq_ms / arm_ms
+        );
+    }
+
+    /// IQ4_XS banks are refused BY NAME by the kq arm: neither kernel it
+    /// launches decodes fmt 7 - `grim_dequant_expert_banks_f32` has no
+    /// IQ4_XS case (its block-size switch returns 0, so it writes nothing
+    /// and untouched zeros pass as a valid result), and the per-pair kernel
+    /// reads IQ3_S gate/up + Q4_K|IQ3_S down. The refusal leaves the arm
+    /// unbuilt so the f32 dequant arm (whose `to_vec_f32` does decode
+    /// IQ4_XS) serves the dispatch instead of a silently wrong kernel.
+    #[test]
+    #[ignore = "needs a ROCm device; GRIM_RUN_GPU_TESTS=1"]
+    fn iq4xs_banks_are_refused_by_kq_native() {
+        if std::env::var("GRIM_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+        let ord = 0usize;
+        let dev = grim_backend_rocm::RocmDevice::shared(ord);
+        let (hidden, inter, n_exp) = (512usize, 256usize, 2usize);
+        let iq4xs = grim_tensor::DType {
+            arith: grim_tensor::ArithType::F32,
+            storage: grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4XS),
+        };
+        let lin = |rows: usize, cols: usize| -> Linear {
+            // 136 B per 256 weights: the IQ4_XS super-block.
+            let bytes = vec![0u8; rows * cols / 256 * 136];
+            let st = dev
+                .from_cpu_bytes(
+                    &bytes,
+                    &grim_tensor::Shape::new(vec![rows, cols]),
+                    iq4xs.clone(),
+                )
+                .expect("upload IQ4_XS bank");
+            let t = grim_tensor::Tensor::new(
+                std::sync::Arc::from(st),
+                grim_tensor::Shape::new(vec![rows, cols]),
+                iq4xs.clone(),
+                grim_tensor::dtype::QuantProvenance::default(),
+                grim_tensor::Device::Rocm(ord),
+            );
+            Linear::from_tensor(t, None)
+        };
+        let experts: Vec<MoeExpert> = (0..n_exp)
+            .map(|_| MoeExpert {
+                gate: lin(inter, hidden),
+                up: lin(inter, hidden),
+                down: lin(hidden, inter),
+            })
+            .collect();
+        let cache = CharonCache::new();
+        let err = match ensure_kq_native(ord, &experts, &cache) {
+            Ok(_) => panic!("IQ4_XS must not build the kq native arm"),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("[kq-iq4xs] refused: {err}");
+        assert!(err.contains("IQ4_XS"), "refusal must name IQ4_XS: {err}");
+        assert!(err.contains("fmt 7"), "refusal must name fmt 7: {err}");
+        assert!(
+            err.contains("grim_dequant_expert_banks_f32"),
+            "refusal must name the kernel that cannot decode it: {err}"
+        );
+        assert!(
+            cache
+                .kq_native
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "a refused arm must leave the cache empty"
         );
     }
 }
