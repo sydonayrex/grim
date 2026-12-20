@@ -18,3 +18,12 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - `rms_norm_inplace` (row-per-threadgroup, alias-safe) and `scale_bias_epilogue` implemented with parity tests.
 - `gather_rows_into` device kernel (byte-addressed row gather) with parity + bounds tests.
 - `lora_accumulate` fused two-stage kernels and the AdamW/Lion/MADAM optimizer steps now dispatch on the GPU and write back (previously the result was discarded).
+
+## Scythe persistent loop - blocked on an engine abstraction
+
+`ScytheTaskDescriptor`/`MoETaskDescriptor` live in `grim-backend-rocm`, and
+`grim-engine`'s `ScytheRingExec` is typed to ROCm storage with
+`launch_scythe_persistent_dispatch` as an inherent ROCm method (not a
+`grim-tensor` trait). A Metal persistent kernel cannot be used until the ring
+types move to a backend-neutral crate and the launcher becomes a trait. This is
+a design dependency, not a missing MSL kernel.

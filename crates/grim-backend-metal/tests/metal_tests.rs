@@ -771,3 +771,46 @@ fn test_metal_optimizer_steps_write_back() {
     assert!((plain - adam_step).abs() < 1e-5, "madam gamma=0 -> {plain}");
     assert!(damped > plain, "magnitude damping must shrink the step: {damped} vs {plain}");
 }
+
+#[test]
+fn test_metal_rerope_matches_repositioned_rope() {
+    use grim_tensor::{AttentionOps, RopeConfig};
+    let dev = MetalDevice::new(0).unwrap();
+    let (b, s, d) = (1usize, 2usize, 4usize);
+    let x: Vec<f32> = (0..b * s * d).map(|i| (i as f32) * 0.3 - 1.0).collect();
+    let old_pos = [1u32, 2u32];
+    let new_pos = [3u32, 1u32];
+    let cfg = RopeConfig::new(d, 10000.0);
+
+    // Interleaved forward RoPE at the given positions (CPU reference).
+    let rope_forward = |pos: &[u32]| -> Vec<f32> {
+        let mut out = x.clone();
+        for si in 0..s {
+            for i in 0..d / 2 {
+                let freq = 1.0f32 / 10000f32.powf((2 * i) as f32 / d as f32);
+                let (sn, cs) = (pos[si] as f32 * freq).sin_cos();
+                let i0 = si * d + 2 * i;
+                let i1 = i0 + 1;
+                let (x0, x1) = (x[i0], x[i1]);
+                out[i0] = x0 * cs - x1 * sn;
+                out[i1] = x0 * sn + x1 * cs;
+            }
+        }
+        out
+    };
+
+    let k_data = rope_forward(&old_pos);
+    let k = dev
+        .from_cpu(&k_data, &Shape::new(vec![b, s, d]), DType::F32)
+        .unwrap();
+    let (out, handle) = dev
+        .rerope(k.as_ref(), &old_pos, &new_pos, &cfg, &Shape::new(vec![b, s, d]))
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let got = out.to_cpu_vec_f32().unwrap();
+    let want = rope_forward(&new_pos);
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "i={i}: got {g} want {w}");
+    }
+}

@@ -4171,3 +4171,42 @@ kernel void grim_fused_madam_step(
     float param_val = p[idx];
     p[idx] = param_val - lr * (step_val + weight_decay * param_val);
 }
+
+// Re-apply RoPE with a new position: undo the rotation at the old position and
+// apply it at the new one. id.x = pair index (0..dim/2), id.y = batch*seq + s.
+kernel void grim_rerope(
+    device const float* k [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    device const uint* old_pos [[buffer(2)]],
+    device const uint* new_pos [[buffer(3)]],
+    constant int& seq_len [[buffer(4)]],
+    constant int& dim [[buffer(5)]],
+    constant float& base [[buffer(6)]],
+    constant int& interleaved [[buffer(7)]],
+    uint2 id [[thread_position_in_grid]]
+) {
+    int hd = dim / 2;
+    int i = int(id.x);
+    if (i >= hd) return;
+    int s = int(id.y) % seq_len;
+    int b = int(id.y) / seq_len;
+    int base_idx = (b * seq_len + s) * dim;
+    // Pairing convention: interleaved (GPT-J) pairs (2i, 2i+1), otherwise the
+    // NeoX half-split pairs (i, i + dim/2).
+    int i0 = (interleaved != 0) ? (2 * i) : i;
+    int i1 = (interleaved != 0) ? (2 * i + 1) : (i + hd);
+
+    float freq = 1.0f / pow(base, float(2 * i) / float(dim));
+    float a_old = float(old_pos[s]) * freq;
+    float a_new = float(new_pos[s]) * freq;
+    float c0 = cos(a_old), s0 = sin(a_old);
+    float c1 = cos(a_new), s1 = sin(a_new);
+
+    float x0 = k[base_idx + i0];
+    float x1 = k[base_idx + i1];
+    // Inverse of the standard rotation, then the forward rotation.
+    float r0 = x0 * c0 + x1 * s0;
+    float r1 = -x0 * s0 + x1 * c0;
+    out[base_idx + i0] = r0 * c1 - r1 * s1;
+    out[base_idx + i1] = r0 * s1 + r1 * c1;
+}

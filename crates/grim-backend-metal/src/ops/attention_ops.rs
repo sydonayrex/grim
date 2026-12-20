@@ -830,6 +830,108 @@ impl AttentionOps for MetalDevice {
         ))
     }
 
+    fn rerope(
+        &self,
+        k: &dyn BackendStorage,
+        old_positions: &[u32],
+        new_positions: &[u32],
+        cfg: &grim_tensor::RopeConfig,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let kb = k
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let dims = out_shape.dims();
+                if let Some(kb) = kb {
+                    if dims.len() == 3 && old_positions.len() == dims[1]
+                        && new_positions.len() == dims[1]
+                    {
+                        let (b, seq, d) = (dims[0], dims[1], dims[2]);
+                        let old_bytes: Vec<u8> =
+                            old_positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+                        let new_bytes: Vec<u8> =
+                            new_positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+                        let u32_dtype = DType {
+                            arith: ArithType::U32,
+                            storage: DTypeStorage::Native,
+                        };
+                        let old_s = self.from_cpu_bytes(
+                            &old_bytes,
+                            &Shape::new(vec![old_positions.len()]),
+                            u32_dtype.clone(),
+                        )?;
+                        let new_s = self.from_cpu_bytes(
+                            &new_bytes,
+                            &Shape::new(vec![new_positions.len()]),
+                            u32_dtype,
+                        )?;
+                        let out_storage = self.zeros(out_shape, DType::F32)?;
+                        let ob = out_storage
+                            .as_any()
+                            .downcast_ref::<MetalStorage>()
+                            .unwrap()
+                            .buffer
+                            .as_ref()
+                            .unwrap();
+                        let oldb = old_s
+                            .as_any()
+                            .downcast_ref::<MetalStorage>()
+                            .unwrap()
+                            .buffer
+                            .as_ref()
+                            .unwrap();
+                        let newb = new_s
+                            .as_any()
+                            .downcast_ref::<MetalStorage>()
+                            .unwrap()
+                            .buffer
+                            .as_ref()
+                            .unwrap();
+                        let cmd = self.get_or_create_command_buffer()?;
+                        let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                            Error::from(MetalError::Ffi("rerope: encoder failed".into()))
+                        })?;
+                        enc.setComputePipelineState(&inner.pipelines.rerope);
+                        unsafe {
+                            enc.setBuffer_offset_atIndex(Some(kb), 0, 0);
+                            enc.setBuffer_offset_atIndex(Some(ob), 0, 1);
+                            enc.setBuffer_offset_atIndex(Some(oldb), 0, 2);
+                            enc.setBuffer_offset_atIndex(Some(newb), 0, 3);
+                        }
+                        let sl = seq as i32;
+                        let dv = d as i32;
+                        let base = cfg.base;
+                        let ilv = i32::from(cfg.interleaved);
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(&sl), 4, 4);
+                            enc.setBytes_length_atIndex(mtl_bytes(&dv), 4, 5);
+                            enc.setBytes_length_atIndex(mtl_bytes(&base), 4, 6);
+                            enc.setBytes_length_atIndex(mtl_bytes(&ilv), 4, 7);
+                        }
+                        enc.dispatchThreads_threadsPerThreadgroup(
+                            mtl_size((d / 2) as u64, (b * seq) as u64, 1),
+                            mtl_size(16, 16, 1),
+                        );
+                        enc.endEncoding();
+                        return Ok((
+                            out_storage,
+                            Box::new(MetalHandle {
+                                command_buffer: cmd,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "rerope not implemented for this backend".into(),
+        ))
+    }
+
     fn rope(
         &self,
         x: &dyn BackendStorage,
