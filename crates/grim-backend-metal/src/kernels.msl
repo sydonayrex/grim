@@ -5832,3 +5832,63 @@ kernel void grim_moe_wmma_gate_up(
         }
     }
 }
+
+// WMMA MoE down: one simdgroup per (8-hidden tile, routed pair).
+// out[tok, h] += rsf * w * (D[e, h, :] . act[pair, :])
+kernel void grim_moe_wmma_down(
+    device const float* act [[buffer(0)]],
+    device const float* down_w [[buffer(1)]],
+    device const float* router_tokens [[buffer(2)]],
+    device const float* router_experts [[buffer(3)]],
+    device const float* router_weights [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant int& inter [[buffer(6)]],
+    constant int& hidden [[buffer(7)]],
+    constant float& rsf [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    int h0 = int(tg.x) * 8;
+    int pair = int(tg.y);
+    int lane = int(tid.x);
+    int tok = int(router_tokens[pair]);
+    int e = int(router_experts[pair]);
+    float w = rsf * router_weights[pair];
+
+    threadgroup float tg_d[8][8];
+    threadgroup float tg_act[8][8];
+    threadgroup float tg_c[8][8];
+
+    simdgroup_float8x8 c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (int i0 = 0; i0 < inter; i0 += 8) {
+        for (int t = lane; t < 64; t += 32) {
+            int rr = t / 8;
+            int cc = t % 8;
+            bool d_ok = (h0 + rr < hidden) && (i0 + cc < inter);
+            tg_d[rr][cc] = d_ok ? down_w[(e * hidden + h0 + rr) * inter + i0 + cc] : 0.0f;
+            // Act as [inter][tokens]: only token column 0 is valid.
+            tg_act[rr][cc] = (cc == 0 && i0 + rr < inter) ? act[pair * inter + i0 + rr] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 sa;
+        simdgroup_float8x8 sb;
+        simdgroup_load(sa, &tg_d[0][0], 8);
+        simdgroup_load(sb, &tg_act[0][0], 8);
+        simdgroup_multiply_accumulate(c, sa, sb, c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(c, &tg_c[0][0], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int t = lane; t < 64; t += 32) {
+        int rr = t / 8;
+        int cc = t % 8;
+        if (cc == 0 && h0 + rr < hidden) {
+            atomic_fetch_add_explicit(
+                (device atomic_float*)&out[tok * hidden + h0 + rr],
+                w * tg_c[rr][cc],
+                memory_order_relaxed);
+        }
+    }
+}

@@ -897,3 +897,66 @@ impl MetalDevice {
         ))
     }
 }
+
+impl MetalDevice {
+    /// WMMA MoE down projection, accumulating `rsf * w * (D[e] . act)` into
+    /// `out[tok, :]` (which must start zeroed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_wmma_down(
+        &self,
+        act: &dyn BackendStorage,
+        down_w: &dyn BackendStorage,
+        router_tokens: &dyn BackendStorage,
+        router_experts: &dyn BackendStorage,
+        router_weights: &dyn BackendStorage,
+        batch: usize,
+        hidden: u32,
+        inter: u32,
+        rsf: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let num_pairs = router_tokens.shape().elem_count();
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let ab = act.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let db = down_w.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let tb = router_tokens.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let eb = router_experts.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let wb = router_weights.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(ab), Some(db), Some(tb), Some(eb), Some(wb)) = (ab, db, tb, eb, wb) {
+                    let out_storage = self.zeros(&Shape::new(vec![batch, hidden as usize]), DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("moe_wmma_down: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.moe_wmma_down);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(ab), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(db), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(tb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(eb), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(wb), 0, 4);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 5);
+                    }
+                    let iv = inter as i32;
+                    let hv = hidden as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&iv), 4, 6);
+                        enc.setBytes_length_atIndex(mtl_bytes(&hv), 4, 7);
+                        enc.setBytes_length_atIndex(mtl_bytes(&rsf), 4, 8);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((hidden as u64) + 7) / 8, num_pairs as u64, 1),
+                        mtl_size(32, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "moe_wmma_down not implemented for this backend".into(),
+        ))
+    }
+}

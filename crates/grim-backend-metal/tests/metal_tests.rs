@@ -2357,3 +2357,46 @@ fn test_metal_moe_wmma_gate_up() {
         }
     }
 }
+
+#[test]
+fn test_metal_moe_wmma_gate_up_down_matches_fused() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (batch, hidden, inter, experts) = (2usize, 8usize, 8usize, 2usize);
+    let x_data: Vec<f32> = (0..batch * hidden).map(|i| (i as f32) * 0.1 - 0.5).collect();
+    let gate: Vec<f32> = (0..experts * inter * hidden).map(|i| (i as f32) * 0.01 - 0.2).collect();
+    let up: Vec<f32> = (0..experts * inter * hidden).map(|i| (i as f32) * 0.02 - 0.1).collect();
+    let down: Vec<f32> = (0..experts * hidden * inter).map(|i| (i as f32) * 0.03 - 0.3).collect();
+    let tok = [0.0f32, 1.0];
+    let exp = [1.0f32, 0.0];
+    let wts = [1.0f32, 1.0];
+    let rsf = 0.5f32;
+    let shape = |n: usize| Shape::new(vec![n]);
+    let x = dev.from_cpu(&x_data, &shape(batch * hidden), DType::F32).unwrap();
+    let gw = dev.from_cpu(&gate, &shape(gate.len()), DType::F32).unwrap();
+    let uw = dev.from_cpu(&up, &shape(up.len()), DType::F32).unwrap();
+    let dw = dev.from_cpu(&down, &shape(down.len()), DType::F32).unwrap();
+    let t = dev.from_cpu(&tok, &shape(2), DType::F32).unwrap();
+    let e = dev.from_cpu(&exp, &shape(2), DType::F32).unwrap();
+    let w = dev.from_cpu(&wts, &shape(2), DType::F32).unwrap();
+    let out_shape = Shape::new(vec![batch, hidden]);
+
+    let (out_ref, h) = dev
+        .moe_fused_dispatch(x.as_ref(), gw.as_ref(), uw.as_ref(), dw.as_ref(), t.as_ref(), e.as_ref(), w.as_ref(), &out_shape, hidden as u32, inter as u32, experts as u32, batch as u32, rsf)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let (act, h) = dev
+        .moe_wmma_gate_up(x.as_ref(), gw.as_ref(), uw.as_ref(), t.as_ref(), e.as_ref(), hidden as u32, inter as u32)
+        .unwrap();
+    h.synchronize().unwrap();
+    let (out_wmma, h) = dev
+        .moe_wmma_down(act.as_ref(), dw.as_ref(), t.as_ref(), e.as_ref(), w.as_ref(), batch, hidden as u32, inter as u32, rsf)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let a = out_ref.to_cpu_vec_f32().unwrap();
+    let b = out_wmma.to_cpu_vec_f32().unwrap();
+    for (i, (r, g)) in a.iter().zip(b.iter()).enumerate() {
+        assert!((r - g).abs() < 1e-4, "out[{i}]: fused {r} wmma {g}");
+    }
+}

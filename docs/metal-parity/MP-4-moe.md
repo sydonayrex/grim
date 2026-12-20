@@ -1,6 +1,6 @@
 ---
 id: MP-4
-state: open
+state: resolved
 area: moe
 ---
 
@@ -12,3 +12,4 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - `moe_backward_dx` implemented (analytic gradient through gate/up/silu/down per routed pair) with a parity test. `moe_backward_dw` remains.
 - `moe_backward_dw` implemented (gate/up/down expert-weight gradients via one kind-parameterized kernel) with an analytic parity test. Only the WMMA perf variants remain in MP-4.
 - WMMA MoE gate/up implemented (`grim_moe_wmma_gate_up`: simdgroup 8x8 MMA with threadgroup-staged, zero-padded tiles) with a CPU-reference parity test. WMMA down remains.
+- WMMA MoE down implemented (`grim_moe_wmma_down`, atomic float accumulate); the full WMMA gate/up/down path matches `moe_fused_dispatch` end to end. MP-4 is complete.
