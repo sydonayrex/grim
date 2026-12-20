@@ -6806,3 +6806,47 @@ kernel void grim_kda_head_norm_gate(
         out[int(h) * head_dim + i] = v * inv_rms * norm_weight[i] * g;
     }
 }
+
+// C[M,N] = A[M,K] @ dequant_q6k(B[N,K])^T. Per 256 super-block: d from the
+// largest 16-value amax, a 6-bit scale per 16 values, and 6-bit codes.
+kernel void grim_fused_quant_gemm_q6_k(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int sblocks = k / 256;
+    float acc = 0.0f;
+    for (int sb = 0; sb < sblocks; ++sb) {
+        int base = col * k + sb * 256;
+        float amax16[16];
+        float max_amax = 0.0f;
+        for (int si = 0; si < 16; ++si) {
+            float am = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                am = max(am, abs(b[base + si * 16 + j]));
+            }
+            amax16[si] = am;
+            max_amax = max(max_amax, am);
+        }
+        float d = max_amax / (127.0f * 31.0f);
+        for (int si = 0; si < 16; ++si) {
+            int sc = (d > 0.0f)
+                ? clamp(int(round(amax16[si] / (d * 31.0f))), 1, 127)
+                : 1;
+            float dsc = d * float(sc);
+            for (int j = 0; j < 16; ++j) {
+                float v = b[base + si * 16 + j];
+                int q = (dsc > 0.0f) ? clamp(int(round(v / dsc)) + 32, 0, 63) : 32;
+                acc += a[row * k + sb * 256 + si * 16 + j] * dsc * float(q - 32);
+            }
+        }
+    }
+    out[row * n + col] = acc;
+}
