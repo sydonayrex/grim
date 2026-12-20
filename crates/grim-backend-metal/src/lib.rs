@@ -741,6 +741,39 @@ fn dequantize_packed_bytes(storage: &DTypeStorage, bytes: &[u8]) -> Option<Resul
             let (codes, exps) = packed_segment_lengths(bytes);
             Some(grim_quant::dequant_mxfp8(bytes, codes.min(exps * 32)))
         }
+        DTypeStorage::KQuant(KQuantScheme::IQ4NL) => {
+            Some(grim_quant::dequant_iq4nl(bytes, (bytes.len() / 18) * 32))
+        }
+        DTypeStorage::KQuant(KQuantScheme::IQ4XS) => {
+            Some(grim_quant::dequant_iq4xs(bytes, (bytes.len() / 136) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::IQ2XXS) => {
+            Some(grim_quant::dequant_iq2xxs(bytes, (bytes.len() / 66) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::IQ2XS) => {
+            Some(grim_quant::dequant_iq2xs(bytes, (bytes.len() / 74) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::IQ2S) => {
+            Some(grim_quant::dequant_iq2s(bytes, (bytes.len() / 82) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::IQ3XXS) => {
+            Some(grim_quant::dequant_iq3xxs(bytes, (bytes.len() / 98) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::IQ3S) => {
+            Some(grim_quant::dequant_iq3s(bytes, (bytes.len() / 110) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::Q2K) => {
+            Some(grim_quant::dequant_q2k(bytes, (bytes.len() / 84) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::Q3K) => {
+            Some(grim_quant::dequant_q3k(bytes, (bytes.len() / 110) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::Q5K) => {
+            Some(grim_quant::dequant_q5k(bytes, (bytes.len() / 176) * 256))
+        }
+        DTypeStorage::KQuant(KQuantScheme::Q6K) => {
+            Some(grim_quant::dequant_q6k(bytes, (bytes.len() / 210) * 256))
+        }
         _ => None,
     }
 }

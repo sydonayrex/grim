@@ -5,8 +5,8 @@
 //! the suite green in headless CI environments without an Apple GPU.
 
 use grim_backend_metal::MetalDevice;
-use grim_tensor::dtype::DType;
-use grim_tensor::{AutogradOps, BackendStorage, CollectiveOps, CoreTensorOps, Shape};
+use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage};
+use grim_tensor::{AutogradOps, BackendStorage, CollectiveOps, CoreTensorOps, MemoryOps, Shape};
 use grim_tensor::{ScytheLink, ScythePlacement};
 
 #[test]
@@ -392,4 +392,36 @@ fn test_metal_mla_absorbed_decode() {
     for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
         assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
+}
+
+#[test]
+fn test_metal_packed_readback_dequantizes() {
+    let dev = MetalDevice::new(0).unwrap();
+    let read_back = |storage: Storage, bytes: &[u8]| {
+        dev.from_cpu_bytes(
+            bytes,
+            &Shape::new(vec![bytes.len()]),
+            DType {
+                arith: ArithType::F32,
+                storage,
+            },
+        )
+        .unwrap()
+        .to_cpu_vec_f32()
+        .unwrap()
+    };
+
+    // IQ codebooks (previously fell through to a raw f32 reinterpretation).
+    let bytes: Vec<u8> = (0..2 * 136).map(|i| (i * 7 % 256) as u8).collect();
+    assert_eq!(
+        read_back(Storage::KQuant(KQuantScheme::IQ4XS), &bytes),
+        grim_quant::dequant_iq4xs(&bytes, 512).unwrap()
+    );
+
+    // K-quants.
+    let bytes: Vec<u8> = (0..2 * 210).map(|i| (i * 7 % 256) as u8).collect();
+    assert_eq!(
+        read_back(Storage::KQuant(KQuantScheme::Q6K), &bytes),
+        grim_quant::dequant_q6k(&bytes, 512).unwrap()
+    );
 }

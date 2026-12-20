@@ -1,0 +1,9 @@
+---
+id: MP-5
+state: open
+area: attention-kv
+---
+
+Attention/KV extras (MP-5): pre-shuffled paged attention, reshape-and-cache pre-shuffled, MLA absorbed prefill, fused qk-norm+rope and rerope have no Metal kernels; mla_q_kv_norm_split is still a host split (now via grim_copy_strided).
+
+Evidence: kernel-name mapping in [README.md](README.md).
