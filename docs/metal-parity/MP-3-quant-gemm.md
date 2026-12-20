@@ -54,3 +54,4 @@ either. Also note the CUDA 3-bit qweight indexing (`base = (k/32)*3*N + col`, wo
 - worth confirming before anyone implements it. Metal keeps returning a clear
 Unimplemented for 3-bit.
 - Marlin W4A16 fused GEMM: the pre-existing `grim_marlin_gemm` kernel was dead (unregistered); it is now pipelined and routed from `quantized_matmul` for `W4A16` storage, with a CPU-reference parity test.
+- Fused IQ4_NL GEMM added (`grim_fused_dequant_gemm_iq4nl`), sharing the extracted `iq4nl_decode` helper with the standalone kernel; routed from `quantized_matmul` with a CPU-reference parity test.

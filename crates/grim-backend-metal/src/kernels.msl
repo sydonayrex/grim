@@ -1931,11 +1931,20 @@ kernel void grim_fused_dequant_gemm_iq3s(
     out[row * n + col] = acc;
 }
 
-// IQ4_NL 16-entry codebook (llama.cpp kvalues_iq4nl), shared with grim-quant.
 constant float IQ4NL_KVALUES[16] = {
     -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
     1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f
 };
+
+
+static inline float iq4nl_decode(device const uchar* blk, int in_block) {
+    float d = metal_fp16_to_float(*(device const ushort*)blk);
+    uchar q = blk[2 + (in_block % 16)];
+    uchar nib = (in_block < 16) ? (q & 0x0F) : (q >> 4);
+    return d * IQ4NL_KVALUES[nib];
+}
+
+// IQ4_NL 16-entry codebook (llama.cpp kvalues_iq4nl), shared with grim-quant.
 
 kernel void grim_dequant_iq4nl(
     device const uchar* packed [[buffer(0)]],
@@ -1943,17 +1952,9 @@ kernel void grim_dequant_iq4nl(
     constant int& n_blocks [[buffer(2)]],
     uint id [[thread_position_in_grid]]
 ) {
-    // IQ4_NL: 32 weights per 18-byte block (f16 d + 16 code bytes). Byte j
-    // holds element j in its low nibble and element j+16 in its high nibble.
+    // IQ4_NL: 32 weights per 18-byte block (f16 d + 16 code bytes).
     if (id < uint(n_blocks * 32)) {
-        int block_idx = id / 32;
-        int in_block = id % 32;
-        device const uchar* block_ptr = packed + block_idx * 18;
-        device const ushort* h_ptr = (device const ushort*)block_ptr;
-        float d = metal_fp16_to_float(h_ptr[0]);
-        uchar q = block_ptr[2 + (in_block % 16)];
-        uchar nib = (in_block < 16) ? (q & 0x0F) : (q >> 4);
-        out[id] = d * IQ4NL_KVALUES[nib];
+        out[id] = iq4nl_decode(packed + (id / 32) * 18, id % 32);
     }
 }
 
@@ -5418,4 +5419,31 @@ kernel void grim_awq_dequant_gemm(
         acc += A[row * K + kk] * (float(code) - zero) * scale;
     }
     C[row * N + col] = acc;
+}
+
+
+// C[M,N] = A[M,K] @ dequant(B[N,K]) for IQ4_NL B (32 weights / 18-byte block).
+kernel void grim_fused_dequant_gemm_iq4nl(
+    device const float* a [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int blocks_per_col = (k + 31) / 32;
+    float acc = 0.0f;
+    for (int b = 0; b < blocks_per_col; ++b) {
+        device const uchar* blk = b_packed + (col * blocks_per_col + b) * 18;
+        int k_start = b * 32;
+        int k_end = min(k_start + 32, k);
+        for (int ki = k_start; ki < k_end; ++ki) {
+            acc += a[row * k + ki] * iq4nl_decode(blk, ki - k_start);
+        }
+    }
+    out[row * n + col] = acc;
 }
