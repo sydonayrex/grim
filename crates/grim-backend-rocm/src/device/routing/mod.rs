@@ -555,3 +555,20 @@ mod routing_dispatch_selection_tests {
         assert!(err.is_err(), "unaligned hidden must be rejected");
     }
 }
+
+impl grim_tensor::scythe::ScytheRingOps for RocmDevice {
+    fn launch_scythe_persistent_dispatch(
+        &self,
+        slots: &dyn BackendStorage,
+        capacity: u32,
+        tail: &dyn BackendStorage,
+        head: &dyn BackendStorage,
+        stop: &dyn BackendStorage,
+        max_tasks: u32,
+        resident: u32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        RocmDevice::launch_scythe_persistent_dispatch(
+            self, slots, capacity, tail, head, stop, max_tasks, resident,
+        )
+    }
+}

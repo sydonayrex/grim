@@ -247,3 +247,22 @@ pub struct KdaTaskDescriptor {
 pub trait UploadDescriptor<Dev> {
     fn upload(&self, device: &Dev) -> crate::error::Result<u64>;
 }
+
+/// Per-backend Scythe ring launcher. Each GPU backend owns its ring worker
+/// (Metal, CUDA, ROCm) instead of routing through ROCm.
+pub trait ScytheRingOps {
+    /// Launch one persistent ring worker over `slots` (64-byte descriptors).
+    /// `resident != 0` parks the wave until `stop` is set; otherwise it drains
+    /// `max_tasks` tasks.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_scythe_persistent_dispatch(
+        &self,
+        slots: &dyn crate::BackendStorage,
+        capacity: u32,
+        tail: &dyn crate::BackendStorage,
+        head: &dyn crate::BackendStorage,
+        stop: &dyn crate::BackendStorage,
+        max_tasks: u32,
+        resident: u32,
+    ) -> crate::error::Result<Box<dyn crate::backend::ComputeHandle>>;
+}

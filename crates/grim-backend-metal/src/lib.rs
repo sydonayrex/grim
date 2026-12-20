@@ -4716,3 +4716,20 @@ impl MetalStorage {
         self.buffer.as_ref().map(|b| b.gpuAddress())
     }
 }
+
+impl grim_tensor::scythe::ScytheRingOps for MetalDevice {
+    fn launch_scythe_persistent_dispatch(
+        &self,
+        slots: &dyn BackendStorage,
+        capacity: u32,
+        tail: &dyn BackendStorage,
+        head: &dyn BackendStorage,
+        stop: &dyn BackendStorage,
+        max_tasks: u32,
+        resident: u32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        MetalDevice::launch_scythe_persistent_dispatch(
+            self, slots, capacity, tail, head, stop, max_tasks, resident,
+        )
+    }
+}

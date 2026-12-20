@@ -624,3 +624,39 @@ pub fn vram_info(ordinal: usize) -> Option<(u64, u64)> {
 pub fn compute_utilization(_ordinal: usize) -> Option<u32> {
     None
 }
+
+impl grim_tensor::scythe::ScytheRingOps for CudaDevice {
+    fn launch_scythe_persistent_dispatch(
+        &self,
+        slots: &dyn BackendStorage,
+        capacity: u32,
+        tail: &dyn BackendStorage,
+        head: &dyn BackendStorage,
+        stop: &dyn BackendStorage,
+        max_tasks: u32,
+        resident: u32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let missing = || Error::Backend("scythe: argument is not CudaStorage".into());
+        let ring_s = slots.as_any().downcast_ref::<CudaStorage>().ok_or_else(missing)?;
+        let tail_s = tail.as_any().downcast_ref::<CudaStorage>().ok_or_else(missing)?;
+        let head_s = head.as_any().downcast_ref::<CudaStorage>().ok_or_else(missing)?;
+        let stop_s = stop.as_any().downcast_ref::<CudaStorage>().ok_or_else(missing)?;
+        let mut ring_ptr = Self::dev_ptr_or_err("scythe ring", ring_s)?;
+        let mut head_ptr = Self::dev_ptr_or_err("scythe head", head_s)?;
+        let mut tail_ptr = Self::dev_ptr_or_err("scythe tail", tail_s)?;
+        let mut stop_ptr = Self::dev_ptr_or_err("scythe stop", stop_s)?;
+        let mut cap = capacity;
+        let mut max_t = max_tasks;
+        let mut res = resident;
+        let mut args = [
+            &mut ring_ptr as *mut *mut c_void as *mut c_void,
+            &mut head_ptr as *mut *mut c_void as *mut c_void,
+            &mut tail_ptr as *mut *mut c_void as *mut c_void,
+            &mut cap as *mut u32 as *mut c_void,
+            &mut stop_ptr as *mut *mut c_void as *mut c_void,
+            &mut max_t as *mut u32 as *mut c_void,
+            &mut res as *mut u32 as *mut c_void,
+        ];
+        self.launch_rank1_kernel(KernelId::SCYTHE_PERSISTENT, &mut args, 128)
+    }
+}

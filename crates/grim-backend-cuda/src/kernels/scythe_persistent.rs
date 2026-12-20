@@ -95,48 +95,58 @@ __global__ void grim_scythe_persistent_loop(
     volatile unsigned int* __restrict__ head,
     volatile unsigned int* __restrict__ tail,
     unsigned int ring_capacity,
-    volatile int* __restrict__ terminate_flag)
+    volatile int* __restrict__ terminate_flag,
+    unsigned int max_tasks,
+    unsigned int resident)
 {
-    unsigned int local_tail = *tail;
-
-    while (!(*terminate_flag)) {
-        if (local_tail == *head) {
-            // Spin waiting for new descriptor
-            continue;
+    // Thread 0 decides; a barrier publishes the decision so every thread takes
+    // the same path (a barrier inside divergent control flow would deadlock).
+    __shared__ unsigned int s_go;
+    __shared__ unsigned int s_slot;
+    __shared__ unsigned int s_done;
+    if (threadIdx.x == 0) s_done = 0;
+    __syncthreads();
+    while (true) {
+        if (threadIdx.x == 0) {
+            unsigned int lt = *tail;
+            bool more = (*terminate_flag == 0) && (resident != 0u || s_done < max_tasks);
+            s_go = 0;
+            if (!more) {
+                s_go = 2;
+            } else if (lt != *head) {
+                unsigned int slot = lt % ring_capacity;
+                volatile scythe_task_descriptor_t* desc = &ring[slot];
+                if (desc->status == 0) {
+                    desc->status = 1;
+                    s_slot = slot;
+                    s_go = 1;
+                }
+            }
         }
-
-        unsigned int slot = local_tail % ring_capacity;
-        volatile scythe_task_descriptor_t* desc = &ring[slot];
-
-        if (desc->status == 0) { // pending
-            if (threadIdx.x == 0) {
-                desc->status = 1; // running
+        __syncthreads();
+        if (s_go == 2) break;
+        if (s_go == 0) continue;
+        volatile scythe_task_descriptor_t* desc = &ring[s_slot];
+        switch (desc->opcode) {
+            case 0: // nop
+                break;
+            case 6: { // MoE task
+                const moe_task_descriptor_t* moe_desc = (const moe_task_descriptor_t*)desc->weight_ptr;
+                const float* in = (const float*)desc->input_ptr;
+                float* out = (float*)desc->output_ptr;
+                grim_scythe_moe_dispatch(moe_desc, in, out);
+                break;
             }
-            __syncthreads();
-
-            switch (desc->opcode) {
-                case 0: // nop
-                    break;
-                case 6: // MoE task
-                    {
-                        const moe_task_descriptor_t* moe_desc = (const moe_task_descriptor_t*)desc->weight_ptr;
-                        const float* in = (const float*)desc->input_ptr;
-                        float* out = (float*)desc->output_ptr;
-                        grim_scythe_moe_dispatch(moe_desc, in, out);
-                    }
-                    break;
-                default:
-                    break;
-            }
-
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                desc->status = 2; // complete
-                local_tail++;
-                *tail = local_tail;
-            }
-            __syncthreads();
+            default:
+                break;
         }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            desc->status = 2;
+            *tail = *tail + 1;
+            s_done += 1;
+        }
+        __syncthreads();
     }
 }
 

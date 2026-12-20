@@ -17,6 +17,7 @@ use super::mxfp_gemm::MXFP_GEMM_SOURCE;
 use super::nutcracker_gemm::NUTCRACKER_GEMM_SOURCE;
 use super::q_gemm::Q_GEMM_SOURCE;
 use super::sage_attention::SAGE_ATTENTION_SOURCE;
+use super::scythe_persistent::SCYTHE_PERSISTENT_SOURCE;
 use super::speculative_sampler::SPECULATIVE_SAMPLER_SOURCE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,6 +132,7 @@ kernel_registry! {
     RWKV_TIME_MIX => "grim_rwkv_time_mix" @ KERNELS_SOURCE,
     RWKV_WKV_RECURRENCE => "grim_rwkv_wkv_recurrence" @ KERNELS_SOURCE,
     SAGE_ATTENTION => "grim_sage_attention" @ SAGE_ATTENTION_SOURCE,
+    SCYTHE_PERSISTENT => "grim_scythe_persistent_loop" @ SCYTHE_PERSISTENT_SOURCE,
     SAMPLE_LOGITS_STOCHASTIC => "grim_sample_logits_stochastic" @ DEVICE_SAMPLER_SOURCE,
     SCALE_BIAS_EPILOGUE => "grim_scale_bias_epilogue" @ KERNELS_SOURCE,
     SELECTIVE_SCAN => "grim_selective_scan" @ KERNELS_SOURCE,
