@@ -2690,6 +2690,22 @@ kernel void grim_qkv_attention_paged_dequant(
                 uchar cb = blk[1 + (in_sub >> 1)];
                 int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
                 k_dec = metal_mxfp4_to_float(nib, 127) * metal_fp8_e4m3_to_float(blk[0]);
+            } else if (quant_format == 8) {
+                // Nutcracker: E2M1 with a per-16 scale whose low 2 bits select
+                // special magnitudes when the nibble magnitude is zero.
+                int e = k_entry + d;
+                device const uchar* blk = (device const uchar*)k_pages_int8 + (e >> 4) * 9;
+                int sel = int(blk[0]) & 3;
+                float blk_scale = exp2(float(int(blk[0]) >> 2) - 31.0f);
+                int in_sub = e & 15;
+                uchar cb = blk[1 + (in_sub >> 1)];
+                int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+                if ((nib & 7) == 0) {
+                    float mag = (sel & 1) ? 2.5f : 5.0f;
+                    k_dec = ((sel & 2) ? -mag : mag) * blk_scale;
+                } else {
+                    k_dec = metal_mxfp4_to_float(nib, 127) * blk_scale;
+                }
             } else {
                 char c = k_pages_int8[k_entry + d];
                 uchar cu = uchar(c);
@@ -2767,6 +2783,22 @@ kernel void grim_qkv_attention_paged_dequant(
                 uchar cb = blk[1 + (in_sub >> 1)];
                 int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
                 v_dec = metal_mxfp4_to_float(nib, 127) * metal_fp8_e4m3_to_float(blk[0]);
+            } else if (quant_format == 8) {
+                // Nutcracker: E2M1 with a per-16 scale whose low 2 bits select
+                // special magnitudes when the nibble magnitude is zero.
+                int e = v_entry + d;
+                device const uchar* blk = (device const uchar*)v_pages_int8 + (e >> 4) * 9;
+                int sel = int(blk[0]) & 3;
+                float blk_scale = exp2(float(int(blk[0]) >> 2) - 31.0f);
+                int in_sub = e & 15;
+                uchar cb = blk[1 + (in_sub >> 1)];
+                int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+                if ((nib & 7) == 0) {
+                    float mag = (sel & 1) ? 2.5f : 5.0f;
+                    v_dec = ((sel & 2) ? -mag : mag) * blk_scale;
+                } else {
+                    v_dec = metal_mxfp4_to_float(nib, 127) * blk_scale;
+                }
             } else {
                 char c = v_pages_int8[v_entry + d];
                 uchar cu = uchar(c);

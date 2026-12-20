@@ -1598,3 +1598,35 @@ fn test_metal_paged_nvfp4_decode_single() {
     let got = out.to_cpu_vec_f32().unwrap()[0];
     assert!((got - want).abs() < 1e-5, "got {got} want {want}");
 }
+
+#[test]
+fn test_metal_paged_nutfp4_decode_single() {
+    use grim_tensor::{AttentionOps, PagedKvQuantFormat};
+    let dev = MetalDevice::new(0).unwrap();
+    let u8_dtype = DType { arith: ArithType::U8, storage: Storage::Native };
+    let table: Vec<u8> = 0u32.to_le_bytes().to_vec();
+    let bt = dev.from_cpu_bytes(&table, &Shape::new(vec![1]), u8_dtype.clone()).unwrap();
+    let q = dev.from_cpu(&[1.0], &Shape::new(vec![1, 1, 1]), DType::F32).unwrap();
+
+    // (scale byte, code byte, expected value); single KV slot -> out = dequant(v).
+    let cases = [
+        (0x80u8, 0x03u8, 1.5f32 * 2.0f32), // regular E2M1 nibble 3 at block scale 2
+        (0x81u8, 0x00u8, 2.5f32 * 2.0f32), // special magnitude selected by sel = 1
+        (0x83u8, 0x00u8, -2.5f32 * 2.0f32), // sel = 3 -> negative special
+    ];
+    for (scale_byte, code_byte, want) in cases {
+        let v_bytes: [u8; 9] = [scale_byte, code_byte, 0, 0, 0, 0, 0, 0, 0];
+        let k_bytes: [u8; 9] = [0x80, 0x02, 0, 0, 0, 0, 0, 0, 0];
+        let kp = dev.from_cpu_bytes(&k_bytes, &Shape::new(vec![9]), u8_dtype.clone()).unwrap();
+        let vp = dev.from_cpu_bytes(&v_bytes, &Shape::new(vec![9]), u8_dtype.clone()).unwrap();
+        let (out, handle) = dev
+            .qkv_attention_paged_quant(
+                q.as_ref(), bt.as_ref(), kp.as_ref(), vp.as_ref(), 1, 1, 1, 1, 0,
+                &Shape::new(vec![1, 1, 1]), PagedKvQuantFormat::NutFp4, 1.0, 1.0,
+            )
+            .unwrap();
+        handle.synchronize().unwrap();
+        let got = out.to_cpu_vec_f32().unwrap()[0];
+        assert!((got - want).abs() < 1e-5, "scale {scale_byte:#x} code {code_byte:#x}: got {got} want {want}");
+    }
+}

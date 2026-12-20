@@ -331,6 +331,7 @@ impl AttentionOps for MetalDevice {
                     | grim_tensor::PagedKvQuantFormat::MxFp4
                     | grim_tensor::PagedKvQuantFormat::MxFp8
                     | grim_tensor::PagedKvQuantFormat::NvFp4
+                    | grim_tensor::PagedKvQuantFormat::NutFp4
             ) {
                 return Err(Error::Unimplemented(
                     format!("paged_quant format {quant_format:?} is not implemented on Metal").into(),
