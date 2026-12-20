@@ -12,3 +12,4 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - `qkv_attention_alibi` implemented (own online-softmax kernel with ALiBi slope bias) with a parity test.
 - `mla_absorbed_decode_scaled` implemented (decode kernel now takes an explicit inv_sqrt_d) with a two-scale parity test.
 - `qkv_attention_i8` implemented (int8 KV codes with per-position/head scales) with a parity test.
+- `qkv_attention_i4` implemented (4-bit packed KV codes) with a parity test.
