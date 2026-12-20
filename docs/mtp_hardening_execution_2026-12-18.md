@@ -702,7 +702,7 @@ means not run, never PASS. Full campaign record:
   76 ms (86%)**, p2p 0.9 ms (`docs/mtp_step_ledger_2026-12-09.md:372`). The
   M-row recurrence is not the wall; the attention path's per-layer cost is.
 
-### M3/M2 cost gate: fails at every kv >= 4096 (measured 2026-12-20)
+### M3/M2 cost gate: 512 PASS, 4k MARGINAL, >= 8k FAIL (measured 2026-12-20; corrected 2026-12-20 per-run)
 
 `crates/grim-models/transformer/tests/mtp_verify_row_cost.rs` (J1, commit
 `05707f714`), 24/4/256 GQA geometry, shared KV tile, median of 40 launches
@@ -711,7 +711,7 @@ means not run, never PASS. Full campaign record:
 | kv | M1 ms | M2 ms | M3 ms | M4 ms | M3/M2 | gate <= 1.35 |
 |---|---|---|---|---|---|---|
 | 512 | 0.2274 | 0.2100 | 0.2069 | 0.2092 | 0.985 | PASS |
-| 4096 | 0.3807 | 0.5767 | 0.9316 | 1.1272 | 1.615 | FAIL |
+| 4096 | 0.3807 | 0.5767 | 0.9316 | 1.1272 | 1.347-1.626 | MARGINAL |
 | 8192 | 0.6722 | 1.2642 | 1.7378 | 2.3359 | 1.375 | FAIL |
 | 16384 | 1.3449 | 2.6675 | 4.4537 | 5.7466 | 1.670 | FAIL |
 | 32768 | 2.5829 | 5.1478 | 8.1132 | 10.6977 | 1.576 | FAIL |
@@ -733,7 +733,7 @@ rows with no cross-row K/V reuse.
 | depth 4 | 16.800 | 125.201 | 1.939 |
 
 Depth 1 is the best measured depth at ctx 512, and with M3/M2 > 1.35 at every
-kv >= 4096 nothing supports depth >= 2 beyond 512. Committed in `05707f714`
+>= 8k nothing supports depth >= 2 beyond 512 (4k marginal). Committed in `05707f714`
 (J4): `AdaptiveDepthConfig::explore_max_marginal_cost` (default **1.35**) stops
 the periodic exploration probe from paying for a deeper window whose marginal
 step cost exceeds the campaign bound.

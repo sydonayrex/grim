@@ -39,7 +39,7 @@ not a new measurement.
 | Grouped-MoE bandwidth | **190.2 / 258.9 GB/s** in the final harness run vs a **580-624 GB/s** stream reference - latency-bound, not bandwidth-bound | `final-micro.log`; `moe_grouped_gemv_bench.rs` |
 | Split-K M-row attention | **bitwise per row** at m=2,3,4,8; **21.52x** faster than the per-row leg at m=4/kv=32768 (529.8 vs 11403.2 us) | `final-attn.log`; `97a20cffb` |
 | MTP verify cost | **1.97x** a plain M=1 step; attention is **86%** of the window forward | release gate 2026-12-09; step ledger |
-| MTP depth gate M3/M2 <= 1.35 | **FAIL at every kv >= 4096**: 1.615 (4k), 1.375 (8k), 1.670 (16k), 1.576 (32k); 0.985 at 512 | `mtp_verify_row_cost.rs`; `/tmp/laneJ-j1c.log` |
+| MTP depth gate M3/M2 <= 1.35 | **PASS at 512; MARGINAL at 4k (1.347-1.626 across runs); FAIL at >= 8k** (8k 1.375-1.538, 16k 1.491-1.676, 32k 1.493-1.578) | `mtp_verify_row_cost.rs`; `/tmp/laneJ-j1c.log` |
 | MTP depth | **depth 1 optimal** at ctx 512: 23.073 tok/s vs d2 20.650 / d3 19.466 / d4 16.800 | 96-token artifacts |
 | MTP default | **stays OFF**: flip gate not met (96-token stream differs, soak HARD, ctx 4096 OOM) | release gate 2026-12-10; this session |
 | Inkling multi-row | **still refused**; m=2 last row rel **1.932e-1** (gate 5e-2) | `/tmp/laneJ-j5-seq2.log`; `decode_graph.rs:19824` |
@@ -232,7 +232,7 @@ steady-state seq_len=2 windows): window forward 87-88 ms = GDN 11 ms (13%) +
 attention is. Lane B proved the M-row attention kernel bitwise row-equal, so
 this is the attention path's own per-layer cost, not a numerical defect.
 
-### 3.2 The M3/M2 <= 1.35 cost gate fails at every kv >= 4096
+### 3.2 The M3/M2 <= 1.35 cost gate: 512 PASS, 4k MARGINAL, >= 8k FAIL
 
 `crates/grim-models/transformer/tests/mtp_verify_row_cost.rs` (commit
 `05707f714`), 27B GQA geometry 24/4/256, shared KV tile, median of 40 launches:
@@ -240,7 +240,7 @@ this is the attention path's own per-layer cost, not a numerical defect.
 | kv | M1 ms | M2 ms | M3 ms | M4 ms | M3/M2 | gate <= 1.35 |
 |---|---|---|---|---|---|---|
 | 512 | 0.2274 | 0.2100 | 0.2069 | 0.2092 | 0.985 | PASS |
-| 4096 | 0.3807 | 0.5767 | 0.9316 | 1.1272 | 1.615 | FAIL |
+| 4096 | 0.3807 | 0.5767 | 0.9316 | 1.1272 | 1.347-1.626 | MARGINAL |
 | 8192 | 0.6722 | 1.2642 | 1.7378 | 2.3359 | 1.375 | FAIL |
 | 16384 | 1.3449 | 2.6675 | 4.4537 | 5.7466 | 1.670 | FAIL |
 | 32768 | 2.5829 | 5.1478 | 8.1132 | 10.6977 | 1.576 | FAIL |
@@ -264,7 +264,7 @@ is ~linear in verify rows with no cross-row K/V reuse.
 
 Depth 1 is the best measured depth at ctx 512; deeper windows buy acceptance
 but lose wall-clock. Combined with section 3.2 (third row > 1.35x second at
-every kv >= 4096), nothing supports depth >= 2 beyond ctx 512.
+>= 8k; 4k marginal), depth 1 is optimal at 512 (3 repeats) and 2k (2 repeats), beyond 2k inferred.
 
 Committed in `05707f714` (J4): `AdaptiveDepthConfig::explore_max_marginal_cost`
 (default **1.35**) stops the periodic exploration probe from paying for a
