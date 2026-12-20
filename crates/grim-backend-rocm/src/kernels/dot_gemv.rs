@@ -13591,7 +13591,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) grim_dot4_forest_gemv_rows_
 // block size and accumulation order per sub-block are identical to the
 // stock kernel; parity is gated in tests/dot_gemv_parity.rs
 // (dot4_q4k_gemv_fast_parity).
-__launch_bounds__(32, 3)
+__launch_bounds__(32, 4)
 extern "C" __global__ void grim_dot4_q4k_q81_gemv_fast(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_q4k,
@@ -14006,7 +14006,7 @@ __device__ __forceinline__ void grim_iq4xs_dot4_body(
 }
 
 
-extern "C" __global__ void grim_dot4_iq4xs_q81_gemv(
+extern "C" __global__ void __launch_bounds__(32, 4) grim_dot4_iq4xs_q81_gemv(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_iq4xs,
     float* __restrict__ C,
@@ -14016,7 +14016,7 @@ extern "C" __global__ void grim_dot4_iq4xs_q81_gemv(
                          blockIdx.x * 4, blockIdx.y, threadIdx.x, 0);
 }
 
-extern "C" __global__ void grim_dot4_iq4xs_q81_gemv_fast(
+extern "C" __global__ void __launch_bounds__(32, 4) grim_dot4_iq4xs_q81_gemv_fast(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_iq4xs,
     float* __restrict__ C,
@@ -17066,7 +17066,7 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_f32act_gemv(
 // IQ2_XXS dot4 GEMV (66 bytes per 256 weights, 8 sub-blocks of 32 weights)
 // ----------------------------------------------------------------------------
 extern "C" __global__ void
-__launch_bounds__(32, 1)
+__launch_bounds__(32, 4)
 grim_dot4_iq2xxs_q81_gemv(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_iq2xxs,
@@ -17153,7 +17153,7 @@ grim_dot4_iq2xxs_q81_gemv(
 
 // IQ2_XXS Dual-Row Weight Reuse (M=2)
 extern "C" __global__ void
-__launch_bounds__(32, 1)
+__launch_bounds__(32, 4)
 grim_dot4_iq2xxs_q81_gemv_rows_r2(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_iq2xxs,
@@ -17274,7 +17274,7 @@ grim_dot4_iq2xxs_q81_gemv_rows_r2(
 // IQ2_XS dot4 GEMV (74 bytes per 256 weights, 8 sub-blocks of 32 weights)
 // ----------------------------------------------------------------------------
 extern "C" __global__ void
-__launch_bounds__(32, 1)
+__launch_bounds__(32, 4)
 grim_dot4_iq2xs_q81_gemv(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_iq2xs,
@@ -17517,7 +17517,7 @@ grim_dot4_iq2xs_q81_gemv_rows_r2(
 // IQ2_S dot4 GEMV (82 bytes per 256 weights, 8 sub-blocks of 32 weights)
 // ----------------------------------------------------------------------------
 extern "C" __global__ void
-__launch_bounds__(32, 1)
+__launch_bounds__(32, 4)
 grim_dot4_iq2s_q81_gemv(
     const unsigned char* __restrict__ A_q81,
     const unsigned char* __restrict__ B_iq2s,
