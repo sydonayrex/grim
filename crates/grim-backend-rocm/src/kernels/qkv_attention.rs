@@ -6782,7 +6782,53 @@ extern "C" __global__ void grim_kv_quantize_rows_q81(
     out_blk[4 + e] = (unsigned char)((signed char)q);
 }
 
-// K6V4 (2026-12-16): eager row quantizer for 6-bit K - the same 28-byte block
+// Capture-safe Q8_1 K row quantizer: the destination row comes from DEVICE
+// scalars (`scalars[1]` = cache_offset), because a captured kernel's arguments
+// are frozen at capture time. Same 36-byte block encode as the eager kernel.
+extern "C" __global__ void grim_kv_quantize_rows_q81_devidx(
+    const float* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    const int* __restrict__ scalars,
+    int n_rows,
+    int kv_stride,
+    int nkv_heads,
+    int head_dim) {
+    const int vec = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int vecs = n_rows * nkv_heads;
+    if (vec >= vecs) return;
+    const int row = vec / nkv_heads;
+    const int kh = vec - row * nkv_heads;
+    const int num_blocks = head_dim / 32;
+    const int row_bytes = nkv_heads * num_blocks * 36;
+    const int dst_row = scalars[1];
+    const long long src_base = (long long)row * kv_stride + (long long)kh * head_dim;
+    const long long dst_base = (long long)(dst_row + row) * row_bytes
+                             + (long long)kh * num_blocks * 36;
+
+    const int blk = tid / 32;
+    const int e = tid % 32;
+    if (blk >= num_blocks) return;
+
+    float v = src[src_base + blk * 32 + e];
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float other = __shfl_xor(amax, off);
+        if (other > amax) amax = other;
+    }
+    float d = (amax / 127.0f > 1e-30f) ? (amax / 127.0f) : 1e-30f;
+    unsigned char* out_blk = dst + dst_base + blk * 36;
+    if (e == 0) {
+        __half dhalf = __float2half(d);
+        __builtin_memcpy(out_blk, &dhalf, sizeof(dhalf));
+        __half zero = __float2half(0.0f);
+        __builtin_memcpy(out_blk + 2, &zero, sizeof(zero));
+    }
+    int q = __float2int_rn(v / d);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    out_blk[4 + e] = (unsigned char)((signed char)q);
+}
 // and 6-byte-span packing as grim_kv_append_k6, one warp per 32 values.
 extern "C" __global__ void grim_kv_quantize_rows_k6(
     const float* __restrict__ src,
@@ -9537,7 +9583,58 @@ extern "C" __global__ void grim_kv_quantize_rows_q41(
     }
 }
 
-// K8V4 GQA split-K decode attention (device-total, graph-capturable):
+// Capture-safe Q4_1 V row quantizer: destination row from DEVICE scalars
+// (`scalars[1]` = cache_offset). Same 20-byte block encode as the eager kernel.
+extern "C" __global__ void grim_kv_quantize_rows_q41_devidx(
+    const float* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    const int* __restrict__ scalars,
+    int n_rows,
+    int kv_stride,
+    int nkv_heads,
+    int head_dim
+) {
+    const int g = blockIdx.x;
+    const int num_blocks = head_dim >> 5;
+    const int total = n_rows * nkv_heads * num_blocks;
+    if (g >= total) return;
+    const int row = g / (nkv_heads * num_blocks);
+    const int rem = g - row * (nkv_heads * num_blocks);
+    const int kh = rem / num_blocks;
+    const int blk = rem - kh * num_blocks;
+    const int e = threadIdx.x; // 0..31
+    const int dst_row = scalars[1];
+
+    const long long s_idx = (long long)row * kv_stride + (long long)kh * head_dim
+                          + (long long)blk * 32 + e;
+    const float val = src[s_idx];
+    float vmin = val;
+    float vmax = val;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        vmin = fminf(vmin, __shfl_xor(vmin, off));
+        vmax = fmaxf(vmax, __shfl_xor(vmax, off));
+    }
+    const float d = (vmax - vmin) / 15.0f;
+    const float inv_d = (d > 1e-30f) ? (1.0f / d) : 0.0f;
+    int q = __float2int_rn((val - vmin) * inv_d);
+    if (q < 0) q = 0;
+    if (q > 15) q = 15;
+    const int q_hi = __shfl_down(q, 16);
+
+    const long long row_bytes = (long long)nkv_heads * num_blocks * 20;
+    unsigned char* out_blk = dst + (long long)(dst_row + row) * row_bytes
+                           + ((long long)kh * num_blocks + blk) * 20;
+    if (e == 0) {
+        __half dh = __float2half(d);
+        __half mh = __float2half(vmin);
+        __builtin_memcpy(out_blk, &dh, 2);
+        __builtin_memcpy(out_blk + 2, &mh, 2);
+    }
+    if (e < 16) {
+        out_blk[4 + e] = (unsigned char)((q & 0x0F) | ((q_hi & 0x0F) << 4));
+    }
+}
 // Q8_1 K (288 B/head = 18 uint4) + Q4_1 V (160 B/head), 6:1 GQA shared in LDS.
 // Uses Q8_1 Q quantization + __builtin_amdgcn_sdot4 for Q*K and Lazy-V (skips V
 // global load + Q4_1 unpack whenever max_m(score[m] - rmax[m]) <= -12.0f).
@@ -11829,6 +11926,163 @@ extern "C" __global__ void grim_qkv_attention_inkling2_splitk_k8v4(
     }
 }
 
+// K8V4 Inkling2 split-K decode with a packed-int8 Q x K dot (v_dot4_i32_iu8).
+// Same contract as grim_qkv_attention_inkling2_splitk_k8v4 (rel logits,
+// sinks, split-K partial buffer) but each wave owns 128 elements with 4
+// elements per lane, so the Q*K inner product is TWO sudot4 ops per lane
+// instead of 32 scalar FMAs + an xor-shuffle tree. Launch with
+// (head_dim/128) waves (32 threads each). V stays Q4_1 unpacked per lane.
+extern "C" __global__ void grim_qkv_attention_inkling2_splitk_k8v4_dot4(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_arena,
+    const unsigned char* __restrict__ v_arena,
+    const float* __restrict__ rel_q,
+    const float* __restrict__ rel_proj_t,
+    const float* __restrict__ sinks,
+    float* __restrict__ out,
+    float* __restrict__ partial_buf,
+    int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
+    int cache_offset, int d_rel, int rel_extent, float inv_sqrt_d, int num_splits
+) {
+    const int h = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int qi = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int n_waves = (head_dim + 127) >> 7;   // 1 for hd<=128, 2 for hd=256
+    if (qi >= seq_len || h >= num_heads || split_id >= num_splits || wave >= n_waves) return;
+
+    const int q_per_kv = num_heads / num_kv_heads;
+    const int kvh = h / q_per_kv;
+    const int n_q8 = head_dim >> 5;
+    const int k_hb = n_q8 * 36;
+    const int v_hb = n_q8 * 20;
+    const long long k_rb = (long long)num_kv_heads * k_hb;
+    const long long v_rb = (long long)num_kv_heads * v_hb;
+
+    const int my_e0 = wave * 128 + lane * 4;   // first element of this lane
+    const int blk = my_e0 >> 5;                // 32-element block index
+    const int in_blk = my_e0 & 31;             // 0,4,...,28 within the block
+
+    const int abs_i = cache_offset + qi;
+    const int hi = (abs_i + 1 < kv_seq_len) ? (abs_i + 1) : kv_seq_len;
+    const int base = hi / num_splits;
+    const int rem = hi % num_splits;
+    const int t_start = split_id * base + (split_id < rem ? split_id : rem);
+    const int t_end = t_start + base + (split_id < rem ? 1 : 0);
+
+    const int q_offset = ((long long)qi * num_heads + h) * head_dim;
+    const float* rel_row = (rel_q != nullptr && rel_proj_t != nullptr && d_rel > 0 && rel_extent > 0)
+        ? (rel_q + ((long long)qi * num_heads + h) * d_rel)
+        : nullptr;
+
+    // ── Pack this lane's 4 Q elements to int8 (scale shared per 32-block) ──
+    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float amax = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int idx = my_e0 + e;
+        if (idx < head_dim) {
+            qv[e] = q[q_offset + idx];
+            amax = fmaxf(amax, fabsf(qv[e]));
+        }
+    }
+    // Lanes 0-7 share one 32-block, 8-15 the next, ... -> xor 1,2,4.
+    amax = fmaxf(amax, __shfl_xor(amax, 1));
+    amax = fmaxf(amax, __shfl_xor(amax, 2));
+    amax = fmaxf(amax, __shfl_xor(amax, 4));
+    const float qd = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qpack = 0;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        int q0 = __float2int_rn(qv[e] * inv_d);
+        q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+        qpack |= (q0 & 0xFF) << (e * 8);
+    }
+
+    __shared__ float s_wave[2];
+    float rmax = -1e30f;
+    float rsum = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int t = t_start; t < t_end; ++t) {
+        const unsigned char* kbp = k_arena + (long long)t * k_rb + (long long)kvh * k_hb + blk * 36;
+        const float kd = __half2float(*reinterpret_cast<const __half*>(kbp));
+        const int kword = *reinterpret_cast<const int*>(kbp + 4 + in_blk);
+        int idot = __builtin_amdgcn_sudot4(true, qpack, true, kword, 0, false);
+        float partial = (float)idot * (qd * kd);
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) partial += __shfl_xor(partial, s);
+        if (lane == 0) s_wave[wave] = partial;
+        __syncthreads();
+        float total = 0.0f;
+        for (int w = 0; w < n_waves; ++w) total += s_wave[w];
+        __syncthreads();
+        const int dist = abs_i - t;
+        float sc = total * inv_sqrt_d;
+        if (rel_row != nullptr && dist >= 0 && dist < rel_extent) {
+            sc += grim_inkling2_rel_dot(rel_row, rel_proj_t, dist, d_rel);
+        }
+        const float m_new = fmaxf(rmax, sc);
+        const float alpha = (rmax > -1e20f) ? expf(rmax - m_new) : 0.0f;
+        const float p = expf(sc - m_new);
+        rmax = m_new;
+        rsum = rsum * alpha + p;
+
+        const unsigned char* vbp = v_arena + (long long)t * v_rb + (long long)kvh * v_hb + blk * 20;
+        const float vd = __half2float(*reinterpret_cast<const __half*>(vbp));
+        const float vm = __half2float(*reinterpret_cast<const __half*>(vbp + 2));
+        // Q4_1 packs element e as byte (e & 15), low nibble for e < 16 and
+        // high nibble for e >= 16 (the scalar kernel's half-block layout).
+        const int b_off = in_blk & 15;
+        const bool hi_nib = in_blk >= 16;
+        const unsigned char c0 = vbp[4 + b_off];
+        const unsigned char c1 = vbp[4 + b_off + 1];
+        const unsigned char c2 = vbp[4 + b_off + 2];
+        const unsigned char c3 = vbp[4 + b_off + 3];
+        const int n0 = hi_nib ? ((c0 >> 4) & 0x0F) : (c0 & 0x0F);
+        const int n1 = hi_nib ? ((c1 >> 4) & 0x0F) : (c1 & 0x0F);
+        const int n2 = hi_nib ? ((c2 >> 4) & 0x0F) : (c2 & 0x0F);
+        const int n3 = hi_nib ? ((c3 >> 4) & 0x0F) : (c3 & 0x0F);
+        acc[0] = acc[0] * alpha + p * (vd * (float)n0 + vm);
+        acc[1] = acc[1] * alpha + p * (vd * (float)n1 + vm);
+        acc[2] = acc[2] * alpha + p * (vd * (float)n2 + vm);
+        acc[3] = acc[3] * alpha + p * (vd * (float)n3 + vm);
+    }
+
+    if (num_splits == 1) {
+        float scale_o = 0.0f;
+        if (sinks != nullptr) {
+            const float sink_l = sinks[(long long)qi * num_heads + h];
+            const float m_fin = fmaxf(rmax, sink_l);
+            const float alpha_s = (rmax > -1e20f) ? expf(rmax - m_fin) : 0.0f;
+            const float denom = rsum * alpha_s + expf(sink_l - m_fin);
+            scale_o = (denom > 0.0f) ? (alpha_s / denom) : 0.0f;
+        } else {
+            scale_o = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+        }
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int idx = my_e0 + e;
+            if (idx < head_dim) out[q_offset + idx] = acc[e] * scale_o;
+        }
+    } else {
+        const long long stride = head_dim + 2;
+        const long long off = (((long long)qi * num_heads + h) * num_splits + split_id) * stride;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int idx = my_e0 + e;
+            if (idx < head_dim) partial_buf[off + idx] = acc[e];
+        }
+        if (tid == 0) {
+            partial_buf[off + head_dim] = rmax;
+            partial_buf[off + head_dim + 1] = rsum;
+        }
+    }
+}
+
 extern "C" __global__ void grim_qkv_attention_inkling2_splitk_reduce(
     const float* __restrict__ partial_buf,
     const float* __restrict__ sinks,
@@ -13779,6 +14033,118 @@ pub fn launch_kv_quantize_rows_k6(
     launch_kv_quantize_rows_named(
         "grim_kv_quantize_rows_k6", dev, src, src_off, dst, dst_off, n_rows, kv_stride,
         nkv_heads, head_dim,
+    )
+}
+
+/// Capture-safe Q8_1 K row quantizer: destination row from `scalars[1]`
+/// (cache_offset), so the append can be replayed inside a HIP graph.
+pub fn launch_kv_quantize_rows_q81_devidx(
+    dev: &crate::RocmDevice,
+    src: &dyn BackendStorage,
+    dst: &dyn BackendStorage,
+    scalars_ptr: u64,
+    n_rows: usize,
+    kv_stride: usize,
+    nkv_heads: usize,
+    head_dim: usize,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    launch_kv_quantize_rows_devidx(
+        "grim_kv_quantize_rows_q81_devidx",
+        dev,
+        src,
+        dst,
+        scalars_ptr,
+        n_rows,
+        kv_stride,
+        nkv_heads,
+        head_dim,
+        crate::HipDim3::new((n_rows * nkv_heads) as u32, 1, 1),
+        crate::HipDim3::new(256, 1, 1),
+    )
+}
+
+/// Capture-safe Q4_1 V row quantizer: destination row from `scalars[1]`.
+pub fn launch_kv_quantize_rows_q41_devidx(
+    dev: &crate::RocmDevice,
+    src: &dyn BackendStorage,
+    dst: &dyn BackendStorage,
+    scalars_ptr: u64,
+    n_rows: usize,
+    kv_stride: usize,
+    nkv_heads: usize,
+    head_dim: usize,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    let total_blocks = (n_rows * nkv_heads * (head_dim / 32)) as u32;
+    launch_kv_quantize_rows_devidx(
+        "grim_kv_quantize_rows_q41_devidx",
+        dev,
+        src,
+        dst,
+        scalars_ptr,
+        n_rows,
+        kv_stride,
+        nkv_heads,
+        head_dim,
+        crate::HipDim3::new(total_blocks, 1, 1),
+        crate::HipDim3::new(32, 1, 1),
+    )
+}
+
+fn launch_kv_quantize_rows_devidx(
+    kernel: &str,
+    dev: &crate::RocmDevice,
+    src: &dyn BackendStorage,
+    dst: &dyn BackendStorage,
+    scalars_ptr: u64,
+    n_rows: usize,
+    kv_stride: usize,
+    nkv_heads: usize,
+    head_dim: usize,
+    grid: crate::HipDim3,
+    block: crate::HipDim3,
+) -> Result<*mut std::ffi::c_void, crate::Error> {
+    use crate::memory::storage::RocmStorage;
+    use grim_tensor::dtype::ArithType;
+    if scalars_ptr == 0 {
+        return Err(crate::Error::Backend(format!("{kernel}: null scalars")));
+    }
+    let src_s = src.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
+        crate::Error::Backend(format!("{kernel}: src must be RocmStorage"))
+    })?;
+    if src_s.dtype.arith != ArithType::F32 {
+        return Err(crate::Error::Backend(format!("{kernel}: src must be F32")));
+    }
+    let dst_s = dst.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
+        crate::Error::Backend(format!("{kernel}: dst must be RocmStorage"))
+    })?;
+    if dst_s.dtype.arith != ArithType::U8 {
+        return Err(crate::Error::Backend(format!("{kernel}: dst must be U8")));
+    }
+    let mut sptr = src_s.device_ptr.ok_or_else(|| {
+        crate::Error::Backend(format!("{kernel}: src has no device ptr"))
+    })?;
+    let mut dptr = dst_s.device_ptr.ok_or_else(|| {
+        crate::Error::Backend(format!("{kernel}: dst has no device ptr"))
+    })?;
+    let mut scp = scalars_ptr;
+    let mut n_rows_i = n_rows as i32;
+    let mut stride_i = kv_stride as i32;
+    let mut nkv_i = nkv_heads as i32;
+    let mut hd_i = head_dim as i32;
+    let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
+    dev.launch_compute_kernel(
+        kernel,
+        grid,
+        block,
+        &mut [
+            arg(&mut sptr),
+            arg(&mut dptr),
+            arg(&mut scp),
+            arg(&mut n_rows_i),
+            arg(&mut stride_i),
+            arg(&mut nkv_i),
+            arg(&mut hd_i),
+        ],
     )
 }
 

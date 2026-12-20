@@ -2109,9 +2109,8 @@ impl Inkling2GpuKvArena {
     /// from the device scalars mirror (`scalars[1]` = cache_offset) because a
     /// captured kernel's arguments are frozen at capture time — a host-side row
     /// constant would rewrite the same arena row on every replay, leaving the
-    /// new token invisible to attention. f32 arenas only (capture requires
-    /// `GRIM_KV_ARENA=f32`); no compaction — attach guarantees the arena covers
-    /// the whole graph context.
+    /// new token invisible to attention. Supports f32 and K8V4 arenas; no
+    /// compaction — attach guarantees the arena covers the whole graph context.
     fn append_dev_devidx(
         &mut self,
         k_dev: &dyn grim_tensor::BackendStorage,
@@ -2120,11 +2119,11 @@ impl Inkling2GpuKvArena {
         seq: usize,
         scaling_ptr: u64,
     ) -> bool {
-        if self.ordinal != src_ordinal || !self.is_f32 || scaling_ptr == 0 {
+        if self.ordinal != src_ordinal || scaling_ptr == 0 {
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 eprintln!(
-                    "[gpu-kv-append] reject pre: ord={} src={} f32={} sptr={:#x} len={} seq={} cap={}",
-                    self.ordinal, src_ordinal, self.is_f32, scaling_ptr, self.len, seq, self.cap
+                    "[gpu-kv-append] reject pre: ord={} src={} f32={} k8v4={} sptr={:#x} len={} seq={} cap={}",
+                    self.ordinal, src_ordinal, self.is_f32, self.is_k8v4, scaling_ptr, self.len, seq, self.cap
                 );
             }
             return false;
@@ -2134,6 +2133,44 @@ impl Inkling2GpuKvArena {
                 eprintln!(
                     "[gpu-kv-append] reject cap: len={} seq={} cap={}",
                     self.len, seq, self.cap
+                );
+            }
+            return false;
+        }
+        if self.is_k8v4 {
+            let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
+            return grim_backend_rocm::kernels::qkv_attention::launch_kv_quantize_rows_q81_devidx(
+                &rocm,
+                k_dev,
+                self.k_buf.as_ref(),
+                scaling_ptr,
+                seq,
+                self.nkv * self.hd,
+                self.nkv,
+                self.hd,
+            )
+            .is_ok()
+                && grim_backend_rocm::kernels::qkv_attention::launch_kv_quantize_rows_q41_devidx(
+                    &rocm,
+                    v_dev,
+                    self.v_buf.as_ref(),
+                    scaling_ptr,
+                    seq,
+                    self.nkv * self.hd,
+                    self.nkv,
+                    self.hd,
+                )
+                .is_ok()
+                && {
+                    self.len += seq;
+                    true
+                };
+        }
+        if !self.is_f32 {
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                eprintln!(
+                    "[gpu-kv-append] reject format: only f32 and k8v4 are capture-capable, f32={} k8v4={}",
+                    self.is_f32, self.is_k8v4
                 );
             }
             return false;
@@ -7162,43 +7199,54 @@ impl Inkling2Loop {
             let mut arena_opt = slot.gpu_kv.take();
             let arena_info = arena_opt
                 .as_ref()
-                .map(|a| (a.is_f32, a.ordinal, a.cap, a.nkv, a.hd, a.len));
-            if let Some((is_f32, aord, acap, nkv, hd, alen)) = arena_info {
-                if !is_f32 {
-                    return Err(grim_core::error::Error::Backend(
-                        "inkling2 placement: capture requires GRIM_KV_ARENA=f32".into(),
-                    ));
-                }
+                .map(|a| (a.is_k8v4, a.is_f32, a.ordinal, a.cap, a.nkv, a.hd, a.len));
+            if let Some((is_k8v4, is_f32, aord, acap, nkv, hd, alen)) = arena_info {
+                // Capture placement preserves the arena's representation: the
+                // capture attention path dispatches on is_k8v4 / is_f32 / f16
+                // (see the arena.is_k8v4 branch in the forward walk), so a
+                // device move must not silently rewrite K8V4 to f32.
                 if aord != dev_ord {
                     let old = arena_opt.take().expect("arena");
                     let cap = acap.max(kv_cap);
-                    let fresh = Inkling2GpuKvArena::new(dev_ord, false, true, nkv, hd, cap)
+                    let fresh = Inkling2GpuKvArena::new(dev_ord, is_k8v4, is_f32, nkv, hd, cap)
                         .ok_or_else(|| {
                             grim_core::error::Error::Backend("inkling2 placement: arena alloc failed".into())
                         })?;
-                    let bytes = alen * nkv * hd * 4;
-                    if bytes > 0 {
-                        let _guard = grim_backend_rocm::device::util::DeviceGuard::set(dev_ord as i32);
-                        for (src, dst) in [
-                            (old.k_buf.as_ref(), fresh.k_buf.as_ref()),
-                            (old.v_buf.as_ref(), fresh.v_buf.as_ref()),
-                        ] {
-                            let sp = grim_tensor::BackendStorage::device_ptr(src).unwrap_or(0)
-                                as *const std::ffi::c_void;
-                            let dp = grim_tensor::BackendStorage::device_ptr(dst).unwrap_or(0)
-                                as *mut std::ffi::c_void;
-                            grim_backend_rocm::RocmDevice::shared(dev_ord)
-                                .copy_via_direct_if_possible(
-                                    aord as i32,
-                                    dev_ord as i32,
-                                    sp,
-                                    dp,
-                                    bytes,
-                                )
-                                .map_err(|e| grim_core::error::Error::Backend(format!(
-                                    "inkling2 placement KV seed: {e}"
-                                )))?;
+                    // Per-row bytes differ by representation: K8V4 stores 36 B
+                    // (K) + 20 B (V) per 32 elements, f32/f16 store 4/2 B per
+                    // element in each buffer.
+                    let (k_row_b, v_row_b) = if is_k8v4 {
+                        let nblk = hd / 32;
+                        (nkv * nblk * 36, nkv * nblk * 20)
+                    } else if is_f32 {
+                        (nkv * hd * 4, nkv * hd * 4)
+                    } else {
+                        (nkv * hd * 2, nkv * hd * 2)
+                    };
+                    let _guard = grim_backend_rocm::device::util::DeviceGuard::set(dev_ord as i32);
+                    for (src, dst, row_b) in [
+                        (old.k_buf.as_ref(), fresh.k_buf.as_ref(), k_row_b),
+                        (old.v_buf.as_ref(), fresh.v_buf.as_ref(), v_row_b),
+                    ] {
+                        let bytes = alen * row_b;
+                        if bytes == 0 {
+                            continue;
                         }
+                        let sp = grim_tensor::BackendStorage::device_ptr(src).unwrap_or(0)
+                            as *const std::ffi::c_void;
+                        let dp = grim_tensor::BackendStorage::device_ptr(dst).unwrap_or(0)
+                            as *mut std::ffi::c_void;
+                        grim_backend_rocm::RocmDevice::shared(dev_ord)
+                            .copy_via_direct_if_possible(
+                                aord as i32,
+                                dev_ord as i32,
+                                sp,
+                                dp,
+                                bytes,
+                            )
+                            .map_err(|e| grim_core::error::Error::Backend(format!(
+                                "inkling2 placement KV seed: {e}"
+                            )))?;
                     }
                     arena_opt = Some(fresh);
                 }

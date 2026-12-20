@@ -3289,12 +3289,30 @@ impl RocmDevice {
             1
         };
         let mut ns_i = num_splits as i32;
+        // Opt-in packed-int8 Q*K (v_dot4_i32_iu8) variant of the split-K decode
+        // kernel. Same contract and output layout; A/B against the scalar arm.
+        let dot4 = matches!(
+            std::env::var("GRIM_INKLING2_K8V4_DOT4").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        let sk_kernel = if dot4 {
+            "grim_qkv_attention_inkling2_splitk_k8v4_dot4"
+        } else {
+            "grim_qkv_attention_inkling2_splitk_k8v4"
+        };
+        // The dot4 kernel runs (head_dim/128) waves of 32 lanes (4 elems/lane);
+        // the scalar kernel runs head_dim threads (1 elem/thread).
+        let sk_block = if dot4 {
+            (head_dim.div_ceil(128) * 32) as u32
+        } else {
+            head_dim as u32
+        };
         if num_splits == 1 {
             let mut partial_ptr: u64 = 0;
             let stream = self.launch_compute_kernel(
-                "grim_qkv_attention_inkling2_splitk_k8v4",
+                sk_kernel,
                 crate::HipDim3::new(num_heads as u32, 1, seq_len as u32),
-                crate::HipDim3::new(head_dim as u32, 1, 1),
+                crate::HipDim3::new(sk_block, 1, 1),
                 &mut [
                     arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr),
                     arg(&mut optr), arg(&mut partial_ptr),
@@ -3313,9 +3331,9 @@ impl RocmDevice {
         )?;
         let mut partial_ptr = partial.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: partial ptr".into()))?;
         self.launch_compute_kernel(
-            "grim_qkv_attention_inkling2_splitk_k8v4",
+            sk_kernel,
             crate::HipDim3::new(num_heads as u32, num_splits as u32, seq_len as u32),
-            crate::HipDim3::new(head_dim as u32, 1, 1),
+            crate::HipDim3::new(sk_block, 1, 1),
             &mut [
                 arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr),
                 arg(&mut optr), arg(&mut partial_ptr),
