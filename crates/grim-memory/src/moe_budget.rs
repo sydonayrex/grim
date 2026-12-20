@@ -1314,6 +1314,11 @@ impl ExpertTierPlan {
     pub fn layers(&self) -> usize {
         self.tiers.len()
     }
+
+    /// Experts per layer covered by the plan.
+    pub fn experts(&self) -> usize {
+        self.tiers.first().map(Vec::len).unwrap_or(0)
+    }
 }
 
 /// Plan expert tiers from a per-expert byte model and measured usage.
@@ -2398,6 +2403,71 @@ mod tests {
         assert_eq!(placement.usage_counts()[0][cold], 2);
     }
 
+    /// B2: a plan with the wrong dimensions is refused whole - the previous
+    /// tiers stay intact - instead of being applied with NVMe spill padding.
+    #[test]
+    fn apply_plan_refuses_mismatched_plan_and_keeps_tiers() {
+        let cfg = TieredExpertConfig {
+            num_layers: 2,
+            num_experts: 4,
+            primary_gpu_slots: 2,
+            secondary_gpu: None,
+            pinned_ram_slots: 0,
+            nvme_spill_dir: Some("/tmp/grim-nvme".into()),
+            layer_weights: vec![1, 1],
+            promotion_hysteresis: 1,
+        };
+        let mut placement = TieredExpertPlacement::new(cfg);
+        let snapshot = |p: &TieredExpertPlacement| -> Vec<Vec<ExpertPlacementTier>> {
+            (0..2)
+                .map(|l| (0..4).map(|e| p.tier(l, e)).collect())
+                .collect()
+        };
+        let before = snapshot(&placement);
+
+        // 2 layers x 3 experts: narrower than the placement's 2 x 4.
+        let bm = byte_model(&[100, 100]);
+        let h = heat(&[&[5, 4, 1], &[3, 2, 1]], "m", 1);
+        let narrow = plan_expert_tiers(&bm, &h, &ExpertTierPlanConfig::new(300, 1)).unwrap();
+        assert_eq!((narrow.layers(), narrow.experts()), (2, 3));
+        let err = placement.try_apply_plan(&narrow).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("2 layers x 3 experts") && msg.contains("2 layers x 4 experts"),
+            "refusal must name both shapes: {msg}"
+        );
+        assert_eq!(before, snapshot(&placement), "refused plan must not move tiers");
+        // apply_plan is the logging form of the same refusal: also a no-op,
+        // never an NVMeSpill padding of the missing column.
+        placement.apply_plan(&narrow);
+        assert_eq!(before, snapshot(&placement));
+        let disk_before = before
+            .iter()
+            .flatten()
+            .filter(|t| **t == ExpertPlacementTier::NvmeSpill)
+            .count();
+        let disk_after = snapshot(&placement)
+            .iter()
+            .flatten()
+            .filter(|t| **t == ExpertPlacementTier::NvmeSpill)
+            .count();
+        assert_eq!(
+            disk_before, disk_after,
+            "a refused plan must not spill extra experts to disk"
+        );
+
+        // Wider than the placement is refused too (no silent truncation).
+        let wider = plan_expert_tiers(
+            &byte_model(&[100, 100]),
+            &heat(&[&[5, 4, 3, 2, 1], &[5, 4, 3, 2, 1]], "m", 1),
+            &ExpertTierPlanConfig::new(500, 1),
+        )
+        .unwrap();
+        assert_eq!(wider.experts(), 5);
+        assert!(placement.try_apply_plan(&wider).is_err());
+        assert_eq!(before, snapshot(&placement));
+    }
+
     /// M1: the placement budget charges VRAM tiers and host pins, never the
     /// disk spill.
     #[test]
@@ -2632,7 +2702,27 @@ impl TieredExpertPlacement {
     /// Install a precomputed tier plan: the tier table becomes the plan's,
     /// and the primary cache is rebuilt with the plan's exact per-layer quotas
     /// so later hysteresis promotions stay consistent with the plan.
+    ///
+    /// Fails closed: a plan whose dimensions do not match this placement's
+    /// `num_layers` x `num_experts` is refused with a log line and the current
+    /// tiers are kept - it is never reinterpreted or padded with NVMe spills.
     pub fn apply_plan(&mut self, plan: &ExpertTierPlan) {
+        if let Err(e) = self.try_apply_plan(plan) {
+            eprintln!("[grim-memory] apply_plan refused: {e}");
+        }
+    }
+
+    /// [`Self::apply_plan`] returning the refusal instead of logging it.
+    pub fn try_apply_plan(&mut self, plan: &ExpertTierPlan) -> Result<()> {
+        if plan.layers() != self.cfg.num_layers || plan.experts() != self.cfg.num_experts {
+            return Err(Error::Config(format!(
+                "apply_plan: plan covers {} layers x {} experts, placement is {} layers x {} experts; keeping the current tiers",
+                plan.layers(),
+                plan.experts(),
+                self.cfg.num_layers,
+                self.cfg.num_experts
+            )));
+        }
         let quotas: Vec<usize> = (0..self.cfg.num_layers)
             .map(|l| plan.card_count(l))
             .collect();
@@ -2647,6 +2737,7 @@ impl TieredExpertPlacement {
                 self.tiers[l][e] = tier;
             }
         }
+        Ok(())
     }
 
     /// Pure observed routed-pick counts per (layer, expert), exactly as
