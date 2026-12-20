@@ -9,3 +9,4 @@ MoE kernel depth (MP-4): align_block_size, fused grouped dispatch, WMMA gate/up/
 Evidence: kernel-name mapping in [README.md](README.md).
 - `moe_align_block_size` implemented on Metal (deterministic single-thread layout, padding sentinel, end offsets in expert_token_count) with a parity test.
 - `moe_fused_grouped` implemented (grouped MLP over the aligned sorted layout) with a parity test against `moe_fused_dispatch`.
+- `moe_backward_dx` implemented (analytic gradient through gate/up/silu/down per routed pair) with a parity test. `moe_backward_dw` remains.

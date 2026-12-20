@@ -4949,3 +4949,54 @@ kernel void grim_moe_fused_grouped(
     }
     out[tok * hidden + h] = acc;
 }
+
+// MoE backward w.r.t. the input: dx[tok, j] =
+//   sum_p rsf*w_p * sum_h dout[tok,h] * sum_i D[h,i] * da_i/dx_j
+kernel void grim_moe_backward_dx(
+    device const float* x [[buffer(0)]],
+    device const float* gate_w [[buffer(1)]],
+    device const float* up_w [[buffer(2)]],
+    device const float* down_w [[buffer(3)]],
+    device const float* router_tokens [[buffer(4)]],
+    device const float* router_experts [[buffer(5)]],
+    device const float* router_weights [[buffer(6)]],
+    device const float* dout [[buffer(7)]],
+    device float* dx [[buffer(8)]],
+    constant int& hidden [[buffer(9)]],
+    constant int& inter [[buffer(10)]],
+    constant int& batch [[buffer(11)]],
+    constant float& rsf [[buffer(12)]],
+    constant int& num_pairs [[buffer(13)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= uint(batch) || gid.y >= uint(hidden)) return;
+    int tok = int(gid.x);
+    int j = int(gid.y);
+    float acc = 0.0f;
+    for (int p = 0; p < num_pairs; ++p) {
+        if (int(router_tokens[p]) != tok) continue;
+        int exp_id = int(router_experts[p]);
+        float w = rsf * router_weights[p];
+        int gw_base = exp_id * inter * hidden;
+        int dw_base = exp_id * hidden * inter;
+        for (int h = 0; h < hidden; ++h) {
+            float dh = dout[tok * hidden + h] * w;
+            for (int i = 0; i < inter; ++i) {
+                float g = 0.0f;
+                float u = 0.0f;
+                for (int t = 0; t < hidden; ++t) {
+                    float xv = x[tok * hidden + t];
+                    g += gate_w[gw_base + i * hidden + t] * xv;
+                    u += up_w[gw_base + i * hidden + t] * xv;
+                }
+                float sig = 1.0f / (1.0f + exp(-g));
+                float silu = g * sig;
+                float dsilu = sig * (1.0f + g * (1.0f - sig));
+                float da = dh * down_w[dw_base + h * inter + i];
+                acc += da * (dsilu * u * gate_w[gw_base + i * hidden + j]
+                           + silu * up_w[gw_base + i * hidden + j]);
+            }
+        }
+    }
+    dx[tok * hidden + j] = acc;
+}

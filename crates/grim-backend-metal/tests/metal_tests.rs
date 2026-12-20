@@ -1728,3 +1728,71 @@ fn test_metal_moe_grouped_matches_fused() {
         assert!((f - g).abs() < 1e-4, "out[{i}]: fused {f} grouped {g}");
     }
 }
+
+#[test]
+fn test_metal_moe_backward_dx() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (batch, hidden, inter, experts) = (2u32, 2u32, 2u32, 2u32);
+    let x_data = [1.0f32, 2.0, 3.0, 4.0];
+    let gate: Vec<f32> = (0..(experts * inter * hidden) as usize).map(|i| 0.1 + i as f32 * 0.01).collect();
+    let up: Vec<f32> = (0..(experts * inter * hidden) as usize).map(|i| 0.2 + i as f32 * 0.02).collect();
+    let down: Vec<f32> = (0..(experts * hidden * inter) as usize).map(|i| 0.3 + i as f32 * 0.03).collect();
+    let tok = [0.0f32, 1.0];
+    let exp = [1.0f32, 0.0];
+    let wts = [1.0f32, 1.0];
+    let dout_data = [1.0f32, 1.0, 1.0, 1.0];
+    let rsf = 0.5f32;
+    let shape = |n: usize| Shape::new(vec![n]);
+
+    let x = dev.from_cpu(&x_data, &shape(4), DType::F32).unwrap();
+    let gw = dev.from_cpu(&gate, &shape(gate.len()), DType::F32).unwrap();
+    let uw = dev.from_cpu(&up, &shape(up.len()), DType::F32).unwrap();
+    let dw = dev.from_cpu(&down, &shape(down.len()), DType::F32).unwrap();
+    let t = dev.from_cpu(&tok, &shape(2), DType::F32).unwrap();
+    let e = dev.from_cpu(&exp, &shape(2), DType::F32).unwrap();
+    let w = dev.from_cpu(&wts, &shape(2), DType::F32).unwrap();
+    let do_ = dev.from_cpu(&dout_data, &shape(4), DType::F32).unwrap();
+
+    let (dx, h) = dev
+        .moe_backward_dx(x.as_ref(), gw.as_ref(), uw.as_ref(), dw.as_ref(), t.as_ref(), e.as_ref(), w.as_ref(), do_.as_ref(), &Shape::new(vec![batch as usize, hidden as usize]), hidden, inter, batch, rsf)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let hu = hidden as usize;
+    let iu = inter as usize;
+    let mut want = vec![0.0f32; (batch * hidden) as usize];
+    for tok_i in 0..batch as usize {
+        for j in 0..hu {
+            let mut acc = 0.0f32;
+            for p in 0..2usize {
+                if tok[p] as usize != tok_i { continue; }
+                let exp_id = exp[p] as usize;
+                let w = rsf * wts[p];
+                let gb = exp_id * iu * hu;
+                let db = exp_id * hu * iu;
+                for h_i in 0..hu {
+                    let dh = dout_data[tok_i * hu + h_i] * w;
+                    for i in 0..iu {
+                        let mut g = 0.0f32;
+                        let mut u = 0.0f32;
+                        for tt in 0..hu {
+                            let xv = x_data[tok_i * hu + tt];
+                            g += gate[gb + i * hu + tt] * xv;
+                            u += up[gb + i * hu + tt] * xv;
+                        }
+                        let sig = 1.0 / (1.0 + (-g).exp());
+                        let silu = g * sig;
+                        let dsilu = sig * (1.0 + g * (1.0 - sig));
+                        let da = dh * down[db + h_i * iu + i];
+                        acc += da * (dsilu * u * gate[gb + i * hu + j] + silu * up[gb + i * hu + j]);
+                    }
+                }
+            }
+            want[tok_i * hu + j] = acc;
+        }
+    }
+    let got = dx.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "dx[{i}]: got {g} want {w}");
+    }
+}

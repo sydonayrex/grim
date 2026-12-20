@@ -263,6 +263,7 @@ struct MetalPipelines {
     dequant_iq4xs: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     moe_fused_dispatch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     moe_fused_grouped: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    moe_backward_dx: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     add_rms_norm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     quant_q8_0: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     quant_fp8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -510,6 +511,7 @@ impl MetalContext {
                 dequant_iq4xs: get_pipeline("grim_dequant_iq4xs")?,
                 moe_fused_dispatch: get_pipeline("grim_moe_fused_dispatch")?,
                 moe_fused_grouped: get_pipeline("grim_moe_fused_grouped")?,
+                moe_backward_dx: get_pipeline("grim_moe_backward_dx")?,
                 add_rms_norm: get_pipeline("grim_add_rms_norm")?,
                 quant_q8_0: get_pipeline("grim_quant_q8_0")?,
                 quant_fp8: get_pipeline("grim_quant_fp8")?,
@@ -3233,6 +3235,95 @@ bytes.len(),
         }
         #[cfg(not(target_vendor = "apple"))]
         Ok((storage, Box::new(MetalHandle)))
+    }
+
+    /// MoE backward w.r.t. the input activations (`dx`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_backward_dx(
+        &self,
+        x: &dyn BackendStorage,
+        gate_w: &dyn BackendStorage,
+        up_w: &dyn BackendStorage,
+        down_w: &dyn BackendStorage,
+        router_tokens: &dyn BackendStorage,
+        router_experts: &dyn BackendStorage,
+        router_weights: &dyn BackendStorage,
+        dout: &dyn BackendStorage,
+        out_shape: &Shape,
+        hidden: u32,
+        inter: u32,
+        batch: u32,
+        rsf: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let num_pairs = router_tokens.shape().elem_count();
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let args = [
+                    x, gate_w, up_w, down_w, router_tokens, router_experts, router_weights, dout,
+                ];
+                let mut bufs = Vec::with_capacity(args.len());
+                for s in args {
+                    bufs.push(
+                        s.as_any()
+                            .downcast_ref::<MetalStorage>()
+                            .and_then(|m| m.buffer.as_ref())
+                            .ok_or_else(|| {
+                                Error::Backend(
+                                    "moe_backward_dx: argument has no GPU buffer".into(),
+                                )
+                            })?,
+                    );
+                }
+                let dx_storage = self.zeros(out_shape, DType::F32)?;
+                let ob = dx_storage
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .unwrap()
+                    .buffer
+                    .as_ref()
+                    .unwrap();
+                let cmd = self.get_or_create_command_buffer()?;
+                let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                    Error::from(MetalError::Ffi("moe_backward_dx: encoder failed".into()))
+                })?;
+                enc.setComputePipelineState(&inner.pipelines.moe_backward_dx);
+                for (i, b) in bufs.iter().enumerate() {
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(*b), 0, i);
+                    }
+                }
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(ob), 0, 8);
+                }
+                let vals = [hidden as i32, inter as i32, batch as i32];
+                for (i, v) in vals.iter().enumerate() {
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(v), 4, 9 + i);
+                    }
+                }
+                let rsf_val = rsf;
+                let np = num_pairs as i32;
+                unsafe {
+                    enc.setBytes_length_atIndex(mtl_bytes(&rsf_val), 4, 12);
+                    enc.setBytes_length_atIndex(mtl_bytes(&np), 4, 13);
+                }
+                enc.dispatchThreads_threadsPerThreadgroup(
+                    mtl_size(batch as u64, hidden as u64, 1),
+                    mtl_size(16, 16, 1),
+                );
+                enc.endEncoding();
+                return Ok((
+                    dx_storage,
+                    Box::new(MetalHandle {
+                        command_buffer: cmd,
+                    }),
+                ));
+            }
+        }
+        Err(Error::Unimplemented(
+            "moe_backward_dx not implemented for this backend".into(),
+        ))
     }
 
     pub fn matmul_with_op(
