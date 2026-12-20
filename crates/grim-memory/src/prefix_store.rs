@@ -368,6 +368,7 @@ mod tests {
                 prefix_len: 28_000,
                 num_attn_layers: 16,
                 num_gdn_layers: 48,
+                env_hash: 0,
             },
             kv_bytes: vec![0xAB; 256],
             recurrent_bytes: vec![0xCD; 128],
