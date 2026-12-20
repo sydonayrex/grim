@@ -178,17 +178,21 @@ launches**. Top-k over distinct experts can never repeat one expert in a token,
 so cross-slot weight-once scheduling has no upside at M=1. This is a negative
 result: do not build it.
 
-### 2.4 Optimization variants: bitwise-equal, none faster, declined
+### 2.4 Optimization variants: bitwise-equal, declined on the e2e A/B
 
-Commit `97a20cffb` records that the grouped IQ4NL/Q3_K bandwidth harness was
-used to decline the **col8 tile**, **expert-run** and **Q3_K-restructured**
-variants: all bitwise-equal, none faster end-to-end. The bitwise gates are
-`moe_grouped_iq4nl_col8_bitwise`, `moe_grouped_q3k_col8_bitwise`,
-`moe_grouped_q3k_variant_bitwise`, `moe_grouped_iq4nl_run_bitwise`
-(`/tmp/lane-I-bench/microbench*.log`). The e2e A/Bs agree: col8 41.813/41.833
-tok/s vs control 42.243/42.246; Q3_K col8 41.874/40.928 vs control
-42.067/42.073 (`/tmp/lane-I-bench/e2e-*.json`, 64 tokens, same output hash
-`03b8422c...`).
+Commit `97a20cffb` declined the **col8 tile**, **expert-run** and
+**Q3_K-restructured** variants. The decline is the paired end-to-end A/B's,
+NOT the microbench's: the surviving bandwidth-harness logs do not show the
+variants slower (e.g. `q3k-col8` **63.2 us vs 80.7 us** baseline,
+`/tmp/lane-I-bench/microbench7.log`; iq4nl-col8 was mixed across runs). The
+e2e A/Bs: col8 41.813/41.833 tok/s vs control 42.243/42.246; Q3_K col8
+41.874/40.928 vs control 42.067/42.073 (`/tmp/lane-I-bench/e2e-*.json`, 64
+tokens, same output hash `03b8422c...`). The bitwise gates
+(`moe_grouped_iq4nl_col8_bitwise`, `moe_grouped_q3k_col8_bitwise`,
+`moe_grouped_q3k_variant_bitwise`, `moe_grouped_iq4nl_run_bitwise`) were not
+committed with `97a20cffb`; lane M reconstructed the col8/run arms as
+committed test-local kernels (Q3_K-restructured is unrecoverable) - see
+`docs/benchmarks/ab-moe-placement-2026-12-19.md`.
 
 - The campaign brief counts **six** declined variants; the committed record
   names **three** variant families. The count six is **not itemized** in any
@@ -211,7 +215,7 @@ fenced. Gates:
 - Each row is bitwise equal to a one-row launch at its own KV length
   (`attention_route_audit`, m=2,3,4,8). Final run: every row `ndiff=0/2048
   max_abs=0.000e0` (`/tmp/lane-I-bench/final-attn.log`).
-- Row sharing is **21.5-23.0x** the per-row leg at m=4/kv=32768
+- Row sharing is **21.5-23.0x faster than** the per-row leg at m=4/kv=32768
   (507.7-529.8 us vs 11403-11687 us; the logged run: 529.8 vs 11403.2 us =
   21.52x).
 - Verify widths seq_len 2..8 are served through the corrected path; during
