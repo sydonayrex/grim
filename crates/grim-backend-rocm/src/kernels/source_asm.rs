@@ -70,6 +70,8 @@ pub fn compute_kernel_source() -> String {
     // fp16_to_float_device from shared_device_fns (pushed first). Arch-guarded
     // to RDNA3/4 inside the source itself.
     s.push_str(crate::kernels::dot_gemv::KERNEL_SOURCE);
+    // Inkling2Loop router top-k histogram (C3): one atomic per routed slot.
+    s.push_str(crate::kernels::inkling2_route_hist::KERNEL_SOURCE);
     // Q2_0 (GGUF tag 42) fused-dequant backward. After dot_gemv, which holds
     // `fp16_to_float_device`'s definition site for the Q2_0 forward GEMV. NOT
     // feature-gated: the Q2_0 forward is unconditional, and gating only the
