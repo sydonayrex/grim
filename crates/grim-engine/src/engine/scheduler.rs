@@ -321,7 +321,7 @@ impl Engine {
                         };
                         let env_hash = grim_memory::ModelEnvFingerprint::compute(
                             None,
-                            grim_memory::PrefixKvDtype::F16,
+                            grim_memory::PrefixKvDtype::F32,
                             0,
                             false,
                             "",
@@ -331,11 +331,25 @@ impl Engine {
                             std::hash::Hash::hash(&full_input, &mut h);
                             std::hash::Hasher::finish(&h)
                         };
-                        if let Ok(Some(loaded)) =
-                            store.load_with_env(model_fp, env_hash, tok_hash)
-                        {
-                            ckpt_hit = true;
-                            ckpt_skip_tokens = loaded.meta.prefix_len;
+                        match store.load_with_env(model_fp, env_hash, tok_hash) {
+                            Ok(Some(loaded)) => {
+                                // Hybrid-free gate: only checkpoint bytes that are
+                                // F32 KV for attention layers with no recurrent
+                                // state may be consumed (see L3 prefix-TTFT plan).
+                                match loaded.validate() {
+                                    Ok(()) => {
+                                        ckpt_hit = true;
+                                        ckpt_skip_tokens = loaded.meta.prefix_len;
+                                    }
+                                    Err(reject) => log::warn!(
+                                        "[grim-engine] disk prefix checkpoint rejected for req {id}: {reject}"
+                                    ),
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => log::warn!(
+                                "[grim-engine] disk prefix load failed for req {id}: {e}"
+                            ),
                         }
                     }
                 }
@@ -648,7 +662,17 @@ impl Engine {
                     kv_block_ids,
                     grim_memory::CheckpointKind::MsgStart,
                 );
+                // The disk checkpoint format carries attention KV pages only:
+                // recurrent state (GDN matrices, short-conv rings) has no
+                // representation here, and the consume path refuses hybrid
+                // models anyway. Saving for a hybrid model would persist a
+                // checkpoint that can never be restored - skip it instead.
                 if let Some(ref store) = self.disk_prefix_store {
+                    if self.model_uses_hybrid_kv(id) {
+                        log::debug!(
+                            "[grim-engine] disk prefix save skipped for hybrid req {id}"
+                        );
+                    } else {
                     let mut kv_bytes = Vec::new();
                     let mut num_attn_layers = 0u32;
                     if let Some(session) = self.sessions.get(&id) {
@@ -677,7 +701,7 @@ impl Engine {
                     };
                     let env_hash = grim_memory::ModelEnvFingerprint::compute(
                         None,
-                        grim_memory::PrefixKvDtype::F16,
+                        grim_memory::PrefixKvDtype::F32,
                         0,
                         false,
                         "",
@@ -687,11 +711,15 @@ impl Engine {
                         std::hash::Hash::hash(&full_input, &mut h);
                         std::hash::Hasher::finish(&h)
                     };
+                    // The KV pages are f32 in memory (they are serialized
+                    // element-by-element above), so the checkpoint is tagged
+                    // F32 - the tag must describe the bytes, not the arena the
+                    // model happens to decode from.
                     let ckpt = grim_memory::PrefixCheckpoint {
                         meta: grim_memory::PrefixCheckpointMeta {
                             model_fingerprint: model_fp,
                             env_hash,
-                            kv_dtype: grim_memory::PrefixKvDtype::F16,
+                            kv_dtype: grim_memory::PrefixKvDtype::F32,
                             prefix_len: full_input.len(),
                             num_attn_layers,
                             num_gdn_layers: 0,
@@ -699,7 +727,15 @@ impl Engine {
                         kv_bytes,
                         recurrent_bytes: Vec::new(),
                     };
-                    let _ = store.save(tok_hash, &ckpt);
+                    match ckpt.validate() {
+                        Ok(()) => {
+                            let _ = store.save(tok_hash, &ckpt);
+                        }
+                        Err(reject) => log::warn!(
+                            "[grim-engine] disk prefix save skipped for req {id}: {reject}"
+                        ),
+                    }
+                    }
                 }
             }
 

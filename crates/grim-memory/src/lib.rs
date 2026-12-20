@@ -55,7 +55,7 @@ pub mod prefix_store;
 
 pub use prefix_store::{
     hash_tokens_u64, DiskPrefixStore, ModelEnvFingerprint, PrefixCheckpoint, PrefixCheckpointMeta,
-    PrefixKvDtype,
+    PrefixCheckpointReject, PrefixKvDtype,
 };
 
 /// Chunk-aligned intermediate hidden-state cache on host pinned memory.

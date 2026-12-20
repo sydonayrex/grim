@@ -132,6 +132,96 @@ pub struct PrefixCheckpoint {
     pub recurrent_bytes: Vec<u8>,
 }
 
+/// Why a checkpoint cannot be restored by the hybrid-free prefix path.
+///
+/// The hybrid-free path replays attention KV pages only. A checkpoint that
+/// carries recurrent state - or a KV encoding other than the F32 pages the
+/// session cache stores - would restore an incomplete model state, so it is
+/// rejected up front instead of being partially applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixCheckpointReject {
+    /// The checkpoint carries no KV payload at all.
+    EmptyKv,
+    /// A zero-length prefix can never be seeded.
+    EmptyPrefix,
+    /// A checkpoint must carry at least one attention layer's KV.
+    NoAttentionLayers,
+    /// The hybrid-free path restores F32 KV pages only.
+    KvNotF32(PrefixKvDtype),
+    /// Recurrent (GDN / ShortConv) layers keep state outside the paged KV.
+    RecurrentLayers(u32),
+    /// A recurrent-state payload was attached; the KV-only path cannot apply it.
+    RecurrentBytes(usize),
+    /// F32 KV is 4 bytes per element; a non-multiple payload is truncated.
+    KvBytesNotF32Aligned(usize),
+}
+
+impl std::fmt::Display for PrefixCheckpointReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyKv => write!(f, "checkpoint carries no KV bytes"),
+            Self::EmptyPrefix => write!(f, "checkpoint prefix_len is 0"),
+            Self::NoAttentionLayers => write!(f, "checkpoint carries no attention layers"),
+            Self::KvNotF32(d) => write!(
+                f,
+                "checkpoint KV dtype is {d:?}, but the hybrid-free restore path requires F32"
+            ),
+            Self::RecurrentLayers(n) => write!(
+                f,
+                "checkpoint reports {n} recurrent layer(s); the hybrid-free restore path has zero"
+            ),
+            Self::RecurrentBytes(n) => write!(
+                f,
+                "checkpoint carries {n} B of recurrent state; the hybrid-free restore path cannot apply it"
+            ),
+            Self::KvBytesNotF32Aligned(n) => write!(
+                f,
+                "checkpoint KV payload is {n} B, not a whole number of F32 elements"
+            ),
+        }
+    }
+}
+
+impl PrefixCheckpoint {
+    /// Gate for the hybrid-free (plain attention) prefix-reuse path.
+    ///
+    /// The checkpoint is restorable only when every byte it carries is F32 KV
+    /// for attention layers and nothing else: recurrent layers keep state
+    /// outside the paged KV (GDN matrices, short-conv rings), so a KV-only
+    /// restore would silently corrupt them. Callers must refuse a checkpoint
+    /// that fails this instead of falling back to a partial restore.
+    pub fn validate(&self) -> Result<(), PrefixCheckpointReject> {
+        if self.meta.prefix_len == 0 {
+            return Err(PrefixCheckpointReject::EmptyPrefix);
+        }
+        if self.kv_bytes.is_empty() {
+            return Err(PrefixCheckpointReject::EmptyKv);
+        }
+        if self.meta.kv_dtype != PrefixKvDtype::F32 {
+            return Err(PrefixCheckpointReject::KvNotF32(self.meta.kv_dtype));
+        }
+        if self.meta.num_attn_layers == 0 {
+            return Err(PrefixCheckpointReject::NoAttentionLayers);
+        }
+        if self.meta.num_gdn_layers != 0 {
+            return Err(PrefixCheckpointReject::RecurrentLayers(
+                self.meta.num_gdn_layers,
+            ));
+        }
+        if !self.recurrent_bytes.is_empty() {
+            return Err(PrefixCheckpointReject::RecurrentBytes(
+                self.recurrent_bytes.len(),
+            ));
+        }
+        if self.kv_bytes.len() % 4 != 0 {
+            return Err(PrefixCheckpointReject::KvBytesNotF32Aligned(
+                self.kv_bytes.len(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Simple deterministic IEEE CRC32 (no external crate needed).
 fn crc32_ieee(a: &[u8], b: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -417,5 +507,89 @@ mod tests {
         assert!(!p1.exists(), "oldest checkpoint should be evicted under disk budget");
         assert!(p2.exists(), "newest checkpoint must be retained");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn restorable_ckpt() -> PrefixCheckpoint {
+        PrefixCheckpoint {
+            meta: PrefixCheckpointMeta {
+                model_fingerprint: 0xAA55,
+                env_hash: 0,
+                kv_dtype: PrefixKvDtype::F32,
+                prefix_len: 512,
+                num_attn_layers: 16,
+                num_gdn_layers: 0,
+            },
+            kv_bytes: vec![0u8; 8192],
+            recurrent_bytes: Vec::new(),
+        }
+    }
+
+    /// The hybrid-free path's gate accepts exactly a plain-attention F32 KV
+    /// checkpoint: Llama-3.2-1B geometry (16 attention layers, 0 recurrent).
+    #[test]
+    fn validate_accepts_plain_gqa_f32_checkpoint() {
+        assert_eq!(restorable_ckpt().validate(), Ok(()));
+    }
+
+    /// Every non-F32 KV encoding is rejected: the session cache stores F32
+    /// pages, so an F16/Q8_1/INT8 payload cannot be restored byte-exactly.
+    #[test]
+    fn validate_rejects_non_f32_kv() {
+        for dtype in [
+            PrefixKvDtype::F16,
+            PrefixKvDtype::Q8_1,
+            PrefixKvDtype::Int8,
+        ] {
+            let mut c = restorable_ckpt();
+            c.meta.kv_dtype = dtype;
+            assert_eq!(
+                c.validate(),
+                Err(PrefixCheckpointReject::KvNotF32(dtype)),
+                "{dtype:?} must be rejected"
+            );
+        }
+    }
+
+    /// A checkpoint with recurrent layers - or any recurrent payload - is
+    /// rejected even when its KV half looks restorable: the KV-only path
+    /// would leave GDN/short-conv state at the wrong depth.
+    #[test]
+    fn validate_rejects_recurrent_state() {
+        let mut c = restorable_ckpt();
+        c.meta.num_gdn_layers = 48;
+        assert_eq!(
+            c.validate(),
+            Err(PrefixCheckpointReject::RecurrentLayers(48))
+        );
+
+        let mut c = restorable_ckpt();
+        c.recurrent_bytes = vec![0u8; 128];
+        assert_eq!(
+            c.validate(),
+            Err(PrefixCheckpointReject::RecurrentBytes(128))
+        );
+    }
+
+    /// Structural rejects: empty payloads and a truncated F32 tail.
+    #[test]
+    fn validate_rejects_malformed_payloads() {
+        let mut c = restorable_ckpt();
+        c.meta.prefix_len = 0;
+        assert_eq!(c.validate(), Err(PrefixCheckpointReject::EmptyPrefix));
+
+        let mut c = restorable_ckpt();
+        c.kv_bytes.clear();
+        assert_eq!(c.validate(), Err(PrefixCheckpointReject::EmptyKv));
+
+        let mut c = restorable_ckpt();
+        c.meta.num_attn_layers = 0;
+        assert_eq!(c.validate(), Err(PrefixCheckpointReject::NoAttentionLayers));
+
+        let mut c = restorable_ckpt();
+        c.kv_bytes.push(0xFF);
+        assert_eq!(
+            c.validate(),
+            Err(PrefixCheckpointReject::KvBytesNotF32Aligned(8193))
+        );
     }
 }
