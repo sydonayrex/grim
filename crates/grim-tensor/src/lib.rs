@@ -9,6 +9,7 @@ pub mod backend;
 pub mod dtype;
 pub mod error;
 pub mod provider;
+pub mod scythe;
 pub mod shape;
 pub mod softmax_merge;
 pub mod tensor;

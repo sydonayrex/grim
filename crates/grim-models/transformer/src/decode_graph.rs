@@ -2,6 +2,7 @@
 //!
 //! Provides `DecodeGraphModel` trait, standardizing decode-step HIP graph recording,
 //! KV seeding, and replay across architectures (LFM2, Llama, and derivatives).
+use grim_backend_rocm::scythe_task_descriptors::UploadDescriptor;
 
 use std::sync::Arc;
 

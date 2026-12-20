@@ -16,6 +16,7 @@
 //! The third gate — the M2 oracle with the ring SUBSTITUTED for the GEMM
 //! dispatch — lives with the oracle, because it needs a model's IR. See
 //! `task_graph_parity` (`GRIM_TASK_RING=1`).
+use grim_backend_rocm::scythe_task_descriptors::UploadDescriptor;
 
 use grim_backend_rocm::device::util::DeviceGuard;
 use grim_backend_rocm::kernels::task_ring::{

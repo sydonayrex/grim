@@ -14,6 +14,7 @@
 //! scaffolding itself is not a hardware claim; every `#[test]` below
 //! executed its full enqueue → persistent-worker drain → device-memcpy
 //! compare path on each device.
+use grim_backend_rocm::scythe_task_descriptors::UploadDescriptor;
 
 use grim_backend_rocm::RocmDevice;
 use grim_engine::scythe2::ScytheRingExec;

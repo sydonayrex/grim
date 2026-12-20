@@ -41,6 +41,7 @@
 //! `HIP_VISIBLE_DEVICES=1 GRIM_GPU_TEST=1 \
 //!  cargo test -p grim-backend-rocm --test wave_parallelism_ab \
 //!    -- --nocapture --test-threads=1`
+use grim_backend_rocm::scythe_task_descriptors::UploadDescriptor;
 
 use std::time::Instant;
 

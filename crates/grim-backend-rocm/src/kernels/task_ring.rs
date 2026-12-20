@@ -36,7 +36,7 @@ use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
 use crate::device::util::{arg, as_rocm, dev_ptr};
-use crate::scythe_task_descriptors::ScytheTaskDescriptor;
+use crate::scythe_task_descriptors::{ScytheTaskDescriptor, UploadDescriptor};
 use crate::task_graph::{ArgEntry, TaskGraph, arg_role, op};
 
 /// Wave-side opcode for a row-major-B GEMM: B is `[N, K]`, `C = A @ B^T`.
