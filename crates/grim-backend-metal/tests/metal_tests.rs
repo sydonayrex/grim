@@ -2317,3 +2317,43 @@ fn test_metal_w8a8_fp8_gemm() {
         assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_moe_wmma_gate_up() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (batch, hidden, inter, experts) = (2usize, 8usize, 8usize, 2usize);
+    let x_data: Vec<f32> = (0..batch * hidden).map(|i| (i as f32) * 0.1 - 0.5).collect();
+    let gate: Vec<f32> = (0..experts * inter * hidden).map(|i| (i as f32) * 0.01 - 0.2).collect();
+    let up: Vec<f32> = (0..experts * inter * hidden).map(|i| (i as f32) * 0.02 - 0.1).collect();
+    let tok = [0.0f32, 1.0];
+    let exp = [1.0f32, 0.0];
+    let shape = |n: usize| Shape::new(vec![n]);
+    let x = dev.from_cpu(&x_data, &shape(batch * hidden), DType::F32).unwrap();
+    let gw = dev.from_cpu(&gate, &shape(gate.len()), DType::F32).unwrap();
+    let uw = dev.from_cpu(&up, &shape(up.len()), DType::F32).unwrap();
+    let t = dev.from_cpu(&tok, &shape(2), DType::F32).unwrap();
+    let e = dev.from_cpu(&exp, &shape(2), DType::F32).unwrap();
+
+    let (act, h) = dev
+        .moe_wmma_gate_up(x.as_ref(), gw.as_ref(), uw.as_ref(), t.as_ref(), e.as_ref(), hidden as u32, inter as u32)
+        .unwrap();
+    h.synchronize().unwrap();
+    let got = act.to_cpu_vec_f32().unwrap();
+
+    for pair in 0..2 {
+        let tk = tok[pair] as usize;
+        let ex = exp[pair] as usize;
+        for i in 0..inter {
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            for j in 0..hidden {
+                let xv = x_data[tk * hidden + j];
+                g += gate[(ex * inter + i) * hidden + j] * xv;
+                u += up[(ex * inter + i) * hidden + j] * xv;
+            }
+            let want = (g / (1.0 + (-g).exp())) * u;
+            let idx = pair * inter + i;
+            assert!((got[idx] - want).abs() < 1e-4, "act[{idx}]: got {} want {want}", got[idx]);
+        }
+    }
+}

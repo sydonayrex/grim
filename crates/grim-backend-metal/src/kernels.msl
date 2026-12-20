@@ -5765,3 +5765,70 @@ kernel void grim_fused_dequant_backward_gemm_marlin(
     }
     dx[row * k + kk] = acc;
 }
+
+// WMMA MoE gate/up: one simdgroup per (8-inter tile, routed pair).
+// act[pair, i] = silu(gate_i) * up_i with
+//   gate/up = G[e, i, :] . x[tok, :]
+kernel void grim_moe_wmma_gate_up(
+    device const float* x [[buffer(0)]],
+    device const float* gate_w [[buffer(1)]],
+    device const float* up_w [[buffer(2)]],
+    device const float* router_tokens [[buffer(3)]],
+    device const float* router_experts [[buffer(4)]],
+    device float* act [[buffer(5)]],
+    constant int& hidden [[buffer(6)]],
+    constant int& inter [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    int i0 = int(tg.x) * 8;
+    int pair = int(tg.y);
+    int lane = int(tid.x);
+    int tok = int(router_tokens[pair]);
+    int e = int(router_experts[pair]);
+
+    threadgroup float tg_g[8][8];
+    threadgroup float tg_u[8][8];
+    threadgroup float tg_x[8][8];
+    threadgroup float tg_cg[8][8];
+    threadgroup float tg_cu[8][8];
+
+    simdgroup_float8x8 cg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 cu = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (int h0 = 0; h0 < hidden; h0 += 8) {
+        for (int t = lane; t < 64; t += 32) {
+            int rr = t / 8;
+            int cc = t % 8;
+            bool g_ok = (i0 + rr < inter) && (h0 + cc < hidden);
+            tg_g[rr][cc] = g_ok ? gate_w[(e * inter + i0 + rr) * hidden + h0 + cc] : 0.0f;
+            tg_u[rr][cc] = g_ok ? up_w[(e * inter + i0 + rr) * hidden + h0 + cc] : 0.0f;
+            // X^T: rows are hidden, columns are tokens (only token 0 is valid).
+            tg_x[cc][rr] = (rr == 0 && h0 + cc < hidden) ? x[tok * hidden + h0 + cc] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 sg_a;
+        simdgroup_float8x8 sg_b;
+        simdgroup_load(sg_a, &tg_g[0][0], 8);
+        simdgroup_load(sg_b, &tg_x[0][0], 8);
+        simdgroup_multiply_accumulate(cg, sg_a, sg_b, cg);
+        simdgroup_load(sg_a, &tg_u[0][0], 8);
+        simdgroup_multiply_accumulate(cu, sg_a, sg_b, cu);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(cg, &tg_cg[0][0], 8);
+    simdgroup_store(cu, &tg_cu[0][0], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int t = lane; t < 64; t += 32) {
+        int rr = t / 8;
+        int cc = t % 8;
+        if (cc == 0 && i0 + rr < inter) {
+            float g = tg_cg[rr][cc];
+            float u = tg_cu[rr][cc];
+            act[pair * inter + i0 + rr] = (g / (1.0f + exp(-g))) * u;
+        }
+    }
+}

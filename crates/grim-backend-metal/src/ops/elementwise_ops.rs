@@ -838,3 +838,62 @@ impl MetalDevice {
         ))
     }
 }
+
+impl MetalDevice {
+    /// WMMA MoE gate/up projection: returns `act[pair, i] = silu(gate_i) * up_i`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_wmma_gate_up(
+        &self,
+        x: &dyn BackendStorage,
+        gate_w: &dyn BackendStorage,
+        up_w: &dyn BackendStorage,
+        router_tokens: &dyn BackendStorage,
+        router_experts: &dyn BackendStorage,
+        hidden: u32,
+        inter: u32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let num_pairs = router_tokens.shape().elem_count();
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let gb = gate_w.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let ub = up_w.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let tb = router_tokens.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let eb = router_experts.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(xb), Some(gb), Some(ub), Some(tb), Some(eb)) = (xb, gb, ub, tb, eb) {
+                    let act_storage = self.zeros(&Shape::new(vec![num_pairs, inter as usize]), DType::F32)?;
+                    let ab = act_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("moe_wmma_gate_up: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.moe_wmma_gate_up);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(gb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ub), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(tb), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(eb), 0, 4);
+                        enc.setBuffer_offset_atIndex(Some(ab), 0, 5);
+                    }
+                    let hv = hidden as i32;
+                    let iv = inter as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&hv), 4, 6);
+                        enc.setBytes_length_atIndex(mtl_bytes(&iv), 4, 7);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((inter as u64) + 7) / 8, num_pairs as u64, 1),
+                        mtl_size(32, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((act_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "moe_wmma_gate_up not implemented for this backend".into(),
+        ))
+    }
+}
