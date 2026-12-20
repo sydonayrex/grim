@@ -2210,3 +2210,53 @@ impl QuantOps for MetalDevice {
         ))
     }
 }
+
+impl MetalDevice {
+    pub fn silu_mul_quant_q8_0(
+        &self,
+        x: &dyn BackendStorage,
+        gate: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let gb = gate.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(xb), Some(gb)) = (xb, gb) {
+                    let total = out_shape.elem_count();
+                    let n_blocks = (total + 31) / 32;
+                    let out_dtype = DType {
+                        arith: ArithType::F32,
+                        storage: DTypeStorage::KQuant(KQuantScheme::Q80),
+                    };
+                    let out_storage = self.zeros(&Shape::new(vec![n_blocks * 34]), out_dtype)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("silu_mul_quant_q8_0: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.silu_mul_quant_q8_0);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(gb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let total_val = total as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&total_val), 4, 3);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(n_blocks as u64, 1, 1),
+                        mtl_size(32, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "silu_mul_quant_q8_0 not implemented for this backend".into(),
+        ))
+    }
+}

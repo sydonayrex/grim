@@ -1148,3 +1148,39 @@ fn test_metal_fused_dequant_backward_gemm_mxfp4() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "dx[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_silu_mul_quant_q8_0() {
+    let dev = MetalDevice::new(0).unwrap();
+    let n = 64usize;
+    let x_data: Vec<f32> = (0..n).map(|i| (i as f32 - 32.0) / 8.0).collect();
+    let gate_data: Vec<f32> = (0..n).map(|i| 0.5 + (i % 5) as f32 * 0.2).collect();
+    let shape = Shape::new(vec![n]);
+    let x = dev.from_cpu(&x_data, &shape, DType::F32).unwrap();
+    let gate = dev.from_cpu(&gate_data, &shape, DType::F32).unwrap();
+
+    let (packed, h) = dev.silu_mul_quant_q8_0(x.as_ref(), gate.as_ref(), &shape).unwrap();
+    h.synchronize().unwrap();
+    let got = packed.to_cpu_vec_f32().unwrap();
+
+    // CPU reference: per 32-block, scale = f16(amax/127), q = round(v/scale).
+    let mut want = Vec::with_capacity(n);
+    for blk in 0..n / 32 {
+        let vals: Vec<f32> = (0..32)
+            .map(|j| {
+                let i = blk * 32 + j;
+                let xv = x_data[i];
+                (xv / (1.0 + (-xv).exp())) * gate_data[i]
+            })
+            .collect();
+        let amax = vals.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = half::f16::from_f32(amax / 127.0).to_f32();
+        for v in &vals {
+            let q = if d > 0.0 { (v / d).round().clamp(-128.0, 127.0) } else { 0.0 };
+            want.push(d * q);
+        }
+    }
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3, "out[{i}]: got {g} want {w}");
+    }
+}

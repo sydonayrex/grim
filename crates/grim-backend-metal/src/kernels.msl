@@ -5941,3 +5941,42 @@ kernel void grim_w8a8_int8_gemm(
     }
     c[row * n + col] = acc * a_scale * b_scale;
 }
+
+// Fused silu(x) * gate, quantized to Q8_0 (32 values / 34-byte block).
+kernel void grim_silu_mul_quant_q8_0(
+    device const float* x [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device uchar* out [[buffer(2)]],
+    constant int& total [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint block_idx [[threadgroup_position_in_grid]]
+) {
+    threadgroup float s_abs[32];
+    uint idx = block_idx * 32u + tid;
+    float val = 0.0f;
+    if (idx < uint(total)) {
+        float xv = x[idx];
+        val = (xv / (1.0f + exp(-xv))) * gate[idx];
+    }
+    s_abs[tid] = abs(val);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 16u; stride > 0u; stride /= 2u) {
+        if (tid < stride) s_abs[tid] = max(s_abs[tid], s_abs[tid + stride]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float amax = s_abs[0];
+    float d = amax / 127.0f;
+    float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    device uchar* block_out = out + block_idx * 34u;
+    if (tid == 0u) {
+        half d_h = half(d);
+        ushort scale_bits = as_type<ushort>(d_h);
+        block_out[0] = uchar(scale_bits & 0xFFu);
+        block_out[1] = uchar((scale_bits >> 8u) & 0xFFu);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (idx < uint(total)) {
+        int q = clamp(int(round(val * id)), -128, 127);
+        block_out[2u + tid] = uchar(q & 0xFF);
+    }
+}
