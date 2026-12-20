@@ -654,6 +654,54 @@ impl QuantOps for MetalDevice {
                             ));
                         }
 
+                        if let DTypeStorage::W4A16(cfg) = b_packed.dtype().storage {
+                            // Blob: u32 code words [k/8, n] followed by f32
+                            // group scales [ceil(k/group), n], no prefixes.
+                            let codes_bytes = (k / 8) * n * 4;
+                            let sc_off = codes_bytes;
+                            let group_size = cfg.group_size;
+                            let out_storage = self.zeros(out_shape, DType::F32)?;
+                            let out_s =
+                                out_storage.as_any().downcast_ref::<MetalStorage>().unwrap();
+                            let out_buf = out_s.buffer.as_ref().unwrap();
+                            let cmd_buffer = self.get_or_create_command_buffer()?;
+                            let encoder = cmd_buffer.computeCommandEncoder().ok_or_else(|| {
+                                Error::from(MetalError::Ffi(
+                                    "Failed to create compute encoder".into(),
+                                ))
+                            })?;
+                            encoder.setComputePipelineState(&ctx.pipelines.marlin_gemm);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), sc_off, 2);
+                            }
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 3);
+                            }
+                            let m_val = m as i32;
+                            let n_val = n as i32;
+                            let k_val = k as i32;
+                            let gs_val = group_size as i32;
+                            unsafe {
+                                encoder.setBytes_length_atIndex(mtl_bytes(&m_val), 4, 4);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&n_val), 4, 5);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&k_val), 4, 6);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&gs_val), 4, 7);
+                            }
+                            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1),
+                                mtl_size(16, 16, 1),
+                            );
+                            encoder.endEncoding();
+                            return Ok((
+                                out_storage,
+                                Box::new(MetalHandle {
+                                    command_buffer: cmd_buffer,
+                                }),
+                            ));
+                        }
+
                         // Q8_0 scaled-quantized fallback (k >= 32, k % 32 == 0).
                         // Gate on the storage scheme: IQ/MX formats have their
                         // own dequant branches below and must not be decoded as

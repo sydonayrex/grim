@@ -475,3 +475,50 @@ fn test_metal_awq_dequant_gemm() {
         assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_marlin_w4a16_gemm() {
+    use grim_tensor::dtype::W4A16Config;
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k, group_size) = (2usize, 2usize, 8usize, 8usize);
+    let qw: [u32; 2] = [0x7654_3210, 0xFEDC_BA98];
+    let sc: [f32; 2] = [0.5, 2.0];
+
+    let mut blob = Vec::new();
+    for w in qw { blob.extend_from_slice(&w.to_le_bytes()); }
+    for v in sc { blob.extend_from_slice(&v.to_le_bytes()); }
+
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.25 - 0.5).collect();
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev
+        .from_cpu_bytes(
+            &blob,
+            &Shape::new(vec![blob.len()]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::W4A16(W4A16Config { group_size }),
+            },
+        )
+        .unwrap();
+
+    let (out, h) = dev
+        .quantized_matmul(a.as_ref(), b.as_ref(), &[], QuantFormat::Q8_0, &Shape::new(vec![m, n]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                let nib = ((qw[col] >> (kk * 4)) & 0xF) as i32;
+                acc += a_data[row * k + kk] * ((nib - 8) as f32) * sc[col];
+            }
+            want[row * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}

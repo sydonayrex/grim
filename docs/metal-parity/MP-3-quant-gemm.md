@@ -53,3 +53,4 @@ either. Also note the CUDA 3-bit qweight indexing (`base = (k/32)*3*N + col`, wo
 `base..base+2`) implies overlapping columns unless the loader packs `[k_group][col][3]`
 - worth confirming before anyone implements it. Metal keeps returning a clear
 Unimplemented for 3-bit.
+- Marlin W4A16 fused GEMM: the pre-existing `grim_marlin_gemm` kernel was dead (unregistered); it is now pipelined and routed from `quantized_matmul` for `W4A16` storage, with a CPU-reference parity test.
