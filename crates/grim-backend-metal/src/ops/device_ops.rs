@@ -13,9 +13,7 @@ use objc2::rc::Retained;
 #[cfg(target_vendor = "apple")]
 use objc2::runtime::ProtocolObject;
 #[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
+use objc2_metal::{MTLCommandBuffer, MTLComputePipelineState};
 
 use crate::*;
 
@@ -121,12 +119,14 @@ impl MetalDevice {
                 })?;
 
                 encoder.setComputePipelineState(&inner.pipelines.qkv_attn);
-                encoder.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(v_buf), 0, 2);
-                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 3);
-                encoder.setBuffer_offset_atIndex(max_s.copied(), 0, 4);
-                encoder.setBuffer_offset_atIndex(sum_s.copied(), 0, 5);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(v_buf), 0, 2);
+                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 3);
+                    encoder.setBuffer_offset_atIndex(max_s.map(|b| &**b), 0, 4);
+                    encoder.setBuffer_offset_atIndex(sum_s.map(|b| &**b), 0, 5);
+                }
 
                 let num_heads_val = num_heads as i32;
                 let num_kv_heads_val = num_kv_heads as i32;
@@ -138,37 +138,37 @@ impl MetalDevice {
 
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &num_heads_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_heads_val),
                         4,
                         6,
                     );
                     encoder.setBytes_length_atIndex(
-                        &num_kv_heads_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_kv_heads_val),
                         4,
                         7,
                     );
                     encoder.setBytes_length_atIndex(
-                        &head_dim_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&head_dim_val),
                         4,
                         8,
                     );
                     encoder.setBytes_length_atIndex(
-                        &seq_len_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&seq_len_val),
                         4,
                         9,
                     );
                     encoder.setBytes_length_atIndex(
-                        &kv_seq_len_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&kv_seq_len_val),
                         4,
                         10,
                     );
                     encoder.setBytes_length_atIndex(
-                        &cache_offset_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&cache_offset_val),
                         4,
                         11,
                     );
                     encoder.setBytes_length_atIndex(
-                        &inv_sqrt_d_val as *const f32 as *const std::ffi::c_void,
+                        mtl_bytes(&inv_sqrt_d_val),
                         4,
                         12,
                     );
@@ -181,19 +181,19 @@ impl MetalDevice {
                     };
                     let has_window_val: i32 = if window.is_some() { 1 } else { 0 };
                     encoder.setBytes_length_atIndex(
-                        &window_lo_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&window_lo_val),
                         4,
                         13,
                     );
                     encoder.setBytes_length_atIndex(
-                        &has_window_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&has_window_val),
                         4,
                         14,
                     );
                 }
 
-                let threads_per_group = MTLSize::new(32, 1, 1);
-                let groups = MTLSize::new(seq_len as u64, num_heads as u64, 1);
+                let threads_per_group = mtl_size(32, 1, 1);
+                let groups = mtl_size(seq_len as u64, num_heads as u64, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
                 encoder.endEncoding();
 
@@ -264,7 +264,7 @@ impl MetalDevice {
                 }
 
                 let out_storage = self.from_cpu(&out_vec, out, DType::F32)?;
-                Ok((out_storage, Box::new(MetalHandle)))
+                Ok((out_storage, self.make_metal_handle()?))
             }
         }
         #[cfg(not(target_vendor = "apple"))]
@@ -329,14 +329,14 @@ impl MetalDevice {
             }
 
             let out_storage = self.from_cpu(&out_vec, out, DType::F32)?;
-            Ok((out_storage, Box::new(MetalHandle)))
+            Ok((out_storage, self.make_metal_handle()?))
         }
     }
 
     #[cfg(target_vendor = "apple")]
-    fn run_elementwise(
+    pub(crate) fn run_elementwise(
         &self,
-        inner: &MetalDeviceInner,
+        _inner: &MetalDeviceInner,
         pipeline: &Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         a: &dyn BackendStorage,
         b: &dyn BackendStorage,
@@ -369,21 +369,23 @@ impl MetalDevice {
         })?;
 
         encoder.setComputePipelineState(pipeline);
-        encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-        encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+        }
 
         let total_val = total as i32;
         unsafe {
             encoder.setBytes_length_atIndex(
-                &total_val as *const i32 as *const std::ffi::c_void,
+                mtl_bytes(&total_val),
                 4,
                 3,
             );
         }
 
-        let threads_per_group = MTLSize::new(256, 1, 1);
-        let groups = MTLSize::new(((total + 255) / 256) as u64, 1, 1);
+        let threads_per_group = mtl_size(256, 1, 1);
+        let groups = mtl_size(((total + 255) / 256) as u64, 1, 1);
         encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
         encoder.endEncoding();
 
@@ -396,9 +398,9 @@ impl MetalDevice {
     }
 
     #[cfg(target_vendor = "apple")]
-    fn run_unary(
+    pub(crate) fn run_unary(
         &self,
-        inner: &MetalDeviceInner,
+        _inner: &MetalDeviceInner,
         pipeline: &Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         input: &dyn BackendStorage,
         scalar: Option<f32>,
@@ -427,31 +429,33 @@ impl MetalDevice {
         })?;
 
         encoder.setComputePipelineState(pipeline);
-        encoder.setBuffer_offset_atIndex(Some(input_buf), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(input_buf), 0, 0);
+            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
+        }
 
         let total_val = total as i32;
         if let Some(s_val) = scalar {
             if let Some(sb) = scalar_binding {
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &s_val as *const f32 as *const std::ffi::c_void,
+                        mtl_bytes(&s_val),
                         4,
-                        sb as u64,
+                        sb,
                     );
                 }
             }
         }
         unsafe {
             encoder.setBytes_length_atIndex(
-                &total_val as *const i32 as *const std::ffi::c_void,
+                mtl_bytes(&total_val),
                 4,
-                n_binding as u64,
+                n_binding,
             );
         }
 
-        let threads_per_group = MTLSize::new(256, 1, 1);
-        let groups = MTLSize::new(((total + 255) / 256) as u64, 1, 1);
+        let threads_per_group = mtl_size(256, 1, 1);
+        let groups = mtl_size(((total + 255) / 256) as u64, 1, 1);
         encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
         encoder.endEncoding();
 
@@ -465,7 +469,7 @@ impl MetalDevice {
 
     #[cfg(not(target_vendor = "apple"))]
     #[allow(dead_code, unused_variables)] // stub for non-Apple builds
-    fn run_unary(
+    pub(crate) fn run_unary(
         &self,
         _input: &dyn BackendStorage,
         _scalar: Option<f32>,

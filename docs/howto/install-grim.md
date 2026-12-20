@@ -22,9 +22,40 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ### macOS (Metal)
 
+Requirements for Apple Silicon:
+
+- macOS 13.0 or newer on Apple Silicon.
+- Xcode selected via `xcode-select` with the Metal toolchain installed. Verify the compiler tools resolve; if `xcrun -sdk macosx metal` reports a missing Metal Toolchain, install the component with `xcodebuild -downloadComponent MetalToolchain`.
+- Rust stable 1.86.0 or newer via rustup, including the `rustfmt` and `clippy` components.
+- `~/.cargo/env` sourced from `~/.zshenv`, not only `~/.zshrc`, so non-login shells (services, CI, agent runners) find `cargo` and `rustc`.
+
 ```bash
-# macOS 13.0+ with Apple Silicon
-rustup update stable
+# 1. Verify Xcode and the Metal toolchain
+xcode-select -p
+xcrun --find metal
+xcrun --find metallib   # if missing: xcodebuild -downloadComponent MetalToolchain
+
+# 2. Install Rust stable + required components
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+  --default-toolchain stable --component rustfmt --component clippy
+
+# 3. Make cargo visible to non-login shells
+printf '%s\n' '. "$HOME/.cargo/env"' >> ~/.zshenv
+. "$HOME/.cargo/env"
+
+# 4. Confirm the toolchain
+rustc --version
+cargo --version
+rustfmt --version
+cargo clippy --version
+```
+
+From the repository root, build and test the Metal backend:
+
+```bash
+cargo build -p grim-cli --features metal
+cargo build --release -p grim-cli --features metal
+cargo test -p grim-backend-metal
 ```
 
 ### Windows

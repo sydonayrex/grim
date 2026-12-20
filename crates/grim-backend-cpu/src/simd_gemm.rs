@@ -1,5 +1,6 @@
 //! SIMD GEMM kernel for CPU backend (AVX2/SSE on x86_64). §4: OxiBLAS SIMD GEMM.
 
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// Transpose `[rows, cols]` to `[cols, rows]` row-major.

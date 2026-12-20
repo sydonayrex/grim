@@ -9,13 +9,7 @@ use grim_tensor::error::{Error, Result};
 use grim_tensor::{BackendStorage, CoreTensorOps, RecurrentOps, Shape};
 
 #[cfg(target_vendor = "apple")]
-use objc2::rc::Retained;
-#[cfg(target_vendor = "apple")]
-use objc2::runtime::ProtocolObject;
-#[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
+use objc2_metal::{MTLCommandBuffer};
 
 use crate::*;
 
@@ -178,12 +172,11 @@ impl RecurrentOps for MetalDevice {
         d_k: usize,
         d_v: usize,
         num_heads: usize,
-        out_shape: &Shape,
+        _out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref inner) = self.inner {
-                use grim_tensor::BackendStorage;
                 let q_s = q.as_any().downcast_ref::<MetalStorage>().ok_or_else(|| {
                     Error::Backend("delta_rule_decode: q not MetalStorage".into())
                 })?;
@@ -226,31 +219,33 @@ impl RecurrentOps for MetalDevice {
                 })?;
 
                 enc.setComputePipelineState(&ctx.pipelines.delta_rule_decode);
-                enc.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
-                enc.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
-                enc.setBuffer_offset_atIndex(Some(v_buf), 0, 2);
-                enc.setBuffer_offset_atIndex(Some(st_buf), 0, 3);
-                enc.setBuffer_offset_atIndex(Some(out_buf), 0, 4);
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(v_buf), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(st_buf), 0, 3);
+                    enc.setBuffer_offset_atIndex(Some(out_buf), 0, 4);
+                }
 
                 let betas = [d_k as i32, d_v as i32, (num_heads as f32 * beta) as i32];
                 unsafe {
                     for (i, &v) in betas.iter().enumerate() {
                         enc.setBytes_length_atIndex(
-                            &v as *const i32 as *const std::ffi::c_void,
+                            mtl_bytes(&v),
                             4,
                             5 + i,
                         );
                     }
                 }
 
-                let threads = MTLSize::new(total_d as u64, 1, 1);
-                let groups = MTLSize::new((total_d + 255) / 256, 1, 1);
+                let threads = mtl_size(total_d as u64, 1, 1);
+                let groups = mtl_size((total_d + 255) / 256, 1, 1);
                 enc.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                 enc.endEncoding();
 
                 return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
             } else {
-                Err(crate::error::Error::Backend("MetalDevice inner is None".into()))
+                Err(Error::Backend("MetalDevice inner is None".into()))
             }
         }
         #[cfg(not(target_vendor = "apple"))]
@@ -278,7 +273,6 @@ impl RecurrentOps for MetalDevice {
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref inner) = self.inner {
-                use grim_tensor::BackendStorage;
                 let k_s = k.as_any().downcast_ref::<MetalStorage>().ok_or_else(|| {
                     Error::Backend("rwkv_wkv_recurrence: k not MetalStorage".into())
                 })?;
@@ -344,33 +338,35 @@ impl RecurrentOps for MetalDevice {
                 })?;
 
                 enc.setComputePipelineState(&ctx.pipelines.rwkv_wkv_recurrence);
-                enc.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
-                enc.setBuffer_offset_atIndex(Some(aa_buf), 0, 1);
-                enc.setBuffer_offset_atIndex(Some(bb_buf), 0, 2);
-                enc.setBuffer_offset_atIndex(Some(pp_buf), 0, 3);
-                enc.setBuffer_offset_atIndex(Some(tf_buf), 0, 4);
-                enc.setBuffer_offset_atIndex(Some(td_buf), 0, 5);
-                enc.setBuffer_offset_atIndex(Some(k_buf), 0, 6);
-                enc.setBuffer_offset_atIndex(Some(v_buf), 0, 7);
-                enc.setBuffer_offset_atIndex(Some(r_buf), 0, 8);
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(aa_buf), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(bb_buf), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(pp_buf), 0, 3);
+                    enc.setBuffer_offset_atIndex(Some(tf_buf), 0, 4);
+                    enc.setBuffer_offset_atIndex(Some(td_buf), 0, 5);
+                    enc.setBuffer_offset_atIndex(Some(k_buf), 0, 6);
+                    enc.setBuffer_offset_atIndex(Some(v_buf), 0, 7);
+                    enc.setBuffer_offset_atIndex(Some(r_buf), 0, 8);
+                }
 
                 let dim_i = dim as i32;
                 unsafe {
                     enc.setBytes_length_atIndex(
-                        &dim_i as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&dim_i),
                         4,
                         9,
                     );
                 }
 
-                let threads = MTLSize::new(dim as u64, 1, 1);
-                let groups = MTLSize::new((dim + 255) / 256, 1, 1);
+                let threads = mtl_size(dim as u64, 1, 1);
+                let groups = mtl_size((dim + 255) / 256, 1, 1);
                 enc.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                 enc.endEncoding();
 
                 return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
             } else {
-                Err(crate::error::Error::Backend("MetalDevice inner is None".into()))
+                Err(Error::Backend("MetalDevice inner is None".into()))
             }
         }
         #[cfg(not(target_vendor = "apple"))]
@@ -394,7 +390,6 @@ impl RecurrentOps for MetalDevice {
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref inner) = self.inner {
-                use grim_tensor::BackendStorage;
                 let x_s = x.as_any().downcast_ref::<MetalStorage>().ok_or_else(|| {
                     Error::Backend("rwkv_channel_mix_full: x not MetalStorage".into())
                 })?;
@@ -436,29 +431,31 @@ impl RecurrentOps for MetalDevice {
                 })?;
 
                 enc.setComputePipelineState(&ctx.pipelines.rwkv_channel_mix_full);
-                enc.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
-                enc.setBuffer_offset_atIndex(Some(x_buf), 0, 1);
-                enc.setBuffer_offset_atIndex(Some(mk_buf), 0, 2);
-                enc.setBuffer_offset_atIndex(Some(mr_buf), 0, 3);
-                enc.setBuffer_offset_atIndex(Some(ffn_buf), 0, 4);
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(x_buf), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(mk_buf), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(mr_buf), 0, 3);
+                    enc.setBuffer_offset_atIndex(Some(ffn_buf), 0, 4);
+                }
 
                 let dim_i = dim as i32;
                 unsafe {
                     enc.setBytes_length_atIndex(
-                        &dim_i as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&dim_i),
                         4,
                         5,
                     );
                 }
 
-                let threads = MTLSize::new(dim as u64, 1, 1);
-                let groups = MTLSize::new((dim + 255) / 256, 1, 1);
+                let threads = mtl_size(dim as u64, 1, 1);
+                let groups = mtl_size((dim + 255) / 256, 1, 1);
                 enc.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                 enc.endEncoding();
 
                 return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
             } else {
-                Err(crate::error::Error::Backend("MetalDevice inner is None".into()))
+                Err(Error::Backend("MetalDevice inner is None".into()))
             }
         }
         #[cfg(not(target_vendor = "apple"))]
