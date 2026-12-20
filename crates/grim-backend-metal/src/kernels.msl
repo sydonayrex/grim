@@ -5296,3 +5296,23 @@ kernel void grim_fused_dequant_gemm_nutfp4(
     }
     out[row * n + col] = acc;
 }
+
+// C[M,N] = A[M,K] @ B[N,K]^T with f16 inputs and f32 accumulation.
+kernel void grim_decode_gemm_f16(
+    device const half* a [[buffer(0)]],
+    device const half* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    float acc = 0.0f;
+    for (int kk = 0; kk < k; ++kk) {
+        acc += float(a[row * k + kk]) * float(b[col * k + kk]);
+    }
+    c[row * n + col] = acc;
+}

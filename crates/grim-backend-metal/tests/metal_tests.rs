@@ -2246,3 +2246,35 @@ fn test_metal_fused_dequant_gemm_nutfp4() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_decode_gemm_f16() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 2usize);
+    let a_data = [0.5f32, 1.0, 2.0, -0.5];
+    let b_data = [1.0f32, 0.25, -1.5, 2.0];
+    let f16_bytes = |v: &[f32]| -> Vec<u8> {
+        v.iter().flat_map(|x| half::f16::from_f32(*x).to_bits().to_le_bytes()).collect()
+    };
+    let f16_dtype = DType { arith: ArithType::F16, storage: Storage::Native };
+    let a = dev.from_cpu_bytes(&f16_bytes(&a_data), &Shape::new(vec![m, k]), f16_dtype.clone()).unwrap();
+    let b = dev.from_cpu_bytes(&f16_bytes(&b_data), &Shape::new(vec![n, k]), f16_dtype).unwrap();
+
+    let (out, h) = dev.decode_gemm_f16(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n])).unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                acc += a_data[i * k + kk] * b_data[j * k + kk];
+            }
+            want[i * n + j] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-6, "out[{i}]: got {g} want {w}");
+    }
+}

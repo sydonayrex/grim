@@ -688,3 +688,55 @@ impl CoreTensorOps for MetalDevice {
         Ok(())
     }
 }
+
+impl MetalDevice {
+    /// C[M,N] = A[M,K] @ B[N,K]^T with f16 inputs, f32 accumulation.
+    pub fn decode_gemm_f16(
+        &self,
+        a: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let ab = a.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let bb = b.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(ab), Some(bb)) = (ab, bb) {
+                    let dims = out_shape.dims();
+                    if dims.len() == 2 {
+                        let (m, n) = (dims[0], dims[1]);
+                        let k = a.shape().dims().last().copied().unwrap_or(0);
+                        let out_storage = self.zeros(out_shape, DType::F32)?;
+                        let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                        let cmd = self.get_or_create_command_buffer()?;
+                        let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                            Error::from(MetalError::Ffi("decode_gemm_f16: encoder failed".into()))
+                        })?;
+                        enc.setComputePipelineState(&inner.pipelines.decode_gemm_f16);
+                        unsafe {
+                            enc.setBuffer_offset_atIndex(Some(ab), 0, 0);
+                            enc.setBuffer_offset_atIndex(Some(bb), 0, 1);
+                            enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                        }
+                        let (m_v, n_v, k_v) = (m as i32, n as i32, k as i32);
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(&m_v), 4, 3);
+                            enc.setBytes_length_atIndex(mtl_bytes(&n_v), 4, 4);
+                            enc.setBytes_length_atIndex(mtl_bytes(&k_v), 4, 5);
+                        }
+                        enc.dispatchThreads_threadsPerThreadgroup(
+                            mtl_size(n as u64, m as u64, 1),
+                            mtl_size(16, 16, 1),
+                        );
+                        enc.endEncoding();
+                        return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                    }
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "decode_gemm_f16 not implemented for this backend".into(),
+        ))
+    }
+}
