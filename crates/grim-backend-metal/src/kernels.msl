@@ -6557,3 +6557,37 @@ kernel void grim_rwkv_channel_mix(
     float relu = max(0.0f, k[id]);
     out[id] = sig * relu * relu * v[id];
 }
+
+// Ingest K/V into the vector-tiled pre-shuffled paged cache.
+//   k_cache: [num_blocks, num_heads, head_dim/4, block_size, 4]
+//   v_cache: [num_blocks, num_heads, block_size/4, head_dim, 4]
+kernel void grim_reshape_and_cache_preshuffled(
+    device const float* key [[buffer(0)]],
+    device const float* value [[buffer(1)]],
+    device float* k_cache [[buffer(2)]],
+    device float* v_cache [[buffer(3)]],
+    device const int* slot_mapping [[buffer(4)]],
+    constant int& num_heads [[buffer(5)]],
+    constant int& head_dim [[buffer(6)]],
+    constant int& block_size [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    int t = int(tg.x);
+    int h = int(tg.y);
+    int d = int(tid2.x);
+    if (h >= num_heads || d >= head_dim) return;
+    int slot = slot_mapping[t];
+    if (slot < 0) return;
+    int block_idx = slot / block_size;
+    int block_offset = slot % block_size;
+    int token_base = (t * num_heads + h) * head_dim;
+    int d4 = d / 4;
+    int dm4 = d % 4;
+    k_cache[(((block_idx * num_heads + h) * (head_dim / 4) + d4) * block_size
+              + block_offset) * 4 + dm4] = key[token_base + d];
+    int bo4 = block_offset / 4;
+    int bom4 = block_offset % 4;
+    v_cache[(((block_idx * num_heads + h) * (block_size / 4) + bo4) * head_dim
+              + d) * 4 + bom4] = value[token_base + d];
+}

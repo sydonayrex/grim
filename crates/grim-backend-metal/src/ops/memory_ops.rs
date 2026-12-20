@@ -181,3 +181,62 @@ impl MemoryOps for MetalDevice {
         Ok(())
     }
 }
+
+impl MetalDevice {
+    /// Scatter K/V into the pre-shuffled paged KV cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reshape_and_cache_preshuffled(
+        &self,
+        key: &dyn BackendStorage,
+        value: &dyn BackendStorage,
+        k_cache: &dyn BackendStorage,
+        v_cache: &dyn BackendStorage,
+        slot_mapping: &dyn BackendStorage,
+        num_tokens: usize,
+        num_heads: usize,
+        head_dim: usize,
+        block_size: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let kb = key.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let vb = value.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let kcb = k_cache.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let vcb = v_cache.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let smb = slot_mapping.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(kb), Some(vb), Some(kcb), Some(vcb), Some(smb)) = (kb, vb, kcb, vcb, smb) {
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("reshape_and_cache_preshuffled: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.reshape_cache_preshuffled);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(kb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(vb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(kcb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(vcb), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(smb), 0, 4);
+                    }
+                    let nh = num_heads as i32;
+                    let hd = head_dim as i32;
+                    let bs = block_size as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&nh), 4, 5);
+                        enc.setBytes_length_atIndex(mtl_bytes(&hd), 4, 6);
+                        enc.setBytes_length_atIndex(mtl_bytes(&bs), 4, 7);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(num_tokens as u64, num_heads as u64, 1),
+                        mtl_size(head_dim as u64, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok(Box::new(MetalHandle { command_buffer: cmd }));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "reshape_and_cache_preshuffled not implemented for this backend".into(),
+        ))
+    }
+}

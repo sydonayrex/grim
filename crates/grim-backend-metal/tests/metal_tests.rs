@@ -3137,3 +3137,37 @@ fn test_metal_rwkv_channel_mix_device() {
         assert!((got[i] - want).abs() < 1e-6, "out[{i}]: got {} want {want}", got[i]);
     }
 }
+
+#[test]
+fn test_metal_reshape_and_cache_preshuffled() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (num_tokens, num_heads, head_dim, block_size) = (1usize, 1usize, 4usize, 4usize);
+    let key = [1.0f32, 2.0, 3.0, 4.0];
+    let value = [5.0f32, 6.0, 7.0, 8.0];
+    let slot = 2i32;
+    let k_cache = dev.zeros(&Shape::new(vec![1, 1, 1, 4, 4]), DType::F32).unwrap();
+    let v_cache = dev.zeros(&Shape::new(vec![1, 1, 1, 4, 4]), DType::F32).unwrap();
+    let sm = dev
+        .from_cpu_bytes(
+            &slot.to_le_bytes(),
+            &Shape::new(vec![1]),
+            DType { arith: ArithType::U32, storage: Storage::Native },
+        )
+        .unwrap();
+    let k = dev.from_cpu(&key, &Shape::new(vec![1, 1, 4]), DType::F32).unwrap();
+    let v = dev.from_cpu(&value, &Shape::new(vec![1, 1, 4]), DType::F32).unwrap();
+
+    let h = dev
+        .reshape_and_cache_preshuffled(k.as_ref(), v.as_ref(), k_cache.as_ref(), v_cache.as_ref(), sm.as_ref(), num_tokens, num_heads, head_dim, block_size)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let kc = k_cache.to_cpu_vec_f32().unwrap();
+    let vc = v_cache.to_cpu_vec_f32().unwrap();
+    for d in 0..head_dim {
+        // K: slot 2 -> position (boff 2) of the 4-wide inner vector.
+        assert_eq!(kc[8 + d], key[d], "k_cache[{d}]");
+        // V: token slot 2 -> (bo4 = 0, bom4 = 2) within each head-dim row.
+        assert_eq!(vc[d * 4 + 2], value[d], "v_cache[{d}]");
+    }
+}
