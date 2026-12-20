@@ -3913,9 +3913,15 @@ impl RocmDevice {
                 std::env::var("GRIM_EAGER_Q81_CACHE").as_deref(),
                 Ok("0" | "false" | "off")
             );
+        if !cache_on {
+            // Capture records without executing, so do not publish a tag for
+            // work that has not run.
+            self.launch_quantize_q8_1(a, act_q81, m, k)?;
+            return Ok(());
+        }
         let mut tag = self.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
         let want = (a.uid, m, k, act_q81.device_ptr.unwrap_or(0) as u64);
-        if !cache_on || *tag != want {
+        if *tag != want {
             self.launch_quantize_q8_1(a, act_q81, m, k)?;
             *tag = want;
         }
