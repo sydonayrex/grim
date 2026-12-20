@@ -517,6 +517,30 @@ enum Commands {
         /// Write the decode-bench JSON report here (it is also printed).
         #[arg(long)]
         output: Option<String>,
+        /// After a decode bench on an Inkling2 MoE model, write the observed
+        /// expert-usage HeatProfile (v1 JSON) here; `heat-report` reads it back.
+        #[arg(long)]
+        save_heat: Option<String>,
+    },
+    /// Report expert-usage skew of a HeatProfile artifact (top-N% share,
+    /// Gini, never-selected experts, SKEWED/MODERATE/FLAT verdict).
+    HeatReport {
+        /// HeatProfile v1 JSON, as written by `bench --save-heat`.
+        profile: std::path::PathBuf,
+    },
+    /// Estimate top-k routing coverage of a routing-count histogram: for
+    /// n = 1..top_k, the fraction of tokens whose whole top-k set lies in
+    /// the n hottest experts. Histogram format: first line "layers experts",
+    /// then layers*experts u64 counts.
+    HeatCoverage {
+        /// Routing-count histogram file.
+        histogram: std::path::PathBuf,
+        /// Routed experts per token (the model's top-k).
+        #[arg(long)]
+        top_k: usize,
+        /// Write the report here as well.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
     },
     /// Greedy lossless soak: compare MTP-on decode against an MTP-off reference
     /// trace and classify each divergence (NearTie = numeric row variance,
@@ -1962,6 +1986,7 @@ async fn main() -> Result<()> {
             prompt_file,
             temperature,
             output,
+            save_heat,
         } => {
             let mut prompt = prompt;
             for path in &prompt_file {
@@ -1982,8 +2007,19 @@ async fn main() -> Result<()> {
                 &prompt,
                 temperature,
                 output.as_deref(),
+                save_heat.as_deref(),
             )
             .await?;
+        }
+        Commands::HeatReport { profile } => {
+            bench::cmd_heat_report(&profile)?;
+        }
+        Commands::HeatCoverage {
+            histogram,
+            top_k,
+            out,
+        } => {
+            bench::cmd_heat_coverage(&histogram, top_k, out.as_deref())?;
         }
         Commands::ParitySoak {
             model,

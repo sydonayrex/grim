@@ -2,6 +2,7 @@
 
 use grim_core::error::{Error, Result};
 use grim_core::model::CausalLm;
+use grim_memory::moe_budget::HeatProfile;
 use grim_tensor::Device;
 
 /// Fixed prompt list for serving-mode load generation (§WI-E2). Sized for
@@ -39,6 +40,7 @@ pub async fn cmd_bench(
     prompts: &[String],
     temperature: Option<f32>,
     output: Option<&str>,
+    save_heat: Option<&str>,
 ) -> Result<()> {
     if mode == "serve" {
         return cmd_bench_serve(port, concurrency, duration_secs).await;
@@ -46,7 +48,20 @@ pub async fn cmd_bench(
     let (model, device_label) = load_bench_model(model_path)?;
     if mode == "decode" {
         let model = wrap_speculative(model);
-        return cmd_bench_decode(&*model, model_path, prompts, tokens, temperature, output);
+        return cmd_bench_decode(
+            &*model,
+            model_path,
+            prompts,
+            tokens,
+            temperature,
+            output,
+            save_heat,
+        );
+    }
+    if save_heat.is_some() {
+        return Err(Error::Config(
+            "--save-heat is a decode-bench artifact (use --mode decode)".into(),
+        ));
     }
     let start = std::time::Instant::now();
 
@@ -466,6 +481,7 @@ fn cmd_bench_decode(
     max_new: usize,
     temperature: Option<f32>,
     output: Option<&str>,
+    save_heat: Option<&str>,
 ) -> Result<()> {
     let tokenizer = match model_path {
         Some(p) => load_bench_tokenizer(p)?,
@@ -487,6 +503,79 @@ fn cmd_bench_decode(
         std::fs::write(path, &json)
             .map_err(|e| Error::Config(format!("decode bench: write '{path}': {e}")))?;
     }
+    if let Some(path) = save_heat {
+        save_heat_artifact(model, std::path::Path::new(path))?;
+    }
+    Ok(())
+}
+
+/// Env hooks under which the loop side may hand out a grouped routing
+/// histogram path. Lane C owns `inkling2_loop.rs` and its exact name is not in
+/// this worktree, so the documented candidates are accepted in order; none set
+/// means no histogram is written. TODO(lane-C): collapse to the real name once
+/// the grouped histogram lands.
+const LANE_C_HISTOGRAM_ENVS: &[&str] = &[
+    "GRIM_MOE_ROUTE_HISTOGRAM_OUT",
+    "GRIM_MOE_GROUP_HISTOGRAM_OUT",
+    "GRIM_MOE_HISTOGRAM_OUT",
+];
+
+fn lane_c_histogram_out() -> Option<std::path::PathBuf> {
+    LANE_C_HISTOGRAM_ENVS.iter().find_map(|k| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+}
+
+/// A3: write the model's observed expert usage as a HeatProfile v1 artifact,
+/// plus the raw histogram text A2 consumes when the loop side provides one.
+fn save_heat_artifact(model: &dyn CausalLm, path: &std::path::Path) -> Result<()> {
+    let inkling = model
+        .as_any()
+        .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+        .ok_or_else(|| {
+            Error::Config(
+                "--save-heat needs an Inkling2 MoE model with expert placement \
+                 (this model has no expert usage; run with GRIM_MTP=off so the model is not wrapped)"
+                    .into(),
+            )
+        })?;
+    // The v1 path: expert_usage_counts() -> HeatProfile::from_usage_matrix
+    // with the model's own top-k provenance, versioned by grim-memory.
+    let heat = inkling.heat_profile();
+    write_heat_artifacts(&heat, path, lane_c_histogram_out())
+}
+
+/// The artifact-writing half of A3, split out so it is testable without a
+/// loaded model: save the v1 profile and, when a Lane C histogram path is
+/// present, the routing-count text A2 parses.
+fn write_heat_artifacts(
+    heat: &HeatProfile,
+    path: &std::path::Path,
+    histogram_out: Option<std::path::PathBuf>,
+) -> Result<()> {
+    heat.save(path)?;
+    println!(
+        "[bench] heat profile v1: {} (layers={} experts={} top_k={} picks={})",
+        path.display(),
+        heat.layers(),
+        heat.experts(),
+        heat.provenance().top_k,
+        heat.total_picks()
+    );
+    if let Some(hist_path) = histogram_out {
+        let hist = RoutingHistogram::from_heat(heat);
+        std::fs::write(&hist_path, hist.to_text()).map_err(|e| {
+            Error::Config(format!(
+                "routing histogram: cannot write {}: {e}",
+                hist_path.display()
+            ))
+        })?;
+        println!("[bench] routing histogram: {}", hist_path.display());
+    }
+    // TODO(lane-C): when p2p_counters() lands in inkling2_loop, print its
+    // calls/bytes/syncs here (feature-gated until then; not blocking A3).
     Ok(())
 }
 
@@ -673,6 +762,441 @@ pub fn percentiles_of(mut v: Vec<f64>) -> (f64, f64, f64) {
     (pct(0.50), pct(0.95), pct(0.99))
 }
 
+// --- Expert-routing heat report + coverage (MoE placement evidence) ---
+//
+// Reads the versioned HeatProfile artifact written by `bench --save-heat`
+// through its grim-memory loader (never by re-parsing the JSON here) and
+// derives the placement signals the MoE plan is judged on: per-layer top-N%
+// pick share, Gini coefficient, never-selected experts and a skew verdict.
+// The routing-histogram coverage report is a separate artifact on purpose:
+// HeatProfile v1 carries counts/order/provenance only and must not grow
+// fields for derived evidence (version discipline).
+
+/// Top-20% mean share at or above which a profile is SKEWED.
+pub const HEAT_SKEWED_TOP20: f64 = 0.50;
+/// Mean Gini at or above which a profile is SKEWED.
+pub const HEAT_SKEWED_GINI: f64 = 0.45;
+/// Top-20% mean share at or above which a profile is MODERATE.
+pub const HEAT_MODERATE_TOP20: f64 = 0.35;
+/// Mean Gini at or above which a profile is MODERATE.
+pub const HEAT_MODERATE_GINI: f64 = 0.25;
+
+/// Placement verdict of a heat profile. SKEWED means the top-20% of experts
+/// absorb half (or a Gini-high share) of the picks, so a hot set is worth
+/// pinning; FLAT means usage is spread and placement barely matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeatVerdict {
+    Skewed,
+    Moderate,
+    Flat,
+}
+
+impl HeatVerdict {
+    /// Classify from the layer-mean top-20% share and the layer-mean Gini.
+    /// SKEWED wins over MODERATE; either threshold of a band qualifies.
+    pub fn classify(mean_top20: f64, mean_gini: f64) -> Self {
+        if mean_top20 >= HEAT_SKEWED_TOP20 || mean_gini >= HEAT_SKEWED_GINI {
+            HeatVerdict::Skewed
+        } else if mean_top20 >= HEAT_MODERATE_TOP20 || mean_gini >= HEAT_MODERATE_GINI {
+            HeatVerdict::Moderate
+        } else {
+            HeatVerdict::Flat
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HeatVerdict::Skewed => "SKEWED",
+            HeatVerdict::Moderate => "MODERATE",
+            HeatVerdict::Flat => "FLAT",
+        }
+    }
+}
+
+/// Per-layer heat statistics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerHeat {
+    pub layer: usize,
+    pub total: u64,
+    pub top5_share: f64,
+    pub top10_share: f64,
+    pub top20_share: f64,
+    pub gini: f64,
+    /// Expert ids with zero recorded picks, ascending.
+    pub never_selected: Vec<usize>,
+}
+
+/// Whole-profile heat report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeatReport {
+    pub layers: Vec<LayerHeat>,
+    pub mean_top20: f64,
+    pub mean_gini: f64,
+    pub verdict: HeatVerdict,
+}
+
+/// Gini coefficient of a count vector (0 = perfectly even, ->1 = all mass on
+/// one expert). Zero total is defined as 0.
+pub fn gini_coefficient(counts: &[u64]) -> f64 {
+    let n = counts.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut v: Vec<f64> = counts.iter().map(|&c| c as f64).collect();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let sum: f64 = v.iter().sum();
+    if sum <= 0.0 {
+        return 0.0;
+    }
+    let weighted: f64 = v
+        .iter()
+        .enumerate()
+        .map(|(i, x)| (i as f64 + 1.0) * x)
+        .sum();
+    (2.0 * weighted) / (n as f64 * sum) - (n as f64 + 1.0) / n as f64
+}
+
+/// Share of a layer's picks taken by the top `pct` fraction of experts
+/// (rounded up, at least one expert). Empty/zero layers are 0.
+fn top_pct_share(counts: &[u64], order: &[usize], total: u64, pct: f64) -> f64 {
+    if total == 0 || counts.is_empty() || order.is_empty() {
+        return 0.0;
+    }
+    let n = ((pct * counts.len() as f64).ceil() as usize).clamp(1, counts.len());
+    let hits: u64 = order[..n].iter().map(|&e| counts[e]).sum();
+    hits as f64 / total as f64
+}
+
+impl HeatReport {
+    /// Build the report from a loaded v1 profile.
+    pub fn from_profile(profile: &HeatProfile) -> Self {
+        let mut layers = Vec::with_capacity(profile.layers());
+        for l in 0..profile.layers() {
+            let counts = profile.counts(l);
+            let order = profile.order(l);
+            let total = profile.layer_total(l);
+            layers.push(LayerHeat {
+                layer: l,
+                total,
+                top5_share: top_pct_share(counts, order, total, 0.05),
+                top10_share: top_pct_share(counts, order, total, 0.10),
+                top20_share: top_pct_share(counts, order, total, 0.20),
+                gini: gini_coefficient(counts),
+                never_selected: counts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| **c == 0)
+                    .map(|(e, _)| e)
+                    .collect(),
+            });
+        }
+        // Empty layers carry no routing evidence; averaging them in would
+        // dilute a real skew with structural zeros.
+        let active: Vec<&LayerHeat> = layers.iter().filter(|l| l.total > 0).collect();
+        let mean = |f: &dyn Fn(&LayerHeat) -> f64| -> f64 {
+            if active.is_empty() {
+                0.0
+            } else {
+                active.iter().map(|l| f(l)).sum::<f64>() / active.len() as f64
+            }
+        };
+        let mean_top20 = mean(&|l| l.top20_share);
+        let mean_gini = mean(&|l| l.gini);
+        Self {
+            layers,
+            mean_top20,
+            mean_gini,
+            verdict: HeatVerdict::classify(mean_top20, mean_gini),
+        }
+    }
+
+    /// Human-readable report (one line per layer plus the verdict line).
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for l in &self.layers {
+            out.push_str(&format!(
+                "layer {:>3} total={:>12} top5%={:.3} top10%={:.3} top20%={:.3} gini={:.3} never={}",
+                l.layer,
+                l.total,
+                l.top5_share,
+                l.top10_share,
+                l.top20_share,
+                l.gini,
+                l.never_selected.len(),
+            ));
+            if !l.never_selected.is_empty() {
+                const SHOW: usize = 24;
+                let ids: Vec<String> = l.never_selected.iter().take(SHOW).map(|e| e.to_string()).collect();
+                out.push_str(&format!(" [{}", ids.join(", ")));
+                if l.never_selected.len() > SHOW {
+                    out.push_str(&format!(", ... +{}", l.never_selected.len() - SHOW));
+                }
+                out.push(']');
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "mean top-20%={:.3} mean gini={:.3} verdict={}\n",
+            self.mean_top20,
+            self.mean_gini,
+            self.verdict.label()
+        ));
+        out
+    }
+}
+
+/// `grim heat-report <profile>`: load the v1 artifact through grim-memory and
+/// print the skew report.
+pub fn cmd_heat_report(path: &std::path::Path) -> Result<()> {
+    let profile = HeatProfile::load(path)?;
+    let p = profile.provenance();
+    println!(
+        "heat profile: {} version={} source={} model={} top_k={} layers={} experts={} picks={}",
+        path.display(),
+        profile.version(),
+        p.source,
+        p.model_id,
+        p.top_k,
+        p.layers,
+        p.experts,
+        p.total_picks,
+    );
+    print!("{}", HeatReport::from_profile(&profile).render());
+    Ok(())
+}
+
+/// Per-(layer, expert) routing counts in the plain-text exchange format:
+/// first line `layers experts`, then `layers * experts` u64 counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingHistogram {
+    layers: usize,
+    experts: usize,
+    counts: Vec<Vec<u64>>,
+}
+
+impl RoutingHistogram {
+    /// Validate a counts matrix and wrap it.
+    pub fn from_counts(counts: Vec<Vec<u64>>) -> Result<Self> {
+        if counts.is_empty() {
+            return Err(Error::Config("routing histogram: no layers".into()));
+        }
+        let experts = counts[0].len();
+        if experts == 0 {
+            return Err(Error::Config("routing histogram: no experts".into()));
+        }
+        if let Some((l, row)) = counts.iter().enumerate().find(|(_, r)| r.len() != experts) {
+            return Err(Error::Config(format!(
+                "routing histogram: layer {l} has {} experts, expected {experts}",
+                row.len()
+            )));
+        }
+        Ok(Self {
+            layers: counts.len(),
+            experts,
+            counts,
+        })
+    }
+
+    /// The counts matrix of a heat profile (observed picks per layer/expert).
+    pub fn from_heat(profile: &HeatProfile) -> Self {
+        let counts: Vec<Vec<u64>> = (0..profile.layers())
+            .map(|l| profile.counts(l).to_vec())
+            .collect();
+        Self {
+            layers: profile.layers(),
+            experts: profile.experts(),
+            counts,
+        }
+    }
+
+    /// Parse the exchange format strictly: header, exact count, no junk.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut lines = text.lines();
+        let header = lines
+            .next()
+            .ok_or_else(|| Error::Config("routing histogram: empty file".into()))?;
+        let mut hw = header.split_whitespace();
+        let bad = |why: String| Error::Config(format!("routing histogram: {why}"));
+        let layers: usize = hw
+            .next()
+            .ok_or_else(|| bad("header needs 'layers experts'".into()))?
+            .parse()
+            .map_err(|_| bad(format!("bad layer count in header '{header}'")))?;
+        let experts: usize = hw
+            .next()
+            .ok_or_else(|| bad("header needs 'layers experts'".into()))?
+            .parse()
+            .map_err(|_| bad(format!("bad expert count in header '{header}'")))?;
+        if hw.next().is_some() {
+            return Err(bad(format!("trailing tokens in header '{header}'")));
+        }
+        let expected = layers
+            .checked_mul(experts)
+            .ok_or_else(|| bad("layers * experts overflows".into()))?;
+        if layers == 0 || experts == 0 {
+            return Err(bad("layers and experts must be >= 1".into()));
+        }
+        let mut flat: Vec<u64> = Vec::with_capacity(expected);
+        for (lineno, line) in lines.enumerate() {
+            for tok in line.split_whitespace() {
+                flat.push(tok.parse::<u64>().map_err(|_| {
+                    bad(format!("line {}: '{tok}' is not a u64 count", lineno + 2))
+                })?);
+            }
+        }
+        if flat.len() != expected {
+            return Err(bad(format!(
+                "{expected} counts declared but {} found",
+                flat.len()
+            )));
+        }
+        let counts = flat.chunks(experts).map(|c| c.to_vec()).collect();
+        Self::from_counts(counts)
+    }
+
+    /// Serialize back to the exchange format.
+    pub fn to_text(&self) -> String {
+        let mut out = format!("{} {}\n", self.layers, self.experts);
+        for row in &self.counts {
+            let vals: Vec<String> = row.iter().map(|c| c.to_string()).collect();
+            out.push_str(&vals.join(" "));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    pub fn experts(&self) -> usize {
+        self.experts
+    }
+
+    pub fn counts(&self, layer: usize) -> &[u64] {
+        self.counts.get(layer).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+/// One coverage point: fraction of tokens whose whole top-k lies in the top-n.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoveragePoint {
+    pub n: usize,
+    pub covered_frac: f64,
+}
+
+/// Coverage artifact of a routing histogram.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoverageReport {
+    pub layers: usize,
+    pub experts: usize,
+    pub top_k: usize,
+    /// Token weight the fractions average over (picks / top_k).
+    pub tokens: f64,
+    pub points: Vec<CoveragePoint>,
+}
+
+/// Probability that all `k` distinct picks of a token land in a set holding
+/// `set` of `total` picks, drawing without replacement:
+/// `prod_{i<k} (set - i) / (total - i)`. This is the maximum-entropy estimate
+/// of "whole top-k inside the set" from marginal counts alone.
+fn all_picks_in_set(set: u64, total: u64, k: usize) -> f64 {
+    if total < k as u64 {
+        return 0.0;
+    }
+    let mut p = 1.0f64;
+    for i in 0..k {
+        let num = set as f64 - i as f64;
+        if num <= 0.0 {
+            return 0.0;
+        }
+        p *= num / (total as f64 - i as f64);
+    }
+    p
+}
+
+/// Estimate, for n = 1..=top_k, the fraction of tokens whose entire top-k set
+/// sits inside the n hottest experts. Per layer, tokens are `picks / top_k`
+/// and the fraction is the without-replacement estimate above; layers are
+/// averaged weighted by their token count. Layers with fewer than top_k picks
+/// are skipped (they cannot form a whole top-k set).
+pub fn coverage_from_histogram(hist: &RoutingHistogram, top_k: usize) -> Result<CoverageReport> {
+    if top_k == 0 {
+        return Err(Error::Config(
+            "routing coverage: --top-k must be >= 1".into(),
+        ));
+    }
+    let mut tokens = 0.0f64;
+    let mut covered = vec![0.0f64; top_k + 1];
+    for l in 0..hist.layers() {
+        let row = hist.counts(l);
+        let total: u64 = row.iter().sum();
+        if total < top_k as u64 {
+            continue;
+        }
+        let layer_tokens = total as f64 / top_k as f64;
+        tokens += layer_tokens;
+        let mut sorted = row.to_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let mut cum = 0u64;
+        for n in 1..=top_k {
+            if n <= sorted.len() {
+                cum += sorted[n - 1];
+            }
+            covered[n] += layer_tokens * all_picks_in_set(cum, total, top_k);
+        }
+    }
+    let points = (1..=top_k)
+        .map(|n| CoveragePoint {
+            n,
+            covered_frac: if tokens > 0.0 { covered[n] / tokens } else { 0.0 },
+        })
+        .collect();
+    Ok(CoverageReport {
+        layers: hist.layers(),
+        experts: hist.experts(),
+        top_k,
+        tokens,
+        points,
+    })
+}
+
+impl CoverageReport {
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "routing coverage: layers={} experts={} top_k={} tokens={:.0} estimator=without-replacement\n",
+            self.layers, self.experts, self.top_k, self.tokens
+        );
+        for p in &self.points {
+            out.push_str(&format!("n={} covered={:.6}\n", p.n, p.covered_frac));
+        }
+        out
+    }
+}
+
+/// `grim heat-coverage <histogram> --top-k K`: print (and optionally write)
+/// the coverage artifact.
+pub fn cmd_heat_coverage(
+    path: &std::path::Path,
+    top_k: usize,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        Error::Config(format!("routing histogram: cannot read {}: {e}", path.display()))
+    })?;
+    let hist = RoutingHistogram::parse(&text)?;
+    let report = coverage_from_histogram(&hist, top_k)?;
+    let rendered = report.render();
+    print!("{rendered}");
+    if let Some(out) = out {
+        std::fs::write(out, &rendered).map_err(|e| {
+            Error::Config(format!("routing coverage: cannot write {}: {e}", out.display()))
+        })?;
+    }
+    Ok(())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,3 +1235,213 @@ mod bench_mtp_mode_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod heat_tests {
+    use super::*;
+
+    fn repeated(rows: &[&[u64]], top_k: usize) -> HeatProfile {
+        HeatProfile::from_usage_matrix(
+            rows.iter().map(|r| r.to_vec()).collect(),
+            "synthetic",
+            top_k,
+            "test",
+        )
+    }
+
+    fn ranked(counts: &[u64]) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..counts.len()).collect();
+        idx.sort_unstable_by(|&a, &b| counts[b].cmp(&counts[a]).then_with(|| a.cmp(&b)));
+        idx
+    }
+
+    #[test]
+    fn gini_known_answers() {
+        // Standard textbook values.
+        assert!((gini_coefficient(&[1, 2, 3, 4]) - 0.25).abs() < 1e-12);
+        assert!((gini_coefficient(&[0, 0, 0, 10]) - 0.75).abs() < 1e-12);
+        // Perfect equality and the degenerate cases.
+        assert_eq!(gini_coefficient(&[7, 7, 7, 7]), 0.0);
+        assert_eq!(gini_coefficient(&[0, 0, 0, 0]), 0.0);
+        assert_eq!(gini_coefficient(&[]), 0.0);
+        // Order does not matter (sorted internally).
+        assert!((gini_coefficient(&[4, 1, 3, 2]) - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn top_pct_share_rounds_up_and_keeps_one() {
+        let counts = [100u64, 50, 20, 10, 5, 5, 3, 2]; // total 195
+        let order = ranked(&counts);
+        // 8 experts: 5% and 10% -> 1 expert (0.4/0.8 rounded up), 20% -> 2.
+        assert!((top_pct_share(&counts, &order, 195, 0.05) - 100.0 / 195.0).abs() < 1e-12);
+        assert!((top_pct_share(&counts, &order, 195, 0.10) - 100.0 / 195.0).abs() < 1e-12);
+        assert!((top_pct_share(&counts, &order, 195, 0.20) - 150.0 / 195.0).abs() < 1e-12);
+        // Zero-total layer has no share.
+        assert_eq!(top_pct_share(&[0, 0], &[0, 1], 0, 0.2), 0.0);
+    }
+
+    #[test]
+    fn verdict_thresholds_are_or_ed_and_ordered() {
+        // SKEWED wins from either metric.
+        assert_eq!(HeatVerdict::classify(0.50, 0.0), HeatVerdict::Skewed);
+        assert_eq!(HeatVerdict::classify(0.0, 0.45), HeatVerdict::Skewed);
+        assert_eq!(HeatVerdict::classify(0.60, 0.10), HeatVerdict::Skewed);
+        // MODERATE from either metric once SKEWED is out.
+        assert_eq!(HeatVerdict::classify(0.35, 0.0), HeatVerdict::Moderate);
+        assert_eq!(HeatVerdict::classify(0.0, 0.25), HeatVerdict::Moderate);
+        assert_eq!(HeatVerdict::classify(0.49, 0.44), HeatVerdict::Moderate);
+        // Below both bands.
+        assert_eq!(HeatVerdict::classify(0.34, 0.24), HeatVerdict::Flat);
+        assert_eq!(HeatVerdict::classify(0.0, 0.0), HeatVerdict::Flat);
+    }
+
+    /// A synthetic profile with a known, heavy skew must be judged SKEWED.
+    #[test]
+    fn synthetic_skewed_profile_verdicts_skewed() {
+        let h = repeated(
+            &[
+                &[100, 50, 20, 10, 5, 5, 3, 2],
+                &[200, 90, 30, 20, 10, 8, 6, 4],
+                &[80, 40, 15, 8, 4, 3, 2, 1],
+            ],
+            2,
+        );
+        let r = HeatReport::from_profile(&h);
+        assert_eq!(r.verdict, HeatVerdict::Skewed, "{}", r.render());
+        // top-20% = 2 of 8 experts: 150/195, 290/368, 120/153.
+        assert!(r.mean_top20 >= HEAT_SKEWED_TOP20);
+        // No expert is never-selected in these rows.
+        assert!(r.layers.iter().all(|l| l.never_selected.is_empty()));
+    }
+
+    /// A mildly concentrated profile lands in MODERATE, not SKEWED.
+    #[test]
+    fn synthetic_moderate_profile_verdicts_moderate() {
+        let h = repeated(&[&[20, 20, 12, 12, 10, 10, 8, 8]], 2);
+        let r = HeatReport::from_profile(&h);
+        // top-2 = 40/100 = 0.40 -> MODERATE by share; Gini = 0.19.
+        assert!((r.mean_top20 - 0.40).abs() < 1e-12);
+        assert!((r.mean_gini - 0.19).abs() < 1e-12);
+        assert_eq!(r.verdict, HeatVerdict::Moderate, "{}", r.render());
+    }
+
+    /// Uniform usage is FLAT: placement cannot help.
+    #[test]
+    fn synthetic_flat_profile_verdicts_flat() {
+        let h = repeated(&[&[10, 10, 10, 10, 10, 10, 10, 10]], 2);
+        let r = HeatReport::from_profile(&h);
+        assert_eq!(r.mean_top20, 0.25);
+        assert_eq!(r.mean_gini, 0.0);
+        assert_eq!(r.verdict, HeatVerdict::Flat, "{}", r.render());
+    }
+
+    /// Never-selected experts are reported as ascending ids, and an empty
+    /// layer is excluded from the means (it must not dilute a skew).
+    #[test]
+    fn never_selected_and_empty_layers() {
+        let h = repeated(&[&[10, 0, 5, 0], &[0, 0, 0, 0]], 1);
+        let r = HeatReport::from_profile(&h);
+        assert_eq!(r.layers[0].never_selected, vec![1, 3]);
+        // Layer 1 is all zero and contributes nothing to the means: the
+        // 4-expert top-20% set is one expert, 10/15.
+        assert!((r.mean_top20 - 10.0 / 15.0).abs() < 1e-12);
+        assert_eq!(r.verdict, HeatVerdict::Skewed);
+    }
+
+    #[test]
+    fn histogram_text_roundtrips_and_rejects_bad_input() {
+        let hist = RoutingHistogram::from_counts(vec![vec![1, 2, 3], vec![4, 5, 0]]).unwrap();
+        let text = hist.to_text();
+        assert_eq!(text, "2 3\n1 2 3\n4 5 0\n");
+        assert_eq!(RoutingHistogram::parse(&text).unwrap(), hist);
+        // Whitespace is free-form between counts.
+        assert_eq!(RoutingHistogram::parse("2 3\n1 2\n3 4 5 0").unwrap(), hist);
+        // Ragged matrix.
+        assert!(RoutingHistogram::from_counts(vec![vec![1, 2], vec![3]]).is_err());
+        // Header defects.
+        for bad in ["", "2", "2 x\n1 2 3 4 5 0", "2 3 extra\n1 2 3 4 5 0"] {
+            assert!(RoutingHistogram::parse(bad).is_err(), "{bad:?}");
+        }
+        // Count defects: too few, too many, non-numeric/negative.
+        for bad in [
+            "2 3\n1 2 3 4 5",
+            "2 3\n1 2 3 4 5 0 9",
+            "2 3\n1 2 3 4 -5 0",
+            "2 3\n1 2 3 4 x 0",
+        ] {
+            assert!(RoutingHistogram::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn histogram_from_heat_matches_profile_counts() {
+        let h = repeated(&[&[3, 1, 0], &[0, 2, 4]], 1);
+        let hist = RoutingHistogram::from_heat(&h);
+        assert_eq!(hist.layers(), 2);
+        assert_eq!(hist.experts(), 3);
+        assert_eq!(hist.counts(0), &[3, 1, 0]);
+        assert_eq!(hist.counts(1), &[0, 2, 4]);
+    }
+
+    /// A3: the artifact writer saves a v1 profile that loads back identical,
+    /// and writes the A2 histogram text only when a path is supplied.
+    #[test]
+    fn save_heat_artifacts_roundtrip_and_histogram() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_path = dir.path().join("heat.json");
+        let hist_path = dir.path().join("routing.hist.txt");
+        let h = repeated(&[&[9, 1, 0, 4], &[2, 2, 2, 2]], 2);
+        write_heat_artifacts(&h, &profile_path, Some(hist_path.clone())).unwrap();
+        let back = HeatProfile::load(&profile_path).unwrap();
+        assert_eq!(back.version(), 1);
+        assert_eq!(back.provenance(), h.provenance());
+        for l in 0..h.layers() {
+            assert_eq!(back.counts(l), h.counts(l));
+        }
+        let hist = RoutingHistogram::parse(&std::fs::read_to_string(&hist_path).unwrap()).unwrap();
+        assert_eq!(hist, RoutingHistogram::from_heat(&h));
+        // No histogram path -> only the profile is written.
+        let only = dir.path().join("only.json");
+        write_heat_artifacts(&h, &only, None).unwrap();
+        assert!(only.exists());
+    }
+
+    /// Known coverage on a hand-computable histogram: one layer, [10, 10, 0, 0],
+    /// top_k = 2. n=1: (10/20)*(9/19) = 45/190; n=2: 1.
+    #[test]
+    fn coverage_known_answer() {
+        let hist = RoutingHistogram::from_counts(vec![vec![10, 10, 0, 0]]).unwrap();
+        let r = coverage_from_histogram(&hist, 2).unwrap();
+        assert_eq!(r.tokens, 10.0);
+        assert!((r.points[0].covered_frac - 45.0 / 190.0).abs() < 1e-12);
+        assert!((r.points[1].covered_frac - 1.0).abs() < 1e-12);
+    }
+
+    /// Two layers with equal pick totals are averaged with equal token weight:
+    /// layer [10,10,0,0] and uniform [5,5,5,5], top_k = 2.
+    #[test]
+    fn coverage_weights_layers_by_tokens() {
+        let hist =
+            RoutingHistogram::from_counts(vec![vec![10, 10, 0, 0], vec![5, 5, 5, 5]]).unwrap();
+        let r = coverage_from_histogram(&hist, 2).unwrap();
+        let n1 = (45.0 / 190.0 + (5.0 / 20.0) * (4.0 / 19.0)) / 2.0;
+        let n2 = (1.0 + (10.0 / 20.0) * (9.0 / 19.0)) / 2.0;
+        assert!((r.points[0].covered_frac - n1).abs() < 1e-12);
+        assert!((r.points[1].covered_frac - n2).abs() < 1e-12);
+    }
+
+    /// A layer with fewer picks than top_k is skipped, top_k = 0 is refused,
+    /// and n beyond the expert count saturates at full coverage.
+    #[test]
+    fn coverage_edges() {
+        let hist = RoutingHistogram::from_counts(vec![vec![1, 0, 0], vec![4, 4, 0]]).unwrap();
+        let r = coverage_from_histogram(&hist, 2).unwrap();
+        assert_eq!(r.tokens, 4.0); // only the second layer
+        assert!(coverage_from_histogram(&hist, 0).is_err());
+        let hist = RoutingHistogram::from_counts(vec![vec![2, 2]]).unwrap();
+        let r = coverage_from_histogram(&hist, 3).unwrap();
+        assert_eq!(r.points.len(), 3);
+        assert!((r.points[2].covered_frac - 1.0).abs() < 1e-12);
+    }
+}
+
