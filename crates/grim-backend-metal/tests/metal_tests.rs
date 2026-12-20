@@ -1252,6 +1252,68 @@ fn test_metal_qkv_attention_whitecrow() {
 }
 
 #[test]
+fn test_metal_qkv_attention_paged_quant_fp8_e5m2() {
+    use grim_tensor::{AttentionOps, PagedKvQuantFormat};
+    let dev = MetalDevice::new(0).unwrap();
+    let (page_size, max_blocks, kv_seq, kv_heads, heads, hd) = (2usize, 2usize, 3usize, 1usize, 1usize, 2usize);
+    let k_scale = 0.5f32;
+    let v_scale = 2.0f32;
+
+    // Normal E4M3 values only (no NaN/subnormal edge cases).
+    let k_fp8: [u8; 8] = [0x3C, 0x40, 0x34, 0xBC, 0x38, 0x30, 0x3C, 0x40];
+    let v_fp8: [u8; 8] = [0x40, 0x34, 0x3C, 0xBC, 0x30, 0x38, 0x40, 0x3C];
+    let table: Vec<u8> = [0u32, 1].iter().flat_map(|b| b.to_le_bytes()).collect();
+    let u8_dtype = DType { arith: ArithType::U8, storage: Storage::Native };
+
+    let q = dev.from_cpu(&[1.0, 2.0], &Shape::new(vec![1, heads, hd]), DType::F32).unwrap();
+    let bt = dev.from_cpu_bytes(&table, &Shape::new(vec![2]), u8_dtype.clone()).unwrap();
+    let kp = dev.from_cpu_bytes(&k_fp8, &Shape::new(vec![8]), u8_dtype.clone()).unwrap();
+    let vp = dev.from_cpu_bytes(&v_fp8, &Shape::new(vec![8]), u8_dtype).unwrap();
+
+    let (out, handle) = dev
+        .qkv_attention_paged_quant(
+            q.as_ref(), bt.as_ref(), kp.as_ref(), vp.as_ref(), kv_heads, max_blocks,
+            page_size, kv_seq, 0, &Shape::new(vec![1, heads, hd]),
+            PagedKvQuantFormat::Fp8E5M2, k_scale, v_scale,
+        )
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let e5m2 = |c: u8| -> f32 {
+        let sign = if c & 0x80 != 0 { -1.0f32 } else { 1.0 };
+        let exp = ((c >> 2) & 0x1F) as i32;
+        let mant = (c & 0x03) as f32;
+        if exp == 0 { sign * mant / 4.0 * 2.0f32.powi(-14) } else { sign * (1.0 + mant / 4.0) * 2.0f32.powi(exp - 15) }
+    };
+    let inv = 1.0f32 / (hd as f32).sqrt();
+    let mut scores = Vec::new();
+    for j in 0..kv_seq {
+        let phys = [0usize, 1][j / page_size];
+        let entry = (phys * page_size + j % page_size) * hd;
+        let mut dot = 0.0f32;
+        for d in 0..hd {
+            dot += [1.0f32, 2.0][d] * e5m2(k_fp8[entry + d]) * k_scale;
+        }
+        scores.push(dot * inv);
+    }
+    let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+    let sum: f32 = exps.iter().sum();
+    let mut want = vec![0.0f32; hd];
+    for (j, e) in exps.iter().enumerate() {
+        let phys = [0usize, 1][j / page_size];
+        let entry = (phys * page_size + j % page_size) * hd;
+        for d in 0..hd {
+            want[d] += (e / sum) * e5m2(v_fp8[entry + d]) * v_scale;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}
+
+#[test]
 fn test_metal_qkv_attention_paged_quant_fp8_e4m3() {
     use grim_tensor::{AttentionOps, PagedKvQuantFormat};
     let dev = MetalDevice::new(0).unwrap();
