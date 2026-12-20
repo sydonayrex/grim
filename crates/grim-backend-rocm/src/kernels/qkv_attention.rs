@@ -9719,10 +9719,18 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
                     if (cur_j < js[m] || cur_j >= je[m]) continue;
                     const float sc = scores[m];
                     if (sc - rmax[m] <= -12.0f) continue;
-                    const float m_new = fmaxf(rmax[m], sc);
-                    const float sa = expf(rmax[m] - m_new);
-                    const float sb = expf(sc - m_new);
-                    rmax[m] = m_new;
+                    // Monotone max: one of the two exponentials is expf(0)=1 exactly,
+                    // and sc/rmax are wave-uniform, so the branch is uniform too.
+                    // Bit-identical to the unconditional form.
+                    float sa, sb;
+                    if (sc > rmax[m]) {
+                        sb = 1.0f;
+                        sa = expf(rmax[m] - sc);
+                        rmax[m] = sc;
+                    } else {
+                        sa = 1.0f;
+                        sb = expf(sc - rmax[m]);
+                    }
                     rsum[m] = rsum[m] * sa + sb;
                     const float w = sb * dv;
                     #pragma unroll
@@ -10838,10 +10846,18 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
                         if (cur_j >= q_hi[m]) continue;
                         const float sc = scores_q[m];
                         if (sc - rmax[m] <= -12.0f) continue;
-                        const float m_new = fmaxf(rmax[m], sc);
-                        const float sa = expf(rmax[m] - m_new);
-                        const float sb = expf(sc - m_new);
-                        rmax[m] = m_new;
+                        // Monotone max: one of the two exponentials is expf(0)=1 exactly,
+                        // and sc/rmax are wave-uniform, so the branch is uniform too.
+                        // Bit-identical to the unconditional form.
+                        float sa, sb;
+                        if (sc > rmax[m]) {
+                            sb = 1.0f;
+                            sa = expf(rmax[m] - sc);
+                            rmax[m] = sc;
+                        } else {
+                            sa = 1.0f;
+                            sb = expf(sc - rmax[m]);
+                        }
                         rsum[m] = rsum[m] * sa + sb;
                         const float w = sb * dv;
                         #pragma unroll

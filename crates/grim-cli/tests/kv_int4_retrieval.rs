@@ -396,6 +396,25 @@ fn arm_rows(model_path: &str, prompt: &str, stride: usize, full: bool, tag: &str
         assert_eq!(nrows, 1, "expected a single last row, got {nrows}");
         vec![all[all.len() - vocab..].to_vec()]
     };
+    // Optional decode-step rows: single-token forwards hit the decode attention
+    // kernel (the split-K path the decode graph runs), which a prefill forward
+    // never reaches. Rows are appended after the prefill rows; greedy tokens are
+    // taken from each arm's own previous row.
+    let mut rows = rows;
+    let decode_steps: usize = std::env::var("GRIM_KL_DECODE_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for dstep in 0..decode_steps {
+        let next = argmax(rows.last().expect("prefill row")) as u32;
+        let ids1 = tensor_on(&dev, vec![next as f32], Shape::new(vec![1, 1]));
+        let pos1 = tensor_on(&dev, vec![(n + dstep) as f32], Shape::new(vec![1, 1]));
+        let logits = model
+            .forward(&mut *sess, &ids1, &pos1, &[])
+            .expect("decode forward");
+        rows.push(logits.to_vec_f32().expect("decode logits d2h"));
+    }
+
     // Optional raw dump for cross-binary comparison: same arm, different kernel
     // build -> the difference is the fold's numerical footprint alone.
     if let Ok(dir) = std::env::var("GRIM_KL_DUMP_DIR") {
