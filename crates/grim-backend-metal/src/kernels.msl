@@ -464,13 +464,11 @@ kernel void grim_softmax(
 ) {
     if (idx < uint(total)) {
         int row = idx / last_dim;
-        int col = idx % last_dim;
 
         float max_val = -1e30f;
         for (int j = 0; j < last_dim; ++j) {
             max_val = max(max_val, x[row * last_dim + j]);
         }
-
         float sum = 0.0f;
         for (int j = 0; j < last_dim; ++j) {
             sum += exp(x[row * last_dim + j] - max_val);
@@ -521,7 +519,6 @@ kernel void grim_rmsnorm_backward(
     const device float* x_row = x + (size_t)warp_id * row_len;
     const device float* g_row = g + (size_t)warp_id * row_len;
     device float* dx_row = dx + (size_t)warp_id * row_len;
-    const uint shfl_mask = 0xffffffffu;
 
     float ss = 0.0f;
     float sum_gw = 0.0f;
@@ -599,7 +596,6 @@ kernel void grim_softmax_backward(
 ) {
     if (idx < uint(total)) {
         int row = idx / row_len;
-        int col = idx % row_len;
 
         float max_val = -1e30f;
         for (int j = 0; j < row_len; ++j) {
@@ -2417,8 +2413,8 @@ kernel void grim_softmax_merge(
 ) {
     if (int(h) >= num_heads) return;
 
-    threadgroup float s_global_max;
-    threadgroup float s_global_sum;
+    threadgroup float s_global_max = 0.0f;
+    threadgroup float s_global_sum = 0.0f;
     threadgroup float s_weights[64];
 
     if (tid == 0) {
@@ -3127,7 +3123,6 @@ kernel void grim_delta_rule_decode(
 ) {
     int dim = int(params[0]);
     float decay = params[1];
-    float gamma = params[2];
 
     if (id >= uint(dim)) return;
 
@@ -3278,7 +3273,6 @@ kernel void grim_rwkv_wkv_recurrence(
     device const float * r [[buffer(8)]],
     uint id [[thread_position_in_grid]]
 ) {
-    int dim = id; // one thread per channel; grid size = dim
     float td = time_decay[id];
     float tf = time_first[id];
     float k_v = k[id];
@@ -3321,7 +3315,6 @@ kernel void grim_rwkv_channel_mix_full(
     device const float * ffn_xx [[buffer(4)]],
     uint id [[thread_position_in_grid]]
 ) {
-    int dim = id; // one thread per channel
     float xd = x[id];
     float mk = mix_k[id];
     float mr = mix_r[id];
