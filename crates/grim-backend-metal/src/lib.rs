@@ -369,6 +369,7 @@ struct MetalPipelines {
     rwkv_channel_mix_full: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     rwkv_channel_mix: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     reshape_cache_preshuffled: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    preshuffled_paged_attention: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -659,6 +660,7 @@ impl MetalContext {
                 rwkv_channel_mix_full: get_pipeline("grim_rwkv_channel_mix_full")?,
                 rwkv_channel_mix: get_pipeline("grim_rwkv_channel_mix")?,
                 reshape_cache_preshuffled: get_pipeline("grim_reshape_and_cache_preshuffled")?,
+                preshuffled_paged_attention: get_pipeline("grim_preshuffled_paged_attention")?,
             });
 
             Ok(MetalContext {

@@ -79,3 +79,4 @@ Unimplemented for 3-bit.
 - Fused QK-Norm + RoPE implemented on Metal (`grim_qk_norm_rope`, in place on Q and K, interleaved or half-split) with a CPU-reference parity test.
 - Fused quantize-on-the-fly Q8_0 GEMM (`grim_fused_quant_gemm_q8_0`) implemented with a parity test against the backend quantizer + dequant reference.
 - `reshape_and_cache_preshuffled` (vector-tiled K/V cache ingest) implemented with a parity test. The pre-shuffled paged attention reader remains.
+- `preshuffled_paged_attention` reader implemented (online softmax over the swizzled K/V cache) with a parity test that feeds it through the ingest kernel.

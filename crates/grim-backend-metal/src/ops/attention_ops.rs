@@ -2019,3 +2019,65 @@ impl MetalDevice {
         ))
     }
 }
+
+impl MetalDevice {
+    /// Paged decode attention over the pre-shuffled KV cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preshuffled_paged_attention(
+        &self,
+        q: &dyn BackendStorage,
+        k_cache: &dyn BackendStorage,
+        v_cache: &dyn BackendStorage,
+        block_tables: &dyn BackendStorage,
+        context_lens: &dyn BackendStorage,
+        num_seqs: usize,
+        num_heads: usize,
+        head_dim: usize,
+        block_size: usize,
+        max_blocks: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let qb = q.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let kcb = k_cache.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let vcb = v_cache.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let btb = block_tables.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let clb = context_lens.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(qb), Some(kcb), Some(vcb), Some(btb), Some(clb)) = (qb, kcb, vcb, btb, clb) {
+                    let out_shape = Shape::new(vec![num_seqs, num_heads, head_dim]);
+                    let out_storage = self.zeros(&out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("preshuffled_paged_attention: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.preshuffled_paged_attention);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(qb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(kcb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(vcb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(btb), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(clb), 0, 4);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 5);
+                    }
+                    let vals = [num_heads as i32, head_dim as i32, block_size as i32, max_blocks as i32];
+                    for (i, v) in vals.iter().enumerate() {
+                        unsafe { enc.setBytes_length_atIndex(mtl_bytes(v), 4, 6 + i); }
+                    }
+                    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+                    unsafe { enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 10); }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(num_seqs as u64, num_heads as u64, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "preshuffled_paged_attention not implemented for this backend".into(),
+        ))
+    }
+}

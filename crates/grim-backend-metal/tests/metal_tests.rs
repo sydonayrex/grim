@@ -3171,3 +3171,60 @@ fn test_metal_reshape_and_cache_preshuffled() {
         assert_eq!(vc[d * 4 + 2], value[d], "v_cache[{d}]");
     }
 }
+
+#[test]
+fn test_metal_preshuffled_paged_attention() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (num_tokens, num_heads, hd, block_size, max_blocks) = (3usize, 1usize, 4usize, 4usize, 1usize);
+    let key_data: Vec<f32> = (0..num_tokens * hd).map(|i| (i as f32) * 0.3 - 1.0).collect();
+    let value_data: Vec<f32> = (0..num_tokens * hd).map(|i| 1.0 - (i as f32) * 0.2).collect();
+    let q_data = [1.0f32, 0.5, -0.5, 2.0];
+    let slots: [i32; 3] = [0, 1, 2];
+
+    let key = dev.from_cpu(&key_data, &Shape::new(vec![num_tokens, num_heads, hd]), DType::F32).unwrap();
+    let value = dev.from_cpu(&value_data, &Shape::new(vec![num_tokens, num_heads, hd]), DType::F32).unwrap();
+    let k_cache = dev.zeros(&Shape::new(vec![1, num_heads, hd / 4, block_size, 4]), DType::F32).unwrap();
+    let v_cache = dev.zeros(&Shape::new(vec![1, num_heads, block_size / 4, hd, 4]), DType::F32).unwrap();
+    let sm = dev
+        .from_cpu_bytes(&slots.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>(), &Shape::new(vec![3]), DType { arith: ArithType::U32, storage: Storage::Native })
+        .unwrap();
+    let h = dev
+        .reshape_and_cache_preshuffled(key.as_ref(), value.as_ref(), k_cache.as_ref(), v_cache.as_ref(), sm.as_ref(), num_tokens, num_heads, hd, block_size)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let q = dev.from_cpu(&q_data, &Shape::new(vec![1, num_heads, hd]), DType::F32).unwrap();
+    let bt = dev
+        .from_cpu_bytes(&0i32.to_le_bytes(), &Shape::new(vec![1]), DType { arith: ArithType::U32, storage: Storage::Native })
+        .unwrap();
+    let cl = dev
+        .from_cpu_bytes(&3i32.to_le_bytes(), &Shape::new(vec![1]), DType { arith: ArithType::U32, storage: Storage::Native })
+        .unwrap();
+    let (out, handle) = dev
+        .preshuffled_paged_attention(q.as_ref(), k_cache.as_ref(), v_cache.as_ref(), bt.as_ref(), cl.as_ref(), 1, num_heads, hd, block_size, max_blocks)
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let inv = 1.0f32 / (hd as f32).sqrt();
+    let mut scores = Vec::new();
+    for t in 0..num_tokens {
+        let mut dot = 0.0f32;
+        for d in 0..hd {
+            dot += q_data[d] * key_data[t * hd + d];
+        }
+        scores.push(dot * inv);
+    }
+    let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+    let sum: f32 = exps.iter().sum();
+    let mut want = vec![0.0f32; hd];
+    for (t, e) in exps.iter().enumerate() {
+        for d in 0..hd {
+            want[d] += (e / sum) * value_data[t * hd + d];
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
+    }
+}

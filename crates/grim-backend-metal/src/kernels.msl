@@ -6591,3 +6591,85 @@ kernel void grim_reshape_and_cache_preshuffled(
     v_cache[(((block_idx * num_heads + h) * (block_size / 4) + bo4) * head_dim
               + d) * 4 + bom4] = value[token_base + d];
 }
+
+// Decode-time paged attention over the vector-tiled pre-shuffled cache.
+kernel void grim_preshuffled_paged_attention(
+    device const float* q [[buffer(0)]],
+    device const float* k_cache [[buffer(1)]],
+    device const float* v_cache [[buffer(2)]],
+    device const int* block_tables [[buffer(3)]],
+    device const int* context_lens [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant int& num_heads [[buffer(6)]],
+    constant int& head_dim [[buffer(7)]],
+    constant int& block_size [[buffer(8)]],
+    constant int& max_blocks [[buffer(9)]],
+    constant float& inv_sqrt_d [[buffer(10)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 bdim2 [[threads_per_threadgroup]]
+) {
+    int seq = int(tg.x);
+    int h = int(tg.y);
+    if (h >= num_heads) return;
+    int ctx = context_lens[seq];
+    if (ctx <= 0) return;
+    uint tid = tid2.x;
+    uint bdim = bdim2.x;
+    int q_base = (seq * num_heads + h) * head_dim;
+
+    threadgroup float s_dot[256];
+    threadgroup float s_max;
+    threadgroup float s_sum;
+    threadgroup float s_alpha;
+    threadgroup float s_w;
+    if (tid == 0u) {
+        s_max = -INFINITY;
+        s_sum = 0.0f;
+    }
+    float acc = 0.0f;
+    device const int* seq_bt = block_tables + seq * max_blocks;
+
+    for (int tok = 0; tok < ctx; ++tok) {
+        int phys = seq_bt[tok / block_size];
+        int boff = tok % block_size;
+        float part = 0.0f;
+        for (int d = int(tid); d < head_dim; d += int(bdim)) {
+            int d4 = d / 4;
+            int dm4 = d % 4;
+            float kv = k_cache[(((phys * num_heads + h) * (head_dim / 4) + d4)
+                                * block_size + boff) * 4 + dm4];
+            part += q[q_base + d] * kv;
+        }
+        s_dot[tid] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+            if (tid < st) s_dot[tid] += s_dot[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            float score = s_dot[0] * inv_sqrt_d;
+            float m_new = max(s_max, score);
+            s_alpha = exp(s_max - m_new);
+            s_w = exp(score - m_new);
+            s_sum = s_sum * s_alpha + s_w;
+            s_max = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float alpha = s_alpha;
+        float w = s_w;
+        acc *= alpha;
+        int bo4 = boff / 4;
+        int bom4 = boff % 4;
+        for (int d = int(tid); d < head_dim; d += int(bdim)) {
+            float vv = v_cache[(((phys * num_heads + h) * (block_size / 4) + bo4)
+                               * head_dim + d) * 4 + bom4];
+            acc += w * vv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+    for (int d = int(tid); d < head_dim; d += int(bdim)) {
+        out[q_base + d] = acc * inv;
+    }
+}
