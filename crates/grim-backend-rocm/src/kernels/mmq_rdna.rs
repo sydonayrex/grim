@@ -1637,7 +1637,7 @@ mod tests {
         assert!(mmq_auto_preferred(MmqFormat::IQ3XXS, 64));
         assert!(!mmq_auto_preferred(MmqFormat::IQ3XXS, 8));
         assert!(!mmq_auto_preferred(MmqFormat::IQ4XS, 7));
-        assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 8));
+        assert!(!mmq_auto_preferred(MmqFormat::IQ4XS, 8));
         assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 64));
         assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 256));
         // IQ4_NL re-measured 2026-12-13: the engine wins at every M, so the
@@ -1927,7 +1927,7 @@ pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
         // lower edge moves to the measured break-even (m=8); the top is
         // unbounded because the default arm collapses at large m while the
         // engine holds (m=512 unmeasured — the next thing to re-check).
-        MmqFormat::IQ4XS => m >= 8,
+        MmqFormat::IQ4XS => m >= 64,
         // Re-measured 2026-12-13 (gfx1201, n=16384 k=4096): the fused-dequant
         // IQ4_NL kernel is the slowest kernel measured (0.038-0.086 TF/s at
         // M=1..256) while the engine does 1.66 / 6.81 / 8.90 / 26.9 TF/s at

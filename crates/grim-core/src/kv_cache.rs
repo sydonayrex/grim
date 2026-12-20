@@ -104,6 +104,13 @@ pub trait KvCache: Send {
     fn layer_block_slice(&self, _layer: usize, _block_id: usize) -> Option<(&[f32], &[f32])> {
         None
     }
+    fn layer_block_slice_mut(
+        &mut self,
+        _layer: usize,
+        _block_id: usize,
+    ) -> Option<(&mut [f32], &mut [f32])> {
+        None
+    }
 
     /// Valid token count stored in physical block `block_id` (handoffs must preserve it; deriving from the zero-padded buffer length would mark every block fully valid).
     /// `None` when the cache does not track per-block fill state.
