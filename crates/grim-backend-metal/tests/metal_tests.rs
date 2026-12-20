@@ -2670,3 +2670,36 @@ fn test_metal_scythe_persistent_add_arm() {
         assert!((got[i] - (a_data[i] + b_data[i])).abs() < 1e-6, "c[{i}] = {}", got[i]);
     }
 }
+
+#[test]
+fn test_metal_scythe_persistent_commfuse_arm() {
+    use grim_backend_metal::MetalStorage;
+    let dev = MetalDevice::new(0).unwrap();
+    let src_data = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let src = dev.from_cpu(&src_data, &Shape::new(vec![2, 3]), DType::F32).unwrap();
+    let local = dev.zeros(&Shape::new(vec![2, 3]), DType::F32).unwrap();
+    let peer = dev.zeros(&Shape::new(vec![2, 3]), DType::F32).unwrap();
+    let ptr = |s: &dyn BackendStorage| -> u64 {
+        s.as_any().downcast_ref::<MetalStorage>().unwrap().device_ptr_u64().unwrap()
+    };
+    let mut slots = vec![0u8; 64];
+    slots[0..4].copy_from_slice(&5u32.to_le_bytes());
+    slots[4..8].copy_from_slice(&2u32.to_le_bytes());
+    slots[12..16].copy_from_slice(&3u32.to_le_bytes());
+    slots[16..24].copy_from_slice(&ptr(src.as_ref()).to_le_bytes());
+    slots[32..40].copy_from_slice(&ptr(local.as_ref()).to_le_bytes());
+    slots[40..48].copy_from_slice(&ptr(peer.as_ref()).to_le_bytes());
+
+    let u32_dtype = DType { arith: ArithType::U32, storage: Storage::Native };
+    let slots_s = dev.from_cpu_bytes(&slots, &Shape::new(vec![slots.len() / 4]), u32_dtype.clone()).unwrap();
+    let head = dev.from_cpu_bytes(&1u32.to_le_bytes(), &Shape::new(vec![1]), u32_dtype.clone()).unwrap();
+    let tail = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let stop = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let handle = dev
+        .launch_scythe_persistent_dispatch(slots_s.as_ref(), 1, tail.as_ref(), head.as_ref(), stop.as_ref(), 1, 0)
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    assert_eq!(local.to_cpu_vec_f32().unwrap(), src_data.to_vec());
+    assert_eq!(peer.to_cpu_vec_f32().unwrap(), src_data.to_vec());
+}

@@ -6188,6 +6188,19 @@ kernel void grim_scythe_persistent_dispatch(
                 }
                 c[mi * nn + ni] = sum;
             }
+        } else if (opcode == 5u) {
+            // CommFuse: copy the source into the peer and/or local outputs.
+            uint mm = *(device uint*)(base + 4u);
+            uint kk = *(device uint*)(base + 12u);
+            device const float* src = (device const float*)(*(device ulong*)(base + 16u));
+            device float* local_out = (device float*)(*(device ulong*)(base + 32u));
+            device float* peer_dst = (device float*)(*(device ulong*)(base + 40u));
+            uint elem_count = mm * kk;
+            for (uint idx = tid; idx < elem_count; idx += bdim) {
+                float val = src[idx];
+                if (peer_dst != nullptr) peer_dst[idx] = val;
+                if (local_out != nullptr) local_out[idx] = val;
+            }
         } else if (opcode == 7u) {
             // Elementwise add of two [m, n] buffers (sums GEMM partials).
             uint mm = *(device uint*)(base + 4u);
