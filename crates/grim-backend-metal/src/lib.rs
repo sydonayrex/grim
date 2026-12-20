@@ -307,6 +307,81 @@ pub struct MetalContext {
 static METAL_CONTEXT: std::sync::OnceLock<std::result::Result<MetalContext, MetalError>> =
     std::sync::OnceLock::new();
 
+/// Command buffers that have been encoded but not yet host-visible.
+///
+/// Dispatch helpers share one deferred command buffer per device and never
+/// commit it themselves; without this registry a host readback (`to_cpu`) or
+/// an explicit `synchronize` could observe stale data, and `waitUntilCompleted`
+/// on an uncommitted buffer would block forever.
+#[cfg(target_vendor = "apple")]
+struct PendingCommandBuffers(std::sync::Mutex<Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>);
+// SAFETY: Metal command buffers are reference-counted ObjC objects; every
+// access goes through the Mutex above.
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for PendingCommandBuffers {}
+#[cfg(target_vendor = "apple")]
+unsafe impl Sync for PendingCommandBuffers {}
+
+#[cfg(target_vendor = "apple")]
+static PENDING_COMMAND_BUFFERS: PendingCommandBuffers =
+    PendingCommandBuffers(std::sync::Mutex::new(Vec::new()));
+
+#[cfg(target_vendor = "apple")]
+fn register_pending_command_buffer(buf: &Retained<ProtocolObject<dyn MTLCommandBuffer>>) {
+    let mut pending = PENDING_COMMAND_BUFFERS
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ptr = std::ptr::from_ref::<ProtocolObject<dyn MTLCommandBuffer>>(&**buf);
+    if !pending.iter().any(|b| {
+        std::ptr::eq(
+            std::ptr::from_ref::<ProtocolObject<dyn MTLCommandBuffer>>(&**b),
+            ptr,
+        )
+    }) {
+        pending.push(buf.clone());
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn unregister_pending_command_buffer(buf: &Retained<ProtocolObject<dyn MTLCommandBuffer>>) {
+    let mut pending = PENDING_COMMAND_BUFFERS
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ptr = std::ptr::from_ref::<ProtocolObject<dyn MTLCommandBuffer>>(&**buf);
+    pending.retain(|b| {
+        !std::ptr::eq(std::ptr::from_ref::<ProtocolObject<dyn MTLCommandBuffer>>(&**b), ptr)
+    });
+}
+
+/// Wait for every committed command buffer to finish, then drop them.
+///
+/// Called before host readbacks so shared-memory buffers hold the kernel
+/// results. Buffers that are still uncommitted are left registered: their
+/// encoder may still be open on another thread, and a `MetalHandle` (or an
+/// explicit `synchronize`) commits them once encoding is finished.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn flush_pending_command_buffers() {
+    use objc2_metal::MTLCommandBufferStatus;
+    // Hold the lock for the whole pass: taking entries out and putting the
+    // uncommitted ones back must be atomic, or a concurrent reader can see an
+    // empty registry while its own buffer sits in this thread's temporary
+    // list and read stale data.
+    let mut pending = PENDING_COMMAND_BUFFERS
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    pending.retain(|buf| match buf.status() {
+        MTLCommandBufferStatus::NotEnqueued => true,
+        MTLCommandBufferStatus::Completed => false,
+        _ => {
+            buf.waitUntilCompleted();
+            false
+        }
+    });
+}
+
 #[cfg(target_vendor = "apple")]
 impl MetalContext {
     pub fn get() -> std::result::Result<&'static MetalContext, MetalError> {
@@ -502,6 +577,19 @@ pub struct MetalHandle {
     pub command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
 }
 
+/// Dropping the work handle submits whatever was encoded for it. The
+/// command buffer is shared per device, so committing twice is guarded by
+/// the status check.
+#[cfg(target_vendor = "apple")]
+impl Drop for MetalHandle {
+    fn drop(&mut self) {
+        use objc2_metal::MTLCommandBufferStatus;
+        if self.command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
+            self.command_buffer.commit();
+        }
+    }
+}
+
 // SAFETY: Metal command buffers are reference-counted ObjC objects; access is
 // serialized through the owning device's queue/commit discipline.
 #[cfg(target_vendor = "apple")]
@@ -515,7 +603,12 @@ impl ComputeHandle for MetalHandle {
     fn synchronize(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
+            use objc2_metal::MTLCommandBufferStatus;
+            if self.command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
+                self.command_buffer.commit();
+            }
             self.command_buffer.waitUntilCompleted();
+            unregister_pending_command_buffer(&self.command_buffer);
         }
         Ok(())
     }
@@ -582,10 +675,40 @@ impl BackendStorage for MetalStorage {
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref buffer) = self.buffer {
-                let contents = buffer.contents().as_ptr() as *const f32;
+                // Host readback: make sure every encoded kernel has finished
+                // writing before we copy the shared buffer.
+                flush_pending_command_buffers();
+                let contents = buffer.contents().as_ptr() as *const u8;
                 if contents.is_null() {
                     return Err(Error::Backend("Metal buffer contents is null".into()));
                 }
+                // Packed storages hold quantized bytes, not f32 lanes: decode
+                // them on the host instead of reinterpreting the payload.
+                let packed_len = buffer.length();
+                if matches!(
+                    self.dtype.storage,
+                    DTypeStorage::KQuant(_) | DTypeStorage::FloatPack(_)
+                ) {
+                    let byte_slice =
+                        unsafe { std::slice::from_raw_parts(contents, packed_len) };
+                    let dev = MetalDevice::new(0)?;
+                    match self.dtype.storage {
+                        DTypeStorage::KQuant(KQuantScheme::Q80) => {
+                            let weights = (packed_len / 34) * 32;
+                            return dev.dequantize_q8_0_host(byte_slice, weights);
+                        }
+                        DTypeStorage::KQuant(KQuantScheme::Q4K) => {
+                            let weights = (packed_len / 144) * 256;
+                            return dev.dequantize_q4k_host(byte_slice, weights);
+                        }
+                        DTypeStorage::FloatPack(FloatPackScheme::Fp8) => {
+                            let weights = packed_len.saturating_sub(4);
+                            return dev.dequantize_fp8_host(byte_slice, weights);
+                        }
+                        _ => {}
+                    }
+                }
+                let contents = contents as *const f32;
                 let mut out = vec![0.0f32; self.shape.elem_count()];
                 unsafe {
                     std::ptr::copy_nonoverlapping(contents, out.as_mut_ptr(), out.len());
@@ -733,12 +856,14 @@ impl MetalDeviceInner {
         if let Some(ref buf) = *active {
             use objc2_metal::MTLCommandBufferStatus;
             if buf.status() == MTLCommandBufferStatus::NotEnqueued {
+                register_pending_command_buffer(buf);
                 return Ok(buf.clone());
             }
         }
         let new_buf = self.command_queue.commandBuffer().ok_or_else(|| {
             Error::from(MetalError::Ffi("Failed to create command buffer".into()))
         })?;
+        register_pending_command_buffer(&new_buf);
         *active = Some(new_buf.clone());
         Ok(new_buf)
     }
@@ -1071,14 +1196,11 @@ bytes.len(),
                     );
                 }
                 // One threadgroup per `block_elems` weights: 256 threads for a
-                // 256-element IQ block, 32 for IQ4_NL (QK4_NL = 32). The hardcoded
-                // 256 made IQ4_NL dispatch 8x its real work.
+                // 256-element IQ block, 32 for IQ4_NL (QK4_NL = 32). The grid
+                // must be sized from the dispatched threads-per-group, not a
+                // hardcoded 256, or IQ4_NL only covers an eighth of the output.
                 let tpb = block_elems as u64;
-                let grid = mtl_size(
-                    ((n_blocks as u64 * tpb).div_ceil(256)).max(1),
-                    1,
-                    1,
-                );
+                let grid = mtl_size((n_blocks as u64).max(1), 1, 1);
                 let threads = mtl_size(tpb, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
                 encoder.endEncoding();
@@ -3464,7 +3586,7 @@ mod tests {
                 .from_cpu(&[1.0, 2.0], &Shape::new(vec![1, 2]), DType::F32)
                 .unwrap();
             let b = dev
-                .from_cpu(&[3.0, 4.0], &Shape::new(vec![3, 1]), DType::F32)
+                .from_cpu(&[3.0, 4.0, 5.0], &Shape::new(vec![3, 1]), DType::F32)
                 .unwrap();
             let out_shape = Shape::new(vec![1, 1]);
             let res = dev.matmul(a.as_ref(), b.as_ref(), &out_shape);
@@ -3565,7 +3687,8 @@ mod tests {
                 .matmul(a.as_ref(), b.as_ref(), &Shape::new(vec![2, 2]))
                 .unwrap();
             handle.synchronize().unwrap();
-            assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![19.0, 22.0, 43.0, 50.0]);
+            // `b` is the natural weight [N, K]: C = A @ B^T.
+            assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![17.0, 23.0, 39.0, 53.0]);
 
             let (out_add, handle_add) = dev
                 .add(a.as_ref(), b.as_ref(), &Shape::new(vec![4]))
@@ -3818,7 +3941,8 @@ mod simdgroup_parity_tests {
             for j in 0..n {
                 let mut want = 0.0f32;
                 for kk in 0..k {
-                    want += a_data[i * k + kk] * b_data[kk * n + j];
+                    // `b` is the natural weight [N, K]: C = A @ B^T.
+                    want += a_data[i * k + kk] * b_data[j * k + kk];
                 }
                 assert!(
                     (got[i * n + j] - want).abs() < 1e-2 * want.abs().max(1.0),

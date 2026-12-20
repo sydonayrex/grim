@@ -27,7 +27,7 @@ impl ElementwiseOps for MetalDevice {
                     x,
                     Some(scalar),
                     out_shape,
-                    Some(1),
+                    Some(2),
                     3,
                 );
             }

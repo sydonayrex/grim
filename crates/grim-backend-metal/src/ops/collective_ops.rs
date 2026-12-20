@@ -241,6 +241,9 @@ impl CollectiveOps for MetalDevice {
                                 col_offset += *n_src;
                             }
                             encoder.endEncoding();
+                            // No ComputeHandle is returned here, so submit the
+                            // work now; host reads wait on committed buffers.
+                            cmd.commit();
 
                             return Ok(out_storage);
                         }

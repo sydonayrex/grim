@@ -23,6 +23,9 @@ fn test_metal_graph_capture_trait_no_panic_on_create() {
     );
 }
 
+// Exercises the no-op semantics of the non-Apple stub: on Apple the capture
+// is real, so `end_graph_capture` after a successful `begin` succeeds instead.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn test_metal_graph_capture_lifecycle_non_apple() {
     let dev = MetalDevice::new(0).expect("MetalDevice::new(0) should succeed on non-Apple");

@@ -6,7 +6,7 @@
 
 use grim_backend_metal::MetalDevice;
 use grim_tensor::dtype::DType;
-use grim_tensor::{BackendStorage, CollectiveOps, CoreTensorOps, Shape};
+use grim_tensor::{AutogradOps, BackendStorage, CollectiveOps, CoreTensorOps, Shape};
 use grim_tensor::{ScytheLink, ScythePlacement};
 
 #[test]
@@ -237,5 +237,51 @@ fn test_metal_moe_fused_dispatch_parity() {
     assert_eq!(result.len(), expected.len());
     for (r, e) in result.iter().zip(expected.iter()) {
         assert!((r - e).abs() < 1e-3, "moe mismatch: {} != {}", r, e);
+    }
+}
+
+/// Embedding backward scatter-adds `out_grad` into the rows named by
+/// `token_ids` (repeated ids accumulate) and must return that buffer, not a
+/// freshly zeroed one.
+#[test]
+fn test_metal_embedding_backward_parity() {
+    let dev = MetalDevice::new(0).unwrap();
+
+    let vocab = 5usize;
+    let hidden = 4usize;
+    let tokens = vec![1u32, 3, 3];
+    let grad_data: Vec<f32> = (0..tokens.len() * hidden)
+        .map(|i| i as f32 * 0.5 - 1.0)
+        .collect();
+
+    let g = dev
+        .from_cpu(
+            &grad_data,
+            &Shape::new(vec![tokens.len(), hidden]),
+            DType::F32,
+        )
+        .unwrap();
+
+    let (out, handle) = dev
+        .embedding_backward(g.as_ref(), &tokens, vocab, hidden)
+        .unwrap();
+    handle.synchronize().unwrap();
+    let got = out.to_cpu_vec_f32().unwrap();
+
+    let mut expected = vec![0.0f32; vocab * hidden];
+    for (t, tok) in tokens.iter().enumerate() {
+        for h in 0..hidden {
+            expected[*tok as usize * hidden + h] += grad_data[t * hidden + h];
+        }
+    }
+
+    assert_eq!(got.len(), expected.len());
+    for (g, e) in got.iter().zip(expected.iter()) {
+        assert!(
+            (g - e).abs() < 1e-5,
+            "embedding_backward mismatch: {} != {}",
+            g,
+            e
+        );
     }
 }

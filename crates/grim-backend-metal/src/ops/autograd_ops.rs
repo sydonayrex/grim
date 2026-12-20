@@ -518,7 +518,7 @@ impl AutogradOps for MetalDevice {
                         "embedding_backward: empty vocab/hidden/tokens".into(),
                     ));
                 }
-                let dw_shape = Shape::new(vec![vocab_size * hidden_dim]);
+                let dw_shape = Shape::new(vec![vocab_size, hidden_dim]);
                 let dw_storage = self.zeros(&dw_shape, DType::F32)?;
                 let dw_s = dw_storage.as_any().downcast_ref::<MetalStorage>().unwrap();
                 let dw_buf = dw_s.buffer.as_ref().unwrap();
@@ -581,10 +581,8 @@ impl AutogradOps for MetalDevice {
                 encoder1.endEncoding();
                 cmd.commit();
                 cmd.waitUntilCompleted();
-                let dw_storage2 =
-                    self.zeros(&Shape::new(vec![vocab_size, hidden_dim]), DType::F32)?;
                 return Ok((
-                    dw_storage2,
+                    dw_storage,
                     Box::new(MetalHandle {
                         command_buffer: cmd,
                     }),
