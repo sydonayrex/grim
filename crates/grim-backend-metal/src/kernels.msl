@@ -5980,3 +5980,29 @@ kernel void grim_silu_mul_quant_q8_0(
         block_out[2u + tid] = uchar(q & 0xFF);
     }
 }
+
+// dX[M,K] = dY[M,N] @ dequant(B[N,K])^T for NVFP4 B (9-byte sub-blocks of 16).
+kernel void grim_fused_dequant_backward_gemm_nvfp4(
+    device const float* dy [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int kk = int(tid.x);
+    if (row >= m || kk >= k) return;
+    int subs = (k + 15) / 16;
+    float acc = 0.0f;
+    for (int col = 0; col < n; ++col) {
+        device const uchar* blk = b_packed + (col * subs + kk / 16) * 9;
+        int in_sub = kk % 16;
+        uchar cb = blk[1 + in_sub / 2];
+        int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+        acc += dy[row * n + col] * metal_mxfp4_to_float(nib, 127)
+             * metal_fp8_e4m3_to_float(blk[0]);
+    }
+    dx[row * k + kk] = acc;
+}

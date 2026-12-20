@@ -1184,3 +1184,62 @@ fn test_metal_silu_mul_quant_q8_0() {
         assert!((g - w).abs() < 1e-3, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_dequant_backward_gemm_nvfp4() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 32usize);
+    let dy_data = [0.5f32, -1.0, 2.0, 0.25];
+    let dy = dev.from_cpu(&dy_data, &Shape::new(vec![m, n]), DType::F32).unwrap();
+    let subs = k / 16;
+    let mut b_bytes = Vec::new();
+    let mut codes = vec![vec![0i32; k]; n];
+    let mut scales = vec![vec![0f32; subs]; n];
+    for col in 0..n {
+        for sub in 0..subs {
+            let sc = 0x38 + (((col + sub) % 4) as u8) * 2;
+            b_bytes.push(sc);
+            for j in 0..8 {
+                let lo = (((col * 13 + sub * 7 + j * 3) % 8) as u8) & 0x7;
+                let hi = (((col * 5 + sub * 11 + j * 9) % 8) as u8) & 0x7;
+                b_bytes.push(lo | (hi << 4));
+                codes[col][sub * 16 + j * 2] = lo as i32;
+                codes[col][sub * 16 + j * 2 + 1] = hi as i32;
+            }
+            // E4M3 decode of the scale byte for the reference.
+            let c = sc;
+            let sign = if c & 0x80 != 0 { -1.0f32 } else { 1.0 };
+            let e = ((c >> 3) & 0x0F) as i32;
+            let mt = (c & 0x07) as f32;
+            scales[col][sub] = if e == 0 { sign * mt * 2.0f32.powi(-9) } else { sign * (1.0 + mt / 8.0) * 2.0f32.powi(e - 7) };
+        }
+    }
+    let b = dev
+        .from_cpu_bytes(
+            &b_bytes,
+            &Shape::new(vec![b_bytes.len()]),
+            DType { arith: ArithType::F32, storage: Storage::FloatPack(FloatPackScheme::NvFp4) },
+        )
+        .unwrap();
+
+    let (dx, h) = dev
+        .quantized_matmul_backward_dx(dy.as_ref(), b.as_ref(), &[], 8, m, n, k, &Shape::new(vec![m, k]), None)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let e2m1 = |c: i32| -> f32 { [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(c & 7) as usize] };
+    let mut want = vec![0.0f32; m * k];
+    for row in 0..m {
+        for kk in 0..k {
+            let mut acc = 0.0f32;
+            for col in 0..n {
+                acc += dy_data[row * n + col] * e2m1(codes[col][kk]) * scales[col][kk / 16];
+            }
+            want[row * k + kk] = acc;
+        }
+    }
+    let got = dx.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "dx[{i}]: got {g} want {w}");
+    }
+}
