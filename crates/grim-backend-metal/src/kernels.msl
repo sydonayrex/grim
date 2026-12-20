@@ -1486,6 +1486,86 @@ kernel void grim_dequant_q4k(
     }
 }
 
+// ── K-quant dequant helpers ──────────────────────────────────────────
+static inline void k4_scale_min(int is, device const uchar* scales,
+                                thread uchar& sc, thread uchar& m) {
+    if (is < 4) {
+        sc = scales[is] & 63;
+        m = scales[is + 4] & 63;
+    } else {
+        sc = (scales[is + 4] & 0xF) | ((scales[is - 4] >> 6) << 4);
+        m = (scales[is + 4] >> 4) | ((scales[is] >> 6) << 4);
+    }
+}
+
+kernel void grim_dequant_q5k(
+    device const uchar* packed [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant int& n_blocks [[buffer(2)]],
+    uint id [[thread_position_in_grid]]
+) {
+    // Q5_K: 256 weights / 176 bytes: d, dmin, scales[12], qh[32], qs[128].
+    if (id < uint(n_blocks * 256)) {
+        int block_idx = id / 256;
+        int in_sb = id % 256;
+        device const uchar* blk = packed + block_idx * 176;
+        float d = metal_fp16_to_float(*(device const ushort*)blk);
+        float dmin = metal_fp16_to_float(*(device const ushort*)(blk + 2));
+        device const uchar* scales = blk + 4;
+        device const uchar* qh = blk + 16;
+        device const uchar* qs = blk + 48;
+
+        int group = in_sb / 64;
+        int within = in_sb % 64;
+        int l = within % 32;
+        int is = group * 2 + (within / 32);
+        uchar sc, m;
+        k4_scale_min(is, scales, sc, m);
+        uchar qh_bit = uchar(1u << (2 * group + (within / 32)));
+        uchar nib = (within < 32) ? (qs[group * 32 + l] & 0xF)
+                                 : (qs[group * 32 + l] >> 4);
+        int q = int(nib) + ((qh[l] & qh_bit) ? 16 : 0);
+        out[id] = d * float(sc) * float(q) - dmin * float(m);
+    }
+}
+
+kernel void grim_dequant_q6k(
+    device const uchar* packed [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant int& n_blocks [[buffer(2)]],
+    uint id [[thread_position_in_grid]]
+) {
+    // Q6_K: 256 weights / 210 bytes: ql[128], qh[64], scales[16] (i8), d (f16 last).
+    if (id < uint(n_blocks * 256)) {
+        int block_idx = id / 256;
+        int n = id % 256;
+        device const uchar* blk = packed + block_idx * 210;
+        device const uchar* ql = blk;
+        device const uchar* qh = blk + 128;
+        device const char* scales = (device const char*)(blk + 192);
+        float d = metal_fp16_to_float(*(device const ushort*)(blk + 208));
+
+        int hb = n / 128;
+        int within = n % 128;
+        int seg = within / 32;
+        int l = within % 32;
+        int ql_idx = hb * 64 + (((seg == 1) || (seg == 3)) ? 32 : 0) + l;
+        uchar qh_v = qh[hb * 32 + l];
+        int q;
+        if (seg == 0) {
+            q = int(ql[ql_idx] & 0xF) | (int(qh_v & 0x03) << 4);
+        } else if (seg == 1) {
+            q = int(ql[ql_idx] & 0xF) | (int(qh_v & 0x0C) << 2);
+        } else if (seg == 2) {
+            q = int(ql[ql_idx] >> 4) | int(qh_v & 0x30);
+        } else {
+            q = int(ql[ql_idx] >> 4) | (int(qh_v & 0xC0) >> 2);
+        }
+        int sc = int(scales[hb * 8 + (l / 16) + seg * 2]);
+        out[id] = d * float(sc) * float(q - 32);
+    }
+}
+
 kernel void grim_dequant_q8_0(
     device const uchar* packed [[buffer(0)]],
     device float* out [[buffer(1)]],

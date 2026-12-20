@@ -239,6 +239,8 @@ struct MetalPipelines {
     dequant_mxfp8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dequant_q4k: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dequant_q8_0: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    dequant_q5k: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    dequant_q6k: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dequant_iq2xxs: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dequant_iq2xs: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dequant_iq2s: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -458,6 +460,8 @@ impl MetalContext {
                 dequant_mxfp8: get_pipeline("grim_dequant_mxfp8")?,
                 dequant_q4k: get_pipeline("grim_dequant_q4k")?,
                 dequant_q8_0: get_pipeline("grim_dequant_q8_0")?,
+                dequant_q5k: get_pipeline("grim_dequant_q5k")?,
+                dequant_q6k: get_pipeline("grim_dequant_q6k")?,
                 dequant_iq2xxs: get_pipeline("grim_dequant_iq2xxs")?,
                 dequant_iq2xs: get_pipeline("grim_dequant_iq2xs")?,
                 dequant_iq2s: get_pipeline("grim_dequant_iq2s")?,
@@ -1155,6 +1159,98 @@ bytes.len(),
             }
         }
         grim_quant::dequant_q4k(bytes, elem_count)
+    }
+
+    /// Dequantize Q5_K packed bytes to F32 on host/GPU.
+    pub fn dequantize_q5k_host(&self, bytes: &[u8], elem_count: usize) -> Result<Vec<f32>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Ok(ctx) = MetalContext::get() {
+                let n_blocks = bytes.len() / 176;
+                let packed_buf = self.new_buffer_with_bytes(bytes, BufferUsage::Shared)?;
+                let out_buf = ctx
+                    .device
+                    .newBufferWithLength_options(
+                        elem_count.max(n_blocks * 256) * 4,
+                        objc2_metal::MTLResourceOptions::StorageModeShared,
+                    )
+                    .ok_or_else(|| Error::Backend("Metal dequant_q5k: alloc out failed".into()))?;
+
+                let cmd_buffer = self.get_or_create_command_buffer()?;
+                let encoder = cmd_buffer
+                    .computeCommandEncoder()
+                    .ok_or_else(|| Error::Backend("Metal dequant: encoder failed".into()))?;
+                encoder.setComputePipelineState(&ctx.pipelines.dequant_q5k);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(&packed_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
+                }
+                let n_b = n_blocks as i32;
+                unsafe {
+                    encoder.setBytes_length_atIndex(mtl_bytes(&n_b), 4, 2);
+                }
+                let grid = mtl_size(n_blocks as u64, 1, 1);
+                let threads = mtl_size(256, 1, 1);
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
+                encoder.endEncoding();
+                cmd_buffer.commit();
+                cmd_buffer.waitUntilCompleted();
+
+                let ptr = out_buf.contents().as_ptr() as *const f32;
+                let mut values = vec![0.0f32; elem_count];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ptr, values.as_mut_ptr(), elem_count);
+                }
+                return Ok(values);
+            }
+        }
+        grim_quant::dequant_q5k(bytes, elem_count)
+    }
+
+    /// Dequantize Q6_K packed bytes to F32 on host/GPU.
+    pub fn dequantize_q6k_host(&self, bytes: &[u8], elem_count: usize) -> Result<Vec<f32>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Ok(ctx) = MetalContext::get() {
+                let n_blocks = bytes.len() / 210;
+                let packed_buf = self.new_buffer_with_bytes(bytes, BufferUsage::Shared)?;
+                let out_buf = ctx
+                    .device
+                    .newBufferWithLength_options(
+                        elem_count.max(n_blocks * 256) * 4,
+                        objc2_metal::MTLResourceOptions::StorageModeShared,
+                    )
+                    .ok_or_else(|| Error::Backend("Metal dequant_q6k: alloc out failed".into()))?;
+
+                let cmd_buffer = self.get_or_create_command_buffer()?;
+                let encoder = cmd_buffer
+                    .computeCommandEncoder()
+                    .ok_or_else(|| Error::Backend("Metal dequant: encoder failed".into()))?;
+                encoder.setComputePipelineState(&ctx.pipelines.dequant_q6k);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(&packed_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
+                }
+                let n_b = n_blocks as i32;
+                unsafe {
+                    encoder.setBytes_length_atIndex(mtl_bytes(&n_b), 4, 2);
+                }
+                let grid = mtl_size(n_blocks as u64, 1, 1);
+                let threads = mtl_size(256, 1, 1);
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
+                encoder.endEncoding();
+                cmd_buffer.commit();
+                cmd_buffer.waitUntilCompleted();
+
+                let ptr = out_buf.contents().as_ptr() as *const f32;
+                let mut values = vec![0.0f32; elem_count];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ptr, values.as_mut_ptr(), elem_count);
+                }
+                return Ok(values);
+            }
+        }
+        grim_quant::dequant_q6k(bytes, elem_count)
     }
 
     /// Helper for IQ host dequant dispatches.

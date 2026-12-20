@@ -6,7 +6,8 @@
 use grim_backend_metal::MetalDevice;
 use grim_quant::{
     dequant_fp8, dequant_iq2s, dequant_iq2xs, dequant_iq2xxs, dequant_iq3s, dequant_iq3xxs,
-    dequant_iq4nl, dequant_iq4xs, dequant_mxfp4, dequant_mxfp8, dequant_q4k,
+    dequant_iq4nl, dequant_iq4xs, dequant_mxfp4, dequant_mxfp8, dequant_q4k, dequant_q5k,
+    dequant_q6k,
 };
 use grim_tensor::error::Error as QuantError;
 
@@ -268,4 +269,26 @@ fn iq_kernels_match_cpu_oracle_exactly() {
     run_iq("iq3s", 110, 256, &|b, n| dequant_iq3s(b, n));
     run_iq("iq4nl", 18, 32, &|b, n| dequant_iq4nl(b, n));
     run_iq("iq4xs", 136, 256, &|b, n| dequant_iq4xs(b, n));
+}
+
+fn build_k_bytes(block_bytes: usize) -> Vec<u8> {
+    (0..block_bytes).map(|i| (i * 7 % 256) as u8).collect()
+}
+
+#[test]
+fn q5k_kernel_matches_cpu_oracle() {
+    let bytes = build_k_bytes(176);
+    let n = 256;
+    let expected = dequant_q5k(&bytes, n).unwrap();
+    let got = dev().dequantize_q5k_host(&bytes, n).unwrap();
+    assert_bit_exact("q5k", &got, &expected);
+}
+
+#[test]
+fn q6k_kernel_matches_cpu_oracle() {
+    let bytes = build_k_bytes(210);
+    let n = 256;
+    let expected = dequant_q6k(&bytes, n).unwrap();
+    let got = dev().dequantize_q6k_host(&bytes, n).unwrap();
+    assert_bit_exact("q6k", &got, &expected);
 }

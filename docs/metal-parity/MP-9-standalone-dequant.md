@@ -1,6 +1,6 @@
 ---
 id: MP-9
-state: open
+state: resolved
 area: standalone-dequant
 ---
 
