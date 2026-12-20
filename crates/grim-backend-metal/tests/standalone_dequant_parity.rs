@@ -223,10 +223,11 @@ fn mxfp8_kernel_matches_cpu_oracle() {
 fn run_iq(
     name: &str,
     block_bytes: usize,
+    block_elems: usize,
     cpu: &dyn Fn(&[u8], usize) -> Result<Vec<f32>, QuantError>,
 ) {
     let n_blocks = 2usize;
-    let n_weights = n_blocks * 256;
+    let n_weights = n_blocks * block_elems;
     let mut bytes = Vec::with_capacity(n_blocks * block_bytes);
     for i in 0..(n_blocks * block_bytes) {
         bytes.push((i * 7 % 256) as u8);
@@ -255,26 +256,16 @@ fn run_iq(
         n_weights,
         "{name}: oracle produced wrong count"
     );
-    let mut max_err = 0.0f32;
-    for (g, e) in got.iter().zip(expected.iter()) {
-        let err = (g - e).abs();
-        if err > max_err {
-            max_err = err;
-        }
-    }
-    eprintln!(
-        "[{name}_parity] kernel ran ok; max|gpu-cpu| = {} (kernels use simplified model)",
-        max_err
-    );
+    assert_bit_exact(name, &got, &expected);
 }
 
 #[test]
-fn iq_kernels_run_and_report_deviation() {
-    run_iq("iq2xxs", 66, &|b, n| dequant_iq2xxs(b, n));
-    run_iq("iq2xs", 74, &|b, n| dequant_iq2xs(b, n));
-    run_iq("iq2s", 82, &|b, n| dequant_iq2s(b, n));
-    run_iq("iq3xxs", 96, &|b, n| dequant_iq3xxs(b, n));
-    run_iq("iq3s", 110, &|b, n| dequant_iq3s(b, n));
-    run_iq("iq4nl", 18, &|b, n| dequant_iq4nl(b, n));
-    run_iq("iq4xs", 136, &|b, n| dequant_iq4xs(b, n));
+fn iq_kernels_match_cpu_oracle_exactly() {
+    run_iq("iq2xxs", 66, 256, &|b, n| dequant_iq2xxs(b, n));
+    run_iq("iq2xs", 74, 256, &|b, n| dequant_iq2xs(b, n));
+    run_iq("iq2s", 82, 256, &|b, n| dequant_iq2s(b, n));
+    run_iq("iq3xxs", 98, 256, &|b, n| dequant_iq3xxs(b, n));
+    run_iq("iq3s", 110, 256, &|b, n| dequant_iq3s(b, n));
+    run_iq("iq4nl", 18, 32, &|b, n| dequant_iq4nl(b, n));
+    run_iq("iq4xs", 136, 256, &|b, n| dequant_iq4xs(b, n));
 }

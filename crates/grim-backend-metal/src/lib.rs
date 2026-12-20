@@ -1130,6 +1130,38 @@ bytes.len(),
                         2,
                     );
                 }
+                // Codebook tables for the exact IQ decode come from
+                // grim-quant's iq_tables (single source of truth): grid at
+                // buffer 3, the 128-entry sign table at buffer 4.
+                use grim_quant::iq_tables;
+                let grid_table: Option<&[u8]> = match kernel_name {
+                    "iq2xxs" => Some(table_bytes(&iq_tables::IQ2XXS_GRID)),
+                    "iq2xs" => Some(table_bytes(&iq_tables::IQ2XS_GRID)),
+                    "iq2s" => Some(table_bytes(&iq_tables::IQ2S_GRID)),
+                    "iq3xxs" => Some(table_bytes(&iq_tables::IQ3XXS_GRID)),
+                    "iq3s" => Some(table_bytes(&iq_tables::IQ3S_GRID)),
+                    _ => None,
+                };
+                let signs_table: Option<&[u8]> = match kernel_name {
+                    "iq2xxs" | "iq2xs" | "iq3xxs" => Some(&iq_tables::KSIGNS_IQ2XS),
+                    _ => None,
+                };
+                let grid_table_buf = match grid_table {
+                    Some(b) => Some(self.new_buffer_with_bytes(b, BufferUsage::Shared)?),
+                    None => None,
+                };
+                let signs_table_buf = match signs_table {
+                    Some(b) => Some(self.new_buffer_with_bytes(b, BufferUsage::Shared)?),
+                    None => None,
+                };
+                unsafe {
+                    if let Some(ref b) = grid_table_buf {
+                        encoder.setBuffer_offset_atIndex(Some(b), 0, 3);
+                    }
+                    if let Some(ref b) = signs_table_buf {
+                        encoder.setBuffer_offset_atIndex(Some(b), 0, 4);
+                    }
+                }
                 // One threadgroup per packed block: each block has
                 // `block_elems` weights and the threadgroup is exactly that
                 // wide (32 for IQ4_NL, 256 for the IQ super-blocks).
@@ -1171,7 +1203,7 @@ bytes.len(),
         self.dequantize_iq_host(bytes, elem_count, 82, 256, "iq2s")
     }
     pub fn dequantize_iq3xxs_host(&self, bytes: &[u8], elem_count: usize) -> Result<Vec<f32>> {
-        self.dequantize_iq_host(bytes, elem_count, 96, 256, "iq3xxs")
+        self.dequantize_iq_host(bytes, elem_count, 98, 256, "iq3xxs")
     }
     pub fn dequantize_iq3s_host(&self, bytes: &[u8], elem_count: usize) -> Result<Vec<f32>> {
         self.dequantize_iq_host(bytes, elem_count, 110, 256, "iq3s")
@@ -3307,6 +3339,14 @@ where
     let out_metal = device.from_cpu(&res_vec, out, a.dtype())?;
 
     Ok((out_metal, handle))
+}
+
+/// Reinterpret a typed static table as raw bytes for an MTLBuffer upload.
+#[cfg(target_vendor = "apple")]
+fn table_bytes<T>(v: &[T]) -> &[u8] {
+    // SAFETY: every bit pattern is valid for u8, and the slice covers exactly
+    // size_of_val(v) bytes of live data.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
 fn dtype_byte_size(dtype: &DType) -> Result<usize> {
