@@ -598,3 +598,59 @@ fn test_metal_fused_dequant_gemm_iq4xs() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_dequant_backward_gemm_mxfp8() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 3usize, 32usize);
+    let dy_data = [0.5f32, -1.0, 2.0, 0.25, 1.5, -0.5];
+    let dy = dev.from_cpu(&dy_data, &Shape::new(vec![m, n]), DType::F32).unwrap();
+
+    let mut b_bytes = Vec::new();
+    let mut codes = vec![vec![0u8; k]; n];
+    let mut exps = vec![0u8; n];
+    for col in 0..n {
+        let exp = 124u8 + (col as u8 % 4);
+        exps[col] = exp;
+        b_bytes.push(exp);
+        for ig in 0..32 {
+            let code = ((col * 17 + ig * 5 + 3) % 0x70) as u8;
+            codes[col][ig] = code;
+            b_bytes.push(code);
+        }
+    }
+    let b = dev
+        .from_cpu_bytes(
+            &b_bytes,
+            &Shape::new(vec![b_bytes.len()]),
+            DType { arith: ArithType::F32, storage: Storage::FloatPack(FloatPackScheme::MxFp8) },
+        )
+        .unwrap();
+
+    let (dx, h) = dev
+        .quantized_matmul_backward_dx(dy.as_ref(), b.as_ref(), &[], 8, m, n, k, &Shape::new(vec![m, k]), None)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let e4m3 = |c: u8| -> f32 {
+        let sign = if c & 0x80 != 0 { -1.0f32 } else { 1.0 };
+        let exp = ((c >> 3) & 0x0F) as i32;
+        let mant = (c & 0x07) as f32;
+        if exp == 0 { sign * mant * 2.0f32.powi(-9) } else { sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7) }
+    };
+    let mut want = vec![0.0f32; m * k];
+    for row in 0..m {
+        for kk in 0..k {
+            let mut acc = 0.0f32;
+            for col in 0..n {
+                let blk_scale = 2.0f32.powi(exps[col] as i32 - 127);
+                acc += dy_data[row * n + col] * e4m3(codes[col][kk % 32]) * blk_scale;
+            }
+            want[row * k + kk] = acc;
+        }
+    }
+    let got = dx.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "dx[{i}]: got {g} want {w}");
+    }
+}
