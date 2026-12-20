@@ -2194,3 +2194,55 @@ fn test_metal_kda_gated_delta_rule_scan() {
         assert!((g - w).abs() < 1e-5, "state[{i}]: scan {g} vs batched {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_dequant_gemm_nutfp4() {
+    use grim_tensor::QuantOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 32usize);
+    let subs = k.div_ceil(16);
+    let e2m1 = |c: i32| -> f32 { [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(c & 7) as usize] };
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+
+    let mut b_bytes = Vec::new();
+    let mut codes = vec![vec![0i32; k]; n];
+    let mut scales = vec![vec![0f32; subs]; n];
+    for col in 0..n {
+        for sub in 0..subs {
+            let sc = ((33 + ((col + sub) % 3)) as u8) << 2;
+            b_bytes.push(sc);
+            scales[col][sub] = 2.0f32.powi(((sc >> 2) as i32) - 31);
+            for j in 0..8 {
+                let lo = (((col * 13 + sub * 7 + j * 3) % 7) + 1) as u8;
+                let hi = (((col * 5 + sub * 11 + j * 9) % 7) + 1) as u8;
+                b_bytes.push(lo | (hi << 4));
+                codes[col][sub * 16 + j * 2] = lo as i32;
+                codes[col][sub * 16 + j * 2 + 1] = hi as i32;
+            }
+        }
+    }
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev
+        .from_cpu_bytes(&b_bytes, &Shape::new(vec![b_bytes.len()]),
+            DType { arith: ArithType::F32, storage: Storage::FloatPack(FloatPackScheme::NutFp4) })
+        .unwrap();
+    let (out, h) = dev
+        .quantized_matmul(a.as_ref(), b.as_ref(), &[], QuantFormat::Q8_0, &Shape::new(vec![m, n]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                acc += a_data[i * k + ki] * e2m1(codes[col][ki]) * scales[col][ki / 16];
+            }
+            want[i * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
+    }
+}

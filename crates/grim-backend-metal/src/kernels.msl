@@ -5263,3 +5263,36 @@ kernel void grim_kda_gated_delta_rule_batched(
         out[out_offset + int(h) * hd + j] = s_acc[j] * inv_rms * norm_weight[j] * g;
     }
 }
+kernel void grim_fused_dequant_gemm_nutfp4(
+    device const float* a [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int subs = (k + 15) / 16;
+    device const uchar* b_row = b_packed + col * subs * 9;
+    float acc = 0.0f;
+    for (int ki = 0; ki < k; ++ki) {
+        device const uchar* blk = b_row + (ki / 16) * 9;
+        int in_sub = ki % 16;
+        uchar cb = blk[1 + in_sub / 2];
+        int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+        int sel = int(blk[0]) & 3;
+        float blk_scale = exp2(float(int(blk[0]) >> 2) - 31.0f);
+        float w_val;
+        if ((nib & 7) == 0) {
+            float mag = (sel & 1) ? 2.5f : 5.0f;
+            w_val = ((sel & 2) ? -mag : mag) * blk_scale;
+        } else {
+            w_val = metal_mxfp4_to_float(nib, 127) * blk_scale;
+        }
+        acc += a[row * k + ki] * w_val;
+    }
+    out[row * n + col] = acc;
+}

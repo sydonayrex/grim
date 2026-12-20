@@ -9,3 +9,4 @@ Specialized quantized GEMM families (MP-3): GPTQ, AWQ, NVFP4, Nutcracker, W8A8, 
 Evidence: kernel-name mapping in [README.md](README.md).
 - First quant GEMM family: `grim_fused_dequant_gemm_mxfp8` (A f32 x MXFP8 B), wired into `quantized_matmul` for MxFp8 storage, with a CPU-reference parity test.
 - Second quant GEMM family: `grim_fused_dequant_gemm_nvfp4` (A f32 x NVFP4 B), wired into `quantized_matmul` for NvFp4 storage, with a CPU-reference parity test.
+- Third quant GEMM family: `grim_fused_dequant_gemm_nutfp4` (Nutcracker decode over the NVFP4 byte layout), wired into `quantized_matmul` for NutFp4 storage, with a CPU-reference parity test.
