@@ -285,6 +285,7 @@ struct MetalPipelines {
     transpose_2d: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Strided row copy used by the MLA norm/split path.
     copy_strided: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    gather_rows: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// MLA absorbed decode (online-softmax latent attention).
     mla_absorbed_decode: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_simdgroup_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -515,6 +516,7 @@ impl MetalContext {
                 spec_tree_verify: get_pipeline("grim_speculative_tree_verify")?,
                 transpose_2d: get_pipeline("grim_transpose_2d")?,
                 copy_strided: get_pipeline("grim_copy_strided")?,
+                gather_rows: get_pipeline("grim_gather_rows")?,
                 mla_absorbed_decode: get_pipeline("grim_mla_absorbed_decode")?,
                 matmul_simdgroup_f32: get_pipeline("grim_matmul_simdgroup_f32")?,
                 matmul_simdgroup_f32_16: get_pipeline("grim_matmul_simdgroup_f32_16")?,

@@ -4082,3 +4082,22 @@ kernel void grim_scale_bias_epilogue(
         out[id] = v;
     }
 }
+
+// Gather `total_bytes` of rows from `src` into `dst + dst_byte_off`, one row
+// per index. `row_bytes` is the byte width of a row.
+kernel void grim_gather_rows(
+    device const uchar* src [[buffer(0)]],
+    device const uint* indices [[buffer(1)]],
+    device uchar* dst [[buffer(2)]],
+    constant int& row_bytes [[buffer(3)]],
+    constant int& dst_byte_off [[buffer(4)]],
+    constant int& total_bytes [[buffer(5)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < uint(total_bytes) && row_bytes > 0) {
+        uint rb = uint(row_bytes);
+        uint row = i / rb;
+        uint off = i % rb;
+        dst[uint(dst_byte_off) + i] = src[uint(indices[row]) * rb + off];
+    }
+}

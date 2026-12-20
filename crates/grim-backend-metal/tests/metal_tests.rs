@@ -671,3 +671,27 @@ fn test_metal_scale_bias_epilogue() {
     handle.synchronize().unwrap();
     assert_eq!(out2.to_cpu_vec_f32().unwrap(), vec![11.0, 21.0]);
 }
+
+#[test]
+fn test_metal_gather_rows_into() {
+    let dev = MetalDevice::new(0).unwrap();
+    let src = dev
+        .from_cpu(
+            &[10.0, 11.0, 20.0, 21.0, 30.0, 31.0, 40.0, 41.0],
+            &Shape::new(vec![4, 2]),
+            DType::F32,
+        )
+        .unwrap();
+    let dst = dev.zeros(&Shape::new(vec![3, 2]), DType::F32).unwrap();
+    dev.gather_rows_into(dst.as_ref(), 1, src.as_ref(), &[3, 0], 2)
+        .unwrap();
+    assert_eq!(
+        dst.to_cpu_vec_f32().unwrap(),
+        vec![0.0, 0.0, 40.0, 41.0, 10.0, 11.0]
+    );
+
+    // Out-of-range source rows are an error, never a clamp.
+    assert!(dev
+        .gather_rows_into(dst.as_ref(), 0, src.as_ref(), &[9], 2)
+        .is_err());
+}
