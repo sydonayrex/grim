@@ -162,6 +162,66 @@ impl RecurrentOps for MetalDevice {
         Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
     }
 
+    fn short_conv1d_causal_step(
+        &self,
+        x: &dyn BackendStorage,
+        weight: &dyn BackendStorage,
+        bias: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let wb = weight.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let sb = state.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let bb = bias.and_then(|b| b.as_any().downcast_ref::<MetalStorage>()).and_then(|s| s.buffer.as_ref());
+                if let (Some(xb), Some(wb), Some(sb)) = (xb, wb, sb) {
+                    let dims = x.shape().dims();
+                    if dims.len() == 2 {
+                        let (batch, channels) = (dims[0], dims[1]);
+                        let kernel_size = weight.shape().elem_count() / channels.max(1);
+                        let out_storage = self.zeros(out_shape, DType::F32)?;
+                        let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                        let cmd = self.get_or_create_command_buffer()?;
+                        let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                            Error::from(MetalError::Ffi("short_conv1d: encoder failed".into()))
+                        })?;
+                        enc.setComputePipelineState(&inner.pipelines.short_conv1d);
+                        unsafe {
+                            enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                            enc.setBuffer_offset_atIndex(Some(wb), 0, 1);
+                            // An absent bias aliases x; has_bias is 0.
+                            enc.setBuffer_offset_atIndex(Some(bb.unwrap_or(xb)), 0, 2);
+                            enc.setBuffer_offset_atIndex(Some(sb), 0, 3);
+                            enc.setBuffer_offset_atIndex(Some(ob), 0, 4);
+                        }
+                        let total = (batch * channels) as i32;
+                        let ch = channels as i32;
+                        let ks = kernel_size as i32;
+                        let hb = i32::from(bias.is_some());
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(&ch), 4, 5);
+                            enc.setBytes_length_atIndex(mtl_bytes(&ks), 4, 6);
+                            enc.setBytes_length_atIndex(mtl_bytes(&hb), 4, 7);
+                            enc.setBytes_length_atIndex(mtl_bytes(&total), 4, 8);
+                        }
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size(((total as u64) + 255) / 256, 1, 1),
+                            mtl_size(256, 1, 1),
+                        );
+                        enc.endEncoding();
+                        return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                    }
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "short_conv1d_causal_step not implemented for this backend".into(),
+        ))
+    }
+
     fn delta_rule_decode(
         &self,
         q: &dyn BackendStorage,

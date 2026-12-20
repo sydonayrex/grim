@@ -1906,3 +1906,49 @@ fn test_metal_fused_dequant_gemm_mxfp8() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_short_conv1d_causal_step() {
+    use grim_tensor::RecurrentOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (batch, channels, ks) = (2usize, 2usize, 3usize);
+    let x_data = [1.0f32, 2.0, 3.0, 4.0];
+    let w_data = [0.5f32, 1.0, 2.0, -1.0, 0.25, 1.5];
+    let bias_data = [0.1f32, -0.2];
+    let state_data = [0.2f32, 0.4, -0.3, 0.6, 0.1, -0.5, 0.7, 0.9];
+
+    let x = dev.from_cpu(&x_data, &Shape::new(vec![batch, channels]), DType::F32).unwrap();
+    let w = dev.from_cpu(&w_data, &Shape::new(vec![channels, ks]), DType::F32).unwrap();
+    let bias = dev.from_cpu(&bias_data, &Shape::new(vec![channels]), DType::F32).unwrap();
+    let state = dev.from_cpu(&state_data, &Shape::new(vec![batch, channels, ks - 1]), DType::F32).unwrap();
+
+    let (out, h) = dev
+        .short_conv1d_causal_step(x.as_ref(), w.as_ref(), Some(bias.as_ref()), state.as_ref(), &Shape::new(vec![batch, channels]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; batch * channels];
+    let mut want_state = state_data;
+    for b in 0..batch {
+        for c in 0..channels {
+            let idx = b * channels + c;
+            let so = (b * channels + c) * (ks - 1);
+            want[idx] = x_data[idx] * w_data[c * ks + ks - 1] + bias_data[c];
+            for k in 0..ks - 1 {
+                want[idx] += want_state[so + k] * w_data[c * ks + k];
+            }
+            for k in 0..ks - 2 {
+                want_state[so + k] = want_state[so + k + 1];
+            }
+            want_state[so + ks - 2] = x_data[idx];
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
+    }
+    let got_state = state.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got_state.iter().zip(want_state.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-6, "state[{i}]: got {g} want {w}");
+    }
+}

@@ -18,3 +18,4 @@ gate, token shift). They are not interchangeable: wiring the kernels into those
 ops would silently change results. MP-6 needs a decision on which formulation is
 canonical before the RWKV path can be completed. The KDA step/scan/batched and
 short-conv1d methods have no Metal implementation yet.
+- `short_conv1d_causal_step` implemented (causal depthwise conv with in-place state shift) with a parity test. KDA step/scan/batched remain.

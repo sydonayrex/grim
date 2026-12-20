@@ -5093,3 +5093,37 @@ kernel void grim_fused_dequant_gemm_mxfp8(
     }
     out[row * n + col] = acc;
 }
+
+// Causal depthwise short conv, one step: out[b,c] = bias[c] +
+// x[b,c]*w[c,ks-1] + sum_k state[b,c,k]*w[c,k], then shift the state and
+// append the new input.
+kernel void grim_short_conv1d_causal_step(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* conv_state [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant int& channels [[buffer(5)]],
+    constant int& kernel_size [[buffer(6)]],
+    constant int& has_bias [[buffer(7)]],
+    constant int& total [[buffer(8)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= uint(total)) return;
+    int b = int(idx) / channels;
+    int c = int(idx) % channels;
+    float val = x[idx];
+    int state_offset = (b * channels + c) * (kernel_size - 1);
+    float sum = val * weight[c * kernel_size + kernel_size - 1];
+    for (int k = 0; k < kernel_size - 1; ++k) {
+        sum += conv_state[state_offset + k] * weight[c * kernel_size + k];
+    }
+    if (has_bias != 0) sum += bias[c];
+    out[idx] = sum;
+    for (int k = 0; k < kernel_size - 2; ++k) {
+        conv_state[state_offset + k] = conv_state[state_offset + k + 1];
+    }
+    if (kernel_size > 1) {
+        conv_state[state_offset + kernel_size - 2] = val;
+    }
+}
