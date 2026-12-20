@@ -1599,6 +1599,36 @@ struct Inkling2GpuKvArena {
     v_buf: Box<dyn grim_tensor::BackendStorage>,
 }
 
+/// Process-wide counters for peer-to-peer (cross-device) copies and the
+/// stream synchronizations that order them. Snapshot with [`p2p_counters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct P2pCounters {
+    /// Successful P2P copies issued.
+    pub calls: u64,
+    /// Bytes moved by those copies.
+    pub bytes: u64,
+    /// Stream synchronizations issued to order a peer block.
+    pub syncs: u64,
+}
+
+static P2P_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static P2P_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static P2P_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot the process-wide P2P copy/sync counters (monotonic; never reset).
+pub fn p2p_counters() -> P2pCounters {
+    P2pCounters {
+        calls: P2P_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        bytes: P2P_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+        syncs: P2P_SYNCS.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Count one stream synchronization that orders a peer block.
+fn note_p2p_sync() {
+    P2P_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Copy an F32 `BackendStorage` directly between two ROCm devices via P2P DMA
 /// (`copy_via_direct_if_possible`), falling back to host staging only if device pointers
 /// are unavailable.
@@ -1612,8 +1642,6 @@ fn p2p_copy_f32_storage(
     let elems: usize = shape.dims().iter().product();
     let r = p2p_copy_f32_storage_impl(src_ord, dst_rocm, dst_ord, src_st, shape);
     if r.is_ok() {
-        static P2P_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static P2P_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let calls = P2P_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let bytes = P2P_BYTES
             .fetch_add((elems * 4) as u64, std::sync::atomic::Ordering::Relaxed)
@@ -5550,6 +5578,7 @@ impl Inkling2Loop {
                     }
                     if let Some((ord1, ref cb1)) = bank.nvfp4_gpu1 {
                         if !rocm0.is_capturing() {
+                            note_p2p_sync();
                             rocm0.synchronize();
                         }
                         let rocm1 = grim_backend_rocm::RocmDevice::shared(ord1);
@@ -5559,7 +5588,8 @@ impl Inkling2Loop {
                         let o1 = rocm1.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
                         run_grouped_nvfp4_one_tok(&rocm1, cb1, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref())?;
                         if !rocm1.is_capturing() {
-                        rocm1.synchronize();
+                            note_p2p_sync();
+                            rocm1.synchronize();
                         }
                         let o1_g0 = p2p_copy_f32_storage(ord1, rocm0, base_ord, o1.as_ref(), &Shape::new(vec![1, hidden]))?;
                         rocm0.inkling2_add_inplace(out_tok.as_ref(), o1_g0.as_ref(), hidden)?;
@@ -5664,6 +5694,7 @@ impl Inkling2Loop {
                     }
                     if let Some((ord1, ref cb1)) = bank.iq4nl_gpu1 {
                         if !rocm0.is_capturing() {
+                            note_p2p_sync();
                             rocm0.synchronize();
                         }
                         let rocm1 = grim_backend_rocm::RocmDevice::shared(ord1);
@@ -5673,6 +5704,7 @@ impl Inkling2Loop {
                         let o1 = rocm1.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
                         run_grouped_one_tok(&rocm1, cb1, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref(), None)?;
                         if !rocm1.is_capturing() {
+                            note_p2p_sync();
                             rocm1.synchronize();
                         }
                         let o1_g0 = p2p_copy_f32_storage(ord1, rocm0, base_ord, o1.as_ref(), &Shape::new(vec![1, hidden]))?;
@@ -5757,6 +5789,7 @@ impl Inkling2Loop {
 
         // P2P-copy x_dev from GPU 0 -> GPU 1 ONLY if GPU 1 has active experts (zero host bounce)
         let x1_dev_opt = if let Some(Device::Rocm(ord1)) = gpu1_dev_opt {
+            note_p2p_sync();
             rocm0.synchronize();
             let rocm1 = grim_backend_rocm::RocmDevice::shared(ord1 as usize);
             Some(p2p_copy_f32_storage(base_ord, &rocm1, ord1 as usize, x_dev, &Shape::new(vec![seq, hidden]))?)
@@ -5830,6 +5863,7 @@ impl Inkling2Loop {
                         eprintln!("[moe-gpu1-err] l{layer_idx}: {e}");
                         return None;
                     }
+                    note_p2p_sync();
                     rocm1.synchronize();
                     p2p_copy_f32_storage(ord1 as usize, rocm0, base_ord, o1_dev.as_ref(), &Shape::new(vec![seq, hidden])).ok()
                 }))
@@ -10039,6 +10073,18 @@ mod tests {
         assert_eq!(super::swa_ctx_t0(true, 1025, 50_000), 50_000 - 1025);
         // window=0 must not invert into "score nothing".
         assert_eq!(super::swa_ctx_t0(true, 0, 7), 0);
+    }
+
+    #[test]
+    fn p2p_counters_expose_calls_bytes_syncs() {
+        // Monotonic snapshot with the exact public field set the CLI consumes.
+        let a = p2p_counters();
+        let b = p2p_counters();
+        assert!(b.calls >= a.calls);
+        assert!(b.bytes >= a.bytes);
+        assert!(b.syncs >= a.syncs);
+        let manual = P2pCounters { calls: 1, bytes: 2, syncs: 3 };
+        assert_eq!((manual.calls, manual.bytes, manual.syncs), (1, 2, 3));
     }
 
     #[test]
