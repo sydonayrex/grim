@@ -5737,3 +5737,31 @@ kernel void grim_fused_dequant_backward_gemm_awq(
     }
     dx[row * k + kk] = acc;
 }
+
+// dX[M,K] = dY[M,N] @ dequant(B[N,K])^T for Marlin W4A16 B:
+// u32 code words [k/8, n] followed by f32 group scales [k/group, n].
+kernel void grim_fused_dequant_backward_gemm_marlin(
+    device const float* dy [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    constant int& group_size [[buffer(6)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int kk = int(tid.x);
+    if (row >= m || kk >= k) return;
+    device const uint* words = (device const uint*)B;
+    device const float* scales = (device const float*)(B + (k / 8) * n * 4);
+    int gs = max(group_size, 1);
+    float acc = 0.0f;
+    for (int col = 0; col < n; ++col) {
+        uint word = words[(kk / 8) * n + col];
+        int nib = int((word >> ((kk % 8) * 4)) & 0xF) - 8;
+        float s = scales[(kk / gs) * n + col];
+        acc += dy[row * n + col] * float(nib) * s;
+    }
+    dx[row * k + kk] = acc;
+}

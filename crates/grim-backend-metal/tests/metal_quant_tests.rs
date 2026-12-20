@@ -1051,3 +1051,45 @@ fn test_metal_fused_dequant_backward_gemm_awq() {
         assert!((g - w).abs() < 1e-4, "dx[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_dequant_backward_gemm_marlin() {
+    use grim_tensor::dtype::W4A16Config;
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k, group_size) = (2usize, 2usize, 8usize, 4usize);
+    let dy_data = [0.5f32, -1.0, 2.0, 0.25];
+    let dy = dev.from_cpu(&dy_data, &Shape::new(vec![m, n]), DType::F32).unwrap();
+    let qw: [u32; 2] = [0x7654_3210, 0xFEDC_BA98];
+    let sc: [f32; 4] = [0.5, 2.0, 1.0, 0.25];
+    let mut blob = Vec::new();
+    for w in qw { blob.extend_from_slice(&w.to_le_bytes()); }
+    for v in sc { blob.extend_from_slice(&v.to_le_bytes()); }
+    let b = dev
+        .from_cpu_bytes(
+            &blob,
+            &Shape::new(vec![blob.len()]),
+            DType { arith: ArithType::F32, storage: Storage::W4A16(W4A16Config { group_size }) },
+        )
+        .unwrap();
+
+    let (dx, h) = dev
+        .quantized_matmul_backward_dx(dy.as_ref(), b.as_ref(), &[], 8, m, n, k, &Shape::new(vec![m, k]), None)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; m * k];
+    for row in 0..m {
+        for kk in 0..k {
+            let mut acc = 0.0f32;
+            for col in 0..n {
+                let nib = ((qw[col] >> ((kk % 8) * 4)) & 0xF) as i32 - 8;
+                acc += dy_data[row * n + col] * (nib as f32) * sc[(kk / group_size) * n + col];
+            }
+            want[row * k + kk] = acc;
+        }
+    }
+    let got = dx.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "dx[{i}]: got {g} want {w}");
+    }
+}
