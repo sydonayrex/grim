@@ -6906,3 +6906,57 @@ kernel void grim_fused_quant_gemm_q5_k(
     }
     out[row * n + col] = acc;
 }
+
+// C[M,N] = A[M,K] @ dequant_iq4xs(B[N,K])^T. Per 256 super-block: d from the
+// largest 32-value amax, a 6-bit per-32 multiplier biased by 32, and codes
+// rounded to the shared IQ4_NL codebook.
+kernel void grim_fused_quant_gemm_iq4xs(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int sblocks = k / 256;
+    float acc = 0.0f;
+    for (int sb = 0; sb < sblocks; ++sb) {
+        int base = col * k + sb * 256;
+        float amax32[8];
+        float max_a = 0.0f;
+        for (int si = 0; si < 8; ++si) {
+            float am = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                am = max(am, abs(b[base + si * 32 + j]));
+            }
+            amax32[si] = am;
+            max_a = max(max_a, am);
+        }
+        float d = max_a / (31.0f * 127.0f);
+        for (int si = 0; si < 8; ++si) {
+            int ls = (d > 0.0f)
+                ? clamp(int(round(amax32[si] / (d * 127.0f))) + 32, 33, 63)
+                : 33;
+            float dl = d * float(ls - 32);
+            for (int j = 0; j < 32; ++j) {
+                float v = b[base + si * 32 + j];
+                float sv = (dl > 0.0f) ? (v / dl) : 0.0f;
+                int best = 0;
+                float best_err = 1e30f;
+                for (int c = 0; c < 16; ++c) {
+                    float err = abs(sv - IQ4NL_KVALUES[c]);
+                    if (err < best_err) {
+                        best_err = err;
+                        best = c;
+                    }
+                }
+                acc += a[row * k + sb * 256 + si * 32 + j] * dl * IQ4NL_KVALUES[best];
+            }
+        }
+    }
+    out[row * n + col] = acc;
+}
