@@ -333,7 +333,7 @@ fn set_arena(arm: &str) {
 /// from the returned element count and must be unambiguous: `full` demands
 /// per-position logits (sets `GRIM_FULL_PREFILL_LOGITS=1`) and asserts they
 /// arrived; otherwise a single last row is expected and returned as one row.
-fn arm_rows(model_path: &str, prompt: &str, stride: usize, full: bool) -> Vec<Vec<f32>> {
+fn arm_rows(model_path: &str, prompt: &str, stride: usize, full: bool, tag: &str) -> Vec<Vec<f32>> {
     let dev = Device::Rocm(0);
     let provider = grim_format::GgufProvider::open(model_path).expect("gguf open");
     let tokenizer = provider.tokenizer().expect("tokenizer");
@@ -373,18 +373,36 @@ fn arm_rows(model_path: &str, prompt: &str, stride: usize, full: bool) -> Vec<Ve
         (all.len(), 1)
     };
     eprintln!("[arm-rows] prompt_tokens={n} returned_rows={nrows} vocab={vocab}");
-    if full {
+    let rows = if full {
         assert_eq!(nrows, n, "per-position logits requested but the model returned {nrows} row(s)");
         let positions: Vec<usize> =
             (0..n).step_by(stride).chain(std::iter::once(n - 1)).collect();
-        positions
+        let rows: Vec<Vec<f32>> = positions
             .iter()
             .map(|&r| all[r * vocab..(r + 1) * vocab].to_vec())
-            .collect()
+            .collect();
+        rows
     } else {
         assert_eq!(nrows, 1, "expected a single last row, got {nrows}");
         vec![all[all.len() - vocab..].to_vec()]
+    };
+    // Optional raw dump for cross-binary comparison: same arm, different kernel
+    // build -> the difference is the fold's numerical footprint alone.
+    if let Ok(dir) = std::env::var("GRIM_KL_DUMP_DIR") {
+        let arm = std::env::var("GRIM_KV_ARENA").unwrap_or_else(|_| "unset".into());
+        let path = format!("{dir}/{tag}.{arm}.f32");
+        let mut bytes = Vec::with_capacity(rows.iter().map(|r| r.len() * 4).sum::<usize>() + 64);
+        let header = format!("rows={} vocab={}\n", rows.len(), rows[0].len());
+        bytes.extend_from_slice(header.as_bytes());
+        for r in &rows {
+            for &x in r {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        std::fs::write(&path, bytes).expect("dump rows");
+        eprintln!("[arm-rows] dumped {}", path);
     }
+    rows
 }
 
 fn log_softmax_f64(row: &[f32]) -> Vec<f64> {
@@ -492,17 +510,17 @@ fn kv_fold_distribution_gate() {
 
     // Full ctx: the folded arm against the Q8_1 reference.
     set_arena("q8_1");
-    let q81 = arm_rows(&model_path, &long_prompt, SAMPLE_STRIDE, true);
+    let q81 = arm_rows(&model_path, &long_prompt, SAMPLE_STRIDE, true, "long");
     set_arena("k8v4");
-    let k8v4_long = arm_rows(&model_path, &long_prompt, SAMPLE_STRIDE, true);
+    let k8v4_long = arm_rows(&model_path, &long_prompt, SAMPLE_STRIDE, true, "long");
     let (kl_mean, kl_max, top1, maxabs, flips) =
         compare_arm("k8v4 vs q8_1 @ full ctx", &k8v4_long, &q81);
 
     // Shorter ctx: the folded arm against the f32 oracle.
     set_arena("f32");
-    let f32_ref = arm_rows(&model_path, &short_prompt, SAMPLE_STRIDE, true);
+    let f32_ref = arm_rows(&model_path, &short_prompt, SAMPLE_STRIDE, true, "short");
     set_arena("k8v4");
-    let k8v4_short = arm_rows(&model_path, &short_prompt, SAMPLE_STRIDE, true);
+    let k8v4_short = arm_rows(&model_path, &short_prompt, SAMPLE_STRIDE, true, "short");
     let (kl_mean_s, kl_max_s, top1_s, maxabs_s, flips_s) =
         compare_arm("k8v4 vs f32 @ short ctx", &k8v4_short, &f32_ref);
 
