@@ -1,7 +1,7 @@
 //! The `impl AttentionOps for RocmDevice` trait-required block, kept whole.
 
 use grim_tensor::backend::ComputeHandle;
-use grim_tensor::dtype::ArithType;
+use grim_tensor::dtype::{ArithType, DType, Storage};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{AttentionOps, BackendStorage, Shape};
 
@@ -2509,9 +2509,11 @@ impl RocmDevice {
         }
 
         let q81_gqa_splitk_ok = seq_len >= 1
-            // grid.z tiles the query rows in 12-row CTAs (MAX_Q_PER_WAVE * 4
-            // waves) and the split-K scratch is pre-sized for 8 rows, so every
-            // verify width up to 8 is covered; the graph path already allows 8.
+            // grid.z tiles the query rows in 24-row CTAs (MAX_Q_PER_WAVE=3 slots
+            // x 8 waves, blockDim 256 on wave32) and the split-K scratch is
+            // pooled per (device, stream) and grown to seq_len * num_heads, so
+            // every verify width up to 8 is covered; the graph path already
+            // allows 8.
             && seq_len <= 8
             && kv_seq_len >= 64
             && head_dim == 256
@@ -4160,6 +4162,18 @@ fn moe_dup_trace_enabled() -> bool {
 static MOE_DUP_TOTALS: std::sync::Mutex<(u64, u64, u64, u64, u64, u64, u64)> =
     std::sync::Mutex::new((0, 0, 0, 0, 0, 0, 0));
 
+/// The dup trace decodes raw 4-byte bit patterns: expert ids as u32 and the
+/// bank expert map as i32 (uploaded as F32 bits in the model path, U32 in the
+/// kernel tests). Any other dtype would be silently reinterpreted, so refuse
+/// it instead of reporting a bogus duplication factor.
+fn moe_dup_trace_dtypes_ok(ids: DType, map: DType) -> bool {
+    let native = |d: &DType| d.storage == Storage::Native;
+    native(&ids)
+        && ids.arith == ArithType::U32
+        && native(&map)
+        && matches!(map.arith, ArithType::F32 | ArithType::U32)
+}
+
 fn trace_moe_dup(
     ordinal: usize,
     ids: &dyn BackendStorage,
@@ -4169,6 +4183,18 @@ fn trace_moe_dup(
     k: usize,
     input_per_expert: bool,
 ) {
+    if !moe_dup_trace_dtypes_ok(ids.dtype(), map.dtype()) {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if WARNED.set(()).is_ok() {
+            eprintln!(
+                "[moe-dup] skipped: expert_ids must be native U32 and expert_map native F32|U32, \
+                 got {:?} and {:?}",
+                ids.dtype(),
+                map.dtype()
+            );
+        }
+        return;
+    }
     let (Ok(ids_s), Ok(map_s)) = (as_rocm(ids), as_rocm(map)) else {
         return;
     };
@@ -4221,4 +4247,28 @@ fn trace_moe_dup(
         input_per_expert as u8,
         t.0, t.5, t.6, t.1, t.2, t.3, t.4
     );
+}
+
+#[cfg(test)]
+mod dup_trace_dtype_tests {
+    use super::moe_dup_trace_dtypes_ok;
+    use grim_tensor::dtype::{ArithType, DType, Storage};
+
+    #[test]
+    fn dup_trace_accepts_only_four_byte_native_bit_patterns() {
+        let ids = DType { arith: ArithType::U32, storage: Storage::Native };
+        // The model path uploads the map as F32 bits; the kernel tests as U32.
+        assert!(moe_dup_trace_dtypes_ok(ids.clone(), DType::F32));
+        assert!(moe_dup_trace_dtypes_ok(ids.clone(), DType::U32));
+        // Expert ids are decoded as u32 only.
+        assert!(!moe_dup_trace_dtypes_ok(DType::F32, DType::F32));
+        assert!(!moe_dup_trace_dtypes_ok(DType::U8, DType::F32));
+        // The map must be a 4-byte bit pattern.
+        assert!(!moe_dup_trace_dtypes_ok(ids.clone(), DType::U8));
+        assert!(!moe_dup_trace_dtypes_ok(ids.clone(), DType::F16));
+        // Non-native storage is not a plain bit pattern even at U32/F32.
+        let packed = DType { arith: ArithType::U32, storage: Storage::WNA16 };
+        assert!(!moe_dup_trace_dtypes_ok(packed.clone(), DType::F32));
+        assert!(!moe_dup_trace_dtypes_ok(ids, packed));
+    }
 }
