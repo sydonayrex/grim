@@ -22,6 +22,10 @@ grim-backend-cpu = { workspace = true }
 
 [features]
 default = []
+# Build without a GLSL compiler: build.rs embeds empty SPIR-V stubs instead of
+# failing when glslangValidator is missing. The resulting binary cannot run
+# Vulkan kernels; use it only for headless/CI checks that never launch them.
+headless = []
 
 
 [lints]

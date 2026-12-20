@@ -57,7 +57,7 @@ pub mod scythe2;
 pub mod scythe_ab;
 pub mod speculative_loop;
 /// Task 10.6: GPU rejection-sampling verifier wired into speculative decode.
-pub use engine::speculative::RocmSpeculativeVerifier;
+pub use engine::speculative::{point_mass_q_rows, RocmSpeculativeVerifier};
 pub mod streaming_forward;
 pub mod tp_layers;
 /// P2: packed-step training driver (varlen grouping + one optimizer step per group).

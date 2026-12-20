@@ -178,6 +178,24 @@ pub fn detach_bolt_on(grim_path: &Path, tensor_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a v2 container on a rebuild path that cannot re-emit its sidecar
+/// directory: the rebuild would silently drop sidecars.
+fn refuse_v2_container(path: &Path, what: &str) -> Result<()> {
+    let mut f = std::fs::File::open(path).map_err(Error::Io)?;
+    let mut magic = [0u8; 5];
+    if f.read_exact(&mut magic).is_ok()
+        && magic[..4] == crate::format::GRIM_MAGIC_PREFIX
+        && magic[4] == crate::format::GRIM_VERSION_V2
+    {
+        return Err(Error::Backend(format!(
+            "{what}: '{}' is a v2 container and this rebuild would drop its sidecar \
+             directory - use a v2-native path",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Merge a trained LoRA adapter `ΔW = (scale / rank) * B @ A` permanently into the primary weight stream of a named tensor in a `.grim` file.
 /// The effective f32 weights are first reconstructed exactly as the CPU `dequant_row` decoder produces them.
 pub fn merge_bolt_on(
@@ -187,6 +205,7 @@ pub fn merge_bolt_on(
     b_tensor: &Tensor,
     scale: f32,
 ) -> Result<()> {
+    refuse_v2_container(grim_path, "merge_bolt_on")?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -600,6 +619,7 @@ fn decode_code(data: &[u8], idx: usize, bpw: u8) -> u32 {
 /// F2b: overwrite a `.grim` tensor's rows with new f32 values -
 /// the full-parameter counterpart of [`merge_bolt_on`] (delta step removed, same dequant→repack→reassemble pipeline).
 pub fn overwrite_tensor_f32(grim_path: &Path, tensor_name: &str, values: &[f32]) -> Result<()> {
+    refuse_v2_container(grim_path, "overwrite_tensor_f32")?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -869,5 +889,46 @@ mod tests {
             .ext_for(tensor_name)
             .expect("ext for tensor");
         assert!(ext_detached.backup2.is_present());
+    }
+
+    /// A v2 container is refused by the rebuild paths instead of having its
+    /// sidecars silently dropped; a v1 file passes the check.
+    #[test]
+    fn rebuild_paths_refuse_a_v2_container() {
+        let dir = std::env::temp_dir();
+        let v2 = dir.join(format!("grim-bolt-v2-{}.grim", std::process::id()));
+        let v1 = dir.join(format!("grim-bolt-v1-{}.grim", std::process::id()));
+        std::fs::write(
+            &v2,
+            [b'G', b'R', b'I', b'M', crate::format::GRIM_VERSION_V2],
+        )
+        .unwrap();
+        std::fs::write(
+            &v1,
+            [b'G', b'R', b'I', b'M', crate::format::GRIM_VERSION_V1],
+        )
+        .unwrap();
+        let err = refuse_v2_container(&v2, "merge_bolt_on")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("v2 container"), "{err}");
+        assert!(refuse_v2_container(&v1, "merge_bolt_on").is_ok());
+        std::fs::remove_file(&v2).ok();
+        std::fs::remove_file(&v1).ok();
+    }
+
+    /// Both rebuild entry points consult the refusal - a source-level gate,
+    /// because the helper existing is not the same as it being called.
+    #[test]
+    fn both_rebuild_paths_call_the_v2_refusal() {
+        let src = include_str!("bolt_on.rs");
+        // Count in the production half only: the test's own search literal
+        // would otherwise count as an occurrence.
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            prod.matches("refuse_v2_container(grim_path").count(),
+            2,
+            "merge_bolt_on and overwrite_tensor_f32 must both call the refusal"
+        );
     }
 }

@@ -627,6 +627,9 @@ impl AgentRuntime {
             input_ids: Some(prompt_ids.clone()),
             session: None,
             turn_boundaries: Vec::new(),
+            token_bytes: None,
+            text_alignment: None,
+            generation_reserve: 0,
         };
 
         let mut history: Vec<u32> = prompt_ids.clone();
@@ -1372,6 +1375,7 @@ pub fn spawn_agent(
             repeat_penalty: params.repeat_penalty,
             thinking_level: ThinkingLevel::Default,
             min_tokens: 0,
+            min_p: 0.0,
         };
         let mut worker = AgentRuntime {
             engine: Engine::new(EngineConfig::default()),
@@ -1581,6 +1585,7 @@ mod tests {
             unk_token_id: None,
             chat_template: None,
             architecture: None,
+            pre: None,
             added_tokens: Vec::new(),
         }
     }
@@ -1626,6 +1631,7 @@ mod tests {
             repeat_penalty: 1.1,
             thinking_level: ThinkingLevel::Default,
             min_tokens: 0,
+            min_p: 0.0,
         };
         AgentRuntime {
             engine: Engine::new(EngineConfig::default()),

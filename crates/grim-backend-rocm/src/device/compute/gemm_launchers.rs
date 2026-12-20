@@ -3897,6 +3897,37 @@ impl RocmDevice {
         f(act_q80)
     }
 
+    /// Quantize `a` into `act_q81` unless the same (src uid, m, k, dest) was
+    /// already quantized there. Same cache policy as the eager Q4K/Q5K/MMQ
+    /// path (`GRIM_EAGER_Q81_CACHE`, off while capturing), extended with the
+    /// destination pointer so caller-owned scratch buffers are covered too.
+    fn maybe_quantize_q81_cached(
+        &self,
+        a: &RocmStorage,
+        act_q81: &RocmStorage,
+        m: usize,
+        k: usize,
+    ) -> Result<()> {
+        let cache_on = !self.is_capturing()
+            && !matches!(
+                std::env::var("GRIM_EAGER_Q81_CACHE").as_deref(),
+                Ok("0" | "false" | "off")
+            );
+        if !cache_on {
+            // Capture records without executing, so do not publish a tag for
+            // work that has not run.
+            self.launch_quantize_q8_1(a, act_q81, m, k)?;
+            return Ok(());
+        }
+        let mut tag = self.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
+        let want = (a.uid, m, k, act_q81.device_ptr.unwrap_or(0) as u64);
+        if *tag != want {
+            self.launch_quantize_q8_1(a, act_q81, m, k)?;
+            *tag = want;
+        }
+        Ok(())
+    }
+
     pub fn linear_decode_into(
         &self,
         a: &dyn BackendStorage,
@@ -4174,7 +4205,7 @@ impl RocmDevice {
                         )));
                     }
                     if !q81_ready {
-                        self.launch_quantize_q8_1(a_rocm, act_q81, m, k)?;
+                        self.maybe_quantize_q81_cached(a_rocm, act_q81, m, k)?;
                     }
                     self.launch_dot4_iq4nl_q81_gemv(act_q81, w, out, m, n, k)?;
                 } else {
@@ -4475,7 +4506,7 @@ impl RocmDevice {
                     _ => true,
                 };
                 if needs_q81 && !q81_ready {
-                    self.launch_quantize_q8_1(a_s, act_q81, m, k)?;
+                    self.maybe_quantize_q81_cached(a_s, act_q81, m, k)?;
                 }
                 match scheme {
                     KQuantScheme::Q4K => self.launch_dot4_q4k_q81_gemv(act_q81, w, out, m, n, k)?,

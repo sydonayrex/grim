@@ -90,6 +90,25 @@ enum GraphDecodeResult {
 /// tokenizer pre-type "lfm2" defaults add_bos on; see tokenizer.rs). A
 /// checkpoint that does not ask for a BOS (qwen35, or an explicit
 /// add_bos_token = false) still gets none.
+/// Stop ids a native-MTP wrapper must arm: nothing past an accepted stop
+/// token may be committed to the verify window. Same list the sampling loop
+/// checks; one source for every MTP arm.
+fn mtp_stop_ids(tok: &GgufTokenizer) -> Vec<u32> {
+    let mut stops: Vec<u32> = [
+        tok.token_to_id.get("<|im_end|>").copied(),
+        tok.token_to_id.get("<|endoftext|>").copied(),
+        tok.token_to_id.get("</s>").copied(),
+        tok.eos_token_id,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // eos can equal one of the named stops: keep the first occurrence only.
+    let mut seen = Vec::<u32>::with_capacity(stops.len());
+    stops.retain(|t| if seen.contains(t) { false } else { seen.push(*t); true });
+    stops
+}
+
 fn bos_token_to_prepend(tok: &GgufTokenizer, _raw_mode: bool) -> Option<u32> {
     // When the checkpoint declares add_bos_token = true (or defaults on for lfm2/llama3),
     // prepend the declared bos_token_id even in raw mode so the model stays on distribution.
@@ -2259,6 +2278,7 @@ pub async fn cmd_run(
         repeat_penalty,
         thinking_level: grim_core::sampler::ThinkingLevel::Default,
         min_tokens: 0,
+        min_p: 0.0,
     };
     let sampler: Box<dyn Sampler> = sampling_params.into_sampler(seed);
 
@@ -2634,15 +2654,7 @@ pub async fn cmd_run(
             // Stop ids inside a verify window: nothing past an accepted stop
             // token may be committed. Same list the sampling loop checks.
             if let Some(tok) = &tokenizer {
-                let stops: Vec<u32> = [
-                    tok.token_to_id.get("<|im_end|>").copied(),
-                    tok.token_to_id.get("<|endoftext|>").copied(),
-                    tok.token_to_id.get("</s>").copied(),
-                    tok.eos_token_id,
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
+                let stops = mtp_stop_ids(tok);
                 wrapped.set_stop_tokens(stops);
             }
             Box::new(wrapped) as Box<dyn CausalLm>
@@ -2696,6 +2708,10 @@ pub async fn cmd_run(
                 adapter,
             );
             wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+            if let Some(tok) = &tokenizer {
+                let stops = mtp_stop_ids(tok);
+                wrapped.set_stop_tokens(stops);
+            }
             Box::new(wrapped) as Box<dyn CausalLm>
         } else if wants_mtp && inkling2_mtp_depth > 0 {
             eprintln!(
@@ -2743,6 +2759,10 @@ pub async fn cmd_run(
             let mut wrapped =
                 grim_speculative::SpeculativeCausalLm::with_native_mtp(c_lm, adapter);
             wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+            if let Some(tok) = &tokenizer {
+                let stops = mtp_stop_ids(tok);
+                wrapped.set_stop_tokens(stops);
+            }
             Box::new(wrapped) as Box<dyn CausalLm>
         } else if mtp_mode == "on"
             && std::env::var("GRIM_SCORE_MTP_EVAL").as_deref() != Ok("1")
@@ -4478,6 +4498,7 @@ pub fn init_generation(
         repeat_penalty,
         thinking_level: grim_core::sampler::ThinkingLevel::Default,
         min_tokens: 0,
+        min_p: 0.0,
     };
     let sampler: Box<dyn Sampler> = sampling_params.into_sampler(seed);
 
@@ -4773,6 +4794,7 @@ pub async fn cmd_run_interactive(
         repeat_penalty,
         thinking_level: grim_core::sampler::ThinkingLevel::Default,
         min_tokens: 0,
+        min_p: 0.0,
     };
     let sampler: Box<dyn Sampler> = sampling_params.into_sampler(seed);
 
@@ -5091,6 +5113,32 @@ pub(crate) fn arena_ctx_from_explicit_capacity(
 
 #[cfg(test)]
 mod tests {
+    /// D2 (plans/MTP-audit-im.md): every native-MTP arm must arm the wrapper's
+    /// stop ids; the Qwen 4 and Inkling 2 arms used to skip it, so an accepted
+    /// stop row was committed past the stop. One source for the list.
+    #[test]
+    fn mtp_stop_ids_collects_every_stop_source_once() {
+        let mut tok = grim_format::GgufTokenizer {
+            token_to_id: [
+                ("<|im_end|>".to_string(), 151645u32),
+                ("<|endoftext|>".to_string(), 151643),
+                ("</s>".to_string(), 2),
+                ("hello".to_string(), 9),
+            ]
+            .into_iter()
+            .collect(),
+            eos_token_id: Some(151645),
+            ..Default::default()
+        };
+        // eos duplicates <|im_end|>: listed once.
+        assert_eq!(mtp_stop_ids(&tok), vec![151645, 151643, 2]);
+        tok.eos_token_id = Some(77);
+        assert_eq!(mtp_stop_ids(&tok), vec![151645, 151643, 2, 77]);
+        tok.eos_token_id = None;
+        tok.token_to_id.clear();
+        assert!(mtp_stop_ids(&tok).is_empty());
+    }
+
     use super::*;
 
     /// WI-0b follow-up (PLAN-qwen35-decode-ttft §12 item 2): an explicit

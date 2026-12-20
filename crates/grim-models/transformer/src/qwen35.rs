@@ -242,8 +242,9 @@ pub struct Qwen35LayerCache {
     /// Speculative mirror of `ssm_state_dev` for a verify window
     /// (`GRIM_SPEC_COMMIT_PLANE=1`). `begin_spec_state` copies live -> mirror
     /// and points the window at the mirror, so rejected rows never touch live
-    /// state; `end_spec_state(true)` keeps the mirror (full accept) and
-    /// `end_spec_state(false)` swaps the untouched live state back.
+    /// state; `end_spec_state(n_accept)` keeps the mirror only when the
+    /// accepted rows cover the whole window and swaps the untouched live
+    /// state back otherwise.
     #[doc(hidden)]
     pub ssm_state_spec: Option<Box<dyn grim_tensor::BackendStorage>>,
     /// Speculative mirror of `conv_state_dev`; see `ssm_state_spec`.
@@ -265,6 +266,10 @@ pub struct Qwen35LayerCache {
     /// The window's fused qkv rows `[t, conv_dim]`, the conv commit's input.
     #[doc(hidden)]
     pub qkv_win: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// Rows the open spec window runs (`verify_len + 1`), recorded by
+    /// `begin_spec_state`. `end_spec_state(n_accept)` publishes the mirror
+    /// only when `n_accept` covers every row. 0 = no window is open.
+    spec_window_rows: usize,
 }
 
 // `BackendStorage` doesn't implement Debug — hand-roll one that prints the
@@ -320,6 +325,7 @@ impl Clone for Qwen35LayerCache {
             decay_win: None,
             beta_win: None,
             qkv_win: None,
+            spec_window_rows: 0,
         }
     }
 }
@@ -362,6 +368,7 @@ impl Qwen35LayerCache {
             decay_win: None,
             beta_win: None,
             qkv_win: None,
+            spec_window_rows: 0,
         }
     }
 
@@ -383,35 +390,73 @@ impl Qwen35LayerCache {
     }
 
     /// Copy one device buffer into another (D2D on the compute stream).
+    /// Host-resident (CPU) storages copy through the CPU backend: the state
+    /// buffers are backend-generic, so a CPU session must not be routed to the
+    /// ROCm device just because it is the ordinal-0 default.
     fn copy_dev_state(
         src: &Option<Box<dyn grim_tensor::BackendStorage>>,
         dst: &Option<Box<dyn grim_tensor::BackendStorage>>,
     ) -> Result<()> {
         if let (Some(s), Some(d)) = (src.as_ref(), dst.as_ref()) {
+            if s.as_any().is::<grim_backend_cpu::CpuStorage>()
+                && d.as_any().is::<grim_backend_cpu::CpuStorage>()
+            {
+                grim_backend_cpu::CpuDevice::new().copy_slice_range(
+                    d.as_ref(),
+                    0,
+                    s.as_ref(),
+                    0,
+                    s.shape().elem_count(),
+                )?;
+                return Ok(());
+            }
             let dev = grim_backend_rocm::RocmDevice::shared(s.device_ordinal() as usize);
             dev.copy_slice_range(d.as_ref(), 0, s.as_ref(), 0, s.shape().elem_count())?;
         }
         Ok(())
     }
 
-    /// Start a verify window in speculative state: copy the live device
-    /// ssm/conv state into its mirror and point the forward at the mirror, so
-    /// rows the window writes never touch live state. Finish the window with
-    /// `end_spec_state(accepted == verify_len)`.
-    pub fn begin_spec_state(&mut self) -> Result<()> {
+    /// Start a verify window of `window_rows` rows (the base row plus every
+    /// draft row) in speculative state: copy the live device ssm/conv state
+    /// into its mirror and point the forward at the mirror, so rows the window
+    /// writes never touch live state. Finish the window with
+    /// `end_spec_state(accepted_rows)`.
+    pub fn begin_spec_state(&mut self, window_rows: usize) -> Result<()> {
+        if self.spec_window_rows != 0 {
+            // A previous window never ended (an error returned in between):
+            // put the untouched pre-window state back before mirroring it.
+            // Copying the abandoned mirror over live would poison every
+            // later step with rejected rows.
+            std::mem::swap(&mut self.ssm_state_dev, &mut self.ssm_state_spec);
+            std::mem::swap(&mut self.conv_state_dev, &mut self.conv_state_spec);
+            self.spec_window_rows = 0;
+        }
         self.ensure_spec_state()?;
         Self::copy_dev_state(&self.ssm_state_dev, &self.ssm_state_spec)?;
         Self::copy_dev_state(&self.conv_state_dev, &self.conv_state_spec)?;
         std::mem::swap(&mut self.ssm_state_dev, &mut self.ssm_state_spec);
         std::mem::swap(&mut self.conv_state_dev, &mut self.conv_state_spec);
+        self.spec_window_rows = window_rows;
         Ok(())
     }
 
-    /// End a speculative window. `keep = true` (full accept) leaves the
-    /// mirror's rows live. `keep = false` swaps the untouched pre-window state
-    /// back, so a rejected window leaves no trace in the live state.
-    pub fn end_spec_state(&mut self, keep: bool) {
-        if !keep {
+    /// End a speculative window with `n_accept` rows to publish (the base row
+    /// plus every accepted draft, i.e. `accepted_count + 1`).
+    ///
+    /// The mirror holds the state after ALL window rows, so it is exactly the
+    /// state to keep only when every row is published (`n_accept ==
+    /// spec_window_rows`). A partial count swaps the untouched pre-window
+    /// state back live; the caller then replays exactly `n_accept` rows from
+    /// the recorded window inputs. `n_accept == 0` restores it too. With no
+    /// open window this is a no-op - never a swap, which would resurrect a
+    /// mirror the previous window already discarded.
+    pub fn end_spec_state(&mut self, n_accept: usize) {
+        if self.spec_window_rows == 0 {
+            return;
+        }
+        let publish = n_accept == self.spec_window_rows;
+        self.spec_window_rows = 0;
+        if !publish {
             std::mem::swap(&mut self.ssm_state_dev, &mut self.ssm_state_spec);
             std::mem::swap(&mut self.conv_state_dev, &mut self.conv_state_spec);
         }

@@ -290,6 +290,15 @@ pub fn route_and_dispatch_prefill_gemm(
             "route_and_dispatch_prefill_gemm: not capture-safe (host routing readback)".into(),
         ));
     }
+    // The dequant-once GEMM arm's expert-bank decoder has no IQ4_XS case
+    // (`grim_kq_fmt_block_bytes(7)` is 0, so the kernel writes nothing and the
+    // zeros look like a valid result). Refuse loudly; the grouped IQ4_XS arm is
+    // the supported path for this format.
+    if fused.gate_fmt() == 7 || fused.down_fmt() == 7 {
+        return Err(grim_core::error::Error::Backend(
+            "route_and_dispatch_prefill_gemm: no IQ4_XS (fmt 7) decode in the dequant-once GEMM arm; use the grouped arm".into(),
+        ));
+    }
     let rows = x.shape().elem_count() / fused.hidden.max(1);
     let k = top_k.min(num_experts);
     let out_shape = Shape::new(vec![rows, fused.hidden]);
@@ -562,7 +571,9 @@ pub fn route_topk_flash_next_on_device(
     Ok((ids, weights))
 }
 
-/// Maps `KQuantScheme` to `launch_dot4_moe_grouped`'s format id (0 = IQ3_S, 2 = IQ3_XXS).
+/// Maps `KQuantScheme` to `launch_dot4_moe_grouped`'s format id
+/// (0 = IQ3_S, 1 = Q4_K, 2 = IQ3_XXS, 3 = IQ2_S, 4 = IQ2_XS, 5 = IQ2_XXS,
+/// 6 = IQ1_M, 7 = IQ4_XS).
 pub fn kq_native_fmt_id(dt: &grim_tensor::DType) -> Option<i32> {
     use grim_tensor::dtype::{KQuantScheme, Storage};
     match dt.storage {
@@ -573,6 +584,7 @@ pub fn kq_native_fmt_id(dt: &grim_tensor::DType) -> Option<i32> {
         Storage::KQuant(KQuantScheme::IQ2XS) => Some(4),
         Storage::KQuant(KQuantScheme::IQ2XXS) => Some(5),
         Storage::KQuant(KQuantScheme::IQ1M) => Some(6),
+        Storage::KQuant(KQuantScheme::IQ4XS) => Some(7),
         _ => None,
     }
 }
@@ -660,6 +672,13 @@ impl Qwen38FusedKqBank {
         }
         let inter = g_shape[0];
         let hidden = g_shape[1];
+        // IQ4_XS's grouped kernel walks 256-weight super-blocks (8 groups of 32
+        // weights, one group per lane); a K that is not a multiple of 256 has no
+        // correct walk. Refuse the fused path for BOTH projections (the bank is
+        // shared) so the generic per-expert arm runs instead.
+        if (g_fmt == 7 || d_fmt == 7) && (hidden % 256 != 0 || inter % 256 != 0) {
+            return None;
+        }
         let mut g_u32 = Vec::with_capacity(n * 2);
         let mut u_u32 = Vec::with_capacity(n * 2);
         let mut d_u32 = Vec::with_capacity(n * 2);

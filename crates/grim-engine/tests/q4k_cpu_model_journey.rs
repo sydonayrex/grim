@@ -58,6 +58,7 @@ const SAMPLING: SamplingParams = SamplingParams {
     repeat_penalty: 1.5,
     thinking_level: grim_core::sampler::ThinkingLevel::Default,
     min_tokens: 0,
+    min_p: 0.0,
 };
 
 /// Fixed seed: makes the journey reproducible without making it greedy.

@@ -21,12 +21,81 @@ pub enum VerifyRoute {
 ///
 /// A deterministic (point-mass) proposer is verified exactly on the sampled
 /// path; greedy verification is already exact and keeps the existing arm.
-pub fn verify_dispatch(block: &DraftBlock, greedy: bool) -> VerifyRoute {
-    if block.point_mass && !greedy {
+/// `device_ready` (see [`gpu_verify_ready`]): the device verifier may serve
+/// the window, so a sampled point-mass block takes the `Existing` arm, whose
+/// `verify_accepted_count` runs the device kernel first and keeps the host
+/// point-mass path only as its fallback. Without it the whole target window
+/// would cross to the host for the accept.
+pub fn verify_dispatch(block: &DraftBlock, greedy: bool, device_ready: bool) -> VerifyRoute {
+    if block.point_mass && !greedy && !device_ready {
         VerifyRoute::PointMass
     } else {
         VerifyRoute::Existing
     }
+}
+
+/// `device_ready` for [`verify_dispatch`]: may the device verifier serve this
+/// sampled point-mass window? A point-mass draft needs no draft logits on
+/// device (its `q` is one-hot and is built there), so only the target side,
+/// the transform and the uniforms matter.
+pub fn point_mass_device_ready(
+    params: &SamplingParams,
+    rp: f32,
+    has_verifier: bool,
+    target_on_device: bool,
+    uniforms: usize,
+    verify_len: usize,
+) -> bool {
+    gpu_verify_ready(
+        params,
+        rp,
+        false,
+        has_verifier,
+        target_on_device,
+        false,
+        true,
+        uniforms,
+        verify_len,
+    )
+}
+
+/// The verify route's transform gate: the device rejection-sampling kernel is
+/// exact only under the identity transform, so any active sampler transform
+/// (temperature, top-k, top-p, repeat penalty, min-p) must stay on the exact
+/// CPU path, which applies the chain to `p` and `q` alike.
+pub fn verify_transform_is_identity(params: &SamplingParams, rp: f32) -> bool {
+    (params.temperature - 1.0).abs() <= 1e-6
+        && params.top_p >= 1.0
+        && params.top_k == 0
+        && params.repeat_penalty <= 1.0
+        && rp <= 1.0
+        && params.min_p <= 0.0
+}
+
+/// Device verify route for one window: the device kernel may serve it only
+/// when the transform is the identity, a verifier is installed, target and
+/// draft logits are both device-resident, and the uniform draws cover the
+/// window. Everything else stays on the exact CPU path. A point-mass draft
+/// carries no draft logits: its `q` is one-hot and the verifier builds it on
+/// device, so `draft_point_mass` stands in for `draft_on_device`.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_verify_ready(
+    params: &SamplingParams,
+    rp: f32,
+    greedy: bool,
+    has_verifier: bool,
+    target_on_device: bool,
+    draft_on_device: bool,
+    draft_point_mass: bool,
+    uniforms: usize,
+    verify_len: usize,
+) -> bool {
+    !greedy
+        && verify_transform_is_identity(params, rp)
+        && has_verifier
+        && target_on_device
+        && (draft_on_device || draft_point_mass)
+        && uniforms >= verify_len + 1
 }
 
 /// Exact verification for a deterministic draft (`q = delta_d`).

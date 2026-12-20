@@ -342,9 +342,11 @@ pub struct RocmDevice {
     /// SPEED-ROC: Preallocated buffer for activation quant (Q8_1) in dot4 GEMV.
     /// Reused every decode GEMV, eliminating per-layer hipMalloc overhead.
     pub(crate) act_q81_buf: RwLock<Option<RocmStorage>>,
-    /// (src_uid, m, k) of the last tensor quantized into `act_q81_buf` so sibling
-    /// eager projections (q/k/v, gate/up) skip redundant `launch_quantize_q8_1`.
-    pub(crate) act_q81_tag: std::sync::Mutex<(u64, usize, usize)>,
+    /// (src_uid, m, k, dest_ptr) of the last tensor quantized into a Q8_1
+    /// buffer so sibling eager projections (q/k/v, gate/up) skip redundant
+    /// `launch_quantize_q8_1`. `dest_ptr` covers caller-owned scratch as well
+    /// as `act_q81_buf` (0 when the destination has no device pointer).
+    pub(crate) act_q81_tag: std::sync::Mutex<(u64, usize, usize, u64)>,
     /// Preallocated buffer for activation quant (Q8_0, 34 B per 32 weights) in
     /// the Q2_0 x Q8_0 GEMV. Separate from `act_q81_buf` because the two
     /// formats have different block widths and are live at different times.
@@ -435,6 +437,33 @@ impl RocmDevice {
                 ptr,
                 &val as *const i32 as *const c_void,
                 std::mem::size_of::<i32>(),
+                crate::HipMemcpyKind::HostToDevice,
+                self.active_stream(),
+            )
+        })
+    }
+
+    /// Write a single `f32` scalar to device storage at `elem_offset`
+    /// asynchronously on the active stream (same contract as
+    /// `write_i32_scalar`, with an element offset).
+    ///
+    /// GPU-unverified as of 2026-12-20 (no device run in that pass); the
+    /// ignored test `spec_verifier_point_mass_matches_host_rule` covers it.
+    pub fn write_f32_scalar_at(
+        &self,
+        dst: &RocmStorage,
+        elem_offset: usize,
+        val: f32,
+    ) -> Result<()> {
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let base = dst
+            .device_ptr_u64()
+            .ok_or_else(|| Error::Backend("write_f32_scalar_at: dst has no device ptr".into()))?;
+        crate::check_hip("write_f32_scalar_at hipMemcpyAsync", unsafe {
+            crate::device::handles::hipMemcpyAsync(
+                (base + (elem_offset * 4) as u64) as *mut c_void,
+                &val as *const f32 as *const c_void,
+                4,
                 crate::HipMemcpyKind::HostToDevice,
                 self.active_stream(),
             )
@@ -1212,7 +1241,7 @@ impl RocmDevice {
             sampler_out_buf: Mutex::new(None),
             penalty_hist_buf: Mutex::new(None),
             act_q81_buf: RwLock::new(None),
-            act_q81_tag: std::sync::Mutex::new((0, 0, 0)),
+            act_q81_tag: std::sync::Mutex::new((0, 0, 0, 0)),
             act_q80_buf: RwLock::new(None),
             act_u4_codes_buf: Mutex::new(None),
             act_u4_scales_buf: Mutex::new(None),

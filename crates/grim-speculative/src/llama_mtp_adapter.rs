@@ -172,7 +172,7 @@ mod tests {
             sampled.tokens.is_empty(),
             "sampled sessions must get no draft rows without a real q"
         );
-        assert_eq!(verify_dispatch(&sampled, false), VerifyRoute::Existing);
+        assert_eq!(verify_dispatch(&sampled, false, false), VerifyRoute::Existing);
 
         // Greedy session: rows are kept, but still no fabricated q and the
         // confidence array is sized by the rows actually proposed.

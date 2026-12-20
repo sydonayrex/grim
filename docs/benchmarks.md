@@ -1,3 +1,96 @@
+# Benchmark evidence standard (T7.2)
+
+> Added 2026-12-19 by lane L7 of `plans/PLAN-kindi-adoption-and-defect-resolution-2026-12-19.md`.
+> The reports below keep their original text. They predate this standard and are
+> **historical**: not audit evidence unless a table pins the fields listed here.
+
+Every benchmark table recorded from now on pins the following, either as
+columns or in a provenance block directly above the table:
+
+| Field | What it pins | Accepted form |
+|:--|:--|:--|
+| Card | GPU (and count when split across cards) | `gfx1201 (RX 9070 XT), 16 GB, 1 GPU` |
+| Model file | The exact checkpoint | repo-relative path or GGUF name, plus sha256 or size |
+| Context | Context / KV cap the run used | `ctx 4096` (add `kv cap 2048` when lower) |
+| Baseline commit | The tree the delta is measured against | 12+ hex sha; `working tree @ <sha> + <dirty paths>` when dirty |
+| Working set | Bytes touched per step, so bandwidth claims are comparable | `48 MB (Infinity-Cache resident)` / `1 GiB (DRAM streaming)` |
+| Correctness gate | The check proving the numbers came from correct output | `scripts/parity-vs-ollama.sh` -> PASS, or `cargo test -p <crate> <test>` -> PASS |
+
+Rules:
+
+- A table with a missing field is HISTORICAL, not evidence. Do not cite it in an audit.
+- Never compare absolute tok/s across sessions (plan G3); quote same-session on/off ratios.
+- The correctness-gate column is `PASS`, `FAIL` or `NOT RUN`, never blank.
+- `scripts/parity-vs-ollama.sh` now gates on exact greedy output parity between grim and
+  Ollama (temperature 0, fixed seed and max tokens) before reporting throughput.
+- Reusable template: [`docs/benchmarks/TEMPLATE.md`](benchmarks/TEMPLATE.md).
+
+## T7.3 final audit (filled 2026-12-19)
+
+> Filled by the controller from this session's GPU matrix evidence. Lanes with
+> unrun measured gates are marked NOT ACHIEVED / NOT RUN, per the plan's rule.
+
+### Provenance
+
+- Audit date: 2026-12-19
+- Merged tree commit: `1e93c9d3` + owner WIP (`Cargo.lock`, `gemm_launchers.rs`, grim-format and grim-garage uncommitted work)
+- Cards: gfx1201 RX 9070 XT 16 GB (card0) / gfx1200 RX 9060 XT (card1)
+- Baseline commit: `de85d1cf5` (branch point) per lane
+- Lane commits: L1 `731fa9ab`, L2 `2ea085fc`, L3 `97ab9f57`, L4 `bd42e026`, L5 `a2ee1575`, L6 `85c0d1f4`
+- Matrix evidence: `/drive/bigfast/grim_soak/l1_m3_{ref16,arm16,noplane16}.jsonl`; session logs for the ROCm test runs.
+
+### Lane outcome summary
+
+| Lane | Card | Model file | Context | Baseline commit | Working set | Correctness gate | Outcome metric | Baseline | Measured | Ratio | Verdict |
+|:--|:--|:--|--:|:--|:--|:--|:--|--:|--:|--:|:--|
+| L1 | both (32/32 split) | Qwen3.5-27B-MTP-Q4_K_M.gguf | default | `de85d1cf5` | 17 GB weights | parity-soak -> PASS (0 hard) | m=3 soak, 16 runs, hard divergences | 0 (plane off) | 0 (plane on) | 1.0 | PASS on hard; bitwise 16/16 NOT ACHIEVED (12 near-ties in BOTH arms); m=3 stays opt-in |
+| L2 | card0 planned | Qwen3.5-27B-MTP-Q4_K_M.gguf | - | `de85d1cf5` | KV blocks | `cargo test -p grim-memory` -> PASS; GPU resume -> NOT RUN | restart-resume TTFT / bytes per turn | - | - | - | NOT RUN (GPU e2e); CPU gates PASS |
+| L3 | card1 | - | - | `de85d1cf5` | VMM slab | vmm/dg1 GPU tests -> PASS | resident expert hit share | - | - | - | NOT ACHIEVED (measured hit share); VMM primitives PASS |
+| L4 | card0 | - | - | `de85d1cf5` | logits row | device_sampler_gpu -> PASS; l4_api_compat -> PASS | device vs CPU-D2H us/step | 293.3 | 256.4 | 1.14x | PASS |
+| L5 | none (CPU) | - | - | `de85d1cf5` | - | targeted suites -> PASS | hybrid-MoE reject / shared expert | - | - | - | PASS at helper level; real-checkpoint gate NOT ACHIEVED (no checkpoint on box) |
+| L6 | card0 + card1 | synthetic PTQ1_0 | - | `de85d1cf5` | 512x4096 tile | ptq1_0 GPU oracle -> PASS | GPU vs host-dequant GEMV | 42.99 ms | 0.037 ms | 1169.8x | PASS (gfx1201); PASS gfx1200 736.9x (43.18 -> 0.059 ms) |
+
+Merged-tree CPU regression sweep (correctness gate): grim-constrain 46, grim-core 103, grim-memory 73 (+1 ignored), grim-server 81, grim-speculative 89 - all 0 failed.
+
+### T7.3 sign-off
+
+- Audit owner: ZCode controller (owner sign-off pending)
+- Gate result: PARTIAL - no lane regressed, but the bitwise m=3 gate, the L2 GPU resume e2e, the L3 measured hit share and the L5 real-checkpoint gate are NOT ACHIEVED and need the owner's decision.
+- NOT ACHIEVED lanes and owner sign-off: L1 (near-ties, 0 hard), L2 (GPU resume e2e not run), L3 (hit share not measured), L5 (no real checkpoint) - unsigned.
+
+## Open-items closeout audit (2026-12-19)
+
+> Follow-up to the T7.3 audit above, from plans/PLAN-kindi-open-items-closeout-2026-12-19.md.
+> Lane commits: A `ca35d9bcd`, B `1f72322b`, D `439f2c16`. No owner decision is claimed.
+
+### Provenance
+
+- Cards: gfx1201 RX 9070 XT 16 GB (card0) / gfx1200 RX 9060 XT (card1)
+- Models: Qwen3.5-27B-MTP-Q4_K_M.gguf (soak), MiniCPM5-1B-Q4_K_M.gguf sha256 `81b64d05...deafa` 688,065,920 B (resume and A5)
+- Baseline: `de85d1cf5` branch point plus the lane commits above
+
+### Lane outcome summary
+
+| Lane | Item | Correctness gate | Measured | Verdict |
+|:--|:--|:--|:--|:--|
+| A | token-byte text match (open item T2.4) | real MiniCPM5-1B CPU gate: honest run 16 hit tokens, 0 flips, max_delta 0.0000; lie mutation margin 0.2659 >= 0.05 and delta 1.8756 -> gate FAILS | opt-in `GRIM_TEXTMATCH=1`; A5 criterion amendment (seeded equality + per-block text identity) **owner-ratified 2026-12-19** | PASS; default OFF |
+| B | restart-resume e2e (open item L2) | resumed turn-2 output equals the cold separate-process run exactly; `GRIM_RESUME_V2=0` -> hits 0 | 10 blocks restored, 160/241 tokens, `grim_disk_prefix_hits_total=1`; TTFT informational (cold 371.83 ms, resumed min-of-5 107.65 ms) | PASS; hybrid resume remains a documented scope limit |
+| D | host-staging dtype + FP8 guard + seed-debug + K-quant fixture | grim-format full suite, grim-nn suite, xing40 FP8 load all green; mutation proofs per fix | P2P dtype test green with `GRIM_MOVE_P2P` unset (0.05 s) and set (1.01 s) on both cards | PASS; D7 ordering fix recorded but unvalidated |
+| C | measured expert hit share (open item L3) | - | - | BLOCKED: depends on the external placement plan, which is not in this tree. NOT ACHIEVED, signed by the controller |
+
+### Standing NOT ACHIEVED items (unchanged, need owner ratification)
+
+- L1 m=3 bitwise: 16 runs, 12 near-ties, 0 hard, identical with the commit plane off. Near-tie = reference margin `< 0.05` nats (strict). m=3 stays opt-in.
+- L5 real-checkpoint gate: no `qwen3_5_moe` checkpoint exists on this box; helper-level gates only.
+
+### Follow-ups before enabling anything
+
+- A: add the seeded-vs-prefill mutation and assert the honest probe; put the real-checkpoint gate in CI with its checkpoint sha256.
+- D: validate the D7 stream-ordering fix (src event -> dst wait) before `GRIM_MOVE_P2P` can default on; run the D4 GPU arm.
+- C: run once the placement plan lands.
+
+---
+
 # Decode GEMM Benchmark Report: `grim_decode_gemm_f16` vs. `rocBLAS` vs. `WMMA`
 
 ## 1. Executive Summary

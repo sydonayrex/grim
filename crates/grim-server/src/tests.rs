@@ -2628,7 +2628,11 @@ fn test_cleanup_guard_runs_finish_request_on_drop() {
         adapter_ids: vec![],
         max_new_tokens: 0,
         input_ids: Some(vec![0]),
+        token_bytes: None,
+        text_alignment: None,
+        generation_reserve: 0,
         session: None,
+        turn_boundaries: vec![],
     };
     let _ = engine.enqueue_request(req);
     assert!(
@@ -2712,7 +2716,11 @@ async fn test_cancel_known_request_returns_200() {
         adapter_ids: vec![],
         max_new_tokens: 0,
         input_ids: Some(vec![0]),
+        token_bytes: None,
+        text_alignment: None,
+        generation_reserve: 0,
         session: None,
+        turn_boundaries: vec![],
     };
     let _ = engine.enqueue_request(req);
 
@@ -3001,4 +3009,157 @@ async fn test_graceful_shutdown_admission_and_drain() {
     // 7. Reset state for other tests
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     crate::take_cancel_token(99999);
+}
+
+/// T2.4 follow-up: a failed enqueue must abort the step. The old code
+/// discarded the `Result` and generated token 0 from a request that was never
+/// admitted.
+#[test]
+fn test_enqueue_failure_aborts_the_step_instead_of_generating_token_zero() {
+    let _lock = GLOBAL_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_free = std::env::var_os("GRIM_TEST_FREE_DEVICE_BYTES");
+    let prev_reserve = std::env::var_os("GRIM_MEMORY_RESERVE_GB");
+    let mut engine = grim_engine::Engine::new(grim_engine::EngineConfig::default());
+    engine.register_model(
+        "small",
+        Box::new(grim_models_transformer::Llama::random(
+            grim_tensor::Device::Cpu,
+            grim_models_transformer::LlamaConfig {
+                vocab_size: 32,
+                hidden_size: 16,
+                num_heads: 2,
+                num_kv_heads: 1,
+                head_dim: 8,
+                num_layers: 1,
+                intermediate_size: 32,
+                max_seq_len: 32,
+                ..Default::default()
+            },
+        )),
+    );
+    let sampler = grim_core::sampler::SamplingParams::default().into_sampler(0);
+    // Documented overrides: a 1-byte device and an enormous operator reserve
+    // make the footprint certificate fail deterministically.
+    // SAFETY: process-wide env; the window is this single call and the only
+    // other env-consuming tests serialize on GLOBAL_TEST_MUTEX.
+    unsafe {
+        std::env::set_var("GRIM_TEST_FREE_DEVICE_BYTES", "1");
+        std::env::set_var("GRIM_MEMORY_RESERVE_GB", "1000000");
+    }
+    let res = sample_next_token(
+        &mut engine,
+        1,
+        0,
+        sampler.as_ref(),
+        Some(&[1, 2, 3, 4]),
+        None,
+        0,
+        32,
+        Some("small".to_string()),
+    );
+    unsafe {
+        match prev_free {
+            Some(v) => std::env::set_var("GRIM_TEST_FREE_DEVICE_BYTES", v),
+            None => std::env::remove_var("GRIM_TEST_FREE_DEVICE_BYTES"),
+        }
+        match prev_reserve {
+            Some(v) => std::env::set_var("GRIM_MEMORY_RESERVE_GB", v),
+            None => std::env::remove_var("GRIM_MEMORY_RESERVE_GB"),
+        }
+    }
+    let err = res.expect_err("a failed enqueue must propagate, not sample token 0");
+    assert!(err.contains("enqueue failed"), "unexpected error: {err}");
+}
+
+/// T2.4: when admission rewrites the prompt by text alignment, the sampling
+/// history must be refreshed to the ids the model actually runs on - not the
+/// ids the client sent.
+#[test]
+fn test_request_histories_refresh_to_the_aligned_prompt() {
+    let _lock = GLOBAL_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var_os("GRIM_TEXTMATCH");
+    let mut engine = grim_engine::Engine::new(grim_engine::EngineConfig::default());
+    engine.register_model(
+        "small",
+        Box::new(grim_models_transformer::Llama::random(
+            grim_tensor::Device::Cpu,
+            grim_models_transformer::LlamaConfig {
+                vocab_size: 32,
+                hidden_size: 16,
+                num_heads: 2,
+                num_kv_heads: 1,
+                head_dim: 8,
+                num_layers: 1,
+                intermediate_size: 32,
+                max_seq_len: 32,
+                ..Default::default()
+            },
+        )),
+    );
+    // Cache one 16-token block with its true text.
+    let cached_ids: Vec<u32> = (1..=16).collect();
+    let cached_text = b"abcdefghijklmnop";
+    {
+        let mut pool = engine.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+        pool.insert_prefix_decoded_at(&cached_ids, &[cached_text.to_vec()], &[10], 0);
+    }
+    // Incoming prompt with the same text split differently: twelve 2-byte
+    // tokens. The id path cannot match, the text path matches the first block.
+    let incoming_text = b"abcdefghijklmnopqrstuvwx";
+    let incoming_ids: Vec<u32> = (20..32).collect();
+    let incoming_tb = grim_scheduler::TokenBytes::from_pieces(
+        incoming_text.chunks(2).map(<[u8]>::to_vec),
+    );
+    let sampler = grim_core::sampler::SamplingParams::default().into_sampler(0);
+    // SAFETY: process-wide env; serialized by GLOBAL_TEST_MUTEX in this module.
+    unsafe { std::env::set_var("GRIM_TEXTMATCH", "1") };
+    let sampled = sample_next_token(
+        &mut engine,
+        77,
+        0,
+        sampler.as_ref(),
+        Some(&incoming_ids),
+        Some(incoming_tb),
+        0,
+        32,
+        Some("small".to_string()),
+    );
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var("GRIM_TEXTMATCH", v),
+            None => std::env::remove_var("GRIM_TEXTMATCH"),
+        }
+    }
+    assert!(sampled.is_ok(), "step must succeed: {sampled:?}");
+
+    let effective = engine.effective_input_ids(77).expect("request ids");
+    assert_eq!(
+        effective.len(),
+        20,
+        "16 cached ids + 4 incoming tokens past the seam"
+    );
+    assert_eq!(&effective[..16], cached_ids.as_slice());
+    let history = REQUEST_HISTORIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&77)
+        .cloned();
+    let history = history.expect("history recorded");
+    assert_eq!(
+        &history[..effective.len()],
+        effective.as_slice(),
+        "history must hold the aligned ids, not the client's"
+    );
+    let sampled_id = history[effective.len()];
+    assert_eq!(
+        history.len(),
+        effective.len() + 1,
+        "the sampled token is appended after the prompt"
+    );
+    assert_eq!(Some(sampled_id), sampled.ok());
+    engine.finish_request(77);
+    REQUEST_HISTORIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&77);
 }

@@ -130,6 +130,29 @@ enum Commands {
         #[arg(short, long)]
         out: String,
     },
+    /// Migrate a `.grim` container to the self-describing v2 layout, or export
+    /// it back to v1 with `--legacy`.
+    ///
+    /// `--legacy` is a sunset path: it is removed once every cached model is v2
+    /// and one release has shipped v2-only.
+    Migrate {
+        /// Input `.grim` file.
+        #[arg(short, long)]
+        input: String,
+        /// Output path.
+        #[arg(short, long)]
+        output: String,
+        /// Export to the legacy v1 layout instead of migrating to v2.
+        #[arg(long)]
+        legacy: bool,
+        /// Bolt a sidecar onto the v2 output: `kind=path`, where kind is
+        /// vision, mtp, loop or lora (repeatable, at most one per kind).
+        #[arg(long = "sidecar")]
+        sidecar: Vec<String>,
+        /// List the sidecars carried by `--input` and exit.
+        #[arg(long)]
+        list_sidecars: bool,
+    },
     /// Start the inference HTTP server (Ollama-compatible, default port 11434). Used by systemd/launchd.
     Serve {
         /// Optional model name or path to preload upon server startup.
@@ -1974,6 +1997,90 @@ async fn main() -> Result<()> {
                 plan.nextn_predict_layers,
                 plan.grafted_tensors.len(),
             );
+        }
+        Commands::Migrate {
+            input,
+            output,
+            legacy,
+            sidecar,
+            list_sidecars,
+        } => {
+            let io = |what: &str, e: std::io::Error| {
+                grim_core::error::Error::Config(format!("{what}: {e}"))
+            };
+            let cfg_err = |e: grim_tensor::error::Error| {
+                grim_core::error::Error::Config(e.to_string())
+            };
+            if list_sidecars {
+                for info in grim_format::format_v2::list_sidecars(&input).map_err(cfg_err)? {
+                    let sha = info
+                        .sha256
+                        .map(|s| format!("{:02x}{:02x}..", s[0], s[1]))
+                        .unwrap_or_else(|| "-".into());
+                    println!(
+                        "[grim migrate] sidecar {} v{} size={} sha256={sha}",
+                        info.name, info.version, info.size
+                    );
+                }
+                return Ok(());
+            }
+            if legacy && !sidecar.is_empty() {
+                return Err(grim_core::error::Error::Config(
+                    "--sidecar cannot be combined with --legacy: v1 has no sidecar directory"
+                        .into(),
+                ));
+            }
+            let mut r = std::io::BufReader::new(
+                std::fs::File::open(&input).map_err(|e| io(&format!("open {input}"), e))?,
+            );
+            let mut w = std::io::BufWriter::new(
+                std::fs::File::create(&output).map_err(|e| io(&format!("create {output}"), e))?,
+            );
+            if legacy {
+                grim_format::format_v2::export_v2_to_v1(&mut r, &mut w).map_err(cfg_err)?;
+                println!("[grim migrate] exported '{input}' to the legacy v1 layout at '{output}'");
+            } else {
+                let header = grim_format::format_v2::migrate_v1_to_v2(&mut r, &mut w)
+                    .map_err(cfg_err)?;
+                println!(
+                    "[grim migrate] wrote '{output}' as v2 ({} tensors, {} extensions, payload {} B)",
+                    header.tensor_count, header.ext_count, header.payload_len
+                );
+            }
+            std::io::Write::flush(&mut w).map_err(|e| io("flush", e))?;
+
+            // Bolt on the requested sidecars; one entry per kind, by design.
+            let mut seen = std::collections::HashSet::new();
+            for spec in &sidecar {
+                let (kind_s, src) = spec.split_once('=').ok_or_else(|| {
+                    grim_core::error::Error::Config(format!(
+                        "--sidecar '{spec}': expected kind=path"
+                    ))
+                })?;
+                let kind = grim_format::format_v2::sidecar_kind_from_str(kind_s).map_err(cfg_err)?;
+                if !seen.insert(kind) {
+                    return Err(grim_core::error::Error::Config(format!(
+                        "--sidecar: duplicate kind '{kind_s}' (at most one sidecar per kind)"
+                    )));
+                }
+                let blob =
+                    grim_format::format_v2::sidecar_source_bytes(src, kind).map_err(cfg_err)?;
+                grim_format::format_v2::put_sidecar(
+                    &output,
+                    grim_format::format_v2::SidecarEntryV2 {
+                        kind,
+                        version: 1,
+                        inner_magic: grim_format::format_v2::sidecar_inner_magic(kind),
+                        ..Default::default()
+                    },
+                    blob,
+                )
+                .map_err(cfg_err)?;
+                println!(
+                    "[grim migrate] bolted on sidecar {} from '{src}'",
+                    grim_format::format_v2::sidecar_kind::name(kind)
+                );
+            }
         }
         Commands::Bench {
             tokens,

@@ -678,6 +678,27 @@ impl SafetensorsProvider {
         self.info.contains_key(&format!("{base}.weight_scale_inv"))
     }
 
+    /// A bare `F8_E4M3` *weight* plane (the `...weight` naming convention of
+    /// block-FP8 exports) with no `weight_scale_inv` sibling has no defined
+    /// unscaled interpretation: handing raw E4M3 codes out as
+    /// `FloatPack(Fp8)` lets a loader dequant them as if they carried unit
+    /// scale. Auxiliary FP8 planes (per-block scales, expert planes that pair
+    /// with their own scale tensors) keep the existing float-pack mapping.
+    ///
+    /// NOTE: a sharded checkpoint can place `weight_scale_inv` in a different
+    /// shard than its weight; one provider sees one header, so such a pair is
+    /// reported as bare even though the checkpoint carries the sibling. That
+    /// is the loud side of the trade - the message names the tensor, and a
+    /// silent unscaled read is worse than a loader error it can route around.
+    fn bare_fp8_weight(name: &str, info: &SafetensorInfo) -> Option<Error> {
+        (info.dtype_tag.as_str() == "F8_E4M3" && name.ends_with(".weight")).then(|| {
+            Error::Backend(format!(
+                "safetensors tensor '{name}' is F8_E4M3 without a weight_scale_inv sibling; \
+                 refusing an unscaled FP8 read"
+            ))
+        })
+    }
+
     /// DeepSeek-style block-FP8 arm (Xing4.0 / DeepSeek-V3 family native FP8 exports):
     /// weight tensors are raw F8_E4M3 codes with a separate `weight_scale_inv` F32
     /// sibling of shape `[out/BR, in/BC]`. When the sibling exists, dequant to F32
@@ -1003,6 +1024,9 @@ impl TensorProvider for SafetensorsProvider {
         if let Some(folded) = self.fp8_block_fold(name, &info) {
             return folded;
         }
+        if let Some(e) = Self::bare_fp8_weight(name, &info) {
+            return Err(e);
+        }
 
         // Zero-copy slice of the mmap. `data_offsets` in the safetensors
         // header are relative to the data section, so add the section base.
@@ -1072,6 +1096,9 @@ impl TensorProvider for SafetensorsProvider {
                 shape: info.shape(),
                 fusion_mask: 0,
             });
+        }
+        if let Some(e) = Self::bare_fp8_weight(name, &info) {
+            return Err(e);
         }
         Ok(TensorMeta {
             dtype: info.grim_dtype()?,
@@ -2176,6 +2203,10 @@ mod tests {
         assert!(
             provider_bare.get("w.weight").is_err(),
             "F8_E4M3 without weight_scale_inv must fail loudly, not dequant unscaled"
+        );
+        assert!(
+            provider_bare.meta("w.weight").is_err(),
+            "meta must agree with get: an unscaled F8_E4M3 weight has no dtype"
         );
     }
 

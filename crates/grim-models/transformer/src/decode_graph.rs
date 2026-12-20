@@ -6786,65 +6786,6 @@ impl Qwen35 {
         Ok(())
     }
 
-    /// Multi-token (`n_accept >= 1`, e.g. MTP K3 / DFlash K7) on-device GDN state commit:
-    /// advances `sc_state[layer_idx]` via `grim_gdn_commit_conv_n` and `kda_buf[layer_idx].state`
-    /// via `grim_gdn_commit_ssm_n` in 1 launch each per GDN layer (zero D2H/H2D).
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit_graph_spec_window_n(
-        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
-        layer_idx: usize,
-        qkv_win: &dyn grim_tensor::BackendStorage,
-        nk_win: &dyn grim_tensor::BackendStorage,
-        v_win: &dyn grim_tensor::BackendStorage,
-        decay_win: &dyn grim_tensor::BackendStorage,
-        beta_win: &dyn grim_tensor::BackendStorage,
-        channels: usize,
-        k_minus_1: usize,
-        num_v: usize,
-        num_k: usize,
-        n_accept: usize,
-    ) -> Result<()> {
-        if n_accept == 0 {
-            return Ok(());
-        }
-        let g = graph_slot
-            .as_mut()
-            .and_then(|a| a.downcast_mut::<DecodeGraph>())
-            .ok_or_else(|| {
-                grim_core::error::Error::Config(
-                    "commit_graph_spec_window_n: graph slot is not a captured DecodeGraph".into(),
-                )
-            })?;
-        let sc_st = g.buffers.sc_state.get(layer_idx).ok_or_else(|| {
-            grim_core::error::Error::Config(format!(
-                "commit_graph_spec_window_n: missing sc_state[{layer_idx}]"
-            ))
-        })?;
-        let kda_buf = g
-            .buffers
-            .kda
-            .get(layer_idx)
-            .and_then(|o| o.as_ref())
-            .ok_or_else(|| {
-                grim_core::error::Error::Config(format!(
-                    "commit_graph_spec_window_n: missing kda[{layer_idx}]"
-                ))
-            })?;
-        let dev = grim_backend_rocm::RocmDevice::shared(sc_st.device_ordinal());
-        dev.gdn_commit_conv_n(sc_st, qkv_win, channels, k_minus_1, n_accept)?;
-        dev.gdn_commit_ssm_n(
-            &kda_buf.state,
-            nk_win,
-            v_win,
-            decay_win,
-            beta_win,
-            num_v,
-            num_k,
-            n_accept,
-        )?;
-        Ok(())
-    }
-
     /// Append one KDA/GDN replay record to the graph buffer cursor. Host
     /// bookkeeping only; device-state binding is a separate increment.
     pub fn append_graph_replay_record(

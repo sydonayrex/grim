@@ -33,12 +33,25 @@ pub(crate) async fn text_completions_route(
         payload.prompt.to_string()
     };
 
-    let prompt_tokens: Vec<u32> = {
+    let (prompt_tokens, prompt_token_bytes): (Vec<u32>, Option<grim_scheduler::TokenBytes>) = {
         let tok_guard = state.lock_tokenizer();
-        if let Some(ref tok) = *tok_guard {
-            tok.encode(&raw_prompt)
-        } else {
-            raw_prompt.bytes().map(|b| b as u32).collect()
+        match tok_guard.as_ref() {
+            Some(tok) => {
+                let ids = tok.encode(&raw_prompt);
+                // T2.4: exact text bytes per token, 1:1 with `ids`.
+                let tb = grim_scheduler::TokenBytes::from_pieces(
+                    ids.iter().map(|&id| tok.token_bytes(id)),
+                );
+                (ids, Some(tb))
+            }
+            // No tokenizer: each token is one raw prompt byte.
+            None => {
+                let ids: Vec<u32> = raw_prompt.bytes().map(|b| b as u32).collect();
+                let tb = grim_scheduler::TokenBytes::from_pieces(
+                    ids.iter().map(|&b| vec![b as u8]),
+                );
+                (ids, Some(tb))
+            }
         }
     };
 
@@ -120,6 +133,12 @@ pub(crate) async fn text_completions_route(
                     } else {
                         None
                     },
+                    if step == 0 {
+                        prompt_token_bytes.clone()
+                    } else {
+                        None
+                    },
+                    max_tokens as usize,
                     vocab_size,
                     Some(model_clone.clone()),
                 )
@@ -209,6 +228,7 @@ pub(crate) async fn text_completions_route(
         let timeout_secs = request_timeout_secs();
         let state_clone = state.clone();
         let prompt_tokens_clone = prompt_tokens.clone();
+        let prompt_token_bytes_clone = prompt_token_bytes.clone();
         let model_name_clone = model_name.clone();
         let sampler_clone = sampler.clone();
 
@@ -225,6 +245,12 @@ pub(crate) async fn text_completions_route(
                     } else {
                         None
                     },
+                    if step == 0 {
+                        prompt_token_bytes_clone.clone()
+                    } else {
+                        None
+                    },
+                    max_tokens as usize,
                     vocab_size,
                     Some(model_name_clone.clone()),
                 )

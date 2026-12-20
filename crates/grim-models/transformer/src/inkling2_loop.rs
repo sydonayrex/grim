@@ -7028,7 +7028,18 @@ impl Inkling2Loop {
             self.cfg.final_logit_softcapping,
         )?;
         rocm0.synchronize();
-        let logits = capped_st.to_cpu_vec_f32()?;
+        // B4 (plans/MTP-audit-im.md), opt-in `GRIM_INKLING2_DEVLOGITS=1`: hand
+        // the verify window's logits to the caller device-resident so the
+        // accept decision can run on the device instead of on a full-window
+        // copy. The host dumps and probes below need the copy, so they stay on
+        // the host path. Read per call: tests toggle it. GPU-unverified as of
+        // 2026-12-20 (gate: tests/inkling2_dev_logits_parity.rs).
+        let keep_on_device = inkling2_logits_stay_on_device();
+        let logits = if keep_on_device {
+            Vec::new()
+        } else {
+            capped_st.to_cpu_vec_f32()?
+        };
         // A1 aligned dump: the returned logits rows, keyed by position, so the
         // end-to-end rel is computable from dumps alone.
         if let Some(dir) = sub_dump_dir(&rocm0) {
@@ -7045,7 +7056,7 @@ impl Inkling2Loop {
         // GRIM_INKLING2_PROBE=1: print last-row top-5 (compare against the HF
         // reference: top-1 should be <|message_model|> = 200001 on the templated
         // "capital of France" prompt)
-        if std::env::var("GRIM_INKLING2_PROBE").as_deref() == Ok("1") {
+        if std::env::var("GRIM_INKLING2_PROBE").as_deref() == Ok("1") && !keep_on_device {
             let last = &logits[(out_seq - 1) * self.cfg.unpadded_vocab_size..];
             let mut top: Vec<usize> = (0..last.len()).collect();
             top.sort_by(|a, b| last[*b].partial_cmp(&last[*a]).unwrap());
@@ -7053,11 +7064,31 @@ impl Inkling2Loop {
             eprintln!("[inkling2-probe] prefill top5: {:?}", top);
         }
         session.advance_pos(seq);
-        Ok(grim_backend_cpu::cpu_tensor(
-            logits,
-            Shape::new(vec![out_seq, self.cfg.unpadded_vocab_size]),
-        ))
+        let shape = Shape::new(vec![out_seq, self.cfg.unpadded_vocab_size]);
+        if keep_on_device {
+            let ordinal = match self.device {
+                Device::Rocm(o) => o,
+                _ => return Err(grim_core::error::Error::Backend(
+                    "inkling2: device logits requested on a non-ROCm device".into(),
+                )),
+            };
+            let storage: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(capped_st);
+            return Ok(Tensor::new(
+                storage,
+                shape,
+                grim_tensor::DType::F32,
+                grim_tensor::QuantProvenance::GrimNative,
+                Device::Rocm(ordinal),
+            ));
+        }
+        Ok(grim_backend_cpu::cpu_tensor(logits, shape))
     }
+}
+
+/// Pure: should `forward_rocm` return the window logits device-resident
+/// instead of a host copy? Opt-in (`GRIM_INKLING2_DEVLOGITS=1`), default off.
+pub fn inkling2_logits_stay_on_device() -> bool {
+    std::env::var("GRIM_INKLING2_DEVLOGITS").as_deref() == Ok("1")
 }
 
 impl Model for Inkling2Loop {
@@ -8482,13 +8513,20 @@ impl Inkling2Loop {
         Ok(())
     }
 
+    /// Pure: a slot length after `inkling2_rollback_mn(target_pos, _)`. The
+    /// rewind only ever shrinks: a slot already at or below `target_pos` is
+    /// left alone. Extracted so the rule is testable without a device.
+    pub fn inkling2_rollback_len(cur_len: usize, target_pos: usize) -> usize {
+        cur_len.min(target_pos)
+    }
+
     /// True while the decode graph holds the session slots (adopted).
     pub fn inkling2_adopted(&self) -> bool {
         self.graph_state.lock().unwrap().is_some()
     }
 
     /// Roll graph-served state back to `target_pos` with `keep` block rows
-    /// committed: rings restore from the per-replay in-graph snapshots (zero
+    /// committed (slot lengths through [`inkling2_rollback_len`]): rings restore from the per-replay in-graph snapshots (zero
     /// recomputation), KV arenas rewind to `target_pos` host-side (device rows
     /// beyond it are never read — the next replay's cache_offset overwrites
     /// them). Returns false when no snapshot exists (nothing served by graph).
@@ -8530,15 +8568,13 @@ impl Inkling2Loop {
                 slot.mlp_sconv_len = l.3;
             }
             if let Some(a) = slot.gpu_kv.as_mut() {
-                a.len = a.len.min(target_pos);
+                a.len = Self::inkling2_rollback_len(a.len, target_pos);
             }
-            if slot.pos_cache.len() > target_pos {
-                slot.pos_cache.truncate(target_pos);
-            }
-            if slot.k8v4_cache.len() > target_pos {
-                slot.k8v4_cache.truncate(target_pos);
-            }
+            slot.pos_cache.truncate(Self::inkling2_rollback_len(slot.pos_cache.len(), target_pos));
+            slot.k8v4_cache.truncate(Self::inkling2_rollback_len(slot.k8v4_cache.len(), target_pos));
         }
+        // `keep` is not a length input: the caller only rolls back in the
+        // reject direction (rings restore from snapshots, arenas rewind).
         let _ = keep;
         true
     }

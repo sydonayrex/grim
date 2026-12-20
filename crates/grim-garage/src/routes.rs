@@ -315,6 +315,14 @@ pub fn build_router(state: AppState) -> Router {
             "/api/models/{id}/bolt-ons/{slot}",
             delete(detach_bolt_on_route),
         )
+        .route(
+            "/api/models/{id}/sidecars",
+            get(list_sidecars_route).post(attach_sidecar_route),
+        )
+        .route(
+            "/api/models/{id}/sidecars/{kind}",
+            delete(detach_sidecar_route),
+        )
         .route("/api/chat/load", post(load_model_handler))
         .route("/api/chat", post(chat_handler))
         .route("/api/diagnostics", get(get_diagnostics))
@@ -1080,6 +1088,98 @@ async fn detach_bolt_on_route(
     }
 }
 
+/// Body of `POST /api/models/{id}/sidecars`.
+#[derive(serde::Deserialize)]
+struct AttachSidecarRequest {
+    kind: String,
+    path: String,
+}
+
+/// `GET /api/models/{id}/sidecars` - the four-kind directory (or v1 trailer).
+async fn list_sidecars_route(
+    AxumPath(model_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let model_path = resolve_safe_model_path(&model_id)?;
+    let infos = grim_format::format_v2::list_sidecars(&model_path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    let list: Vec<serde_json::Value> = infos
+        .iter()
+        .map(|i| {
+            json!({
+                "kind": i.name,
+                "version": i.version,
+                "size": i.size,
+                "sha256": i.sha256.map(|s| s.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "model_id": model_id, "sidecars": list })))
+}
+
+/// `POST /api/models/{id}/sidecars` - bolt one sidecar on; replaces that kind.
+async fn attach_sidecar_route(
+    AxumPath(model_id): AxumPath<String>,
+    Json(req): Json<AttachSidecarRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let model_path = resolve_safe_model_path(&model_id)?;
+    if let Err(e) = validate_job_path("path", &req.path) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e }))));
+    }
+    let kind = grim_format::format_v2::sidecar_kind_from_str(&req.kind)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+    let blob = grim_format::format_v2::sidecar_source_bytes(&req.path, kind).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    grim_format::format_v2::put_sidecar(
+        &model_path,
+        grim_format::format_v2::SidecarEntryV2 {
+            kind,
+            version: 1,
+            inner_magic: grim_format::format_v2::sidecar_inner_magic(kind),
+            ..Default::default()
+        },
+        blob,
+    )
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(json!({
+        "status": "attached",
+        "model_id": model_id,
+        "kind": grim_format::format_v2::sidecar_kind::name(kind),
+    })))
+}
+
+/// `DELETE /api/models/{id}/sidecars/{kind}` - remove one sidecar kind.
+async fn detach_sidecar_route(
+    AxumPath((model_id, kind)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let model_path = resolve_safe_model_path(&model_id)?;
+    let kind_id = grim_format::format_v2::sidecar_kind_from_str(&kind)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+    let removed = grim_format::format_v2::remove_sidecar(&model_path, kind_id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(json!({
+        "status": if removed { "detached" } else { "absent" },
+        "model_id": model_id,
+        "kind": kind,
+    })))
+}
+
 async fn sse_metrics(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1528,6 +1628,7 @@ async fn chat_handler(
                 repeat_penalty: 1.0,
                 thinking_level: grim_core::sampler::ThinkingLevel::Default,
                 min_tokens: 0,
+                min_p: 0.0,
             },
             seed,
         ))
@@ -1549,6 +1650,9 @@ async fn chat_handler(
             input_ids: None,
             session: None,
             turn_boundaries: Vec::new(),
+            token_bytes: None,
+            text_alignment: None,
+            generation_reserve: 0,
         }) {
             eprintln!("[chat_handler] enqueue_request failed: {e}");
         }

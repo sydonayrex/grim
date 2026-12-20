@@ -2,6 +2,15 @@
 
 use crate::*;
 
+/// Resident-byte budget for a host checkpoint pool, from `key` (0 disables the
+/// byte budget and leaves only the historical count cap).
+fn host_checkpoint_budget(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
 impl Engine {
     pub fn new(config: EngineConfig) -> Self {
         let mut pool = KvBlockPool::new(
@@ -9,6 +18,10 @@ impl Engine {
             config.num_kv_heads,
             config.head_dim,
         );
+        // T2.3: bound the host-side recurrent-checkpoint pool by bytes, not
+        // just entry count, so long sessions cannot grow it into an OOM.
+        pool.recurrent_checkpoints
+            .set_byte_budget(host_checkpoint_budget("GRIM_RECURRENT_CKPT_BYTES", 1 << 30));
 
         // KV-cache quantization. `EngineConfig.kv_compressor` takes precedence;
         // otherwise `GRIM_KV_QUANT` attaches a Lloyd-Max compressor that the
@@ -303,7 +316,13 @@ impl Engine {
             radix_lookups: 0,
             radix_hit_requests: 0,
             radix_hit_tokens: 0,
-            conversation_ckpts: grim_memory::ConversationCheckpointCache::default(),
+            conversation_ckpts: {
+                // T2.3: the conversation pool is byte-budgeted too (default
+                // 256 MiB) so parked sessions cannot pin unbounded state.
+                let mut c = grim_memory::ConversationCheckpointCache::default();
+                c.set_byte_budget(host_checkpoint_budget("GRIM_CONV_CKPT_BYTES", 256 << 20));
+                c
+            },
             divergence_sigs: grim_memory::DivergenceSignatureRing::default(),
             last_session_prompt: HashMap::new(),
             disk_prefix_store: {

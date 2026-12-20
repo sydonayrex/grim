@@ -92,6 +92,9 @@ fn test_engine_decode_sampling_interaction_pipeline() {
         consumed_tokens: 0,
         adapter_ids: Vec::new(),
         input_ids: Some(prompt_tokens.clone()),
+        token_bytes: None,
+        text_alignment: None,
+        generation_reserve: 0,
         session: None,
         turn_boundaries: Vec::new(),
     };

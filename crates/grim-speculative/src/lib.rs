@@ -37,7 +37,7 @@ pub use depth_tuner::{
 };
 pub use draft_policy::{draft_policy_enabled, DraftPolicy, DraftSource};
 pub use may_verify::{spec_may_verify_enabled, FallbackConfig, MayVerifyGate, SpecFallback};
-pub use inkling2_mtp_adapter::{inkling2_graph_mtp_active, Inkling2MtpGraphAdapter};
+pub use inkling2_mtp_adapter::{inkling2_graph_mtp_active, inkling2_verify_guard_serves_per_row, Inkling2MtpGraphAdapter};
 pub use mtp_provider_adapter::MtpProviderAdapter;
 pub use distill::{compress_distill_report, train_speculative_draft};
 pub use draft_backbone::{DraftBackbone, DraftBlock};

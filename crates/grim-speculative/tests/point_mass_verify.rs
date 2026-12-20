@@ -105,9 +105,9 @@ fn point_mass_blocks_route_to_point_mass_only_when_sampled() {
         confidence: vec![],
         point_mass: true,
     };
-    assert_eq!(verify_dispatch(&block, false), VerifyRoute::PointMass);
+    assert_eq!(verify_dispatch(&block, false, false), VerifyRoute::PointMass);
     assert_eq!(
-        verify_dispatch(&block, true),
+        verify_dispatch(&block, true, false),
         VerifyRoute::Existing,
         "greedy is exact already; it stays on the argmax path"
     );
@@ -115,7 +115,7 @@ fn point_mass_blocks_route_to_point_mass_only_when_sampled() {
         point_mass: false,
         ..block
     };
-    assert_eq!(verify_dispatch(&chain, false), VerifyRoute::Existing);
+    assert_eq!(verify_dispatch(&chain, false, false), VerifyRoute::Existing);
 }
 
 #[test]

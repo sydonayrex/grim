@@ -307,8 +307,14 @@ impl Launcher {
 ///
 /// K-quant expert arms pack the two bank formats into one `u16`:
 /// [`kq`]`(gate, down)` where each byte is a `kq_native_fmt_id` value
-/// (0=IQ3S, 1=Q4K, 2=IQ3XXS, 3=IQ2S, 4=IQ2XS, 5=IQ2XXS, 6=IQ1M) or
+/// (0=IQ3S, 1=Q4K, 2=IQ3XXS, 3=IQ2S, 4=IQ2XS, 5=IQ2XXS, 6=IQ1M, 7=IQ4XS) or
 /// [`KQ_UNKNOWN`] when the launcher does not receive that bank's format.
+///
+/// `7 = IQ4XS` is the grouped IQ4_XS MoE GEMV
+/// (`grim_dot4_iq4xs_q81_moe_grouped`, registered at `fmt == 7` in
+/// `launch_dot4_moe_grouped_batched`). Its lane walk covers 256-weight
+/// super-blocks, so it is only registered when `K % 256 == 0`; the fused
+/// bank refuses `IQ4_XS` at any other K and the generic per-expert arm runs.
 pub mod fmt {
     /// The launcher does not specialize on a weight format.
     pub const UNSPECIFIED: u16 = 0xFFFF;

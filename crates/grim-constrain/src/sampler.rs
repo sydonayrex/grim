@@ -80,9 +80,9 @@ impl ConstrainedSampler {
 impl Sampler for ConstrainedSampler {
     fn sample(&self, logits: &Tensor, history: &[u32]) -> Result<u32> {
         let vocab_size = logits.shape().dims().last().copied().unwrap_or(0);
-        let mask = self.compute_mask(vocab_size);
+        let mask = self.compute_mask(vocab_size)?;
         let mut v = logits.to_vec_f32()?;
-        apply_mask(&mut v, &mask);
+        apply_mask(&mut v, &mask)?;
         // Rebuild a CPU tensor from the masked logits and delegate.
         // The inner sampler's sampling policy (temperature/top-p) still applies within the masked set.
         let masked = grim_backend_cpu::cpu_tensor(v, logits.shape().clone());
@@ -130,53 +130,67 @@ impl ConstrainedSampler {
 
     /// Compute the validity mask for the current FSM/schema state.
     /// With a vocabulary attached, this simulates each token through the FSM and masks the ones.
-    fn compute_mask(&self, vocab_size: usize) -> Vec<bool> {
-        if self.vocab.is_none() {
-            tracing::warn!(
-                "ConstrainedSampler: compute_mask running without attached vocab; falling back to unconstrained mask"
-            );
-        }
-        match &self.constraint {
+    ///
+    /// T4.3 loud-failure contract: a missing vocabulary, a mask that does not cover the whole
+    /// logits row, or a mask that admits no token are all hard errors - never a silent
+    /// unconstrained (or partially constrained) fallback.
+    fn compute_mask(&self, vocab_size: usize) -> Result<Vec<bool>> {
+        let vocab = self.vocab.as_ref().ok_or_else(|| {
+            grim_tensor::error::Error::Backend(
+                "constrained sampler requires an attached vocabulary; none was provided".into(),
+            )
+        })?;
+        let (mask, fsm_done) = match &self.constraint {
             Constraint::JsonObject => {
-                if let Some(vocab) = &self.vocab {
-                    let fsm = self.fsm.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut mask = cache.mask_for(fsm.clone(), vocab).to_vec();
-                    if mask.len() != vocab_size {
-                        mask.resize(vocab_size, true);
-                    }
-                    return mask;
-                }
-                vec![true; vocab_size]
+                let fsm = self.fsm.lock().unwrap_or_else(|e| e.into_inner());
+                let done = fsm.is_done();
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                (cache.mask_for(fsm.clone(), vocab).to_vec(), done)
             }
             Constraint::JsonSchema(comp) => {
-                if let Some(vocab) = &self.vocab {
-                    let fsm = self.fsm.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    // 1. Fast O(1) state-cached PDA mask eliminates structurally invalid tokens
-                    let base_mask = cache.mask_for(fsm.clone(), vocab);
-                    let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+                let fsm = self.fsm.lock().unwrap_or_else(|e| e.into_inner());
+                let done = fsm.is_done();
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                // 1. Fast O(1) state-cached PDA mask eliminates structurally invalid tokens
+                let base_mask = cache.mask_for(fsm.clone(), vocab);
+                let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
 
-                    // 2. Query schema validity mask.
-                    let all_valid: Arc<[bool]> = vec![true; vocab_size].into();
-                    let schema_mask = if comp.inside_string_fast_path(&output) {
-                        &all_valid
-                    } else {
-                        &comp.mask_for(vocab, &output)
-                    };
-                    let mut mask = Vec::with_capacity(vocab_size);
-
-                    for (&struct_ok, &schema_ok) in base_mask.iter().zip(schema_mask.iter()) {
-                        mask.push(struct_ok && schema_ok);
-                    }
-                    if mask.len() != vocab_size {
-                        mask.resize(vocab_size, true);
-                    }
-                    return mask;
+                // 2. Query schema validity mask.
+                let all_valid: Arc<[bool]> = vec![true; vocab_size].into();
+                let schema_mask = if comp.inside_string_fast_path(&output) {
+                    &all_valid
+                } else {
+                    &comp.mask_for(vocab, &output)
+                };
+                let mut mask = Vec::with_capacity(vocab_size);
+                for (&struct_ok, &schema_ok) in base_mask.iter().zip(schema_mask.iter()) {
+                    mask.push(struct_ok && schema_ok);
                 }
-                vec![true; vocab_size]
+                (mask, done)
             }
+        };
+        if mask.len() != vocab_size {
+            return Err(grim_tensor::error::Error::Shape(format!(
+                "constrained sampler mask length {} does not cover the {vocab_size}-wide logits row \
+                 (vocabulary has {} tokens); refusing to pad unconstrained positions",
+                mask.len(),
+                vocab.len()
+            )));
         }
+        if !mask.iter().any(|&m| m) {
+            if fsm_done {
+                // The constrained document is complete: there is nothing left to
+                // enforce, so release the mask (EOS/stop closes the stream). This
+                // is a satisfied constraint, not an unsatisfiable one.
+                return Ok(vec![true; vocab_size]);
+            }
+            return Err(grim_tensor::error::Error::Backend(
+                "constrained sampler: the allowed token set is empty at this generation step; \
+                 the constraint can no longer be satisfied"
+                    .into(),
+            ));
+        }
+        Ok(mask)
     }
 
     /// Return deterministic lookahead string if the current FSM/schema state only permits a single literal continuation.
@@ -254,5 +268,93 @@ mod tests {
         let mask = fsm.valid_tokens(&vocab);
         assert!(mask[5], "token `}}` should be valid after `{{`");
         drop(fsm);
+    }
+
+    // --- T4.3: loud constraint failure ---------------------------------------
+
+    fn greedy() -> std::sync::Arc<dyn Sampler> {
+        std::sync::Arc::new(GreedySampler::new(1.0)) as std::sync::Arc<dyn Sampler>
+    }
+
+    fn six_logits() -> Tensor {
+        grim_backend_cpu::cpu_tensor(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            grim_tensor::Shape::new(vec![1, 6]),
+        )
+    }
+
+    /// T4.3: no attached vocabulary is a hard error - never an unconstrained mask.
+    #[test]
+    fn test_t43_sample_without_vocab_is_error() {
+        let cs = constrained_json_object(greedy());
+        let err = cs.sample(&six_logits(), &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("vocabulary"),
+            "error must name the missing vocabulary, got: {err}"
+        );
+    }
+
+    /// T4.3: a mask that does not cover the full logits row must error, not be padded with `true`.
+    #[test]
+    fn test_t43_short_mask_is_error_not_padded() {
+        let vocab: std::sync::Arc<[String]> = std::sync::Arc::from(vec![
+            "{".to_string(),
+            "}".to_string(),
+            "\"k\"".to_string(),
+            ":".to_string(),
+            "1".to_string(),
+            ",".to_string(),
+        ]);
+        let cs = constrained_json_object(greedy()).with_vocab(vocab);
+        // 10 logits but only 6 vocab entries: today the mask is padded with `true`,
+        // letting 4 unconstrained positions through.
+        let logits = grim_backend_cpu::cpu_tensor(
+            vec![1.0; 10],
+            grim_tensor::Shape::new(vec![1, 10]),
+        );
+        let err = cs.sample(&logits, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("mask"),
+            "error must name the mask/vocab mismatch, got: {err}"
+        );
+    }
+
+    /// T4.3: when the constraint admits no token at all, sampling must fail loudly
+    /// instead of falling through to an arbitrary token from the inner sampler.
+    #[test]
+    fn test_t43_empty_allowed_set_is_error() {
+        // At the JSON root `}` can never start a value, so the allowed set is empty.
+        let vocab: std::sync::Arc<[String]> =
+            std::sync::Arc::from(vec!["}".to_string(), "]".to_string()]);
+        let cs = constrained_json_object(greedy()).with_vocab(vocab);
+        let logits = grim_backend_cpu::cpu_tensor(
+            vec![1.0, 2.0],
+            grim_tensor::Shape::new(vec![1, 2]),
+        );
+        let err = cs.sample(&logits, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("empty"),
+            "error must say the allowed set is empty, got: {err}"
+        );
+    }
+
+    /// T4.3: a *satisfied* constraint (FSM Done) is not an error - the document is
+    /// complete, so the mask releases instead of failing (EOS/stop closes the stream).
+    #[test]
+    fn test_t43_completed_constraint_releases_instead_of_erroring() {
+        let vocab: std::sync::Arc<[String]> =
+            std::sync::Arc::from(vec!["{".to_string(), "}".to_string()]);
+        let cs = constrained_json_object(greedy()).with_vocab(vocab);
+        let logits = grim_backend_cpu::cpu_tensor(
+            vec![1.0, 2.0],
+            grim_tensor::Shape::new(vec![1, 2]),
+        );
+        // `{` opens the object (greedy picks index 1 `}`? no: `}` invalid at root).
+        assert_eq!(cs.sample(&logits, &[]).unwrap(), 0);
+        // `}` completes the document.
+        assert_eq!(cs.sample(&logits, &[]).unwrap(), 1);
+        // The FSM is Done: the allowed set is empty but that must not error.
+        cs.sample(&logits, &[])
+            .expect("a completed constraint must release, not fail");
     }
 }

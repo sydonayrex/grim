@@ -3175,6 +3175,22 @@ impl RocmDevice {
         )
     }
 
+    /// A/B entry for the 4-row hv arm (the pre-2026-12-19 m=3..7 route).
+    pub fn launch_dot4_iq4xs_q81_gemv_rows_hv4_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
+            act_q81, b_storage, out_storage, m, n, k, 4,
+            "grim_dot4_iq4xs_q81_gemv_rows_hv4",
+        )
+    }
+
     /// Prototype hv row-sharing launcher for IQ4_NL (quest Q11): `rows` in
     /// {2,4,8} selects `grim_dot4_iq4nl_q81_gemv_rows_hv{rows}`. Same grid and
     /// block as the IQ4_XS hv wrappers (16 columns x `rows` per CTA, 128 thr).
@@ -3433,7 +3449,11 @@ impl RocmDevice {
                 k,
             );
         }
-        if m >= 8 && rows_hv2 && k % 256 == 0 {
+        // A/B at N=K=4096, gfx1201 (2026-12-19): hv8 wins from m=5 (one
+        // 8-row group: 18.0-18.1 us vs hv4's 20.9-21.3, +16-18%), while at
+        // m=3..4 hv4 is still ahead (15.2/14.5 vs hv8 15.9/15.4, +5-6%).
+        // hv2 keeps m=2 (rows_r2/hv2 tie there).
+        if m >= 5 && rows_hv2 && k % 256 == 0 {
             return self.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(
                 act_q81,
                 b_storage,
@@ -3443,7 +3463,7 @@ impl RocmDevice {
                 k,
             );
         }
-        if m >= 3 && m < 8 && rows_hv2 && k % 256 == 0 {
+        if m >= 3 && rows_hv2 && k % 256 == 0 {
             return self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
                 act_q81,
                 b_storage,
@@ -3476,17 +3496,13 @@ impl RocmDevice {
                 k,
             );
         }
-        if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
-            return self.launch_dot4_4row_u4_for_ab(
-                "grim_dot4_iq4xs_q81_gemv_4row_u4",
-                act_q81,
-                b_storage,
-                out_storage,
-                m,
-                n,
-                k,
-            );
-        }
+        // M=1 (A/B 2026-12-19, gfx1201): sub_v8 is the arm at both regimes -
+        // 730 GB/s vs 4row_u4's 295 GB/s kernel-only at N=K=4096 (IC-resident)
+        // and 581 GB/s vs 544 GB/s at N=K=14336 (DRAM-honest, 92% vs 86% of
+        // the HBM ceiling, two process runs each). The old `m == 1` 4row_u4
+        // branch (added for "2.5-3.2x cold DRAM") predates the v8 ship
+        // override and is a measured loss now, so M=1 falls through to the
+        // v8 default below.
         static SUB_V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sub_v2 = *SUB_V2.get_or_init(|| {
             !matches!(
@@ -3923,7 +3939,7 @@ impl RocmDevice {
     }
 
     /// High-occupancy grouped MoE `dot4` GEMV (`grid = (ceil(N/4), top_k, 1)` wave32 CTAs).
-    /// `fmt`: `0 = IQ3_S`, `2 = IQ3_XXS`.
+    /// `fmt`: `0 = IQ3_S`, `2 = IQ3_XXS`, `7 = IQ4_XS` (needs `K % 256 == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_dot4_moe_grouped(
         &self,
@@ -3973,6 +3989,16 @@ impl RocmDevice {
             4 => "grim_dot4_iq2xs_q81_moe_grouped",
             5 => "grim_dot4_iq2xxs_q81_moe_grouped",
             6 => "grim_dot4_iq1m_q81_moe_ptrs",
+            // IQ4_XS walks 256-weight super-blocks (sub_v8 lane decomposition);
+            // a K that is not a multiple of 256 has no correct walk here. The
+            // callers refuse the fused path for such K (try_build returns None),
+            // so this is a loud backstop, never a silent wrong answer.
+            7 if k % 256 == 0 => "grim_dot4_iq4xs_q81_moe_grouped",
+            7 => {
+                return Err(Error::Backend(format!(
+                    "launch_dot4_moe_grouped: IQ4_XS (fmt 7) requires K % 256 == 0, got K={k}"
+                )));
+            }
             _ => {
                 return Err(Error::Backend(format!(
                     "launch_dot4_moe_grouped: unsupported fmt {fmt}"
@@ -5854,6 +5880,11 @@ impl RocmDevice {
     /// Generic host launcher for any `grim_mmq_<tag>_wmma_<tm>x<tn>` entry of
     /// the MMQ engine: q8_1 activations, packed weights, f32 `[m, n]` output.
     /// Grid follows the kernel's own tile; thread count from `wmma_threads`.
+    ///
+    /// When [`Self::mmq_split_k_for_launch`] returns a factor > 1 the K range is
+    /// split across `grid.z`, the kernel writes `splits` `[m, n]` f32 planes
+    /// into a partials buffer, and `grim_split_k_reduction_f32` sums them into
+    /// `out_storage` on the same stream (ascending, no atomics - deterministic).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_mmq_wmma_for_ab(
         &self,
@@ -5877,19 +5908,58 @@ impl RocmDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
         let threads = crate::kernels::mmq_rdna::wmma_threads(tile_m, tile_n);
-        let grid_dim = HipDim3::new(
-            (n as u32).div_ceil(tile_n as u32),
-            (m as u32).div_ceil(tile_m as u32),
-            1,
+        let grid_x = (n as u32).div_ceil(tile_n as u32);
+        let grid_y = (m as u32).div_ceil(tile_m as u32);
+        let splits = self.mmq_split_k_for_launch(
+            kernel_name,
+            grid_x as usize * grid_y as usize,
+            k / 32,
+            threads,
+            m,
+            n,
+            out_storage,
         );
+        // splits > 1: the kernel writes each split's plane into partials, then
+        // the reduction sums them into the real output. A failed allocation
+        // degrades to the unsplit launch instead of failing the matmul.
+        let partials = if splits > 1 {
+            let dtype = DType {
+                arith: ArithType::F32,
+                storage: grim_tensor::dtype::Storage::Native,
+            };
+            match RocmStorage::alloc_gpu(
+                &Shape::new(vec![splits, m, n]),
+                dtype,
+                &self.allocator,
+                self.ordinal(),
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!(
+                        "[mmq-splitk] {kernel_name}: partials alloc failed ({e}); running unsplit"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let splits = if partials.is_some() { splits } else { 1 };
+        let c_ptr = match &partials {
+            Some(p) => p.device_ptr.ok_or_else(|| {
+                Error::Backend(format!("{kernel_name}: partials has no device ptr"))
+            })?,
+            None => out_ptr,
+        };
+        let grid_dim = HipDim3::new(grid_x, grid_y, splits as u32);
         let block_dim = HipDim3::new(threads, 1, 1);
         let mut aptr = a_ptr;
         let mut bptr = b_ptr;
-        let mut optr = out_ptr;
+        let mut optr = c_ptr;
         let mut mm = m as i32;
         let mut nn = n as i32;
         let mut kk = k as i32;
-        self.launch_compute_kernel(
+        let stream = self.launch_compute_kernel(
             kernel_name,
             grid_dim,
             block_dim,
@@ -5901,7 +5971,73 @@ impl RocmDevice {
                 arg(&mut nn),
                 arg(&mut kk),
             ],
-        )
+        )?;
+        if let Some(partials) = &partials {
+            self.launch_split_k_reduction(partials, out_storage, m, n, splits as u32)?;
+        }
+        Ok(stream)
+    }
+
+    /// Split-K factor for one MMQ WMMA launch.
+    ///
+    /// Always 1 for non-WMMA entries (the DP4A kernel has no split-K), for the
+    /// residual-add entries - their epilogue adds `resid` per split, which the
+    /// reduction would sum `splits` times - and while capturing a graph (the
+    /// partials allocation and the extra reduction must not enter the graph).
+    /// Otherwise it is [`crate::kernels::mmq_rdna::mmq_split_k_for`], pinned by
+    /// `GRIM_MMQ_SPLITK=0|<n>` when set, then clamped so the `[splits, m, n]`
+    /// f32 partials stay under 25% of the free VRAM (printed when it binds).
+    fn mmq_split_k_for_launch(
+        &self,
+        entry: &str,
+        grid_ctas: usize,
+        k_blocks: usize,
+        threads: u32,
+        m: usize,
+        n: usize,
+        out_storage: &RocmStorage,
+    ) -> usize {
+        use crate::kernels::mmq_rdna;
+        if !entry.contains("_wmma_")
+            || entry.ends_with("_resid")
+            || k_blocks == 0
+            || out_storage.dtype.arith != ArithType::F32
+            || self.is_capturing()
+        {
+            return 1;
+        }
+        let requested = match mmq_rdna::mmq_split_k_env_override() {
+            Some(0) => return 1,
+            Some(n) => n,
+            None if !mmq_rdna::MMQ_SPLITK_AUTO_ENABLED => return 1,
+            None => {
+                let cu_count = crate::device::probe::active_cu_count(self.ordinal()) as usize;
+                let blocks_per_cu = self
+                    .kernel_max_blocks_per_cu(entry, threads)
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                mmq_rdna::mmq_split_k_for(grid_ctas, k_blocks, cu_count, blocks_per_cu)
+            }
+        };
+        // One block per split is the useful floor: empty splits would only
+        // cost a CTA and a reduction lane.
+        let mut splits = requested.clamp(1, k_blocks);
+        if splits > 1 {
+            if let Some(free) = crate::free_device_memory(self.ordinal()) {
+                let (clamped, changed) = mmq_rdna::mmq_split_k_vram_clamp(splits, m, n, free);
+                if changed {
+                    eprintln!(
+                        "[mmq-splitk] {entry} m={m} n={n}: splits {splits} -> {clamped}: \
+                         partials {} MB exceeds 1/{} of {} MB free VRAM",
+                        (splits as u64) * (m as u64) * (n as u64) * 4 / 1_000_000,
+                        mmq_rdna::MMQ_SPLITK_VRAM_DIVISOR,
+                        free / 1_000_000
+                    );
+                    splits = clamped;
+                }
+            }
+        }
+        splits
     }
 
     /// LDS-tiled MMQ (TILE_M=16, TILE_N=64, TILE_K=256) for Q4_K x Q8_1 prefill (`m >= 8`).

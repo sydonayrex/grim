@@ -5578,6 +5578,7 @@ impl Qwen38DevKvArena {
 /// GPU-resident snapshot of `Qwen38GdnSession` recurrent + KV state for speculative rollback.
 struct Qwen38RecurrentSnapshot {
     pos: usize,
+    caches: Vec<crate::qwen4exp_gdn::Qwen38GdnCache>,
     dev_gdn: Vec<Option<(usize, grim_backend_rocm::RocmStorage, grim_backend_rocm::RocmStorage)>>,
     dev_kv_lens: Vec<Option<usize>>,
     ple_conv: Vec<Vec<f32>>,
@@ -5713,6 +5714,9 @@ impl grim_core::session::RecurrentHooks for Qwen38RecurrentHooks {
         }
         Ok(Some(Box::new(Qwen38RecurrentSnapshot {
             pos: current_pos,
+            // Host GDN state (conv ring + delta-rule state): the live state on
+            // the CPU/fallback path; a mirror of the device cache on GPU.
+            caches: s.caches.clone(),
             dev_gdn,
             dev_kv_lens,
             ple_conv: s.ple_conv.clone(),
@@ -5799,6 +5803,7 @@ impl grim_core::session::RecurrentHooks for Qwen38RecurrentHooks {
         }
         s.ple_conv = sn.ple_conv.clone();
         s.ngram_ctx = sn.ngram_ctx.clone();
+        s.caches = sn.caches.clone();
         Ok(sn.pos)
     }
 }

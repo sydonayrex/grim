@@ -8,6 +8,18 @@ use std::io::{Read, Seek, SeekFrom, Write};
 /// Magic bytes for `.grim` format: `b"GRIM\x01"`.
 pub const FUCKING_SORCERY: [u8; 5] = [0x47, 0x52, 0x49, 0x4d, 0x01];
 
+/// The 4-byte magic prefix shared by every `.grim` container version; the
+/// fifth byte is the container version.
+pub const GRIM_MAGIC_PREFIX: [u8; 4] = [0x47, 0x52, 0x49, 0x4d]; // "GRIM"
+
+/// Container version 1: the legacy layout (17-byte header, JSON metadata,
+/// fixed tensor registry, payloads, optional `GRIMATT` trailer).
+pub const GRIM_VERSION_V1: u8 = 1;
+
+/// Container version 2: the self-describing layout (fixed header with section
+/// offsets, tagged tensor descriptors, TLV extensions, sidecar directory).
+pub const GRIM_VERSION_V2: u8 = 2;
+
 /// Deprecated alias for [`FUCKING_SORCERY`].
 #[deprecated(note = "renamed to FUCKING_SORCERY")]
 pub const GRIM_MAGIC: [u8; 5] = FUCKING_SORCERY;
@@ -91,6 +103,11 @@ impl GrimHeader {
         }
     }
 
+    /// Container version carried by the fifth magic byte.
+    pub fn version(&self) -> u8 {
+        self.magic[4]
+    }
+
     pub fn write<W: Write>(&self, w: &mut W) -> Result<()> {
         w.write_all(&self.magic)
             .map_err(|e| Error::Backend(format!("Header write failed: {e}")))?;
@@ -101,14 +118,38 @@ impl GrimHeader {
         Ok(())
     }
 
-    pub fn read<R: Read>(r: &mut R) -> Result<Self> {
+    /// Read and validate the 5-byte magic, returning it. The prefix is checked
+    /// before the version so a non-grim file and a future version get distinct
+    /// diagnostics; the version itself is validated by the caller's layout
+    /// dispatch.
+    pub fn read_magic<R: Read>(r: &mut R) -> Result<[u8; 5]> {
         let mut magic = [0u8; 5];
         r.read_exact(&mut magic)
             .map_err(|e| Error::Backend(format!("Header read failed: {e}")))?;
-        if magic != FUCKING_SORCERY {
+        if magic[..4] != GRIM_MAGIC_PREFIX {
             return Err(Error::Backend(format!(
                 "Invalid Header: FuckingSorcery magic mismatched. Expected {:?}, got {:?}",
                 FUCKING_SORCERY, magic
+            )));
+        }
+        match magic[4] {
+            GRIM_VERSION_V1 | GRIM_VERSION_V2 => Ok(magic),
+            v => Err(Error::Backend(format!(
+                "Invalid Header: unsupported .grim container version {v} \
+                 (this build reads v{GRIM_VERSION_V1} and v{GRIM_VERSION_V2})"
+            ))),
+        }
+    }
+
+    /// Read the **v1** header body. A v2 container must go through the
+    /// version-dispatching reader, not this path.
+    pub fn read<R: Read>(r: &mut R) -> Result<Self> {
+        let magic = Self::read_magic(r)?;
+        if magic[4] != GRIM_VERSION_V1 {
+            return Err(Error::Backend(format!(
+                "grim container v{}: read through the version-dispatching entry, \
+                 not GrimHeader::read",
+                magic[4]
             )));
         }
 
@@ -1297,7 +1338,29 @@ impl GrimFile {
 impl GrimFile {
     /// Parse the header + JSON metadata + tensor registry from a reader.
     /// The reader's position after this call is at the start of the raw payload region.
+    ///
+    /// Version dispatch: a v2 container is parsed by
+    /// [`crate::format_v2::GrimFileV2`] and projected onto this v1
+    /// representation, so every existing provider and consumer keeps working.
     pub fn read<R: Read + Seek>(reader: &mut R) -> Result<Self> {
+        // Peek the 5-byte magic, then rewind so each branch reads from a clean
+        // stream. The prefix is validated before the version, as in
+        // `GrimHeader::read_magic`.
+        let start = reader
+            .stream_position()
+            .map_err(|e| Error::Backend(format!("Header read failed: {e}")))?;
+        let mut peek = [0u8; 5];
+        reader
+            .read_exact(&mut peek)
+            .map_err(|e| Error::Backend(format!("Header read failed: {e}")))?;
+        reader
+            .seek(SeekFrom::Start(start))
+            .map_err(|e| Error::Backend(format!("Header read failed: {e}")))?;
+        if peek[..4] == GRIM_MAGIC_PREFIX && peek[4] == GRIM_VERSION_V2 {
+            let v2 = crate::format_v2::GrimFileV2::read(reader)?;
+            return crate::format_v2::project_v2_to_v1(&v2);
+        }
+
         let header = GrimHeader::read(reader)?;
 
         // Metadata JSON layer.
@@ -1424,6 +1487,19 @@ pub fn rewrite_metadata<P: AsRef<std::path::Path>>(
     mutate: impl FnOnce(&mut crate::gguf::GrimMetadata),
 ) -> Result<()> {
     let path = path.as_ref();
+    // A v2 file carries a sidecar directory that this v1 rebuild cannot
+    // re-emit: delegate to the v2-native rewrite, which preserves it.
+    {
+        let mut probe = std::fs::File::open(path)
+            .map_err(|e| Error::Backend(format!("rewrite_metadata open failed: {e}")))?;
+        let mut magic = [0u8; 5];
+        probe
+            .read_exact(&mut magic)
+            .map_err(|e| Error::Backend(format!("rewrite_metadata read failed: {e}")))?;
+        if magic[..4] == GRIM_MAGIC_PREFIX && magic[4] == GRIM_VERSION_V2 {
+            return crate::format_v2::rewrite_metadata_v2(path, mutate);
+        }
+    }
     let mut old_file = std::fs::File::open(path)
         .map_err(|e| Error::Backend(format!("rewrite_metadata open failed: {e}")))?;
     let mut grim = GrimFile::read(&mut old_file)?;
@@ -2120,6 +2196,34 @@ mod tests {
             err.is_err(),
             "Header read must reject unsupported format version"
         );
+    }
+
+    /// The 4-byte prefix identifies a grim container even when the version is
+    /// one this reader path cannot parse: v2 is recognized by `read_magic`,
+    /// then `read` routes it to the version-dispatching entry instead of
+    /// reporting a magic mismatch.
+    #[test]
+    fn test_header_read_recognizes_v2_and_routes_it() {
+        let v2 = [
+            b'G', b'R', b'I', b'M', GRIM_VERSION_V2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut r = &v2[..];
+        assert_eq!(GrimHeader::read_magic(&mut r).unwrap()[4], GRIM_VERSION_V2);
+
+        let mut r = &v2[..];
+        let err = GrimHeader::read(&mut r).unwrap_err().to_string();
+        assert!(err.contains("version-dispatching"), "{err}");
+    }
+
+    /// An unknown version is named as such - never misreported as bad magic.
+    #[test]
+    fn test_header_read_names_an_unknown_version() {
+        let v99 = [
+            b'G', b'R', b'I', b'M', 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut r = &v99[..];
+        let err = GrimHeader::read_magic(&mut r).unwrap_err().to_string();
+        assert!(err.contains("container version 99"), "{err}");
     }
 
     /// Tests bit-exact F16 conversion in `GrimOutlier::encode` and `decode` across extreme floats.

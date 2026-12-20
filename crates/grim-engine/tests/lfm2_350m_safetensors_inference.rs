@@ -90,6 +90,7 @@ fn lfm2_350m_safetensors_rocm_inference_and_prompt_answering() {
         repeat_penalty: 1.5,
         thinking_level: grim_core::sampler::ThinkingLevel::Default,
         min_tokens: 0,
+        min_p: 0.0,
     }
     .into_sampler(42);
     let mut generated_ids = Vec::new();

@@ -2,7 +2,7 @@
 //! correct offsets/sizes, readable payloads, and QLoRA adapter presence.
 
 use grim_format::PayloadCompression;
-use grim_format::format::{FUCKING_SORCERY, GrimFile, GrimHeader};
+use grim_format::format::{GrimFile, GrimHeader, GRIM_MAGIC_PREFIX};
 use grim_tensor::error::{Error, Result};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -92,15 +92,16 @@ fn verify_header<R: Read + Seek>(reader: &mut R, report: &mut VerifyReport) -> R
         .map_err(|e| Error::Backend(e.to_string()))?;
     let header_size = pos_after - pos_before;
 
-    // Check magic bytes
-    if header.magic == FUCKING_SORCERY {
+    // Check magic bytes: the 4-byte prefix identifies a grim container; the
+    // fifth byte is the container version.
+    if header.magic[..4] == GRIM_MAGIC_PREFIX {
         report.magic_ok = true;
-        println!("[OK]  Magic bytes: GRIM\\x01 (valid)");
+        println!("[OK]  Magic bytes: GRIM\\x{:02x} (valid)", header.version());
     } else {
         report.magic_ok = false;
         report.errors.push(format!(
-            "Magic mismatch: expected {:?}, got {:?}",
-            FUCKING_SORCERY, header.magic
+            "Magic mismatch: expected prefix {:?}, got {:?}",
+            GRIM_MAGIC_PREFIX, header.magic
         ));
         println!("[ERR] Magic bytes: {:?} (INVALID)", header.magic);
     }

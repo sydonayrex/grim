@@ -49,6 +49,7 @@ const SAMPLING: SamplingParams = SamplingParams {
     repeat_penalty: 1.5,
     thinking_level: grim_core::sampler::ThinkingLevel::Default,
     min_tokens: 0,
+    min_p: 0.0,
 };
 
 /// Golden token sequence captured from a deterministic CPU run (seed 42,
