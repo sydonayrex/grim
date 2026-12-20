@@ -129,3 +129,42 @@ case remains parallelism-bound, not bandwidth-bound.
   mutate an activation storage in place must set `GRIM_EAGER_Q81_CACHE=0`.
 - M=512 cells remain DVFS-noisy (spread 1.2-1.9); no M=512 arm moved the
   result beyond noise.
+
+---
+
+# Round 3 - 17 listed arms over six adoption areas (2026-12-20, gfx1201)
+
+Same protocol (idle GPU[0], `flock /tmp/grim-gpu.lock`, 5 interleaved samples,
+bitwise output check). The request says eighteen arms; the six areas list
+3+3+3+3+2+3 = 17, all recorded below. `rustfmt` skipped on the touched ROCm
+files for the same reason as rounds 1-2.
+
+| # | arm | change / probe | median / min | exactness | verdict | gate |
+|-|-|-|-|-|-|-|
+| 1a | IQ4_XS MMA-native repack | blocked: the m16n64 MMQ kernel is hand-written with inline raw-block unpacking; consuming a repacked operand layout needs a new kernel variant plus a loader-side repack hook. Only CityCrow (GSQ-RCO) has a repack path today. | - | - | blocked | no existing machinery; a prototype is a new kernel, not a config change |
+| 1b | IQ4_NL repack | blocked: same missing kernel as 1a; IQ4_NL's MMQ route also loses at every measured m (2c), so there is no route to measure a repack win on. | - | - | blocked | structural |
+| 1c | MoE super-tile (16 rows/expert) | blocked: `launch_dot4_moe_grouped` has kernels for IQ2/IQ3 only (IQ4_NL has a separate grouped kernel); a 16-row super-tile is a new MoE kernel. | - | - | blocked | structural |
+| 2a | MMQ gate at m=8, IQ4_XS | lowered the `try_mmq_prefill` m>=64 floor to 8 (temp) + m_cut override; default rows_hv8 91.1 us vs MMQ 290.7 us | 91.1 / - vs 290.7 / - | not checked (lost on time) | reverted | 0.31x, MMQ loses |
+| 2b | MMQ gate at m=16/32, IQ4_XS | same probe; m=16: default 98.6 vs MMQ 143.3 us; m=32: 209.3 vs 310.4 us (default route at m=16/32 is already `grim_mmq_iq4xs_q81_wmma_iu8_m16n64`) | as listed | not checked | reverted | 0.69x / 0.67x |
+| 2c | MMQ gate, IQ4_NL at the best m | m=8: 71.7 vs 339.3 us; m=16: 112.3 vs 330.5; m=32: 189.3 vs 347.4 (best 0.34x at m=16) | as listed | not checked | reverted | no win |
+| 3a | split-K=4, 16x64 tile, N=512 K=4096 m=64 | blocked: the MMQ engine has no split-K/stream-K path (only rocBLAS `split_k` and an unrelated fusion flag); a prototype needs a partial-output buffer and a fixup kernel that do not exist for this engine. | - | - | blocked | structural |
+| 3b | split-K=8 | blocked: same as 3a. | - | - | blocked | structural |
+| 3c | tile choice at best split | blocked: depends on 3a/3b. | - | - | blocked | structural |
+| 4a | double-buffered cold-expert staging | blocked: no IQ4_XS grouped MoE kernel to stage into (see 1c). | - | - | blocked | structural |
+| 4b | expert-major ordering | blocked: same as 4a. | - | - | blocked | structural |
+| 4c | 4a+4b | blocked: depends on 4a/4b. | - | - | blocked | structural |
+| 5a | LDS-staged GEMV at K=2048 | shape-scoped switch probe (no code change needed: sub_v3 A/B entry): production/sub_v8 486.8 GB/s vs sub_v3 301.2 GB/s | 8.62 / 8.55 us vs 13.93 / 13.88 us | bitwise vs production | reverted | sub_v3 loses 38% |
+| 5b | same staging at K=4096 | sub_v8 675.1 vs sub_v3 377.3 GB/s | 12.43 / 12.41 us vs 22.23 / 22.00 us | bitwise | refuted (round-1 result confirmed) | sub_v3 loses 44% |
+| 6a | launch_bounds min-blocks on the 192-VGPR IQ4_XS GEMV | N=2: 256 VGPR, 249 spills, 88.3 us; N=4: 256 VGPR, 165 spills, 65.5 us; N=8: 192 VGPR, 424 spills, 148.0 us; N=16: 96 VGPR, 804 spills, 294.9 us | best N=4: 65.5 / 65.3 us | bitwise (xs_plain fast/plain vs production) | **KEPT N=4** (`93b538123`) | 2.26x vs the uncapped build |
+| 6b | same cap on the IQ WMMA prefill kernel | blocked: the M=512 IQ prefill route is dequant + the generic `grim_wmma_f16_tn_128x128x32`; capping it changes every format, not just IQ4 (not one variable), and the IQ-specific WMMA kernels are not on the measured route. | - | - | blocked | not a one-variable IQ arm |
+| 6c | keep best cap | N=4 is the best of the sweep: 2.26x over the uncapped 192-VGPR build, and N=16 is 2x slower | - | - | kept with 6a | >= 5% |
+
+## Round-3 notes
+
+- Area 2's premise needed a code change, not just the m_cut override:
+  `try_mmq_prefill` has a hard `m >= 64` floor. The probe lowered it to 8 in a
+  temporary build; MMQ lost at every m tested, so the floor stays 64 and no
+  code changed.
+- Area 6a was the only win. The uncapped compiler allocation (192 VGPR, 424
+  spills) is a local optimum: the N=4 cap lets it use 256 VGPR at 6 waves and
+  cuts spills to 165.

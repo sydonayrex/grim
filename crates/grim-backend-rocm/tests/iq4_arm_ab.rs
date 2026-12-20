@@ -170,8 +170,17 @@ struct Case {
 
 /// Uploads IQ4 weights (packed by grim-quant) and a Q8_1 activation row.
 fn iq4_case(dev: &RocmDevice, scheme: grim_tensor::KQuantScheme, seed: u64) -> Case {
+    iq4_case_k(dev, scheme, seed, K)
+}
+
+fn iq4_case_k(
+    dev: &RocmDevice,
+    scheme: grim_tensor::KQuantScheme,
+    seed: u64,
+    k: usize,
+) -> Case {
     let mut rng = Lcg(seed);
-    let w_f32: Vec<f32> = (0..N * K).map(|_| rng.f32()).collect();
+    let w_f32: Vec<f32> = (0..N * k).map(|_| rng.f32()).collect();
     let packed = match scheme {
         grim_tensor::KQuantScheme::IQ4XS => grim_quant::quant_iq4xs(&w_f32).unwrap(),
         grim_tensor::KQuantScheme::IQ4NL => grim_quant::quant_iq4nl(&w_f32).unwrap(),
@@ -180,7 +189,7 @@ fn iq4_case(dev: &RocmDevice, scheme: grim_tensor::KQuantScheme, seed: u64) -> C
     let w = MemoryOps::from_cpu_bytes(
         dev,
         &packed,
-        &Shape::new(vec![N, K]),
+        &Shape::new(vec![N, k]),
         DType {
             arith: ArithType::F32,
             storage: Storage::KQuant(scheme),
@@ -188,11 +197,11 @@ fn iq4_case(dev: &RocmDevice, scheme: grim_tensor::KQuantScheme, seed: u64) -> C
     )
     .expect("upload weights");
 
-    let a: Vec<f32> = (0..K).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
-    let a_f32 = MemoryOps::from_cpu_bytes(dev, &f32_bytes(&a), &Shape::new(vec![1, K]), f32ty())
+    let a: Vec<f32> = (0..k).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+    let a_f32 = MemoryOps::from_cpu_bytes(dev, &f32_bytes(&a), &Shape::new(vec![1, k]), f32ty())
         .expect("upload act");
-    let a_q81 = alloc_rocm(dev, &[(K / 32) * 36], u8ty());
-    dev.launch_quantize_q8_1(as_rocm(a_f32.as_ref()).unwrap(), &a_q81, 1, K)
+    let a_q81 = alloc_rocm(dev, &[(k / 32) * 36], u8ty());
+    dev.launch_quantize_q8_1(as_rocm(a_f32.as_ref()).unwrap(), &a_q81, 1, k)
         .expect("quantize q8_1");
     dev.synchronize();
     Case { a_q81, w }
@@ -536,5 +545,121 @@ fn xs_plain() -> TestResult {
         "[iq4-ab] IQ4XS m=1 cache-key check (second activation): bitwise={bitwise2} max|diff|={maxd2:e}"
     );
     assert!(maxd2 <= 1e-5, "Q8_1 cache reused a stale activation");
+    Ok(())
+}
+
+// ── Round 3, area 5: LDS-staged activation at K=2048 ────────────────────
+
+#[test]
+fn area5_lds_staging() -> TestResult {
+    let Some(dev) = gpu_device() else {
+        eprintln!("[skipped: GRIM_GPU_TEST not set]");
+        return Ok(());
+    };
+    for k in [2048usize, 4096] {
+        let case = iq4_case_k(&dev, grim_tensor::KQuantScheme::IQ4XS, 0x4C44 ^ k as u64, k);
+        let w_rs = case
+            .w
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .expect("rocm weight");
+        let out_prod = alloc_rocm(&dev, &[N], f32ty());
+        let out_v8 = alloc_rocm(&dev, &[N], f32ty());
+        let out_v3 = alloc_rocm(&dev, &[N], f32ty());
+        let act = MemoryOps::from_cpu_bytes(
+            &dev,
+            &f32_bytes(&vec![0.0f32; k]),
+            &Shape::new(vec![1, k]),
+            f32ty(),
+        )?;
+        dev.linear_decode_into(act.as_ref(), w_rs, &out_prod, &case.a_q81)?;
+        dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(&case.a_q81, w_rs, &out_v8, 1, N, k)?;
+        dev.launch_dot4_iq4xs_q81_gemv_v3_for_ab(&case.a_q81, w_rs, &out_v3, 1, N, k)?;
+        dev.synchronize();
+        let prod = read_f32(&out_prod);
+        for (name, st) in [("v8", &out_v8), ("sub_v3", &out_v3)] {
+            let (bitwise, maxd) = cmp_out(&prod, &read_f32(st));
+            eprintln!("[iq4-ab] IQ4XS k={k} m=1 {name} vs production: bitwise={bitwise} max|diff|={maxd:e}");
+        }
+        let arms = ["production", "v8", "sub_v3"];
+        let t = time_arms(&dev, arms.len(), |a| match a {
+            0 => {
+                dev.linear_decode_into(act.as_ref(), w_rs, &out_prod, &case.a_q81)
+                    .unwrap();
+            }
+            1 => {
+                dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(&case.a_q81, w_rs, &out_v8, 1, N, k)
+                    .unwrap();
+            }
+            _ => {
+                dev.launch_dot4_iq4xs_q81_gemv_v3_for_ab(&case.a_q81, w_rs, &out_v3, 1, N, k)
+                    .unwrap();
+            }
+        });
+        let bytes = (N * k / 2) as f64;
+        for (name, st) in arms.iter().zip(t) {
+            print_arm(&format!("IQ4XS k={k} m=1 {name}"), st, bytes);
+        }
+    }
+    Ok(())
+}
+
+// ── Round 3, area 2: MMQ gate below m=64 ────────────────────────────────
+
+#[test]
+fn area2_mmq_gate() -> TestResult {
+    use grim_backend_rocm::device::compute::mcut_sweep::time_matmul;
+    use grim_tensor::KQuantScheme as S;
+    let Some(_dev) = gpu_device() else {
+        eprintln!("[skipped: GRIM_GPU_TEST not set]");
+        return Ok(());
+    };
+    let dir = std::env::temp_dir().join(format!("grim-iq4-mmq-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".cache/grim"))?;
+    std::fs::write(
+        dir.join(".cache/grim/rocm_mcut_table.json"),
+        r#"{"gfx1201|iq4xs|4096|4096": 4, "gfx1201|iq4nl|4096|4096": 4}"#,
+    )?;
+    // HOME is only redirected for the m_cut table: keep the JIT cache where
+    // it was so the kernels do not recompile.
+    if let Ok(home) = std::env::var("HOME") {
+        if std::env::var_os("GRIM_JIT_CACHE_DIR").is_none() {
+            unsafe {
+                std::env::set_var("GRIM_JIT_CACHE_DIR", format!("{home}/.cache/grim/rocm_code_objects"));
+            }
+        }
+    }
+    unsafe { std::env::set_var("HOME", &dir) };
+    let dev = RocmDevice::shared(0);
+    const REPS: usize = 7;
+    const ROUNDS: usize = 5;
+    for m in [8usize, 16, 32, 512] {
+        for (scheme, be, bb) in [(S::IQ4XS, 256usize, 136usize), (S::IQ4NL, 32, 18)] {
+            for gate in ["0", "1"] {
+                unsafe { std::env::set_var("GRIM_IQ_MMQ_PREFILL", gate) };
+                let _ = time_matmul(&dev, scheme, be, bb, N, K, m, 1)?;
+            }
+            let mut best = [f64::INFINITY; 2];
+            let mut route = [String::new(), String::new()];
+            for _ in 0..ROUNDS {
+                for (i, gate) in ["0", "1"].iter().enumerate() {
+                    unsafe { std::env::set_var("GRIM_IQ_MMQ_PREFILL", gate) };
+                    let (t, r) = time_matmul(&dev, scheme, be, bb, N, K, m, REPS)?;
+                    best[i] = best[i].min(t);
+                    route[i] = r;
+                }
+            }
+            eprintln!(
+                "[iq4-ab] MMQ gate m={m} {scheme:?}: default={:.1} us mmq={:.1} us speedup={:.3} \
+                 default_route={} mmq_route={}",
+                best[0],
+                best[1],
+                best[0] / best[1],
+                route[0],
+                route[1]
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
