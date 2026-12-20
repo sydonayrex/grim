@@ -5068,3 +5068,28 @@ kernel void grim_moe_backward_dw(
     }
     dw[id] = acc;
 }
+
+// C[M,N] = A[M,K] @ dequant(B[N,K]) for MXFP8 B: 33-byte groups of 32 values
+// (one E8M0 exponent + 32 E4M3 codes) per column row.
+kernel void grim_fused_dequant_gemm_mxfp8(
+    device const float* a [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int groups = (k + 31) / 32;
+    device const uchar* b_row = b_packed + col * groups * 33;
+    float acc = 0.0f;
+    for (int ki = 0; ki < k; ++ki) {
+        device const uchar* g = b_row + (ki / 32) * 33;
+        float blk_scale = exp2(float(int(g[0]) - 127));
+        acc += a[row * k + ki] * metal_fp8_e4m3_to_float(g[1 + (ki % 32)]) * blk_scale;
+    }
+    out[row * n + col] = acc;
+}

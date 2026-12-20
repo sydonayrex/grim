@@ -5,7 +5,7 @@
 //! the suite green in headless CI environments without an Apple GPU.
 
 use grim_backend_metal::MetalDevice;
-use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage};
+use grim_tensor::dtype::{ArithType, DType, FloatPackScheme, KQuantScheme, QuantFormat, Storage};
 use grim_tensor::{AutogradOps, BackendStorage, CollectiveOps, CoreTensorOps, MemoryOps, Shape};
 use grim_tensor::{ScytheLink, ScythePlacement};
 
@@ -1843,4 +1843,66 @@ fn test_metal_moe_backward_dw() {
     assert!((got_down - want_down).abs() < 1e-5, "d_down {got_down} vs {want_down}");
     assert!((got_gate - want_gate).abs() < 1e-5, "d_gate {got_gate} vs {want_gate}");
     assert!((got_up - want_up).abs() < 1e-5, "d_up {got_up} vs {want_up}");
+}
+
+#[test]
+fn test_metal_fused_dequant_gemm_mxfp8() {
+    use grim_tensor::QuantOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 64usize);
+    let groups = k.div_ceil(32);
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+
+    // MXFP8 B: per column row, `groups` x (E8M0 exponent + 32 E4M3 codes).
+    let mut b_bytes = Vec::with_capacity(n * groups * 33);
+    let mut b_codes = vec![vec![0u8; k]; n];
+    let mut b_exps = vec![vec![0u8; groups]; n];
+    for col in 0..n {
+        for grp in 0..groups {
+            let exp = 124u8 + ((col + grp) % 4) as u8;
+            b_exps[col][grp] = exp;
+            b_bytes.push(exp);
+            for ig in 0..32 {
+                let code = ((col * 31 + grp * 17 + ig * 5 + 3) % 0x70) as u8;
+                b_codes[col][grp * 32 + ig] = code;
+                b_bytes.push(code);
+            }
+        }
+    }
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev
+        .from_cpu_bytes(
+            &b_bytes,
+            &Shape::new(vec![b_bytes.len()]),
+            DType { arith: ArithType::F32, storage: Storage::FloatPack(FloatPackScheme::MxFp8) },
+        )
+        .unwrap();
+
+    let (out, h) = dev
+        .quantized_matmul(a.as_ref(), b.as_ref(), &[], QuantFormat::Q8_0, &Shape::new(vec![m, n]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let e4m3 = |c: u8| -> f32 {
+        let sign = if c & 0x80 != 0 { -1.0f32 } else { 1.0 };
+        let exp = ((c >> 3) & 0x0F) as i32;
+        let mant = (c & 0x07) as f32;
+        if exp == 0 { sign * mant * 2.0f32.powi(-9) } else { sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7) }
+    };
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                let grp = ki / 32;
+                let blk_scale = 2.0f32.powi(b_exps[col][grp] as i32 - 127);
+                acc += a_data[i * k + ki] * e4m3(b_codes[col][ki]) * blk_scale;
+            }
+            want[i * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
+    }
 }
