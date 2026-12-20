@@ -42,3 +42,4 @@ For one token, `idx` over `num_value_heads * head_dim`, `h = idx/head_dim`,
 Assumption to confirm in the CUDA host: the exact L2-norm epsilon (`rsqrt(ss + eps)`
 vs `rsqrt(max(ss, eps))`).
 - `kda_gated_delta_rule_batched` implemented (one threadgroup per value head; serial L2 norms, in-place state rows, RMS-norm + norm_weight + optional silu(z) gate) with a parity test. `kda_gated_delta_rule_scan` remains.
+- `kda_gated_delta_rule_scan` implemented by replaying the batched kernel per position with buffer/output offsets, with a parity test against per-position batched calls. KDA family complete; RWKV path still awaits the formulation decision.

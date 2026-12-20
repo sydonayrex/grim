@@ -5203,6 +5203,7 @@ kernel void grim_kda_gated_delta_rule_batched(
     constant int& head_dim [[buffer(11)]],
     constant float& eps [[buffer(12)]],
     constant int& has_z [[buffer(13)]],
+    constant int& out_offset [[buffer(14)]],
     uint h [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]
 ) {
@@ -5259,6 +5260,6 @@ kernel void grim_kda_gated_delta_rule_batched(
             float zv = z[int(h) * hd + j];
             g = zv / (1.0f + exp(-zv));
         }
-        out[int(h) * hd + j] = s_acc[j] * inv_rms * norm_weight[j] * g;
+        out[out_offset + int(h) * hd + j] = s_acc[j] * inv_rms * norm_weight[j] * g;
     }
 }

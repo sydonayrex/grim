@@ -162,6 +162,94 @@ impl RecurrentOps for MetalDevice {
         Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
     }
 
+    fn kda_gated_delta_rule_scan(
+        &self,
+        conv_out: &dyn BackendStorage,
+        alpha: &dyn BackendStorage,
+        beta: &dyn BackendStorage,
+        dt_bias: &dyn BackendStorage,
+        ssm_a: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        state: &dyn BackendStorage,
+        seq_len: usize,
+        num_value_heads: usize,
+        num_key_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let co = conv_out.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let al = alpha.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let be = beta.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let dt = dt_bias.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let sa = ssm_a.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let nw = norm_weight.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let st = state.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let zb = z.and_then(|t| t.as_any().downcast_ref::<MetalStorage>()).and_then(|m| m.buffer.as_ref());
+                if let (Some(co), Some(al), Some(be), Some(dt), Some(sa), Some(nw), Some(st)) =
+                    (co, al, be, dt, sa, nw, st)
+                {
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("kda_scan: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.kda_batched);
+                    let nv = num_value_heads as i32;
+                    let nk = num_key_heads as i32;
+                    let hd = head_dim as i32;
+                    let hz = i32::from(z.is_some());
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(dt), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(sa), 0, 4);
+                        enc.setBuffer_offset_atIndex(Some(nw), 0, 5);
+                        enc.setBuffer_offset_atIndex(Some(zb.unwrap_or(co)), 0, 6);
+                        enc.setBuffer_offset_atIndex(Some(st), 0, 7);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 8);
+                        enc.setBytes_length_atIndex(mtl_bytes(&nv), 4, 9);
+                        enc.setBytes_length_atIndex(mtl_bytes(&nk), 4, 10);
+                        enc.setBytes_length_atIndex(mtl_bytes(&hd), 4, 11);
+                        enc.setBytes_length_atIndex(mtl_bytes(&eps), 4, 12);
+                        enc.setBytes_length_atIndex(mtl_bytes(&hz), 4, 13);
+                    }
+                    let conv_dim = 2 * num_key_heads * head_dim + num_value_heads * head_dim;
+                    for t in 0..seq_len {
+                        unsafe {
+                            enc.setBuffer_offset_atIndex(Some(co), t * conv_dim * 4, 0);
+                            enc.setBuffer_offset_atIndex(Some(al), t * num_value_heads * 4, 1);
+                            enc.setBuffer_offset_atIndex(Some(be), t * num_value_heads * 4, 2);
+                            if z.is_some() {
+                                enc.setBuffer_offset_atIndex(
+                                    Some(zb.unwrap()),
+                                    t * num_value_heads * head_dim * 4,
+                                    6,
+                                );
+                            }
+                        }
+                        let off = (t * num_value_heads * head_dim) as i32;
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(&off), 4, 14);
+                        }
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size(num_value_heads as u64, 1, 1),
+                            mtl_size(256, 1, 1),
+                        );
+                    }
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "kda_gated_delta_rule_scan not implemented for this backend".into(),
+        ))
+    }
+
     fn kda_gated_delta_rule_batched(
         &self,
         conv_out: &dyn BackendStorage,
@@ -221,6 +309,8 @@ impl RecurrentOps for MetalDevice {
                         enc.setBytes_length_atIndex(mtl_bytes(&hd), 4, 11);
                         enc.setBytes_length_atIndex(mtl_bytes(&eps), 4, 12);
                         enc.setBytes_length_atIndex(mtl_bytes(&hz), 4, 13);
+                        let zero: i32 = 0;
+                        enc.setBytes_length_atIndex(mtl_bytes(&zero), 4, 14);
                     }
                     enc.dispatchThreadgroups_threadsPerThreadgroup(
                         mtl_size(num_value_heads as u64, 1, 1),

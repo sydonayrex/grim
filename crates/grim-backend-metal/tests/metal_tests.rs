@@ -2140,3 +2140,57 @@ fn test_metal_kda_gated_delta_rule_batched() {
         assert!((g - w).abs() < 1e-5, "state[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_kda_gated_delta_rule_scan() {
+    use grim_tensor::RecurrentOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (seq, nv, nk, hd) = (2usize, 2usize, 2usize, 2usize);
+    let conv_dim = 2 * nk * hd + nv * hd;
+    let conv: Vec<f32> = (0..seq * conv_dim).map(|i| (i as f32) * 0.07 - 0.8).collect();
+    let alpha: Vec<f32> = (0..seq * nv).map(|i| (i as f32) * 0.1 - 0.2).collect();
+    let beta: Vec<f32> = (0..seq * nv).map(|i| 0.3 - (i as f32) * 0.2).collect();
+    let dt_bias = [0.1f32, 0.3];
+    let ssm_a = [-0.5f32, -0.8];
+    let norm_w = [1.0f32, 0.5];
+    let s0: Vec<f32> = (0..nv * hd * hd).map(|i| (i as f32) * 0.1 - 0.3).collect();
+    let eps = 1e-5f32;
+    let one = |v: &[f32]| dev.from_cpu(v, &Shape::new(vec![v.len()]), DType::F32).unwrap();
+
+    let conv_s = one(&conv);
+    let alpha_s = one(&alpha);
+    let beta_s = one(&beta);
+    let dt_s = one(&dt_bias);
+    let ssm_s = one(&ssm_a);
+    let nw_s = one(&norm_w);
+    let state = one(&s0);
+
+    let (scan_out, h) = dev
+        .kda_gated_delta_rule_scan(conv_s.as_ref(), alpha_s.as_ref(), beta_s.as_ref(), dt_s.as_ref(), ssm_s.as_ref(), nw_s.as_ref(), None, state.as_ref(), seq, nv, nk, hd, eps, &Shape::new(vec![seq, nv, hd]))
+        .unwrap();
+    h.synchronize().unwrap();
+    let scan_state = state.to_cpu_vec_f32().unwrap();
+    let scan_vals = scan_out.to_cpu_vec_f32().unwrap();
+
+    // Reference: the verified batched step replayed on the same state.
+    let state2 = one(&s0);
+    let mut want = Vec::new();
+    for t in 0..seq {
+        let conv_t = one(&conv[t * conv_dim..(t + 1) * conv_dim]);
+        let alpha_t = one(&alpha[t * nv..(t + 1) * nv]);
+        let beta_t = one(&beta[t * nv..(t + 1) * nv]);
+        let (o, h) = dev
+            .kda_gated_delta_rule_batched(conv_t.as_ref(), alpha_t.as_ref(), beta_t.as_ref(), dt_s.as_ref(), ssm_s.as_ref(), nw_s.as_ref(), None, state2.as_ref(), nv, nk, hd, eps, &Shape::new(vec![nv, hd]))
+            .unwrap();
+        h.synchronize().unwrap();
+        want.extend(o.to_cpu_vec_f32().unwrap());
+    }
+    let want_state = state2.to_cpu_vec_f32().unwrap();
+
+    for (i, (g, w)) in scan_vals.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: scan {g} vs batched {w}");
+    }
+    for (i, (g, w)) in scan_state.iter().zip(want_state.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "state[{i}]: scan {g} vs batched {w}");
+    }
+}
