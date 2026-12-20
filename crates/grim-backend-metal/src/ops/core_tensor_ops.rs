@@ -847,4 +847,50 @@ impl MetalDevice {
             "w8a8_int8_gemm not implemented for this backend".into(),
         ))
     }
+
+    /// `c[col] = a . dequant(B[col, :])` for NVFP4 B.
+    pub fn nvfp4_gemv(
+        &self,
+        a: &dyn BackendStorage,
+        b_packed: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let ab = a.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let bb = b_packed.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(ab), Some(bb)) = (ab, bb) {
+                    let n = out_shape.elem_count();
+                    let k = a.shape().elem_count();
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("nvfp4_gemv: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.nvfp4_gemv);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(ab), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(bb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let (n_v, k_v) = (n as i32, k as i32);
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&n_v), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&k_v), 4, 4);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((n as u64) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "nvfp4_gemv not implemented for this backend".into(),
+        ))
+    }
 }

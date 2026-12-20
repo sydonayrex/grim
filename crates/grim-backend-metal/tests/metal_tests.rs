@@ -2860,3 +2860,52 @@ fn test_metal_scythe_persistent_moe_arm() {
         assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_nvfp4_gemv() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (n, k) = (2usize, 32usize);
+    let subs = k / 16;
+    let a_data: Vec<f32> = (0..k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+    let mut b_bytes = Vec::new();
+    let mut codes = vec![vec![0i32; k]; n];
+    let mut scales = vec![vec![0f32; subs]; n];
+    for col in 0..n {
+        for sub in 0..subs {
+            let sc = 0x38 + (((col + sub) % 4) as u8) * 2;
+            b_bytes.push(sc);
+            for j in 0..8 {
+                let lo = (((col * 13 + sub * 7 + j * 3) % 8) as u8) & 0x7;
+                let hi = (((col * 5 + sub * 11 + j * 9) % 8) as u8) & 0x7;
+                b_bytes.push(lo | (hi << 4));
+                codes[col][sub * 16 + j * 2] = lo as i32;
+                codes[col][sub * 16 + j * 2 + 1] = hi as i32;
+            }
+            let c = sc;
+            let sign = if c & 0x80 != 0 { -1.0f32 } else { 1.0 };
+            let e = ((c >> 3) & 0x0F) as i32;
+            let mt = (c & 0x07) as f32;
+            scales[col][sub] = if e == 0 { sign * mt * 2.0f32.powi(-9) } else { sign * (1.0 + mt / 8.0) * 2.0f32.powi(e - 7) };
+        }
+    }
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![k]), DType::F32).unwrap();
+    let b = dev
+        .from_cpu_bytes(
+            &b_bytes,
+            &Shape::new(vec![b_bytes.len()]),
+            DType { arith: ArithType::F32, storage: Storage::FloatPack(FloatPackScheme::NvFp4) },
+        )
+        .unwrap();
+    let (out, h) = dev.nvfp4_gemv(a.as_ref(), b.as_ref(), &Shape::new(vec![n])).unwrap();
+    h.synchronize().unwrap();
+
+    let e2m1 = |c: i32| -> f32 { [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(c & 7) as usize] };
+    let got = out.to_cpu_vec_f32().unwrap();
+    for col in 0..n {
+        let mut want = 0.0f32;
+        for ki in 0..k {
+            want += a_data[ki] * e2m1(codes[col][ki]) * scales[col][ki / 16];
+        }
+        assert!((got[col] - want).abs() < 1e-3 * want.abs().max(1.0), "col {col}: got {} want {want}", got[col]);
+    }
+}
