@@ -1268,6 +1268,51 @@ pub struct ExpertTierPlanOptions {
     /// bytes; bundles are taken greedily by value/cost. The min-card floor and
     /// the off-card ladder are unchanged. Off by default.
     pub layer_atomic: bool,
+    /// Plan-level hysteresis: consecutive decisive wins a challenger layer
+    /// needs before it preempts the layer currently being funded. While it
+    /// holds, the incumbent keeps receiving spare slots. 0 disables it.
+    ///
+    /// This is a *plan* margin - it shapes the static tier table computed at
+    /// load time - not the runtime promotion hysteresis of
+    /// [`TieredExpertConfig::promotion_hysteresis`].
+    pub hysteresis: u32,
+    /// Minimum per-byte gain a spare slot must promise before it is spent.
+    /// 0.0 keeps the historical behavior of spending any non-negative gain.
+    pub min_gain: f64,
+    /// Relative margin by which a challenger must beat the incumbent's gain
+    /// before its win counts as decisive for [`Self::hysteresis`].
+    pub admit_margin: f64,
+    /// Pin every layer's top F most-used experts on the primary card: the
+    /// hard floor becomes `max(min_card_per_layer, F)`, so a plan that cannot
+    /// fit them is refused. Mirrors `ExpertFrequencyProfile`'s
+    /// hottest-first, per-layer `max_pin` semantics (grim-memory does not
+    /// depend on grim-nn, so the ranking is done with the local heat order).
+    pub pin_top: Option<usize>,
+}
+
+impl ExpertTierPlanOptions {
+    /// Plan options from the environment.
+    ///
+    /// Reads `GRIM_MOE_PIN_TOP=F`: pin each layer's top F experts on the
+    /// primary card. Unset, empty, `0` or non-numeric values leave the knob
+    /// off. The margin fields have no environment override - they are
+    /// explicit plan configuration.
+    pub fn from_env() -> Self {
+        let mut opts = Self::default();
+        if let Ok(v) = std::env::var("GRIM_MOE_PIN_TOP") {
+            opts.pin_top = parse_pin_top(&v);
+        }
+        opts
+    }
+}
+
+/// Parse a `GRIM_MOE_PIN_TOP` value; `None` means the knob is off.
+fn parse_pin_top(v: &str) -> Option<usize> {
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    v.parse::<usize>().ok().filter(|&n| n > 0)
 }
 
 /// Result of [`plan_expert_tiers`]: one placement tier per (layer, expert).
@@ -1342,7 +1387,7 @@ pub fn plan_expert_tiers(
     heat: &HeatProfile,
     cfg: &ExpertTierPlanConfig,
 ) -> Result<ExpertTierPlan> {
-    plan_expert_tiers_with(byte_model, heat, cfg, &ExpertTierPlanOptions::default())
+    plan_expert_tiers_with(byte_model, heat, cfg, &ExpertTierPlanOptions::from_env())
 }
 
 /// Per-tier byte budgets for the off-card ladder. See
@@ -1361,6 +1406,71 @@ fn ladder_budgets(cfg: &ExpertTierPlanConfig, opts: &ExpertTierPlanOptions) -> (
             opts.pinned_ram_bytes.or(cfg.host_bytes).unwrap_or(u64::MAX),
         ),
     }
+}
+
+/// One spare-capacity candidate: a layer, the bytes funding it would take,
+/// and the per-byte gain it promises.
+#[derive(Debug, Clone, Copy)]
+struct SpareCandidate {
+    layer: usize,
+    cost: u64,
+    gain: f64,
+}
+
+/// Sticky state for the plan margins across one planning run.
+#[derive(Debug, Default)]
+struct MarginState {
+    active: Option<usize>,
+    challenger_streak: u32,
+}
+
+/// Pick this round's layer under the plan margins.
+///
+/// The best candidate (highest gain, then lowest layer) is the challenger.
+/// With [`ExpertTierPlanOptions::hysteresis`] enabled, the layer currently
+/// being funded keeps the slot until the challenger has beaten it by
+/// [`ExpertTierPlanOptions::admit_margin`] for that many consecutive rounds.
+/// [`ExpertTierPlanOptions::min_gain`] stops the allocation when even the best
+/// candidate is below it.
+fn pick_with_margins(
+    candidates: &[SpareCandidate],
+    state: &mut MarginState,
+    opts: &ExpertTierPlanOptions,
+) -> Option<SpareCandidate> {
+    let mut best = *candidates.first()?;
+    for c in &candidates[1..] {
+        if c.gain > best.gain || (c.gain == best.gain && c.layer < best.layer) {
+            best = *c;
+        }
+    }
+    if best.gain < opts.min_gain {
+        return None;
+    }
+    let mut pick = best;
+    if opts.hysteresis > 0 {
+        if let Some(active) = state.active {
+            if active != best.layer {
+                if let Some(incumbent) = candidates.iter().find(|c| c.layer == active) {
+                    let margin = 1.0 + opts.admit_margin.max(0.0);
+                    if best.gain > incumbent.gain * margin {
+                        state.challenger_streak = state.challenger_streak.saturating_add(1);
+                        if state.challenger_streak < opts.hysteresis {
+                            pick = *incumbent;
+                        } else {
+                            state.challenger_streak = 0;
+                        }
+                    } else {
+                        state.challenger_streak = 0;
+                        pick = *incumbent;
+                    }
+                }
+            } else {
+                state.challenger_streak = 0;
+            }
+        }
+    }
+    state.active = Some(pick.layer);
+    Some(pick)
 }
 
 /// [`plan_expert_tiers`] with explicit plan options.
@@ -1391,21 +1501,28 @@ pub fn plan_expert_tiers_with(
             cfg.min_card_per_layer
         )));
     }
-    let min_card = cfg.min_card_per_layer;
+    let pin_top = opts.pin_top.unwrap_or(0);
+    if pin_top > experts {
+        return Err(Error::Config(format!(
+            "expert tier plan: pin_top {pin_top} exceeds the {experts} experts per layer"
+        )));
+    }
+    // Hard floor: one token's top-k, raised by the pinned hot set.
+    let floor = cfg.min_card_per_layer.max(pin_top);
     let need: u64 = (0..layers)
-        .map(|l| cost(l).saturating_mul(min_card as u64))
+        .map(|l| cost(l).saturating_mul(floor as u64))
         .sum();
     if cfg.card_bytes < need {
         return Err(Error::Config(format!(
             "expert tier plan: the card has {} bytes for experts; {} layers need {} experts each ({} bytes)",
-            cfg.card_bytes, layers, min_card, need
+            cfg.card_bytes, layers, floor, need
         )));
     }
 
     let all: u64 = (0..layers)
         .map(|l| cost(l).saturating_mul(experts as u64))
         .sum();
-    let mut take = vec![min_card; layers];
+    let mut take = vec![floor; layers];
     if cfg.card_bytes >= all {
         take = vec![experts; layers];
     } else if !cfg.weighted {
@@ -1414,56 +1531,60 @@ pub fn plan_expert_tiers_with(
         take = vec![k.min(experts); layers];
     } else {
         let mut left = cfg.card_bytes - need;
+        let mut state = MarginState::default();
         if opts.layer_atomic {
             // Whole-layer bundles: 0/1 knapsack over layers, solved greedily
             // by value/cost (value = remaining routed picks, cost = their
             // bytes). Each layer is all-or-nothing, so no slot is ever spent on
             // a layer that only half fits.
             loop {
-                let mut best: Option<(usize, u64, f64)> = None;
-                for l in 0..layers {
-                    if take[l] >= experts {
-                        continue;
-                    }
-                    let missing = (experts - take[l]) as u64;
-                    let c = cost(l).saturating_mul(missing);
-                    if c > left {
-                        continue;
-                    }
-                    let value: u64 = heat.order(l)[take[l]..]
-                        .iter()
-                        .map(|&e| heat.counts(l)[e])
-                        .sum();
-                    let gain = value as f64 / c as f64;
-                    if best.is_none_or(|(_, _, g)| gain > g) {
-                        best = Some((l, c, gain));
-                    }
-                }
-                let Some((l, c, _)) = best else { break };
-                take[l] = experts;
-                left -= c;
+                let candidates: Vec<SpareCandidate> = (0..layers)
+                    .filter(|&l| take[l] < experts)
+                    .filter_map(|l| {
+                        let c = cost(l).saturating_mul((experts - take[l]) as u64);
+                        if c > left {
+                            return None;
+                        }
+                        let value: u64 = heat.order(l)[take[l]..]
+                            .iter()
+                            .map(|&e| heat.counts(l)[e])
+                            .sum();
+                        Some(SpareCandidate {
+                            layer: l,
+                            cost: c,
+                            gain: value as f64 / c as f64,
+                        })
+                    })
+                    .collect();
+                let Some(cand) = pick_with_margins(&candidates, &mut state, opts) else {
+                    break;
+                };
+                take[cand.layer] = experts;
+                left -= cand.cost;
             }
         } else {
             loop {
-                let mut best: Option<(usize, u64, f64)> = None;
-                for l in 0..layers {
-                    if take[l] >= experts {
-                        continue;
-                    }
-                    let c = cost(l);
-                    if c > left {
-                        continue;
-                    }
-                    let total = heat.layer_total(l).max(1) as f64;
-                    let next = heat.order(l)[take[l]];
-                    let gain = heat.counts(l)[next] as f64 / total / c as f64;
-                    if best.is_none_or(|(_, _, g)| gain > g) {
-                        best = Some((l, c, gain));
-                    }
-                }
-                let Some((l, c, _)) = best else { break };
-                take[l] += 1;
-                left -= c;
+                let candidates: Vec<SpareCandidate> = (0..layers)
+                    .filter(|&l| take[l] < experts)
+                    .filter_map(|l| {
+                        let c = cost(l);
+                        if c > left {
+                            return None;
+                        }
+                        let total = heat.layer_total(l).max(1) as f64;
+                        let next = heat.order(l)[take[l]];
+                        Some(SpareCandidate {
+                            layer: l,
+                            cost: c,
+                            gain: heat.counts(l)[next] as f64 / total / c as f64,
+                        })
+                    })
+                    .collect();
+                let Some(cand) = pick_with_margins(&candidates, &mut state, opts) else {
+                    break;
+                };
+                take[cand.layer] += 1;
+                left -= cand.cost;
             }
         }
     }
@@ -1530,7 +1651,7 @@ pub fn plan_expert_tiers_with(
         tiers,
         card_bytes_used,
         host_bytes_used,
-        min_card_per_layer: min_card,
+        min_card_per_layer: floor,
         expected_served_share,
     })
 }
@@ -2401,6 +2522,131 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("need"), "{err}");
+    }
+
+    /// B4: `pin_top` raises the hard floor to the pinned hot set (highest
+    /// floor wins over min-card) and is refused when it cannot fit or exceeds
+    /// the expert count. `GRIM_MOE_PIN_TOP` parses into it.
+    #[test]
+    fn pin_top_raises_the_hard_floor() {
+        let bm = byte_model(&[100, 100]);
+        let h = heat(&[&[5, 4, 3, 2], &[5, 4, 3, 2]], "m", 1);
+        // Floor 1 fits in 200 bytes; pinning the top 2 needs 400.
+        let base = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &ExpertTierPlanConfig::new(200, 1),
+            &ExpertTierPlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(base.card_count(0), 1);
+        let pinned = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &ExpertTierPlanConfig::new(400, 1),
+            &ExpertTierPlanOptions {
+                pin_top: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pinned.min_card_per_layer(), 2, "pinned set raises the floor");
+        assert_eq!(pinned.card_count(0), 2);
+        assert_eq!(pinned.card_count(1), 2);
+        // The pinned two are each layer's hottest experts, not arbitrary ones.
+        assert_eq!(pinned.tier(0, 0), ExpertPlacementTier::PrimaryGpu);
+        assert_eq!(pinned.tier(0, 1), ExpertPlacementTier::PrimaryGpu);
+        assert_eq!(pinned.tier(0, 2), ExpertPlacementTier::PinnedRam);
+
+        // A pinned set the card cannot hold is refused, naming both totals.
+        let err = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &ExpertTierPlanConfig::new(300, 1),
+            &ExpertTierPlanOptions {
+                pin_top: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("400") && err.contains("300"), "{err}");
+        // pin_top beyond the expert count is refused, never clamped.
+        let err = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &ExpertTierPlanConfig::new(4000, 1),
+            &ExpertTierPlanOptions {
+                pin_top: Some(9),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("pin_top 9"), "{err}");
+
+        assert_eq!(parse_pin_top("4"), Some(4));
+        assert_eq!(parse_pin_top(" 4 "), Some(4));
+        assert_eq!(parse_pin_top(""), None, "empty value leaves the knob off");
+        assert_eq!(parse_pin_top("0"), None, "zero leaves the knob off");
+        assert_eq!(parse_pin_top("nope"), None, "garbage leaves the knob off");
+    }
+
+    /// B4: the plan margins are honored - `min_gain` stops spending on cheap
+    /// slots, `hysteresis` keeps funding the incumbent, and `admit_margin`
+    /// decides when a challenger may preempt it.
+    #[test]
+    fn plan_margins_gate_spare_slots() {
+        let bm = byte_model(&[100, 100]);
+        let h = heat(&[&[10, 5, 1, 1], &[2, 2, 2, 2]], "m", 1);
+        let cfg = ExpertTierPlanConfig::new(500, 1); // floor 200 + 3 spare slots
+
+        // Default: layer 0's second expert, then layer 1 twice.
+        let base = plan_expert_tiers_with(&bm, &h, &cfg, &ExpertTierPlanOptions::default())
+            .unwrap();
+        assert_eq!((base.card_count(0), base.card_count(1)), (2, 3));
+
+        // min_gain above every remaining gain leaves the spare slots unspent.
+        let stingy = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &cfg,
+            &ExpertTierPlanOptions {
+                min_gain: 1.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((stingy.card_count(0), stingy.card_count(1)), (1, 1));
+
+        // hysteresis 2: the incumbent layer keeps the slot for one more round
+        // after the challenger becomes better (its gain edge is 4.25x).
+        let sticky = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &cfg,
+            &ExpertTierPlanOptions {
+                hysteresis: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((sticky.card_count(0), sticky.card_count(1)), (3, 2));
+
+        // admit_margin 5.0: the challenger's 4.25x edge is not decisive, so
+        // the incumbent is never preempted.
+        let guarded = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &cfg,
+            &ExpertTierPlanOptions {
+                hysteresis: 2,
+                admit_margin: 5.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((guarded.card_count(0), guarded.card_count(1)), (4, 1));
     }
 
     /// B1: with explicit per-tier budgets the off-card ladder fills
