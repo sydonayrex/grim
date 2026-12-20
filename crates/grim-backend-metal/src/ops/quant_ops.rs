@@ -579,10 +579,10 @@ impl QuantOps for MetalDevice {
                                 encoder.setBytes_length_atIndex(mtl_bytes(&gs_val), 4, 7);
                                 encoder.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
                                 encoder.setBytes_length_atIndex(mtl_bytes(&hg_val), 4, 9);
-                                encoder.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 10);
-                                encoder.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 11);
-                                encoder.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 12);
-                                encoder.setBytes_length_atIndex(mtl_bytes(&gi_off), 4, 13);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&qw_off), 8, 10);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&qz_off), 8, 11);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&sc_off), 8, 12);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&gi_off), 8, 13);
                             }
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                                 mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1),
@@ -637,9 +637,9 @@ impl QuantOps for MetalDevice {
                                 encoder.setBytes_length_atIndex(mtl_bytes(&bits_val), 4, 6);
                                 encoder.setBytes_length_atIndex(mtl_bytes(&gs_val), 4, 7);
                                 encoder.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
-                                encoder.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 9);
-                                encoder.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 10);
-                                encoder.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 11);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&qw_off), 8, 9);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&qz_off), 8, 10);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&sc_off), 8, 11);
                             }
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                                 mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1),
