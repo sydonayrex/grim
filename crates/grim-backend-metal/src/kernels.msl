@@ -6201,6 +6201,50 @@ kernel void grim_scythe_persistent_dispatch(
                 if (peer_dst != nullptr) peer_dst[idx] = val;
                 if (local_out != nullptr) local_out[idx] = val;
             }
+        } else if (opcode == 3u) {
+            // Causal multi-head attention: q/k/v/scores are [seq, heads, dim].
+            uint seq_len = *(device uint*)(base + 4u);
+            uint num_heads = *(device uint*)(base + 8u);
+            uint head_dim = *(device uint*)(base + 12u);
+            if (head_dim <= 256u) {
+                device const float* q = (device const float*)(*(device ulong*)(base + 16u));
+                device const float* kt = (device const float*)(*(device ulong*)(base + 24u));
+                device const float* vt = (device const float*)(*(device ulong*)(base + 40u));
+                device float* o = (device float*)(*(device ulong*)(base + 32u));
+                float inv_sqrt_d = rsqrt(float(head_dim));
+                for (uint i = 0; i < seq_len; ++i) {
+                    for (uint h = tid; h < num_heads; h += bdim) {
+                        uint q_off = (i * num_heads + h) * head_dim;
+                        float running_max = -1e30f;
+                        float running_sum = 0.0f;
+                        float acc[256];
+                        for (uint d = 0; d < head_dim; ++d) acc[d] = 0.0f;
+                        for (uint j = 0; j <= i; ++j) {
+                            uint kv_off = (j * num_heads + h) * head_dim;
+                            float score = 0.0f;
+                            for (uint d = 0; d < head_dim; ++d) {
+                                score += q[q_off + d] * kt[kv_off + d];
+                            }
+                            score *= inv_sqrt_d;
+                            if (score > running_max) {
+                                float sc = exp(running_max - score);
+                                running_sum *= sc;
+                                for (uint d = 0; d < head_dim; ++d) acc[d] *= sc;
+                                running_max = score;
+                            }
+                            float we = exp(score - running_max);
+                            running_sum += we;
+                            for (uint d = 0; d < head_dim; ++d) {
+                                acc[d] += we * vt[kv_off + d];
+                            }
+                        }
+                        float inv_sum = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
+                        for (uint d = 0; d < head_dim; ++d) {
+                            o[q_off + d] = acc[d] * inv_sum;
+                        }
+                    }
+                }
+            }
         } else if (opcode == 7u) {
             // Elementwise add of two [m, n] buffers (sums GEMM partials).
             uint mm = *(device uint*)(base + 4u);

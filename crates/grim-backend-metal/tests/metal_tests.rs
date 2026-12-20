@@ -2703,3 +2703,68 @@ fn test_metal_scythe_persistent_commfuse_arm() {
     assert_eq!(local.to_cpu_vec_f32().unwrap(), src_data.to_vec());
     assert_eq!(peer.to_cpu_vec_f32().unwrap(), src_data.to_vec());
 }
+
+#[test]
+fn test_metal_scythe_persistent_attention_arm() {
+    use grim_backend_metal::MetalStorage;
+    let dev = MetalDevice::new(0).unwrap();
+    let (seq, heads, hd) = (2usize, 1usize, 2usize);
+    let q_data = [1.0f32, 0.5, -0.5, 2.0];
+    let k_data = [0.5f32, 1.0, -1.0, 0.25];
+    let v_data = [2.0f32, -1.0, 0.5, 3.0];
+    let shape = Shape::new(vec![seq, heads, hd]);
+    let q = dev.from_cpu(&q_data, &shape, DType::F32).unwrap();
+    let k = dev.from_cpu(&k_data, &shape, DType::F32).unwrap();
+    let v = dev.from_cpu(&v_data, &shape, DType::F32).unwrap();
+    let out = dev.zeros(&shape, DType::F32).unwrap();
+
+    let ptr = |s: &dyn BackendStorage| -> u64 {
+        s.as_any().downcast_ref::<MetalStorage>().unwrap().device_ptr_u64().unwrap()
+    };
+    let mut slots = vec![0u8; 64];
+    slots[0..4].copy_from_slice(&3u32.to_le_bytes());
+    slots[4..8].copy_from_slice(&(seq as u32).to_le_bytes());
+    slots[8..12].copy_from_slice(&(heads as u32).to_le_bytes());
+    slots[12..16].copy_from_slice(&(hd as u32).to_le_bytes());
+    slots[16..24].copy_from_slice(&ptr(q.as_ref()).to_le_bytes());
+    slots[24..32].copy_from_slice(&ptr(k.as_ref()).to_le_bytes());
+    slots[32..40].copy_from_slice(&ptr(out.as_ref()).to_le_bytes());
+    slots[40..48].copy_from_slice(&ptr(v.as_ref()).to_le_bytes());
+
+    let u32_dtype = DType { arith: ArithType::U32, storage: Storage::Native };
+    let slots_s = dev.from_cpu_bytes(&slots, &Shape::new(vec![slots.len() / 4]), u32_dtype.clone()).unwrap();
+    let head = dev.from_cpu_bytes(&1u32.to_le_bytes(), &Shape::new(vec![1]), u32_dtype.clone()).unwrap();
+    let tail = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let stop = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let handle = dev
+        .launch_scythe_persistent_dispatch(slots_s.as_ref(), 1, tail.as_ref(), head.as_ref(), stop.as_ref(), 1, 0)
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let inv = 1.0f32 / (hd as f32).sqrt();
+    let mut want = vec![0.0f32; seq * heads * hd];
+    for i in 0..seq {
+        for h in 0..heads {
+            let mut scores = Vec::new();
+            for j in 0..=i {
+                let mut dot = 0.0f32;
+                for d in 0..hd {
+                    dot += q_data[(i * heads + h) * hd + d] * k_data[(j * heads + h) * hd + d];
+                }
+                scores.push(dot * inv);
+            }
+            let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for (j, e) in exps.iter().enumerate() {
+                for d in 0..hd {
+                    want[(i * heads + h) * hd + d] += (e / sum) * v_data[(j * heads + h) * hd + d];
+                }
+            }
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
+    }
+}
