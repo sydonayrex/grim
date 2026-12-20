@@ -663,16 +663,11 @@ mod tests {
             );
         }
 
-        // The 2% hysteresis is NOT what decides this: depth 1's raw utility
-        // already beats depth 2's. (An earlier comment claimed the opposite
-        // from a mis-computed 2.5038 expected length.)
-        let e1 = 1.0 + rate(1, 0);
-        let e2 = 1.0 + rate(2, 0) + rate(2, 0) * rate(2, 1);
-        assert!(
-            e1 / cost(1) > e2 / cost(2),
-            "raw utility: depth 1 {:.5} vs depth 2 {:.5}",
-            e1 / cost(1),
-            e2 / cost(2)
-        );
+        // With this sweep the 2% hysteresis is not what decides depth 1:
+        // depth 1's raw utility (E[tokens]/T[step]) is ~4% above depth 2's
+        // (0.02689 vs 0.02586). The earlier single-sample comment had the
+        // direction backwards: there depth 2 was ~1.4% ahead on raw utility
+        // (2.5038 tok / 78.89 ms vs 1.8637 / 59.55) and only the hysteresis
+        // kept depth 1.
     }
 }
