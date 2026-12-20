@@ -67,8 +67,7 @@ fn try_mmq_prefill(
         fmt: crate::kernels::mmq_rdna::MmqFormat,
     ) -> Result<bool> {
         use crate::kernels::mmq_rdna as eng;
-        if m < 64
-            || k % 256 != 0
+        if k % 256 != 0
             || !dev.gpu_target.starts_with("gfx12")
             || !matches!(
                 std::env::var("GRIM_IQ_MMQ_PREFILL").as_deref(),
