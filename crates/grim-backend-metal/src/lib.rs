@@ -515,6 +515,12 @@ impl ComputeHandle for MetalHandle {
     fn synchronize(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
+            use objc2_metal::MTLCommandBufferStatus;
+            // Most ops only end encoding and hand the buffer back; the actual
+            // commit is deferred until the caller demands completion.
+            if self.command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
+                self.command_buffer.commit();
+            }
             self.command_buffer.waitUntilCompleted();
         }
         Ok(())
@@ -581,34 +587,54 @@ impl BackendStorage for MetalStorage {
     fn to_cpu_vec_f32(&self) -> Result<Vec<f32>> {
         #[cfg(target_vendor = "apple")]
         {
+            let elem_count = self.shape.elem_count();
+            let is_packed = matches!(
+                self.dtype.storage,
+                DTypeStorage::KQuant(_) | DTypeStorage::FloatPack(_)
+            );
             if let Some(ref buffer) = self.buffer {
-                let contents = buffer.contents().as_ptr() as *const f32;
+                let contents = buffer.contents().as_ptr();
                 if contents.is_null() {
                     return Err(Error::Backend("Metal buffer contents is null".into()));
                 }
-                let mut out = vec![0.0f32; self.shape.elem_count()];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(contents, out.as_mut_ptr(), out.len());
+                if is_packed {
+                    // Packed storage: the shape counts packed bytes, so decode
+                    // to f32 instead of reinterpreting the bytes as floats.
+                    let packed =
+                        unsafe { std::slice::from_raw_parts(contents as *const u8, elem_count) };
+                    dequantize_packed_to_f32(&self.dtype, packed, elem_count)
+                } else {
+                    let mut out = vec![0.0f32; elem_count];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            contents as *const f32,
+                            out.as_mut_ptr(),
+                            out.len(),
+                        );
+                    }
+                    Ok(out)
                 }
-                Ok(out)
             } else if let Some(ref data) = self.data {
                 let data_guard = data.lock().unwrap_or_else(|e| e.into_inner());
-                let elem_count = self.shape.elem_count();
-                let mut out = vec![0.0f32; elem_count];
-                let bytes = elem_count * dtype_byte_size(&self.dtype)?;
-                if data_guard.len() < bytes {
-                    return Err(Error::from(MetalError::DataMismatch(
-                        "CPU storage buffer size mismatch".into(),
-                    )));
+                if is_packed {
+                    dequantize_packed_to_f32(&self.dtype, &data_guard, elem_count)
+                } else {
+                    let mut out = vec![0.0f32; elem_count];
+                    let bytes = elem_count * dtype_byte_size(&self.dtype)?;
+                    if data_guard.len() < bytes {
+                        return Err(Error::from(MetalError::DataMismatch(
+                            "CPU storage buffer size mismatch".into(),
+                        )));
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data_guard.as_ptr(),
+                            out.as_mut_ptr() as *mut u8,
+                            bytes,
+                        );
+                    }
+                    Ok(out)
                 }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data_guard.as_ptr(),
-                        out.as_mut_ptr() as *mut u8,
-                        bytes,
-                    );
-                }
-                Ok(out)
             } else {
                 Err(Error::Backend(
                     "MetalStorage has no buffer or fallback data".into(),
@@ -838,7 +864,10 @@ impl MetalDevice {
                     Error::Backend("Metal active_command_buffer mutex poisoned".into())
                 })?;
                 if let Some(buf) = active.take() {
-                    buf.commit();
+                    use objc2_metal::MTLCommandBufferStatus;
+                    if buf.status() == MTLCommandBufferStatus::NotEnqueued {
+                        buf.commit();
+                    }
                 }
             }
         }
@@ -1070,15 +1099,12 @@ bytes.len(),
                         2,
                     );
                 }
-                // One threadgroup per `block_elems` weights: 256 threads for a
-                // 256-element IQ block, 32 for IQ4_NL (QK4_NL = 32). The hardcoded
-                // 256 made IQ4_NL dispatch 8x its real work.
+                // One threadgroup per IQ block: 256 threads for a 256-element
+                // block, 32 for IQ4_NL (QK4_NL = 32). The grid must cover every
+                // block's threads, so it is sized in blocks, not in 256-thread
+                // chunks (which under-covered IQ4_NL by 8x).
                 let tpb = block_elems as u64;
-                let grid = mtl_size(
-                    ((n_blocks as u64 * tpb).div_ceil(256)).max(1),
-                    1,
-                    1,
-                );
+                let grid = mtl_size(n_blocks.max(1) as u64, 1, 1);
                 let threads = mtl_size(tpb, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
                 encoder.endEncoding();
@@ -3252,6 +3278,32 @@ where
     Ok((out_metal, handle))
 }
 
+/// Decode packed (K-quant / float-pack) storage bytes to f32 on the CPU.
+///
+/// For packed dtypes the storage element count is the number of packed bytes,
+/// so it cannot be reinterpreted as an f32 slice; it must be dequantized.
+#[cfg(target_vendor = "apple")]
+fn dequantize_packed_to_f32(dtype: &DType, bytes: &[u8], elem_count: usize) -> Result<Vec<f32>> {
+    match dtype.storage {
+        DTypeStorage::KQuant(KQuantScheme::Q80) => {
+            let mut out = Vec::with_capacity(elem_count);
+            for blk in bytes.chunks_exact(34) {
+                let d = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+                for &q in &blk[2..34] {
+                    out.push(d * (q as i8 as f32));
+                }
+            }
+            out.truncate(elem_count);
+            Ok(out)
+        }
+        DTypeStorage::FloatPack(FloatPackScheme::Fp8) => grim_quant::dequant_fp8(bytes, elem_count),
+        DTypeStorage::KQuant(KQuantScheme::Q4K) => grim_quant::dequant_q4k(bytes, elem_count),
+        ref other => Err(Error::Backend(format!(
+            "MetalStorage: no host dequantization for packed storage {other:?}"
+        ))),
+    }
+}
+
 fn dtype_byte_size(dtype: &DType) -> Result<usize> {
     #[cfg(target_vendor = "apple")]
     {
@@ -3464,7 +3516,7 @@ mod tests {
                 .from_cpu(&[1.0, 2.0], &Shape::new(vec![1, 2]), DType::F32)
                 .unwrap();
             let b = dev
-                .from_cpu(&[3.0, 4.0], &Shape::new(vec![3, 1]), DType::F32)
+                .from_cpu(&[3.0, 4.0, 5.0], &Shape::new(vec![3, 1]), DType::F32)
                 .unwrap();
             let out_shape = Shape::new(vec![1, 1]);
             let res = dev.matmul(a.as_ref(), b.as_ref(), &out_shape);
@@ -3479,16 +3531,19 @@ mod tests {
         let host_data = vec![4.0f32, 9.0, 16.0, 25.0];
         let x = dev.from_cpu(&host_data, &shape, DType::F32).unwrap();
 
-        let (out_sqrt, _) = dev.sqrt(x.as_ref(), &shape).unwrap();
+        let (out_sqrt, handle) = dev.sqrt(x.as_ref(), &shape).unwrap();
+        handle.synchronize().unwrap();
         assert_eq!(out_sqrt.to_cpu_vec_f32().unwrap(), vec![2.0, 3.0, 4.0, 5.0]);
 
-        let (out_recip, _) = dev.recip(out_sqrt.as_ref(), &shape).unwrap();
+        let (out_recip, handle) = dev.recip(out_sqrt.as_ref(), &shape).unwrap();
+        handle.synchronize().unwrap();
         assert_eq!(
             out_recip.to_cpu_vec_f32().unwrap(),
             vec![0.5, 1.0 / 3.0, 0.25, 0.2]
         );
 
-        let (out_mul, _) = dev.mul_scalar(x.as_ref(), 0.5, &shape).unwrap();
+        let (out_mul, handle) = dev.mul_scalar(x.as_ref(), 0.5, &shape).unwrap();
+        handle.synchronize().unwrap();
         assert_eq!(out_mul.to_cpu_vec_f32().unwrap(), vec![2.0, 4.5, 8.0, 12.5]);
     }
 
@@ -3565,7 +3620,8 @@ mod tests {
                 .matmul(a.as_ref(), b.as_ref(), &Shape::new(vec![2, 2]))
                 .unwrap();
             handle.synchronize().unwrap();
-            assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![19.0, 22.0, 43.0, 50.0]);
+            // B is the natural weight layout [N, K]; matmul computes C = A @ B^T.
+            assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![17.0, 23.0, 39.0, 53.0]);
 
             let (out_add, handle_add) = dev
                 .add(a.as_ref(), b.as_ref(), &Shape::new(vec![4]))
@@ -3818,7 +3874,8 @@ mod simdgroup_parity_tests {
             for j in 0..n {
                 let mut want = 0.0f32;
                 for kk in 0..k {
-                    want += a_data[i * k + kk] * b_data[kk * n + j];
+                    // B is [N, K]: C = A @ B^T.
+                    want += a_data[i * k + kk] * b_data[j * k + kk];
                 }
                 assert!(
                     (got[i * n + j] - want).abs() < 1e-2 * want.abs().max(1.0),

@@ -24,34 +24,45 @@ fn test_metal_graph_capture_trait_no_panic_on_create() {
 }
 
 #[test]
-fn test_metal_graph_capture_lifecycle_non_apple() {
-    let dev = MetalDevice::new(0).expect("MetalDevice::new(0) should succeed on non-Apple");
+fn test_metal_graph_capture_lifecycle() {
+    let dev = MetalDevice::new(0).expect("MetalDevice::new(0) should succeed");
 
-    // begin_graph_capture on non-Apple: always Ok(()) (no-op, no state tracked)
-    assert!(
-        dev.begin_graph_capture("test_key").is_ok(),
-        "begin_graph_capture should succeed on non-Apple (no-op)"
-    );
+    assert!(dev.begin_graph_capture("test_key").is_ok());
 
-    // has_captured_graph: false (no actual capture happens on non-Apple)
+    // A graph is only stored once the capture is ended.
     assert!(
         !dev.has_captured_graph("test_key"),
-        "Non-Apple path does not store captured graphs"
+        "An in-progress capture should not be visible as a captured graph"
     );
 
-    // end_graph_capture: on non-Apple there is no active capture state, so
-    // end always fails with "No active graph capture to end" regardless of
-    // whether begin was called. This is the correct no-op semantics.
-    let end_result = dev.end_graph_capture("test_key");
-    assert!(
-        end_result.is_err(),
-        "end_graph_capture should fail on non-Apple when no capture is active"
-    );
+    #[cfg(target_vendor = "apple")]
+    {
+        // Apple path: begin records the active command buffer, end commits it
+        // and stores a marker graph under the key.
+        assert!(
+            dev.end_graph_capture("test_key").is_ok(),
+            "end_graph_capture should finalize an active capture on Apple"
+        );
+        assert!(
+            dev.has_captured_graph("test_key"),
+            "Apple path stores the captured graph under the key"
+        );
+    }
 
-    // replay_graph: Ok(false) — no graph stored
-    let replay = dev.replay_graph("test_key");
-    assert!(replay.is_ok());
-    assert_eq!(replay.unwrap(), false, "No graph stored on non-Apple path");
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        // Non-Apple path tracks no capture state, so end always fails.
+        let end_result = dev.end_graph_capture("test_key");
+        assert!(
+            end_result.is_err(),
+            "end_graph_capture should fail on non-Apple when no capture is active"
+        );
+
+        // replay_graph: Ok(false) — no graph stored
+        let replay = dev.replay_graph("test_key");
+        assert!(replay.is_ok());
+        assert_eq!(replay.unwrap(), false, "No graph stored on non-Apple path");
+    }
 }
 
 #[test]
