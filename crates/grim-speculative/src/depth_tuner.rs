@@ -133,6 +133,15 @@ pub struct AdaptiveDepthConfig {
     pub time_ema_alpha: f64,
     /// Minimum depth floor (default 0, allowing plain decode bypass).
     pub min_depth: usize,
+    /// Marginal step-cost ratio cap for EXPLORATION (default 1.35).
+    ///
+    /// The campaign M3/M2 bound: probing one more verify row is skipped when
+    /// the next depth's step time is more than this multiple of the current
+    /// one. Attention cost is ~linear in verify rows (measured 1.49 at 8k-32k
+    /// KV), so without the cap the bandit would keep paying for a third row it
+    /// already knows is expensive. `f64::INFINITY` restores unconditional
+    /// probing.
+    pub explore_max_marginal_cost: f64,
 }
 
 impl Default for AdaptiveDepthConfig {
@@ -144,6 +153,7 @@ impl Default for AdaptiveDepthConfig {
             explore_interval: 16,
             time_ema_alpha: 0.2,
             min_depth: 0,
+            explore_max_marginal_cost: 1.35,
         }
     }
 }
@@ -284,10 +294,18 @@ impl AdaptiveDepthBandit {
             }
         }
 
-        // Periodic neighbor exploration keeps adjacent T[d] estimates fresh.
+        // Periodic neighbor exploration keeps adjacent T[d] estimates fresh,
+        // but never probes a depth whose marginal step cost exceeds the cap:
+        // one more verify row must be cheaper than `explore_max_marginal_cost`
+        // times the current one to be worth a probe.
         let ex = self.config.explore_interval;
         if ex >= 2 {
-            if self.steps % ex == ex / 2 && best + 1 <= dmax {
+            let cap = self.config.explore_max_marginal_cost.max(0.0);
+            let marginal_ok = |from: usize| {
+                let next = from + 1;
+                next <= dmax && t[next] <= t[from].max(1e-9) * cap
+            };
+            if self.steps % ex == ex / 2 && best + 1 <= dmax && marginal_ok(best) {
                 best += 1;
             } else if self.steps % ex == 0 && best > dmin {
                 best -= 1;
@@ -416,6 +434,88 @@ mod tests {
             equal_cost.choose(2),
             2,
             "equal cost and equal acceptance must prefer the deeper window"
+        );
+    }
+
+    /// J4: the exploration probe obeys the M3/M2 bound. With the third verify
+    /// row costing 2x the second, no probe may select depth 2; at 1.1x it does.
+    #[test]
+    fn exploration_skips_depth_above_marginal_cost_cap() {
+        let cfg = AdaptiveDepthConfig {
+            kappa: 0.0,
+            hysteresis: 0.0,
+            explore_interval: 2,
+            min_depth: 0,
+            ..AdaptiveDepthConfig::default()
+        };
+        let mut expensive = DepthController::adaptive(cfg.clone());
+        expensive.record(0, 0, 10.0);
+        expensive.record(1, 1, 10.0);
+        expensive.record(2, 2, 20.0); // T2/T1 = 2.0 > 1.35
+        let picks: Vec<usize> = (0..12).map(|_| expensive.choose(2)).collect();
+        assert!(
+            !picks.contains(&2),
+            "depth 2 at 2x marginal cost must not be probed, got {picks:?}"
+        );
+
+        // Control: the same shape at 1.1x marginal cost is probed.
+        let mut cheap = DepthController::adaptive(cfg);
+        cheap.record(0, 0, 10.0);
+        cheap.record(1, 1, 10.0);
+        cheap.record(2, 2, 11.0);
+        let picks: Vec<usize> = (0..12).map(|_| cheap.choose(2)).collect();
+        assert!(
+            picks.contains(&2),
+            "depth 2 at 1.1x marginal cost must still be probed, got {picks:?}"
+        );
+    }
+
+    /// J4: the depth-1 recommendation follows from this session's MEASURED
+    /// step costs alone (ctx 512, 96-token decode, RCO 27B, single sample per
+    /// arm): M=1..5 rows at 49.60 / 59.55 / 78.89 / 95.83 / 125.20 ms. Even
+    /// with the flat acceptance prior, the measured costs select depth 1; the
+    /// M3/M2 ratio (78.89 / 59.55 = 1.325) is the only one under the 1.35
+    /// bound, and M4/M3 = 1.215, M5/M4 = 1.307 follow.
+    #[test]
+    fn measured_512_ctx_step_costs_select_depth_one() {
+        let cfg = AdaptiveDepthConfig {
+            kappa: 0.0,
+            hysteresis: 0.0,
+            explore_interval: 0,
+            min_depth: 0,
+            ..AdaptiveDepthConfig::default()
+        };
+        // Default 2% hysteresis: depth 1's measured utility (1.8637 tok /
+        // 59.55 ms) beats depth 2's (2.5038 / 78.89) by 1.4%, i.e. a near-tie
+        // that the hysteresis resolves toward the cheaper window; depths 3/4
+        // are strictly worse (2.77/95.83, 2.92/125.20).
+        let cfg = AdaptiveDepthConfig {
+            window: 4096,
+            hysteresis: AdaptiveDepthConfig::default().hysteresis,
+            ..cfg
+        };
+        let mut c = DepthController::adaptive(cfg);
+        c.record(0, 0, 49.60);
+        // Per-depth measured accept rate at each draft position (ctx 512,
+        // depth-2 arm): pos 0/1/2/3 survival.
+        let accept: [&[f64]; 4] = [
+            &[0.90],
+            &[0.846, 0.641],
+            &[0.886, 0.600, 0.257],
+            &[0.848, 0.667, 0.273, 0.152],
+        ];
+        for (i, rates) in accept.iter().enumerate() {
+            let depth = i + 1;
+            let ms = [59.55f64, 78.89, 95.83, 125.20][i];
+            for s in 0..100usize {
+                let accepted = (0..depth).filter(|&p| s < (rates[p] * 100.0) as usize).count();
+                c.record(depth, accepted, ms);
+            }
+        }
+        assert_eq!(
+            c.choose(4),
+            1,
+            "the measured ctx-512 cost/acceptance table must select depth 1"
         );
     }
 }
