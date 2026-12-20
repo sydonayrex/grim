@@ -61,3 +61,4 @@ Unimplemented for 3-bit.
 - FP8 backward GEMM (`grim_fused_dequant_backward_gemm_fp8`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - IQ4_NL backward GEMM (`grim_fused_dequant_backward_gemm_iq4nl`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - IQ4_XS backward GEMM (`grim_fused_dequant_backward_gemm_iq4xs`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
+- IQ2_XXS backward GEMM (`grim_fused_dequant_backward_gemm_iq2xxs`, codebooks bound at 6/7) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
