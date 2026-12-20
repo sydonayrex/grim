@@ -921,3 +921,40 @@ fn test_metal_fused_dequant_backward_gemm_iq2s() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "dx[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_dequant_backward_gemm_iq3xxs() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 256usize);
+    let dy_data = [0.5f32, -1.0, 2.0, 0.25];
+    let dy = dev.from_cpu(&dy_data, &Shape::new(vec![m, n]), DType::F32).unwrap();
+    let b_bytes: Vec<u8> = (0..n * 98).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+    let b = dev
+        .from_cpu_bytes(
+            &b_bytes,
+            &Shape::new(vec![b_bytes.len()]),
+            DType { arith: ArithType::F32, storage: Storage::KQuant(KQuantScheme::IQ3XXS) },
+        )
+        .unwrap();
+
+    let (dx, h) = dev
+        .quantized_matmul_backward_dx(dy.as_ref(), b.as_ref(), &[], 8, m, n, k, &Shape::new(vec![m, k]), None)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let w = grim_quant::dequant_iq3xxs(&b_bytes, n * k).unwrap();
+    let mut want = vec![0.0f32; m * k];
+    for row in 0..m {
+        for kk in 0..k {
+            let mut acc = 0.0f32;
+            for col in 0..n {
+                acc += dy_data[row * n + col] * w[col * k + kk];
+            }
+            want[row * k + kk] = acc;
+        }
+    }
+    let got = dx.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "dx[{i}]: got {g} want {w}");
+    }
+}
