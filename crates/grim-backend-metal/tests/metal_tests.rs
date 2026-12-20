@@ -1675,3 +1675,56 @@ fn test_metal_moe_align_block_size() {
     assert_eq!(&w[..3], &[0.1, 0.3, 0.6]);
     assert_eq!(&w[4..7], &[0.2, 0.4, 0.5]);
 }
+
+#[test]
+fn test_metal_moe_grouped_matches_fused() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (batch, hidden, inter, experts) = (2u32, 2u32, 2u32, 2u32);
+    let x_data = [1.0f32, 2.0, 3.0, 4.0];
+    let gate: Vec<f32> = (0..(experts * inter * hidden) as usize).map(|i| 0.1 + i as f32 * 0.01).collect();
+    let up: Vec<f32> = (0..(experts * inter * hidden) as usize).map(|i| 0.2 + i as f32 * 0.02).collect();
+    let down: Vec<f32> = (0..(experts * hidden * inter) as usize).map(|i| 0.3 + i as f32 * 0.03).collect();
+    let tok = [0.0f32, 1.0];
+    let exp = [1.0f32, 0.0];
+    let wts = [1.0f32, 1.0];
+    let shape = |n: usize| Shape::new(vec![n]);
+
+    let x = dev.from_cpu(&x_data, &shape(4), DType::F32).unwrap();
+    let gw = dev.from_cpu(&gate, &shape(gate.len()), DType::F32).unwrap();
+    let uw = dev.from_cpu(&up, &shape(up.len()), DType::F32).unwrap();
+    let dw = dev.from_cpu(&down, &shape(down.len()), DType::F32).unwrap();
+    let t = dev.from_cpu(&tok, &shape(2), DType::F32).unwrap();
+    let e = dev.from_cpu(&exp, &shape(2), DType::F32).unwrap();
+    let w = dev.from_cpu(&wts, &shape(2), DType::F32).unwrap();
+
+    let (out_fused, h) = dev
+        .moe_fused_dispatch(x.as_ref(), gw.as_ref(), uw.as_ref(), dw.as_ref(), t.as_ref(), e.as_ref(), w.as_ref(), &Shape::new(vec![batch as usize, hidden as usize]), hidden, inter, experts, batch, 0.5)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    // Same routing, expressed as the aligned sorted layout (topk = 1).
+    let u32_dtype = DType { arith: ArithType::U32, storage: Storage::Native };
+    let ids: Vec<u8> = exp.iter().flat_map(|v| (*v as u32).to_le_bytes()).collect();
+    let topk_ids = dev.from_cpu_bytes(&ids, &shape(2), u32_dtype.clone()).unwrap();
+    let padded = 2usize;
+    let s_tok = dev.zeros(&shape(padded), DType::U32).unwrap();
+    let s_exp = dev.zeros(&shape(padded), DType::U32).unwrap();
+    let s_w = dev.zeros(&shape(padded), DType::F32).unwrap();
+    let counts = dev.zeros(&shape(experts as usize), DType::U32).unwrap();
+    let post = dev.zeros(&shape(1), DType::U32).unwrap();
+    let h = dev
+        .moe_align_block_size(topk_ids.as_ref(), w.as_ref(), s_tok.as_ref(), s_exp.as_ref(), s_w.as_ref(), counts.as_ref(), post.as_ref(), 2, 1, experts as usize, 1)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let (out_grouped, h) = dev
+        .moe_fused_grouped(x.as_ref(), gw.as_ref(), uw.as_ref(), dw.as_ref(), s_tok.as_ref(), s_exp.as_ref(), s_w.as_ref(), &Shape::new(vec![batch as usize, hidden as usize]), hidden, inter, experts, batch, 0.5)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let a = out_fused.to_cpu_vec_f32().unwrap();
+    let b = out_grouped.to_cpu_vec_f32().unwrap();
+    for (i, (f, g)) in a.iter().zip(b.iter()).enumerate() {
+        assert!((f - g).abs() < 1e-4, "out[{i}]: fused {f} grouped {g}");
+    }
+}

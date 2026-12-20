@@ -4902,3 +4902,50 @@ kernel void grim_moe_align_block_size(
         sorted_weights[slot] = topk_weights[t];
     }
 }
+
+kernel void grim_moe_fused_grouped(
+    device const float* x [[buffer(0)]],
+    device const float* gate_w [[buffer(1)]],
+    device const float* up_w [[buffer(2)]],
+    device const float* down_w [[buffer(3)]],
+    device const uint* sorted_token_ids [[buffer(4)]],
+    device const uint* sorted_expert_ids [[buffer(5)]],
+    device const float* sorted_weights [[buffer(6)]],
+    device float* out [[buffer(7)]],
+    constant int& hidden [[buffer(8)]],
+    constant int& inter [[buffer(9)]],
+    constant int& num_experts [[buffer(10)]],
+    constant int& batch [[buffer(11)]],
+    constant float& rsf [[buffer(12)]],
+    constant int& num_padded [[buffer(13)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= uint(batch) || gid.y >= uint(hidden)) return;
+    int tok = int(gid.x);
+    int h = int(gid.y);
+    int x_base = tok * hidden;
+    float acc = 0.0f; // accumulates this (tok,h) output across all routed pairs
+    for (int p = 0; p < num_padded; ++p) {
+        // Padding slots hold the num_tokens sentinel, which never equals tok.
+        if (int(sorted_token_ids[p]) != tok) continue;
+        int exp_id = int(sorted_expert_ids[p]);
+        float weight = sorted_weights[p];
+        int gw_base = exp_id * inter * hidden;
+        int uw_base = exp_id * inter * hidden;
+        int dw_base = exp_id * hidden * inter;
+        // Gate/up project hidden -> inter. `i` is the inter (expert-inner) index.
+        float down = 0.0f;
+        for (int i = 0; i < inter; ++i) {
+            float g = 0.0f, u = 0.0f;
+            for (int j = 0; j < hidden; ++j) {
+                float xv = x[x_base + j];
+                g += gate_w[gw_base + i * hidden + j] * xv;
+                u += up_w[uw_base + i * hidden + j] * xv;
+            }
+            float a = g / (1.0f + exp(-g)) * u; // silu(g) * u
+            down += down_w[dw_base + h * inter + i] * a;
+        }
+        acc += rsf * weight * down;
+    }
+    out[tok * hidden + h] = acc;
+}
