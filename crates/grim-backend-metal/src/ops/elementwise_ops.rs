@@ -960,3 +960,49 @@ impl MetalDevice {
         ))
     }
 }
+
+impl MetalDevice {
+    /// `out = gelu_tanh(x) * y`.
+    pub fn gelu_tanh_mul(
+        &self,
+        x: &dyn BackendStorage,
+        y: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let yb = y.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(xb), Some(yb)) = (xb, yb) {
+                    let total = out_shape.elem_count();
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("gelu_tanh_mul: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.gelu_tanh_mul);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(yb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let tv = total as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&tv), 4, 3);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((total as u64) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "gelu_tanh_mul not implemented for this backend".into(),
+        ))
+    }
+}

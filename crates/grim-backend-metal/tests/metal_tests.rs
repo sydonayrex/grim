@@ -3228,3 +3228,23 @@ fn test_metal_preshuffled_paged_attention() {
         assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_gelu_tanh_mul() {
+    let dev = MetalDevice::new(0).unwrap();
+    let x_data = [-2.0f32, -0.5, 0.0, 0.7, 3.0];
+    let y_data = [1.0f32, 2.0, -1.0, 0.5, -2.0];
+    let n = x_data.len();
+    let x = dev.from_cpu(&x_data, &Shape::new(vec![n]), DType::F32).unwrap();
+    let y = dev.from_cpu(&y_data, &Shape::new(vec![n]), DType::F32).unwrap();
+    let (out, h) = dev.gelu_tanh_mul(x.as_ref(), y.as_ref(), &Shape::new(vec![n])).unwrap();
+    h.synchronize().unwrap();
+
+    let got = out.to_cpu_vec_f32().unwrap();
+    for i in 0..n {
+        let v = x_data[i];
+        let g = 0.5 * v * (1.0 + (0.7978845608f32 * (v + 0.044715 * v * v * v)).tanh());
+        let want = g * y_data[i];
+        assert!((got[i] - want).abs() < 1e-6, "out[{i}]: got {} want {want}", got[i]);
+    }
+}

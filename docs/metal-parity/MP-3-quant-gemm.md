@@ -80,3 +80,4 @@ Unimplemented for 3-bit.
 - Fused quantize-on-the-fly Q8_0 GEMM (`grim_fused_quant_gemm_q8_0`) implemented with a parity test against the backend quantizer + dequant reference.
 - `reshape_and_cache_preshuffled` (vector-tiled K/V cache ingest) implemented with a parity test. The pre-shuffled paged attention reader remains.
 - `preshuffled_paged_attention` reader implemented (online softmax over the swizzled K/V cache) with a parity test that feeds it through the ingest kernel.
+- `gelu_tanh_mul` (tanh-approximate GELU times a gate) implemented on Metal with a parity test.

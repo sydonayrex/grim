@@ -6673,3 +6673,17 @@ kernel void grim_preshuffled_paged_attention(
         out[q_base + d] = acc * inv;
     }
 }
+
+// out = gelu_tanh(x) * y, with the tanh approximation of GELU.
+kernel void grim_gelu_tanh_mul(
+    device const float* x [[buffer(0)]],
+    device const float* y [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& total [[buffer(3)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (int(id) >= total) return;
+    float v = x[id];
+    float g = 0.5f * v * (1.0f + tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+    out[id] = g * y[id];
+}
