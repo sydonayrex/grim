@@ -1122,6 +1122,102 @@ impl GgufTokenizer {
         out = out.replace('\u{0120}', " ").replace('\u{010A}', "\n");
         out
     }
+
+    /// Exact bytes a token id stands for in the text that produced it.
+    ///
+    /// This is the byte-exact inverse of [`Self::encode`]'s pre-tokenization,
+    /// per model type:
+    /// - byte-level BPE: the GPT-2 byte decoder applied to the token string,
+    ///   keeping raw bytes instead of [`Self::decode`]'s lossy UTF-8
+    ///   replacement;
+    /// - SentencePiece / llama-style: the token string with the `▁` / `Ġ` /
+    ///   `Ċ` markers mapped back to space / newline, and `<0xXX>` byte-fallback
+    ///   pieces mapped back to the character (or byte, for gemma4) they stand
+    ///   for;
+    /// - added / control tokens: their literal UTF-8 bytes, markers included.
+    ///
+    /// Concatenating this over `encode(text)` reproduces `text` byte for byte
+    /// whenever `encode` is lossless (see the `token_bytes_tests` module).
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let Some(token) = self.tokens.get(id as usize) else {
+            return Vec::new();
+        };
+        // Added/control tokens are matched whole by encode; marker
+        // substitution or byte-fallback parsing would corrupt them.
+        if self.added_tokens.iter().any(|t| t == token) {
+            return token.as_bytes().to_vec();
+        }
+        if let Some(decoder) = &self.byte_decoder {
+            let mut bytes = Vec::with_capacity(token.len());
+            for c in token.chars() {
+                match decoder.get(&c) {
+                    Some(&b) => bytes.push(b),
+                    None => {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+            }
+            return bytes;
+        }
+        // `<0xXX>` byte fallback only exists on the non-byte-level paths.
+        if self.model_type != "bpe" && self.model_type != "gpt2" {
+            if let Some(code) = hex_piece(token) {
+                if self.model_type == "gemma4" {
+                    // gemma4 records one piece per BYTE of the merged symbol.
+                    if let Ok(b) = u8::try_from(code) {
+                        return vec![b];
+                    }
+                } else if let Some(c) = char::from_u32(code) {
+                    // The llama-style fallback records the CHARACTER code of
+                    // the pre-tokenized text (`char as u32`).
+                    let mut buf = [0u8; 4];
+                    return c.encode_utf8(&mut buf).as_bytes().to_vec();
+                }
+            }
+        }
+        let mut text = token.clone();
+        if self.model_type == "llama" || self.model_type == "lfm2" || self.model_type == "gemma4" {
+            text = text.replace('\u{2581}', " ");
+        }
+        text.replace('\u{0120}', " ")
+            .replace('\u{010A}', "\n")
+            .into_bytes()
+    }
+
+    /// Sequence-level inverse of [`Self::encode`]: [`Self::token_bytes`] for
+    /// every id, with the SentencePiece dummy prefix removed from the first
+    /// token.
+    ///
+    /// The legacy encoder prepends `▁` (or `Ġ`) when the text does not already
+    /// start with a space, so the first token's bytes always start with a
+    /// space even when the caller's text did not. That space is an artifact:
+    /// `"Hello"` and `" Hello"` encode to the SAME ids, so the first token
+    /// cannot tell them apart and this convention decides it was invented -
+    /// text that really starts with a space loses it, exactly like
+    /// llama.cpp's detokenizer with a space prefix. The byte-level BPE path
+    /// maps every byte exactly and is left untouched.
+    #[cfg(test)]
+    pub fn token_bytes_seq(&self, ids: &[u32]) -> Vec<Vec<u8>> {
+        let mut pieces: Vec<Vec<u8>> = ids.iter().map(|&id| self.token_bytes(id)).collect();
+        if self.model_type != "bpe" && self.model_type != "gpt2" {
+            if let Some(first) = pieces.first_mut() {
+                if first.first() == Some(&b' ') {
+                    first.remove(0);
+                }
+            }
+        }
+        pieces
+    }
+}
+
+/// Parse a `<0xXX>` byte-fallback vocabulary entry into its hex value.
+fn hex_piece(token: &str) -> Option<u32> {
+    let hex = token.strip_prefix("<0x")?.strip_suffix('>')?;
+    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
 }
 
 fn deserialize_chat_content<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
@@ -3389,5 +3485,192 @@ mod pretokenizer_dispatch_tests {
             vec![0, 1, 2, 3, 4, 5],
             "pieces must be Hello | Ġworld | Ġ | 123 | 4 | Ġdon't"
         );
+    }
+}
+
+/// T2.4 (A1): `token_bytes` is the byte-exact inverse of encode's
+/// pre-tokenization. Round-tripping through it must reproduce the original
+/// text byte for byte wherever encode is lossless, and must never inherit
+/// `decode`'s lossy UTF-8 replacement.
+#[cfg(test)]
+mod token_bytes_tests {
+    use super::*;
+
+    /// Byte-level BPE vocabulary covering every byte plus a few merges, so
+    /// encode exercises the GPT-2 byte encoder and the merge loop.
+    fn byte_bpe() -> GgufTokenizer {
+        let encoder = gpt2_byte_encoder();
+        let mut tokens: Vec<String> = (0u16..=255)
+            .map(|b| encoder[&(b as u8)].to_string())
+            .collect();
+        tokens.extend(
+            ["Hello", "Ġw", "Ġworld"]
+                .into_iter()
+                .map(String::from),
+        );
+        let token_to_id: HashMap<String, u32> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        let mut merges = HashMap::new();
+        merges.insert("Ġ w".to_string(), 0u32);
+        merges.insert("Ġw o".to_string(), 1);
+        merges.insert("Ġwo rld".to_string(), 2);
+        GgufTokenizer {
+            tokens,
+            token_to_id,
+            scores: None,
+            model_type: "bpe".into(),
+            bpe_merges: Some(merges),
+            byte_decoder: Some(gpt2_byte_decoder()),
+            ..Default::default()
+        }
+    }
+
+    /// SentencePiece-style vocabulary with the `▁` marker ladder for
+    /// " Hello world", a char-fallback byte piece for `é`, and a control token.
+    fn spm() -> GgufTokenizer {
+        let pieces = [
+            "▁", "▁H", "▁He", "▁Hel", "▁Hell", "▁Hello", "▁w", "▁wo", "▁wor",
+            "▁worl", "▁world", "H", "e", "l", "o", "w", "r", "d", "<0xE9>",
+            "<|im_start|>",
+        ];
+        let tokens: Vec<String> = pieces.iter().map(|s| s.to_string()).collect();
+        let token_to_id: HashMap<String, u32> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        GgufTokenizer {
+            tokens,
+            token_to_id,
+            model_type: "llama".into(),
+            added_tokens: vec!["<|im_start|>".to_string()],
+            ..Default::default()
+        }
+    }
+
+    fn round_trip(t: &GgufTokenizer, text: &str) -> Vec<u8> {
+        let ids = t.encode(text);
+        ids.iter().flat_map(|&id| t.token_bytes(id)).collect()
+    }
+
+    /// Sequence-level round trip: the dummy SentencePiece prefix is removed.
+    fn round_trip_seq(t: &GgufTokenizer, text: &str) -> Vec<u8> {
+        let ids = t.encode(text);
+        t.token_bytes_seq(&ids).concat()
+    }
+
+    /// Byte-level BPE: every token's bytes concatenate back to the input,
+    /// including multi-byte unicode and newlines.
+    #[test]
+    fn byte_level_bpe_round_trips() {
+        let t = byte_bpe();
+        for text in [
+            "Hello world",
+            " Hello",
+            "héllo\nworld",
+            "a b c",
+            "  double  spaces  ",
+        ] {
+            assert_eq!(
+                round_trip(&t, text),
+                text.as_bytes(),
+                "round trip failed for {text:?}"
+            );
+        }
+    }
+
+    /// Where decode is lossless (the bytes are valid UTF-8), token_bytes must
+    /// agree with it id by id.
+    #[test]
+    fn agrees_with_decode_where_decode_is_lossless() {
+        let t = byte_bpe();
+        for id in 0..t.tokens.len() as u32 {
+            let bytes = t.token_bytes(id);
+            if let Ok(s) = String::from_utf8(bytes.clone()) {
+                assert_eq!(
+                    s,
+                    t.decode(&[id]),
+                    "id {id} disagrees with decode although its bytes are valid UTF-8"
+                );
+            }
+        }
+    }
+
+    /// Where decode is lossy (a lone continuation byte), token_bytes keeps
+    /// the exact byte instead of decode's U+FFFD replacement.
+    #[test]
+    fn keeps_exact_bytes_where_decode_is_lossy() {
+        let t = byte_bpe();
+        let lone_char = gpt2_byte_encoder()[&0xC3].to_string();
+        let lone = *t.token_to_id.get(&lone_char).unwrap();
+        assert_eq!(t.token_bytes(lone), vec![0xC3]);
+        assert!(
+            t.decode(&[lone]).contains('\u{FFFD}'),
+            "decode is expected to be lossy here"
+        );
+        // The pair still round-trips through encode as valid UTF-8 ("é").
+        assert_eq!(round_trip(&t, "é"), "é".as_bytes());
+    }
+
+    /// SentencePiece: marker tokens map back to the spaces they stand for.
+    #[test]
+    fn sentencepiece_markers_map_back_to_spaces() {
+        let t = spm();
+        assert_eq!(round_trip(&t, " Hello world"), b" Hello world");
+        assert_eq!(round_trip(&t, " Hello Hello"), b" Hello Hello");
+    }
+
+    /// The first token's leading space is encode's dummy prefix, not text:
+    /// a space-less prompt must round-trip exactly through the sequence-level
+    /// inverse.
+    #[test]
+    fn space_less_text_round_trips_at_sequence_level() {
+        let t = spm();
+        for text in ["Hello world", "Hello", "é"] {
+            assert_eq!(
+                round_trip_seq(&t, text),
+                text.as_bytes(),
+                "dummy prefix must be stripped for {text:?}"
+            );
+        }
+        // A real leading space is indistinguishable from the dummy prefix in
+        // the ids, so the documented convention drops it.
+        assert_eq!(round_trip_seq(&t, " Hello"), b"Hello");
+        // The id-level function still reports the raw marker byte.
+        let first = t.encode("Hello")[0];
+        assert_eq!(t.token_bytes(first).first(), Some(&b' '));
+    }
+
+    /// A `<0xXX>` byte-fallback piece stands for the decoded character, which
+    /// `decode` does not understand (it emits the literal text). This is the
+    /// "against encode's pre-tokenization where decode is not lossless" case.
+    #[test]
+    fn byte_fallback_piece_is_the_real_character_not_the_literal_text() {
+        let t = spm();
+        let ids = t.encode(" é");
+        let fallback = *t.token_to_id.get("<0xE9>").unwrap();
+        assert!(ids.contains(&fallback), "encode must use the byte fallback");
+        assert_eq!(t.token_bytes(fallback), "é".as_bytes());
+        assert_eq!(t.decode(&[fallback]), "<0xE9>");
+        assert_eq!(round_trip(&t, " é"), " é".as_bytes());
+    }
+
+    /// Added/control tokens stand for their literal text, markers included.
+    #[test]
+    fn added_tokens_are_literal() {
+        let t = spm();
+        let id = *t.token_to_id.get("<|im_start|>").unwrap();
+        assert_eq!(t.token_bytes(id), b"<|im_start|>");
+        assert_eq!(round_trip(&t, "<|im_start|>"), b"<|im_start|>");
+    }
+
+    /// Out-of-range ids carry no bytes rather than panicking.
+    #[test]
+    fn out_of_range_id_is_empty() {
+        let t = spm();
+        assert_eq!(t.token_bytes(u32::MAX), Vec::<u8>::new());
     }
 }

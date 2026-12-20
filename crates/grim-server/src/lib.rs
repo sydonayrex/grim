@@ -31,6 +31,7 @@ use grim_core::grim_models_dir;
 use grim_core::session::DeterminismMode;
 use grim_engine::{Engine, model_loader};
 use grim_format::GgufProvider;
+use grim_scheduler::TokenBytes;
 use tokio_util::sync::CancellationToken;
 
 pub mod audio;
@@ -797,6 +798,8 @@ fn sample_next_token(
     step: u64,
     sampler: &dyn grim_core::sampler::Sampler,
     prompt_tokens: Option<&[u32]>, // Only provided on step 0
+    token_bytes: Option<TokenBytes>, // Only provided on step 0, 1:1 with prompt_tokens
+    generation_reserve: usize,    // Only provided on step 0; text-alignment guard only
     vocab_size: usize,
     model_id: Option<String>,
 ) -> std::result::Result<u32, String> {
@@ -828,9 +831,6 @@ fn sample_next_token(
             Some(t) => t,
             None => return Err("prompt_tokens must be provided on step 0".to_string()),
         };
-        if let Ok(mut hist) = REQUEST_HISTORIES.lock() {
-            hist.insert(request_id, prompt_tokens.to_vec());
-        }
         let model_id_final = match model_id {
             Some(ref id) if !id.is_empty() => Some(id.clone()),
             _ => engine.loaded_models().first().cloned(),
@@ -849,16 +849,36 @@ fn sample_next_token(
         let req = grim_scheduler::Request {
             id: request_id,
             prompt_tokens: prompt_tokens.len(),
+            // Admission accounting is unchanged: the reserve is only for the
+            // alignment context guard.
             max_new_tokens: 0,
+            generation_reserve,
             priority: 0,
             consumed_tokens: 0,
             model_id: model_id_final,
             adapter_ids: vec![],
             input_ids: Some(prompt_tokens.to_vec()),
+            token_bytes,
+            text_alignment: None,
             session,
             turn_boundaries,
         };
-        let _ = engine.enqueue_request(req);
+        // A failed enqueue must fail the step: swallowing it here used to
+        // leave the stream generating from no request (token 0 forever).
+        engine
+            .enqueue_request(req)
+            .map_err(|e| format!("enqueue failed: {e}"))?;
+        // T2.4: admission may have rewritten the prompt by text alignment;
+        // the sampling history must hold the same ids the model runs on.
+        // The waitlist case matters: a parked request was already aligned
+        // before placement, and its ids live on the parked request until it is
+        // admitted.
+        let effective_ids = engine
+            .effective_input_ids(request_id)
+            .unwrap_or_else(|| prompt_tokens.to_vec());
+        if let Ok(mut hist) = REQUEST_HISTORIES.lock() {
+            hist.insert(request_id, effective_ids);
+        }
     }
 
     // WI-1: propagate instead of panicking. Panicking here unwound the stream task while the engine mutex was
@@ -981,6 +1001,11 @@ pub struct InferenceStepRequest {
     pub step: u64,
     pub sampler: std::sync::Arc<dyn grim_core::sampler::Sampler>,
     pub prompt_tokens: Option<Vec<u32>>,
+    /// Exact text bytes per prompt token, 1:1 with `prompt_tokens` (T2.4).
+    pub token_bytes: Option<TokenBytes>,
+    /// Remaining generation budget, reserved by the text-alignment context
+    /// guard (never by admission accounting).
+    pub generation_reserve: usize,
     pub vocab_size: usize,
     pub model_id: Option<String>,
     pub respond_to: tokio::sync::oneshot::Sender<std::result::Result<u32, String>>,
@@ -1013,6 +1038,8 @@ pub fn ensure_inference_thread_started(state: Arc<AppState>) -> tokio::sync::mps
                         req.step,
                         req.sampler.as_ref(),
                         req.prompt_tokens.as_deref(),
+                        req.token_bytes,
+                        req.generation_reserve,
                         req.vocab_size,
                         req.model_id,
                     )
@@ -1034,6 +1061,8 @@ pub async fn sample_next_token_async(
     step: u64,
     sampler: std::sync::Arc<dyn grim_core::sampler::Sampler>,
     prompt_tokens: Option<Vec<u32>>,
+    token_bytes: Option<TokenBytes>,
+    generation_reserve: usize,
     vocab_size: usize,
     model_id: Option<String>,
 ) -> std::result::Result<u32, String> {
@@ -1044,6 +1073,8 @@ pub async fn sample_next_token_async(
         step,
         sampler,
         prompt_tokens,
+        token_bytes,
+        generation_reserve,
         vocab_size,
         model_id,
         respond_to,
@@ -1481,6 +1512,7 @@ async fn chat_completions(
         tools_active,
         template_family: prompt.template_family,
         prompt_tokens: prompt.tokens,
+        token_bytes: prompt.token_bytes,
         turn_boundaries: prompt.turn_boundaries,
         vocab_size: prompt.vocab_size,
         eos_token_id: prompt.eos_token_id,
@@ -1529,6 +1561,8 @@ struct ChatRequestParts {
     tools_active: bool,
     template_family: Option<String>,
     prompt_tokens: Vec<u32>,
+    /// Exact text bytes per prompt token, 1:1 with `prompt_tokens` (T2.4).
+    token_bytes: Option<TokenBytes>,
     turn_boundaries: Vec<usize>,
     vocab_size: usize,
     eos_token_id: Option<u32>,
@@ -1546,6 +1580,8 @@ struct ChatSampling {
 /// Prompt rendered from the messages and validated against the model context window.
 struct ChatPrompt {
     tokens: Vec<u32>,
+    /// Exact text bytes per token, 1:1 with `tokens` (T2.4).
+    token_bytes: Option<TokenBytes>,
     turn_boundaries: Vec<usize>,
     clamped_max_tokens: u64,
     vocab_size: usize,
@@ -2273,6 +2309,22 @@ fn render_chat_prompt(
         prompt_tokens
     };
 
+    // T2.4: exact bytes per token, 1:1 with `input_ids`. Derived from the
+    // FINAL ids so a compressed prompt carries the compressed provenance, and
+    // an empty-substitution (`vec![1]`) records the substituted token's bytes.
+    let prompt_token_bytes: Option<TokenBytes> = {
+        let tok = state.tokenizer.lock().unwrap_or_else(|e| e.into_inner());
+        match tok.as_ref() {
+            Some(t) => Some(TokenBytes::from_pieces(
+                prompt_tokens.iter().map(|&id| t.token_bytes(id)),
+            )),
+            // No tokenizer: ids are the prompt's raw bytes.
+            None => Some(TokenBytes::from_pieces(
+                prompt_tokens.iter().map(|&id| vec![id as u8]),
+            )),
+        }
+    };
+
     // P0-3.2: Vocab size for clamping sampled tokens into the model's actual range.
     // The engine's internal logits table is fixed at 65536 entries; a model with a smaller.
     let vocab_size: usize = state
@@ -2346,6 +2398,7 @@ fn render_chat_prompt(
 
     Ok(ChatPrompt {
         tokens: prompt_tokens,
+        token_bytes: prompt_token_bytes,
         turn_boundaries,
         clamped_max_tokens,
         vocab_size,
@@ -2371,6 +2424,7 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
         tools_active,
         template_family,
         prompt_tokens,
+        token_bytes,
         turn_boundaries,
         vocab_size,
         eos_token_id,
@@ -2431,6 +2485,9 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let prompt_token_count = prompt_tokens.len();
+    // T2.4: token text provenance rides the stream task without changing the
+    // unfold state (it is constant for the request).
+    let token_bytes_for_stream = token_bytes.clone();
     let usage_model = requested_model.clone();
     let usage_id = format!("chatcmpl-{session_request_id}");
     let usage_created = std::time::SystemTime::now()
@@ -2456,6 +2513,7 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
             RequestCleanupGuard,
         )| {
             let state = state_clone.clone();
+            let token_bytes = token_bytes_for_stream.clone();
             let adapter_ids = adapter_ids_clone.clone();
             let stop_seqs = stop_sequences_clone.clone();
             let request_sampler_params = take_request_sampler_params(session_request_id);
@@ -2523,6 +2581,8 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
                     } else {
                         None
                     },
+                    if step == 0 { token_bytes } else { None },
+                    max_tokens_clone as usize,
                     vocab_size,
                     Some(req_model),
                 )
@@ -2767,6 +2827,7 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
         tools_active,
         template_family,
         prompt_tokens,
+        token_bytes,
         turn_boundaries,
         vocab_size,
         eos_token_id,
@@ -2821,6 +2882,12 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
             } else {
                 None
             },
+            if step == 0 {
+                token_bytes.clone()
+            } else {
+                None
+            },
+            max_tokens as usize,
             vocab_size,
             Some(requested_model.to_string()),
         )

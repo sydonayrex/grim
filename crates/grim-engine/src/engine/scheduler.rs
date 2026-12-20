@@ -395,9 +395,19 @@ impl Engine {
         // pass, each with the cumulative consumed count), so take the LATEST bound, not the first copy's.
         let mut prompt_tokens = None;
         let mut consumed_tokens = 0usize;
+        // T2.4: text provenance + the alignment admission applied to it, read
+        // from the same running copies so registration indexes them correctly.
+        let mut token_bytes: Option<grim_scheduler::TokenBytes> = None;
+        let mut text_alignment: Option<grim_scheduler::TextAlignment> = None;
         for r in self.scheduler.running.iter().filter(|r| r.id == id) {
             prompt_tokens = Some(r.prompt_tokens);
             consumed_tokens = consumed_tokens.max(r.consumed_tokens);
+            if r.token_bytes.is_some() {
+                token_bytes = r.token_bytes.clone();
+            }
+            if r.text_alignment.is_some() {
+                text_alignment = r.text_alignment;
+            }
         }
         let prompt_tokens = match prompt_tokens {
             Some(p) => p,
@@ -773,6 +783,37 @@ impl Engine {
                                     Vec::new(),
                                     skip_blocks,
                                 );
+                            }
+                            // T2.4: record the exact text of the blocks this
+                            // pass registered so a later re-tokenized prompt
+                            // can match them by text. Opt-in only.
+                            if crate::engine::requests::textmatch_enabled() {
+                                if let Some(tb) = token_bytes.as_ref() {
+                                    // Blocks inside the cached head keep the
+                                    // cached ids' text, which this request does
+                                    // not know: never record them (a wrong text
+                                    // would poison the text index).
+                                    let first = skip_blocks.max(
+                                        text_alignment.map_or(0, |a| {
+                                            a.cached_tokens.div_ceil(grim_memory::BLOCK_SIZE)
+                                        }),
+                                    );
+                                    if first < usize_blocks.len() {
+                                        let decoded = decoded_blocks_for_registration(
+                                            &full_input,
+                                            tb,
+                                            text_alignment,
+                                            skip_blocks,
+                                            usize_blocks.len(),
+                                        );
+                                        pool.record_prefix_decoded(
+                                            &full_input,
+                                            first,
+                                            &usize_blocks[first..],
+                                            &decoded[first - skip_blocks..],
+                                        );
+                                    }
+                                }
                             }
                             self.radix_registered_blocks
                                 .insert(id, skip_blocks + registered_now);
@@ -2282,6 +2323,43 @@ impl Engine {
     }
 }
 
+/// Exact text of the blocks registered by one prefill pass, indexed like
+/// `blocks[skip_blocks..]`.
+///
+/// `input_ids` may have been rewritten by admission to
+/// `cached ++ incoming[incoming_tokens..]` (`alignment`): from the seam on,
+/// token `k` carries the bytes of original token
+/// `incoming_tokens + (k - cached_tokens)`. Blocks before the seam were seeded
+/// from the cache and are never registered, so the head needs no mapping.
+fn decoded_blocks_for_registration(
+    input_ids: &[u32],
+    token_bytes: &grim_scheduler::TokenBytes,
+    alignment: Option<grim_scheduler::TextAlignment>,
+    skip_blocks: usize,
+    total_blocks: usize,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(total_blocks.saturating_sub(skip_blocks));
+    for b in skip_blocks..total_blocks {
+        let start = b * grim_memory::BLOCK_SIZE;
+        let end = (start + grim_memory::BLOCK_SIZE).min(input_ids.len());
+        let mut text = Vec::new();
+        for k in start..end {
+            let piece = match alignment {
+                Some(a) if k >= a.cached_tokens => a.incoming_tokens + (k - a.cached_tokens),
+                // Head tokens are seeded, not registered; index unchanged is
+                // the only honest fallback if a caller ever reaches one.
+                Some(_) => k,
+                None => k,
+            };
+            if let Some(p) = token_bytes.piece(piece) {
+                text.extend_from_slice(p);
+            }
+        }
+        out.push(text);
+    }
+    out
+}
+
 #[cfg(test)]
 mod scheduler_fallback_tests {
     use super::*;
@@ -2879,5 +2957,660 @@ mod scheduler_fallback_gpu_tests {
             );
         }
         eprintln!("[scheduler-shortconv-seed] max abs diff = {worst:.6}");
+    }
+}
+
+/// T2.4 outcome gate: a re-tokenized prompt whose token-id path misses must
+/// hit the radix cache through TEXT alignment, while staying within the
+/// near-tie / logprob tolerance of the original-text run.
+#[cfg(test)]
+mod textmatch_outcome_tests {
+    use super::*;
+    use grim_scheduler::{Request, TextAlignment, TokenBytes};
+
+    /// Serializes every test here: `GRIM_TEXTMATCH` is process-wide.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Near-tie threshold in nats (plan default): a flip is only acceptable
+    /// when the reference top-1/top-2 margin is strictly below this.
+    const EPSILON: f32 = 0.05;
+    /// Maximum allowed change of the reference token's logprob.
+    const MAX_LOGPROB_DELTA: f32 = 0.1;
+    const VOCAB: usize = 96;
+
+    /// RAII env var guard. Its owner must hold [`ENV_LOCK`]: every test in
+    /// this module takes that lock, so none can observe another's value.
+    /// Other tests in the binary run concurrently and may call
+    /// `textmatch_enabled()`, but they never attach `token_bytes`, so the
+    /// aligned path stays inert for them.
+    struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var_os(key);
+            // SAFETY: the process environment is shared, so mutating it is
+            // unsafe in edition 2024. All tests in this module hold
+            // ENV_LOCK for the guard's lifetime; no other code attaches the
+            // token provenance that would make the value observable.
+            unsafe { std::env::set_var(key, value) };
+            Self(key, prev)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: see EnvGuard::set.
+            unsafe {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+    }
+
+    fn small_llama() -> Box<dyn grim_core::model::CausalLm> {
+        Box::new(grim_models_transformer::Llama::random(
+            grim_tensor::Device::Cpu,
+            grim_models_transformer::LlamaConfig {
+                vocab_size: VOCAB,
+                hidden_size: 32,
+                num_heads: 2,
+                num_kv_heads: 1,
+                head_dim: 16,
+                num_layers: 2,
+                intermediate_size: 64,
+                rms_norm_eps: 1e-5,
+                rope_theta: 10000.0,
+                partial_rotary_factor: 1.0,
+                yarn: None,
+                max_seq_len: 256,
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn fresh_engine() -> Engine {
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.register_model("small", small_llama());
+        engine
+    }
+
+    /// 48-byte fixture text.
+    fn text() -> Vec<u8> {
+        b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL".to_vec()
+    }
+
+    /// Original split: one byte per token over the first `n` bytes, ids 1..=n.
+    fn original_ids(n: usize) -> Vec<u32> {
+        (0..n).map(|i| 1 + i as u32).collect()
+    }
+
+    fn original_pieces(n: usize) -> TokenBytes {
+        TokenBytes::from_pieces((0..n).map(|i| vec![text()[i]]))
+    }
+
+    /// Re-tokenized split of the SAME text: 2-byte tokens, except a 24-byte
+    /// token at bytes 16..40 so the second cached block end (32) is NOT an
+    /// incoming token boundary while the first (16) is.
+    fn retokenized() -> (Vec<u32>, TokenBytes) {
+        let t = text();
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let mut pos = 0usize;
+        while pos < t.len() {
+            let len = if pos == 16 { 24 } else { 2 };
+            pieces.push(t[pos..(pos + len).min(t.len())].to_vec());
+            pos += len;
+        }
+        let ids: Vec<u32> = (0..pieces.len() as u32).map(|i| 49 + i).collect();
+        (ids, TokenBytes::from_pieces(pieces))
+    }
+
+    fn feed_token() -> u32 {
+        5
+    }
+
+    /// Enqueue, prefill + decode `max_new` steps, feeding the same token every
+    /// step so runs see identical decode inputs, and collect per-step logits.
+    fn run(
+        engine: &mut Engine,
+        id: u64,
+        prompt: Vec<u32>,
+        tb: Option<TokenBytes>,
+        max_new: usize,
+    ) -> Vec<Vec<f32>> {
+        engine
+            .enqueue_request(Request {
+                id,
+                prompt_tokens: prompt.len(),
+                input_ids: Some(prompt),
+                token_bytes: tb,
+                max_new_tokens: max_new,
+                ..Default::default()
+            })
+            .expect("enqueue");
+        let mut out = Vec::new();
+        for _ in 0..=max_new {
+            engine.tick().expect("tick");
+            if let Some(outcome) = engine.last_outcome(id) {
+                if let Some(logits) = &outcome.logits {
+                    out.push(logits.to_vec_f32().expect("logits"));
+                }
+            }
+            engine.record_generated_token(id, feed_token());
+        }
+        out
+    }
+
+    /// The distribution at the last processed prompt position: a prefill
+    /// outcome has one row per chunk token, a decode outcome one row.
+    fn last_row(logits: &[f32], vocab: usize) -> &[f32] {
+        &logits[logits.len() - vocab..]
+    }
+
+    fn log_softmax(logits: &[f32]) -> Vec<f32> {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = logits.iter().map(|x| (x - max).exp()).sum();
+        let lse = max + sum.ln();
+        logits.iter().map(|x| x - lse).collect()
+    }
+
+    fn argmax(v: &[f32]) -> usize {
+        v.iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &x)| {
+                if x > bv { (i, x) } else { (bi, bv) }
+            })
+            .0
+    }
+
+    /// Top-1 minus top-2 margin in LOGPROB space (nats).
+    fn margin_lp(logits: &[f32]) -> f32 {
+        let lp = log_softmax(logits);
+        let mut top = [f32::NEG_INFINITY; 2];
+        for &x in &lp {
+            if x > top[0] {
+                top[1] = top[0];
+                top[0] = x;
+            } else if x > top[1] {
+                top[1] = x;
+            }
+        }
+        top[0] - top[1]
+    }
+
+    /// Every acceptance rule `other` breaks when compared to `reference`.
+    /// Empty means the gate accepts.
+    fn violations(reference: &[Vec<f32>], other: &[Vec<f32>], vocab: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        if reference.len() != other.len() {
+            out.push(format!(
+                "step count {} != {}",
+                reference.len(),
+                other.len()
+            ));
+            return out;
+        }
+        for (step, (r, a)) in reference.iter().zip(other).enumerate() {
+            let (r, a) = (last_row(r, vocab), last_row(a, vocab));
+            let r_lp = log_softmax(r);
+            let a_lp = log_softmax(a);
+            let r_tok = argmax(r);
+            let delta = (r_lp[r_tok] - a_lp[r_tok]).abs();
+            if delta > MAX_LOGPROB_DELTA {
+                out.push(format!("step {step}: |logprob delta| = {delta}"));
+            }
+            if argmax(a) != r_tok && margin_lp(r) >= EPSILON {
+                out.push(format!(
+                    "step {step}: flip at logprob margin {} >= {EPSILON}",
+                    margin_lp(r)
+                ));
+            }
+        }
+        out
+    }
+
+    /// The rewritten ids spell the original text: the cached half is the
+    /// incoming text up to the seam and the tail is the rest.
+    fn rewritten_text(rewritten: &[u32], retok_pieces: &[Vec<u8>]) -> Vec<u8> {
+        let j = 16 + retok_pieces.len() - rewritten.len();
+        let mut out = text()[..16].to_vec();
+        for p in &retok_pieces[j..] {
+            out.extend_from_slice(p);
+        }
+        out
+    }
+
+    /// Scenario 1: text match hits where the id path misses, the rewrite is
+    /// text-identical, and the seeded run equals a full-prefill run of the
+    /// SAME rewritten ids (validates the seeded KV without a checkpoint).
+    fn gate(hits_where_ids_miss: &mut bool, seeded_matches_prefill: &mut bool) {
+        let (retok_ids, retok_bytes) = retokenized();
+        let retok_pieces: Vec<Vec<u8>> = retok_bytes.pieces().map(<[u8]>::to_vec).collect();
+
+        // Original-text reference run (cold).
+        let mut reference_engine = fresh_engine();
+        let reference = run(
+            &mut reference_engine,
+            1,
+            original_ids(48),
+            Some(original_pieces(48)),
+            2,
+        );
+        reference_engine.finish_request(1);
+
+        // Warm engine: register the original prompt, then resubmit the text
+        // with a different token split.
+        let mut warm = fresh_engine();
+        run(&mut warm, 1, original_ids(48), Some(original_pieces(48)), 0);
+        warm.finish_request(1);
+        let (_, hits_before, tokens_before) = warm.radix_cache_telemetry();
+        assert_eq!(
+            (hits_before, tokens_before),
+            (0, 0),
+            "the id path alone must miss the re-tokenized prompt"
+        );
+        let aligned = run(&mut warm, 2, retok_ids, Some(retok_bytes), 2);
+        let rewritten = warm
+            .request_input_ids
+            .get(&2)
+            .cloned()
+            .expect("aligned request carries ids");
+        let (_, hits, hit_tokens) = warm.radix_cache_telemetry();
+        assert_eq!(hits, 1, "text match must consume the prefix");
+        assert_eq!(
+            hit_tokens, 16,
+            "exactly the first cached block may be reused (second block end is not an incoming boundary)"
+        );
+        warm.finish_request(2);
+        *hits_where_ids_miss = hit_tokens > 0;
+
+        // (a) the rewrite is text-identical.
+        assert_eq!(
+            rewritten_text(&rewritten, &retok_pieces),
+            text(),
+            "rewritten prompt must spell the original text"
+        );
+
+        // (b) seeded run vs full prefill of the SAME rewritten ids.
+        let mut cold_engine = fresh_engine();
+        let cold = run(&mut cold_engine, 3, rewritten, None, 2);
+        cold_engine.finish_request(3);
+        let broken = violations(&cold, &aligned, VOCAB);
+        assert!(
+            broken.is_empty(),
+            "seeded run must match a full-prefill run of the same ids: {broken:?}"
+        );
+        *seeded_matches_prefill = broken.is_empty();
+
+        // The plan's original-text acceptance as well.
+        let broken = violations(&reference, &aligned, VOCAB);
+        assert!(broken.is_empty(), "gate must accept the aligned run: {broken:?}");
+
+        eprintln!(
+            "[textmatch-gate] platform=CPU model=Llama::random(vocab={VOCAB},hidden=32,layers=2) \
+             block=16 hit_tokens={hit_tokens} text_identical=true seeded_eq_prefill=true"
+        );
+    }
+
+    /// Scenario 2: force the id path. Same fixture, gate off -> hit counter 0.
+    fn mutation_id_path() {
+        let mut id_only = fresh_engine();
+        run(&mut id_only, 1, original_ids(48), Some(original_pieces(48)), 0);
+        id_only.finish_request(1);
+        let (retok_ids, retok_bytes) = retokenized();
+        run(&mut id_only, 2, retok_ids, Some(retok_bytes), 2);
+        let (_, hits_off, tokens_off) = id_only.radix_cache_telemetry();
+        assert_eq!(
+            (hits_off, tokens_off),
+            (0, 0),
+            "mutation: with the gate off the id path must miss (hit counter 0)"
+        );
+        id_only.finish_request(2);
+    }
+
+    /// Scenario 3: force a non-boundary match. The unbounded walk matches a
+    /// cached second block that ends mid-token; the text-identity check in the
+    /// rewrite rejects exactly that (the last full incoming boundary is
+    /// earlier than the matched cached text).
+    fn mutation_non_boundary() {
+        let (retok_ids, retok_bytes) = retokenized();
+        let piece_vecs: Vec<Vec<u8>> = retok_bytes.pieces().map(<[u8]>::to_vec).collect();
+        let pieces: Vec<&[u8]> = piece_vecs.iter().map(Vec::as_slice).collect();
+
+        let mut warm = fresh_engine();
+        run(&mut warm, 1, original_ids(32), Some(original_pieces(32)), 0);
+        warm.finish_request(1);
+        let mutated = {
+            let pool = warm.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.match_prefix_decoded_unbounded(&pieces)
+        };
+        // The same mutation through the REAL rewrite: the unbounded walk is
+        // taken, and the text-identity check must reject the request without
+        // touching any field.
+        let mut probe = Request {
+            id: 9,
+            prompt_tokens: retok_ids.len(),
+            input_ids: Some(retok_ids.clone()),
+            token_bytes: Some(retok_bytes.clone()),
+            ..Default::default()
+        };
+        let before_ids = probe.input_ids.clone();
+        assert!(
+            !warm.align_request_text_mode(&mut probe, true),
+            "non-boundary match must be rejected by align_request_text"
+        );
+        assert_eq!(probe.input_ids, before_ids, "rejected rewrite must not mutate");
+        assert!(probe.text_alignment.is_none());
+        assert_eq!(probe.prompt_tokens, retok_ids.len());
+        assert_eq!(mutated.blocks.len(), 2, "unbounded walk takes both blocks");
+        // The identity check the rewrite runs: tb.boundary(j) must equal the
+        // matched byte count. It does not, so `align_request_text` rejects.
+        let seam = retok_bytes.boundary(mutated.incoming_tokens);
+        assert_ne!(
+            seam,
+            Some(mutated.matched_bytes),
+            "mutation must break text identity at the seam"
+        );
+        // The splice really is corrupted text.
+        let mut spliced = text()[..mutated.cached_token_ids.len()].to_vec();
+        for p in &pieces[mutated.incoming_tokens..] {
+            spliced.extend_from_slice(p);
+        }
+        assert_ne!(spliced, text(), "non-boundary splice duplicates bytes");
+        // (b) alone cannot catch it: the corrupted ids are self-consistent, a
+        // seeded run of them would match their own full prefill. That is why
+        // the identity check (a) is the load-bearing one for this mutation.
+        let mut corrupted = mutated.cached_token_ids.clone();
+        corrupted.extend_from_slice(&retok_ids[mutated.incoming_tokens..]);
+        assert_eq!(corrupted.len(), 32 + retok_ids.len() - mutated.incoming_tokens);
+    }
+
+    /// ONE test: the env gate is process-wide, so every scenario that needs it
+    /// runs inside a single lock+guard.
+    #[test]
+    fn textmatch_gate() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set("GRIM_TEXTMATCH", "1");
+        let (mut hits, mut seeded) = (false, false);
+        gate(&mut hits, &mut seeded);
+        assert!(hits && seeded);
+        mutation_non_boundary();
+        drop(_env);
+        mutation_id_path();
+    }
+
+    /// A5 on a REAL checkpoint: the toy model's margins are ~0.005 nats, too
+    /// flat to prove a corruption can be told apart from a re-tokenization.
+    /// MiniCPM5-1B (llama arch, byte-level BPE) is loaded on CPU and the same
+    /// text is submitted twice: once as encoded whole, once encoded in two
+    /// chunks (a different token split at the seam, identical text).
+    ///
+    /// Skipped when the checkpoint is absent, like the other model journeys.
+    #[test]
+    fn real_checkpoint_text_match_gate() {
+        use grim_format::GgufProvider;
+        // Expensive (minutes on CPU): only when a checkpoint is named.
+        let Ok(path) = std::env::var("GRIM_TEXTMATCH_MODEL") else {
+            eprintln!("[test-skip] set GRIM_TEXTMATCH_MODEL to run the real-checkpoint gate");
+            return;
+        };
+        if !std::path::Path::new(&path).exists() {
+            eprintln!("[test-skip] {path} not present");
+            return;
+        }
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set("GRIM_TEXTMATCH", "1");
+
+        let model = crate::model_loader::load_model_from_gguf(&path, grim_tensor::Device::Cpu)
+            .expect("load MiniCPM5 on CPU");
+        let provider = GgufProvider::open(&path).expect("open gguf");
+        let tok = provider.tokenizer().expect("tokenizer");
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.register_model("real", model);
+
+        let text = "The quick brown fox jumps over the lazy dog. \
+                    Pack my box with five dozen liquor jugs. \
+                    How vexingly quick daft zebras jump!";
+        let t_ids = tok.encode(text);
+        let t_pieces: Vec<Vec<u8>> = t_ids.iter().map(|&id| tok.token_bytes(id)).collect();
+        assert_eq!(t_pieces.concat(), text.as_bytes(), "whole encode is byte-exact");
+        // Split INSIDE a word near the middle: a space is already a hard
+        // pre-token boundary, so the split would be identical. Byte-level BPE
+        // has no dummy prefix, so a mid-word suffix still encodes exactly.
+        let k = (0..text.len())
+            .filter(|&i| text.is_char_boundary(i) && text.as_bytes()[i] != b' ')
+            .min_by_key(|&i| i.abs_diff(text.len() / 2))
+            .expect("text has a mid-word position");
+        let u_ids: Vec<u32> = tok
+            .encode(&text[..k])
+            .into_iter()
+            .chain(tok.encode(&text[k..]))
+            .collect();
+        let u_pieces: Vec<Vec<u8>> = u_ids.iter().map(|&id| tok.token_bytes(id)).collect();
+        assert_eq!(u_pieces.concat(), text.as_bytes(), "split encode is byte-exact");
+        assert_ne!(t_ids, u_ids, "the seam must change the token split");
+
+        // Reference run of the original text (also populates the cache).
+        let vocab = tok.tokens.len();
+        let reference = run(
+            &mut engine,
+            1,
+            t_ids.clone(),
+            Some(TokenBytes::from_pieces(t_pieces)),
+            1,
+        );
+        engine.finish_request(1);
+        // The re-tokenized submission.
+        let aligned = run(
+            &mut engine,
+            2,
+            u_ids.clone(),
+            Some(TokenBytes::from_pieces(u_pieces.clone())),
+            1,
+        );
+        let rewritten = engine.request_input_ids.get(&2).cloned().expect("ids");
+        let (_, hits, hit_tokens) = engine.radix_cache_telemetry();
+        engine.finish_request(2);
+        assert_eq!(hits, 1, "text match must consume the prefix");
+        assert!(hit_tokens > 0, "must reuse at least one block");
+
+        // (b) seeded run vs full prefill of the SAME rewritten ids.
+        let mut cold_engine = Engine::new(EngineConfig::default());
+        cold_engine.register_model(
+            "real",
+            crate::model_loader::load_model_from_gguf(&path, grim_tensor::Device::Cpu)
+                .expect("load second copy"),
+        );
+        let cold = run(&mut cold_engine, 3, rewritten, None, 1);
+        let seeded_broken = violations(&cold, &aligned, vocab);
+
+        // (i) original-text comparison: margins/deltas per step.
+        let text_broken = violations(&reference, &aligned, vocab);
+        let mut max_margin = 0.0f32;
+        let mut max_delta = 0.0f32;
+        let mut flips = 0;
+        for (r, a) in reference.iter().zip(&aligned) {
+            let (r, a) = (last_row(r, vocab), last_row(a, vocab));
+            let (rl, al) = (log_softmax(r), log_softmax(a));
+            let rt = argmax(r);
+            max_delta = max_delta.max((rl[rt] - al[rt]).abs());
+            max_margin = max_margin.max(margin_lp(r));
+            if argmax(a) != rt {
+                flips += 1;
+            }
+        }
+        eprintln!(
+            "[real-gate] hit_tokens={hit_tokens} flips={flips} max_margin={max_margin:.4} \
+             max_delta={max_delta:.4} text_violations={text_broken:?} \
+             seeded_violations={seeded_broken:?}"
+        );
+        assert!(
+            seeded_broken.is_empty(),
+            "seeded run must match full prefill of the same ids: {seeded_broken:?}"
+        );
+
+        // The gate's ability to FAIL on this model: lie about the first
+        // cached block's text. The rewrite then splices ids that do not spell
+        // the request's text; the original-text comparison must catch it.
+        let first_block = {
+            let pool = engine.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+            *pool.match_prefix(&t_ids).0.first().expect("cached block")
+        };
+        let lie: Vec<u8> = u_pieces[..2].concat();
+        {
+            let mut pool = engine.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.overwrite_prefix_decoded_for_test(first_block, lie);
+        }
+        let lied = run(
+            &mut engine,
+            4,
+            u_ids.clone(),
+            Some(TokenBytes::from_pieces(u_pieces)),
+            1,
+        );
+        let lied_rewritten = engine.request_input_ids.get(&4).cloned().expect("ids");
+        engine.finish_request(4);
+        let lie_broken = violations(&reference, &lied, vocab);
+        // (b) cannot see the lie: the corrupted ids are self-consistent.
+        let mut lied_cold_engine = Engine::new(EngineConfig::default());
+        lied_cold_engine.register_model(
+            "real",
+            crate::model_loader::load_model_from_gguf(&path, grim_tensor::Device::Cpu)
+                .expect("load third copy"),
+        );
+        let lied_cold = run(&mut lied_cold_engine, 5, lied_rewritten, None, 1);
+        let lied_seeded_broken = violations(&lied_cold, &lied, vocab);
+        eprintln!(
+            "[real-gate-lie] text_violations={lie_broken:?} seeded_violations={lied_seeded_broken:?}"
+        );
+        assert!(
+            !lie_broken.is_empty(),
+            "a lying text index must fail the original-text gate"
+        );
+
+    }
+
+    /// A6: the REAL admission rewrite keeps every prompt-shaped field
+    /// consistent, and corrupting any ONE of them is detected.
+    #[test]
+    fn every_rewritten_field_is_checked() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set("GRIM_TEXTMATCH", "1");
+
+        let engine = fresh_engine();
+        // Cache a 32-token prefix (two blocks) whose text is the first 32
+        // bytes of the fixture.
+        let cached_ids: Vec<u32> = (1..=32).collect();
+        let t = text();
+        {
+            let mut pool = engine.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.insert_prefix_decoded_at(
+                &cached_ids,
+                &[t[..16].to_vec(), t[16..32].to_vec()],
+                &[100, 101],
+                0,
+            );
+        }
+        let (incoming_ids, incoming_tb) = retokenized();
+        let original_len = incoming_ids.len();
+        let mut req = Request {
+            id: 7,
+            prompt_tokens: original_len,
+            input_ids: Some(incoming_ids),
+            token_bytes: Some(incoming_tb),
+            max_new_tokens: 0,
+            turn_boundaries: vec![0, 5, 12, 20],
+            ..Default::default()
+        };
+        assert!(engine.align_request_text(&mut req), "fixture must align");
+        let rewritten: Vec<u32> = req.input_ids.clone().expect("rewritten ids");
+        assert_eq!(rewritten.len(), 21, "16 cached ids + 5 incoming tokens");
+        assert_eq!(req.prompt_tokens, 21);
+        assert_eq!(
+            req.turn_boundaries,
+            vec![0, 20],
+            "inside-region boundary dropped, later one shifted, out-of-range one clamped away"
+        );
+        assert_eq!(
+            req.text_alignment,
+            Some(TextAlignment {
+                cached_tokens: 16,
+                incoming_tokens: 8
+            })
+        );
+        assert_eq!(req.consumed_tokens, 0);
+        // A second alignment attempt on an already-aligned request is a no-op.
+        let before = req.input_ids.clone();
+        assert!(!engine.align_request_text(&mut req));
+        assert_eq!(req.input_ids, before);
+
+        // The invariant every consumer relies on; the server-side sampling
+        // history is passed alongside because it is updated from these ids.
+        fn consistent(req: &Request, history: &[u32], original_len: usize) -> bool {
+            req.prompt_ids_agree()
+                && req.consumed_tokens == 0
+                && history == req.input_ids.as_deref().unwrap_or(&[])
+                && req.turn_boundaries.iter().all(|&b| b <= req.prompt_tokens)
+                && req.turn_boundaries.first() == Some(&0)
+                && req.text_alignment.is_some()
+                && req.token_bytes.as_ref().map_or(0, TokenBytes::len) == original_len
+        }
+        let history = rewritten.clone();
+        assert!(consistent(&req, &history, original_len), "baseline must pass");
+
+        let mut bad = req.clone();
+        bad.prompt_tokens += 1;
+        assert!(!consistent(&bad, &history, original_len), "prompt_tokens mutation must fail");
+
+        let mut bad = req.clone();
+        bad.input_ids.as_mut().unwrap().pop();
+        assert!(!consistent(&bad, &history, original_len), "request_input_ids mutation must fail");
+
+        let mut bad = req.clone();
+        bad.consumed_tokens = 8;
+        assert!(!consistent(&bad, &history, original_len), "consumed_tokens mutation must fail");
+
+        let mut bad_history = history.clone();
+        bad_history.push(0);
+        assert!(
+            !consistent(&req, &bad_history, original_len),
+            "REQUEST_HISTORIES mutation must fail"
+        );
+
+        let mut bad = req.clone();
+        bad.turn_boundaries.push(req.prompt_tokens + 1);
+        assert!(!consistent(&bad, &history, original_len), "turn_boundaries mutation must fail");
+
+        // Context guard: the model's context, with the intended output
+        // budget, bounds the rewrite.
+        let model_ctx = engine
+            .model("small")
+            .expect("registered model")
+            .model
+            .target()
+            .config()
+            .context_length() as usize;
+        assert!(model_ctx > 0, "fixture model declares its context");
+        let fresh = |max_new: usize, reserve: usize| Request {
+            id: 8,
+            prompt_tokens: retokenized().0.len(),
+            input_ids: Some(retokenized().0),
+            token_bytes: Some(retokenized().1),
+            max_new_tokens: max_new,
+            generation_reserve: reserve,
+            ..Default::default()
+        };
+        // The reserve is the ONLY input to the guard: a huge scheduler
+        // max_new_tokens (admission accounting) must not veto alignment...
+        let mut scoped = fresh(model_ctx + 1, 0);
+        assert!(
+            engine.align_request_text(&mut scoped),
+            "the guard must ignore max_new_tokens"
+        );
+        // ...while a huge reserve must.
+        let mut guarded = fresh(0, model_ctx + 1);
+        assert!(
+            !engine.align_request_text(&mut guarded),
+            "context guard mutation must reject the rewrite"
+        );
     }
 }

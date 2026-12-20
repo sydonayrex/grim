@@ -704,6 +704,68 @@ impl KvBlockPool {
         self.prefix_tree.match_prefix_blending(tokens)
     }
 
+    /// Prefix caching by decoded text (T2.4): match the incoming prompt's
+    /// per-token byte pieces against cached blocks whose text was recorded,
+    /// returning the deepest cached block boundary that is also an incoming
+    /// token boundary. At most `max_incoming_tokens` incoming tokens are
+    /// covered, so the caller can keep the last token for prefill.
+    pub fn match_prefix_decoded(
+        &self,
+        incoming_pieces: &[&[u8]],
+        max_incoming_tokens: usize,
+    ) -> radix::DecodedPrefixMatch {
+        self.prefix_tree
+            .match_prefix_decoded(incoming_pieces, max_incoming_tokens)
+    }
+
+    /// Prefix caching by decoded text (T2.4): register `blocks` for `tokens`
+    /// while recording each block's decoded text, so a later re-tokenized
+    /// prompt can match by text. `block_decoded` is indexed like `blocks`;
+    /// entries before `skip_blocks` are ignored.
+    pub fn insert_prefix_decoded_at(
+        &mut self,
+        tokens: &[u32],
+        block_decoded: &[Vec<u8>],
+        blocks: &[BlockId],
+        skip_blocks: usize,
+    ) {
+        self.prefix_tree
+            .insert_at_decoded(tokens, Some(block_decoded), blocks, skip_blocks);
+        self.prefix_tree.touch(tokens);
+    }
+
+    /// Attach decoded text to already-registered prefix blocks (T2.4),
+    /// indexed like `blocks[first_block..]`. A block that already carries
+    /// text keeps it.
+    pub fn record_prefix_decoded(
+        &mut self,
+        tokens: &[u32],
+        first_block: usize,
+        blocks: &[BlockId],
+        block_decoded: &[Vec<u8>],
+    ) {
+        self.prefix_tree
+            .record_decoded(tokens, first_block, blocks, block_decoded);
+    }
+
+    /// Mutation hook (not for production): replace a cached block's recorded
+    /// text with a lie.
+    #[doc(hidden)]
+    pub fn overwrite_prefix_decoded_for_test(&mut self, block_id: BlockId, decoded: Vec<u8>) {
+        self.prefix_tree.overwrite_decoded(block_id, decoded);
+    }
+
+    /// Mutation hook (not for production): text match without the shared
+    /// token-boundary rule, used to prove that rule is load-bearing.
+    #[doc(hidden)]
+    pub fn match_prefix_decoded_unbounded(
+        &self,
+        incoming_pieces: &[&[u8]],
+    ) -> radix::DecodedPrefixMatch {
+        self.prefix_tree
+            .match_prefix_decoded_unbounded(incoming_pieces)
+    }
+
     /// SSM State Pool management (§5.1): Retrieve a state vector by request ID.
     pub fn get_ssm_state(&self, request_id: u32) -> Option<&Vec<f32>> {
         self.ssm_states.get(&request_id)

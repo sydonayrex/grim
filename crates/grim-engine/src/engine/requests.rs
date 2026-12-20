@@ -2,7 +2,207 @@
 
 use crate::*;
 
+/// Whether the opt-in text-match alignment path is enabled (`GRIM_TEXTMATCH=1`).
+/// Default OFF: until the outcome gate passes, the token-id path is the only
+/// behavior a user gets.
+pub(crate) fn textmatch_enabled() -> bool {
+    std::env::var("GRIM_TEXTMATCH").as_deref() == Ok("1")
+}
+
 impl Engine {
+    /// Model context window for a request, in tokens.
+    ///
+    /// Prefers the model's declared context (`ModelConfig::context_length`,
+    /// then `max_seq_len` from the architecture hyperparameters) and only
+    /// falls back to the engine's batched-token budget when the model reports
+    /// nothing. The batched-token budget is a scheduling limit, not the
+    /// context window: using it here would silently disable alignment for
+    /// prompts longer than one batch.
+    fn model_context_limit(&self, request: &grim_scheduler::Request) -> usize {
+        let entry = request
+            .model_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.models.get(id))
+            .or_else(|| self.models.values().next());
+        let Some(entry) = entry else {
+            return self.context_limit();
+        };
+        // The registry's `config` is a generic shell for some load paths, so
+        // ask the model itself before giving up.
+        let mut declared = entry.config.context_length();
+        if declared == 0 {
+            declared = entry.model.target().config().context_length();
+        }
+        if declared == 0 {
+            declared = entry
+                .arch_hyperparams
+                .as_ref()
+                .map_or(0, |hp| hp.max_seq_len as u64);
+        }
+        if declared > 0 {
+            declared as usize
+        } else {
+            self.context_limit()
+        }
+    }
+
+    /// True when the request's model carries recurrent state, resolved from
+    /// the request's own model id (the request is not registered yet).
+    fn request_model_is_hybrid(&self, request: &grim_scheduler::Request) -> bool {
+        request
+            .model_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.models.get(id))
+            .or_else(|| self.models.values().next())
+            .map(|m| m.model.target().has_recurrent_state())
+            // Unknown model: fail closed, exactly like `model_uses_hybrid_kv`.
+            .unwrap_or(true)
+    }
+
+    /// Rewrite a request's prompt onto the cached token split when its TEXT
+    /// matches a cached prefix at a boundary shared by both tokenizations
+    /// (T2.4).
+    ///
+    /// On a hit `input_ids` becomes `cached_ids ++ incoming[j..]` and every
+    /// prompt-shaped field is updated in the same step so the model, the
+    /// scheduler, the context guard and the sampling history never disagree:
+    ///
+    /// - `prompt_ids_agree` (`prompt_tokens` rewritten with `input_ids`),
+    /// - the context guard (model context, re-checked with `generation_reserve`),
+    /// - `turn_boundaries` (dropped inside the replaced region, shifted after),
+    /// - `consumed_tokens` (the prefill cursor restarts at the prompt start),
+    /// - `text_alignment` (how prefill registration indexes `token_bytes`).
+    ///
+    /// The rewrite is TEXT-IDENTICAL by construction: the match only returns a
+    /// boundary whose byte offset agrees with the incoming token boundary, and
+    /// that identity is checked again here before anything is mutated. A
+    /// request already carrying an alignment (scythe waitlist retry) is left
+    /// untouched. Returns true when the request was rewritten.
+    pub(crate) fn align_request_text(&self, request: &mut grim_scheduler::Request) -> bool {
+        self.align_request_text_mode(request, false)
+    }
+
+    /// [`Self::align_request_text`] with the mutation hook
+    /// `allow_nonboundary`: when set the radix walk ignores the shared
+    /// incoming-boundary rule. The text-identity check below must still reject
+    /// the request, which is what proves that check is load-bearing (the walk's
+    /// own boundary rule is not the only defense). Never enabled in production.
+    pub(crate) fn align_request_text_mode(
+        &self,
+        request: &mut grim_scheduler::Request,
+        allow_nonboundary: bool,
+    ) -> bool {
+        if request.text_alignment.is_some() {
+            // Already aligned when it was first enqueued; re-aligning could
+            // change the prompt under a pinned/queued request.
+            return false;
+        }
+        if !textmatch_enabled() {
+            return false;
+        }
+        // Hybrid models can only consume a seeded prefix together with a
+        // matching recurrent checkpoint (T2). Without that opt-in a rewrite
+        // would only lengthen their prefill, so keep the id path.
+        let hybrid = self.request_model_is_hybrid(request);
+        if hybrid && !self.hybrid_prefix_enabled {
+            return false;
+        }
+        let (Some(ids), Some(tb)) = (request.input_ids.as_ref(), request.token_bytes.as_ref())
+        else {
+            return false;
+        };
+        if ids.is_empty() || tb.len() != ids.len() {
+            // 1:1 is a hard precondition: a mismatched carrier would index the
+            // wrong bytes and silently misalign the rewrite.
+            return false;
+        }
+        let pieces: Vec<&[u8]> = tb.pieces().collect();
+        let matched = {
+            let pool = self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if allow_nonboundary {
+                pool.match_prefix_decoded_unbounded(&pieces)
+            } else {
+                // Keep the last prompt token for prefill: its logits produce
+                // the first decode token.
+                pool.match_prefix_decoded(&pieces, ids.len().saturating_sub(1))
+            }
+        };
+        if matched.is_empty() {
+            return false;
+        }
+        let cached = matched.cached_tokens();
+        let incoming = matched.incoming_tokens;
+        // Text identity: the cached half must spell exactly the incoming text
+        // up to the seam. Rejecting anything else keeps T2 the SAME text as the
+        // caller sent (never a duplicated or dropped token fragment).
+        if tb.boundary(incoming) != Some(matched.matched_bytes) {
+            return false;
+        }
+        let mut rewritten = matched.cached_token_ids;
+        rewritten.extend_from_slice(&ids[incoming..]);
+        if cached % grim_memory::BLOCK_SIZE != 0 || rewritten.is_empty() {
+            return false;
+        }
+        // Context guard: the model's own window, with the requested output
+        // budget reserved. Rewriting may change the prompt length, so the
+        // bound the route enforced on the original prompt is re-checked here.
+        if rewritten.len().saturating_add(request.generation_reserve)
+            > self.model_context_limit(request)
+        {
+            return false;
+        }
+        // A hybrid rewrite may never lengthen prefill: the seed is the only
+        // thing that makes it cheaper, and it can still fail if the matching
+        // recurrent checkpoint is gone.
+        if hybrid && rewritten.len() > ids.len() {
+            return false;
+        }
+        // Turn boundaries inside the replaced region have no exact image under
+        // the cached split (the seam is the only shared position), so they are
+        // dropped; boundaries after it shift by the length delta.
+        request.turn_boundaries = request
+            .turn_boundaries
+            .iter()
+            .filter_map(|&b| match b {
+                0 => Some(0),
+                _ if b < incoming => None,
+                _ if b == incoming => Some(cached),
+                _ => Some(b - incoming + cached),
+            })
+            .filter(|&b| b <= rewritten.len())
+            .collect();
+        request.input_ids = Some(rewritten);
+        request.prompt_tokens = request.input_ids.as_ref().map_or(0, Vec::len);
+        request.consumed_tokens = 0;
+        request.text_alignment = Some(grim_scheduler::TextAlignment {
+            cached_tokens: cached,
+            incoming_tokens: incoming,
+        });
+        log::info!(
+            "[grim-engine] req {} text-match: cached {cached} ids cover {incoming} incoming tokens -> prompt {} tokens",
+            request.id,
+            request.prompt_tokens
+        );
+        true
+    }
+
+    /// The ids a request will actually run on.
+    ///
+    /// For an admitted request this is the (possibly text-aligned) prompt the
+    /// engine copied into `request_input_ids`; for one parked on the scythe
+    /// VRAM waitlist it is the already-aligned prompt carried by the parked
+    /// request. The server's sampling history must use exactly these ids.
+    pub fn effective_input_ids(&self, id: u64) -> Option<Vec<u32>> {
+        self.request_input_ids.get(&id).cloned().or_else(|| {
+            self.scythe_vram_waitlist
+                .iter()
+                .find(|r| r.id == id)
+                .and_then(|r| r.input_ids.clone())
+        })
+    }
+
     pub fn enqueue_request(&mut self, request: grim_scheduler::Request) -> Result<()> {
         self.enqueue_request_with_kv(request)
     }
@@ -34,7 +234,11 @@ impl Engine {
     }
 
     /// Allocate a session with a paged KV cache wired in and prefix caching active (§5.1).
-    pub fn enqueue_request_with_kv(&mut self, request: grim_scheduler::Request) -> Result<()> {
+    pub fn enqueue_request_with_kv(&mut self, mut request: grim_scheduler::Request) -> Result<()> {
+        // T2.4: align the prompt text against cached blocks BEFORE placement,
+        // so scythe's VRAM pin/admission arithmetic and the memory certificate
+        // all see the length the model will actually run.
+        self.align_request_text(&mut request);
         // WI-HYBRID Layer 2: record the session hash (if any) so the decode
         // loop can affinity the graph slot and prefill can pin the blocks.
         if let Some(sess) = &request.session {
@@ -44,10 +248,6 @@ impl Engine {
             std::hash::Hash::hash(&sess, &mut h);
             self.request_session
                 .insert(request.id, std::hash::Hasher::finish(&h));
-        }
-        if !request.turn_boundaries.is_empty() {
-            self.request_turn_boundaries
-                .insert(request.id, request.turn_boundaries.clone());
         }
         // SCYTHE-2 farm mode: pin the request to a controller-chosen replica BEFORE the session exists, so its
         // KV pages are allocated on the pinned replica's device and stay there for the request's lifetime.
@@ -105,6 +305,12 @@ impl Engine {
         request: grim_scheduler::Request,
         pin_rank: Option<usize>,
     ) -> Result<()> {
+        // Turn boundaries are recorded here; the prompt was already aligned
+        // before placement, so these are the post-alignment offsets.
+        if !request.turn_boundaries.is_empty() {
+            self.request_turn_boundaries
+                .insert(request.id, request.turn_boundaries.clone());
+        }
         // Honor the model's actual device instead of silently forcing CPU.
         // Under a farm pin, that is the pinned replica's device.
         let base_for_pin = request

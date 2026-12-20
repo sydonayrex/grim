@@ -48,6 +48,98 @@ pub const KV_PRESSURE_THRESHOLD: f32 = 0.9;
 /// Decode tasks are submitted with high priority so the dispatcher arbitrates them ahead of contending.
 const READINESS_DECODE_PRIORITY: i32 = 100;
 
+/// Exact text bytes each prompt token decodes to, stored flat with offsets.
+///
+/// `piece(i)` is token `i`'s bytes; the offsets are the token-boundary byte
+/// positions of the prompt (boundary `i` = cumulative length of the first `i`
+/// tokens), which is exactly what text-prefix alignment needs. One
+/// allocation per request instead of a `Vec<Vec<u8>>`.
+///
+/// Cloned per inference step alongside the id vector; if profiling ever shows
+/// the copy matters, wrap it in `Arc` at the call sites rather than changing
+/// the layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenBytes {
+    bytes: Vec<u8>,
+    /// `tokens + 1` entries, starting at 0 and ending at `bytes.len()`.
+    offsets: Vec<usize>,
+}
+
+impl TokenBytes {
+    /// Empty carrier: zero tokens, one boundary at offset 0.
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            offsets: vec![0],
+        }
+    }
+
+    /// Build from one byte piece per token, preserving order.
+    pub fn from_pieces(pieces: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        let mut out = Self::new();
+        for piece in pieces {
+            out.push(&piece);
+        }
+        out
+    }
+
+    /// Append the next token's bytes.
+    pub fn push(&mut self, piece: &[u8]) {
+        self.bytes.extend_from_slice(piece);
+        self.offsets.push(self.bytes.len());
+    }
+
+    /// Number of tokens carried.
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Token `i`'s bytes, or `None` when `i` is out of range.
+    pub fn piece(&self, i: usize) -> Option<&[u8]> {
+        let start = *self.offsets.get(i)?;
+        let end = *self.offsets.get(i + 1)?;
+        self.bytes.get(start..end)
+    }
+
+    /// Every token's bytes in order.
+    pub fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.len()).map(|i| self.piece(i).unwrap_or(&[]))
+    }
+
+    /// The concatenated bytes (the prompt text as encode saw it).
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Byte offset at token boundary `i` (`i == len()` is the end), or `None`
+    /// when `i` is out of range. Boundary 0 is always 0.
+    pub fn boundary(&self, i: usize) -> Option<usize> {
+        self.offsets.get(i).copied()
+    }
+
+    /// True when `offset` is one of this prompt's token boundaries.
+    pub fn is_boundary(&self, offset: usize) -> bool {
+        self.offsets.binary_search(&offset).is_ok()
+    }
+}
+
+/// Records how a prompt was rewritten by text-prefix alignment (T2.4).
+///
+/// After alignment `input_ids` is `cached_ids[..cached_tokens] ++
+/// incoming[incoming_tokens..]`: the cached half keeps the KV blocks that are
+/// being reused, the incoming half keeps the text that still needs prefill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextAlignment {
+    /// Cached tokens spliced in front (a multiple of the block size).
+    pub cached_tokens: usize,
+    /// Incoming tokens whose text the cached half covers.
+    pub incoming_tokens: usize,
+}
+
 /// A request in the scheduler system.
 #[derive(Debug, Clone, Default)]
 pub struct Request {
@@ -56,6 +148,11 @@ pub struct Request {
     /// Maximum number of tokens this request may generate, used by admission
     /// guards that reserve KV capacity before selecting a device.
     pub max_new_tokens: usize,
+    /// Output budget the caller still intends to generate, reserved by the
+    /// text-alignment context guard only. Kept separate from
+    /// `max_new_tokens` so enabling alignment never changes admission
+    /// accounting for ordinary traffic.
+    pub generation_reserve: usize,
     /// Scheduling priority. One policy governs both consumers: admission ordering (higher priority first,
     /// arrival order breaking ties) and preemption victim selection (lowest priority, earliest-arrived first).
     pub priority: i32,
@@ -68,6 +165,19 @@ pub struct Request {
     /// Actual input token IDs for the prompt. If provided,
     /// these are used instead of synthetic position indices during prefill.
     pub input_ids: Option<Vec<u32>>,
+    /// Exact text bytes per input token (T2.4 text-match alignment): 1:1
+    /// with `input_ids` when the request is built. After a text alignment
+    /// rewrites `input_ids`, the carrier keeps its ORIGINAL prompt length and
+    /// the head entries no longer describe the cached ids spliced in front -
+    /// `text_alignment` is the mapping that makes the tail indexable. `None`
+    /// means the caller supplied no text provenance and only the token-id path
+    /// may be used.
+    pub token_bytes: Option<TokenBytes>,
+    /// Set when admission rewrote `input_ids` by text-prefix alignment
+    /// (T2.4): the prompt now starts with `cached_tokens` cached ids covering
+    /// `incoming_tokens` of the original prompt. Used by prefill registration
+    /// to index `token_bytes` correctly across the seam.
+    pub text_alignment: Option<TextAlignment>,
     /// WI-HYBRID Layer 2 (session identity): optional client-supplied session
     /// tag. Drives (a) decode-graph slot affinity and (b) block pinning so the
     /// radix LRU doesn't reclaim the session's cached prefix between turns.
@@ -75,6 +185,19 @@ pub struct Request {
     pub session: Option<String>,
     /// HW-1: token offsets where `user` or `tool` turns begin (for MsgStart checkpointing).
     pub turn_boundaries: Vec<usize>,
+}
+
+impl Request {
+    /// True when `prompt_tokens` agrees with the carried `input_ids`. This is
+    /// the one invariant every prompt-rewriting step (text alignment, prompt
+    /// compression, chunked prefill) must preserve: the engine sizes its work
+    /// from `prompt_tokens` but runs the ids.
+    pub fn prompt_ids_agree(&self) -> bool {
+        match &self.input_ids {
+            Some(ids) => ids.len() == self.prompt_tokens,
+            None => true,
+        }
+    }
 }
 
 /// Admission decision for an incoming request.
@@ -1549,5 +1672,60 @@ mod tests {
                 "prefill must be deferred when decode won arbitration under pressure"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod token_bytes_tests {
+    use super::TokenBytes;
+
+    /// Offsets partition the flat buffer exactly: every piece is contiguous,
+    /// in order, and the boundaries are the cumulative byte lengths.
+    #[test]
+    fn pieces_are_contiguous_and_boundaries_are_cumulative() {
+        let tb = TokenBytes::from_pieces(vec![
+            b"Hello".to_vec(),
+            b" wor".to_vec(),
+            b"ld".to_vec(),
+        ]);
+        assert_eq!(tb.len(), 3);
+        assert_eq!(tb.bytes(), b"Hello world");
+        assert_eq!(tb.piece(0), Some(b"Hello".as_slice()));
+        assert_eq!(tb.piece(1), Some(b" wor".as_slice()));
+        assert_eq!(tb.piece(2), Some(b"ld".as_slice()));
+        assert_eq!(tb.piece(3), None);
+        assert_eq!(
+            (0..=3).map(|i| tb.boundary(i)).collect::<Vec<_>>(),
+            vec![Some(0), Some(5), Some(9), Some(11)]
+        );
+        assert_eq!(tb.pieces().collect::<Vec<_>>(), vec![
+            b"Hello".as_slice(),
+            b" wor".as_slice(),
+            b"ld".as_slice()
+        ]);
+    }
+
+    /// Boundary queries distinguish real token seams from interior offsets.
+    #[test]
+    fn is_boundary_only_accepts_token_seams() {
+        let tb = TokenBytes::from_pieces(vec![b"ab".to_vec(), b"cd".to_vec()]);
+        assert!(tb.is_boundary(0));
+        assert!(tb.is_boundary(2));
+        assert!(tb.is_boundary(4));
+        assert!(!tb.is_boundary(1));
+        assert!(!tb.is_boundary(3));
+        assert!(!tb.is_boundary(5));
+    }
+
+    /// Empty pieces are real tokens: they keep their offset entry so the
+    /// carrier stays 1:1 with `input_ids`.
+    #[test]
+    fn empty_pieces_keep_one_entry_per_token() {
+        let tb = TokenBytes::from_pieces(vec![Vec::new(), b"x".to_vec(), Vec::new()]);
+        assert_eq!(tb.len(), 3);
+        assert_eq!(tb.piece(0), Some(b"".as_slice()));
+        assert_eq!(tb.piece(1), Some(b"x".as_slice()));
+        assert_eq!(tb.piece(2), Some(b"".as_slice()));
+        assert_eq!(tb.boundary(3), Some(1));
     }
 }

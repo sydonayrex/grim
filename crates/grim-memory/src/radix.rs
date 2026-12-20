@@ -55,6 +55,38 @@ pub fn align_by_decoded_bytes(
     (cached_tokens, incoming_tokens)
 }
 
+/// A text-prefix match against cached blocks.
+///
+/// Returned by [`RadixTree::match_prefix_decoded`]: the cached blocks, the
+/// token ids they cover (so the caller can rebuild the cached half of a
+/// rewritten prompt), and how many incoming tokens the matched text covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecodedPrefixMatch {
+    /// Physical block ids matched, root-first.
+    pub blocks: Vec<usize>,
+    /// Cached token ids of `blocks`, concatenated in order.
+    pub cached_token_ids: Vec<u32>,
+    /// Bytes of incoming text the matched cached blocks cover. At an accepted
+    /// match this equals the incoming byte offset of token `incoming_tokens`,
+    /// which is the text-identity invariant the rewrite checks.
+    pub matched_bytes: usize,
+    /// Number of incoming tokens whose text the match covers: the largest
+    /// incoming boundary at or before [`Self::matched_bytes`]. At an accepted
+    /// (boundary-checked) match that boundary is exactly `matched_bytes`.
+    pub incoming_tokens: usize,
+}
+
+impl DecodedPrefixMatch {
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// Tokens covered on the cached side.
+    pub fn cached_tokens(&self) -> usize {
+        self.cached_token_ids.len()
+    }
+}
+
 /// A single tree node — one physical KV block.
 #[derive(Debug)]
 pub struct RadixNode {
@@ -62,6 +94,10 @@ pub struct RadixNode {
     pub block_id: usize,
     /// Token range this block covers (e.g. `[0,16)`, `[16,32)`).
     pub token_span: std::ops::Range<usize>,
+    /// The exact token ids this block covers, in order. Kept only for nodes
+    /// that carry decoded text, so a text match can hand the caller the
+    /// cached ids to splice into a rewritten prompt; empty otherwise.
+    pub token_ids: Vec<u32>,
     /// Next-block content hash → child node index.
     pub children: HashMap<TokenKey, usize>,
     /// Parent node index (root has `None`).
@@ -104,6 +140,7 @@ impl RadixTree {
         let root = RadixNode {
             block_id: usize::MAX,
             token_span: 0..0,
+            token_ids: Vec::new(),
             children: HashMap::new(),
             parent: None,
             ref_count: 0,
@@ -213,6 +250,8 @@ impl RadixTree {
             self.nodes.push(RadixNode {
                 block_id: bid,
                 token_span: offset..(offset + self.block_size),
+                // Filled only when text is recorded (see `record_decoded`).
+                token_ids: Vec::new(),
                 children: HashMap::new(),
                 parent: Some(node),
                 ref_count: 1,
@@ -234,10 +273,26 @@ impl RadixTree {
     /// computed with absolute offsets into the FULL sequence, so keys match
     /// the whole-sequence hashing used by `match_prefix`.
     pub fn insert_at(&mut self, tokens: &[u32], blocks: &[usize], skip_blocks: usize) {
+        self.insert_at_decoded(tokens, None, blocks, skip_blocks);
+    }
+
+    /// [`Self::insert_at`] that also records each tail block's decoded text
+    /// (indexed like `blocks`; entries before `skip_blocks` are ignored). A
+    /// node that already carries text keeps the first recording; matching by
+    /// text stays deterministic because [`Self::match_prefix_decoded`]
+    /// explicitly picks the lowest block id among same-text children.
+    pub fn insert_at_decoded(
+        &mut self,
+        tokens: &[u32],
+        block_decoded: Option<&[Vec<u8>]>,
+        blocks: &[usize],
+        skip_blocks: usize,
+    ) {
         let mut node = self.root;
         let mut offset = 0;
         for (i, &bid) in blocks.iter().enumerate() {
             let key = Self::block_key(tokens, offset, self.block_size);
+            let decoded = block_decoded.and_then(|d| d.get(i)).cloned();
             if i < skip_blocks {
                 if let Some(&child) = self.nodes[node].children.get(&key) {
                     node = child;
@@ -249,52 +304,44 @@ impl RadixTree {
             }
             if let Some(&child) = self.nodes[node].children.get(&key) {
                 // Shared prefix: reuse the existing node, bump refcount.
-                self.nodes[child].ref_count += 1;
-                node = child;
-                offset += self.block_size;
-                continue;
-            }
-            let child_idx = self.nodes.len();
-            self.nodes.push(RadixNode {
-                block_id: bid,
-                token_span: offset..(offset + self.block_size),
-                children: HashMap::new(),
-                parent: Some(node),
-                ref_count: 1,
-                last_access: Instant::now(),
-                recurrent_state_id: None,
-                pinned_until: None,
-                decoded_block: None,
-            });
-            self.nodes[node].children.insert(key, child_idx);
-            self.block_to_node.insert(bid, child_idx);
-            node = child_idx;
-            offset += self.block_size;
-        }
-    }
-    /// Insert `blocks` for `tokens` while recording each block's decoded
-    /// bytes. Token keys are identical to [`Self::insert`], so token and text
-    /// lookups share one tree; text matching walks the recorded bytes instead
-    /// of the token hashes.
-    pub fn insert_decoded(&mut self, tokens: &[u32], block_decoded: &[Vec<u8>], blocks: &[usize]) {
-        let mut node = self.root;
-        let mut offset = 0;
-        for (i, &bid) in blocks.iter().enumerate() {
-            let key = Self::block_key(tokens, offset, self.block_size);
-            let decoded = block_decoded.get(i).cloned();
-            if let Some(&child) = self.nodes[node].children.get(&key) {
-                self.nodes[child].ref_count += 1;
-                if self.nodes[child].decoded_block.is_none() {
-                    self.nodes[child].decoded_block = decoded;
+                let child_node = &mut self.nodes[child];
+                child_node.ref_count += 1;
+                match decoded {
+                    Some(decoded) => {
+                        let same_text = child_node.decoded_block.as_deref()
+                            == Some(decoded.as_slice());
+                        if child_node.decoded_block.is_none() {
+                            child_node.decoded_block = Some(decoded);
+                            child_node.token_ids = tokens
+                                [offset..(offset + self.block_size).min(tokens.len())]
+                                .to_vec();
+                        } else if same_text && child_node.token_ids.is_empty() {
+                            // The KV is keyed by these tokens, so when the
+                            // recorded text agrees they are its ids.
+                            child_node.token_ids = tokens
+                                [offset..(offset + self.block_size).min(tokens.len())]
+                                .to_vec();
+                        }
+                    }
+                    None => {}
                 }
                 node = child;
                 offset += self.block_size;
                 continue;
             }
             let child_idx = self.nodes.len();
+            // Token ids are only kept for text-matchable nodes: they are the
+            // cached half of a future rewrite, and storing them for every
+            // block would grow the tree for a path that is default-OFF.
+            let token_ids = if decoded.is_some() {
+                tokens[offset..(offset + self.block_size).min(tokens.len())].to_vec()
+            } else {
+                Vec::new()
+            };
             self.nodes.push(RadixNode {
                 block_id: bid,
                 token_span: offset..(offset + self.block_size),
+                token_ids,
                 children: HashMap::new(),
                 parent: Some(node),
                 ref_count: 1,
@@ -310,36 +357,155 @@ impl RadixTree {
         }
     }
 
-    /// Match a prompt by DECODED block bytes. The caller aligns its tokens to
-    /// the cached text first ([`align_by_decoded_bytes`]) and passes one byte
-    /// string per full block. Only nodes recorded via
+    /// Insert `blocks` for `tokens` while recording each block's decoded
+    /// bytes. Token keys are identical to [`Self::insert`], so token and text
+    /// lookups share one tree; text matching walks the recorded bytes instead
+    /// of the token hashes.
+    pub fn insert_decoded(&mut self, tokens: &[u32], block_decoded: &[Vec<u8>], blocks: &[usize]) {
+        self.insert_at_decoded(tokens, Some(block_decoded), blocks, 0);
+    }
+
+    /// Mutation hook (not for production): replace a node's recorded text with
+    /// a lie, so tests can prove the text index is trusted only when it is
+    /// consistent with the ids it was recorded for.
+    #[doc(hidden)]
+    pub fn overwrite_decoded(&mut self, block_id: usize, decoded: Vec<u8>) {
+        if let Some(&idx) = self.block_to_node.get(&block_id) {
+            self.nodes[idx].decoded_block = Some(decoded);
+        }
+    }
+
+    /// Attach decoded text (and the token ids it covers) to the nodes mapped
+    /// by `blocks`, where `blocks[0]` is block `first_block` of `tokens` and
+    /// `block_decoded` is indexed like `blocks`. Nodes that already carry text
+    /// keep the first recording (matching stays deterministic via the explicit
+    /// lowest-block-id pick in [`Self::match_prefix_decoded`]). Unmapped block
+    /// ids are ignored.
+    pub fn record_decoded(
+        &mut self,
+        tokens: &[u32],
+        first_block: usize,
+        blocks: &[usize],
+        block_decoded: &[Vec<u8>],
+    ) {
+        let block_size = self.block_size;
+        for (i, &bid) in blocks.iter().enumerate() {
+            let Some(&idx) = self.block_to_node.get(&bid) else {
+                continue;
+            };
+            let node = &mut self.nodes[idx];
+            if node.decoded_block.is_some() {
+                continue;
+            }
+            let Some(decoded) = block_decoded.get(i) else {
+                continue;
+            };
+            node.decoded_block = Some(decoded.clone());
+            if node.token_ids.is_empty() {
+                let start = (first_block + i) * block_size;
+                let end = (start + block_size).min(tokens.len());
+                node.token_ids = tokens[start..end].to_vec();
+            }
+        }
+    }
+
+    /// Match a prompt by DECODED text. `incoming_pieces` are the prompt's
+    /// per-token byte strings (from the tokenizer's byte-exact token decode);
+    /// the walk descends one cached block at a time and only accepts a block
+    /// whose text equals the incoming text at the cursor AND whose end is an
+    /// incoming TOKEN boundary (so the caller can splice cached ids and
+    /// incoming ids without cutting a token in half). At most
+    /// `max_incoming_tokens` incoming tokens may be covered (callers reserve
+    /// the last token for prefill). Only nodes recorded via
     /// [`Self::insert_decoded`] participate; matching stops at the first block
-    /// whose text differs. Returns the matched block ids and the cached token
-    /// count they cover (full blocks only).
-    pub fn match_prefix_decoded(&self, block_decoded: &[&[u8]]) -> (Vec<usize>, usize) {
-        let mut matched = Vec::new();
+    /// whose text differs or whose boundary is not shared.
+    pub fn match_prefix_decoded(
+        &self,
+        incoming_pieces: &[&[u8]],
+        max_incoming_tokens: usize,
+    ) -> DecodedPrefixMatch {
+        self.walk_decoded(incoming_pieces, max_incoming_tokens, true)
+    }
+
+    /// Mutation hook (not for production): [`Self::match_prefix_decoded`]
+    /// without the incoming-boundary requirement. Proves the boundary rule is
+    /// load-bearing: a match that ends mid-token makes the rewritten prompt
+    /// duplicate the straddling token's bytes.
+    #[doc(hidden)]
+    pub fn match_prefix_decoded_unbounded(
+        &self,
+        incoming_pieces: &[&[u8]],
+    ) -> DecodedPrefixMatch {
+        self.walk_decoded(incoming_pieces, usize::MAX, false)
+    }
+
+    fn walk_decoded(
+        &self,
+        incoming_pieces: &[&[u8]],
+        max_incoming_tokens: usize,
+        require_boundary: bool,
+    ) -> DecodedPrefixMatch {
+        // Cumulative byte offset at every incoming token boundary.
+        let mut boundaries = Vec::with_capacity(incoming_pieces.len() + 1);
+        let mut text = Vec::new();
+        boundaries.push(0usize);
+        for p in incoming_pieces {
+            text.extend_from_slice(p);
+            boundaries.push(text.len());
+        }
+        let mut out = DecodedPrefixMatch::default();
         let mut node = self.root;
-        let mut tokens = 0usize;
-        for want in block_decoded {
-            // Two children can carry the same decoded text (different token
-            // splits). HashMap order is random, so pick the lowest block id
-            // explicitly: the same prompt must always match the same block.
+        let mut cursor = 0usize;
+        loop {
             let mut best: Option<usize> = None;
             for &c in self.nodes[node].children.values() {
-                if self.nodes[c].decoded_block.as_deref() == Some(*want)
-                    && best.is_none_or(|b| self.nodes[b].block_id > self.nodes[c].block_id)
+                let Some(decoded) = self.nodes[c].decoded_block.as_deref() else {
+                    continue;
+                };
+                // A partial tail block's KV covers fewer than `block_size`
+                // positions; consuming it would make the cached token count
+                // non-block-aligned, which the seed path cannot represent.
+                if decoded.is_empty() || self.nodes[c].token_ids.len() != self.block_size {
+                    continue;
+                }
+                let end = cursor + decoded.len();
+                if end > text.len() || &text[cursor..end] != decoded {
+                    continue;
+                }
+                // The caller may only splice at a boundary of BOTH sequences.
+                let boundary = boundaries.partition_point(|&b| b < end);
+                if require_boundary
+                    && (boundaries.get(boundary) != Some(&end)
+                        || boundary > max_incoming_tokens)
                 {
+                    continue;
+                }
+                // Two children can carry the same text (different token
+                // splits). HashMap order is random, so pick the lowest block
+                // id explicitly: the same prompt must always match the same
+                // block.
+                if best.is_none_or(|b| self.nodes[b].block_id > self.nodes[c].block_id) {
                     best = Some(c);
                 }
             }
             let Some(child) = best else {
                 break;
             };
-            matched.push(self.nodes[child].block_id);
-            tokens = self.nodes[child].token_span.end;
+            cursor += self.nodes[child]
+                .decoded_block
+                .as_deref()
+                .map_or(0, <[u8]>::len);
+            out.blocks.push(self.nodes[child].block_id);
+            out.cached_token_ids
+                .extend_from_slice(&self.nodes[child].token_ids);
+            out.matched_bytes = cursor;
+            // Largest incoming boundary at or before the cursor. On an accepted
+            // match this is exactly `cursor`; the unbounded mutation shows the
+            // straddling token being counted as fully covered.
+            out.incoming_tokens = boundaries.partition_point(|&b| b <= cursor) - 1;
             node = child;
         }
-        (matched, tokens)
+        out
     }
 
     /// Drop one sequence's reference to `blocks`.
@@ -758,20 +924,66 @@ mod tests {
         // Token-id matching on a re-tokenized prompt misses (different ids)...
         let retokenized: Vec<u32> = (1000..1032).collect();
         assert_eq!(tree.match_prefix(&retokenized), (vec![], 0));
-        // ...text matching hits the same blocks.
-        assert_eq!(
-            tree.match_prefix_decoded(&[block0.as_slice(), block1.as_slice()]),
-            (vec![10, 11], 32)
-        );
+        // ...text matching hits the same blocks and returns the cached ids.
+        let hit = tree.match_prefix_decoded(&[block0.as_slice(), block1.as_slice()], usize::MAX);
+        assert_eq!(hit.blocks, vec![10, 11]);
+        assert_eq!(hit.cached_token_ids, cached_tokens);
+        assert_eq!(hit.incoming_tokens, 2);
+        assert_eq!(hit.matched_bytes, 30, "text identity at the match end");
         // A different text diverges at the first block.
-        assert_eq!(
-            tree.match_prefix_decoded(&[b"the quick brown".as_slice(), b" cat".as_slice()]),
-            (vec![10], 16)
-        );
+        let partial =
+            tree.match_prefix_decoded(&[b"the quick brown".as_slice(), b" cat".as_slice()], usize::MAX);
+        assert_eq!(partial.blocks, vec![10]);
+        assert_eq!(partial.cached_token_ids, (0..16).collect::<Vec<u32>>());
+        assert_eq!(partial.incoming_tokens, 1);
         // Token-only inserts carry no decoded bytes and are invisible to text matching.
         let mut tree2 = RadixTree::new(16);
         tree2.insert(&cached_tokens, &[20]);
-        assert_eq!(tree2.match_prefix_decoded(&[block0.as_slice()]), (vec![], 0));
+        assert!(
+            tree2
+                .match_prefix_decoded(&[block0.as_slice()], usize::MAX)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn decoded_match_rejects_a_block_boundary_that_is_not_an_incoming_boundary() {
+        let mut tree = RadixTree::new(16);
+        // One cached block whose text is 6 bytes.
+        tree.insert_decoded(&(0..16).collect::<Vec<u32>>(), &[b"abcdef".to_vec()], &[7]);
+        // Incoming split has no boundary at 6 ("abcd" | "efgh").
+        let pieces: [&[u8]; 2] = [b"abcd", b"efgh"];
+        assert!(
+            tree.match_prefix_decoded(&pieces, usize::MAX).is_empty(),
+            "a match ending mid-token must be rejected"
+        );
+        // The mutation hook drops the rule and shows why it is load-bearing:
+        // it matches while covering only one whole incoming token, so splicing
+        // cached ids with incoming[1..] would duplicate "ef".
+        let mutated = tree.match_prefix_decoded_unbounded(&pieces);
+        assert_eq!(mutated.blocks, vec![7]);
+        assert_eq!(mutated.incoming_tokens, 1);
+        assert_eq!(mutated.matched_bytes, 6);
+        assert_ne!(
+            mutated.matched_bytes, 4,
+            "the last full incoming boundary is 4, so the splice is not text-identical"
+        );
+    }
+
+    #[test]
+    fn decoded_match_respects_the_max_incoming_tokens_cap() {
+        let mut tree = RadixTree::new(16);
+        let tokens: Vec<u32> = (0..32).collect();
+        tree.insert_decoded(
+            &tokens,
+            &[b"aaaa".to_vec(), b"bbbb".to_vec()],
+            &[1, 2],
+        );
+        let pieces: [&[u8]; 4] = [b"aa", b"aa", b"bb", b"bb"];
+        let hit = tree.match_prefix_decoded(&pieces, 2);
+        assert_eq!(hit.blocks, vec![1], "only the first block fits the cap");
+        assert_eq!(hit.incoming_tokens, 2);
+        assert_eq!(hit.matched_bytes, 4);
     }
 
     #[test]
@@ -782,11 +994,9 @@ mod tests {
         tree.insert_decoded(&(0..16).collect::<Vec<u32>>(), &[b"same".to_vec()], &[9]);
         tree.insert_decoded(&(100..116).collect::<Vec<u32>>(), &[b"same".to_vec()], &[3]);
         for _ in 0..32 {
-            assert_eq!(
-                tree.match_prefix_decoded(&[b"same".as_slice()]),
-                (vec![3], 16),
-                "lowest block id must win deterministically"
-            );
+            let hit = tree.match_prefix_decoded(&[b"same".as_slice()], usize::MAX);
+            assert_eq!(hit.blocks, vec![3], "lowest block id must win deterministically");
+            assert_eq!(hit.cached_token_ids, (100..116).collect::<Vec<u32>>());
         }
     }
 }
