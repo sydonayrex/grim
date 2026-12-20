@@ -790,28 +790,11 @@ impl AttentionOps for MetalDevice {
             }
         }
 
-        let bytes: Vec<u8> = out_acc.iter().flat_map(|v| v.to_le_bytes()).collect();
         let out_s = out
             .as_any()
             .downcast_ref::<MetalStorage>()
             .ok_or_else(|| Error::Backend("mla_absorbed_decode: out is not MetalStorage".into()))?;
-        if let Some(ref buf) = out_s.buffer {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    buf.contents().as_ptr() as *mut u8,
-                    bytes.len(),
-                );
-            }
-        } else if let Some(ref data) = out_s.data {
-            let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
-            let n = bytes.len().min(guard.len());
-            guard[..n].copy_from_slice(&bytes[..n]);
-        } else {
-            return Err(Error::Backend(
-                "mla_absorbed_decode: out has no storage".into(),
-            ));
-        }
+        out_s.write_f32_host(&out_acc)?;
         Ok(Box::new(grim_tensor::backend::ReadyHandle))
     }
 

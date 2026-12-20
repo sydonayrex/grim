@@ -23,26 +23,7 @@ fn write_back(storage: &dyn BackendStorage, values: &[f32]) -> Result<()> {
         .as_any()
         .downcast_ref::<MetalStorage>()
         .ok_or_else(|| Error::Backend("optimizer: storage is not MetalStorage".into()))?;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4)
-    };
-    if let Some(ref buf) = s.buffer {
-        let n = bytes.len().min(buf.length() as usize);
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                buf.contents().as_ptr() as *mut u8,
-                n,
-            );
-        }
-    } else if let Some(ref data) = s.data {
-        let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
-        let n = bytes.len().min(guard.len());
-        guard[..n].copy_from_slice(&bytes[..n]);
-    } else {
-        return Err(Error::Backend("optimizer: storage has no backing".into()));
-    }
-    Ok(())
+    s.write_f32_host(values)
 }
 
 #[cfg(target_vendor = "apple")]

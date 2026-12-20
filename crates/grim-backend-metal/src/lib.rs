@@ -1961,6 +1961,7 @@ bytes.len(),
 
         #[cfg(not(target_vendor = "apple"))]
         {
+            let _ = v_tile_size;
             let cpu = CpuDevice::new();
             let hidden_cpu = hidden.to_cpu_vec_f32()?;
             let lm_head_cpu = lm_head.to_cpu_vec_f32()?;
@@ -2149,6 +2150,7 @@ bytes.len(),
 
         #[cfg(not(target_vendor = "apple"))]
         {
+            let _ = v_tile_size;
             let cpu = CpuDevice::new();
             let hidden_cpu = hidden.to_cpu_vec_f32()?;
             let lm_head_cpu = lm_head.to_cpu_vec_f32()?;
@@ -4733,3 +4735,46 @@ impl grim_tensor::scythe::ScytheRingOps for MetalDevice {
         )
     }
 }
+
+impl MetalStorage {
+    /// Overwrite the host-visible side with f32 values: the shared buffer on
+    /// Apple, the host shadow elsewhere. Used by ops whose CPU fallback runs
+    /// on every target.
+    #[allow(dead_code)]
+    pub(crate) fn write_f32_host(&self, values: &[f32]) -> Result<()> {
+        // SAFETY: the slice covers `values.len() * 4` initialized bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4)
+        };
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref buf) = self.buffer {
+                let n = bytes.len().min(buf.length() as usize);
+                // SAFETY: `n` bytes fit in the buffer's writable storage.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        buf.contents().as_ptr() as *mut u8,
+                        n,
+                    );
+                }
+                return Ok(());
+            }
+            if let Some(ref data) = self.data {
+                let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
+                let n = bytes.len().min(guard.len());
+                guard[..n].copy_from_slice(&bytes[..n]);
+                return Ok(());
+            }
+            Err(Error::Backend("storage has no backing".into()))
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            let n = bytes.len().min(guard.len());
+            guard[..n].copy_from_slice(&bytes[..n]);
+            Ok(())
+        }
+    }
+}
+
