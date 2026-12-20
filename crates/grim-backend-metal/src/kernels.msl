@@ -3650,3 +3650,15 @@ kernel void grim_mla_absorbed_decode(
         out[tg * r + i] = acc * inv_sum;
     }
 }
+
+kernel void grim_add_scalar(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant float& scalar [[buffer(2)]],
+    constant int& n [[buffer(3)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (id < uint(n)) {
+        out[id] = x[id] + scalar;
+    }
+}

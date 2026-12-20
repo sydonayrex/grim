@@ -12,6 +12,32 @@ use grim_tensor::{BackendStorage, CoreTensorOps, ElementwiseOps, Shape};
 use crate::*;
 
 impl ElementwiseOps for MetalDevice {
+    fn add_scalar(
+        &self,
+        x: &dyn BackendStorage,
+        scalar: f32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                return self.run_unary(
+                    inner,
+                    &inner.pipelines.add_scalar,
+                    x,
+                    Some(scalar),
+                    out_shape,
+                    Some(2),
+                    3,
+                );
+            }
+        }
+        let x_vec = x.to_cpu_vec_f32()?;
+        let res: Vec<f32> = x_vec.into_iter().map(|v| v + scalar).collect();
+        let out_storage = self.from_cpu(&res, out_shape, x.dtype())?;
+        Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
+    }
+
     fn mul_scalar(
         &self,
         x: &dyn BackendStorage,

@@ -425,3 +425,15 @@ fn test_metal_packed_readback_dequantizes() {
         grim_quant::dequant_q6k(&bytes, 512).unwrap()
     );
 }
+
+#[test]
+fn test_metal_add_scalar() {
+    use grim_tensor::ElementwiseOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let x = dev
+        .from_cpu(&[1.0, -2.0, 3.5], &Shape::new(vec![3]), DType::F32)
+        .unwrap();
+    let (out, handle) = dev.add_scalar(x.as_ref(), 0.5, &Shape::new(vec![3])).unwrap();
+    handle.synchronize().unwrap();
+    assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![1.5, -1.5, 4.0]);
+}
