@@ -60,3 +60,4 @@ Unimplemented for 3-bit.
 - Quantized backward GEMM for Q4_K (`grim_fused_dequant_backward_gemm_q4k`), sharing the extracted `q4k_decode` helper with the standalone dequant kernel; routed from `quantized_matmul_backward_dx` with a CPU-reference parity test.
 - FP8 backward GEMM (`grim_fused_dequant_backward_gemm_fp8`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - IQ4_NL backward GEMM (`grim_fused_dequant_backward_gemm_iq4nl`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
+- IQ4_XS backward GEMM (`grim_fused_dequant_backward_gemm_iq4xs`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
