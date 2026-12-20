@@ -117,7 +117,9 @@ impl HostBank {
             libc::mincore(
                 self.ptr as *mut c_void,
                 self.len,
-                vec.as_mut_ptr() as *mut u8,
+                // The element type of `vec` differs across libc versions
+                // (u8 vs c_char); let the call infer it.
+                vec.as_mut_ptr().cast(),
             )
         };
         if ret == 0 {
