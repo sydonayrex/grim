@@ -27,3 +27,12 @@ Evidence: kernel-name mapping in [README.md](README.md).
 `grim-tensor` trait). A Metal persistent kernel cannot be used until the ring
 types move to a backend-neutral crate and the launcher becomes a trait. This is
 a design dependency, not a missing MSL kernel.
+
+## Finding: the descriptor module is not backend-neutral yet
+
+`scythe_task_descriptors.rs` (300 lines) mixes the pure descriptor structs/opcodes
+with ring-exec code that references `RocmStorage`, so it cannot move to `grim-tensor`
+whole (a direct move fails with `cannot find type RocmStorage in the crate root`).
+The prerequisite is to split it: descriptors + opcode constants into a neutral
+`grim-tensor::scythe`, and the ROCm ring exec (storage-dependent) left in
+`grim-backend-rocm`. Only then can a Metal persistent-loop launcher share the contract.
