@@ -1648,6 +1648,16 @@ pub fn route_hist_enabled() -> bool {
     )
 }
 
+/// `GRIM_INKLING2_PEER_ROWS=1` (default OFF): a peer card returns its raw
+/// `[k_top, hidden]` rows and the executing device reduces once in fixed k
+/// order, so the MoE result cannot depend on the expert partition (C4).
+fn peer_rows_combine_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_INKLING2_PEER_ROWS").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
 /// Count one stream synchronization that orders a peer block.
 fn note_p2p_sync() {
     P2P_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1731,9 +1741,10 @@ fn p2p_copy_f32_storage_impl(
 /// copied a device's activations onto itself (4 copies + 2 syncs per
 /// layer-pass) just to run the bank on the same card.
 ///
-/// `run` writes its output row into the given `[1, hidden]` buffer on the
-/// device it is handed. The first body's row is the base; later bodies are
-/// added onto it, so the combine order is fixed by `banks` order.
+/// `run` writes its output into the given `[1, n_elems]` buffer on the device
+/// it is handed (a `[k_top, hidden]` rows buffer for the C4 combine). The first
+/// body's output is the base; later bodies are added onto it, so the combine
+/// order is fixed by `banks` order.
 ///
 /// `GRIM_INKLING2_PEER_SKIP=0` restores the legacy always-cross behavior for
 /// A/B measurement.
@@ -1741,7 +1752,7 @@ fn p2p_copy_f32_storage_impl(
 fn run_grouped_banks_routed<B, F>(
     rocm0: &grim_backend_rocm::RocmDevice,
     banks: &[(usize, bool, &B)],
-    hidden: usize,
+    n_elems: usize,
     k_top: usize,
     x_tok: &dyn grim_tensor::BackendStorage,
     ids_tok: &dyn grim_tensor::BackendStorage,
@@ -1782,24 +1793,24 @@ where
                 wrote = true;
             } else {
                 // reduce_w overwrites its output: stage then add.
-                let tmp = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                let tmp = rocm0.zeros(&Shape::new(vec![1, n_elems]), grim_tensor::DType::F32)?;
                 run(rocm0, bank, x_tok, ids_tok, wts_tok, tmp.as_ref())?;
-                rocm0.inkling2_add_inplace(out_tok, tmp.as_ref(), hidden)?;
+                rocm0.inkling2_add_inplace(out_tok, tmp.as_ref(), n_elems)?;
             }
             continue;
         }
         let peer = grim_backend_rocm::RocmDevice::shared(*ord);
-        let x1 = p2p_copy_f32_storage(exec, &peer, *ord, x_tok, &Shape::new(vec![1, hidden]))?;
+        let x1 = p2p_copy_f32_storage(exec, &peer, *ord, x_tok, &Shape::new(vec![1, n_elems]))?;
         let i1 = p2p_copy_f32_storage(exec, &peer, *ord, ids_tok, &Shape::new(vec![k_top]))?;
         let w1 = p2p_copy_f32_storage(exec, &peer, *ord, wts_tok, &Shape::new(vec![k_top]))?;
-        let o1 = peer.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+        let o1 = peer.zeros(&Shape::new(vec![1, n_elems]), grim_tensor::DType::F32)?;
         run(&peer, bank, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref())?;
         if !peer.is_capturing() {
             note_p2p_sync();
             peer.synchronize();
         }
-        let o1_g0 = p2p_copy_f32_storage(*ord, rocm0, exec, o1.as_ref(), &Shape::new(vec![1, hidden]))?;
-        rocm0.inkling2_add_inplace(out_tok, o1_g0.as_ref(), hidden)?;
+        let o1_g0 = p2p_copy_f32_storage(*ord, rocm0, exec, o1.as_ref(), &Shape::new(vec![1, n_elems]))?;
+        rocm0.inkling2_add_inplace(out_tok, o1_g0.as_ref(), n_elems)?;
     }
     Ok(())
 }
@@ -5707,12 +5718,15 @@ impl Inkling2Loop {
             if nvfp4_cover == Some(n_exp) {
                 use grim_tensor::MemoryOps;
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
-                let run_grouped_nvfp4_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
-                                                 cb: &ContiguousNvFp4Bank,
-                                                 x_tok: &dyn grim_tensor::BackendStorage,
-                                                 ids_tok: &dyn grim_tensor::BackendStorage,
-                                                 wts_tok: &dyn grim_tensor::BackendStorage,
-                                                 out_tok: &dyn grim_tensor::BackendStorage|
+                let peer_rows = peer_rows_combine_enabled();
+                // Raw per-slot rows [k_top, hidden] (zeros for non-resident
+                // slots): the unit the partition-independent combine sums.
+                let run_grouped_nvfp4_rows = |rocm: &grim_backend_rocm::RocmDevice,
+                                              cb: &ContiguousNvFp4Bank,
+                                              x_tok: &dyn grim_tensor::BackendStorage,
+                                              ids_tok: &dyn grim_tensor::BackendStorage,
+                                              wts_tok: &dyn grim_tensor::BackendStorage,
+                                              out_rows: &dyn grim_tensor::BackendStorage|
                  -> grim_tensor::error::Result<()> {
                     let gu_dev = rocm.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
                     rocm.inkling2_nvfp4_moe_grouped(
@@ -5724,15 +5738,25 @@ impl Inkling2Loop {
                         gu_dev.as_ref(), k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
+                    rocm.inkling2_nvfp4_moe_grouped(
+                        h_dev.as_ref(), cb.w2_bank.as_ref(), ids_tok, wts_tok,
+                        cb.expert_map.as_ref(), cb.slot_scale2.as_ref(), out_rows,
+                        k_top, hidden, inter, true, false, 1.0,
+                    )?;
+                    Ok(())
+                };
+                let run_grouped_nvfp4_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
+                                                 cb: &ContiguousNvFp4Bank,
+                                                 x_tok: &dyn grim_tensor::BackendStorage,
+                                                 ids_tok: &dyn grim_tensor::BackendStorage,
+                                                 wts_tok: &dyn grim_tensor::BackendStorage,
+                                                 out_tok: &dyn grim_tensor::BackendStorage|
+                 -> grim_tensor::error::Result<()> {
                     // DETERMINISTIC w2 combine (same reason as the K-quant
                     // path below): non-scatter rows are unweighted, so the
                     // weighted fixed-order reduce replaces the atomicAdd.
                     let out_rows = rocm.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
-                    rocm.inkling2_nvfp4_moe_grouped(
-                        h_dev.as_ref(), cb.w2_bank.as_ref(), ids_tok, wts_tok,
-                        cb.expert_map.as_ref(), cb.slot_scale2.as_ref(), out_rows.as_ref(),
-                        k_top, hidden, inter, true, false, 1.0,
-                    )?;
+                    run_grouped_nvfp4_rows(rocm, cb, x_tok, ids_tok, wts_tok, out_rows.as_ref())?;
                     rocm.launch_moe_rows_reduce_w(
                         grim_backend_rocm::as_rocm(out_rows.as_ref())
                             .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
@@ -5776,11 +5800,33 @@ impl Inkling2Loop {
                         .map(|b| (b.ordinal, false, b))
                         .chain(bank.nvfp4_gpu1.iter().map(|(_, b)| (b.ordinal, true, b)))
                         .collect();
-                    run_grouped_banks_routed(
-                        rocm0, &banks, hidden, k_top,
-                        x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
-                        |rocm, cb, x, ids, wts, out| run_grouped_nvfp4_one_tok(rocm, cb, x, ids, wts, out),
-                    )?;
+                    if peer_rows {
+                        // C4: every bank returns its raw rows; the executing
+                        // device sums them and reduces ONCE in fixed k order,
+                        // so the result cannot depend on the partition.
+                        let rows = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
+                        run_grouped_banks_routed(
+                            rocm0, &banks, k_top * hidden, k_top,
+                            x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), rows.as_ref(),
+                            |rocm, cb, x, ids, wts, out| run_grouped_nvfp4_rows(rocm, cb, x, ids, wts, out),
+                        )?;
+                        rocm0.launch_moe_rows_reduce_w(
+                            grim_backend_rocm::as_rocm(rows.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            grim_backend_rocm::as_rocm(wts_tok.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            grim_backend_rocm::as_rocm(out_tok.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            hidden,
+                            k_top,
+                        )?;
+                    } else {
+                        run_grouped_banks_routed(
+                            rocm0, &banks, hidden, k_top,
+                            x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
+                            |rocm, cb, x, ids, wts, out| run_grouped_nvfp4_one_tok(rocm, cb, x, ids, wts, out),
+                        )?;
+                    }
                     rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
                 }
                 return Ok(out0_dev);
@@ -5792,13 +5838,16 @@ impl Inkling2Loop {
                 use grim_tensor::MemoryOps;
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 let gu_reuse = rocm0.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
-                let run_grouped_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
-                                           cb: &ContiguousIq4nlBank,
-                                           x_tok: &dyn grim_tensor::BackendStorage,
-                                           ids_tok: &dyn grim_tensor::BackendStorage,
-                                           wts_tok: &dyn grim_tensor::BackendStorage,
-                                           out_tok: &dyn grim_tensor::BackendStorage,
-                                           gu_opt: Option<&dyn grim_tensor::BackendStorage>|
+                let peer_rows = peer_rows_combine_enabled();
+                // Raw per-slot rows [k_top, hidden] (zeros for non-resident
+                // slots): the unit the partition-independent combine sums.
+                let run_grouped_rows = |rocm: &grim_backend_rocm::RocmDevice,
+                                        cb: &ContiguousIq4nlBank,
+                                        x_tok: &dyn grim_tensor::BackendStorage,
+                                        ids_tok: &dyn grim_tensor::BackendStorage,
+                                        wts_tok: &dyn grim_tensor::BackendStorage,
+                                        out_rows: &dyn grim_tensor::BackendStorage,
+                                        gu_opt: Option<&dyn grim_tensor::BackendStorage>|
                  -> grim_tensor::error::Result<()> {
                     let grouped = |layout: BankLayout,
                                    a_q81: Box<dyn grim_tensor::BackendStorage>,
@@ -5829,6 +5878,17 @@ impl Inkling2Loop {
                         gu_ref, k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
+                    grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_rows, hidden, inter, true, false)?;
+                    Ok(())
+                };
+                let run_grouped_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
+                                           cb: &ContiguousIq4nlBank,
+                                           x_tok: &dyn grim_tensor::BackendStorage,
+                                           ids_tok: &dyn grim_tensor::BackendStorage,
+                                           wts_tok: &dyn grim_tensor::BackendStorage,
+                                           out_tok: &dyn grim_tensor::BackendStorage,
+                                           gu_opt: Option<&dyn grim_tensor::BackendStorage>|
+                 -> grim_tensor::error::Result<()> {
                     // DETERMINISTIC w2 combine. The scatter_add arm atomically
                     // accumulates the k_top experts into out_tok, so the float
                     // sum order is the CTA completion order (measured: three
@@ -5837,7 +5897,7 @@ impl Inkling2Loop {
                     // row unweighted into its own row; the weighted
                     // fixed-order reduce then sums slot 0..k_top in order.
                     let out_rows = rocm.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
-                    grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_rows.as_ref(), hidden, inter, true, false)?;
+                    run_grouped_rows(rocm, cb, x_tok, ids_tok, wts_tok, out_rows.as_ref(), gu_opt)?;
                     rocm.launch_moe_rows_reduce_w(
                         grim_backend_rocm::as_rocm(out_rows.as_ref())
                             .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
@@ -5881,14 +5941,39 @@ impl Inkling2Loop {
                         .map(|b| (b.ordinal, false, b))
                         .chain(bank.iq4nl_gpu1.iter().map(|(_, b)| (b.ordinal, true, b)))
                         .collect();
-                    run_grouped_banks_routed(
-                        rocm0, &banks, hidden, k_top,
-                        x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
-                        |rocm, cb, x, ids, wts, out| {
-                            let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_reuse.as_ref()) } else { None };
-                            run_grouped_one_tok(rocm, cb, x, ids, wts, out, gu)
-                        },
-                    )?;
+                    if peer_rows {
+                        // C4: every bank returns its raw rows; the executing
+                        // device sums them and reduces ONCE in fixed k order,
+                        // so the result cannot depend on the partition.
+                        let rows = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
+                        run_grouped_banks_routed(
+                            rocm0, &banks, k_top * hidden, k_top,
+                            x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), rows.as_ref(),
+                            |rocm, cb, x, ids, wts, out| {
+                                let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_reuse.as_ref()) } else { None };
+                                run_grouped_rows(rocm, cb, x, ids, wts, out, gu)
+                            },
+                        )?;
+                        rocm0.launch_moe_rows_reduce_w(
+                            grim_backend_rocm::as_rocm(rows.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            grim_backend_rocm::as_rocm(wts_tok.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            grim_backend_rocm::as_rocm(out_tok.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            hidden,
+                            k_top,
+                        )?;
+                    } else {
+                        run_grouped_banks_routed(
+                            rocm0, &banks, hidden, k_top,
+                            x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
+                            |rocm, cb, x, ids, wts, out| {
+                                let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_reuse.as_ref()) } else { None };
+                                run_grouped_one_tok(rocm, cb, x, ids, wts, out, gu)
+                            },
+                        )?;
+                    }
                     rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
                 }
                 return Ok(out0_dev);
@@ -11321,6 +11406,113 @@ mod tests {
         model_cap.forward_replay(&mut g, tok).expect("replay");
         let hd = sum(&model_cap);
         assert_eq!(hd - hc, (slots * cfg.num_experts_per_tok) as u64, "replay did not execute the recorded histogram");
+    }
+
+    /// C4: the default-off peer-rows combine must make the MoE result
+    /// independent of the expert partition. Same routing, two partitions of
+    /// the SAME experts over the SAME device, bitwise-equal logits.
+    ///
+    /// Both banks are parked on GPU0 (`GRIM_MOE_SECONDARY_GPU=0`) so the
+    /// comparison is not polluted by cross-device kernel ulps. Partition P1
+    /// splits every layer 1+1 across the two banks; P2 gives most layers a
+    /// single bank (the per-layer quota distributes the slots).
+    ///
+    /// The parity reference for the new bit pattern is
+    /// `/tmp/inkling2/c4_ref_logits.bin` (regenerate with GRIM_C4_REGENERATE=1).
+    #[test]
+    fn gpu_peer_rows_combine_is_partition_independent() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+        let cfg = small_cfg();
+        // 0x38 = E4M3 1.0: experts contribute, so a partition error is visible.
+        let provider = build_provider_scaled(&cfg, 0x38);
+        let load = || {
+            let ws = WeightSource::root(&provider, Device::Rocm(0));
+            Inkling2Loop::load(Device::Rocm(0), &ws, cfg.clone()).expect("gpu load")
+        };
+        // Partition P1: every layer split 1+1 across two banks, both on GPU0.
+        unsafe { std::env::set_var("GRIM_MOE_GPU0_EXPERTS", "6") };
+        unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "0") };
+        unsafe { std::env::set_var("GRIM_MOE_GPU1_EXPERTS", "6") };
+        unsafe { std::env::set_var("GRIM_MOE_RAM_EXPERTS", "0") };
+        let model_split = load();
+        // Partition P2: same experts, same device, mostly one bank per layer.
+        unsafe { std::env::set_var("GRIM_MOE_GPU0_EXPERTS", "12") };
+        let model_ref = load();
+        for (i, b) in model_split.expert_gpu_banks.iter().enumerate() {
+            assert_eq!(
+                (b.nvfp4_gpu0.as_ref().map(|x| x.covered).unwrap_or(0),
+                 b.nvfp4_gpu1.as_ref().map(|(_, x)| x.covered).unwrap_or(0)),
+                (1, 1),
+                "P1 layer {i} is not split 1+1"
+            );
+            assert_eq!(b.nvfp4_gpu0.as_ref().unwrap().ordinal, 0);
+            assert_eq!(b.nvfp4_gpu1.as_ref().unwrap().0, 0);
+        }
+        assert_ne!(
+            model_ref.expert_gpu_banks[0].nvfp4_gpu1.is_some(),
+            model_split.expert_gpu_banks[0].nvfp4_gpu1.is_some(),
+            "test is vacuous: the two partitions are the same"
+        );
+        let ids: Vec<f32> = (3u32..9).map(|t| t as f32).collect();
+        let input = grim_backend_cpu::cpu_tensor(ids, Shape::new(vec![6]));
+        let pos = grim_backend_cpu::cpu_tensor(
+            (0u32..6).map(|p| p as f32).collect::<Vec<_>>(),
+            Shape::new(vec![6]),
+        );
+        let fwd = |m: &Inkling2Loop| -> Vec<f32> {
+            let mut sess = m.new_session();
+            m.forward(sess.as_mut(), &input, &pos, &[])
+                .unwrap()
+                .to_vec_f32()
+                .unwrap()
+        };
+        let maxdiff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+        };
+        // A/B: legacy combine (default OFF) vs the single fixed-order reduce.
+        unsafe { std::env::set_var("GRIM_INKLING2_PEER_ROWS", "0") };
+        let off_split = fwd(&model_split);
+        let off_ref = fwd(&model_ref);
+        unsafe { std::env::set_var("GRIM_INKLING2_PEER_ROWS", "1") };
+        let on_split = fwd(&model_split);
+        let on_ref = fwd(&model_ref);
+        eprintln!(
+            "[c4-gate] OFF split-vs-ref maxdiff={:.3e} | ON split-vs-ref maxdiff={:.3e}",
+            maxdiff(&off_split, &off_ref),
+            maxdiff(&on_split, &on_ref),
+        );
+        assert!(
+            maxdiff(&off_split, &off_ref) > 0.0,
+            "legacy combine was already partition independent: test is vacuous"
+        );
+        assert_eq!(
+            on_split, on_ref,
+            "peer-rows combine still depends on the partition"
+        );
+        // The combine is a real bit-pattern change (A/B), not a no-op.
+        assert_ne!(on_split, off_split, "peer-rows combine changed nothing");
+        // Parity reference for the new bit pattern (final-position logits).
+        let ref_path = "/tmp/inkling2/c4_ref_logits.bin";
+        if std::env::var("GRIM_C4_REGENERATE").as_deref() == Ok("1") {
+            std::fs::create_dir_all("/tmp/inkling2").unwrap();
+            let mut bytes = Vec::with_capacity(on_split.len() * 4);
+            for v in &on_split {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(ref_path, bytes).unwrap();
+            eprintln!("[c4-gate] regenerated {ref_path}");
+        }
+        if let Ok(raw) = std::fs::read(ref_path) {
+            let want: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert_eq!(want, on_split, "C4 bit pattern drifted from the reference");
+        }
     }
 
     /// Weight-diff probe vs the HF reference dump (env-gated): loads the real
