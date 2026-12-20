@@ -58,6 +58,37 @@ Merged-tree CPU regression sweep (correctness gate): grim-constrain 46, grim-cor
 - Gate result: PARTIAL - no lane regressed, but the bitwise m=3 gate, the L2 GPU resume e2e, the L3 measured hit share and the L5 real-checkpoint gate are NOT ACHIEVED and need the owner's decision.
 - NOT ACHIEVED lanes and owner sign-off: L1 (near-ties, 0 hard), L2 (GPU resume e2e not run), L3 (hit share not measured), L5 (no real checkpoint) - unsigned.
 
+## Open-items closeout audit (2026-12-19)
+
+> Follow-up to the T7.3 audit above, from plans/PLAN-kindi-open-items-closeout-2026-12-19.md.
+> Lane commits: A `ca35d9bcd`, B `1f72322b`, D `439f2c16`. No owner decision is claimed.
+
+### Provenance
+
+- Cards: gfx1201 RX 9070 XT 16 GB (card0) / gfx1200 RX 9060 XT (card1)
+- Models: Qwen3.5-27B-MTP-Q4_K_M.gguf (soak), MiniCPM5-1B-Q4_K_M.gguf sha256 `81b64d05...deafa` 688,065,920 B (resume and A5)
+- Baseline: `de85d1cf5` branch point plus the lane commits above
+
+### Lane outcome summary
+
+| Lane | Item | Correctness gate | Measured | Verdict |
+|:--|:--|:--|:--|:--|
+| A | token-byte text match (open item T2.4) | real MiniCPM5-1B CPU gate: honest run 16 hit tokens, 0 flips, max_delta 0.0000; lie mutation margin 0.2659 >= 0.05 and delta 1.8756 -> gate FAILS | opt-in `GRIM_TEXTMATCH=1`; A5 criterion amendment (seeded equality + per-block text identity) proposed, pending owner ratification | PASS with amendment pending; default OFF |
+| B | restart-resume e2e (open item L2) | resumed turn-2 output equals the cold separate-process run exactly; `GRIM_RESUME_V2=0` -> hits 0 | 10 blocks restored, 160/241 tokens, `grim_disk_prefix_hits_total=1`; TTFT informational (cold 371.83 ms, resumed min-of-5 107.65 ms) | PASS; hybrid resume remains a documented scope limit |
+| D | host-staging dtype + FP8 guard + seed-debug + K-quant fixture | grim-format full suite, grim-nn suite, xing40 FP8 load all green; mutation proofs per fix | P2P dtype test green with `GRIM_MOVE_P2P` unset (0.05 s) and set (1.01 s) on both cards | PASS; D7 ordering fix recorded but unvalidated |
+| C | measured expert hit share (open item L3) | - | - | BLOCKED: depends on the external placement plan, which is not in this tree. NOT ACHIEVED, signed by the controller |
+
+### Standing NOT ACHIEVED items (unchanged, need owner ratification)
+
+- L1 m=3 bitwise: 16 runs, 12 near-ties, 0 hard, identical with the commit plane off. Near-tie = reference margin `< 0.05` nats (strict). m=3 stays opt-in.
+- L5 real-checkpoint gate: no `qwen3_5_moe` checkpoint exists on this box; helper-level gates only.
+
+### Follow-ups before enabling anything
+
+- A: ratify the A5 amendment; add the seeded-vs-prefill mutation and assert the honest probe; put the real-checkpoint gate in CI with its checkpoint sha256.
+- D: validate the D7 stream-ordering fix (src event -> dst wait) before `GRIM_MOVE_P2P` can default on; run the D4 GPU arm.
+- C: run once the placement plan lands.
+
 ---
 
 # Decode GEMM Benchmark Report: `grim_decode_gemm_f16` vs. `rocBLAS` vs. `WMMA`
