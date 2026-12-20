@@ -1261,6 +1261,13 @@ pub struct ExpertTierPlanOptions {
     /// Bytes available in pinned host RAM (the tier between the peer GPU and
     /// NVMe). `None` falls back to [`ExpertTierPlanConfig::host_bytes`].
     pub pinned_ram_bytes: Option<u64>,
+    /// Assign spare card capacity one whole layer at a time: a layer is
+    /// either fully card-resident or keeps only the hard floor. The bundle
+    /// objective is value = the layer's remaining routed picks (counts
+    /// weighted by passes), cost = those experts' bytes, capacity = spare card
+    /// bytes; bundles are taken greedily by value/cost. The min-card floor and
+    /// the off-card ladder are unchanged. Off by default.
+    pub layer_atomic: bool,
 }
 
 /// Result of [`plan_expert_tiers`]: one placement tier per (layer, expert).
@@ -1407,26 +1414,57 @@ pub fn plan_expert_tiers_with(
         take = vec![k.min(experts); layers];
     } else {
         let mut left = cfg.card_bytes - need;
-        loop {
-            let mut best: Option<(usize, u64, f64)> = None;
-            for l in 0..layers {
-                if take[l] >= experts {
-                    continue;
+        if opts.layer_atomic {
+            // Whole-layer bundles: 0/1 knapsack over layers, solved greedily
+            // by value/cost (value = remaining routed picks, cost = their
+            // bytes). Each layer is all-or-nothing, so no slot is ever spent on
+            // a layer that only half fits.
+            loop {
+                let mut best: Option<(usize, u64, f64)> = None;
+                for l in 0..layers {
+                    if take[l] >= experts {
+                        continue;
+                    }
+                    let missing = (experts - take[l]) as u64;
+                    let c = cost(l).saturating_mul(missing);
+                    if c > left {
+                        continue;
+                    }
+                    let value: u64 = heat.order(l)[take[l]..]
+                        .iter()
+                        .map(|&e| heat.counts(l)[e])
+                        .sum();
+                    let gain = value as f64 / c as f64;
+                    if best.is_none_or(|(_, _, g)| gain > g) {
+                        best = Some((l, c, gain));
+                    }
                 }
-                let c = cost(l);
-                if c > left {
-                    continue;
-                }
-                let total = heat.layer_total(l).max(1) as f64;
-                let next = heat.order(l)[take[l]];
-                let gain = heat.counts(l)[next] as f64 / total / c as f64;
-                if best.is_none_or(|(_, _, g)| gain > g) {
-                    best = Some((l, c, gain));
-                }
+                let Some((l, c, _)) = best else { break };
+                take[l] = experts;
+                left -= c;
             }
-            let Some((l, c, _)) = best else { break };
-            take[l] += 1;
-            left -= c;
+        } else {
+            loop {
+                let mut best: Option<(usize, u64, f64)> = None;
+                for l in 0..layers {
+                    if take[l] >= experts {
+                        continue;
+                    }
+                    let c = cost(l);
+                    if c > left {
+                        continue;
+                    }
+                    let total = heat.layer_total(l).max(1) as f64;
+                    let next = heat.order(l)[take[l]];
+                    let gain = heat.counts(l)[next] as f64 / total / c as f64;
+                    if best.is_none_or(|(_, _, g)| gain > g) {
+                        best = Some((l, c, gain));
+                    }
+                }
+                let Some((l, c, _)) = best else { break };
+                take[l] += 1;
+                left -= c;
+            }
         }
     }
 
@@ -2302,6 +2340,69 @@ mod tests {
         assert_eq!(plan.tier(0, 2), ExpertPlacementTier::NvmeSpill);
     }
 
+    /// B3: the all-or-nothing option assigns whole layers and finds the known
+    /// optimum; the default incremental fill is unchanged.
+    #[test]
+    fn atomic_layer_plan_assigns_whole_layers() {
+        // 2 layers x 4 experts, 100 B each. Layer 0 has two warm experts and
+        // two dead ones; layer 1 is uniformly hotter. Card 500 = floor 200 +
+        // 300 spare (3 expert slots).
+        let bm = byte_model(&[100, 100]);
+        let h = heat(&[&[5, 5, 0, 0], &[6, 6, 6, 6]], "m", 1);
+        let cfg = ExpertTierPlanConfig::new(500, 1);
+
+        // Known optimum: 3 spare slots; every feasible placement serves at
+        // most layer 1 whole (24) + layer 0's floor (5) = 29 picks.
+        let atomic = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &cfg,
+            &ExpertTierPlanOptions {
+                layer_atomic: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(atomic.card_count(0), 1, "layer 0 keeps only its floor");
+        assert_eq!(atomic.card_count(1), 4, "layer 1 is taken whole");
+        assert_eq!(
+            atomic.card_bytes_used(),
+            500,
+            "layer 1's whole bundle plus layer 0's floor exactly fills the card"
+        );
+        let served = |p: &ExpertTierPlan| -> u64 {
+            (0..2)
+                .map(|l| {
+                    (0..4)
+                        .filter(|&e| p.tier(l, e) == ExpertPlacementTier::PrimaryGpu)
+                        .map(|e| h.counts(l)[e])
+                        .sum::<u64>()
+                })
+                .sum()
+        };
+        assert_eq!(served(&atomic), 29, "the known optimum is served");
+
+        // Default (incremental) fill spends the spare slots one expert at a
+        // time and serves one pick less on this profile.
+        let incremental = plan_expert_tiers(&bm, &h, &cfg).unwrap();
+        assert_eq!(incremental.card_count(0), 2);
+        assert_eq!(incremental.card_count(1), 3);
+        assert_eq!(served(&incremental), 28, "incremental fill is not optimal");
+
+        // The hard floor is still enforced under the atomic option.
+        let err = plan_expert_tiers_with(
+            &bm,
+            &h,
+            &ExpertTierPlanConfig::new(150, 1),
+            &ExpertTierPlanOptions {
+                layer_atomic: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("need"), "{err}");
+    }
+
     /// B1: with explicit per-tier budgets the off-card ladder fills
     /// Peer -> PinnedRam -> NVMe, so a configured peer GPU no longer starves
     /// pinned RAM. Without explicit budgets the historical fill is kept.
@@ -2319,6 +2420,7 @@ mod tests {
         let opts = ExpertTierPlanOptions {
             secondary_gpu_bytes: Some(100),
             pinned_ram_bytes: None, // falls back to host_bytes
+            ..Default::default()
         };
         let plan = plan_expert_tiers_with(&bm, &h, &cfg, &opts).unwrap();
         // Hottest expert on the card, then one peer, then two pinned, rest disk.
