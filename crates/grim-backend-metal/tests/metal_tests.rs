@@ -6,8 +6,30 @@
 
 use grim_backend_metal::MetalDevice;
 use grim_tensor::dtype::DType;
-use grim_tensor::{BackendStorage, CollectiveOps, CoreTensorOps, Shape};
+use grim_tensor::{AutogradOps, BackendStorage, CollectiveOps, CoreTensorOps, Shape};
 use grim_tensor::{ScytheLink, ScythePlacement};
+
+#[test]
+fn test_metal_embedding_backward_scatter_add() {
+    let dev = MetalDevice::new(0).unwrap();
+    // 3 tokens, hidden = 2.
+    let g = dev
+        .from_cpu(
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            &Shape::new(vec![3, 2]),
+            DType::F32,
+        )
+        .unwrap();
+    let ids = [0u32, 2, 0];
+    let (dw, handle) = dev.embedding_backward(g.as_ref(), &ids, 4, 2).unwrap();
+    handle.synchronize().unwrap();
+    assert_eq!(dw.shape().dims(), &[4, 2]);
+    // Row 0 accumulates tokens 0 and 2: (1,2)+(5,6) = (6,8); row 2: (3,4).
+    assert_eq!(
+        dw.to_cpu_vec_f32().unwrap(),
+        vec![6.0, 8.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0]
+    );
+}
 
 #[test]
 fn test_metal_all_reduce_parity() {
