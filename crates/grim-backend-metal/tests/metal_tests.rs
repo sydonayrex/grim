@@ -959,3 +959,56 @@ fn test_metal_mla_absorbed_decode_scaled() {
         }
     }
 }
+
+#[test]
+fn test_metal_qkv_attention_i8() {
+    use grim_tensor::AttentionOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (seq, heads, kv_heads, hd, kv_seq) = (2usize, 2usize, 1usize, 2usize, 2usize);
+    let q_data: Vec<f32> = (0..seq * heads * hd).map(|i| (i as f32) * 0.3 - 0.5).collect();
+    let k_codes: Vec<u8> = (0..kv_seq * kv_heads * hd).map(|i| (i * 37 + 100) as u8).collect();
+    let v_codes: Vec<u8> = (0..kv_seq * kv_heads * hd).map(|i| (i * 53 + 60) as u8).collect();
+    let k_scales: Vec<f32> = (0..kv_seq * kv_heads).map(|i| 0.1 + i as f32 * 0.05).collect();
+    let v_scales: Vec<f32> = (0..kv_seq * kv_heads).map(|i| 0.2 - i as f32 * 0.05).collect();
+
+    let q = dev.from_cpu(&q_data, &Shape::new(vec![seq, heads, hd]), DType::F32).unwrap();
+    let u8_dtype = DType { arith: ArithType::U8, storage: Storage::Native };
+    let kc = dev.from_cpu_bytes(&k_codes, &Shape::new(vec![k_codes.len()]), u8_dtype.clone()).unwrap();
+    let vc = dev.from_cpu_bytes(&v_codes, &Shape::new(vec![v_codes.len()]), u8_dtype).unwrap();
+    let ks = dev.from_cpu(&k_scales, &Shape::new(vec![k_scales.len()]), DType::F32).unwrap();
+    let vs = dev.from_cpu(&v_scales, &Shape::new(vec![v_scales.len()]), DType::F32).unwrap();
+
+    let (out, handle) = dev
+        .qkv_attention_i8(q.as_ref(), kc.as_ref(), ks.as_ref(), vc.as_ref(), vs.as_ref(), kv_heads, kv_seq, 0, None, &Shape::new(vec![seq, heads, hd]))
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let inv = 1.0f32 / (hd as f32).sqrt();
+    let dec = |c: u8, sc: f32| ((c as f32) - 128.0) / 127.0 * sc;
+    let mut want = vec![0.0f32; seq * heads * hd];
+    for i in 0..seq {
+        for h in 0..heads {
+            let hi = (i + 1).min(kv_seq);
+            let mut scores = Vec::new();
+            for t in 0..hi {
+                let mut dot = 0.0f32;
+                for d in 0..hd {
+                    dot += q_data[(i * heads + h) * hd + d] * dec(k_codes[t * hd + d], k_scales[t]);
+                }
+                scores.push(dot * inv);
+            }
+            let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for (t, e) in exps.iter().enumerate() {
+                for d in 0..hd {
+                    want[(i * heads + h) * hd + d] += (e / sum) * dec(v_codes[t * hd + d], v_scales[t]);
+                }
+            }
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}

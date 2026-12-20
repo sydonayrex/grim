@@ -1240,6 +1240,83 @@ impl AttentionOps for MetalDevice {
         ))
     }
 
+    fn qkv_attention_i8(
+        &self,
+        q: &dyn BackendStorage,
+        k_codes: &dyn BackendStorage,
+        k_scales: &dyn BackendStorage,
+        v_codes: &dyn BackendStorage,
+        v_scales: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let qb = q.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let kcb = k_codes.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let ksb = k_scales.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let vcb = v_codes.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let vsb = v_scales.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(qb), Some(kcb), Some(ksb), Some(vcb), Some(vsb)) = (qb, kcb, ksb, vcb, vsb) {
+                    let dims = out_shape.dims();
+                    if dims.len() == 3 {
+                        let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
+                        let out_storage = self.zeros(out_shape, DType::F32)?;
+                        let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                        let cmd = self.get_or_create_command_buffer()?;
+                        let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                            Error::from(MetalError::Ffi("qkv_attention_i8: encoder failed".into()))
+                        })?;
+                        enc.setComputePipelineState(&inner.pipelines.qkv_attn_i8kv);
+                        unsafe {
+                            enc.setBuffer_offset_atIndex(Some(qb), 0, 0);
+                            enc.setBuffer_offset_atIndex(Some(kcb), 0, 1);
+                            enc.setBuffer_offset_atIndex(Some(ksb), 0, 2);
+                            enc.setBuffer_offset_atIndex(Some(vcb), 0, 3);
+                            enc.setBuffer_offset_atIndex(Some(vsb), 0, 4);
+                            enc.setBuffer_offset_atIndex(Some(ob), 0, 5);
+                        }
+                        let vals = [
+                            num_heads as i32,
+                            num_kv_heads as i32,
+                            head_dim as i32,
+                            seq_len as i32,
+                            kv_seq_len as i32,
+                            cache_offset as i32,
+                        ];
+                        for (i, val) in vals.iter().enumerate() {
+                            unsafe { enc.setBytes_length_atIndex(mtl_bytes(val), 4, 6 + i); }
+                        }
+                        let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+                        let abs_first = cache_offset as usize;
+                        let window_lo = match window {
+                            Some(w) => abs_first.saturating_sub(w.saturating_sub(1)),
+                            None => 0,
+                        };
+                        let window_lo_val = window_lo as i32;
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 12);
+                            enc.setBytes_length_atIndex(mtl_bytes(&window_lo_val), 4, 13);
+                        }
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size(seq_len as u64, num_heads as u64, 1),
+                            mtl_size(256, 1, 1),
+                        );
+                        enc.endEncoding();
+                        return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                    }
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "qkv_attention_i8 not implemented for this backend".into(),
+        ))
+    }
+
     fn rope(
         &self,
         x: &dyn BackendStorage,
