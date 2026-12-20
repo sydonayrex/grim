@@ -6188,6 +6188,16 @@ kernel void grim_scythe_persistent_dispatch(
                 }
                 c[mi * nn + ni] = sum;
             }
+        } else if (opcode == 7u) {
+            // Elementwise add of two [m, n] buffers (sums GEMM partials).
+            uint mm = *(device uint*)(base + 4u);
+            uint nn = *(device uint*)(base + 8u);
+            device const float* a = (device const float*)(*(device ulong*)(base + 16u));
+            device const float* b = (device const float*)(*(device ulong*)(base + 24u));
+            device float* c = (device float*)(*(device ulong*)(base + 32u));
+            for (uint idx = tid; idx < mm * nn; idx += bdim) {
+                c[idx] = a[idx] + b[idx];
+            }
         } else if (opcode == 4u) {
             uint mm = *(device uint*)(base + 4u);
             uint kk = *(device uint*)(base + 12u);
