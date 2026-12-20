@@ -19,6 +19,8 @@ fn main() {
                 "-sdk",
                 "macosx",
                 "metal",
+                "-x",
+                "metal",
                 "-c",
                 msl_path.to_str().unwrap(),
                 "-o",

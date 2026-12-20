@@ -75,7 +75,9 @@ Inherited from `../TLDR.md`, narrowed to source work:
   `tests/` or the `#[cfg(test)]` modules of `lib.rs`.
 - Before editing MSL, inspect the full compiler output captured in `MetalError::Compilation`;
   fix errors top-down, because later errors are often cascades.
-- Standalone shader check: `xcrun -sdk macosx metal -c src/kernels.msl -o /dev/null`.
+- Standalone shader check: `xcrun -sdk macosx metal -x metal -c src/kernels.msl -o /dev/null`.
+  The `-x metal` matters: `.msl` is not a recognized extension, so without it the driver
+  treats the file as a linker input and exits 0 without compiling anything.
   Note that this can succeed while the runtime path (`newLibraryWithSource` or the cached
   metallib) fails, so always reproduce through `cargo test -p grim-backend-metal` too.
 - Clear the shader cache after MSL changes:
@@ -92,11 +94,10 @@ Inherited from `../TLDR.md`, narrowed to source work:
 - `cargo test -p grim-backend-metal --no-fail-fast`
 - Per target, e.g. `cargo test -p grim-backend-metal --test metal_tests`.
 
-Current status (2026-12-20): build is green; the test suite compiles and runs with 36
-failures across 7 targets (GRIM-9–GRIM-44), all device-creation failures caused by MSL
-compile errors in the kernel library. Passing targets: `metal_catchup_tests`,
-`metal_modern_parity_tests`, `metal_modular_kernel_tests`. See `../TLDR.md` for the full
-status table; keep this section consistent with it when the suite changes.
+Current status (2026-12-19): build is green and the full Metal backend suite passes
+(11 targets, 49 tests, 0 failures) on Apple Silicon with the Metal Toolchain installed.
+See `../TLDR.md` for the status detail; keep this section consistent with it when the
+suite changes.
 
 # Child TLDR Index
 

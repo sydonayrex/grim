@@ -586,13 +586,62 @@ impl BackendStorage for MetalStorage {
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref buffer) = self.buffer {
-                let contents = buffer.contents().as_ptr() as *const f32;
+                let contents = buffer.contents().as_ptr() as *const u8;
                 if contents.is_null() {
                     return Err(Error::Backend("Metal buffer contents is null".into()));
                 }
-                let mut out = vec![0.0f32; self.shape.elem_count()];
+                let byte_len = self.shape.elem_count();
+                // SAFETY: `contents` is valid for the buffer's full length,
+                // which `zeros`/`from_cpu_bytes` sized from this same shape.
+                let bytes = unsafe { std::slice::from_raw_parts(contents, byte_len) };
+                // Packed dtypes store raw codes, not f32: dequantize before
+                // handing values back to the host (mirrors the CPU branch).
+                match self.dtype.storage {
+                    DTypeStorage::KQuant(KQuantScheme::Q80) => {
+                        let n = (byte_len / 34) * 32;
+                        return grim_quant::dequant_q80(bytes, n);
+                    }
+                    DTypeStorage::KQuant(KQuantScheme::Q4K) => {
+                        let n = (byte_len / 144) * 256;
+                        return grim_quant::dequant_q4k(bytes, n);
+                    }
+                    DTypeStorage::FloatPack(FloatPackScheme::Fp8) => {
+                        let n = byte_len.saturating_sub(4);
+                        return grim_quant::dequant_fp8(bytes, n);
+                    }
+                    DTypeStorage::FloatPack(FloatPackScheme::MxFp4)
+                    | DTypeStorage::FloatPack(FloatPackScheme::MxFp8) => {
+                        if byte_len >= 16 {
+                            let rd_u64 = |off: usize| -> Option<usize> {
+                                bytes
+                                    .get(off..off + 8)
+                                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
+                            };
+                            if let Some(codes_len) = rd_u64(0) {
+                                if let Some(exps_len) = rd_u64(8 + codes_len) {
+                                    return if matches!(
+                                        self.dtype.storage,
+                                        DTypeStorage::FloatPack(FloatPackScheme::MxFp4)
+                                    ) {
+                                        grim_quant::dequant_mxfp4(
+                                            bytes,
+                                            (codes_len * 2).min(exps_len * 32),
+                                        )
+                                    } else {
+                                        grim_quant::dequant_mxfp8(
+                                            bytes,
+                                            codes_len.min(exps_len * 32),
+                                        )
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let mut out = vec![0.0f32; byte_len];
                 unsafe {
-                    std::ptr::copy_nonoverlapping(contents, out.as_mut_ptr(), out.len());
+                    std::ptr::copy_nonoverlapping(contents as *const f32, out.as_mut_ptr(), out.len());
                 }
                 Ok(out)
             } else if let Some(ref data) = self.data {
@@ -1074,15 +1123,11 @@ bytes.len(),
                         2,
                     );
                 }
-                // One threadgroup per `block_elems` weights: 256 threads for a
-                // 256-element IQ block, 32 for IQ4_NL (QK4_NL = 32). The hardcoded
-                // 256 made IQ4_NL dispatch 8x its real work.
+                // One threadgroup per packed block: each block has
+                // `block_elems` weights and the threadgroup is exactly that
+                // wide (32 for IQ4_NL, 256 for the IQ super-blocks).
                 let tpb = block_elems as u64;
-                let grid = mtl_size(
-                    ((n_blocks as u64 * tpb).div_ceil(256)).max(1),
-                    1,
-                    1,
-                );
+                let grid = mtl_size(n_blocks as u64, 1, 1);
                 let threads = mtl_size(tpb, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
                 encoder.endEncoding();
@@ -3572,7 +3617,9 @@ mod tests {
                 .matmul(a.as_ref(), b.as_ref(), &Shape::new(vec![2, 2]))
                 .unwrap();
             handle.synchronize().unwrap();
-            assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![19.0, 22.0, 43.0, 50.0]);
+            // SPEED-ROC-16: C = A @ B^T with B stored [N, K].
+            // [1, 2; 3, 4] @ [5, 6; 7, 8]^T = [17, 23, 39, 53]
+            assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![17.0, 23.0, 39.0, 53.0]);
 
             let (out_add, handle_add) = dev
                 .add(a.as_ref(), b.as_ref(), &Shape::new(vec![4]))
@@ -3810,7 +3857,7 @@ mod simdgroup_parity_tests {
             .from_cpu(&a_data, &Shape::new(vec![m, k]), dtype.clone())
             .unwrap();
         let b = dev
-            .from_cpu(&b_data, &Shape::new(vec![k, n]), dtype.clone())
+            .from_cpu(&b_data, &Shape::new(vec![n, k]), dtype.clone())
             .unwrap();
         assert!(simdgroup_gemm_variant(m, n, k).is_some());
 
@@ -3821,11 +3868,12 @@ mod simdgroup_parity_tests {
 
         // Independent host reference (single-precision, same accumulation
         // order class — tolerance covers fma-vs-separate rounding).
+        // SPEED-ROC-16: C = A @ B^T with B stored as [N, K].
         for i in 0..m {
             for j in 0..n {
                 let mut want = 0.0f32;
                 for kk in 0..k {
-                    want += a_data[i * k + kk] * b_data[kk * n + j];
+                    want += a_data[i * k + kk] * b_data[j * k + kk];
                 }
                 assert!(
                     (got[i * n + j] - want).abs() < 1e-2 * want.abs().max(1.0),

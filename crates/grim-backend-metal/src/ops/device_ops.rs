@@ -431,6 +431,8 @@ impl MetalDevice {
         encoder.setComputePipelineState(pipeline);
         unsafe {
             encoder.setBuffer_offset_atIndex(Some(input_buf), 0, 0);
+            // All unary kernels keep the output in slot 1; the optional scalar
+            // and the element count follow at `scalar_binding` / `n_binding`.
             encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
         }
 

@@ -47,7 +47,8 @@ fn test_metal_all_reduce_single_input_parity() {
     let storage = dev.from_cpu(&data, &shape, DType::F32).unwrap();
     let refs: Vec<&dyn BackendStorage> = vec![storage.as_ref()];
 
-    let (out, _) = dev.all_reduce(&refs, "sum").unwrap();
+    let (out, handle) = dev.all_reduce(&refs, "sum").unwrap();
+    handle.synchronize().unwrap();
     let result = out.to_cpu_vec_f32().unwrap();
 
     for (r, e) in result.iter().zip(data.iter()) {
