@@ -38,6 +38,7 @@ pub struct RocblasHandle(pub *mut c_void);
 // Callers must serialize access (e.g.
 unsafe impl Send for RocblasHandle {}
 
+#[cfg(not(target_vendor = "apple"))]
 #[link(name = "rocblas", kind = "dylib")]
 unsafe extern "C" {
     pub fn rocblas_create_handle(handle: *mut RocblasHandle) -> Rocblstatus;
@@ -109,6 +110,7 @@ pub enum rocblas_gemm_algo {
 pub type rocblas_gemm_flags = u32;
 pub const ROCBLAS_GEMM_FLAGS_NONE: rocblas_gemm_flags = 0x0;
 
+#[cfg(not(target_vendor = "apple"))]
 unsafe extern "C" {
     // gemm_ex — signature matches rocBLAS exactly (29 args). Used by
     pub fn rocblas_gemm_ex(
@@ -171,6 +173,113 @@ unsafe extern "C" {
         flags: rocblas_gemm_flags,
     ) -> Rocblstatus;
 }
+
+#[cfg(target_vendor = "apple")]
+mod apple {
+    #![allow(non_snake_case)]
+    use super::*;
+    use crate::apple_dl::DlLib;
+
+    static ROCBLAS: DlLib = DlLib::new(&["librocblas.dylib", "rocblas.dylib"]);
+    const UNAVAILABLE: Rocblstatus = 1;
+
+    macro_rules! wrapper {
+        ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
+            pub unsafe fn $name($($arg: $ty),*) -> $ret {
+                type F = unsafe extern "C" fn($($ty),*) -> $ret;
+                let sym = unsafe {
+                    ROCBLAS.symbol::<F>(concat!(stringify!($name), "\0").as_bytes())
+                };
+                match sym {
+                    Some(f) => unsafe { f($($arg),*) },
+                    None => UNAVAILABLE,
+                }
+            }
+        };
+    }
+
+    wrapper!(rocblas_create_handle(handle: *mut RocblasHandle) -> Rocblstatus);
+    wrapper!(rocblas_destroy_handle(handle: RocblasHandle) -> Rocblstatus);
+    wrapper!(rocblas_set_stream(handle: RocblasHandle, stream: *mut c_void) -> Rocblstatus);
+    wrapper!(rocblas_set_atomics_mode(handle: RocblasHandle, atomics_mode: RocblasAtomicsMode) -> Rocblstatus);
+    wrapper!(rocblas_get_atomics_mode(handle: RocblasHandle, atomics_mode: *mut RocblasAtomicsMode) -> Rocblstatus);
+    wrapper!(rocblas_sgemm(
+        handle: RocblasHandle,
+        trans_a: RocblasOperation,
+        trans_b: RocblasOperation,
+        m: RocblasInt,
+        n: RocblasInt,
+        k: RocblasInt,
+        alpha: *const f32,
+        a: *const f32,
+        lda: RocblasInt,
+        b: *const f32,
+        ldb: RocblasInt,
+        beta: *const f32,
+        c: *mut f32,
+        ldc: RocblasInt,
+    ) -> Rocblstatus);
+    wrapper!(rocblas_gemm_ex(
+        handle: RocblasHandle,
+        trans_a: RocblasOperation,
+        trans_b: RocblasOperation,
+        m: RocblasInt,
+        n: RocblasInt,
+        k: RocblasInt,
+        alpha: *const c_void,
+        a: *const c_void,
+        a_type: rocblas_datatype,
+        lda: RocblasInt,
+        b: *const c_void,
+        b_type: rocblas_datatype,
+        ldb: RocblasInt,
+        beta: *const c_void,
+        c: *const c_void,
+        c_type: rocblas_datatype,
+        ldc: RocblasInt,
+        d: *mut c_void,
+        d_type: rocblas_datatype,
+        ldd: RocblasInt,
+        compute_type: rocblas_datatype,
+        algo: rocblas_gemm_algo,
+        solution_index: RocblasInt,
+        flags: rocblas_gemm_flags,
+    ) -> Rocblstatus);
+    wrapper!(rocblas_gemm_strided_batched_ex(
+        handle: RocblasHandle,
+        trans_a: RocblasOperation,
+        trans_b: RocblasOperation,
+        m: RocblasInt,
+        n: RocblasInt,
+        k: RocblasInt,
+        alpha: *const c_void,
+        a: *const c_void,
+        a_type: rocblas_datatype,
+        lda: RocblasInt,
+        stride_a: i64,
+        b: *const c_void,
+        b_type: rocblas_datatype,
+        ldb: RocblasInt,
+        stride_b: i64,
+        beta: *const c_void,
+        c: *const c_void,
+        c_type: rocblas_datatype,
+        ldc: RocblasInt,
+        stride_c: i64,
+        d: *mut c_void,
+        d_type: rocblas_datatype,
+        ldd: RocblasInt,
+        stride_d: i64,
+        batch_count: RocblasInt,
+        compute_type: rocblas_datatype,
+        algo: rocblas_gemm_algo,
+        solution_index: RocblasInt,
+        flags: rocblas_gemm_flags,
+    ) -> Rocblstatus);
+}
+
+#[cfg(target_vendor = "apple")]
+pub use apple::*;
 
 /// Maps Grim `ArithType` to the corresponding `rocblas_datatype` enum [see: `f32_r`]
 pub fn arith_to_rocblas_dtype(arith: ArithType) -> rocblas_datatype {

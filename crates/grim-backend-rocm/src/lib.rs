@@ -26,6 +26,8 @@ pub use std::sync::Arc;
 // ----- Crate-wide module declarations --------------------------- Per spec: lib.rs holds the cross-cutting re-export surface plus sub-module decls.
 // Each sub-module owns its own implementation.
 
+#[cfg(target_vendor = "apple")]
+pub(crate) mod apple_dl;
 pub mod autotune;
 pub mod cu_mask;
 pub mod decode_capture;

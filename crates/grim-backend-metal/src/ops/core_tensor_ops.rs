@@ -11,13 +11,7 @@ use grim_tensor::{BackendStorage, CoreTensorOps, Shape};
 use grim_backend_cpu::{CpuDevice, CpuStorage};
 
 #[cfg(target_vendor = "apple")]
-use objc2::rc::Retained;
-#[cfg(target_vendor = "apple")]
-use objc2::runtime::ProtocolObject;
-#[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 
 use crate::*;
 
@@ -37,7 +31,7 @@ impl CoreTensorOps for MetalDevice {
                 if x.dtype().arith != ArithType::F32 {
                     return Err(Error::from(MetalError::UnsupportedDType(x.dtype())));
                 }
-                let ctx = inner.pipelines.clone();
+                let ctx = inner.as_ref();
                 if x.shape().elem_count() != rows * cols {
                     return Err(Error::Shape(format!(
                         "transpose_2d: storage holds {} elements, expected {rows}×{cols}",
@@ -48,7 +42,7 @@ impl CoreTensorOps for MetalDevice {
                 let out_buf = ctx
                     .device
                     .newBufferWithLength_options(
-                        (n * 4) as u64,
+                        n * 4,
                         objc2_metal::MTLResourceOptions::StorageModeShared,
                     )
                     .ok_or_else(|| Error::Backend("Metal transpose_2d: alloc out failed".into()))?;
@@ -66,30 +60,32 @@ impl CoreTensorOps for MetalDevice {
                     .computeCommandEncoder()
                     .ok_or_else(|| Error::Backend("Metal transpose_2d: encoder failed".into()))?;
                 encoder.setComputePipelineState(&ctx.pipelines.transpose_2d);
-                encoder.setBuffer_offset_atIndex(Some(&src_bytes_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(&src_bytes_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
+                }
                 let r = rows as u32;
                 let c = cols as u32;
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &r as *const u32 as *const std::ffi::c_void,
+                        mtl_bytes(&r),
                         4,
                         2,
                     );
                     encoder.setBytes_length_atIndex(
-                        &c as *const u32 as *const std::ffi::c_void,
+                        mtl_bytes(&c),
                         4,
                         3,
                     );
                 }
-                let grid = objc2_metal::MTLSize::new(((n + 255) / 256) as u64, 1, 1);
-                let threads = objc2_metal::MTLSize::new(256, 1, 1);
+                let grid = mtl_size(((n + 255) / 256) as u64, 1, 1);
+                let threads = mtl_size(256, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
                 encoder.endEncoding();
                 cmd_buffer.commit();
                 cmd_buffer.waitUntilCompleted();
 
-                let ptr = out_buf.contents() as *const f32;
+                let ptr = out_buf.contents().as_ptr() as *const f32;
                 let mut values = vec![0.0f32; n];
                 unsafe {
                     std::ptr::copy_nonoverlapping(ptr, values.as_mut_ptr(), n);
@@ -122,12 +118,12 @@ impl CoreTensorOps for MetalDevice {
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref inner) = self.inner {
-                use objc2_metal::MTResourceOptions;
+                use objc2_metal::MTLResourceOptions;
 
                 let buffer = inner
                     .device
                     .newBufferWithLength_options(
-                        bytes as u64,
+                        bytes,
                         MTLResourceOptions::StorageModeShared,
                     )
                     .ok_or_else(|| {
@@ -137,10 +133,10 @@ impl CoreTensorOps for MetalDevice {
                     })?;
 
                 let contents = buffer.contents();
-                if !contents.is_null() {
-                    unsafe {
-                        std::ptr::write_bytes(contents, 0, bytes);
-                    }
+                // SAFETY: `MTLBuffer::contents` returns a valid writable
+                // pointer for the buffer's full length (`bytes`).
+                unsafe {
+                    std::ptr::write_bytes(contents.as_ptr() as *mut u8, 0, bytes);
                 }
 
                 Ok(Box::new(MetalStorage {
@@ -303,9 +299,11 @@ impl CoreTensorOps for MetalDevice {
                 })?;
 
                 encoder.setComputePipelineState(&inner.pipelines.rms_norm);
-                encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(w_buf), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(w_buf), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                }
 
                 let row_len_val = row_len;
                 let eps_val = eps;
@@ -313,24 +311,24 @@ impl CoreTensorOps for MetalDevice {
 
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &row_len_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&row_len_val),
                         4,
                         3,
                     );
                     encoder.setBytes_length_atIndex(
-                        &eps_val as *const f32 as *const std::ffi::c_void,
+                        mtl_bytes(&eps_val),
                         4,
                         4,
                     );
                     encoder.setBytes_length_atIndex(
-                        &total_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&total_val),
                         4,
                         5,
                     );
                 }
 
-                let threads_per_group = MTLSize::new(256, 1, 1);
-                let groups = MTLSize::new(((total + 255) / 256) as u64, 1, 1);
+                let threads_per_group = mtl_size(256, 1, 1);
+                let groups = mtl_size(((total + 255) / 256) as u64, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
                 encoder.endEncoding();
 
@@ -387,27 +385,29 @@ impl CoreTensorOps for MetalDevice {
                 })?;
 
                 encoder.setComputePipelineState(&inner.pipelines.softmax);
-                encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 1);
+                }
 
                 let last_dim_val = last_dim;
                 let total_val = total as i32;
 
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &last_dim_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&last_dim_val),
                         4,
                         2,
                     );
                     encoder.setBytes_length_atIndex(
-                        &total_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&total_val),
                         4,
                         3,
                     );
                 }
 
-                let threads_per_group = MTLSize::new(256, 1, 1);
-                let groups = MTLSize::new(((total + 255) / 256) as u64, 1, 1);
+                let threads_per_group = mtl_size(256, 1, 1);
+                let groups = mtl_size(((total + 255) / 256) as u64, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
                 encoder.endEncoding();
 
@@ -497,25 +497,27 @@ impl CoreTensorOps for MetalDevice {
                 })?;
 
                 encoder.setComputePipelineState(&inner.pipelines.embedding);
-                encoder.setBuffer_offset_atIndex(Some(w_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(&indices_buffer), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(w_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(&indices_buffer), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                }
 
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &embedding_dim as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&embedding_dim),
                         4,
                         3,
                     );
                     encoder.setBytes_length_atIndex(
-                        &num_indices as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_indices),
                         4,
                         4,
                     );
                 }
 
-                let threads_per_group = MTLSize::new(256, 1, 1);
-                let groups = MTLSize::new(((total + 255) / 256) as u64, 1, 1);
+                let threads_per_group = mtl_size(256, 1, 1);
+                let groups = mtl_size(((total + 255) / 256) as u64, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
                 encoder.endEncoding();
 

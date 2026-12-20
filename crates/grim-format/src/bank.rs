@@ -117,7 +117,7 @@ impl HostBank {
             libc::mincore(
                 self.ptr as *mut c_void,
                 self.len,
-                vec.as_mut_ptr() as *mut libc::c_uchar,
+                vec.as_mut_ptr() as *mut libc::c_char,
             )
         };
         if ret == 0 {
