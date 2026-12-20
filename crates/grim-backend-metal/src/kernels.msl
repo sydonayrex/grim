@@ -2678,6 +2678,10 @@ kernel void grim_qkv_attention_paged_dequant(
                 uchar cb = g[1 + ig / 2];
                 int nib = (ig & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
                 k_dec = metal_mxfp4_to_float(nib, g[0]);
+            } else if (quant_format == 6) {
+                int e = k_entry + d;
+                device const uchar* g = (device const uchar*)k_pages_int8 + (e / 32) * 33;
+                k_dec = metal_fp8_e4m3_to_float(g[1 + (e % 32)]);
             } else {
                 char c = k_pages_int8[k_entry + d];
                 uchar cu = uchar(c);
@@ -2744,6 +2748,10 @@ kernel void grim_qkv_attention_paged_dequant(
                 uchar cb = g[1 + ig / 2];
                 int nib = (ig & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
                 v_dec = metal_mxfp4_to_float(nib, g[0]);
+            } else if (quant_format == 6) {
+                int e = v_entry + d;
+                device const uchar* g = (device const uchar*)v_pages_int8 + (e / 32) * 33;
+                v_dec = metal_fp8_e4m3_to_float(g[1 + (e % 32)]);
             } else {
                 char c = v_pages_int8[v_entry + d];
                 uchar cu = uchar(c);
