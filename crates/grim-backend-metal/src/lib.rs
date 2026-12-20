@@ -3312,6 +3312,14 @@ where
 fn dtype_byte_size(dtype: &DType) -> Result<usize> {
     #[cfg(target_vendor = "apple")]
     {
+        // Packed storages carry a byte-count shape (see quantize_on_device),
+        // so one element is one byte regardless of the arithmetic type.
+        if matches!(
+            dtype.storage,
+            DTypeStorage::KQuant(_) | DTypeStorage::FloatPack(_)
+        ) {
+            return Ok(1);
+        }
         match dtype.arith {
             ArithType::F32 | ArithType::U32 => Ok(4),
             ArithType::F16 | ArithType::BF16 => Ok(2),
