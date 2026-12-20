@@ -5185,3 +5185,80 @@ kernel void grim_fused_dequant_gemm_nvfp4(
     }
     out[row * n + col] = acc;
 }
+
+// KDA batched decode step for one token: one threadgroup per value head.
+// Threads j < head_dim each own row j of the [head_dim, head_dim] state.
+kernel void grim_kda_gated_delta_rule_batched(
+    device const float* conv_out [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device const float* dt_bias [[buffer(3)]],
+    device const float* ssm_a [[buffer(4)]],
+    device const float* norm_weight [[buffer(5)]],
+    device const float* z [[buffer(6)]],
+    device float* state [[buffer(7)]],
+    device float* out [[buffer(8)]],
+    constant int& num_value_heads [[buffer(9)]],
+    constant int& num_key_heads [[buffer(10)]],
+    constant int& head_dim [[buffer(11)]],
+    constant float& eps [[buffer(12)]],
+    constant int& has_z [[buffer(13)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    if (int(h) >= num_value_heads) return;
+    int hd = head_dim;
+    int key_dim = num_key_heads * hd;
+    int kh = int(h) % max(num_key_heads, 1);
+    device const float* q_raw = conv_out + kh * hd;
+    device const float* k_raw = conv_out + key_dim + kh * hd;
+    device const float* v_raw = conv_out + 2 * key_dim + int(h) * hd;
+
+    float gate = log(1.0f + exp(alpha[h] + dt_bias[h])) * ssm_a[h];
+    float decay = exp(gate);
+    float beta_val = 1.0f / (1.0f + exp(-beta[h]));
+
+    // L2 norms (computed serially; head_dim is small).
+    float ss_q = 0.0f;
+    float ss_k = 0.0f;
+    for (int i = 0; i < hd; ++i) {
+        ss_q += q_raw[i] * q_raw[i];
+        ss_k += k_raw[i] * k_raw[i];
+    }
+    float inv_q = rsqrt(max(ss_q, eps));
+    float inv_k = rsqrt(max(ss_k, eps));
+
+    threadgroup float s_acc[256];
+    int j = int(tid);
+    if (j < hd) {
+        device float* s_row = state + (int(h) * hd + j) * hd;
+        float pred = 0.0f;
+        for (int i = 0; i < hd; ++i) {
+            pred += k_raw[i] * inv_k * (decay * s_row[i]);
+        }
+        float vv = v_raw[j];
+        float silu_v = vv / (1.0f + exp(-vv));
+        float delta = beta_val * (silu_v - pred);
+        float a = 0.0f;
+        for (int i = 0; i < hd; ++i) {
+            float ns = decay * s_row[i] + k_raw[i] * inv_k * delta;
+            s_row[i] = ns;
+            a += q_raw[i] * inv_q * ns;
+        }
+        s_acc[j] = a * rsqrt(float(hd));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Head RMS norm + norm_weight + optional silu(z) gate.
+    float ss = 0.0f;
+    for (int i = 0; i < hd; ++i) ss += s_acc[i] * s_acc[i];
+    float inv_rms = 1.0f / sqrt(ss / float(hd) + eps);
+    if (j < hd) {
+        float g = 1.0f;
+        if (has_z != 0) {
+            float zv = z[int(h) * hd + j];
+            g = zv / (1.0f + exp(-zv));
+        }
+        out[int(h) * hd + j] = s_acc[j] * inv_rms * norm_weight[j] * g;
+    }
+}

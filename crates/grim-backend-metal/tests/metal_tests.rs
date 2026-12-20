@@ -2062,3 +2062,81 @@ fn test_metal_fused_dequant_gemm_nvfp4() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_kda_gated_delta_rule_batched() {
+    use grim_tensor::RecurrentOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (nv, nk, hd) = (2usize, 2usize, 2usize);
+    let key_dim = nk * hd;
+    let conv: Vec<f32> = (0..2 * key_dim + nv * hd)
+        .map(|i| (i as f32) * 0.15 - 0.9)
+        .collect();
+    let alpha = [0.2f32, -0.1];
+    let beta = [0.7f32, -0.4];
+    let dt_bias = [0.1f32, 0.3];
+    let ssm_a = [-0.5f32, -0.8];
+    let norm_w = [1.0f32, 0.5];
+    let s0: Vec<f32> = (0..nv * hd * hd).map(|i| (i as f32) * 0.1 - 0.3).collect();
+    let eps = 1e-5f32;
+    let one = |v: &[f32]| dev.from_cpu(v, &Shape::new(vec![v.len()]), DType::F32).unwrap();
+
+    let co = one(&conv);
+    let al = one(&alpha);
+    let be = one(&beta);
+    let dt = one(&dt_bias);
+    let sa = one(&ssm_a);
+    let nw = one(&norm_w);
+    let st = one(&s0);
+
+    let (out, h) = dev
+        .kda_gated_delta_rule_batched(co.as_ref(), al.as_ref(), be.as_ref(), dt.as_ref(), sa.as_ref(), nw.as_ref(), None, st.as_ref(), nv, nk, hd, eps, &Shape::new(vec![nv, hd]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    // Host reference following the recorded spec.
+    let mut want_state = s0.clone();
+    let mut want = vec![0.0f32; nv * hd];
+    for h_i in 0..nv {
+        let kh = h_i % nk;
+        let q_raw = &conv[kh * hd..kh * hd + hd];
+        let k_raw = &conv[key_dim + kh * hd..key_dim + kh * hd + hd];
+        let v_raw = &conv[2 * key_dim + h_i * hd..2 * key_dim + h_i * hd + hd];
+        let gate = ((alpha[h_i] + dt_bias[h_i]).exp() + 1.0).ln() * ssm_a[h_i];
+        let decay = gate.exp();
+        let beta_val = 1.0 / (1.0 + (-beta[h_i]).exp());
+        let ss_q: f32 = q_raw.iter().map(|v| v * v).sum();
+        let ss_k: f32 = k_raw.iter().map(|v| v * v).sum();
+        let inv_q = 1.0 / ss_q.max(eps).sqrt();
+        let inv_k = 1.0 / ss_k.max(eps).sqrt();
+        let mut acc = vec![0.0f32; hd];
+        for j in 0..hd {
+            let so = (h_i * hd + j) * hd;
+            let pred: f32 = (0..hd).map(|i| k_raw[i] * inv_k * (decay * want_state[so + i])).sum();
+            let vv = v_raw[j];
+            let silu_v = vv / (1.0 + (-vv).exp());
+            let delta = beta_val * (silu_v - pred);
+            let mut a = 0.0f32;
+            for i in 0..hd {
+                let ns = decay * want_state[so + i] + k_raw[i] * inv_k * delta;
+                want_state[so + i] = ns;
+                a += q_raw[i] * inv_q * ns;
+            }
+            acc[j] = a / (hd as f32).sqrt();
+        }
+        let ss: f32 = acc.iter().map(|v| v * v).sum();
+        let inv_rms = 1.0 / (ss / hd as f32 + eps).sqrt();
+        for j in 0..hd {
+            want[h_i * hd + j] = acc[j] * inv_rms * norm_w[j];
+        }
+    }
+
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+    let got_state = st.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got_state.iter().zip(want_state.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "state[{i}]: got {g} want {w}");
+    }
+}
