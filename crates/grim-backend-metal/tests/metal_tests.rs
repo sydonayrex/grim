@@ -1796,3 +1796,51 @@ fn test_metal_moe_backward_dx() {
         assert!((g - w).abs() < 1e-4, "dx[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_moe_backward_dw() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (hidden, inter, experts, batch) = (1u32, 1u32, 1u32, 1u32);
+    let x_data = [2.0f32];
+    let gate = [1.5f32];
+    let up = [0.5f32];
+    let down = [2.0f32];
+    let tok = [0.0f32];
+    let exp = [0.0f32];
+    let wts = [1.0f32];
+    let dout = [1.0f32];
+    let rsf = 1.0f32;
+    let one = |v: &[f32]| dev.from_cpu(v, &Shape::new(vec![v.len()]), DType::F32).unwrap();
+
+    let x = one(&x_data);
+    let gw = one(&gate);
+    let uw = one(&up);
+    let dw = one(&down);
+    let t = one(&tok);
+    let e = one(&exp);
+    let w = one(&wts);
+    let do_ = one(&dout);
+
+    let (d_gate, d_up, d_down, h) = dev
+        .moe_backward_dw(x.as_ref(), gw.as_ref(), uw.as_ref(), dw.as_ref(), t.as_ref(), e.as_ref(), w.as_ref(), do_.as_ref(), hidden, inter, experts, batch, rsf)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let g = gate[0] * x_data[0];
+    let u = up[0] * x_data[0];
+    let sig = 1.0 / (1.0 + (-g).exp());
+    let silu = g * sig;
+    let dsilu = sig * (1.0 + g * (1.0 - sig));
+    let w = rsf * wts[0] * dout[0];
+    let want_down = w * silu * u;
+    let da = w * down[0];
+    let want_gate = da * dsilu * u * x_data[0];
+    let want_up = da * silu * x_data[0];
+
+    let got_down = d_down.to_cpu_vec_f32().unwrap()[0];
+    let got_gate = d_gate.to_cpu_vec_f32().unwrap()[0];
+    let got_up = d_up.to_cpu_vec_f32().unwrap()[0];
+    assert!((got_down - want_down).abs() < 1e-5, "d_down {got_down} vs {want_down}");
+    assert!((got_gate - want_gate).abs() < 1e-5, "d_gate {got_gate} vs {want_gate}");
+    assert!((got_up - want_up).abs() < 1e-5, "d_up {got_up} vs {want_up}");
+}

@@ -264,6 +264,7 @@ struct MetalPipelines {
     moe_fused_dispatch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     moe_fused_grouped: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     moe_backward_dx: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    moe_backward_dw: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     add_rms_norm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     quant_q8_0: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     quant_fp8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -512,6 +513,7 @@ impl MetalContext {
                 moe_fused_dispatch: get_pipeline("grim_moe_fused_dispatch")?,
                 moe_fused_grouped: get_pipeline("grim_moe_fused_grouped")?,
                 moe_backward_dx: get_pipeline("grim_moe_backward_dx")?,
+                moe_backward_dw: get_pipeline("grim_moe_backward_dw")?,
                 add_rms_norm: get_pipeline("grim_add_rms_norm")?,
                 quant_q8_0: get_pipeline("grim_quant_q8_0")?,
                 quant_fp8: get_pipeline("grim_quant_fp8")?,
@@ -3323,6 +3325,113 @@ bytes.len(),
         }
         Err(Error::Unimplemented(
             "moe_backward_dx not implemented for this backend".into(),
+        ))
+    }
+
+    /// MoE backward w.r.t. the expert weights: returns (d_gate, d_up, d_down).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_backward_dw(
+        &self,
+        x: &dyn BackendStorage,
+        gate_w: &dyn BackendStorage,
+        up_w: &dyn BackendStorage,
+        down_w: &dyn BackendStorage,
+        router_tokens: &dyn BackendStorage,
+        router_experts: &dyn BackendStorage,
+        router_weights: &dyn BackendStorage,
+        dout: &dyn BackendStorage,
+        hidden: u32,
+        inter: u32,
+        num_experts: u32,
+        batch: u32,
+        rsf: f32,
+    ) -> Result<(
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn ComputeHandle>,
+    )> {
+        let num_pairs = router_tokens.shape().elem_count();
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let args = [
+                    x, gate_w, up_w, down_w, router_tokens, router_experts, router_weights, dout,
+                ];
+                let mut bufs = Vec::with_capacity(args.len());
+                for s in args {
+                    bufs.push(
+                        s.as_any()
+                            .downcast_ref::<MetalStorage>()
+                            .and_then(|m| m.buffer.as_ref())
+                            .ok_or_else(|| {
+                                Error::Backend(
+                                    "moe_backward_dw: argument has no GPU buffer".into(),
+                                )
+                            })?,
+                    );
+                }
+                let ge = (num_experts * inter * hidden) as usize;
+                let de = (num_experts * hidden * inter) as usize;
+                let d_gate = self.zeros(&Shape::new(vec![ge]), DType::F32)?;
+                let d_up = self.zeros(&Shape::new(vec![ge]), DType::F32)?;
+                let d_down = self.zeros(&Shape::new(vec![de]), DType::F32)?;
+                let cmd = self.get_or_create_command_buffer()?;
+                let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                    Error::from(MetalError::Ffi("moe_backward_dw: encoder failed".into()))
+                })?;
+                enc.setComputePipelineState(&inner.pipelines.moe_backward_dw);
+                for (i, b) in bufs.iter().enumerate() {
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(*b), 0, i);
+                    }
+                }
+                let vals = [hidden as i32, inter as i32, num_experts as i32, batch as i32];
+                for (i, v) in vals.iter().enumerate() {
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(v), 4, 9 + i);
+                    }
+                }
+                let rsf_val = rsf;
+                let np = num_pairs as i32;
+                unsafe {
+                    enc.setBytes_length_atIndex(mtl_bytes(&rsf_val), 4, 13);
+                    enc.setBytes_length_atIndex(mtl_bytes(&np), 4, 14);
+                }
+                for (kind, elems, storage) in [
+                    (0i32, ge, &d_gate),
+                    (1i32, ge, &d_up),
+                    (2i32, de, &d_down),
+                ] {
+                    let ob = storage
+                        .as_any()
+                        .downcast_ref::<MetalStorage>()
+                        .unwrap()
+                        .buffer
+                        .as_ref()
+                        .unwrap();
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 8);
+                        enc.setBytes_length_atIndex(mtl_bytes(&kind), 4, 15);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(elems as u64, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                }
+                enc.endEncoding();
+                return Ok((
+                    d_gate,
+                    d_up,
+                    d_down,
+                    Box::new(MetalHandle {
+                        command_buffer: cmd,
+                    }),
+                ));
+            }
+        }
+        Err(Error::Unimplemented(
+            "moe_backward_dw not implemented for this backend".into(),
         ))
     }
 

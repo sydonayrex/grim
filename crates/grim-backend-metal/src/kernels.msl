@@ -5000,3 +5000,71 @@ kernel void grim_moe_backward_dx(
     }
     dx[tok * hidden + j] = acc;
 }
+
+// MoE backward w.r.t. expert weights. `kind`: 0 = gate, 1 = up, 2 = down.
+// id indexes the flattened weights of that kind ([experts, inter, hidden] for
+// gate/up, [experts, hidden, inter] for down).
+kernel void grim_moe_backward_dw(
+    device const float* x [[buffer(0)]],
+    device const float* gate_w [[buffer(1)]],
+    device const float* up_w [[buffer(2)]],
+    device const float* down_w [[buffer(3)]],
+    device const float* router_tokens [[buffer(4)]],
+    device const float* router_experts [[buffer(5)]],
+    device const float* router_weights [[buffer(6)]],
+    device const float* dout [[buffer(7)]],
+    device float* dw [[buffer(8)]],
+    constant int& hidden [[buffer(9)]],
+    constant int& inter [[buffer(10)]],
+    constant int& num_experts [[buffer(11)]],
+    constant int& batch [[buffer(12)]],
+    constant float& rsf [[buffer(13)]],
+    constant int& num_pairs [[buffer(14)]],
+    constant int& kind [[buffer(15)]],
+    uint id [[thread_position_in_grid]]
+) {
+    (void)num_experts;
+    int e, i, j, h;
+    if (kind == 2) {
+        if (id >= uint(num_experts * hidden * inter)) return;
+        e = int(id) / (hidden * inter);
+        h = (int(id) % (hidden * inter)) / inter;
+        i = int(id) % inter;
+    } else {
+        if (id >= uint(num_experts * inter * hidden)) return;
+        e = int(id) / (inter * hidden);
+        i = (int(id) % (inter * hidden)) / hidden;
+        j = int(id) % hidden;
+    }
+
+    float acc = 0.0f;
+    for (int p = 0; p < num_pairs; ++p) {
+        if (int(router_experts[p]) != e) continue;
+        int tok = int(router_tokens[p]);
+        float w = rsf * router_weights[p];
+        int gb = e * inter * hidden;
+        // Recompute the forward pre-activations for this (pair, i).
+        float g = 0.0f;
+        float u = 0.0f;
+        for (int t = 0; t < hidden; ++t) {
+            float xv = x[tok * hidden + t];
+            g += gate_w[gb + i * hidden + t] * xv;
+            u += up_w[gb + i * hidden + t] * xv;
+        }
+        float sig = 1.0f / (1.0f + exp(-g));
+        float silu = g * sig;
+        if (kind == 2) {
+            acc += w * dout[tok * hidden + h] * silu * u;
+        } else {
+            int db = e * hidden * inter;
+            float da = 0.0f;
+            for (int hh = 0; hh < hidden; ++hh) {
+                da += w * dout[tok * hidden + hh] * down_w[db + hh * inter + i];
+            }
+            float dsilu = sig * (1.0f + g * (1.0f - sig));
+            float contrib = (kind == 0) ? (da * dsilu * u) : (da * silu);
+            acc += contrib * x[tok * hidden + j];
+        }
+    }
+    dw[id] = acc;
+}
