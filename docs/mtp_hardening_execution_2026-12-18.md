@@ -683,3 +683,116 @@ calls (~6,560/token) and 296 MB (~37 MB/token); step p50 35.07 ms. The BYTES are
 (~1.3 ms/token at 28.7 GB/s) but the CALL COUNT is huge - launch/enqueue overhead, not DMA. This is the
 hot-path evidence for expert-aware placement: co-locating a token's top-k experts on the computing card
 removes most of those calls.
+
+## Campaign follow-up - 2026-12-20 (Lane K)
+
+Sources: this record's earlier sections; `docs/mtp_release_gate_2026-12-09.md`;
+`docs/mtp_step_ledger_2026-12-09.md`; `docs/mtp_p2_divergence.md`;
+`docs/mtp_release_gate_2026-12-10.md`; commit `05707f714` (J1/J4); artifacts
+under `/tmp/laneJ-*`. Numbers are copied from those sources. NOT MEASURED
+means not run, never PASS. Full campaign record:
+`docs/benchmarks/campaign-moe-mtp-2026-12-20.md`.
+
+### Verify cost and where it goes (recorded 2026-12-09, Qwen3.5-27B-MTP)
+
+- Verify **175.8 ms** vs a plain M=1 step **89.1 ms** = **1.97x**
+  (`docs/mtp_release_gate_2026-12-09.md:78`,
+  `docs/mtp_step_ledger_2026-12-09.md:92`).
+- Steady seq_len=2 window forward 87-88 ms: GDN 11 ms (13%), **attention
+  76 ms (86%)**, p2p 0.9 ms (`docs/mtp_step_ledger_2026-12-09.md:372`). The
+  M-row recurrence is not the wall; the attention path's per-layer cost is.
+
+### M3/M2 cost gate: fails at every kv >= 4096 (measured 2026-12-20)
+
+`crates/grim-models/transformer/tests/mtp_verify_row_cost.rs` (J1, commit
+`05707f714`), 24/4/256 GQA geometry, shared KV tile, median of 40 launches
+(`/tmp/laneJ-j1c.log`):
+
+| kv | M1 ms | M2 ms | M3 ms | M4 ms | M3/M2 | gate <= 1.35 |
+|---|---|---|---|---|---|---|
+| 512 | 0.2274 | 0.2100 | 0.2069 | 0.2092 | 0.985 | PASS |
+| 4096 | 0.3807 | 0.5767 | 0.9316 | 1.1272 | 1.615 | FAIL |
+| 8192 | 0.6722 | 1.2642 | 1.7378 | 2.3359 | 1.375 | FAIL |
+| 16384 | 1.3449 | 2.6675 | 4.4537 | 5.7466 | 1.670 | FAIL |
+| 32768 | 2.5829 | 5.1478 | 8.1132 | 10.6977 | 1.576 | FAIL |
+
+The per-row KV length arm (`GRIM_MTP_MROW_ATTN_KVLEN`) is cost-neutral (within
+2% at every point), and M4/M1 is ~3-4.3x: attention cost is ~linear in verify
+rows with no cross-row K/V reuse.
+
+### Depth: 1 wins; exploration is cost-capped (measured 2026-12-20)
+
+96-token decode at ctx 512, one run per arm (`/tmp/laneJ-96-*.json`):
+
+| arm | tok/s | step p50 ms | accepted/step |
+|---|---|---|---|
+| MTP off | 16.408 | 49.600 | - |
+| depth 1 | **23.073** | 59.549 | 0.90 |
+| depth 2 | 20.650 | 78.893 | 1.487 |
+| depth 3 | 19.466 | 95.828 | 1.743 |
+| depth 4 | 16.800 | 125.201 | 1.939 |
+
+Depth 1 is the best measured depth at ctx 512, and with M3/M2 > 1.35 at every
+kv >= 4096 nothing supports depth >= 2 beyond 512. Committed in `05707f714`
+(J4): `AdaptiveDepthConfig::explore_max_marginal_cost` (default **1.35**) stops
+the periodic exploration probe from paying for a deeper window whose marginal
+step cost exceeds the campaign bound.
+
+### Inkling multi-row: still refused (measured 2026-12-20)
+
+- m=2 last row: `rel=1.932e-1 max_abs=6.4353 argmax_bad=0` (gate 5e-2),
+  `/tmp/laneJ-j5-seq2.log`.
+- m=4: **NOT MEASURED** - no m=4 gate line exists in the artifacts; the
+  neighbouring multi-row runs failed at capture with `capture scratch carve
+  mismatch` (m567, same-width w8). The campaign brief's m=4 value (1.05e-1) is
+  not present in any artifact in this worktree.
+- The production guard `inkling2_multi_row_verify_refused()` remains on
+  (`decode_graph.rs:19824`).
+
+### MTP default stays OFF - the flip gate is not met
+
+- **96-token stream differs**: off `e3aa4e40...`; on (depth 1-4, M=1 verify,
+  per-row KV length) `767c3bbc...`; no-rowwise `6d8787e0...`
+  (`/tmp/laneJ-96-*.json`). Caveat: the MTP arm runs the MTP KV default (K8V4)
+  while plain decode defaults to Q8_1, so the hash alone is not a parity
+  verdict.
+- **Soak HARD**: one 24-token run at depth 1, `runs=1 divergences=1
+  near_tie=0 hard=1`, token index 33 / pos 47, reference margin 0.100,
+  accepted_last=2 (`/tmp/laneJ-soak-d1.jsonl`). One run is a small sample; the
+  2026-12-10 gate recorded 0 HARD over 500 Q8_1 runs in its configuration.
+- **ctx 4096 OOM**: MTP off runs (4000-token prompt, 64 tokens) at 13.922
+  tok/s; MTP on depth 1 and 2 fail with `allocation of 81920000 bytes on
+  rocm:1 denied: hipMalloc failed: 2` (`/tmp/laneJ-4k-on{1,2}.log`).
+
+`docs/mtp_release_gate_2026-12-10.md:23`: "`GRIM_MTP` default stays `off`; the
+flip is the owner's one-line change".
+
+### p2 locus: width-independent, so the accept/emit path
+
+Measured facts (`docs/mtp_p2_divergence.md`):
+
+- The stream still diverges with each window row served as a literal M=1 block
+  pass (`GRIM_MTP_ROWWISE_BLOCK=1`: 3/5 runs), while the same-state model probe
+  is bit-exact.
+- The M=1 verify arm diverges at the SAME first position as the M=2 window
+  (`runs=2 divergences=1 hard=1`).
+- The kernel gates are bitwise (`mtp_window_kernel_parity` 20/20; the K8V4
+  M-row gates; the corrected Q8_1 split-K path - see
+  `docs/benchmarks/campaign-moe-mtp-2026-12-20.md` section 2.5).
+
+The divergence is therefore **width-independent**: not the M-row kernels, but
+the accept/emit path - host-side acceptance plus the manual graph-cursor and
+session bookkeeping in `crates/grim-speculative/src/speculative_wrapper.rs:2981-3076`
+(publish hidden row, restore recurrent state, rewind `current_pos`/layer
+totals/position segments, advance the session mirror).
+
+- Row-wise exactness fallback cost at depth 1, ctx 512, 96 tokens: 23.073
+  tok/s / 59.549 ms p50 vs 29.699 / 49.850 with the rowwise arms off =
+  **-22.3% tok/s / +19.5% p50**. At 24 tokens: 8.428 vs 11.548 tok/s = -27.0%.
+  The brief's **28.7%** is not reproducible from the recorded artifacts.
+- Target design reference: `radiance/spec.md` section 10 (competitor checkout
+  `/drive/bigfast/grim/old/repo/radiance/`) - acceptance is core sampler logic
+  on the card, the host commit runs beside it, and rollback is declared per
+  kind (paged KV as a slot-table edit, linear state as a read offset, recurrent
+  state per candidate token or one anchor with the accepted prefix replayed
+  "as the op's `state_form` parameter declares").

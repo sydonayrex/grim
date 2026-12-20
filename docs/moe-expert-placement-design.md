@@ -5,6 +5,11 @@ Lane E owns this document only; it changes no code. Everything below is either a
 mechanism verified in a checkout (cited `file:line`) or explicitly marked
 **(plan)** / **(hypothesis)**.
 
+Update 2026-12-20 (Lane K): the campaign's measured results are in section 8.
+They supersede the quota-cap caveat in section 1 and close O1/I1a: the one-card
+arm is now fully card-resident at 42.069 tok/s, and the 2-card arms do not beat
+it for Inkling-2-Mini.
+
 ## Provenance
 
 - grim worktree: `/tmp/lane-E`, branch `lane/E-docs`, based on `integ/moe-placement`.
@@ -34,9 +39,11 @@ both wrong and fast. The guarded run of the same config measures 1.651 tok/s
 (step p50 604.06 ms), not 42.78, and the "+45.8%" delta must not be cited
 (`baseline-moe-placement-2026-12-19.md:44-68`,
 `docs/benchmarks/ab-moe-placement-2026-12-19.md:38-57`). The 1-card run loads
-(13,484 MiB free on GPU 0 before the expert upload, no OOM) but the per-layer
-quota cap still spills ~2.9 GB to pinned host RAM, so "the model fits one card"
-survives only as a hypothesis until that cap is fixed (Lane G). The 2-card
+(13,484 MiB free on GPU 0 before the expert upload, no OOM) but at the time of
+that record the per-layer quota cap still spilled ~2.9 GB to pinned host RAM.
+**Fixed 2026-12-20** (`924f53d3a`): the weighted split is capped at each layer's
+expert count, so 1-card decode is `11593580544 B gpu0 + 0 B host` and measures
+**42.069 tok/s (23.7 ms p50)** instead of 1.642. The 2-card
 config is the default auto-split: GPU 1 enrolled, 30% of expert slots on GPU 0
 (`baseline-moe-placement-2026-12-19.md:34-35`, matching
 `crates/grim-models/transformer/src/inkling2_loop.rs:2695-2705`).
@@ -303,11 +310,12 @@ must fit 16 GB per card and cannot assume a single big card.
 
 ### Open items
 
-- O1. The 2-card auto-split may be a pessimization when the model fits one card;
-  there is no fit-aware default
-  (`baseline-moe-placement-2026-12-19.md:62-68`). "Fits one card" is unproven
-  until the per-layer quota cap is fixed (Lane G): the 1-card arm spills to
-  host RAM today.
+- O1. RESOLVED 2026-12-20: the 2-card auto-split IS a pessimization for
+  Inkling-2-Mini. After the quota-cap fix (`924f53d3a`) 1-card measures 42.069
+  tok/s (23.7 ms p50) against 2-card 31.648 (31.45 ms); even the 2-card tier
+  plan (35.040) stays 16.7% below 1-card
+  (`docs/benchmarks/ab-heat-2026-12-20.md`). A fit-aware default is still not
+  implemented in the code.
 - O2. Heat is not recorded on the grouped path into the tier ledger
   (`baseline-moe-placement-2026-12-19.md:79-89`); C3's histogram exists but is
   not wired to the plan.
@@ -330,6 +338,9 @@ must fit 16 GB per card and cannot assume a single big card.
   is fixed (Lane G). Restated gate: after that fix, re-run the guarded 1-card
   arm; if 2-card does not beat it, 2-card stays off for this model. Until then,
   2-card must not regress against its own 29.33 tok/s baseline.
+  **Measured 2026-12-20:** 1-card 42.069 vs 2-card 31.648 tok/s (2-card tier
+  plan 35.040) - 2-card does not beat it, so under this gate 2-card stays off
+  for Inkling-2-Mini. The fit-aware default itself is still **(plan)**.
 - **I1b - profile-as-policy plan (plan).** Feed C3's histogram into the
   `HeatProfile` v1 artifacts (A2/A3), apply B4's margins and `GRIM_MOE_PIN_TOP`,
   and report served share against the slot plan. Gate: served share on the
@@ -347,6 +358,74 @@ must fit 16 GB per card and cannot assume a single big card.
 
 Dependencies: I1a and I1b are cheap and independent; I2 is the only structural
 change and consumes I1b's placement table; I3 is conditional on I2's result.
+
+## 8. Campaign results (2026-12-20)
+
+Sources: `docs/benchmarks/ab-heat-2026-12-20.md` (Lane H; 6 alternating pairs
+per arm, Inkling-2-Mini, prompt `The capital of France is`, 64 greedy tokens,
+`GRIM_MTP=off`, noise floor `max(1%, 3x MAD)` = 1%) and commit `924f53d3a`
+(quota cap). Full campaign record:
+`docs/benchmarks/campaign-moe-mtp-2026-12-20.md`. Measured means run this
+campaign; nothing here is a plan.
+
+### 8.1 Heat is strongly skewed
+
+| arm | top-20% share of picks | Gini | histogram picks | verdict |
+|---|---|---|---|---|
+| 1-card | 0.933 | 0.859 | 125,568 | SKEWED |
+| 2-card | 0.895 | 0.836 | 125,568 | SKEWED |
+
+The bench-written `HeatProfile` v1 is NO-DATA (`picks=0`: no route trace feeds
+`expert_usage_counts()`); the route histogram (24 layers x 128 experts, top_k
+8, 15,696 tokens) converted to a v1 profile is the real signal. Roughly half
+the experts per layer are never selected. Whole top-8 coverage is only 0.0362
+(1-card) / 0.0251 (2-card) at n=8, so a hot set exists but does not cover whole
+routing decisions.
+
+### 8.2 I2a tier plan: GO on 2-card, FLAT on 1-card
+
+`GRIM_MOE_TIER_PLAN=1` + `GRIM_MOE_HEAT_PROFILE=<hist v1>`.
+
+| placement | arm | n | tok/s median | p50 ms median | p50 delta | tok/s delta | verdict |
+|---|---|---|---|---|---|---|---|
+| 1-card | default | 6 | 42.061 | 23.679 | - | - | control |
+| 1-card | tier plan | 6 | 41.995 | 23.692 | +0.05% | -0.16% | FLAT |
+| 2-card | default | 6 | 31.631 | 31.473 | - | - | control |
+| 2-card | tier plan | 6 | **35.040** | **28.432** | **-9.66%** | **+10.77%** | **IMPROVED** |
+
+All six 2-card paired p50 ratios agree (0.9041, 0.9012, 0.9049, 0.9015, 0.9027,
+0.9069). The 2-card load log moves `predicted served` 38.6% -> 95.3%. The
+1-card plan is a no-op (`predicted served 100.0% (was 100.0%)`) because every
+expert already fits GPU 0. Output hashes are identical across 1-card arms; the
+2-card arms differ because placement changes accumulation order (not a parity
+gate - compare within a placement).
+
+### 8.3 I2b PIN_TOP: NO-GO
+
+| arm | control | n | tok/s median | p50 median | p50 delta | tok/s delta | verdict |
+|---|---|---|---|---|---|---|---|
+| pin32 | tier plan | 6 | 35.044 | 28.400 | -0.02% | -0.06% | FLAT |
+| pin64 | tier plan | 6 | NOT MEASURED | - | - | - | BLOCKED (capacity) |
+| pin128 | tier plan | 6 | NOT MEASURED | - | - | - | BLOCKED (capacity) |
+| pin64-g0 | tier plan-g0 | 6 | 35.979 | 27.680 | +0.39% | -0.36% | FLAT |
+| pin32-1c | tier plan-1c | 6 | 35.811 | 27.791 | +1.19% | -0.89% | REGRESSED |
+
+pin64/pin128 are refused for card capacity (5.80/11.59 GB needed vs 3.48 GB
+available) - BLOCKED, not FAILED. No pin value adds >= 1%; the best kept is the
+unpinned tier plan.
+
+### 8.4 I2c plan margins / `layer_atomic`: NOT MEASURED
+
+`ExpertTierPlanOptions::from_env` reads only `GRIM_MOE_PIN_TOP`; the margin
+fields have no environment override and no switch was invented.
+
+### 8.5 One-card baseline after the quota-cap fix
+
+`924f53d3a` records `8695185408 B gpu0 + 2898395136 B host spill ->
+11593580544 B gpu0 + 0 B host`, `1.642 -> 42.069 tok/s` for 1-card Inkling
+decode. Pinned baselines after the fix: **1-card 42.069 tok/s (23.7 ms) vs
+2-card 31.648 (31.45 ms)**; both controls reproduce them (42.061 / 31.631).
+Derived: the 2-card tier plan is still 16.7% below the fixed 1-card arm.
 
 ## Handoff
 
