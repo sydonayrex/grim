@@ -231,6 +231,91 @@ impl AttentionOps for MetalDevice {
     }
 
     #[allow(unused_variables)] // params only used on the cfg-gated Apple path
+    fn qkv_attention_paged_quant(
+        &self,
+        q: &dyn BackendStorage,
+        block_tables: &dyn BackendStorage,
+        k_pages: &dyn BackendStorage,
+        v_pages: &dyn BackendStorage,
+        num_kv_heads: usize,
+        max_blocks: usize,
+        page_size: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        out_shape: &Shape,
+        quant_format: grim_tensor::PagedKvQuantFormat,
+        k_scale: f32,
+        v_scale: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if quant_format != grim_tensor::PagedKvQuantFormat::Int8 {
+                return Err(Error::Unimplemented(
+                    format!("paged_quant format {quant_format:?} is not implemented on Metal").into(),
+                ));
+            }
+            if let Some(ref inner) = self.inner {
+                let dims = out_shape.dims();
+                if dims.len() != 3 || cache_offset != 0 {
+                    return Err(Error::from(MetalError::DataMismatch(
+                        "paged_quant int8 expects [batch, heads, dim] with cache_offset 0".into(),
+                    )));
+                }
+                let qb = q.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let tb = block_tables.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let kb = k_pages.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let vb = v_pages.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(qb), Some(tb), Some(kb), Some(vb)) = (qb, tb, kb, vb) {
+                    let (num_heads, head_dim) = (dims[1], dims[2]);
+                    let slots = max_blocks * page_size * num_kv_heads;
+                    let k_bytes: Vec<u8> = std::iter::repeat_n(k_scale, slots).flat_map(|s| s.to_le_bytes()).collect();
+                    let v_bytes: Vec<u8> = std::iter::repeat_n(v_scale, slots).flat_map(|s| s.to_le_bytes()).collect();
+                    let k_s = self.from_cpu_bytes(&k_bytes, &Shape::new(vec![slots]), DType::F32)?;
+                    let v_s = self.from_cpu_bytes(&v_bytes, &Shape::new(vec![slots]), DType::F32)?;
+                    let kb_s = k_s.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let vb_s = v_s.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("paged_quant: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.qkv_paged_dequant_attn);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(qb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(tb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(kb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(kb_s), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(vb), 0, 4);
+                        enc.setBuffer_offset_atIndex(Some(vb_s), 0, 5);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 6);
+                    }
+                    let vals = [
+                        num_heads as i32,
+                        num_kv_heads as i32,
+                        head_dim as i32,
+                        kv_seq_len as i32,
+                        page_size as i32,
+                    ];
+                    for (i, val) in vals.iter().enumerate() {
+                        unsafe { enc.setBytes_length_atIndex(mtl_bytes(val), 4, 7 + i); }
+                    }
+                    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+                    unsafe { enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 12); }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(num_heads as u64, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "qkv_attention_paged_quant not implemented for this backend".into(),
+        ))
+    }
+
     fn qkv_attention_paged(
         &self,
         q: &dyn BackendStorage,
