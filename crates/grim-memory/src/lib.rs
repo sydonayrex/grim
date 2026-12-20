@@ -1732,6 +1732,29 @@ impl PagedKvCache {
         }
     }
 
+    /// Extract mutable key and value slices for a given layer and physical block ID.
+    pub fn layer_block_slice_mut(
+        &mut self,
+        layer: usize,
+        block_id: usize,
+    ) -> Option<(&mut [f32], &mut [f32])> {
+        if layer >= self.k_pages.len() || layer >= self.v_pages.len() {
+            return None;
+        }
+        let stride = self.k_pages[layer].len() / (self.capacity * self.page_size);
+        let block_elems = self.page_size * stride;
+        let start = block_id * block_elems;
+        let end = start + block_elems;
+        if end <= self.k_pages[layer].len() && end <= self.v_pages[layer].len() {
+            Some((
+                &mut self.k_pages[layer][start..end],
+                &mut self.v_pages[layer][start..end],
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Access the underlying KvBlockPool mutex.
     pub fn pool(&self) -> &Arc<std::sync::Mutex<KvBlockPool>> {
         &self.pool
@@ -2359,6 +2382,13 @@ impl KvCache for PagedKvCache {
 
     fn layer_block_slice(&self, layer: usize, block_id: usize) -> Option<(&[f32], &[f32])> {
         PagedKvCache::layer_block_slice(self, layer, block_id)
+    }
+    fn layer_block_slice_mut(
+        &mut self,
+        layer: usize,
+        block_id: usize,
+    ) -> Option<(&mut [f32], &mut [f32])> {
+        PagedKvCache::layer_block_slice_mut(self, layer, block_id)
     }
 
     fn block_num_tokens(&self, block_id: usize) -> Option<usize> {

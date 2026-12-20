@@ -334,8 +334,52 @@ impl Engine {
                         if let Ok(Some(loaded)) =
                             store.load_with_env(model_fp, env_hash, tok_hash)
                         {
-                            ckpt_hit = true;
-                            ckpt_skip_tokens = loaded.meta.prefix_len;
+                            let mut restored_ok = false;
+                            if !loaded.kv_bytes.is_empty() {
+                                if let Some(session) = self.sessions.get_mut(&id) {
+                                    let table: Vec<usize> = session
+                                        .block_table()
+                                        .map(|t| t.iter().copied().map(|b| b as usize).collect())
+                                        .unwrap_or_default();
+                                    if !table.is_empty() {
+                                        if let Some(kv) = session.kv_mut() {
+                                            let num_layers = kv.num_layers();
+                                            let mut offset = 0usize;
+                                            let mut complete = true;
+                                            'layers: for layer in 0..num_layers {
+                                                for &b_id in &table {
+                                                    let Some((k_slice, v_slice)) =
+                                                        kv.layer_block_slice_mut(layer, b_id)
+                                                    else {
+                                                        complete = false;
+                                                        break 'layers;
+                                                    };
+                                                    let need = (k_slice.len() + v_slice.len()) * 4;
+                                                    if offset + need > loaded.kv_bytes.len() {
+                                                        complete = false;
+                                                        break 'layers;
+                                                    }
+                                                    for dst in k_slice.iter_mut().chain(v_slice.iter_mut()) {
+                                                        let bytes = [
+                                                            loaded.kv_bytes[offset],
+                                                            loaded.kv_bytes[offset + 1],
+                                                            loaded.kv_bytes[offset + 2],
+                                                            loaded.kv_bytes[offset + 3],
+                                                        ];
+                                                        *dst = f32::from_le_bytes(bytes);
+                                                        offset += 4;
+                                                    }
+                                                }
+                                            }
+                                            restored_ok = complete && offset == loaded.kv_bytes.len();
+                                        }
+                                    }
+                                }
+                            }
+                            if restored_ok {
+                                ckpt_hit = true;
+                                ckpt_skip_tokens = loaded.meta.prefix_len;
+                            }
                         }
                     }
                 }
