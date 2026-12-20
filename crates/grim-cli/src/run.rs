@@ -891,7 +891,7 @@ fn try_graph_decode_step(
                             eprintln!("[seed-summary] found {any_conv} conv_dev_seeds");
                             if conv_dev_seeds.iter().any(|s| s.is_some()) {
                                 $g.buffers
-                                    .seed_conv_rings_from_device(&dev, &conv_dev_seeds)
+                                    .seed_conv_rings_from_device(&dev, &conv_dev_seeds, $g.stream)
                                     .map_err(|e| format!("conv dev seed: {e}"))?;
                             }
                             let conv_seeds = graph_model
@@ -1130,7 +1130,7 @@ fn try_graph_decode_step(
                     eprintln!("[seed-summary-postcapture] found {any_conv} conv_dev_seeds");
                     if conv_dev_seeds.iter().any(|s| s.is_some()) {
                         $g.buffers
-                            .seed_conv_rings_from_device(&dev, &conv_dev_seeds)
+                            .seed_conv_rings_from_device(&dev, &conv_dev_seeds, $g.stream)
                             .map_err(|e| format!("conv dev seed: {e}"))?;
                     }
                     let conv_seeds = graph_model
@@ -1621,6 +1621,15 @@ fn try_graph_decode_step(
                         if let Ok(r) = grim_backend_rocm::device::util::as_rocm(buf) {
                             if let Ok(b) = r.copy_to_host() {
                                 let _ = std::fs::write(format!("{dir}/{tag}_{l:02}.bin"), &b);
+                            }
+                        }
+                    }
+                }
+                if let Some(k0) = g.buffers.kda[0].as_ref() {
+                    for (tag, buf) in [("graph_sc0", &g.buffers.sc_state[0]), ("graph_kda0", &k0.state)] {
+                        if let Ok(r) = grim_backend_rocm::device::util::as_rocm(buf) {
+                            if let Ok(b) = r.copy_to_host() {
+                                let _ = std::fs::write(format!("{dir}/{tag}.bin"), &b);
                             }
                         }
                     }
@@ -3131,7 +3140,7 @@ pub async fn cmd_run(
                         g.buffers.seed_kv_arena_from_eager(&dev, &srcs)?;
                         let conv_dev = gm.eager_conv_device_seed_sources(&sess)?;
                         if conv_dev.iter().any(|s| s.is_some()) {
-                            g.buffers.seed_conv_rings_from_device(&dev, &conv_dev)?;
+                            g.buffers.seed_conv_rings_from_device(&dev, &conv_dev, g.stream)?;
                         }
                         let kda_seeds = gm.eager_kda_seed_sources(&sess)?;
                         if !kda_seeds.is_empty() {
@@ -4284,6 +4293,21 @@ pub async fn cmd_run(
             tps,
             bw_str
         );
+        if mtp_mode != "off" {
+            let depth: f64 = std::env::var("GRIM_MTP_DEPTH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1.0);
+            let accepted_per_step = (tok_per_step - 1.0).max(0.0);
+            let accept_rate = accepted_per_step / depth;
+            eprintln!(
+                "[grim] MTP accept rate: {:.1}% (accepted/step={:.2}, depth={}, tok/step={:.2})",
+                accept_rate * 100.0,
+                accepted_per_step,
+                depth as usize,
+                tok_per_step
+            );
+        }
     }
     if grim_models_transformer::qwen4exp_baseline_probe::flash_profile_enabled() {
         eprintln!(
