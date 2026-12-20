@@ -1009,3 +1009,109 @@ where the M=1 arm should advance `layer_totals` (the commit path does it for M=2
   not KV length at that position.
 - Open: name the captured kernel in the M=1 graph whose replay differs from eager at
   seq_len=1 (candidates: attention launch variant, Q8_1 dequant arm, norm/quant fusion).
+
+## 2026-12-20: p2 root cause - the verify window's M-row kernels; exact window is the default
+
+Owner: p2 HUNT. Worktree `/tmp/p2-hunt` (`hunt/p2`), Qwen3.5-27B-MTP Q4_K_M,
+2x RDNA4 (RX 9070 XT + RX 9060 XT), K8V4 KV, greedy, `flock /tmp/grim-gpu.lock`.
+
+### Reproduction and first-divergent-position dump
+
+Prompt 2139 tokens (repeated prose), 256-token greedy decode, depth 1
+(`GRIM_MTP_DEPTH=1`). Plain reference vs MTP:
+
+```
+{"run":0,"token_index":99,"pos":2238,"ref_token":271,"mtp_token":264,
+ "ref_top2_margin":0.19665337,"accepted_last":2,"kv_len":2239}
+```
+
+`accepted_last=2` is `emitted = accepted_count + 1` with `accepted_count=1`,
+so the window accepted its draft - the arm is not vacuous. The window that
+emitted the divergent token (`GRIM_MTP_DEBUG=1`):
+
+```
+[window] base_tok=1204 base_pos=2237 verify_len=1
+[verify-row] base_row=0 argmax_by_row=[264, 24197] drafts=[264]
+[serial-debug] base=1204 draft=264 row0argmax=264 accepted=1
+[mtp-debug-1pass] depth=1 drafted=1 accepted=1 emitted=2 greedy=true
+```
+
+Emitted ids were `[264, 24197]`: row 0's argmax and the bonus row's argmax.
+There is no override to find: greedy verification emits no ids of its own
+(`verify_accepted_count` returns the target rows' argmaxes; the emitted-id
+path, the penalty path (`rp=1`) and the bonus row are all consistent), and the
+bonus row is the target's argmax at row `accepted`. The SERVED row is wrong:
+plain decode's row at the same prefix has argmax 271, the MTP row has 264.
+
+### Per-layer localization (graph row 0 vs eager M=1, pos 2237)
+
+`GRIM_ROW_DUMP_DIR` + `GRIM_ROW_DUMP_POS=2237`: the eager arm writes
+`e{layer}_s1_p002237.bin` (residual entering layer i), the graph arm writes
+`g{layer}_p002237.bin` (layer_input[i] row 0).
+
+- layers 0-1: BITWISE EQUAL;
+- layer 2 input: first divergence, max_abs 4.09e-4, rel 3.88e-4;
+- compounds monotonically: rel 2.6e-3 at layer 10, 6.8e-2 at layer 37,
+  1.32e-1 at layer 63.
+
+Layer 2 is a GDN block (full attention at `(i+1) % 4 == 0`, i.e. 3, 7, ...),
+so the first divergent value is layer 1's GDN output. This is the documented
+M-row reassociation (fp32 reduction order of a batched kernel vs the M=1
+GEMV), not a mask or wrong-row defect - the magnitude is 1e-4, not 1e-1.
+
+### Variant table (2k prompt, 256 tokens, depth 1)
+
+| variant | result |
+|---|---|
+| graph verify (previous default) | HARD at token 99, mtp 264 |
+| eager verify, default switches | HARD at token 99, mtp 424 |
+| eager + `GRIM_KDA_STEP_WINDOW=1` (master rowwise) | **0 divergences** |
+| graph + `GRIM_KDA_STEP_WINDOW=1` | HARD at token 99, mtp 264 (switch inert in the captured graph) |
+| `GRIM_MTP_ROWWISE_BLOCK=1` | HARD at token 99, mtp 264 (inert in the graph) |
+| graph + `GRIM_FFN_ROWWISE=1` | HARD at token 99, mtp 264 |
+
+Single-op ablation at 100 tokens (eager): `ALPHA=1` alone and `OUT_PROJ=1`
+alone matched all 100 tokens; `SCAN`, `CONV`, `ATTN_QKV`, `ATTN_OUT` alone did
+not (HARD at 99). One run per arm - the master switch is the only arm with a
+256-token proof, so it is what the fix uses.
+
+### Root cause
+
+The verify window's M-row forward does not reproduce the M=1 rows. The
+reassociation is intrinsic to the batched kernels; the per-op rowwise
+switches are the documented exact path, and the captured M=2 graph cannot
+honour them (it has its own arms for alpha/beta+gate/ssm_out/attn_qkv/
+attn_out only, and ignores the env master). The wrapper nevertheless
+defaulted to the graph, so MTP was served by rows that are not the target's.
+At depth 2 the window also left the bitwise token-serial KDA path:
+`GRIM_KDA_STEP_PARITY_MAX` defaulted to 2, so a 3-row window ran the chunked
+scan with a different reduction order.
+
+### Fix
+
+- `speculative_wrapper.rs`: the verify runs the eager window by default with
+  the exact per-row path armed; the captured graph is opt-in via
+  `GRIM_MTP_VERIFY_GRAPH=1` (the replay-ring path still requires it).
+- `qwen35.rs`: a process-wide exact-verify flag (`set_exact_verify_window`)
+  read by `rowwise_op_enabled`, covering 2..=5 rows (the whole native MTP
+  window), and `GRIM_KDA_STEP_PARITY_MAX` raised to the window width in that
+  window. The explicit `GRIM_KDA_ROWWISE_<OP>=0` ablation escape still wins.
+- Position mirror: the full-accept graph commit carries the cursor to the
+  session position, and a RELEASE-mode check (`check_graph_position`, an
+  `Error::Session`, not a `debug_assert`) verifies
+  `graph.buffers.current_pos == session.current_pos()` after every verify
+  step. Without the carry-forward the cursor lags the session by the window
+  length after every full accept (it is re-anchored at each window start), so
+  the check would fire on the first full-accept window; with it, the check
+  passes on the opt-in graph path (measured: `GRIM_MTP_VERIFY_GRAPH=1` soak
+  runs exit 0 with no `position mirror desync` error - the graph still
+  diverges numerically, which is why it stays opt-in).
+
+### Gates (Qwen3.5-27B-MTP Q4_K_M, K8V4, exact window)
+
+| gate | result |
+|---|---|
+| m=2 (depth 1), 25 runs x 96 tokens | **0 divergences** (0 HARD), accepted/step 0.96 at 2k |
+| m=3 (depth 2), 25 runs x 96 tokens, pre-step-parity build | 0 HARD, 12 near-tie (margins 0.0017 / 0.0336), accepted/step 1.85 at 2k |
+| m=3 (depth 2), 25 runs x 96 tokens, with step parity | **0 divergences** (0 HARD), accepted/step 1.85 at 2k |
+| 2k-context 96-token hash, plain vs depth 1/2/3 | all `54ddef42...` (equal) |
