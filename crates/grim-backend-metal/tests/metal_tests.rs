@@ -861,3 +861,50 @@ fn test_metal_mla_absorbed_prefill_causal() {
         assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_qkv_attention_alibi() {
+    use grim_tensor::AttentionOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (seq, heads, kv_heads, hd, kv_seq) = (2usize, 2usize, 1usize, 2usize, 2usize);
+    let q_data: Vec<f32> = (0..seq * heads * hd).map(|i| (i as f32) * 0.3 - 0.5).collect();
+    let k_data: Vec<f32> = (0..kv_seq * kv_heads * hd).map(|i| (i as f32) * 0.2 + 0.1).collect();
+    let v_data: Vec<f32> = (0..kv_seq * kv_heads * hd).map(|i| 1.0 - (i as f32) * 0.1).collect();
+    let slopes = [0.5f32, 0.25];
+    let q = dev.from_cpu(&q_data, &Shape::new(vec![seq, heads, hd]), DType::F32).unwrap();
+    let k = dev.from_cpu(&k_data, &Shape::new(vec![kv_seq, kv_heads, hd]), DType::F32).unwrap();
+    let v = dev.from_cpu(&v_data, &Shape::new(vec![kv_seq, kv_heads, hd]), DType::F32).unwrap();
+    let sl = dev.from_cpu(&slopes, &Shape::new(vec![heads]), DType::F32).unwrap();
+    let (out, handle) = dev
+        .qkv_attention_alibi(q.as_ref(), k.as_ref(), v.as_ref(), kv_heads, kv_seq, 0, None, sl.as_ref(), &Shape::new(vec![seq, heads, hd]))
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let inv = 1.0f32 / (hd as f32).sqrt();
+    let mut want = vec![0.0f32; seq * heads * hd];
+    for i in 0..seq {
+        for h in 0..heads {
+            let hi = (i + 1).min(kv_seq);
+            let mut scores = Vec::new();
+            for t in 0..hi {
+                let mut dot = 0.0f32;
+                for d in 0..hd {
+                    dot += q_data[(i * heads + h) * hd + d] * k_data[t * hd + d];
+                }
+                scores.push(dot * inv + slopes[h] * (t as f32 - i as f32));
+            }
+            let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for (t, e) in exps.iter().enumerate() {
+                for d in 0..hd {
+                    want[(i * heads + h) * hd + d] += (e / sum) * v_data[t * hd + d];
+                }
+            }
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}

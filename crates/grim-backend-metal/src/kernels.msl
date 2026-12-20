@@ -4289,3 +4289,83 @@ kernel void grim_mla_absorbed_prefill(
         dst[i] = acc * inv_sum;
     }
 }
+
+// QKV attention with ALiBi positional bias:
+//   score(t) = q.k * inv_sqrt_d + slope[h] * (t - abs_i)
+kernel void grim_qkv_attention_alibi(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    device const float* slopes [[buffer(4)]],
+    constant int& num_heads [[buffer(5)]],
+    constant int& num_kv_heads [[buffer(6)]],
+    constant int& head_dim [[buffer(7)]],
+    constant int& seq_len [[buffer(8)]],
+    constant int& kv_seq_len [[buffer(9)]],
+    constant int& cache_offset [[buffer(10)]],
+    constant float& inv_sqrt_d [[buffer(11)]],
+    constant int& window_lo [[buffer(12)]],
+    constant int& has_window [[buffer(13)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 bdim2 [[threads_per_threadgroup]]
+) {
+    uint tid = tid2.x;
+    uint bdim = bdim2.x;
+    int i = int(tg.x);
+    int h = int(tg.y);
+    if (i >= seq_len || h >= num_heads) return;
+    int q_per_kv = num_heads / max(num_kv_heads, 1);
+    int kv_head = h / max(q_per_kv, 1);
+    int abs_i = cache_offset + i;
+    int hi = min(abs_i + 1, kv_seq_len);
+    int lo = (has_window != 0) ? window_lo : 0;
+
+    threadgroup float s_dot[256];
+    threadgroup float s_max;
+    threadgroup float s_sum;
+    threadgroup float s_alpha;
+    threadgroup float s_w;
+    if (tid == 0u) {
+        s_max = -INFINITY;
+        s_sum = 0.0f;
+    }
+    float acc = 0.0f;
+    float slope = slopes[h];
+
+    for (int t = lo; t < hi; ++t) {
+        float part = 0.0f;
+        for (int d = int(tid); d < head_dim; d += int(bdim)) {
+            part += q[(i * num_heads + h) * head_dim + d]
+                  * k[(t * num_kv_heads + kv_head) * head_dim + d];
+        }
+        s_dot[tid] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+            if (tid < st) s_dot[tid] += s_dot[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            float score = s_dot[0] * inv_sqrt_d + slope * float(t - abs_i);
+            float m_new = max(s_max, score);
+            s_alpha = exp(s_max - m_new);
+            s_w = exp(score - m_new);
+            s_sum = s_sum * s_alpha + s_w;
+            s_max = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float alpha = s_alpha;
+        float w = s_w;
+        acc *= alpha;
+        for (int d = int(tid); d < head_dim; d += int(bdim)) {
+            acc += w * v[(t * num_kv_heads + kv_head) * head_dim + d];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+    for (int d = int(tid); d < head_dim; d += int(bdim)) {
+        out[(i * num_heads + h) * head_dim + d] = acc * inv;
+    }
+}
