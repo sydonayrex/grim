@@ -1,0 +1,251 @@
+{
+  "doc": "docs/benchmarks/ab-heat-2026-12-20.md",
+  "generated": "2026-12-20T02:33:13",
+  "workload": {
+    "model": "/drive/bigfast/grim/models/Inkling2mini/Inkling-2-Mini-GSQ-RCO.grim",
+    "tokens": 64,
+    "mtp": "off"
+  },
+  "in_sample": {
+    "protocol": "heat recorded on the SAME prompt the A/B measures (Lane H, in-sample)",
+    "prompt": "The capital of France is",
+    "binary_sha256": "23ccef105dbe8675f86d548d424101e8ee8d27866f9a69a330e4a88e3dfc25f0",
+    "commit": "cfb48a66c",
+    "h2_2card": {
+      "control": {
+        "default": {
+          "n": 6,
+          "tok_s": [
+            31.683,
+            31.618,
+            31.677,
+            31.566,
+            31.616,
+            31.645
+          ],
+          "p50_ms": [
+            31.458,
+            31.492,
+            31.389,
+            31.551,
+            31.488,
+            31.445
+          ],
+          "tok_s_median": 31.631,
+          "p50_ms_median": 31.473,
+          "output_sha256_16": [
+            "efa998b3a683226a"
+          ]
+        }
+      },
+      "arm": {
+        "tierplan": {
+          "n": 6,
+          "tok_s": [
+            35.01,
+            35.11,
+            35.064,
+            35.037,
+            35.042,
+            34.857
+          ],
+          "p50_ms": [
+            28.44,
+            28.382,
+            28.404,
+            28.444,
+            28.425,
+            28.518
+          ],
+          "tok_s_median": 35.04,
+          "p50_ms_median": 28.432,
+          "output_sha256_16": [
+            "2ec1e9c0ef49cc1f"
+          ]
+        }
+      },
+      "p50_delta_pct": -9.66,
+      "tok_s_delta_pct": 10.77,
+      "verdict": "GO"
+    },
+    "h2_1card": {
+      "control": {
+        "default": {
+          "n": 6,
+          "tok_s": [
+            42.223,
+            42.077,
+            41.929,
+            40.179,
+            42.052,
+            42.069
+          ],
+          "p50_ms": [
+            23.588,
+            23.676,
+            23.734,
+            24.366,
+            23.681,
+            23.678
+          ],
+          "tok_s_median": 42.061,
+          "p50_ms_median": 23.679,
+          "output_sha256_16": [
+            "552d8160f0b47b62"
+          ]
+        }
+      },
+      "arm": {
+        "tierplan": {
+          "n": 6,
+          "tok_s": [
+            42.024,
+            42.129,
+            42.135,
+            40.021,
+            41.927,
+            41.966
+          ],
+          "p50_ms": [
+            23.699,
+            23.641,
+            23.635,
+            24.464,
+            23.77,
+            23.684
+          ],
+          "tok_s_median": 41.995,
+          "p50_ms_median": 23.692,
+          "output_sha256_16": [
+            "552d8160f0b47b62"
+          ]
+        }
+      },
+      "p50_delta_pct": 0.05,
+      "tok_s_delta_pct": -0.16,
+      "verdict": "FLAT"
+    },
+    "h3_pin32_2card": {
+      "control": {
+        "tierplan": {
+          "n": 6,
+          "tok_s": [
+            35.006,
+            35.064,
+            35.123,
+            35.066,
+            35.077,
+            35.049
+          ],
+          "p50_ms": [
+            28.448,
+            28.38,
+            28.371,
+            28.415,
+            28.395,
+            28.419
+          ],
+          "tok_s_median": 35.065,
+          "p50_ms_median": 28.405,
+          "output_sha256_16": [
+            "2ec1e9c0ef49cc1f"
+          ]
+        }
+      },
+      "arm": {
+        "pin32": {
+          "n": 6,
+          "tok_s": [
+            35.044,
+            34.824,
+            35.099,
+            35.014,
+            35.053,
+            35.045
+          ],
+          "p50_ms": [
+            28.391,
+            28.607,
+            28.366,
+            28.432,
+            28.392,
+            28.409
+          ],
+          "tok_s_median": 35.044,
+          "p50_ms_median": 28.4,
+          "output_sha256_16": [
+            "086ed9596a45f195"
+          ]
+        }
+      },
+      "p50_delta_pct": -0.02,
+      "tok_s_delta_pct": -0.06,
+      "verdict": "FLAT"
+    }
+  },
+  "holdout": {
+    "protocol": "heat recorded on prompt A, A/B on a DIFFERENT prompt B",
+    "prompt_a": "The capital of France is",
+    "prompt_b": "Once upon a time, there was a small dragon who",
+    "heat_profile": "/tmp/lane-H-runs/heat_2card.hist_profile.json",
+    "binary_sha256": "ec23f828991a40e729540bfb8dbb5649a2982de1097a40fc0f4093e97d0fc31c",
+    "commit": "b6adf12e4",
+    "h6_2card": {
+      "control": {
+        "default": {
+          "n": 6,
+          "tok_s": [
+            31.363,
+            31.375,
+            31.427,
+            31.356,
+            31.349,
+            31.361
+          ],
+          "p50_ms": [
+            31.73,
+            31.71,
+            31.645,
+            31.715,
+            31.73,
+            31.703
+          ],
+          "tok_s_median": 31.362,
+          "p50_ms_median": 31.712,
+          "output_sha256_16": [
+            "60f4eb2d14f2cc4b"
+          ]
+        }
+      },
+      "arm": {
+        "tierplan": {
+          "n": 6,
+          "tok_s": [
+            33.569,
+            33.603,
+            33.617,
+            33.515,
+            33.579,
+            33.576
+          ],
+          "p50_ms": [
+            29.505,
+            29.46,
+            29.522,
+            29.534,
+            29.51,
+            29.598
+          ],
+          "tok_s_median": 33.577,
+          "p50_ms_median": 29.516,
+          "output_sha256_16": [
+            "1c0cc83a90ff4674"
+          ]
+        }
+      },
+      "p50_delta_pct": -6.93,
+      "tok_s_delta_pct": 7.06,
+      "verdict": "GO"
+    }
+  }
+}

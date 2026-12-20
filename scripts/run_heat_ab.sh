@@ -164,16 +164,6 @@ mode_ab() {
   analyze_dir "$OUT"
 }
 
-# Median absolute deviation of xs around their median.
-mad() {
-  python3 - "$@" <<'PY'
-import sys, statistics
-v = [float(x) for x in sys.argv[1:]]
-m = statistics.median(v)
-print(statistics.median([abs(x - m) for x in v]))
-PY
-}
-
 analyze_dir() { # analyze_dir <dir>
   python3 - "$1" "$ARM_A_NAME" "$ARM_B_NAME" <<'PY'
 import json, os, statistics, sys
@@ -212,9 +202,19 @@ if ra and rb:
     floor_ts = max(1.0, 300.0 * mad(ta) / med(ta))
     print(f"\n{name_b} vs {name_a}: tok/s {d_ts:+.2f}%  step p50 {d_p50:+.2f}%")
     print(f"noise floor: p50 max(1%, 3xMAD)={floor_p50:.2f}%  tok/s={floor_ts:.2f}%")
-    verdict = ("IMPROVED" if d_p50 <= -floor_p50 else
-               "REGRESSED" if d_p50 >= floor_p50 else "FLAT")
-    print(f"p50 verdict: {verdict}  (GO needs >=2% p50 improvement)")
+    # The GO rule is folded into the verdict: GO needs a >=2% p50 improvement
+    # that also clears the noise floor; anything between the floor and 2% is
+    # IMPROVED but NO-GO, and a regression beyond the floor is REGRESSED.
+    go_floor = max(2.0, floor_p50)
+    if d_p50 <= -go_floor:
+        verdict = "GO"
+    elif d_p50 <= -floor_p50:
+        verdict = "IMPROVED but NO-GO (<2%)"
+    elif d_p50 >= floor_p50:
+        verdict = "REGRESSED"
+    else:
+        verdict = "FLAT / NO-GO"
+    print(f"p50 verdict: {verdict}  (GO rule: p50 improvement >= max(2%, noise floor) = {go_floor:.2f}%)")
     print("paired per-pair tok/s ratios: " + ", ".join(f"{b/a:.4f}" for a, b in zip(ta, tb)))
     print("paired per-pair p50 ratios:   " + ", ".join(f"{b/a:.4f}" for a, b in zip(pa, pb)))
 PY
