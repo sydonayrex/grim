@@ -5566,12 +5566,31 @@ impl Inkling2Loop {
                     &Shape::new(vec![seq, nq * hd]),
                     grim_tensor::DType::F32,
                 )?;
-                rocm0.qkv_attention_inkling2_f32_devlen(
-                    q_dev.storage().as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
-                    Some(wr_dev.storage().as_ref()), Some(rel_proj_t_ref), Some(sinks_dev.storage().as_ref()),
-                    scalars_ptr, out_buf.as_mut(),
-                    nkv, arena.cap.max(kv_len), window, layer.d_rel, layer.rel_extent, &out_shape,
-                )?;
+                // Dispatch on the arena representation so capture runs the SAME
+                // kernel family as eager. Previously this always called the f32
+                // devlen kernel, which would reinterpret packed K8V4 bytes as
+                // f32 - silently wrong once capture placement allows K8V4.
+                if arena.is_k8v4 {
+                    rocm0.qkv_attention_inkling2_k8v4_devlen(
+                        q_dev.storage().as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
+                        Some(wr_dev.storage().as_ref()), Some(rel_proj_t_ref), Some(sinks_dev.storage().as_ref()),
+                        scalars_ptr, out_buf.as_mut(),
+                        nkv, arena.cap.max(kv_len), layer.d_rel, layer.rel_extent, &out_shape,
+                    )?;
+                } else if arena.is_f32 {
+                    rocm0.qkv_attention_inkling2_f32_devlen(
+                        q_dev.storage().as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
+                        Some(wr_dev.storage().as_ref()), Some(rel_proj_t_ref), Some(sinks_dev.storage().as_ref()),
+                        scalars_ptr, out_buf.as_mut(),
+                        nkv, arena.cap.max(kv_len), window, layer.d_rel, layer.rel_extent, &out_shape,
+                    )?;
+                } else {
+                    return Err(grim_tensor::error::Error::Backend(
+                        "inkling2 capture: no device-length attention kernel for the f16 arena \
+                         (use GRIM_KV_ARENA=f32 or k8v4)"
+                            .into(),
+                    ));
+                }
                 out_buf
             } else {
                 let (out_st, _) = if arena.is_k8v4 {

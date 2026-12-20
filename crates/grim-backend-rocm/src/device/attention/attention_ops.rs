@@ -3309,6 +3309,7 @@ impl RocmDevice {
         };
         if num_splits == 1 {
             let mut partial_ptr: u64 = 0;
+            let mut sc_arg: u64 = 0; // eager: host kv_len/cache_offset baked in
             let stream = self.launch_compute_kernel(
                 sk_kernel,
                 crate::HipDim3::new(num_heads as u32, 1, seq_len as u32),
@@ -3318,6 +3319,7 @@ impl RocmDevice {
                     arg(&mut optr), arg(&mut partial_ptr),
                     arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl),
                     arg(&mut co), arg(&mut drel_i), arg(&mut rext), arg(&mut isd), arg(&mut ns_i),
+                    arg(&mut sc_arg),
                 ],
             )?;
             return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
@@ -3330,6 +3332,7 @@ impl RocmDevice {
             self.ordinal,
         )?;
         let mut partial_ptr = partial.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4: partial ptr".into()))?;
+        let mut sc_arg: u64 = 0; // eager: host kv_len/cache_offset baked in
         self.launch_compute_kernel(
             sk_kernel,
             crate::HipDim3::new(num_heads as u32, num_splits as u32, seq_len as u32),
@@ -3339,6 +3342,7 @@ impl RocmDevice {
                 arg(&mut optr), arg(&mut partial_ptr),
                 arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl),
                 arg(&mut co), arg(&mut drel_i), arg(&mut rext), arg(&mut isd), arg(&mut ns_i),
+                arg(&mut sc_arg),
             ],
         )?;
         let stream = self.launch_compute_kernel(
@@ -3352,6 +3356,120 @@ impl RocmDevice {
         )?;
         self.synchronize();
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Device-length variant of the K8V4 split-K decode attention for graph
+    /// replay: `kv_len`/`cache_offset` come from a device int buffer
+    /// (`scalars[0]`/`scalars[1]`) instead of host args, so the captured graph
+    /// needs no per-step node-param patching. Runs the SAME split-K kernel as
+    /// the eager path, so capture and eager are bitwise by construction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_attention_inkling2_k8v4_devlen(
+        &self,
+        q: &dyn BackendStorage,
+        k: &dyn BackendStorage,
+        v: &dyn BackendStorage,
+        rel_q: Option<&dyn BackendStorage>,
+        rel_proj_t: Option<&dyn BackendStorage>,
+        sinks: Option<&dyn BackendStorage>,
+        scalars_ptr: u64,
+        out_buf: &mut dyn BackendStorage,
+        num_kv_heads: usize,
+        max_kv_len: usize,
+        d_rel: usize,
+        rel_extent: usize,
+        out_shape: &Shape,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        let q_s = as_rocm(q)?;
+        let k_s = as_rocm(k)?;
+        let v_s = as_rocm(v)?;
+        let mut qptr = q_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4dl: q ptr".into()))?;
+        let mut kptr = k_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4dl: k ptr".into()))?;
+        let mut vptr = v_s.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4dl: v ptr".into()))?;
+        let mut rqptr: u64 = match rel_q {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4dl: rel_q ptr".into()))?,
+            None => 0,
+        };
+        let mut rpptr: u64 = match rel_proj_t {
+            Some(r) => as_rocm(r)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4dl: rel_proj ptr".into()))?,
+            None => 0,
+        };
+        let mut sptr: u64 = match sinks {
+            Some(s) => as_rocm(s)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4dl: sink ptr".into()))?,
+            None => 0,
+        };
+        let mut scptr = scalars_ptr;
+        let mut optr = as_rocm(out_buf)?.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4dl: out ptr".into()))?;
+        let dims = out_shape.dims();
+        let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut nh = num_heads as i32;
+        let mut nkv = num_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut sl = seq_len as i32;
+        let mut drel_i = d_rel as i32;
+        let mut rext = rel_extent as i32;
+        let mut isd = 1.0f32 / (head_dim as f32).sqrt();
+        // Split count from the arena cap (kv-independent partial buffer size).
+        let num_splits: usize = if max_kv_len >= 4096 {
+            16
+        } else if max_kv_len >= 1024 {
+            8
+        } else if max_kv_len >= 256 {
+            4
+        } else {
+            1
+        };
+        let mut ns_i = num_splits as i32;
+        let mut ksl_zero = 0i32;
+        let mut co_zero = 0i32;
+
+        if num_splits == 1 {
+            let mut partial_ptr: u64 = 0;
+            self.launch_compute_kernel(
+                "grim_qkv_attention_inkling2_splitk_k8v4",
+                crate::HipDim3::new(num_heads as u32, 1, seq_len as u32),
+                crate::HipDim3::new(head_dim as u32, 1, 1),
+                &mut [
+                    arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr),
+                    arg(&mut optr), arg(&mut partial_ptr),
+                    arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl_zero),
+                    arg(&mut co_zero), arg(&mut drel_i), arg(&mut rext), arg(&mut isd), arg(&mut ns_i),
+                    arg(&mut scptr),
+                ],
+            )?;
+            return Ok(Box::new(RocmHandle::new(None)));
+        }
+
+        let partial = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq_len, num_heads, num_splits, head_dim + 2]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut partial_ptr = partial.device_ptr.ok_or_else(|| Error::Backend("inkling2_k8v4dl: partial ptr".into()))?;
+        self.launch_compute_kernel(
+            "grim_qkv_attention_inkling2_splitk_k8v4",
+            crate::HipDim3::new(num_heads as u32, num_splits as u32, seq_len as u32),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut rqptr), arg(&mut rpptr), arg(&mut sptr),
+                arg(&mut optr), arg(&mut partial_ptr),
+                arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl_zero),
+                arg(&mut co_zero), arg(&mut drel_i), arg(&mut rext), arg(&mut isd), arg(&mut ns_i),
+                arg(&mut scptr),
+            ],
+        )?;
+        self.launch_compute_kernel(
+            "grim_qkv_attention_inkling2_splitk_reduce",
+            crate::HipDim3::new(num_heads as u32, seq_len as u32, 1),
+            crate::HipDim3::new(head_dim as u32, 1, 1),
+            &mut [
+                arg(&mut partial_ptr), arg(&mut sptr), arg(&mut optr),
+                arg(&mut nh), arg(&mut hd), arg(&mut sl), arg(&mut ns_i),
+            ],
+        )?;
+        Ok(Box::new(RocmHandle::new(None)))
     }
 
     /// In-place per-(token, head) scaled + optional log-pos-scaled L2 clip on GPU.

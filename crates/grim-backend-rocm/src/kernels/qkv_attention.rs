@@ -11835,7 +11835,8 @@ extern "C" __global__ void grim_qkv_attention_inkling2_splitk_k8v4(
     float* __restrict__ out,         // used directly when num_splits == 1
     float* __restrict__ partial_buf, // [seq_len, num_heads, num_splits, head_dim + 2] when num_splits > 1
     int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
-    int cache_offset, int d_rel, int rel_extent, float inv_sqrt_d, int num_splits
+    int cache_offset, int d_rel, int rel_extent, float inv_sqrt_d, int num_splits,
+    const int* __restrict__ scalars // nullable: when set, [0]=kv_len [1]=cache_offset
 ) {
     const int h = blockIdx.x;
     const int split_id = blockIdx.y;
@@ -11843,6 +11844,14 @@ extern "C" __global__ void grim_qkv_attention_inkling2_splitk_k8v4(
     const int tid = threadIdx.x;
     if (qi >= seq_len || h >= num_heads || split_id >= num_splits || tid >= head_dim) return;
 
+    // Capture-safe length: read from the device mirror when the launcher is
+    // replaying a captured graph (kernel args are frozen at capture time), so
+    // this kernel serves both eager (scalars == nullptr, host values) and
+    // graph replay with the SAME arithmetic.
+    if (scalars != nullptr) {
+        kv_seq_len = scalars[0];
+        cache_offset = scalars[1];
+    }
     const int q_per_kv = num_heads / num_kv_heads;
     const int kvh = h / q_per_kv;
     const int n_q8 = head_dim >> 5;
@@ -11942,7 +11951,8 @@ extern "C" __global__ void grim_qkv_attention_inkling2_splitk_k8v4_dot4(
     float* __restrict__ out,
     float* __restrict__ partial_buf,
     int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
-    int cache_offset, int d_rel, int rel_extent, float inv_sqrt_d, int num_splits
+    int cache_offset, int d_rel, int rel_extent, float inv_sqrt_d, int num_splits,
+    const int* __restrict__ scalars // nullable: when set, [0]=kv_len [1]=cache_offset
 ) {
     const int h = blockIdx.x;
     const int split_id = blockIdx.y;
@@ -11953,6 +11963,10 @@ extern "C" __global__ void grim_qkv_attention_inkling2_splitk_k8v4_dot4(
     const int n_waves = (head_dim + 127) >> 7;   // 1 for hd<=128, 2 for hd=256
     if (qi >= seq_len || h >= num_heads || split_id >= num_splits || wave >= n_waves) return;
 
+    if (scalars != nullptr) {
+        kv_seq_len = scalars[0];
+        cache_offset = scalars[1];
+    }
     const int q_per_kv = num_heads / num_kv_heads;
     const int kvh = h / q_per_kv;
     const int n_q8 = head_dim >> 5;
