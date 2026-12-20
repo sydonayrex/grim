@@ -2513,17 +2513,16 @@ impl RocmDevice {
             // waves) and the split-K scratch is pre-sized for 8 rows, so every
             // verify width up to 8 is covered; the graph path already allows 8.
             && seq_len <= 8
-            // The split-K kernel is wrong for the second verify row (host
-            // reference: row 0 exact, row 1 off by 0.0887 at m=2; causal
-            // ranges verified correct), so it serves single-row decode only
-            // until the multi-slot path is fixed.
-            && seq_len == 1
             && kv_seq_len >= 64
             && head_dim == 256
             && num_kv_heads > 0
             && num_heads % num_kv_heads == 0
             && (num_heads / num_kv_heads) <= 6
             && window.is_none()
+            // The corrected multi-slot path pools its scratch per (device,
+            // stream) and cannot allocate during capture: a captured verify
+            // window keeps the per-row leg (correct, just not row-sharing).
+            && (seq_len == 1 || !self.is_capturing())
             && crate::device::compute::small_m_policy::attn_splitk(
                 crate::device::compute::small_m_policy::SplitkArm::Gqa,
             )
@@ -2531,19 +2530,38 @@ impl RocmDevice {
                 crate::device::compute::small_m_policy::SplitkArm::Q81,
             );
         if q81_gqa_splitk_ok {
-            let stream = crate::kernels::qkv_attention::launch_qkv_attention_eager_q81_gqa_splitk(
-                self,
-                qptr,
-                kptr,
-                vptr,
-                optr,
-                nh,
-                nkv,
-                hd,
-                sl,
-                ksl,
-                isd,
-            )?;
+            // m == 1 keeps the established eager kernel; m in 2..=8 uses the
+            // corrected multi-slot kernel (CTA-wide j-range union, per-slot
+            // causal masking, tile fence) whose every row is bitwise equal to
+            // a one-row launch at that row's own KV length.
+            let stream = if seq_len == 1 {
+                crate::kernels::qkv_attention::launch_qkv_attention_eager_q81_gqa_splitk(
+                    self,
+                    qptr,
+                    kptr,
+                    vptr,
+                    optr,
+                    nh,
+                    nkv,
+                    hd,
+                    sl,
+                    ksl,
+                    isd,
+                )?
+            } else {
+                self.launch_qkv_attention_q81_gqa_splitk_mrows(
+                    qptr,
+                    kptr,
+                    vptr,
+                    optr,
+                    nh,
+                    nkv,
+                    hd,
+                    sl,
+                    ksl,
+                    isd,
+                )?
+            };
             return Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))));
         }
 
@@ -3743,7 +3761,20 @@ impl RocmDevice {
         let mut ipe_i = if input_per_expert { 1i32 } else { 0i32 };
         let mut sa_i = if scatter_add { 1i32 } else { 0i32 };
         let mut s2_f = s2;
+        // I1 (debug-gated): measure the per-slot weight-read duplication of the
+        // grouped MoE GEMV. Every (column tile, k_top slot) block reads its
+        // expert's whole column block, so the weight bytes read per token are
+        // proportional to k_top while the distinct expert bytes are
+        // proportional to the number of distinct experts routed (resident in
+        // this bank). The trace reads the router ids + bank map back to the
+        // host; it is off unless GRIM_MOE_DUP_TRACE is set and never runs
+        // during graph capture.
+        if moe_dup_trace_enabled() && !self.is_capturing() {
+            self.synchronize();
+            trace_moe_dup(self.ordinal, expert_ids, expert_map, k_top, n, k, input_per_expert);
+        }
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        // 4 columns per wave, 4 waves per block.
         let stream = self.launch_compute_kernel(
             kernel_name,
             crate::HipDim3::new(n.div_ceil(16) as u32, k_top as u32, 1),
@@ -4102,4 +4133,92 @@ impl RocmDevice {
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
+}
+
+// ── I1: grouped-MoE weight-read duplication trace (debug only) ─────────────
+//
+// `GRIM_MOE_DUP_TRACE=1` makes the grouped MoE GEMV launchers read the router ids
+// and the bank expert map back to the host once per launch and accumulate:
+//   slots            - routed slots served by this bank launch (k_top)
+//   distinct         - distinct experts among those slots
+//   res_slots        - slots whose expert is resident in this bank (slot >= 0)
+//   res_distinct     - distinct resident experts
+// The kernel reads one expert weight block per resident slot and column tile,
+// so bytes_read / bytes_distinct = res_slots / res_distinct. The readback is a
+// blocking D2H outside the hot path; it is refused during graph capture.
+
+fn moe_dup_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GRIM_MOE_DUP_TRACE")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false)
+    })
+}
+
+/// (launches, slots, distinct, res_slots, res_distinct, w13_launches, w2_launches)
+static MOE_DUP_TOTALS: std::sync::Mutex<(u64, u64, u64, u64, u64, u64, u64)> =
+    std::sync::Mutex::new((0, 0, 0, 0, 0, 0, 0));
+
+fn trace_moe_dup(
+    ordinal: usize,
+    ids: &dyn BackendStorage,
+    map: &dyn BackendStorage,
+    k_top: usize,
+    n: usize,
+    k: usize,
+    input_per_expert: bool,
+) {
+    let (Ok(ids_s), Ok(map_s)) = (as_rocm(ids), as_rocm(map)) else {
+        return;
+    };
+    let (Ok(ids_raw), Ok(map_raw)) = (ids_s.copy_to_host(), map_s.copy_to_host()) else {
+        return;
+    };
+    let ids_u: Vec<u32> = ids_raw
+        .chunks_exact(4)
+        .take(k_top)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // expert_map: [n_exp] i32 stored as F32 bits.
+    let map_i: Vec<i32> = map_raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i32)
+        .collect();
+    if ids_u.len() < k_top {
+        return;
+    }
+    let mut sorted = ids_u.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let distinct = sorted.len() as u64;
+    let resident: Vec<u32> = ids_u
+        .iter()
+        .copied()
+        .filter(|&e| map_i.get(e as usize).copied().unwrap_or(-1) >= 0)
+        .collect();
+    let mut res_sorted = resident.clone();
+    res_sorted.sort_unstable();
+    res_sorted.dedup();
+    let res_slots = resident.len() as u64;
+    let res_distinct = res_sorted.len() as u64;
+
+    let mut t = MOE_DUP_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    t.0 += 1;
+    t.1 += k_top as u64;
+    t.2 += distinct;
+    t.3 += res_slots;
+    t.4 += res_distinct;
+    if input_per_expert {
+        t.6 += 1;
+    } else {
+        t.5 += 1;
+    }
+    eprintln!(
+        "[moe-dup] ord={ordinal} n={n} k={k} ipe={} k_top={k_top} distinct={distinct} \
+         res_slots={res_slots} res_distinct={res_distinct} | cum launches={} w13={} w2={} \
+         slots={} distinct={} res_slots={} res_distinct={}",
+        input_per_expert as u8,
+        t.0, t.5, t.6, t.1, t.2, t.3, t.4
+    );
 }
