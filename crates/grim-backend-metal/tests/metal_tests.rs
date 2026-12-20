@@ -2954,3 +2954,48 @@ fn test_metal_nutfp4_gemv() {
         assert!((got[col] - want).abs() < 1e-3 * want.abs().max(1.0), "col {col}: got {} want {want}", got[col]);
     }
 }
+
+#[test]
+fn test_metal_qk_norm_rope() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (tokens, q_heads, kv_heads, hd, rotary) = (1usize, 1usize, 1usize, 4usize, 4usize);
+    let theta = 10000.0f32;
+    let eps = 1e-5f32;
+    let q_data = [1.0f32, 2.0, 3.0, 4.0];
+    let k_data = [-1.0f32, 0.5, 2.0, -3.0];
+    let gamma = [1.0f32, 0.5, 1.5, 2.0];
+    let pos = [1.0f32];
+
+    let q = dev.from_cpu(&q_data, &Shape::new(vec![tokens, q_heads, hd]), DType::F32).unwrap();
+    let k = dev.from_cpu(&k_data, &Shape::new(vec![tokens, kv_heads, hd]), DType::F32).unwrap();
+    let gq = dev.from_cpu(&gamma, &Shape::new(vec![hd]), DType::F32).unwrap();
+    let gk = dev.from_cpu(&gamma, &Shape::new(vec![hd]), DType::F32).unwrap();
+    let positions = dev.from_cpu(&pos, &Shape::new(vec![tokens]), DType::F32).unwrap();
+
+    let handle = dev
+        .qk_norm_rope(q.as_ref(), k.as_ref(), gq.as_ref(), gk.as_ref(), positions.as_ref(), q_heads, kv_heads, hd, rotary, theta, eps, true)
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let reference = |data: &[f32]| -> Vec<f32> {
+        let ss: f32 = data.iter().map(|v| v * v).sum();
+        let rms = (ss / hd as f32 + eps).sqrt();
+        let mut out: Vec<f32> = data.iter().enumerate().map(|(i, v)| v / rms * gamma[i]).collect();
+        for i in 0..rotary / 2 {
+            let freq = 1.0 / theta.powf((2 * i) as f32 / rotary as f32);
+            let (sn, cs) = (pos[0] * freq).sin_cos();
+            let (x0, x1) = (out[2 * i], out[2 * i + 1]);
+            out[2 * i] = x0 * cs - x1 * sn;
+            out[2 * i + 1] = x0 * sn + x1 * cs;
+        }
+        out
+    };
+    for (got, want) in [
+        (q.to_cpu_vec_f32().unwrap(), reference(&q_data)),
+        (k.to_cpu_vec_f32().unwrap(), reference(&k_data)),
+    ] {
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-5, "[{i}]: got {g} want {w}");
+        }
+    }
+}

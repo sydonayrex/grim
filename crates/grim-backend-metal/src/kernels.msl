@@ -6386,3 +6386,53 @@ kernel void grim_nutfp4_gemv(
     }
     c[int(col)] = acc;
 }
+
+// Fused QK-Norm + RoPE, in place. One thread owns a whole (token, head) row:
+// RMSNorm over head_dim (with gamma), then RoPE on the first rotary_dim
+// elements (interleaved or half-split).
+kernel void grim_qk_norm_rope(
+    device float* q [[buffer(0)]],
+    device float* k [[buffer(1)]],
+    device const float* gq [[buffer(2)]],
+    device const float* gk [[buffer(3)]],
+    device const float* positions [[buffer(4)]],
+    constant int& num_q [[buffer(5)]],
+    constant int& num_kv [[buffer(6)]],
+    constant int& head_dim [[buffer(7)]],
+    constant int& rotary_dim [[buffer(8)]],
+    constant float& theta [[buffer(9)]],
+    constant float& eps [[buffer(10)]],
+    constant int& interleaved [[buffer(11)]],
+    constant int& tokens [[buffer(12)]],
+    uint id [[thread_position_in_grid]]
+) {
+    int total_q = tokens * num_q;
+    if (int(id) >= total_q + tokens * num_kv) return;
+    bool is_q = int(id) < total_q;
+    int local = is_q ? int(id) : int(id) - total_q;
+    int heads = is_q ? num_q : num_kv;
+    int tok = local / heads;
+    int h = local % heads;
+    device float* base = (is_q ? q : k) + (tok * heads + h) * head_dim;
+    device const float* gamma = is_q ? gq : gk;
+
+    float ss = 0.0f;
+    for (int d = 0; d < head_dim; ++d) ss += base[d] * base[d];
+    float rms = rsqrt(ss / float(head_dim) + eps);
+    for (int d = 0; d < head_dim; ++d) base[d] = base[d] * rms * gamma[d];
+
+    float pos = positions[tok];
+    int hd2 = rotary_dim / 2;
+    for (int i = 0; i < hd2; ++i) {
+        float freq = 1.0f / pow(theta, float(2 * i) / float(rotary_dim));
+        float ang = pos * freq;
+        float c = cos(ang);
+        float sn = sin(ang);
+        int i0 = (interleaved != 0) ? (2 * i) : i;
+        int i1 = (interleaved != 0) ? (2 * i + 1) : (i + hd2);
+        float x0 = base[i0];
+        float x1 = base[i1];
+        base[i0] = x0 * c - x1 * sn;
+        base[i1] = x0 * sn + x1 * c;
+    }
+}

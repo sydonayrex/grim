@@ -1944,3 +1944,78 @@ impl AttentionOps for MetalDevice {
         Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
     }
 }
+
+impl MetalDevice {
+    /// Fused QK-Norm + RoPE, applied in place to Q and K.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope(
+        &self,
+        q: &dyn BackendStorage,
+        k: &dyn BackendStorage,
+        gamma_q: &dyn BackendStorage,
+        gamma_k: &dyn BackendStorage,
+        positions: &dyn BackendStorage,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+        eps: f32,
+        interleaved: bool,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let qb = q.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let kb = k.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let gqb = gamma_q.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let gkb = gamma_k.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let pb = positions.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(qb), Some(kb), Some(gqb), Some(gkb), Some(pb)) = (qb, kb, gqb, gkb, pb) {
+                    let tokens = q.shape().dims().first().copied().unwrap_or(0);
+                    let total = tokens * num_q_heads + tokens * num_kv_heads;
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("qk_norm_rope: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.qk_norm_rope);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(qb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(kb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(gqb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(gkb), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(pb), 0, 4);
+                    }
+                    let vals = [
+                        num_q_heads as i32,
+                        num_kv_heads as i32,
+                        head_dim as i32,
+                        rotary_dim as i32,
+                    ];
+                    for (i, v) in vals.iter().enumerate() {
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(v), 4, 5 + i);
+                        }
+                    }
+                    let ilv = i32::from(interleaved);
+                    let tk = tokens as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&rope_theta), 4, 9);
+                        enc.setBytes_length_atIndex(mtl_bytes(&eps), 4, 10);
+                        enc.setBytes_length_atIndex(mtl_bytes(&ilv), 4, 11);
+                        enc.setBytes_length_atIndex(mtl_bytes(&tk), 4, 12);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(total as u64, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok(Box::new(MetalHandle { command_buffer: cmd }));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "qk_norm_rope not implemented for this backend".into(),
+        ))
+    }
+}
